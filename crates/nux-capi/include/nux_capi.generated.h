@@ -1379,7 +1379,10 @@ typedef struct NuxSceneObject {
  * Only clips that can cut what the surface shows are listed: the surface
  * is the root artboard's laid-out frame, the size
  * `nux_player_layout_size_set` gives it, and a layer that holds the
- * whole surface cuts nothing and is not listed.
+ * whole surface cuts nothing and is not listed. The host clips its
+ * island views to the surface itself: a field partly past the
+ * surface's edge still reads `visible` and lists no layer for that
+ * edge.
  * `placeable` is 0 only when a clip is no rectangle with rounded corners;
  * the host then hides the view, and `clip_count` is 0. When `visible` is
  * 0, the host hides the view whatever `placeable` and the clips are, and

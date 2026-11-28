@@ -3325,6 +3325,14 @@ impl Artboard {
         root.with_downcast_mut::<Artboard, _>(|a| a.skip_self_transform = previous);
     }
 
+    /// Our layer: whether this artboard's draw draws anything. A draw of its
+    /// content returns at once when it doesn't, and so does what it hosts,
+    /// lifts included (css_layout/lift.rs); the island read asks the same
+    /// of a lift's upper Screen and its hosts (page_player/island.rs).
+    pub(crate) fn draws_content(&self) -> bool {
+        self.child_opacity() != 0.0
+    }
+
     pub fn consume_invisible_change(&self) -> bool {
         if self.child_opacity() != 0.0 {
             return false;
@@ -4968,7 +4976,7 @@ impl Artboard {
         // (css_layout/group_opacity.rs).
         let Some((visible, pass)) = Self::with_root(root, receiver, |artboard| {
             artboard.dirty_state.0.did_change.set(false);
-            (artboard.child_opacity() != 0.0, artboard.screen_pass.take())
+            (artboard.draws_content(), artboard.screen_pass.take())
         }) else {
             return;
         };

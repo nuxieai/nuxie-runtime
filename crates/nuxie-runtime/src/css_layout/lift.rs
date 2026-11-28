@@ -326,9 +326,30 @@ pub(crate) fn clip_bounds(
     Some((element_world(element)? * space).map_bounding_box(clip.area()))
 }
 
+/// A zoom's clip as the lift draws it: the box, `clip`, as its own rounded
+/// outline in `element`'s box, and the matrix it draws under, the element's
+/// world times `space`, which takes the box to the element's own drawing
+/// space. None when the element has no world or that matrix can't be
+/// inverted: the lift then takes no clip. The island read takes the same
+/// (page_player/island.rs).
+pub(crate) fn zoom_outline(
+    element: &CoreHandle,
+    clip: FlightClip,
+    space: Mat2D,
+) -> Option<(Mat2D, crate::source::math::raw_path::RawPath)> {
+    let world = element_world(element)? * space;
+    let mut inverse = Mat2D::default();
+    if !world.invert(&mut inverse) {
+        return None;
+    }
+    let mut outline = crate::source::math::raw_path::RawPath::default();
+    super::paint::add_rounded_rect(&mut outline, clip.area(), clip.radii);
+    Some((world, outline))
+}
+
 /// Clips the renderer to a zoom's box, `clip`, in `element`'s box, which
 /// `space` takes to its own drawing space, under the element's world, so it
-/// turns and stretches with the copy.
+/// turns and stretches with the copy (`zoom_outline`).
 /// The box reaches the renderer as its own outline under the element's world,
 /// the input the element's paint draws with, so the clip covers the samples
 /// the fill covers and a rounded edge is smoothed once. The world is taken
@@ -341,20 +362,16 @@ pub(crate) fn apply_clip(
     clip: FlightClip,
     space: Mat2D,
 ) {
-    use crate::source::{math::raw_path::RawPath, shapes::paint::shape_paint_path::ShapePaintPath};
-    let (Some(world), Some(factory)) = (
-        element_world(element).map(|world| world * space),
+    use crate::source::shapes::paint::shape_paint_path::ShapePaintPath;
+    let (Some((world, raw)), Some(factory)) = (
+        zoom_outline(element, clip, space),
         row.with_downcast::<Artboard, _>(Artboard::factory)
             .flatten(),
     ) else {
         return;
     };
-    let mut raw = RawPath::default();
-    super::paint::add_rounded_rect(&mut raw, clip.area(), clip.radii);
     let mut inverse = Mat2D::default();
-    if !world.invert(&mut inverse) {
-        return;
-    }
+    world.invert(&mut inverse);
     let mut path = ShapePaintPath::new(false);
     path.add_path(&raw, None);
     renderer.transform(nuxie_render_api::Mat2D(*world.values()));

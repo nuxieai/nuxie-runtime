@@ -2084,6 +2084,29 @@ impl ArtboardComponentList {
         self.ensure_ordered_list_indices();
         &self.cached_ordered_list_indices
     }
+
+    /// Our layer: whether the list's draw draws rows at all. A virtualized
+    /// list with an empty window draws none.
+    pub(crate) fn draws_rows(&self) -> bool {
+        !self.virtualization_enabled() || !self.window_order.is_empty()
+    }
+
+    /// Our layer: whether the list's draw draws `row`, as it walks its rows:
+    /// one of the ordered indices whose artboard is `row` and that has an
+    /// item. The island read asks it of the row a lift draws on
+    /// (page_player/island.rs).
+    pub(crate) fn draws_row(&mut self, row: &CoreHandle) -> bool {
+        if !self.draws_rows() {
+            return false;
+        }
+        let indices = self.ordered_list_indices().to_vec();
+        indices.into_iter().any(|index| {
+            self.list_item(index).is_some()
+                && self
+                    .artboard_instance(index)
+                    .is_some_and(|artboard| artboard.core_handle() == *row)
+        })
+    }
 }
 
 impl ArtboardComponentList {
@@ -2111,7 +2134,7 @@ impl ArtboardComponentList {
             let transform = read(owner, |this| *this.transform().world_transform().values());
             renderer.transform(nuxie_render_api::Mat2D(transform));
         }
-        if !virtualized || read(owner, |this| !this.window_order.is_empty()) {
+        if read(owner, |this| this.draws_rows()) {
             let indices = read(owner, |this| this.ordered_list_indices().to_vec());
             let mut lifted = Vec::new();
             for index in indices {
@@ -2155,7 +2178,7 @@ impl ArtboardComponentList {
             self.layout_parent_ref(|parent| {
                 renderer.transform(nuxie_render_api::Mat2D(*parent.world_transform().values()));
             });
-            if !self.window_order.is_empty() {
+            if self.draws_rows() {
                 let indices = self.ordered_list_indices().to_vec();
                 let mut lifted = Vec::new();
                 for index in indices {

@@ -75,6 +75,15 @@ enum Kind {
     /// A closed path shape with these corners and a clipping shape on the
     /// parent that clips with it.
     Clip([(f32, f32); 4]),
+    /// An ellipse shape centred at this point with this size, and a
+    /// clipping shape on the parent that clips with it.
+    Ellipse((f32, f32), (f32, f32)),
+    /// A shape with no path, and a clipping shape on the parent that clips
+    /// with it: it has nothing to clip with, so nothing it covers draws.
+    EmptyClip,
+    /// A BoxPaint on the parent, this percentage of its border box on each
+    /// axis.
+    BoxPaint(f32),
 }
 
 /// One item of an artboard.
@@ -85,6 +94,8 @@ struct Item {
     css: Props,
     /// Its own properties: opacity, rotation, scale.
     own: Props,
+    /// Its `LayoutComponentStyle`'s properties: corner radii.
+    style: Props,
     /// The direction of the scroll constraint on it: 1 vertical.
     scroll: Option<(u64, f32)>,
     /// The role of the semantic data on it.
@@ -98,6 +109,7 @@ fn item(name: &'static str, kind: Kind, css: Props, children: Vec<Item>) -> Item
         kind,
         css,
         own: Vec::new(),
+        style: Vec::new(),
         scroll: None,
         role: None,
         children,
@@ -111,6 +123,12 @@ fn boxed(name: &'static str, css: Props, children: Vec<Item>) -> Item {
 impl Item {
     fn own(mut self, own: Props) -> Self {
         self.own = own;
+        self
+    }
+
+    /// Its style's corner radius in points, linked on every corner.
+    fn radius(mut self, radius: f32) -> Self {
+        self.style = vec![("cornerRadiusTL", V::F(radius))];
         self
     }
 }
@@ -178,6 +196,12 @@ struct Artboard {
     name: &'static str,
     size: (f32, f32),
     own: Props,
+    /// Rive-made: no CSS record and no style.
+    rive: bool,
+    /// Its root record's properties.
+    css: Props,
+    /// Its style's properties.
+    style: Props,
     items: Vec<Item>,
 }
 
@@ -186,6 +210,9 @@ fn artboard(name: &'static str, size: (f32, f32), items: Vec<Item>) -> Artboard 
         name,
         size,
         own: Vec::new(),
+        rive: false,
+        css: Vec::new(),
+        style: Vec::new(),
         items,
     }
 }
@@ -195,7 +222,7 @@ struct Board {
     b: Vec<u8>,
     count: usize,
     style_base: usize,
-    styled: Vec<usize>,
+    styled: Vec<(usize, Props)>,
     ids: Vec<(&'static str, usize)>,
 }
 
@@ -206,8 +233,8 @@ impl Board {
         self.count - 1
     }
 
-    fn next_style(&mut self, owner: usize) -> u64 {
-        self.styled.push(owner);
+    fn next_style(&mut self, owner: usize, style: &Props) -> u64 {
+        self.styled.push((owner, style.clone()));
         (self.style_base + self.styled.len() - 1) as u64
     }
 
@@ -218,7 +245,7 @@ impl Board {
         let named = [("name", S(item.name)), ("parentId", U(parent as u64))];
         match item.kind {
             Kind::Box => {
-                let style = self.next_style(id);
+                let style = self.next_style(id, &item.style);
                 let mut props = named.to_vec();
                 props.push(("styleId", U(style)));
                 props.extend(item.own.iter().copied());
@@ -271,6 +298,40 @@ impl Board {
                     &[("parentId", U(parent as u64)), ("sourceId", U(id as u64))],
                 );
             }
+            Kind::Ellipse((x, y), (width, height)) => {
+                let mut props = named.to_vec();
+                props.extend([("x", F(x)), ("y", F(y))]);
+                self.add("Shape", &props);
+                self.add(
+                    "Ellipse",
+                    &[
+                        ("parentId", U(id as u64)),
+                        ("width", F(width)),
+                        ("height", F(height)),
+                    ],
+                );
+                self.add(
+                    "ClippingShape",
+                    &[("parentId", U(parent as u64)), ("sourceId", U(id as u64))],
+                );
+            }
+            Kind::EmptyClip => {
+                self.add("Shape", &named);
+                self.add(
+                    "ClippingShape",
+                    &[("parentId", U(parent as u64)), ("sourceId", U(id as u64))],
+                );
+            }
+            Kind::BoxPaint(percent) => {
+                self.add(
+                    "BoxPaint",
+                    &[
+                        ("parentId", U(parent as u64)),
+                        ("widthPercent", F(percent)),
+                        ("heightPercent", F(percent)),
+                    ],
+                );
+            }
         }
         if let Some((direction, offset)) = item.scroll {
             self.add(
@@ -309,17 +370,20 @@ fn board(artboard: &Artboard, style_base: usize) -> Board {
         styled: Vec::new(),
         ids: Vec::new(),
     };
-    let style = board.next_style(0);
     let mut props = vec![
         ("name", S(artboard.name)),
         ("width", F(artboard.size.0)),
         ("height", F(artboard.size.1)),
-        ("styleId", U(style)),
         ("clip", U(0)),
     ];
+    if !artboard.rive {
+        props.push(("styleId", U(board.next_style(0, &artboard.style))));
+    }
     props.extend(artboard.own.iter().copied());
     board.add("Artboard", &props);
-    board.record(0, &Vec::new());
+    if !artboard.rive {
+        board.record(0, &artboard.css);
+    }
     for item in &artboard.items {
         board.item(0, item);
     }
@@ -339,8 +403,10 @@ fn file(artboards: &[Artboard]) -> (Vec<u8>, Vec<Vec<(&'static str, usize)>>) {
         // The styles follow every other object; count those first.
         let objects = board(artboard, 0).count;
         let mut written = board(artboard, objects);
-        for owner in written.styled.clone() {
-            written.add("LayoutComponentStyle", &[("parentId", V::U(owner as u64))]);
+        for (owner, style) in written.styled.clone() {
+            let mut props = vec![("parentId", V::U(owner as u64))];
+            props.extend(style);
+            written.add("LayoutComponentStyle", &props);
         }
         b.extend(written.b);
         ids.push(written.ids);
@@ -488,11 +554,14 @@ impl Played {
         Step(result)
     }
 
-    fn read(
+    /// One call of `nux_player_island_frames`: the frames, the clip total
+    /// and the status, with `clips` as the clip buffer.
+    fn call(
         &self,
         step: &Step,
         boxes: &[NuxSceneObject],
-    ) -> Result<Vec<NuxIslandFrame>, NuxStatus> {
+        clips: &mut [NuxIslandClip],
+    ) -> (NuxStatus, Vec<NuxIslandFrame>, usize) {
         let mut out = vec![
             NuxIslandFrame {
                 struct_size: sized::<NuxIslandFrame>(),
@@ -500,6 +569,7 @@ impl Played {
             };
             boxes.len()
         ];
+        let mut total = usize::MAX;
         let status = unsafe {
             nux_player_island_frames(
                 self.player,
@@ -507,13 +577,49 @@ impl Played {
                 boxes.as_ptr(),
                 boxes.len(),
                 out.as_mut_ptr(),
+                if clips.is_empty() {
+                    ptr::null_mut()
+                } else {
+                    clips.as_mut_ptr()
+                },
+                clips.len(),
+                &mut total,
             )
         };
-        if status == NuxStatus::Ok {
-            Ok(out)
-        } else {
-            Err(status)
+        (status, out, total)
+    }
+
+    /// The frames of `boxes`, read with no clip buffer.
+    fn read(
+        &self,
+        step: &Step,
+        boxes: &[NuxSceneObject],
+    ) -> Result<Vec<NuxIslandFrame>, NuxStatus> {
+        match self.call(step, boxes, &mut []) {
+            (NuxStatus::Ok, frames, _) => Ok(frames),
+            (status, _, total) => {
+                assert_eq!(total, 0, "a refused read gives no clips");
+                Err(status)
+            }
         }
+    }
+
+    /// The frames and clips of `boxes`: a first call with no buffer gives
+    /// the total, and a second fills a buffer of that size with the same
+    /// frames.
+    fn read_with_clips(
+        &self,
+        step: &Step,
+        boxes: &[NuxSceneObject],
+    ) -> (Vec<NuxIslandFrame>, Vec<NuxIslandClip>) {
+        let (status, frames, total) = self.call(step, boxes, &mut []);
+        assert_eq!(status, NuxStatus::Ok);
+        let mut clips = vec![blank_clip(); total];
+        let (status, filled, again) = self.call(step, boxes, &mut clips);
+        assert_eq!(status, NuxStatus::Ok);
+        assert_eq!(again, total);
+        assert_eq!(filled, frames, "the frames don't depend on the buffer");
+        (frames, clips)
     }
 
     /// The island frame of the item `name` of the page.
@@ -521,6 +627,117 @@ impl Played {
         self.read(step, &[root_object(self.id(0, name))])
             .unwrap_or_else(|status| panic!("{name}: {status:?}"))[0]
     }
+
+    /// The clips `object` draws under, which start at 0 and number its
+    /// `clip_count`.
+    fn clips_of(&self, step: &Step, object: &NuxSceneObject) -> Vec<NuxIslandClip> {
+        let (frames, clips) = self.read_with_clips(step, std::slice::from_ref(object));
+        assert_eq!(frames[0].clip_first, 0);
+        assert_eq!(frames[0].clip_count as usize, clips.len());
+        clips
+    }
+
+    /// The island frame of the page's item `name`, and its clips.
+    fn island(&self, step: &Step, name: &str) -> (NuxIslandFrame, Vec<NuxIslandClip>) {
+        let field = root_object(self.id(0, name));
+        let clips = self.clips_of(step, &field);
+        (self.frame(step, name), clips)
+    }
+
+    /// The clips `object` draws under as the draw draws them (the island
+    /// read's test support).
+    fn drawn(
+        &self,
+        object: &NuxSceneObject,
+    ) -> Vec<nuxie_runtime::source::semantic::semantic_provider::DrawnClip> {
+        let player = unsafe { &*self.player };
+        let object = unsafe { read_scene_object(object) }.expect("a scene object");
+        let artboard = player.artboard.instance.borrow();
+        nuxie_runtime::page_player::island_drawn_clips(&artboard, &object).expect("drawn clips")
+    }
+}
+
+/// An island clip with only its size set, for a call to fill.
+fn blank_clip() -> NuxIslandClip {
+    NuxIslandClip {
+        struct_size: sized::<NuxIslandClip>(),
+        ..Default::default()
+    }
+}
+
+/// An island clip as the read writes one: under `transform`, `rect` on its
+/// bounded axes (0 on one that is not), radii `(x, y)` at every corner.
+fn clip(
+    transform: [f32; 6],
+    rect: (f32, f32, f32, f32),
+    bounded: (u32, u32),
+    radii: (f32, f32),
+) -> NuxIslandClip {
+    NuxIslandClip {
+        struct_size: sized::<NuxIslandClip>(),
+        transform,
+        bounded_x: bounded.0,
+        bounded_y: bounded.1,
+        min_x: rect.0,
+        min_y: rect.1,
+        max_x: rect.2,
+        max_y: rect.3,
+        radii: [
+            radii.0, radii.1, radii.0, radii.1, radii.0, radii.1, radii.0, radii.1,
+        ],
+    }
+}
+
+/// `clips` are `expected`, each number within 1e-4.
+fn assert_clips(clips: &[NuxIslandClip], expected: &[NuxIslandClip]) {
+    let numbers = |clip: &NuxIslandClip| {
+        clip.transform
+            .iter()
+            .copied()
+            .chain([clip.min_x, clip.min_y, clip.max_x, clip.max_y])
+            .chain(clip.radii)
+            .collect::<Vec<_>>()
+    };
+    let same = |a: &NuxIslandClip, b: &NuxIslandClip| {
+        a.struct_size == b.struct_size
+            && (a.bounded_x, a.bounded_y) == (b.bounded_x, b.bounded_y)
+            && numbers(a).iter().zip(numbers(b)).all(|(p, q)| close(*p, q))
+    };
+    assert!(
+        clips.len() == expected.len() && clips.iter().zip(expected).all(|(a, b)| same(a, b)),
+        "clips {clips:#?}\nexpected {expected:#?}"
+    );
+}
+
+const IDENTITY: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+
+const fn moved(x: f32, y: f32) -> [f32; 6] {
+    [1.0, 0.0, 0.0, 1.0, x, y]
+}
+
+/// cos and sin of 10 degrees.
+const COS_10: f32 = 0.9848078;
+const SIN_10: f32 = 0.1736482;
+
+/// A turn of 10 degrees, then a move to (`x`, `y`).
+const fn turned(x: f32, y: f32) -> [f32; 6] {
+    [COS_10, SIN_10, -SIN_10, COS_10, x, y]
+}
+
+fn ten_degrees() -> Props {
+    vec![("rotation", V::F(10f32.to_radians()))]
+}
+
+fn assert_world(frame: &NuxIslandFrame, expected: [f32; 6]) {
+    assert!(
+        frame
+            .world_transform
+            .iter()
+            .zip(expected)
+            .all(|(a, b)| (a - b).abs() < 1.0e-3),
+        "world {:?}, expected {expected:?}",
+        frame.world_transform
+    );
 }
 
 impl Drop for Played {
@@ -619,8 +836,7 @@ fn a_box_at_rest_reads_its_frame_and_content_box() {
     );
     assert_eq!(frame.visible, 1);
     assert_eq!(frame.opacity, 1.0);
-    assert_eq!((frame.scale_x, frame.scale_y), (1.0, 1.0));
-    assert_eq!(frame.clip, 0);
+    assert_eq!(frame.clip_count, 0);
     assert_eq!(frame.placeable, 1);
 }
 
@@ -739,17 +955,11 @@ fn a_box_s_own_clip_does_not_hide_it() {
     view.extend(size(300.0, 100.0));
     view.extend([("overflowX", U(2)), ("overflowY", U(2))]);
     let scene = Played::new(&[page(vec![boxed("View", view, vec![field])])]);
-    let frame = scene.frame(&scene.settle(), FIELD);
+    let (frame, clips) = scene.island(&scene.settle(), FIELD);
     assert_eq!(frame.visible, 1);
-    assert_eq!(frame.clip, 1);
-    assert_eq!(
-        [
-            frame.clip_min_x,
-            frame.clip_min_y,
-            frame.clip_max_x,
-            frame.clip_max_y
-        ],
-        [0.0, 0.0, 300.0, 100.0]
+    assert_clips(
+        &clips,
+        &[clip(IDENTITY, (0.0, 0.0, 300.0, 100.0), (1, 1), (0.0, 0.0))],
     );
 }
 
@@ -803,22 +1013,32 @@ fn transformed(own: Props) -> NuxIslandFrame {
     scene.frame(&scene.settle(), FIELD)
 }
 
+/// Parent sits at the page's origin and turns about its own top left.
 #[test]
-fn scale_is_read_and_a_turn_or_a_mirror_is_not_placeable() {
+fn scale_turn_and_mirror_are_placed() {
     use V::*;
     let frame = transformed(vec![("scaleX", F(2.0))]);
-    assert_eq!((frame.scale_x, frame.scale_y), (2.0, 1.0));
+    assert_eq!(frame.world_transform[..4], [2.0, 0.0, 0.0, 1.0]);
+    assert_eq!(frame.placeable, 1);
+
+    let frame = transformed(vec![("rotation", F(std::f32::consts::FRAC_PI_6))]);
+    assert!(
+        frame.world_transform[..4]
+            .iter()
+            .zip([0.8660254, 0.5, -0.5, 0.8660254])
+            .all(|(a, b)| close(*a, b)),
+        "a 30 degree turn: {:?}",
+        frame.world_transform
+    );
+    assert_eq!(frame.placeable, 1);
+
+    let frame = transformed(vec![("scaleX", F(-1.0))]);
+    assert_eq!(frame.world_transform[0], -1.0, "a mirror");
     assert_eq!(frame.placeable, 1);
 
     let frame = transformed(vec![("scaleX", F(0.0))]);
-    assert_eq!((frame.scale_x, frame.scale_y), (0.0, 1.0));
+    assert_eq!(frame.world_transform[0], 0.0);
     assert_eq!(frame.placeable, 1, "the host hides a frame at zero scale");
-
-    let frame = transformed(vec![("rotation", F(std::f32::consts::FRAC_PI_6))]);
-    assert_eq!(frame.placeable, 0, "a 30 degree turn");
-
-    let frame = transformed(vec![("scaleX", F(-1.0))]);
-    assert_eq!(frame.placeable, 0, "a mirror");
 }
 
 /// A 300 by 200 viewport at (0, 50) that scrolls (`overflow-y: scroll`,
@@ -847,38 +1067,38 @@ fn flow_field() -> Item {
     field_box(size(200.0, 44.0), Vec::new())
 }
 
+/// The viewport's percent radii, 10 percent on each corner: 30 by 20 on a
+/// 300 by 200 viewport.
+fn rounded() -> Props {
+    use V::*;
+    vec![
+        ("radiusTopLeftPercent", F(10.0)),
+        ("radiusTopRightPercent", F(10.0)),
+        ("radiusBottomRightPercent", F(10.0)),
+        ("radiusBottomLeftPercent", F(10.0)),
+    ]
+}
+
+/// The viewport's clip in its own space, placed at (0, 50).
+fn viewport_clip(radii: (f32, f32)) -> NuxIslandClip {
+    clip(moved(0.0, 50.0), (0.0, 0.0, 300.0, 200.0), (1, 1), radii)
+}
+
 #[test]
 fn a_scroll_viewport_moves_and_clips_the_box() {
     use V::*;
     // At rest the field sits under the gap: 50 + 100 = 150.
     let scene = scrolling(0.0, Vec::new(), flow_field());
-    let frame = scene.frame(&scene.settle(), FIELD);
+    let (frame, clips) = scene.island(&scene.settle(), FIELD);
     assert_eq!(translation(&frame), (0.0, 150.0));
-    assert_eq!(frame.clip, 1);
-    assert_eq!(
-        [
-            frame.clip_min_x,
-            frame.clip_min_y,
-            frame.clip_max_x,
-            frame.clip_max_y
-        ],
-        [0.0, 50.0, 300.0, 250.0]
-    );
+    assert_clips(&clips, &[viewport_clip((0.0, 0.0))]);
     assert_eq!(frame.visible, 1);
     assert_eq!(frame.placeable, 1);
 
     let scene = scrolling(40.0, Vec::new(), flow_field());
-    let frame = scene.frame(&scene.settle(), FIELD);
+    let (frame, clips) = scene.island(&scene.settle(), FIELD);
     assert_eq!(translation(&frame), (0.0, 110.0), "150 - 40");
-    assert_eq!(
-        [
-            frame.clip_min_x,
-            frame.clip_min_y,
-            frame.clip_max_x,
-            frame.clip_max_y
-        ],
-        [0.0, 50.0, 300.0, 250.0]
-    );
+    assert_clips(&clips, &[viewport_clip((0.0, 0.0))]);
     assert_eq!(frame.visible, 1);
 
     // Scrolled by 200, the field spans -50 to -6, above the viewport's top.
@@ -887,38 +1107,744 @@ fn a_scroll_viewport_moves_and_clips_the_box() {
     assert_eq!(translation(&frame), (0.0, -50.0));
     assert_eq!(frame.visible, 0);
 
-    let scene = scrolling(
-        0.0,
-        vec![
-            ("radiusTopLeftPercent", F(10.0)),
-            ("radiusTopRightPercent", F(10.0)),
-            ("radiusBottomRightPercent", F(10.0)),
-            ("radiusBottomLeftPercent", F(10.0)),
-        ],
-        flow_field(),
-    );
-    let frame = scene.frame(&scene.settle(), FIELD);
-    assert_eq!(frame.clip, 2, "a rounded viewport");
-    assert_eq!(frame.placeable, 0);
+    let scene = scrolling(0.0, rounded(), flow_field());
+    let (frame, clips) = scene.island(&scene.settle(), FIELD);
+    assert_clips(&clips, &[viewport_clip((30.0, 20.0))]);
+    assert_eq!(frame.placeable, 1);
     assert_eq!(frame.visible, 1);
 
     // An "Inner" box 150 by 100 under the gap clips too: (0, 150) to
-    // (150, 250), which meets the viewport's (0, 50) to (300, 250) there.
+    // (150, 250) in the root's space. The viewport holds it, so Inner is
+    // the one layer, in its own space.
     let mut inner = size(150.0, 100.0);
     inner.extend([("overflowX", U(2)), ("overflowY", U(2))]);
     let scene = scrolling(0.0, Vec::new(), boxed("Inner", inner, vec![flow_field()]));
-    let frame = scene.frame(&scene.settle(), FIELD);
-    assert_eq!(frame.clip, 1);
-    assert_eq!(
-        [
-            frame.clip_min_x,
-            frame.clip_min_y,
-            frame.clip_max_x,
-            frame.clip_max_y
-        ],
-        [0.0, 150.0, 150.0, 250.0]
+    let (frame, clips) = scene.island(&scene.settle(), FIELD);
+    assert_clips(
+        &clips,
+        &[clip(
+            moved(0.0, 150.0),
+            (0.0, 0.0, 150.0, 100.0),
+            (1, 1),
+            (0.0, 0.0),
+        )],
     );
     assert_eq!(frame.placeable, 1);
+}
+
+/// A "Card" 200 by 100 at (50, 100) that clips both axes with radius 12,
+/// turned 10 degrees about its own top left, holding the field at
+/// (20, 30), 120 by 44.
+fn turned_card() -> Played {
+    use V::*;
+    let mut card = at(50.0, 100.0, 200.0, 100.0);
+    card.extend([("overflowX", U(2)), ("overflowY", U(2))]);
+    Played::new(&[page(vec![
+        boxed(
+            "Card",
+            card,
+            vec![field_box(at(20.0, 30.0, 120.0, 44.0), Vec::new())],
+        )
+        .own(ten_degrees())
+        .radius(12.0),
+    ])])
+}
+
+/// The card's clip turns with it: one layer in the card's own space,
+/// rounded at 12, under the card's turn and its top left (50, 100). The
+/// field turns with it: (20, 30) in the card is (50 + 20 cos 10 - 30 sin
+/// 10, 100 + 20 sin 10 + 30 cos 10).
+#[test]
+fn a_turned_card_s_round_clip_turns_with_it() {
+    let scene = turned_card();
+    let (frame, clips) = scene.island(&scene.settle(), FIELD);
+    assert_clips(
+        &clips,
+        &[clip(
+            turned(50.0, 100.0),
+            (0.0, 0.0, 200.0, 100.0),
+            (1, 1),
+            (12.0, 12.0),
+        )],
+    );
+    assert_world(&frame, turned(64.4865, 133.0173));
+    assert_eq!(frame.placeable, 1);
+    assert_eq!(frame.visible, 1);
+}
+
+/// The rounded viewport over a field turned 10 degrees: the clip stays in
+/// the viewport's space, which no rectangle in the field's turned space
+/// could carry.
+fn turned_in_round_scroll() -> Played {
+    scrolling(0.0, rounded(), flow_field().own(ten_degrees()))
+}
+
+#[test]
+fn a_field_turned_inside_a_round_scroll_keeps_the_scroll_s_space() {
+    let scene = turned_in_round_scroll();
+    let (frame, clips) = scene.island(&scene.settle(), FIELD);
+    assert_clips(&clips, &[viewport_clip((30.0, 20.0))]);
+    assert_world(&frame, turned(0.0, 150.0));
+    assert_eq!(frame.placeable, 1);
+    assert_eq!(frame.visible, 1);
+}
+
+/// A Rive clipping shape that is an ellipse, 300 by 200 around the
+/// field's centre, is no rectangle with rounded corners.
+#[test]
+fn a_curved_clipping_shape_leaves_the_field_unplaceable() {
+    let scene = Played::new(&[page(vec![boxed(
+        "Parent",
+        wrapper(Vec::new()),
+        vec![
+            item(
+                "Oval",
+                Kind::Ellipse((116.0, 122.0), (300.0, 200.0)),
+                Vec::new(),
+                Vec::new(),
+            ),
+            field(),
+        ],
+    )])]);
+    let (frame, clips) = scene.island(&scene.settle(), FIELD);
+    assert_eq!(frame.placeable, 0);
+    assert_eq!(frame.clip_count, 0);
+    assert!(clips.is_empty());
+    assert_eq!(frame.visible, 1);
+}
+
+/// The field under a Rive clipping shape of four straight corners, on a
+/// "Parent" at the page's origin.
+fn clipped_by(corners: [(f32, f32); 4]) -> Played {
+    Played::new(&[page(vec![boxed(
+        "Parent",
+        wrapper(Vec::new()),
+        vec![
+            item("Clipper", Kind::Clip(corners), Vec::new(), Vec::new()),
+            field(),
+        ],
+    )])])
+}
+
+/// An upright rectangle, which holds the field (x 16 to 216, y 100 to
+/// 144).
+fn upright_clipper() -> Played {
+    clipped_by([(0.0, 80.0), (300.0, 80.0), (300.0, 200.0), (0.0, 200.0)])
+}
+
+/// A 200 by 100 rectangle turned 10 degrees about its first corner,
+/// (50, 100): (246.96, 134.73), (229.60, 233.21), (32.64, 198.48) next.
+/// The field's top left, (16, 100), is outside it; root (100, 120) is
+/// (52.71, 11.02) in the rectangle's own space, inside.
+fn turned_clipper() -> Played {
+    let (x, y) = (200.0, 100.0);
+    let along = (50.0 + x * COS_10, 100.0 + x * SIN_10);
+    clipped_by([
+        (50.0, 100.0),
+        along,
+        (along.0 - y * SIN_10, along.1 + y * COS_10),
+        (50.0 - y * SIN_10, 100.0 + y * COS_10),
+    ])
+}
+
+#[test]
+fn an_upright_rectangular_clipping_shape_is_a_layer() {
+    let scene = upright_clipper();
+    let (frame, clips) = scene.island(&scene.settle(), FIELD);
+    assert_clips(
+        &clips,
+        &[clip(
+            IDENTITY,
+            (0.0, 80.0, 300.0, 200.0),
+            (1, 1),
+            (0.0, 0.0),
+        )],
+    );
+    assert_eq!(frame.placeable, 1);
+    assert_eq!(frame.visible, 1);
+    assert_world(&frame, moved(16.0, 100.0));
+}
+
+/// The layer's space runs along the rectangle's edges from its first
+/// corner.
+#[test]
+fn a_turned_rectangular_clipping_shape_is_a_layer_along_its_edges() {
+    let scene = turned_clipper();
+    let (frame, clips) = scene.island(&scene.settle(), FIELD);
+    assert_clips(
+        &clips,
+        &[clip(
+            turned(50.0, 100.0),
+            (0.0, 0.0, 200.0, 100.0),
+            (1, 1),
+            (0.0, 0.0),
+        )],
+    );
+    assert_eq!(frame.placeable, 1);
+    assert_eq!(frame.visible, 1);
+    assert_world(&frame, moved(16.0, 100.0));
+}
+
+/// The turned rectangle's corners the other way round: the layer's axes
+/// run along its first and last edges, so its space mirrors, with a
+/// determinant of -1, and its rect is (0, 0, 100, 200).
+fn reversed_clipper() -> Played {
+    let (x, y) = (200.0, 100.0);
+    let along = (50.0 + x * COS_10, 100.0 + x * SIN_10);
+    clipped_by([
+        (50.0, 100.0),
+        (50.0 - y * SIN_10, 100.0 + y * COS_10),
+        (along.0 - y * SIN_10, along.1 + y * COS_10),
+        along,
+    ])
+}
+
+#[test]
+fn a_rectangular_clipping_shape_wound_the_other_way_is_a_mirrored_layer() {
+    let scene = reversed_clipper();
+    let (frame, clips) = scene.island(&scene.settle(), FIELD);
+    assert_clips(
+        &clips,
+        &[clip(
+            [-SIN_10, COS_10, COS_10, SIN_10, 50.0, 100.0],
+            (0.0, 0.0, 100.0, 200.0),
+            (1, 1),
+            (0.0, 0.0),
+        )],
+    );
+    assert_eq!(frame.placeable, 1);
+    assert_eq!(frame.visible, 1);
+}
+
+/// Four straight corners that form no parallelogram are no rectangle with
+/// rounded corners.
+#[test]
+fn a_straight_clipping_shape_that_is_no_parallelogram_leaves_the_field_unplaceable() {
+    let scene = clipped_by([(0.0, 80.0), (300.0, 80.0), (250.0, 200.0), (50.0, 200.0)]);
+    let step = scene.settle();
+    let (status, frames, total) = scene.call(&step, &[root_object(scene.id(0, FIELD))], &mut []);
+    assert_eq!((status, total), (NuxStatus::Ok, 0));
+    assert_eq!(frames[0].placeable, 0);
+    assert_eq!(frames[0].clip_count, 0);
+    assert_eq!(frames[0].visible, 1);
+}
+
+/// A clipping shape with no path has nothing to clip with, so nothing it
+/// covers draws: the field is hidden, with no clips, and placeable.
+#[test]
+fn a_clip_that_draws_nothing_hides_the_box_with_no_clips() {
+    let scene = Played::new(&[page(vec![boxed(
+        "Parent",
+        wrapper(Vec::new()),
+        vec![
+            item("Nothing", Kind::EmptyClip, Vec::new(), Vec::new()),
+            field(),
+        ],
+    )])]);
+    let (frame, clips) = scene.island(&scene.settle(), FIELD);
+    assert_world(&frame, moved(16.0, 100.0));
+    assert_eq!(frame.visible, 0);
+    assert_eq!(frame.placeable, 1);
+    assert_eq!(frame.clip_count, 0);
+    assert!(clips.is_empty());
+}
+
+/// Relative at (`left`, `top`) from where it would sit, so it is the
+/// containing block of what it holds.
+fn relative(left: f32, top: f32, width: f32, height: f32) -> Props {
+    use V::*;
+    let mut css = vec![
+        ("position", U(1)),
+        ("insetLeftKind", U(1)),
+        ("insetLeft", F(left)),
+        ("insetTopKind", U(1)),
+        ("insetTop", F(top)),
+    ];
+    css.extend(size(width, height));
+    css
+}
+
+/// `relative`, clipping both axes.
+fn clipping(left: f32, top: f32, width: f32, height: f32) -> Props {
+    let mut css = relative(left, top, width, height);
+    css.extend([("overflowX", V::U(2)), ("overflowY", V::U(2))]);
+    css
+}
+
+/// Five boxes A to E, each 300 by 200, clipping both axes with radius 10,
+/// each at (20, -20) in the one above it and A at (0, 100) on the page. In
+/// the root's space A spans (0, 100) to (300, 300), B (20, 80) to
+/// (320, 280), C (40, 60) to (340, 260), D (60, 40) to (360, 240) and E
+/// (80, 20) to (380, 220): none holds another, and rounded clips never
+/// meet. The field sits at (40, 120) in E.
+fn five_clips() -> Played {
+    let field = field_box(at(40.0, 120.0, 120.0, 44.0), Vec::new());
+    let nest = |name, at: (f32, f32), inside: Item| {
+        boxed(name, clipping(at.0, at.1, 300.0, 200.0), vec![inside]).radius(10.0)
+    };
+    let e = nest("E", (20.0, -20.0), field);
+    let d = nest("D", (20.0, -20.0), e);
+    let c = nest("C", (20.0, -20.0), d);
+    let b = nest("B", (20.0, -20.0), c);
+    Played::new(&[page(vec![nest("A", (0.0, 100.0), b)])])
+}
+
+fn five_expected() -> Vec<NuxIslandClip> {
+    [
+        (0.0, 100.0),
+        (20.0, 80.0),
+        (40.0, 60.0),
+        (60.0, 40.0),
+        (80.0, 20.0),
+    ]
+    .into_iter()
+    .map(|(x, y)| clip(moved(x, y), (0.0, 0.0, 300.0, 200.0), (1, 1), (10.0, 10.0)))
+    .collect()
+}
+
+#[test]
+fn five_clips_that_hold_none_of_each_other_are_reported() {
+    let scene = five_clips();
+    let (frame, clips) = scene.island(&scene.settle(), FIELD);
+    assert_eq!(frame.clip_count, 5);
+    assert_eq!(frame.placeable, 1);
+    assert_eq!(frame.visible, 1);
+    assert_world(&frame, moved(120.0, 140.0));
+    assert_clips(&clips, &five_expected());
+}
+
+/// An island clip no call writes.
+fn marker() -> NuxIslandClip {
+    NuxIslandClip {
+        struct_size: sized::<NuxIslandClip>(),
+        transform: [7.0; 6],
+        bounded_x: 7,
+        bounded_y: 7,
+        min_x: 7.0,
+        min_y: 7.0,
+        max_x: 7.0,
+        max_y: 7.0,
+        radii: [7.0; 8],
+    }
+}
+
+#[test]
+fn a_short_clip_buffer_writes_the_frames_and_the_true_counts() {
+    let scene = five_clips();
+    let step = scene.settle();
+    let field = [root_object(scene.id(0, FIELD))];
+    let counted = |frames: &[NuxIslandFrame]| {
+        assert_eq!((frames[0].clip_first, frames[0].clip_count), (0, 5));
+        assert_eq!(frames[0].placeable, 1);
+        assert_world(&frames[0], moved(120.0, 140.0));
+    };
+
+    let (status, frames, total) = scene.call(&step, &field, &mut []);
+    assert_eq!((status, total), (NuxStatus::Ok, 5));
+    counted(&frames);
+    let asked = frames[0];
+
+    let mut short = [marker(); 2];
+    let (status, frames, total) = scene.call(&step, &field, &mut short);
+    assert_eq!((status, total), (NuxStatus::Ok, 5));
+    assert!(total > short.len(), "the clips were not written");
+    assert_eq!(frames[0], asked);
+    assert_eq!(short, [marker(); 2], "a short buffer is not written");
+
+    let mut exact = [marker(); 5];
+    let (status, frames, total) = scene.call(&step, &field, &mut exact);
+    assert_eq!((status, total), (NuxStatus::Ok, 5));
+    assert!(total <= exact.len(), "the clips were written");
+    assert_eq!(frames[0], asked);
+    assert_clips(&exact, &five_expected());
+
+    let mut long = [marker(); 8];
+    let (status, _, total) = scene.call(&step, &field, &mut long);
+    assert_eq!((status, total), (NuxStatus::Ok, 5));
+    assert_clips(&long[..5], &five_expected());
+    assert_eq!(long[5..], [marker(); 3]);
+}
+
+#[test]
+fn a_clip_with_the_wrong_size_is_refused() {
+    let scene = five_clips();
+    let step = scene.settle();
+    let field = [root_object(scene.id(0, FIELD))];
+    let mut clips = [marker(); 5];
+    clips[3].struct_size -= 1;
+    let before = clips;
+    let sentinel = NuxIslandFrame {
+        struct_size: sized::<NuxIslandFrame>(),
+        opacity: 7.0,
+        ..Default::default()
+    };
+    let mut out = [sentinel];
+    let mut total = 0;
+    assert_eq!(
+        unsafe {
+            nux_player_island_frames(
+                scene.player,
+                step.0,
+                field.as_ptr(),
+                1,
+                out.as_mut_ptr(),
+                clips.as_mut_ptr(),
+                clips.len(),
+                &mut total,
+            )
+        },
+        NuxStatus::InvalidStructSize
+    );
+    assert_eq!(clips, before, "no clip is written");
+    assert_eq!(out, [sentinel], "no frame is written");
+}
+
+/// Three boxes take the one clip buffer in order. E's own clip cuts what
+/// is inside E, not E, so E draws under A to D.
+#[test]
+fn boxes_share_the_clip_buffer_in_order() {
+    let scene = five_clips();
+    let step = scene.settle();
+    let field = root_object(scene.id(0, FIELD));
+    let e = root_object(scene.id(0, "E"));
+    let (frames, clips) = scene.read_with_clips(&step, &[field, e, field]);
+    let spans = frames
+        .iter()
+        .map(|frame| (frame.clip_first, frame.clip_count))
+        .collect::<Vec<_>>();
+    assert_eq!(spans, [(0, 5), (5, 4), (9, 5)]);
+    assert_eq!(clips.len(), 14);
+    let five = five_expected();
+    assert_clips(&clips, &[&five[..], &five[..4], &five[..]].concat());
+}
+
+/// A box 300 by 200 at (50, 100) that clips only its y axis
+/// (`overflow-y: clip`, which leaves `overflow-x: visible` as it is),
+/// turned 10 degrees, holding the field, on a page that clips its overflow.
+fn one_axis_box() -> Played {
+    use V::*;
+    let mut held = at(50.0, 100.0, 300.0, 200.0);
+    held.push(("overflowY", U(1)));
+    let mut page = page(vec![
+        boxed(
+            "Band",
+            held,
+            vec![field_box(at(20.0, 30.0, 120.0, 44.0), Vec::new())],
+        )
+        .own(ten_degrees()),
+    ]);
+    page.css = vec![("overflowX", U(2)), ("overflowY", U(2))];
+    Played::new(&[page])
+}
+
+/// The page can't hold a layer unbounded on an axis in another
+/// orientation, so both stay: the page, then the box, its x unbounded.
+#[test]
+fn a_turned_box_clipping_one_axis_is_unbounded_on_the_other() {
+    let scene = one_axis_box();
+    let (frame, clips) = scene.island(&scene.settle(), FIELD);
+    assert_clips(
+        &clips,
+        &[
+            clip(IDENTITY, (0.0, 0.0, 400.0, 600.0), (1, 1), (0.0, 0.0)),
+            clip(
+                turned(50.0, 100.0),
+                (0.0, 0.0, 0.0, 200.0),
+                (0, 1),
+                (0.0, 0.0),
+            ),
+        ],
+    );
+    assert_eq!(frame.placeable, 1);
+    for clip in &clips {
+        let numbers = clip
+            .transform
+            .iter()
+            .chain([&clip.min_x, &clip.min_y, &clip.max_x, &clip.max_y])
+            .chain(&clip.radii);
+        for number in numbers {
+            assert!(number.is_finite() && number.abs() < 1.0e7, "{clip:?}");
+        }
+    }
+}
+
+/// A clip inside a round clip meets the square clip above both. In the
+/// root's space, not the relative offsets the fixture writes (A (0, 100),
+/// B (200, -50), C (20, 20)): A covers x 0 to 300, y 100 to 300, square;
+/// B covers x 200 to 380, y 50 to 200, with radius 10; C covers x 220 to
+/// 320, y 70 to 170, square. Neither A nor B holds the other, and B is
+/// round, so they don't meet. B holds C, so B is dropped, and C goes on to
+/// meet A, in A's space: x 220 to 300, y 0 to 70.
+#[test]
+fn a_clip_inside_a_round_clip_meets_the_square_clip_above_both() {
+    // The field covers root x 230 to 290 and y 80 to 124; only y 100 to
+    // 124 shows inside the merged clip.
+    let field = field_box(at(10.0, 10.0, 60.0, 44.0), Vec::new());
+    let c = boxed("C", clipping(20.0, 20.0, 100.0, 100.0), vec![field]);
+    let b = boxed("B", clipping(200.0, -50.0, 180.0, 150.0), vec![c]).radius(10.0);
+    let a = boxed("A", clipping(0.0, 100.0, 300.0, 200.0), vec![b]);
+    let scene = Played::new(&[page(vec![a])]);
+    let (frame, clips) = scene.island(&scene.settle(), FIELD);
+    assert_clips(
+        &clips,
+        &[clip(
+            moved(0.0, 100.0),
+            (220.0, 0.0, 300.0, 70.0),
+            (1, 1),
+            (0.0, 0.0),
+        )],
+    );
+    assert_eq!(frame.placeable, 1);
+    assert_eq!(frame.visible, 1);
+    assert_world(&frame, moved(230.0, 80.0));
+}
+
+/// A used "Card", 200 by 60 at (50, 100), clipping its frame and its
+/// content: CSS with radius 12, with or without a BoxPaint at half its
+/// size; or Rive-made, with its origin at its centre. The field sits in it.
+fn used_card(card: Artboard) -> Played {
+    Played::new(&[
+        page(vec![item(
+            "Used",
+            Kind::Used(1),
+            at(50.0, 100.0, 200.0, 60.0),
+            Vec::new(),
+        )]),
+        card,
+    ])
+}
+
+fn card(rive: bool, box_paint: bool) -> Artboard {
+    use V::*;
+    let mut items = vec![field_box(size(100.0, 44.0), Vec::new())];
+    if box_paint {
+        items.push(item("Paint", Kind::BoxPaint(50.0), Vec::new(), Vec::new()));
+    }
+    let mut card = artboard("Card", (200.0, 60.0), items);
+    card.own = vec![("clip", U(1))];
+    if rive {
+        card.rive = true;
+        card.own.extend([("originX", F(0.5)), ("originY", F(0.5))]);
+    } else {
+        card.css = vec![("overflowX", U(2)), ("overflowY", U(2))];
+        card.style = vec![("cornerRadiusTL", F(12.0))];
+    }
+    card
+}
+
+/// The field in the used card.
+fn card_field(scene: &Played) -> NuxSceneObject {
+    let path = Box::leak(Box::new([NuxScenePathSegment {
+        artboard_global_id: PAGE_GLOBAL_ID,
+        local_id: scene.id(0, "Used"),
+    }]));
+    NuxSceneObject {
+        struct_size: sized::<NuxSceneObject>(),
+        local_id: scene.id(1, FIELD),
+        path: path.as_ptr(),
+        path_len: path.len(),
+        row_keys: ptr::null(),
+        row_key_count: 0,
+    }
+}
+
+/// A Rive-made page, 400 by 600, that clips at its frame with its origin
+/// at its centre, so its frame draws at its origin, holding the field.
+fn rive_page() -> Played {
+    use V::*;
+    let mut page = page(vec![field()]);
+    page.rive = true;
+    page.own = vec![("clip", U(1)), ("originX", F(0.5)), ("originY", F(0.5))];
+    Played::new(&[page])
+}
+
+/// Every fixture whose clips the draw is held to: the scene and the field.
+fn drawn_fixtures() -> Vec<(&'static str, Played, Option<fn(&Played) -> NuxSceneObject>)> {
+    vec![
+        (
+            "round viewport",
+            scrolling(0.0, rounded(), flow_field()),
+            None,
+        ),
+        (
+            "turned field in a round viewport",
+            turned_in_round_scroll(),
+            None,
+        ),
+        ("turned card", turned_card(), None),
+        ("CSS card", used_card(card(false, false)), Some(card_field)),
+        (
+            "CSS card with a BoxPaint",
+            used_card(card(false, true)),
+            Some(card_field),
+        ),
+        (
+            "Rive card, frame origin off",
+            used_card(card(true, false)),
+            Some(card_field),
+        ),
+        ("Rive page, frame origin on", rive_page(), None),
+        ("five clips", five_clips(), None),
+        ("upright Rive clipping shape", upright_clipper(), None),
+        ("turned Rive clipping shape", turned_clipper(), None),
+        ("mirrored Rive clipping shape", reversed_clipper(), None),
+    ]
+}
+
+/// The points of an outline, each repeated point once and the closing one
+/// dropped.
+fn outline_points(points: Vec<nuxie_runtime::source::math::vec2d::Vec2D>) -> Vec<(f32, f32)> {
+    let mut out: Vec<(f32, f32)> = Vec::new();
+    for point in points {
+        let point = (point.x, point.y);
+        if out
+            .last()
+            .is_none_or(|last| !(close(last.0, point.0) && close(last.1, point.1)))
+        {
+            out.push(point);
+        }
+    }
+    if out.len() > 1 {
+        let (first, last) = (out[0], out[out.len() - 1]);
+        if close(first.0, last.0) && close(first.1, last.1) {
+            out.pop();
+        }
+    }
+    out
+}
+
+/// The outline a layer draws: `add_rounded_rect` of its rectangle and radii
+/// under its transform.
+fn layer_outline(clip: &NuxIslandClip) -> Vec<(f32, f32)> {
+    use nuxie_runtime::source::math::{aabb::Aabb, raw_path::RawPath, vec2d::Vec2D};
+    let mut path = RawPath::default();
+    let radii = std::array::from_fn(|corner| {
+        Vec2D::new(clip.radii[corner * 2], clip.radii[corner * 2 + 1])
+    });
+    nuxie_runtime::css_layout::paint::add_rounded_rect(
+        &mut path,
+        Aabb::new(clip.min_x, clip.min_y, clip.max_x, clip.max_y),
+        radii,
+    );
+    let m = clip.transform;
+    outline_points(
+        path.points()
+            .iter()
+            .map(|p| {
+                Vec2D::new(
+                    m[0] * p.x + m[2] * p.y + m[4],
+                    m[1] * p.x + m[3] * p.y + m[5],
+                )
+            })
+            .collect(),
+    )
+}
+
+/// Whether two outlines are the same points in the same turn, from any
+/// start.
+fn same_outline(a: &[(f32, f32)], b: &[(f32, f32)]) -> bool {
+    a.len() == b.len()
+        && (0..a.len().max(1)).any(|start| {
+            a.iter().enumerate().all(|(index, p)| {
+                let q = b[(start + index) % b.len()];
+                (p.0 - q.0).abs() < 1.0e-4 && (p.1 - q.1).abs() < 1.0e-4
+            })
+        })
+}
+
+/// Each layer the read reports, drawn as a rounded rectangle under its
+/// transform, is a path the draw clips the field with (the oracle that keeps
+/// the read from restating the draw).
+#[test]
+fn each_clip_layer_outlines_the_path_the_draw_clips_with() {
+    for (name, scene, object) in drawn_fixtures() {
+        let step = scene.settle();
+        let field = object.map_or_else(|| root_object(scene.id(0, FIELD)), |of| of(&scene));
+        let clips = scene.clips_of(&step, &field);
+        assert!(!clips.is_empty(), "{name}: clips");
+        let drawn = scene
+            .drawn(&field)
+            .iter()
+            .map(|clip| outline_points(clip.points()))
+            .collect::<Vec<_>>();
+        for clip in &clips {
+            let outline = layer_outline(clip);
+            assert!(
+                drawn.iter().any(|path| same_outline(path, &outline)),
+                "{name}: layer {outline:?} is none of the drawn paths {drawn:?}"
+            );
+        }
+    }
+}
+
+/// Whether `point`, in the root's space, is inside `clip`, as its layer
+/// draws: its rectangle on its bounded axes, inside its rounded corners.
+fn inside_layer(clip: &NuxIslandClip, point: (f32, f32)) -> bool {
+    use nuxie_runtime::source::math::{aabb::Aabb, vec2d::Vec2D};
+    let m = clip.transform;
+    let det = m[0] * m[3] - m[1] * m[2];
+    let (x, y) = (point.0 - m[4], point.1 - m[5]);
+    let local = Vec2D::new((m[3] * x - m[2] * y) / det, (m[0] * y - m[1] * x) / det);
+    let radii = std::array::from_fn(|corner| {
+        Vec2D::new(clip.radii[corner * 2], clip.radii[corner * 2 + 1])
+    });
+    nuxie_runtime::css_layout::paint::overflow_clip_contains(
+        local,
+        Aabb::new(clip.min_x, clip.min_y, clip.max_x, clip.max_y),
+        radii,
+        (clip.bounded_x == 1, clip.bounded_y == 1),
+    )
+}
+
+/// A 9 by 9 grid over the field's content box, cell centres, in the root's
+/// space, is inside every reported layer exactly when it is inside every
+/// drawn clip path: merging dropped or met only what changes nothing drawn.
+/// A point within a quarter point of a layer's edge is left out, where the
+/// drawn path's flattened curves and the exact corner may differ.
+#[test]
+fn merging_clip_layers_changes_nothing_drawn() {
+    let mut fixtures = drawn_fixtures();
+    fixtures.push(("one-axis box", one_axis_box(), None));
+    for (name, scene, object) in fixtures {
+        let step = scene.settle();
+        let field = object.map_or_else(|| root_object(scene.id(0, FIELD)), |of| of(&scene));
+        let frame = scene
+            .read(&step, &[field])
+            .unwrap_or_else(|status| panic!("{name}: {status:?}"))[0];
+        let clips = scene.clips_of(&step, &field);
+        let drawn = scene.drawn(&field);
+        let m = frame.world_transform;
+        let (mut checked, mut inside) = (0, 0);
+        for i in 0..9 {
+            for j in 0..9 {
+                let fx = (i as f32 + 0.5) / 9.0;
+                let fy = (j as f32 + 0.5) / 9.0;
+                let x = frame.content_min_x + fx * (frame.content_max_x - frame.content_min_x);
+                let y = frame.content_min_y + fy * (frame.content_max_y - frame.content_min_y);
+                let point = (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]);
+                let near = clips.iter().any(|clip| {
+                    let here = inside_layer(clip, point);
+                    [(0.25, 0.0), (-0.25, 0.0), (0.0, 0.25), (0.0, -0.25)]
+                        .iter()
+                        .any(|(dx, dy)| inside_layer(clip, (point.0 + dx, point.1 + dy)) != here)
+                });
+                if near {
+                    continue;
+                }
+                let by_layers = clips.iter().all(|clip| inside_layer(clip, point));
+                let by_draw = drawn.iter().all(|clip| {
+                    clip.contains(nuxie_runtime::source::math::vec2d::Vec2D::new(
+                        point.0, point.1,
+                    ))
+                });
+                assert_eq!(by_layers, by_draw, "{name}: at {point:?}");
+                checked += 1;
+                inside += usize::from(by_layers);
+            }
+        }
+        assert!(checked > 40, "{name}: {checked} points checked");
+        assert!(inside > 0, "{name}: no point inside");
+    }
 }
 
 /// The page's file-global artboard id: the Backboard is object 0.
@@ -1040,13 +1966,24 @@ fn each_occurrence_of_a_box_reads_its_own_frame() {
     };
     let mut out = [sentinel];
     let gone = [inside(&list, &row_a)];
+    let mut total = 7;
     assert_eq!(
         unsafe {
-            nux_player_island_frames(scene.player, step.0, gone.as_ptr(), 1, out.as_mut_ptr())
+            nux_player_island_frames(
+                scene.player,
+                step.0,
+                gone.as_ptr(),
+                1,
+                out.as_mut_ptr(),
+                ptr::null_mut(),
+                0,
+                &mut total,
+            )
         },
         NuxStatus::NotFound
     );
     assert_eq!(out, [sentinel], "a failed read writes nothing");
+    assert_eq!(total, 0);
 }
 
 #[test]
@@ -1064,17 +2001,82 @@ fn the_read_keeps_its_contract() {
         opacity: 7.0,
         ..Default::default()
     };
-    let read = |step: &Step, boxes: &[NuxSceneObject], out: &mut [NuxIslandFrame]| unsafe {
-        nux_player_island_frames(
-            scene.player,
-            step.0,
-            boxes.as_ptr(),
-            boxes.len(),
-            out.as_mut_ptr(),
-        )
+    let read = |step: &Step, boxes: &[NuxSceneObject], out: &mut [NuxIslandFrame]| {
+        let mut total = 7;
+        let status = unsafe {
+            nux_player_island_frames(
+                scene.player,
+                step.0,
+                boxes.as_ptr(),
+                boxes.len(),
+                out.as_mut_ptr(),
+                ptr::null_mut(),
+                0,
+                &mut total,
+            )
+        };
+        if status != NuxStatus::Ok {
+            assert_eq!(total, 0, "a refused read gives no clips");
+        }
+        status
     };
 
     assert_eq!(read(&step, &[], &mut []), NuxStatus::Ok, "count 0");
+    let mut total = 7;
+    assert_eq!(
+        unsafe {
+            nux_player_island_frames(
+                scene.player,
+                step.0,
+                ptr::null(),
+                0,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                0,
+                &mut total,
+            )
+        },
+        NuxStatus::Ok
+    );
+    assert_eq!(total, 0, "count 0 has no clips");
+    let mut out = [sentinel];
+    let mut clips = [marker()];
+    total = 7;
+    assert_eq!(
+        unsafe {
+            nux_player_island_frames(
+                scene.player,
+                step.0,
+                &field,
+                1,
+                out.as_mut_ptr(),
+                ptr::null_mut(),
+                3,
+                &mut total,
+            )
+        },
+        NuxStatus::NullArgument,
+        "a NULL clip buffer with room"
+    );
+    assert_eq!(total, 0, "the total is set on every return");
+    assert_eq!(
+        unsafe {
+            nux_player_island_frames(
+                scene.player,
+                step.0,
+                &field,
+                1,
+                out.as_mut_ptr(),
+                clips.as_mut_ptr(),
+                clips.len(),
+                ptr::null_mut(),
+            )
+        },
+        NuxStatus::NullArgument,
+        "no total"
+    );
+    assert_eq!(out, [sentinel]);
+    assert_eq!(clips, [marker()]);
     let mut out = [sentinel];
     assert_eq!(read(&step, &[words], &mut out), NuxStatus::InvalidArgument);
     assert_eq!(read(&step, &[missing], &mut out), NuxStatus::NotFound);
@@ -1145,7 +2147,6 @@ fn world_maps_the_frame_where_text_input_geometry_does() {
     step.present(scene.player);
     let frame = scene.frame(&step, FIELD);
     assert_eq!(frame.world_transform, [0.5, 0.0, 0.0, 0.5, 8.0, 50.0]);
-    assert_eq!((frame.scale_x, frame.scale_y), (0.5, 0.5));
     let mut geometry = NuxTextInputGeometry {
         struct_size: sized::<NuxTextInputGeometry>(),
         ..Default::default()

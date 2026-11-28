@@ -333,9 +333,9 @@ PORTABLE_ABI_FACADE_FILE_MODULE_SYMBOLS = {
         },
     },
     # Where a host places a platform view over a box: the page player's
-    # island read, its clip and its refusal.
+    # island read, its clip layers and its refusal.
     "crates/nux-capi/src/island_frames.rs": {
-        "page_player": {"IslandClip", "IslandReadError", "island_frame"},
+        "page_player": {"ClipLayer", "IslandReadError", "island_frame"},
     },
     # What a host needs to draw an engine text field as the platform's own:
     # the page player's text field read, its text copy and their refusal.

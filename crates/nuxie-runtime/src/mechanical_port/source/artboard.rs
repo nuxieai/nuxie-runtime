@@ -460,6 +460,39 @@ impl FlightClip {
     }
 }
 
+/// A rectangle and, when it is rounded, its radii.
+pub(crate) type ArtboardClipShape = (Aabb, Option<crate::css_layout::paint::Radii>);
+
+/// The rectangles an artboard's render paths are built from
+/// (`Artboard::artboard_clip_shapes`), in the space its background is drawn
+/// in.
+pub(crate) struct ArtboardClipShapes {
+    /// Its layout box, less its content origin.
+    pub(crate) background: Aabb,
+    /// A CSS artboard's paint geometry: its BoxPaint's rectangle, or its
+    /// border box.
+    pub(crate) painted: Option<crate::mechanical_port::source::layout_component::CssBoxGeometry>,
+    /// `paths.local`: what it paints, and its frame clip when no BoxPaint
+    /// moved its background.
+    pub(crate) local: ArtboardClipShape,
+    /// `paths.world`.
+    pub(crate) world: ArtboardClipShape,
+    /// `paths.frame_clip`: its frame clip when a BoxPaint moved its
+    /// background.
+    pub(crate) frame_clip: Option<ArtboardClipShape>,
+    /// A CSS artboard's padding-box clip (`paths.clip`): None in Rive mode,
+    /// Some(None) when no axis clips.
+    pub(crate) css_clip: Option<Option<(Aabb, crate::css_layout::paint::Radii, (bool, bool))>>,
+}
+
+impl ArtboardClipShapes {
+    /// The frame clip `frame_clip_path` yields: `paths.frame_clip`, or
+    /// `paths.local`.
+    pub(crate) fn frame(&self) -> ArtboardClipShape {
+        self.frame_clip.unwrap_or(self.local)
+    }
+}
+
 pub struct Artboard {
     // Nuxie: unchecked, checked ordinary root, or checked live-move Page.
     // Definition replacement creates a fresh occurrence and a fresh decision.
@@ -3747,7 +3780,11 @@ impl Artboard {
         self.root_transform(point).y
     }
 
-    pub(crate) fn update_render_path(&mut self) {
+    /// The rectangles, with their radii, that this artboard's render paths
+    /// are built from (`update_render_path`), in the space its background is
+    /// drawn in. A host laying a platform view under one of its clips reads
+    /// the pair for the path it clips with (page_player/island.rs).
+    pub(crate) fn artboard_clip_shapes(&self) -> ArtboardClipShapes {
         let origin = self.content_origin();
         let background = Aabb::from_ltwh(
             -origin.x,
@@ -3767,27 +3804,7 @@ impl Artboard {
         let css_clip = self.base.base.css_box_geometry().and_then(|geometry| {
             let clips = self.base.base.clipped_axes();
             let padding = geometry.padding.offset(background.left(), background.top());
-            let mut raw = crate::mechanical_port::source::math::raw_path::RawPath::default();
-            crate::css_layout::paint::add_overflow_clip(&mut raw, padding, geometry.inner, clips)
-                .then_some(raw)
-        });
-        // A record's BoxBorders and BoxShadows draw the artboard's paints
-        // with CSS geometry, in the background's space: its BoxPaint's
-        // rectangle when it has one (docs/CSS_LAYOUT.md, 4.2).
-        let painted = css.then(|| self.base.base.css_paint_geometry()).flatten();
-        let css_paints = css.then(|| {
-            painted
-                .as_ref()
-                .map(|geometry| {
-                    let moved = background.left() != 0.0 || background.top() != 0.0;
-                    self.base.base.css_paint_paths(
-                        geometry,
-                        moved.then(|| {
-                            Mat2D::from_translation(Vec2D::new(background.left(), background.top()))
-                        }),
-                    )
-                })
-                .unwrap_or_default()
+            crate::css_layout::paint::overflow_clip_shape(padding, geometry.inner, clips)
         });
         // A CSS artboard's background, and its own clip, follow its CSS
         // radii, as a box's do. Its background is its BoxPaint's rectangle
@@ -3806,19 +3823,63 @@ impl Artboard {
                     .and_then(|geometry| rounded(geometry.radii))
             })
             .flatten();
-        let (painted_bounds, painted_radii) = match painted {
+        let painted = css.then(|| self.base.base.css_paint_geometry()).flatten();
+        let local = match painted {
             Some(geometry) => (
                 geometry.bounds.offset(background.left(), background.top()),
                 rounded(geometry.radii),
             ),
             None => (background, clip_radii),
         };
+        let world = if css {
+            (
+                local.0.offset(
+                    clip.left() - background.left(),
+                    clip.top() - background.top(),
+                ),
+                local.1,
+            )
+        } else {
+            (clip, clip_radii)
+        };
         let has_box_paint = css && self.base.base.box_paint_size().is_some();
+        ArtboardClipShapes {
+            background,
+            painted,
+            local,
+            world,
+            frame_clip: has_box_paint.then_some((background, clip_radii)),
+            css_clip: css.then_some(css_clip),
+        }
+    }
+
+    pub(crate) fn update_render_path(&mut self) {
+        let shapes = self.artboard_clip_shapes();
+        let background = shapes.background;
+        let css = self.base.base.is_css_mode();
+        // A record's BoxBorders and BoxShadows draw the artboard's paints
+        // with CSS geometry, in the background's space: its BoxPaint's
+        // rectangle when it has one (docs/CSS_LAYOUT.md, 4.2).
+        let css_paints = css.then(|| {
+            shapes
+                .painted
+                .as_ref()
+                .map(|geometry| {
+                    let moved = background.left() != 0.0 || background.top() != 0.0;
+                    self.base.base.css_paint_paths(
+                        geometry,
+                        moved.then(|| {
+                            Mat2D::from_translation(Vec2D::new(background.left(), background.top()))
+                        }),
+                    )
+                })
+                .unwrap_or_default()
+        });
         let mut paths = self.base.base.mutable_render_paths();
         paths.local.rewind();
         paths.world.rewind();
         use crate::mechanical_port::source::shapes::paint::shape_paint_path::ShapePaintPath;
-        let add = |path: &mut ShapePaintPath, bounds, radii| match radii {
+        let add = |path: &mut ShapePaintPath, (bounds, radii): ArtboardClipShape| match radii {
             Some(radii) => {
                 let mut raw = RawPath::default();
                 crate::css_layout::paint::add_rounded_rect(&mut raw, bounds, radii);
@@ -3826,33 +3887,24 @@ impl Artboard {
             }
             None => path.add_rect(bounds, PathDirection::Clockwise),
         };
-        add(&mut paths.local, painted_bounds, painted_radii);
-        if css {
-            add(
-                &mut paths.world,
-                painted_bounds.offset(
-                    clip.left() - background.left(),
-                    clip.top() - background.top(),
-                ),
-                painted_radii,
-            );
-        } else {
-            add(&mut paths.world, clip, clip_radii);
-        }
-        paths.frame_clip = has_box_paint.then(|| {
+        add(&mut paths.local, shapes.local);
+        add(&mut paths.world, shapes.world);
+        paths.frame_clip = shapes.frame_clip.map(|shape| {
             let mut path = ShapePaintPath::default();
-            add(&mut path, background, clip_radii);
+            add(&mut path, shape);
             path
         });
         if let Some(css_paints) = css_paints {
             paths.css_paints = css_paints;
         }
-        if css {
+        if let Some(css_clip) = shapes.css_clip {
             paths
                 .clip
                 .rewind_as(false, nuxie_render_api::FillRule::Clockwise);
-            if let Some(raw) = &css_clip {
-                paths.clip.add_path(raw, None);
+            if let Some((rect, radii, _)) = css_clip {
+                let mut raw = RawPath::default();
+                crate::css_layout::paint::add_rounded_rect(&mut raw, rect, radii);
+                paths.clip.add_path(&raw, None);
             }
         }
     }

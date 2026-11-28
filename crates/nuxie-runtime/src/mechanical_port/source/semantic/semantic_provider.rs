@@ -12,7 +12,7 @@ use crate::mechanical_port::source::{
     },
     shapes::clipping_shape::ClippingShape,
 };
-use crate::page_player::IslandClip;
+use crate::page_player::ClipLayer;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ResolvedSemanticData {
@@ -207,55 +207,21 @@ fn semantic_is_fully_clipped(component: &CoreHandle) -> bool {
 /// the geometry budget fails with its error, as `validate_semantic_geometry`
 /// fails a node's, rather than reading as cut away; every part is checked.
 pub(crate) fn semantic_clipped_away(component: &CoreHandle) -> Result<bool, SemanticGeometryError> {
-    clipped_away(component, true, None)
-}
-
-/// `semantic_clipped_away` without the box's own overflow clip, for a
-/// host laying a platform view over the box (page_player/island.rs): that
-/// clip cuts what is inside the box, not the box, as `island_clip` reads.
-/// Under `flight`, the box and the clips it draws under are those
-/// `island_clip` reads, in the root's space as the flight draws them.
-pub(crate) fn island_clipped_away(
-    component: &CoreHandle,
-    flight: Option<&IslandFlight>,
-) -> Result<bool, SemanticGeometryError> {
-    clipped_away(component, false, flight)
-}
-
-fn clipped_away(
-    component: &CoreHandle,
-    own_clip: bool,
-    flight: Option<&IslandFlight>,
-) -> Result<bool, SemanticGeometryError> {
     let geometry = semantic_geometry(component);
     let mut clipped = !geometry.is_empty();
     for (owner, polygon) in geometry {
-        let region = clip_region(&owner, polygon.to_vec(), own_clip, flight);
+        let region = clip_to_rendered_ancestors(&owner, polygon.to_vec());
         region.status()?;
         clipped &= region.is_empty();
     }
     Ok(clipped)
 }
 
+/// `polygon`, in the root's space, cut by every clip `component` draws
+/// under, its own included.
 fn clip_to_rendered_ancestors(component: &CoreHandle, polygon: Vec<Vec2D>) -> SemanticClipRegion {
-    clip_region(component, polygon, true, None)
-}
-
-/// `polygon`, in the root's space where `component` rests, cut by every clip
-/// `component` draws under: through `flight`'s pose while it flies.
-fn clip_region(
-    component: &CoreHandle,
-    mut polygon: Vec<Vec2D>,
-    own_clip: bool,
-    flight: Option<&IslandFlight>,
-) -> SemanticClipRegion {
-    if let Some(flight) = flight {
-        for point in &mut polygon {
-            *point = flight.pose * *point;
-        }
-    }
     let mut region = SemanticClipRegion::from_polygon(&polygon);
-    let complete = walk_drawn_clips(component, own_clip, flight, |clip| {
+    let complete = walk_drawn_clips(component, true, None, false, |clip, _| {
         clip.intersect(&mut region);
         !region.is_empty()
     });
@@ -274,8 +240,9 @@ pub(crate) struct IslandFlight {
     /// From the root's space where the box rests to the root's space where
     /// the lift draws it.
     pub(crate) pose: Mat2D,
-    /// The outline of the flight's zoom clip, in the root's space as drawn.
-    pub(crate) zoom: Option<RawPath>,
+    /// The outline of the flight's zoom clip, in the root's space as drawn,
+    /// and the layer it is drawn from.
+    pub(crate) zoom: Option<(RawPath, ClipLayer)>,
     /// The upper Screen: the lift draws as its content, under its own clips
     /// and its page's.
     pub(crate) upper: CoreHandle,
@@ -285,91 +252,220 @@ pub(crate) struct IslandFlight {
 /// in the draw's order. At rest: every clip from `component` to the root.
 /// Under `flight`: the clips from `component` up to and including the copy,
 /// through the flight's pose; then the zoom clip; then the upper Screen's
-/// own clips and every clip above it. False when `visit` stops the walk or
-/// a clip can't be read.
+/// own clips and every clip above it. With `shapes`, each comes with the
+/// shape it is drawn from (`ClipShape`), its space taken to the root's the
+/// same way. False when `visit` stops the walk or a clip can't be read.
 fn walk_drawn_clips(
     component: &CoreHandle,
     own_clip: bool,
     flight: Option<&IslandFlight>,
-    mut visit: impl FnMut(RenderedClip) -> bool,
+    shapes: bool,
+    mut visit: impl FnMut(RenderedClip, Option<ClipShape>) -> bool,
 ) -> bool {
     let pose = flight.map(|flight| flight.pose);
-    let mut to_root = |artboard: Option<&CoreHandle>, clip: RenderedClip, pose: Option<Mat2D>| {
-        let clip = match artboard {
+    let mut to_root_space = |artboard: Option<&CoreHandle>,
+                             clip: RenderedClip,
+                             shape: Option<ClipShape>,
+                             pose: Option<Mat2D>| {
+        let (clip, shape) = match artboard {
             Some(artboard) => {
-                match artboard.with_downcast_mut::<Artboard, _>(|artboard| {
+                let Some(clip) = artboard.with_downcast_mut::<Artboard, _>(|artboard| {
                     clip.mapped(|point| artboard.semantic_root_transform(point))
-                }) {
-                    Some(clip) => clip,
-                    None => return false,
-                }
+                }) else {
+                    return false;
+                };
+                let shape = match shape {
+                    Some(ClipShape::Layer(layer)) => {
+                        let Some(space) = to_root(artboard, layer.space) else {
+                            return false;
+                        };
+                        Some(ClipShape::Layer(ClipLayer { space, ..layer }))
+                    }
+                    shape => shape,
+                };
+                (clip, shape)
             }
-            None => clip,
+            None => (clip, shape),
         };
-        visit(match pose {
-            Some(pose) => clip.mapped(|point| pose * point),
-            None => clip,
-        })
+        match pose {
+            Some(pose) => visit(
+                clip.mapped(|point| pose * point),
+                shape.map(|shape| match shape {
+                    ClipShape::Layer(layer) => ClipShape::Layer(ClipLayer {
+                        space: pose * layer.space,
+                        ..layer
+                    }),
+                    ClipShape::Other => ClipShape::Other,
+                }),
+            ),
+            None => visit(clip, shape),
+        }
     };
     if !walk_rendered_clips(
         component,
         own_clip,
         flight.map(|flight| &flight.copy),
-        |artboard, clip| to_root(artboard, clip, pose),
+        shapes,
+        |artboard, clip, shape| to_root_space(artboard, clip, shape, pose),
     ) {
         return false;
     }
     let Some(flight) = flight else {
         return true;
     };
-    if let Some(zoom) = &flight.zoom
-        && !to_root(
+    if let Some((zoom, layer)) = &flight.zoom
+        && !to_root_space(
             None,
             RenderedClip::Path(zoom.clone(), nuxie_render_api::FillRule::NonZero),
+            shapes.then_some(ClipShape::Layer(*layer)),
             None,
         )
     {
         return false;
     }
-    walk_rendered_clips(&flight.upper, true, None, |artboard, clip| {
-        to_root(artboard, clip, None)
-    })
+    walk_rendered_clips(
+        &flight.upper,
+        true,
+        None,
+        shapes,
+        |artboard, clip, shape| to_root_space(artboard, clip, shape, None),
+    )
 }
 
-/// What clips `component` in the root artboard's space, for a host that
-/// lays a platform view over it (page_player/island.rs). Its own overflow
-/// clip is left out: that clips what is inside the box, not the box.
-/// Rectangles meet in their intersection. A walk that cannot finish, such
-/// as a clip with no path, which draws nothing, clips the box away. Under
-/// `flight`, the clips the flight draws the box under, as drawn
-/// (`walk_drawn_clips`).
-pub(crate) fn island_clip(component: &CoreHandle, flight: Option<&IslandFlight>) -> IslandClip {
-    let mut met = IslandClip::None;
-    let complete = walk_drawn_clips(component, false, flight, |clip| {
-        met = match (met, clip.axis_aligned_rect()) {
-            (IslandClip::NotRect, _) | (_, None) => IslandClip::NotRect,
-            (IslandClip::None, Some(rect)) => IslandClip::Rect(rect),
-            (IslandClip::Rect(seen), Some(rect)) => IslandClip::Rect(intersect_bounds(seen, rect)),
-        };
-        true
-    });
-    if complete {
-        met
-    } else {
-        IslandClip::Rect(Bounds::default())
+/// Test support: one clip `walk_drawn_clips` yields for an island, in the
+/// root's space as drawn, for tests that hold the island read to the draw.
+#[cfg(any(test, feature = "test-support"))]
+pub struct DrawnClip(RenderedClip);
+
+#[cfg(any(test, feature = "test-support"))]
+impl DrawnClip {
+    /// Its outline's points: its path's, or its polygon's corners.
+    pub fn points(&self) -> Vec<Vec2D> {
+        match &self.0 {
+            RenderedClip::Path(path, _) => path.points().to_vec(),
+            RenderedClip::Polygon(corners) => corners.to_vec(),
+        }
+    }
+
+    /// Whether `point`, in the root's space, is inside it, as the island
+    /// read's path test asks.
+    pub fn contains(&self, point: Vec2D) -> bool {
+        self.0.contains(point)
     }
 }
 
-/// Where two rectangles meet; an empty rectangle at the nearer corner when
-/// they do not.
-fn intersect_bounds(a: Bounds, b: Bounds) -> Bounds {
-    let min_x = a.min_x.max(b.min_x);
-    let min_y = a.min_y.max(b.min_y);
-    Bounds {
-        min_x,
-        min_y,
-        max_x: a.max_x.min(b.max_x).max(min_x),
-        max_y: a.max_y.min(b.max_y).max(min_y),
+/// Test support: the clips `component` draws under, as `island_clip_walk` walks
+/// them, in the walk's order (innermost first).
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn island_drawn_clips(
+    component: &CoreHandle,
+    flight: Option<&IslandFlight>,
+) -> Vec<DrawnClip> {
+    let mut clips = Vec::new();
+    walk_drawn_clips(component, false, flight, false, |clip, _| {
+        clips.push(DrawnClip(clip));
+        true
+    });
+    clips
+}
+
+/// `world`, in `board`'s drawing space, in the root artboard's space.
+pub(crate) fn to_root(board: &CoreHandle, world: Mat2D) -> Option<Mat2D> {
+    board.with_downcast_mut::<Artboard, _>(|board| {
+        if let Some(root) = board.semantic_root_matrix() {
+            return root * world;
+        }
+        // A host callback maps the root: only points can be read.
+        let origin = board.semantic_root_transform(world * Vec2D::new(0.0, 0.0));
+        let x = board.semantic_root_transform(world * Vec2D::new(1.0, 0.0)) - origin;
+        let y = board.semantic_root_transform(world * Vec2D::new(0.0, 1.0)) - origin;
+        Mat2D::new(x.x, x.y, y.x, y.y, origin.x, origin.y)
+    })
+}
+
+/// The shape a clip is drawn from, in its owner's space.
+#[derive(Clone, Copy, Debug)]
+enum ClipShape {
+    /// A rectangle with rounded corners, from the function that builds the
+    /// clip's path.
+    Layer(ClipLayer),
+    /// Another shape: a Rive clipping shape with curves, or of straight
+    /// lines that form no parallelogram, or a Rive box whose corner turns
+    /// inward.
+    Other,
+}
+
+/// What clips a box, for a host laying a platform view over it.
+pub(crate) enum IslandClips {
+    /// Each clip it draws under, outermost first, one layer per clip.
+    Layers(Vec<ClipLayer>),
+    /// A clip is no rectangle with rounded corners.
+    NotRounded,
+    /// A clip can't be read, such as one with no path, which draws nothing:
+    /// the box is clipped away.
+    Incomplete,
+}
+
+/// What one walk over the clips a box draws under reads, for a host laying
+/// a platform view over it (page_player/island.rs).
+pub(crate) struct IslandClipWalk {
+    /// Whether the clips cut away every point of the box's own outline, as
+    /// `semantic_clipped_away` asks without the box's own clip; the
+    /// geometry error a clip's path raised when cutting it. False for a box
+    /// with no area of its own, which shows nothing to cut.
+    pub(crate) clipped_away: Result<bool, SemanticGeometryError>,
+    pub(crate) clips: IslandClips,
+}
+
+/// The clips `component` draws under, in one walk from it to the root
+/// (`walk_drawn_clips`), each as the shape the draw builds its path from.
+/// Each clip cuts the box's outline while any of it is left, and each is
+/// read as a rounded rectangle or not; the walk stops once nothing is left
+/// and a clip that is not one has been seen. Its own overflow clip is left
+/// out: that clips what is inside the box, not the box. Under `flight`, the
+/// box's outline is posed as the flight draws it, and the clips are those
+/// the flight draws it under.
+pub(crate) fn island_clip_walk(
+    component: &CoreHandle,
+    flight: Option<&IslandFlight>,
+) -> IslandClipWalk {
+    let mut region = node_root_polygon(component).map(|mut polygon| {
+        if let Some(flight) = flight {
+            for point in &mut polygon {
+                *point = flight.pose * *point;
+            }
+        }
+        SemanticClipRegion::from_polygon(&polygon)
+    });
+    let mut layers = Vec::new();
+    let mut rounded = true;
+    let complete = walk_drawn_clips(component, false, flight, true, |clip, shape| {
+        if let Some(region) = region.as_mut().filter(|region| !region.is_empty()) {
+            clip.intersect(region);
+        }
+        match shape {
+            Some(ClipShape::Layer(layer)) => layers.push(layer),
+            _ => rounded = false,
+        }
+        rounded || region.as_ref().is_some_and(|region| !region.is_empty())
+    });
+    let clipped_away = match &region {
+        None => Ok(false),
+        // A walk that could not finish draws nothing of the box.
+        Some(region) if !complete && !region.is_empty() => Ok(true),
+        Some(region) => region.status().map(|()| region.is_empty()),
+    };
+    let clips = if !rounded {
+        IslandClips::NotRounded
+    } else if !complete {
+        IslandClips::Incomplete
+    } else {
+        layers.reverse();
+        IslandClips::Layers(layers)
+    };
+    IslandClipWalk {
+        clipped_away,
+        clips,
     }
 }
 
@@ -434,16 +530,65 @@ impl RenderedClip {
     fn axis_aligned_rect(&self) -> Option<Bounds> {
         match self {
             Self::Polygon(corners) => polygon_rect(corners),
-            Self::Path(path, _) => {
-                let verbs = path.verbs();
-                let straight = verbs.first() == Some(&PathVerb::Move)
-                    && verbs.iter().enumerate().skip(1).all(|(index, verb)| {
-                        *verb == PathVerb::Line
-                            || (*verb == PathVerb::Close && index == verbs.len() - 1)
-                    });
-                straight.then(|| polygon_rect(path.points())).flatten()
+            Self::Path(..) => self.straight_points().and_then(polygon_rect),
+        }
+    }
+
+    /// A path's points, when it is one contour of straight lines.
+    fn straight_points(&self) -> Option<&[Vec2D]> {
+        let Self::Path(path, _) = self else {
+            return None;
+        };
+        let verbs = path.verbs();
+        let straight = verbs.first() == Some(&PathVerb::Move)
+            && verbs.iter().enumerate().skip(1).all(|(index, verb)| {
+                *verb == PathVerb::Line || (*verb == PathVerb::Close && index == verbs.len() - 1)
+            });
+        straight.then(|| path.points())
+    }
+
+    /// The layer this clip is when it is a path of four straight corners
+    /// that form a parallelogram, such as a turned rectangle: under the
+    /// space whose origin is its first corner and whose axes run along its
+    /// first and last edges, the rectangle (0, 0) to the two edges'
+    /// lengths.
+    fn parallelogram(&self) -> Option<ClipLayer> {
+        let points = self.straight_points()?;
+        let mut corners: Vec<Vec2D> = Vec::with_capacity(5);
+        for &point in points {
+            if corners.last() != Some(&point) {
+                corners.push(point);
             }
         }
+        if corners.len() > 1 && corners.first() == corners.last() {
+            corners.pop();
+        }
+        let [origin, second, third, fourth] = corners[..] else {
+            return None;
+        };
+        let (x, y) = (second - origin, fourth - origin);
+        let (width, height) = (x.length(), y.length());
+        let far = origin + x + y;
+        let tolerance = 1.0e-4 * width.max(height);
+        let closes = (far.x - third.x).abs() <= tolerance && (far.y - third.y).abs() <= tolerance;
+        // Two edges along one line enclose no area.
+        if !closes || !(Vec2D::cross(x, y).abs() > 0.0) || !width.is_finite() || !height.is_finite()
+        {
+            return None;
+        }
+        Some(layer(
+            Mat2D::new(
+                x.x / width,
+                x.y / width,
+                y.x / height,
+                y.y / height,
+                origin.x,
+                origin.y,
+            ),
+            Aabb::new(0.0, 0.0, width, height),
+            (true, true),
+            [Vec2D::default(); 4],
+        ))
     }
 
     fn contains(&self, point: Vec2D) -> bool {
@@ -462,7 +607,7 @@ fn walk_geometry_clips(
     mut visit: impl FnMut(RenderedClip) -> bool,
 ) -> bool {
     let mut hosts = None;
-    walk_rendered_clips(component, false, None, |artboard, clip| {
+    walk_rendered_clips(component, false, None, false, |artboard, clip, _| {
         let clip = if let Some(artboard) = artboard {
             let find = |spaces: &[(CoreHandle, Mat2D)]| {
                 spaces
@@ -574,12 +719,15 @@ pub(crate) fn rendered_geometry_contains_point(
 /// Yield each rendered clip once, crossing hosts into their parent
 /// artboards. Own paint precedes the owner's content clip, but stays
 /// inside an artboard's frame and any clipping shapes that cover it.
-/// With `stop` the walk ends, complete, after that ancestor's clips.
+/// With `stop` the walk ends, complete, after that ancestor's clips. With
+/// `shapes`, each clip comes with the shape its path is built from, in the
+/// same artboard's drawing space.
 fn walk_rendered_clips(
     component: &CoreHandle,
     own_clip: bool,
     stop: Option<&CoreHandle>,
-    mut visit: impl FnMut(Option<&CoreHandle>, RenderedClip) -> bool,
+    shapes: bool,
+    mut visit: impl FnMut(Option<&CoreHandle>, RenderedClip, Option<ClipShape>) -> bool,
 ) -> bool {
     use crate::css_layout::group_opacity::{lifted_on, marked_above};
     let mut current = Some(component.clone());
@@ -621,10 +769,19 @@ fn walk_rendered_clips(
             let css_artboard_clip = object
                 .as_artboard()
                 .filter(|artboard| artboard.css_clips())
-                .and_then(|artboard| artboard.base.base.render_paths_handle())
-                .map(|paths| {
+                .and_then(|artboard| {
+                    let paths = artboard.base.base.render_paths_handle()?;
                     let paths = paths.borrow();
-                    (paths.clip.raw_path().clone(), paths.clip.fill_rule())
+                    let shape =
+                        shapes.then(
+                            || match artboard.artboard_clip_shapes().css_clip.flatten() {
+                                Some((rect, radii, bounded)) => {
+                                    ClipShape::Layer(layer(Mat2D::identity(), rect, bounded, radii))
+                                }
+                                None => ClipShape::Other,
+                            },
+                        );
+                    Some((paths.clip.raw_path().clone(), paths.clip.fill_rule(), shape))
                 });
             let parent = object
                 .component_parent_handle()
@@ -638,7 +795,19 @@ fn walk_rendered_clips(
                         artboard.layout_width(),
                         artboard.layout_height(),
                     );
-                    (bounds_corners(bounds), Some(owner.clone()))
+                    let shapes = shapes.then(|| {
+                        let frame = artboard.artboard_clip_shapes().frame();
+                        (
+                            square(Mat2D::identity(), bounds),
+                            ClipShape::Layer(layer(
+                                Mat2D::identity(),
+                                frame.0,
+                                (true, true),
+                                frame.1.unwrap_or_default(),
+                            )),
+                        )
+                    });
+                    (bounds_corners(bounds), Some(owner.clone()), shapes)
                 })
             } else if skip_own
                 || lifted_past
@@ -654,14 +823,15 @@ fn walk_rendered_clips(
                     .as_layout_component()
                     .filter(|layout| layout.clips())
                     .map(|layout| {
+                        let world = layout.shape_world_transform();
                         (
-                            bounds_corners(layout.clip_local_bounds())
-                                .map(|point| layout.shape_world_transform() * point),
+                            bounds_corners(layout.clip_local_bounds()).map(|point| world * point),
                             layout.artboard_handle(),
+                            shapes.then(|| box_clip_shapes(layout, world)),
                         )
                     })
             };
-            let clip = fallback.map(|(corners, artboard)| {
+            let clip = fallback.map(|(corners, artboard, shapes)| {
                 let layout = object.as_layout_component_mut().expect("layout clip owner");
                 let path = if is_artboard {
                     layout.frame_clip_path()
@@ -669,18 +839,22 @@ fn walk_rendered_clips(
                     layout.clip_world_path()
                 };
                 let path = path.map(|path| (path.raw_path().clone(), path.fill_rule()));
-                (corners, artboard, path)
+                // The shape of the path when there is one, else of the
+                // polygon drawn in its place.
+                let shape =
+                    shapes.map(|(polygon, drawn)| if path.is_some() { drawn } else { polygon });
+                (corners, artboard, path, shape)
             });
             (clip, parent, css_artboard_clip)
         }) else {
             return false;
         };
-        if let Some((path, rule)) = css_artboard_clip.filter(|_| !skip_own) {
-            if !visit(Some(&owner), RenderedClip::Path(path, rule)) {
+        if let Some((path, rule, shape)) = css_artboard_clip.filter(|_| !skip_own) {
+            if !visit(Some(&owner), RenderedClip::Path(path, rule), shape) {
                 return false;
             }
         }
-        let shapes = owner
+        let clipping = owner
             .with(|object| {
                 // Artboard own paint precedes the drawable list's shape
                 // clips. They still cover content and nested hosts.
@@ -693,7 +867,7 @@ fn walk_rendered_clips(
             })
             .flatten()
             .unwrap_or_default();
-        for shape in shapes {
+        for shape in clipping {
             if !applied_shapes.insert(shape.clone()) {
                 continue;
             }
@@ -716,16 +890,32 @@ fn walk_rendered_clips(
             let Some((path, rule)) = path else {
                 return false;
             };
-            if !visit(artboard.as_ref(), RenderedClip::Path(path, rule)) {
+            let clip = RenderedClip::Path(path, rule);
+            // A Rive clipping shape is a layer only when its path is a
+            // rectangle in its artboard's drawing space: upright, in that
+            // space, or four straight corners forming a parallelogram,
+            // such as a turned one, in a space along its edges.
+            let shape = shapes.then(|| match clip.axis_aligned_rect() {
+                Some(rect) => ClipShape::Layer(ClipLayer {
+                    space: Mat2D::identity(),
+                    rect,
+                    bounded: (true, true),
+                    radii: Default::default(),
+                }),
+                None => clip
+                    .parallelogram()
+                    .map_or(ClipShape::Other, ClipShape::Layer),
+            });
+            if !visit(artboard.as_ref(), clip, shape) {
                 return false;
             }
         }
-        if let Some((corners, artboard, path)) = clip {
+        if let Some((corners, artboard, path, shape)) = clip {
             let clip = path.map_or_else(
                 || RenderedClip::Polygon(corners),
                 |(path, rule)| RenderedClip::Path(path, rule),
             );
-            if !visit(artboard.as_ref(), clip) {
+            if !visit(artboard.as_ref(), clip, shape) {
                 return false;
             }
         }
@@ -735,6 +925,81 @@ fn walk_rendered_clips(
         current = parent;
     }
     true
+}
+
+/// A layer in `space`: `rect` on its bounded axes, an unbounded axis's
+/// edges written as 0, and `radii` only when both axes are bounded.
+fn layer(space: Mat2D, rect: Aabb, bounded: (bool, bool), radii: [Vec2D; 4]) -> ClipLayer {
+    let (x, y) = bounded;
+    ClipLayer {
+        space,
+        rect: Bounds {
+            min_x: if x { rect.min_x } else { 0.0 },
+            min_y: if y { rect.min_y } else { 0.0 },
+            max_x: if x { rect.max_x } else { 0.0 },
+            max_y: if y { rect.max_y } else { 0.0 },
+        },
+        bounded,
+        radii: if x && y { radii } else { [Vec2D::default(); 4] },
+    }
+}
+
+/// A plain rectangle in `space`, bounded on both axes.
+fn square(space: Mat2D, rect: Aabb) -> ClipShape {
+    ClipShape::Layer(layer(space, rect, (true, true), [Vec2D::default(); 4]))
+}
+
+/// The shapes of a box's clip, in its artboard's drawing space: the polygon
+/// drawn when it has no path (`clip_local_bounds` on its clipped axes),
+/// then its path's: in CSS mode the overflow clip (`overflow_clip_shape`,
+/// as `update_css_render_path` builds `paths.clip`), and in Rive mode its
+/// own rounded box (`rive_box_clip_shape`, as `update_render_path` builds
+/// `paths.world`), each under `world`.
+fn box_clip_shapes(
+    layout: &crate::mechanical_port::source::layout_component::LayoutComponent,
+    world: Mat2D,
+) -> (ClipShape, ClipShape) {
+    use crate::mechanical_port::source::shapes::path::Path;
+    let geometry = layout.css_box_geometry();
+    let polygon = match geometry {
+        Some(_) => ClipShape::Layer(layer(
+            world,
+            layout.clip_local_bounds(),
+            layout.clipped_axes(),
+            [Vec2D::default(); 4],
+        )),
+        None => square(world, layout.clip_local_bounds()),
+    };
+    let drawn = if layout.is_css_mode() {
+        geometry
+            .and_then(|geometry| {
+                crate::css_layout::paint::overflow_clip_shape(
+                    geometry.padding,
+                    geometry.inner,
+                    layout.clipped_axes(),
+                )
+            })
+            .map_or(ClipShape::Other, |(rect, radii, bounded)| {
+                ClipShape::Layer(layer(world, rect, bounded, radii))
+            })
+    } else {
+        let (rect, authored) = layout.rive_box_clip_shape();
+        let mut radii = [Vec2D::default(); 4];
+        let mut inward = false;
+        for (radius, authored) in radii.iter_mut().zip(authored) {
+            if authored != 0.0 {
+                let (size, turned) = Path::rounded_rect_radius(rect, authored);
+                inward |= turned;
+                *radius = Vec2D::new(size, size);
+            }
+        }
+        if inward {
+            ClipShape::Other
+        } else {
+            ClipShape::Layer(layer(world, rect, (true, true), radii))
+        }
+    };
+    (polygon, drawn)
 }
 
 fn bounds_corners(bounds: Aabb) -> [Vec2D; 4] {

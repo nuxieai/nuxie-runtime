@@ -2,25 +2,80 @@
 
 use super::player_driver::read_scene_object;
 use super::*;
-use nuxie::page_player::{IslandClip, IslandReadError, island_frame};
+use nuxie::page_player::{ClipLayer, IslandReadError, island_frame};
 use nuxie::runtime::semantic::semantic_provider::SemanticGeometryError;
 
 /// The most boxes one read takes.
 const NUX_PLAYER_ISLAND_FRAMES_MAX: usize = 4096;
 
+/// One clip a box draws under: a rectangle in its own space, which
+/// `transform` takes to the root artboard's, as [a, b, c, d, tx, ty].
+/// `bounded_x` and `bounded_y` are 1 for an axis the clip cuts and 0 for
+/// one it does not: that axis is unbounded, and its `min` and `max` are 0
+/// and carry no meaning. `radii` are x then y for the top left, top right,
+/// bottom right and bottom left corners; all 0 unless both axes are
+/// bounded. `transform` may skew or mirror. Initialize `struct_size` to
+/// `sizeof(NuxIslandClip)`.
+/// Canonical 0/1 flags.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct NuxIslandClip {
+    pub struct_size: u32,
+    pub transform: [f32; 6],
+    pub bounded_x: u32,
+    pub bounded_y: u32,
+    pub min_x: f32,
+    pub min_y: f32,
+    pub max_x: f32,
+    pub max_y: f32,
+    pub radii: [f32; 8],
+}
+
+impl NuxIslandClip {
+    fn of(layer: &ClipLayer) -> Self {
+        let mut radii = [0.0; 8];
+        for (corner, radius) in layer.radii.iter().enumerate() {
+            radii[corner * 2] = radius.x;
+            radii[corner * 2 + 1] = radius.y;
+        }
+        Self {
+            struct_size: std::mem::size_of::<Self>() as u32,
+            transform: *layer.space.values(),
+            bounded_x: u32::from(layer.bounded.0),
+            bounded_y: u32::from(layer.bounded.1),
+            min_x: layer.rect.min_x,
+            min_y: layer.rect.min_y,
+            max_x: layer.rect.max_x,
+            max_y: layer.rect.max_y,
+            radii,
+        }
+    }
+
+    /// Every number it carries.
+    fn numbers(&self) -> impl Iterator<Item = f32> + '_ {
+        self.transform
+            .iter()
+            .copied()
+            .chain([self.min_x, self.min_y, self.max_x, self.max_y])
+            .chain(self.radii.iter().copied())
+    }
+}
+
 /// Where a host places a platform view over one box, copied out of a
 /// step. Matrices use [a, b, c, d, tx, ty]: x' = a*x + c*y + tx.
 /// `world_transform` maps the box's layout space into the root
-/// artboard's; `frame_*` and `content_*` are in the box's layout space.
-/// `clip` is 0 when nothing clips the box, 1 when `clip_*` is the
-/// rectangle that does, in root space, and 2 when a clip is not a
-/// rectangle. `placeable` is 0 when the transform rotates, skews or
-/// mirrors, or `clip` is 2. A box under a copy flying in place reads
-/// as the flight draws it: under its pose, at its opacity, and cut by
-/// the clips it draws under. A flight alone no longer makes a box
-/// unplaceable: one whose pose is upright and whose clip is a
-/// rectangle reads `placeable` 1. When `visible` is 0, the clip rectangle
-/// carries no meaning, and a host must not read it.
+/// artboard's, turns, skews and mirrors included, and a host places the
+/// view under all of it; `frame_*` and `content_*` are in the box's layout
+/// space. `clip_count` is how many clips the box draws under, and
+/// `clip_first` is where they start in the clip buffer
+/// `nux_player_island_frames` fills, outermost first. Both hold their true
+/// values whether or not the buffer was long enough to take the clips.
+/// `placeable` is 0 only when a clip is no rectangle with rounded corners;
+/// the host then hides the view, and `clip_count` is 0. When `visible` is
+/// 0, the host hides the view whatever `placeable` and the clips are, and
+/// the clips carry no meaning.
+/// A box under a copy flying in place reads as the flight draws it: under
+/// its pose, at its opacity, and cut by the clips it draws under.
 /// Canonical 0/1 flags.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -38,13 +93,8 @@ pub struct NuxIslandFrame {
     pub content_max_y: f32,
     pub visible: u32,
     pub opacity: f32,
-    pub scale_x: f32,
-    pub scale_y: f32,
-    pub clip: u32,
-    pub clip_min_x: f32,
-    pub clip_min_y: f32,
-    pub clip_max_x: f32,
-    pub clip_max_y: f32,
+    pub clip_first: u32,
+    pub clip_count: u32,
     pub placeable: u32,
 }
 
@@ -61,25 +111,54 @@ impl NuxIslandFrame {
             self.content_max_x,
             self.content_max_y,
             self.opacity,
-            self.scale_x,
-            self.scale_y,
-            self.clip_min_x,
-            self.clip_min_y,
-            self.clip_max_x,
-            self.clip_max_y,
         ])
     }
 }
 
+/// The status a failed island read gives.
+fn read_status(error: IslandReadError) -> NuxStatus {
+    match error {
+        IslandReadError::NotFound => NuxStatus::NotFound,
+        IslandReadError::NotABox => NuxStatus::InvalidArgument,
+        IslandReadError::Geometry(SemanticGeometryError::LimitExceeded) => NuxStatus::LimitExceeded,
+        IslandReadError::Geometry(SemanticGeometryError::InvalidPath) => NuxStatus::RuntimeError,
+    }
+}
+
+/// The step check both reads make: `step` must be this player's and name
+/// its current render revision.
+fn step_is_current(player: &NuxPlayer, step: &NuxPlayerStepResult) -> bool {
+    step.status == NuxStatus::Ok
+        && step
+            .occurrence
+            .upgrade()
+            .is_some_and(|owner| Rc::ptr_eq(&owner, &player.artboard))
+        && step.scheduling.render_revision != 0
+        && step.scheduling.render_revision == player.artboard.render_revision.get()
+}
+
 /// Read `count` boxes' island frames from the state named by `step`, in
-/// order, into `out`, as `nux_player_text_run_geometry` reads a text
-/// run: the step must be this player's and name its current render
-/// revision, or HANDLE_MISMATCH. Each box is a scene object, as a driver
-/// writes one. Both arrays are fixed-stride: each `boxes[i].struct_size`
-/// and `out[i].struct_size` must equal the size of its struct, or
-/// INVALID_STRUCT_SIZE. NOT_FOUND when a box names nothing,
-/// INVALID_ARGUMENT when it names something that is not a box. `out` is
-/// written only when every box reads. Changes nothing in the scene.
+/// order, into `out`, and the clips each draws under into `clips`, as
+/// `nux_player_text_run_geometry` reads a text run: the step must be this
+/// player's and name its current render revision, or HANDLE_MISMATCH. Each
+/// box is a scene object, as a driver writes one. `boxes` and `out` are
+/// fixed-stride: each `boxes[i].struct_size` and `out[i].struct_size` must
+/// equal the size of its struct, or INVALID_STRUCT_SIZE. NOT_FOUND when a
+/// box names nothing, INVALID_ARGUMENT when it names something that is not
+/// a box.
+///
+/// `clips` takes every box's clips, box after box, each box's outermost
+/// first; it holds `clip_capacity` of them. `*out_clip_total` is how many
+/// clips there are in all, set on every return; it is 0 until every box
+/// reads. There is no cap on it. A NULL `clips` with `clip_capacity` 0 asks
+/// for the total. When `*out_clip_total` is more than `clip_capacity`, the
+/// frames are still written and the call returns OK, but nothing is
+/// written to `clips`: that comparison is how a host knows. Each frame's
+/// `clip_first` and `clip_count` hold their true values either way, so a
+/// host can size the buffer from the total and read again. Each `clips[i]`
+/// that would be written must carry its struct's size, or
+/// INVALID_STRUCT_SIZE. No frame or clip is written unless every box reads
+/// and every element is the right size. Changes nothing in the scene.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nux_player_island_frames(
     player: *const NuxPlayer,
@@ -87,8 +166,20 @@ pub unsafe extern "C" fn nux_player_island_frames(
     boxes: *const NuxSceneObject,
     count: usize,
     out: *mut NuxIslandFrame,
+    clips: *mut NuxIslandClip,
+    clip_capacity: usize,
+    out_clip_total: *mut usize,
 ) -> NuxStatus {
     ffi_guard(NuxStatus::RuntimeError, || {
+        if out_clip_total.is_null() {
+            return NuxStatus::NullArgument;
+        }
+        unsafe {
+            *out_clip_total = 0;
+        }
+        if clips.is_null() && clip_capacity != 0 {
+            return NuxStatus::NullArgument;
+        }
         let _player = enter_status_handle!(player, HandleKind::Player);
         let _step = enter_status_handle!(step, HandleKind::PlayerStepResult);
         let player = unsafe { &*player };
@@ -105,14 +196,7 @@ pub unsafe extern "C" fn nux_player_island_frames(
             player.artboard.poisoned.set(true);
             return status;
         }
-        if step.status != NuxStatus::Ok
-            || !step
-                .occurrence
-                .upgrade()
-                .is_some_and(|owner| Rc::ptr_eq(&owner, &player.artboard))
-            || step.scheduling.render_revision == 0
-            || step.scheduling.render_revision != player.artboard.render_revision.get()
-        {
+        if !step_is_current(player, step) {
             return NuxStatus::HandleMismatch;
         }
         if count > NUX_PLAYER_ISLAND_FRAMES_MAX {
@@ -145,22 +229,17 @@ pub unsafe extern "C" fn nux_player_island_frames(
         };
         let artboard = player.artboard.instance.borrow();
         let mut frames = Vec::with_capacity(count);
+        let mut layers = Vec::new();
         for object in &objects {
             let island = match island_frame(&artboard, object) {
                 Ok(island) => island,
-                Err(IslandReadError::NotFound) => return NuxStatus::NotFound,
-                Err(IslandReadError::NotABox) => return NuxStatus::InvalidArgument,
-                Err(IslandReadError::Geometry(SemanticGeometryError::LimitExceeded)) => {
-                    return NuxStatus::LimitExceeded;
-                }
-                Err(IslandReadError::Geometry(SemanticGeometryError::InvalidPath)) => {
-                    return NuxStatus::RuntimeError;
-                }
+                Err(error) => return read_status(error),
             };
-            let (clip, [clip_min_x, clip_min_y, clip_max_x, clip_max_y]) = match island.clip {
-                IslandClip::None => (0, [0.0; 4]),
-                IslandClip::Rect(rect) => (1, [rect.min_x, rect.min_y, rect.max_x, rect.max_y]),
-                IslandClip::NotRect => (2, [0.0; 4]),
+            let (Ok(clip_first), Ok(clip_count)) = (
+                u32::try_from(layers.len()),
+                u32::try_from(island.clips.len()),
+            ) else {
+                return NuxStatus::LimitExceeded;
             };
             let frame = NuxIslandFrame {
                 struct_size: std::mem::size_of::<NuxIslandFrame>() as u32,
@@ -176,22 +255,44 @@ pub unsafe extern "C" fn nux_player_island_frames(
                 content_max_y: island.content.max_y,
                 visible: u32::from(island.visible),
                 opacity: island.opacity,
-                scale_x: island.scale.0,
-                scale_y: island.scale.1,
-                clip,
-                clip_min_x,
-                clip_min_y,
-                clip_max_x,
-                clip_max_y,
+                clip_first,
+                clip_count,
                 placeable: u32::from(island.placeable),
             };
             if !frame.numbers().all(f32::is_finite) {
                 return NuxStatus::RuntimeError;
             }
+            for layer in &island.clips {
+                let clip = NuxIslandClip::of(layer);
+                if !clip.numbers().all(f32::is_finite) {
+                    return NuxStatus::RuntimeError;
+                }
+                layers.push(clip);
+            }
             frames.push(frame);
+        }
+        if u32::try_from(layers.len()).is_err() {
+            return NuxStatus::LimitExceeded;
+        }
+        unsafe {
+            *out_clip_total = layers.len();
+        }
+        let fits = layers.len() <= clip_capacity;
+        if fits {
+            for index in 0..layers.len() {
+                let size = unsafe { clips.add(index).cast::<u32>().read() };
+                if !exact(size, std::mem::size_of::<NuxIslandClip>()) {
+                    return NuxStatus::InvalidStructSize;
+                }
+            }
         }
         for (index, frame) in frames.iter().enumerate() {
             unsafe { out.add(index).write(*frame) };
+        }
+        if fits {
+            for (index, clip) in layers.iter().enumerate() {
+                unsafe { clips.add(index).write(*clip) };
+            }
         }
         NuxStatus::Ok
     })

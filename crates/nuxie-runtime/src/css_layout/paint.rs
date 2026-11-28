@@ -167,22 +167,35 @@ pub fn overflow_clip_rect(padding: Aabb, clips: (bool, bool)) -> Option<Aabb> {
     })
 }
 
+/// The shape of the clip `overflow` implies, or None when both axes are
+/// visible: its rectangle ([`overflow_clip_rect`]), its radii (the inner
+/// radii when both axes clip, else zero) and which axes clip. What
+/// [`add_overflow_clip`] draws, and what a host laying a platform view
+/// under the clip reads (page_player/island.rs).
+pub fn overflow_clip_shape(
+    padding: Aabb,
+    inner: Radii,
+    clips: (bool, bool),
+) -> Option<(Aabb, Radii, (bool, bool))> {
+    let rect = overflow_clip_rect(padding, clips)?;
+    let radii = if clips.0 && clips.1 {
+        inner
+    } else {
+        [Vec2D::default(); 4]
+    };
+    Some((rect, radii, clips))
+}
+
 /// The clip `overflow` implies, or None when both axes are visible: its
-/// rectangle ([`overflow_clip_rect`]), with the inner radii when both axes
-/// clip.
+/// shape ([`overflow_clip_shape`]) as a rounded rectangle.
 pub fn add_overflow_clip(
     path: &mut RawPath,
     padding: Aabb,
     inner: Radii,
     clips: (bool, bool),
 ) -> bool {
-    let Some(rect) = overflow_clip_rect(padding, clips) else {
+    let Some((rect, radii, _)) = overflow_clip_shape(padding, inner, clips) else {
         return false;
-    };
-    let radii = if clips.0 && clips.1 {
-        inner
-    } else {
-        [Vec2D::default(); 4]
     };
     add_rounded_rect(path, rect, radii);
     true

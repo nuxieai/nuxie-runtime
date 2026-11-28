@@ -54,6 +54,8 @@ pub struct Block {
     /// Its own `opacity`, 1 when none is given.
     pub opacity: Option<f32>,
     pub overflow: Overflow,
+    /// Its style's corner radius in points, linked on every corner.
+    pub radius: Option<f32>,
     /// `display: none` in its record.
     pub display_none: bool,
     pub shadow: Option<BoxShadow>,
@@ -573,7 +575,11 @@ impl Board<'_> {
                     props.push(("opacity", F(opacity)));
                 }
                 let id = self.add("LayoutComponent", &props);
-                self.add("LayoutComponentStyle", &[("parentId", U(id))]);
+                let mut style = vec![("parentId", U(id))];
+                if let Some(radius) = block.radius {
+                    style.push(("cornerRadiusTL", F(radius)));
+                }
+                self.add("LayoutComponentStyle", &style);
                 let mut record = vec![("parentId", U(id))];
                 record.extend(css_at(block.at.0, block.at.1, block.size.0, block.size.1));
                 record.extend(overflow(block.overflow));

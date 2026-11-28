@@ -549,8 +549,51 @@
       ]
     },
     {
+      "name": "NuxIslandClip",
+      "size": 84,
+      "alignment": 4,
+      "fields": [
+        {
+          "name": "struct_size",
+          "offset": 0
+        },
+        {
+          "name": "transform",
+          "offset": 4
+        },
+        {
+          "name": "bounded_x",
+          "offset": 28
+        },
+        {
+          "name": "bounded_y",
+          "offset": 32
+        },
+        {
+          "name": "min_x",
+          "offset": 36
+        },
+        {
+          "name": "min_y",
+          "offset": 40
+        },
+        {
+          "name": "max_x",
+          "offset": 44
+        },
+        {
+          "name": "max_y",
+          "offset": 48
+        },
+        {
+          "name": "radii",
+          "offset": 52
+        }
+      ]
+    },
+    {
       "name": "NuxIslandFrame",
-      "size": 112,
+      "size": 96,
       "alignment": 8,
       "fields": [
         {
@@ -606,36 +649,16 @@
           "offset": 76
         },
         {
-          "name": "scale_x",
+          "name": "clip_first",
           "offset": 80
         },
         {
-          "name": "scale_y",
+          "name": "clip_count",
           "offset": 84
         },
         {
-          "name": "clip",
-          "offset": 88
-        },
-        {
-          "name": "clip_min_x",
-          "offset": 92
-        },
-        {
-          "name": "clip_min_y",
-          "offset": 96
-        },
-        {
-          "name": "clip_max_x",
-          "offset": 100
-        },
-        {
-          "name": "clip_max_y",
-          "offset": 104
-        },
-        {
           "name": "placeable",
-          "offset": 108
+          "offset": 88
         }
       ]
     },

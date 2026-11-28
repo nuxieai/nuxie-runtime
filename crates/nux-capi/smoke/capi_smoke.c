@@ -432,10 +432,15 @@ static int run_smoke(int argc, char** argv)
         CHECK(state.state_core_type != 0);
     }
     NuxIslandFrame island = {.struct_size = sizeof(NuxIslandFrame)};
-    CHECK(nux_player_island_frames(player, step_result, NULL, 0, &island) ==
-          NUX_STATUS_OK);
-    CHECK(nux_player_island_frames(player, step_result, NULL, 1, &island) ==
+    size_t island_clips = 7;
+    CHECK(nux_player_island_frames(player, step_result, NULL, 0, &island, NULL,
+                                   0, &island_clips) == NUX_STATUS_OK);
+    CHECK(island_clips == 0);
+    CHECK(nux_player_island_frames(player, step_result, NULL, 1, &island, NULL,
+                                   0, &island_clips) ==
           NUX_STATUS_NULL_ARGUMENT);
+    CHECK(nux_player_island_frames(player, step_result, NULL, 0, &island, NULL,
+                                   0, NULL) == NUX_STATUS_NULL_ARGUMENT);
     CHECK(island.struct_size == sizeof(NuxIslandFrame));
     NuxTextFieldLook look = {.struct_size = sizeof(NuxTextFieldLook)};
     CHECK(nux_player_text_fields(player, step_result, NULL, 0, &look) ==

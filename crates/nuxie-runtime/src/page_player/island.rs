@@ -65,9 +65,10 @@ pub struct IslandFrame {
     /// it flies in place, the flight's opacity times the fades held from
     /// it up to the copy instead.
     pub opacity: f32,
-    /// The clips the box draws under, outermost first, each in its own
-    /// space, as many as there are. Empty when nothing clips it, or when
-    /// `placeable` is false.
+    /// The clips the box draws under that can cut what the surface shows,
+    /// outermost first, each in its own space, as many as there are. A
+    /// layer that holds the whole surface cuts nothing and is not listed.
+    /// Empty when nothing else clips it, or when `placeable` is false.
     pub clips: Vec<ClipLayer>,
     /// False only when a clip above the box is no rounded rectangle.
     pub placeable: bool,
@@ -85,14 +86,26 @@ pub enum IslandReadError {
     Geometry(SemanticGeometryError),
 }
 
-/// `object`'s island frame. NotFound when it names nothing; NotABox
-/// when it names something that is not a LayoutComponent.
+/// `object`'s island frame, read against the surface: the player's root
+/// artboard's laid-out frame (`artboard_bounds`), the rectangle the
+/// renderer's layout fit draws over the host's surface. NotFound when it
+/// names nothing; NotABox when it names something that is not a
+/// LayoutComponent.
 pub fn island_frame(
     artboard: &ArtboardInstance,
     object: &SceneObject,
 ) -> Result<IslandFrame, IslandReadError> {
     let handle = scene_object_handle(artboard, object).map_err(|_| IslandReadError::NotFound)?;
-    frame_of(&handle)
+    let (x, y, width, height) = artboard.artboard_bounds();
+    frame_of(
+        &handle,
+        Bounds {
+            min_x: x,
+            min_y: y,
+            max_x: x + width,
+            max_y: y + height,
+        },
+    )
 }
 
 /// What the read of `handle` starts from: its world at rest, its frame and
@@ -138,8 +151,9 @@ fn placed(handle: &CoreHandle) -> Result<Placed, IslandReadError> {
     })
 }
 
-/// The island frame of `handle`, as `island_frame` reads it.
-fn frame_of(handle: &CoreHandle) -> Result<IslandFrame, IslandReadError> {
+/// The island frame of `handle`, as `island_frame` reads it, against
+/// `surface`, in the root's space.
+fn frame_of(handle: &CoreHandle, surface: Bounds) -> Result<IslandFrame, IslandReadError> {
     let Placed {
         rest,
         frame,
@@ -174,7 +188,19 @@ fn frame_of(handle: &CoreHandle) -> Result<IslandFrame, IslandReadError> {
     // clips need.
     let walk = island_clip_walk(handle, drawn);
     let (clips, placeable) = match walk.clips {
-        IslandClips::Layers(walked) => (merge(walked), true),
+        IslandClips::Layers(walked) => {
+            // A layer that holds the whole surface cuts nothing and is not
+            // listed. The walk still reads it: `visible` is cut by every clip.
+            let surface = ClipLayer {
+                space: Mat2D::identity(),
+                rect: surface,
+                bounded: (true, true),
+                radii: [Vec2D::default(); 4],
+            };
+            let mut clips = merge(walked);
+            clips.retain(|layer| !holds(layer, &surface));
+            (clips, true)
+        }
         // The walk could not finish: the box is clipped away, and so not
         // visible, below.
         IslandClips::Incomplete => (Vec::new(), true),
@@ -625,15 +651,9 @@ mod tests {
     use crate::{File, RuntimeArtboardInstanceHandle, RuntimeFactoryHandle, RuntimeFileHandle};
     use nuxie_render_api::{PersistentFactory, RecordingFactory};
 
-    const PAGE: Bounds = Bounds {
-        min_x: 0.0,
-        min_y: 0.0,
-        max_x: 300.0,
-        max_y: 400.0,
-    };
-
     /// A 300 by 400 page that clips, as the compiler writes one, holding one
-    /// 300 by 400 CSS Screen.
+    /// 300 by 400 CSS Screen. Its surface is the page's frame, (0, 0) to
+    /// (300, 400).
     struct Scene {
         _factory: PersistentFactory<RecordingFactory>,
         _file: RuntimeFileHandle,
@@ -796,7 +816,8 @@ mod tests {
         }
 
         fn read(&self, name: &str) -> IslandFrame {
-            frame_of(&node(&self.screen, name)).expect("an island frame")
+            let surface = self.page.with_artboard(|page| bounds(page.bounds()));
+            frame_of(&node(&self.screen, name), surface).expect("an island frame")
         }
     }
 
@@ -873,15 +894,6 @@ mod tests {
         assert_eq!(merge(vec![upright, turned]), vec![upright, turned]);
     }
 
-    /// The page's own clip, (0, 0) to (300, 400) in the root's space.
-    fn page() -> ClipLayer {
-        layer(
-            Mat2D::identity(),
-            (PAGE.min_x, PAGE.min_y, PAGE.max_x, PAGE.max_y),
-            0.0,
-        )
-    }
-
     /// Copy's box, 200 by 60, at its top left `at` in the root's space.
     fn copy_box(at: (f32, f32), radius: f32) -> ClipLayer {
         layer(translate(at.0, at.1), (0.0, 0.0, 200.0, 60.0), radius)
@@ -940,8 +952,9 @@ mod tests {
     /// Field rests at (20, 300), cut away by the Frame's (0, 0) to
     /// (50, 50) at the Frame's 0.8: the page holds the Frame, so the Frame
     /// is the one layer. Flown up by 200 at 0.5 it draws at (20, 100) under
-    /// the page's clip alone; Beside does not move; and once the flight
-    /// lands, Field reads at rest again.
+    /// the page's clip alone, which holds the whole surface and so is not
+    /// listed; Beside, under it too, lists none and does not move; and once
+    /// the flight lands, Field reads at rest again.
     #[test]
     fn a_box_under_a_copy_flying_in_place_reads_the_flights_pose() {
         let mut scene = Scene::framed();
@@ -956,7 +969,7 @@ mod tests {
         assert!(at_rest.placeable);
         let beside = scene.read("Beside");
         assert_world(&beside, [1.0, 0.0, 0.0, 1.0, 20.0, 160.0]);
-        assert_clips(&beside, &[page()]);
+        assert_clips(&beside, &[]);
         assert!(beside.visible);
         assert_eq!(beside.opacity, 1.0);
         assert!(beside.placeable);
@@ -969,7 +982,7 @@ mod tests {
         // flying in place renders without its ancestors' opacity, which the
         // flight's own opacity stands in for.
         assert_eq!(flying.opacity, 0.5);
-        assert_clips(&flying, &[page()]);
+        assert_clips(&flying, &[]);
         assert!(flying.visible);
         assert!(flying.placeable);
         assert_eq!(scene.read("Beside"), beside);
@@ -979,7 +992,8 @@ mod tests {
     }
 
     /// Turned by 10 degrees the field is placed with its turn: (20, 300)
-    /// turned, then up by 200. The page is its one clip.
+    /// turned, then up by 200. The page is its one clip, and it holds the
+    /// whole surface, so none is listed.
     #[test]
     fn a_box_in_a_turned_flight_is_placed_with_its_turn() {
         let mut scene = Scene::framed();
@@ -998,7 +1012,7 @@ mod tests {
         );
         assert!(frame.placeable);
         assert!(frame.visible);
-        assert_clips(&frame, &[page()]);
+        assert_clips(&frame, &[]);
     }
 
     /// The zoom's 200 by 60 box in Copy's box, which rests at (0, 280),
@@ -1123,9 +1137,10 @@ mod tests {
         );
         let frame = scene.read("Field");
         // The copy's own clip, turned with the pose, is the walk's first;
-        // the page does not hold it, so both are kept, the page outermost.
-        assert_eq!(frame.clips.len(), 2);
-        check(&scene, 0, &frame.clips[1]);
+        // the page does not hold it, so merging keeps both, and the page,
+        // which holds the whole surface, is then not listed.
+        assert_eq!(frame.clips.len(), 1);
+        check(&scene, 0, &frame.clips[0]);
     }
 
     /// Copy is marked to fly, its opacity root set, but its Screen has no
@@ -1146,15 +1161,16 @@ mod tests {
         assert_clips(&frame, &[]);
     }
 
-    /// A field flying in from below the page's bottom edge reads the
-    /// page's clip before, through and after the flight; it shows once it
-    /// reaches the page.
+    /// A field flying in from below the page's bottom edge is cut by the
+    /// page's clip before, through and after the flight, and shows once it
+    /// reaches the page. The page's clip holds the whole surface, so it is
+    /// never listed.
     #[test]
-    fn a_box_flying_in_from_off_the_page_keeps_the_pages_clip() {
+    fn a_box_flying_in_from_off_the_page_is_hidden_until_it_reaches_it() {
         let mut scene = Scene::bare(Overflow::Visible, 20.0);
         let check = |frame: IslandFrame, y: f32, visible: bool| {
             assert_world(&frame, [1.0, 0.0, 0.0, 1.0, 20.0, y]);
-            assert_clips(&frame, &[page()]);
+            assert_clips(&frame, &[]);
             assert_eq!(frame.visible, visible, "visible at y {y}");
             assert_eq!(frame.opacity, 1.0);
             assert!(frame.placeable);
@@ -1187,9 +1203,9 @@ mod tests {
     }
 
     /// The page does not clip; the Screen, written as the compiler writes
-    /// a box root, clips its content at (0, 0) to (300, 400). The lift
-    /// draws as the Screen's content, so a field flown below it is cut
-    /// away.
+    /// a box root, clips its content at (0, 0) to (300, 400), the whole
+    /// surface, so it is not listed. The lift draws as the Screen's
+    /// content, so a field flown below it is still cut away.
     #[test]
     fn a_box_in_a_flight_is_cut_by_the_screens_own_clip() {
         let mut scene = Scene::on(
@@ -1201,7 +1217,7 @@ mod tests {
         );
         let check = |frame: IslandFrame, y: f32, visible: bool| {
             assert_world(&frame, [1.0, 0.0, 0.0, 1.0, 20.0, y]);
-            assert_clips(&frame, &[page()]);
+            assert_clips(&frame, &[]);
             assert_eq!(frame.visible, visible, "visible at y {y}");
             assert!(frame.placeable);
         };
@@ -1236,7 +1252,8 @@ mod tests {
     /// meets Field, at x -60 to 40, and the two share nothing, so they meet
     /// in the page's space as an empty rectangle. A rounded zoom over a
     /// field flown to (20, 600), below the page, cuts it away too: neither
-    /// holds the other, and a rounded layer meets nothing, so both stay.
+    /// holds the other, and a rounded layer meets nothing, so merging keeps
+    /// both; the page holds the whole surface and is not listed.
     #[test]
     fn a_box_cut_away_by_the_draws_clips_together_is_hidden() {
         let mut scene = Scene::bare(Overflow::Hidden, 150.0);
@@ -1254,14 +1271,15 @@ mod tests {
         scene.pose(translate(0.0, 300.0), 0.5, Some(zoom(8.0)));
         let frame = scene.read("Field");
         assert!(!frame.visible);
-        assert_clips(&frame, &[page(), copy_box((0.0, 580.0), 8.0)]);
+        assert_clips(&frame, &[copy_box((0.0, 580.0), 8.0)]);
         assert!(frame.placeable);
     }
 
     /// While its Screen fades, a box marked to draw above every row draws
-    /// past its ancestors' clips at rest. Flying in place, the lift draws
-    /// the copy's entries with no Screen pass, so the copy's own clip still
-    /// cuts Field: (0, 280) to (200, 340) at rest, flown up by 200.
+    /// past its ancestors' clips at rest, under the page's alone, which
+    /// holds the whole surface and is not listed. Flying in place, the lift
+    /// draws the copy's entries with no Screen pass, so the copy's own clip
+    /// still cuts Field: (0, 280) to (200, 340) at rest, flown up by 200.
     #[test]
     fn a_marked_box_in_a_flying_copy_keeps_the_copys_clip() {
         let mut scene = Scene::new(vec![Item::Block(Block {
@@ -1283,7 +1301,7 @@ mod tests {
             .expect("the Screen's marks")
             .apply(1.0);
         scene.page.advance_default(0.0);
-        assert_clips(&scene.read("Field"), &[page()]);
+        assert_clips(&scene.read("Field"), &[]);
 
         scene.take_off();
         scene.pose(translate(0.0, -200.0), 1.0, None);
@@ -1546,7 +1564,8 @@ mod tests {
     /// clip, is hidden with it (`LayoutProxy::is_proxy_hidden`). Fade, cut
     /// to 200 wide and clipping at (0, 0), cuts the flight to (0, 0) to
     /// (200, 400) while it shows, the page holding it, and not once it is
-    /// hidden.
+    /// hidden, when only the page's, which holds the whole surface, is left
+    /// and is not listed.
     #[test]
     fn a_box_flying_under_a_hidden_clipping_box_is_not_cut_by_it() {
         let mut scene = Scene::in_page(faded(1.0));
@@ -1566,6 +1585,6 @@ mod tests {
         scene.page.advance_default(0.0);
         let frame = scene.read("Field");
         assert!(frame.visible);
-        assert_clips(&frame, &[page()]);
+        assert_clips(&frame, &[]);
     }
 }

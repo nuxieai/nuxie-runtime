@@ -1376,6 +1376,10 @@ typedef struct NuxSceneObject {
  * `clip_first` is where they start in the clip buffer
  * `nux_player_island_frames` fills, outermost first. Both hold their true
  * values whether or not the buffer was long enough to take the clips.
+ * Only clips that can cut what the surface shows are listed: the surface
+ * is the root artboard's laid-out frame, the size
+ * `nux_player_layout_size_set` gives it, and a layer that holds the
+ * whole surface cuts nothing and is not listed.
  * `placeable` is 0 only when a clip is no rectangle with rounded corners;
  * the host then hides the view, and `clip_count` is 0. When `visible` is
  * 0, the host hides the view whatever `placeable` and the clips are, and

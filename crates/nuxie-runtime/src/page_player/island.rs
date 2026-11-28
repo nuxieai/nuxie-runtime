@@ -68,7 +68,10 @@ pub struct IslandFrame {
     /// The clips the box draws under that can cut what the surface shows,
     /// outermost first, each in its own space, as many as there are. A
     /// layer that holds the whole surface cuts nothing and is not listed.
-    /// Empty when nothing else clips it, or when `placeable` is false.
+    /// The host clips its island views to the surface itself: a field
+    /// partly past the surface's edge still reads `visible` and lists no
+    /// layer for that edge. Empty when nothing else clips it, or when
+    /// `placeable` is false.
     pub clips: Vec<ClipLayer>,
     /// False only when a clip above the box is no rounded rectangle.
     pub placeable: bool,

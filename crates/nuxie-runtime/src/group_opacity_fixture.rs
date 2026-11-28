@@ -257,12 +257,20 @@ impl Scene {
 /// With `keyed` each Screen also carries the animations `KEYED_SCREEN`
 /// names, which play only when a test applies one to a row. A Screen with a
 /// marked box carries `MARKS` too.
+///
+/// With `fade` the list sits in "Fade", a CSS box of the page's size at
+/// (0, 0) that clips both axes at that opacity, so it holds its fade and
+/// draws the Screens as one picture. With `virtualized` too, Fade carries a
+/// `ScrollConstraint` that virtualizes, so the list draws only the rows in
+/// its window.
 #[derive(Clone, Debug)]
 pub struct Page {
     pub size: (f32, f32),
     pub clips: bool,
     pub bound: bool,
     pub keyed: bool,
+    pub fade: Option<f32>,
+    pub virtualized: bool,
     pub screens: Vec<(&'static str, Unit)>,
 }
 
@@ -284,6 +292,8 @@ impl Page {
             clips: true,
             bound: true,
             keyed: false,
+            fade: None,
+            virtualized: false,
             screens: vec![("Screen", screen)],
         }
     }
@@ -330,10 +340,36 @@ impl Page {
                 ("clip", B(self.clips)),
             ],
         );
+        let mut list_parent = 0;
+        if let Some(fade) = self.fade {
+            obj(
+                &mut b,
+                "LayoutComponent",
+                &[
+                    ("name", S("Fade")),
+                    ("parentId", U(0)),
+                    ("styleId", U(2)),
+                    ("opacity", F(fade)),
+                ],
+            );
+            obj(&mut b, "LayoutComponentStyle", &[("parentId", U(1))]);
+            let mut record = vec![("parentId", U(1))];
+            record.extend(css_at(0.0, 0.0, self.size.0, self.size.1));
+            record.extend(overflow(Overflow::Hidden));
+            obj(&mut b, "LayoutCssStyle", &record);
+            if self.virtualized {
+                obj(
+                    &mut b,
+                    "ScrollConstraint",
+                    &[("parentId", U(1)), ("virtualize", B(true))],
+                );
+            }
+            list_parent = 1;
+        }
         obj(
             &mut b,
             "ArtboardComponentList",
-            &[("name", S("screens")), ("parentId", U(0))],
+            &[("name", S("screens")), ("parentId", U(list_parent))],
         );
         if self.bound {
             bind(&mut b, 800, &[page_model as u8, 0]);

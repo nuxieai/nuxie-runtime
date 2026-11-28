@@ -1045,6 +1045,11 @@ fn scale_turn_and_mirror_are_placed() {
 /// which clips both axes) a column: a 100 point gap, then `inner`, then
 /// 500 points more. Its content is scrolled down by `scrolled`.
 fn scrolling(scrolled: f32, viewport: Props, inner: Item) -> Played {
+    Played::new(&[scrolling_page(scrolled, viewport, inner)])
+}
+
+/// The page of `scrolling`.
+fn scrolling_page(scrolled: f32, viewport: Props, inner: Item) -> Artboard {
     use V::*;
     let mut css = at(0.0, 50.0, 300.0, 200.0);
     css.push(("overflowY", U(3)));
@@ -1059,7 +1064,7 @@ fn scrolling(scrolled: f32, viewport: Props, inner: Item) -> Played {
         ],
     );
     content.scroll = Some((1, -scrolled));
-    Played::new(&[page(vec![boxed("Viewport", css, vec![content])])])
+    page(vec![boxed("Viewport", css, vec![content])])
 }
 
 /// The field in the flow: 200 by 44.
@@ -1538,22 +1543,21 @@ fn one_axis_box() -> Played {
 }
 
 /// The page can't hold a layer unbounded on an axis in another
-/// orientation, so both stay: the page, then the box, its x unbounded.
+/// orientation, so merging keeps both; the page's, from its record, holds
+/// the whole surface and is not listed, which leaves the box, its x
+/// unbounded.
 #[test]
 fn a_turned_box_clipping_one_axis_is_unbounded_on_the_other() {
     let scene = one_axis_box();
     let (frame, clips) = scene.island(&scene.settle(), FIELD);
     assert_clips(
         &clips,
-        &[
-            clip(IDENTITY, (0.0, 0.0, 400.0, 600.0), (1, 1), (0.0, 0.0)),
-            clip(
-                turned(50.0, 100.0),
-                (0.0, 0.0, 0.0, 200.0),
-                (0, 1),
-                (0.0, 0.0),
-            ),
-        ],
+        &[clip(
+            turned(50.0, 100.0),
+            (0.0, 0.0, 0.0, 200.0),
+            (0, 1),
+            (0.0, 0.0),
+        )],
     );
     assert_eq!(frame.placeable, 1);
     for clip in &clips {
@@ -1649,12 +1653,19 @@ fn card_field(scene: &Played) -> NuxSceneObject {
 }
 
 /// A Rive-made page, 400 by 600, that clips at its frame with its origin
-/// at its centre, so its frame draws at its origin, holding the field.
-fn rive_page() -> Played {
+/// at its centre, so its frame draws at its origin, holding the field, and
+/// drawn at `scale`.
+fn rive_page(scale: f32) -> Played {
     use V::*;
     let mut page = page(vec![field()]);
     page.rive = true;
-    page.own = vec![("clip", U(1)), ("originX", F(0.5)), ("originY", F(0.5))];
+    page.own = vec![
+        ("clip", U(1)),
+        ("originX", F(0.5)),
+        ("originY", F(0.5)),
+        ("scaleX", F(scale)),
+        ("scaleY", F(scale)),
+    ];
     Played::new(&[page])
 }
 
@@ -1683,7 +1694,13 @@ fn drawn_fixtures() -> Vec<(&'static str, Played, Option<fn(&Played) -> NuxScene
             used_card(card(true, false)),
             Some(card_field),
         ),
-        ("Rive page, frame origin on", rive_page(), None),
+        // At full size its clip holds the whole surface and is not listed;
+        // at half size it draws (100, 150) to (300, 450).
+        (
+            "Rive page at half size, frame origin on",
+            rive_page(0.5),
+            None,
+        ),
         ("five clips", five_clips(), None),
         ("upright Rive clipping shape", upright_clipper(), None),
         ("turned Rive clipping shape", turned_clipper(), None),
@@ -1796,11 +1813,17 @@ fn inside_layer(clip: &NuxIslandClip, point: (f32, f32)) -> bool {
     )
 }
 
+/// The surface every fixture's page draws onto: its frame, (0, 0) to
+/// (400, 600) in the root's space.
+const SURFACE: (f32, f32) = (400.0, 600.0);
+
 /// A 9 by 9 grid over the field's content box, cell centres, in the root's
-/// space, is inside every reported layer exactly when it is inside every
-/// drawn clip path: merging dropped or met only what changes nothing drawn.
-/// A point within a quarter point of a layer's edge is left out, where the
-/// drawn path's flattened curves and the exact corner may differ.
+/// space, is inside the surface and every reported layer exactly when it is
+/// inside every drawn clip path: merging dropped or met only what changes
+/// nothing drawn, and a layer that holds the whole surface was dropped. A
+/// point within a quarter point of a layer's or the surface's edge is left
+/// out, where the drawn path's flattened curves and the exact corner may
+/// differ.
 #[test]
 fn merging_clip_layers_changes_nothing_drawn() {
     let mut fixtures = drawn_fixtures();
@@ -1822,16 +1845,23 @@ fn merging_clip_layers_changes_nothing_drawn() {
                 let x = frame.content_min_x + fx * (frame.content_max_x - frame.content_min_x);
                 let y = frame.content_min_y + fy * (frame.content_max_y - frame.content_min_y);
                 let point = (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]);
+                let on_surface = |(x, y): (f32, f32)| {
+                    (0.0..=SURFACE.0).contains(&x) && (0.0..=SURFACE.1).contains(&y)
+                };
+                let near_surface = [(0.25, 0.0), (-0.25, 0.0), (0.0, 0.25), (0.0, -0.25)]
+                    .iter()
+                    .any(|(dx, dy)| on_surface((point.0 + dx, point.1 + dy)) != on_surface(point));
                 let near = clips.iter().any(|clip| {
                     let here = inside_layer(clip, point);
                     [(0.25, 0.0), (-0.25, 0.0), (0.0, 0.25), (0.0, -0.25)]
                         .iter()
                         .any(|(dx, dy)| inside_layer(clip, (point.0 + dx, point.1 + dy)) != here)
                 });
-                if near {
+                if near || near_surface {
                     continue;
                 }
-                let by_layers = clips.iter().all(|clip| inside_layer(clip, point));
+                let by_layers =
+                    on_surface(point) && clips.iter().all(|clip| inside_layer(clip, point));
                 let by_draw = drawn.iter().all(|clip| {
                     clip.contains(nuxie_runtime::source::math::vec2d::Vec2D::new(
                         point.0, point.1,
@@ -1844,6 +1874,149 @@ fn merging_clip_layers_changes_nothing_drawn() {
         }
         assert!(checked > 40, "{name}: {checked} points checked");
         assert!(inside > 0, "{name}: no point inside");
+    }
+}
+
+/// The page with `items`, clipping at its frame: `clip` on, the flag a Nux
+/// page carries, since the compiler writes none and an artboard clips by
+/// default.
+fn clipping_page(items: Vec<Item>) -> Artboard {
+    let mut page = page(items);
+    page.own = vec![("clip", V::U(1))];
+    page
+}
+
+/// "View", a box 400 by 600 at the page's top left that clips both axes,
+/// holding `inner`: its clip is the whole surface.
+fn surface_view(inner: Item) -> Item {
+    use V::*;
+    boxed(
+        "View",
+        wrapper(vec![("overflowX", U(2)), ("overflowY", U(2))]),
+        vec![inner],
+    )
+}
+
+/// A layer that holds the whole surface cuts nothing and is not listed,
+/// whatever draws it. The surface is the page's frame, (0, 0) to
+/// (400, 600) in the root's space. Three layers hold it here. First the
+/// case a Nux page gives: its artboard's own `clip` flag. Then a Rive-made
+/// page's frame clip, with its origin at its centre and its frame drawn at
+/// its origin; and "View", a box at the surface's size. Each field shows,
+/// at (16, 100) on the CSS pages, with no clips.
+#[test]
+fn a_layer_that_holds_the_whole_surface_cuts_nothing_and_is_not_listed() {
+    for (name, scene, at) in [
+        (
+            "a Nux page's artboard clip",
+            Played::new(&[clipping_page(vec![field()])]),
+            Some((16.0, 100.0)),
+        ),
+        ("a Rive page's frame clip", rive_page(1.0), None),
+        (
+            "a box at the surface's size",
+            Played::new(&[page(vec![surface_view(field())])]),
+            Some((16.0, 100.0)),
+        ),
+    ] {
+        let (frame, clips) = scene.island(&scene.settle(), FIELD);
+        assert_eq!(
+            (frame.clip_count, frame.visible, frame.placeable),
+            (0, 1, 1),
+            "{name}"
+        );
+        assert!(clips.is_empty(), "{name}");
+        if let Some(at) = at {
+            assert_eq!(translation(&frame), at, "{name}");
+        }
+    }
+}
+
+/// The scroll viewport of `a_scroll_viewport_moves_and_clips_the_box` on a
+/// page that clips: the page holds the viewport, so the viewport's
+/// (0, 50) to (300, 250) is the one layer, as on a page that does not
+/// clip.
+#[test]
+fn a_scroll_on_a_clipping_page_keeps_only_the_scroll_s_layer() {
+    let mut page = scrolling_page(0.0, Vec::new(), flow_field());
+    page.own = vec![("clip", V::U(1))];
+    let scene = Played::new(&[page]);
+    let (frame, clips) = scene.island(&scene.settle(), FIELD);
+    assert_eq!(translation(&frame), (0.0, 150.0));
+    assert_clips(&clips, &[viewport_clip((0.0, 0.0))]);
+    assert_eq!((frame.visible, frame.placeable), (1, 1));
+}
+
+/// A clip smaller than the surface is kept, on a page that clips. "View",
+/// 300 by 100 at the page's corner and clipping both axes, holds the field
+/// at (16, 50): the view is the one layer, (0, 0) to (300, 100). The used
+/// CSS "Card", 200 by 60 at (50, 100) with radius 12, clips the field in
+/// it: its frame clip and its record's clip tie, and the card is the one
+/// layer, in its own space.
+#[test]
+fn a_clip_smaller_than_the_surface_is_kept() {
+    use V::*;
+    let mut view = vec![("position", U(1))];
+    view.extend(size(300.0, 100.0));
+    view.extend([("overflowX", U(2)), ("overflowY", U(2))]);
+    let field = field_box(at(16.0, 50.0, 200.0, 44.0), Vec::new());
+    let scene = Played::new(&[clipping_page(vec![boxed("View", view, vec![field])])]);
+    let (frame, clips) = scene.island(&scene.settle(), FIELD);
+    assert_clips(
+        &clips,
+        &[clip(IDENTITY, (0.0, 0.0, 300.0, 100.0), (1, 1), (0.0, 0.0))],
+    );
+    assert_eq!((frame.visible, frame.placeable), (1, 1));
+
+    let scene = Played::new(&[
+        clipping_page(vec![item(
+            "Used",
+            Kind::Used(1),
+            at(50.0, 100.0, 200.0, 60.0),
+            Vec::new(),
+        )]),
+        card(false, false),
+    ]);
+    let step = scene.settle();
+    let field = card_field(&scene);
+    assert_clips(
+        &scene.clips_of(&step, &field),
+        &[clip(
+            moved(50.0, 100.0),
+            (0.0, 0.0, 200.0, 60.0),
+            (1, 1),
+            (12.0, 12.0),
+        )],
+    );
+    let frame = scene.read(&step, &[field]).expect("the card's field")[0];
+    assert_eq!((frame.visible, frame.placeable), (1, 1));
+}
+
+/// A field wholly off the surface, at (16, 700) on a 400 by 600 page, is
+/// cut away and reads hidden, though the layer that cuts it holds the
+/// whole surface and is not listed: the page's own clip, or "View", the
+/// box at the surface's size.
+#[test]
+fn a_field_wholly_off_the_surface_still_reads_hidden() {
+    let below = || field_box(at(16.0, 700.0, 200.0, 44.0), Vec::new());
+    for (name, scene) in [
+        (
+            "the page's clip",
+            Played::new(&[clipping_page(vec![below()])]),
+        ),
+        (
+            "a box at the surface's size",
+            Played::new(&[page(vec![surface_view(below())])]),
+        ),
+    ] {
+        let (frame, clips) = scene.island(&scene.settle(), FIELD);
+        assert_eq!(translation(&frame), (16.0, 700.0), "{name}");
+        assert_eq!(
+            (frame.visible, frame.clip_count, frame.placeable),
+            (0, 0, 1),
+            "{name}"
+        );
+        assert!(clips.is_empty(), "{name}");
     }
 }
 

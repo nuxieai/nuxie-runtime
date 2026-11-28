@@ -326,24 +326,35 @@ pub(crate) fn clip_bounds(
     Some((element_world(element)? * space).map_bounding_box(clip.area()))
 }
 
-/// A zoom's clip as the lift draws it: the box, `clip`, as its own rounded
-/// outline in `element`'s box, and the matrix it draws under, the element's
-/// world times `space`, which takes the box to the element's own drawing
-/// space. None when the element has no world or that matrix can't be
-/// inverted: the lift then takes no clip. The island read takes the same
+/// A zoom's clip as the lift draws it: the matrix it draws under, the
+/// element's world times `space`, which takes the box to the element's own
+/// drawing space, and the box, `clip`, as a rectangle with its radii in
+/// `element`'s box. None when the element has no world or that matrix can't
+/// be inverted: the lift then takes no clip. The island read takes the same
 /// (page_player/island.rs).
-pub(crate) fn zoom_outline(
+pub(crate) fn zoom_shape(
     element: &CoreHandle,
     clip: FlightClip,
     space: Mat2D,
-) -> Option<(Mat2D, crate::source::math::raw_path::RawPath)> {
+) -> Option<(Mat2D, crate::source::math::aabb::Aabb, super::paint::Radii)> {
     let world = element_world(element)? * space;
     let mut inverse = Mat2D::default();
     if !world.invert(&mut inverse) {
         return None;
     }
+    Some((world, clip.area(), clip.radii))
+}
+
+/// A zoom's clip as the lift draws it (`zoom_shape`): the matrix it draws
+/// under and the box as its own rounded outline.
+pub(crate) fn zoom_outline(
+    element: &CoreHandle,
+    clip: FlightClip,
+    space: Mat2D,
+) -> Option<(Mat2D, crate::source::math::raw_path::RawPath)> {
+    let (world, rect, radii) = zoom_shape(element, clip, space)?;
     let mut outline = crate::source::math::raw_path::RawPath::default();
-    super::paint::add_rounded_rect(&mut outline, clip.area(), clip.radii);
+    super::paint::add_rounded_rect(&mut outline, rect, radii);
     Some((world, outline))
 }
 

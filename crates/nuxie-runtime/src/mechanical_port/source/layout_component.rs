@@ -3204,30 +3204,7 @@ impl LayoutComponent {
                 self.update_css_render_path();
                 return;
             }
-            let mut radii = [0.0; 4];
-            let ltr = self.actual_direction() != LayoutDirection::Rtl;
-            self.with_style(|style| {
-                if style.base.link_corner_radius() {
-                    radii.fill(style.base.corner_radius_tl());
-                } else {
-                    radii = if ltr {
-                        [
-                            style.base.corner_radius_tl(),
-                            style.base.corner_radius_tr(),
-                            style.base.corner_radius_br(),
-                            style.base.corner_radius_bl(),
-                        ]
-                    } else {
-                        [
-                            style.base.corner_radius_tr(),
-                            style.base.corner_radius_tl(),
-                            style.base.corner_radius_bl(),
-                            style.base.corner_radius_br(),
-                        ]
-                    };
-                }
-            });
-            let bounds = Aabb::new(0.0, 0.0, self.layout.width(), self.layout.height());
+            let (bounds, radii) = self.rive_box_clip_shape();
             let world = self.base.base.base.base.world_transform();
             let mut paths_owner = self.mutable_render_paths();
             let paths = &mut *paths_owner;
@@ -3258,6 +3235,42 @@ impl LayoutComponent {
                 }
             }
         }
+    }
+    /// A Rive-mode box's own path, which it also clips its children to: its
+    /// layout box and the style's corner radii, top left, top right, bottom
+    /// right and bottom left (each one number, for both axes), linked to the
+    /// top left's when the style links them, and swapped side to side under
+    /// right to left. `update_render_path` draws it with
+    /// `Path::add_rounded_rect`; a host laying a platform view under the clip
+    /// reads it (page_player/island.rs).
+    pub(crate) fn rive_box_clip_shape(&self) -> (Aabb, [f32; 4]) {
+        let mut radii = [0.0; 4];
+        let ltr = self.actual_direction() != LayoutDirection::Rtl;
+        self.with_style(|style| {
+            if style.base.link_corner_radius() {
+                radii.fill(style.base.corner_radius_tl());
+            } else {
+                radii = if ltr {
+                    [
+                        style.base.corner_radius_tl(),
+                        style.base.corner_radius_tr(),
+                        style.base.corner_radius_br(),
+                        style.base.corner_radius_bl(),
+                    ]
+                } else {
+                    [
+                        style.base.corner_radius_tr(),
+                        style.base.corner_radius_tl(),
+                        style.base.corner_radius_bl(),
+                        style.base.corner_radius_br(),
+                    ]
+                };
+            }
+        });
+        (
+            Aabb::new(0.0, 0.0, self.layout.width(), self.layout.height()),
+            radii,
+        )
     }
     /// A CSS box's geometry in its own space (docs/CSS_LAYOUT.md, 4): its
     /// border box with CSS radii (points from the style, percentages from

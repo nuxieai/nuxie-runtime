@@ -529,6 +529,16 @@ impl Path {
         }
     }
 
+    /// How `add_rounded_rect` draws a corner of `bounds` with the
+    /// `authored` radius: its size, held to half the shorter side, and
+    /// whether the corner turns inward, as a negative radius does. A host
+    /// laying a platform view under a Rive-mode box's clip reads it
+    /// (page_player/island.rs).
+    pub(crate) fn rounded_rect_radius(bounds: Aabb, authored: f32) -> (f32, bool) {
+        let max_radius = cpp_min(bounds.width(), bounds.height()) * 0.5;
+        (cpp_min(authored.abs(), max_radius), authored < 0.0)
+    }
+
     pub fn add_rounded_rect(raw_path: &mut RawPath, bounds: Aabb, radii: [f32; 4]) {
         let corners = [
             (
@@ -556,13 +566,12 @@ impl Path {
                 radii[3],
             ),
         ];
-        let max_radius = cpp_min(bounds.width(), bounds.height()) * 0.5;
         let mut start = Vec2D::default();
         for (index, (position, to_prev, to_next, authored_radius)) in
             corners.into_iter().enumerate()
         {
             if authored_radius != 0.0 {
-                let radius = cpp_min(authored_radius.abs(), max_radius);
+                let (radius, inward) = Self::rounded_rect_radius(bounds, authored_radius);
                 let ideal = Self::compute_ideal_control_point_distance(to_prev, to_next, radius);
                 let enter = Vec2D::scale_and_add(position, to_prev, radius);
                 if index == 0 {
@@ -574,7 +583,7 @@ impl Path {
                 let mut out = Vec2D::scale_and_add(position, to_prev, radius - ideal);
                 let mut incoming = Vec2D::scale_and_add(position, to_next, radius - ideal);
                 let exit = Vec2D::scale_and_add(position, to_next, radius);
-                if authored_radius < 0.0 {
+                if inward {
                     rotate_points(exit, enter, position, &mut out, &mut incoming);
                 }
                 raw_path.cubic_to_points(out, incoming, exit);

@@ -1,7 +1,7 @@
 //! Where a host places a platform view over a box: the box's frame and
-//! content box in the root artboard's space, whether it shows, how
-//! opaque it is, how it is scaled and what clips it, read from the
-//! settled scene.
+//! content box, the matrix that takes them to the root artboard's space,
+//! whether it shows, how opaque it is and the clips it draws under, read
+//! from the settled scene.
 //!
 //! A box under a copy that flies in place is read from the flight's pose:
 //! the copy's matrix and opacity, and the clips the flight draws the copy
@@ -12,7 +12,8 @@ use super::driver::{SceneObject, scene_object_handle};
 use crate::ArtboardInstance;
 use crate::css_layout::{
     group_opacity::{held_box_fade, held_out_of},
-    lift::{OpacityRoot, zoom_outline},
+    lift::{OpacityRoot, zoom_outline, zoom_shape},
+    paint::overflow_clip_contains,
 };
 use crate::mechanical_port::source::{
     artboard::Artboard,
@@ -23,49 +24,52 @@ use crate::mechanical_port::source::{
     math::{aabb::Aabb, mat2d::Mat2D, vec2d::Vec2D},
     semantic::{
         semantic_provider::{
-            IslandFlight, SemanticGeometryError, island_clip, island_clipped_away, node_has_area,
-            source_ancestors_are_visible,
+            IslandClips, IslandFlight, SemanticGeometryError, island_clip_walk, node_has_area,
+            source_ancestors_are_visible, to_root,
         },
         semantic_snapshot::Bounds,
     },
 };
 
-/// What clips a box, in the root artboard's space.
+/// One clip a box draws under: a rectangle in its own space, which
+/// `space` takes to the root artboard's. An axis that does not clip is
+/// unbounded, and its two edges carry no meaning. Radii are all zero
+/// unless both axes are bounded.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum IslandClip {
-    /// Nothing above it clips it.
-    None,
-    /// Every clip above it is an axis-aligned rectangle; this is where
-    /// they meet.
-    Rect(Bounds),
-    /// A clip above it is rotated, rounded or another shape.
-    NotRect,
+pub struct ClipLayer {
+    pub space: Mat2D,
+    pub rect: Bounds,
+    pub bounded: (bool, bool),
+    /// Top left, top right, bottom right, bottom left; x and y radii each.
+    pub radii: [Vec2D; 4],
 }
 
 /// One box, as a host places a platform view over it.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct IslandFrame {
     /// Maps the box's own layout space into the root artboard's,
     /// nested placement, scroll offsets and the root's own transform
-    /// included, and a flight's pose while the box flies in place.
+    /// included, and a flight's pose while the box flies in place. Turns,
+    /// skews and mirrors are kept: a host places the view under all of it.
     pub world: Mat2D,
     /// The border box, in the box's own layout space.
     pub frame: Bounds,
     /// The frame less its border widths and padding.
     pub content: Bounds,
     /// Whether it shows: authored visibility and every ancestor's,
-    /// an opacity above zero, an area, and not clipped away.
+    /// an opacity above zero, an area, and not clipped away. False hides
+    /// the view whatever `placeable` and `clips` are.
     pub visible: bool,
     /// Its render opacity times every fade held out of it: its own, the
     /// boxes' above it, and each hosting artboard's (`held_out_of`). While
     /// it flies in place, the flight's opacity times the fades held from
     /// it up to the copy instead.
     pub opacity: f32,
-    /// The x and y scale of `world`.
-    pub scale: (f32, f32),
-    pub clip: IslandClip,
-    /// False when `world` rotates, skews or mirrors, or the clip is not a
-    /// rectangle: a platform view cannot be laid over it.
+    /// The clips the box draws under, outermost first, each in its own
+    /// space, as many as there are. Empty when nothing clips it, or when
+    /// `placeable` is false.
+    pub clips: Vec<ClipLayer>,
+    /// False only when a clip above the box is no rounded rectangle.
     pub placeable: bool,
 }
 
@@ -91,8 +95,19 @@ pub fn island_frame(
     frame_of(&handle)
 }
 
-/// The island frame of `handle`, as `island_frame` reads it.
-fn frame_of(handle: &CoreHandle) -> Result<IslandFrame, IslandReadError> {
+/// What the read of `handle` starts from: its world at rest, its frame and
+/// content box, its render opacity, and the flight it is or sits under.
+struct Placed {
+    rest: Mat2D,
+    frame: Aabb,
+    content: Aabb,
+    render_opacity: f32,
+    /// None at rest. Some(None) when a copy above it is marked to fly but
+    /// its lift can't be read or solved.
+    flight: Option<Option<Flight>>,
+}
+
+fn placed(handle: &CoreHandle) -> Result<Placed, IslandReadError> {
     let Some((world, frame, content, on)) = handle.with_downcast::<LayoutComponent, _>(|layout| {
         (
             layout.shape_world_transform(),
@@ -113,25 +128,41 @@ fn frame_of(handle: &CoreHandle) -> Result<IslandFrame, IslandReadError> {
         .flatten()
         .ok_or(IslandReadError::NotABox)?;
     let rest = to_root(&on, world).ok_or(IslandReadError::NotFound)?;
-    let flight = match lifted_above(handle) {
+    let flight = lifted_above(handle).map(|(lifted, held)| read_flight(&lifted, held));
+    Ok(Placed {
+        rest,
+        frame,
+        content,
+        render_opacity,
+        flight,
+    })
+}
+
+/// The island frame of `handle`, as `island_frame` reads it.
+fn frame_of(handle: &CoreHandle) -> Result<IslandFrame, IslandReadError> {
+    let Placed {
+        rest,
+        frame,
+        content,
+        render_opacity,
+        flight,
+    } = placed(handle)?;
+    let flight = match flight {
         None => None,
-        Some((lifted, held)) => match read_flight(&lifted, held) {
-            Some(flight) => Some(flight),
-            // A copy marked to fly whose lift can't be read or solved
-            // draws nothing a platform view can be laid over.
-            None => {
-                return Ok(IslandFrame {
-                    world: rest,
-                    frame: bounds(frame),
-                    content: bounds(content),
-                    visible: false,
-                    opacity: 0.0,
-                    scale: scale_of(rest),
-                    clip: IslandClip::NotRect,
-                    placeable: false,
-                });
-            }
-        },
+        Some(Some(flight)) => Some(flight),
+        // A copy marked to fly whose lift can't be read or solved draws
+        // nothing a platform view can be laid over.
+        Some(None) => {
+            return Ok(IslandFrame {
+                world: rest,
+                frame: bounds(frame),
+                content: bounds(content),
+                visible: false,
+                opacity: 0.0,
+                clips: Vec::new(),
+                placeable: true,
+            });
+        }
     };
     // Read from the island box itself, never from inside it.
     let (world, opacity) = match &flight {
@@ -139,26 +170,278 @@ fn frame_of(handle: &CoreHandle) -> Result<IslandFrame, IslandReadError> {
         Some(flight) => (flight.drawn.pose * rest, render_opacity * flight.opacity),
     };
     let drawn = flight.as_ref().map(|flight| &flight.drawn);
-    let clip = island_clip(handle, drawn);
+    // One walk reads both what `visible` needs and what `placeable` and the
+    // clips need.
+    let walk = island_clip_walk(handle, drawn);
+    let (clips, placeable) = match walk.clips {
+        IslandClips::Layers(walked) => (merge(walked), true),
+        // The walk could not finish: the box is clipped away, and so not
+        // visible, below.
+        IslandClips::Incomplete => (Vec::new(), true),
+        IslandClips::NotRounded => (Vec::new(), false),
+    };
     let visible = source_ancestors_are_visible(handle, drawn.map(|drawn| &drawn.copy))
         && flight
             .as_ref()
             .is_none_or(|flight| flight.sorted && draws_through(&flight.drawn.upper))
-        && !island_clipped_away(handle, drawn).map_err(IslandReadError::Geometry)?
+        && !walk.clipped_away.map_err(IslandReadError::Geometry)?
         && node_has_area(handle)
         && opacity > 0.0;
-    let [a, b, c, d, _, _] = *world.values();
-    let placeable = b == 0.0 && c == 0.0 && a >= 0.0 && d >= 0.0 && clip != IslandClip::NotRect;
     Ok(IslandFrame {
         world,
         frame: bounds(frame),
         content: bounds(content),
         visible,
         opacity,
-        scale: scale_of(world),
-        clip,
+        clips,
         placeable,
     })
+}
+
+/// Test support: the clips `object` draws under, as the draw draws them, in
+/// the root's space, innermost first: what each of its island frame's
+/// layers must outline. Empty under a copy marked to fly whose lift can't
+/// be read.
+#[cfg(feature = "test-support")]
+pub fn island_drawn_clips(
+    artboard: &ArtboardInstance,
+    object: &SceneObject,
+) -> Result<Vec<crate::source::semantic::semantic_provider::DrawnClip>, IslandReadError> {
+    let handle = scene_object_handle(artboard, object).map_err(|_| IslandReadError::NotFound)?;
+    Ok(match placed(&handle)?.flight {
+        None => crate::source::semantic::semantic_provider::island_drawn_clips(&handle, None),
+        Some(Some(flight)) => crate::source::semantic::semantic_provider::island_drawn_clips(
+            &handle,
+            Some(&flight.drawn),
+        ),
+        Some(None) => Vec::new(),
+    })
+}
+
+/// How far apart, in points, two layers' edges and radii may be and still
+/// be the same clip, and how far a mapped edge may drift for two spaces to
+/// count as the same orientation.
+const TIE: f32 = 0.01;
+
+/// The clips a box draws under, from `walked` (outermost first, one layer
+/// per clip), with every layer dropped or met that changes nothing drawn.
+/// Every clip is convex, so a layer that holds another adds nothing. For
+/// each newcomer, walking from the root inward:
+/// 1. a tie with a kept layer, within `TIE`, drops the newcomer, so the
+///    outer of two equal clips is kept;
+/// 2. a newcomer that holds a kept layer is dropped;
+/// 3. each kept layer that holds the newcomer is dropped, and the newcomer
+///    goes on;
+/// 4. a newcomer with zero radii meets a kept layer with zero radii in the
+///    same orientation, written in the kept layer's space;
+/// 5. otherwise it is a new layer. There is no limit on how many.
+fn merge(walked: Vec<ClipLayer>) -> Vec<ClipLayer> {
+    let mut kept: Vec<ClipLayer> = Vec::new();
+    for layer in walked {
+        if kept
+            .iter()
+            .any(|outer| ties(outer, &layer) || holds(&layer, outer))
+        {
+            continue;
+        }
+        kept.retain(|outer| !holds(outer, &layer));
+        if is_square(&layer)
+            && let Some(outer) = kept.iter_mut().find(|outer| {
+                is_square(outer)
+                    && between(outer, &layer).is_some_and(|m| aligned(m, outer, &layer))
+            })
+        {
+            *outer = meet(outer, &layer);
+            continue;
+        }
+        kept.push(layer);
+    }
+    kept
+}
+
+/// The matrix that takes `inner`'s space to `outer`'s, `S(outer)⁻¹ ·
+/// S(inner)`; None when `outer`'s can't be inverted.
+fn between(outer: &ClipLayer, inner: &ClipLayer) -> Option<Mat2D> {
+    let mut inverse = Mat2D::default();
+    outer
+        .space
+        .invert(&mut inverse)
+        .then(|| inverse * inner.space)
+}
+
+/// The largest absolute coordinate of `layer`'s bounded edges.
+fn reach(layer: &ClipLayer) -> f32 {
+    let Bounds {
+        min_x,
+        min_y,
+        max_x,
+        max_y,
+    } = layer.rect;
+    let x = if layer.bounded.0 {
+        min_x.abs().max(max_x.abs())
+    } else {
+        0.0
+    };
+    let y = if layer.bounded.1 {
+        min_y.abs().max(max_y.abs())
+    } else {
+        0.0
+    };
+    x.max(y)
+}
+
+/// Whether `m`, from `b`'s space to `a`'s, keeps their axes: a and d above
+/// 0, and b and c moving no bounded edge of either by `TIE` or more. An
+/// axis either leaves unbounded reaches without end, so across it the
+/// cross term must be exactly 0: b when an x axis is unbounded, c when a y
+/// axis is.
+fn aligned(m: Mat2D, a: &ClipLayer, b: &ClipLayer) -> bool {
+    let [ma, mb, mc, md, _, _] = *m.values();
+    let reach = reach(a).max(reach(b));
+    let keeps = |cross: f32, unbounded: bool| {
+        if unbounded {
+            cross == 0.0
+        } else {
+            cross.abs() * reach < TIE
+        }
+    };
+    ma > 0.0
+        && md > 0.0
+        && keeps(mb, !(a.bounded.0 && b.bounded.0))
+        && keeps(mc, !(a.bounded.1 && b.bounded.1))
+}
+
+/// `b`'s interval on each axis in `a`'s space, through `m` taken as aligned.
+fn intervals(m: Mat2D, b: &ClipLayer) -> ((f32, f32), (f32, f32)) {
+    let [ma, _, _, md, tx, ty] = *m.values();
+    (
+        (ma * b.rect.min_x + tx, ma * b.rect.max_x + tx),
+        (md * b.rect.min_y + ty, md * b.rect.max_y + ty),
+    )
+}
+
+fn has_radii(layer: &ClipLayer) -> bool {
+    layer
+        .radii
+        .iter()
+        .any(|radius| radius.x != 0.0 || radius.y != 0.0)
+}
+
+fn is_square(layer: &ClipLayer) -> bool {
+    !has_radii(layer)
+}
+
+fn aabb(rect: Bounds) -> Aabb {
+    Aabb::new(rect.min_x, rect.min_y, rect.max_x, rect.max_y)
+}
+
+/// Whether `point`, in `a`'s space, lies inside `a`, as its clip is drawn.
+fn inside(a: &ClipLayer, point: Vec2D) -> bool {
+    overflow_clip_contains(point, aabb(a.rect), a.radii, a.bounded)
+}
+
+/// Whether `a` holds `b`: `b`'s region lies inside `a`'s. In the same
+/// orientation, axis by axis (`a` unbounded on it, or `b` bounded and
+/// inside), and `b`'s corners inside `a`'s rounded ones; across
+/// orientations only a `b` bounded on both axes, by its four corners.
+fn holds(a: &ClipLayer, b: &ClipLayer) -> bool {
+    let Some(m) = between(a, b) else {
+        return false;
+    };
+    let corners = || {
+        let Bounds {
+            min_x,
+            min_y,
+            max_x,
+            max_y,
+        } = b.rect;
+        [
+            Vec2D::new(min_x, min_y),
+            Vec2D::new(max_x, min_y),
+            Vec2D::new(max_x, max_y),
+            Vec2D::new(min_x, max_y),
+        ]
+        .map(|corner| m * corner)
+    };
+    if aligned(m, a, b) {
+        let (x, y) = intervals(m, b);
+        let axis =
+            |bounded_a: bool, bounded_b: bool, (low, high): (f32, f32), min: f32, max: f32| {
+                !bounded_a || (bounded_b && low >= min && high <= max)
+            };
+        axis(a.bounded.0, b.bounded.0, x, a.rect.min_x, a.rect.max_x)
+            && axis(a.bounded.1, b.bounded.1, y, a.rect.min_y, a.rect.max_y)
+            && (!has_radii(a) || corners().into_iter().all(|corner| inside(a, corner)))
+    } else {
+        b.bounded == (true, true) && corners().into_iter().all(|corner| inside(a, corner))
+    }
+}
+
+/// Whether `a` and `b` are the same clip: the same orientation, the same
+/// bounded axes, and each bounded edge and each radius within `TIE`.
+fn ties(a: &ClipLayer, b: &ClipLayer) -> bool {
+    let Some(m) = between(a, b) else {
+        return false;
+    };
+    if !aligned(m, a, b) || a.bounded != b.bounded {
+        return false;
+    }
+    let near = |p: f32, q: f32| (p - q).abs() < TIE;
+    let (x, y) = intervals(m, b);
+    let [ma, _, _, md, _, _] = *m.values();
+    (!a.bounded.0 || (near(x.0, a.rect.min_x) && near(x.1, a.rect.max_x)))
+        && (!a.bounded.1 || (near(y.0, a.rect.min_y) && near(y.1, a.rect.max_y)))
+        && a.radii
+            .iter()
+            .zip(&b.radii)
+            .all(|(p, q)| near(p.x, ma * q.x) && near(p.y, md * q.y))
+}
+
+/// Where `outer` and `inner`, both with zero radii and in the same
+/// orientation, meet, written in `outer`'s space: on each axis a bounded
+/// interval meets an unbounded one as itself, and two bounded meet as
+/// rectangles do; an empty interval at the nearer edge when they share
+/// nothing.
+fn meet(outer: &ClipLayer, inner: &ClipLayer) -> ClipLayer {
+    let m = between(outer, inner).expect("an aligned pair");
+    let (x, y) = intervals(m, inner);
+    let axis = |bounded_a: bool, bounded_b: bool, a: (f32, f32), b: (f32, f32)| match (
+        bounded_a, bounded_b,
+    ) {
+        (true, true) => {
+            let low = a.0.max(b.0);
+            (low, a.1.min(b.1).max(low))
+        }
+        (true, false) => a,
+        (false, true) => b,
+        (false, false) => (0.0, 0.0),
+    };
+    let (min_x, max_x) = axis(
+        outer.bounded.0,
+        inner.bounded.0,
+        (outer.rect.min_x, outer.rect.max_x),
+        x,
+    );
+    let (min_y, max_y) = axis(
+        outer.bounded.1,
+        inner.bounded.1,
+        (outer.rect.min_y, outer.rect.max_y),
+        y,
+    );
+    ClipLayer {
+        space: outer.space,
+        rect: Bounds {
+            min_x,
+            min_y,
+            max_x,
+            max_y,
+        },
+        bounded: (
+            outer.bounded.0 || inner.bounded.0,
+            outer.bounded.1 || inner.bounded.1,
+        ),
+        radii: [Vec2D::default(); 4],
+    }
 }
 
 fn bounds(aabb: Aabb) -> Bounds {
@@ -212,30 +495,6 @@ fn draws_through(board: &CoreHandle) -> bool {
         };
         current = next;
     }
-}
-
-/// The x and y scale of `world`.
-fn scale_of(world: Mat2D) -> (f32, f32) {
-    let [a, b, c, d, _, _] = *world.values();
-    if b == 0.0 && c == 0.0 {
-        (a, d)
-    } else {
-        (a.hypot(b), c.hypot(d))
-    }
-}
-
-/// `world`, in `board`'s drawing space, in the root artboard's space.
-fn to_root(board: &CoreHandle, world: Mat2D) -> Option<Mat2D> {
-    board.with_downcast_mut::<Artboard, _>(|board| {
-        if let Some(root) = board.semantic_root_matrix() {
-            return root * world;
-        }
-        // A host callback maps the root: only points can be read.
-        let origin = board.semantic_root_transform(world * Vec2D::new(0.0, 0.0));
-        let x = board.semantic_root_transform(world * Vec2D::new(1.0, 0.0)) - origin;
-        let y = board.semantic_root_transform(world * Vec2D::new(0.0, 1.0)) - origin;
-        Mat2D::new(x.x, x.y, y.x, y.y, origin.x, origin.y)
-    })
 }
 
 /// A copy flying in place that a box is or sits under, as its lift draws
@@ -322,14 +581,23 @@ fn read_flight(lifted: &CoreHandle, held: f32) -> Option<Flight> {
         return None;
     }
     // The zoom's outline under the matrix `lift::apply_clip` draws it
-    // under, in the copy's Screen's drawing space, then under the lift.
-    let zoom = state
-        .clip
-        .and_then(|clip| zoom_outline(lifted, clip, state.clip_space))
-        .map(|(world, outline)| {
-            let space = drawn * world;
-            outline.morph(|point| space * point)
-        });
+    // under, in the copy's Screen's drawing space, then under the lift, and
+    // the rectangle and radii it is drawn from (`zoom_shape`). That matrix
+    // already holds the lift's `clip_space`.
+    let zoom = state.clip.and_then(|clip| {
+        let (world, outline) = zoom_outline(lifted, clip, state.clip_space)?;
+        let (_, rect, radii) = zoom_shape(lifted, clip, state.clip_space)?;
+        let space = drawn * world;
+        Some((
+            outline.morph(|point| space * point),
+            ClipLayer {
+                space,
+                rect: bounds(rect),
+                bounded: (true, true),
+                radii,
+            },
+        ))
+    });
     Some(Flight {
         drawn: IslandFlight {
             copy: lifted.clone(),
@@ -563,13 +831,91 @@ mod tests {
         Mat2D::from_translation(Vec2D::new(x, y))
     }
 
-    fn rect(min_x: f32, min_y: f32, max_x: f32, max_y: f32) -> IslandClip {
-        IslandClip::Rect(Bounds {
-            min_x,
-            min_y,
-            max_x,
-            max_y,
-        })
+    /// A layer bounded on both axes under `space`, with `radius` at each
+    /// corner on both axes.
+    fn layer(
+        space: Mat2D,
+        (min_x, min_y, max_x, max_y): (f32, f32, f32, f32),
+        radius: f32,
+    ) -> ClipLayer {
+        ClipLayer {
+            space,
+            rect: Bounds {
+                min_x,
+                min_y,
+                max_x,
+                max_y,
+            },
+            bounded: (true, true),
+            radii: [Vec2D::new(radius, radius); 4],
+        }
+    }
+
+    /// Two strips unbounded on x, y 0 to 1, one upright and one turned by
+    /// 0.005 radians and moved up 5: they cross near x 1000, so meeting
+    /// them in the upright one's space, where the turned one is y -5 to -4,
+    /// would leave nothing. Both are kept.
+    #[test]
+    fn crossing_strips_unbounded_on_one_axis_are_not_met() {
+        let strip = |space| ClipLayer {
+            space,
+            rect: Bounds {
+                min_x: 0.0,
+                min_y: 0.0,
+                max_x: 0.0,
+                max_y: 1.0,
+            },
+            bounded: (false, true),
+            radii: [Vec2D::default(); 4],
+        };
+        let upright = strip(Mat2D::identity());
+        let turned = strip(translate(0.0, -5.0) * Mat2D::from_rotation(0.005));
+        assert_eq!(merge(vec![upright, turned]), vec![upright, turned]);
+    }
+
+    /// The page's own clip, (0, 0) to (300, 400) in the root's space.
+    fn page() -> ClipLayer {
+        layer(
+            Mat2D::identity(),
+            (PAGE.min_x, PAGE.min_y, PAGE.max_x, PAGE.max_y),
+            0.0,
+        )
+    }
+
+    /// Copy's box, 200 by 60, at its top left `at` in the root's space.
+    fn copy_box(at: (f32, f32), radius: f32) -> ClipLayer {
+        layer(translate(at.0, at.1), (0.0, 0.0, 200.0, 60.0), radius)
+    }
+
+    /// `frame`'s layers are `expected`, each number within 1e-4.
+    fn assert_clips(frame: &IslandFrame, expected: &[ClipLayer]) {
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-4;
+        let same = |a: &ClipLayer, b: &ClipLayer| {
+            a.bounded == b.bounded
+                && a.space
+                    .values()
+                    .iter()
+                    .zip(b.space.values())
+                    .all(|(p, q)| near(*p, *q))
+                && [
+                    (a.rect.min_x, b.rect.min_x),
+                    (a.rect.min_y, b.rect.min_y),
+                    (a.rect.max_x, b.rect.max_x),
+                    (a.rect.max_y, b.rect.max_y),
+                ]
+                .iter()
+                .all(|(p, q)| near(*p, *q))
+                && a.radii
+                    .iter()
+                    .zip(&b.radii)
+                    .all(|(p, q)| near(p.x, q.x) && near(p.y, q.y))
+        };
+        assert!(
+            frame.clips.len() == expected.len()
+                && frame.clips.iter().zip(expected).all(|(a, b)| same(a, b)),
+            "clips {:?}, expected {expected:?}",
+            frame.clips
+        );
     }
 
     fn zoom(radius: f32) -> FlightClip {
@@ -592,21 +938,25 @@ mod tests {
     }
 
     /// Field rests at (20, 300), cut away by the Frame's (0, 0) to
-    /// (50, 50) at the Frame's 0.8. Flown up by 200 at 0.5 it draws at
-    /// (20, 100) under the page's clip alone; Beside does not move; and once
-    /// the flight lands, Field reads at rest again.
+    /// (50, 50) at the Frame's 0.8: the page holds the Frame, so the Frame
+    /// is the one layer. Flown up by 200 at 0.5 it draws at (20, 100) under
+    /// the page's clip alone; Beside does not move; and once the flight
+    /// lands, Field reads at rest again.
     #[test]
     fn a_box_under_a_copy_flying_in_place_reads_the_flights_pose() {
         let mut scene = Scene::framed();
         let at_rest = scene.read("Field");
         assert_world(&at_rest, [1.0, 0.0, 0.0, 1.0, 20.0, 300.0]);
-        assert_eq!(at_rest.clip, rect(0.0, 0.0, 50.0, 50.0));
+        assert_clips(
+            &at_rest,
+            &[layer(Mat2D::identity(), (0.0, 0.0, 50.0, 50.0), 0.0)],
+        );
         assert!(!at_rest.visible);
         assert_eq!(at_rest.opacity, 0.8);
         assert!(at_rest.placeable);
         let beside = scene.read("Beside");
         assert_world(&beside, [1.0, 0.0, 0.0, 1.0, 20.0, 160.0]);
-        assert_eq!(beside.clip, IslandClip::Rect(PAGE));
+        assert_clips(&beside, &[page()]);
         assert!(beside.visible);
         assert_eq!(beside.opacity, 1.0);
         assert!(beside.placeable);
@@ -615,12 +965,11 @@ mod tests {
         scene.pose(translate(0.0, -200.0), 0.5, None);
         let flying = scene.read("Field");
         assert_world(&flying, [1.0, 0.0, 0.0, 1.0, 20.0, 100.0]);
-        assert_eq!(flying.scale, (1.0, 1.0));
         // 0.5, not 0.5 * 0.8: the Frame sits above the copy, and a copy
         // flying in place renders without its ancestors' opacity, which the
         // flight's own opacity stands in for.
         assert_eq!(flying.opacity, 0.5);
-        assert_eq!(flying.clip, IslandClip::Rect(PAGE));
+        assert_clips(&flying, &[page()]);
         assert!(flying.visible);
         assert!(flying.placeable);
         assert_eq!(scene.read("Beside"), beside);
@@ -629,10 +978,10 @@ mod tests {
         assert_eq!(scene.read("Field"), at_rest);
     }
 
-    /// Turned by 10 degrees the field can't take a platform view, though
-    /// it still shows: its corners span about x -39 to 66 and y 99 to 156.
+    /// Turned by 10 degrees the field is placed with its turn: (20, 300)
+    /// turned, then up by 200. The page is its one clip.
     #[test]
-    fn a_box_in_a_rotated_flight_is_not_placeable() {
+    fn a_box_in_a_turned_flight_is_placed_with_its_turn() {
         let mut scene = Scene::framed();
         scene.take_off();
         scene.pose(
@@ -641,29 +990,160 @@ mod tests {
             None,
         );
         let frame = scene.read("Field");
-        assert!(!frame.placeable);
+        assert_world(
+            &frame,
+            [
+                0.9848078, 0.1736482, -0.1736482, 0.9848078, -32.3983, 98.9153,
+            ],
+        );
+        assert!(frame.placeable);
         assert!(frame.visible);
-        assert_eq!(frame.clip, IslandClip::Rect(PAGE));
+        assert_clips(&frame, &[page()]);
     }
 
     /// The zoom's 200 by 60 box in Copy's box, which rests at (0, 280),
-    /// draws at (0, 80) to (200, 140) under the pose; the Frame's 50 by 50
-    /// clip, above the copy, does not apply. Rounded, it is not a
-    /// rectangle.
+    /// draws at (0, 80) to (200, 140) under the pose, in its own space; the
+    /// Frame's 50 by 50 clip, above the copy, does not apply. The page holds
+    /// it and is dropped, square or rounded.
     #[test]
     fn a_box_in_a_flight_with_a_zoom_clip_is_cut_to_it() {
         let mut scene = Scene::framed();
         scene.take_off();
         scene.pose(translate(0.0, -200.0), 0.5, Some(zoom(0.0)));
         let frame = scene.read("Field");
-        assert_eq!(frame.clip, rect(0.0, 80.0, 200.0, 140.0));
+        assert_clips(&frame, &[copy_box((0.0, 80.0), 0.0)]);
         assert!(frame.visible);
         assert!(frame.placeable);
 
         scene.pose(translate(0.0, -200.0), 0.5, Some(zoom(8.0)));
         let frame = scene.read("Field");
-        assert_eq!(frame.clip, IslandClip::NotRect);
-        assert!(!frame.placeable);
+        assert_clips(&frame, &[copy_box((0.0, 80.0), 8.0)]);
+        assert!(frame.placeable);
+    }
+
+    /// Copy clips its own box with radius 8, and the zoom is that same box:
+    /// the page holds both and is dropped, and of the two equal clips the
+    /// zoom, the outer, is kept.
+    #[test]
+    fn a_zoom_the_same_as_the_copy_s_own_clip_is_kept_once() {
+        let mut scene = Scene::new(vec![Item::Block(Block {
+            overflow: Overflow::Hidden,
+            radius: Some(8.0),
+            ..block(
+                "Copy",
+                (0.0, 280.0),
+                (200.0, 60.0),
+                vec![Item::Block(block(
+                    "Field",
+                    (20.0, 20.0),
+                    (100.0, 40.0),
+                    Vec::new(),
+                ))],
+            )
+        })]);
+        scene.take_off();
+        scene.pose(translate(0.0, -200.0), 1.0, Some(zoom(8.0)));
+        let frame = scene.read("Field");
+        assert_clips(&frame, &[copy_box((0.0, 80.0), 8.0)]);
+        assert!(frame.placeable);
+    }
+
+    /// Each layer, drawn as a rounded rectangle under its space, outlines
+    /// the path the draw clips with: the zoom, square and rounded, and the
+    /// copy's own rounded clip under a pose.
+    #[test]
+    fn a_zoom_layer_outlines_the_path_the_draw_clips_with() {
+        let outline = |layer: &ClipLayer| {
+            let mut path = crate::source::math::raw_path::RawPath::default();
+            crate::css_layout::paint::add_rounded_rect(
+                &mut path,
+                Aabb::new(
+                    layer.rect.min_x,
+                    layer.rect.min_y,
+                    layer.rect.max_x,
+                    layer.rect.max_y,
+                ),
+                layer.radii,
+            );
+            path.points()
+                .iter()
+                .map(|point| layer.space * *point)
+                .collect::<Vec<_>>()
+        };
+        let drawn = |scene: &Scene| {
+            crate::source::semantic::semantic_provider::island_drawn_clips(
+                &node(&scene.screen, "Field"),
+                read_flight(&scene.copy, 1.0)
+                    .as_ref()
+                    .map(|flight| &flight.drawn),
+            )
+        };
+        let check = |scene: &Scene, which: usize, layer: &ClipLayer| {
+            let drawn = drawn(scene);
+            let points = drawn[which].points();
+            let expected = outline(layer);
+            assert!(
+                points.len() == expected.len()
+                    && points
+                        .iter()
+                        .zip(&expected)
+                        .all(|(p, q)| (p.x - q.x).abs() < 1e-4 && (p.y - q.y).abs() < 1e-4),
+                "drawn {points:?}, layer {expected:?}"
+            );
+        };
+        let mut scene = Scene::framed();
+        scene.take_off();
+        for radius in [0.0, 8.0] {
+            scene.pose(translate(0.0, -200.0), 0.5, Some(zoom(radius)));
+            let frame = scene.read("Field");
+            // The walk yields the zoom first: nothing clips inside the copy.
+            check(&scene, 0, &frame.clips[0]);
+        }
+
+        let mut scene = Scene::new(vec![Item::Block(Block {
+            overflow: Overflow::Hidden,
+            radius: Some(8.0),
+            ..block(
+                "Copy",
+                (0.0, 280.0),
+                (200.0, 60.0),
+                vec![Item::Block(block(
+                    "Field",
+                    (20.0, 20.0),
+                    (100.0, 40.0),
+                    Vec::new(),
+                ))],
+            )
+        })]);
+        scene.take_off();
+        scene.pose(
+            translate(0.0, -200.0) * Mat2D::from_rotation(10f32.to_radians()),
+            1.0,
+            None,
+        );
+        let frame = scene.read("Field");
+        // The copy's own clip, turned with the pose, is the walk's first;
+        // the page does not hold it, so both are kept, the page outermost.
+        assert_eq!(frame.clips.len(), 2);
+        check(&scene, 0, &frame.clips[1]);
+    }
+
+    /// Copy is marked to fly, its opacity root set, but its Screen has no
+    /// lift for it, so the read can't find the flight. Nothing a platform
+    /// view can be laid over is drawn: the field is hidden, read at rest,
+    /// with no clips, and still placeable, since no clip is of another
+    /// shape.
+    #[test]
+    fn a_box_under_a_copy_whose_lift_cant_be_read_is_hidden_and_placeable() {
+        let scene = Scene::bare(Overflow::Visible, 20.0);
+        set_opacity_root(&scene.copy, OpacityRoot::Own);
+        scene.page.advance_default(0.0);
+        let frame = scene.read("Field");
+        assert_world(&frame, [1.0, 0.0, 0.0, 1.0, 20.0, 300.0]);
+        assert!(!frame.visible);
+        assert_eq!(frame.opacity, 0.0);
+        assert!(frame.placeable);
+        assert_clips(&frame, &[]);
     }
 
     /// A field flying in from below the page's bottom edge reads the
@@ -674,7 +1154,7 @@ mod tests {
         let mut scene = Scene::bare(Overflow::Visible, 20.0);
         let check = |frame: IslandFrame, y: f32, visible: bool| {
             assert_world(&frame, [1.0, 0.0, 0.0, 1.0, 20.0, y]);
-            assert_eq!(frame.clip, IslandClip::Rect(PAGE));
+            assert_clips(&frame, &[page()]);
             assert_eq!(frame.visible, visible, "visible at y {y}");
             assert_eq!(frame.opacity, 1.0);
             assert!(frame.placeable);
@@ -691,16 +1171,17 @@ mod tests {
 
     /// Copy clips at its box, (0, 280) to (200, 340) at rest; Field at
     /// (150, 20) in it sticks out past its right edge. Flown up by 200, the
-    /// copy's clip goes with it: (0, 80) to (200, 140).
+    /// copy's clip goes with it: (0, 80) to (200, 140). The page holds it
+    /// both times and is dropped.
     #[test]
     fn a_box_in_a_flight_is_cut_by_the_clips_inside_the_copy() {
         let mut scene = Scene::bare(Overflow::Hidden, 150.0);
-        assert_eq!(scene.read("Field").clip, rect(0.0, 280.0, 200.0, 340.0));
+        assert_clips(&scene.read("Field"), &[copy_box((0.0, 280.0), 0.0)]);
         scene.take_off();
         scene.pose(translate(0.0, -200.0), 1.0, None);
         let frame = scene.read("Field");
         assert_world(&frame, [1.0, 0.0, 0.0, 1.0, 150.0, 100.0]);
-        assert_eq!(frame.clip, rect(0.0, 80.0, 200.0, 140.0));
+        assert_clips(&frame, &[copy_box((0.0, 80.0), 0.0)]);
         assert!(frame.visible);
         assert!(frame.placeable);
     }
@@ -720,7 +1201,7 @@ mod tests {
         );
         let check = |frame: IslandFrame, y: f32, visible: bool| {
             assert_world(&frame, [1.0, 0.0, 0.0, 1.0, 20.0, y]);
-            assert_eq!(frame.clip, IslandClip::Rect(PAGE));
+            assert_clips(&frame, &[page()]);
             assert_eq!(frame.visible, visible, "visible at y {y}");
             assert!(frame.placeable);
         };
@@ -746,15 +1227,16 @@ mod tests {
         let frame = scene.read("Field");
         assert_eq!(frame.opacity, 0.5);
         assert!(frame.visible);
-        assert_eq!(frame.clip, rect(0.0, 80.0, 200.0, 140.0));
+        assert_clips(&frame, &[copy_box((0.0, 80.0), 0.0)]);
         assert!(frame.placeable);
     }
 
     /// The clips a flight draws a box under cut it together. Flown left by
     /// 210, Copy's clip spans x -210 to -10 and the page's 0 to 300: each
-    /// meets Field, at x -60 to 40, and the two share nothing. A rounded
-    /// zoom over a field flown to (20, 600), below the page, cuts it away
-    /// too.
+    /// meets Field, at x -60 to 40, and the two share nothing, so they meet
+    /// in the page's space as an empty rectangle. A rounded zoom over a
+    /// field flown to (20, 600), below the page, cuts it away too: neither
+    /// holds the other, and a rounded layer meets nothing, so both stay.
     #[test]
     fn a_box_cut_away_by_the_draws_clips_together_is_hidden() {
         let mut scene = Scene::bare(Overflow::Hidden, 150.0);
@@ -762,15 +1244,18 @@ mod tests {
         scene.pose(translate(-210.0, 0.0), 1.0, None);
         let frame = scene.read("Field");
         assert!(!frame.visible);
-        assert!(matches!(frame.clip, IslandClip::Rect(_)));
+        assert_clips(
+            &frame,
+            &[layer(Mat2D::identity(), (0.0, 280.0, 0.0, 340.0), 0.0)],
+        );
 
         let mut scene = Scene::framed();
         scene.take_off();
         scene.pose(translate(0.0, 300.0), 0.5, Some(zoom(8.0)));
         let frame = scene.read("Field");
         assert!(!frame.visible);
-        assert_eq!(frame.clip, IslandClip::NotRect);
-        assert!(!frame.placeable);
+        assert_clips(&frame, &[page(), copy_box((0.0, 580.0), 8.0)]);
+        assert!(frame.placeable);
     }
 
     /// While its Screen fades, a box marked to draw above every row draws
@@ -798,13 +1283,13 @@ mod tests {
             .expect("the Screen's marks")
             .apply(1.0);
         scene.page.advance_default(0.0);
-        assert_eq!(scene.read("Field").clip, IslandClip::Rect(PAGE));
+        assert_clips(&scene.read("Field"), &[page()]);
 
         scene.take_off();
         scene.pose(translate(0.0, -200.0), 1.0, None);
         let frame = scene.read("Field");
         assert_world(&frame, [1.0, 0.0, 0.0, 1.0, 150.0, 100.0]);
-        assert_eq!(frame.clip, rect(0.0, 80.0, 200.0, 140.0));
+        assert_clips(&frame, &[copy_box((0.0, 80.0), 0.0)]);
         assert!(frame.visible);
         assert!(frame.placeable);
     }
@@ -830,7 +1315,7 @@ mod tests {
         let frame = scene.read("Field");
         assert!(frame.visible);
         assert_eq!(frame.opacity, 0.5);
-        assert_eq!(frame.clip, rect(0.0, 80.0, 200.0, 140.0));
+        assert_clips(&frame, &[copy_box((0.0, 80.0), 0.0)]);
 
         set_row_opacity(&scene.screen, 0.0);
         scene.page.advance_default(0.0);
@@ -1059,8 +1544,9 @@ mod tests {
 
     /// A hidden box's own clip is not drawn: its proxy, which saves the
     /// clip, is hidden with it (`LayoutProxy::is_proxy_hidden`). Fade, cut
-    /// to 200 wide and clipping, cuts the flight to (0, 0) to (200, 400)
-    /// while it shows and not once it is hidden.
+    /// to 200 wide and clipping at (0, 0), cuts the flight to (0, 0) to
+    /// (200, 400) while it shows, the page holding it, and not once it is
+    /// hidden.
     #[test]
     fn a_box_flying_under_a_hidden_clipping_box_is_not_cut_by_it() {
         let mut scene = Scene::in_page(faded(1.0));
@@ -1071,12 +1557,15 @@ mod tests {
         ));
         scene.take_off();
         scene.pose(translate(0.0, -200.0), 1.0, None);
-        assert_eq!(scene.read("Field").clip, rect(0.0, 0.0, 200.0, 400.0));
+        assert_clips(
+            &scene.read("Field"),
+            &[layer(Mat2D::identity(), (0.0, 0.0, 200.0, 400.0), 0.0)],
+        );
 
         hide(&fade_box(&scene));
         scene.page.advance_default(0.0);
         let frame = scene.read("Field");
         assert!(frame.visible);
-        assert_eq!(frame.clip, IslandClip::Rect(PAGE));
+        assert_clips(&frame, &[page()]);
     }
 }

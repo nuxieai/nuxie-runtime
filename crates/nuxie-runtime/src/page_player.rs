@@ -6,7 +6,9 @@ mod reset;
 mod text_field;
 pub use crate::FieldText;
 pub use driver::*;
-pub use island::{IslandClip, IslandFrame, IslandReadError, island_frame};
+#[cfg(feature = "test-support")]
+pub use island::island_drawn_clips;
+pub use island::{ClipLayer, IslandFrame, IslandReadError, island_frame};
 pub use text_field::{TextFieldLook, TextFieldReadError, scene_text, text_field_look};
 
 use crate::mechanical_port::source::animation::state_machine_instance::FieldTextWindow;

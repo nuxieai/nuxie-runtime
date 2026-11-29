@@ -14,7 +14,10 @@ use crate::source::{
     },
     layout_component::{LayoutComponent, content_sizing_layout},
     math::vec2d::Vec2D,
-    text::cursor::{Cursor, CursorPosition},
+    text::{
+        cursor::{Cursor, CursorPosition},
+        raw_text_input::RawTextInput,
+    },
 };
 
 fn set_text(input: &CoreHandle, text: &str) {
@@ -161,5 +164,110 @@ fn css_owner_uses_current_width_despite_stored_rive_hug() {
         );
         assert!(!i.raw_text_input().hugs_width());
         assert_eq!(i.raw_text_input().max_width(), 120.0);
+    });
+}
+
+// Nuxie: a field in CSS content counts `maxCharacters` in UTF-16 code units,
+// as the web's `maxlength` does; a field made in Rive counts code points.
+
+/// A field that counts UTF-16 code units, holding at most `limit`.
+fn utf16_field(limit: u32) -> RawTextInput {
+    let mut field = RawTextInput::new();
+    field.set_counts_utf16(true);
+    field.set_max_characters(limit);
+    field
+}
+
+/// Each row: a text, the limit, and what a field counting UTF-16 code units
+/// keeps when the text is typed into it empty. A code point above U+FFFF
+/// counts 2, and one that does not fit whole is left out, so the cut falls
+/// between code points; it may split a skin tone or a joined sequence from
+/// its emoji, as the web's `maxlength` does. Copied from nuxie-dev's
+/// `nux-plan/tests/vectors/lengths.tsv`, which the compiler and the machine
+/// read.
+#[test]
+fn a_css_field_counts_its_limit_in_utf16_code_units() {
+    let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
+    let rows: [(&str, u32, &str); 19] = [
+        ("a", 1, "a"),
+        ("\u{e9}", 1, "\u{e9}"),
+        ("e\u{301}", 1, "e"),
+        ("e\u{301}", 2, "e\u{301}"),
+        ("\u{65e5}\u{672c}", 1, "\u{65e5}"),
+        ("\u{1F600}", 1, ""),
+        ("\u{1F600}", 2, "\u{1F600}"),
+        ("\u{1F44D}\u{1F3FD}", 2, "\u{1F44D}"),
+        ("\u{1F44D}\u{1F3FD}", 3, "\u{1F44D}"),
+        ("\u{1F44D}\u{1F3FD}", 4, "\u{1F44D}\u{1F3FD}"),
+        ("a\u{1F44D}\u{1F3FD}", 2, "a"),
+        ("a\u{1F44D}\u{1F3FD}", 4, "a\u{1F44D}"),
+        ("\u{e9}\u{20ac}\u{1F642}\u{e9}", 3, "\u{e9}\u{20ac}"),
+        (
+            "\u{e9}\u{20ac}\u{1F642}\u{e9}",
+            4,
+            "\u{e9}\u{20ac}\u{1F642}",
+        ),
+        (
+            "\u{e9}\u{20ac}\u{1F642}\u{e9}",
+            5,
+            "\u{e9}\u{20ac}\u{1F642}\u{e9}",
+        ),
+        (family, 4, "\u{1F468}\u{200D}"),
+        (family, 5, "\u{1F468}\u{200D}\u{1F469}"),
+        (family, 8, family),
+        ("", 1, ""),
+    ];
+    for (text, limit, kept) in rows {
+        let mut field = utf16_field(limit);
+        // Refused only when nothing of a text fits.
+        assert_eq!(
+            field.insert(text),
+            text.is_empty() || !kept.is_empty(),
+            "{text:?} in {limit}"
+        );
+        assert_eq!(field.text(), kept, "{text:?} in {limit}");
+    }
+}
+
+/// Forty emoji are eighty code units: a limit of forty keeps twenty.
+#[test]
+fn forty_emoji_in_a_limit_of_forty_keep_twenty() {
+    let mut field = utf16_field(40);
+    assert!(field.insert(&"\u{1F600}".repeat(40)));
+    assert_eq!(field.text(), "\u{1F600}".repeat(20));
+    assert_eq!(field.length(), 20);
+}
+
+/// A selection being replaced frees its code units, and a full field takes
+/// no emoji and leaves its selection alone.
+#[test]
+fn a_replaced_selection_frees_its_code_units() {
+    let mut field = utf16_field(4);
+    assert!(field.insert("\u{1F600}\u{1F600}"));
+    field.set_cursor(Cursor::new(
+        CursorPosition::unresolved(0),
+        CursorPosition::unresolved(1),
+    ));
+    assert!(field.insert("ab"));
+    assert_eq!(field.text(), "ab\u{1F600}");
+    field.set_cursor(Cursor::collapsed(CursorPosition::unresolved(1)));
+    assert!(!field.insert("\u{1F600}"));
+    assert_eq!(field.text(), "ab\u{1F600}");
+    assert_eq!(field.cursor().start().code_point_index(), 1);
+    assert_eq!(field.cursor().end().code_point_index(), 1);
+}
+
+/// A field made in Rive counts code points, as upstream does: an emoji is
+/// one.
+#[test]
+fn a_rive_field_counts_code_points() {
+    let (_file, artboard, input) = fixture();
+    set_text(&input, "");
+    limit(&input, 489, 3);
+    artboard.advance_default(0.0);
+    with_input(&input, |i| {
+        assert!(!i.raw_text_input().counts_utf16());
+        assert!(i.text_input("\u{e9}\u{20ac}\u{1F642}\u{e9}"));
+        assert_eq!(i.base.text(), "\u{e9}\u{20ac}\u{1F642}");
     });
 }

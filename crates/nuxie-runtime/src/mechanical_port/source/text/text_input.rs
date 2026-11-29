@@ -414,6 +414,21 @@ impl TextInput {
         self.raw_text_input.set_obscured(self.base.obscured());
         self.raw_text_input
             .set_max_characters(self.base.max_characters());
+        // Nuxie: a field in CSS content counts its limit as the web's
+        // `maxlength` does, in UTF-16 code units. Its box is in CSS mode when
+        // the box holds a `LayoutCssStyle` child (docs/CSS_LAYOUT.md, 2.1);
+        // every child is in place by now, wherever the file writes it.
+        let in_css =
+            crate::source::layout_component::content_sizing_layout(self.base.parent_handle())
+                .and_then(|layout| {
+                    layout.with(|layout| {
+                        layout.as_container_component().is_some_and(|layout| {
+                            crate::css_layout::record::find_in(layout.children()).is_some()
+                        })
+                    })
+                })
+                .unwrap_or(false);
+        self.raw_text_input.set_counts_utf16(in_css);
         self.raw_text_input.set_max_lines(self.base.max_lines());
         self.sync_displayed_text_from_source(false);
     }

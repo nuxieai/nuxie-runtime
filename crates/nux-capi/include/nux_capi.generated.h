@@ -1700,7 +1700,9 @@ typedef struct NuxTextFieldObjects {
  * with none. `font_from_host` is 1 when the font that draws was given by
  * the host and has no index in the file's assets; `font_asset` is then
  * UINT32_MAX. `has_weight` is 0 when its style sets no `wght`. `align`
- * is 0 left, 1 right, 2 center. `max_characters` is 0 for no limit.
+ * is 0 left, 1 right, 2 center. `max_characters` is 0 for no limit; a
+ * field in CSS content counts it in UTF-16 code units, as the web's
+ * `maxlength` does, and one made in Rive in code points.
  * `value_length` and `placeholder_length` are UTF-8 bytes, for
  * `nux_player_scene_text_copy`. Canonical 0/1 flags.
  */

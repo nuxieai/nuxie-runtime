@@ -177,6 +177,9 @@ pub struct RawTextInput {
     journal_index: u32,
     max_characters: u32,
     max_lines: u32,
+    /// Nuxie: whether `max_characters` counts UTF-16 code units, as the
+    /// web's `maxlength` does; otherwise it counts code points, as Rive does.
+    counts_utf16: bool,
     /// Nuxie: whether making `shape` called the fallback callback (see
     /// `text_engine::with_shape_fallback_sink`).
     shape_used_fallback: bool,
@@ -244,6 +247,7 @@ impl RawTextInput {
             journal_index: 0,
             max_characters: 0,
             max_lines: 0,
+            counts_utf16: false,
             shape_used_fallback: false,
         }
     }
@@ -511,6 +515,16 @@ impl RawTextInput {
     pub fn set_max_characters(&mut self, value: u32) {
         self.max_characters = value;
     }
+    /// Nuxie: whether `max_characters` counts UTF-16 code units. A field
+    /// in CSS content counts them, as the web's `maxlength` does, so a code
+    /// point above U+FFFF (most emoji) counts 2; a field made in Rive
+    /// counts code points.
+    pub fn counts_utf16(&self) -> bool {
+        self.counts_utf16
+    }
+    pub fn set_counts_utf16(&mut self, value: bool) {
+        self.counts_utf16 = value;
+    }
     pub fn max_lines(&self) -> u32 {
         self.max_lines
     }
@@ -570,9 +584,19 @@ impl RawTextInput {
         if count != 0 && self.max_characters != 0 {
             let first = (self.cursor.first().code_point_index() as usize).min(self.length());
             let last = (self.cursor.last().code_point_index() as usize).min(self.length());
-            let kept = self.length() - (last - first);
+            let kept =
+                self.units(&self.text[..first]) + self.units(&self.text[last..self.length()]);
             let room = (self.max_characters as usize).saturating_sub(kept);
-            count = count.min(room);
+            // Whole code points only: one that does not fit is left out, so
+            // a field never keeps half of one.
+            let mut used = 0;
+            count = code_points
+                .iter()
+                .take_while(|code_point| {
+                    used += self.units(std::slice::from_ref(code_point));
+                    used <= room
+                })
+                .count();
         }
         if count != 0
             && self.max_lines != 0
@@ -615,6 +639,19 @@ impl RawTextInput {
             count = low;
         }
         count
+    }
+
+    /// Nuxie: how much of `max_characters` `code_points` take: UTF-16 code
+    /// units when the field counts them, else code points.
+    fn units(&self, code_points: &[Unichar]) -> usize {
+        if self.counts_utf16 {
+            code_points
+                .iter()
+                .map(|code_point| if *code_point > 0xffff { 2 } else { 1 })
+                .sum()
+        } else {
+            code_points.len()
+        }
     }
 
     fn line_count_with(

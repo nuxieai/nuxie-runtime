@@ -43,7 +43,8 @@ pub struct TextFieldLook {
     /// 0 left, 1 right, 2 center, as `align_value` holds it.
     pub align: u32,
     pub obscured: bool,
-    /// 0 when it has no limit, as `max_characters` holds it.
+    /// 0 when it has no limit, as `max_characters` holds it: UTF-16 code
+    /// units in CSS content, code points in a field made in Rive.
     pub max_characters: u32,
     /// Whether its semantics say it is disabled: the disabled state of the
     /// nearest SemanticData on it or above it, which for an `input` is the

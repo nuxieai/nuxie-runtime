@@ -894,10 +894,9 @@ fn the_read_follows_writes_to_the_scene() {
     assert_eq!(scene.copy(&step, &field).as_deref(), Ok("Grace"));
 }
 
-/// Text typed through the engine's own input into an empty field is its
-/// value after the step.
-#[test]
-fn typed_text_reads_as_the_value() {
+/// `typed` typed through the engine's own input into the page's field,
+/// which starts empty and takes focus first. The scene, settled after.
+fn typed_into_empty(typed: &str) -> (Played, Step) {
     let scene = Played::new(&[page(Spec {
         text: "",
         ..AT_REST
@@ -916,7 +915,6 @@ fn typed_text_reads_as_the_value() {
         NuxStatus::Ok
     );
     assert_eq!(state.has_focus, 1, "the field takes focus");
-    let typed = "Bob";
     scene
         .step(&[NuxPlayerFocusInput {
             text: NuxStringView {
@@ -927,10 +925,31 @@ fn typed_text_reads_as_the_value() {
         }])
         .present(scene.player);
     let step = scene.settle();
+    (scene, step)
+}
+
+/// Text typed through the engine's own input into an empty field is its
+/// value after the step.
+#[test]
+fn typed_text_reads_as_the_value() {
+    let (scene, step) = typed_into_empty("Bob");
     assert_eq!(scene.look(&step).value_length, 3);
     assert_eq!(
         scene.copy(&step, &scene.object("Input")).as_deref(),
         Ok("Bob")
+    );
+}
+
+/// The field is in CSS content, so its `maxCharacters` of 20 counts UTF-16
+/// code units, as the web's `maxlength` does: twelve emoji are 24, and it
+/// keeps ten.
+#[test]
+fn a_css_field_counts_an_emoji_as_two() {
+    let (scene, step) = typed_into_empty(&"\u{1F600}".repeat(12));
+    assert_eq!(scene.look(&step).max_characters, 20);
+    assert_eq!(
+        scene.copy(&step, &scene.object("Input")).as_deref(),
+        Ok("\u{1F600}".repeat(10).as_str())
     );
 }
 

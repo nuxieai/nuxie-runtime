@@ -165,7 +165,7 @@ fn scene_occurrence(
 
 /// The object `object` names: through the occurrence its path and rows
 /// lead to, or in the player's own artboard when the path is empty.
-pub(crate) fn scene_object_handle(
+pub fn scene_object_handle(
     artboard: &ArtboardInstance,
     object: &SceneObject,
 ) -> Result<CoreHandle, SceneWriteError> {

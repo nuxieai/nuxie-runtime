@@ -342,6 +342,11 @@ PORTABLE_ABI_FACADE_FILE_MODULE_SYMBOLS = {
     "crates/nux-capi/src/text_fields.rs": {
         "page_player": {"TextFieldReadError", "scene_text", "text_field_look"},
     },
+    # A host pairs the platform view over a box with the box's semantic
+    # node: the page player's lookup of the object a scene object names.
+    "crates/nux-capi/src/semantic_snapshot.rs": {
+        "page_player": {"scene_object_handle"},
+    },
     # View model capture walks the hosted scene's index and counts the walk.
     "crates/nux-capi/src/player_view_models.rs": {
         "hosted_scene": {"HostedIndex", "Walk", "record_walk"},

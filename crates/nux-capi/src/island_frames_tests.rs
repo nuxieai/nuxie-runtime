@@ -2033,6 +2033,13 @@ const PAGE_GLOBAL_ID: u32 = 1;
 /// containing block, as in a browser, and every card's field would land in
 /// the same place.
 fn addressed() -> Played {
+    addressed_with(None)
+}
+
+/// `addressed`, with a semantic record of `role` on the card's field.
+fn addressed_with(role: Option<u64>) -> Played {
+    let mut field = field_box(size(100.0, 44.0), Vec::new());
+    field.role = role;
     let card = artboard(
         "Card",
         (200.0, 60.0),
@@ -2047,7 +2054,7 @@ fn addressed() -> Played {
                 ],
             ]
             .concat(),
-            vec![field_box(size(100.0, 44.0), Vec::new())],
+            vec![field],
         )],
     );
     let scene = Played::new(&[
@@ -2393,4 +2400,279 @@ fn world_maps_the_frame_where_text_input_geometry_does() {
             "{corner:?}: {island:?} != {input:?}"
         );
     }
+}
+
+// The semantic node a scene object owns (`nux_player_semantic_node_for_object`).
+//
+// Oracle: the fixture's records. The root artboard has no boundary node,
+// so its records' nodes take ids 1, 2, ... in the order the file writes
+// them; each node's bounds are its box's, worked out from the CSS.
+
+/// A capture of what the player last presented, freed on drop.
+struct Capture(*mut NuxSemanticSnapshot);
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        assert_eq!(unsafe { nux_semantic_snapshot_free(self.0) }, NuxStatus::Ok);
+    }
+}
+
+impl Played {
+    /// Settles, presents the last step and captures it.
+    fn captured(&self) -> Capture {
+        self.settle().present(self.player);
+        self.capture()
+    }
+
+    fn capture(&self) -> Capture {
+        let mut snapshot = ptr::null_mut();
+        assert_eq!(
+            unsafe { nux_player_semantic_snapshot(self.player, &mut snapshot) },
+            NuxStatus::Ok
+        );
+        Capture(snapshot)
+    }
+
+    /// The node `object` owns in `capture`, and the status.
+    fn node_of(&self, capture: &Capture, object: &NuxSceneObject) -> (NuxStatus, u32) {
+        let mut id = u32::MAX;
+        let status =
+            unsafe { nux_player_semantic_node_for_object(self.player, capture.0, object, &mut id) };
+        (status, id)
+    }
+}
+
+/// Every node `capture` carries, in its order.
+fn nodes(capture: &Capture) -> Vec<NuxSemanticNodeView> {
+    let mut info = NuxSemanticSnapshotInfo {
+        struct_size: sized::<NuxSemanticSnapshotInfo>(),
+        ..Default::default()
+    };
+    assert_eq!(
+        unsafe { nux_semantic_snapshot_info(capture.0, &mut info) },
+        NuxStatus::Ok
+    );
+    (0..info.node_count)
+        .map(|index| {
+            let mut node = NuxSemanticNodeView {
+                struct_size: sized::<NuxSemanticNodeView>(),
+                ..Default::default()
+            };
+            assert_eq!(
+                unsafe { nux_semantic_snapshot_node(capture.0, index, &mut node) },
+                NuxStatus::Ok
+            );
+            node
+        })
+        .collect()
+}
+
+/// The field with a text field record on it.
+fn field_with_node() -> Item {
+    let mut field = field();
+    field.role = Some(u64::from(NUX_SEMANTIC_ROLE_TEXT_FIELD));
+    field
+}
+
+/// The field holds a text field record and a "Button" box below it a
+/// button record: ids 1 and 2, the field above the button.
+#[test]
+fn a_box_s_node_is_the_one_its_semantic_data_makes() {
+    let mut button = boxed("Button", at(16.0, 200.0, 100.0, 44.0), Vec::new());
+    button.role = Some(u64::from(NUX_SEMANTIC_ROLE_BUTTON));
+    let scene = Played::new(&[page(vec![field_with_node(), button])]);
+    let capture = scene.captured();
+    assert_eq!(
+        nodes(&capture)
+            .iter()
+            .map(|node| (node.id, node.role))
+            .collect::<Vec<_>>(),
+        [
+            (1, NUX_SEMANTIC_ROLE_TEXT_FIELD),
+            (2, NUX_SEMANTIC_ROLE_BUTTON)
+        ]
+    );
+    assert_eq!(
+        scene.node_of(&capture, &root_object(scene.id(0, FIELD))),
+        (NuxStatus::Ok, 1)
+    );
+    assert_eq!(
+        scene.node_of(&capture, &root_object(scene.id(0, "Button"))),
+        (NuxStatus::Ok, 2)
+    );
+}
+
+/// A field under `display: none` is not read, a box with no record and a
+/// text own no node, and a local id past the page's objects names nothing.
+#[test]
+fn an_object_with_no_node_in_the_capture_is_not_found() {
+    use V::*;
+    let mut hidden = field_with_node();
+    hidden.css.push(("display", U(3)));
+    let scene = Played::new(&[page(vec![
+        hidden,
+        boxed("Plain", at(16.0, 200.0, 100.0, 44.0), Vec::new()),
+        item("Words", Kind::Text, Vec::new(), Vec::new()),
+    ])]);
+    let capture = scene.captured();
+    assert!(
+        nodes(&capture).is_empty(),
+        "a record under display: none is not read"
+    );
+    let objects = [FIELD, "Plain", "Words"]
+        .map(|name| root_object(scene.id(0, name)))
+        .into_iter()
+        .chain([root_object(999)]);
+    for object in objects {
+        assert_eq!(
+            scene.node_of(&capture, &object),
+            (NuxStatus::NotFound, 0),
+            "{}",
+            object.local_id
+        );
+    }
+}
+
+/// Each occurrence of the card's field holds its own record, found by its
+/// occurrence. Each node sits where that occurrence's field is drawn
+/// (`each_occurrence_of_a_box_reads_its_own_frame`): 100 by 44, 16 in and
+/// 8 down in a card, the used card first and the rows after it.
+#[test]
+fn each_occurrence_of_a_field_finds_its_own_node() {
+    let scene = addressed_with(Some(u64::from(NUX_SEMANTIC_ROLE_TEXT_FIELD)));
+    let capture = scene.captured();
+    let field = scene.id(1, FIELD);
+    let used = [NuxScenePathSegment {
+        artboard_global_id: PAGE_GLOBAL_ID,
+        local_id: scene.id(0, "Used"),
+    }];
+    let list = [NuxScenePathSegment {
+        artboard_global_id: PAGE_GLOBAL_ID,
+        local_id: scene.id(0, "Cards"),
+    }];
+    let row = |key| {
+        [NuxSceneRowKey {
+            artboard_global_id: PAGE_GLOBAL_ID,
+            host_local_id: scene.id(0, "Cards"),
+            key: bytes(key),
+        }]
+    };
+    let (row_a, row_b) = (row("a"), row("b"));
+    let inside = |path: &[NuxScenePathSegment], rows: &[NuxSceneRowKey]| NuxSceneObject {
+        struct_size: sized::<NuxSceneObject>(),
+        local_id: field,
+        path: path.as_ptr(),
+        path_len: path.len(),
+        row_keys: rows.as_ptr(),
+        row_key_count: rows.len(),
+    };
+    let sits_at = |capture: &Capture, object: &NuxSceneObject, top: f32| {
+        let (status, id) = scene.node_of(capture, object);
+        assert_eq!(status, NuxStatus::Ok, "top {top}");
+        let node = nodes(capture)
+            .into_iter()
+            .find(|node| node.id == id)
+            .expect("its node is in the capture");
+        assert_eq!(node.role, NUX_SEMANTIC_ROLE_TEXT_FIELD);
+        let bounds = [node.min_x, node.min_y, node.max_x, node.max_y];
+        let expected = [16.0, top, 116.0, top + 44.0];
+        assert!(
+            bounds.iter().zip(expected).all(|(a, b)| close(*a, b)),
+            "bounds {bounds:?}, expected {expected:?}"
+        );
+    };
+    assert_eq!(nodes(&capture).len(), 3);
+    sits_at(&capture, &inside(&used, &[]), 8.0);
+    sits_at(&capture, &inside(&list, &row_a), 68.0);
+    sits_at(&capture, &inside(&list, &row_b), 128.0);
+
+    // Removing a row changes the scene: the capture before it is stale,
+    // and in the new one the row that is gone names nothing.
+    scene.rows.remove.replace(vec!["a"]);
+    let after = scene.captured();
+    assert_eq!(
+        scene.node_of(&capture, &inside(&list, &row_b)),
+        (NuxStatus::HandleMismatch, 0)
+    );
+    assert_eq!(
+        scene.node_of(&after, &inside(&list, &row_a)),
+        (NuxStatus::NotFound, 0)
+    );
+    sits_at(&after, &inside(&list, &row_b), 68.0);
+}
+
+#[test]
+fn another_player_s_capture_or_no_capture_is_refused() {
+    let scene = Played::new(&[page(vec![field_with_node()])]);
+    let other = Played::new(&[page(vec![field_with_node()])]);
+    let capture = scene.captured();
+    let theirs = other.captured();
+    let object = root_object(scene.id(0, FIELD));
+    assert_eq!(scene.node_of(&capture, &object), (NuxStatus::Ok, 1));
+    assert_eq!(
+        scene.node_of(&theirs, &object),
+        (NuxStatus::HandleMismatch, 0)
+    );
+    let mut id = u32::MAX;
+    assert_eq!(
+        unsafe {
+            nux_player_semantic_node_for_object(
+                scene.player,
+                scene.player.cast_const().cast(),
+                &object,
+                &mut id,
+            )
+        },
+        NuxStatus::HandleMismatch
+    );
+    assert_eq!(id, 0);
+}
+
+/// `out_node_id`, then `object`, then `player` and `snapshot`: an object
+/// whose size is wrong is refused before the missing handles are.
+#[test]
+fn arguments_are_checked_in_order() {
+    let scene = Played::new(&[page(vec![field_with_node()])]);
+    let capture = scene.captured();
+    let object = root_object(scene.id(0, FIELD));
+    let wrong_size = NuxSceneObject {
+        struct_size: 0,
+        ..object
+    };
+    let call = |player: *const NuxPlayer,
+                snapshot: *const NuxSemanticSnapshot,
+                object: *const NuxSceneObject| {
+        let mut id = u32::MAX;
+        let status =
+            unsafe { nux_player_semantic_node_for_object(player, snapshot, object, &mut id) };
+        (status, id)
+    };
+    assert_eq!(
+        unsafe {
+            nux_player_semantic_node_for_object(
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                ptr::null_mut(),
+            )
+        },
+        NuxStatus::NullArgument
+    );
+    assert_eq!(
+        call(scene.player, capture.0, ptr::null()),
+        (NuxStatus::NullArgument, 0)
+    );
+    assert_eq!(
+        call(ptr::null(), ptr::null(), &wrong_size),
+        (NuxStatus::InvalidStructSize, 0)
+    );
+    assert_eq!(
+        call(ptr::null(), capture.0, &object),
+        (NuxStatus::NullArgument, 0)
+    );
+    assert_eq!(
+        call(scene.player, ptr::null(), &object),
+        (NuxStatus::NullArgument, 0)
+    );
+    assert_eq!(call(scene.player, capture.0, &object), (NuxStatus::Ok, 1));
 }

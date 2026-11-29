@@ -1,6 +1,8 @@
 //! Owned, bounded captures of the runtime's occurrence-local semantic tree.
 
+use super::player_driver::read_scene_object;
 use super::*;
+use nuxie::page_player::scene_object_handle;
 use nuxie::runtime::semantic::{
     semantic_data::SemanticData,
     semantic_manager::{RuntimeSemanticManagerHandle, SemanticManager},
@@ -738,6 +740,103 @@ pub unsafe extern "C" fn nux_player_validate_semantic_snapshot(
             return NuxStatus::HandleMismatch;
         }
         NuxStatus::Ok
+    })
+}
+
+/// The semantic node `object` owns in this capture: the node its first
+/// SemanticData child makes, found from the object alone, never by label,
+/// geometry or an ancestor. `object` is a scene object, as
+/// `nux_player_island_frames` reads a box, so a host gives the platform
+/// view it places over a box that box's place in the one reading order.
+/// Any role is answered; the capture carries the node's role.
+/// Checked in order: a NULL `out_node_id`, then `object`, which answers as
+/// the island read's boxes do (NULL_ARGUMENT, INVALID_STRUCT_SIZE), then
+/// `player` and `snapshot`. Stale captures return HANDLE_MISMATCH: the
+/// capture must name this player's current presentation, as
+/// `nux_player_validate_semantic_snapshot` checks. NOT_FOUND when `object`
+/// names nothing, has no SemanticData child, or its node is not in the
+/// capture, as a hidden node or one under something collapsed is not.
+/// `*out_node_id` is 0 unless the call returns OK. Changes nothing.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nux_player_semantic_node_for_object(
+    player: *const NuxPlayer,
+    snapshot: *const NuxSemanticSnapshot,
+    object: *const NuxSceneObject,
+    out_node_id: *mut u32,
+) -> NuxStatus {
+    use nuxie::runtime::core::CoreType;
+    ffi_guard(NuxStatus::RuntimeError, || {
+        if out_node_id.is_null() {
+            return NuxStatus::NullArgument;
+        }
+        unsafe { *out_node_id = 0 };
+        let object = match unsafe { read_scene_object(object) } {
+            Ok(object) => object,
+            Err(status) => return status,
+        };
+        let validity = unsafe { nux_player_validate_semantic_snapshot(player, snapshot) };
+        if validity != NuxStatus::Ok {
+            return validity;
+        }
+        let _player = enter_status_handle!(player, HandleKind::Player);
+        let _snapshot = enter_status_handle!(snapshot, HandleKind::SemanticSnapshot);
+        let player = unsafe { &*player };
+        let snapshot = unsafe { &*snapshot };
+        let _occurrence = match enter_occurrence(&player.artboard) {
+            Ok(guard) => guard,
+            Err(status) => return status,
+        };
+        let artboard = player.artboard.instance.borrow();
+        let Ok(owner) = scene_object_handle(&artboard, &object) else {
+            return NuxStatus::NotFound;
+        };
+        // An object's own node is its first SemanticData child's, as a
+        // nested artboard finds the node it hangs under.
+        let Some(data) = owner
+            .with(|owner| {
+                owner.as_node().and_then(|node| {
+                    node.children()
+                        .iter()
+                        .find(|child| child.is_type_of(SemanticData::TYPE_KEY))
+                        .cloned()
+                })
+            })
+            .flatten()
+        else {
+            return NuxStatus::NotFound;
+        };
+        // Read, not made: a record with no node yet has none to pair.
+        let id = data
+            .with_downcast::<SemanticData, _>(SemanticData::semantic_id)
+            .unwrap_or(0);
+        let Some(manager) = artboard
+            .native_handle()
+            .with_artboard(|artboard| artboard.semantic_manager())
+        else {
+            return NuxStatus::NotFound;
+        };
+        let found = manager.with_semantic_manager(|manager| {
+            // The validation above checks the render revision, not the tree.
+            if manager.version() != snapshot.tree_version {
+                return Err(NuxStatus::HandleMismatch);
+            }
+            Ok(id != 0
+                && snapshot.nodes.iter().any(|node| node.id == id)
+                && manager.node_by_id(id).is_some_and(|node| {
+                    node.borrow()
+                        .semantic_data
+                        .as_ref()
+                        .is_some_and(|owned| owned.identity_key() == data.identity_key())
+                }))
+        });
+        match found {
+            Err(status) => status,
+            Ok(false) => NuxStatus::NotFound,
+            Ok(true) => {
+                unsafe { *out_node_id = id };
+                NuxStatus::Ok
+            }
+        }
     })
 }
 

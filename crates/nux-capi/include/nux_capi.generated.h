@@ -3269,6 +3269,27 @@ NuxStatus nux_player_scroll_region_by(struct NuxPlayer *player,
                                       bool *out_moved);
 
 /**
+ * The semantic node `object` owns in this capture: the node its first
+ * SemanticData child makes, found from the object alone, never by label,
+ * geometry or an ancestor. `object` is a scene object, as
+ * `nux_player_island_frames` reads a box, so a host gives the platform
+ * view it places over a box that box's place in the one reading order.
+ * Any role is answered; the capture carries the node's role.
+ * Checked in order: a NULL `out_node_id`, then `object`, which answers as
+ * the island read's boxes do (NULL_ARGUMENT, INVALID_STRUCT_SIZE), then
+ * `player` and `snapshot`. Stale captures return HANDLE_MISMATCH: the
+ * capture must name this player's current presentation, as
+ * `nux_player_validate_semantic_snapshot` checks. NOT_FOUND when `object`
+ * names nothing, has no SemanticData child, or its node is not in the
+ * capture, as a hidden node or one under something collapsed is not.
+ * `*out_node_id` is 0 unless the call returns OK. Changes nothing.
+ */
+NuxStatus nux_player_semantic_node_for_object(const struct NuxPlayer *player,
+                                              const struct NuxSemanticSnapshot *snapshot,
+                                              const struct NuxSceneObject *object,
+                                              uint32_t *out_node_id);
+
+/**
  * Associate an exact-name root text run with its presented semantic text-field node.
  * The lookup uses the same root scope as text mutation and the native text owner
  * or its enclosing field ancestors, never labels or geometry.

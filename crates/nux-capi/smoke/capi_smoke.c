@@ -418,6 +418,11 @@ static int run_smoke(int argc, char** argv)
                                       0.0f, -10.0f,
                                       &semantic_moved) == NUX_STATUS_NOT_FOUND);
     CHECK(!semantic_moved);
+    uint32_t semantic_node_id = UINT32_MAX;
+    CHECK(nux_player_semantic_node_for_object(player, semantic_snapshot, NULL,
+                                              &semantic_node_id) ==
+          NUX_STATUS_NULL_ARGUMENT);
+    CHECK(semantic_node_id == 0);
     CHECK(nux_semantic_snapshot_free(semantic_snapshot) == NUX_STATUS_OK);
     NuxViewModelChangeView step_change = {
         .struct_size = sizeof(NuxViewModelChangeView)};

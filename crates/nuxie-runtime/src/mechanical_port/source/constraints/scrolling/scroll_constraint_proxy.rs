@@ -1,4 +1,8 @@
+use std::collections::HashSet;
+
+use crate::css_layout::pointer::in_css;
 use crate::mechanical_port::source::{
+    artboard::Artboard,
     constraints::{
         draggable_constraint::{DraggableConstraintDirection, DraggableProxy},
         scrolling::scroll_constraint::ScrollConstraint,
@@ -25,6 +29,82 @@ impl ViewportDraggableProxy {
             is_dragging: false,
         }
     }
+
+    /// Nuxie: whether a drag by `delta` from the press, which has just
+    /// crossed `constraint`'s threshold, belongs to a scroll around it
+    /// instead (docs/CSS_LAYOUT.md, 3). In CSS content a scroll that
+    /// cannot move by it, being at its end that way or having nothing to
+    /// scroll, leaves the drag to a CSS scroll around it that the drag also
+    /// starts, which decides the same way, so the innermost scroll that can
+    /// move takes the drag. When none can, the outermost one takes it and
+    /// stretches. A Rive-made scroll keeps upstream's drag.
+    fn leaves_drag_to_a_scroll_around(&self, constraint: &ScrollConstraint, delta: Vec2D) -> bool {
+        !constraint.can_drag_content(delta)
+            && in_css(&self.hittable)
+            && constraint.viewport_handle().is_some_and(|viewport| {
+                css_scroll_around_starts(&viewport, &self.constraint, delta)
+            })
+    }
+}
+
+/// Whether a drag by `delta` from the press has crossed `constraint`'s
+/// threshold; None for a direction that has none.
+fn crosses_threshold(constraint: &ScrollConstraint, delta: Vec2D) -> Option<bool> {
+    match constraint.direction() {
+        DraggableConstraintDirection::Vertical => Some(delta.y.abs() > constraint.threshold()),
+        DraggableConstraintDirection::Horizontal => Some(delta.x.abs() > constraint.threshold()),
+        DraggableConstraintDirection::All => Some(delta.length() > constraint.threshold()),
+        _ => None,
+    }
+}
+
+/// Nuxie: whether an interactive scroll in CSS content around `viewport`,
+/// other than `own`, starts under a drag by `delta`: one whose content is
+/// `viewport` or holds it, through the used components and list rows
+/// hosting it (docs/CSS_LAYOUT.md, 3).
+fn css_scroll_around_starts(viewport: &CoreHandle, own: &CoreHandle, delta: Vec2D) -> bool {
+    let starts = |scroll: &CoreHandle| {
+        scroll
+            .with(|object| {
+                let scroll = object.as_scroll_constraint()?;
+                Some(
+                    scroll.interactive()
+                        && crosses_threshold(scroll, delta) == Some(true)
+                        && scroll.viewport_handle().is_some_and(|viewport| {
+                            in_css(&RuntimeDrawableOccurrence::Authored(viewport))
+                        }),
+                )
+            })
+            .flatten()
+            .unwrap_or(false)
+    };
+    // A scroll is a child of its content, so each scroll around the
+    // viewport is a child of one of its ancestors. Each is visited once.
+    let mut visited = HashSet::new();
+    let mut current = Some(viewport.clone());
+    while let Some(component) = current {
+        if !visited.insert(component.clone()) {
+            break;
+        }
+        let (children, parent) = component
+            .with(|object| {
+                (
+                    object
+                        .as_container_component()
+                        .map(|container| container.children().to_vec())
+                        .unwrap_or_default(),
+                    object
+                        .component_parent_handle()
+                        .or_else(|| object.as_artboard().and_then(Artboard::host)),
+                )
+            })
+            .unwrap_or_default();
+        if children.iter().any(|child| child != own && starts(child)) {
+            return true;
+        }
+        current = parent;
+    }
+    false
 }
 
 impl DraggableProxy for ViewportDraggableProxy {
@@ -40,20 +120,16 @@ impl DraggableProxy for ViewportDraggableProxy {
                 }
                 let delta_position = mouse_position - self.last_position;
                 if !self.is_dragging {
-                    let crossed = match constraint.direction() {
-                        DraggableConstraintDirection::Vertical => {
-                            Some(delta_position.y.abs() > constraint.threshold())
-                        }
-                        DraggableConstraintDirection::Horizontal => {
-                            Some(delta_position.x.abs() > constraint.threshold())
-                        }
-                        DraggableConstraintDirection::All => {
-                            Some(delta_position.length() > constraint.threshold())
-                        }
-                        _ => None,
-                    };
+                    let crossed = crosses_threshold(constraint, delta_position);
                     if let Some(crossed) = crossed {
                         if crossed {
+                            // Nuxie: in CSS content a scroll that cannot
+                            // move this way as its drag starts does not
+                            // start, and leaves the whole drag to a scroll
+                            // around it (docs/CSS_LAYOUT.md, 3).
+                            if self.leaves_drag_to_a_scroll_around(constraint, delta_position) {
+                                return false;
+                            }
                             self.is_dragging = true;
                         } else {
                             return false;

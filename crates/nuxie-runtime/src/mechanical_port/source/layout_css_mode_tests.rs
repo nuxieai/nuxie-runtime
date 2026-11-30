@@ -192,6 +192,10 @@ struct B {
     /// horizontal scroll view instead: a 200 by 40 viewport scrolling a 400
     /// point list.
     nested_scroller: bool,
+    /// As `nested_field`, the nested artboard holding a CSS scroll box
+    /// instead, as the compiler writes one: a 200 by 100 viewport scrolling
+    /// a list this tall vertically, with a 10 point threshold.
+    nested_css_scroller: Option<f32>,
     /// A text input as this box's content, focusable through its FocusData.
     text_input: bool,
     /// The text input is a single line, which leaves Enter to its listeners.
@@ -642,7 +646,11 @@ fn try_scene_spec(size: (f32, f32), spec: ArtboardSpec, root: Option<B>) -> Opti
         if let Some(paths) = &node.clip_paths {
             push_clipping_shape(paths, node.clip_fill_rule, index, entries);
         }
-        if node.nested_field || node.nested_scroller || !node.nested_listeners.is_empty() {
+        if node.nested_field
+            || node.nested_scroller
+            || node.nested_css_scroller.is_some()
+            || !node.nested_listeners.is_empty()
+        {
             entries.push(Entry::Nested(index));
             entries.push(Entry::NestedMachine(slots(entries)));
         }
@@ -878,6 +886,10 @@ fn try_scene_spec(size: (f32, f32), spec: ArtboardSpec, root: Option<B>) -> Opti
     let nested_scroller = entries
         .iter()
         .any(|entry| matches!(entry, Entry::Box(node, _) if node.nested_scroller));
+    let nested_css_scroller = entries.iter().find_map(|entry| match entry {
+        Entry::Box(node, _) => node.nested_css_scroller,
+        _ => None,
+    });
     let nested_button = entries.iter().find_map(|entry| match entry {
         Entry::Box(node, _) if !node.nested_listeners.is_empty() => Some(*node),
         _ => None,
@@ -1368,6 +1380,71 @@ fn try_scene_spec(size: (f32, f32), spec: ArtboardSpec, root: Option<B>) -> Opti
                 .uint(ListenerFireEventBase::EVENT_ID_PROPERTY_KEY, event)
                 .end();
         }
+        riv.object(StateMachineLayerBase::TYPE_KEY).end();
+        for state in [
+            EntryStateBase::TYPE_KEY,
+            AnyStateBase::TYPE_KEY,
+            ExitStateBase::TYPE_KEY,
+        ] {
+            riv.object(state).end();
+        }
+    } else if let Some(list_height) = nested_css_scroller {
+        // The nested artboard: 0 the artboard, 1 its viewport, 2 its
+        // record, 3 the list, 4 its record, 5 the list's ScrollConstraint,
+        // 6 to 8 the three styles.
+        use crate::source::generated::{
+            animation::{
+                any_state_base::AnyStateBase, entry_state_base::EntryStateBase,
+                exit_state_base::ExitStateBase, state_machine_base::StateMachineBase,
+                state_machine_layer_base::StateMachineLayerBase,
+            },
+            constraints::{
+                draggable_constraint_base::DraggableConstraintBase,
+                scrolling::scroll_constraint_base::ScrollConstraintBase,
+            },
+        };
+        riv.object(ArtboardBase::TYPE_KEY)
+            .string(ComponentBase::NAME_PROPERTY_KEY, "Nested")
+            .float(LayoutComponentBase::WIDTH_PROPERTY_KEY, 200.0)
+            .float(LayoutComponentBase::HEIGHT_PROPERTY_KEY, 100.0)
+            .uint(LayoutComponentBase::STYLE_ID_PROPERTY_KEY, 6)
+            .end();
+        // Each box, its parent, its own index and its style's.
+        for (name, parent, index, style_id, props) in [
+            (
+                "Nested viewport",
+                0,
+                1,
+                7,
+                [[U(OVERFLOW_Y, 3)].as_slice(), &width(200.0), &height(100.0)].concat(),
+            ),
+            (
+                "Nested list",
+                1,
+                3,
+                8,
+                [width(200.0), height(list_height)].concat(),
+            ),
+        ] {
+            riv.object(LayoutComponentBase::TYPE_KEY)
+                .uint(ComponentBase::PARENT_ID_PROPERTY_KEY, parent)
+                .string(ComponentBase::NAME_PROPERTY_KEY, name)
+                .uint(LayoutComponentBase::STYLE_ID_PROPERTY_KEY, style_id)
+                .end();
+            riv.object(LAYOUT_CSS_STYLE)
+                .uint(ComponentBase::PARENT_ID_PROPERTY_KEY, index);
+            write(&mut riv, &props);
+            riv.end();
+        }
+        riv.object(ScrollConstraintBase::TYPE_KEY)
+            .uint(ComponentBase::PARENT_ID_PROPERTY_KEY, 3)
+            .uint(DraggableConstraintBase::DIRECTION_VALUE_PROPERTY_KEY, 1)
+            .float(ScrollConstraintBase::THRESHOLD_PROPERTY_KEY, 10.0)
+            .end();
+        style(&mut riv, 0, &[]);
+        style(&mut riv, 1, &[]);
+        style(&mut riv, 3, &[]);
+        riv.object(StateMachineBase::TYPE_KEY).end();
         riv.object(StateMachineLayerBase::TYPE_KEY).end();
         for state in [
             EntryStateBase::TYPE_KEY,
@@ -11962,18 +12039,7 @@ impl Scene {
     /// The offset of the ScrollConstraint on the box named `content`.
     fn scroll_offset(&self, content: &str) -> (f32, f32) {
         use crate::source::constraints::scrolling::scroll_constraint::ScrollConstraint;
-        let content = self.named(content);
-        self.artboard
-            .with_artboard(|artboard| artboard.find_all_handles::<ScrollConstraint>())
-            .into_iter()
-            .find(|scroll| {
-                scroll
-                    .with(|object| object.component_parent_handle())
-                    .flatten()
-                    .as_ref()
-                    == Some(&content)
-            })
-            .expect("a scroll constraint on the box")
+        self.scroll_on(content)
             .with_downcast(|scroll: &ScrollConstraint| (scroll.offset_x(), scroll.offset_y()))
             .expect("a live scroll constraint")
     }
@@ -12295,6 +12361,378 @@ fn css_inner_scroll_box_takes_its_drag_before_the_outer_one() {
         "along the inner box"
     );
     assert_eq!(f.scroll_offset("List"), (0.0, 0.0));
+}
+
+impl Scene {
+    /// The ScrollConstraint on the box named `content`.
+    fn scroll_on(&self, content: &str) -> CoreHandle {
+        use crate::source::constraints::scrolling::scroll_constraint::ScrollConstraint;
+        let content = self.named(content);
+        self.artboard
+            .with_artboard(|artboard| artboard.find_all_handles::<ScrollConstraint>())
+            .into_iter()
+            .find(|scroll| {
+                scroll
+                    .with(|object| object.component_parent_handle())
+                    .flatten()
+                    .as_ref()
+                    == Some(&content)
+            })
+            .expect("a scroll constraint on the box")
+    }
+    /// Gives `scroll` elastic physics, as the compiler writes on every
+    /// `scroll`, so it stretches past an end under a drag and springs back
+    /// on release.
+    fn make_elastic(scroll: &CoreHandle) {
+        use crate::source::constraints::scrolling::{
+            elastic_scroll_physics::ElasticScrollPhysics, scroll_constraint::ScrollConstraint,
+        };
+        let physics = scroll
+            .insert_sibling(ElasticScrollPhysics::default())
+            .expect("the physics");
+        scroll.with_downcast_mut::<ScrollConstraint, _>(|scroll| scroll.set_physics(physics));
+    }
+    /// Every scroll on the boxes named `contents` made elastic.
+    fn elastic(&self, contents: &[&str]) {
+        for content in contents {
+            Self::make_elastic(&self.scroll_on(content));
+        }
+    }
+    /// Puts the scroll on `content` at a vertical offset, then lays out.
+    fn scroll_to_y(&self, content: &str, y: f32) {
+        use crate::source::constraints::scrolling::scroll_constraint::ScrollConstraint;
+        self.scroll_on(content)
+            .with_downcast_mut::<ScrollConstraint, _>(|scroll| {
+                scroll.set_authored_scroll_offset_y(y)
+            });
+        self.advance(1);
+    }
+}
+
+/// A vertical CSS scroll box, as the compiler writes one with a 10 point
+/// threshold (docs/CSS_LAYOUT.md, 3), around `inner`: the viewport is 200
+/// by 700 and its list holds a 290 point head, `inner` (100 points tall)
+/// and a 710 point tail, so it scrolls 400 and `inner` sits at 290 to 390
+/// while it rests at its start.
+fn css_scroll_around(inner: B) -> Scene {
+    scene(
+        (400.0, 800.0),
+        css(
+            "Viewport",
+            [[U(OVERFLOW_Y, 3)].as_slice(), &width(200.0), &height(700.0)].concat(),
+            vec![B {
+                scroll: Some(1),
+                scroll_threshold: 10.0,
+                ..css(
+                    "List",
+                    [],
+                    vec![
+                        css("Head", height(290.0), vec![]),
+                        inner,
+                        css("Tail", height(710.0), vec![]),
+                    ],
+                )
+            }],
+        ),
+    )
+}
+
+/// [`css_scroll_around`] a second vertical CSS scroll box: a 200 by 100
+/// viewport, also with a 10 point threshold, scrolling `inner_list`, 400
+/// for a range of 300 or 100 for none, which holds `item` at its top.
+/// Neither scroll has physics until a test gives it some.
+fn css_nested_scrolls(inner_list: f32, item: Option<B>) -> Scene {
+    css_scroll_around(css(
+        "Inner",
+        [[U(OVERFLOW_Y, 3)].as_slice(), &width(200.0), &height(100.0)].concat(),
+        vec![B {
+            scroll: Some(1),
+            scroll_threshold: 10.0,
+            ..css(
+                "Inner list",
+                [width(200.0), height(inner_list)].concat(),
+                item.into_iter().collect(),
+            )
+        }],
+    ))
+}
+
+/// [`css_nested_scrolls`] with elastic physics on both scrolls, the inner
+/// one at `inner_y` and the outer one at `outer_y`, and its state machine.
+fn elastic_nested_scrolls(
+    inner_list: f32,
+    item: Option<B>,
+    inner_y: f32,
+    outer_y: f32,
+) -> (Scene, crate::RuntimeStateMachineInstanceHandle) {
+    let f = css_nested_scrolls(inner_list, item);
+    f.elastic(&["Inner list", "List"]);
+    let machine = f.machine();
+    f.scroll_to_y("Inner list", inner_y);
+    f.scroll_to_y("List", outer_y);
+    (f, machine)
+}
+
+/// The same pair made in Rive, without a CSS record: the outer viewport is
+/// 200 by 700 and scrolls a 200 by 1100 list, 400, whose first child is the
+/// 200 by 100 inner viewport, scrolling a 200 by 400 list, 300. Both keep
+/// Rive's default threshold, 0, and have elastic physics.
+fn translated_nested_scrolls() -> Scene {
+    let sized = |width: f32, height: f32| {
+        vec![
+            F(LayoutComponentBase::WIDTH_PROPERTY_KEY, width),
+            F(LayoutComponentBase::HEIGHT_PROPERTY_KEY, height),
+        ]
+    };
+    let f = scene(
+        (400.0, 800.0),
+        B {
+            name: "Viewport",
+            component: sized(200.0, 700.0),
+            children: vec![B {
+                name: "List",
+                component: sized(200.0, 1100.0),
+                scroll: Some(1),
+                children: vec![B {
+                    name: "Inner",
+                    component: sized(200.0, 100.0),
+                    children: vec![B {
+                        name: "Inner list",
+                        component: sized(200.0, 400.0),
+                        scroll: Some(1),
+                        ..B::default()
+                    }],
+                    ..B::default()
+                }],
+                ..B::default()
+            }],
+            ..B::default()
+        },
+    );
+    f.elastic(&["Inner list", "List"]);
+    f
+}
+
+/// A finger on `machine` pressed at `from` that moves `dy` in 30 even
+/// steps a frame apart, holds still for two more frames, so it lifts with
+/// no speed and nothing flings, and lifts. Returns the events the gesture
+/// fires and what `watch` reads after each move.
+fn finger<T>(
+    machine: &crate::RuntimeStateMachineInstanceHandle,
+    from: (f32, f32),
+    dy: f32,
+    watch: impl Fn() -> T,
+) -> (Vec<String>, Vec<T>) {
+    use crate::source::{math::vec2d::Vec2D, pointer_button::PointerButton};
+    let before = reported(machine);
+    machine.with_instance_mut(|machine| {
+        machine.set_pointer_scroll_clock(true);
+        let start = Vec2D::new(from.0, from.1);
+        machine.pointer_move(start, 0.0, 0);
+        machine.pointer_down(start, 0, PointerButton::Primary);
+    });
+    let mut seen = Vec::new();
+    let mut at = from;
+    for step in 1..=32 {
+        if step <= 30 {
+            at = (from.0, from.1 + dy * step as f32 / 30.0);
+        }
+        machine.with_instance_mut(|machine| {
+            machine.pointer_move(Vec2D::new(at.0, at.1), step as f32 / 60.0, 0)
+        });
+        seen.push(watch());
+    }
+    machine.with_instance_mut(|machine| {
+        machine.pointer_up(Vec2D::new(at.0, at.1), 0, PointerButton::Primary);
+    });
+    (fired_since(machine, before), seen)
+}
+
+impl Scene {
+    /// The vertical offsets of the inner and the outer scroll of
+    /// [`css_nested_scrolls`] or [`translated_nested_scrolls`].
+    fn nested_offsets(&self) -> (f32, f32) {
+        (
+            self.scroll_offset("Inner list").1,
+            self.scroll_offset("List").1,
+        )
+    }
+    /// [`Self::nested_offsets`] once both scrolls have settled.
+    fn settled_offsets(&self) -> (f32, f32) {
+        self.advance(240);
+        self.nested_offsets()
+    }
+}
+
+/// An inner scroll already at its end in the drag's direction does not
+/// start, and the scroll around it takes the whole drag. The engine moves a
+/// scroll by the whole distance from the press, so the outer one is at -300
+/// when the finger lifts, and the inner one never leaves -300, its end, so
+/// it never stretches. Oracle for who moves (finger moves 300): Chrome 156,
+/// touch, outer 285 to 300 and inner 0; UIKit on iOS 27.0, outer 290 and
+/// the inner still. The 10 to 15 they leave out is their slop (UNIV-7000).
+#[test]
+fn css_inner_scroll_box_at_its_end_leaves_the_drag_to_the_outer_one() {
+    let (f, machine) = elastic_nested_scrolls(400.0, None, -300.0, 0.0);
+    let (_, seen) = finger(&machine, (100.0, 380.0), -300.0, || f.nested_offsets());
+    assert!(seen.iter().all(|&(inner, _)| inner == -300.0), "{seen:?}");
+    assert_eq!(seen.last(), Some(&(-300.0, -300.0)), "at the lift");
+    assert_eq!(f.settled_offsets(), (-300.0, -300.0), "settled");
+}
+
+/// An inner scroll with some range left keeps the whole drag: it reaches
+/// its end and stretches past it, 200 past for the engine's 300, the outer
+/// one does not move during that touch, and the inner one settles on its
+/// end. The next drag goes to the outer one. Oracle for who moves (finger
+/// moves 300): Chrome 156, touch, inner moves its 100 to its end and the
+/// outer 0, then the outer 285 on the second touch; UIKit on iOS 27.0, the
+/// inner bounces 59 past its end and settles there, the outer does not
+/// move, then the outer 290 on the second touch.
+#[test]
+fn css_inner_scroll_box_with_room_keeps_the_whole_drag() {
+    let (f, machine) = elastic_nested_scrolls(400.0, None, -200.0, 0.0);
+    let (_, seen) = finger(&machine, (100.0, 380.0), -300.0, || f.nested_offsets());
+    assert!(seen.iter().all(|&(_, outer)| outer == 0.0), "{seen:?}");
+    assert_eq!(seen.last(), Some(&(-500.0, 0.0)), "at the lift");
+    assert_eq!(f.settled_offsets(), (-300.0, 0.0), "settled on its end");
+    let (_, seen) = finger(&machine, (100.0, 380.0), -300.0, || f.nested_offsets());
+    assert!(seen.iter().all(|&(inner, _)| inner == -300.0), "{seen:?}");
+    assert_eq!(seen.last(), Some(&(-300.0, -300.0)), "the second drag");
+    assert_eq!(f.settled_offsets(), (-300.0, -300.0));
+}
+
+/// An inner scroll with nothing to scroll does not start, and never
+/// stretches; the scroll around it takes the drag. Oracle for who moves
+/// (finger moves 300): Chrome 156, touch, outer 285 (300 synthesized) and
+/// inner 0; UIKit on iOS 27.0, outer 290 and the inner never bounces, also
+/// with `alwaysBounceVertical`.
+#[test]
+fn css_inner_scroll_box_with_nothing_to_scroll_leaves_the_drag_to_the_outer_one() {
+    let (f, machine) = elastic_nested_scrolls(100.0, None, 0.0, 0.0);
+    let (_, seen) = finger(&machine, (100.0, 380.0), -300.0, || f.nested_offsets());
+    assert!(seen.iter().all(|&(inner, _)| inner == 0.0), "{seen:?}");
+    assert_eq!(seen.last(), Some(&(0.0, -300.0)), "at the lift");
+    assert_eq!(f.settled_offsets(), (0.0, -300.0), "settled");
+}
+
+/// The other direction: an inner scroll at its start under a drag toward
+/// its start leaves the drag to the scroll around it, scrolled 200, which
+/// moves back to its start, stretches 100 past it in the engine's numbers
+/// and settles there. Oracle for who moves (finger moves 300): UIKit on
+/// iOS 27.0, the outer goes from 200 to 47 past its top and settles at 0,
+/// and the inner stays at 0. Chrome latches the same way as the drag
+/// starts (`FindNodeToLatch`), not measured in this direction.
+#[test]
+fn css_inner_scroll_box_at_its_start_leaves_a_drag_toward_it_to_the_outer_one() {
+    let (f, machine) = elastic_nested_scrolls(400.0, None, 0.0, -200.0);
+    // The inner viewport now sits at 90 to 190.
+    let (_, seen) = finger(&machine, (100.0, 100.0), 300.0, || f.nested_offsets());
+    assert!(seen.iter().all(|&(inner, _)| inner == 0.0), "{seen:?}");
+    assert_eq!(seen.last(), Some(&(0.0, 100.0)), "at the lift");
+    assert_eq!(f.settled_offsets(), (0.0, 0.0), "settled");
+}
+
+/// When no scroll under the finger can move in the drag's direction, the
+/// outermost one takes the drag, stretches and springs back, as a lone
+/// scroll does, and the inner one never starts. Oracle for who moves
+/// (finger moves 300): UIKit on iOS 27.0, both at their tops and the finger
+/// down 300, the outer bounces 135 past its top and settles at 0 and the
+/// inner stays at 0 the whole time; Chrome latches to the outermost
+/// scroller, its viewport, when none can scroll (`FindNodeToLatch`).
+#[test]
+fn css_drag_that_no_scroll_can_use_goes_to_the_outermost_one() {
+    let (f, machine) = elastic_nested_scrolls(400.0, None, 0.0, 0.0);
+    let (_, seen) = finger(&machine, (100.0, 300.0), 300.0, || f.nested_offsets());
+    assert!(seen.iter().all(|&(inner, _)| inner == 0.0), "{seen:?}");
+    assert_eq!(seen.last(), Some(&(0.0, 300.0)), "at the lift");
+    assert_eq!(f.settled_offsets(), (0.0, 0.0), "settled");
+}
+
+/// The outermost scroll that takes a drag no scroll can use claims it, so a
+/// button under the press does not fire its click on the release, while a
+/// tap on it still does. Oracle: Chrome 156 and UIKit on iOS 27.0 never
+/// tap on a drag past their slop.
+#[test]
+fn css_drag_that_no_scroll_can_use_cancels_the_click_under_it() {
+    let button = || B {
+        listener: Some("button clicked"),
+        opaque: true,
+        ..css("Button", [width(200.0), height(40.0)].concat(), vec![])
+    };
+    let (f, machine) = elastic_nested_scrolls(400.0, Some(button()), 0.0, 0.0);
+    assert_eq!(
+        press_and_drag(&machine, (100.0, 300.0), &[]),
+        ["button clicked"],
+        "a tap"
+    );
+    let (fired, seen) = finger(&machine, (100.0, 300.0), 300.0, || f.nested_offsets());
+    assert_eq!(fired, Vec::<String>::new(), "a drag");
+    assert_eq!(seen.last(), Some(&(0.0, 300.0)), "the outer one took it");
+}
+
+/// The inner scroll in a used component (a nested artboard): at its end it
+/// leaves the drag to the host's scroll around the component, and with
+/// room it keeps the drag, across the artboards. Oracle for who moves
+/// (finger moves 300): as for a scroll in the same artboard, Chrome 156
+/// outer 285 to 300 and inner 0 at its end, inner to its end and outer 0
+/// with room; UIKit on iOS 27.0 outer 290 at its end, outer still with
+/// room.
+#[test]
+fn css_inner_scroll_box_in_a_used_component_leaves_the_drag_at_its_end() {
+    use crate::source::constraints::scrolling::scroll_constraint::ScrollConstraint;
+    let used = |inner_y: f32| {
+        let f = css_scroll_around(B {
+            nested_css_scroller: Some(400.0),
+            ..css("Inner", [width(200.0), height(100.0)].concat(), vec![])
+        });
+        f.elastic(&["List"]);
+        Scene::make_elastic(&f.nested_scroll());
+        let machine = f.machine();
+        f.nested_machine()
+            .with_instance_mut(|machine| machine.set_pointer_scroll_clock(true));
+        f.nested_scroll()
+            .with_downcast_mut::<ScrollConstraint, _>(|scroll| {
+                scroll.set_authored_scroll_offset_y(inner_y)
+            });
+        f.advance(1);
+        (f, machine)
+    };
+    let offsets = |f: &Scene| (f.nested_scroll_offset().1, f.scroll_offset("List").1);
+    let (f, machine) = used(-300.0);
+    let (_, seen) = finger(&machine, (100.0, 380.0), -300.0, || offsets(&f));
+    assert!(seen.iter().all(|&(inner, _)| inner == -300.0), "{seen:?}");
+    assert_eq!(seen.last(), Some(&(-300.0, -300.0)), "at its end");
+    let (f, machine) = used(0.0);
+    let (_, seen) = finger(&machine, (100.0, 380.0), -300.0, || offsets(&f));
+    assert!(seen.iter().all(|&(_, outer)| outer == 0.0), "{seen:?}");
+    assert_eq!(seen.last(), Some(&(-300.0, 0.0)), "with room");
+}
+
+/// A Rive-made file (no CSS record) keeps upstream's drag, unchanged by the
+/// CSS rule above: every scroll under the press follows the drag, so a
+/// same-axis inner and outer pair both move, and an inner one at its end
+/// stretches past it while the outer one keeps moving. The numbers are the
+/// engine's from before the CSS rule (threshold 0, so both start on the
+/// first 10 point step).
+#[test]
+fn translated_nested_scrolls_both_follow_a_drag() {
+    let f = translated_nested_scrolls();
+    let machine = f.machine();
+    let (_, seen) = finger(&machine, (100.0, 90.0), -300.0, || f.nested_offsets());
+    assert_eq!(seen.first(), Some(&(-10.0, -10.0)), "the first step");
+    assert!(
+        seen.iter().all(|&(inner, outer)| inner == outer),
+        "{seen:?}"
+    );
+    assert_eq!(seen.last(), Some(&(-300.0, -300.0)), "at the lift");
+    assert_eq!(f.settled_offsets(), (-300.0, -300.0), "settled");
+    let f = translated_nested_scrolls();
+    let machine = f.machine();
+    f.scroll_to_y("Inner list", -300.0);
+    let (_, seen) = finger(&machine, (100.0, 90.0), -300.0, || f.nested_offsets());
+    assert_eq!(seen.first(), Some(&(-310.0, -10.0)), "the first step");
+    assert_eq!(seen.last(), Some(&(-600.0, -300.0)), "at the lift");
+    assert_eq!(f.settled_offsets(), (-300.0, -300.0), "settled");
 }
 
 /// A box's drag listener is a drag handler too: a focused field inside it

@@ -660,6 +660,14 @@ impl Carried {
         });
     }
 
+    /// What the root added to its box at the end it left (`over_box`), when
+    /// `node`, a held node, is the carried root itself: the arriving end is
+    /// the placement, so no box lays the root out.
+    fn held_as_root(&self, node: &CoreHandle) -> Option<Vec2D> {
+        let unit = self.instance.upgrade()?;
+        (unit.core_handle() == *node).then_some(self.over_box)
+    }
+
     /// Whether `board`, an artboard, is the instance it carries or lies
     /// inside it: `board` or an artboard above it, through each host up to
     /// the page, is that instance.
@@ -936,14 +944,22 @@ impl InPlaceFlight {
             carried.driven.follow(frame.progress);
         }
         if let Some(node) = &self.held {
-            let size = frame.blended_size();
-            flight_hold::set_size(node, (size.x.max(0.0), size.y.max(0.0)));
             // A carried root's own end is where its copy rests.
             let to_own = if self.element == self.to {
                 frame.progress
             } else {
                 1.0 - frame.progress
             };
+            let mut size = frame.blended_size();
+            // A root held itself, an arriving use's, has no box to lay it
+            // out with (`Carried::fly_in`): its size takes what it added to
+            // its box at the end it left, by what is left of the flight, so
+            // it flies from its own resting size there, not its box's.
+            if let Some(over) = self.carried.as_ref().and_then(|c| c.held_as_root(node)) {
+                size.x += over.x * (1.0 - to_own);
+                size.y += over.y * (1.0 - to_own);
+            }
+            flight_hold::set_size(node, (size.x.max(0.0), size.y.max(0.0)));
             flight_hold::set_progress(node, to_own);
         }
         self.flying.set_paint(frame.corners, frame.shadow);
@@ -1150,7 +1166,13 @@ impl InPlaceFlight {
     /// the copy still reads as the box it took off as: a structural change
     /// that drops one, or swaps a placement's root, cancels the step.
     pub(super) fn is_whole(&self, rows: &HashSet<CoreHandle>) -> bool {
+        // An end that is a placement, emptied by a carry or holding the
+        // carried instance, reads as the root it lays out; one refilled or
+        // swapped during the flight no longer does, and the step cancels
+        // before that root, retired, is read.
         self.flying.still_reads()
+            && self.from_box.still_reads()
+            && self.to_box.still_reads()
             && rows.contains(&self.row)
             && rows.contains(&self.board)
             && rows.contains(&self.from_row)

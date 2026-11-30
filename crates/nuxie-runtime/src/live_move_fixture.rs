@@ -2114,6 +2114,12 @@ pub enum DriverCarry {
     /// for "unit" and 23 and 24 for "badge", keys no step names: the box's
     /// key is still the one a step carries through.
     InnerKeyed,
+    /// `Mixed`, with A's box 60 wider and 20 taller than the use it holds:
+    /// t1 carries from a box into a use whose root's size is not its box's.
+    WideBoxToUse,
+    /// `Use` on A and on B a box 60 wider and 20 taller than the use it
+    /// holds: t1 carries from a use into such a box, back from it.
+    UseToWideBox,
 }
 
 /// Where `driver_carry_fixture`'s objects are, for a driver naming them.
@@ -2296,8 +2302,10 @@ fn driver_carry(kind: DriverCarry) -> (Vec<u8>, DriverCarryIds) {
         let boxed = match kind {
             DriverCarry::Use => false,
             DriverCarry::Boxed | DriverCarry::InnerKeyed => true,
-            DriverCarry::Mixed => screen == "A",
+            DriverCarry::Mixed | DriverCarry::WideBoxToUse => screen == "A",
+            DriverCarry::UseToWideBox => screen == "B",
         };
+        let wide = matches!(kind, DriverCarry::WideBoxToUse | DriverCarry::UseToWideBox);
         let mut id = 3;
         for (name, size, key) in [
             ("unit", unit_size, unit_key),
@@ -2321,9 +2329,9 @@ fn driver_carry(kind: DriverCarry) -> (Vec<u8>, DriverCarryIds) {
                             ("parentId", U(id)),
                             ("flexShrink", F(0.0)),
                             ("widthKind", U(1)),
-                            ("width", F(size.0)),
+                            ("width", F(size.0 + if wide { 60.0 } else { 0.0 })),
                             ("heightKind", U(1)),
-                            ("height", F(size.1)),
+                            ("height", F(size.1 + if wide { 20.0 } else { 0.0 })),
                             ("flightKey", U(key)),
                         ],
                     );

@@ -640,12 +640,15 @@ pub(super) struct PlacedAtRest {
     size: Vec2D,
     pivot: Option<Vec2D>,
     gate: bool,
-    padding: Aabb,
+    /// The anchor's padding box, which its clip cuts to; None when the
+    /// anchor is the placement itself, which has no box of its own to clip.
+    padding: Option<Aabb>,
 }
 
 impl PlacedAtRest {
-    /// `placement`, a child of `anchor` (`hosted_scene::boxed_placement`),
-    /// at rest inside it, read now, for the carried `instance`. It is read
+    /// `placement`, a child of `anchor` (`hosted_scene::boxed_placement`)
+    /// or `anchor` itself, a keyed use, at rest inside it, read now, for the
+    /// carried `instance`. It is read
     /// as a slot whose frame flies: the frame in it flies, so its own keyed
     /// layout and its descendants' reach no one at rest
     /// (`Resting::frame_flies`). Unknown only when the placement or the anchor
@@ -675,10 +678,16 @@ impl PlacedAtRest {
             return None;
         }
         let frame = read(placement, hosted_frame::frame_at_rest).ok()?;
-        let padding = anchor
-            .with(|o| o.as_layout_component()?.css_box_geometry())
-            .flatten()?
-            .padding;
+        let padding = if anchor == placement {
+            None
+        } else {
+            Some(
+                anchor
+                    .with(|o| o.as_layout_component()?.css_box_geometry())
+                    .flatten()?
+                    .padding,
+            )
+        };
         Some(Self {
             instance,
             inset: inverse * world,
@@ -704,7 +713,10 @@ impl PlacedAtRest {
             .with(|o| o.as_layout_component().map(|l| l.clipped_axes()))
             .flatten()
             .unwrap_or_default();
-        let Some(clip) = crate::css_layout::paint::overflow_clip_rect(self.padding, clips) else {
+        let Some(clip) = self
+            .padding
+            .and_then(|padding| crate::css_layout::paint::overflow_clip_rect(padding, clips))
+        else {
             return Drawn::Box(transformed_box(world * self.inset * turn, self.size));
         };
         let inside = transformed_box(self.inset * turn, self.size);

@@ -2120,7 +2120,17 @@ pub enum DriverCarry {
     /// `Use` on A and on B a box 60 wider and 20 taller than the use it
     /// holds: t1 carries from a use into such a box, back from it.
     UseToWideBox,
+    /// `Use`, with the component's root turned 0.6 about its middle, and
+    /// on B a green box [`CARRY_COVER`] after the uses, 10 by 10 at (195,
+    /// 88): inside the turned root's bounds on B, outside its layout box.
+    TurnedUse,
+    /// `TurnedUse` with `Boxed`'s boxes.
+    TurnedBoxed,
 }
+
+/// The color of the box `DriverCarry::TurnedUse` and `TurnedBoxed` put on
+/// B over the turned root's corner.
+pub const CARRY_COVER: u32 = 0xff00ff00;
 
 /// Where `driver_carry_fixture`'s objects are, for a driver naming them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2158,15 +2168,21 @@ pub const CARRY_COLOR: usize = 9;
 /// driver page's "rows" at local id [`DRIVER_ROWS`], its rows made from A
 /// ([`DRIVER_A`]) or B ([`DRIVER_B`]).
 pub fn driver_carry_fixture(kind: DriverCarry) -> Vec<u8> {
-    driver_carry(kind).0
+    driver_carry(kind, false).0
+}
+
+/// `driver_carry_fixture(kind)` with every flight record in Scale mode: each
+/// copy keeps its own size and draws stretched to the blend of its ends'.
+pub fn driver_carry_scaled_fixture(kind: DriverCarry) -> Vec<u8> {
+    driver_carry(kind, true).0
 }
 
 /// Where `driver_carry_fixture(kind)`'s objects are.
 pub fn driver_carry_ids(kind: DriverCarry) -> DriverCarryIds {
-    driver_carry(kind).1
+    driver_carry(kind, false).1
 }
 
-fn driver_carry(kind: DriverCarry) -> (Vec<u8>, DriverCarryIds) {
+fn driver_carry(kind: DriverCarry, scaled: bool) -> (Vec<u8>, DriverCarryIds) {
     use V::*;
     let mut file = Records(b"RIVE".to_vec(), 0);
     for n in [7, 0, 0, 0] {
@@ -2300,8 +2316,8 @@ fn driver_carry(kind: DriverCarry) -> (Vec<u8>, DriverCarryIds) {
         };
         let (unit_key, badge_key) = if screen == "A" { (1, 3) } else { (2, 4) };
         let boxed = match kind {
-            DriverCarry::Use => false,
-            DriverCarry::Boxed | DriverCarry::InnerKeyed => true,
+            DriverCarry::Use | DriverCarry::TurnedUse => false,
+            DriverCarry::Boxed | DriverCarry::InnerKeyed | DriverCarry::TurnedBoxed => true,
             DriverCarry::Mixed | DriverCarry::WideBoxToUse => screen == "A",
             DriverCarry::UseToWideBox => screen == "B",
         };
@@ -2352,26 +2368,55 @@ fn driver_carry(kind: DriverCarry) -> (Vec<u8>, DriverCarryIds) {
             uses(b, parent, id, name, size, own_key);
             id += 3;
         }
+        if screen == "B" && matches!(kind, DriverCarry::TurnedUse | DriverCarry::TurnedBoxed) {
+            // A box painted green, after the uses: `id` to `id + 4`.
+            b.put(
+                "LayoutComponent",
+                &[
+                    ("name", S("cover")),
+                    ("parentId", U(0)),
+                    ("styleId", U(id + 1)),
+                ],
+            );
+            b.put("LayoutComponentStyle", &[("parentId", U(id))]);
+            let mut css = vec![("parentId", U(id))];
+            css.extend(css_at(195.0, 88.0, 10.0, 10.0));
+            b.put("LayoutCssStyle", &css);
+            b.put("Fill", &[("parentId", U(id))]);
+            b.put(
+                "SolidColor",
+                &[("parentId", U(id + 3)), ("colorValue", Color(CARRY_COVER))],
+            );
+        }
         // The step's flight records, on the Screen it arrives at.
         let keys: &[u64] = if screen == "A" { &[12] } else { &[11, 13, 14] };
         for &key in keys {
             b.put(
                 "LiveFlight",
-                &[("parentId", U(0)), ("key", U(key)), ("sizeMode", U(1))],
+                &[
+                    ("parentId", U(0)),
+                    ("key", U(key)),
+                    ("sizeMode", U(if scaled { 0 } else { 1 })),
+                ],
             );
         }
     }
-    let unit = b.put(
-        "Artboard",
-        &[
-            ("name", S("unit")),
-            ("width", F(100.0)),
-            ("height", F(80.0)),
-            ("styleId", U(2)),
-            ("clip", B(false)),
-            ("defaultStateMachineId", U(0)),
-        ],
-    ); // 0
+    let mut unit = vec![
+        ("name", S("unit")),
+        ("width", F(100.0)),
+        ("height", F(80.0)),
+        ("styleId", U(2)),
+        ("clip", B(false)),
+        ("defaultStateMachineId", U(0)),
+    ];
+    if matches!(kind, DriverCarry::TurnedUse | DriverCarry::TurnedBoxed) {
+        unit.extend([
+            ("originX", F(0.5)),
+            ("originY", F(0.5)),
+            ("rotation", F(0.6)),
+        ]);
+    }
+    let unit = b.put("Artboard", &unit); // 0
     b.put("LayoutCssStyle", &[("parentId", U(0))]); // 1
     b.put("LayoutComponentStyle", &[("parentId", U(0))]); // 2
     b.put("Node", &[("name", S("keyed")), ("parentId", U(0))]); // 3

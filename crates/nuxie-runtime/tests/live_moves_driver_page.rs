@@ -1575,8 +1575,7 @@ fn same_box(a: [f32; 4], b: [f32; 4]) -> bool {
 }
 
 /// 4.5, what happens outside the flight while an instance is carried
-/// between two rows, in a use, from a box into a use whose root is smaller
-/// than the box, and the reverse:
+/// between two rows, in every shape:
 /// - either row slept half way and woken: the step goes on and lands;
 /// - the rows moved in the list half way: the step goes on, its records
 ///   still read from the row that was upper at begin, and lands;
@@ -1589,11 +1588,7 @@ fn a_carry_flies_on_through_sleep_moves_and_a_resize() {
         Move,
         Resize,
     }
-    for kind in [
-        DriverCarry::Use,
-        DriverCarry::WideBoxToUse,
-        DriverCarry::UseToWideBox,
-    ] {
+    for kind in KINDS {
         for change in [
             Change::Sleep("a"),
             Change::Sleep("b"),
@@ -1641,6 +1636,98 @@ fn a_carry_flies_on_through_sleep_moves_and_a_resize() {
             assert!(c.held("a").is_some_and(|fresh| fresh != carried), "{what}");
             c.scene.step(0.0);
             assert!(!c.scene.poisoned(), "{what}");
+        }
+    }
+}
+
+/// 4.5, the carried lift's cover when the component's root is turned: the
+/// green box on B (`fixture::CARRY_COVER`) lies inside the turned root's
+/// bounds but outside its layout box, and paints after it. The lift reads
+/// where the carried root draws at rest, turn included, so the box covers
+/// it in flight, in a use as in a box (UNIV-6476's rule for a box).
+#[test]
+fn a_turned_roots_lift_is_covered_where_the_turn_reaches() {
+    for kind in [DriverCarry::TurnedBoxed, DriverCarry::TurnedUse] {
+        let mut c = Carry::new(kind);
+        let k = c.object("a", CARRY_COLOR);
+        assert_eq!(
+            c.written(0.0, move |scene| scene.set_color(&k, COLOR, 0xff0000ff)),
+            Ok(true)
+        );
+        c.scene.begin("a", "b", "t1").expect("the step begins");
+        for p in [0.5, 1.0] {
+            set(&c.record("b", 11), PROGRESS, p);
+            c.scene.step(0.0);
+            let lines = c.scene.draw_lines();
+            let at = |color: &str| {
+                lines
+                    .iter()
+                    .position(|line| line.contains(color))
+                    .unwrap_or_else(|| panic!("{kind:?} at {p}: no {color} in {lines:#?}"))
+            };
+            assert!(
+                at("color=0xff0000ff") < at("color=0xff00ff00"),
+                "{kind:?} at {p}: the box covers the carried unit"
+            );
+        }
+        c.scene.end("a", "b", "t1").expect("the step lands");
+        assert!(!c.scene.poisoned());
+    }
+}
+
+/// 4.5, a carry in Scale mode, in every shape. Oracle: Scale mode's rule
+/// (docs/live-moves.md, A transferring unit, Its root), the same whether an
+/// end is a box or the use itself: the instance keeps its arriving size,
+/// 100 by 80, and
+/// draws stretched from the arriving end's box to the blend of its two
+/// ends' boxes, where an end that is the use is its own box. So the unit's
+/// 40 by 40 rect draws at 40 times the blend over the arriving box, at the
+/// blend's left: A's ends rest at 0, B's at 150. It lands as at rest.
+#[test]
+fn a_scaled_carry_stretches_from_its_arriving_end_in_every_shape() {
+    for kind in KINDS {
+        // Each end's box: the leaving one, then the arriving one.
+        let (from, to) = match kind {
+            DriverCarry::WideBoxToUse => ((120.0, 60.0), (100.0, 80.0)),
+            DriverCarry::UseToWideBox => ((60.0, 40.0), (160.0, 100.0)),
+            _ => ((60.0, 40.0), (100.0, 80.0)),
+        };
+        let mut c = Carry {
+            scene: DriverScene::of(
+                &fixture::driver_carry_scaled_fixture(kind),
+                &[("a", A), ("b", B)],
+            ),
+            ids: fixture::driver_carry_ids(kind),
+        };
+        c.scene.step(0.0);
+        let rest = sorted(c.scene.drawn(RED));
+        let carried = c.held("a").unwrap();
+        c.scene.begin("a", "b", "t1").expect("the step begins");
+        for p in [0.0f32, 0.5, 1.0] {
+            set(&c.record("b", 11), PROGRESS, p);
+            c.scene.step(0.0);
+            assert!(!c.scene.poisoned(), "{kind:?} at {p}");
+            assert_eq!(root_size(&carried), (100.0, 80.0), "{kind:?} at {p}");
+            let blend = |a: f32, b: f32| a + (b - a) * p;
+            let unit = [
+                blend(0.0, 150.0),
+                0.0,
+                40.0 * blend(from.0, to.0) / to.0,
+                40.0 * blend(from.1, to.1) / to.1,
+            ];
+            let drawn = c.scene.drawn(RED);
+            assert!(
+                drawn.iter().any(|draw| same_box(draw.0, unit)),
+                "{kind:?} at {p}: {unit:?} in {drawn:?}"
+            );
+        }
+        c.scene.end("a", "b", "t1").expect("the step lands");
+        c.scene.step(0.0);
+        assert_eq!(c.held("b"), Some(carried), "{kind:?}");
+        let landed = sorted(c.scene.drawn(RED));
+        assert_eq!(landed.len(), rest.len(), "{kind:?}");
+        for (was, is) in rest.iter().zip(&landed) {
+            assert!(same_box(was.0, is.0), "{kind:?}: {is:?} / {was:?}");
         }
     }
 }

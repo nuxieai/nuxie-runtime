@@ -845,8 +845,9 @@ impl InPlaceFlight {
     /// that placement rests inside the anchor is recorded now, before anything
     /// moves, for the lift's cover.
     ///
-    /// When each element is itself the placement, the lift sorts as its
-    /// anchor, as a copy's does: there is no placement inside it to record.
+    /// An anchor that is itself the placement, a keyed use, is recorded the
+    /// same way, as its own placement: the carried root's turn and scale
+    /// reach past its layout box as they reach past a box's.
     pub(super) fn carrying(mut self, mut carried: Carried) -> Self {
         let anchor = self.lift.0.borrow().anchor.clone();
         let placed_as = if anchor == self.to {
@@ -854,13 +855,9 @@ impl InPlaceFlight {
         } else {
             carried.from.clone()
         };
-        if placed_as == anchor {
-            carried.placed = super::follow::TakeOff::NoTransfer;
-        } else {
-            carried.placed =
-                super::follow::PlacedAtRest::record(&anchor, &placed_as, carried.instance.clone());
-            self.lift.0.borrow_mut().placed_as = Some(placed_as);
-        }
+        carried.placed =
+            super::follow::PlacedAtRest::record(&anchor, &placed_as, carried.instance.clone());
+        self.lift.0.borrow_mut().placed_as = Some(placed_as);
         self.carried = Some(carried);
         // It flies the instance it carries, not the one it found here.
         self.copied = None;

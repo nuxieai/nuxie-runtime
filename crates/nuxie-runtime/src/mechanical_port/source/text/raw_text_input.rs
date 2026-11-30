@@ -360,6 +360,8 @@ impl RawTextInput {
             return;
         }
         self.text_run.letter_spacing = value;
+        // Spacing can move where the lines wrap.
+        self.unresolve_cursor_lines();
         self.flag(Flags::ShapeDirty | Flags::MeasureDirty | Flags::SelectionDirty);
     }
 
@@ -942,7 +944,16 @@ impl RawTextInput {
         self.text_path.rewind();
         self.selected_text_path.rewind();
         self.color_glyphs.clear();
-        if !self.shape.has_valid_bounds() {
+        // Nuxie: a CSS line box can be 0 tall (`line-height: 0` in a
+        // multiline field) while its glyphs still paint, overflowing it as
+        // CSS text does. A Rive field keeps upstream's check.
+        let bounds = self.shape.bounds();
+        let drawable = if self.css_strut {
+            bounds.width() > 0.0 && bounds.height() >= 0.0
+        } else {
+            self.shape.has_valid_bounds()
+        };
+        if !drawable {
             self.emoji_image_cache.clear();
             self.clip_render_path = None;
             return;
@@ -1528,6 +1539,13 @@ impl RawTextInput {
         } else {
             self.unflag(Flags::Obscured as u8);
         }
+        self.unresolve_cursor_lines();
+        self.flag(Flags::ShapeDirty | Flags::MeasureDirty | Flags::SelectionDirty);
+    }
+
+    /// Forget the lines the cursor and the journal resolved, keeping their
+    /// code points, for a change that can move where the lines wrap.
+    fn unresolve_cursor_lines(&mut self) {
         let unresolved = |cursor: Cursor| {
             Cursor::new(
                 CursorPosition::unresolved(cursor.start().code_point_index()),
@@ -1540,7 +1558,6 @@ impl RawTextInput {
             entry.cursor_to = unresolved(entry.cursor_to);
         }
         self.ideal_cursor_x = -1.0;
-        self.flag(Flags::ShapeDirty | Flags::MeasureDirty | Flags::SelectionDirty);
     }
 
     fn prepare_obscured_text(&mut self) {

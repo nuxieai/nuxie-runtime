@@ -12060,6 +12060,66 @@ fn css_field_letter_spacing_widens_each_glyph() {
     assert_eq!(empty(spaced()), 0.0);
 }
 
+/// A CSS field's caret fills its line box, as CSS text's does: a 24 line
+/// at 16 gives a caret from 0 to 24.
+#[test]
+fn css_field_caret_fills_its_line_box() {
+    use crate::source::generated::text::text_style_base::TextStyleBase;
+    use crate::source::text::cursor::CursorPosition;
+    let f = css_field("H", vec![F(TextStyleBase::LINE_HEIGHT_PROPERTY_KEY, 24.0)]);
+    let caret = f.with_field(|field| {
+        field
+            .raw_text_input()
+            .cursor_visual_position_at(CursorPosition::new(0, 1))
+    });
+    assert_eq!((caret.top(), caret.bottom()), (0.0, 24.0));
+}
+
+/// Letter spacing can move where a multiline field wraps: "HH H" fits in
+/// 40 points at no spacing (34.2 + a space of 3.9) and wraps at 2 points
+/// (8 more), so the caret after it moves to the second line.
+#[test]
+fn css_field_letter_spacing_rewraps_its_caret() {
+    use crate::source::generated::core_registry::CoreRegistry;
+    use crate::source::generated::text::text_style_base::TextStyleBase;
+    let f = scene(
+        (400.0, 400.0),
+        B {
+            text_input: true,
+            text: "HH H",
+            ..css("Field box", width(40.0), vec![])
+        },
+    );
+    let caret_line =
+        |f: &Scene| f.with_field(|field| field.raw_text_input().cursor().end().line_index());
+    f.with_field(|field| field.raw_text_input().move_cursor_to_end());
+    f.advance(2);
+    assert_eq!(caret_line(&f), 0);
+    let style = f.with_field(|field| field.text_style().cloned().expect("a style"));
+    CoreRegistry::set_double_handle(
+        &style,
+        i32::from(TextStyleBase::LETTER_SPACING_PROPERTY_KEY),
+        2.0,
+    );
+    f.advance(2);
+    assert_eq!(caret_line(&f), 1);
+}
+
+/// A multiline field with `line-height: 0` has 0-tall line boxes, its
+/// baseline at 15 + floor(-19 / 2) = 5, and still paints its glyphs,
+/// overflowing the line as CSS text does.
+#[test]
+fn css_field_zero_line_height_still_paints() {
+    use crate::source::generated::text::text_style_base::TextStyleBase;
+    let f = css_field_lines(
+        "H",
+        vec![F(TextStyleBase::LINE_HEIGHT_PROPERTY_KEY, 0.0)],
+        false,
+    );
+    assert_eq!(f.field_line(), (0.0, 5.0, 0.0));
+    assert!(!f.with_field(|field| field.raw_text_input().text_path().empty()));
+}
+
 /// A field in a Rive-made (translated) box keeps upstream's line: the
 /// font's own unrounded line, (1900 + 500) / 2048 x 16 = 18.75, with its
 /// style's line height and letter spacing left unused, as upstream's

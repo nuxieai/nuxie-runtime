@@ -12,6 +12,7 @@ pub use crate::RuntimeGeometryHitPathSegment;
 /// One keyed list row of a [`SceneObject`]'s path, the type a reported
 /// event's row keys are made of.
 pub use crate::RuntimeListRowKey;
+use crate::live_move::Driven;
 use crate::mechanical_port::source::animation::{
     nested_state_machine::NestedStateMachine,
     state_machine_instance::RuntimeStateMachineInstanceHandle,
@@ -260,7 +261,24 @@ impl<'a> SceneWriter<'a> {
         Ok(changed)
     }
 
+    /// A number or a color written into an instance a live move carries
+    /// while it flies: it eases there over the flight, and whether where it
+    /// eases to moved counts as the change. None when no flight carries it.
+    fn carried(&mut self, handle: &CoreHandle, key: u16, value: Driven) -> Option<bool> {
+        let changed =
+            crate::live_move::drive_carried(&self.artboard.native_handle(), handle, key, value)?;
+        if changed {
+            self.changes += 1;
+        }
+        Some(changed)
+    }
+
     /// Set a number property. Whether its value changed.
+    ///
+    /// Inside an instance a live move carries between two placements, while
+    /// it flies, the number eases from its value at take-off to `value` by
+    /// the flight's progress, and lands at `value`; a later write in the
+    /// flight moves where it eases to. Whether where it eases to moved.
     pub fn set_number(
         &mut self,
         object: &SceneObject,
@@ -271,6 +289,9 @@ impl<'a> SceneWriter<'a> {
             return Err(SceneWriteError::InvalidValue);
         }
         let handle = self.property(object, key, CoreDoubleType::ID)?;
+        if let Some(changed) = self.carried(&handle, key, Driven::Number(value)) {
+            return Ok(changed);
+        }
         let key = i32::from(key);
         self.written(
             &handle,
@@ -316,6 +337,10 @@ impl<'a> SceneWriter<'a> {
     }
 
     /// Set a color property, as 0xAARRGGBB. Whether its value changed.
+    ///
+    /// Inside an instance a live move carries, while it flies, the color
+    /// eases to `value` as a number does ([`Self::set_number`]), blended
+    /// premultiplied as a bound color is.
     pub fn set_color(
         &mut self,
         object: &SceneObject,
@@ -323,6 +348,9 @@ impl<'a> SceneWriter<'a> {
         value: u32,
     ) -> Result<bool, SceneWriteError> {
         let handle = self.property(object, key, CoreColorType::ID)?;
+        if let Some(changed) = self.carried(&handle, key, Driven::Color(value as i32)) {
+            return Ok(changed);
+        }
         let key = i32::from(key);
         self.written(
             &handle,

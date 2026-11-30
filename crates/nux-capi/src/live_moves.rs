@@ -166,12 +166,16 @@ pub unsafe extern "C" fn nux_player_step_end_row(
 /// between two rows of one component. The step reads its flight records
 /// from the upper row alone, the one later in the list's order. It holds
 /// both rows: removing either key cancels it, and a key removed and mounted
-/// again is a new row. INVALID_ARGUMENT for a page that is not a driver
+/// again is a new row. A unit that carries an instance flies it from the
+/// leaving row's placement into the arriving row's, as on a Screen page:
+/// the leaving placement is empty until the step ends, at landing it holds
+/// a fresh instance, and a cancel puts the instance back when its leaving
+/// row is still mounted. INVALID_ARGUMENT for a page that is not a driver
 /// page, a key not mounted, one key for both ends, an unknown step, a step
-/// whose artboards are not the rows', a sleeping row, a unit that carries
-/// an instance, a flight record missing from the upper row, or a step
-/// already running; NULL_ARGUMENT for a NULL key or step name with a
-/// length.
+/// whose artboards are not the rows', a sleeping row, a carrying unit whose
+/// elements are not keyed component placements (or boxes holding one), a
+/// flight record missing from the upper row, or a step already running;
+/// NULL_ARGUMENT for a NULL key or step name with a length.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nux_player_step_begin_between(
     player: *mut NuxPlayer,

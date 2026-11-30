@@ -2095,6 +2095,311 @@ fn field_card(b: &mut Vec<u8>, screen: &str) {
     }
 }
 
+/// How the Screens of `driver_carry_fixture` hold their component uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DriverCarry {
+    /// As the Nux compiler writes a use on a page row: the keyed element is
+    /// the `NestedArtboardLayout` itself, whose own `LayoutCssStyle` child
+    /// carries the flight key and the use's size, with its nested machine and
+    /// no `instanceWidth` or `instanceHeight`.
+    Use,
+    /// Each use inside a keyed box of its size, the box's record carrying
+    /// the flight key, the use's own record the same size and no flight key:
+    /// the shape the older compiler publishes for a component.
+    Boxed,
+}
+
+/// Where `driver_carry_fixture`'s objects are, for a driver naming them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DriverCarryIds {
+    /// The file-global ids of the page's artboard, Screen A's, Screen B's
+    /// and the component's, as a path names an artboard.
+    pub page: u32,
+    pub a: u32,
+    pub b: u32,
+    pub unit: u32,
+    /// The local ids, on A and B alike, of the use "unit" that t1 and back
+    /// carry, and of the use "badge" that t1 flies as two copies.
+    pub unit_host: usize,
+    pub badge_host: usize,
+}
+
+/// The local ids inside the component of `driver_carry_fixture`: its node
+/// "keyed" (whose x its timeline "walk" moves from 0 to 100 over a second,
+/// looping), its text field "edit", its rectangle (40 by 40) and the solid
+/// color of the shape's fill (red).
+pub const CARRY_KEYED: usize = 3;
+pub const CARRY_EDIT: usize = 4;
+pub const CARRY_RECT: usize = 7;
+pub const CARRY_COLOR: usize = 9;
+
+/// A driver page whose rows are Screens A and B, each holding two uses of
+/// one component "unit": "unit" (60 by 40 on A, 100 by 80 on B, keyed 1 on A
+/// and 2 on B) and "badge" (30 by 20, keyed 3 on A and 4 on B). A is a flex
+/// row; B is one padded 150 on the left, so no point is on both Screens'
+/// uses. Step t1 (A to B) carries "unit" as one instance through B's flight
+/// record 11 and flies "badge" as two copies through B's records 13 and 14;
+/// step back (B to A) carries "unit" through A's record 12. No record is
+/// keyed by a timeline: a test sets each record's progress. Nothing is bound
+/// to a view model, as a driver writes everything. The page's list is the
+/// driver page's "rows" at local id [`DRIVER_ROWS`], its rows made from A
+/// ([`DRIVER_A`]) or B ([`DRIVER_B`]).
+pub fn driver_carry_fixture(kind: DriverCarry) -> Vec<u8> {
+    driver_carry(kind).0
+}
+
+/// Where `driver_carry_fixture(kind)`'s objects are.
+pub fn driver_carry_ids(kind: DriverCarry) -> DriverCarryIds {
+    driver_carry(kind).1
+}
+
+fn driver_carry(kind: DriverCarry) -> (Vec<u8>, DriverCarryIds) {
+    use V::*;
+    let mut file = Records(b"RIVE".to_vec(), 0);
+    for n in [7, 0, 0, 0] {
+        var(&mut file.0, n);
+    }
+    let b = &mut file;
+    b.put("Backboard", &[]);
+    let page = b.put(
+        "Artboard",
+        &[
+            ("name", S("Page")),
+            ("width", F(400.0)),
+            ("height", F(300.0)),
+            ("clip", B(false)),
+            ("defaultStateMachineId", U(0)),
+        ],
+    ); // 0
+    b.put("Node", &[("name", S("overlap")), ("parentId", U(0))]); // 1
+    b.put(
+        "ArtboardComponentList",
+        &[
+            ("name", S("rows")),
+            ("parentId", U(1)),
+            ("rowArtboardId", U(u64::from(DRIVER_A))),
+            ("isPageRows", B(true)),
+        ],
+    ); // 2
+    b.put(
+        "KeyedRowArtboard",
+        &[
+            ("parentId", U(DRIVER_ROWS as u64)),
+            ("artboardId", U(u64::from(DRIVER_B))),
+        ],
+    ); // 3
+    // (name, from, to, units: (outgoing, incoming, outgoing flight, incoming
+    // flight, transfers))
+    let steps: [(&str, &str, &str, &[(u64, u64, u64, u64, bool)]); 2] = [
+        (
+            "t1",
+            "A",
+            "B",
+            &[(1, 2, 11, 11, true), (3, 4, 13, 14, false)],
+        ),
+        ("back", "B", "A", &[(2, 1, 12, 12, true)]),
+    ];
+    let mut next = 4;
+    for (name, from, to, units) in steps {
+        let step = next;
+        b.put(
+            "LiveStep",
+            &[
+                ("parentId", U(0)),
+                ("name", S(name)),
+                ("fromArtboard", S(from)),
+                ("toArtboard", S(to)),
+            ],
+        );
+        next += 1;
+        for &(outgoing, incoming, outgoing_flight, incoming_flight, transfers) in units {
+            let mut unit = vec![
+                ("parentId", U(step)),
+                ("outgoingUnitKey", U(outgoing)),
+                ("incomingUnitKey", U(incoming)),
+                ("outgoingFlightKey", U(outgoing_flight)),
+                ("incomingFlightKey", U(incoming_flight)),
+            ];
+            if transfers {
+                unit.push(("transfers", B(true)));
+            }
+            b.put("LiveStepUnit", &unit);
+            next += 1;
+        }
+    }
+    b.put("StateMachine", &[("name", S("run"))]);
+
+    // A use of the component at `id` under `parent`, keyed `key` unless 0
+    // (`id` to `id + 2`): the host, its own record and its machine.
+    let uses = |b: &mut Records, parent: u64, id: u64, name: &str, size: (f32, f32), key| {
+        b.put(
+            "NestedArtboardLayout",
+            &[
+                ("name", S(name)),
+                ("parentId", U(parent)),
+                ("artboardId", U(3)),
+            ],
+        );
+        let mut record = vec![
+            ("parentId", U(id)),
+            ("flexShrink", F(0.0)),
+            ("widthKind", U(1)),
+            ("width", F(size.0)),
+            ("heightKind", U(1)),
+            ("height", F(size.1)),
+        ];
+        if key != 0 {
+            record.push(("flightKey", U(key)));
+        }
+        b.put("LayoutCssStyle", &record);
+        b.put(
+            "NestedStateMachine",
+            &[("parentId", U(id)), ("animationId", U(0))],
+        );
+    };
+    let mut screens = [0; 2];
+    let (mut unit_host, mut badge_host) = (0, 0);
+    for (at, screen) in ["A", "B"].into_iter().enumerate() {
+        screens[at] = b.put(
+            "Artboard",
+            &[
+                ("name", S(screen)),
+                ("width", F(400.0)),
+                ("height", F(300.0)),
+                ("styleId", U(2)),
+                ("clip", B(false)),
+            ],
+        ); // 0
+        let mut root = vec![
+            ("parentId", U(0)),
+            ("display", U(1)),
+            ("columnGap", F(10.0)),
+        ];
+        if screen == "B" {
+            root.push(("paddingLeft", F(150.0)));
+        }
+        b.put("LayoutCssStyle", &root); // 1
+        b.put("LayoutComponentStyle", &[("parentId", U(0))]); // 2
+        let unit_size = if screen == "A" {
+            (60.0, 40.0)
+        } else {
+            (100.0, 80.0)
+        };
+        let (unit_key, badge_key) = if screen == "A" { (1, 3) } else { (2, 4) };
+        let mut id = 3;
+        for (name, size, key) in [
+            ("unit", unit_size, unit_key),
+            ("badge", (30.0, 20.0), badge_key),
+        ] {
+            let parent = match kind {
+                DriverCarry::Use => 0,
+                DriverCarry::Boxed => {
+                    b.put(
+                        "LayoutComponent",
+                        &[
+                            ("name", S(&format!("{name} box"))),
+                            ("parentId", U(0)),
+                            ("styleId", U(id + 1)),
+                        ],
+                    );
+                    b.put("LayoutComponentStyle", &[("parentId", U(id))]);
+                    b.put(
+                        "LayoutCssStyle",
+                        &[
+                            ("parentId", U(id)),
+                            ("flexShrink", F(0.0)),
+                            ("widthKind", U(1)),
+                            ("width", F(size.0)),
+                            ("heightKind", U(1)),
+                            ("height", F(size.1)),
+                            ("flightKey", U(key)),
+                        ],
+                    );
+                    id += 3;
+                    id - 3
+                }
+            };
+            if name == "unit" {
+                unit_host = id as usize;
+            } else {
+                badge_host = id as usize;
+            }
+            let own_key = if kind == DriverCarry::Use { key } else { 0 };
+            uses(b, parent, id, name, size, own_key);
+            id += 3;
+        }
+        // The step's flight records, on the Screen it arrives at.
+        let keys: &[u64] = if screen == "A" { &[12] } else { &[11, 13, 14] };
+        for &key in keys {
+            b.put(
+                "LiveFlight",
+                &[("parentId", U(0)), ("key", U(key)), ("sizeMode", U(1))],
+            );
+        }
+    }
+    let unit = b.put(
+        "Artboard",
+        &[
+            ("name", S("unit")),
+            ("width", F(100.0)),
+            ("height", F(80.0)),
+            ("styleId", U(2)),
+            ("clip", B(false)),
+            ("defaultStateMachineId", U(0)),
+        ],
+    ); // 0
+    b.put("LayoutCssStyle", &[("parentId", U(0))]); // 1
+    b.put("LayoutComponentStyle", &[("parentId", U(0))]); // 2
+    b.put("Node", &[("name", S("keyed")), ("parentId", U(0))]); // 3
+    b.put(
+        "TextInput",
+        &[("name", S("edit")), ("parentId", U(0)), ("text", S(""))],
+    ); // 4
+    b.put("FocusData", &[("parentId", U(4))]); // 5
+    b.put("Shape", &[("name", S("button")), ("parentId", U(0))]); // 6
+    b.put(
+        "Rectangle",
+        &[
+            ("parentId", U(6)),
+            ("width", F(40.0)),
+            ("height", F(40.0)),
+            ("x", F(20.0)),
+            ("y", F(20.0)),
+        ],
+    ); // 7
+    b.put("Fill", &[("parentId", U(6))]); // 8
+    b.put(
+        "SolidColor",
+        &[("parentId", U(8)), ("colorValue", Color(0xffff0000))],
+    ); // 9
+    // The walk and the machine that plays it.
+    timeline(&mut b.0, "walk", CARRY_KEYED as u64, 13, 0.0, 100.0);
+    machine(&mut b.0, true);
+    (
+        file.0,
+        DriverCarryIds {
+            page,
+            a: screens[0],
+            b: screens[1],
+            unit,
+            unit_host,
+            badge_host,
+        },
+    )
+}
+
+/// A file's bytes and how many records they hold, each record's file-global
+/// id being its place among them.
+struct Records(Vec<u8>, u32);
+impl Records {
+    /// Writes one record; its file-global id.
+    fn put(&mut self, kind: &str, props: &[(&str, V<'_>)]) -> u32 {
+        obj(&mut self.0, kind, props);
+        self.1 += 1;
+        self.1 - 1
+    }
+}
+
 /// A text field pair as the compiler publishes it: a key per Screen, each
 /// copy's unit holding its own unbound text field ("edit"), two flight keys
 /// and no `transfers`.

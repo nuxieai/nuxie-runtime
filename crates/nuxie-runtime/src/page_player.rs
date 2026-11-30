@@ -1426,7 +1426,8 @@ impl PagePlayer {
     /// one component. Both rows must be awake and no step may be running.
     /// The step reads its flight records from the upper row alone, the one
     /// later in the list's order, and holds both rows: removing either key
-    /// cancels it. A unit that carries an instance is refused for now.
+    /// cancels it. A unit that carries an instance flies it from the
+    /// leaving row's placement into the arriving row's, as on a Screen page.
     /// Refused on a page that is not a driver page.
     pub fn step_begin_between(
         &self,

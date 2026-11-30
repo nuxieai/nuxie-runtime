@@ -26,6 +26,11 @@ pub(crate) struct SceneState {
     pub(crate) page: PageList,
     // Classification belongs to this Page occurrence, not shared definitions.
     screen_names: HashSet<String>,
+    /// On a driver page, each element a step carries one instance through:
+    /// the artboard of the row it is on, by name, and its flight key, read
+    /// from every unit that sets `transfers`, its leaving end on the step's
+    /// from artboard and its arriving end on its to artboard.
+    carry_keys: HashSet<(String, u32)>,
     revision: Cell<u64>,
     reconciled_revision: Cell<Option<u64>>,
     pub(crate) plan: RefCell<crate::live_move::plan::Plan>,
@@ -90,31 +95,61 @@ impl SceneState {
         self.reconciled_revision.set(Some(revision));
     }
     pub(crate) fn new(root: CoreHandle, page: PageList) -> std::rc::Rc<Self> {
-        // A driver page names no Screen by artboard: a step names its rows
-        // by key, and the plan reads its LiveStep records. So no driver row
-        // is a Screen here, and none holds a carry host (`is_carry_host`):
-        // carrying an instance between rows comes later (4.5).
-        let steps = if page.keyed {
-            Vec::new()
-        } else {
-            root.with_downcast::<Artboard, _>(|b| {
-                b.find_all_handles::<crate::live_move::records::LiveStep>()
+        let (steps, units) = root
+            .with_downcast::<Artboard, _>(|b| {
+                (
+                    b.find_all_handles::<crate::live_move::records::LiveStep>(),
+                    b.find_all_handles::<crate::live_move::records::LiveStepUnit>(),
+                )
             })
-            .unwrap_or_default()
-        };
-        let screen_names = steps
+            .unwrap_or_default();
+        let step_values = steps
             .iter()
             .filter_map(|step| {
                 step.with_downcast::<crate::live_move::records::LiveStep, _>(|s| {
-                    [s.values.from_artboard.clone(), s.values.to_artboard.clone()]
+                    (step.clone(), s.values.clone())
                 })
             })
-            .flatten()
-            .collect();
+            .collect::<Vec<_>>();
+        // A driver page names no Screen by artboard: a step names its rows
+        // by key, and the plan reads its LiveStep records. Its carry hosts
+        // are the elements its transferring units name (`carry_keys`).
+        let screen_names = if page.keyed {
+            HashSet::new()
+        } else {
+            step_values
+                .iter()
+                .flat_map(|(_, s)| [s.from_artboard.clone(), s.to_artboard.clone()])
+                .collect()
+        };
+        let carry_keys = if page.keyed {
+            units
+                .iter()
+                .filter_map(|unit| {
+                    unit.with_downcast::<crate::live_move::records::LiveStepUnit, _>(|u| {
+                        (u.parent(), u.values.clone())
+                    })
+                })
+                .filter(|(_, unit)| unit.transfers)
+                .filter_map(|(parent, unit)| {
+                    let (_, step) = step_values
+                        .iter()
+                        .find(|(step, _)| Some(step) == parent.as_ref())?;
+                    Some([
+                        (step.from_artboard.clone(), unit.outgoing_unit_key),
+                        (step.to_artboard.clone(), unit.incoming_unit_key),
+                    ])
+                })
+                .flatten()
+                .collect()
+        } else {
+            HashSet::new()
+        };
         let state = std::rc::Rc::new(Self {
             root,
             page,
             screen_names,
+            carry_keys,
             revision: Cell::new(0),
             reconciled_revision: Cell::new(None),
             plan: RefCell::new(Default::default()),
@@ -199,27 +234,33 @@ pub(crate) fn is_screen(board: &CoreHandle) -> bool {
         .unwrap_or(false)
 }
 /// A nested artboard the live-move carry takes an instance from or gives one
-/// to: the component placement of an element a Screen keys to fly in place
+/// to: the component placement of an element a page keys to fly in place
 /// (docs/live-moves.md, Flying in place). It is the keyed nested artboard
 /// itself, or the one nested artboard directly inside a keyed box, the shape
-/// the compiler publishes.
+/// the compiler publishes. On a `screens` page it sits directly on a mounted
+/// Screen. On a driver page it sits directly on a mounted row, and its key is
+/// one a transferring unit names on that row's artboard (`carry_keys`).
 pub(crate) fn is_carry_host(host: &CoreHandle) -> bool {
-    is_keyed_placement(host) && in_screen_row(host)
+    keyed_placement(host).is_some_and(|key| in_page_row(host, key))
 }
-fn is_keyed_placement(host: &CoreHandle) -> bool {
+/// The flight key of the element `host` is the placement of: `host` itself
+/// when its own record is keyed, or the keyed box it is the one placement
+/// in. None for any other host.
+fn keyed_placement(host: &CoreHandle) -> Option<u32> {
     if !host
         .with(|o| o.as_nested_artboard().is_some())
         .unwrap_or(false)
     {
-        return false;
+        return None;
     }
-    if is_keyed(host) {
-        return true;
+    if let Some(key) = flight_key(host) {
+        return Some(key);
     }
-    let Some(element) = host.with(|o| o.component_parent_handle()).flatten() else {
-        return false;
-    };
-    boxed_placement(&element).as_ref() == Some(host) && is_keyed(&element)
+    let element = host.with(|o| o.component_parent_handle()).flatten()?;
+    if boxed_placement(&element).as_ref() != Some(host) {
+        return None;
+    }
+    flight_key(&element)
 }
 /// The one nested artboard directly inside `element`, a layout box that is
 /// not an artboard: the component placement the compiler wraps in a box.
@@ -246,8 +287,8 @@ pub(crate) fn boxed_placement(element: &CoreHandle) -> Option<CoreHandle> {
         _ => None,
     }
 }
-/// Whether `element`'s own CSS record carries a flight key.
-fn is_keyed(element: &CoreHandle) -> bool {
+/// The flight key `element`'s own CSS record carries, when it carries one.
+fn flight_key(element: &CoreHandle) -> Option<u32> {
     element
         .with(|o| match o.as_layout_component() {
             Some(layout) => layout.css_record(),
@@ -257,14 +298,14 @@ fn is_keyed(element: &CoreHandle) -> bool {
         })
         .flatten()
         .and_then(|record| {
-            record.with_downcast::<crate::css_layout::record::LayoutCssStyle, _>(|r| {
-                r.flight_key() != 0
-            })
+            record.with_downcast::<crate::css_layout::record::LayoutCssStyle, _>(|r| r.flight_key())
         })
-        .unwrap_or(false)
+        .filter(|key| *key != 0)
 }
-/// Whether `host` sits directly on a mounted row of the Page's screens list.
-fn in_screen_row(host: &CoreHandle) -> bool {
+/// Whether `host`, keyed `key`, sits directly on a mounted row of its page's
+/// list: on a `screens` page a Screen, on a driver page a row whose artboard
+/// a transferring unit names with `key`.
+fn in_page_row(host: &CoreHandle, key: u32) -> bool {
     let Some(board) = host
         .with(|o| {
             o.as_nested_artboard()
@@ -277,8 +318,20 @@ fn in_screen_row(host: &CoreHandle) -> bool {
     let Some(list) = board.with_downcast::<Artboard, _>(Artboard::host).flatten() else {
         return false;
     };
-    is_screen(&board)
-        && is_page_list(&list)
+    let Some(scene) = scene_for(&board) else {
+        return false;
+    };
+    let named = if scene.page.keyed {
+        board
+            .with_downcast::<Artboard, _>(|b| {
+                scene.carry_keys.contains(&(b.name().to_owned(), key))
+            })
+            .unwrap_or(false)
+    } else {
+        is_screen(&board)
+    };
+    named
+        && scene.page.list == list
         && list
             .with_downcast::<ArtboardComponentList, _>(|list| {
                 (0..list.artboard_count()).any(|i| {

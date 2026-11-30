@@ -297,8 +297,8 @@ impl Plan {
     /// The rows of `list`, the page's list, that the step `name` would
     /// begin between, checked as `step_begin_between` checks them, before
     /// anything is marked: each key mounted, two different rows, the step
-    /// published and carrying no instance, the step's from and to artboards
-    /// the rows' own, and both rows awake.
+    /// published, the step's from and to artboards the rows' own, and both
+    /// rows awake.
     fn between(
         &self,
         list: &CoreHandle,
@@ -313,11 +313,6 @@ impl Plan {
             "a step's two ends name one row"
         );
         let step = self.step_named(name)?;
-        // Carrying one instance between rows comes with 4.5.
-        ensure!(
-            !step.units.iter().any(Values::transfers),
-            "step {name} carries an instance, which a step between rows does not do yet"
-        );
         // The step's artboards name its kind: which component each row is.
         // A step from an artboard to itself is two rows of one component.
         let artboard = |board: &CoreHandle| {
@@ -749,7 +744,8 @@ fn no_flight_inside_another(used: &HashSet<CoreHandle>) -> Result<()> {
 /// anything is flushed or marked, through take-off's own reads and rules,
 /// so no rule here has a second copy: each unit's
 /// elements on their rows, an element named twice or inside another, an
-/// element that does not fly in place, each flight record in `records` and
+/// element that does not fly in place, a transferring unit's two placements
+/// (`Carried::placements`), each flight record in `records` and
 /// its controls (`FlightFrame::check_controls`), records on two artboards,
 /// each end's parent and place (`in_place::end`), a zoomed pair's boxes, the
 /// rows' and the upper row's poses, and a flight timeline that names no
@@ -766,7 +762,7 @@ fn check_rows(
 ) -> Result<()> {
     use super::When;
     use super::follow::FlightFrame;
-    use super::in_place::{Flying, InPlaceFlight, end};
+    use super::in_place::{Carried, Flying, InPlaceFlight, end};
     let mut used = HashSet::new();
     let mut boards = HashSet::new();
     for unit in &step.units {
@@ -776,6 +772,9 @@ fn check_rows(
         let (from_box, to_box) = (Flying::of(&from)?, Flying::of(&to)?);
         end(&from_box)?;
         end(&to_box)?;
+        if unit.transfers() {
+            Carried::placements(&from, &to)?;
+        }
         let keys: &[u32] = if unit.transfers() {
             &[unit.incoming_flight_key]
         } else {
@@ -919,6 +918,13 @@ fn take_off(
             // reads it, as it rested.
             carried.link();
             settle_row(&flight.row);
+            // Elements that are themselves the placements are read again:
+            // the leaving one lays its placeholder out in the instance's
+            // place once its row settles.
+            if flight.carries_placements() {
+                settle_row(&flight.from_row);
+                flight.after_carry()?;
+            }
         }
     }
     for flight in &flights {

@@ -23,7 +23,40 @@ pub use plan::{LiveMoves, screens, zoom::Ends};
 pub use transport::refill_slot;
 pub(crate) use transport::{SlotState, reconcile_slot, settle_leaving_rows};
 pub use transport::{carry, validate_move};
-pub(crate) use values::ValueBlend;
+pub(crate) use values::{Driven, ValueBlend};
+
+/// A host driver's write of a number or a color, `value`, to `target`'s
+/// `key`, where `root` is the player's artboard: while a step carries the
+/// instance `target` lies in, the value eases there over the flight
+/// (`values::DrivenValues`), and whether where it eases to moved. None when
+/// no flight carries it: the write is the driver's own, at once.
+pub(crate) fn drive_carried(
+    root: &crate::RuntimeArtboardInstanceHandle,
+    target: &crate::CoreHandle,
+    key: u16,
+    value: Driven,
+) -> Option<bool> {
+    let scene = crate::hosted_scene::root_scene(root)?;
+    let plan = scene.plan.borrow();
+    if plan.lifted.is_empty() {
+        return None;
+    }
+    let board = target
+        .with(|o| {
+            if o.as_artboard().is_some() {
+                Some(target.clone())
+            } else {
+                o.as_component().and_then(|c| c.artboard_handle())
+            }
+        })
+        .flatten()?;
+    let carried = plan
+        .lifted
+        .iter()
+        .filter_map(|flight| flight.carried.as_ref())
+        .find(|carried| carried.holds(&board))?;
+    Some(carried.driven.write(target, key, value))
+}
 
 #[cfg(feature = "test-support")]
 pub mod device_fixture;

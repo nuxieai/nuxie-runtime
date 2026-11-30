@@ -616,6 +616,25 @@ impl<B: ExactSourceBackend> ExactSourceFactoryCore<B> {
         row_bytes: u32,
         pixels: &[u8],
     ) -> Result<Box<dyn RenderImage>, RendererError> {
+        self.upload_rgba8_premul_srgb_within(
+            self.max_texture_size(),
+            width,
+            height,
+            row_bytes,
+            pixels,
+        )
+    }
+
+    /// `upload_rgba8_premul_srgb` against `max_dimension`, for a backend whose
+    /// device allows more than the render context's number says.
+    pub(crate) fn upload_rgba8_premul_srgb_within(
+        &self,
+        max_dimension: u32,
+        width: u32,
+        height: u32,
+        row_bytes: u32,
+        pixels: &[u8],
+    ) -> Result<Box<dyn RenderImage>, RendererError> {
         let expected_row_bytes = width.checked_mul(4).ok_or_else(|| {
             RendererError::InvalidImageUpload("RGBA8 row byte count overflow".into())
         })?;
@@ -637,7 +656,7 @@ impl<B: ExactSourceBackend> ExactSourceFactoryCore<B> {
             )));
         }
 
-        self.check_texture_extent("RGBA8 image", width, height)?;
+        check_texture_extent_within("RGBA8 image", width, height, max_dimension)?;
         let image = self.with_context(|context| {
             let texture = context.m_impl.contract_mut().makeImageTexture(
                 width,
@@ -674,16 +693,7 @@ impl<B: ExactSourceBackend> ExactSourceFactoryCore<B> {
         width: u32,
         height: u32,
     ) -> Result<(), RendererError> {
-        let max_dimension = self.max_texture_size();
-        if width == 0 || height == 0 || width > max_dimension || height > max_dimension {
-            return Err(RendererError::InvalidTextureExtent {
-                label,
-                width,
-                height,
-                max_dimension,
-            });
-        }
-        Ok(())
+        check_texture_extent_within(label, width, height, self.max_texture_size())
     }
 
     /// Publish a texture this factory's backend created as an image of this
@@ -742,6 +752,24 @@ impl<B: ExactSourceBackend> ExactSourceFactoryCore<B> {
         let context = unsafe { Pin::get_unchecked_mut(backend.context_mut()) };
         callback(context)
     }
+}
+
+/// Whether a texture of `width` by `height` fits `max_dimension` on each side.
+pub(crate) fn check_texture_extent_within(
+    label: &'static str,
+    width: u32,
+    height: u32,
+    max_dimension: u32,
+) -> Result<(), RendererError> {
+    if width == 0 || height == 0 || width > max_dimension || height > max_dimension {
+        return Err(RendererError::InvalidTextureExtent {
+            label,
+            width,
+            height,
+            max_dimension,
+        });
+    }
+    Ok(())
 }
 
 impl<B: ExactSourceBackend> Factory for ExactSourceFactoryCore<B> {

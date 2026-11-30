@@ -9,7 +9,9 @@ use nuxie_render_api::{
 };
 use std::sync::Arc;
 
-use crate::exact_source_adapter::{ExactSourceFactoryCore, ExactSourceFrameCore};
+use crate::exact_source_adapter::{
+    check_texture_extent_within, ExactSourceFactoryCore, ExactSourceFrameCore,
+};
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 use crate::external_image::ExternalImageTextures;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
@@ -76,8 +78,7 @@ impl NativeWebGpuFactory {
         width: u32,
         height: u32,
     ) -> Result<Rc<dyn RenderImage>, RendererError> {
-        self.core
-            .check_texture_extent("external image", width, height)?;
+        self.check_texture_extent("external image", width, height)?;
         let image = textures.0.next(
             |image| {
                 self.core.owns_image(image) && (image.width(), image.height()) == (width, height)
@@ -105,8 +106,26 @@ impl NativeWebGpuFactory {
         row_bytes: u32,
         pixels: &[u8],
     ) -> Result<Box<dyn RenderImage>, RendererError> {
-        self.core
-            .upload_rgba8_premul_srgb(width, height, row_bytes, pixels)
+        self.core.upload_rgba8_premul_srgb_within(
+            self.max_texture_size,
+            width,
+            height,
+            row_bytes,
+            pixels,
+        )
+    }
+
+    /// Whether a texture of `width` by `height` fits this device. The render
+    /// context's own number stays at upstream's 2,048, which its WebGPU never
+    /// raises, so a picture or video frame of a large canvas is checked against
+    /// the device's limit instead.
+    pub(crate) fn check_texture_extent(
+        &self,
+        label: &'static str,
+        width: u32,
+        height: u32,
+    ) -> Result<(), RendererError> {
+        check_texture_extent_within(label, width, height, self.max_texture_size)
     }
 
     pub fn begin_frame(

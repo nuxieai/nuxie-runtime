@@ -241,26 +241,28 @@ pub(crate) fn is_screen(board: &CoreHandle) -> bool {
 /// Screen. On a driver page it sits directly on a mounted row, and its key is
 /// one a transferring unit names on that row's artboard (`carry_keys`).
 pub(crate) fn is_carry_host(host: &CoreHandle) -> bool {
-    keyed_placement(host).is_some_and(|key| in_page_row(host, key))
+    placement_keys(host)
+        .into_iter()
+        .flatten()
+        .any(|key| in_page_row(host, key))
 }
-/// The flight key of the element `host` is the placement of: `host` itself
-/// when its own record is keyed, or the keyed box it is the one placement
-/// in. None for any other host.
-fn keyed_placement(host: &CoreHandle) -> Option<u32> {
+/// The flight keys of the elements `host` is the placement of: its own
+/// record's, and the keyed box's it is the one placement in. A placement
+/// keyed itself inside a keyed box has both, and is carried through
+/// whichever a step names. Neither for a host that is no placement.
+fn placement_keys(host: &CoreHandle) -> [Option<u32>; 2] {
     if !host
         .with(|o| o.as_nested_artboard().is_some())
         .unwrap_or(false)
     {
-        return None;
+        return [None, None];
     }
-    if let Some(key) = flight_key(host) {
-        return Some(key);
-    }
-    let element = host.with(|o| o.component_parent_handle()).flatten()?;
-    if boxed_placement(&element).as_ref() != Some(host) {
-        return None;
-    }
-    flight_key(&element)
+    let boxed = host
+        .with(|o| o.component_parent_handle())
+        .flatten()
+        .filter(|element| boxed_placement(element).as_ref() == Some(host))
+        .and_then(|element| flight_key(&element));
+    [flight_key(host), boxed]
 }
 /// The one nested artboard directly inside `element`, a layout box that is
 /// not an artboard: the component placement the compiler wraps in a box.

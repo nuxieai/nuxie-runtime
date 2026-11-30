@@ -859,21 +859,21 @@ impl InPlaceFlight {
         self
     }
 
-    /// Whether it carries an instance between two elements that are
-    /// themselves the placements, as the Nux compiler writes a use, rather
-    /// than between the placements inside two boxes.
+    /// Whether it carries an instance to or from an element that is itself
+    /// the placement, as the Nux compiler writes a use, at either end: a step
+    /// may carry from a box into a use, or from a use into a box.
     pub(super) fn carries_placements(&self) -> bool {
         self.carried
             .as_ref()
-            .is_some_and(|carried| carried.to == self.to && carried.from == self.from)
+            .is_some_and(|carried| carried.to == self.to || carried.from == self.from)
     }
 
     /// After the carry, for [`Self::carries_placements`], once both rows are
-    /// laid out again: the arriving box is the carried instance's root, which
-    /// its placement now holds in place of its own discarded one, and the
-    /// leaving box is the placeholder its placement lays out while empty.
-    /// Each is read again, and so is the node a held copy holds. A box holding
-    /// a placement keeps its own boxes, so this is not called for one.
+    /// laid out again: an arriving end that is the placement is now the
+    /// carried instance's root, which its placement holds in place of its
+    /// own discarded one, and a leaving end that is the placement is the
+    /// placeholder it lays out while empty. Each end is read again, a box
+    /// reading as it was, and so is the node a held copy holds.
     pub(super) fn after_carry(&mut self) -> Result<()> {
         self.flying = Flying::of(&self.element)?;
         self.to_box = Flying::of(&self.to)?;

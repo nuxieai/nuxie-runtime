@@ -12566,6 +12566,60 @@ fn css_scroll_in_a_used_component_lists_the_press_at_the_root() {
     }
 }
 
+/// Two fingers on one CSS scroll: the scroll's drag starts again each time
+/// the other finger moves, but each press is listed once, until it ends.
+/// The first finger is listed at its move past 10 points; a new press with
+/// the same id is listed again.
+#[test]
+fn css_scroll_lists_each_of_two_fingers_once() {
+    use crate::source::{math::vec2d::Vec2D, pointer_button::PointerButton};
+    let f = css_scroll_view(None, css("Item", height(40.0), vec![]));
+    let machine = f.machine();
+    let taken = || machine.with_instance_mut(|machine| machine.take_scroll_taken());
+    let down = |x: f32, y: f32, id: i32| {
+        machine.with_instance_mut(|machine| {
+            machine.pointer_move(Vec2D::new(x, y), 0.0, id);
+            machine.pointer_down(Vec2D::new(x, y), id, PointerButton::Primary);
+        })
+    };
+    let to = |x: f32, y: f32, id: i32, frame: f32| {
+        machine.with_instance_mut(|machine| {
+            machine.pointer_move(Vec2D::new(x, y), frame / 60.0, id);
+        })
+    };
+    let up = |x: f32, y: f32, id: i32| {
+        machine.with_instance_mut(|machine| {
+            machine.pointer_up(Vec2D::new(x, y), id, PointerButton::Primary);
+        })
+    };
+    down(100.0, 30.0, 0);
+    down(100.0, 60.0, 1);
+    let mut steps = vec![taken()];
+    for (frame, (y, id)) in [
+        (15.0, 0),
+        (45.0, 1),
+        (5.0, 0),
+        (35.0, 1),
+        (0.0, 0),
+        (30.0, 1),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        to(100.0, y, id, frame as f32 + 1.0);
+        steps.push(taken());
+    }
+    assert_eq!(steps[1], [0], "the first finger, 15 points");
+    let listed: Vec<i32> = steps.concat();
+    assert_eq!(listed, [0, 1], "each finger once: {steps:?}");
+    up(100.0, 0.0, 0);
+    up(100.0, 30.0, 1);
+    assert_eq!(taken(), Vec::<i32>::new());
+    down(100.0, 30.0, 0);
+    to(100.0, 15.0, 0, 8.0);
+    assert_eq!(taken(), [0], "a new press");
+}
+
 /// A Rive-made scroll keeps upstream's drag and lists nothing: it scrolls
 /// a button's drag and still clicks it, so the press stays a tap.
 #[test]

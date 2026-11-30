@@ -604,13 +604,12 @@ impl ArtboardComponentList {
         -1
     }
 
-    /// Nuxie: the row, in the list's order, whose instance is `artboard`,
-    /// the artboard a semantic boundary names. A row not built has none.
-    pub(crate) fn row_of_artboard(&self, artboard: &CoreHandle) -> Option<usize> {
-        self.artboard_instances_by_index.iter().position(|row| {
-            row.as_ref()
-                .is_some_and(|row| row.core_handle() == *artboard)
-        })
+    /// Nuxie: each row's instance, in the list's order, as the artboard a
+    /// semantic boundary names; `None` for a row not built.
+    pub(crate) fn row_artboards(&self) -> impl Iterator<Item = Option<CoreHandle>> + '_ {
+        self.artboard_instances_by_index
+            .iter()
+            .map(|row| row.as_ref().map(RuntimeArtboardInstanceHandle::core_handle))
     }
 
     pub fn state_machine_instance(&self, index: i32) -> Option<RuntimeStateMachineInstanceHandle> {

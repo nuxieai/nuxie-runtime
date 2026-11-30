@@ -1019,7 +1019,8 @@ pub enum InPlaceCarry {
     /// The unit transfers: step t1 (A to B) through flight record 11, step
     /// back (B to A) through record 12. A's card paints 0xff22aa22 and B's
     /// 0xff2222aa, and the component also holds a scripted drawable
-    /// "script" with no script of its own.
+    /// "script" with no script of its own. The file also holds "unit y",
+    /// another component that no placement places.
     Transfer,
     /// `Transfer`, with B's placement of another component, "unit y".
     TransferElsewhere,
@@ -2004,9 +2005,10 @@ pub fn in_place_carry_fixture(kind: InPlaceCarry) -> Vec<u8> {
         }
     }
     machine(&mut b, false);
-    if kind == TransferElsewhere {
+    if matches!(kind, Transfer | TransferElsewhere) {
         // Another component, of the same model and size: a CSS root and a
-        // machine, nothing more.
+        // machine, nothing more. `Transfer` holds it for a binding to swap
+        // in; no placement places it.
         obj(
             &mut b,
             "Artboard",
@@ -2128,6 +2130,10 @@ pub enum DriverCarry {
     TurnedBoxed,
 }
 
+/// The local id of the fill's color in "other", a component of
+/// `driver_carry_fixture` that no use places, for a binding to swap in.
+pub const CARRY_OTHER_COLOR: usize = 6;
+
 /// The color of the box `DriverCarry::TurnedUse` and `TurnedBoxed` put on
 /// B over the turned root's corner.
 pub const CARRY_COVER: u32 = 0xff00ff00;
@@ -2166,7 +2172,9 @@ pub const CARRY_COLOR: usize = 9;
 /// keyed by a timeline: a test sets each record's progress. Nothing is bound
 /// to a view model, as a driver writes everything. The page's list is the
 /// driver page's "rows" at local id [`DRIVER_ROWS`], its rows made from A
-/// ([`DRIVER_A`]) or B ([`DRIVER_B`]).
+/// ([`DRIVER_A`]) or B ([`DRIVER_B`]). The file also holds "other", a
+/// component no use places, for a binding to swap in
+/// ([`CARRY_OTHER_COLOR`]).
 pub fn driver_carry_fixture(kind: DriverCarry) -> Vec<u8> {
     driver_carry(kind, false).0
 }
@@ -2444,6 +2452,31 @@ fn driver_carry(kind: DriverCarry, scaled: bool) -> (Vec<u8>, DriverCarryIds) {
     // The walk and the machine that plays it.
     timeline(&mut b.0, "walk", CARRY_KEYED as u64, 13, 0.0, 100.0);
     machine(&mut b.0, true);
+    // "other", a component no use places, for a binding to swap in.
+    b.put(
+        "Artboard",
+        &[
+            ("name", S("other")),
+            ("width", F(50.0)),
+            ("height", F(30.0)),
+            ("styleId", U(2)),
+            ("clip", B(false)),
+            ("defaultStateMachineId", U(0)),
+        ],
+    ); // 0
+    b.put("LayoutCssStyle", &[("parentId", U(0))]); // 1
+    b.put("LayoutComponentStyle", &[("parentId", U(0))]); // 2
+    b.put("Shape", &[("name", S("mark")), ("parentId", U(0))]); // 3
+    b.put(
+        "Rectangle",
+        &[("parentId", U(3)), ("width", F(20.0)), ("height", F(20.0))],
+    ); // 4
+    b.put("Fill", &[("parentId", U(3))]); // 5
+    b.put(
+        "SolidColor",
+        &[("parentId", U(5)), ("colorValue", Color(0xff00ffff))],
+    ); // 6
+    machine(&mut b.0, false);
     (
         file.0,
         DriverCarryIds {

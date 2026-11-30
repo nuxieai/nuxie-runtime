@@ -649,6 +649,18 @@ impl Carried {
         }
     }
 
+    /// Whether `host` holds the instance it carries: that instance itself,
+    /// not whatever fills the placement now, as a binding that swaps its
+    /// component fills it with another.
+    pub(super) fn is_in(&self, host: &CoreHandle) -> bool {
+        let (Ok(Some(held)), Some(carried)) =
+            (super::transport::child(host), self.instance.upgrade())
+        else {
+            return false;
+        };
+        held.core_handle() == carried.core_handle()
+    }
+
     /// After the carry: the placement it left names the one that holds its
     /// instance as carrying its frame at rest (`frame_at_rest`).
     pub(super) fn link(&self) {
@@ -1114,12 +1126,7 @@ impl InPlaceFlight {
         if let Some(carried) = &mut self.carried {
             carried.values = Default::default();
             carried.driven.land();
-            let home = super::transport::child(&carried.from)
-                .ok()
-                .flatten()
-                .zip(carried.instance.upgrade())
-                .is_some_and(|(at_home, carried)| at_home.core_handle() == carried.core_handle());
-            if home {
+            if carried.is_in(&carried.from) {
                 carried.written.home();
             } else {
                 carried.written.arrive();

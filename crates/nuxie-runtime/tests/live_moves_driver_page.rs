@@ -16,8 +16,8 @@ use std::rc::Rc;
 use nuxie_render_api::{PersistentFactory, RecordingFactory};
 use nuxie_runtime::live_move::{LiveMoves, records::LiveFlight, screens};
 use nuxie_runtime::live_move_fixture::{
-    self as fixture, CARRY_COLOR, CARRY_EDIT, CARRY_KEYED, CARRY_RECT, DRIVER_A as A,
-    DRIVER_B as B, DRIVER_ROWS, DriverCarry, DriverCarryIds, DriverPage,
+    self as fixture, CARRY_COLOR, CARRY_EDIT, CARRY_KEYED, CARRY_OTHER_COLOR, CARRY_RECT,
+    DRIVER_A as A, DRIVER_B as B, DRIVER_ROWS, DriverCarry, DriverCarryIds, DriverPage,
 };
 use nuxie_runtime::page_player::{
     self, DriverFault, DriverRound, ErrorKind, HostDriver, PagePlayer, Playback, SceneObject,
@@ -1728,6 +1728,175 @@ fn a_scaled_carry_stretches_from_its_arriving_end_in_every_shape() {
         assert_eq!(landed.len(), rest.len(), "{kind:?}");
         for (was, is) in rest.iter().zip(&landed) {
             assert!(same_box(was.0, is.0), "{kind:?}: {is:?} / {was:?}");
+        }
+    }
+}
+
+/// Swaps the component `slot` places, as a binding of its artboard to the
+/// view model does when the bound value changes to `name`.
+fn bound_swap(c: &Carry, slot: &CoreHandle, name: &str) {
+    use nuxie_runtime::source::viewmodel::viewmodel_instance_artboard::ViewModelInstanceArtboard;
+    let value = slot
+        .insert_sibling(ViewModelInstanceArtboard::default())
+        .unwrap();
+    let asset = c
+        .scene
+        ._file
+        .with_file(|f| f.bindable_artboard_named(name))
+        .unwrap();
+    value.with_downcast_mut::<ViewModelInstanceArtboard, _>(|v| v.set_asset(Some(asset)));
+    // As the binding does: by the kind of placement.
+    assert!(
+        nuxie_runtime::source::generated::core_registry::artboard_referencer_update_artboard_handle(
+            slot,
+            Some(value)
+        )
+    );
+}
+
+/// What became of a carry whose arriving use's component a binding swapped
+/// half way: nothing failed, the arriving use keeps what the binding put
+/// there, the use left holds a fresh instance of its own, the carried
+/// instance is in neither, and a driver reaches each use's own instance by
+/// path.
+fn swap_kept(c: &mut Carry, what: &str, carried: &CoreHandle, swapped: &CoreHandle, name: &str) {
+    assert!(!c.scene.poisoned(), "{what}");
+    assert!(c.scene.lifted().is_empty(), "{what}: the step is over");
+    assert_eq!(
+        c.held("b").as_ref(),
+        Some(swapped),
+        "{what}: B keeps the swap"
+    );
+    let fresh = c.held("a").expect("A is refilled");
+    assert!(
+        fresh != *carried && fresh != *swapped,
+        "{what}: A holds a fresh instance"
+    );
+    let typed = c.object("a", CARRY_EDIT);
+    assert_eq!(
+        c.written(0.0, move |scene| scene.set_text(&typed, TEXT, "after")),
+        Ok(true),
+        "{what}: A's path"
+    );
+    assert_eq!(text_of(&fresh), "after", "{what}");
+    let (local, color) = if name == "other" {
+        (CARRY_OTHER_COLOR, 0xff123456)
+    } else {
+        (CARRY_COLOR, 0xff654321)
+    };
+    let at = c.object("b", local);
+    assert_eq!(
+        c.written(0.0, move |scene| scene.set_color(&at, COLOR, color)),
+        Ok(true),
+        "{what}: B's path"
+    );
+    assert_eq!(
+        CoreRegistry::get_color_handle(&inside(swapped, local), i32::from(COLOR)).unwrap() as u32,
+        color,
+        "{what}"
+    );
+    assert!(!c.scene.draw_lines().is_empty(), "{what}: the page draws");
+    assert!(!c.scene.poisoned(), "{what}");
+}
+
+/// 4.5, a binding swaps the arriving use's component half way through a
+/// carry, to another component or to a new instance of the same one.
+/// Oracle: the carry's rules for a placement filled while the instance is
+/// away (docs/live-moves.md, A transferring unit, The emptied placement,
+/// and Cancel): what fills a placement stays there and is never carried,
+/// and a placement left empty gets a fresh instance. Where the arriving end
+/// is the use itself, its box is the root it took off with, so the step
+/// cancels; where it is a box, the flight flies on and lands. Either way
+/// the use left is refilled, and the carried instance, held by no
+/// placement, is released. Then, with the box shapes still flying, the
+/// arriving row is removed: the list's unmount hook takes home only the
+/// instance that took off, never what filled its placement.
+#[test]
+fn a_swap_of_the_arriving_use_mid_flight_keeps_the_swap() {
+    for kind in KINDS {
+        for name in ["other", "unit"] {
+            let what = format!("{kind:?} swapped to {name}");
+            eprintln!("{what}");
+            let mut c = Carry::new(kind);
+            let carried = c.held("a").unwrap();
+            c.scene.begin("a", "b", "t1").expect("the step begins");
+            set(&c.record("b", 11), PROGRESS, 0.5);
+            c.scene.step(0.0);
+            bound_swap(&c, &c.unit("b"), name);
+            let swapped = c.held("b").unwrap();
+            assert_ne!(swapped, carried, "{what}: the binding swapped it");
+            c.scene.step(0.0);
+            assert!(!c.scene.poisoned(), "{what}");
+            if !c.scene.lifted().is_empty() {
+                // The box flies on, but what fills it is not the carried
+                // instance: a driver write into it applies at once, with
+                // nothing easing it over the flight.
+                let local = if name == "other" {
+                    CARRY_OTHER_COLOR
+                } else {
+                    CARRY_COLOR
+                };
+                let at = c.object("b", local);
+                assert_eq!(
+                    c.written(0.0, move |scene| scene.set_color(&at, COLOR, 0xff0a0b0c)),
+                    Ok(true),
+                    "{what}"
+                );
+                assert_eq!(
+                    CoreRegistry::get_color_handle(&inside(&swapped, local), i32::from(COLOR))
+                        .unwrap() as u32,
+                    0xff0a0b0c,
+                    "{what}: written at once"
+                );
+                set(&c.record("b", 11), PROGRESS, 1.0);
+                c.scene.step(0.0);
+                c.scene.end("a", "b", "t1").expect("the step lands");
+                c.scene.step(0.0);
+            }
+            swap_kept(&mut c, &what, &carried, &swapped, name);
+        }
+    }
+}
+
+/// 4.5, the same swap, and the arriving row removed in the next round,
+/// before the plan reads the swap: the unmount hook leaves what the binding
+/// put in the arriving use to go with its row, and the use left is refilled
+/// with a fresh instance. A box's flight would fly on through the swap, so
+/// this is how a box shape's cancel meets it.
+#[test]
+fn a_swapped_arriving_use_leaves_with_its_row() {
+    for kind in [
+        DriverCarry::Boxed,
+        DriverCarry::InnerKeyed,
+        DriverCarry::UseToWideBox,
+    ] {
+        for name in ["other", "unit"] {
+            let what = format!("{kind:?} swapped to {name}");
+            eprintln!("{what}");
+            let mut c = Carry::new(kind);
+            let carried = c.held("a").unwrap();
+            c.scene.begin("a", "b", "t1").expect("the step begins");
+            set(&c.record("b", 11), PROGRESS, 0.5);
+            c.scene.step(0.0);
+            bound_swap(&c, &c.unit("b"), name);
+            let swapped = c.held("b").unwrap();
+            c.scene.remove("b");
+            c.scene.step(0.0);
+            assert!(!c.scene.poisoned(), "{what}");
+            assert!(c.scene.lifted().is_empty(), "{what}: the step is over");
+            let fresh = c.held("a").expect("A is refilled");
+            assert!(
+                fresh != carried && fresh != swapped,
+                "{what}: A holds a fresh instance"
+            );
+            let typed = c.object("a", CARRY_EDIT);
+            assert_eq!(
+                c.written(0.0, move |scene| scene.set_text(&typed, TEXT, "after")),
+                Ok(true),
+                "{what}"
+            );
+            assert_eq!(text_of(&fresh), "after", "{what}");
+            assert!(!c.scene.poisoned(), "{what}");
         }
     }
 }

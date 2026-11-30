@@ -4989,7 +4989,7 @@ mod tests {
                 .iter()
                 .map(|source| source.len())
                 .sum::<usize>(),
-            47_318
+            47_270
         );
     }
 
@@ -5007,7 +5007,7 @@ mod tests {
             .expect("same symbol selects sampler bindings");
         assert!(define_pos < conditional_pos);
         assert!(source[conditional_pos..].starts_with(
-            "#ifdef UF\n#define e4(V5,a) layout(set=Mh,binding=V5) uniform mediump sampler a;\n"
+            "#ifdef VF\n#define f4(W5,a) layout(set=Uh,binding=W5) uniform mediump sampler a;\n"
         ));
         assert!(!source.contains("#ifdef USE_WEBGPU_SAMPLERS"));
     }

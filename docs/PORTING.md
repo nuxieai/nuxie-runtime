@@ -1894,6 +1894,17 @@ timestamped `pointer_down_at` and `pointer_up_at` carry the same clock as
 `pointer_move`, and a nested artboard's or component list item's machine takes
 its host's setting when a press reaches it.
 
+A phone host opts in through the C interface with
+`nux_player_trust_pointer_times(player)`, which turns the clock on for the
+player's machine for its life. The page player then sends each press and
+lift with its `timestamp_seconds`, as it sends each move, so a drag is timed
+by when the finger moved and not by when the host stepped the event: moves
+a host steps together in one frame fling as they would one frame each. A
+player that is not told keeps the engine's clock and sends presses and lifts
+without a time, as before. `crates/nux-capi/src/pointer_times_tests.rs` and
+`pointer_clock_drag_settles_identically_bunched_or_one_move_a_frame` in
+`tests/upstream_scroll_input.rs` pin it.
+
 Off by default, so every other host keeps upstream's clock. At `ed330356`,
 upstream corrects deterministic stamps to integer microseconds and uses a
 steady clock for ordinary delivery. The Rust engine clock was already monotonic;

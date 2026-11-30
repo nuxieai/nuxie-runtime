@@ -977,6 +977,11 @@ impl StateMachineInstance {
         self.native
             .with_instance_mut(|machine| machine.set_pointer_scroll_clock(enabled));
     }
+    /// Whether this machine uses host pointer time for scroll drag velocity.
+    pub fn pointer_scroll_clock(&self) -> bool {
+        self.native
+            .with_instance(|machine| machine.pointer_scroll_clock())
+    }
     pub fn pointer_down_at(
         &mut self,
         x: f32,

@@ -4544,6 +4544,37 @@ pub unsafe extern "C" fn nux_player_focus_state(
     })
 }
 
+/// Say that the `timestamp_seconds` this host sends with every pointer
+/// event are real: the times its pointers moved, in seconds on one steady
+/// clock. From then on a scroll times a drag by those times, not by when
+/// each event is stepped, so moves stepped together in one step fling as
+/// they would one step each. The press and the lift carry the same clock as
+/// the moves. A drag that is already pressed keeps the clock it started
+/// with; the next press uses the host's times. It holds for the player's
+/// life, and the machines of nested artboards and list rows take it from
+/// the player's on each press. A player that is never told times its drags
+/// by the engine's own clock, whatever times it is sent. Returns NOT_FOUND
+/// for a static or linear-animation player, which sends no pointers on.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nux_player_trust_pointer_times(player: *mut NuxPlayer) -> NuxStatus {
+    ffi_guard(NuxStatus::RuntimeError, || {
+        let _call = enter_status_handle!(player, HandleKind::Player);
+        let player = unsafe { &*player };
+        let _occurrence = match enter_occurrence(&player.artboard) {
+            Ok(guard) => guard,
+            Err(status) => return status,
+        };
+        let Ok(mut instance) = player.instance.try_borrow_mut() else {
+            return NuxStatus::ReentrantCall;
+        };
+        let Playback::StateMachine(machine) = &mut *instance else {
+            return NuxStatus::NotFound;
+        };
+        machine.set_pointer_scroll_clock(true);
+        NuxStatus::Ok
+    })
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nux_player_step_result_pointer(
     result: *const NuxPlayerStepResult,
@@ -5555,6 +5586,8 @@ mod event_source_tests;
 mod focus_input_tests;
 #[cfg(test)]
 mod player_globals_tests;
+#[cfg(test)]
+mod pointer_times_tests;
 #[cfg(test)]
 mod value_policy_tests;
 

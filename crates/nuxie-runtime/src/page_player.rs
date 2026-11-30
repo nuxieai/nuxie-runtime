@@ -304,8 +304,26 @@ fn apply_focus_input(machine: &mut StateMachineInstance, input: &FocusInput) -> 
     })
 }
 
+/// Send one pointer event to the player's machine. When the host has said
+/// its pointer times are real (the machine's pointer clock is on), a press
+/// and a lift carry their times too, the clock the moves carry, so a drag's
+/// first move is timed from its press. Otherwise a press and a lift carry
+/// no time, as they always have.
 fn apply_player_pointer(machine: &mut StateMachineInstance, pointer: Pointer) -> RuntimeHitResult {
+    let timed = machine.pointer_scroll_clock();
     let result = match pointer.kind {
+        PointerKind::Down if timed => machine.pointer_down_at(
+            pointer.x,
+            pointer.y,
+            pointer.timestamp_seconds,
+            pointer.pointer_id,
+        ),
+        PointerKind::Up if timed => machine.pointer_up_at(
+            pointer.x,
+            pointer.y,
+            pointer.timestamp_seconds,
+            pointer.pointer_id,
+        ),
         PointerKind::Down => machine.pointer_down(pointer.x, pointer.y, pointer.pointer_id),
         PointerKind::Move => machine.pointer_move(
             pointer.x,

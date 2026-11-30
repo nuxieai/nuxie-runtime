@@ -224,16 +224,21 @@ impl FullyShapedText {
                     }
                     _ => {}
                 }
-                self.ordered_lines.push(OrderedLine::new(
-                    paragraph,
-                    line,
-                    max_width,
-                    alignment,
-                    ellipsis_line == line_index,
-                    ellipsis_last,
-                    &mut self.ellipsis_run,
-                    y + line.baseline + self.vertical_offset,
-                ));
+                // Nuxie: CSS text places its caret and selection in the
+                // line box, as `Text` does in CSS mode.
+                self.ordered_lines.push(
+                    OrderedLine::new(
+                        paragraph,
+                        line,
+                        max_width,
+                        alignment,
+                        ellipsis_line == line_index,
+                        ellipsis_last,
+                        &mut self.ellipsis_run,
+                        y + line.baseline + self.vertical_offset,
+                    )
+                    .with_css_line_box(css_strut.is_some()),
+                );
                 if line_index == ellipsis_line {
                     return;
                 }

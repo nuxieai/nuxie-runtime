@@ -210,6 +210,9 @@ struct B {
     key_listeners: Vec<(u64, u64, u64, &'static str)>,
     /// The text input's text.
     text: &'static str,
+    /// The text input's TextStyle properties beyond its font and its size
+    /// of 16: a line height or a letter spacing.
+    text_style: Vec<P>,
     /// A Text as this box's content, of a link run and then plain words, each
     /// in the file's one font at 16 points. Its run hears a click, firing an
     /// event of this name, and the Text has the opaque flag, where the
@@ -372,7 +375,9 @@ enum Entry<'a> {
     /// of the event a click listener on the run fires.
     Run(&'static str, u64, u64, Option<&'static str>),
     FocusData(u64),
-    TextStyle(u64),
+    /// A text style in a text, with properties beyond its font and its
+    /// size of 16.
+    TextStyle(u64, &'a [P]),
     /// An Event of a name, in the artboard.
     Event(&'static str),
     /// A NestedArtboard of the second artboard, and its NestedStateMachine.
@@ -659,7 +664,7 @@ fn try_scene_spec(size: (f32, f32), spec: ArtboardSpec, root: Option<B>) -> Opti
             entries.push(Entry::TextInput(index, node.text, node.single_line));
             let input = slots(entries);
             entries.push(Entry::FocusData(input));
-            entries.push(Entry::TextStyle(input));
+            entries.push(Entry::TextStyle(input, &node.text_style));
         }
         if let Some(event) = node.link {
             entries.push(Entry::OpaqueText(index));
@@ -667,7 +672,7 @@ fn try_scene_spec(size: (f32, f32), spec: ArtboardSpec, root: Option<B>) -> Opti
             let style = text + 3;
             entries.push(Entry::Run(LINK_WORDS, text, style, Some(event)));
             entries.push(Entry::Run(PLAIN_WORDS, text, style, None));
-            entries.push(Entry::TextStyle(text));
+            entries.push(Entry::TextStyle(text, &[]));
             entries.push(Entry::Fill(style));
             entries.push(Entry::Solid(0xff44_5566, style + 1));
         }
@@ -1158,15 +1163,16 @@ fn try_scene_spec(size: (f32, f32), spec: ArtboardSpec, root: Option<B>) -> Opti
                     .uint(ComponentBase::PARENT_ID_PROPERTY_KEY, *parent)
                     .end();
             }
-            Entry::TextStyle(parent) => {
+            Entry::TextStyle(parent, props) => {
                 use crate::source::generated::text::{
                     text_style_base::TextStyleBase, text_style_paint_base::TextStylePaintBase,
                 };
                 riv.object(TextStylePaintBase::TYPE_KEY)
                     .uint(ComponentBase::PARENT_ID_PROPERTY_KEY, *parent)
                     .uint(TextStyleBase::FONT_ASSET_ID_PROPERTY_KEY, font_asset)
-                    .float(TextStyleBase::FONT_SIZE_PROPERTY_KEY, 16.0)
-                    .end();
+                    .float(TextStyleBase::FONT_SIZE_PROPERTY_KEY, 16.0);
+                write(&mut riv, props);
+                riv.end();
             }
             Entry::Nested(parent) => {
                 use crate::source::generated::nested_artboard_base::NestedArtboardBase;
@@ -1753,6 +1759,26 @@ impl Scene {
         machine.with_instance_mut(|machine| machine.advance_seconds(0.0));
         self.advance(1);
         machine
+    }
+    /// The text input named "Field", given to `f`.
+    fn with_field<R>(
+        &self,
+        f: impl FnOnce(&mut crate::source::text::text_input::TextInput) -> R,
+    ) -> R {
+        self.artboard
+            .with_artboard(|artboard| {
+                artboard.find_handle::<crate::source::text::text_input::TextInput>("Field")
+            })
+            .expect("the field")
+            .with_downcast_mut(f)
+            .expect("a live field")
+    }
+    /// The field's first line: its top, baseline and bottom.
+    fn field_line(&self) -> (f32, f32, f32) {
+        self.with_field(|field| {
+            let line = &field.raw_text_input().shape().paragraph_lines()[0][0];
+            (line.top, line.baseline, line.bottom)
+        })
     }
     /// Whether the text input named "Field" has focus.
     fn field_is_focused(&self) -> bool {
@@ -11938,6 +11964,91 @@ fn translated_text_input_blocks_its_parents_listeners() {
     );
     assert_eq!(click(&machine, 90.0, 20.0), (false, vec![]), "on the field");
     assert!(f.field_is_focused());
+}
+
+/// A CSS box of 200 points with no height, holding a field of `text` with
+/// these TextStyle properties, in roboto-input at 16.
+fn css_field(text: &'static str, text_style: Vec<P>) -> Scene {
+    scene(
+        (400.0, 400.0),
+        B {
+            text_input: true,
+            text,
+            text_style,
+            ..css("Field box", width(200.0), vec![])
+        },
+    )
+}
+
+/// Chrome 156's `<input>`, roboto-input at 16 (hhea 1900 / -500 / 0 per
+/// 2048): its `normal` line is the CSS line of rounded metrics, ascent 15
+/// and descent 4, so 19 tall with its baseline at 15, and an auto-height
+/// box is that line.
+#[test]
+fn css_field_normal_line_is_the_css_line() {
+    let f = css_field("H", vec![]);
+    assert_eq!(f.field_line(), (0.0, 15.0, 19.0));
+    assert_eq!(f.bounds("Field box")[3], 19.0);
+}
+
+/// Chrome 156's `<input>` at 16: a line height above the font size is the
+/// line box, its baseline at 15 + floor((L - 19) / 2); one no larger than
+/// the font size is `normal`, as Blink's text control has it.
+#[test]
+fn css_field_line_height_sets_its_line_box() {
+    use crate::source::generated::text::text_style_base::TextStyleBase;
+    for (line_height, line, box_height) in [
+        (24.0, (0.0, 17.0, 24.0), 24.0),
+        (17.0, (0.0, 14.0, 17.0), 17.0),
+        (10.0, (0.0, 15.0, 19.0), 19.0),
+    ] {
+        let f = css_field(
+            "H",
+            vec![F(TextStyleBase::LINE_HEIGHT_PROPERTY_KEY, line_height)],
+        );
+        assert_eq!(f.field_line(), line, "line-height {line_height}");
+        assert_eq!(
+            f.bounds("Field box")[3],
+            box_height,
+            "line-height {line_height}"
+        );
+    }
+}
+
+/// A field in a Rive-made (translated) box keeps upstream's line: the
+/// font's own unrounded line, (1900 + 500) / 2048 x 16 = 18.75, with its
+/// style's line height and letter spacing left unused, as upstream's
+/// RawTextInput leaves them.
+#[test]
+fn rive_field_keeps_rive_line_spacing() {
+    use crate::source::generated::text::text_style_base::TextStyleBase;
+    let field = |text_style: Vec<P>| {
+        scene(
+            (400.0, 400.0),
+            B {
+                name: "Field box",
+                component: vec![
+                    F(LayoutComponentBase::WIDTH_PROPERTY_KEY, 200.0),
+                    F(LayoutComponentBase::HEIGHT_PROPERTY_KEY, 40.0),
+                ],
+                text_input: true,
+                text: "HHH",
+                text_style,
+                ..B::default()
+            },
+        )
+    };
+    let plain = field(vec![]);
+    let styled = field(vec![
+        F(TextStyleBase::LINE_HEIGHT_PROPERTY_KEY, 24.0),
+        F(TextStyleBase::LETTER_SPACING_PROPERTY_KEY, 2.0),
+    ]);
+    for f in [&plain, &styled] {
+        let (top, _, bottom) = f.field_line();
+        assert_eq!(bottom - top, 18.75);
+    }
+    let width = |f: &Scene| f.with_field(|field| field.raw_text_input().bounds().width());
+    assert_eq!(width(&styled), width(&plain));
 }
 
 /// Presses at `from`, moves through `path` and releases at its end: the

@@ -398,45 +398,86 @@ impl TextInput {
     /// Give the edit state the field's style, its limits and its text, as
     /// the field is set up when it is loaded.
     fn configure_edit_state(&mut self) {
-        if let Some(style) = &self.text_style
-            && let Some((font, font_size)) = style
-                .with_mut(|style| {
-                    style
-                        .as_text_style_mut()
-                        .map(|style| (style.font(), style.base.font_size()))
-                })
-                .flatten()
-            && let Some(font) = font
-        {
-            self.raw_text_input.set_font(Some(font));
-            self.raw_text_input.set_font_size(font_size);
-        }
+        // Upstream's onAddedClean sets the style only once it has a font.
+        self.apply_style(false);
         self.raw_text_input.set_obscured(self.base.obscured());
         self.raw_text_input
             .set_max_characters(self.base.max_characters());
         // Nuxie: a field in CSS content counts its limit as the web's
-        // `maxlength` does, in UTF-16 code units. Its box is in CSS mode when
-        // the box holds a `LayoutCssStyle` child (docs/CSS_LAYOUT.md, 2.1);
-        // every child is in place by now, wherever the file writes it.
-        let in_css =
-            crate::source::layout_component::content_sizing_layout(self.base.parent_handle())
-                .and_then(|layout| {
-                    layout.with(|layout| {
-                        layout.as_container_component().is_some_and(|layout| {
-                            crate::css_layout::record::find_in(layout.children()).is_some()
-                        })
-                    })
-                })
-                .unwrap_or(false);
+        // `maxlength` does, in UTF-16 code units.
+        let in_css = self.in_css_box();
         self.raw_text_input.set_counts_utf16(in_css);
         self.raw_text_input.set_max_lines(self.base.max_lines());
         self.sync_displayed_text_from_source(false);
+    }
+    /// Nuxie: whether the field's box is in CSS mode: the box holds a
+    /// `LayoutCssStyle` child (docs/CSS_LAYOUT.md, 2.1). Every child is in
+    /// place once the field is added, wherever the file writes it.
+    fn in_css_box(&self) -> bool {
+        crate::source::layout_component::content_sizing_layout(self.base.parent_handle())
+            .and_then(|layout| {
+                layout.with(|layout| {
+                    layout.as_container_component().is_some_and(|layout| {
+                        crate::css_layout::record::find_in(layout.children()).is_some()
+                    })
+                })
+            })
+            .unwrap_or(false)
+    }
+    /// Give the edit state the field's style: its font and size, and in a
+    /// CSS box its line height and letter spacing too. `without_font` sets
+    /// the style when it has no font, as upstream's update does; its
+    /// onAddedClean waits for one.
+    ///
+    /// Nuxie: a CSS field lays its line out as CSS text does, from its own
+    /// run as the strut, so `normal` is the font's rounded CSS line. As
+    /// Blink's text control does, a line height no larger than the font
+    /// size is `normal` (`TextControlInnerEditorElement::
+    /// CustomStyleForLayoutObject`). Blink's other clause, `normal` for a
+    /// fixed height taller than the line, needs the input's height, which
+    /// the field does not see. A field outside CSS keeps Rive's line: its
+    /// run keeps line height -1 and letter spacing 0, as upstream's does.
+    fn apply_style(&mut self, without_font: bool) {
+        let Some((font, font_size, line_height, letter_spacing)) = self
+            .text_style
+            .as_ref()
+            .and_then(|style| {
+                style.with_mut(|style| {
+                    style.as_text_style_mut().map(|style| {
+                        (
+                            style.font(),
+                            style.base.font_size(),
+                            style.base.line_height(),
+                            style.base.letter_spacing(),
+                        )
+                    })
+                })
+            })
+            .flatten()
+        else {
+            return;
+        };
+        if font.is_none() && !without_font {
+            return;
+        }
+        self.raw_text_input.set_font(font);
+        self.raw_text_input.set_font_size(font_size);
+        if self.in_css_box() {
+            let line_height = if line_height > font_size {
+                line_height
+            } else {
+                -1.0
+            };
+            self.raw_text_input.set_line_height(line_height);
+            self.raw_text_input.set_letter_spacing(letter_spacing);
+            self.raw_text_input.set_css_strut(true);
+        }
     }
     fn update_after_transform_state(
         &mut self,
         value: ComponentDirt,
     ) -> Option<(CoreHandle, super::cursor::CursorVisualPosition, bool)> {
-        if let Some(style) = self.text_style.as_ref()
+        if self.text_style.is_some()
             && value.intersects(ComponentDirt::TEXT_SHAPE | ComponentDirt::PAINT)
         {
             let factory = self
@@ -444,16 +485,7 @@ impl TextInput {
                 .with_artboard(|artboard| artboard.factory())
                 .flatten()
                 .expect("TextInput retains its imported renderer factory");
-            let (font, font_size) = style
-                .with_mut(|style| {
-                    style
-                        .as_text_style_mut()
-                        .map(|style| (style.font(), style.base.font_size()))
-                })
-                .flatten()
-                .expect("TextInput style");
-            self.raw_text_input.set_font(font);
-            self.raw_text_input.set_font_size(font_size);
+            self.apply_style(true);
             self.update_alignment();
             let changed = self.raw_text_input.update(&factory);
             if changed & Flags::ShapeDirty as u8 != 0 {

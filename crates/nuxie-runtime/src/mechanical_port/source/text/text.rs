@@ -1656,8 +1656,10 @@ impl Text {
             None,
         )
     }
+    /// As `break_lines_aligned`, spacing CSS lines from `css_strut` when
+    /// there is one (`GlyphLine::compute_css_line_spacing`).
     #[allow(clippy::too_many_arguments)]
-    fn break_lines_with_strut(
+    pub(crate) fn break_lines_with_strut(
         paragraphs: &[Paragraph],
         width: f32,
         align: TextAlign,

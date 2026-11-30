@@ -3617,6 +3617,21 @@ NuxStatus nux_player_text_run_geometry(const struct NuxPlayer *player,
                                        struct NuxTextRunGeometry *out_geometry);
 
 /**
+ * Say that the `timestamp_seconds` this host sends with every pointer
+ * event are real: the times its pointers moved, in seconds on one steady
+ * clock. From then on a scroll times a drag by those times, not by when
+ * each event is stepped, so moves stepped together in one step fling as
+ * they would one step each. The press and the lift carry the same clock as
+ * the moves. A drag that is already pressed keeps the clock it started
+ * with; the next press uses the host's times. It holds for the player's
+ * life, and the machines of nested artboards and list rows take it from
+ * the player's on each press. A player that is never told times its drags
+ * by the engine's own clock, whatever times it is sent. Returns NOT_FOUND
+ * for a static or linear-animation player, which sends no pointers on.
+ */
+NuxStatus nux_player_trust_pointer_times(struct NuxPlayer *player);
+
+/**
  * Check that this capture still names this player's current presented
  * occurrence. A readable snapshot may outlive its player, but cannot then
  * authorize interaction or publication on a replacement occurrence.

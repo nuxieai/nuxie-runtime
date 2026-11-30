@@ -1590,6 +1590,15 @@ typedef struct NuxPlayerStepInfo {
   size_t view_model_change_count;
   size_t focus_input_result_count;
   size_t rule_report_count;
+  /**
+   * How many pointers a CSS scroll took in this step, read with
+   * `nux_player_step_result_taken_pointer`. Each such press is no longer
+   * a tap: the engine decided it, so a host never copies the scroll's
+   * threshold. A pointer is listed once, in the step whose move started
+   * the scroll. Content made in Rive lists none. A caller whose
+   * `struct_size` ends before this field does not receive it.
+   */
+  size_t taken_pointer_count;
 } NuxPlayerStepInfo;
 
 /**
@@ -3531,6 +3540,14 @@ NuxStatus nux_player_step_result_state_change(const struct NuxPlayerStepResult *
 
 NuxStatus nux_player_step_result_status(const struct NuxPlayerStepResult *result,
                                         NuxStatus *out_status);
+
+/**
+ * Read the id of the `index`th pointer a CSS scroll took in this step
+ * (see `NuxPlayerStepInfo::taken_pointer_count`).
+ */
+NuxStatus nux_player_step_result_taken_pointer(const struct NuxPlayerStepResult *result,
+                                               size_t index,
+                                               int32_t *out_pointer_id);
 
 NuxStatus nux_player_step_result_view_model_change(const struct NuxPlayerStepResult *result,
                                                    size_t index,

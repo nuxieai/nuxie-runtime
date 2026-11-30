@@ -1420,6 +1420,22 @@ impl ScrollConstraint {
                 != self.clamp_resolved_offset(self.offset_y(), false);
         (wants_x && moves_x) || (wants_y && moves_y)
     }
+    /// Nuxie: whether a drag by `raw_delta` would move the content:
+    /// `can_consume`'s clamp test, scaled as `drag_view` scales a drag,
+    /// without the wheel flag, which a drag does not read, and measured from
+    /// where the content rests, so a stretch past an end counts as resting
+    /// on that end (docs/CSS_LAYOUT.md, 3).
+    pub(crate) fn can_drag_content(&self, raw_delta: Vec2D) -> bool {
+        let delta = self.scaled_delta(raw_delta);
+        let moves = |offset: f32, delta: f32, is_x: bool| {
+            let rest = self.clamp_resolved_offset(offset, is_x);
+            self.clamp_resolved_offset(rest + delta, is_x) != rest
+        };
+        let wants_x = self.constrains_horizontal() && delta.x != 0.0;
+        let wants_y = self.constrains_vertical() && delta.y != 0.0;
+        (wants_x && (self.loops_x() || moves(self.offset_x(), delta.x, true)))
+            || (wants_y && (self.loops_y() || moves(self.offset_y(), delta.y, false)))
+    }
     pub fn scroll_by(&mut self, delta: Vec2D) {
         let scaled = self.scaled_delta(delta);
         if self.constrains_horizontal() {

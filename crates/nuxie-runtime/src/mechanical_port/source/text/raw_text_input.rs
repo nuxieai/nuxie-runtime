@@ -944,12 +944,14 @@ impl RawTextInput {
         self.text_path.rewind();
         self.selected_text_path.rewind();
         self.color_glyphs.clear();
-        // Nuxie: a CSS line box can be 0 tall (`line-height: 0` in a
-        // multiline field) while its glyphs still paint, overflowing it as
-        // CSS text does. A Rive field keeps upstream's check.
+        // Nuxie: CSS glyphs paint whatever their box, overflowing it as CSS
+        // text does: a line box can be 0 tall (`line-height: 0` in a
+        // multiline field), and negative letter spacing can collapse the
+        // text's width. An empty field has only its sentinel, which draws
+        // nothing. A Rive field keeps upstream's check.
         let bounds = self.shape.bounds();
         let drawable = if self.css_strut {
-            bounds.width() > 0.0 && bounds.height() >= 0.0
+            !bounds.width().is_nan() && !bounds.height().is_nan()
         } else {
             self.shape.has_valid_bounds()
         };

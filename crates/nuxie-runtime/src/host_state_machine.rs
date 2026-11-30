@@ -1113,6 +1113,12 @@ impl StateMachineInstance {
         self.native
             .with_instance_mut(|machine| machine.wants_scroll(Vec2D::new(x, y), event))
     }
+    /// The pointers a CSS scroll took since the last read, each once: those
+    /// presses are no longer taps (docs/CSS_LAYOUT.md, 4.5).
+    pub fn take_scroll_taken(&mut self) -> Vec<i32> {
+        self.native
+            .with_instance_mut(|machine| machine.take_scroll_taken())
+    }
     pub fn has_scroll_latch(&mut self) -> bool {
         self.native
             .with_instance_mut(|machine| machine.has_scroll_latch())

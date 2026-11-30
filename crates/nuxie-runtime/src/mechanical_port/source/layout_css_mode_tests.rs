@@ -12431,6 +12431,172 @@ fn css_drag_on_an_unfocused_field_scrolls_its_scroll_box() {
     assert!(!f.field_is_focused());
 }
 
+/// Presses at `from`, moves through `path` and releases at its end, one
+/// event a step: the pointers the root machine lists as taken by a scroll
+/// after each step, the press first and the release last.
+fn taken_each_step(
+    machine: &crate::RuntimeStateMachineInstanceHandle,
+    from: (f32, f32),
+    path: &[(f32, f32)],
+) -> Vec<Vec<i32>> {
+    use crate::source::{math::vec2d::Vec2D, pointer_button::PointerButton};
+    let taken = || machine.with_instance_mut(|machine| machine.take_scroll_taken());
+    let mut steps = Vec::new();
+    machine.with_instance_mut(|machine| {
+        let start = Vec2D::new(from.0, from.1);
+        machine.pointer_move(start, 0.0, 0);
+        machine.pointer_down(start, 0, PointerButton::Primary);
+    });
+    steps.push(taken());
+    for (step, &(x, y)) in path.iter().enumerate() {
+        machine.with_instance_mut(|machine| {
+            machine.pointer_move(Vec2D::new(x, y), (step + 1) as f32 / 60.0, 0)
+        });
+        steps.push(taken());
+    }
+    let at = *path.last().unwrap_or(&from);
+    machine.with_instance_mut(|machine| {
+        machine.pointer_up(Vec2D::new(at.0, at.1), 0, PointerButton::Primary);
+    });
+    steps.push(taken());
+    steps
+}
+
+/// A press on an unfocused field in a CSS scroll box stops being a tap when
+/// the box's scroll starts, and the root lists its pointer then: past the
+/// compiler's 10 point threshold, so not at 3 points, at 11, once, in the
+/// step of the move that crosses it, and not again before the release.
+#[test]
+fn css_scroll_lists_the_press_it_takes_once_past_its_threshold() {
+    let f = css_scroll_view(None, field_box(true, None, "hello world"));
+    let machine = f.machine();
+    assert_eq!(
+        taken_each_step(
+            &machine,
+            (90.0, 30.0),
+            &[(90.0, 27.0), (90.0, 19.0), (90.0, 10.0)]
+        ),
+        [vec![], vec![], vec![0], vec![], vec![]],
+        "press, 3, 11, 20, release"
+    );
+    assert!(!f.field_is_focused());
+    let f = css_scroll_view(None, field_box(true, None, "hello world"));
+    let machine = f.machine();
+    assert_eq!(
+        taken_each_step(&machine, (90.0, 30.0), &[(90.0, 27.0)]),
+        [Vec::<i32>::new(), vec![], vec![]],
+        "a 3 point drag is a tap"
+    );
+    assert!(f.field_is_focused());
+}
+
+/// One pointer is listed once whichever scroll takes it: an inner CSS
+/// scroll with room takes a drag from the outer one around it, and the
+/// root lists the pointer once, at 12 points, the first move past 10.
+#[test]
+fn css_scroll_taken_by_an_inner_scroll_is_listed_once() {
+    let f = css_nested_scrolls(400.0, None);
+    let machine = f.machine();
+    let path: Vec<_> = (1..=5)
+        .map(|step| (100.0, 380.0 - 6.0 * step as f32))
+        .collect();
+    assert_eq!(
+        taken_each_step(&machine, (100.0, 380.0), &path),
+        [vec![], vec![], vec![0], vec![], vec![], vec![], vec![]],
+        "press, 6, 12, 18, 24, 30, release"
+    );
+    assert_eq!(f.nested_offsets(), (-30.0, 0.0), "the inner one took it");
+}
+
+/// A sideways drag across a field whose own scroller is a sideways CSS
+/// scroll, in a vertical scroll box, is that scroll's: the root lists the
+/// pointer at 11 points, and only the field's scroll moves.
+#[test]
+fn css_horizontal_fields_own_scroll_lists_the_press_it_takes() {
+    let input = css(
+        "Input",
+        [[U(OVERFLOW_X, 3)].as_slice(), &width(180.0), &height(40.0)].concat(),
+        vec![B {
+            scroll: Some(0),
+            scroll_threshold: 10.0,
+            ..css(
+                "Input content",
+                [width(400.0), height(40.0)].concat(),
+                vec![B {
+                    text_input: true,
+                    text: "hello world",
+                    ..css("Field box", [width(400.0), height(40.0)].concat(), vec![])
+                }],
+            )
+        }],
+    );
+    let f = css_scroll_view(None, input);
+    let machine = f.machine();
+    assert_eq!(
+        taken_each_step(
+            &machine,
+            (150.0, 20.0),
+            &[(147.0, 20.0), (139.0, 20.0), (130.0, 20.0)]
+        ),
+        [vec![], vec![], vec![0], vec![], vec![]],
+        "press, 3, 11, 20, release"
+    );
+    assert_eq!(f.scroll_offset("Input content"), (-20.0, 0.0));
+    assert_eq!(f.scroll_offset("List"), (0.0, 0.0));
+    assert!(!f.field_is_focused());
+}
+
+/// A CSS scroll in a used component (a nested artboard) takes a press in
+/// the nested machine, and the root lists it, once, at the second 10 point
+/// frame (20 points, the first past 10): with room the inner scroll takes
+/// it, and at its end the host's scroll around the component does.
+#[test]
+fn css_scroll_in_a_used_component_lists_the_press_at_the_root() {
+    for inner in [(0.0, 0.0), (0.0, -300.0)] {
+        let (_f, machine) = used_scroll(10.0, (200.0, 400.0), inner, &[]);
+        let (_, seen) = finger(&machine, (100.0, 380.0), -300.0, || {
+            machine.with_instance_mut(|machine| machine.take_scroll_taken())
+        });
+        let listed: Vec<_> = seen
+            .iter()
+            .enumerate()
+            .filter(|(_, taken)| !taken.is_empty())
+            .collect();
+        assert_eq!(listed, [(1, &vec![0])], "inner at {inner:?}");
+    }
+}
+
+/// A Rive-made scroll keeps upstream's drag and lists nothing: it scrolls
+/// a button's drag and still clicks it, so the press stays a tap.
+#[test]
+fn translated_scroll_lists_no_press() {
+    let f = translated_scroll_view(B {
+        name: "Button",
+        component: vec![
+            F(LayoutComponentBase::WIDTH_PROPERTY_KEY, 180.0),
+            F(LayoutComponentBase::HEIGHT_PROPERTY_KEY, 40.0),
+        ],
+        listener: Some("button clicked"),
+        ..B::default()
+    });
+    let machine = f.machine();
+    assert_eq!(
+        taken_each_step(&machine, (90.0, 30.0), &[(90.0, 15.0)]),
+        [Vec::<i32>::new(), vec![], vec![]]
+    );
+    assert_eq!(f.scroll_offset("List"), (0.0, -15.0));
+    let f = translated_nested_scrolls();
+    let machine = f.machine();
+    let path: Vec<_> = (1..=3)
+        .map(|step| (100.0, 380.0 - 10.0 * step as f32))
+        .collect();
+    assert!(
+        taken_each_step(&machine, (100.0, 380.0), &path)
+            .iter()
+            .all(Vec::is_empty)
+    );
+}
+
 /// A button is no drag handler: a drag that starts on it scrolls the box
 /// around it, and cancels its click once it does. Below the 10 point
 /// threshold the press stays a tap.

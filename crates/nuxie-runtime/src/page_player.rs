@@ -112,6 +112,10 @@ pub struct Output {
     pub dirty: bool,
     pub settled: bool,
     pub pointers: Vec<RuntimeHitResult>,
+    /// The pointers a CSS scroll took in this step, each once, in the step
+    /// whose move started the scroll: those presses are no longer taps
+    /// (docs/CSS_LAYOUT.md, 4.5). Translated content lists none.
+    pub taken_pointers: Vec<i32>,
     pub focus: Vec<u32>,
     pub states: Vec<StateChange>,
     pub events: Vec<OwnedPlayerEvent>,
@@ -463,6 +467,7 @@ impl PagePlayer {
         let _host_scope = enter_rules(rule_operation.clone());
         let mut rule_reports = Vec::new();
         let mut pointer_results = Vec::with_capacity(prepared.pointers.len());
+        let mut taken_pointers = Vec::new();
         let mut focus_input_results = Vec::with_capacity(prepared.focus_inputs.len());
         let mut state_changes = Vec::new();
         let mut reported_events = Vec::new();
@@ -575,6 +580,10 @@ impl PagePlayer {
                         // those before advancement, then append events authored by the
                         // advance itself so the result preserves C++ production order.
                         reported_events = machine.take_reported_events();
+                        // A scroll starts only on a pointer's move, so the
+                        // step's taken pointers are all known here, before the
+                        // advance starts a new frame.
+                        taken_pointers = machine.take_scroll_taken();
                         let advance = match artboard.advance_state_machine_instances(
                             std::slice::from_mut(&mut **machine),
                             prepared.elapsed_seconds,
@@ -989,6 +998,7 @@ impl PagePlayer {
                 dirty: runtime_dirty,
                 settled: runtime_settled,
                 pointers: pointer_results,
+                taken_pointers,
                 focus: focus_input_results,
                 states: state_changes,
                 events,

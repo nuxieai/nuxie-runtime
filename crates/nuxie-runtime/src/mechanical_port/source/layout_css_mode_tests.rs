@@ -12120,6 +12120,20 @@ fn css_field_zero_line_height_still_paints() {
     assert!(!f.with_field(|field| field.raw_text_input().text_path().empty()));
 }
 
+/// Negative letter spacing can collapse a CSS field's width: "H" at 16
+/// with -20 advances 11.4 - 20, below 0. Its glyph still paints, as CSS
+/// text overflows its box.
+#[test]
+fn css_field_collapsed_by_letter_spacing_still_paints() {
+    use crate::source::generated::text::text_style_base::TextStyleBase;
+    let f = css_field(
+        "H",
+        vec![F(TextStyleBase::LETTER_SPACING_PROPERTY_KEY, -20.0)],
+    );
+    assert!(f.with_field(|field| field.raw_text_input().bounds().width() <= 0.0));
+    assert!(!f.with_field(|field| field.raw_text_input().text_path().empty()));
+}
+
 /// A field in a Rive-made (translated) box keeps upstream's line: the
 /// font's own unrounded line, (1900 + 500) / 2048 x 16 = 18.75, with its
 /// style's line height and letter spacing left unused, as upstream's

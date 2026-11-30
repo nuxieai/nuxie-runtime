@@ -95,6 +95,7 @@ impl FullyShapedText {
             0.0,
             VerticalTextAlign::Top,
             0.0,
+            None,
         );
     }
     #[allow(clippy::too_many_arguments)]
@@ -113,6 +114,9 @@ impl FullyShapedText {
         align_width: f32,
         vertical_alignment: VerticalTextAlign,
         align_height: f32,
+        // Nuxie: CSS text spaces its lines from this strut, as `Text` does
+        // in CSS mode; None keeps Rive's line spacing.
+        css_strut: Option<&TextRun>,
     ) {
         self.text_length = None;
         self.vertical_offset = 0.0;
@@ -122,7 +126,7 @@ impl FullyShapedText {
             .expect("shaped text retains its font")
             .shape_text(text, runs, -1);
         self.glyph_lookup.compute(text, &self.paragraphs);
-        self.paragraph_lines = Text::break_lines_aligned(
+        self.paragraph_lines = Text::break_lines_with_strut(
             &self.paragraphs,
             if sizing == TextSizing::AutoWidth {
                 -1.0
@@ -133,6 +137,8 @@ impl FullyShapedText {
             wrap,
             TextWordBreak::BreakWord,
             align_width,
+            css_strut,
+            None,
         );
         self.ordered_lines.clear();
         self.ellipsis_run = GlyphRun::default();

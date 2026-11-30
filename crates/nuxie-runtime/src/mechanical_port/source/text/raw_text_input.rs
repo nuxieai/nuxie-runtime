@@ -183,6 +183,10 @@ pub struct RawTextInput {
     /// Nuxie: whether making `shape` called the fallback callback (see
     /// `text_engine::with_shape_fallback_sink`).
     shape_used_fallback: bool,
+    /// Nuxie: whether the text spaces its lines as CSS does, from its own
+    /// run as the strut (`GlyphLine::compute_css_line_spacing`), as `Text`
+    /// does in CSS mode. Otherwise it keeps Rive's line spacing.
+    css_strut: bool,
 }
 
 impl Default for RawTextInput {
@@ -249,6 +253,7 @@ impl RawTextInput {
             max_lines: 0,
             counts_utf16: false,
             shape_used_fallback: false,
+            css_strut: false,
         }
     }
 
@@ -328,6 +333,54 @@ impl RawTextInput {
         }
         self.text_run.size = value;
         self.flag(Flags::ShapeDirty | Flags::MeasureDirty | Flags::SelectionDirty);
+    }
+
+    /// Nuxie: the run's line height, negative for the font's own line.
+    /// Upstream's field leaves it at -1.
+    pub fn line_height(&self) -> f32 {
+        self.text_run.line_height
+    }
+
+    pub fn set_line_height(&mut self, value: f32) {
+        if self.text_run.line_height == value {
+            return;
+        }
+        self.text_run.line_height = value;
+        self.flag(Flags::ShapeDirty | Flags::MeasureDirty | Flags::SelectionDirty);
+    }
+
+    /// Nuxie: the space added after every glyph. Upstream's field leaves
+    /// it at 0.
+    pub fn letter_spacing(&self) -> f32 {
+        self.text_run.letter_spacing
+    }
+
+    pub fn set_letter_spacing(&mut self, value: f32) {
+        if self.text_run.letter_spacing == value {
+            return;
+        }
+        self.text_run.letter_spacing = value;
+        self.flag(Flags::ShapeDirty | Flags::MeasureDirty | Flags::SelectionDirty);
+    }
+
+    /// Nuxie: whether the text spaces its lines as CSS does (see the
+    /// field's doc).
+    pub fn css_strut(&self) -> bool {
+        self.css_strut
+    }
+
+    pub fn set_css_strut(&mut self, value: bool) {
+        if self.css_strut == value {
+            return;
+        }
+        self.css_strut = value;
+        self.flag(Flags::ShapeDirty | Flags::MeasureDirty | Flags::SelectionDirty);
+    }
+
+    /// The strut a shape spaces CSS lines from: the run itself, the
+    /// field's one style.
+    fn line_strut(&self) -> Option<TextRun> {
+        self.css_strut.then(|| self.text_run.clone())
     }
 
     pub fn max_width(&self) -> f32 {
@@ -692,6 +745,7 @@ impl RawTextInput {
         };
         let mut run = self.text_run.clone();
         run.unichar_count = candidate.len() as u32;
+        let strut = self.line_strut();
         let shape = self.measuring_shape.as_mut().unwrap();
         shape.shape_aligned(
             &mut candidate,
@@ -707,6 +761,7 @@ impl RawTextInput {
             self.align_width,
             self.vertical_align,
             self.align_height,
+            strut.as_ref(),
         );
         shape
             .paragraph_lines()
@@ -827,6 +882,7 @@ impl RawTextInput {
             let calls = super::text_engine::fallback_calls();
             self.text_run.unichar_count = self.text.len() as u32;
             self.prepare_obscured_text();
+            let strut = self.line_strut();
             let text = if self.obscured() {
                 &mut self.obscured_text
             } else {
@@ -846,6 +902,7 @@ impl RawTextInput {
                 self.align_width,
                 self.vertical_align,
                 self.align_height,
+                strut.as_ref(),
             );
             self.shape_used_fallback = calls != super::text_engine::fallback_calls();
             self.flag(Flags::Shaped as u8);
@@ -1483,6 +1540,7 @@ impl RawTextInput {
         if self.unflag(Flags::MeasureDirty as u8) || force {
             self.text_run.unichar_count = self.text.len() as u32;
             self.prepare_obscured_text();
+            let strut = self.line_strut();
             let text = if self.obscured() {
                 &mut self.obscured_text
             } else {
@@ -1502,6 +1560,7 @@ impl RawTextInput {
                 self.align_width,
                 self.vertical_align,
                 self.align_height,
+                strut.as_ref(),
             );
             self.last_measure_max_width = max_width;
             self.last_measure_max_height = max_height;

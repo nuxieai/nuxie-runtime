@@ -377,6 +377,31 @@ impl RawTextInput {
         self.flag(Flags::ShapeDirty | Flags::MeasureDirty | Flags::SelectionDirty);
     }
 
+    /// The runs a shape of `length` code points takes, its last code point
+    /// the sentinel. A Rive field shapes them as its one run, as upstream
+    /// does.
+    ///
+    /// Nuxie: a CSS field shapes the sentinel as a run of its own with no
+    /// letter spacing. The sentinel is not part of the field's text, and
+    /// CSS adds the spacing only after the text's own glyphs, so an empty
+    /// field is 0 wide whatever its spacing.
+    fn shaping_runs(&self, length: usize) -> Vec<TextRun> {
+        let mut words = self.text_run.clone();
+        words.unichar_count = length as u32;
+        if !self.css_strut {
+            return vec![words];
+        }
+        let mut sentinel = self.text_run.clone();
+        sentinel.unichar_count = 1;
+        sentinel.letter_spacing = 0.0;
+        words.unichar_count -= 1;
+        if words.unichar_count == 0 {
+            vec![sentinel]
+        } else {
+            vec![words, sentinel]
+        }
+    }
+
     /// The strut a shape spaces CSS lines from: the run itself, the
     /// field's one style.
     fn line_strut(&self) -> Option<TextRun> {
@@ -743,13 +768,12 @@ impl RawTextInput {
         } else {
             self.max_width
         };
-        let mut run = self.text_run.clone();
-        run.unichar_count = candidate.len() as u32;
+        let mut runs = self.shaping_runs(candidate.len());
         let strut = self.line_strut();
         let shape = self.measuring_shape.as_mut().unwrap();
         shape.shape_aligned(
             &mut candidate,
-            std::slice::from_mut(&mut run),
+            &mut runs,
             self.sizing,
             wrap_width,
             self.max_height,
@@ -880,8 +904,8 @@ impl RawTextInput {
     fn ensure_shape(&mut self) {
         if self.unflag(Flags::ShapeDirty as u8) {
             let calls = super::text_engine::fallback_calls();
-            self.text_run.unichar_count = self.text.len() as u32;
             self.prepare_obscured_text();
+            let mut runs = self.shaping_runs(self.text.len());
             let strut = self.line_strut();
             let text = if self.obscured() {
                 &mut self.obscured_text
@@ -890,7 +914,7 @@ impl RawTextInput {
             };
             self.shape.shape_aligned(
                 text,
-                std::slice::from_mut(&mut self.text_run),
+                &mut runs,
                 self.sizing,
                 self.max_width,
                 self.max_height,
@@ -1538,8 +1562,8 @@ impl RawTextInput {
             self.measuring_shape = Some(Box::new(FullyShapedText::default()));
         }
         if self.unflag(Flags::MeasureDirty as u8) || force {
-            self.text_run.unichar_count = self.text.len() as u32;
             self.prepare_obscured_text();
+            let mut runs = self.shaping_runs(self.text.len());
             let strut = self.line_strut();
             let text = if self.obscured() {
                 &mut self.obscured_text
@@ -1548,7 +1572,7 @@ impl RawTextInput {
             };
             self.measuring_shape.as_mut().unwrap().shape_aligned(
                 text,
-                std::slice::from_mut(&mut self.text_run),
+                &mut runs,
                 self.sizing,
                 max_width,
                 max_height,

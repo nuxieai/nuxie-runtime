@@ -12015,6 +12015,35 @@ fn css_field_line_height_sets_its_line_box() {
     }
 }
 
+/// Chrome 156 adds an `<input>`'s letter spacing after every glyph, the
+/// last one included: "HHH" at 16 with 2 points is 6 wider, and the caret
+/// after its last glyph is 6 further right. An empty field takes no
+/// spacing: it stays 0 wide.
+#[test]
+fn css_field_letter_spacing_widens_each_glyph() {
+    use crate::source::generated::text::text_style_base::TextStyleBase;
+    use crate::source::text::cursor::CursorPosition;
+    let spaced = || vec![F(TextStyleBase::LETTER_SPACING_PROPERTY_KEY, 2.0)];
+    let measure = |text: &'static str, text_style: Vec<P>| {
+        css_field(text, text_style).with_field(|field| {
+            let raw = field.raw_text_input();
+            (
+                raw.bounds().width(),
+                raw.cursor_visual_position_at(CursorPosition::new(0, 3)).x(),
+            )
+        })
+    };
+    let (width, caret) = measure("HHH", vec![]);
+    let (spaced_width, spaced_caret) = measure("HHH", spaced());
+    assert_eq!(spaced_width - width, 6.0);
+    assert_eq!(spaced_caret - caret, 6.0);
+    let empty = |text_style: Vec<P>| {
+        css_field("", text_style).with_field(|field| field.raw_text_input().bounds().width())
+    };
+    assert_eq!(empty(vec![]), 0.0);
+    assert_eq!(empty(spaced()), 0.0);
+}
+
 /// A field in a Rive-made (translated) box keeps upstream's line: the
 /// font's own unrounded line, (1900 + 500) / 2048 x 16 = 18.75, with its
 /// style's line height and letter spacing left unused, as upstream's

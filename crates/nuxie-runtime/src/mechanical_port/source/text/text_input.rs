@@ -431,11 +431,12 @@ impl TextInput {
     ///
     /// Nuxie: a CSS field lays its line out as CSS text does, from its own
     /// run as the strut, so `normal` is the font's rounded CSS line. As
-    /// Blink's text control does, a line height no larger than the font
-    /// size is `normal` (`TextControlInnerEditorElement::
-    /// CustomStyleForLayoutObject`). Blink's other clause, `normal` for a
-    /// fixed height taller than the line, needs the input's height, which
-    /// the field does not see. A field outside CSS keeps Rive's line: its
+    /// Blink's text control does for an `<input>`, a single-line field's
+    /// line height no larger than its font size is `normal`
+    /// (`TextControlInnerEditorElement::CustomStyleForLayoutObject`); a
+    /// multiline field is a `<textarea>`, which keeps its line height.
+    /// Blink's other clause, `normal` for a fixed height taller than the
+    /// line, needs the input's height, which the field does not see. A field outside CSS keeps Rive's line: its
     /// run keeps line height -1 and letter spacing 0, as upstream's does.
     fn apply_style(&mut self, without_font: bool) {
         let Some((font, font_size, line_height, letter_spacing)) = self
@@ -463,7 +464,7 @@ impl TextInput {
         self.raw_text_input.set_font(font);
         self.raw_text_input.set_font_size(font_size);
         if self.in_css_box() {
-            let line_height = if line_height > font_size {
+            let line_height = if self.base.multiline() || line_height > font_size {
                 line_height
             } else {
                 -1.0

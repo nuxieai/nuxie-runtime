@@ -11966,13 +11966,20 @@ fn translated_text_input_blocks_its_parents_listeners() {
     assert!(f.field_is_focused());
 }
 
-/// A CSS box of 200 points with no height, holding a field of `text` with
-/// these TextStyle properties, in roboto-input at 16.
+/// A CSS box of 200 points with no height, holding a single-line field
+/// (an `<input>`) of `text` with these TextStyle properties, in
+/// roboto-input at 16.
 fn css_field(text: &'static str, text_style: Vec<P>) -> Scene {
+    css_field_lines(text, text_style, true)
+}
+
+/// As `css_field`, multiline (a `<textarea>`) when `single_line` is false.
+fn css_field_lines(text: &'static str, text_style: Vec<P>, single_line: bool) -> Scene {
     scene(
         (400.0, 400.0),
         B {
             text_input: true,
+            single_line,
             text,
             text_style,
             ..css("Field box", width(200.0), vec![])
@@ -11993,7 +12000,9 @@ fn css_field_normal_line_is_the_css_line() {
 
 /// Chrome 156's `<input>` at 16: a line height above the font size is the
 /// line box, its baseline at 15 + floor((L - 19) / 2); one no larger than
-/// the font size is `normal`, as Blink's text control has it.
+/// the font size is `normal`, as Blink's text control has it for an
+/// `<input>`. A multiline field is a `<textarea>`, which keeps a small
+/// line height: 10 gives a 10 line, its baseline at 15 + floor(-9 / 2).
 #[test]
 fn css_field_line_height_sets_its_line_box() {
     use crate::source::generated::text::text_style_base::TextStyleBase;
@@ -12013,6 +12022,13 @@ fn css_field_line_height_sets_its_line_box() {
             "line-height {line_height}"
         );
     }
+    let area = css_field_lines(
+        "H",
+        vec![F(TextStyleBase::LINE_HEIGHT_PROPERTY_KEY, 10.0)],
+        false,
+    );
+    assert_eq!(area.field_line(), (0.0, 10.0, 10.0));
+    assert_eq!(area.bounds("Field box")[3], 10.0);
 }
 
 /// Chrome 156 adds an `<input>`'s letter spacing after every glyph, the

@@ -194,8 +194,9 @@ struct B {
     nested_scroller: bool,
     /// As `nested_field`, the nested artboard holding a CSS scroll box
     /// instead, as the compiler writes one: a 200 by 100 viewport scrolling
-    /// a list this tall vertically, with a 10 point threshold.
-    nested_css_scroller: Option<f32>,
+    /// a list of this size, vertically when it is taller than the viewport
+    /// and sideways otherwise, with a 10 point threshold.
+    nested_css_scroller: Option<(f32, f32)>,
     /// A text input as this box's content, focusable through its FocusData.
     text_input: bool,
     /// The text input is a single line, which leaves Enter to its listeners.
@@ -1388,7 +1389,8 @@ fn try_scene_spec(size: (f32, f32), spec: ArtboardSpec, root: Option<B>) -> Opti
         ] {
             riv.object(state).end();
         }
-    } else if let Some(list_height) = nested_css_scroller {
+    } else if let Some((list_width, list_height)) = nested_css_scroller {
+        let sideways = list_height <= 100.0;
         // The nested artboard: 0 the artboard, 1 its viewport, 2 its
         // record, 3 the list, 4 its record, 5 the list's ScrollConstraint,
         // 6 to 8 the three styles.
@@ -1416,14 +1418,19 @@ fn try_scene_spec(size: (f32, f32), spec: ArtboardSpec, root: Option<B>) -> Opti
                 0,
                 1,
                 7,
-                [[U(OVERFLOW_Y, 3)].as_slice(), &width(200.0), &height(100.0)].concat(),
+                [
+                    [U(if sideways { OVERFLOW_X } else { OVERFLOW_Y }, 3)].as_slice(),
+                    &width(200.0),
+                    &height(100.0),
+                ]
+                .concat(),
             ),
             (
                 "Nested list",
                 1,
                 3,
                 8,
-                [width(200.0), height(list_height)].concat(),
+                [width(list_width), height(list_height)].concat(),
             ),
         ] {
             riv.object(LayoutComponentBase::TYPE_KEY)
@@ -1438,7 +1445,10 @@ fn try_scene_spec(size: (f32, f32), spec: ArtboardSpec, root: Option<B>) -> Opti
         }
         riv.object(ScrollConstraintBase::TYPE_KEY)
             .uint(ComponentBase::PARENT_ID_PROPERTY_KEY, 3)
-            .uint(DraggableConstraintBase::DIRECTION_VALUE_PROPERTY_KEY, 1)
+            .uint(
+                DraggableConstraintBase::DIRECTION_VALUE_PROPERTY_KEY,
+                if sideways { 0 } else { 1 },
+            )
             .float(ScrollConstraintBase::THRESHOLD_PROPERTY_KEY, 10.0)
             .end();
         style(&mut riv, 0, &[]);
@@ -12415,6 +12425,11 @@ impl Scene {
 /// and a 710 point tail, so it scrolls 400 and `inner` sits at 290 to 390
 /// while it rests at its start.
 fn css_scroll_around(inner: B) -> Scene {
+    css_scroll_around_with(10.0, inner)
+}
+
+/// [`css_scroll_around`] with the outer scroll's threshold.
+fn css_scroll_around_with(threshold: f32, inner: B) -> Scene {
     scene(
         (400.0, 800.0),
         css(
@@ -12422,7 +12437,7 @@ fn css_scroll_around(inner: B) -> Scene {
             [[U(OVERFLOW_Y, 3)].as_slice(), &width(200.0), &height(700.0)].concat(),
             vec![B {
                 scroll: Some(1),
-                scroll_threshold: 10.0,
+                scroll_threshold: threshold,
                 ..css(
                     "List",
                     [],
@@ -12670,6 +12685,48 @@ fn css_drag_that_no_scroll_can_use_cancels_the_click_under_it() {
     assert_eq!(seen.last(), Some(&(0.0, 300.0)), "the outer one took it");
 }
 
+/// [`css_scroll_around_with`] a used component (a nested artboard) in
+/// place of the inner viewport, holding a CSS scroll box of `list` size
+/// at `inner` offset, both scrolls elastic. `host` sets properties on the
+/// component's NestedArtboard, which places it in the 100 point box.
+fn used_scroll(
+    outer_threshold: f32,
+    list: (f32, f32),
+    inner: (f32, f32),
+    host: &[(u16, f32)],
+) -> (Scene, crate::RuntimeStateMachineInstanceHandle) {
+    use crate::source::{
+        constraints::scrolling::scroll_constraint::ScrollConstraint,
+        nested_artboard::NestedArtboard,
+    };
+    let f = css_scroll_around_with(
+        outer_threshold,
+        B {
+            nested_css_scroller: Some(list),
+            ..css("Inner", [width(200.0), height(100.0)].concat(), vec![])
+        },
+    );
+    let nested = f
+        .artboard
+        .with_artboard(|artboard| artboard.find_handle::<NestedArtboard>("Nested"))
+        .expect("the nested artboard");
+    for &(key, value) in host {
+        assert!(CoreRegistry::set_double_handle(&nested, key.into(), value));
+    }
+    f.elastic(&["List"]);
+    Scene::make_elastic(&f.nested_scroll());
+    let machine = f.machine();
+    f.nested_machine()
+        .with_instance_mut(|machine| machine.set_pointer_scroll_clock(true));
+    f.nested_scroll()
+        .with_downcast_mut::<ScrollConstraint, _>(|scroll| {
+            scroll.set_authored_scroll_offset_x(inner.0);
+            scroll.set_authored_scroll_offset_y(inner.1);
+        });
+    f.advance(1);
+    (f, machine)
+}
+
 /// The inner scroll in a used component (a nested artboard): at its end it
 /// leaves the drag to the host's scroll around the component, and with
 /// room it keeps the drag, across the artboards. Oracle for who moves
@@ -12679,33 +12736,78 @@ fn css_drag_that_no_scroll_can_use_cancels_the_click_under_it() {
 /// room.
 #[test]
 fn css_inner_scroll_box_in_a_used_component_leaves_the_drag_at_its_end() {
-    use crate::source::constraints::scrolling::scroll_constraint::ScrollConstraint;
-    let used = |inner_y: f32| {
-        let f = css_scroll_around(B {
-            nested_css_scroller: Some(400.0),
-            ..css("Inner", [width(200.0), height(100.0)].concat(), vec![])
-        });
-        f.elastic(&["List"]);
-        Scene::make_elastic(&f.nested_scroll());
-        let machine = f.machine();
-        f.nested_machine()
-            .with_instance_mut(|machine| machine.set_pointer_scroll_clock(true));
-        f.nested_scroll()
-            .with_downcast_mut::<ScrollConstraint, _>(|scroll| {
-                scroll.set_authored_scroll_offset_y(inner_y)
-            });
-        f.advance(1);
-        (f, machine)
-    };
     let offsets = |f: &Scene| (f.nested_scroll_offset().1, f.scroll_offset("List").1);
-    let (f, machine) = used(-300.0);
+    let (f, machine) = used_scroll(10.0, (200.0, 400.0), (0.0, -300.0), &[]);
     let (_, seen) = finger(&machine, (100.0, 380.0), -300.0, || offsets(&f));
     assert!(seen.iter().all(|&(inner, _)| inner == -300.0), "{seen:?}");
     assert_eq!(seen.last(), Some(&(-300.0, -300.0)), "at its end");
-    let (f, machine) = used(0.0);
+    let (f, machine) = used_scroll(10.0, (200.0, 400.0), (0.0, 0.0), &[]);
     let (_, seen) = finger(&machine, (100.0, 380.0), -300.0, || offsets(&f));
     assert!(seen.iter().all(|&(_, outer)| outer == 0.0), "{seen:?}");
     assert_eq!(seen.last(), Some(&(-300.0, 0.0)), "with room");
+}
+
+/// The scroll around a used component is asked with the drag as it sees
+/// it. The component is drawn at twice its size, so a finger moving 10
+/// host points a frame moves 5 of its own: on the third frame the inner
+/// scroll, at its end, has crossed its 10 point threshold at 15, and the
+/// host's scroll, here with a 20 point threshold, its own at 30. The inner
+/// one leaves the drag to it, and the host's scroll moves by the whole
+/// drag, 300, while the inner one never leaves its end. Asked with the
+/// inner's 15, the host's scroll would not have started, and the inner one
+/// would have kept the drag and stretched. Oracle for who moves: as at its
+/// end in the same artboard, Chrome 156 outer 285 to 300 and inner 0;
+/// UIKit on iOS 27.0 outer 290.
+#[test]
+fn css_drag_is_asked_of_the_scroll_around_a_scaled_used_component_in_its_space() {
+    use crate::source::generated::transform_component_base::TransformComponentBase;
+    let (f, machine) = used_scroll(
+        20.0,
+        (200.0, 400.0),
+        (0.0, -300.0),
+        &[
+            (TransformComponentBase::SCALE_X_PROPERTY_KEY, 2.0),
+            (TransformComponentBase::SCALE_Y_PROPERTY_KEY, 2.0),
+        ],
+    );
+    let offsets = || (f.nested_scroll_offset().1, f.scroll_offset("List").1);
+    let (_, seen) = finger(&machine, (100.0, 380.0), -300.0, offsets);
+    assert!(seen.iter().all(|&(inner, _)| inner == -300.0), "{seen:?}");
+    assert_eq!(seen[2], (-300.0, -30.0), "both cross on the third frame");
+    assert_eq!(seen.last(), Some(&(-300.0, -300.0)), "at the lift");
+}
+
+/// A sideways inner scroll in a used component turned a quarter turn reads
+/// as vertical on screen: a finger moving up drags it along its own axis,
+/// toward its end, and the host's vertical scroll along its. At its end
+/// the inner one leaves the drag to the host's scroll, which moves by the
+/// whole drag, 300, while the inner one never leaves its end. Asked with
+/// the inner's own sideways drag, the host's scroll would see no vertical
+/// movement, and the inner one would have kept the drag and stretched.
+/// Oracle for who moves: as at its end in the same artboard, Chrome 156
+/// outer 285 to 300 and inner 0; UIKit on iOS 27.0 outer 290.
+#[test]
+fn css_drag_is_asked_of_the_scroll_around_a_turned_used_component_in_its_space() {
+    use crate::source::generated::transform_component_base::TransformComponentBase;
+    // Turned about its origin and moved right by its height, the
+    // component's 200 by 100 viewport covers x 0 to 100 and y 290 to 490
+    // of the page: (50, 380) is (90, 50) in it.
+    let (f, machine) = used_scroll(
+        10.0,
+        (400.0, 100.0),
+        (-200.0, 0.0),
+        &[
+            (
+                TransformComponentBase::ROTATION_PROPERTY_KEY,
+                std::f32::consts::FRAC_PI_2,
+            ),
+            (NodeBase::X_PROPERTY_KEY, 100.0),
+        ],
+    );
+    let offsets = || (f.nested_scroll_offset().0, f.scroll_offset("List").1);
+    let (_, seen) = finger(&machine, (50.0, 380.0), -300.0, offsets);
+    assert!(seen.iter().all(|&(inner, _)| inner == -200.0), "{seen:?}");
+    assert_eq!(seen.last(), Some(&(-200.0, -300.0)), "at the lift");
 }
 
 /// A Rive-made file (no CSS record) keeps upstream's drag, unchanged by the

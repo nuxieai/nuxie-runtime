@@ -923,7 +923,7 @@ impl Carry {
 
     /// The placement of "unit" on the row mounted by `key`.
     fn unit(&self, key: &str) -> CoreHandle {
-        self.host(key, self.ids.unit_host)
+        self.host(key, self.ids.unit_host[at(key)])
     }
 
     /// The instance the placement of "unit" on row `key` holds, if any.
@@ -945,7 +945,7 @@ impl Carry {
                 },
                 RuntimeGeometryHitPathSegment {
                     artboard_global_id: row,
-                    local_id: self.ids.unit_host,
+                    local_id: self.ids.unit_host[at(key)],
                 },
             ],
             vec![RuntimeListRowKey {
@@ -998,6 +998,20 @@ impl Carry {
     }
 }
 
+/// Every shape `Carry` is built in: a use, a box, a box on A and a use on B,
+/// and a box whose use is keyed too.
+const KINDS: [DriverCarry; 4] = [
+    DriverCarry::Use,
+    DriverCarry::Boxed,
+    DriverCarry::Mixed,
+    DriverCarry::InnerKeyed,
+];
+
+/// The Screen row `key` is mounted from in a `Carry`: "a" from A, "b" from B.
+fn at(key: &str) -> usize {
+    usize::from(key != "a")
+}
+
 /// `local`'s object inside `instance`, a component instance.
 fn inside(instance: &CoreHandle, local: usize) -> CoreHandle {
     instance
@@ -1022,7 +1036,8 @@ fn root_size(instance: &CoreHandle) -> (f32, f32) {
 
 /// 4.5: one instance of a use flies between two rows of a driver page, in
 /// the shape the Nux compiler writes a use (a keyed placement with its own
-/// record and no instance size) and in a box holding one. It keeps what it
+/// record and no instance size), in a box holding one, from a box into a
+/// use, and in a box whose use is keyed too. It keeps what it
 /// holds (its typed text, its timeline's time), the placement it left is
 /// empty for the step and one occurrence draws, its root flies at the blend
 /// of its two sizes, and at landing it is the arriving placement's while
@@ -1030,7 +1045,7 @@ fn root_size(instance: &CoreHandle) -> (f32, f32) {
 /// badges, which do not transfer, fly as two copies and keep their own.
 #[test]
 fn one_instance_of_a_use_flies_between_rows() {
-    for kind in [DriverCarry::Use, DriverCarry::Boxed] {
+    for kind in KINDS {
         let mut c = Carry::new(kind);
         let typed = c.object("a", CARRY_EDIT);
         assert_eq!(
@@ -1039,8 +1054,8 @@ fn one_instance_of_a_use_flies_between_rows() {
         );
         let (carried, own_b) = (c.held("a").unwrap(), c.held("b").unwrap());
         let badges = (
-            holds(&c.host("a", c.ids.badge_host)),
-            holds(&c.host("b", c.ids.badge_host)),
+            holds(&c.host("a", c.ids.badge_host[0])),
+            holds(&c.host("b", c.ids.badge_host[1])),
         );
         let walked = val(&inside(&carried, CARRY_KEYED), i32::from(X));
         assert!(walked > 0.0, "{kind:?}: the walk has played");
@@ -1085,8 +1100,8 @@ fn one_instance_of_a_use_flies_between_rows() {
         assert_eq!(root_size(&fresh), (60.0, 40.0), "{kind:?}");
         assert_eq!(
             (
-                holds(&c.host("a", c.ids.badge_host)),
-                holds(&c.host("b", c.ids.badge_host)),
+                holds(&c.host("a", c.ids.badge_host[0])),
+                holds(&c.host("b", c.ids.badge_host[1])),
             ),
             badges,
             "{kind:?}: the badges keep their own"
@@ -1118,7 +1133,14 @@ fn one_instance_of_a_use_flies_between_rows() {
 /// write after landing applies at once.
 #[test]
 fn a_driver_write_into_a_carried_instance_eases_over_the_flight() {
-    let mut c = Carry::new(DriverCarry::Use);
+    for kind in KINDS {
+        a_driver_write_into_a_carried_instance_eases_over_the_flight_in(kind);
+    }
+}
+
+fn a_driver_write_into_a_carried_instance_eases_over_the_flight_in(kind: DriverCarry) {
+    eprintln!("{kind:?}");
+    let mut c = Carry::new(kind);
     let carried = c.held("a").unwrap();
     let (width, color, text) = (
         c.object("b", CARRY_RECT),
@@ -1192,7 +1214,14 @@ fn a_driver_write_into_a_carried_instance_eases_over_the_flight() {
 /// reaches the placement's fresh instance.
 #[test]
 fn a_write_through_the_placement_a_carry_left_is_refused() {
-    let mut c = Carry::new(DriverCarry::Use);
+    for kind in KINDS {
+        a_write_through_the_placement_a_carry_left_is_refused_in(kind);
+    }
+}
+
+fn a_write_through_the_placement_a_carry_left_is_refused_in(kind: DriverCarry) {
+    eprintln!("{kind:?}");
+    let mut c = Carry::new(kind);
     let carried = c.held("a").unwrap();
     c.scene.begin("a", "b", "t1").expect("the step begins");
     let (width, color, text) = (
@@ -1231,8 +1260,12 @@ fn a_write_through_the_placement_a_carry_left_is_refused() {
 /// is not hurt.
 #[test]
 fn a_cancel_half_way_puts_the_instance_where_the_rows_left_allow() {
-    for (gone, kept) in [("b", "a"), ("a", "b")] {
-        let mut c = Carry::new(DriverCarry::Use);
+    for (kind, (gone, kept)) in KINDS
+        .into_iter()
+        .flat_map(|kind| [(kind, ("b", "a")), (kind, ("a", "b"))])
+    {
+        eprintln!("{kind:?} removing {gone}");
+        let mut c = Carry::new(kind);
         let typed = c.object("a", CARRY_EDIT);
         assert_eq!(
             c.written(0.0, move |scene| scene.set_text(&typed, TEXT, "typed")),
@@ -1284,7 +1317,14 @@ fn a_cancel_half_way_puts_the_instance_where_the_rows_left_allow() {
 /// held, and the row it left a fresh one.
 #[test]
 fn a_step_that_lands_at_once_still_carries() {
-    let mut c = Carry::new(DriverCarry::Use);
+    for kind in KINDS {
+        a_step_that_lands_at_once_still_carries_in(kind);
+    }
+}
+
+fn a_step_that_lands_at_once_still_carries_in(kind: DriverCarry) {
+    eprintln!("{kind:?}");
+    let mut c = Carry::new(kind);
     let typed = c.object("a", CARRY_EDIT);
     assert_eq!(
         c.written(0.5, move |scene| scene.set_text(&typed, TEXT, "typed")),
@@ -1320,10 +1360,17 @@ fn a_step_that_lands_at_once_still_carries() {
 /// that only ever flies as two copies is not one, and is replaced.
 #[test]
 fn replace_instance_refuses_a_carry_host_on_a_driver_row() {
-    let mut c = Carry::new(DriverCarry::Use);
+    for kind in KINDS {
+        replace_instance_refuses_a_carry_host_on_a_driver_row_in(kind);
+    }
+}
+
+fn replace_instance_refuses_a_carry_host_on_a_driver_row_in(kind: DriverCarry) {
+    eprintln!("{kind:?}");
+    let mut c = Carry::new(kind);
     let (unit, badge) = (
-        c.use_object("a", c.ids.unit_host),
-        c.use_object("a", c.ids.badge_host),
+        c.use_object("a", c.ids.unit_host[0]),
+        c.use_object("a", c.ids.badge_host[0]),
     );
     let carried = c.held("a").unwrap();
     let (u, b) = (unit.clone(), badge.clone());
@@ -1336,7 +1383,7 @@ fn replace_instance_refuses_a_carry_host_on_a_driver_row() {
     );
     assert_eq!(c.held("a"), Some(carried));
     c.scene.begin("a", "b", "t1").expect("the step begins");
-    let arriving = c.use_object("b", c.ids.unit_host);
+    let arriving = c.use_object("b", c.ids.unit_host[1]);
     let u = unit.clone();
     assert_eq!(
         c.written(0.0, move |scene| [
@@ -1350,4 +1397,50 @@ fn replace_instance_refuses_a_carry_host_on_a_driver_row() {
     );
     c.scene.end("a", "b", "t1").expect("the step lands");
     assert!(!c.scene.poisoned());
+}
+
+/// 4.5: a step carries back half way from a use into a box, as t1 carries
+/// forward from a box into a use (`DriverCarry::Mixed`), and in each shape:
+/// the instance is the box's placement's in flight, flies at the blend of its
+/// two sizes, keeps what it holds, and lands there, the use getting a fresh
+/// instance of its own. The step is not cancelled when its ends are read
+/// again after the carry.
+#[test]
+fn a_step_back_half_way_carries_into_the_other_shape() {
+    for kind in KINDS {
+        eprintln!("{kind:?}");
+        let mut c = Carry::new(kind);
+        c.scene.begin("a", "b", "t1").expect("t1 begins");
+        c.scene.step(0.0);
+        assert_eq!(c.scene.lifted().len(), 3, "{kind:?}: t1 still flies");
+        c.scene.end("a", "b", "t1").expect("t1 lands");
+        let carried = c.held("b").unwrap();
+        let typed = c.object("b", CARRY_EDIT);
+        assert_eq!(
+            c.written(0.0, move |scene| scene.set_text(&typed, TEXT, "typed")),
+            Ok(true)
+        );
+        c.scene.write(|scene| {
+            assert_eq!(scene.move_row(&rows_list(), b"a", 1), Ok(true));
+        });
+        c.scene.step(0.0);
+        c.scene.begin("b", "a", "back").expect("back begins");
+        assert_eq!(c.held("a"), Some(carried.clone()), "{kind:?}: carried");
+        assert_eq!(c.held("b"), None, "{kind:?}: the use left is empty");
+        set(&c.record("a", 12), PROGRESS, 0.5);
+        c.scene.step(0.0);
+        assert_eq!(c.scene.lifted().len(), 1, "{kind:?}: back still flies");
+        let (w, h) = root_size(&carried);
+        close(w, 80.0);
+        close(h, 60.0);
+        c.scene.end("b", "a", "back").expect("back lands");
+        assert_eq!(c.held("a"), Some(carried.clone()), "{kind:?}: landed");
+        assert_eq!(root_size(&carried), (60.0, 40.0), "{kind:?}");
+        assert_eq!(text_of(&carried), "typed");
+        let fresh = c.held("b").expect("the use left is refilled");
+        assert_ne!(fresh, carried);
+        assert_eq!(text_of(&fresh), "");
+        assert_eq!(root_size(&fresh), (100.0, 80.0), "{kind:?}");
+        assert!(!c.scene.poisoned());
+    }
 }

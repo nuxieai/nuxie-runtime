@@ -2107,6 +2107,13 @@ pub enum DriverCarry {
     /// the flight key, the use's own record the same size and no flight key:
     /// the shape the older compiler publishes for a component.
     Boxed,
+    /// `Boxed` on A and `Use` on B: t1 carries from a box into a use, back
+    /// from a use into a box.
+    Mixed,
+    /// `Boxed`, with each use's own record also keyed, 21 on A and 22 on B
+    /// for "unit" and 23 and 24 for "badge", keys no step names: the box's
+    /// key is still the one a step carries through.
+    InnerKeyed,
 }
 
 /// Where `driver_carry_fixture`'s objects are, for a driver naming them.
@@ -2118,10 +2125,10 @@ pub struct DriverCarryIds {
     pub a: u32,
     pub b: u32,
     pub unit: u32,
-    /// The local ids, on A and B alike, of the use "unit" that t1 and back
+    /// The local ids, on A and on B, of the use "unit" that t1 and back
     /// carry, and of the use "badge" that t1 flies as two copies.
-    pub unit_host: usize,
-    pub badge_host: usize,
+    pub unit_host: [usize; 2],
+    pub badge_host: [usize; 2],
 }
 
 /// The local ids inside the component of `driver_carry_fixture`: its node
@@ -2258,7 +2265,7 @@ fn driver_carry(kind: DriverCarry) -> (Vec<u8>, DriverCarryIds) {
         );
     };
     let mut screens = [0; 2];
-    let (mut unit_host, mut badge_host) = (0, 0);
+    let (mut unit_host, mut badge_host) = ([0; 2], [0; 2]);
     for (at, screen) in ["A", "B"].into_iter().enumerate() {
         screens[at] = b.put(
             "Artboard",
@@ -2286,14 +2293,19 @@ fn driver_carry(kind: DriverCarry) -> (Vec<u8>, DriverCarryIds) {
             (100.0, 80.0)
         };
         let (unit_key, badge_key) = if screen == "A" { (1, 3) } else { (2, 4) };
+        let boxed = match kind {
+            DriverCarry::Use => false,
+            DriverCarry::Boxed | DriverCarry::InnerKeyed => true,
+            DriverCarry::Mixed => screen == "A",
+        };
         let mut id = 3;
         for (name, size, key) in [
             ("unit", unit_size, unit_key),
             ("badge", (30.0, 20.0), badge_key),
         ] {
-            let parent = match kind {
-                DriverCarry::Use => 0,
-                DriverCarry::Boxed => {
+            let parent = match boxed {
+                false => 0,
+                true => {
                     b.put(
                         "LayoutComponent",
                         &[
@@ -2320,11 +2332,15 @@ fn driver_carry(kind: DriverCarry) -> (Vec<u8>, DriverCarryIds) {
                 }
             };
             if name == "unit" {
-                unit_host = id as usize;
+                unit_host[at] = id as usize;
             } else {
-                badge_host = id as usize;
+                badge_host[at] = id as usize;
             }
-            let own_key = if kind == DriverCarry::Use { key } else { 0 };
+            let own_key = match (boxed, kind) {
+                (false, _) => key,
+                (true, DriverCarry::InnerKeyed) => key + 20,
+                (true, _) => 0,
+            };
             uses(b, parent, id, name, size, own_key);
             id += 3;
         }

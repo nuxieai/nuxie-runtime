@@ -2487,7 +2487,7 @@ mod tests {
             row_keys: std::ptr::null(),
             row_key_count: 0,
         };
-        let row = |name: &'static [u8], board: u32| {
+        let row = |name: &'static [u8], board: u32, host: usize| {
             (
                 [
                     NuxScenePathSegment {
@@ -2496,7 +2496,7 @@ mod tests {
                     },
                     NuxScenePathSegment {
                         artboard_global_id: board,
-                        local_id: ids.unit_host,
+                        local_id: host,
                     },
                 ],
                 [NuxSceneRowKey {
@@ -2506,8 +2506,8 @@ mod tests {
                 }],
             )
         };
-        let (a_path, a_rows) = row(b"a", ids.a);
-        let (b_path, b_rows) = row(b"b", ids.b);
+        let (a_path, a_rows) = row(b"a", ids.a, ids.unit_host[0]);
+        let (b_path, b_rows) = row(b"b", ids.b, ids.unit_host[1]);
         let inside =
             |path: &[NuxScenePathSegment], rows: &[NuxSceneRowKey], local| NuxSceneObject {
                 struct_size: sized::<NuxSceneObject>(),
@@ -2522,7 +2522,7 @@ mod tests {
             inside(&b_path, &b_rows, CARRY_COLOR),
             inside(&b_path, &b_rows, CARRY_EDIT),
         );
-        let a_unit = inside(&a_path[..1], &a_rows, ids.unit_host);
+        let a_unit = inside(&a_path[..1], &a_rows, ids.unit_host[0]);
         let answers = &mut carrying.answers;
         let mut answer = |what, call: &dyn Fn(*mut bool) -> NuxStatus| {
             let mut changed = false;

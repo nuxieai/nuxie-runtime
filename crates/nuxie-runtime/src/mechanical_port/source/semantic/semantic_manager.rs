@@ -67,13 +67,18 @@ impl RuntimeSemanticManagerHandle {
 
 /// Nuxie: where the objects a semantic node can be placed by (its record,
 /// or the host of its artboard) are written in each CSS-mode artboard, as
-/// their index in its objects. Read once for each artboard a sort of the
+/// their index in its objects, and the row each host's instances are, in
+/// the list's order. Read once for each artboard and host a sort of the
 /// tree reaches, and dropped with that sort.
 #[derive(Default)]
-struct WrittenPlaces(HashMap<CoreHandle, Option<HashMap<CoreHandle, usize>>>);
+struct WrittenPlaces {
+    objects: HashMap<CoreHandle, Option<HashMap<CoreHandle, usize>>>,
+    rows: HashMap<CoreHandle, HashMap<CoreHandle, usize>>,
+}
 
 impl WrittenPlaces {
-    fn places(&mut self, artboard: &CoreHandle) -> Option<&HashMap<CoreHandle, usize>> {
+    /// Read where `artboard`'s objects are written, once.
+    fn read_objects(&mut self, artboard: &CoreHandle) {
         use crate::mechanical_port::source::{
             artboard::Artboard,
             generated::{
@@ -82,29 +87,41 @@ impl WrittenPlaces {
                 semantic::semantic_data_base::SemanticDataBase,
             },
         };
-        self.0
-            .entry(artboard.clone())
-            .or_insert_with(|| {
-                artboard.with_downcast::<Artboard, _>(|artboard| {
-                    artboard
-                        .objects()
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(index, object)| {
-                            let object = object.as_ref()?;
-                            [
-                                SemanticDataBase::TYPE_KEY,
-                                NestedArtboardBase::TYPE_KEY,
-                                ArtboardComponentListBase::TYPE_KEY,
-                            ]
-                            .into_iter()
-                            .any(|key| object.is_type_of(key))
-                            .then(|| (object.clone(), index))
-                        })
-                        .collect()
-                })
+        self.objects.entry(artboard.clone()).or_insert_with(|| {
+            artboard.with_downcast::<Artboard, _>(|artboard| {
+                artboard
+                    .objects()
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, object)| {
+                        let object = object.as_ref()?;
+                        [
+                            SemanticDataBase::TYPE_KEY,
+                            NestedArtboardBase::TYPE_KEY,
+                            ArtboardComponentListBase::TYPE_KEY,
+                        ]
+                        .into_iter()
+                        .any(|key| object.is_type_of(key))
+                        .then(|| (object.clone(), index))
+                    })
+                    .collect()
             })
-            .as_ref()
+        });
+    }
+
+    /// Read which row each of `host`'s instances is, once: none for a host
+    /// that is not a list.
+    fn read_rows(&mut self, host: &CoreHandle) {
+        use crate::mechanical_port::source::artboard_component_list::ArtboardComponentList;
+        self.rows.entry(host.clone()).or_insert_with(|| {
+            host.with_downcast::<ArtboardComponentList, _>(|list| {
+                list.row_artboards()
+                    .enumerate()
+                    .filter_map(|(row, artboard)| Some((artboard?, row)))
+                    .collect()
+            })
+            .unwrap_or_default()
+        });
     }
 }
 
@@ -554,13 +571,23 @@ impl SemanticManager {
         artboard: &CoreHandle,
         written: &mut WrittenPlaces,
     ) {
-        use crate::mechanical_port::source::artboard_component_list::ArtboardComponentList;
         if nodes.len() < 2 {
             return;
         }
-        let Some(places) = written.places(artboard) else {
+        written.read_objects(artboard);
+        for node in nodes.iter() {
+            let node = node.borrow();
+            if !node.is_boundary_node {
+                continue;
+            }
+            if let Some(host) = Self::boundary_host(&node) {
+                written.read_rows(&host);
+            }
+        }
+        let Some(places) = written.objects.get(artboard).and_then(Option::as_ref) else {
             return;
         };
+        let rows = &written.rows;
         let place = |node: &SemanticNodeRef| -> Option<(usize, usize)> {
             let node = node.borrow();
             if !node.is_boundary_node {
@@ -571,9 +598,10 @@ impl SemanticManager {
             let host = Self::boundary_host(&node)?;
             let index = *places.get(&host)?;
             let shown = node.boundary_artboard.as_ref()?;
-            let row = host
-                .with_downcast::<ArtboardComponentList, _>(|list| list.row_of_artboard(shown))
-                .flatten()
+            let row = rows
+                .get(&host)
+                .and_then(|rows| rows.get(shown))
+                .copied()
                 .unwrap_or(0);
             Some((index, row))
         };

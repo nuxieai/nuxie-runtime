@@ -573,3 +573,120 @@ fn view_sizes_and_older_callers() {
         NuxStatus::NullArgument
     );
 }
+
+/// The pointers a step's result lists as taken by a scroll, read through
+/// the C edge, and its result's info as a caller whose struct ends before
+/// `taken_pointer_count` reads it.
+fn taken_in_step(page: &Page, pointers: &[NuxPlayerPointerEvent]) -> (Vec<i32>, NuxPlayerStepInfo) {
+    let step = NuxPlayerStep {
+        pointers: pointers.as_ptr(),
+        pointer_count: pointers.len(),
+        elapsed_seconds: 1.0 / 60.0,
+        ..NuxPlayerStep::default()
+    };
+    let mut result = ptr::null_mut();
+    unsafe {
+        assert_eq!(
+            nux_player_step(page.player, &step, &mut result),
+            NuxStatus::Ok
+        );
+        let mut info = NuxPlayerStepInfo::default();
+        assert_eq!(
+            nux_player_step_result_info(result, &mut info),
+            NuxStatus::Ok
+        );
+        let taken = (0..info.taken_pointer_count)
+            .map(|index| {
+                let mut pointer_id = -1;
+                assert_eq!(
+                    nux_player_step_result_taken_pointer(result, index, &mut pointer_id),
+                    NuxStatus::Ok
+                );
+                pointer_id
+            })
+            .collect::<Vec<_>>();
+        let mut past_end = -1;
+        assert_eq!(
+            nux_player_step_result_taken_pointer(result, info.taken_pointer_count, &mut past_end),
+            NuxStatus::NotFound
+        );
+        assert_eq!(past_end, -1);
+        assert_eq!(
+            nux_player_step_result_taken_pointer(result, 0, ptr::null_mut()),
+            NuxStatus::NullArgument
+        );
+        let mut older = NuxPlayerStepInfo {
+            struct_size: std::mem::offset_of!(NuxPlayerStepInfo, taken_pointer_count) as u32,
+            taken_pointer_count: 77,
+            ..NuxPlayerStepInfo::default()
+        };
+        assert_eq!(
+            nux_player_step_result_info(result, &mut older),
+            NuxStatus::Ok
+        );
+        let mut scheduling = NuxPlayerSchedulingInfo {
+            struct_size: std::mem::size_of::<NuxPlayerSchedulingInfo>() as u32,
+            ..Default::default()
+        };
+        assert_eq!(
+            nux_player_step_result_scheduling(result, &mut scheduling),
+            NuxStatus::Ok
+        );
+        assert_eq!(
+            nux_player_acknowledge_presented(page.player, scheduling.render_revision),
+            NuxStatus::Ok
+        );
+        assert_eq!(nux_player_step_result_free(result), NuxStatus::Ok);
+        (taken, older)
+    }
+}
+
+/// A drag in a list row's CSS scroll, through the player: the row's
+/// machine takes the press, and the page's step result lists its pointer
+/// once, in the step of the move past the row's 10 point threshold (20
+/// points, the second 10 point move), and in no other. A caller whose
+/// `NuxPlayerStepInfo` ends before `taken_pointer_count` gets the other
+/// counts and nothing written past its size.
+#[test]
+fn a_rows_scroll_lists_the_press_it_takes_in_the_step_result() {
+    let page = Page::new(Cards::DescribedLine, 2);
+    let [left, top, right, bottom] = page.scroller_box(0);
+    let (x, y) = ((left + right) / 2.0, (top + bottom) / 2.0);
+    let pointer = |kind, dy: f32, step: usize| NuxPlayerPointerEvent {
+        kind,
+        x,
+        y: y + dy,
+        pointer_id: 7,
+        timestamp_seconds: step as f32 / 60.0,
+    };
+    let mut steps = vec![taken_in_step(
+        &page,
+        &[pointer(NUX_PLAYER_POINTER_KIND_DOWN, 0.0, 0)],
+    )];
+    for step in 1..=3 {
+        steps.push(taken_in_step(
+            &page,
+            &[pointer(
+                NUX_PLAYER_POINTER_KIND_MOVE,
+                -10.0 * step as f32,
+                step,
+            )],
+        ));
+    }
+    steps.push(taken_in_step(
+        &page,
+        &[pointer(NUX_PLAYER_POINTER_KIND_UP, -30.0, 4)],
+    ));
+    steps.push(taken_in_step(&page, &[]));
+    let taken: Vec<_> = steps.iter().map(|(taken, _)| taken.clone()).collect();
+    assert_eq!(
+        taken,
+        [vec![], vec![], vec![7], vec![], vec![], vec![]],
+        "press, 10, 20, 30, release, no input"
+    );
+    assert!(page.scroll_offset(0) < 0.0, "the row scrolled");
+    for (_, older) in &steps[..5] {
+        assert_eq!(older.pointer_result_count, 1);
+        assert_eq!(older.taken_pointer_count, 77, "past the caller's size");
+    }
+}

@@ -1379,6 +1379,13 @@ pub struct NuxPlayerStepInfo {
     pub view_model_change_count: usize,
     pub focus_input_result_count: usize,
     pub rule_report_count: usize,
+    /// How many pointers a CSS scroll took in this step, read with
+    /// `nux_player_step_result_taken_pointer`. Each such press is no longer
+    /// a tap: the engine decided it, so a host never copies the scroll's
+    /// threshold. A pointer is listed once, in the step whose move started
+    /// the scroll. Content made in Rive lists none. A caller whose
+    /// `struct_size` ends before this field does not receive it.
+    pub taken_pointer_count: usize,
 }
 
 pub const NUX_PLAYER_STEP_INFO_V3_MIN_SIZE: usize =
@@ -1396,6 +1403,7 @@ impl Default for NuxPlayerStepInfo {
             view_model_change_count: 0,
             focus_input_result_count: 0,
             rule_report_count: 0,
+            taken_pointer_count: 0,
         }
     }
 }
@@ -1711,6 +1719,7 @@ pub struct NuxPlayerStepResult {
     keep_going: bool,
     scheduling: NuxPlayerSchedulingInfo,
     pointer_results: Vec<NuxPlayerPointerHit>,
+    taken_pointers: Vec<i32>,
     focus_input_results: Vec<u32>,
     state_changes: Vec<OwnedPlayerStateChange>,
     events: Vec<OwnedPlayerEvent>,
@@ -3421,6 +3430,7 @@ fn player_step_failure(status: NuxStatus, message: impl AsRef<[u8]>) -> NuxPlaye
         keep_going: false,
         scheduling: NuxPlayerSchedulingInfo::default(),
         pointer_results: Vec::new(),
+        taken_pointers: Vec::new(),
         focus_input_results: Vec::new(),
         state_changes: Vec::new(),
         events: Vec::new(),
@@ -3791,6 +3801,7 @@ fn checked_owned_bytes(total: &mut usize, count: usize) -> Option<()> {
 
 fn player_step_owned_result_bytes(
     pointer_results: &[NuxPlayerPointerHit],
+    taken_pointers: &[i32],
     focus_input_results: &[u32],
     state_changes: &[OwnedPlayerStateChange],
     events: &[OwnedPlayerEvent],
@@ -3800,6 +3811,7 @@ fn player_step_owned_result_bytes(
 ) -> Option<usize> {
     let mut total = std::mem::size_of::<NuxPlayerStepResult>();
     checked_owned_items::<NuxPlayerPointerHit>(&mut total, pointer_results.len())?;
+    checked_owned_items::<i32>(&mut total, taken_pointers.len())?;
     checked_owned_items::<u32>(&mut total, focus_input_results.len())?;
     checked_owned_items::<OwnedPlayerStateChange>(&mut total, state_changes.len())?;
     checked_owned_items::<OwnedPlayerEvent>(&mut total, events.len())?;
@@ -4127,6 +4139,7 @@ fn player_operation_body(
         .into_iter()
         .map(pointer_hit)
         .collect::<Vec<_>>();
+    let taken_pointers = output.taken_pointers;
     let focus_input_results = output.focus;
     let state_changes = output
         .states
@@ -4166,6 +4179,7 @@ fn player_operation_body(
     };
     let Some(owned_result_bytes) = player_step_owned_result_bytes(
         &pointer_results,
+        &taken_pointers,
         &focus_input_results,
         &state_changes,
         &events,
@@ -4218,6 +4232,7 @@ fn player_operation_body(
                 ..NuxPlayerSchedulingInfo::default()
             },
             pointer_results,
+            taken_pointers,
             focus_input_results,
             state_changes,
             events,
@@ -4354,6 +4369,7 @@ pub unsafe extern "C" fn nux_player_step_result_info(
             view_model_change_count: result.view_model_changes.len(),
             focus_input_result_count: result.focus_input_results.len(),
             rule_report_count: result.rule_reports.len(),
+            taken_pointer_count: result.taken_pointers.len(),
         };
         unsafe { write_caller_struct(out_info, &value, NUX_PLAYER_STEP_INFO_V3_MIN_SIZE) }
             .map_or_else(|status| status, |()| NuxStatus::Ok)
@@ -4546,6 +4562,30 @@ pub unsafe extern "C" fn nux_player_step_result_pointer(
             return NuxStatus::NotFound;
         };
         unsafe { *out_hit = hit as u32 };
+        NuxStatus::Ok
+    })
+}
+
+/// Read the id of the `index`th pointer a CSS scroll took in this step
+/// (see `NuxPlayerStepInfo::taken_pointer_count`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nux_player_step_result_taken_pointer(
+    result: *const NuxPlayerStepResult,
+    index: usize,
+    out_pointer_id: *mut i32,
+) -> NuxStatus {
+    ffi_guard(NuxStatus::RuntimeError, || {
+        if out_pointer_id.is_null() {
+            return NuxStatus::NullArgument;
+        }
+        let _result_call = enter_status_handle!(result, HandleKind::PlayerStepResult);
+        let Some(result) = (unsafe { result.as_ref() }) else {
+            return NuxStatus::NullArgument;
+        };
+        let Some(pointer_id) = result.taken_pointers.get(index).copied() else {
+            return NuxStatus::NotFound;
+        };
+        unsafe { *out_pointer_id = pointer_id };
         NuxStatus::Ok
     })
 }
@@ -5547,17 +5587,17 @@ mod firewall_tests {
             )
         };
         let empty = make_changes(0);
-        let fixed = player_step_owned_result_bytes(&[], &[], &[], &[], &[], &[], &empty)
+        let fixed = player_step_owned_result_bytes(&[], &[], &[], &[], &[], &[], &[], &empty)
             .expect("fixed result size");
         assert!(fixed < MAX_PLAYER_STEP_RESULT_BYTES);
         let exact = make_changes(MAX_PLAYER_STEP_RESULT_BYTES - fixed);
         assert_eq!(
-            player_step_owned_result_bytes(&[], &[], &[], &[], &[], &[], &exact),
+            player_step_owned_result_bytes(&[], &[], &[], &[], &[], &[], &[], &exact),
             Some(MAX_PLAYER_STEP_RESULT_BYTES)
         );
         let one_over = make_changes(MAX_PLAYER_STEP_RESULT_BYTES - fixed + 1);
         assert_eq!(
-            player_step_owned_result_bytes(&[], &[], &[], &[], &[], &[], &one_over),
+            player_step_owned_result_bytes(&[], &[], &[], &[], &[], &[], &[], &one_over),
             Some(MAX_PLAYER_STEP_RESULT_BYTES + 1)
         );
     }

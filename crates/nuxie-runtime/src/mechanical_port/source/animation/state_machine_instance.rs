@@ -1961,6 +1961,9 @@ pub trait HitComponent {
     fn holds_drag(&self, _pointer_id: i32) -> bool {
         false
     }
+    /// Moves the pointers a CSS scroll inside this hit (a nested state
+    /// machine's) took into `taken`: the one way they reach the root.
+    fn take_scroll_taken(&self, _taken: &mut Vec<i32>) {}
     /// A host drag handler took `pointer_id`'s drag: the drag handlers
     /// inside this hit (a nested state machine's) let it go (4.5).
     fn yield_drag(&self, _pointer_id: i32, _position: Vec2D, _timestamp: f32) {}
@@ -2711,6 +2714,15 @@ impl HitComponent for HitNestedArtboard {
             .filter_map(nested_state_machine)
             .any(|machine| machine.with_instance(|machine| machine.holds_css_drag(pointer_id)))
     }
+    fn take_scroll_taken(&self, taken: &mut Vec<i32>) {
+        for machine in nested_animations(&self.component)
+            .iter()
+            .filter(|animation| animation.is_type_of(crate::mechanical_port::source::generated::animation::nested_state_machine_base::NestedStateMachineBase::TYPE_KEY))
+            .filter_map(nested_state_machine)
+        {
+            machine.with_instance_mut(|machine| machine.take_scroll_taken_into(taken));
+        }
+    }
     fn listens_to_button_at(&self, position: Vec2D, button: PointerButton) -> bool {
         if nested_refuses_pointers(&self.component) {
             return false;
@@ -3062,6 +3074,14 @@ impl HitComponent for HitComponentList {
             .into_iter()
             .filter_map(|index| component_list_state_machine(&self.component, index))
             .any(|machine| machine.with_instance(|machine| machine.holds_css_drag(pointer_id)))
+    }
+    fn take_scroll_taken(&self, taken: &mut Vec<i32>) {
+        for machine in component_list_indices(&self.component)
+            .into_iter()
+            .filter_map(|index| component_list_state_machine(&self.component, index))
+        {
+            machine.with_instance_mut(|machine| machine.take_scroll_taken_into(taken));
+        }
     }
     fn listens_to_button_at(&self, position: Vec2D, button: PointerButton) -> bool {
         if list_refuses_pointers(&self.component) {
@@ -4240,6 +4260,10 @@ pub struct StateMachineInstance {
     css_hits: bool,
     /// The pointers whose press gesture a handler here took.
     drag_holders: Vec<i32>,
+    /// The pointers a CSS scroll here, or in a machine this one hosts, took
+    /// since the host last read them: each press stopped being a tap
+    /// (docs/CSS_LAYOUT.md, 4.5). Each pointer is held once.
+    scroll_taken: Vec<i32>,
     listener_groups: Vec<RuntimeListenerGroupHandle>,
     host_dispatching: Rc<Cell<bool>>,
     capture_run_by_host: bool,
@@ -4354,6 +4378,7 @@ impl StateMachineInstance {
             css_hover_boxes: Vec::new(),
             css_hits: false,
             drag_holders: Vec::new(),
+            scroll_taken: Vec::new(),
             listener_groups: Vec::new(),
             host_dispatching: Rc::new(Cell::new(false)),
             capture_run_by_host: false,
@@ -5534,6 +5559,27 @@ impl StateMachineInstance {
         }
     }
 
+    /// A CSS scroll here took `pointer_id`'s press as its drag started: the
+    /// press is no longer a tap (docs/CSS_LAYOUT.md, 4.5). The host reads it
+    /// from the root machine with [`Self::take_scroll_taken`].
+    pub(crate) fn record_scroll_taken(&mut self, pointer_id: i32) {
+        if !self.scroll_taken.contains(&pointer_id) {
+            self.scroll_taken.push(pointer_id);
+        }
+    }
+
+    /// The pointers a CSS scroll took since the last read, here or in a
+    /// machine this one hosts, each once, in the order they were taken.
+    /// They are kept until the next new frame's advance, so a host that
+    /// never reads them holds only one frame's.
+    pub fn take_scroll_taken(&mut self) -> Vec<i32> {
+        std::mem::take(&mut self.scroll_taken)
+    }
+
+    fn take_scroll_taken_into(&mut self, taken: &mut Vec<i32>) {
+        taken.append(&mut self.scroll_taken);
+    }
+
     /// Whether a drag handler other than `owner` owns `pointer_id`'s drag in
     /// CSS content (docs/CSS_LAYOUT.md, 4.5).
     pub(crate) fn css_drag_owned_by_other(&self, pointer_id: i32, owner: usize) -> bool {
@@ -5728,6 +5774,13 @@ impl StateMachineInstance {
                         button,
                     );
                     self.in_pointer_miss = missing;
+                    // A press a CSS scroll in the nested machine took is
+                    // reported from the root.
+                    let mut taken = Vec::new();
+                    component.take_scroll_taken(&mut taken);
+                    for pointer_id in taken {
+                        self.record_scroll_taken(pointer_id);
+                    }
                     // A drag a nested machine's handler holds is the host's
                     // CSS drag handlers' to leave alone (4.5).
                     if self.css_hits
@@ -6334,6 +6387,8 @@ impl StateMachineInstance {
     pub fn advance(&mut self, seconds: f32, new_frame: bool) -> bool {
         self.sort_hits_to_draw_order();
         if new_frame {
+            // A frame's taken pointers are read before its advance.
+            self.scroll_taken.clear();
             if let Some(bindables) = self.bindables.get_mut() {
                 if let Some(windows) = &mut bindables.layer_changes {
                     let mut earliest = u64::MAX;
@@ -6598,6 +6653,9 @@ impl StateMachineInstance {
             scroll_latch: _,
             css_drag_owners: _,
             drag_holders: _,
+            // Left as it is: a scroll took these presses before the reset,
+            // and the host has yet to read that.
+            scroll_taken: _,
             disabled_pointer_ids: _,
             hit_components: _,
             // What the machine is, where it lives and what links to it: its

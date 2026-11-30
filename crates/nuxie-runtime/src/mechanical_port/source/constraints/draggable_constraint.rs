@@ -350,6 +350,9 @@ impl DraggableConstraintListenerGroup {
                     // (docs/CSS_LAYOUT.md, 4.5).
                     if in_css {
                         state_machine_instance.claim_css_drag(pointer_id, me, position, time_stamp);
+                        // The host hears that this press is no longer a
+                        // tap, from the engine's own decision.
+                        state_machine_instance.record_scroll_taken(pointer_id);
                     }
                     state_machine_instance.drag_start(
                         position,

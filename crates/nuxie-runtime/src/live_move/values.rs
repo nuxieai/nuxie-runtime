@@ -88,6 +88,142 @@ fn blend_color(from: ColorInt, to: ColorInt, t: f32) -> ColorInt {
     )
 }
 
+/// A number or a color a host driver writes into a carried instance while it
+/// flies (`SceneWriter::set_number`, `set_color`): the value to ease to.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Driven {
+    Number(f32),
+    Color(i32),
+}
+impl Driven {
+    /// What `target` holds now under `key`, of this kind.
+    fn read(&self, target: &CoreHandle, key: u16) -> Option<Self> {
+        let key = i32::from(key);
+        match self {
+            Self::Number(_) => CoreRegistry::get_double_handle(target, key).map(Self::Number),
+            Self::Color(_) => CoreRegistry::get_color_handle(target, key).map(Self::Color),
+        }
+    }
+    /// Writes it through the property's setter, as the driver's own write.
+    fn write(&self, target: &CoreHandle, key: u16) {
+        let key = i32::from(key);
+        match *self {
+            Self::Number(value) => CoreRegistry::set_double_handle(target, key, value),
+            Self::Color(value) => CoreRegistry::set_color_handle(target, key, value),
+        };
+    }
+    fn start(self) -> Start {
+        match self {
+            Self::Number(value) => Start::Number(value),
+            Self::Color(value) => Start::Color(value),
+        }
+    }
+}
+
+/// One property a host driver wrote into a carried instance in flight: its
+/// blend from the value it held when first written in the flight, which is
+/// its value at take-off unless something else wrote it since, and the value
+/// last written.
+struct DrivenValue {
+    target: CoreHandle,
+    key: u16,
+    blend: ValueBlend,
+    end: Driven,
+}
+impl DrivenValue {
+    /// The blend at its progress, as a bound value's: a number eases, a color
+    /// eases premultiplied.
+    fn now(&self) -> Driven {
+        match self.end {
+            Driven::Number(end) => Driven::Number(self.blend.number(end)),
+            Driven::Color(end) => Driven::Color(self.blend.color(end)),
+        }
+    }
+}
+
+/// The numbers and colors a host driver writes into a carried instance while
+/// it flies. Each eases from its value at take-off to the value written, by
+/// the flight's progress, through the same [`ValueBlend`] a bound value
+/// takes; a later write in the flight moves where it eases to. At the end of
+/// the flight, landed or cancelled, each takes the value written. Nothing
+/// else a driver writes is held here: it switches at once.
+#[derive(Default)]
+pub(super) struct DrivenValues {
+    /// The flight's progress, as the flight last followed it.
+    progress: Cell<f32>,
+    values: std::cell::RefCell<Vec<DrivenValue>>,
+}
+impl Clone for DrivenValues {
+    // As a flight's values: a snapshot of a flight never writes its values.
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+impl DrivenValues {
+    /// A driver's write of `value` to `target`'s `key`, which the instance
+    /// carries: the property shows the blend at the flight's progress now.
+    /// Whether where it eases to moved: writing the value it eases to, or
+    /// the value it holds when nothing eases it, changes nothing.
+    pub(super) fn write(&self, target: &CoreHandle, key: u16, value: Driven) -> bool {
+        let mut values = self.values.borrow_mut();
+        let at = values
+            .iter()
+            .position(|driven| driven.target == *target && driven.key == key);
+        let driven = match at {
+            Some(at) => {
+                if values[at].end == value {
+                    return false;
+                }
+                values[at].end = value;
+                &values[at]
+            }
+            None => {
+                let Some(start) = value.read(target, key) else {
+                    return false;
+                };
+                if start == value {
+                    return false;
+                }
+                values.push(DrivenValue {
+                    target: target.clone(),
+                    key,
+                    blend: ValueBlend {
+                        start: start.start(),
+                        progress: Cell::new(self.progress.get()),
+                        sampling: Cell::new(false),
+                    },
+                    end: value,
+                });
+                values.last().expect("just pushed")
+            }
+        };
+        driven.now().write(&driven.target, driven.key);
+        true
+    }
+
+    /// At `progress` of the flight: each value at its blend.
+    pub(super) fn follow(&self, progress: f32) {
+        self.progress.set(progress);
+        for driven in self.values.borrow().iter() {
+            if !driven.target.is_alive() {
+                continue;
+            }
+            driven.blend.progress.set(progress);
+            driven.now().write(&driven.target, driven.key);
+        }
+    }
+
+    /// The flight is over, landed or cancelled: each value is the one
+    /// written, and nothing eases any more.
+    pub(super) fn land(&self) {
+        for driven in std::mem::take(&mut *self.values.borrow_mut()) {
+            if driven.target.is_alive() {
+                driven.end.write(&driven.target, driven.key);
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct FlightValues(Vec<(CoreHandle, Rc<ValueBlend>)>);
 impl Drop for FlightValues {

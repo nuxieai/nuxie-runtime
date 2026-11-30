@@ -192,7 +192,7 @@ pub fn validate_move(from: &CoreHandle, to: &CoreHandle) -> Result<()> {
         .ok_or_else(|| anyhow::anyhow!("file has no live-move records"))?;
     ensure!(
         crate::hosted_scene::is_carry_host(from) && crate::hosted_scene::is_carry_host(to),
-        "live moves require keyed component placements in Page.screens Screen artboards"
+        "live moves carry an instance only between keyed component placements on a page's rows"
     );
     scene.reconcile();
     ensure!(from != to, "source and destination are the same slot");
@@ -265,7 +265,7 @@ fn wrapper_listeners(wrapper: &CoreHandle) -> Vec<RuntimeStateMachineInstanceWea
 fn remember(host: &CoreHandle) -> Result<()> {
     ensure!(
         crate::hosted_scene::is_carry_host(host),
-        "live moves require a keyed component placement in a Page.screens Screen artboard"
+        "live moves carry an instance only through a keyed component placement on a page's row"
     );
     reconcile_native_child(host);
     if read(host, |s| {

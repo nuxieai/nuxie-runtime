@@ -16,7 +16,8 @@ use std::rc::Rc;
 use nuxie_render_api::{PersistentFactory, RecordingFactory};
 use nuxie_runtime::live_move::{LiveMoves, records::LiveFlight, screens};
 use nuxie_runtime::live_move_fixture::{
-    self as fixture, DRIVER_A as A, DRIVER_B as B, DRIVER_ROWS, DriverPage,
+    self as fixture, CARRY_COLOR, CARRY_EDIT, CARRY_KEYED, CARRY_RECT, DRIVER_A as A,
+    DRIVER_B as B, DRIVER_ROWS, DriverCarry, DriverCarryIds, DriverPage,
 };
 use nuxie_runtime::page_player::{
     self, DriverFault, DriverRound, ErrorKind, HostDriver, PagePlayer, Playback, SceneObject,
@@ -27,9 +28,11 @@ use nuxie_runtime::source::{
     nested_artboard::NestedArtboard,
 };
 use nuxie_runtime::{
-    ArtboardInstance, CoreHandle, File, RuntimeArtboardInstanceHandle, RuntimeFactoryHandle,
-    RuntimeFileHandle, RuntimeOwnedViewModelHandle, hosted_scene, source,
+    Artboard, ArtboardInstance, CoreHandle, File, RuntimeArtboardInstanceHandle,
+    RuntimeFactoryHandle, RuntimeFileHandle, RuntimeGeometryHitPathSegment, RuntimeListRowKey,
+    RuntimeOwnedViewModelHandle, hosted_scene, source,
 };
+use page_player::SceneWriteError;
 
 /// The fills of the units: A's version, and B's.
 const RED: u32 = 0xff0000;
@@ -161,7 +164,13 @@ impl DriverScene {
     /// `kind`'s driver page with a row mounted from the artboard beside
     /// each key, in order, in its first step.
     fn new(kind: DriverPage, rows: &[(&'static str, u32)]) -> Self {
-        let (file, factory) = import(&fixture::driver_page_fixture(kind));
+        Self::of(&fixture::driver_page_fixture(kind), rows)
+    }
+
+    /// The driver page `bytes` holds, with a row mounted from the artboard
+    /// beside each key, in order, in its first step.
+    fn of(bytes: &[u8], rows: &[(&'static str, u32)]) -> Self {
+        let (file, factory) = import(bytes);
         let mut board = ArtboardInstance::from_native(file.clone(), 0).unwrap();
         let machine = board
             .default_state_machine_instance()
@@ -716,15 +725,6 @@ fn refusals_mark_nothing() {
     assert!(s.lifted().is_empty());
     assert!(!s.poisoned());
 
-    // A unit that carries an instance between rows.
-    let mut s = DriverScene::new(DriverPage::Transfers, &[("a", A), ("b", B)]);
-    let (sa, sb) = (s.slot("a"), s.slot("b"));
-    let (a, b) = (holds(&sa), holds(&sb));
-    assert_eq!(refused(s.begin("a", "b", "t1")), ErrorKind::InvalidArgument);
-    assert!(s.lifted().is_empty());
-    assert!(!s.poisoned());
-    assert_eq!((holds(&sa), holds(&sb)), (a, b));
-
     // A `screens` page has no rows by key.
     let (file, _factory) = import(&fixture::two_version_fixture());
     let mut board = ArtboardInstance::from_native(file, 0).unwrap();
@@ -882,4 +882,472 @@ fn a_screens_page_still_refuses_a_screen_held_twice() {
             .step_begin(&root, "B", Some("t1"))
             .is_err()
     );
+}
+
+/// A component's rectangle width, its fill's color, a text field's text and
+/// a node's x, as a driver names them.
+const WIDTH: u16 = 20;
+const COLOR: u16 = 37;
+const TEXT: u16 = 817;
+const X: u16 = 13;
+
+/// A driver page whose use "unit" one instance flies between rows "a" (of
+/// A) and "b" (of B) (`fixture::driver_carry_fixture`).
+///
+/// Oracle: the carry of the `screens` path (tests/live_moves.rs, `mod
+/// in_place_carry`, and docs/live-moves.md, A transferring unit), which the
+/// driver page must match: one instance flies and is the arriving
+/// placement's, the placement it left is empty for the step and holds a
+/// fresh instance at its entry state after landing, and a cancel puts it
+/// back only where the arriving row went.
+struct Carry {
+    scene: DriverScene,
+    ids: DriverCarryIds,
+}
+
+impl Carry {
+    fn new(kind: DriverCarry) -> Self {
+        Self {
+            scene: DriverScene::of(&fixture::driver_carry_fixture(kind), &[("a", A), ("b", B)]),
+            ids: fixture::driver_carry_ids(kind),
+        }
+    }
+
+    /// The use `host` on the row mounted by `key`.
+    fn host(&self, key: &str, host: usize) -> CoreHandle {
+        self.scene
+            .row(key)
+            .with_artboard(|b| b.objects()[host].clone())
+            .expect("the use")
+    }
+
+    /// The placement of "unit" on the row mounted by `key`.
+    fn unit(&self, key: &str) -> CoreHandle {
+        self.host(key, self.ids.unit_host)
+    }
+
+    /// The instance the placement of "unit" on row `key` holds, if any.
+    fn held(&self, key: &str) -> Option<CoreHandle> {
+        self.unit(key)
+            .with(|o| o.as_nested_artboard().unwrap().artboard_instance_default())
+            .flatten()
+            .map(|instance| instance.core_handle())
+    }
+
+    /// `local` inside the use "unit" on row `key`, as a driver names it.
+    fn object(&self, key: &str, local: usize) -> SceneObject {
+        let row = if key == "a" { self.ids.a } else { self.ids.b };
+        SceneObject::in_rows(
+            vec![
+                RuntimeGeometryHitPathSegment {
+                    artboard_global_id: self.ids.page,
+                    local_id: DRIVER_ROWS,
+                },
+                RuntimeGeometryHitPathSegment {
+                    artboard_global_id: row,
+                    local_id: self.ids.unit_host,
+                },
+            ],
+            vec![RuntimeListRowKey {
+                artboard_global_id: self.ids.page,
+                host_local_id: DRIVER_ROWS,
+                key: key.as_bytes().into(),
+            }],
+            local,
+        )
+    }
+
+    /// The use "unit" or "badge" on row `key` as a driver names it.
+    fn use_object(&self, key: &str, host: usize) -> SceneObject {
+        SceneObject::in_rows(
+            vec![RuntimeGeometryHitPathSegment {
+                artboard_global_id: self.ids.page,
+                local_id: DRIVER_ROWS,
+            }],
+            vec![RuntimeListRowKey {
+                artboard_global_id: self.ids.page,
+                host_local_id: DRIVER_ROWS,
+                key: key.as_bytes().into(),
+            }],
+            host,
+        )
+    }
+
+    /// The flight record `key` on the row mounted by `row`.
+    fn record(&self, row: &str, key: u32) -> CoreHandle {
+        records_of(&self.scene.row(row))
+            .into_iter()
+            .find(|record| key_of(record) == key)
+            .expect("the flight record")
+    }
+
+    /// Writes `value` through `write` in round 0 of the next step, which
+    /// advances `seconds`, and hands back what the write answered.
+    fn written<T: 'static>(
+        &mut self,
+        seconds: f32,
+        write: impl FnOnce(&mut SceneWriter<'_>) -> T + 'static,
+    ) -> T {
+        let answer = Rc::new(RefCell::new(None));
+        let into = answer.clone();
+        self.scene.write(move |scene| {
+            *into.borrow_mut() = Some(write(scene));
+        });
+        self.scene.step(seconds);
+        answer.take().expect("the driver ran")
+    }
+}
+
+/// `local`'s object inside `instance`, a component instance.
+fn inside(instance: &CoreHandle, local: usize) -> CoreHandle {
+    instance
+        .with_downcast::<Artboard, _>(|b| b.objects()[local].clone())
+        .flatten()
+        .expect("the object")
+}
+
+fn color_of(instance: &CoreHandle) -> u32 {
+    CoreRegistry::get_color_handle(&inside(instance, CARRY_COLOR), i32::from(COLOR)).unwrap() as u32
+}
+
+fn text_of(instance: &CoreHandle) -> String {
+    CoreRegistry::get_string_handle(&inside(instance, CARRY_EDIT), i32::from(TEXT)).unwrap()
+}
+
+fn root_size(instance: &CoreHandle) -> (f32, f32) {
+    instance
+        .with_downcast::<Artboard, _>(|b| (b.layout_width(), b.layout_height()))
+        .unwrap()
+}
+
+/// 4.5: one instance of a use flies between two rows of a driver page, in
+/// the shape the Nux compiler writes a use (a keyed placement with its own
+/// record and no instance size) and in a box holding one. It keeps what it
+/// holds (its typed text, its timeline's time), the placement it left is
+/// empty for the step and one occurrence draws, its root flies at the blend
+/// of its two sizes, and at landing it is the arriving placement's while
+/// the placement it left holds a fresh instance at its entry state. The
+/// badges, which do not transfer, fly as two copies and keep their own.
+#[test]
+fn one_instance_of_a_use_flies_between_rows() {
+    for kind in [DriverCarry::Use, DriverCarry::Boxed] {
+        let mut c = Carry::new(kind);
+        let typed = c.object("a", CARRY_EDIT);
+        assert_eq!(
+            c.written(0.25, move |scene| scene.set_text(&typed, TEXT, "typed")),
+            Ok(true)
+        );
+        let (carried, own_b) = (c.held("a").unwrap(), c.held("b").unwrap());
+        let badges = (
+            holds(&c.host("a", c.ids.badge_host)),
+            holds(&c.host("b", c.ids.badge_host)),
+        );
+        let walked = val(&inside(&carried, CARRY_KEYED), i32::from(X));
+        assert!(walked > 0.0, "{kind:?}: the walk has played");
+        assert_eq!(
+            c.scene.drawn(RED).len(),
+            4,
+            "{kind:?}: two units, two badges"
+        );
+
+        c.scene.begin("a", "b", "t1").expect("the step begins");
+        assert_eq!(c.scene.lifted().len(), 3, "{kind:?}: one unit, two badges");
+        assert_eq!(c.held("b"), Some(carried.clone()), "{kind:?}: carried");
+        assert_eq!(c.held("a"), None, "{kind:?}: the placement left is empty");
+        set(&c.record("b", 11), PROGRESS, 0.5);
+        c.scene.step(0.25);
+        assert_eq!(
+            c.scene.drawn(RED).len(),
+            3,
+            "{kind:?}: one occurrence of the unit draws"
+        );
+        let (w, h) = root_size(&carried);
+        close(w, 80.0);
+        close(h, 60.0);
+        assert!(
+            val(&inside(&carried, CARRY_KEYED), i32::from(X)) > walked,
+            "{kind:?}: its walk goes on"
+        );
+        assert_eq!(text_of(&carried), "typed");
+
+        c.scene.end("a", "b", "t1").expect("the step lands");
+        assert!(c.scene.lifted().is_empty());
+        assert_eq!(c.held("b"), Some(carried.clone()), "{kind:?}: landed");
+        assert_eq!(root_size(&carried), (100.0, 80.0), "{kind:?}");
+        assert_eq!(text_of(&carried), "typed");
+        let fresh = c.held("a").expect("the placement left is refilled");
+        assert!(
+            fresh != carried && fresh != own_b,
+            "{kind:?}: a fresh instance"
+        );
+        assert_eq!(text_of(&fresh), "", "{kind:?}: at its entry state");
+        assert_eq!(val(&inside(&fresh, CARRY_KEYED), i32::from(X)), 0.0);
+        assert_eq!(root_size(&fresh), (60.0, 40.0), "{kind:?}");
+        assert_eq!(
+            (
+                holds(&c.host("a", c.ids.badge_host)),
+                holds(&c.host("b", c.ids.badge_host)),
+            ),
+            badges,
+            "{kind:?}: the badges keep their own"
+        );
+        c.scene.step(0.0);
+        assert_eq!(c.scene.drawn(RED).len(), 4);
+        assert!(!c.scene.poisoned());
+    }
+
+    // The older fixture's transfer, a box holding one placement on each
+    // Screen, carries between rows too.
+    let mut s = DriverScene::new(DriverPage::Transfers, &[("a", A), ("b", B)]);
+    let (sa, sb) = (s.slot("a"), s.slot("b"));
+    let carried = holds(&sa);
+    s.begin("a", "b", "t1").expect("the step begins");
+    assert_eq!(holds(&sb), carried);
+    s.step(0.0);
+    s.end("a", "b", "t1").expect("the step lands");
+    assert_eq!(holds(&sb), carried);
+    assert_ne!(holds(&sa), carried, "the placement left is refilled");
+    assert!(!s.poisoned());
+}
+
+/// 4.5: while the instance flies, a number and a color the driver writes
+/// into it, through the placement it arrives at, ease from their values at
+/// take-off to the written values by the flight's progress, through the
+/// blend a bound value takes; a later write moves where they ease to.
+/// A text switches at once. At landing each is the value written, and a
+/// write after landing applies at once.
+#[test]
+fn a_driver_write_into_a_carried_instance_eases_over_the_flight() {
+    let mut c = Carry::new(DriverCarry::Use);
+    let carried = c.held("a").unwrap();
+    let (width, color, text) = (
+        c.object("b", CARRY_RECT),
+        c.object("b", CARRY_COLOR),
+        c.object("b", CARRY_EDIT),
+    );
+    let width_of = |instance: &CoreHandle| val(&inside(instance, CARRY_RECT), i32::from(WIDTH));
+    c.scene.begin("a", "b", "t1").expect("the step begins");
+    let record = c.record("b", 11);
+    set(&record, PROGRESS, 0.0);
+    let (w, k, t) = (width.clone(), color.clone(), text.clone());
+    let answers = c.written(0.0, move |scene| {
+        [
+            scene.set_number(&w, WIDTH, 80.0),
+            scene.set_color(&k, COLOR, 0xff0000ff),
+            scene.set_text(&t, TEXT, "two"),
+            // The same values again: where they ease to does not move.
+            scene.set_number(&w, WIDTH, 80.0),
+            scene.set_color(&k, COLOR, 0xff0000ff),
+        ]
+    });
+    assert_eq!(
+        answers,
+        [Ok(true), Ok(true), Ok(true), Ok(false), Ok(false)]
+    );
+    close(width_of(&carried), 40.0);
+    assert_eq!(color_of(&carried), 0xffff0000, "at take-off's value");
+    assert_eq!(text_of(&carried), "two", "a text switches at once");
+
+    set(&record, PROGRESS, 0.5);
+    c.scene.step(0.0);
+    close(width_of(&carried), 60.0);
+    let half = color_of(&carried);
+    assert_eq!(half >> 24, 0xff);
+    for channel in [(half >> 16) & 0xff, half & 0xff] {
+        assert!((127..=128).contains(&channel), "{half:08x}");
+    }
+    assert_eq!((half >> 8) & 0xff, 0);
+
+    // A later write moves where it eases to, from the same start.
+    let w = width.clone();
+    assert_eq!(
+        c.written(0.0, move |scene| scene.set_number(&w, WIDTH, 120.0)),
+        Ok(true)
+    );
+    close(width_of(&carried), 80.0);
+    set(&record, PROGRESS, 0.75);
+    c.scene.step(0.0);
+    close(width_of(&carried), 100.0);
+
+    c.scene.end("a", "b", "t1").expect("the step lands");
+    close(width_of(&carried), 120.0);
+    assert_eq!(color_of(&carried), 0xff0000ff);
+    assert_eq!(text_of(&carried), "two");
+    let w = width.clone();
+    assert_eq!(
+        c.written(0.0, move |scene| scene.set_number(&w, WIDTH, 50.0)),
+        Ok(true)
+    );
+    close(width_of(&carried), 50.0);
+    // The placement it left holds its own fresh instance, written nothing.
+    let fresh = c.held("a").unwrap();
+    close(width_of(&fresh), 40.0);
+    assert_eq!(color_of(&fresh), 0xffff0000);
+    assert!(!c.scene.poisoned());
+}
+
+/// 4.5: while the instance flies, the placement it left is empty, so a
+/// write through it leads nowhere: it is refused with `PathNotFound` and
+/// writes nothing, and the page is not hurt. After landing the same path
+/// reaches the placement's fresh instance.
+#[test]
+fn a_write_through_the_placement_a_carry_left_is_refused() {
+    let mut c = Carry::new(DriverCarry::Use);
+    let carried = c.held("a").unwrap();
+    c.scene.begin("a", "b", "t1").expect("the step begins");
+    let (width, color, text) = (
+        c.object("a", CARRY_RECT),
+        c.object("a", CARRY_COLOR),
+        c.object("a", CARRY_EDIT),
+    );
+    let (w, k, t) = (width.clone(), color.clone(), text.clone());
+    let answers = c.written(0.0, move |scene| {
+        [
+            scene.set_number(&w, WIDTH, 80.0),
+            scene.set_color(&k, COLOR, 0xff0000ff),
+            scene.set_text(&t, TEXT, "lost"),
+            scene.reset(&w),
+        ]
+    });
+    assert_eq!(answers, [Err(SceneWriteError::PathNotFound); 4]);
+    assert_eq!(color_of(&carried), 0xffff0000);
+    assert_eq!(text_of(&carried), "");
+    assert_eq!(c.scene.lifted().len(), 3, "the step runs on");
+    assert!(!c.scene.poisoned());
+    c.scene.end("a", "b", "t1").expect("the step lands");
+    let k = color.clone();
+    assert_eq!(
+        c.written(0.0, move |scene| scene.set_color(&k, COLOR, 0xff0000ff)),
+        Ok(true)
+    );
+    assert_eq!(color_of(&c.held("a").unwrap()), 0xff0000ff);
+    assert_eq!(color_of(&carried), 0xffff0000);
+}
+
+/// 4.5: a cancel half way, both ways. Removing the arriving row puts the
+/// instance back in the placement it left, which keeps what it held and the
+/// value a driver wrote into it in flight; removing the leaving row leaves
+/// it in the arriving placement, at rest. Nothing flies after, and the page
+/// is not hurt.
+#[test]
+fn a_cancel_half_way_puts_the_instance_where_the_rows_left_allow() {
+    for (gone, kept) in [("b", "a"), ("a", "b")] {
+        let mut c = Carry::new(DriverCarry::Use);
+        let typed = c.object("a", CARRY_EDIT);
+        assert_eq!(
+            c.written(0.0, move |scene| scene.set_text(&typed, TEXT, "typed")),
+            Ok(true)
+        );
+        let carried = c.held("a").unwrap();
+        c.scene.begin("a", "b", "t1").expect("the step begins");
+        set(&c.record("b", 11), PROGRESS, 0.5);
+        let k = c.object("b", CARRY_COLOR);
+        assert_eq!(
+            c.written(0.0, move |scene| scene.set_color(&k, COLOR, 0xff0000ff)),
+            Ok(true)
+        );
+        c.scene.remove(gone);
+        assert!(c.scene.lifted().is_empty(), "removing {gone} cancels");
+        assert_eq!(
+            c.held(kept),
+            Some(carried.clone()),
+            "the instance is on {kept}"
+        );
+        assert_eq!(text_of(&carried), "typed");
+        assert_eq!(color_of(&carried), 0xff0000ff, "the value written");
+        assert_eq!(
+            root_size(&carried),
+            if kept == "a" {
+                (60.0, 40.0)
+            } else {
+                (100.0, 80.0)
+            }
+        );
+        assert_eq!(
+            refused(c.scene.end("a", "b", "t1")),
+            ErrorKind::InvalidArgument
+        );
+        assert!(!c.scene.poisoned());
+        c.scene.step(0.0);
+        // The unit draws in the color written into it, the badge red.
+        assert_eq!(
+            c.scene.draw_lines().len(),
+            2,
+            "removing {gone}: one unit, one badge"
+        );
+        assert_eq!(c.scene.drawn(RED).len(), 1, "removing {gone}: the badge");
+    }
+}
+
+/// 4.5 under Reduce Motion: a step that takes off and lands with no frame
+/// between still carries the instance, so the arriving row shows what it
+/// held, and the row it left a fresh one.
+#[test]
+fn a_step_that_lands_at_once_still_carries() {
+    let mut c = Carry::new(DriverCarry::Use);
+    let typed = c.object("a", CARRY_EDIT);
+    assert_eq!(
+        c.written(0.5, move |scene| scene.set_text(&typed, TEXT, "typed")),
+        Ok(true)
+    );
+    let carried = c.held("a").unwrap();
+    let walked = val(&inside(&carried, CARRY_KEYED), i32::from(X));
+    c.scene.begin("a", "b", "t1").expect("the step begins");
+    c.scene.end("a", "b", "t1").expect("and lands at once");
+    assert_eq!(c.held("b"), Some(carried.clone()));
+    assert_eq!(text_of(&carried), "typed");
+    assert_eq!(val(&inside(&carried, CARRY_KEYED), i32::from(X)), walked);
+    let fresh = c.held("a").unwrap();
+    assert_eq!(text_of(&fresh), "");
+    c.scene.step(0.0);
+    assert!(!c.scene.poisoned());
+
+    // And back the same way, with "a" moved above "b" so it holds back's
+    // record.
+    c.scene.write(|scene| {
+        assert_eq!(scene.move_row(&rows_list(), b"a", 1), Ok(true));
+    });
+    c.scene.step(0.0);
+    c.scene.begin("b", "a", "back").expect("back begins");
+    c.scene.end("b", "a", "back").expect("and lands at once");
+    assert_eq!(c.held("a"), Some(carried.clone()));
+    assert_ne!(c.held("b"), Some(carried));
+    assert!(!c.scene.poisoned());
+}
+
+/// 4.5: `replace_instance` keeps refusing a host a carry moves through, now
+/// that a driver row holds one, with a step running or not. A keyed use
+/// that only ever flies as two copies is not one, and is replaced.
+#[test]
+fn replace_instance_refuses_a_carry_host_on_a_driver_row() {
+    let mut c = Carry::new(DriverCarry::Use);
+    let (unit, badge) = (
+        c.use_object("a", c.ids.unit_host),
+        c.use_object("a", c.ids.badge_host),
+    );
+    let carried = c.held("a").unwrap();
+    let (u, b) = (unit.clone(), badge.clone());
+    assert_eq!(
+        c.written(0.0, move |scene| [
+            scene.replace_instance(&u),
+            scene.replace_instance(&b)
+        ]),
+        [Err(SceneWriteError::NotReplaceable), Ok(true)]
+    );
+    assert_eq!(c.held("a"), Some(carried));
+    c.scene.begin("a", "b", "t1").expect("the step begins");
+    let arriving = c.use_object("b", c.ids.unit_host);
+    let u = unit.clone();
+    assert_eq!(
+        c.written(0.0, move |scene| [
+            scene.replace_instance(&u),
+            scene.replace_instance(&arriving)
+        ]),
+        [
+            Err(SceneWriteError::NotReplaceable),
+            Err(SceneWriteError::NotReplaceable)
+        ]
+    );
+    c.scene.end("a", "b", "t1").expect("the step lands");
+    assert!(!c.scene.poisoned());
 }

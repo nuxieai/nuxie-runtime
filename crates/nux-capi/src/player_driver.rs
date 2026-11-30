@@ -554,10 +554,13 @@ fn with_writer(
 }
 
 /// Set a number property of `object` by property key. `out_changed`, when
-/// not NULL, receives whether the value changed. NOT_FOUND for an unknown
-/// object or a path that leads to no mounted nested artboard occurrence;
-/// INVALID_ARGUMENT for a key the object has no number property of,
-/// or a value that is not finite.
+/// not NULL, receives whether the value changed. Inside an instance a
+/// driver page step carries, the value eases from the one it held to
+/// `value` over the rest of the flight, and is `value` once the step lands
+/// or is cancelled; a path through the placement the instance left leads
+/// nowhere until then. NOT_FOUND for an unknown object or a path that leads
+/// to no mounted nested artboard occurrence; INVALID_ARGUMENT for a key the
+/// object has no number property of, or a value that is not finite.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nux_scene_writer_set_number(
     writer: *mut NuxSceneWriter,
@@ -606,7 +609,9 @@ pub unsafe extern "C" fn nux_scene_writer_set_bool(
     })
 }
 
-/// Set a color property of `object` by property key, as 0xAARRGGBB.
+/// Set a color property of `object` by property key, as 0xAARRGGBB. Inside
+/// an instance a driver page step carries, it eases as a number does
+/// (nux_scene_writer_set_number).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nux_scene_writer_set_color(
     writer: *mut NuxSceneWriter,
@@ -2438,6 +2443,196 @@ mod tests {
                 end(player, key(b"b"), key(b"a"), string("back")),
                 NuxStatus::Ok
             );
+            step(player, &[]);
+            assert_eq!(crate::nux_player_free(player), NuxStatus::Ok);
+            assert_eq!(crate::nux_artboard_instance_free(instance), NuxStatus::Ok);
+            assert_eq!(crate::nux_file_free(file), NuxStatus::Ok);
+        }
+    }
+
+    /// What the carrying driver does in its next round 0, and what it was
+    /// told.
+    struct Carrying {
+        ids: nuxie_runtime::live_move_fixture::DriverCarryIds,
+        next: Option<u8>,
+        answers: Vec<(&'static str, NuxStatus, bool)>,
+    }
+
+    /// In its round 0: first mounts rows "a", of A, and "b", of B; then,
+    /// with the step in flight, writes a color into the carried unit through
+    /// b's placement, the same color again, a text, and a color through a's
+    /// emptied placement; then, after landing, the color through a's
+    /// placement again, and `replace_instance` on a's unit.
+    unsafe extern "C" fn drive_carrying(
+        context: *mut c_void,
+        round: *const NuxPlayerDriverRound,
+        writer: *mut NuxSceneWriter,
+    ) -> NuxStatus {
+        use nuxie_runtime::live_move_fixture::{
+            CARRY_COLOR, CARRY_EDIT, DRIVER_A, DRIVER_B, DRIVER_ROWS,
+        };
+        let carrying = unsafe { &mut *context.cast::<Carrying>() };
+        if unsafe { (*round).index } != 0 {
+            return NuxStatus::Ok;
+        }
+        let Some(next) = carrying.next.take() else {
+            return NuxStatus::Ok;
+        };
+        let ids = &carrying.ids;
+        let list = NuxSceneObject {
+            struct_size: sized::<NuxSceneObject>(),
+            local_id: DRIVER_ROWS,
+            path: std::ptr::null(),
+            path_len: 0,
+            row_keys: std::ptr::null(),
+            row_key_count: 0,
+        };
+        let row = |name: &'static [u8], board: u32| {
+            (
+                [
+                    NuxScenePathSegment {
+                        artboard_global_id: ids.page,
+                        local_id: DRIVER_ROWS,
+                    },
+                    NuxScenePathSegment {
+                        artboard_global_id: board,
+                        local_id: ids.unit_host,
+                    },
+                ],
+                [NuxSceneRowKey {
+                    artboard_global_id: ids.page,
+                    host_local_id: DRIVER_ROWS,
+                    key: key(name),
+                }],
+            )
+        };
+        let (a_path, a_rows) = row(b"a", ids.a);
+        let (b_path, b_rows) = row(b"b", ids.b);
+        let inside =
+            |path: &[NuxScenePathSegment], rows: &[NuxSceneRowKey], local| NuxSceneObject {
+                struct_size: sized::<NuxSceneObject>(),
+                local_id: local,
+                path: path.as_ptr(),
+                path_len: path.len(),
+                row_keys: rows.as_ptr(),
+                row_key_count: rows.len(),
+            };
+        let (a_color, b_color, b_edit) = (
+            inside(&a_path, &a_rows, CARRY_COLOR),
+            inside(&b_path, &b_rows, CARRY_COLOR),
+            inside(&b_path, &b_rows, CARRY_EDIT),
+        );
+        let a_unit = inside(&a_path[..1], &a_rows, ids.unit_host);
+        let answers = &mut carrying.answers;
+        let mut answer = |what, call: &dyn Fn(*mut bool) -> NuxStatus| {
+            let mut changed = false;
+            answers.push((what, call(&mut changed), changed));
+        };
+        unsafe {
+            match next {
+                0 => {
+                    for (name, artboard) in
+                        [(b"a".as_slice(), DRIVER_A), (b"b".as_slice(), DRIVER_B)]
+                    {
+                        answer("mount", &|changed| {
+                            nux_scene_writer_mount_row_from(
+                                writer,
+                                &list,
+                                key(name),
+                                artboard,
+                                changed,
+                            )
+                        });
+                    }
+                }
+                1 => {
+                    answer("color in flight", &|changed| {
+                        nux_scene_writer_set_color(writer, &b_color, 37, 0xff0000ff, changed)
+                    });
+                    answer("the same color", &|changed| {
+                        nux_scene_writer_set_color(writer, &b_color, 37, 0xff0000ff, changed)
+                    });
+                    answer("text in flight", &|changed| {
+                        nux_scene_writer_set_text(writer, &b_edit, 817, string("two"), changed)
+                    });
+                    answer("color through the emptied placement", &|changed| {
+                        nux_scene_writer_set_color(writer, &a_color, 37, 0xff00ff00, changed)
+                    });
+                }
+                _ => {
+                    answer("color after landing", &|changed| {
+                        nux_scene_writer_set_color(writer, &a_color, 37, 0xff00ff00, changed)
+                    });
+                    answer("replace the carry host", &|changed| {
+                        nux_scene_writer_replace_instance(writer, &a_unit, changed)
+                    });
+                }
+            }
+        }
+        NuxStatus::Ok
+    }
+
+    /// 4.5, through the C edge: a named step between two rows of a driver
+    /// page carries the use "unit" in the shape the Nux compiler writes it.
+    /// In flight, a color written through the arriving placement changes
+    /// it (the same color again does not), a text changes it, and a write
+    /// through the emptied placement is NOT_FOUND and changes nothing. After
+    /// landing the emptied placement holds a fresh instance the same path
+    /// writes, and the carry host still refuses `replace_instance`.
+    #[test]
+    fn a_step_between_rows_carries_an_instance_through_the_c_edge() {
+        use crate::{nux_player_step_begin_between as begin, nux_player_step_end_between as end};
+        use nuxie_runtime::live_move_fixture::{
+            DriverCarry, driver_carry_fixture, driver_carry_ids,
+        };
+        let bytes = driver_carry_fixture(DriverCarry::Use);
+        let (file, instance, player) = open_player(&bytes);
+        let mut carrying = Carrying {
+            ids: driver_carry_ids(DriverCarry::Use),
+            next: Some(0),
+            answers: Vec::new(),
+        };
+        let driver = NuxPlayerDriver {
+            struct_size: sized::<NuxPlayerDriver>(),
+            context: (&raw mut carrying).cast(),
+            drive: Some(drive_carrying),
+            release: None,
+        };
+        unsafe {
+            assert_eq!(nux_player_driver_set(player, &driver), NuxStatus::Ok);
+            step(player, &[]);
+            assert_eq!(
+                begin(player, key(b"a"), key(b"b"), string("t1")),
+                NuxStatus::Ok
+            );
+            carrying.next = Some(1);
+            step(player, &[]);
+            assert_eq!(
+                end(player, key(b"a"), key(b"b"), string("t1")),
+                NuxStatus::Ok
+            );
+            carrying.next = Some(2);
+            step(player, &[]);
+            assert_eq!(nux_player_driver_clear(player), NuxStatus::Ok);
+        }
+        assert_eq!(
+            carrying.answers,
+            [
+                ("mount", NuxStatus::Ok, true),
+                ("mount", NuxStatus::Ok, true),
+                ("color in flight", NuxStatus::Ok, true),
+                ("the same color", NuxStatus::Ok, false),
+                ("text in flight", NuxStatus::Ok, true),
+                (
+                    "color through the emptied placement",
+                    NuxStatus::NotFound,
+                    false
+                ),
+                ("color after landing", NuxStatus::Ok, true),
+                ("replace the carry host", NuxStatus::InvalidArgument, false),
+            ]
+        );
+        unsafe {
             step(player, &[]);
             assert_eq!(crate::nux_player_free(player), NuxStatus::Ok);
             assert_eq!(crate::nux_artboard_instance_free(instance), NuxStatus::Ok);

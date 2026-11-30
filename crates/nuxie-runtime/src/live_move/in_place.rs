@@ -114,9 +114,12 @@ impl Flying {
         use crate::source::layout::layout_participant::LayoutParticipant;
         let shape = element
             .with(|object| {
+                // A placement a transfer emptied for the step lays out its
+                // frozen placeholder in the instance's place, and is read
+                // as that.
                 if let Some(nested) = object.as_nested_artboard() {
                     return nested
-                        .artboard_instance_default()
+                        .live_move_layout_instance()
                         .map(|root| Shape::Placement(root.core_handle()));
                 }
                 if let Some(layout) = object.as_layout_component() {
@@ -515,7 +518,7 @@ pub struct InPlaceFlight {
     /// Screen's. Both copies fly from one to the other.
     pub from: CoreHandle,
     pub to: CoreHandle,
-    from_row: CoreHandle,
+    pub(super) from_row: CoreHandle,
     to_row: CoreHandle,
     /// The upper Screen: the one holding the step's flight records, which
     /// draws every lift.
@@ -617,6 +620,8 @@ pub(super) struct Carried {
     pub(super) values: super::values::FlightValues,
     /// What the arriving placement writes differently from the leaving one.
     pub(super) written: super::values::WrittenValues,
+    /// The numbers and colors a host driver writes into it while it flies.
+    pub(super) driven: super::values::DrivenValues,
     /// The instance it carries, to tell it from another that fills the
     /// placement it left while it flies.
     instance: crate::RuntimeArtboardInstanceWeakHandle,
@@ -634,9 +639,12 @@ pub(super) struct Carried {
 }
 
 impl Carried {
-    /// Has its held box `element` lay its root out with it.
+    /// Has its held box `element` lay its root out with it. A root that is
+    /// itself the held node is held at the flight size already.
     fn fly_in(&self, element: &CoreHandle) {
-        if let Some(unit) = self.instance.upgrade() {
+        if let Some(unit) = self.instance.upgrade()
+            && unit.core_handle() != *element
+        {
             fly_root_in(element, &unit.core_handle(), self.over_box);
         }
     }
@@ -650,6 +658,25 @@ impl Carried {
                 slot.live_move_mut().carried_by = Some(to);
             }
         });
+    }
+
+    /// Whether `board`, an artboard, is the instance it carries or lies
+    /// inside it: `board` or an artboard above it, through each host up to
+    /// the page, is that instance.
+    pub(super) fn holds(&self, board: &CoreHandle) -> bool {
+        let Some(instance) = self.instance.upgrade().map(|i| i.core_handle()) else {
+            return false;
+        };
+        let mut at = Some(board.clone());
+        while let Some(board) = at {
+            if board == instance {
+                return true;
+            }
+            at = board
+                .with_downcast::<Artboard, _>(Artboard::parent_artboard)
+                .flatten();
+        }
+        false
     }
 
     /// Whether the placement it left now sorts differently: it sorts by the
@@ -682,25 +709,50 @@ impl Carried {
         });
     }
 
-    /// What a transferring unit carries from `from`, an element of
-    /// `from_row`, to `to`: the one placement inside each. Read before
-    /// anything moves; refused unless each holds exactly one, the leaving
-    /// one holds an instance, and the carry takes it from one to the other.
-    pub(super) fn read(
-        (from, from_row): (&CoreHandle, &CoreHandle),
+    /// The placements a transferring unit carries between, the leaving
+    /// element's and the arriving one's: each element itself when it is a
+    /// component placement, as the Nux compiler writes a use, or else the
+    /// one placement inside it, as a box holding one. Refused unless each is
+    /// or holds exactly one, the leaving one holds an instance, and the
+    /// carry can take it from one to the other (`transport::validate_move`).
+    /// Read before anything is flushed or moves.
+    pub(super) fn placements(
+        from: &CoreHandle,
         to: &CoreHandle,
-    ) -> Result<Self> {
+    ) -> Result<(CoreHandle, CoreHandle)> {
         let placement = |element: &CoreHandle| {
+            let itself = element
+                .with(|o| o.as_nested_artboard().is_some())
+                .unwrap_or(false);
+            if itself {
+                return Ok(element.clone());
+            }
             crate::hosted_scene::boxed_placement(element).ok_or_else(|| {
                 anyhow::anyhow!(
-                    "a transferring unit's element is not a box holding one component placement"
+                    "a transferring unit's element is neither a component placement nor a box \
+                     holding one"
                 )
             })
         };
         let (from_placement, to_placement) = (placement(from)?, placement(to)?);
+        ensure!(
+            super::transport::child(&from_placement)?.is_some(),
+            "leaving copy has no instance"
+        );
+        super::transport::validate_move(&from_placement, &to_placement)?;
+        Ok((from_placement, to_placement))
+    }
+
+    /// What a transferring unit carries from `from`, an element of
+    /// `from_row`, to `to`, between their placements (`placements`). Read
+    /// before anything moves.
+    pub(super) fn read(
+        (from, from_row): (&CoreHandle, &CoreHandle),
+        to: &CoreHandle,
+    ) -> Result<Self> {
+        let (from_placement, to_placement) = Self::placements(from, to)?;
         let instance = super::transport::child(&from_placement)?
             .ok_or_else(|| anyhow::anyhow!("leaving copy has no instance"))?;
-        super::transport::validate_move(&from_placement, &to_placement)?;
         let written = super::transport::written_values(&from_placement, &to_placement)?;
         let over_box = over_box(&instance.core_handle(), &Flying::of(from)?);
         Ok(Self {
@@ -709,6 +761,7 @@ impl Carried {
             leaving: Lift::new(from_row.clone(), from.clone(), from.clone()),
             values: super::values::FlightValues::default(),
             written,
+            driven: super::values::DrivenValues::default(),
             instance: instance.downgrade(),
             context: Cell::new(None),
             placed: super::follow::TakeOff::Unknown,
@@ -783,6 +836,9 @@ impl InPlaceFlight {
     /// Its lift sorts as the placement it carries inside its anchor. Where
     /// that placement rests inside the anchor is recorded now, before anything
     /// moves, for the lift's cover.
+    ///
+    /// When each element is itself the placement, the lift sorts as its
+    /// anchor, as a copy's does: there is no placement inside it to record.
     pub(super) fn carrying(mut self, mut carried: Carried) -> Self {
         let anchor = self.lift.0.borrow().anchor.clone();
         let placed_as = if anchor == self.to {
@@ -790,13 +846,45 @@ impl InPlaceFlight {
         } else {
             carried.from.clone()
         };
-        carried.placed =
-            super::follow::PlacedAtRest::record(&anchor, &placed_as, carried.instance.clone());
-        self.lift.0.borrow_mut().placed_as = Some(placed_as);
+        if placed_as == anchor {
+            carried.placed = super::follow::TakeOff::NoTransfer;
+        } else {
+            carried.placed =
+                super::follow::PlacedAtRest::record(&anchor, &placed_as, carried.instance.clone());
+            self.lift.0.borrow_mut().placed_as = Some(placed_as);
+        }
         self.carried = Some(carried);
         // It flies the instance it carries, not the one it found here.
         self.copied = None;
         self
+    }
+
+    /// Whether it carries an instance between two elements that are
+    /// themselves the placements, as the Nux compiler writes a use, rather
+    /// than between the placements inside two boxes.
+    pub(super) fn carries_placements(&self) -> bool {
+        self.carried
+            .as_ref()
+            .is_some_and(|carried| carried.to == self.to && carried.from == self.from)
+    }
+
+    /// After the carry, for [`Self::carries_placements`], once both rows are
+    /// laid out again: the arriving box is the carried instance's root, which
+    /// its placement now holds in place of its own discarded one, and the
+    /// leaving box is the placeholder its placement lays out while empty.
+    /// Each is read again, and so is the node a held copy holds. A box holding
+    /// a placement keeps its own boxes, so this is not called for one.
+    pub(super) fn after_carry(&mut self) -> Result<()> {
+        self.flying = Flying::of(&self.element)?;
+        self.to_box = Flying::of(&self.to)?;
+        self.from_box = Flying::read(&self.from)
+            .ok_or_else(|| anyhow::anyhow!("a placement a transfer left has no layout box"))?;
+        if self.held.is_some() {
+            self.held = Some(self.flying.layout_node().clone());
+        }
+        self.from_end.set(None);
+        self.to_end.set(None);
+        Ok(())
     }
 
     pub(super) fn values_of(record: &CoreHandle) -> Result<Values> {
@@ -845,6 +933,7 @@ impl InPlaceFlight {
         if let Some(carried) = self.carried.as_ref().filter(|_| awake) {
             carried.values.follow(frame.progress);
             carried.written.follow(frame.progress);
+            carried.driven.follow(frame.progress);
         }
         if let Some(node) = &self.held {
             let size = frame.blended_size();
@@ -1006,9 +1095,12 @@ impl InPlaceFlight {
     /// it left if a cancel already took it home (the unmount hook does when
     /// the arriving Screen goes), the arriving one otherwise, including when
     /// another instance filled the placement it left.
+    /// What a host driver wrote into it while it flew is the instance's own
+    /// either way.
     pub(super) fn release_values(&mut self) {
         if let Some(carried) = &mut self.carried {
             carried.values = Default::default();
+            carried.driven.land();
             let home = super::transport::child(&carried.from)
                 .ok()
                 .flatten()

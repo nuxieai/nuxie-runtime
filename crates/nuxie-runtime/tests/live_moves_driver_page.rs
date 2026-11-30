@@ -999,12 +999,15 @@ impl Carry {
 }
 
 /// Every shape `Carry` is built in: a use, a box, a box on A and a use on B,
-/// and a box whose use is keyed too.
-const KINDS: [DriverCarry; 4] = [
+/// a box whose use is keyed too, and a box wider than its use on one end
+/// and a use on the other, each way.
+const KINDS: [DriverCarry; 6] = [
     DriverCarry::Use,
     DriverCarry::Boxed,
     DriverCarry::Mixed,
     DriverCarry::InnerKeyed,
+    DriverCarry::WideBoxToUse,
+    DriverCarry::UseToWideBox,
 ];
 
 /// The Screen row `key` is mounted from in a `Carry`: "a" from A, "b" from B.
@@ -1069,6 +1072,17 @@ fn one_instance_of_a_use_flies_between_rows() {
         assert_eq!(c.scene.lifted().len(), 3, "{kind:?}: one unit, two badges");
         assert_eq!(c.held("b"), Some(carried.clone()), "{kind:?}: carried");
         assert_eq!(c.held("a"), None, "{kind:?}: the placement left is empty");
+        assert_eq!(
+            refused(c.scene.begin("b", "a", "back")),
+            ErrorKind::InvalidArgument,
+            "{kind:?}: a second step while one runs"
+        );
+        assert_eq!(c.scene.lifted().len(), 3, "{kind:?}: the carry runs on");
+        // At take-off the root is at its own resting size on A, whatever
+        // box held it there.
+        set(&c.record("b", 11), PROGRESS, 0.0);
+        c.scene.step(0.0);
+        assert_eq!(root_size(&carried), (60.0, 40.0), "{kind:?}: take-off");
         set(&c.record("b", 11), PROGRESS, 0.5);
         c.scene.step(0.25);
         assert_eq!(
@@ -1427,6 +1441,9 @@ fn a_step_back_half_way_carries_into_the_other_shape() {
         c.scene.begin("b", "a", "back").expect("back begins");
         assert_eq!(c.held("a"), Some(carried.clone()), "{kind:?}: carried");
         assert_eq!(c.held("b"), None, "{kind:?}: the use left is empty");
+        set(&c.record("a", 12), PROGRESS, 0.0);
+        c.scene.step(0.0);
+        assert_eq!(root_size(&carried), (100.0, 80.0), "{kind:?}: take-off");
         set(&c.record("a", 12), PROGRESS, 0.5);
         c.scene.step(0.0);
         assert_eq!(c.scene.lifted().len(), 1, "{kind:?}: back still flies");
@@ -1442,5 +1459,188 @@ fn a_step_back_half_way_carries_into_the_other_shape() {
         assert_eq!(text_of(&fresh), "");
         assert_eq!(root_size(&fresh), (100.0, 80.0), "{kind:?}");
         assert!(!c.scene.poisoned());
+    }
+}
+
+/// 4.5: the use a carry left, emptied for the step, filled again while the
+/// instance flies (as a data-bound swap of its component, or
+/// `refill_slot`, fills it) no longer lays out the placeholder the flight
+/// reads its leaving end from. The step cancels at once rather than read a
+/// retired root: the instance stays at rest in the use it flew into, the
+/// use it left keeps what filled it, nothing flies, and the page steps on.
+#[test]
+fn a_use_left_filled_mid_flight_cancels_the_step() {
+    for kind in [DriverCarry::Use, DriverCarry::UseToWideBox] {
+        eprintln!("{kind:?}");
+        let mut c = Carry::new(kind);
+        let carried = c.held("a").unwrap();
+        c.scene.begin("a", "b", "t1").expect("the step begins");
+        set(&c.record("b", 11), PROGRESS, 0.5);
+        c.scene.step(0.0);
+        assert_eq!(c.scene.lifted().len(), 3, "{kind:?}: in flight");
+        nuxie_runtime::live_move::refill_slot(&c.unit("a")).expect("the use is filled");
+        let filled = c.held("a").expect("filled");
+        assert_ne!(filled, carried);
+        c.scene.step(0.0);
+        assert!(c.scene.lifted().is_empty(), "{kind:?}: the step cancels");
+        assert!(!c.scene.poisoned(), "{kind:?}");
+        assert_eq!(c.held("b"), Some(carried.clone()), "{kind:?}: at rest in b");
+        assert_eq!(root_size(&carried), (100.0, 80.0), "{kind:?}");
+        assert_eq!(c.held("a"), Some(filled), "{kind:?}: what filled it");
+        assert_eq!(
+            refused(c.scene.end("a", "b", "t1")),
+            ErrorKind::InvalidArgument,
+            "{kind:?}: nothing to land"
+        );
+        c.scene.step(0.25);
+        assert_eq!(
+            c.scene.draw_lines().len(),
+            4,
+            "{kind:?}: two units, two badges"
+        );
+        // The page carries again from where things are.
+        c.scene.write(|scene| {
+            assert_eq!(scene.move_row(&rows_list(), b"a", 1), Ok(true));
+        });
+        c.scene.step(0.0);
+        c.scene.begin("b", "a", "back").expect("back begins");
+        assert_eq!(c.held("a"), Some(carried.clone()), "{kind:?}: carried back");
+        c.scene.end("b", "a", "back").expect("back lands");
+        assert!(!c.scene.poisoned(), "{kind:?}");
+    }
+}
+
+/// The layout box of the use "unit" on row `key`: its place and size.
+fn unit_box(c: &Carry, key: &str) -> [f32; 4] {
+    c.unit(key)
+        .with_downcast::<source::nested_artboard_layout::NestedArtboardLayout, _>(|p| {
+            let b = p.layout_bounds();
+            [b.left(), b.top(), b.width(), b.height()]
+        })
+        .unwrap()
+}
+
+/// 4.5, the carry's ends in every shape: what each end lays out, at rest
+/// and in flight. The use a carry left keeps its box for the step through
+/// its frozen placeholder, so its row does not move. One frame into the
+/// flight the instance draws where it rested; at landing every row draws as
+/// at rest, the carried instance in the use it arrived at, a fresh one in
+/// the use it left.
+#[test]
+fn a_carrys_ends_keep_their_places_in_every_shape() {
+    for kind in KINDS {
+        eprintln!("{kind:?}");
+        let mut c = Carry::new(kind);
+        c.scene.step(0.0);
+        let rest = sorted(c.scene.drawn(RED));
+        let left = unit_box(&c, "a");
+        c.scene.begin("a", "b", "t1").expect("the step begins");
+        set(&c.record("b", 11), PROGRESS, 0.0);
+        c.scene.step(0.0);
+        let take_off = sorted(c.scene.drawn(RED));
+        assert!(
+            take_off.iter().any(|draw| same_box(draw.0, rest[0].0)),
+            "{kind:?}: the unit takes off where it rested: {take_off:?} / {rest:?}"
+        );
+        for p in [0.5, 1.0] {
+            set(&c.record("b", 11), PROGRESS, p);
+            c.scene.step(0.0);
+            assert_eq!(
+                unit_box(&c, "a"),
+                left,
+                "{kind:?} at {p}: the use left keeps its box"
+            );
+        }
+        c.scene.end("a", "b", "t1").expect("the step lands");
+        c.scene.step(0.0);
+        let landed = sorted(c.scene.drawn(RED));
+        assert_eq!(landed.len(), rest.len(), "{kind:?}");
+        for (at, (was, is)) in rest.iter().zip(&landed).enumerate() {
+            assert!(
+                same_box(was.0, is.0),
+                "{kind:?} draw {at}: {is:?} / {was:?}"
+            );
+        }
+    }
+}
+
+/// Draws sorted by place, left to right, then top to bottom.
+fn sorted(mut draws: Vec<([f32; 4], f32)>) -> Vec<([f32; 4], f32)> {
+    draws.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+    draws
+}
+
+fn same_box(a: [f32; 4], b: [f32; 4]) -> bool {
+    a.iter().zip(&b).all(|(a, b)| (a - b).abs() < 0.01)
+}
+
+/// 4.5, what happens outside the flight while an instance is carried
+/// between two rows, in a use, from a box into a use whose root is smaller
+/// than the box, and the reverse:
+/// - either row slept half way and woken: the step goes on and lands;
+/// - the rows moved in the list half way: the step goes on, its records
+///   still read from the row that was upper at begin, and lands;
+/// - the page resized half way: the step goes on and lands.
+/// Nothing is poisoned and the instance lands in the use it flew into.
+#[test]
+fn a_carry_flies_on_through_sleep_moves_and_a_resize() {
+    enum Change {
+        Sleep(&'static str),
+        Move,
+        Resize,
+    }
+    for kind in [
+        DriverCarry::Use,
+        DriverCarry::WideBoxToUse,
+        DriverCarry::UseToWideBox,
+    ] {
+        for change in [
+            Change::Sleep("a"),
+            Change::Sleep("b"),
+            Change::Move,
+            Change::Resize,
+        ] {
+            let what = match change {
+                Change::Sleep(row) => format!("{kind:?} sleeping {row}"),
+                Change::Move => format!("{kind:?} moving rows"),
+                Change::Resize => format!("{kind:?} resizing the page"),
+            };
+            eprintln!("{what}");
+            let mut c = Carry::new(kind);
+            let carried = c.held("a").unwrap();
+            c.scene.begin("a", "b", "t1").expect("the step begins");
+            let record = c.record("b", 11);
+            set(&record, PROGRESS, 0.5);
+            c.scene.step(0.0);
+            match change {
+                Change::Sleep(row) => {
+                    c.scene.sleep(row, true);
+                    c.scene.step(0.0);
+                    assert_eq!(c.scene.lifted().len(), 3, "{what}: asleep, it still flies");
+                    c.scene.sleep(row, false);
+                }
+                Change::Move => c.scene.write(|scene| {
+                    assert_eq!(scene.move_row(&rows_list(), b"a", 1), Ok(true));
+                }),
+                Change::Resize => {
+                    let root = c.scene.root().core_handle();
+                    CoreRegistry::set_double_handle(&root, 7, 320.0);
+                }
+            }
+            c.scene.step(0.0);
+            assert_eq!(c.scene.lifted().len(), 3, "{what}: it still flies");
+            assert!(!c.scene.poisoned(), "{what}");
+            let (w, h) = root_size(&carried);
+            close(w, 80.0);
+            close(h, 60.0);
+            set(&record, PROGRESS, 1.0);
+            c.scene.step(0.0);
+            c.scene.end("a", "b", "t1").expect("the step lands");
+            assert_eq!(c.held("b"), Some(carried.clone()), "{what}: landed");
+            assert_eq!(root_size(&carried), (100.0, 80.0), "{what}");
+            assert!(c.held("a").is_some_and(|fresh| fresh != carried), "{what}");
+            c.scene.step(0.0);
+            assert!(!c.scene.poisoned(), "{what}");
+        }
     }
 }

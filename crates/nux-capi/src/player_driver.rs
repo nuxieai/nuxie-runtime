@@ -2640,6 +2640,322 @@ mod tests {
         }
     }
 
+    /// A driver that runs `next`, when set, in its next round 0, and keeps
+    /// what each call it made answered.
+    #[derive(Default)]
+    struct Scripted {
+        next: Option<Box<dyn FnOnce(*mut NuxSceneWriter) -> Vec<NuxStatus>>>,
+        answers: Vec<NuxStatus>,
+    }
+
+    unsafe extern "C" fn drive_scripted(
+        context: *mut c_void,
+        round: *const NuxPlayerDriverRound,
+        writer: *mut NuxSceneWriter,
+    ) -> NuxStatus {
+        let scripted = unsafe { &mut *context.cast::<Scripted>() };
+        if unsafe { (*round).index } != 0 {
+            return NuxStatus::Ok;
+        }
+        if let Some(next) = scripted.next.take() {
+            let answers = next(writer);
+            scripted.answers.extend(answers);
+        }
+        NuxStatus::Ok
+    }
+
+    /// The driver page's list "rows", as a driver names it.
+    fn rows_list() -> NuxSceneObject {
+        NuxSceneObject {
+            struct_size: sized::<NuxSceneObject>(),
+            local_id: nuxie_runtime::live_move_fixture::DRIVER_ROWS,
+            path: std::ptr::null(),
+            path_len: 0,
+            row_keys: std::ptr::null(),
+            row_key_count: 0,
+        }
+    }
+
+    /// The path to the use "unit" on the row mounted by `row` and its list
+    /// row, for `driver_carry_fixture(DriverCarry::Use)`: "a" of A, "b" of B.
+    fn unit_path(row: &'static [u8]) -> ([NuxScenePathSegment; 2], [NuxSceneRowKey; 1]) {
+        use nuxie_runtime::live_move_fixture::{DRIVER_ROWS, DriverCarry, driver_carry_ids};
+        let ids = driver_carry_ids(DriverCarry::Use);
+        let (board, host) = if row == b"a" {
+            (ids.a, ids.unit_host[0])
+        } else {
+            (ids.b, ids.unit_host[1])
+        };
+        (
+            [
+                NuxScenePathSegment {
+                    artboard_global_id: ids.page,
+                    local_id: DRIVER_ROWS,
+                },
+                NuxScenePathSegment {
+                    artboard_global_id: board,
+                    local_id: host,
+                },
+            ],
+            [NuxSceneRowKey {
+                artboard_global_id: ids.page,
+                host_local_id: DRIVER_ROWS,
+                key: key(row),
+            }],
+        )
+    }
+
+    /// The text of the field "edit" inside the use "unit" on row `row`, read
+    /// through the C read in the state `step` names: its text, or the
+    /// status the read gave.
+    unsafe fn unit_text(
+        player: *mut NuxPlayer,
+        step: *const crate::NuxPlayerStepResult,
+        row: &'static [u8],
+    ) -> Result<String, NuxStatus> {
+        let (path, rows) = unit_path(row);
+        let object = NuxSceneObject {
+            struct_size: sized::<NuxSceneObject>(),
+            local_id: nuxie_runtime::live_move_fixture::CARRY_EDIT,
+            path: path.as_ptr(),
+            path_len: path.len(),
+            row_keys: rows.as_ptr(),
+            row_key_count: rows.len(),
+        };
+        let mut length = 0;
+        let status = unsafe {
+            crate::nux_player_scene_text_copy(
+                player,
+                step,
+                &object,
+                std::ptr::null_mut(),
+                0,
+                &mut length,
+            )
+        };
+        if status != NuxStatus::Ok {
+            return Err(status);
+        }
+        let mut buffer = vec![0u8; length];
+        let status = unsafe {
+            crate::nux_player_scene_text_copy(
+                player,
+                step,
+                &object,
+                buffer.as_mut_ptr(),
+                buffer.len(),
+                &mut length,
+            )
+        };
+        if status != NuxStatus::Ok {
+            return Err(status);
+        }
+        Ok(String::from_utf8(buffer).unwrap())
+    }
+
+    /// Steps the player once and reads the text of "edit" inside each row's
+    /// use "unit", "a" then "b", in the state that step leaves.
+    unsafe fn step_and_read(player: *mut NuxPlayer) -> [Result<String, NuxStatus>; 2] {
+        let step = crate::NuxPlayerStep {
+            elapsed_seconds: 1.0 / 60.0,
+            ..crate::NuxPlayerStep::default()
+        };
+        let mut result = std::ptr::null_mut();
+        unsafe {
+            assert_eq!(
+                crate::nux_player_step(player, &step, &mut result),
+                NuxStatus::Ok
+            );
+            let read = [
+                unit_text(player, result, b"a"),
+                unit_text(player, result, b"b"),
+            ];
+            crate::nux_player_step_result_free(result);
+            read
+        }
+    }
+
+    /// 4.5, through the C edge: a host reads where a driver page's carried
+    /// instance is by reading through each use's path, with
+    /// `nux_player_scene_text_copy`, in the Nux compiler's `Use` shape. The
+    /// text "carried" is typed into row "a"'s use before each step, so the
+    /// carried instance tells itself from a fresh one, whose text is the
+    /// file's, empty. Each case begins t1 from "a" to "b" and steps once:
+    /// in flight the arriving use reads "carried" and the use it left is
+    /// NOT_FOUND. Then:
+    /// - landed: both resolve, "b" the carried text, "a" a fresh instance's;
+    /// - "b" removed mid-step: the instance is back in "a", "b" NOT_FOUND;
+    /// - "a" removed mid-step: it stays in "b", "a" NOT_FOUND;
+    /// - after landing, back from "b" to "a" begun ("a" moved above "b"):
+    ///   in flight "a" reads it and "b" is NOT_FOUND; "a" removed mid-step
+    ///   puts it back in "b", and "b" removed mid-step leaves it in "a".
+    #[test]
+    fn a_host_reads_where_a_carried_instance_is_through_the_c_edge() {
+        use crate::{nux_player_step_begin_between as begin, nux_player_step_end_between as end};
+        use nuxie_runtime::live_move_fixture::{
+            CARRY_EDIT, DRIVER_A, DRIVER_B, DriverCarry, driver_carry_fixture,
+        };
+        #[derive(Clone, Copy, Debug)]
+        enum Then {
+            Land,
+            Remove(&'static [u8]),
+            BackRemove(&'static [u8]),
+        }
+        fn text(value: &str) -> Result<String, NuxStatus> {
+            Ok(value.to_owned())
+        }
+        const GONE: Result<String, NuxStatus> = Err(NuxStatus::NotFound);
+        let bytes = driver_carry_fixture(DriverCarry::Use);
+        for then in [
+            Then::Land,
+            Then::Remove(b"b"),
+            Then::Remove(b"a"),
+            Then::BackRemove(b"a"),
+            Then::BackRemove(b"b"),
+        ] {
+            let (file, instance, player) = open_player(&bytes);
+            let mut scripted = Scripted::default();
+            let driver = NuxPlayerDriver {
+                struct_size: sized::<NuxPlayerDriver>(),
+                context: (&raw mut scripted).cast(),
+                drive: Some(drive_scripted),
+                release: None,
+            };
+            // Mounts "a" of A and "b" of B, and types into "a"'s use.
+            scripted.next = Some(Box::new(|writer| unsafe {
+                let list = rows_list();
+                let mut answers = Vec::new();
+                for (row, artboard) in [(b"a".as_slice(), DRIVER_A), (b"b".as_slice(), DRIVER_B)] {
+                    answers.push(nux_scene_writer_mount_row_from(
+                        writer,
+                        &list,
+                        key(row),
+                        artboard,
+                        std::ptr::null_mut(),
+                    ));
+                }
+                let (path, rows) = unit_path(b"a");
+                let edit = NuxSceneObject {
+                    struct_size: sized::<NuxSceneObject>(),
+                    local_id: CARRY_EDIT,
+                    path: path.as_ptr(),
+                    path_len: path.len(),
+                    row_keys: rows.as_ptr(),
+                    row_key_count: rows.len(),
+                };
+                answers.push(nux_scene_writer_set_text(
+                    writer,
+                    &edit,
+                    817,
+                    string("carried"),
+                    std::ptr::null_mut(),
+                ));
+                answers
+            }));
+            let remove =
+                |row: &'static [u8]| -> Box<dyn FnOnce(*mut NuxSceneWriter) -> Vec<NuxStatus>> {
+                    Box::new(move |writer| unsafe {
+                        vec![nux_scene_writer_remove_row(
+                            writer,
+                            &rows_list(),
+                            key(row),
+                            std::ptr::null_mut(),
+                        )]
+                    })
+                };
+            unsafe {
+                assert_eq!(nux_player_driver_set(player, &driver), NuxStatus::Ok);
+                assert_eq!(
+                    step_and_read(player),
+                    [text("carried"), text("")],
+                    "{then:?}: at rest, each use its own"
+                );
+                assert_eq!(
+                    begin(player, key(b"a"), key(b"b"), string("t1")),
+                    NuxStatus::Ok
+                );
+                assert_eq!(
+                    step_and_read(player),
+                    [GONE, text("carried")],
+                    "{then:?}: in flight forward"
+                );
+                match then {
+                    Then::Land => {
+                        assert_eq!(
+                            end(player, key(b"a"), key(b"b"), string("t1")),
+                            NuxStatus::Ok
+                        );
+                        assert_eq!(
+                            step_and_read(player),
+                            [text(""), text("carried")],
+                            "landed: the use left holds a fresh instance"
+                        );
+                    }
+                    Then::Remove(row) => {
+                        scripted.next = Some(remove(row));
+                        let expected = if row == b"b" {
+                            [text("carried"), GONE]
+                        } else {
+                            [GONE, text("carried")]
+                        };
+                        assert_eq!(step_and_read(player), expected, "{then:?}: cancelled");
+                        assert_eq!(
+                            end(player, key(b"a"), key(b"b"), string("t1")),
+                            NuxStatus::InvalidArgument,
+                            "{then:?}: nothing to land"
+                        );
+                    }
+                    Then::BackRemove(row) => {
+                        assert_eq!(
+                            end(player, key(b"a"), key(b"b"), string("t1")),
+                            NuxStatus::Ok
+                        );
+                        scripted.next = Some(Box::new(|writer| unsafe {
+                            vec![nux_scene_writer_move_row(
+                                writer,
+                                &rows_list(),
+                                key(b"a"),
+                                1,
+                                std::ptr::null_mut(),
+                            )]
+                        }));
+                        assert_eq!(step_and_read(player), [text(""), text("carried")]);
+                        assert_eq!(
+                            begin(player, key(b"b"), key(b"a"), string("back")),
+                            NuxStatus::Ok
+                        );
+                        assert_eq!(
+                            step_and_read(player),
+                            [text("carried"), GONE],
+                            "{then:?}: in flight back"
+                        );
+                        scripted.next = Some(remove(row));
+                        let expected = if row == b"a" {
+                            [GONE, text("carried")]
+                        } else {
+                            [text("carried"), GONE]
+                        };
+                        assert_eq!(step_and_read(player), expected, "{then:?}: cancelled");
+                    }
+                }
+                assert_eq!(nux_player_driver_clear(player), NuxStatus::Ok);
+            }
+            assert!(
+                scripted
+                    .answers
+                    .iter()
+                    .all(|status| *status == NuxStatus::Ok),
+                "{then:?}: {:?}",
+                scripted.answers
+            );
+            unsafe {
+                assert_eq!(crate::nux_player_free(player), NuxStatus::Ok);
+                assert_eq!(crate::nux_artboard_instance_free(instance), NuxStatus::Ok);
+                assert_eq!(crate::nux_file_free(file), NuxStatus::Ok);
+            }
+        }
+    }
+
     /// What the replacing driver does in its next round 0, and what it was
     /// told.
     #[derive(Default)]

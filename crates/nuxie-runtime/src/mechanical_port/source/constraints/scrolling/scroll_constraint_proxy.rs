@@ -2,14 +2,15 @@ use std::collections::HashSet;
 
 use crate::css_layout::pointer::in_css;
 use crate::mechanical_port::source::{
-    artboard::Artboard,
+    artboard::RuntimeArtboardInstanceWeakHandle,
+    artboard_component_list::ArtboardComponentList,
     constraints::{
         draggable_constraint::{DraggableConstraintDirection, DraggableProxy},
         scrolling::scroll_constraint::ScrollConstraint,
     },
     core::CoreHandle,
     drawable::RuntimeDrawableOccurrence,
-    math::vec2d::Vec2D,
+    math::{mat2d::Mat2D, vec2d::Vec2D},
     scroll_event::{ScrollEvent, ScrollPhase},
 };
 
@@ -61,9 +62,11 @@ fn crosses_threshold(constraint: &ScrollConstraint, delta: Vec2D) -> Option<bool
 /// Nuxie: whether an interactive scroll in CSS content around `viewport`,
 /// other than `own`, starts under a drag by `delta`: one whose content is
 /// `viewport` or holds it, through the used components and list rows
-/// hosting it (docs/CSS_LAYOUT.md, 3).
+/// hosting it (docs/CSS_LAYOUT.md, 3). Each scroll is asked with the drag as
+/// its own state machine sees it: every scroll in one artboard hears the
+/// same pointer, and a host hears it in its own space ([`drag_in_host`]).
 fn css_scroll_around_starts(viewport: &CoreHandle, own: &CoreHandle, delta: Vec2D) -> bool {
-    let starts = |scroll: &CoreHandle| {
+    let starts = |scroll: &CoreHandle, delta: Vec2D| {
         scroll
             .with(|object| {
                 let scroll = object.as_scroll_constraint()?;
@@ -82,29 +85,112 @@ fn css_scroll_around_starts(viewport: &CoreHandle, own: &CoreHandle, delta: Vec2
     // viewport is a child of one of its ancestors. Each is visited once.
     let mut visited = HashSet::new();
     let mut current = Some(viewport.clone());
+    let mut delta = delta;
     while let Some(component) = current {
         if !visited.insert(component.clone()) {
             break;
         }
-        let (children, parent) = component
+        let (children, parent, hosted) = component
             .with(|object| {
-                (
-                    object
-                        .as_container_component()
-                        .map(|container| container.children().to_vec())
-                        .unwrap_or_default(),
-                    object
-                        .component_parent_handle()
-                        .or_else(|| object.as_artboard().and_then(Artboard::host)),
-                )
+                let children = object
+                    .as_container_component()
+                    .map(|container| container.children().to_vec())
+                    .unwrap_or_default();
+                if let Some(parent) = object.component_parent_handle() {
+                    return (children, Some(parent), None);
+                }
+                // An artboard's root: the walk goes on in its host.
+                match object.as_artboard() {
+                    Some(artboard) => (
+                        children,
+                        artboard.host(),
+                        Some((
+                            artboard
+                                .has_self_transform()
+                                .then(|| artboard.self_transform()),
+                            artboard.runtime_weak_handle(),
+                        )),
+                    ),
+                    None => (children, None, None),
+                }
             })
             .unwrap_or_default();
-        if children.iter().any(|child| child != own && starts(child)) {
+        if children
+            .iter()
+            .any(|child| child != own && starts(child, delta))
+        {
             return true;
+        }
+        if let (Some(host), Some((self_transform, instance))) = (&parent, hosted) {
+            let Some(mapped) = drag_in_host(delta, self_transform, &instance, host) else {
+                break;
+            };
+            delta = mapped;
         }
         current = parent;
     }
     false
+}
+
+/// Nuxie: `delta`, a drag as the state machine of a hosted artboard sees it,
+/// as its host's state machine sees the same drag. The pointer path maps a
+/// pointer into the artboard by the host's world-to-local mapping
+/// (`nested_mapping` for a used component, the list's `world_to_local` for
+/// a row) and then the machine's `map_to_content_space` (the artboard's own
+/// transform); this runs the linear part of each backward, since a drag is
+/// a vector. None where that mapping has no linear inverse: a host that
+/// bends the artboard through a mesh, a transform that cannot be inverted,
+/// or a host that passes no pointer in.
+fn drag_in_host(
+    delta: Vec2D,
+    self_transform: Option<Mat2D>,
+    instance: &RuntimeArtboardInstanceWeakHandle,
+    host: &CoreHandle,
+) -> Option<Vec2D> {
+    let local = match self_transform {
+        Some(transform) => Vec2D::transform_dir(delta, &transform),
+        None => delta,
+    };
+    let to_local = if let Some(to_local) = host
+        .with(|object| {
+            let nested = object.as_nested_artboard()?;
+            if nested
+                .mesh_host_if_any()
+                .is_some_and(|mesh| mesh.borrow().pointers_follow_mesh())
+            {
+                return Some(None);
+            }
+            let mut point = Vec2D::default();
+            let mut to_local = Mat2D::default();
+            Some(
+                nested
+                    .world_to_local_mapped(Vec2D::default(), &mut point, None, Some(&mut to_local))
+                    .then_some(to_local),
+            )
+        })
+        .flatten()
+    {
+        to_local?
+    } else {
+        let instance = instance.upgrade()?;
+        host.with_downcast_mut::<ArtboardComponentList, _>(|list| {
+            let index = list.index_of_artboard_instance(&instance);
+            let mut map = |world: Vec2D| {
+                let mut local = Vec2D::default();
+                list.world_to_local(world, &mut local, index)
+                    .then_some(local)
+            };
+            let origin = map(Vec2D::new(0.0, 0.0))?;
+            let x = map(Vec2D::new(1.0, 0.0))? - origin;
+            let y = map(Vec2D::new(0.0, 1.0))? - origin;
+            Some(Mat2D::new(x.x, x.y, y.x, y.y, 0.0, 0.0))
+        })
+        .flatten()?
+    };
+    let mut to_host = Mat2D::default();
+    to_local
+        .invert(&mut to_host)
+        .then(|| Vec2D::transform_dir(local, &to_host))
 }
 
 impl DraggableProxy for ViewportDraggableProxy {

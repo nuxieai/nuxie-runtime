@@ -199,14 +199,17 @@ impl Plan {
         // is still on a Screen and empty, and the placement it flew in gets
         // a copy of its own. Otherwise it stays where it is, and the
         // placement it left, if still there, gets one. The list's unmount
-        // hook already took one home whose arriving Screen went.
+        // hook already took one home whose arriving Screen went. Only the
+        // instance itself goes back: what a binding swapped into the
+        // arriving placement while it flew stays there, never carried, and
+        // the instance, in no placement, is released.
         for flight in &lifted {
             let Some(carried) = &flight.carried else {
                 continue;
             };
             let (from, to) = (&carried.from, &carried.to);
             let home = |host: &CoreHandle| crate::hosted_scene::is_carry_host(host);
-            if home(from) && child(from)?.is_none() && home(to) && child(to)?.is_some() {
+            if home(from) && child(from)?.is_none() && home(to) && carried.is_in(to) {
                 super::carry(to, from, false)?;
                 carried.written.home();
                 settle_slot(from)?;

@@ -12419,6 +12419,78 @@ return function() return {init=init,advance=advance} end
         assert_eq!(string_value(&model, "caption"), "mine");
     }
 
+    /// Swaps the component `slot` places, as a binding of its artboard to
+    /// the view model does when the bound value changes to `name`.
+    fn bound_swap(s: &Page, slot: &CoreHandle, name: &str) {
+        use nuxie_runtime::source::viewmodel::viewmodel_instance_artboard::ViewModelInstanceArtboard;
+        let value = slot
+            .insert_sibling(ViewModelInstanceArtboard::default())
+            .unwrap();
+        let asset = s
+            ._file
+            .with_file(|f| f.bindable_artboard_named(name))
+            .unwrap();
+        value.with_downcast_mut::<ViewModelInstanceArtboard, _>(|v| v.set_asset(Some(asset)));
+        // As the binding does: by the kind of placement.
+        assert!(
+            nuxie_runtime::source::generated::core_registry::artboard_referencer_update_artboard_handle(
+                slot,
+                Some(value)
+            )
+        );
+    }
+
+    /// The placement the instance flies into, swapped by its binding half
+    /// way, to another component or to a new instance of the same one, is
+    /// no longer where the instance is. Its box still is the box it took off
+    /// as, so the flight flies on and lands: B keeps what the binding put in
+    /// it, A gets a fresh instance of its own, and nothing is carried.
+    /// Removing B instead, once swapped, ends the step and leaves what
+    /// filled B to go with it: the unmount hook takes home only the instance
+    /// that took off. Oracle: the carry's rule for a placement filled while
+    /// the instance is away (`in_place_a_placement_filled_while_it_flies_is_not_its_home`),
+    /// for the other placement, and the Cancel rule (docs/live-moves.md, A
+    /// transferring unit).
+    #[test]
+    fn in_place_the_placement_flown_into_swapped_mid_flight_keeps_the_swap() {
+        for name in ["unit y", "unit x"] {
+            for remove in [false, true] {
+                let what = format!("swapped to {name}, B removed: {remove}");
+                let mut s = Page::new(InPlaceCarry::Transfer);
+                let original = child(&s.pa).unwrap().core_handle();
+                s.begin("B", "t1");
+                s.fly(0.5);
+                bound_swap(&s, &s.pb, name);
+                let swapped = holds(&s.pb).unwrap();
+                assert_ne!(swapped, original, "{what}");
+                if remove {
+                    remove_screen(&s, 1);
+                    s.advance(0.0);
+                    assert!(
+                        s.moves.flight_controls(&s.root).is_empty(),
+                        "{what}: the step is over"
+                    );
+                } else {
+                    // The box it flies into is still the box it took off
+                    // as, so the flight flies on and lands.
+                    s.fly(0.75);
+                    s.fly(1.0);
+                    s.end("B", "t1");
+                }
+                s.advance(0.0);
+                if !remove {
+                    assert_eq!(holds(&s.pb), Some(swapped.clone()), "{what}: B keeps it");
+                }
+                let fresh = holds(&s.pa).expect("A is refilled");
+                assert!(
+                    fresh != original && fresh != swapped,
+                    "{what}: A holds a fresh instance"
+                );
+                assert!(s.paths(&s.a) > 0, "{what}: A draws");
+            }
+        }
+    }
+
     /// The placement it left, filled again while the instance flies (as a
     /// data-bound swap of its component would), is not the instance come
     /// home: the instance lands with B's values, and the placement keeps

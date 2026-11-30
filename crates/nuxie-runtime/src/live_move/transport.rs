@@ -82,11 +82,13 @@ impl NestedArtboard {
             .and_then(|state| state.carried_by.clone())
     }
     /// Whether this placement holds the instance a transfer carried out of
-    /// `left`.
+    /// `left`: that instance itself, the one it took in (`mounted`), not
+    /// one a binding swapped in since.
     pub(crate) fn live_move_carries_for(&self, left: &CoreHandle) -> bool {
+        let held = self.artboard_instance_default().map(|i| i.core_handle());
         self.live_move
             .as_ref()
-            .is_some_and(|state| state.origin_home.as_ref() == Some(left))
+            .is_some_and(|state| state.origin_home.as_ref() == Some(left) && state.mounted == held)
     }
     /// The CSS-slot gate the frame's hosting set, as `remember` kept it.
     pub(crate) fn live_move_gate(&self) -> bool {
@@ -1070,9 +1072,11 @@ fn register_loan(slot: &CoreHandle, occupied: bool) {
 }
 
 /// Structural unmount hook, run by the list before it changes its rows. An
-/// instance in the air (in a placement that names its `origin_home`) on a
-/// row the change removes goes back to the slot it took off from, when that
-/// slot is empty and on a row the change keeps or on no row of this list.
+/// instance in the air (in a placement that names its `origin_home`, and
+/// still the instance that placement took in, not one a binding swapped in
+/// since) on a row the change removes goes back to the slot it took off
+/// from, when that slot is empty and on a row the change keeps or on no row
+/// of this list.
 /// Otherwise it goes with its row. Nothing else is done here: the plan
 /// settles the step at its next call (`Plan::settle`), before the next
 /// frame. This never borrows the plan, since an update pass the plan runs
@@ -1124,9 +1128,14 @@ pub(crate) fn settle_leaving_rows(owner: &CoreHandle, next: &[CoreHandle]) -> Re
                         if child(&holder)?.is_none() {
                             continue;
                         }
+                        // Only the instance that took off goes home: one a
+                        // binding swapped in since is not the one `mounted`
+                        // names, and stays with its row.
+                        let held = child(&holder)?.map(|instance| instance.core_handle());
                         let Some(origin) = read(&holder, |s| {
                             s.live_move
                                 .as_ref()
+                                .filter(|state| state.mounted == held)
                                 .and_then(|state| state.origin_home.clone())
                         })?
                         .filter(CoreHandle::is_alive) else {

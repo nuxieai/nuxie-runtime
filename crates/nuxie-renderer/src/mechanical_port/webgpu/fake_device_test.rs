@@ -11,7 +11,7 @@ use super::webgpu_cpp_decl::{Adapter, Device, Queue};
 use super::webgpu_decl::*;
 
 use super::WebGpuProductBackend;
-use crate::NativeWebGpuFactory;
+use crate::{NativeWebGpuFactory, RendererError};
 use nuxie_render_api::Factory;
 use std::cell::Cell;
 use std::ffi::c_void;
@@ -179,4 +179,41 @@ fn the_render_context_keeps_upstreams_texture_size() {
         ContextOptions::default(),
     ));
     assert_eq!(context.platformFeatures().maxTextureSize, 2048);
+}
+
+// A recording's stage at three times a 430 by 932 frame is 1290 by 2796: past
+// the 2048 the render context keeps, inside the 8192 the device allows. The
+// pictures and video frames the factory makes fit the device's limit.
+#[test]
+fn the_factorys_pictures_fit_its_devices_limit() {
+    MAX_TEXTURE_DIMENSION_2D.set(8192);
+    let factory = factory_on_fake_device();
+    for (width, height) in [(1206, 2622), (1290, 2796), (8192, 8192)] {
+        assert!(factory
+            .check_texture_extent("external image", width, height)
+            .is_ok());
+    }
+    for (width, height) in [(8193, 1), (1, 8193), (0, 1)] {
+        assert!(factory
+            .check_texture_extent("external image", width, height)
+            .is_err());
+    }
+}
+
+// A decoded picture past the device's limit is refused with the device's number,
+// not the render context's 2,048. Nothing smaller is uploaded: the fake device
+// makes no texture.
+#[test]
+fn the_factorys_uploads_are_held_to_its_devices_limit() {
+    for limit in [4096, 8192] {
+        MAX_TEXTURE_DIMENSION_2D.set(limit);
+        let factory = factory_on_fake_device();
+        let width = limit + 1;
+        let pixels = vec![0; width as usize * 4];
+        let refused = factory.upload_canonical_rgba8_premul_srgb(width, 1, width * 4, &pixels);
+        assert!(matches!(
+            refused,
+            Err(RendererError::InvalidTextureExtent { max_dimension, .. }) if max_dimension == limit
+        ));
+    }
 }

@@ -4264,6 +4264,10 @@ pub struct StateMachineInstance {
     /// since the host last read them: each press stopped being a tap
     /// (docs/CSS_LAYOUT.md, 4.5). Each pointer is held once.
     scroll_taken: Vec<i32>,
+    /// The presses a CSS scroll here has already taken, until each ends:
+    /// a press is reported once, however often its drag starts again (a
+    /// second finger on the same scroll restarts it).
+    scroll_taken_presses: Vec<i32>,
     listener_groups: Vec<RuntimeListenerGroupHandle>,
     host_dispatching: Rc<Cell<bool>>,
     capture_run_by_host: bool,
@@ -4379,6 +4383,7 @@ impl StateMachineInstance {
             css_hits: false,
             drag_holders: Vec::new(),
             scroll_taken: Vec::new(),
+            scroll_taken_presses: Vec::new(),
             listener_groups: Vec::new(),
             host_dispatching: Rc::new(Cell::new(false)),
             capture_run_by_host: false,
@@ -5562,10 +5567,13 @@ impl StateMachineInstance {
     /// A CSS scroll here took `pointer_id`'s press as its drag started: the
     /// press is no longer a tap (docs/CSS_LAYOUT.md, 4.5). The host reads it
     /// from the root machine with [`Self::take_scroll_taken`].
+    /// A press is recorded once until it ends.
     pub(crate) fn record_scroll_taken(&mut self, pointer_id: i32) {
-        if !self.scroll_taken.contains(&pointer_id) {
-            self.scroll_taken.push(pointer_id);
+        if self.scroll_taken_presses.contains(&pointer_id) {
+            return;
         }
+        self.scroll_taken_presses.push(pointer_id);
+        self.scroll_taken.push(pointer_id);
     }
 
     /// The pointers a CSS scroll took since the last read, here or in a
@@ -5719,6 +5727,7 @@ impl StateMachineInstance {
         if hit_type == ListenerType::Down {
             self.css_drag_owners.retain(|&(id, _)| id != pointer_id);
             self.drag_holders.retain(|&id| id != pointer_id);
+            self.scroll_taken_presses.retain(|&id| id != pointer_id);
         }
         // An event bubbles from a hit to the CSS boxes it is in, which hear
         // it whatever their own geometry, deepest first. An opaque hit blocks
@@ -5817,6 +5826,7 @@ impl StateMachineInstance {
         if matches!(hit_type, ListenerType::Up | ListenerType::Exit) {
             self.css_drag_owners.retain(|&(id, _)| id != pointer_id);
             self.drag_holders.retain(|&id| id != pointer_id);
+            self.scroll_taken_presses.retain(|&id| id != pointer_id);
         }
         for (ended_pointer_id, ended_button) in drag_ended {
             self.drag_end(position, timestamp, ended_pointer_id, ended_button);
@@ -6656,6 +6666,7 @@ impl StateMachineInstance {
             // Left as it is: a scroll took these presses before the reset,
             // and the host has yet to read that.
             scroll_taken: _,
+            scroll_taken_presses: _,
             disabled_pointer_ids: _,
             hit_components: _,
             // What the machine is, where it lives and what links to it: its

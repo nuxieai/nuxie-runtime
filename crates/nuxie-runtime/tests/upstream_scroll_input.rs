@@ -852,3 +852,65 @@ fn pointer_clock_drag_settles_identically_despite_dispatch_delays() {
     );
     assert_eq!(fast, play(true));
 }
+
+/// With the pointer clock on, a drag is timed by its stamps alone. The same
+/// drag, the same positions and stamps, comes to rest at the same offset
+/// whether its moves arrive together with no frame between them (a host
+/// that steps a frame's touches in one call) or one move a frame. The flick
+/// is slow enough that it rests short of the content's end, so the two
+/// cannot agree only by both stopping there.
+#[test]
+fn pointer_clock_drag_settles_identically_bunched_or_one_move_a_frame() {
+    let _clock_guard = TEST_CLOCK_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    use nuxie_runtime::source::pointer_button::PointerButton;
+    // A thirty-second of a second apart, from a start far from zero: every
+    // stamp and every difference between two is exact in binary.
+    let stamp = |step: usize| 512.0 + step as f32 / 32.0;
+    let play = |bunched: bool| {
+        let scene = Scene::vertical();
+        let position = scene.center();
+        scene.smi.with_instance_mut(|s| {
+            s.set_pointer_scroll_clock(true);
+            s.pointer_down_at(position, stamp(0), 0, PointerButton::Primary);
+        });
+        for step in 1..=4 {
+            scene.smi.with_instance_mut(|s| {
+                s.pointer_move(
+                    position + Vec2D::new(0.0, -20.0 * step as f32),
+                    stamp(step),
+                    0,
+                );
+            });
+            if !bunched {
+                scene.advance(1.0 / 60.0);
+            }
+        }
+        let speed = physics(&scene.scroll, |p| p.speed());
+        let lifted = scene.get(ScrollConstraint::offset_y);
+        scene.smi.with_instance_mut(|s| {
+            s.pointer_up_at(
+                position + Vec2D::new(0.0, -80.0),
+                stamp(5),
+                0,
+                PointerButton::Primary,
+            );
+        });
+        for _ in 0..600 {
+            scene.advance(1.0 / 60.0);
+        }
+        let rest = scene.get(ScrollConstraint::offset_y);
+        let end = scene.get(ScrollConstraint::max_offset_y);
+        (speed, lifted, rest, end)
+    };
+    let spread = play(false);
+    let (speed, lifted, rest, end) = spread;
+    // Twenty points each thirty-second of a second.
+    approx(speed.y, -640.0);
+    assert!(
+        rest < lifted && rest > end,
+        "the flick carries past the lift and rests short of the end: {spread:?}"
+    );
+    assert_eq!(play(true), spread);
+}

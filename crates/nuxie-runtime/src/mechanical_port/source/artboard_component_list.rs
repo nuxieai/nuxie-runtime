@@ -604,6 +604,15 @@ impl ArtboardComponentList {
         -1
     }
 
+    /// Nuxie: the row, in the list's order, whose instance is `artboard`,
+    /// the artboard a semantic boundary names. A row not built has none.
+    pub(crate) fn row_of_artboard(&self, artboard: &CoreHandle) -> Option<usize> {
+        self.artboard_instances_by_index.iter().position(|row| {
+            row.as_ref()
+                .is_some_and(|row| row.core_handle() == *artboard)
+        })
+    }
+
     pub fn state_machine_instance(&self, index: i32) -> Option<RuntimeStateMachineInstanceHandle> {
         (index >= 0)
             .then(|| self.state_machines_by_index.get(index as usize))
@@ -1464,6 +1473,21 @@ impl ArtboardComponentList {
         self.recompute_list_uses_draw_index_sort();
         self.sync_draw_index_listeners();
         self.updating_list = was_updating_list;
+        // Nuxie: the rows took a new order, which a sibling list read in
+        // written order takes only from a structure change: it is never
+        // sorted again for a move of bounds (`SemanticManager::sort_nodes`).
+        // A keyed move adds and removes no node, so nothing else marks it.
+        let semantic_manager = self
+            .component()
+            .with_artboard(Artboard::semantic_manager_handle)
+            .flatten();
+        if let Some(semantic_manager) = semantic_manager {
+            semantic_manager.with_semantic_manager_mut(|manager| {
+                manager.mark_dirty(
+                    crate::mechanical_port::source::semantic::semantic_dirt::SemanticDirt::STRUCTURE,
+                )
+            });
+        }
         let focus_manager = self
             .component()
             .with_artboard(Artboard::focus_manager_handle)

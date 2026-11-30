@@ -1,3 +1,4 @@
+use crate::mechanical_port::source::core::CoreHandle;
 use crate::mechanical_port::source::semantic::{
     semantic_dirt::SemanticDirt,
     semantic_node::{SemanticNode, SemanticNodeRef},
@@ -61,6 +62,49 @@ impl RuntimeSemanticManagerHandle {
         {
             node.manager = None;
         }
+    }
+}
+
+/// Nuxie: where the objects a semantic node can be placed by (its record,
+/// or the host of its artboard) are written in each CSS-mode artboard, as
+/// their index in its objects. Read once for each artboard a sort of the
+/// tree reaches, and dropped with that sort.
+#[derive(Default)]
+struct WrittenPlaces(HashMap<CoreHandle, Option<HashMap<CoreHandle, usize>>>);
+
+impl WrittenPlaces {
+    fn places(&mut self, artboard: &CoreHandle) -> Option<&HashMap<CoreHandle, usize>> {
+        use crate::mechanical_port::source::{
+            artboard::Artboard,
+            generated::{
+                artboard_component_list_base::ArtboardComponentListBase,
+                nested_artboard_base::NestedArtboardBase,
+                semantic::semantic_data_base::SemanticDataBase,
+            },
+        };
+        self.0
+            .entry(artboard.clone())
+            .or_insert_with(|| {
+                artboard.with_downcast::<Artboard, _>(|artboard| {
+                    artboard
+                        .objects()
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(index, object)| {
+                            let object = object.as_ref()?;
+                            [
+                                SemanticDataBase::TYPE_KEY,
+                                NestedArtboardBase::TYPE_KEY,
+                                ArtboardComponentListBase::TYPE_KEY,
+                            ]
+                            .into_iter()
+                            .any(|key| object.is_type_of(key))
+                            .then(|| (object.clone(), index))
+                        })
+                        .collect()
+                })
+            })
+            .as_ref()
     }
 }
 
@@ -412,7 +456,135 @@ impl SemanticManager {
             self.flatten_node(&child, id as i32, &mut child_sibling, out);
         }
     }
-    fn sort_nodes(nodes: &mut [SemanticNodeRef]) {
+    /// Put each sibling list of `nodes` and beneath it in reading order.
+    /// `artboard` is the artboard that holds where `nodes` are written. A
+    /// list held by a CSS-mode artboard is read in the order it is written
+    /// ([`Self::sort_written`]); any other list in upstream's visual order,
+    /// top edge then left edge. Each list is asked on its own, so a
+    /// Rive-made artboard nested in a CSS-mode one sorts its inside by
+    /// position while its boundary takes its written place among the
+    /// host's siblings, and the reverse the same way.
+    fn sort_nodes(
+        nodes: &mut [SemanticNodeRef],
+        artboard: Option<CoreHandle>,
+        written: &mut WrittenPlaces,
+    ) {
+        match artboard.filter(Self::is_css_artboard) {
+            Some(artboard) => Self::sort_written(nodes, &artboard, written),
+            None => Self::sort_visual(nodes),
+        }
+        for node in nodes {
+            if !Self::is_hidden_node(node) {
+                let artboard = Self::children_artboard(&node.borrow());
+                Self::sort_nodes(&mut node.borrow_mut().children, artboard, written);
+            }
+        }
+    }
+
+    /// Nuxie: whether `artboard` is CSS-mode content, whose semantics are
+    /// read in written order.
+    fn is_css_artboard(artboard: &CoreHandle) -> bool {
+        use crate::mechanical_port::source::artboard::Artboard;
+        artboard
+            .with_downcast::<Artboard, _>(|artboard| artboard.base.base.is_css_mode())
+            .unwrap_or(false)
+    }
+
+    /// Nuxie: the artboard that holds where `node` is written: a record's
+    /// own artboard, and for a boundary the artboard of the host that
+    /// places it (a nested artboard's host, or the list it is a row of).
+    fn place_artboard(node: &SemanticNode) -> Option<CoreHandle> {
+        let written = if node.is_boundary_node {
+            Self::boundary_host(node)?
+        } else {
+            node.semantic_data.clone()?
+        };
+        written
+            .with(|object| object.as_component()?.artboard_handle())
+            .flatten()
+    }
+
+    /// Nuxie: the artboard that holds where `node`'s children are written.
+    /// Every child of one parent belongs to one artboard, since a record
+    /// finds its parent without leaving its artboard: a boundary's
+    /// children are its artboard's, a record's its own artboard's.
+    fn children_artboard(node: &SemanticNode) -> Option<CoreHandle> {
+        if node.is_boundary_node {
+            node.boundary_artboard.clone()
+        } else {
+            Self::place_artboard(node)
+        }
+    }
+
+    /// Nuxie: the artboard that holds where the roots are written, the
+    /// root artboard, as any root's place gives it.
+    fn roots_artboard(&self) -> Option<CoreHandle> {
+        self.roots
+            .first()
+            .and_then(|root| Self::place_artboard(&root.borrow()))
+    }
+
+    /// Nuxie: whether the siblings under `parent` (the roots for `None`)
+    /// are read in written order, so a change of bounds never moves them.
+    fn reads_written(&self, parent: Option<&SemanticNode>) -> bool {
+        let artboard = match parent {
+            Some(parent) => Self::children_artboard(parent),
+            None => self.roots_artboard(),
+        };
+        artboard.as_ref().is_some_and(Self::is_css_artboard)
+    }
+
+    /// Nuxie: the host object that places a boundary's artboard.
+    fn boundary_host(node: &SemanticNode) -> Option<CoreHandle> {
+        use crate::mechanical_port::source::artboard::Artboard;
+        node.boundary_artboard
+            .as_ref()?
+            .with_downcast::<Artboard, _>(Artboard::host)
+            .flatten()
+    }
+
+    /// Nuxie: sort one sibling list of `artboard`, a CSS-mode artboard, by
+    /// where each node is written in it: a record by its index in the
+    /// artboard's objects; a boundary by its host's index, and a list
+    /// row's boundary by its list's index, then its row in the list's
+    /// order. A node whose place is not found keeps its place after the
+    /// rest. The sort is stable and reads no bounds.
+    fn sort_written(
+        nodes: &mut [SemanticNodeRef],
+        artboard: &CoreHandle,
+        written: &mut WrittenPlaces,
+    ) {
+        use crate::mechanical_port::source::artboard_component_list::ArtboardComponentList;
+        if nodes.len() < 2 {
+            return;
+        }
+        let Some(places) = written.places(artboard) else {
+            return;
+        };
+        let place = |node: &SemanticNodeRef| -> Option<(usize, usize)> {
+            let node = node.borrow();
+            if !node.is_boundary_node {
+                return places
+                    .get(node.semantic_data.as_ref()?)
+                    .map(|&index| (index, 0));
+            }
+            let host = Self::boundary_host(&node)?;
+            let index = *places.get(&host)?;
+            let shown = node.boundary_artboard.as_ref()?;
+            let row = host
+                .with_downcast::<ArtboardComponentList, _>(|list| list.row_of_artboard(shown))
+                .flatten()
+                .unwrap_or(0);
+            Some((index, row))
+        };
+        nodes.sort_by_cached_key(|node| {
+            place(node).map_or((true, 0, 0), |(index, row)| (false, index, row))
+        });
+    }
+
+    /// Upstream's `sortChildrenByVisualPosition`: by top edge, then left
+    /// edge, a node with empty bounds after the rest.
+    fn sort_visual(nodes: &mut [SemanticNodeRef]) {
         nodes.sort_by(|a, b| {
             let a = a.borrow().bounds;
             let b = b.borrow().bounds;
@@ -443,11 +615,6 @@ impl SemanticManager {
                 std::cmp::Ordering::Equal
             }
         });
-        for node in nodes {
-            if !Self::is_hidden_node(node) {
-                Self::sort_nodes(&mut node.borrow_mut().children);
-            }
-        }
     }
     fn flatten(&self) -> Vec<SemanticsDiffNode> {
         let mut out = Vec::with_capacity(self.last_flat_snapshot.len());
@@ -640,12 +807,16 @@ impl SemanticManager {
                     root_moved = true;
                 }
             }
+            // A list read in written order keeps its order whatever moves.
             needs_reorder = parents.iter().any(|parent| {
                 let parent = parent.borrow();
-                parent.children.len() > 1 && !Self::nodes_in_visual_order(&parent.children)
+                parent.children.len() > 1
+                    && !Self::nodes_in_visual_order(&parent.children)
+                    && !self.reads_written(Some(&*parent))
             }) || (root_moved
                 && self.roots.len() > 1
-                && !Self::nodes_in_visual_order(&self.roots));
+                && !Self::nodes_in_visual_order(&self.roots)
+                && !self.reads_written(None));
         }
         // Content changes can invalidate absorbed children, a derived label,
         // or an interactive node whose explicit label has been cleared. The
@@ -664,7 +835,8 @@ impl SemanticManager {
             });
         if structure || rederive || needs_reorder || self.last_flat_snapshot.is_empty() {
             if structure || needs_reorder || self.last_flat_snapshot.is_empty() {
-                Self::sort_nodes(&mut self.roots);
+                let artboard = self.roots_artboard();
+                Self::sort_nodes(&mut self.roots, artboard, &mut WrittenPlaces::default());
             }
             self.derived_labels.clear();
             self.excluded_ids.clear();
@@ -790,3 +962,7 @@ fn request_data_focus(data: Option<crate::mechanical_port::source::core::CoreHan
         )
     })
 }
+
+#[cfg(test)]
+#[path = "semantic_reading_order_tests.rs"]
+mod semantic_reading_order_tests;

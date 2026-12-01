@@ -191,8 +191,24 @@ impl Lists {
 }
 
 /// Every `.riv` the tests can reach: the committed fixtures, and the
-/// upstream corpus when `RIVE_RUNTIME_DIR` names it.
-fn corpus() -> Vec<PathBuf> {
+/// upstream corpus when `RIVE_RUNTIME_DIR` names it. A file whose bytes
+/// equal an earlier one's (a build host may stage the upstream corpus under
+/// the fixtures too) is listed once.
+fn corpus() -> Vec<(PathBuf, Vec<u8>)> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut seen = std::collections::HashSet::new();
+    corpus_paths()
+        .into_iter()
+        .filter_map(|path| {
+            let bytes = std::fs::read(&path).ok()?;
+            let mut hasher = DefaultHasher::new();
+            bytes.hash(&mut hasher);
+            seen.insert(hasher.finish()).then_some((path, bytes))
+        })
+        .collect()
+}
+
+fn corpus_paths() -> Vec<PathBuf> {
     let mut roots = vec![
         Path::new(option_env!("BAZEL_CARGO_MANIFEST_DIR").unwrap_or(env!("CARGO_MANIFEST_DIR")))
             .join("../../fixtures"),
@@ -314,12 +330,9 @@ fn rebuild_changes_nothing_on_loaded_content() {
     let files = corpus();
     let (mut same, mut not_loaded, mut panics, mut unsteady) = (0, 0, Vec::new(), Vec::new());
     let mut differing = Vec::new();
-    for path in &files {
-        let Ok(bytes) = std::fs::read(path) else {
-            continue;
-        };
+    for (path, bytes) in &files {
         let name = name_of(path);
-        match check_file(&bytes) {
+        match check_file(bytes) {
             Outcome::Same => same += 1,
             Outcome::NotLoaded => not_loaded += 1,
             Outcome::PanicsWithoutRebuild => panics.push(name),
@@ -328,7 +341,7 @@ fn rebuild_changes_nothing_on_loaded_content() {
         }
     }
     eprintln!(
-        "[rebuild] {} files: {same} the same after two rebuilds, {} differ, {not_loaded} not loaded, {} panic without a rebuild {panics:?}, {} skipped as unsteady without a rebuild {unsteady:?}",
+        "[rebuild] {} distinct files: {same} the same after two rebuilds, {} differ, {not_loaded} not loaded, {} panic without a rebuild {panics:?}, {} skipped as unsteady without a rebuild {unsteady:?}",
         files.len(),
         differing.len(),
         panics.len(),
@@ -435,10 +448,7 @@ fn two_rebuilds_in_a_row_keep_clip_and_mask_registrations() {
 #[test]
 fn two_rebuilds_in_a_row_keep_corpus_registrations() {
     let (mut with_clips, mut with_masks, mut differing) = (Vec::new(), Vec::new(), Vec::new());
-    for path in corpus() {
-        let Ok(bytes) = std::fs::read(&path) else {
-            continue;
-        };
+    for (path, bytes) in corpus() {
         let name = name_of(&path);
         let checked = catch_unwind(AssertUnwindSafe(|| {
             let live = Live::load(&bytes)?;

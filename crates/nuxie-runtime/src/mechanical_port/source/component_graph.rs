@@ -4,9 +4,14 @@
 //! on each heap object and walks them through pointers. Here the graph members'
 //! dirt, their dependents (by graph order) and their onDirty/update dispatch
 //! live in dense arrays indexed by graph order. The edges are fixed once
-//! Artboard::initialize has sorted them, so the arrays are built once. The
-//! addDirt cascade and the updateComponents walk run over these arrays and only
-//! touch a component's payload when its type has real onDirty or update work.
+//! Artboard::initialize has sorted them, so the arrays are built once per
+//! sort. The addDirt cascade and the updateComponents walk run over these
+//! arrays and only touch a component's payload when its type has real onDirty
+//! or update work.
+//!
+//! Our layer (UNIV-7604): `Artboard::rebuild_derived_lists` sorts a live
+//! instance again and builds a new graph, which every member binds to in
+//! place of the old one.
 //!
 //! Members are the dependency order's entries except the Artboard root, whose
 //! dirt shares a cell with its scheduling bits, and occurrences outside the

@@ -970,14 +970,17 @@ struct GraphDirt {
 /// graph's node.
 pub(crate) struct SharedDirt {
     inline: Cell<ComponentDirt>,
-    // Set once, when the component's Artboard builds its graph.
-    graph: std::cell::OnceCell<GraphDirt>,
+    // Set when the component's Artboard builds its graph, and set again when
+    // a rebuild builds a new one (`Artboard::rebuild_derived_lists`). The
+    // hot cells hold this Rc, so the binding changes in place: a RefCell,
+    // borrowed mutably only while a graph is built, never during a cascade.
+    graph: RefCell<Option<GraphDirt>>,
 }
 
 impl SharedDirt {
     #[inline]
     pub(crate) fn get(&self) -> ComponentDirt {
-        match self.graph.get() {
+        match &*self.graph.borrow() {
             Some(binding) => binding.dirt.get(),
             None => self.inline.get(),
         }
@@ -985,7 +988,7 @@ impl SharedDirt {
 
     #[inline]
     fn set(&self, value: ComponentDirt) {
-        match self.graph.get() {
+        match &*self.graph.borrow() {
             Some(binding) => binding.dirt.set(value),
             None => self.inline.set(value),
         }
@@ -997,11 +1000,10 @@ impl SharedDirt {
         index: u32,
     ) {
         graph.set_dirt(index, self.get());
-        let bound = self.graph.set(GraphDirt {
+        *self.graph.borrow_mut() = Some(GraphDirt {
             dirt: graph.dirt_binding(index),
             graph,
         });
-        assert!(bound.is_ok(), "a component joins one ComponentGraph");
     }
 
     pub(crate) fn graph_binding(
@@ -1011,7 +1013,8 @@ impl SharedDirt {
         u32,
     )> {
         self.graph
-            .get()
+            .borrow()
+            .as_ref()
             .map(|binding| (Rc::clone(&binding.graph), binding.dirt.index()))
     }
 
@@ -1025,7 +1028,8 @@ impl SharedDirt {
         ) -> R,
     ) -> Option<R> {
         self.graph
-            .get()
+            .borrow()
+            .as_ref()
             .map(|binding| use_graph(&binding.graph, binding.dirt.index()))
     }
 }
@@ -1181,7 +1185,7 @@ impl Component {
         };
         let shared = Rc::new(SharedDirt {
             inline: Cell::new(dirt),
-            graph: std::cell::OnceCell::new(),
+            graph: RefCell::new(None),
         });
         self.dirt = ComponentDirtStorage::Shared(Rc::clone(&shared));
         shared

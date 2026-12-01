@@ -2377,15 +2377,25 @@ impl Artboard {
         });
         // Every edge is in place now (including the DrawTarget edges above).
         // Build without an Artboard borrow: the order includes the root itself.
-        if let Some((order, dirty)) = root.with_downcast::<Artboard, _>(|artboard| {
+        if let Some((order, dirty, pending)) = root.with_downcast::<Artboard, _>(|artboard| {
             (
                 artboard.dependency_order.clone(),
                 artboard.dirty_state.clone(),
+                // A rebuild (UNIV-7604) replaces a graph whose measured-content
+                // check may still be due; the new graph runs it instead.
+                artboard
+                    .component_graph
+                    .as_ref()
+                    .map(|graph| graph.pending_measured_content())
+                    .unwrap_or_default(),
             )
         }) {
             let graph = crate::mechanical_port::source::component_graph::ComponentGraph::build(
                 root, &order, dirty,
             );
+            for changed in pending {
+                graph.queue_measured_content(changed);
+            }
             root.with_downcast_mut::<Artboard, _>(|artboard| {
                 artboard.component_graph = Some(graph);
             });

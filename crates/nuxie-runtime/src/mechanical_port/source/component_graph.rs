@@ -463,6 +463,22 @@ impl ComponentGraph {
         }
     }
 
+    /// What the next measured-content check would compare, by handle: the
+    /// content queued from outside the order, then the hosts members queued.
+    /// Our layer (UNIV-7604): a rebuild hands these to the graph it builds.
+    pub(crate) fn pending_measured_content(&self) -> Vec<CoreHandle> {
+        let measured = &self.measured;
+        let mut pending = measured.outside.borrow().clone();
+        pending.extend(
+            measured
+                .queue
+                .borrow()
+                .iter()
+                .map(|&host| measured.hosts[host as usize].1.clone()),
+        );
+        pending
+    }
+
     /// Member `i`'s Component dirt, wherever it lives.
     #[inline(always)]
     fn member_dirt(&self, i: usize) -> ComponentDirt {

@@ -1665,9 +1665,10 @@ impl ScrollConstraint {
         vec![Box::new(ViewportDraggableProxy::new(constraint, viewport))]
     }
 
-    pub fn build_dependencies(&mut self) {
-        self.decide_scroll_mode();
-        self.base.build_dependencies();
+    /// The viewport is dragged by this constraint, so it keeps a drawable
+    /// proxy. Also run for the constraints that remain after a drop by
+    /// command (UNIV-7604).
+    pub(crate) fn mark_interaction_target(&self) {
         if let Some(viewport) = self.viewport_handle() {
             viewport.with_mut(|viewport| {
                 if let Some(layout) = viewport.as_layout_component_mut() {
@@ -1675,6 +1676,12 @@ impl ScrollConstraint {
                 }
             });
         }
+    }
+
+    pub fn build_dependencies(&mut self) {
+        self.decide_scroll_mode();
+        self.base.build_dependencies();
+        self.mark_interaction_target();
         self.has_list_children = false;
         let children = self
             .with_content(|content| content.children().to_vec())
@@ -1696,6 +1703,52 @@ impl ScrollConstraint {
                 self.has_list_children = true;
             }
         }
+    }
+
+    /// Our layer (UNIV-7604): what `build_dependencies` does for each content
+    /// child, for one child created by command under content that existed
+    /// before. `build_dependencies` runs once per constraint and asserts on a
+    /// repeat, so it is not run again. The child takes its place among the
+    /// scroll's children in the content's child order.
+    pub(crate) fn add_content_child(&mut self, child: &CoreHandle) {
+        let Some(layout) = layout_node_provider::from_component(child) else {
+            return;
+        };
+        if self.layout_children.contains(&layout) {
+            return;
+        }
+        self.base.add_dependent(child.clone());
+        layout
+            .with_mut(|child| {
+                child
+                    .as_layout_node_provider_mut()
+                    .expect("layout capability remains stable")
+                    .add_layout_constraint(self);
+            })
+            .expect("ScrollConstraint content retains live children");
+        let order: Vec<CoreHandle> = self
+            .with_content(|content| {
+                content
+                    .children()
+                    .iter()
+                    .filter_map(layout_node_provider::from_component)
+                    .collect()
+            })
+            .unwrap_or_default();
+        Rc::make_mut(&mut self.layout_children).sort_by_key(|child| {
+            order
+                .iter()
+                .position(|entry| entry == child)
+                .unwrap_or(usize::MAX)
+        });
+    }
+
+    /// Our layer (UNIV-7604): forget a content child dropped by command:
+    /// its place among the scroll's children and its dependent edge.
+    pub(crate) fn forget_content_child(&mut self, child: &CoreHandle) {
+        let layout = layout_node_provider::from_component(child).unwrap_or_else(|| child.clone());
+        Rc::make_mut(&mut self.layout_children).retain(|entry| entry != &layout && entry != child);
+        self.base.remove_dependent(child);
     }
 
     pub fn import(&mut self, import_stack: &mut ImportStack) -> StatusCode {

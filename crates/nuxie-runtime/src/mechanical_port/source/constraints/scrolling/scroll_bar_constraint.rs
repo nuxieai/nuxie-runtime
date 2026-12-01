@@ -287,6 +287,13 @@ impl ScrollBarConstraint {
             .filter(|added| *added)
             .expect("resolved ScrollConstraint component");
         self.base.build_dependencies();
+        self.mark_interaction_targets();
+    }
+
+    /// The thumb and its track are dragged by this bar, so they keep
+    /// drawable proxies. Also run for the bars that remain after a drop by
+    /// command (UNIV-7604).
+    pub(crate) fn mark_interaction_targets(&self) {
         let thumb_is_layout = self
             .with_thumb_mut(|thumb| thumb.mark_interaction_target())
             .is_some();

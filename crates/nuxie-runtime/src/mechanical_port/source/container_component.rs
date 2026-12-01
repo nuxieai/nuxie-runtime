@@ -39,6 +39,59 @@ impl ContainerComponent {
         self.children.push(component);
     }
 
+    /// Our layer (UNIV-7604): take `component` out of this container's
+    /// children, for an element dropped by command. Both lists drop it, so
+    /// they stay in step. Answers whether it was a child.
+    pub(crate) fn remove_child(&mut self, component: &CoreHandle) -> bool {
+        let Some(at) = self.children.iter().position(|child| child == component) else {
+            return false;
+        };
+        self.children.remove(at);
+        let authored = ComponentOccurrenceHandle::Authored(component.clone());
+        if let Some(at) = self
+            .component_children
+            .iter()
+            .position(|child| child == &authored)
+        {
+            self.component_children.remove(at);
+        }
+        true
+    }
+
+    /// Our layer (UNIV-7604): move the child `component` to `index` among
+    /// the children, for an element created by command at a place other
+    /// than the end. Its entry among the component children moves to just
+    /// after the entry of the child now before it (or to the front), so the
+    /// two lists keep the same order. Answers whether it was a child.
+    pub(crate) fn place_child(&mut self, component: &CoreHandle, index: usize) -> bool {
+        let Some(at) = self.children.iter().position(|child| child == component) else {
+            return false;
+        };
+        let child = self.children.remove(at);
+        let index = index.min(self.children.len());
+        self.children.insert(index, child);
+        let authored = ComponentOccurrenceHandle::Authored(component.clone());
+        if let Some(at) = self
+            .component_children
+            .iter()
+            .position(|child| child == &authored)
+        {
+            let entry = self.component_children.remove(at);
+            let place = index
+                .checked_sub(1)
+                .and_then(|before| self.children.get(before))
+                .and_then(|before| {
+                    let before = ComponentOccurrenceHandle::Authored(before.clone());
+                    self.component_children
+                        .iter()
+                        .position(|child| child == &before)
+                })
+                .map_or(0, |before| before + 1);
+            self.component_children.insert(place, entry);
+        }
+        true
+    }
+
     pub(crate) fn add_runtime_child(&mut self, component: ComponentOccurrenceHandle) {
         assert!(component.authored().is_none());
         self.component_children.push(component);

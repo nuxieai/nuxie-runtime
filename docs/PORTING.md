@@ -2086,11 +2086,12 @@ equal object count, which an edited tree can meet with a different shape. A
 rebuilt instance's own recipe is unusable, so nothing replays from it.
 
 A member whose dirt is shared with its type's hot cells (paths, path
-composers, shape paints: `SharedDirt`) holds its graph binding in a `RefCell`
-so a rebuild can bind it to the new graph. It was a set-once cell before; the
-hot cells hold the shared dirt by `Rc`, so the binding has to change in place,
-and that costs a borrow-flag check on each read and write of that dirt, for
-every instance.
+composers, shape paints: `SharedDirt`) keeps its first graph binding in a
+set-once cell, read as before. The hot cells hold the shared dirt by `Rc`, so a
+rebuild cannot swap it: a later binding goes into a `RefCell` beside it and
+sets a `rebound` flag. Each read and write checks the flag first, so an
+instance that is never rebuilt pays one byte load and a predictable branch,
+and only a rebuilt instance pays the borrow check.
 
 The order list (`Artboard::object_order`) is the order of an instance's
 objects apart from their ids. Loaded content has none: its order is its object

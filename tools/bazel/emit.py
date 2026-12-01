@@ -31,6 +31,12 @@ PROC_MACROS = {"serde_derive", "thiserror-impl", "bytemuck_derive", "enum_dispat
 # reject stale binaries, so editing the probe reruns these tests without
 # recompiling; a new package spawning the probe must be listed here.
 TEST_DATA = {name: ["//:cpp_probe_sources"] for name in ("nuxie", "nuxie-binary", "nuxie-runtime")}
+# The runtime's tree-by-command oracle (UNIV-7604) replays the C API crate's
+# compiler-made fixtures.
+TEST_DATA["nuxie-runtime"] += [
+    "//crates/nux-capi:tests/fixtures/duo-twobindrel.nux",
+    "//crates/nux-capi:tests/fixtures/emit-values-scene.nux",
+]
 # Packages whose unit tests share process-global native state and run on one
 # thread in every Bazel run.
 SERIAL_UNIT_TEST_PACKAGES = {"nuxie-renderer"}

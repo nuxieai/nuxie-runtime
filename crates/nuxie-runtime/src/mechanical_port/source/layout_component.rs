@@ -8407,7 +8407,7 @@ mod layout_measured_content_tests;
 
 #[cfg(test)]
 #[path = "layout_css_mode_tests.rs"]
-mod layout_css_mode_tests;
+pub(crate) mod layout_css_mode_tests;
 
 #[cfg(test)]
 #[path = "layout_hosted_css_tests.rs"]

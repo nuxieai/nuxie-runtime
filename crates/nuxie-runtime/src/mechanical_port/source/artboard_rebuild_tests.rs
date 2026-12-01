@@ -194,7 +194,7 @@ impl Lists {
 /// upstream corpus when `RIVE_RUNTIME_DIR` names it. A file whose bytes
 /// equal an earlier one's (a build host may stage the upstream corpus under
 /// the fixtures too) is listed once.
-fn corpus() -> Vec<(PathBuf, Vec<u8>)> {
+pub(super) fn corpus() -> Vec<(PathBuf, Vec<u8>)> {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let mut seen = std::collections::HashSet::new();
     corpus_paths()

@@ -428,11 +428,16 @@ impl Image {
         if result != StatusCode::Ok {
             return result;
         }
-        let major = stack.major_version();
-        let minor = stack.minor_version();
+        self.read_format_version(stack.major_version(), stack.minor_version());
+        self.base.import(stack)
+    }
+
+    /// What a file of this format version means for an image. Import reads
+    /// it from the file's header; an image created by command (UNIV-7604)
+    /// reads it for the current version.
+    pub(crate) fn read_format_version(&mut self, major: i32, minor: i32) {
         self.layout_scale_separate = major > 7 || (major == 7 && minor >= 2);
         self.is_pointer_target = major > 7 || (major == 7 && minor >= 5);
-        self.base.import(stack)
     }
 
     pub fn asset_id(&self) -> u32 {

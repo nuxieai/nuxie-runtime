@@ -282,6 +282,10 @@ pub(crate) enum LayoutComponentFlags {
     ForceDrawableProxy = 1 << 12,
     ClipSaved = 1 << 13,
     StyleDisplayHidden = 1 << 14,
+    /// Our layer (UNIV-7604): a scroll constraint or scroll bar drags this
+    /// box. Kept apart from `ForceDrawableProxy` so that dropping the
+    /// constraint by command can work it out again from those that remain.
+    InteractionTarget = 1 << 15,
 }
 
 /// A LayoutComponent's flags, shared with the component.
@@ -1142,23 +1146,32 @@ impl LayoutComponent {
             || self.is_css_mode()
             || !self.paints.shape_paints().is_empty()
             || self.has_layout_flag(LayoutComponentFlags::ForceDrawableProxy)
+            || self.has_layout_flag(LayoutComponentFlags::InteractionTarget)
     }
     pub fn mark_clip_may_be_dynamic(&mut self) {
         self.set_layout_flag(LayoutComponentFlags::ForceDrawableProxy, true);
     }
     pub fn mark_interaction_target(&mut self) {
-        self.set_layout_flag(LayoutComponentFlags::ForceDrawableProxy, true);
+        self.set_layout_flag(LayoutComponentFlags::InteractionTarget, true);
+    }
+    /// Our layer (UNIV-7604): forget the interaction mark, before the
+    /// scroll constraints and bars that remain after a drop mark again.
+    pub(crate) fn clear_interaction_target(&mut self) {
+        self.set_layout_flag(LayoutComponentFlags::InteractionTarget, false);
     }
     pub fn mark_listener_target(&mut self) {
         self.set_layout_flag(LayoutComponentFlags::ForceDrawableProxy, true);
     }
     pub(crate) fn set_compose_transform_from_import(&mut self, import_stack: &ImportStack) {
-        // Files exported before 7.3 composed a layout's transform from the solved
-        // slot alone, so any stored rotation/scale was written but never applied.
-        // Keep that legacy behavior for those files; newer files compose it on top
-        // of the slot. See File::MINOR_VERSION.
-        let major = import_stack.major_version();
-        let minor = import_stack.minor_version();
+        self.read_format_version(import_stack.major_version(), import_stack.minor_version());
+    }
+
+    /// Files exported before 7.3 composed a layout's transform from the solved
+    /// slot alone, so any stored rotation/scale was written but never applied.
+    /// Keep that legacy behavior for those files; newer files compose it on top
+    /// of the slot. See File::MINOR_VERSION. A box created by command
+    /// (UNIV-7604) reads the current version.
+    pub(crate) fn read_format_version(&mut self, major: i32, minor: i32) {
         self.set_layout_flag(
             LayoutComponentFlags::ComposeTransform,
             major > 7 || (major == 7 && minor >= 3),
@@ -1195,6 +1208,10 @@ impl LayoutComponent {
         twin.set_layout_flag(
             LayoutComponentFlags::ForceDrawableProxy,
             self.has_layout_flag(LayoutComponentFlags::ForceDrawableProxy),
+        );
+        twin.set_layout_flag(
+            LayoutComponentFlags::InteractionTarget,
+            self.has_layout_flag(LayoutComponentFlags::InteractionTarget),
         );
         twin.css_transform_authored = self.css_transform_authored;
         twin.transform_keyed = self.transform_keyed;
@@ -1306,7 +1323,7 @@ impl LayoutComponent {
 
     /// A child-list change is reconciled by the root's next solve, which
     /// descends only along the marked ancestor chain to the changed node.
-    fn mark_layout_tree_topology_dirty_occurrence(owner: &CoreHandle) {
+    pub(crate) fn mark_layout_tree_topology_dirty_occurrence(owner: &CoreHandle) {
         owner.with_mut(|object| {
             object
                 .as_layout_component_mut()

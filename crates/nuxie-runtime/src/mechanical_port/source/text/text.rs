@@ -1136,8 +1136,14 @@ impl Drop for Text {
 
 impl Text {
     pub fn import(&mut self, import_stack: &mut ImportStack) -> StatusCode {
-        let major = import_stack.major_version();
-        let minor = import_stack.minor_version();
+        self.read_format_version(import_stack.major_version(), import_stack.minor_version());
+        self.base.import(import_stack)
+    }
+
+    /// The features a file of this format version has. Import reads them
+    /// from the file's header; a text created by command (UNIV-7604) reads
+    /// them for the current version.
+    pub(crate) fn read_format_version(&mut self, major: i32, minor: i32) {
         let at_least = |want_minor| major > 7 || (major == 7 && minor >= want_minor);
         self.file_features = 0;
         if at_least(3) {
@@ -1146,7 +1152,6 @@ impl Text {
         if at_least(4) {
             self.file_features |= FILE_FEATURE_FIT_FONT_SIZE_RESIZES_BOX;
         }
-        self.base.import(import_stack)
     }
 
     pub fn clone(&self) -> Self {

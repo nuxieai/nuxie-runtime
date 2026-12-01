@@ -23,6 +23,7 @@ use crate::mechanical_port::source::{
         layout::layout_component_style_base::LayoutComponentStyleBase,
         semantic::semantic_data_base::SemanticDataBase,
     },
+    layer_mask::LayerMask,
     shapes::image::Image,
 };
 
@@ -1023,6 +1024,19 @@ impl Artboard {
                     constraint.add_content_child(&element)
                 });
             }
+            // A box passes its collapse to its children when it changes; a
+            // child that comes later takes it now.
+            let parent_collapsed = parent
+                .with(|object| match object.as_layout_component() {
+                    Some(layout) => layout.is_collapsed(),
+                    None => object
+                        .as_component()
+                        .is_some_and(|component| component.is_collapsed()),
+                })
+                .unwrap_or(false);
+            if parent_collapsed {
+                ComponentOccurrenceHandle::Authored(element.clone()).collapse(true);
+            }
             if !resync.contains(&parent) {
                 resync.push(parent);
             }
@@ -1031,7 +1045,42 @@ impl Artboard {
             Self::resync_layout_parent(&parent);
         }
         Self::place_new_dependents(root, &new_handles);
+        Self::add_mask_dependents(root, &new_handles);
         Ok(())
+    }
+
+    /// A layer mask depends on every object in its parent's subtree and its
+    /// source's subtree, wired once by its `build_dependencies`. An object
+    /// created inside one of those subtrees later gets the mask as a
+    /// dependent, as it would have had in a file.
+    fn add_mask_dependents(root: &CoreHandle, new_handles: &HashSet<CoreHandle>) {
+        let masks: Vec<(CoreHandle, [Option<CoreHandle>; 2])> = root
+            .with_downcast::<Artboard, _>(|artboard| artboard.objects.clone())
+            .expect("a live artboard")
+            .into_iter()
+            .flatten()
+            .filter(|object| !new_handles.contains(object))
+            .filter_map(|object| {
+                let roots = object
+                    .with_downcast::<LayerMask, _>(LayerMask::dependency_roots)
+                    .flatten()?;
+                Some((object, roots))
+            })
+            .collect();
+        for (mask, roots) in masks {
+            for object in new_handles {
+                if object.is_type_of(LayerMask::TYPE_KEY)
+                    || !roots.iter().flatten().any(|root| is_within(object, root))
+                {
+                    continue;
+                }
+                object.with_mut(|object| {
+                    if let Some(component) = object.as_component_mut() {
+                        component.add_dependent(mask.clone());
+                    }
+                });
+            }
+        }
     }
 
     /// An object that existed before the batch got its new dependents

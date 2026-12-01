@@ -39,6 +39,41 @@ impl ContainerComponent {
         self.children.push(component);
     }
 
+    /// EXPERIMENT (UNIV-7604): take `component` out of this parent's lists.
+    /// Whether it was a child.
+    #[cfg(feature = "tree-by-command-experiment")]
+    pub(crate) fn experiment_remove_child(&mut self, component: &CoreHandle) -> bool {
+        let before = self.children.len();
+        self.children.retain(|child| child != component);
+        self.component_children
+            .retain(|child| child.authored() != Some(component));
+        self.children.len() != before
+    }
+
+    /// EXPERIMENT (UNIV-7604): move `component`, already a child, to
+    /// position `index` among this parent's children.
+    #[cfg(feature = "tree-by-command-experiment")]
+    pub(crate) fn experiment_place_child(&mut self, component: &CoreHandle, index: usize) -> bool {
+        if !self.experiment_remove_child(component) {
+            return false;
+        }
+        let index = index.min(self.children.len());
+        // The component list also holds runtime helpers, so place by the
+        // sibling that follows rather than by number.
+        let before = self.children.get(index).cloned();
+        let at = before
+            .and_then(|next| {
+                self.component_children
+                    .iter()
+                    .position(|child| child.authored() == Some(&next))
+            })
+            .unwrap_or(self.component_children.len());
+        self.component_children
+            .insert(at, component.clone().into());
+        self.children.insert(index, component.clone());
+        true
+    }
+
     pub(crate) fn add_runtime_child(&mut self, component: ComponentOccurrenceHandle) {
         assert!(component.authored().is_none());
         self.component_children.push(component);

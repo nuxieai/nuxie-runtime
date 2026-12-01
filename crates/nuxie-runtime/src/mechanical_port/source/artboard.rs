@@ -550,6 +550,13 @@ pub struct Artboard {
     // the content revision after it (css_layout/group_opacity.rs).
     #[cfg(any(test, feature = "testing"))]
     pub(crate) split_seen: Cell<Option<(u64, u64)>>,
+    // EXPERIMENT (UNIV-7604): made once this instance is edited by command.
+    // The order of its objects, apart from their ids: seeded from the object
+    // table, then each inserted or moved subtree is seated after its
+    // previous sibling's. The draw list and the CSS paint tie-break read it
+    // in place of table position.
+    #[cfg(feature = "tree-by-command-experiment")]
+    pub(crate) experiment_order: Option<Vec<CoreHandle>>,
     scripted_objects: LazyVector<CoreHandle>,
     scripted_interpolators: RefCell<
         HashMap<
@@ -668,6 +675,8 @@ impl Default for Artboard {
             drawing_lift: 0,
             #[cfg(any(test, feature = "testing"))]
             split_seen: Cell::default(),
+            #[cfg(feature = "tree-by-command-experiment")]
+            experiment_order: None,
             scripted_objects: LazyVector::default(),
             scripted_interpolators: RefCell::new(HashMap::new()),
             advancing_components: Rc::new([]),
@@ -1431,6 +1440,8 @@ impl Artboard {
                 instance_count: _,
             #[cfg(any(test, feature = "testing"))]
                 split_seen: _,
+            #[cfg(feature = "tree-by-command-experiment")]
+                experiment_order: _,
             // Links to its host, its player and what it shares with them: its
             // binds and data context, focus and semantic managers, script and audio
             // engines, and how its host places it and interpolates its layout.
@@ -2264,6 +2275,18 @@ impl Artboard {
             .enumerate()
             .filter_map(|(index, object)| object.clone().map(|object| (object, index)))
             .collect::<std::collections::HashMap<_, _>>();
+        // EXPERIMENT (UNIV-7604): an instance edited by command breaks sibling
+        // ties by each parent's child order, not by table position.
+        #[cfg(feature = "tree-by-command-experiment")]
+        let file_order = match &self.experiment_order {
+            Some(order) => order
+                .iter()
+                .cloned()
+                .enumerate()
+                .map(|(index, object)| (object, index))
+                .collect::<std::collections::HashMap<_, _>>(),
+            None => file_order,
+        };
         let kind = self.css_paint_kind();
         let items = std::mem::take(&mut self.drawables);
         self.drawables = paint_order::order(&root, kind, items, &file_order);
@@ -9881,6 +9904,12 @@ mod source_draw_order_tests {
         assert_eq!(&*calls.borrow(), &["start", "end", "start"]);
     }
 }
+
+// EXPERIMENT (UNIV-7604), never merged. A child module so it can reach the
+// artboard's private lists without widening them.
+#[cfg(feature = "tree-by-command-experiment")]
+#[path = "../../tree_by_command_experiment.rs"]
+pub mod tree_by_command_experiment;
 
 #[cfg(test)]
 #[path = "artboard_init_contract_tests.rs"]

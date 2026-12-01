@@ -234,6 +234,14 @@ impl ClippingShape {
         &self.shapes
     }
 
+    /// EXPERIMENT (UNIV-7604): forget the shapes this clip registered so its
+    /// `on_added_clean` can register again against the tree as it is now.
+    #[cfg(feature = "tree-by-command-experiment")]
+    pub(crate) fn experiment_reset_registration(&mut self) {
+        self.shapes.clear();
+        self.shape_cells.clear();
+    }
+
     pub fn on_added_clean(&mut self, _context: &mut dyn CoreContext) -> StatusCode {
         let Some(this) = self.base.handle() else {
             return StatusCode::MissingObject;

@@ -971,13 +971,30 @@ struct GraphDirt {
 pub(crate) struct SharedDirt {
     inline: Cell<ComponentDirt>,
     // Set once, when the component's Artboard builds its graph.
+    #[cfg(not(feature = "tree-by-command-experiment"))]
     graph: std::cell::OnceCell<GraphDirt>,
+    // EXPERIMENT (UNIV-7604): a rebuild binds the component to a new graph,
+    // so the binding must be replaceable.
+    #[cfg(feature = "tree-by-command-experiment")]
+    graph: RefCell<Option<GraphDirt>>,
 }
 
 impl SharedDirt {
+    #[cfg(not(feature = "tree-by-command-experiment"))]
+    #[inline]
+    fn bound(&self) -> Option<&GraphDirt> {
+        self.graph.get()
+    }
+
+    #[cfg(feature = "tree-by-command-experiment")]
+    #[inline]
+    fn bound(&self) -> Option<std::cell::Ref<'_, GraphDirt>> {
+        std::cell::Ref::filter_map(self.graph.borrow(), Option::as_ref).ok()
+    }
+
     #[inline]
     pub(crate) fn get(&self) -> ComponentDirt {
-        match self.graph.get() {
+        match self.bound() {
             Some(binding) => binding.dirt.get(),
             None => self.inline.get(),
         }
@@ -985,7 +1002,7 @@ impl SharedDirt {
 
     #[inline]
     fn set(&self, value: ComponentDirt) {
-        match self.graph.get() {
+        match self.bound() {
             Some(binding) => binding.dirt.set(value),
             None => self.inline.set(value),
         }
@@ -997,11 +1014,21 @@ impl SharedDirt {
         index: u32,
     ) {
         graph.set_dirt(index, self.get());
-        let bound = self.graph.set(GraphDirt {
-            dirt: graph.dirt_binding(index),
-            graph,
-        });
-        assert!(bound.is_ok(), "a component joins one ComponentGraph");
+        #[cfg(not(feature = "tree-by-command-experiment"))]
+        {
+            let bound = self.graph.set(GraphDirt {
+                dirt: graph.dirt_binding(index),
+                graph,
+            });
+            assert!(bound.is_ok(), "a component joins one ComponentGraph");
+        }
+        #[cfg(feature = "tree-by-command-experiment")]
+        {
+            *self.graph.borrow_mut() = Some(GraphDirt {
+                dirt: graph.dirt_binding(index),
+                graph,
+            });
+        }
     }
 
     pub(crate) fn graph_binding(
@@ -1010,8 +1037,7 @@ impl SharedDirt {
         Rc<crate::mechanical_port::source::component_graph::ComponentGraph>,
         u32,
     )> {
-        self.graph
-            .get()
+        self.bound()
             .map(|binding| (Rc::clone(&binding.graph), binding.dirt.index()))
     }
 
@@ -1024,8 +1050,7 @@ impl SharedDirt {
             u32,
         ) -> R,
     ) -> Option<R> {
-        self.graph
-            .get()
+        self.bound()
             .map(|binding| use_graph(&binding.graph, binding.dirt.index()))
     }
 }
@@ -1181,7 +1206,10 @@ impl Component {
         };
         let shared = Rc::new(SharedDirt {
             inline: Cell::new(dirt),
+            #[cfg(not(feature = "tree-by-command-experiment"))]
             graph: std::cell::OnceCell::new(),
+            #[cfg(feature = "tree-by-command-experiment")]
+            graph: RefCell::new(None),
         });
         self.dirt = ComponentDirtStorage::Shared(Rc::clone(&shared));
         shared

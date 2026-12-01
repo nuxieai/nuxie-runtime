@@ -33,6 +33,10 @@ text-dict-khmer = ["nuxie-render-api/text-dict-khmer"]
 text-dict-burmese = ["nuxie-render-api/text-dict-burmese"]
 text-dict-compressed = ["nuxie-render-api/text-dict-compressed"]
 threading = []
+# EXPERIMENT (UNIV-7604), never merged: edit a live artboard instance by
+# command, then rebuild its derived lists once per batch. See
+# src/tree_by_command_experiment.rs. No shipped build enables this.
+tree-by-command-experiment = []
 # WITH_RIVE_SCRIPTNET: compiled capability only; providers remain host opt-in.
 scriptnet = ["dep:objc2", "dep:objc2-foundation", "dep:block2", "dep:dispatch2", "dep:web-time"]
 # Mirrors upstream WITH_RIVE_TEST_SIGNATURE, independently of WITH_RIVE_TOOLS.

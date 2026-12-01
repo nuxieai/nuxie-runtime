@@ -246,9 +246,14 @@ impl LayerMask {
     }
     /// Our layer (UNIV-7604): forget the source drawables `register`
     /// collected, so a rebuild can collect them again. The drawables forget
-    /// this mask on their side (`Drawable::forget_clips_and_masks`).
+    /// this mask on their side (`Drawable::forget_clips_and_masks`). The
+    /// raster drew what the mask covered in the old draw order, which the
+    /// rebuild derives again, so the next draw rasters again; the canvases
+    /// are kept for it.
     pub(crate) fn forget_registration(&mut self) {
         self.source_drawables.clear();
+        self.dirty = true;
+        self.shrink_streak = 0;
     }
     pub fn build_dependencies(&mut self) {
         if self.is_self_referential {

@@ -546,3 +546,28 @@ fn the_draw_list_follows_the_order_list() {
     live.frame(0.0);
     assert_eq!(authored(&live), ["5", "1"]);
 }
+
+/// A rebuild re-derives what a layer mask covers and in which order, so the
+/// mask's raster from before it is stale: the next draw must raster again.
+/// The recording factory has no canvas host, so this sets the flag a
+/// finished raster leaves (`dirty` false) and checks the rebuild clears it.
+#[cfg(feature = "test-support")]
+#[test]
+fn a_rebuild_makes_a_layer_mask_raster_again() {
+    let live = Live::load(&clipped_and_masked()).expect("clipped and masked file");
+    live.frame(0.0);
+    let masks: Vec<CoreHandle> = live
+        .root
+        .with_downcast::<Artboard, _>(|artboard| artboard.all_layer_masks().to_vec())
+        .unwrap();
+    assert_eq!(masks.len(), 1, "one layer mask");
+    let mask = &masks[0];
+    mask.with_downcast_mut::<LayerMask, _>(|mask| mask.dirty = false)
+        .unwrap();
+    live.rebuild();
+    assert_eq!(
+        mask.with_downcast::<LayerMask, _>(LayerMask::test_dirty),
+        Some(true),
+        "the mask rasters again after a rebuild"
+    );
+}

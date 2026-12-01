@@ -571,3 +571,36 @@ fn a_rebuild_makes_a_layer_mask_raster_again() {
         "the mask rasters again after a rebuild"
     );
 }
+
+/// Content outside the dependency order (a joystick, an image) hands a
+/// changed natural size to the graph's next measured-content check. A
+/// rebuild replaces the graph before that check runs, so the new graph must
+/// still hold it.
+#[cfg(feature = "test-support")]
+#[test]
+fn a_rebuild_keeps_pending_measured_content() {
+    let live = Live::load(&clipped_and_masked()).expect("clipped and masked file");
+    live.frame(0.0);
+    let shape = live
+        .root
+        .with_downcast::<Artboard, _>(|artboard| artboard.objects[1].clone())
+        .flatten()
+        .expect("object 1");
+    let pending = |live: &Live| -> Vec<CoreHandle> {
+        live.root
+            .with_downcast::<Artboard, _>(|artboard| {
+                artboard
+                    .component_graph
+                    .as_ref()
+                    .map(|graph| graph.pending_measured_content())
+            })
+            .flatten()
+            .unwrap_or_default()
+    };
+    live.root
+        .with_downcast::<Artboard, _>(|artboard| artboard.queue_measured_content(shape.clone()))
+        .unwrap();
+    assert_eq!(pending(&live), [shape.clone()]);
+    live.rebuild();
+    assert_eq!(pending(&live), [shape], "the new graph still checks it");
+}

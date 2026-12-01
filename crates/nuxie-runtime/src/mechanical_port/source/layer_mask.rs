@@ -262,6 +262,12 @@ impl LayerMask {
         self.depend_on_subtree(self.parent_handle());
         self.depend_on_subtree(self.source.clone());
     }
+    /// Our layer (UNIV-7604): the subtrees whose objects this mask depends
+    /// on (`build_dependencies`), for objects created there by command
+    /// after the mask was attached. None for a self-referential mask.
+    pub(crate) fn dependency_roots(&self) -> Option<[Option<CoreHandle>; 2]> {
+        (!self.is_self_referential).then(|| [self.parent_handle(), self.source.clone()])
+    }
     fn depend_on_subtree(&self, root: Option<CoreHandle>) {
         let Some(root) = root else {
             return;

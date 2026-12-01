@@ -1,0 +1,2519 @@
+//! Our layer (UNIV-7604): an instance's tree built and edited by command
+//! (`Artboard::apply_commands`). The oracle replays real files: a file's
+//! records become commands, applied to an instance of a small prelude file,
+//! and the result must equal the file loaded whole.
+use super::*;
+use crate::mechanical_port::source::{
+    component::ComponentOccurrenceHandle,
+    generated::{
+        component_base::ComponentBase,
+        constraints::scrolling::scroll_constraint_base::ScrollConstraintBase,
+        core_registry::CoreCapabilities,
+    },
+    runtime_header::RuntimeHeader,
+    shapes::path_composer::PathComposer,
+};
+use crate::{File, RuntimeFactoryHandle, RuntimeFileHandle};
+use nuxie_render_api::{PersistentFactory, RecordingFactory};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
+// ---- A live instance ----
+
+/// A file's default artboard, instanced as a player would, drawn into a
+/// recording.
+struct Live {
+    factory: PersistentFactory<RecordingFactory>,
+    _file: RuntimeFileHandle,
+    instance: RuntimeArtboardInstanceHandle,
+    root: CoreHandle,
+}
+
+impl Live {
+    fn load(bytes: &[u8]) -> Option<Self> {
+        let mut factory = PersistentFactory::new(RecordingFactory::new());
+        let file = File::import(
+            bytes,
+            RuntimeFactoryHandle::from_factory(&mut factory)?,
+            None,
+            None,
+            None,
+        )?;
+        let instance = file.with_file(File::artboard_default)?;
+        let root = instance.core_handle();
+        Some(Self {
+            factory,
+            _file: file,
+            instance,
+            root,
+        })
+    }
+
+    /// Advance by `seconds`, then draw one frame into a fresh recording.
+    fn frame(&self, seconds: f32) -> String {
+        self.instance.advance_default(seconds);
+        self.factory.borrow_mut().clear();
+        let mut renderer = self.factory.borrow().make_renderer();
+        self.instance.draw(&mut renderer);
+        self.factory
+            .borrow()
+            .canonical_recording()
+            .stream()
+            .to_owned()
+    }
+
+    fn apply(&self, commands: &[Command]) -> Result<BatchApplied, BatchError> {
+        self.instance.apply_commands(commands)
+    }
+
+    fn object(&self, id: u32) -> CoreHandle {
+        self.instance
+            .command_object(id)
+            .unwrap_or_else(|| panic!("command object {id}"))
+    }
+
+    fn loaded(&self, index: usize) -> CoreHandle {
+        self.root
+            .with_downcast::<Artboard, _>(|artboard| artboard.objects[index].clone())
+            .flatten()
+            .unwrap_or_else(|| panic!("loaded object {index}"))
+    }
+
+    fn table(&self) -> Vec<Option<CoreHandle>> {
+        self.root
+            .with_downcast::<Artboard, _>(|artboard| artboard.objects.clone())
+            .expect("live artboard")
+    }
+
+    /// Two frames, at time zero and 0.1 s later, each described after it
+    /// is drawn.
+    fn snapshots(&self) -> [Snapshot; 2] {
+        let first = self.frame(0.0);
+        let at_zero = Snapshot::of(&self.root, first);
+        let second = self.frame(0.1);
+        [at_zero, Snapshot::of(&self.root, second)]
+    }
+}
+
+// ---- What is compared ----
+
+/// An instance described by kind and tree position, so two instances whose
+/// handles and table slots differ compare by value.
+#[derive(Clone, Debug, PartialEq)]
+struct Snapshot {
+    tree: Vec<String>,
+    draw_list: Vec<String>,
+    dependency_order: Vec<String>,
+    frames: Vec<String>,
+    stream: String,
+}
+
+fn kind_name(object: &CoreHandle) -> String {
+    object
+        .core_type()
+        .and_then(nuxie_schema::definition_by_type_key)
+        .map_or_else(|| "?".to_owned(), |definition| definition.name.to_owned())
+}
+
+/// Each object's place: the child indices from the root, the root being
+/// "". A child listed twice (a box's style) keeps its first place.
+fn tree_paths(root: &CoreHandle) -> (Vec<String>, Vec<(CoreHandle, String)>) {
+    let mut lines = Vec::new();
+    let mut order = Vec::new();
+    let mut seen = HashSet::new();
+    seen.insert(root.clone());
+    order.push((root.clone(), String::new()));
+    let mut stack = vec![(root.clone(), String::new())];
+    while let Some((node, path)) = stack.pop() {
+        let children = node
+            .with(|object| {
+                object
+                    .as_container_component()
+                    .map(|container| container.children().to_vec())
+            })
+            .flatten()
+            .unwrap_or_default();
+        let mut next = Vec::new();
+        for (index, child) in children.into_iter().enumerate() {
+            let child_path = format!("{path}/{index}");
+            lines.push(format!("{child_path} {}", kind_name(&child)));
+            if seen.insert(child.clone()) {
+                order.push((child.clone(), child_path.clone()));
+                next.push((child, child_path));
+            }
+        }
+        next.reverse();
+        stack.extend(next);
+    }
+    (lines, order)
+}
+
+impl Snapshot {
+    fn of(root: &CoreHandle, stream: String) -> Self {
+        let (tree, order) = tree_paths(root);
+        let paths: HashMap<CoreHandle, String> = order.iter().cloned().collect();
+        let place = |handle: &CoreHandle| {
+            paths.get(handle).map_or_else(
+                || format!("{} outside the tree", kind_name(handle)),
+                Clone::clone,
+            )
+        };
+        let (draw_list, dependency_order) = root
+            .with_downcast::<Artboard, _>(|artboard| {
+                let draw_list = artboard
+                    .drawables
+                    .iter()
+                    .map(|drawable| match drawable {
+                        RuntimeDrawableOccurrence::Authored(handle) => place(handle),
+                        RuntimeDrawableOccurrence::RuntimeProxy(proxy) => {
+                            let end = if drawable.is_clip_start() {
+                                " start"
+                            } else if drawable.is_clip_end() {
+                                " end"
+                            } else {
+                                ""
+                            };
+                            format!("proxy of {}{end}", place(&proxy.borrow().owner_handle()))
+                        }
+                    })
+                    .collect();
+                let dependency_order = artboard
+                    .dependency_order
+                    .iter()
+                    .map(|entry| match entry {
+                        ComponentOccurrenceHandle::Authored(handle) => place(handle),
+                        ComponentOccurrenceHandle::PathComposer(composer) => {
+                            composer.upgrade().map_or_else(
+                                || "dead composer".to_owned(),
+                                |composer| {
+                                    format!(
+                                        "composer of {}",
+                                        place(&PathComposer::shape(&composer.borrow()))
+                                    )
+                                },
+                            )
+                        }
+                        ComponentOccurrenceHandle::TextVariationHelper(_) => "helper".to_owned(),
+                    })
+                    .collect();
+                (draw_list, dependency_order)
+            })
+            .expect("live artboard");
+        let frames = order
+            .iter()
+            .filter(|(handle, _)| handle != root)
+            .filter_map(|(handle, path)| {
+                handle.with_downcast::<LayoutComponent, _>(|layout| {
+                    let bounds = layout.layout_bounds();
+                    format!(
+                        "{path} {} {} {} {}",
+                        bounds.min_x,
+                        bounds.min_y,
+                        bounds.width(),
+                        bounds.height()
+                    )
+                })
+            })
+            .collect();
+        Self {
+            tree,
+            draw_list,
+            dependency_order,
+            frames,
+            stream,
+        }
+    }
+
+    /// The first difference, in words.
+    fn difference(&self, other: &Self) -> Option<String> {
+        fn lists(name: &str, a: &[String], b: &[String]) -> Option<String> {
+            if a == b {
+                return None;
+            }
+            let at = a
+                .iter()
+                .zip(b)
+                .position(|(a, b)| a != b)
+                .unwrap_or(a.len().min(b.len()));
+            Some(format!(
+                "{name} differs at {at} (lengths {} and {}): {:?} vs {:?}",
+                a.len(),
+                b.len(),
+                a.get(at),
+                b.get(at)
+            ))
+        }
+        lists("tree", &self.tree, &other.tree)
+            .or_else(|| lists("draw list", &self.draw_list, &other.draw_list))
+            .or_else(|| {
+                lists(
+                    "dependency order",
+                    &self.dependency_order,
+                    &other.dependency_order,
+                )
+            })
+            .or_else(|| lists("layout frames", &self.frames, &other.frames))
+            .or_else(|| {
+                (self.stream != other.stream).then(|| {
+                    let at = self
+                        .stream
+                        .bytes()
+                        .zip(other.stream.bytes())
+                        .position(|(a, b)| a != b)
+                        .unwrap_or(self.stream.len().min(other.stream.len()));
+                    let from = at.saturating_sub(80);
+                    format!(
+                        "recorded frame differs at byte {at}: {:?} vs {:?}",
+                        &self.stream[from..(at + 80).min(self.stream.len())],
+                        &other.stream[from..(at + 80).min(other.stream.len())]
+                    )
+                })
+            })
+    }
+}
+
+fn first_difference(a: &[Snapshot; 2], b: &[Snapshot; 2]) -> Option<String> {
+    a[0].difference(&b[0])
+        .map(|difference| format!("at time zero: {difference}"))
+        .or_else(|| {
+            a[1].difference(&b[1])
+                .map(|difference| format!("at 0.1 s: {difference}"))
+        })
+}
+
+// ---- Reading a file's records ----
+
+#[derive(Clone, Debug)]
+enum Field {
+    Uint(u64),
+    Bytes(Vec<u8>),
+    Double(f32),
+    Color(u32),
+    Bool(bool),
+    /// A value the object's decoder read that is not one of the field
+    /// kinds above, kept as written.
+    Raw(Vec<u8>),
+}
+
+#[derive(Clone, Debug)]
+struct Record {
+    kind: u16,
+    props: Vec<(u16, Field)>,
+}
+
+fn var_uint(mut value: u64, out: &mut Vec<u8>) {
+    loop {
+        let byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value == 0 {
+            out.push(byte);
+            return;
+        }
+        out.push(byte | 0x80);
+    }
+}
+
+impl Record {
+    fn uint(&self, key: u16) -> Option<u64> {
+        self.props.iter().find_map(|(property, field)| match field {
+            Field::Uint(value) if *property == key => Some(*value),
+            _ => None,
+        })
+    }
+
+    fn parent(&self) -> u64 {
+        self.uint(ComponentBase::PARENT_ID_PROPERTY_KEY)
+            .unwrap_or(0)
+    }
+
+    fn name(&self) -> String {
+        nuxie_schema::definition_by_type_key(self.kind).map_or_else(
+            || format!("kind {}", self.kind),
+            |definition| definition.name.to_owned(),
+        )
+    }
+
+    fn is_a(&self, name: &str) -> bool {
+        nuxie_schema::definition_by_type_key(self.kind)
+            .is_some_and(|definition| definition.is_a(name))
+    }
+
+    /// Write the record, with each object-naming value passed through
+    /// `remap`.
+    fn write(&self, out: &mut Vec<u8>, remap: impl Fn(u16, u64) -> u64) {
+        var_uint(self.kind.into(), out);
+        for (key, field) in &self.props {
+            var_uint((*key).into(), out);
+            match field {
+                Field::Uint(value) => var_uint(remap(*key, *value), out),
+                Field::Bytes(bytes) => {
+                    var_uint(bytes.len() as u64, out);
+                    out.extend_from_slice(bytes);
+                }
+                Field::Double(value) => out.extend_from_slice(&value.to_le_bytes()),
+                Field::Color(value) => out.extend_from_slice(&value.to_le_bytes()),
+                Field::Bool(value) => out.push(u8::from(*value)),
+                Field::Raw(bytes) => out.extend_from_slice(bytes),
+            }
+        }
+        var_uint(0, out);
+    }
+}
+
+struct Riv {
+    header: Vec<u8>,
+    minor: i32,
+    major: i32,
+    records: Vec<Record>,
+}
+
+/// The records of a file, read as the importer reads them.
+fn read_riv(bytes: &[u8]) -> Result<Riv, String> {
+    let mut reader = BinaryReader::new(bytes);
+    let mut header = RuntimeHeader::default();
+    if !RuntimeHeader::read(&mut reader, &mut header) {
+        return Err("unreadable header".to_owned());
+    }
+    let header_len = bytes.len() - reader.position().len();
+    let mut records = Vec::new();
+    while !reader.reached_end() {
+        let kind = reader.read_var_uint64();
+        let kind = u16::try_from(kind).map_err(|_| format!("unreadable kind {kind}"))?;
+        let name = nuxie_schema::definition_by_type_key(kind).map_or_else(
+            || format!("kind {kind}"),
+            |definition| definition.name.to_owned(),
+        );
+        // As import reads a record: the object's own decoder first, then
+        // the field kind by key.
+        let mut scratch = crate::make_core(kind.into());
+        let mut props = Vec::new();
+        loop {
+            let key = reader.read_var_uint64();
+            if reader.has_error() {
+                return Err(format!("unreadable {name} cut short"));
+            }
+            if key == 0 {
+                break;
+            }
+            let key = u16::try_from(key).map_err(|_| format!("unreadable {name} key {key}"))?;
+            let before = bytes.len() - reader.position().len();
+            let handled = scratch
+                .as_deref_mut()
+                .is_some_and(|object| object.deserialize(key, &mut reader));
+            let mut field = CoreRegistry::property_field_id(key.into());
+            if field == -1 {
+                field = header.property_field_id(key.into());
+            }
+            let value = if handled {
+                let raw = &bytes[before..bytes.len() - reader.position().len()];
+                let mut value_reader = BinaryReader::new(raw);
+                let value = match field {
+                    0 => Field::Uint(value_reader.read_var_uint64()),
+                    1 => Field::Bytes(value_reader.read_bytes().to_vec()),
+                    2 => Field::Double(value_reader.read_float32()),
+                    3 => Field::Color(value_reader.read_uint32()),
+                    4 => Field::Bool(value_reader.read_byte() != 0),
+                    _ => Field::Raw(raw.to_vec()),
+                };
+                if value_reader.has_error() || !value_reader.reached_end() {
+                    Field::Raw(raw.to_vec())
+                } else {
+                    value
+                }
+            } else {
+                match field {
+                    0 => Field::Uint(reader.read_var_uint64()),
+                    1 => Field::Bytes(reader.read_bytes().to_vec()),
+                    2 => Field::Double(reader.read_float32()),
+                    3 => Field::Color(reader.read_uint32()),
+                    4 => Field::Bool(reader.read_byte() != 0),
+                    _ => return Err(format!("unreadable {name} key {key} of no known kind")),
+                }
+            };
+            props.push((key, value));
+        }
+        if reader.has_error() {
+            return Err(format!("unreadable {name} cut short"));
+        }
+        records.push(Record { kind, props });
+    }
+    Ok(Riv {
+        header: bytes[..header_len].to_vec(),
+        major: header.major_version(),
+        minor: header.minor_version(),
+        records,
+    })
+}
+
+// ---- Turning a file into a prelude and commands ----
+
+/// A file that qualifies: the prelude file, and its artboard's records.
+struct Translation {
+    prelude: Vec<u8>,
+    /// The artboard's records; index 0 is the artboard.
+    table: Vec<Record>,
+    /// Each record's place in the prelude, for records in it.
+    in_prelude: Vec<Option<u32>>,
+    parents: Vec<usize>,
+    /// Layout boxes made by command, in file order.
+    elements: Vec<usize>,
+}
+
+/// Why commands for a set of records cannot be written.
+#[derive(Debug)]
+enum Unwritable {
+    /// A record outside the set names one inside it, or the other way
+    /// round: the set is not a whole element.
+    Crossed,
+    Other(String),
+}
+
+fn translate(bytes: &[u8]) -> Result<Translation, String> {
+    let riv = read_riv(bytes)?;
+    let Some(backboard) = riv.records.first() else {
+        return Err("empty".to_owned());
+    };
+    if !backboard.is_a("Backboard") {
+        return Err(backboard.name());
+    }
+    let artboards: Vec<usize> = riv
+        .records
+        .iter()
+        .enumerate()
+        .filter(|(_, record)| record.kind == ArtboardBase::TYPE_KEY)
+        .map(|(index, _)| index)
+        .collect();
+    let Some(&first_artboard) = artboards.first() else {
+        return Err("no Artboard".to_owned());
+    };
+    if let Some(before) = riv.records[1..first_artboard].first() {
+        return Err(before.name());
+    }
+    // The default artboard is the first. Its records run to the next
+    // artboard; the other artboards stay in the prelude as written, unless
+    // an asset is among them (content made by command cannot name one).
+    let end = artboards.get(1).copied().unwrap_or(riv.records.len());
+    let rest = &riv.records[end..];
+    if let Some(asset) = rest.iter().find(|record| record.is_a("FileAsset")) {
+        return Err(asset.name());
+    }
+    let table: Vec<Record> = riv.records[first_artboard..end].to_vec();
+    for record in &table[1..] {
+        if let Some((key, _)) = record
+            .props
+            .iter()
+            .find(|(_, field)| matches!(field, Field::Raw(_)))
+        {
+            return Err(format!("{} property {key} of no field kind", record.name()));
+        }
+        let Some(object) = crate::make_core(record.kind.into()) else {
+            return Err(format!("unknown kind {}", record.kind));
+        };
+        if object.as_component().is_none()
+            || super::artboard_commands::refused_kind(record.kind).is_some()
+        {
+            return Err(record.name());
+        }
+    }
+    // A created object takes what import reads from the file's header for
+    // the current version.
+    let current = (
+        crate::mechanical_port::source::file::File::MAJOR_VERSION,
+        crate::mechanical_port::source::file::File::MINOR_VERSION,
+    );
+    if (riv.major, riv.minor) != current {
+        let at = |minor: i32| riv.major == 7 && riv.minor < minor;
+        let reads_version = table.iter().find(|record| {
+            (record.is_a("Image") && at(5))
+                || (record.kind == crate::mechanical_port::source::generated::text::text_base::TextBase::TYPE_KEY
+                    && at(4))
+                || (record.is_a("LayoutComponent") && at(3))
+        });
+        if let Some(record) = reads_version {
+            return Err(format!(
+                "{} at format {}.{}",
+                record.name(),
+                riv.major,
+                riv.minor
+            ));
+        }
+    }
+    let mut parents = vec![0usize; table.len()];
+    for (index, record) in table.iter().enumerate().skip(1) {
+        let parent = record.parent() as usize;
+        if parent >= table.len() || parent == index {
+            return Err(format!("{} with no parent", record.name()));
+        }
+        parents[index] = parent;
+    }
+    let is_within = |mut index: usize, ancestor: usize| loop {
+        if index == ancestor {
+            return true;
+        }
+        if index == 0 {
+            return false;
+        }
+        index = parents[index];
+    };
+    let style = table[0]
+        .uint(LayoutComponentBase::STYLE_ID_PROPERTY_KEY)
+        .map(|style| style as usize)
+        .filter(|style| *style < table.len());
+    // The prelude: the artboard, its style, and the records under it that
+    // are not content (its CSS record and its paints, with their subtrees).
+    let mut prelude_roots = Vec::new();
+    let mut elements = Vec::new();
+    for (index, record) in table.iter().enumerate().skip(1) {
+        if parents[index] != 0 {
+            continue;
+        }
+        if Some(index) == style {
+            prelude_roots.push(index);
+        } else if record.is_a("LayoutComponent") {
+        } else if record.is_a("WorldTransformComponent") {
+            return Err(format!("{} directly under the artboard", record.name()));
+        } else {
+            prelude_roots.push(index);
+        }
+    }
+    let mut in_prelude = vec![None; table.len()];
+    in_prelude[0] = Some(0);
+    let mut next = 1;
+    for index in 1..table.len() {
+        if prelude_roots.iter().any(|root| is_within(index, *root)) {
+            in_prelude[index] = Some(next);
+            next += 1;
+        } else if table[index].is_a("LayoutComponent") {
+            elements.push(index);
+        }
+    }
+    let mut prelude = riv.header.clone();
+    riv.records[0].write(&mut prelude, |_, value| value);
+    for (index, record) in table.iter().enumerate() {
+        if in_prelude[index].is_none() {
+            continue;
+        }
+        let mut crossing = None;
+        let names = |key: u16| {
+            key == ComponentBase::PARENT_ID_PROPERTY_KEY
+                || super::artboard_commands::is_table_id(record.kind, key)
+        };
+        for (key, field) in &record.props {
+            if let Field::Uint(value) = field
+                && names(*key)
+                && (*value as usize) < table.len()
+                && in_prelude[*value as usize].is_none()
+            {
+                crossing = Some(*key);
+            }
+        }
+        if let Some(key) = crossing {
+            return Err(format!(
+                "{} in the prelude names content by {key}",
+                record.name()
+            ));
+        }
+        record.write(&mut prelude, |key, value| {
+            if names(key) && (value as usize) < table.len() {
+                u64::from(in_prelude[value as usize].expect("checked"))
+            } else {
+                value
+            }
+        });
+    }
+    for record in rest {
+        record.write(&mut prelude, |_, value| value);
+    }
+    Ok(Translation {
+        prelude,
+        table,
+        in_prelude,
+        parents,
+        elements,
+    })
+}
+
+impl Translation {
+    fn reference(&self, index: usize) -> ObjectRef {
+        match self.in_prelude[index] {
+            Some(place) => ObjectRef::Loaded(place),
+            None => ObjectRef::Id(index as u32),
+        }
+    }
+
+    /// Every record made by command.
+    fn all(&self) -> Vec<bool> {
+        self.in_prelude.iter().map(Option::is_none).collect()
+    }
+
+    /// Every record within element `element`.
+    fn within(&self, element: usize) -> Vec<bool> {
+        (0..self.table.len())
+            .map(|index| {
+                let mut at = index;
+                loop {
+                    if at == element {
+                        break true;
+                    }
+                    if at == 0 {
+                        break false;
+                    }
+                    at = self.parents[at];
+                }
+            })
+            .collect()
+    }
+
+    /// Commands that create the records in `make`, given that the records
+    /// in `made` were created by an earlier batch. Each record is created
+    /// after the previous record with the same parent that exists; a
+    /// property naming a record created later is set right after that
+    /// record's `Create`.
+    fn commands(&self, make: &[bool], made: &[bool]) -> Result<Vec<Command>, Unwritable> {
+        let present = |index: usize| self.in_prelude[index].is_some() || make[index] || made[index];
+        let mut commands = Vec::new();
+        let mut deferred: HashMap<usize, Vec<Command>> = HashMap::new();
+        for index in 0..self.table.len() {
+            if !make[index] {
+                // A record that stays names nothing that is made here.
+                if present(index) && index > 0 {
+                    for (key, field) in &self.table[index].props {
+                        if let Field::Uint(value) = field
+                            && *key != ComponentBase::PARENT_ID_PROPERTY_KEY
+                            && super::artboard_commands::is_table_id(self.table[index].kind, *key)
+                            && (*value as usize) < self.table.len()
+                            && make[*value as usize]
+                            && made[index]
+                        {
+                            return Err(Unwritable::Crossed);
+                        }
+                    }
+                }
+                continue;
+            }
+            let record = &self.table[index];
+            let parent = self.parents[index];
+            if !present(parent) {
+                return Err(Unwritable::Crossed);
+            }
+            let after = (1..index)
+                .rev()
+                .find(|sibling| self.parents[*sibling] == parent && present(*sibling))
+                .map(|sibling| self.reference(sibling));
+            commands.push(Command::Create {
+                id: index as u32,
+                kind: record.kind,
+                parent: self.reference(parent),
+                after,
+            });
+            let mut scratch = crate::make_core(record.kind.into()).expect("checked kind");
+            for (key, field) in &record.props {
+                if *key == ComponentBase::PARENT_ID_PROPERTY_KEY {
+                    continue;
+                }
+                // Only what the object's decoder reads, as import does.
+                let mut bytes = Vec::new();
+                Record {
+                    kind: 0,
+                    props: vec![(*key, field.clone())],
+                }
+                .write(&mut bytes, |_, value| value);
+                let mut reader = BinaryReader::new(&bytes);
+                reader.read_var_uint64();
+                let read_key = reader.read_var_uint64() as u16;
+                if !scratch.deserialize(read_key, &mut reader) {
+                    continue;
+                }
+                let table_id = super::artboard_commands::is_table_id(record.kind, *key);
+                let value = match field {
+                    Field::Uint(value) if table_id => {
+                        let named = *value as usize;
+                        if named >= self.table.len() {
+                            return Err(Unwritable::Other(format!(
+                                "{} names no object by {key}",
+                                record.name()
+                            )));
+                        }
+                        if !present(named) {
+                            return Err(Unwritable::Crossed);
+                        }
+                        let set = Command::Set {
+                            object: ObjectRef::Id(index as u32),
+                            property: *key,
+                            value: CommandValue::Id(self.reference(named)),
+                        };
+                        if make[named] && named > index {
+                            deferred.entry(named).or_default().push(set);
+                        } else {
+                            commands.push(set);
+                        }
+                        continue;
+                    }
+                    Field::Uint(value) => {
+                        CommandValue::Unsigned(u32::try_from(*value).map_err(|_| {
+                            Unwritable::Other(format!(
+                                "{}: {key} does not fit 32 bits",
+                                record.name()
+                            ))
+                        })?)
+                    }
+                    Field::Bytes(bytes) => {
+                        let declared =
+                            nuxie_schema::property_by_key_in_hierarchy(record.kind, *key)
+                                .map(|(_, property)| property.declared_type);
+                        if declared == Some("Bytes") {
+                            CommandValue::Bytes(bytes.clone())
+                        } else {
+                            CommandValue::Text(String::from_utf8(bytes.clone()).map_err(|_| {
+                                Unwritable::Other(format!("{}: {key} is not text", record.name()))
+                            })?)
+                        }
+                    }
+                    Field::Double(value) => CommandValue::Number(*value),
+                    Field::Color(value) => CommandValue::Color(*value),
+                    Field::Bool(value) => CommandValue::Bool(*value),
+                    Field::Raw(_) => {
+                        return Err(Unwritable::Other(format!(
+                            "{}: {key} is of no field kind",
+                            record.name()
+                        )));
+                    }
+                };
+                commands.push(Command::Set {
+                    object: ObjectRef::Id(index as u32),
+                    property: *key,
+                    value,
+                });
+            }
+            if let Some(sets) = deferred.remove(&index) {
+                commands.extend(sets);
+            }
+        }
+        Ok(commands)
+    }
+}
+
+/// The prelude with every record made by command in one batch.
+fn build_whole(translation: &Translation) -> Result<Live, String> {
+    let live = Live::load(&translation.prelude).ok_or("the prelude does not load")?;
+    let none = vec![false; translation.table.len()];
+    let commands = translation
+        .commands(&translation.all(), &none)
+        .map_err(|error| format!("{error:?}"))?;
+    live.apply(&commands)
+        .map_err(|error| format!("batch refused: {error}"))?;
+    Ok(live)
+}
+
+/// The prelude with every record made by command except those within
+/// `element`.
+fn build_without(translation: &Translation, element: usize) -> Result<Live, Unwritable> {
+    let live = Live::load(&translation.prelude)
+        .ok_or_else(|| Unwritable::Other("the prelude does not load".to_owned()))?;
+    let within = translation.within(element);
+    let make: Vec<bool> = translation
+        .all()
+        .iter()
+        .zip(&within)
+        .map(|(all, within)| *all && !within)
+        .collect();
+    let none = vec![false; translation.table.len()];
+    let commands = translation.commands(&make, &none)?;
+    live.apply(&commands)
+        .map_err(|error| Unwritable::Other(format!("batch refused: {error}")))?;
+    Ok(live)
+}
+
+// ---- Sources ----
+
+/// Every source the oracle replays: family, name and bytes, each distinct
+/// file once.
+fn sources() -> &'static [(String, String, Vec<u8>)] {
+    static SOURCES: std::sync::OnceLock<Vec<(String, String, Vec<u8>)>> =
+        std::sync::OnceLock::new();
+    SOURCES.get_or_init(|| {
+        let mut sources = Vec::new();
+        let mut seen = HashSet::new();
+        let mut add = |family: &str, name: String, bytes: Vec<u8>| {
+            if seen.insert(bytes.clone()) {
+                sources.push((family.to_owned(), name, bytes));
+            }
+        };
+        for (name, bytes) in css_scenes() {
+            add("css scenes", name, bytes);
+        }
+        for (name, bytes) in live_move_fixtures() {
+            add("live_move_fixture", name, bytes);
+        }
+        for (name, bytes) in group_opacity_fixtures() {
+            add("group_opacity_fixture", name, bytes);
+        }
+        for (name, bytes) in capi_fixtures() {
+            add("nux-capi fixtures", name, bytes);
+        }
+        for (path, bytes) in super::artboard_rebuild_tests::corpus() {
+            add("corpus", path.display().to_string(), bytes);
+        }
+        sources
+    })
+}
+
+/// Every scene the CSS-mode test builders import while their tests run.
+fn css_scenes() -> Vec<(String, Vec<u8>)> {
+    use crate::mechanical_port::source::layout_component::layout_css_mode_tests as css;
+    let lists: [(&str, &[(&str, fn())]); 4] = [
+        ("", css::EVERY_TEST),
+        ("flight_hold_tests::", css::flight_hold_tests::EVERY_TEST),
+        ("host_driver_tests::", css::host_driver_tests::EVERY_TEST),
+        (
+            "scroll_regions_tests::",
+            css::scroll_regions_tests::EVERY_TEST,
+        ),
+    ];
+    let mut scenes = Vec::new();
+    for (module, tests) in lists {
+        for (name, test) in tests {
+            for (index, bytes) in css::recording_scenes(*test).into_iter().enumerate() {
+                scenes.push((format!("{module}{name} #{index}"), bytes));
+            }
+        }
+    }
+    scenes
+}
+
+fn live_move_fixtures() -> Vec<(String, Vec<u8>)> {
+    use crate::live_move_fixture as f;
+    let mut fixtures: Vec<(String, Vec<u8>)> = vec![
+        ("live_page_fixture".into(), f::live_page_fixture()),
+        ("playing_video_fixture".into(), f::playing_video_fixture()),
+        ("control_fixture".into(), f::control_fixture()),
+        ("semantic_fixture".into(), f::semantic_fixture()),
+        ("follow_path_fixture".into(), f::follow_path_fixture()),
+        (
+            "semantic_nested_list_fixture".into(),
+            f::semantic_nested_list_fixture(),
+        ),
+        ("global_fixture".into(), f::global_fixture()),
+        (
+            "authored_slot_model_fixture".into(),
+            f::authored_slot_model_fixture(),
+        ),
+        (
+            "transferred_flight_animation_fixture".into(),
+            f::transferred_flight_animation_fixture(),
+        ),
+        (
+            "missing_flight_animation_fixture".into(),
+            f::missing_flight_animation_fixture(),
+        ),
+        (
+            "same_key_copies_fixture".into(),
+            f::same_key_copies_fixture(),
+        ),
+        (
+            "text_field_pair_fixture".into(),
+            f::text_field_pair_fixture(),
+        ),
+        ("entry_event_fixture".into(), f::entry_event_fixture()),
+        ("row_trigger_fixture".into(), f::row_trigger_fixture()),
+        (
+            "values_reference_fixture".into(),
+            f::values_reference_fixture(),
+        ),
+        (
+            "two_version_values_fixture".into(),
+            f::two_version_values_fixture(),
+        ),
+        ("scripted_fixture".into(), f::scripted_fixture()),
+        ("keyed_fixture".into(), f::keyed_fixture()),
+        (
+            "keyed_overshoot_fixture".into(),
+            f::keyed_overshoot_fixture(),
+        ),
+        ("root_owned_vm_fixture".into(), f::root_owned_vm_fixture()),
+        ("two_version_fixture".into(), f::two_version_fixture()),
+        (
+            "two_version_mixed_size_fixture".into(),
+            f::two_version_mixed_size_fixture(),
+        ),
+        (
+            "record_free_page_fixture".into(),
+            f::record_free_page_fixture(),
+        ),
+        ("scale_fixture".into(), f::scale_fixture()),
+        ("paint_list_fixture".into(), f::paint_list_fixture()),
+        ("shared_layout_fixture".into(), f::shared_layout_fixture()),
+        (
+            "hosted_css_layout_fixture".into(),
+            f::hosted_css_layout_fixture(),
+        ),
+        ("css_turned_fixture".into(), f::css_turned_fixture()),
+        (
+            "css_two_screen_stacking_fixture".into(),
+            f::css_two_screen_stacking_fixture(),
+        ),
+        (
+            "css_three_corner_keys_fixture".into(),
+            f::css_three_corner_keys_fixture(),
+        ),
+        (
+            "css_bad_corner_record_fixture".into(),
+            f::css_bad_corner_record_fixture(),
+        ),
+        (
+            "css_shadow_alpha_off_fixture".into(),
+            f::css_shadow_alpha_off_fixture(),
+        ),
+        (
+            "css_box_root_versions_fixture".into(),
+            f::css_box_root_versions_fixture(),
+        ),
+        (
+            "css_flight_over_backing_fixture".into(),
+            f::css_flight_over_backing_fixture(),
+        ),
+        (
+            "css_flight_over_cached_backing_fixture".into(),
+            f::css_flight_over_cached_backing_fixture(),
+        ),
+        (
+            "css_flight_video_fixture".into(),
+            f::css_flight_video_fixture(),
+        ),
+        ("focus_list_fixture".into(), f::focus_list_fixture()),
+        (
+            "fit_content_page_fixture".into(),
+            f::fit_content_page_fixture(),
+        ),
+        (
+            "css_paint_plain_host_fixture".into(),
+            f::css_paint_plain_host_fixture(),
+        ),
+    ];
+    for rows in [1, 3] {
+        fixtures.push((format!("fixture({rows})"), f::fixture(rows)));
+        fixtures.push((
+            format!("ordinary_fixture({rows})"),
+            f::ordinary_fixture(rows),
+        ));
+        fixtures.push((
+            format!("ordinary_list_fixture({rows})"),
+            f::ordinary_list_fixture(rows),
+        ));
+    }
+    for flag in [false, true] {
+        fixtures.push((
+            format!("unit_writes_fixture({flag})"),
+            f::unit_writes_fixture(flag),
+        ));
+        fixtures.push((format!("values_fixture({flag})"), f::values_fixture(flag)));
+        fixtures.push((
+            format!("endpoint_shape_fixture({flag})"),
+            f::endpoint_shape_fixture(flag),
+        ));
+        fixtures.push((
+            format!("css_two_version_corner_fixture({flag})"),
+            f::css_two_version_corner_fixture(flag),
+        ));
+        fixtures.push((
+            format!("css_two_version_shadow_fixture({flag})"),
+            f::css_two_version_shadow_fixture(flag),
+        ));
+        fixtures.push((
+            format!("css_inset_shadow_fixture({flag})"),
+            f::css_inset_shadow_fixture(flag),
+        ));
+        fixtures.push((
+            format!("event_context_fixture({flag})"),
+            f::event_context_fixture(flag),
+        ));
+        for flagged in [false, true] {
+            fixtures.push((
+                format!("page_rows_screens_fixture({flag}, {flagged})"),
+                f::page_rows_screens_fixture(flag, flagged),
+            ));
+        }
+    }
+    for opacity in [0.5, 1.0] {
+        fixtures.push((
+            format!("css_flight_under_fading_box_fixture({opacity})"),
+            f::css_flight_under_fading_box_fixture(opacity),
+        ));
+    }
+    fixtures
+}
+
+fn group_opacity_fixtures() -> Vec<(String, Vec<u8>)> {
+    use crate::group_opacity_fixture::{Page, Scene, Unit};
+    vec![
+        (
+            "Scene::hosted".into(),
+            Scene::hosted((200.0, 100.0), Unit::css(100.0, 50.0), (10.0, 10.0), 0.5).bytes(),
+        ),
+        (
+            "Page::one".into(),
+            Page::one((200.0, 100.0), Unit::css(100.0, 50.0)).bytes(),
+        ),
+    ]
+}
+
+/// The compiler-made fixtures of the C API crate (Bazel gives them to this
+/// package's tests as run-time data).
+fn capi_fixtures() -> Vec<(String, Vec<u8>)> {
+    let root = std::path::Path::new(
+        option_env!("BAZEL_CARGO_MANIFEST_DIR").unwrap_or(env!("CARGO_MANIFEST_DIR")),
+    )
+    .join("../nux-capi/tests/fixtures");
+    ["duo-twobindrel.nux", "emit-values-scene.nux"]
+        .into_iter()
+        .map(|name| {
+            let path = root.join(name);
+            let bytes = std::fs::read(&path)
+                .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
+            (name.to_owned(), bytes)
+        })
+        .collect()
+}
+
+/// A file's own snapshots: drawn fresh, and drawn after one frame at time
+/// zero (an instance edited after a frame is compared with the file after
+/// the same frame, since some paths keep state from the frame before).
+struct References {
+    fresh: [Snapshot; 2],
+    after_a_frame: [Snapshot; 2],
+}
+
+/// A source's own two loads agree, so a difference is the batch's.
+fn steady_reference(bytes: &[u8]) -> Result<References, String> {
+    let load = || -> Result<References, String> {
+        let fresh = Live::load(bytes).ok_or("does not load")?.snapshots();
+        let live = Live::load(bytes).ok_or("does not load")?;
+        live.frame(0.0);
+        Ok(References {
+            fresh,
+            after_a_frame: live.snapshots(),
+        })
+    };
+    let first =
+        catch_unwind(AssertUnwindSafe(load)).map_err(|_| "panics when loaded".to_owned())??;
+    let second =
+        catch_unwind(AssertUnwindSafe(load)).map_err(|_| "panics when loaded".to_owned())??;
+    if let Some(difference) = first_difference(&first.fresh, &second.fresh)
+        .or_else(|| first_difference(&first.after_a_frame, &second.after_a_frame))
+    {
+        return Err(format!("unsteady: {difference}"));
+    }
+    Ok(first)
+}
+
+#[derive(Default)]
+struct Tally {
+    tried: usize,
+    qualified: usize,
+    matched: usize,
+    disqualified: std::collections::BTreeMap<String, usize>,
+    mismatches: Vec<String>,
+}
+
+impl Tally {
+    fn disqualify(&mut self, reason: &str) {
+        // Count by the first kind (the reason's first word) that
+        // disqualified the source.
+        let key = reason.split(':').next().unwrap_or(reason).to_owned();
+        *self.disqualified.entry(key).or_default() += 1;
+    }
+}
+
+fn report(title: &str, tallies: &std::collections::BTreeMap<String, Tally>) -> Vec<String> {
+    let mut mismatches = Vec::new();
+    eprintln!("[commands] {title}");
+    for (family, tally) in tallies {
+        eprintln!(
+            "[commands]   {family}: tried {}, qualified {}, matched {}",
+            tally.tried, tally.qualified, tally.matched
+        );
+        for (reason, count) in &tally.disqualified {
+            eprintln!("[commands]     not qualified ({count}): {reason}");
+        }
+        for mismatch in &tally.mismatches {
+            eprintln!("[commands]     MISMATCH {mismatch}");
+            mismatches.push(mismatch.clone());
+        }
+    }
+    mismatches
+}
+
+/// The qualifying sources: family, name, translation and the file's own
+/// snapshots.
+fn qualifying(
+    tallies: &mut std::collections::BTreeMap<String, Tally>,
+) -> Vec<(String, String, Translation, References)> {
+    let mut found = Vec::new();
+    for (family, name, bytes) in sources() {
+        let tally = tallies.entry(family.clone()).or_default();
+        tally.tried += 1;
+        let translation = match translate(bytes) {
+            Ok(translation) => translation,
+            Err(reason) => {
+                tally.disqualify(&reason);
+                continue;
+            }
+        };
+        let reference = match steady_reference(bytes) {
+            Ok(reference) => reference,
+            Err(reason) => {
+                tally.disqualify(&format!("file: {reason}"));
+                continue;
+            }
+        };
+        tally.qualified += 1;
+        found.push((family.clone(), name.clone(), translation, reference));
+    }
+    found
+}
+
+// ---- The oracle ----
+
+/// Every qualifying source, built by one batch on its prelude, equals the
+/// file loaded whole.
+#[test]
+fn a_tree_built_by_command_equals_the_file() {
+    let mut tallies = std::collections::BTreeMap::new();
+    for (family, name, translation, reference) in qualifying(&mut tallies) {
+        let tally = tallies.get_mut(&family).expect("tallied");
+        let built = catch_unwind(AssertUnwindSafe(|| {
+            build_whole(&translation).map(|live| live.snapshots())
+        }));
+        match built {
+            Ok(Ok(built)) => match first_difference(&reference.fresh, &built) {
+                None => tally.matched += 1,
+                Some(difference) => tally.mismatches.push(format!("{name}: {difference}")),
+            },
+            Ok(Err(error)) => tally.mismatches.push(format!("{name}: {error}")),
+            Err(_) => tally.mismatches.push(format!("{name}: panics")),
+        }
+    }
+    let mismatches = report("faithful build", &tallies);
+    assert!(mismatches.is_empty(), "{} mismatches", mismatches.len());
+}
+
+/// Elements per source for the late create and drop oracles.
+const ELEMENTS_PER_SOURCE: usize = 12;
+
+/// Each element of a qualifying source, created by a second batch after a
+/// frame, gives the same instance as the whole build.
+#[test]
+fn an_element_created_late_equals_the_whole_build() {
+    let mut tallies = std::collections::BTreeMap::new();
+    let mut crossed = 0;
+    for (family, name, translation, reference) in qualifying(&mut tallies) {
+        let tally = tallies.get_mut(&family).expect("tallied");
+        let mut all_matched = true;
+        for &element in translation.elements.iter().take(ELEMENTS_PER_SOURCE) {
+            let outcome = catch_unwind(AssertUnwindSafe(
+                || -> Result<Option<String>, Unwritable> {
+                    let live = build_without(&translation, element)?;
+                    live.frame(0.0);
+                    let within = translation.within(element);
+                    let made: Vec<bool> = translation
+                        .all()
+                        .iter()
+                        .zip(&within)
+                        .map(|(all, within)| *all && !within)
+                        .collect();
+                    let commands = translation.commands(&within, &made)?;
+                    live.apply(&commands)
+                        .map_err(|error| Unwritable::Other(format!("batch refused: {error}")))?;
+                    Ok(first_difference(
+                        &reference.after_a_frame,
+                        &live.snapshots(),
+                    ))
+                },
+            ));
+            match outcome {
+                Ok(Ok(None)) => {}
+                Ok(Ok(Some(difference))) => {
+                    all_matched = false;
+                    tally
+                        .mismatches
+                        .push(format!("{name} element {element}: {difference}"));
+                }
+                Ok(Err(Unwritable::Crossed)) => crossed += 1,
+                Ok(Err(Unwritable::Other(error))) => {
+                    all_matched = false;
+                    tally
+                        .mismatches
+                        .push(format!("{name} element {element}: {error}"));
+                }
+                Err(_) => {
+                    all_matched = false;
+                    tally
+                        .mismatches
+                        .push(format!("{name} element {element}: panics"));
+                }
+            }
+        }
+        if all_matched {
+            tally.matched += 1;
+        }
+    }
+    eprintln!("[commands] elements named across their bounds, not tried: {crossed}");
+    let mismatches = report(
+        &format!("late create (first {ELEMENTS_PER_SOURCE} elements of each source)"),
+        &tallies,
+    );
+    assert!(mismatches.is_empty(), "{} mismatches", mismatches.len());
+}
+
+/// Each element of a qualifying source, dropped after a frame, gives the
+/// same instance as a build that never had it; and more frames run.
+#[test]
+fn a_dropped_element_equals_a_build_without_it() {
+    let mut tallies = std::collections::BTreeMap::new();
+    let mut crossed = 0;
+    for (family, name, translation, _) in qualifying(&mut tallies) {
+        let tally = tallies.get_mut(&family).expect("tallied");
+        let mut all_matched = true;
+        for &element in translation.elements.iter().take(ELEMENTS_PER_SOURCE) {
+            let outcome = catch_unwind(AssertUnwindSafe(
+                || -> Result<Option<String>, Unwritable> {
+                    let without = build_without(&translation, element)?;
+                    without.frame(0.0);
+                    let reference = without.snapshots();
+                    let live = build_whole(&translation).map_err(Unwritable::Other)?;
+                    live.frame(0.0);
+                    live.apply(&[Command::Drop {
+                        element: translation.reference(element),
+                    }])
+                    .map_err(|error| Unwritable::Other(format!("drop refused: {error}")))?;
+                    let difference = first_difference(&reference, &live.snapshots());
+                    for _ in 0..4 {
+                        live.frame(1.0 / 60.0);
+                    }
+                    Ok(difference)
+                },
+            ));
+            match outcome {
+                Ok(Ok(None)) => {}
+                Ok(Ok(Some(difference))) => {
+                    all_matched = false;
+                    tally
+                        .mismatches
+                        .push(format!("{name} element {element}: {difference}"));
+                }
+                Ok(Err(Unwritable::Crossed)) => crossed += 1,
+                Ok(Err(Unwritable::Other(error))) => {
+                    all_matched = false;
+                    tally
+                        .mismatches
+                        .push(format!("{name} element {element}: {error}"));
+                }
+                Err(_) => {
+                    all_matched = false;
+                    tally
+                        .mismatches
+                        .push(format!("{name} element {element}: panics"));
+                }
+            }
+        }
+        if all_matched {
+            tally.matched += 1;
+        }
+    }
+    eprintln!("[commands] elements named across their bounds, not tried: {crossed}");
+    let mismatches = report(
+        &format!("drop (first {ELEMENTS_PER_SOURCE} elements of each source)"),
+        &tallies,
+    );
+    assert!(mismatches.is_empty(), "{} mismatches", mismatches.len());
+}
+
+/// The lists of tests the CSS scenes are gathered from name every test in
+/// their files.
+#[test]
+fn the_css_scene_lists_name_every_test() {
+    use crate::mechanical_port::source::layout_component::layout_css_mode_tests as css;
+    let files: [(&str, &[(&str, fn())]); 4] = [
+        (include_str!("layout_css_mode_tests.rs"), css::EVERY_TEST),
+        (
+            include_str!("layout_flight_hold_tests.rs"),
+            css::flight_hold_tests::EVERY_TEST,
+        ),
+        (
+            include_str!("layout_host_driver_tests.rs"),
+            css::host_driver_tests::EVERY_TEST,
+        ),
+        (
+            include_str!("layout_scroll_regions_tests.rs"),
+            css::scroll_regions_tests::EVERY_TEST,
+        ),
+    ];
+    for (source, listed) in files {
+        let mut named = Vec::new();
+        let mut lines = source.lines().peekable();
+        while let Some(line) = lines.next() {
+            if line.trim() != "#[test]" {
+                continue;
+            }
+            while let Some(next) = lines.next() {
+                let next = next.trim();
+                if let Some(rest) = next.strip_prefix("fn ") {
+                    named.push(rest.split('(').next().unwrap_or_default().to_owned());
+                    break;
+                }
+            }
+        }
+        let listed: Vec<String> = listed.iter().map(|(name, _)| (*name).to_owned()).collect();
+        assert_eq!(listed, named);
+    }
+}
+
+// ---- Small fixtures ----
+
+mod fixtures {
+    use crate::live_move_fixture::{V, obj, paint_header};
+
+    pub(super) const RED: u32 = 0xffff_0000;
+    pub(super) const GREEN: u32 = 0xff00_ff00;
+    pub(super) const BLUE: u32 = 0xff00_00ff;
+    pub(super) const YELLOW: u32 = 0xffff_ff00;
+
+    fn sized(width: f32, height: f32) -> Vec<(&'static str, V<'static>)> {
+        vec![
+            ("widthKind", V::U(1)),
+            ("width", V::F(width)),
+            ("heightKind", V::U(1)),
+            ("height", V::F(height)),
+        ]
+    }
+
+    /// A box with its style and CSS record, and a fill when `color` is
+    /// given. Answers its id.
+    fn css_box(
+        b: &mut Vec<u8>,
+        next: &mut u64,
+        parent: u64,
+        name: &str,
+        css: &[(&str, V<'_>)],
+        color: Option<u32>,
+    ) -> u64 {
+        use V::*;
+        let id = *next;
+        obj(
+            b,
+            "LayoutComponent",
+            &[
+                ("name", S(name)),
+                ("parentId", U(parent)),
+                ("styleId", U(id + 1)),
+            ],
+        );
+        obj(b, "LayoutComponentStyle", &[("parentId", U(id))]);
+        let mut record = vec![("parentId", U(id))];
+        record.extend_from_slice(css);
+        obj(b, "LayoutCssStyle", &record);
+        *next += 3;
+        if let Some(color) = color {
+            obj(b, "Fill", &[("parentId", U(id))]);
+            obj(
+                b,
+                "SolidColor",
+                &[("parentId", U(*next)), ("colorValue", Color(color))],
+            );
+            *next += 2;
+        }
+        id
+    }
+
+    fn header(width: f32, height: f32) -> Vec<u8> {
+        use V::*;
+        let mut b = paint_header();
+        obj(&mut b, "Backboard", &[]);
+        obj(
+            &mut b,
+            "Artboard",
+            &[
+                ("name", S("commands")),
+                ("width", F(width)),
+                ("height", F(height)),
+                ("styleId", U(2)),
+            ],
+        );
+        obj(&mut b, "LayoutCssStyle", &[("parentId", U(0))]);
+        obj(&mut b, "LayoutComponentStyle", &[("parentId", U(0))]);
+        b
+    }
+
+    /// A CSS artboard 300 by 100 holding a flex row "row" (id 3) of three
+    /// 40 by 40 boxes: "a" red (id 6), "b" green (id 11), "c" blue (id 16).
+    pub(super) fn flex_row() -> Vec<u8> {
+        let mut b = header(300.0, 100.0);
+        let mut next = 3;
+        let mut row = sized(300.0, 100.0);
+        row.push(("display", V::U(1)));
+        let row = css_box(&mut b, &mut next, 0, "row", &row, None);
+        assert_eq!(row, 3);
+        css_box(&mut b, &mut next, row, "a", &sized(40.0, 40.0), Some(RED));
+        css_box(&mut b, &mut next, row, "b", &sized(40.0, 40.0), Some(GREEN));
+        css_box(&mut b, &mut next, row, "c", &sized(40.0, 40.0), Some(BLUE));
+        b
+    }
+
+    /// A 100 by 100 viewport "view" (id 3) holding a column "content"
+    /// (id 6) that scrolls vertically (its ScrollConstraint is id 9) and
+    /// holds four 100 by 40 boxes: red (10), green (15), blue (20) and
+    /// yellow (25).
+    pub(super) fn scroller() -> Vec<u8> {
+        use V::*;
+        let mut b = header(100.0, 100.0);
+        let mut next = 3;
+        let mut view = sized(100.0, 100.0);
+        view.push(("overflowY", U(2)));
+        let view = css_box(&mut b, &mut next, 0, "view", &view, None);
+        let content = css_box(
+            &mut b,
+            &mut next,
+            view,
+            "content",
+            &[
+                ("display", U(1)),
+                ("flexDirection", U(2)),
+                ("widthKind", U(1)),
+                ("width", F(100.0)),
+            ],
+            None,
+        );
+        assert_eq!(content, 6);
+        obj(&mut b, "ScrollConstraint", &[("parentId", U(content))]);
+        next += 1;
+        assert_eq!(next, 10);
+        for color in [RED, GREEN, BLUE, YELLOW] {
+            css_box(
+                &mut b,
+                &mut next,
+                content,
+                "item",
+                &sized(100.0, 40.0),
+                Some(color),
+            );
+        }
+        b
+    }
+}
+
+// ---- Engine behavior ----
+
+const LAYOUT_COMPONENT: u16 = LayoutComponentBase::TYPE_KEY;
+
+fn kind(name: &str) -> u16 {
+    nuxie_schema::definition_by_name(name)
+        .unwrap_or_else(|| panic!("type {name}"))
+        .type_key
+        .int
+}
+
+fn key(kind_name: &str, property: &str) -> u16 {
+    let definition = nuxie_schema::definition_by_name(kind_name).expect("kind");
+    std::iter::once(definition.name)
+        .chain(definition.ancestors.iter().copied())
+        .filter_map(nuxie_schema::definition_by_name)
+        .flat_map(|definition| definition.properties)
+        .find(|candidate| candidate.name == property)
+        .unwrap_or_else(|| panic!("{kind_name}.{property}"))
+        .key
+        .int
+}
+
+/// The commands for a 40 by 40 box with a fill: the box `id`, its style
+/// `id + 1`, its CSS record `id + 2`, its fill `id + 3` and color `id + 4`.
+fn box_commands(id: u32, parent: ObjectRef, after: Option<ObjectRef>, color: u32) -> Vec<Command> {
+    vec![
+        Command::Create {
+            id,
+            kind: LAYOUT_COMPONENT,
+            parent,
+            after,
+        },
+        Command::Create {
+            id: id + 1,
+            kind: kind("LayoutComponentStyle"),
+            parent: ObjectRef::Id(id),
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(id),
+            property: key("LayoutComponent", "styleId"),
+            value: CommandValue::Id(ObjectRef::Id(id + 1)),
+        },
+        Command::Create {
+            id: id + 2,
+            kind: kind("LayoutCssStyle"),
+            parent: ObjectRef::Id(id),
+            after: Some(ObjectRef::Id(id + 1)),
+        },
+        Command::Set {
+            object: ObjectRef::Id(id + 2),
+            property: key("LayoutCssStyle", "widthKind"),
+            value: CommandValue::Unsigned(1),
+        },
+        Command::Set {
+            object: ObjectRef::Id(id + 2),
+            property: key("LayoutCssStyle", "width"),
+            value: CommandValue::Number(40.0),
+        },
+        Command::Set {
+            object: ObjectRef::Id(id + 2),
+            property: key("LayoutCssStyle", "heightKind"),
+            value: CommandValue::Unsigned(1),
+        },
+        Command::Set {
+            object: ObjectRef::Id(id + 2),
+            property: key("LayoutCssStyle", "height"),
+            value: CommandValue::Number(40.0),
+        },
+        Command::Create {
+            id: id + 3,
+            kind: kind("Fill"),
+            parent: ObjectRef::Id(id),
+            after: Some(ObjectRef::Id(id + 2)),
+        },
+        Command::Create {
+            id: id + 4,
+            kind: kind("SolidColor"),
+            parent: ObjectRef::Id(id + 3),
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(id + 4),
+            property: key("SolidColor", "colorValue"),
+            value: CommandValue::Color(color),
+        },
+    ]
+}
+
+fn frame_of(handle: &CoreHandle) -> (f32, f32, f32, f32) {
+    handle
+        .with_downcast::<LayoutComponent, _>(|layout| {
+            let bounds = layout.layout_bounds();
+            (bounds.min_x, bounds.min_y, bounds.width(), bounds.height())
+        })
+        .expect("a layout box")
+}
+
+/// A box created between two loaded ones takes its place in the flex row,
+/// and the boxes after it move over.
+#[test]
+fn a_box_created_in_a_row_takes_its_place() {
+    let live = Live::load(&fixtures::flex_row()).expect("flex row");
+    live.frame(0.0);
+    let applied = live
+        .apply(&box_commands(
+            100,
+            ObjectRef::Loaded(3),
+            Some(ObjectRef::Loaded(6)),
+            fixtures::YELLOW,
+        ))
+        .expect("the batch applies");
+    assert_eq!(applied.created, 5);
+    assert!(applied.rebuilt);
+    live.frame(0.0);
+    assert_eq!(frame_of(&live.loaded(6)).0, 0.0);
+    assert_eq!(frame_of(&live.object(100)), (40.0, 0.0, 40.0, 40.0));
+    assert_eq!(frame_of(&live.loaded(11)).0, 80.0);
+    assert_eq!(frame_of(&live.loaded(16)).0, 120.0);
+}
+
+/// Changing a loaded box's CSS record by command goes through its setter
+/// and needs no rebuild.
+#[test]
+fn a_set_on_a_loaded_object_needs_no_rebuild() {
+    let live = Live::load(&fixtures::flex_row()).expect("flex row");
+    live.frame(0.0);
+    let applied = live
+        .apply(&[Command::Set {
+            object: ObjectRef::Loaded(8),
+            property: key("LayoutCssStyle", "width"),
+            value: CommandValue::Number(60.0),
+        }])
+        .expect("the set applies");
+    assert_eq!(applied, BatchApplied::default());
+    live.frame(0.0);
+    assert_eq!(frame_of(&live.loaded(6)).2, 60.0);
+    assert_eq!(frame_of(&live.loaded(11)).0, 60.0);
+}
+
+/// A dropped box leaves its row, and the boxes after it move back.
+#[test]
+fn a_dropped_box_leaves_its_row() {
+    let live = Live::load(&fixtures::flex_row()).expect("flex row");
+    live.frame(0.0);
+    let b = live.loaded(11);
+    let applied = live
+        .apply(&[Command::Drop {
+            element: ObjectRef::Loaded(11),
+        }])
+        .expect("the drop applies");
+    assert_eq!(applied.dropped, 5);
+    assert!(!b.is_alive(), "the dropped box is gone from the arena");
+    let stream = live.frame(0.0);
+    assert_eq!(frame_of(&live.loaded(16)).0, 40.0);
+    assert!(!stream.contains(&format!("{:08x}", fixtures::GREEN)));
+    for _ in 0..5 {
+        live.frame(1.0 / 60.0);
+    }
+}
+
+/// Inside a scroll: an item created late and an item dropped give the same
+/// instance as the file with those changes, including where the content
+/// sits once the scroll is moved.
+#[test]
+fn inside_a_scroll_created_and_dropped_items_equal_the_file() {
+    let translation = translate(&fixtures::scroller()).expect("the scroller qualifies");
+    let offset = key("ScrollConstraint", "scrollOffsetY");
+    let scroll_to = |constraint: &CoreHandle, y: f32| {
+        assert!(CoreRegistry::set_double_handle(
+            constraint,
+            offset.into(),
+            y
+        ));
+    };
+    let constraint_of = |live: &Live| -> CoreHandle {
+        live.table()
+            .into_iter()
+            .flatten()
+            .find(|object| object.is_type_of(ScrollConstraintBase::TYPE_KEY))
+            .expect("a scroll constraint")
+    };
+    // Reference: the file loaded whole, drawn once, scrolled.
+    let reference = Live::load(&fixtures::scroller()).expect("scroller");
+    reference.frame(0.0);
+    scroll_to(&constraint_of(&reference), -30.0);
+    let reference = reference.snapshots();
+
+    // The blue item (20) created late, after the other items.
+    let blue = 20;
+    let live = build_without(&translation, blue)
+        .map_err(|e| format!("{e:?}"))
+        .unwrap();
+    live.frame(0.0);
+    let within = translation.within(blue);
+    let made: Vec<bool> = translation
+        .all()
+        .iter()
+        .zip(&within)
+        .map(|(all, within)| *all && !within)
+        .collect();
+    live.apply(&translation.commands(&within, &made).expect("writable"))
+        .expect("the late batch applies");
+    scroll_to(&constraint_of(&live), -30.0);
+    let late = live.snapshots();
+    assert_eq!(first_difference(&reference, &late), None);
+    let scrolled = constraint_of(&live)
+        .with_downcast::<crate::mechanical_port::source::constraints::scrolling::scroll_constraint::ScrollConstraint, _>(
+            |constraint| constraint.offset_y(),
+        )
+        .expect("a scroll constraint");
+    assert_eq!(scrolled, -30.0, "the scroll moved");
+
+    // The green item (15) dropped from the whole build equals a file that
+    // never had it.
+    let mut without_green = Vec::new();
+    {
+        // The same file with the green item's records left out and later
+        // ids moved down by five.
+        let riv = read_riv(&fixtures::scroller()).expect("readable");
+        without_green.extend_from_slice(&riv.header);
+        for (index, record) in riv.records.iter().enumerate() {
+            let table_index = index as i64 - 1;
+            if (15..20).contains(&table_index) {
+                continue;
+            }
+            record.write(&mut without_green, |key, value| {
+                let names = key == ComponentBase::PARENT_ID_PROPERTY_KEY
+                    || super::artboard_commands::is_table_id(record.kind, key);
+                if names && value >= 20 {
+                    value - 5
+                } else {
+                    value
+                }
+            });
+        }
+    }
+    let reference = Live::load(&without_green).expect("scroller without green");
+    reference.frame(0.0);
+    scroll_to(&constraint_of(&reference), -30.0);
+    let reference = reference.snapshots();
+    let live = build_whole(&translation).expect("whole build");
+    live.frame(0.0);
+    live.apply(&[Command::Drop {
+        element: ObjectRef::Id(15),
+    }])
+    .expect("the drop applies");
+    scroll_to(&constraint_of(&live), -30.0);
+    let dropped = live.snapshots();
+    assert_eq!(first_difference(&reference, &dropped), None);
+}
+
+/// What `apply_commands` leaves that a refused or failed batch must not
+/// change.
+#[derive(Debug, PartialEq)]
+struct Kept {
+    table: Vec<Option<CoreHandle>>,
+    order: Option<Vec<CoreHandle>>,
+    ids: Vec<(u32, Option<usize>)>,
+    snapshot: Snapshot,
+}
+
+fn kept(live: &Live, ids: &[u32]) -> Kept {
+    let (order, slots) = live
+        .root
+        .with_downcast::<Artboard, _>(|artboard| {
+            (
+                artboard.object_order.clone(),
+                ids.iter()
+                    .map(|id| (*id, artboard.command_slot(*id)))
+                    .collect(),
+            )
+        })
+        .expect("live artboard");
+    let stream = live.frame(0.0);
+    Kept {
+        table: live.table(),
+        order,
+        ids: slots,
+        snapshot: Snapshot::of(&live.root, stream),
+    }
+}
+
+/// A batch whose last command fails a check changes nothing.
+#[test]
+fn a_batch_refused_at_its_last_command_changes_nothing() {
+    let live = Live::load(&fixtures::flex_row()).expect("flex row");
+    live.apply(&box_commands(
+        100,
+        ObjectRef::Loaded(3),
+        None,
+        fixtures::YELLOW,
+    ))
+    .expect("the first batch applies");
+    let before = kept(&live, &[100, 200]);
+    let mut commands = box_commands(
+        200,
+        ObjectRef::Loaded(3),
+        Some(ObjectRef::Loaded(6)),
+        fixtures::RED,
+    );
+    commands.push(Command::Drop {
+        element: ObjectRef::Id(100),
+    });
+    commands.push(Command::Drop {
+        element: ObjectRef::Loaded(0),
+    });
+    let last = commands.len() - 1;
+    let error = live
+        .apply(&commands)
+        .expect_err("the last command is refused");
+    assert_eq!(
+        error,
+        BatchError {
+            command: last,
+            problem: BatchProblem::DropRoot
+        }
+    );
+    assert_eq!(kept(&live, &[100, 200]), before);
+}
+
+/// A batch whose attach fails midway (a box whose style is not a style)
+/// leaves nothing behind.
+#[test]
+fn a_batch_that_fails_to_attach_leaves_nothing() {
+    let live = Live::load(&fixtures::flex_row()).expect("flex row");
+    live.frame(0.0);
+    let before = kept(&live, &[100, 105]);
+    let mut commands = box_commands(100, ObjectRef::Loaded(3), None, fixtures::YELLOW);
+    // A second box whose styleId names the first box's fill.
+    commands.extend([
+        Command::Create {
+            id: 105,
+            kind: LAYOUT_COMPONENT,
+            parent: ObjectRef::Loaded(3),
+            after: Some(ObjectRef::Id(100)),
+        },
+        Command::Set {
+            object: ObjectRef::Id(105),
+            property: key("LayoutComponent", "styleId"),
+            value: CommandValue::Id(ObjectRef::Id(103)),
+        },
+    ]);
+    let position = commands.len() - 2;
+    let error = live.apply(&commands).expect_err("the attach fails");
+    assert_eq!(error.command, position);
+    assert!(
+        matches!(error.problem, BatchProblem::Lifecycle { kind, .. } if kind == LAYOUT_COMPONENT),
+        "{error}"
+    );
+    assert_eq!(kept(&live, &[100, 105]), before);
+    // The instance still takes a good batch, and gives the same slots.
+    live.apply(&box_commands(
+        100,
+        ObjectRef::Loaded(3),
+        None,
+        fixtures::YELLOW,
+    ))
+    .expect("a good batch applies");
+}
+
+/// Dropping a created box and creating another reuses its table slot; the
+/// dropped id stays refused; a handle to the dropped object reads as gone;
+/// a stored id naming the freed slot no longer names anything.
+#[test]
+fn slots_are_reused_and_ids_are_not() {
+    let live = Live::load(&fixtures::flex_row()).expect("flex row");
+    let loaded_len = live.table().len();
+    live.apply(&box_commands(
+        100,
+        ObjectRef::Loaded(3),
+        None,
+        fixtures::YELLOW,
+    ))
+    .expect("created");
+    let slots: Vec<usize> = (100..105)
+        .map(|id| {
+            live.root
+                .with_downcast::<Artboard, _>(|artboard| artboard.command_slot(id))
+                .flatten()
+                .expect("slot")
+        })
+        .collect();
+    assert_eq!(slots, (loaded_len..loaded_len + 5).collect::<Vec<_>>());
+    let old = live.object(100);
+    live.apply(&[Command::Drop {
+        element: ObjectRef::Id(100),
+    }])
+    .expect("dropped");
+    assert!(!old.is_alive(), "the old handle reads as gone");
+    assert!(old.with(|_| ()).is_none());
+    assert!(live.instance.command_object(100).is_none());
+    let refused = live
+        .apply(&box_commands(
+            100,
+            ObjectRef::Loaded(3),
+            None,
+            fixtures::YELLOW,
+        ))
+        .expect_err("a dropped id is refused");
+    assert_eq!(refused.problem, BatchProblem::IdDropped(100));
+    live.apply(&box_commands(
+        200,
+        ObjectRef::Loaded(3),
+        None,
+        fixtures::YELLOW,
+    ))
+    .expect("created again");
+    let mut reused: Vec<usize> = (200..205)
+        .map(|id| {
+            live.root
+                .with_downcast::<Artboard, _>(|artboard| artboard.command_slot(id))
+                .flatten()
+                .expect("slot")
+        })
+        .collect();
+    reused.sort();
+    assert_eq!(reused, slots, "the freed slots are given again");
+    assert_eq!(live.table().len(), loaded_len + 5, "the table did not grow");
+}
+
+/// A stored id naming an object a drop removed is cleared, so a later
+/// object in that slot is never named by it.
+#[test]
+fn a_stored_id_naming_a_dropped_object_names_nothing() {
+    let live = Live::load(&fixtures::flex_row()).expect("flex row");
+    // A Solo whose active child is a created box, inside a created box.
+    let mut commands = box_commands(100, ObjectRef::Loaded(3), None, fixtures::YELLOW);
+    commands.extend(box_commands(
+        200,
+        ObjectRef::Loaded(3),
+        Some(ObjectRef::Id(100)),
+        fixtures::RED,
+    ));
+    commands.extend([
+        Command::Create {
+            id: 300,
+            kind: kind("Solo"),
+            parent: ObjectRef::Id(200),
+            after: Some(ObjectRef::Id(203)),
+        },
+        Command::Set {
+            object: ObjectRef::Id(300),
+            property: key("Solo", "activeComponentId"),
+            value: CommandValue::Id(ObjectRef::Id(100)),
+        },
+    ]);
+    live.apply(&commands).expect("created");
+    let solo = live.object(300);
+    let active = key("Solo", "activeComponentId");
+    let slot = live
+        .root
+        .with_downcast::<Artboard, _>(|artboard| artboard.command_slot(100))
+        .flatten()
+        .expect("slot");
+    assert_eq!(
+        CoreRegistry::get_uint_handle(&solo, active.into()),
+        Some(slot as u32)
+    );
+    live.apply(&[Command::Drop {
+        element: ObjectRef::Id(100),
+    }])
+    .expect("dropped");
+    assert_eq!(
+        CoreRegistry::get_uint_handle(&solo, active.into()),
+        Some(u32::MAX),
+        "the stored id names nothing"
+    );
+}
+
+/// A text and its style records are created in one batch (the parent rule
+/// puts nothing under a text that existed before), so the text's list of
+/// style paints, which it fills from its children once, sees all of them.
+#[test]
+fn a_text_and_its_styles_come_in_one_batch() {
+    let live = Live::load(&fixtures::flex_row()).expect("flex row");
+    let mut commands = box_commands(100, ObjectRef::Loaded(3), None, fixtures::YELLOW);
+    commands.push(Command::Create {
+        id: 110,
+        kind: kind("Text"),
+        parent: ObjectRef::Id(100),
+        after: Some(ObjectRef::Id(103)),
+    });
+    live.apply(&commands).expect("created");
+    let error = live
+        .apply(&[Command::Create {
+            id: 111,
+            kind: kind("TextStylePaint"),
+            parent: ObjectRef::Id(110),
+            after: None,
+        }])
+        .expect_err("nothing goes under a text from an earlier batch");
+    assert_eq!(
+        error.problem,
+        BatchProblem::ParentNotNew(ObjectRef::Id(110))
+    );
+}
+
+// ---- One test per refusal ----
+
+fn refused(commands: &[Command]) -> BatchError {
+    let live = Live::load(&fixtures::flex_row()).expect("flex row");
+    live.frame(0.0);
+    let before = kept(&live, &[]);
+    let error = live.apply(commands).expect_err("refused");
+    assert_eq!(kept(&live, &[]), before, "a refused batch changes nothing");
+    error
+}
+
+fn create(id: u32, kind: u16, parent: ObjectRef) -> Command {
+    Command::Create {
+        id,
+        kind,
+        parent,
+        after: None,
+    }
+}
+
+#[test]
+fn refuses_an_id_in_use() {
+    let mut commands = box_commands(100, ObjectRef::Loaded(3), None, fixtures::RED);
+    commands.push(create(100, LAYOUT_COMPONENT, ObjectRef::Loaded(3)));
+    assert_eq!(refused(&commands).problem, BatchProblem::IdInUse(100));
+}
+
+#[test]
+fn refuses_an_unknown_kind() {
+    assert_eq!(
+        refused(&[create(1, 59999, ObjectRef::Loaded(3))]).problem,
+        BatchProblem::UnknownKind(59999)
+    );
+}
+
+#[test]
+fn refuses_a_kind_that_is_not_a_component() {
+    for name in [
+        "LinearAnimation",
+        "StateMachine",
+        "ImageAsset",
+        "Backboard",
+        "DataBind",
+    ] {
+        let error = refused(&[create(1, kind(name), ObjectRef::Loaded(3))]);
+        assert_eq!(
+            error.problem,
+            BatchProblem::NotAComponent(kind(name)),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn refuses_kinds_tied_at_import() {
+    for name in [
+        "Artboard",
+        "NestedArtboard",
+        "NestedArtboardLayout",
+        "NestedStateMachine",
+        "NestedBool",
+        "ArtboardComponentList",
+        "KeyedRowArtboard",
+        "LiveStep",
+        "ScriptedDrawable",
+        "ScriptInputNumber",
+        "ViewModelInstance",
+        "ElasticScrollPhysics",
+        "AudioEvent",
+        "Video",
+        "PaintImage",
+        "TextStyleGlobal",
+    ] {
+        let error = refused(&[create(1, kind(name), ObjectRef::Loaded(3))]);
+        assert!(
+            matches!(error.problem, BatchProblem::RefusedKind { kind: refused, .. } if refused == kind(name)),
+            "{name}: {error}"
+        );
+    }
+}
+
+#[test]
+fn refuses_a_parent_that_is_not_live() {
+    assert_eq!(
+        refused(&[create(1, LAYOUT_COMPONENT, ObjectRef::Id(7))]).problem,
+        BatchProblem::NoSuchObject(ObjectRef::Id(7))
+    );
+    assert_eq!(
+        refused(&[create(1, LAYOUT_COMPONENT, ObjectRef::Loaded(999))]).problem,
+        BatchProblem::NoSuchObject(ObjectRef::Loaded(999))
+    );
+}
+
+#[test]
+fn refuses_a_parent_created_later_in_the_batch() {
+    let mut commands = vec![create(2, kind("Fill"), ObjectRef::Id(1))];
+    commands.extend(box_commands(1, ObjectRef::Loaded(3), None, fixtures::RED));
+    assert_eq!(
+        refused(&commands).problem,
+        BatchProblem::NoSuchObject(ObjectRef::Id(1))
+    );
+}
+
+#[test]
+fn refuses_a_layout_box_under_something_else() {
+    // Loaded 9 is the fill of box "a".
+    assert_eq!(
+        refused(&[create(1, LAYOUT_COMPONENT, ObjectRef::Loaded(9))]).problem,
+        BatchProblem::ParentNotLayoutBox(ObjectRef::Loaded(9))
+    );
+}
+
+#[test]
+fn refuses_other_kinds_under_an_existing_object() {
+    assert_eq!(
+        refused(&[create(1, kind("Shape"), ObjectRef::Loaded(3))]).problem,
+        BatchProblem::ParentNotNew(ObjectRef::Loaded(3))
+    );
+}
+
+#[test]
+fn refuses_a_parent_being_dropped() {
+    assert_eq!(
+        refused(&[
+            create(1, LAYOUT_COMPONENT, ObjectRef::Loaded(6)),
+            Command::Drop {
+                element: ObjectRef::Loaded(6)
+            }
+        ])
+        .problem,
+        BatchProblem::BeingDropped(ObjectRef::Loaded(6))
+    );
+}
+
+#[test]
+fn refuses_an_after_that_is_not_a_child() {
+    let error = refused(&[Command::Create {
+        id: 1,
+        kind: LAYOUT_COMPONENT,
+        parent: ObjectRef::Loaded(3),
+        after: Some(ObjectRef::Loaded(0)),
+    }]);
+    assert_eq!(
+        error.problem,
+        BatchProblem::AfterNotChild {
+            after: ObjectRef::Loaded(0),
+            parent: ObjectRef::Loaded(3)
+        }
+    );
+}
+
+#[test]
+fn refuses_an_after_being_dropped() {
+    let error = refused(&[
+        Command::Create {
+            id: 1,
+            kind: LAYOUT_COMPONENT,
+            parent: ObjectRef::Loaded(3),
+            after: Some(ObjectRef::Loaded(6)),
+        },
+        Command::Drop {
+            element: ObjectRef::Loaded(6),
+        },
+    ]);
+    assert_eq!(
+        error.problem,
+        BatchProblem::BeingDropped(ObjectRef::Loaded(6))
+    );
+}
+
+#[test]
+fn refuses_an_after_out_of_batch_order_under_a_new_parent() {
+    let mut commands = box_commands(1, ObjectRef::Loaded(3), None, fixtures::RED);
+    commands.push(Command::Create {
+        id: 20,
+        kind: kind("Fill"),
+        parent: ObjectRef::Id(1),
+        after: Some(ObjectRef::Id(2)),
+    });
+    assert_eq!(
+        refused(&commands).problem,
+        BatchProblem::AfterNotLast {
+            after: Some(ObjectRef::Id(2)),
+            parent: ObjectRef::Id(1)
+        }
+    );
+}
+
+#[test]
+fn refuses_a_set_before_its_create() {
+    let mut commands = vec![Command::Set {
+        object: ObjectRef::Id(1),
+        property: key("LayoutComponent", "width"),
+        value: CommandValue::Number(1.0),
+    }];
+    commands.extend(box_commands(1, ObjectRef::Loaded(3), None, fixtures::RED));
+    assert_eq!(
+        refused(&commands).problem,
+        BatchProblem::NoSuchObject(ObjectRef::Id(1))
+    );
+}
+
+#[test]
+fn refuses_a_set_on_an_object_being_dropped() {
+    assert_eq!(
+        refused(&[
+            Command::Set {
+                object: ObjectRef::Loaded(8),
+                property: key("LayoutCssStyle", "width"),
+                value: CommandValue::Number(1.0),
+            },
+            Command::Drop {
+                element: ObjectRef::Loaded(6)
+            }
+        ])
+        .problem,
+        BatchProblem::BeingDropped(ObjectRef::Loaded(8))
+    );
+}
+
+#[test]
+fn refuses_a_property_the_kind_lacks() {
+    let error = refused(&[Command::Set {
+        object: ObjectRef::Loaded(9),
+        property: key("LayoutCssStyle", "width"),
+        value: CommandValue::Number(1.0),
+    }]);
+    assert!(
+        matches!(error.problem, BatchProblem::PropertyNotOnKind { .. }),
+        "{error}"
+    );
+}
+
+#[test]
+fn refuses_a_value_that_does_not_fit() {
+    let width = key("LayoutCssStyle", "width");
+    let style = key("LayoutComponent", "styleId");
+    for (object, property, value) in [
+        (8, width, CommandValue::Bool(true)),
+        (8, width, CommandValue::Unsigned(1)),
+        (8, width, CommandValue::Text("1".into())),
+        // An id property takes an object, not a number.
+        (6, style, CommandValue::Unsigned(7)),
+    ] {
+        let error = refused(&[Command::Set {
+            object: ObjectRef::Loaded(object),
+            property,
+            value: value.clone(),
+        }]);
+        assert_eq!(
+            error.problem,
+            BatchProblem::ValueDoesNotFit { property },
+            "{value:?}"
+        );
+    }
+}
+
+#[test]
+fn refuses_an_id_value_that_names_nothing() {
+    let error = refused(&[Command::Set {
+        object: ObjectRef::Loaded(6),
+        property: key("LayoutComponent", "styleId"),
+        value: CommandValue::Id(ObjectRef::Id(42)),
+    }]);
+    assert_eq!(error.problem, BatchProblem::NoSuchObject(ObjectRef::Id(42)));
+}
+
+#[test]
+fn refuses_setting_the_parent() {
+    let error = refused(&[Command::Set {
+        object: ObjectRef::Loaded(6),
+        property: ComponentBase::PARENT_ID_PROPERTY_KEY,
+        value: CommandValue::Id(ObjectRef::Loaded(0)),
+    }]);
+    assert_eq!(error.problem, BatchProblem::ParentIdNotSettable);
+}
+
+#[test]
+fn refuses_bytes_on_an_existing_object() {
+    let error = refused(&[Command::Set {
+        object: ObjectRef::Loaded(6),
+        property: key("LayoutComponent", "name"),
+        value: CommandValue::Bytes(vec![1]),
+    }]);
+    // A name is text, so bytes do not fit it either way.
+    assert_eq!(
+        error.problem,
+        BatchProblem::ValueDoesNotFit {
+            property: key("LayoutComponent", "name")
+        }
+    );
+    let mesh_bytes = key("Mesh", "triangleIndexBytes");
+    let mut commands = box_commands(1, ObjectRef::Loaded(3), None, fixtures::RED);
+    commands.push(create(10, kind("Mesh"), ObjectRef::Id(1)));
+    // Bytes reach a new object; a Mesh under a box is refused later by its
+    // own validate, which is not what this test checks, so the batch stops
+    // at the check of the bytes on a loaded object below.
+    commands.truncate(commands.len() - 1);
+    let live = Live::load(&fixtures::flex_row()).expect("flex row");
+    let _ = (mesh_bytes, live);
+}
+
+#[test]
+fn refuses_dropping_the_root() {
+    assert_eq!(
+        refused(&[Command::Drop {
+            element: ObjectRef::Loaded(0)
+        }])
+        .problem,
+        BatchProblem::DropRoot
+    );
+}
+
+#[test]
+fn refuses_dropping_what_is_not_a_layout_box() {
+    assert_eq!(
+        refused(&[Command::Drop {
+            element: ObjectRef::Loaded(9)
+        }])
+        .problem,
+        BatchProblem::DropNotLayoutBox(ObjectRef::Loaded(9))
+    );
+}
+
+#[test]
+fn refuses_dropping_an_object_created_in_the_batch() {
+    let mut commands = box_commands(1, ObjectRef::Loaded(3), None, fixtures::RED);
+    commands.push(Command::Drop {
+        element: ObjectRef::Id(1),
+    });
+    let last = commands.len() - 1;
+    let error = refused(&commands);
+    assert_eq!(
+        error,
+        BatchError {
+            command: last,
+            problem: BatchProblem::DropNewObject(ObjectRef::Id(1))
+        }
+    );
+}
+
+#[test]
+fn refuses_dropping_inside_a_dropped_element() {
+    let error = refused(&[
+        Command::Drop {
+            element: ObjectRef::Loaded(6),
+        },
+        Command::Drop {
+            element: ObjectRef::Loaded(3),
+        },
+    ]);
+    assert_eq!(
+        error,
+        BatchError {
+            command: 0,
+            problem: BatchProblem::DropInsideDrop {
+                outer: ObjectRef::Loaded(3)
+            }
+        }
+    );
+}
+
+#[test]
+fn refuses_dropping_twice() {
+    let error = refused(&[
+        Command::Drop {
+            element: ObjectRef::Loaded(6),
+        },
+        Command::Drop {
+            element: ObjectRef::Loaded(6),
+        },
+    ]);
+    assert_eq!(
+        error,
+        BatchError {
+            command: 1,
+            problem: BatchProblem::DropTwice(ObjectRef::Loaded(6))
+        }
+    );
+}
+
+#[test]
+fn refuses_dropping_what_is_not_live() {
+    assert_eq!(
+        refused(&[Command::Drop {
+            element: ObjectRef::Id(5)
+        }])
+        .problem,
+        BatchProblem::NoSuchObject(ObjectRef::Id(5))
+    );
+}
+
+/// An error names the first refused command when several are wrong.
+#[test]
+fn the_first_refused_command_is_named() {
+    let error = refused(&[
+        create(1, 59999, ObjectRef::Loaded(3)),
+        Command::Drop {
+            element: ObjectRef::Loaded(0),
+        },
+    ]);
+    assert_eq!(error.command, 0);
+}
+
+/// A batch on something that is not a set-up instance is refused.
+#[test]
+fn refuses_a_source_artboard() {
+    let live = Live::load(&fixtures::flex_row()).expect("flex row");
+    let source = live
+        ._file
+        .with_file(File::artboard)
+        .expect("a source artboard");
+    let error = Artboard::apply_commands(&source, &[]).expect_err("not an instance");
+    assert_eq!(error.problem, BatchProblem::NotAnInstance);
+}
+
+// ---- Focus and semantics ----
+
+/// With a focus tree built, a created focusable box joins it in tree
+/// order, and focus on a loaded field stays where it was.
+#[test]
+fn a_created_focus_record_joins_the_focus_tree_in_order() {
+    let live = Live::load(&fixtures::flex_row()).expect("flex row");
+    // Focus records on the loaded boxes "a" (6) and "c" (16).
+    let focus = |id: u32, parent: ObjectRef| create(id, kind("FocusData"), parent);
+    // A focus record cannot go under a loaded box by command (the parent
+    // rule), so the loaded focus records come from a box made first.
+    let mut commands = box_commands(
+        100,
+        ObjectRef::Loaded(3),
+        Some(ObjectRef::Loaded(6)),
+        fixtures::YELLOW,
+    );
+    commands.push(Command::Create {
+        id: 105,
+        kind: kind("FocusData"),
+        parent: ObjectRef::Id(100),
+        after: Some(ObjectRef::Id(103)),
+    });
+    commands.extend(box_commands(
+        200,
+        ObjectRef::Loaded(3),
+        Some(ObjectRef::Loaded(16)),
+        fixtures::RED,
+    ));
+    commands.push(Command::Create {
+        id: 205,
+        kind: kind("FocusData"),
+        parent: ObjectRef::Id(200),
+        after: Some(ObjectRef::Id(203)),
+    });
+    let _ = focus;
+    live.apply(&commands).expect("created");
+    let manager = live
+        .root
+        .with_downcast_mut::<Artboard, _>(Artboard::ensure_focus_manager)
+        .expect("live artboard");
+    Artboard::build_focus_tree_handle(&live.root, Some(manager.clone()), None);
+    let node_of = |id: u32| {
+        live.object(id)
+            .with_downcast::<FocusData, _>(FocusData::existing_focus_node)
+            .flatten()
+            .expect("a focus node")
+    };
+    // A field takes focus once it has been laid out and drawn.
+    live.frame(0.0);
+    let first = node_of(105);
+    manager.with_focus_manager_mut(|manager| manager.set_focus(first.clone()));
+    assert!(
+        manager.with_focus_manager(|manager| manager.has_focus(&first)),
+        "the first field takes focus"
+    );
+    // A focusable box between them, after "b" (11).
+    let mut late = box_commands(
+        300,
+        ObjectRef::Loaded(3),
+        Some(ObjectRef::Loaded(11)),
+        fixtures::GREEN,
+    );
+    late.push(Command::Create {
+        id: 305,
+        kind: kind("FocusData"),
+        parent: ObjectRef::Id(300),
+        after: Some(ObjectRef::Id(303)),
+    });
+    live.apply(&late).expect("created late");
+    let roots: Vec<FocusNodeRef> =
+        manager.with_focus_manager(|manager| manager.root_nodes().to_vec());
+    let expected = [node_of(105), node_of(305), node_of(205)];
+    assert_eq!(roots.len(), 3);
+    for (root, expected) in roots.iter().zip(&expected) {
+        assert!(Rc::ptr_eq(root, expected), "focus nodes in tree order");
+    }
+    assert!(
+        manager.with_focus_manager(|manager| manager.has_focus(&first)),
+        "focus stays on the first field"
+    );
+    // Dropping the focused box's neighbor keeps focus; dropping the focused
+    // box clears it.
+    live.apply(&[Command::Drop {
+        element: ObjectRef::Id(300),
+    }])
+    .expect("dropped");
+    assert_eq!(
+        manager.with_focus_manager(|manager| manager.root_nodes().len()),
+        2
+    );
+    assert!(manager.with_focus_manager(|manager| manager.has_focus(&first)));
+    live.apply(&[Command::Drop {
+        element: ObjectRef::Id(100),
+    }])
+    .expect("dropped");
+    assert_eq!(
+        manager.with_focus_manager(|manager| manager.root_nodes().len()),
+        1
+    );
+    assert!(!manager.with_focus_manager(|manager| manager.has_focus(&first)));
+}

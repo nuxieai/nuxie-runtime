@@ -699,3 +699,61 @@ fn regions_past_the_limit_fail_the_collection() {
     );
     assert_eq!(MAX_SCROLL_REGIONS, 256);
 }
+
+/// Our layer (UNIV-7604): every test in this file, by name, so the oracle for
+/// trees built by command (artboard_commands_tests.rs) can replay the scenes
+/// they build. A test there checks this list against the file.
+pub(crate) const EVERY_TEST: &[(&str, fn())] = &[
+    (
+        "css_scroll_box_region_moves_as_far_as_its_range",
+        css_scroll_box_region_moves_as_far_as_its_range,
+    ),
+    (
+        "css_scroll_box_that_fits_is_listed_without_moves",
+        css_scroll_box_that_fits_is_listed_without_moves,
+    ),
+    (
+        "inner_scroll_box_names_the_outer_as_its_parent",
+        inner_scroll_box_names_the_outer_as_its_parent,
+    ),
+    (
+        "nested_translated_scroller_is_listed_in_root_space",
+        nested_translated_scroller_is_listed_in_root_space,
+    ),
+    (
+        "turned_and_mirrored_hosts_name_screen_directions",
+        turned_and_mirrored_hosts_name_screen_directions,
+    ),
+    (
+        "far_and_tiny_hosts_name_screen_directions",
+        far_and_tiny_hosts_name_screen_directions,
+    ),
+    (
+        "hosts_that_take_no_drag_list_no_region",
+        hosts_that_take_no_drag_list_no_region,
+    ),
+    (
+        "a_scroller_clipped_away_is_not_listed",
+        a_scroller_clipped_away_is_not_listed,
+    ),
+    (
+        "translated_scroll_view_is_listed",
+        translated_scroll_view_is_listed,
+    ),
+    (
+        "translated_scroller_without_physics_moves_at_once_and_clamps",
+        translated_scroller_without_physics_moves_at_once_and_clamps,
+    ),
+    (
+        "rtl_region_names_screen_directions",
+        rtl_region_names_screen_directions,
+    ),
+    (
+        "inactive_and_collapsed_scrollers_are_not_listed",
+        inactive_and_collapsed_scrollers_are_not_listed,
+    ),
+    (
+        "regions_past_the_limit_fail_the_collection",
+        regions_past_the_limit_fail_the_collection,
+    ),
+];

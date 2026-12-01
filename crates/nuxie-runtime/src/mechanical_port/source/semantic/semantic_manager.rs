@@ -88,13 +88,14 @@ impl WrittenPlaces {
             },
         };
         self.objects.entry(artboard.clone()).or_insert_with(|| {
+            // The table's order, or the order list of an instance edited by
+            // command (UNIV-7604), whose table slots say nothing of order.
             artboard.with_downcast::<Artboard, _>(|artboard| {
                 artboard
-                    .objects()
+                    .ordered_objects()
                     .iter()
                     .enumerate()
                     .filter_map(|(index, object)| {
-                        let object = object.as_ref()?;
                         [
                             SemanticDataBase::TYPE_KEY,
                             NestedArtboardBase::TYPE_KEY,

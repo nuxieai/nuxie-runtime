@@ -520,6 +520,10 @@ pub struct Artboard {
     // draw rules walk and the CSS paint tie-break read it in place of table
     // position (`rebuild_derived_lists`, docs/PORTING.md).
     object_order: Option<Vec<CoreHandle>>,
+    // Our layer (UNIV-7604): what commands applied to this instance keep:
+    // the ids they gave, and the table slots they freed (artboard_commands.rs).
+    // None until the first batch.
+    command_tree: Option<Box<artboard_commands::CommandTree>>,
     source_state: std::cell::OnceCell<Box<ArtboardSourceState>>,
     dependency_order: Vec<crate::mechanical_port::source::component::ComponentOccurrenceHandle>,
     // Built once initialize has fixed the edges, and again by each rebuild
@@ -663,6 +667,7 @@ impl Default for Artboard {
             definition_owner: None,
             objects: Vec::new(),
             object_order: None,
+            command_tree: None,
             source_state: std::cell::OnceCell::new(),
             dependency_order: Vec::new(),
             component_graph: None,
@@ -1416,6 +1421,7 @@ impl Artboard {
             definition_owner: _,
             objects: _,
             object_order: _,
+            command_tree: _,
             source_state: _,
             dependency_order: _,
             component_graph: _,
@@ -2069,7 +2075,7 @@ impl Artboard {
 
     /// The objects in the order the draw list and draw rules walk them: the
     /// order list when this instance has one, else the table's live objects.
-    fn ordered_objects(&self) -> Vec<CoreHandle> {
+    pub(crate) fn ordered_objects(&self) -> Vec<CoreHandle> {
         match &self.object_order {
             Some(order) => order.clone(),
             None => self.objects.iter().flatten().cloned().collect(),
@@ -2393,7 +2399,8 @@ impl Artboard {
             let graph = crate::mechanical_port::source::component_graph::ComponentGraph::build(
                 root, &order, dirty,
             );
-            for changed in pending {
+            // Content dropped by command (UNIV-7604) is no longer checked.
+            for changed in pending.into_iter().filter(CoreHandle::is_alive) {
                 graph.queue_measured_content(changed);
             }
             root.with_downcast_mut::<Artboard, _>(|artboard| {
@@ -10088,6 +10095,12 @@ mod artboard_init_contract_tests;
 #[cfg(test)]
 #[path = "artboard_rebuild_tests.rs"]
 mod artboard_rebuild_tests;
+
+#[path = "artboard_commands.rs"]
+mod artboard_commands;
+pub use artboard_commands::{
+    BatchApplied, BatchError, BatchProblem, Command, CommandValue, ObjectRef,
+};
 
 #[cfg(test)]
 #[path = "artboard_draw_contract_tests.rs"]

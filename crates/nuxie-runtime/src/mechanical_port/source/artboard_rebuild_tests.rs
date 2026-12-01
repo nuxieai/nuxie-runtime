@@ -1,0 +1,538 @@
+//! Our layer (UNIV-7604): `Artboard::rebuild_derived_lists` on loaded
+//! content changes nothing, and the order list is what a rebuild walks.
+use super::*;
+use crate::mechanical_port::source::{
+    component::ComponentOccurrenceHandle, generated::core_registry::CoreCapabilities,
+    layer_mask::LayerMask,
+};
+use crate::{File, RuntimeFactoryHandle, RuntimeFileHandle};
+use nuxie_render_api::{PersistentFactory, RecordingFactory};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Path, PathBuf};
+
+/// A file's default artboard, instanced as a player would, drawn into a
+/// recording.
+struct Live {
+    factory: PersistentFactory<RecordingFactory>,
+    // Keeps the file's definitions alive while the instance plays.
+    _file: RuntimeFileHandle,
+    instance: RuntimeArtboardInstanceHandle,
+    root: CoreHandle,
+}
+
+impl Live {
+    fn load(bytes: &[u8]) -> Option<Self> {
+        let mut factory = PersistentFactory::new(RecordingFactory::new());
+        let file = File::import(
+            bytes,
+            RuntimeFactoryHandle::from_factory(&mut factory)?,
+            None,
+            None,
+            None,
+        )?;
+        let instance = file.with_file(File::artboard_default)?;
+        let root = instance.core_handle();
+        Some(Self {
+            factory,
+            _file: file,
+            instance,
+            root,
+        })
+    }
+
+    /// Advance by `seconds`, then draw one frame into a fresh recording.
+    fn frame(&self, seconds: f32) -> String {
+        self.instance.advance_default(seconds);
+        self.factory.borrow_mut().clear();
+        let mut renderer = self.factory.borrow().make_renderer();
+        self.instance.draw(&mut renderer);
+        self.factory
+            .borrow()
+            .canonical_recording()
+            .stream()
+            .to_owned()
+    }
+
+    fn rebuild(&self) {
+        assert_eq!(Artboard::rebuild_derived_lists(&self.root), StatusCode::Ok);
+    }
+
+    fn seed_order(&self) {
+        self.root
+            .with_downcast_mut::<Artboard, _>(Artboard::seed_object_order)
+            .expect("live artboard");
+    }
+
+    fn lists(&self) -> Lists {
+        Lists::of(&self.root)
+    }
+}
+
+/// What a rebuild derives, by table id, so two snapshots compare by value.
+#[derive(Debug, PartialEq)]
+struct Lists {
+    draw_list: Vec<String>,
+    dependency_order: Vec<String>,
+    // Per drawable: its table id and how many clipping shapes, layer masks
+    // and masks it is a source of are registered on it.
+    registrations: Vec<(u32, usize, usize, usize)>,
+    // Per clipping shape and layer mask: its table id and how many source
+    // shapes or source drawables it collected.
+    sources: Vec<(u32, usize)>,
+    // The lengths of the lists by kind: nested artboards, component lists,
+    // hosts, joysticks, advancing components, data context consumers, draw
+    // targets, clipping shapes and layer masks; and the bitmap cache.
+    kinds: [usize; 9],
+    bitmap_cache: Option<u32>,
+}
+
+impl Lists {
+    fn of(root: &CoreHandle) -> Self {
+        root.with_downcast::<Artboard, _>(|artboard| {
+            let ids: HashMap<CoreHandle, u32> = artboard
+                .objects
+                .iter()
+                .enumerate()
+                .filter_map(|(index, object)| object.clone().map(|object| (object, index as u32)))
+                .collect();
+            let id = |handle: &CoreHandle| ids.get(handle).copied().unwrap_or(u32::MAX);
+            let draw_list = artboard
+                .drawables
+                .iter()
+                .map(|drawable| match drawable {
+                    RuntimeDrawableOccurrence::Authored(handle) => id(handle).to_string(),
+                    RuntimeDrawableOccurrence::RuntimeProxy(proxy) => {
+                        let owner = id(&proxy.borrow().owner_handle());
+                        let end = if drawable.is_clip_start() {
+                            " start"
+                        } else if drawable.is_clip_end() {
+                            " end"
+                        } else {
+                            ""
+                        };
+                        format!("proxy of {owner}{end}")
+                    }
+                })
+                .collect();
+            let dependency_order = artboard
+                .dependency_order
+                .iter()
+                .map(|entry| match entry {
+                    ComponentOccurrenceHandle::Authored(handle) => id(handle).to_string(),
+                    ComponentOccurrenceHandle::PathComposer(_) => "composer".to_owned(),
+                    ComponentOccurrenceHandle::TextVariationHelper(_) => "helper".to_owned(),
+                })
+                .collect();
+            let mut registrations = Vec::new();
+            let mut sources = Vec::new();
+            for (index, object) in artboard.objects.iter().enumerate() {
+                let Some(object) = object else {
+                    continue;
+                };
+                let index = index as u32;
+                if object == root {
+                    // The root is borrowed here: read it through the borrow.
+                    if let Some(drawable) = CoreCapabilities::as_drawable(artboard) {
+                        registrations.push((
+                            index,
+                            drawable.clipping_shapes().len(),
+                            drawable.layer_masks().len(),
+                            drawable.source_of_layer_masks().len(),
+                        ));
+                    }
+                    continue;
+                }
+                object.with(|object| {
+                    if let Some(drawable) = object.as_drawable() {
+                        registrations.push((
+                            index,
+                            drawable.clipping_shapes().len(),
+                            drawable.layer_masks().len(),
+                            drawable.source_of_layer_masks().len(),
+                        ));
+                    }
+                    if let Some(clip) = object.as_clipping_shape() {
+                        sources.push((index, clip.shapes().len()));
+                    }
+                });
+                object.with_downcast::<LayerMask, _>(|mask| {
+                    sources.push((index, mask.source_drawables().len()));
+                });
+            }
+            Self {
+                draw_list,
+                dependency_order,
+                registrations,
+                sources,
+                kinds: [
+                    artboard.nested_artboards.size(),
+                    artboard.component_lists.size(),
+                    artboard.artboard_hosts.len(),
+                    artboard.joysticks.size(),
+                    artboard.advancing_components.len(),
+                    artboard.host_data_context_consumers.len(),
+                    artboard.draw_targets.size(),
+                    artboard.clipping_shapes.size(),
+                    artboard.layer_masks.size(),
+                ],
+                bitmap_cache: artboard.bitmap_cache.as_ref().map(id),
+            }
+        })
+        .expect("live artboard")
+    }
+
+    fn clip_and_mask_registrations(&self) -> (usize, usize) {
+        self.registrations
+            .iter()
+            .fold((0, 0), |(clips, masks), (_, clip, mask, source)| {
+                (clips + clip, masks + mask + source)
+            })
+    }
+}
+
+/// Every `.riv` the tests can reach: the committed fixtures, and the
+/// upstream corpus when `RIVE_RUNTIME_DIR` names it.
+fn corpus() -> Vec<PathBuf> {
+    let mut roots = vec![
+        Path::new(option_env!("BAZEL_CARGO_MANIFEST_DIR").unwrap_or(env!("CARGO_MANIFEST_DIR")))
+            .join("../../fixtures"),
+    ];
+    if let Some(upstream) = std::env::var_os("RIVE_RUNTIME_DIR") {
+        roots.push(PathBuf::from(upstream).join("tests/unit_tests/assets"));
+    }
+    let mut files = Vec::new();
+    for root in roots {
+        let before = files.len();
+        collect_riv(root.clone(), &mut files);
+        eprintln!(
+            "[rebuild] {} files under {}",
+            files.len() - before,
+            root.display()
+        );
+    }
+    files.sort();
+    files
+}
+
+fn collect_riv(root: PathBuf, files: &mut Vec<PathBuf>) {
+    let mut roots = vec![root];
+    while let Some(dir) = roots.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            eprintln!("[rebuild] no directory {}", dir.display());
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                roots.push(path);
+            } else if path.extension().is_some_and(|extension| extension == "riv") {
+                files.push(path);
+            }
+        }
+    }
+}
+
+fn name_of(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// What happened to one file of the corpus.
+enum Outcome {
+    /// Rebuilt twice (table order, then a seeded order list) and equal.
+    Same,
+    /// Not imported, or no default artboard.
+    NotLoaded,
+    /// Panicked before any rebuild ran.
+    PanicsWithoutRebuild,
+    /// Two frames at zero elapsed time differ with no rebuild at all.
+    Unsteady,
+    /// The rebuild changed something, or panicked.
+    Differs(String),
+}
+
+fn check_file(bytes: &[u8]) -> Outcome {
+    let loaded = catch_unwind(AssertUnwindSafe(|| {
+        let live = Live::load(bytes)?;
+        live.frame(0.0);
+        live.frame(0.1);
+        let control = live.frame(0.0);
+        let frame = live.frame(0.0);
+        let lists = live.lists();
+        Some((live, control, frame, lists))
+    }));
+    let (live, control, frame, lists) = match loaded {
+        Ok(Some(loaded)) => loaded,
+        Ok(None) => return Outcome::NotLoaded,
+        Err(_) => return Outcome::PanicsWithoutRebuild,
+    };
+    if control != frame {
+        return Outcome::Unsteady;
+    }
+    let rebuilt = catch_unwind(AssertUnwindSafe(|| {
+        live.rebuild();
+        let table_frame = live.frame(0.0);
+        let table_lists = live.lists();
+        live.seed_order();
+        live.rebuild();
+        let ordered_frame = live.frame(0.0);
+        let ordered_lists = live.lists();
+        [
+            ("table order", table_frame, table_lists),
+            ("order list", ordered_frame, ordered_lists),
+        ]
+        .into_iter()
+        .find_map(|(pass, after_frame, after_lists)| {
+            if after_lists != lists {
+                Some(format!(
+                    "{pass}: lists differ\n  before {lists:?}\n  after  {after_lists:?}"
+                ))
+            } else if after_frame != frame {
+                let line = frame
+                    .lines()
+                    .zip(after_frame.lines())
+                    .find(|(before, after)| before != after);
+                Some(format!("{pass}: frame differs, first line {line:?}"))
+            } else {
+                None
+            }
+        })
+    }));
+    match rebuilt {
+        Ok(None) => Outcome::Same,
+        Ok(Some(difference)) => Outcome::Differs(difference),
+        Err(_) => Outcome::Differs("panicked in or after a rebuild".to_owned()),
+    }
+}
+
+/// A rebuild of loaded content nobody edited leaves the draw list, the
+/// dependency order, every registration and the frame as they were, both
+/// in table order and with a seeded order list.
+#[test]
+fn rebuild_changes_nothing_on_loaded_content() {
+    let files = corpus();
+    let (mut same, mut not_loaded, mut panics, mut unsteady) = (0, 0, Vec::new(), Vec::new());
+    let mut differing = Vec::new();
+    for path in &files {
+        let Ok(bytes) = std::fs::read(path) else {
+            continue;
+        };
+        let name = name_of(path);
+        match check_file(&bytes) {
+            Outcome::Same => same += 1,
+            Outcome::NotLoaded => not_loaded += 1,
+            Outcome::PanicsWithoutRebuild => panics.push(name),
+            Outcome::Unsteady => unsteady.push(name),
+            Outcome::Differs(difference) => differing.push(format!("{name}: {difference}")),
+        }
+    }
+    eprintln!(
+        "[rebuild] {} files: {same} the same after two rebuilds, {} differ, {not_loaded} not loaded, {} panic without a rebuild {panics:?}, {} skipped as unsteady without a rebuild {unsteady:?}",
+        files.len(),
+        differing.len(),
+        panics.len(),
+        unsteady.len(),
+    );
+    for line in &differing {
+        eprintln!("[rebuild] differs: {line}");
+    }
+    assert!(same > 0, "no file was checked");
+    assert!(differing.is_empty(), "{} files differ", differing.len());
+}
+
+/// A Rive artboard with a clipping shape and a layer mask: shapes 1 and 5
+/// sit under node 9 ("content"), which shape 11 (under node 10) clips and
+/// which shape 16's subtree (node 15) masks.
+#[cfg(feature = "test-support")]
+fn clipped_and_masked() -> Vec<u8> {
+    use crate::live_move_fixture::{V::*, obj, paint_header};
+    let mut b = paint_header();
+    obj(&mut b, "Backboard", &[]);
+    obj(
+        &mut b,
+        "Artboard",
+        &[
+            ("name", S("clips")),
+            ("width", F(100.0)),
+            ("height", F(100.0)),
+        ],
+    );
+    let shape = |b: &mut Vec<u8>, id: u64, parent: u64, at: (f32, f32), color: u32| {
+        obj(
+            b,
+            "Shape",
+            &[("parentId", U(parent)), ("x", F(at.0)), ("y", F(at.1))],
+        );
+        obj(
+            b,
+            "Rectangle",
+            &[("parentId", U(id)), ("width", F(30.0)), ("height", F(30.0))],
+        );
+        obj(b, "Fill", &[("parentId", U(id))]);
+        obj(
+            b,
+            "SolidColor",
+            &[("parentId", U(id + 2)), ("colorValue", Color(color))],
+        );
+    };
+    // 1..=4 and 5..=8: two shapes, then 9: their node.
+    shape(&mut b, 1, 9, (10.0, 10.0), 0xffff_0000);
+    shape(&mut b, 5, 9, (40.0, 10.0), 0xff00_ff00);
+    obj(
+        &mut b,
+        "Node",
+        &[("name", S("content")), ("parentId", U(0))],
+    );
+    // 10: the clip's source node, with shape 11..=14.
+    obj(
+        &mut b,
+        "Node",
+        &[("name", S("clip source")), ("parentId", U(0))],
+    );
+    shape(&mut b, 11, 10, (20.0, 20.0), 0xff00_00ff);
+    // 15: the mask's source node, with shape 16..=19.
+    obj(
+        &mut b,
+        "Node",
+        &[("name", S("mask source")), ("parentId", U(0))],
+    );
+    shape(&mut b, 16, 15, (25.0, 25.0), 0xffff_ffff);
+    // 20: the clip, 21: the mask, both on the content node.
+    obj(
+        &mut b,
+        "ClippingShape",
+        &[("parentId", U(9)), ("sourceId", U(10))],
+    );
+    obj(
+        &mut b,
+        "LayerMask",
+        &[("parentId", U(9)), ("sourceId", U(15))],
+    );
+    b
+}
+
+/// Two rebuilds in a row leave each drawable with the clips and masks it
+/// had, and draw the same frame.
+#[cfg(feature = "test-support")]
+#[test]
+fn two_rebuilds_in_a_row_keep_clip_and_mask_registrations() {
+    let live = Live::load(&clipped_and_masked()).expect("clipped and masked file");
+    live.frame(0.0);
+    let frame = live.frame(0.0);
+    let lists = live.lists();
+    let (clips, masks) = lists.clip_and_mask_registrations();
+    assert!(clips > 0, "the clip registered: {lists:?}");
+    assert!(masks > 0, "the mask registered: {lists:?}");
+    live.rebuild();
+    live.rebuild();
+    assert_eq!(live.frame(0.0), frame);
+    assert_eq!(live.lists(), lists);
+}
+
+/// The same on corpus files with clips or masks, when the upstream corpus
+/// is reachable; the counts are printed.
+#[test]
+fn two_rebuilds_in_a_row_keep_corpus_registrations() {
+    let (mut with_clips, mut with_masks, mut differing) = (Vec::new(), Vec::new(), Vec::new());
+    for path in corpus() {
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        let name = name_of(&path);
+        let checked = catch_unwind(AssertUnwindSafe(|| {
+            let live = Live::load(&bytes)?;
+            live.frame(0.0);
+            let lists = live.lists();
+            let (clips, masks) = lists.clip_and_mask_registrations();
+            if clips == 0 && masks == 0 {
+                return None;
+            }
+            live.rebuild();
+            live.rebuild();
+            live.frame(0.0);
+            Some((clips, masks, live.lists() == lists))
+        }));
+        match checked {
+            Ok(Some((clips, masks, same))) => {
+                if clips > 0 {
+                    with_clips.push(name.clone());
+                }
+                if masks > 0 {
+                    with_masks.push(name.clone());
+                }
+                if !same {
+                    differing.push(name);
+                }
+            }
+            Ok(None) => {}
+            Err(_) => differing.push(format!("{name}: panicked")),
+        }
+    }
+    eprintln!(
+        "[rebuild] two rebuilds in a row: {} files with clips, {} with masks {with_masks:?}, {} differ {differing:?}",
+        with_clips.len(),
+        with_masks.len(),
+        differing.len(),
+    );
+    assert!(differing.is_empty(), "registrations differ: {differing:?}");
+}
+
+/// A rebuild is for a live instance: a source artboard is left as it was.
+#[cfg(feature = "test-support")]
+#[test]
+fn a_source_artboard_is_not_rebuilt() {
+    let mut factory = PersistentFactory::new(RecordingFactory::new());
+    let file = File::import(
+        &clipped_and_masked(),
+        RuntimeFactoryHandle::from_factory(&mut factory).unwrap(),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let source = file
+        .with_file(|file| file.artboard_named_source("clips"))
+        .unwrap();
+    assert_eq!(
+        Artboard::rebuild_derived_lists(&source),
+        StatusCode::InvalidObject
+    );
+}
+
+/// Loaded content has no order list. Once one is seeded, the draw list
+/// follows it, not the table: moving the second shape's objects ahead of the
+/// first's draws it first.
+#[cfg(feature = "test-support")]
+#[test]
+fn the_draw_list_follows_the_order_list() {
+    let live = Live::load(&clipped_and_masked()).expect("clipped and masked file");
+    live.frame(0.0);
+    assert!(
+        live.root
+            .with_downcast::<Artboard, _>(|artboard| artboard.object_order.is_none())
+            .unwrap()
+    );
+    let authored = |live: &Live| -> Vec<String> {
+        live.lists()
+            .draw_list
+            .into_iter()
+            .filter(|label| label == "1" || label == "5")
+            .collect()
+    };
+    assert_eq!(authored(&live), ["1", "5"]);
+    live.seed_order();
+    live.root
+        .with_downcast_mut::<Artboard, _>(|artboard| {
+            let table: Vec<CoreHandle> = artboard.objects.iter().flatten().cloned().collect();
+            assert_eq!(artboard.object_order.as_deref(), Some(&table[..]));
+            // Objects 5..=8 (the green shape) go right after the root.
+            let order = artboard.object_order.as_mut().unwrap();
+            let green: Vec<CoreHandle> = order.drain(5..=8).collect();
+            order.splice(1..1, green);
+        })
+        .unwrap();
+    live.rebuild();
+    live.frame(0.0);
+    assert_eq!(authored(&live), ["5", "1"]);
+}

@@ -338,6 +338,18 @@ enum RecipeState {
     Unusable,
 }
 
+/// How `sort_dependencies` finds the dependency order.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DependencySort {
+    /// The first build: replay the source's recipe when it fits, else sort.
+    MayReplaySource,
+    /// A rebuild of a live instance (`rebuild_derived_lists`): always sort in
+    /// full, and leave this instance's own recipe unusable. Its tree may no
+    /// longer be its source's, and the replay's only guard is an equal object
+    /// count.
+    InFull,
+}
+
 pub type RuntimeDrawVisitor = Rc<dyn Fn(&CoreHandle, &mut Renderer)>;
 
 struct DrawVisitorScope {
@@ -502,9 +514,16 @@ pub struct Artboard {
     core_arena: CoreArena,
     definition_owner: Option<CoreArena>,
     objects: Vec<Option<CoreHandle>>,
+    // Our layer (UNIV-7604): the order of the objects, apart from their ids,
+    // for an instance whose tree is edited at run time. None for loaded
+    // content, whose order is its object table. When set, the draw list, the
+    // draw rules walk and the CSS paint tie-break read it in place of table
+    // position (`rebuild_derived_lists`, docs/PORTING.md).
+    object_order: Option<Vec<CoreHandle>>,
     source_state: std::cell::OnceCell<Box<ArtboardSourceState>>,
     dependency_order: Vec<crate::mechanical_port::source::component::ComponentOccurrenceHandle>,
-    // Built once initialize has fixed the edges; see component_graph.rs.
+    // Built once initialize has fixed the edges, and again by each rebuild
+    // (`rebuild_derived_lists`); see component_graph.rs.
     component_graph: Option<Rc<crate::mechanical_port::source::component_graph::ComponentGraph>>,
     dependency_order_recipe: RefCell<Sidecar<Vec<DependencyOrderEntry>>>,
     recipe_state: std::cell::Cell<RecipeState>,
@@ -643,6 +662,7 @@ impl Default for Artboard {
             core_arena: CoreArena::default(),
             definition_owner: None,
             objects: Vec::new(),
+            object_order: None,
             source_state: std::cell::OnceCell::new(),
             dependency_order: Vec::new(),
             component_graph: None,
@@ -1395,6 +1415,7 @@ impl Artboard {
             core_arena: _,
             definition_owner: _,
             objects: _,
+            object_order: _,
             source_state: _,
             dependency_order: _,
             component_graph: _,
@@ -1769,9 +1790,6 @@ impl Artboard {
                 .set_layout(0.0, 0.0, artboard.width(), artboard.height());
             artboard.mark_layout_dirty(root.clone());
         });
-        let mut drawables = Vec::new();
-        let mut clipping_shapes = Vec::new();
-        let mut layer_masks = Vec::new();
 
         let objects = root
             .with_downcast::<Artboard, _>(|artboard| artboard.objects.clone())
@@ -1888,77 +1906,7 @@ impl Artboard {
             if code == StatusCode::Ok && object.is_type_of(crate::mechanical_port::source::generated::scripted::scripted_transition_base::ScriptedTransitionBase::TYPE_KEY) {
                 crate::mechanical_port::source::scripted::scripted_transition::ScriptedTransition::on_added_clean_occurrence(&object);
             }
-            if object.is_type_of(crate::mechanical_port::source::generated::draw_rules_base::DrawRulesBase::TYPE_KEY) {
-                let parent_id = object
-                    .with_downcast::<DrawRules, _>(|rules| rules.base.parent_id())
-                    .unwrap_or(u32::MAX);
-                if let Some(component) = context.resolve_handle(parent_id) {
-                    component_draw_rules.insert(component, object.clone());
-                } else {
-                    eprintln!(
-                        "Artboard::initialize - Draw rule targets missing component width id {}",
-                        parent_id
-                    );
-                }
-            } else if object.is_type_of(crate::mechanical_port::source::generated::nested_artboard_base::NestedArtboardBase::TYPE_KEY) {
-                root.with_downcast_mut::<Artboard, _>(|artboard| artboard.nested_artboards.push_back(object.clone()));
-                root.with_downcast_mut::<Artboard, _>(|artboard| {
-                    artboard.artboard_hosts = artboard.artboard_hosts.iter().cloned().chain([object.clone()]).collect();
-                });
-            } else if object.is_type_of(crate::mechanical_port::source::generated::artboard_component_list_base::ArtboardComponentListBase::TYPE_KEY) {
-                root.with_downcast_mut::<Artboard, _>(|artboard| artboard.component_lists.push_back(object.clone()));
-                root.with_downcast_mut::<Artboard, _>(|artboard| {
-                    artboard.artboard_hosts = artboard.artboard_hosts.iter().cloned().chain([object.clone()]).collect();
-                });
-            } else if object.is_type_of(crate::source::generated::shapes::paint::paint_image_base::PaintImageBase::TYPE_KEY) {
-                if object.with_downcast::<crate::source::shapes::paint::paint_image::PaintImage, _>(|paint| paint.source_artboard().is_some()).unwrap_or(false) {
-                    root.with_downcast_mut::<Artboard, _>(|artboard| {
-                        artboard.artboard_hosts = artboard.artboard_hosts.iter().cloned().chain([object.clone()]).collect();
-                    });
-                }
-            } else if object.is_type_of(crate::mechanical_port::source::generated::joystick_base::JoystickBase::TYPE_KEY) {
-                let can_apply_before = object
-                    .with_downcast_mut::<Joystick, _>(|joystick| {
-                        let can_apply = joystick.can_apply_before_update();
-                        joystick.add_dependents(&context);
-                        can_apply
-                    })
-                    .unwrap_or(true);
-                if !can_apply_before {
-                    root.with_downcast_mut::<Artboard, _>(|artboard| artboard.joysticks_apply_before_update = false);
-                }
-                root.with_downcast_mut::<Artboard, _>(|artboard| artboard.joysticks.push_back(object.clone()));
-            } else if object.is_type_of(crate::mechanical_port::source::generated::bitmap_cache_base::BitmapCacheBase::TYPE_KEY) {
-                root.with_downcast_mut::<Artboard, _>(|artboard| artboard.bitmap_cache = Some(object.clone()));
-            }
-            if object
-                .with(|object| object.is_advancing_component())
-                .unwrap_or(false)
-            {
-                let advancing_component = AdvancingComponentHandle::classified(&object);
-                root.with_downcast_mut::<Artboard, _>(|artboard| {
-                    artboard.advancing_components = artboard
-                        .advancing_components
-                        .iter()
-                        .cloned()
-                        .chain(std::iter::once(advancing_component))
-                        .collect()
-                });
-            }
-            if let Some(consumer) =
-                crate::source::data_bind::host_data_context_consumer::HostDataContextConsumer::from(
-                    &object,
-                )
-            {
-                root.with_downcast_mut::<Artboard, _>(|artboard| {
-                    artboard.host_data_context_consumers = artboard
-                        .host_data_context_consumers
-                        .iter()
-                        .cloned()
-                        .chain([consumer])
-                        .collect();
-                });
-            }
+            Self::collect_special_object(root, &object, &context, &mut component_draw_rules);
         }
 
         if !root
@@ -2000,6 +1948,238 @@ impl Artboard {
             object.with_mut(|object| {
                 object.component_build_dependencies();
             });
+        }
+        Self::derive_draw_and_dependency_lists(
+            root,
+            &component_draw_rules,
+            DependencySort::MayReplaySource,
+        );
+        Self::init_scripted_objects_handle(root);
+        StatusCode::Ok
+    }
+
+    /// Our layer (UNIV-7604): derive this live instance's lists again, the
+    /// half of `initialize_handle` that reads the whole tree, as upstream's
+    /// editor build does after each batch of edits (`finalizeBatch`,
+    /// `include/rive/artboard.hpp:567-600`).
+    ///
+    /// It never runs an object's `on_added_dirty`, `on_added_clean` or
+    /// `build_dependencies` again: those attach an object once, and some of
+    /// them assert or add duplicates on a second run (skins, layout and list
+    /// constraints, paths, paints). Everything it does own it first clears:
+    /// the lists by kind, joystick dependents, clipping shape and layer mask
+    /// registrations, the draw list, the draw targets, the dependency order
+    /// (always sorted in full, never replayed from the source) and the
+    /// component graph. It ends by marking what the next advance redoes:
+    /// component updates, and the draw order with its CSS paint order.
+    ///
+    /// Only an initialized instance can be rebuilt; anything else answers
+    /// `InvalidObject` and is left as it was.
+    pub fn rebuild_derived_lists(root: &CoreHandle) -> StatusCode {
+        let Some((arena, rebuildable)) = root.with_downcast::<Artboard, _>(|artboard| {
+            (
+                artboard.core_arena.clone(),
+                artboard.is_instance && artboard.component_graph.is_some(),
+            )
+        }) else {
+            return StatusCode::MissingObject;
+        };
+        if !rebuildable {
+            return StatusCode::InvalidObject;
+        }
+        let context = RuntimeArtboardObjectContext {
+            arena,
+            root: root.clone(),
+            instance: None,
+        };
+        let objects: Vec<CoreHandle> = root
+            .with_downcast::<Artboard, _>(|artboard| {
+                artboard.objects.iter().flatten().cloned().collect()
+            })
+            .unwrap_or_default();
+        Self::forget_derived_lists(root, &objects);
+
+        let mut component_draw_rules = HashMap::<CoreHandle, CoreHandle>::new();
+        for object in &objects {
+            Self::collect_special_object(root, object, &context, &mut component_draw_rules);
+        }
+        // Clipping shapes and layer masks register as their on_added_clean
+        // does. Each kind writes its own lists, so clips then masks, each in
+        // table order, leaves every list in the order the first build left it.
+        for object in &objects {
+            object.with_mut(|object| {
+                if let Some(clip) = object.as_clipping_shape_mut() {
+                    let _ = clip.register();
+                }
+            });
+        }
+        for object in &objects {
+            object.with_downcast_mut::<crate::mechanical_port::source::layer_mask::LayerMask, _>(
+                |mask| {
+                    let _ = mask.register();
+                },
+            );
+        }
+        Self::derive_draw_and_dependency_lists(root, &component_draw_rules, DependencySort::InFull);
+        root.with_downcast::<Artboard, _>(|artboard| {
+            artboard.dirty_state.mark_components_dirty();
+            artboard.dirty_state.mark_css_draw_order_dirty();
+        });
+        StatusCode::Ok
+    }
+
+    /// Clear every list `rebuild_derived_lists` derives again, so none keeps
+    /// an entry from before the rebuild.
+    fn forget_derived_lists(root: &CoreHandle, objects: &[CoreHandle]) {
+        root.with_downcast_mut::<Artboard, _>(|artboard| {
+            artboard.nested_artboards.clear();
+            artboard.component_lists.clear();
+            artboard.artboard_hosts = Rc::default();
+            artboard.joysticks.clear();
+            artboard.joysticks_apply_before_update = true;
+            artboard.bitmap_cache = None;
+            artboard.advancing_components = Rc::new([]);
+            artboard.host_data_context_consumers = Rc::default();
+            artboard.draw_targets.clear();
+        });
+        for object in objects {
+            object.with_mut(|object| {
+                if let Some(drawable) = object.as_drawable_mut() {
+                    drawable.forget_clips_and_masks();
+                }
+                if let Some(clip) = object.as_clipping_shape_mut() {
+                    clip.forget_registration();
+                }
+            });
+            object.with_downcast_mut::<crate::mechanical_port::source::layer_mask::LayerMask, _>(
+                |mask| mask.forget_registration(),
+            );
+            object.with_downcast_mut::<Joystick, _>(Joystick::forget_dependents);
+        }
+    }
+
+    /// Our layer (UNIV-7604): give this instance an order list, its table's
+    /// live objects in table order, so a rebuild reads the list where it read
+    /// table position. Seating an edited subtree in it is not built yet.
+    // Only tests call it until edits by command land.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn seed_object_order(&mut self) {
+        self.object_order = Some(self.objects.iter().flatten().cloned().collect());
+    }
+
+    /// The objects in the order the draw list and draw rules walk them: the
+    /// order list when this instance has one, else the table's live objects.
+    fn ordered_objects(&self) -> Vec<CoreHandle> {
+        match &self.object_order {
+            Some(order) => order.clone(),
+            None => self.objects.iter().flatten().cloned().collect(),
+        }
+    }
+
+    /// The part of setup's clean loop that lists objects by kind: draw rules
+    /// by the component they govern, nested artboards, component lists and
+    /// the hosts among them, joysticks with their dependents, the bitmap
+    /// cache, advancing components and data context consumers. The first
+    /// build runs it on each object right after that object's
+    /// `on_added_clean`; a rebuild runs it on every object in table order
+    /// after clearing the lists.
+    fn collect_special_object(
+        root: &CoreHandle,
+        object: &CoreHandle,
+        context: &dyn CoreContext,
+        component_draw_rules: &mut HashMap<CoreHandle, CoreHandle>,
+    ) {
+        if object.is_type_of(crate::mechanical_port::source::generated::draw_rules_base::DrawRulesBase::TYPE_KEY) {
+            let parent_id = object
+                .with_downcast::<DrawRules, _>(|rules| rules.base.parent_id())
+                .unwrap_or(u32::MAX);
+            if let Some(component) = context.resolve_handle(parent_id) {
+                component_draw_rules.insert(component, object.clone());
+            } else {
+                eprintln!(
+                    "Artboard::initialize - Draw rule targets missing component width id {}",
+                    parent_id
+                );
+            }
+        } else if object.is_type_of(crate::mechanical_port::source::generated::nested_artboard_base::NestedArtboardBase::TYPE_KEY) {
+            root.with_downcast_mut::<Artboard, _>(|artboard| artboard.nested_artboards.push_back(object.clone()));
+            root.with_downcast_mut::<Artboard, _>(|artboard| {
+                artboard.artboard_hosts = artboard.artboard_hosts.iter().cloned().chain([object.clone()]).collect();
+            });
+        } else if object.is_type_of(crate::mechanical_port::source::generated::artboard_component_list_base::ArtboardComponentListBase::TYPE_KEY) {
+            root.with_downcast_mut::<Artboard, _>(|artboard| artboard.component_lists.push_back(object.clone()));
+            root.with_downcast_mut::<Artboard, _>(|artboard| {
+                artboard.artboard_hosts = artboard.artboard_hosts.iter().cloned().chain([object.clone()]).collect();
+            });
+        } else if object.is_type_of(crate::source::generated::shapes::paint::paint_image_base::PaintImageBase::TYPE_KEY) {
+            if object.with_downcast::<crate::source::shapes::paint::paint_image::PaintImage, _>(|paint| paint.source_artboard().is_some()).unwrap_or(false) {
+                root.with_downcast_mut::<Artboard, _>(|artboard| {
+                    artboard.artboard_hosts = artboard.artboard_hosts.iter().cloned().chain([object.clone()]).collect();
+                });
+            }
+        } else if object.is_type_of(crate::mechanical_port::source::generated::joystick_base::JoystickBase::TYPE_KEY) {
+            let can_apply_before = object
+                .with_downcast_mut::<Joystick, _>(|joystick| {
+                    let can_apply = joystick.can_apply_before_update();
+                    joystick.add_dependents(context);
+                    can_apply
+                })
+                .unwrap_or(true);
+            if !can_apply_before {
+                root.with_downcast_mut::<Artboard, _>(|artboard| artboard.joysticks_apply_before_update = false);
+            }
+            root.with_downcast_mut::<Artboard, _>(|artboard| artboard.joysticks.push_back(object.clone()));
+        } else if object.is_type_of(crate::mechanical_port::source::generated::bitmap_cache_base::BitmapCacheBase::TYPE_KEY) {
+            root.with_downcast_mut::<Artboard, _>(|artboard| artboard.bitmap_cache = Some(object.clone()));
+        }
+        if object
+            .with(|object| object.is_advancing_component())
+            .unwrap_or(false)
+        {
+            let advancing_component = AdvancingComponentHandle::classified(object);
+            root.with_downcast_mut::<Artboard, _>(|artboard| {
+                artboard.advancing_components = artboard
+                    .advancing_components
+                    .iter()
+                    .cloned()
+                    .chain(std::iter::once(advancing_component))
+                    .collect()
+            });
+        }
+        if let Some(consumer) =
+            crate::source::data_bind::host_data_context_consumer::HostDataContextConsumer::from(
+                object,
+            )
+        {
+            root.with_downcast_mut::<Artboard, _>(|artboard| {
+                artboard.host_data_context_consumers = artboard
+                    .host_data_context_consumers
+                    .iter()
+                    .cloned()
+                    .chain([consumer])
+                    .collect();
+            });
+        }
+    }
+
+    /// The lists setup derives once every object is attached and its edges
+    /// are built: the draw list (with foreground swaps, flattened draw rules
+    /// and layout proxies), the clipping shape and layer mask lists, the
+    /// dependency order, the draw targets and the component graph. Objects
+    /// are walked in table order, or in the order list when there is one.
+    fn derive_draw_and_dependency_lists(
+        root: &CoreHandle,
+        component_draw_rules: &HashMap<CoreHandle, CoreHandle>,
+        sort: DependencySort,
+    ) {
+        let mut drawables = Vec::new();
+        let mut clipping_shapes = Vec::new();
+        let mut layer_masks = Vec::new();
+        // Table order, or the order list when this instance has one.
+        let objects = root
+            .with_downcast::<Artboard, _>(Artboard::ordered_objects)
+            .unwrap();
+        for object in objects.iter().cloned() {
             let is_drawable = object
                 .with(|object| object.as_drawable().is_some())
                 .unwrap_or(false);
@@ -2126,14 +2306,10 @@ impl Artboard {
             for mask in layer_masks {
                 artboard.layer_masks.push_back(mask);
             }
-            artboard.sort_dependencies();
+            artboard.sort_dependencies(sort);
         });
-        let objects = root
-            .with_downcast::<Artboard, _>(|a| a.objects.clone())
-            .unwrap();
         let rules_list: Vec<CoreHandle> = objects
             .iter()
-            .flatten()
             .filter_map(|object| component_draw_rules.get(object).cloned())
             .collect();
         let mut draw_target_roots = Vec::new();
@@ -2168,7 +2344,7 @@ impl Artboard {
                             .flatten()
                     });
                 if let Some(dependent_rules) = dependent_rules {
-                    for dependent_target in objects.iter().flatten() {
+                    for dependent_target in objects.iter() {
                         if dependent_target.is_type_of(
                             crate::mechanical_port::source::generated::draw_target_base::DrawTargetBase::TYPE_KEY,
                         ) && dependent_target
@@ -2214,8 +2390,6 @@ impl Artboard {
                 artboard.component_graph = Some(graph);
             });
         }
-        Self::init_scripted_objects_handle(root);
-        StatusCode::Ok
     }
 
     /// Our layer: CSS boxes paint their children in CSS painting order
@@ -2258,12 +2432,21 @@ impl Artboard {
         if !any_css {
             return false;
         }
-        let file_order = self
-            .objects
-            .iter()
-            .enumerate()
-            .filter_map(|(index, object)| object.clone().map(|object| (object, index)))
-            .collect::<std::collections::HashMap<_, _>>();
+        // Our layer (UNIV-7604): an instance with an order list breaks ties by
+        // it, not by table position.
+        let file_order = match &self.object_order {
+            Some(order) => order
+                .iter()
+                .enumerate()
+                .map(|(index, object)| (object.clone(), index))
+                .collect::<std::collections::HashMap<_, _>>(),
+            None => self
+                .objects
+                .iter()
+                .enumerate()
+                .filter_map(|(index, object)| object.clone().map(|object| (object, index)))
+                .collect::<std::collections::HashMap<_, _>>(),
+        };
         let kind = self.css_paint_kind();
         let items = std::mem::take(&mut self.drawables);
         self.drawables = paint_order::order(&root, kind, items, &file_order);
@@ -3066,12 +3249,14 @@ impl Artboard {
         true
     }
 
-    fn sort_dependencies(&mut self) {
+    fn sort_dependencies(&mut self, sort: DependencySort) {
         let Some(root) = crate::mechanical_port::source::core::CoreObject::core(self).handle()
         else {
             return;
         };
-        if !self.replay_source_dependency_order() {
+        let replayed =
+            sort == DependencySort::MayReplaySource && self.replay_source_dependency_order();
+        if !replayed {
             self.dependency_order.clear();
             let dependents = crate::mechanical_port::source::generated::core_registry::CoreCapabilities::as_component(self)
                 .expect("Artboard Component").dependents_snapshot();
@@ -3092,7 +3277,11 @@ impl Artboard {
             });
         }
         self.dependency_order_recipe.get_mut().reset();
-        self.recipe_state.set(RecipeState::Unbuilt);
+        self.recipe_state.set(match sort {
+            DependencySort::MayReplaySource => RecipeState::Unbuilt,
+            // Nothing replays from a rebuilt instance.
+            DependencySort::InFull => RecipeState::Unusable,
+        });
         self.dirty_state.collapse_changed();
         self.dirty_state.mark_components_dirty();
     }
@@ -9885,6 +10074,10 @@ mod source_draw_order_tests {
 #[cfg(test)]
 #[path = "artboard_init_contract_tests.rs"]
 mod artboard_init_contract_tests;
+
+#[cfg(test)]
+#[path = "artboard_rebuild_tests.rs"]
+mod artboard_rebuild_tests;
 
 #[cfg(test)]
 #[path = "artboard_draw_contract_tests.rs"]

@@ -251,6 +251,12 @@ impl Joystick {
         }
     }
 
+    /// Our layer (UNIV-7604): forget what `add_dependents` found, so a
+    /// rebuild can find it again (`Artboard::rebuild_derived_lists`).
+    pub(crate) fn forget_dependents(&mut self) {
+        self.dependents.clear();
+    }
+
     pub fn add_dependents(&mut self, artboard: &dyn CoreContext) {
         if let Some(animation) = self.y_animation.clone() {
             self.add_animation_dependents(artboard, animation);

@@ -201,6 +201,12 @@ impl LayerMask {
         }
     }
     pub fn on_added_clean(&mut self, _: &mut dyn CoreContext) -> StatusCode {
+        self.register()
+    }
+    /// `on_added_clean`'s work: register on the drawables under the parent
+    /// and under the source. Our layer (UNIV-7604): a rebuild runs it again
+    /// after `forget_registration`.
+    pub(crate) fn register(&mut self) -> StatusCode {
         let parent = self.parent_handle();
         self.is_self_referential = Self::subtrees_overlap(self.source.as_ref(), parent.as_ref());
         if self.source.is_none() || self.is_self_referential {
@@ -237,6 +243,12 @@ impl LayerMask {
             true
         });
         StatusCode::Ok
+    }
+    /// Our layer (UNIV-7604): forget the source drawables `register`
+    /// collected, so a rebuild can collect them again. The drawables forget
+    /// this mask on their side (`Drawable::forget_clips_and_masks`).
+    pub(crate) fn forget_registration(&mut self) {
+        self.source_drawables.clear();
     }
     pub fn build_dependencies(&mut self) {
         if self.is_self_referential {

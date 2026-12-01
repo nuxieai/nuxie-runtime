@@ -235,6 +235,13 @@ impl ClippingShape {
     }
 
     pub fn on_added_clean(&mut self, _context: &mut dyn CoreContext) -> StatusCode {
+        self.register()
+    }
+
+    /// `on_added_clean`'s work: register on every drawable under the parent,
+    /// and collect the source's shapes. Our layer (UNIV-7604): a rebuild
+    /// runs it again after `forget_registration`.
+    pub(crate) fn register(&mut self) -> StatusCode {
         let Some(this) = self.base.handle() else {
             return StatusCode::MissingObject;
         };
@@ -273,6 +280,14 @@ impl ClippingShape {
             });
         }
         StatusCode::Ok
+    }
+
+    /// Our layer (UNIV-7604): forget the source shapes `register` collected,
+    /// so a rebuild can collect them again. The drawables forget this clip
+    /// on their side (`Drawable::forget_clips_and_masks`).
+    pub(crate) fn forget_registration(&mut self) {
+        self.shapes.clear();
+        self.shape_cells.clear();
     }
 
     pub fn on_added_dirty(&mut self, context: &mut dyn CoreContext) -> StatusCode {

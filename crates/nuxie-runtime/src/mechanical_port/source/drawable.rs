@@ -269,6 +269,15 @@ impl Drawable {
         &self.clipping_shapes
     }
 
+    /// Our layer (UNIV-7604): forget the clipping shapes and layer masks
+    /// that registered on this drawable, before a rebuild registers them
+    /// again (`Artboard::rebuild_derived_lists`).
+    pub(crate) fn forget_clips_and_masks(&mut self) {
+        self.clipping_shapes.clear();
+        self.layer_masks.clear();
+        self.source_of_layer_masks.clear();
+    }
+
     pub fn add_layer_mask(&mut self, mask: CoreHandle) {
         self.layer_masks.push(mask);
     }

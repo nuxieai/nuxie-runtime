@@ -2048,3 +2048,55 @@ reference is to upstream `0f4fa96f`.
   (`src/nested_artboard_layout.cpp:40-47`), reading its root from the
   referencer because the instance may be borrowed. A slot that a live move
   has vacated marks its layout placeholder; an unmounted host marks nothing.
+
+## Rebuilding an instance's derived lists
+
+Our layer (UNIV-7604). `Artboard::initialize_handle` does two jobs in one
+pass: it attaches each object (`on_added_dirty`, `on_added_clean`,
+`build_dependencies`) and it derives the lists the engine walks from the whole
+tree. The second job is now its own code, which the first build and
+`Artboard::rebuild_derived_lists` both run. The rebuild is upstream's editor
+`finalizeBatch` (`include/rive/artboard.hpp:567-600`) in our engine: a live
+instance whose tree changed derives its lists again once per batch. Nothing in
+production calls it yet; an instance nobody rebuilds runs the same code and
+gets the same lists as before.
+
+What a rebuild derives, after clearing each first so nothing from before it
+stays:
+
+- the lists by kind: nested artboards, component lists and the hosts among
+  them, joysticks with their dependents, the bitmap cache, advancing
+  components and data context consumers;
+- clipping shape and layer mask registrations, by the same code their
+  `on_added_clean` uses (`register`), after every drawable, clip and mask
+  forgets what it had;
+- the draw list, with foreground swaps, flattened draw rules and layout
+  proxies; the draw targets; the dependency order, always sorted in full;
+- the component graph, which every member binds to in place of the old one.
+
+It ends by marking components dirty and the draw order (with its CSS paint
+order) to be sorted on the next advance.
+
+What it never reruns, and why: an object's `on_added_dirty`, `on_added_clean`
+and `build_dependencies`. They attach an object once. A second run duplicates
+children, paints and runs, and asserts in skins, layout constraints, list
+constraints, scroll constraints and `Shape::add_path_with_skin`. It never
+replays the source's dependency recipe either: the replay's only guard is an
+equal object count, which an edited tree can meet with a different shape. A
+rebuilt instance's own recipe is unusable, so nothing replays from it.
+
+A member whose dirt is shared with its type's hot cells (paths, path
+composers, shape paints: `SharedDirt`) holds its graph binding in a `RefCell`
+so a rebuild can bind it to the new graph. It was a set-once cell before; the
+hot cells hold the shared dirt by `Rc`, so the binding has to change in place,
+and that costs a borrow-flag check on each read and write of that dirt, for
+every instance.
+
+The order list (`Artboard::object_order`) is the order of an instance's
+objects apart from their ids. Loaded content has none: its order is its object
+table. When an instance has one, the draw list walk, the draw rules walk and
+the CSS paint tie-break (`apply_css_paint_order`) read it where they read table
+position. `seed_object_order` fills it with the table's live objects in table
+order; seating an edited subtree in it is later work. Focus and semantic trees
+and the Taffy tree are not built by `initialize_handle` and are not part of a
+rebuild.

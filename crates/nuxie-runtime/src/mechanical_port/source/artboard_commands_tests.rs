@@ -1804,12 +1804,19 @@ fn inside_a_scroll_created_and_dropped_items_equal_the_file() {
 }
 
 /// What `apply_commands` leaves that a refused or failed batch must not
-/// change.
+/// change: the object table (slots and kinds), the id map, the order list,
+/// every object's dependents, the clips and masks registered on every
+/// drawable with every path flag, and the snapshot (every parent's
+/// children, the draw list, the dependency order, every layout frame and
+/// the recorded frame).
 #[derive(Debug, PartialEq)]
 struct Kept {
     table: Vec<Option<CoreHandle>>,
+    kinds: Vec<String>,
     order: Option<Vec<CoreHandle>>,
     ids: Vec<(u32, Option<usize>)>,
+    dependents: Vec<String>,
+    registrations: Vec<String>,
     snapshot: Snapshot,
 }
 
@@ -1826,12 +1833,108 @@ fn kept(live: &Live, ids: &[u32]) -> Kept {
         })
         .expect("live artboard");
     let stream = live.frame(0.0);
+    let table = live.table();
     Kept {
-        table: live.table(),
+        kinds: table
+            .iter()
+            .map(|object| {
+                object
+                    .as_ref()
+                    .map_or_else(|| "empty".to_owned(), kind_name)
+            })
+            .collect(),
         order,
         ids: slots,
+        dependents: dependents(&table),
+        registrations: registrations(&table),
         snapshot: Snapshot::of(&live.root, stream),
+        table,
     }
+}
+
+/// Each live table object's dependents, in order, named by table slot.
+fn dependents(table: &[Option<CoreHandle>]) -> Vec<String> {
+    let slots: HashMap<CoreHandle, usize> = table
+        .iter()
+        .enumerate()
+        .filter_map(|(slot, object)| Some((object.clone()?, slot)))
+        .collect();
+    let name = |handle: &CoreHandle| {
+        slots.get(handle).map_or_else(
+            || format!("{} outside the table", kind_name(handle)),
+            ToString::to_string,
+        )
+    };
+    table
+        .iter()
+        .enumerate()
+        .filter_map(|(slot, object)| {
+            let list = object
+                .as_ref()?
+                .with(|object| {
+                    object.as_component().map(|component| {
+                        component
+                            .dependents()
+                            .iter()
+                            .map(|dependent| match dependent {
+                                ComponentOccurrenceHandle::Authored(handle) => name(handle),
+                                ComponentOccurrenceHandle::PathComposer(composer) => {
+                                    composer.upgrade().map_or_else(
+                                        || "dead composer".to_owned(),
+                                        |composer| {
+                                            format!(
+                                                "composer of {}",
+                                                name(&PathComposer::shape(&composer.borrow()))
+                                            )
+                                        },
+                                    )
+                                }
+                                ComponentOccurrenceHandle::TextVariationHelper(_) => {
+                                    "helper".to_owned()
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .flatten()?;
+            Some(format!("{slot}: {}", list.join(",")))
+        })
+        .collect()
+}
+
+/// For each live table object: the clipping shapes and layer masks
+/// registered on it (live or dead), and a shape's or a path's own flags.
+fn registrations(table: &[Option<CoreHandle>]) -> Vec<String> {
+    let alive = |list: &[CoreHandle]| {
+        list.iter()
+            .map(|handle| if handle.is_alive() { "live" } else { "dead" })
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    table
+        .iter()
+        .enumerate()
+        .filter_map(|(slot, object)| {
+            object.as_ref()?.with(|object| {
+                let mut parts = vec![format!("{slot}")];
+                if let Some(drawable) = object.as_drawable() {
+                    parts.push(format!(
+                        "clips [{}] masks [{}] mask sources [{}]",
+                        alive(drawable.clipping_shapes()),
+                        alive(drawable.layer_masks()),
+                        alive(drawable.source_of_layer_masks()),
+                    ));
+                }
+                if let Some(shape) = object.as_shape() {
+                    parts.push(format!("shape flags {}", shape.own_flags().0));
+                }
+                if let Some(path) = object.as_path() {
+                    parts.push(format!("path flags {}", path.flags().0));
+                }
+                parts.join(" ")
+            })
+        })
+        .collect()
 }
 
 /// A batch whose last command fails a check changes nothing.
@@ -2989,4 +3092,131 @@ fn a_set_of_an_id_read_at_each_use_applies_on_an_existing_object() {
         })
         .flatten();
     assert_eq!(active, Some(live.object(112)));
+}
+
+// ---- What a failed batch takes back ----
+
+/// In the flex row after `target_and_holder`: a box (300) with a new layer
+/// mask whose source is box 100 and a new clip whose source is shape 105,
+/// both of which existed before, then `last`.
+fn mask_and_clip_on_existing_then(last: Vec<Command>) -> Vec<Command> {
+    let mut commands = box_commands(
+        300,
+        ObjectRef::Loaded(3),
+        Some(ObjectRef::Id(200)),
+        fixtures::BLUE,
+    );
+    commands.extend([
+        Command::Create {
+            id: 310,
+            kind: kind("LayerMask"),
+            parent: ObjectRef::Id(300),
+            after: Some(ObjectRef::Id(303)),
+        },
+        Command::Set {
+            object: ObjectRef::Id(310),
+            property: key("LayerMask", "sourceId"),
+            value: CommandValue::Id(ObjectRef::Id(100)),
+        },
+        Command::Create {
+            id: 311,
+            kind: kind("ClippingShape"),
+            parent: ObjectRef::Id(300),
+            after: Some(ObjectRef::Id(310)),
+        },
+        Command::Set {
+            object: ObjectRef::Id(311),
+            property: key("ClippingShape", "sourceId"),
+            value: CommandValue::Id(ObjectRef::Id(105)),
+        },
+    ]);
+    commands.extend(last);
+    commands
+}
+
+const MASK_AND_CLIP_IDS: &[u32] = &[100, 105, 200, 300, 310, 311, 312];
+
+/// The batch fails a check at its last command, after a new mask and clip
+/// whose sources existed before: the whole tree is as it was.
+#[test]
+fn a_batch_refused_after_a_mask_and_clip_on_existing_objects_changes_nothing() {
+    let live = Live::load(&fixtures::flex_row()).expect("flex row");
+    live.apply(&target_and_holder()).expect("created");
+    live.frame(0.0);
+    let before = kept(&live, MASK_AND_CLIP_IDS);
+    let commands = mask_and_clip_on_existing_then(vec![Command::Drop {
+        element: ObjectRef::Loaded(0),
+    }]);
+    let error = live
+        .apply(&commands)
+        .expect_err("the last command is refused");
+    assert_eq!(
+        error,
+        BatchError {
+            command: commands.len() - 1,
+            problem: BatchProblem::DropRoot
+        }
+    );
+    assert_eq!(kept(&live, MASK_AND_CLIP_IDS), before);
+}
+
+/// A new layer mask and a new clip whose sources existed before register on
+/// those sources when attached. When a later object of the same batch fails
+/// to attach, the batch takes those registrations back too: the whole tree
+/// is as it was.
+#[test]
+fn a_failed_batch_takes_back_its_masks_and_clips_on_existing_objects() {
+    let live = Live::load(&fixtures::flex_row()).expect("flex row");
+    live.apply(&target_and_holder()).expect("created");
+    live.frame(0.0);
+    let before = kept(&live, MASK_AND_CLIP_IDS);
+    // A trim path (with a mode, so on_added_dirty takes it) that is not
+    // under a stroke fails in on_added_clean, after the mask and the clip
+    // registered.
+    let commands = mask_and_clip_on_existing_then(vec![
+        Command::Create {
+            id: 312,
+            kind: kind("TrimPath"),
+            parent: ObjectRef::Id(300),
+            after: Some(ObjectRef::Id(311)),
+        },
+        Command::Set {
+            object: ObjectRef::Id(312),
+            property: key("TrimPath", "modeValue"),
+            value: CommandValue::Unsigned(1),
+        },
+    ]);
+    let error = live.apply(&commands).expect_err("the trim path fails");
+    assert!(
+        matches!(error.problem, BatchProblem::Lifecycle { kind: failed, .. } if failed == kind("TrimPath")),
+        "{error}"
+    );
+    assert_eq!(kept(&live, MASK_AND_CLIP_IDS), before);
+}
+
+/// A target effect registers on its group effect when attached, which
+/// nothing takes back; one naming a group that existed before is refused.
+#[test]
+fn refuses_a_target_effect_naming_an_existing_object() {
+    let property = key("TargetEffect", "targetId");
+    let mut commands = box_commands(100, ObjectRef::Loaded(3), None, fixtures::YELLOW);
+    commands.extend([
+        Command::Create {
+            id: 110,
+            kind: kind("TargetEffect"),
+            parent: ObjectRef::Id(100),
+            after: Some(ObjectRef::Id(103)),
+        },
+        Command::Set {
+            object: ObjectRef::Id(110),
+            property,
+            value: CommandValue::Id(ObjectRef::Loaded(6)),
+        },
+    ]);
+    let error = refused(&commands);
+    assert_eq!(error.command, commands.len() - 1);
+    assert_eq!(
+        format!("{:?}", error.problem),
+        format!("RegistersOnExisting {{ property: {property} }}")
+    );
 }

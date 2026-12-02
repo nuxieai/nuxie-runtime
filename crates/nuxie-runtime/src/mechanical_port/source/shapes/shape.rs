@@ -165,6 +165,14 @@ impl Shape {
     pub fn is_flagged(&self, flags: PathFlags) -> bool {
         !(self.paint_container.path_flags() & flags).is_empty()
     }
+    /// Our layer (UNIV-7604): the flags set on this shape itself, apart
+    /// from its paints', and putting them back after a failed batch.
+    pub(crate) fn own_flags(&self) -> PathFlags {
+        self.paint_container.own_path_flags()
+    }
+    pub(crate) fn restore_own_flags(&self, flags: PathFlags) {
+        self.paint_container.restore_own_path_flags(flags);
+    }
     pub fn want_difference_path(&self) -> bool {
         self.want_difference_path
     }

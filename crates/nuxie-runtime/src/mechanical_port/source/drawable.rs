@@ -278,6 +278,15 @@ impl Drawable {
         self.source_of_layer_masks.clear();
     }
 
+    /// Our layer (UNIV-7604): forget clipping shapes and layer masks that
+    /// were removed, when a batch that attached them failed and the
+    /// derived lists are not rebuilt.
+    pub(crate) fn forget_dead_clips_and_masks(&mut self) {
+        self.clipping_shapes.retain(CoreHandle::is_alive);
+        self.layer_masks.retain(CoreHandle::is_alive);
+        self.source_of_layer_masks.retain(CoreHandle::is_alive);
+    }
+
     pub fn add_layer_mask(&mut self, mask: CoreHandle) {
         self.layer_masks.push(mask);
     }

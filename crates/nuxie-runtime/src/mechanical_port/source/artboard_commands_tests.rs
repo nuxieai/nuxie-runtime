@@ -2777,3 +2777,216 @@ fn a_drop_is_refused_when_a_mask_outside_has_its_source_inside() {
         100,
     );
 }
+
+/// `object` existed before the batch; a `Set` of `property`, which its kind
+/// resolves only when attached, is refused and changes nothing.
+fn a_set_is_refused_for(
+    setup: Vec<Command>,
+    object: ObjectRef,
+    kind_name: &str,
+    property: u16,
+    value: ObjectRef,
+) {
+    let live = Live::load(&fixtures::flex_row()).expect("flex row");
+    if !setup.is_empty() {
+        live.apply(&setup).expect("set up");
+    }
+    live.frame(0.0);
+    let before = kept(&live, &[]);
+    let error = live
+        .apply(&[Command::Set {
+            object,
+            property,
+            value: CommandValue::Id(value),
+        }])
+        .expect_err("the set is refused");
+    assert_eq!(error.command, 0);
+    assert_eq!(
+        format!("{:?}", error.problem),
+        format!(
+            "ResolvedOnlyAtAttach {{ kind: {}, property: {property} }}",
+            kind(kind_name)
+        )
+    );
+    assert_eq!(kept(&live, &[]), before);
+}
+
+/// A box takes its style handle and style appliers when attached.
+#[test]
+fn refuses_setting_a_style_id_on_an_existing_box() {
+    a_set_is_refused_for(
+        Vec::new(),
+        ObjectRef::Loaded(3),
+        "LayoutComponent",
+        key("LayoutComponent", "styleId"),
+        ObjectRef::Loaded(7),
+    );
+}
+
+/// A clip and a mask take their source, and register on it, when attached.
+#[test]
+fn refuses_setting_a_source_id_on_an_existing_clip_or_mask() {
+    let mut setup = target_and_holder();
+    setup.extend([
+        Command::Create {
+            id: 212,
+            kind: kind("ClippingShape"),
+            parent: ObjectRef::Id(200),
+            after: Some(ObjectRef::Id(203)),
+        },
+        Command::Set {
+            object: ObjectRef::Id(212),
+            property: key("ClippingShape", "sourceId"),
+            value: CommandValue::Id(ObjectRef::Id(105)),
+        },
+        Command::Create {
+            id: 213,
+            kind: kind("LayerMask"),
+            parent: ObjectRef::Id(200),
+            after: Some(ObjectRef::Id(212)),
+        },
+        Command::Set {
+            object: ObjectRef::Id(213),
+            property: key("LayerMask", "sourceId"),
+            value: CommandValue::Id(ObjectRef::Id(100)),
+        },
+    ]);
+    a_set_is_refused_for(
+        setup.clone(),
+        ObjectRef::Id(212),
+        "ClippingShape",
+        key("ClippingShape", "sourceId"),
+        ObjectRef::Loaded(6),
+    );
+    a_set_is_refused_for(
+        setup,
+        ObjectRef::Id(213),
+        "LayerMask",
+        key("LayerMask", "sourceId"),
+        ObjectRef::Loaded(6),
+    );
+}
+
+/// A constraint takes its target, and depends on it, when attached.
+#[test]
+fn refuses_setting_a_target_id_on_an_existing_constraint() {
+    let property = key("FollowPathConstraint", "targetId");
+    let mut setup = target_and_holder();
+    setup.extend([
+        Command::Create {
+            id: 210,
+            kind: kind("Node"),
+            parent: ObjectRef::Id(200),
+            after: Some(ObjectRef::Id(203)),
+        },
+        Command::Create {
+            id: 211,
+            kind: kind("FollowPathConstraint"),
+            parent: ObjectRef::Id(210),
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(211),
+            property,
+            value: CommandValue::Id(ObjectRef::Id(105)),
+        },
+    ]);
+    a_set_is_refused_for(
+        setup,
+        ObjectRef::Id(211),
+        "FollowPathConstraint",
+        property,
+        ObjectRef::Id(105),
+    );
+}
+
+/// Every table-id property is refused on an existing object except the
+/// ones its kind reads again: the list of what is resolved only at attach.
+#[test]
+fn the_ids_resolved_only_at_attach_are_every_table_id_but_two() {
+    let mut read_again = std::collections::BTreeSet::new();
+    let mut at_attach = std::collections::BTreeSet::new();
+    for definition in nuxie_schema::generated::DEFINITIONS {
+        let kind = definition.type_key.int;
+        for property in std::iter::once(definition.name)
+            .chain(definition.ancestors.iter().copied())
+            .filter_map(nuxie_schema::definition_by_name)
+            .flat_map(|definition| definition.properties)
+        {
+            let key = property.key.int;
+            if !super::artboard_commands::is_table_id(kind, key) {
+                continue;
+            }
+            let entry = format!("{}.{}", definition.name, property.name);
+            if super::artboard_commands::resolved_only_at_attach(kind, key) {
+                at_attach.insert(property.name);
+            } else {
+                read_again.insert(entry);
+            }
+        }
+    }
+    assert_eq!(
+        read_again.into_iter().collect::<Vec<_>>(),
+        ["DrawRules.drawTargetId", "Solo.activeComponentId"]
+    );
+    assert_eq!(
+        at_attach.into_iter().collect::<Vec<_>>(),
+        [
+            "activeComponentId",
+            "boneId",
+            "drawableId",
+            "handleSourceId",
+            "interpolatorId",
+            "nestedInputId",
+            "objectId",
+            "runId",
+            "scrollConstraintId",
+            "sourceId",
+            "styleId",
+            "targetId",
+        ]
+    );
+}
+
+/// A Solo reads its active child by id at each use, so a `Set` of it on a
+/// Solo from an earlier batch applies.
+#[test]
+fn a_set_of_an_id_read_at_each_use_applies_on_an_existing_object() {
+    let live = Live::load(&fixtures::flex_row()).expect("flex row");
+    let mut commands = box_commands(100, ObjectRef::Loaded(3), None, fixtures::YELLOW);
+    commands.extend([
+        Command::Create {
+            id: 110,
+            kind: kind("Solo"),
+            parent: ObjectRef::Id(100),
+            after: Some(ObjectRef::Id(103)),
+        },
+        Command::Create {
+            id: 111,
+            kind: kind("Node"),
+            parent: ObjectRef::Id(110),
+            after: None,
+        },
+        Command::Create {
+            id: 112,
+            kind: kind("Node"),
+            parent: ObjectRef::Id(110),
+            after: Some(ObjectRef::Id(111)),
+        },
+    ]);
+    live.apply(&commands).expect("created");
+    live.frame(0.0);
+    let solo = live.object(110);
+    live.apply(&[Command::Set {
+        object: ObjectRef::Id(110),
+        property: key("Solo", "activeComponentId"),
+        value: CommandValue::Id(ObjectRef::Id(112)),
+    }])
+    .expect("the set applies");
+    let active = solo
+        .with_downcast::<crate::mechanical_port::source::solo::Solo, _>(|solo| {
+            solo.active_component()
+        })
+        .flatten();
+    assert_eq!(active, Some(live.object(112)));
+}

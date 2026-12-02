@@ -140,6 +140,15 @@ pub enum BatchProblem {
     BytesOnExistingObject {
         property: u16,
     },
+    /// A `Set` on an object that existed before the batch, of a property
+    /// that names an object by table index and that its kind resolves only
+    /// when the object is attached (every table-id property but those in
+    /// `IDS_READ_AGAIN`). The stored id would change while the object kept
+    /// the handle it resolved. Rebinding is not built.
+    ResolvedOnlyAtAttach {
+        kind: u16,
+        property: u16,
+    },
     /// The object's decoder did not take the value.
     ValueNotRead {
         property: u16,
@@ -285,6 +294,12 @@ fn id_read_again(kind: u16, property: u16) -> Option<IdRead> {
         .iter()
         .find(|(owner, read, _)| definition.is_a(owner) && *read == name)
         .map(|(_, _, how)| *how)
+}
+
+/// Whether a `Set` of `property` on an existing object of `kind` is
+/// refused: a table-id property its kind resolves only when attached.
+pub(super) fn resolved_only_at_attach(kind: u16, property: u16) -> bool {
+    is_table_id(kind, property) && id_read_again(kind, property).is_none()
 }
 
 /// Whether `kind` registers itself on the object its `property` names.
@@ -914,6 +929,16 @@ impl Artboard {
                             }
                             _ => 0,
                         };
+                        // Checked after the value so a value that does not fit, or names
+                        // nothing, is reported as that first.
+                        if matches!(target, Target::Existing(..))
+                            && resolved_only_at_attach(kind, *property)
+                        {
+                            return Err(refuse(BatchProblem::ResolvedOnlyAtAttach {
+                                kind,
+                                property: *property,
+                            }));
+                        }
                         match target {
                             Target::New(index) => {
                                 let object = creates[index].object.as_deref_mut().expect("made");

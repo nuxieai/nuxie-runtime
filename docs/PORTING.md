@@ -2173,13 +2173,17 @@ have placed it:
   children only when the collapse changes, so a later child takes it here.
 
 Then the box syncs its layout children and marks its layout topology dirty.
-Two kinds of dependency edges are fixed after `build_dependencies`. A file
+Three kinds of dependency edges are fixed after `build_dependencies`. A file
 adds an object's dependents in table order, and the dependency sort walks
 them in that order, so each new dependent of an object that existed is moved
 before the first one ranked after it in the order list (`place_dependents`).
 And a layer mask, which makes itself a dependent of every object in its
 parent's and its source's subtree once, is added as a dependent of each new
-object inside those subtrees.
+object inside those subtrees. And a clipping shape, which makes itself a
+dependent of the path composer of each shape under its source, and of each
+of their fills with effects, once, is added the same way for each new shape
+there, placed among those dependents by the order list, so a later edit of
+the new shape's path reaches the clip.
 
 A `Drop` takes a layout box other than the artboard, with everything under
 it. An element inside another element dropped in the same batch is refused;

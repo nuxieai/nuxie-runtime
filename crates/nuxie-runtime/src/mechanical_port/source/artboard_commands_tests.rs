@@ -3925,6 +3925,62 @@ fn a_follow_path_created_on_a_transparent_shape_equals_the_file() {
     assert_eq!(first_difference(&file.snapshots(), &live.snapshots()), None);
 }
 
+// ---- Indexes read once ----
+
+/// A joystick takes its x and y animations by index when it is attached.
+/// On a joystick created in the batch the indexes are written before that
+/// and apply; on one that existed, a `Set` of either is refused. A tile
+/// mode registers its patch on its n-slicer when attached, the same way.
+#[test]
+fn an_index_read_when_attached_is_set_only_on_a_new_object() {
+    let live = Live::load(&fixtures::flex_row()).expect("flex row");
+    live.frame(0.0);
+    let mut commands = box_commands(
+        100,
+        ObjectRef::Loaded(3),
+        Some(ObjectRef::Loaded(6)),
+        fixtures::YELLOW,
+    );
+    commands.push(Command::Create {
+        id: 105,
+        kind: kind("Joystick"),
+        parent: ObjectRef::Id(100),
+        after: Some(ObjectRef::Id(103)),
+    });
+    for name in ["xId", "yId"] {
+        commands.push(Command::Set {
+            object: ObjectRef::Id(105),
+            property: key("Joystick", name),
+            value: CommandValue::Unsigned(0),
+        });
+    }
+    live.apply(&commands)
+        .expect("a new joystick takes its indexes");
+    for name in ["xId", "yId"] {
+        let property = key("Joystick", name);
+        let error = live
+            .apply(&[Command::Set {
+                object: ObjectRef::Id(105),
+                property,
+                value: CommandValue::Unsigned(1),
+            }])
+            .expect_err("an existing joystick's index is read only when attached");
+        assert_eq!(
+            error.problem,
+            BatchProblem::ResolvedOnlyAtAttach {
+                kind: kind("Joystick"),
+                property,
+            }
+        );
+    }
+    for name in ["patchIndex", "style"] {
+        assert!(artboard_commands::resolved_only_at_attach(
+            kind("NSlicerTileMode"),
+            key("NSlicerTileMode", name),
+        ));
+    }
+}
+
 // ---- Copies of an edited instance ----
 
 /// A copy of an instance is made from its table, in table order. A batch

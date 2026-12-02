@@ -334,7 +334,8 @@ fn id_read_again(kind: u16, property: u16) -> Option<IdRead> {
 }
 
 /// Properties other than table ids that a kind reads only when its object
-/// is attached. On an object created in the batch they are written before
+/// is attached, among them indexes into lists other than the object table
+/// (animations, an n-slicer's patches). On an object created in the batch they are written before
 /// it is attached and take effect; on one that existed, nothing reads them
 /// again.
 const READ_WHEN_ATTACHED: &[(&str, &str)] = &[
@@ -342,6 +343,14 @@ const READ_WHEN_ATTACHED: &[(&str, &str)] = &[
     // a viewport in CSS mode ignores a later change.
     ("ScrollConstraint", "virtualize"),
     ("ScrollConstraint", "infinite"),
+    // Joystick::on_added_clean takes its x and y animations by index and
+    // makes their instances.
+    ("Joystick", "xId"),
+    ("Joystick", "yId"),
+    // NSlicerTileMode::on_added_dirty registers its patch and style on its
+    // n-slicer.
+    ("NSlicerTileMode", "patchIndex"),
+    ("NSlicerTileMode", "style"),
 ];
 
 /// Properties read only when the file loads. A value written by command,

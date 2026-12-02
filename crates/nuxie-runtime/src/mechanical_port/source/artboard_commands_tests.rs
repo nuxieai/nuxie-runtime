@@ -1574,6 +1574,14 @@ mod fixtures {
 
     /// `clipped_by`, with the clipped box (and its clip) only when `clipped`.
     pub(super) fn clip_source(widths: &[f32], clipped: bool) -> Vec<u8> {
+        clip_source_shapes(widths, clipped, false)
+    }
+
+    /// `clip_source`; with `transparent`, each shape has opacity 0 and a
+    /// fill whose trim path keeps the first half of the rectangle (the
+    /// first box is id 9, its shape 12, rectangle 13, fill 14, color 15
+    /// and trim path 16).
+    pub(super) fn clip_source_shapes(widths: &[f32], clipped: bool, transparent: bool) -> Vec<u8> {
         use V::*;
         let mut b = header(300.0, 100.0);
         let mut next = 3;
@@ -1584,17 +1592,40 @@ mod fixtures {
         assert_eq!(source, 6);
         for width in widths {
             let inner = css_box(&mut b, &mut next, source, "inner", &sized(40.0, 40.0), None);
-            obj(&mut b, "Shape", &[("parentId", U(inner))]);
+            let shape = next;
+            if transparent {
+                obj(
+                    &mut b,
+                    "Shape",
+                    &[("parentId", U(inner)), ("opacity", F(0.0))],
+                );
+            } else {
+                obj(&mut b, "Shape", &[("parentId", U(inner))]);
+            }
             obj(
                 &mut b,
                 "Rectangle",
                 &[
-                    ("parentId", U(next)),
+                    ("parentId", U(shape)),
                     ("width", F(*width)),
                     ("height", F(20.0)),
                 ],
             );
             next += 2;
+            if transparent {
+                obj(&mut b, "Fill", &[("parentId", U(shape))]);
+                obj(
+                    &mut b,
+                    "SolidColor",
+                    &[("parentId", U(next)), ("colorValue", Color(GREEN))],
+                );
+                obj(
+                    &mut b,
+                    "TrimPath",
+                    &[("parentId", U(next)), ("end", F(0.5)), ("modeValue", U(1))],
+                );
+                next += 3;
+            }
         }
         if !clipped {
             return b;
@@ -1611,6 +1642,51 @@ mod fixtures {
             &mut b,
             "ClippingShape",
             &[("parentId", U(clipped)), ("sourceId", U(source))],
+        );
+        b
+    }
+
+    /// `clip_source_shapes(&[100.0], false, true)`: a transparent shape (id
+    /// 12) in box 9 of box 6; with `follower`, a red box "follower" (id 17)
+    /// after box 6 holding a blue 10 by 10 shape (id 22) whose follow path
+    /// constraint (id 26) follows shape 12.
+    pub(super) fn followed_shape(follower: bool) -> Vec<u8> {
+        use V::*;
+        let mut b = clip_source_shapes(&[100.0], false, true);
+        if !follower {
+            return b;
+        }
+        let mut next = 17;
+        let holder = css_box(
+            &mut b,
+            &mut next,
+            3,
+            "follower",
+            &sized(40.0, 40.0),
+            Some(RED),
+        );
+        let shape = next;
+        assert_eq!((holder, shape), (17, 22));
+        obj(&mut b, "Shape", &[("parentId", U(shape - 5))]);
+        obj(
+            &mut b,
+            "Rectangle",
+            &[
+                ("parentId", U(shape)),
+                ("width", F(10.0)),
+                ("height", F(10.0)),
+            ],
+        );
+        obj(&mut b, "Fill", &[("parentId", U(shape))]);
+        obj(
+            &mut b,
+            "SolidColor",
+            &[("parentId", U(shape + 2)), ("colorValue", Color(BLUE))],
+        );
+        obj(
+            &mut b,
+            "FollowPathConstraint",
+            &[("parentId", U(shape)), ("targetId", U(12))],
         );
         b
     }
@@ -3760,6 +3836,93 @@ fn a_clip_created_on_existing_shapes_equals_the_file() {
         in_file.iter().all(|line| !line.ends_with(": ")),
         "{in_file:?}"
     );
+}
+
+/// A clip created on transparent shapes that existed: a transparent shape
+/// puts off building its paths and its fills' effects while nothing needs
+/// them, and the new clip needs them. The instance equals a file that had
+/// the clip, which never put them off.
+#[test]
+fn a_clip_created_on_transparent_shapes_equals_the_file() {
+    let file =
+        Live::load(&fixtures::clip_source_shapes(&[100.0, 140.0], true, true)).expect("clipped");
+    file.frame(0.0);
+    let live =
+        Live::load(&fixtures::clip_source_shapes(&[100.0, 140.0], false, true)).expect("source");
+    live.frame(0.0);
+    live.frame(0.1);
+    let mut commands = box_commands(
+        500,
+        ObjectRef::Loaded(3),
+        Some(ObjectRef::Loaded(6)),
+        fixtures::RED,
+    );
+    commands.extend([
+        Command::Create {
+            id: 505,
+            kind: kind("ClippingShape"),
+            parent: ObjectRef::Id(500),
+            after: Some(ObjectRef::Id(503)),
+        },
+        Command::Set {
+            object: ObjectRef::Id(505),
+            property: key("ClippingShape", "sourceId"),
+            value: CommandValue::Id(ObjectRef::Loaded(6)),
+        },
+    ]);
+    live.apply(&commands).expect("created");
+    assert_eq!(first_difference(&file.snapshots(), &live.snapshots()), None);
+}
+
+/// A follow path constraint created on a transparent shape that existed
+/// follows the shape's path as the file's does: the path, which put off
+/// its build while it could, builds once it no longer can.
+#[test]
+fn a_follow_path_created_on_a_transparent_shape_equals_the_file() {
+    let file = Live::load(&fixtures::followed_shape(true)).expect("follower");
+    file.frame(0.0);
+    let live = Live::load(&fixtures::followed_shape(false)).expect("followed");
+    live.frame(0.0);
+    live.frame(0.1);
+    let mut commands = box_commands(
+        500,
+        ObjectRef::Loaded(3),
+        Some(ObjectRef::Loaded(6)),
+        fixtures::RED,
+    );
+    let create = |id, name: &str, parent, after: Option<u32>| Command::Create {
+        id,
+        kind: kind(name),
+        parent: ObjectRef::Id(parent),
+        after: after.map(ObjectRef::Id),
+    };
+    let set = |id, owner: &str, name: &str, value| Command::Set {
+        object: ObjectRef::Id(id),
+        property: key(owner, name),
+        value,
+    };
+    commands.extend([
+        create(505, "Shape", 500, Some(503)),
+        create(506, "Rectangle", 505, None),
+        set(506, "Rectangle", "width", CommandValue::Number(10.0)),
+        set(506, "Rectangle", "height", CommandValue::Number(10.0)),
+        create(507, "Fill", 505, Some(506)),
+        create(508, "SolidColor", 507, None),
+        set(
+            508,
+            "SolidColor",
+            "colorValue",
+            CommandValue::Color(fixtures::BLUE),
+        ),
+        create(509, "FollowPathConstraint", 505, Some(507)),
+        Command::Set {
+            object: ObjectRef::Id(509),
+            property: key("FollowPathConstraint", "targetId"),
+            value: CommandValue::Id(ObjectRef::Loaded(12)),
+        },
+    ]);
+    live.apply(&commands).expect("created");
+    assert_eq!(first_difference(&file.snapshots(), &live.snapshots()), None);
 }
 
 // ---- Focus nodes a batch adds ----

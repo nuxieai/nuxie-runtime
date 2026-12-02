@@ -307,6 +307,20 @@ impl Shape {
         }
     }
 
+    /// Our layer (UNIV-7604): this shape's path composer, when the composer
+    /// put off its update while it could and now cannot, so it owes that
+    /// update.
+    pub(crate) fn composer_owing_build_occurrence(
+        owner: &CoreHandle,
+    ) -> Option<ComponentOccurrenceHandle> {
+        owner
+            .with_downcast::<Self, _>(|shape| {
+                (shape.cells.composer_deferred() && !shape.cells.can_defer_path_update())
+                    .then(|| shape.path_composer.occurrence())
+            })
+            .flatten()
+    }
+
     pub(crate) fn path_changed_occurrence(owner: &CoreHandle) {
         if let Some(cells) = owner.with_downcast::<Self, _>(|shape| Rc::clone(&shape.cells)) {
             cells.path_changed(owner);

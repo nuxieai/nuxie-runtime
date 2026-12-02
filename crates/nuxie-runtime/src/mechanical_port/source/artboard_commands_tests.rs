@@ -3925,6 +3925,50 @@ fn a_follow_path_created_on_a_transparent_shape_equals_the_file() {
     assert_eq!(first_difference(&file.snapshots(), &live.snapshots()), None);
 }
 
+// ---- Copies of an edited instance ----
+
+/// A copy of an instance is made from its table, in table order. A batch
+/// that creates or drops leaves a table whose order is not its tree's, so
+/// an instance whose tree a batch changed is not copied. One whose batches
+/// only set is.
+#[test]
+fn an_instance_whose_tree_a_batch_changed_is_not_copied() {
+    let live = Live::load(&fixtures::flex_row()).expect("flex row");
+    live.frame(0.0);
+    assert!(
+        live.instance.instance().is_some(),
+        "a loaded instance copies"
+    );
+    live.apply(&[Command::Set {
+        object: ObjectRef::Loaded(6),
+        property: key("LayoutComponent", "opacity"),
+        value: CommandValue::Number(0.5),
+    }])
+    .expect("a set");
+    assert!(
+        live.instance.instance().is_some(),
+        "an instance only set copies"
+    );
+    live.apply(&box_commands(
+        100,
+        ObjectRef::Loaded(3),
+        Some(ObjectRef::Loaded(6)),
+        fixtures::YELLOW,
+    ))
+    .expect("created");
+    assert!(live.instance.instance().is_none());
+    assert!(
+        live.instance
+            .instance_with_factory(Some(
+                RuntimeFactoryHandle::from_factory(&mut PersistentFactory::new(
+                    RecordingFactory::new()
+                ))
+                .expect("a factory")
+            ))
+            .is_none()
+    );
+}
+
 // ---- Every property a Set reaches ----
 
 /// The parents an object of a kind is tried under, each as the commands

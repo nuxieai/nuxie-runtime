@@ -2150,8 +2150,35 @@ names an object of the artboard by table index (`styleId`, `sourceId`,
 `CommandValue::Id`, which is written as the object's current slot; other
 properties the schema declares as ids (artboards, view models, animations,
 inputs) take a plain number; a text style's `fontAssetId` is refused (file
-assets, below). Bytes reach only a new object, since there is no setter by
+assets, below). A whole number is given as the file writes it: a signed
+property (a grid placement's `gridColumn` and `gridRow`) takes it zigzag
+encoded, and on an existing object it goes through the int setter, as the
+schema types it. Bytes reach only a new object, since there is no setter by
 key for bytes.
+
+Some properties take no `Set` at all, on any object:
+
+- the runtime's own state, which the file format does not carry (computed
+  layout values, a shape's length, a scroll's position, velocity and
+  activity): `NotAFileProperty`, read from the schema's `deserializes`;
+- a property read only when the file loads (`READ_AT_LOAD`): a box record's
+  `flightKey`, which the live move plan reads, and a scroll constraint's
+  `physicsId`, which only its import resolves, cloning the backboard's
+  physics. A created object never runs import: `ReadOnlyAtLoad`.
+
+And some only on an object created in the same batch, where the value is
+written before attach: a property a kind reads only when attached
+(`READ_WHEN_ATTACHED`): a joystick's `xId` and `yId`, the animations it
+takes by index and plays; a tile mode's `patchIndex` and `style`, which it
+registers on its n-slicer; a scroll constraint's `virtualize` and
+`infinite`, from which it decides its scroll mode. On an object that existed
+such a `Set` is refused as `ResolvedOnlyAtAttach`, as an id resolved at
+attach is (below).
+
+Every property the schema gives every kind a batch creates is checked by
+`a_set_on_an_existing_object_is_refused_or_read_back`: set with a changed
+value on an object that existed before the batch, it is refused or its
+getter reads the new value. None is taken and ignored.
 
 A created object is attached by the steps of `initialize_handle`, on the new
 objects only and in batch order: `validate`, every `on_added_dirty`, the
@@ -2199,7 +2226,14 @@ propagation (only collapsed boxes pass it, since passing "not collapsed" would
 undo a collapse a solo or a display change set after load), and gives every
 clip path dirt, and the path composer of each shape under a clip's source too:
 a clip created on shapes that existed flags them for a world path, which a
-composer builds only on path dirt. The first build of a loaded file is
+composer builds only on path dirt. A transparent shape's paths, path composer
+and paint effects put off their build at each update while they may; what a
+batch attaches can forbid that (a clip's clipping flag, a follow path's flag,
+a color on a paint), but a build put off stays put off until something
+dirties it. So the rebuild gives path dirt to each path, composer and paint
+that put off its build and may no longer (`Path::owes_build_occurrence`,
+`Shape::composer_owing_build_occurrence`, `ShapePaint::owes_effects`); a file
+that had the flag at load never put it off. The first build of a loaded file is
 unchanged: a rebuild of every loaded corpus file equals its first build
 (`rebuild_changes_nothing_on_loaded_content`).
 
@@ -2323,6 +2357,14 @@ build put the loaded records: the boundary of a hosted artboard, or the node
 the build was given (`semantic_tree_parent`, kept on the instance by every
 build). Reading order for an edited instance comes from the order list.
 
+Copies. A copy of an instance (`instance`, `instance_with_factory`) is made
+from its table, in table order, and an instance whose tree a batch changed
+has a table whose order is not its tree's: what a batch created sits at the
+end, seated by the order list. So such an instance is not copied
+(`Artboard::is_copyable`; `instance` answers none, and a script asking for a
+copy is told why). An instance whose batches only set copies as before.
+Nested artboards and lists copy file definitions, never a live instance.
+
 What a batch's rebuild costs. Every batch that creates or drops rebuilds the
 whole artboard's derived lists and wires its whole dependency graph again:
 every object's dependents are cleared and every `build_dependencies` runs,
@@ -2330,7 +2372,8 @@ then the graph is sorted in full, whatever the batch touched. That is linear
 in the artboard's objects per batch. It is a known cost, not optimized here;
 a batch of sets alone pays none of it.
 
-What is not done by command: moving an object, assets named by name, nested
+What is not done by command: copying an edited instance, moving an object,
+assets named by name, scroll physics, nested
 artboards and component lists, animations, state machines and listeners,
 drops while a state machine instance is bound, and the pressable and hit
 lists of state machines. Left for later: the receipt reaches the C interface

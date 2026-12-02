@@ -155,6 +155,20 @@ pub enum BatchProblem {
         outer: ObjectRef,
     },
     DropTwice(ObjectRef),
+    /// The drop would leave `survivor` (its machine id, or its table index
+    /// when it was loaded), of kind `survivor_kind`, pointing at `dropped`.
+    /// Either the survivor's `property` names `dropped` by an id it resolved
+    /// into a handle when attached and keeps (`IDS_READ_AGAIN` lists the ids
+    /// read again, which are not cut), or `dropped`, by its own `property`,
+    /// registered itself on the survivor in a way nothing takes back
+    /// (`REGISTERS_ON_NAMED`: a target effect on its group effect). Drop
+    /// both, or neither.
+    DropCutsReference {
+        survivor: ObjectRef,
+        survivor_kind: u16,
+        property: u16,
+        dropped: ObjectRef,
+    },
     /// Attaching an object this batch created failed: `validate` (answered
     /// as `InvalidObject`), `on_added_dirty` or `on_added_clean` answered
     /// `status`. Everything the batch created was removed again.
@@ -223,6 +237,68 @@ const TABLE_ID_PROPERTIES: &[&str] = &[
     "objectId",
     "nestedInputId",
 ];
+
+/// How a kind reads a table-id property once its object is attached.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IdRead {
+    /// Resolved from the stored id at each use: an emptied slot reads as no
+    /// object, and a new value is read at the next use.
+    AtEachUse,
+    /// Resolved again by the property's change callback; between changes
+    /// the object keeps the handle it resolved.
+    WhenSet,
+}
+
+/// The table-id properties a kind reads again after its object is
+/// attached. Every other one in `TABLE_ID_PROPERTIES` is resolved once,
+/// when the object is attached, into a handle the object keeps:
+/// LayoutComponent and TextValueRun `styleId`, ClippingShape and LayerMask
+/// `sourceId`, DrawTarget `drawableId`, ScrollBarConstraint
+/// `scrollConstraintId`, TargetedConstraint, TextTargetModifier and
+/// TargetEffect `targetId`, Tendon `boneId`, TextModifierRange `runId`,
+/// Joystick `handleSourceId`, LayoutComponentStyle `interpolatorId`, and the
+/// ids of kinds that are refused. A drop that would leave such a handle
+/// naming a dropped object is refused (`DropCutsReference`).
+const IDS_READ_AGAIN: &[(&str, &str, IdRead)] = &[
+    // Solo::active_component resolves it at each use.
+    ("Solo", "activeComponentId", IdRead::AtEachUse),
+    // DrawRules::draw_target_id_changed resolves it again.
+    ("DrawRules", "drawTargetId", IdRead::WhenSet),
+];
+
+/// Table-id properties whose kind, when attached, registers itself on the
+/// object the property names, in a way no drop and no failed batch takes
+/// back. Such an object and the one it names are made together and dropped
+/// together.
+const REGISTERS_ON_NAMED: &[(&str, &str)] = &[
+    // TargetEffect::on_added_clean: GroupEffect::add_target_effect and
+    // add_path_provider.
+    ("TargetEffect", "targetId"),
+];
+
+/// How `kind` reads table-id `property` after attach, when it reads it
+/// again at all.
+fn id_read_again(kind: u16, property: u16) -> Option<IdRead> {
+    let definition = nuxie_schema::definition_by_type_key(kind)?;
+    let name = schema_property(kind, property)?.name;
+    IDS_READ_AGAIN
+        .iter()
+        .find(|(owner, read, _)| definition.is_a(owner) && *read == name)
+        .map(|(_, _, how)| *how)
+}
+
+/// Whether `kind` registers itself on the object its `property` names.
+fn registers_on_named(kind: u16, property: u16) -> bool {
+    let (Some(definition), Some(property)) = (
+        nuxie_schema::definition_by_type_key(kind),
+        schema_property(kind, property),
+    ) else {
+        return false;
+    };
+    REGISTERS_ON_NAMED
+        .iter()
+        .any(|(owner, name)| definition.is_a(owner) && *name == property.name)
+}
 
 /// Kinds that are components but are not created by command yet, each with
 /// the reason. Kinds that are not components (animations, state machines,
@@ -629,6 +705,7 @@ impl Artboard {
             }
         }
         let mut kept_drops = Vec::new();
+        let mut kept_positions = Vec::new();
         for (position, element, handle) in &drops {
             let outer = drops.iter().find(|(_, _, other)| {
                 other != handle && component_parent(handle).is_some_and(|p| is_within(&p, other))
@@ -641,10 +718,18 @@ impl Artboard {
                     },
                     &mut first_error,
                 ),
-                None => kept_drops.push(handle.clone()),
+                None => {
+                    kept_drops.push(handle.clone());
+                    kept_positions.push((*position, handle.clone()));
+                }
             }
         }
         let dropped = Self::objects_within(&objects, &kept_drops);
+        if let Some(error) =
+            Self::check_cut_references(&objects, loaded_len, &ids, &dropped, &kept_positions)
+        {
+            note(error, &mut first_error);
+        }
 
         // Then every command in order.
         let mut creates: Vec<NewObject> = Vec::new();
@@ -870,6 +955,89 @@ impl Artboard {
             drops: kept_drops,
             dropped,
         })
+    }
+
+    /// A drop must not cut a reference an object resolved when attached
+    /// (`DropCutsReference`): a survivor whose table-id property names a
+    /// dropped object, unless its kind reads that id at each use, or a
+    /// dropped object that registered itself on a survivor it names. The
+    /// error is for the drop that takes the dropped side.
+    fn check_cut_references(
+        objects: &[Option<CoreHandle>],
+        loaded_len: usize,
+        ids: &HashMap<u32, (CoreHandle, usize)>,
+        dropped: &HashSet<CoreHandle>,
+        drops: &[(usize, CoreHandle)],
+    ) -> Option<BatchError> {
+        if dropped.is_empty() {
+            return None;
+        }
+        let name = |slot: usize| {
+            if slot < loaded_len {
+                return ObjectRef::Loaded(slot as u32);
+            }
+            ids.iter()
+                .find(|(_, (_, at))| *at == slot)
+                .map_or(ObjectRef::Loaded(slot as u32), |(id, _)| ObjectRef::Id(*id))
+        };
+        let position_of = |object: &CoreHandle| {
+            drops
+                .iter()
+                .find(|(_, element)| is_within(object, element))
+                .map_or(0, |(position, _)| *position)
+        };
+        let mut keys_by_kind: HashMap<u16, Vec<u16>> = HashMap::new();
+        let mut first: Option<BatchError> = None;
+        for (slot, holder) in objects.iter().enumerate() {
+            let Some(holder) = holder.as_ref().filter(|holder| holder.is_alive()) else {
+                continue;
+            };
+            let Some(kind) = holder.core_type() else {
+                continue;
+            };
+            let holder_dropped = dropped.contains(holder);
+            let keys = keys_by_kind
+                .entry(kind)
+                .or_insert_with(|| table_id_keys(kind));
+            for &key in keys.iter() {
+                let Some(value) = CoreRegistry::get_uint_handle(holder, key.into()) else {
+                    continue;
+                };
+                let Some(Some(named)) = objects.get(value as usize) else {
+                    continue;
+                };
+                let named_dropped = dropped.contains(named);
+                let cut = if holder_dropped {
+                    !named_dropped && registers_on_named(kind, key)
+                } else {
+                    named_dropped && id_read_again(kind, key) != Some(IdRead::AtEachUse)
+                };
+                if !cut {
+                    continue;
+                }
+                let (survivor, survivor_slot, dropped, dropped_slot) = if holder_dropped {
+                    (named, value as usize, holder, slot)
+                } else {
+                    (holder, slot, named, value as usize)
+                };
+                let error = BatchError {
+                    command: position_of(dropped),
+                    problem: BatchProblem::DropCutsReference {
+                        survivor: name(survivor_slot),
+                        survivor_kind: survivor.core_type().unwrap_or_default(),
+                        property: key,
+                        dropped: name(dropped_slot),
+                    },
+                };
+                if first
+                    .as_ref()
+                    .is_none_or(|first| error.command < first.command)
+                {
+                    first = Some(error);
+                }
+            }
+        }
+        first
     }
 
     /// Every live table object inside one of `elements`, the elements too.

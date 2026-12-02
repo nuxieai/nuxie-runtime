@@ -2614,3 +2614,166 @@ fn a_box_measures_a_new_shape_one_advance_late() {
     late.apply(&commands).expect("the late create applies");
     assert_eq!(three_frames(&late), expected, "the late create");
 }
+
+// ---- Handles resolved at attach ----
+
+/// In the flex row: a box (100) holding a shape (105, with a rectangle 106)
+/// and a second box (200) after it.
+fn target_and_holder() -> Vec<Command> {
+    let mut commands = box_commands(100, ObjectRef::Loaded(3), None, fixtures::YELLOW);
+    commands.extend([
+        Command::Create {
+            id: 105,
+            kind: kind("Shape"),
+            parent: ObjectRef::Id(100),
+            after: Some(ObjectRef::Id(103)),
+        },
+        Command::Create {
+            id: 106,
+            kind: kind("Rectangle"),
+            parent: ObjectRef::Id(105),
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(106),
+            property: key("Rectangle", "width"),
+            value: CommandValue::Number(20.0),
+        },
+        Command::Set {
+            object: ObjectRef::Id(106),
+            property: key("Rectangle", "height"),
+            value: CommandValue::Number(20.0),
+        },
+    ]);
+    commands.extend(box_commands(
+        200,
+        ObjectRef::Loaded(3),
+        Some(ObjectRef::Id(100)),
+        fixtures::RED,
+    ));
+    commands
+}
+
+/// `holder` makes, in box 200, an object of `holder_kind` whose `property`
+/// names `named` in box 100. Dropping box 100 is refused, names the holder
+/// (the survivor), its kind and the property, and changes nothing;
+/// dropping box 200, which holds the holder, applies.
+fn a_drop_is_refused_for(
+    holder: Vec<Command>,
+    holder_id: u32,
+    holder_kind: &str,
+    property: u16,
+    named: u32,
+) {
+    let live = Live::load(&fixtures::flex_row()).expect("flex row");
+    let mut commands = target_and_holder();
+    commands.extend(holder);
+    live.apply(&commands).expect("created");
+    live.frame(0.0);
+    let before = kept(&live, &[100, 105, 200, holder_id]);
+    let error = live
+        .apply(&[Command::Drop {
+            element: ObjectRef::Id(100),
+        }])
+        .expect_err("the drop is refused");
+    assert_eq!(error.command, 0);
+    assert_eq!(
+        error.problem,
+        BatchProblem::DropCutsReference {
+            survivor: ObjectRef::Id(holder_id),
+            survivor_kind: kind(holder_kind),
+            property,
+            dropped: ObjectRef::Id(named),
+        }
+    );
+    assert_eq!(kept(&live, &[100, 105, 200, holder_id]), before);
+    live.apply(&[Command::Drop {
+        element: ObjectRef::Id(200),
+    }])
+    .expect("the holder's own element drops");
+    for _ in 0..3 {
+        live.frame(1.0 / 60.0);
+    }
+}
+
+/// A constraint keeps the target it resolved when attached; a drop that
+/// would take the target and leave the constraint is refused.
+#[test]
+fn a_drop_is_refused_when_a_constraint_outside_targets_inside() {
+    let property = key("FollowPathConstraint", "targetId");
+    a_drop_is_refused_for(
+        vec![
+            Command::Create {
+                id: 210,
+                kind: kind("Node"),
+                parent: ObjectRef::Id(200),
+                after: Some(ObjectRef::Id(203)),
+            },
+            Command::Create {
+                id: 211,
+                kind: kind("FollowPathConstraint"),
+                parent: ObjectRef::Id(210),
+                after: None,
+            },
+            Command::Set {
+                object: ObjectRef::Id(211),
+                property,
+                value: CommandValue::Id(ObjectRef::Id(105)),
+            },
+        ],
+        211,
+        "FollowPathConstraint",
+        property,
+        105,
+    );
+}
+
+/// A clipping shape keeps the source it resolved when attached.
+#[test]
+fn a_drop_is_refused_when_a_clip_outside_has_its_source_inside() {
+    let property = key("ClippingShape", "sourceId");
+    a_drop_is_refused_for(
+        vec![
+            Command::Create {
+                id: 212,
+                kind: kind("ClippingShape"),
+                parent: ObjectRef::Id(200),
+                after: Some(ObjectRef::Id(203)),
+            },
+            Command::Set {
+                object: ObjectRef::Id(212),
+                property,
+                value: CommandValue::Id(ObjectRef::Id(105)),
+            },
+        ],
+        212,
+        "ClippingShape",
+        property,
+        105,
+    );
+}
+
+/// A layer mask keeps the source it resolved when attached.
+#[test]
+fn a_drop_is_refused_when_a_mask_outside_has_its_source_inside() {
+    let property = key("LayerMask", "sourceId");
+    a_drop_is_refused_for(
+        vec![
+            Command::Create {
+                id: 213,
+                kind: kind("LayerMask"),
+                parent: ObjectRef::Id(200),
+                after: Some(ObjectRef::Id(203)),
+            },
+            Command::Set {
+                object: ObjectRef::Id(213),
+                property,
+                value: CommandValue::Id(ObjectRef::Id(100)),
+            },
+        ],
+        213,
+        "LayerMask",
+        property,
+        100,
+    );
+}

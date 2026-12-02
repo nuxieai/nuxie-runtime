@@ -3981,6 +3981,43 @@ fn an_index_read_when_attached_is_set_only_on_a_new_object() {
     }
 }
 
+/// Only import resolves a scroll constraint's `physicsId`, cloning the
+/// backboard's physics it names. A `Set` of it is refused on a created
+/// scroll constraint and on one that existed.
+#[test]
+fn a_created_scroll_constraint_refuses_physics() {
+    let live = Live::load(&fixtures::flex_row()).expect("flex row");
+    live.frame(0.0);
+    let property = key("ScrollConstraint", "physicsId");
+    let mut commands = box_commands(
+        100,
+        ObjectRef::Loaded(3),
+        Some(ObjectRef::Loaded(6)),
+        fixtures::YELLOW,
+    );
+    commands.push(Command::Create {
+        id: 105,
+        kind: kind("ScrollConstraint"),
+        parent: ObjectRef::Id(100),
+        after: Some(ObjectRef::Id(103)),
+    });
+    let set = Command::Set {
+        object: ObjectRef::Id(105),
+        property,
+        value: CommandValue::Unsigned(0),
+    };
+    let mut with_physics = commands.clone();
+    with_physics.push(set.clone());
+    let error = live
+        .apply(&with_physics)
+        .expect_err("physics is read at import");
+    assert_eq!(error.problem, BatchProblem::ReadOnlyAtLoad { property });
+    live.apply(&commands)
+        .expect("a scroll constraint without physics");
+    let error = live.apply(&[set]).expect_err("physics is read at import");
+    assert_eq!(error.problem, BatchProblem::ReadOnlyAtLoad { property });
+}
+
 // ---- Copies of an edited instance ----
 
 /// A copy of an instance is made from its table, in table order. A batch

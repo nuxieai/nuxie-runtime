@@ -1685,10 +1685,6 @@ impl Artboard {
                 artboard
                     .scripted_objects
                     .erase_if(|object| gone.contains(object));
-                artboard
-                    .scripted_interpolators
-                    .borrow_mut()
-                    .retain(|object, _| !gone.contains(object));
                 (freed, artboard.core_arena.clone())
             })
             .expect("a live artboard");

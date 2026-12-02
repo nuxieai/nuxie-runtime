@@ -2110,8 +2110,9 @@ Our layer (UNIV-7604, `artboard_commands.rs`). `Artboard::apply_commands` (and
 whole; a refused batch changes nothing and names the first refused command by
 its position. A checked batch applies creates, then drops, then one
 `rebuild_derived_lists`, then the `Set`s on objects that existed before the
-batch. A batch of only such `Set`s does no rebuild. Loading a file calls none
-of this, and an instance no batch touched reads none of what it keeps.
+batch, then adds created focus and semantic records to the instance's trees.
+A batch of only such `Set`s does no rebuild. Loading a file calls none of
+this, and an instance no batch touched reads none of what it keeps.
 
 Commands name objects two ways: `ObjectRef::Loaded(index)`, an object the
 instance was loaded with, by its index in the file's object table, and
@@ -2127,8 +2128,8 @@ and its kin, the `NestedAnimation` and `NestedInput` kinds,
 `ArtboardComponentList` with its overrides and map rules, `KeyedRowArtboard`,
 the live move kinds (`LiveStep`, `LiveStepUnit`, `LiveFlight`), the scripted
 kinds and every `ScriptInput*`, scroll physics, `AudioEvent`, `Video`,
-`PaintImage`, `TextStyleGlobal`, and every `ViewModel*` kind. The list with
-reasons is `REFUSED_KINDS` and `REFUSED_FAMILIES`.
+`Image`, `PaintImage`, `TextStyleGlobal`, and every `ViewModel*` kind. The
+list with reasons is `REFUSED_KINDS` and `REFUSED_FAMILIES`.
 
 The parent rule. A layout box may go under any live layout box; any other
 object goes under an object created earlier in the same batch. So an element
@@ -2147,17 +2148,19 @@ only. The value's kind must fit the property's field kind. A property that
 names an object of the artboard by table index (`styleId`, `sourceId`,
 `drawTargetId` and the others in `TABLE_ID_PROPERTIES`) takes
 `CommandValue::Id`, which is written as the object's current slot; other
-properties the schema declares as ids (assets, artboards, view models,
-animations, inputs) take a plain number. Bytes reach only a new object, since
-there is no setter by key for bytes.
+properties the schema declares as ids (artboards, view models, animations,
+inputs) take a plain number; a text style's `fontAssetId` is refused (file
+assets, below). Bytes reach only a new object, since there is no setter by
+key for bytes.
 
 A created object is attached by the steps of `initialize_handle`, on the new
 objects only and in batch order: `validate`, every `on_added_dirty`, the
 picture mode cache, every `on_added_clean` (with the layout participant's own
-path), every `build_dependencies`. Any status other than `Ok` fails the batch,
-and the objects it made are taken out again by the drop's own code. A created
-object also reads what import reads from the file header for the current
-format version (`read_format_version` on Text, Image and LayoutComponent).
+path). Any status other than `Ok` fails the batch, and the objects it made are
+taken out again by the drop's own code. A created object also reads what
+import reads from the file header for the current format version
+(`read_format_version` on Text and LayoutComponent). Its dependency edges are
+not wired at attach: the rebuild wires them with everyone else's.
 
 Each element made under an existing box is then seated the way a file would
 have placed it:
@@ -2167,46 +2170,55 @@ have placed it:
   right after the parent), so it draws, sorts its CSS paint ties and reads in
   that place. The order list is seeded from the table on the first batch. The
   run is what is in the list, not table order: a CSS builder file writes its
-  `LayoutComponentStyle` records at the end of the table;
-- as content of the box's scroll constraint;
-- collapsed, when the box is collapsed. A box passes its collapse to its
-  children only when the collapse changes, so a later child takes it here.
+  `LayoutComponentStyle` records at the end of the table.
 
 Then the box syncs its layout children and marks its layout topology dirty.
-Three kinds of dependency edges are fixed after `build_dependencies`. A file
-adds an object's dependents in table order, and the dependency sort walks
-them in that order, so each new dependent of an object that existed is moved
-before the first one ranked after it in the order list (`place_dependents`).
-And a layer mask, which makes itself a dependent of every object in its
-parent's and its source's subtree once, is added as a dependent of each new
-object inside those subtrees. And a clipping shape, which makes itself a
-dependent of the path composer of each shape under its source, and of each
-of their fills with effects, once, is added the same way for each new shape
-there, placed among those dependents by the order list, so a later edit of
-the new shape's path reaches the clip.
 
-A `Drop` takes a layout box other than the artboard, with everything under
-it. An element inside another element dropped in the same batch is refused;
-drop the outer one. A drop takes the element out of its parent's children and
-the parent's scroll constraint; takes dropped focus nodes and semantic nodes
-out of their trees; deletes data binds whose target is dropped; takes the
-objects out of the order list, the table, the artboard's own sets and the
-arena (a handle to a dropped object reads as gone); and makes every remaining
-object and helper forget dropped dependents. A scroll constraint or scroll
-bar marks the boxes it drags as interaction targets, which keeps them a
-drawable proxy. That mark is its own flag (`InteractionTarget`), apart from
-an authored `ForceDrawableProxy`, so when a drop takes a constraint or bar
-away the marks are cleared and set again from those that remain.
+The rebuild wires the dependency graph again. Load wires each object's
+dependents once, through its kind's `build_dependencies`, in table order. Each
+kind's `build_dependencies` can run again: the edges it adds are added anew,
+and the state it makes once is kept from a second run (a skin's bone
+transforms; a scroll constraint's registration on each content child's layout
+provider; a list follow-path constraint's registration on its list).
+`rebuild_derived_lists` first clears every component's dependents, those of
+the helpers shapes and text styles own (path composers, variation helpers),
+and the interaction marks, then adds each IK constraint's chain edges (load
+adds them in `on_added_clean`), then runs every `build_dependencies` in the
+order list's order, then derives the draw rules' edges and sorts the graph.
+Clearing everything before wiring anything means a clip whose source shape
+comes later in the order is not erased by that shape. So every edge, to a
+table object or to a helper, sits where a file that had the batch's result
+would put it: a new clip on shapes that existed is placed among each shape
+composer's dependents by the order list; a shape created under a clip's or a
+mask's source, or a box created under a scroll's content, is wired by the
+clip's, mask's or scroll's own `build_dependencies`; a scroll constraint lists
+its content children again and works out again whether one of them is a list;
+the boxes a scroll constraint or bar drags are marked again. Every rebuild
+also passes each collapsed box's collapse to its children by load's own
+propagation (only collapsed boxes pass it, since passing "not collapsed" would
+undo a collapse a solo or a display change set after load), and gives every
+clip path dirt, and the path composer of each shape under a clip's source too:
+a clip created on shapes that existed flags them for a world path, which a
+composer builds only on path dirt. The first build of a loaded file is
+unchanged: a rebuild of every loaded corpus file equals its first build
+(`rebuild_changes_nothing_on_loaded_content`).
 
-A clipping shape builds its path from its source's shapes only when it has
-path dirt, which a file's clip has at load. When the rebuild changes the
-shapes a clip collects (a shape box created or dropped under its source), the
-clip takes that dirt. A clip left with no shape depends on nothing, so the
-dependency sort leaves it out and it never updates; a file's clip with no
-shape never built a path, so its update runs once at the rebuild and clears
-the path it had. A layer mask needs nothing more: every rebuild marks its
-raster dirty (`forget_registration`), and it redraws from the source
-drawables collected again.
+A `Drop` takes a layout box other than the artboard, with everything under it.
+An element inside another element dropped in the same batch is refused; drop
+the outer one. Every drop is refused while a state machine instance is bound
+to the instance (below). A drop takes the element out of its parent's
+children; takes dropped focus nodes and semantic nodes out of their trees;
+deletes data binds whose target is dropped; takes the objects out of the order
+list, the table, the artboard's own sets, the referencer lists of the file
+assets they show, and the arena (a handle to a dropped object reads as gone).
+The edges survivors had to dropped objects go with the rebuild that follows.
+
+A clip left with no shape depends on nothing, so the dependency sort leaves
+it out and it never updates; a file's clip with no shape never built a path,
+so its update runs once at the rebuild and clears the path it had. A layer
+mask needs nothing more: every rebuild marks its raster dirty
+(`forget_registration`), and it redraws from the source drawables collected
+again.
 
 Ids resolved at attach. Most objects that name another object by table id
 resolve the id once, when attached, and keep the handle: a box's and a text
@@ -2236,63 +2248,114 @@ object keeps a handle the batch made stale:
 
 Registrations within the dropped subtree and from a dropped object onto a
 survivor are taken back: a survivor's clip, mask and mask-source lists are
-derived again by the rebuild, and dependents are forgotten. What stays is a
-path flag: a shape that was the source of a dropped clip keeps its clipping and
-world flags, and a path a dropped follow-path constraint followed keeps its
+derived again by the rebuild, and so is the graph. What stays is a path flag:
+a shape that was the source of a dropped clip keeps its clipping and world
+flags, and a path a dropped follow-path constraint followed keeps its
 follow-path flag. These are not handles; the shape still draws the same.
 
 A failed batch takes back what attach registered on existing objects, without
 a rebuild: before attach, the path flags of every shape and path within the
 existing objects the new ones name are recorded; on failure the new objects
-are taken out by the drop's code (which forgets their dependents and recounts
-scroll marks), every drawable forgets clips and masks that are no longer
-alive, and the recorded flags are put back. This is exact because attach only
-appends to a drawable's clip and mask lists and only sets flags on shapes and
-paths within the objects named, and a target effect, the one kind that
-registers elsewhere, cannot name an existing object. A rebuild would not take
-the flags back.
+are taken out by the drop's code, every drawable forgets clips and masks that
+are no longer alive, and the recorded flags are put back. This is exact
+because attach wires no dependency edges, only appends to a drawable's clip
+and mask lists and only sets flags on shapes and paths within the objects
+named, and a target effect, the one kind that registers elsewhere, cannot
+name an existing object. A rebuild would not take the flags back.
 
-Table slots. A created object takes the next slot past the table's end, or a
-slot a drop of a created object emptied. Slots of the loaded file are never
-given again, even when empty: loaded keyed objects and scene records name
-objects by table index. When a slot is freed for reuse, every remaining stored
-table id that names it is set to `u32::MAX`, which names no object, so a later
-object in that slot is never named by accident.
+Table slots and ids are never given again. A created object takes the slot
+past every slot the table has had; a slot a drop emptied, loaded or created,
+stays empty for the life of the instance, and an id whose object was dropped
+is refused (`IdDropped`). So a slot or a handle held from before a drop (a
+page player's local id, a hit list's handle, a hosted-scene index entry)
+never names a later object: an empty slot reads as nothing and a dropped
+handle reads as gone. A remaining stored table id that names a created
+object's emptied slot is also set to `u32::MAX`, which names no object. The
+cost is one empty table entry per object ever dropped.
+
+The receipt. A batch that applies answers `BatchApplied`: the command ids it
+created, in batch order; every object it took out of the table, in table
+order (each dropped element with everything under it), each named as a
+command names it; and the instance's tree revision.
+The revision is kept on the instance (`tree_revision`) and moves by one with
+each batch that creates or drops anything; a batch of sets leaves it. Only
+`apply_commands` makes a receipt, from what the batch did: a refused batch,
+and a batch that fails midway, answer an error and move no revision. Indexes
+of the instance's objects kept outside the artboard prune by the receipt.
+The hosted-scene index of a page is one: a receipt that removed a host the
+index lists changes the scene's membership, so the index, the live-move plan
+and the scene's loans and storage drop the host and what it showed on their
+next read. A batch that removed no host leaves them. The receipt is Rust
+only; the C interface gets it in stage 1d.
+
+A state machine instance keeps the objects it was built from: its hit
+components, the targets its listeners act on and hold during a gesture, and
+the animation resets of the transitions it runs. A later advance or pointer
+event reads them, and some of those reads expect a live object. So a `Drop`
+is refused while a state machine instance is bound to the instance
+(`DropWhileStateMachineBound`). Each state machine instance registers a weak
+anchor with its artboard instance when it is made, so the check sees only
+live ones. Stage 2 has the instance rebuild its hit lists and listener groups
+by its own setup when the tree revision moved, and lifts the refusal. A
+create is applied under a bound instance: the new objects are not hit-tested
+until then. An animation instance outside a state machine holds no object
+across frames: its keyed objects resolve their table id at each apply, and an
+empty slot reads as nothing.
+
+File assets. A file names its assets by index, and only import resolves the
+index into the asset and lists the referencing object on it. So `Image` is
+refused, and so is a `Set` of a text style's `fontAssetId`
+(`NamesAnAsset`): a value written by command would never be resolved. Assets
+named by name come in stage 1d. A loaded image or text style that a drop
+takes leaves its asset's referencer list.
 
 Focus and semantic trees. When the instance's focus tree is built, a created
 focus record gets its node under the nearest focus scope above its element,
 placed among that scope's nodes in tree order. A node a nested artboard or
 component list put in the scope (the host's scope node, or the nodes of the
 artboard a nested artboard shows) takes its host's place in that order. With
-no scope above it, the
-node goes under the parent the tree was built under (a node from outside the
-artboard, or none for a root artboard's own tree); the build keeps that
-parent on the instance in every build, not only with `tools`. When a
-semantic manager is
-active, a created semantic record registers with it. Reading order for an
-edited instance comes from the order list.
+no scope above it, the node goes under the parent the tree was built under (a
+node from outside the artboard, or none for a root artboard's own tree); the
+build keeps that parent on the instance in every build, not only with
+`tools`. When a semantic manager is active, a created semantic record
+registers with it, under its own semantic parent or, with none, where the
+build put the loaded records: the boundary of a hosted artboard, or the node
+the build was given (`semantic_tree_parent`, kept on the instance by every
+build). Reading order for an edited instance comes from the order list.
+
+What a batch's rebuild costs. Every batch that creates or drops rebuilds the
+whole artboard's derived lists and wires its whole dependency graph again:
+every object's dependents are cleared and every `build_dependencies` runs,
+then the graph is sorted in full, whatever the batch touched. That is linear
+in the artboard's objects per batch. It is a known cost, not optimized here;
+a batch of sets alone pays none of it.
 
 What is not done by command: moving an object, assets named by name, nested
-artboards and component lists, animations, state machines and listeners
-(listeners that name a dropped object are left as they are), and the
-pressable and hit lists of state machines.
+artboards and component lists, animations, state machines and listeners,
+drops while a state machine instance is bound, and the pressable and hit
+lists of state machines. Left for later: the receipt reaches the C interface
+in stage 1d; in stage 2 a bound state machine instance rebuilds its hit lists
+and listener groups by its own setup when the tree revision moved, and checks
+the targets it holds again; in stage 3 animation instances prune by the
+receipt's dropped objects.
 
 The proof is `artboard_commands_tests.rs`. It reads real files: every CSS
 scene the CSS-mode test builders import, the live move and group opacity
 fixtures, the C API crate's `.nux` fixtures and the stage 1a corpus. It turns
 each file's records into commands applied to an instance of a prelude file,
-and compares tree, draw list, dependency order, every layout box's frame and
-the recorded frame with the file loaded whole, at time zero and 0.1 s later.
-The prelude is the backboard, the artboard, its style and the artboard's
-children that are not content, followed unchanged by everything after the
-artboard's records (other artboards, animations); a source with any asset is
-not qualified. It does the same for each of the first 12 elements of a source
-created late, after a frame, and for each dropped after a frame against a file
-that never had it. Those two compare with the file after one frame too, since
-the artboard draws its clip through the same render path as its background,
-so the fill rule its clip records depends on the frame before. Each run
-prints, per family, how many sources were tried, qualified and matched, and
-the first kind that disqualified each other source.
+and compares tree, draw list, dependency order, the dependents of every object
+and every path composer, every layout box's frame and the recorded frame with
+the file loaded whole, at time zero and 0.1 s later. The prelude is the
+backboard, the artboard, its style and the artboard's children that are not
+content, followed unchanged by everything after the artboard's records (other
+artboards, animations); a source with any asset is not qualified. It does the
+same for each of the first 12 elements of a source created late, after a
+frame, and for each dropped after a frame against a file that never had it.
+Those two compare with the file after one frame too, since the artboard draws
+its clip through the same render path as its background, so the fill rule its
+clip records depends on the frame before. Each run prints, per family, how
+many sources were tried, qualified and matched, and the first kind that
+disqualified each other source.
 
 ### Known: measured size arrives one advance late
 

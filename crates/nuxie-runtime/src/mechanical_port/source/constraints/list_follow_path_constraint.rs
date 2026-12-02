@@ -66,7 +66,15 @@ impl ListFollowPathConstraint {
         };
         parent.with_mut(|parent| {
             if let Some(list) = parent.as_constrainable_list_mut() {
-                list.add_list_constraint(constraint);
+                // Our layer (UNIV-7604): a rebuild wires the graph again; the
+                // list keeps the registration the first build made.
+                if !list
+                    .constrainable_list_state()
+                    .list_constraints
+                    .contains(&constraint)
+                {
+                    list.add_list_constraint(constraint);
+                }
             }
         });
     }

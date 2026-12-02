@@ -293,7 +293,12 @@ impl Skin {
             }
         }
 
-        assert!(self.bone_transforms.is_none());
+        // The edges above can be wired again (a rebuild clears and rewires
+        // the graph); the bone transforms are made once, sized by the
+        // tendons, which only an object made with the skin can add.
+        if self.bone_transforms.is_some() {
+            return;
+        }
         let mut bone_transforms = vec![0.0; (self.tendons.len() + 1) * 6];
         bone_transforms[0] = 1.0;
         bone_transforms[1] = 0.0;

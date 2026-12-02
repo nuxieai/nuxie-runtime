@@ -2261,7 +2261,10 @@ object in that slot is never named by accident.
 
 Focus and semantic trees. When the instance's focus tree is built, a created
 focus record gets its node under the nearest focus scope above its element,
-placed among that scope's nodes in tree order. With no scope above it, the
+placed among that scope's nodes in tree order. A node a nested artboard or
+component list put in the scope (the host's scope node, or the nodes of the
+artboard a nested artboard shows) takes its host's place in that order. With
+no scope above it, the
 node goes under the parent the tree was built under (a node from outside the
 artboard, or none for a root artboard's own tree); the build keeps that
 parent on the instance in every build, not only with `tools`. When a

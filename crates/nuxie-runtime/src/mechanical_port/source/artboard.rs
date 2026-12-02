@@ -2003,6 +2003,17 @@ impl Artboard {
                 artboard.objects.iter().flatten().cloned().collect()
             })
             .unwrap_or_default();
+        // A clip builds its path from its source's shapes only when it has
+        // path dirt, which a file's clip has at load. One whose shapes the
+        // rebuild changes takes that dirt below.
+        let clip_shapes_before: Vec<(CoreHandle, Vec<CoreHandle>)> = objects
+            .iter()
+            .filter_map(|object| {
+                object
+                    .with_downcast::<ClippingShape, _>(|clip| clip.shapes().to_vec())
+                    .map(|shapes| (object.clone(), shapes))
+            })
+            .collect();
         Self::forget_derived_lists(root, &objects);
 
         let mut component_draw_rules = HashMap::<CoreHandle, CoreHandle>::new();
@@ -2027,6 +2038,28 @@ impl Artboard {
             );
         }
         Self::derive_draw_and_dependency_lists(root, &component_draw_rules, DependencySort::InFull);
+        for (clip, before) in clip_shapes_before {
+            let now = clip.with_downcast::<ClippingShape, _>(|clip| {
+                (clip.shapes() != before.as_slice(), clip.shapes().is_empty())
+            });
+            match now {
+                // A clip with no shape depends on nothing, so the sort leaves
+                // it out and it never updates: a file's such clip never built
+                // a path. Its update, with no shape, clears the one it had.
+                Some((true, true)) => {
+                    clip.with_downcast_mut::<ClippingShape, _>(|clip| {
+                        clip.update(ComponentDirt::PATH);
+                    });
+                }
+                Some((true, false)) => {
+                    crate::mechanical_port::source::component::ComponentOccurrenceHandle::Authored(
+                        clip,
+                    )
+                    .add_dirt(ComponentDirt::PATH, false);
+                }
+                _ => {}
+            }
+        }
         root.with_downcast::<Artboard, _>(|artboard| {
             artboard.dirty_state.mark_components_dirty();
             artboard.dirty_state.mark_css_draw_order_dirty();

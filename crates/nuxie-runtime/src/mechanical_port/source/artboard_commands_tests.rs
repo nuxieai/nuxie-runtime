@@ -1553,6 +1553,36 @@ mod fixtures {
         b
     }
 
+    /// A CSS artboard 300 by 100 holding a flex row "row" (id 3) of 40 by
+    /// 40 focusable boxes: "a" red (id 6, its focus record 11), then, with
+    /// `with_new`, "new" yellow, then "c" blue.
+    pub(super) fn focus_row(with_new: bool) -> Vec<u8> {
+        use V::*;
+        let mut b = header(300.0, 100.0);
+        let mut next = 3;
+        let mut row = sized(300.0, 100.0);
+        row.push(("display", U(1)));
+        let row = css_box(&mut b, &mut next, 0, "row", &row, None);
+        let mut boxes = vec![("a", RED)];
+        if with_new {
+            boxes.push(("new", YELLOW));
+        }
+        boxes.push(("c", BLUE));
+        for (name, color) in boxes {
+            let id = css_box(
+                &mut b,
+                &mut next,
+                row,
+                name,
+                &sized(40.0, 40.0),
+                Some(color),
+            );
+            obj(&mut b, "FocusData", &[("parentId", U(id))]);
+            next += 1;
+        }
+        b
+    }
+
     /// A 100 by 100 viewport "view" (id 3) holding a column "content"
     /// (id 6) that scrolls vertically (its ScrollConstraint is id 9) and
     /// holds four 100 by 40 boxes: red (10), green (15), blue (20) and
@@ -3383,5 +3413,115 @@ fn a_clip_forgets_the_last_shape_of_its_source() {
     assert_eq!(
         first_difference(&without.snapshots(), &live.snapshots()),
         None
+    );
+}
+
+// ---- Focus nodes a batch adds ----
+
+/// Each of `nodes` named by the component its focus record sits under, in
+/// this instance or in an artboard one of its nested artboards shows.
+fn focus_labels(live: &Live, nodes: &[FocusNodeRef]) -> Vec<String> {
+    let name_of = |object: &CoreHandle| {
+        object
+            .with(|object| {
+                object
+                    .as_component()
+                    .map(|component| component.name().to_owned())
+            })
+            .flatten()
+            .unwrap_or_default()
+    };
+    let mut records: Vec<(FocusNodeRef, String)> = Vec::new();
+    let mut tables = vec![live.table()];
+    while let Some(table) = tables.pop() {
+        for object in table.iter().flatten() {
+            if let Some(node) = object
+                .with_downcast::<FocusData, _>(FocusData::existing_focus_node)
+                .flatten()
+            {
+                let parent = object
+                    .with(|object| object.component_parent_handle())
+                    .flatten()
+                    .expect("a focus record has a parent");
+                records.push((node, name_of(&parent)));
+            }
+            if let Some(instance) = object
+                .with(|object| object.nested_artboard_instance_handle())
+                .flatten()
+            {
+                tables.push(
+                    instance
+                        .core_handle()
+                        .with_downcast::<Artboard, _>(|artboard| artboard.objects.clone())
+                        .expect("a nested instance"),
+                );
+            }
+        }
+    }
+    nodes
+        .iter()
+        .map(|node| {
+            records
+                .iter()
+                .find(|(record, _)| Rc::ptr_eq(record, node))
+                .map_or_else(|| "?".to_owned(), |(_, name)| name.clone())
+        })
+        .collect()
+}
+
+/// A focusable 40 by 40 yellow box "new" (`id`), its focus record `id + 5`.
+fn new_focus_box(after: ObjectRef) -> Vec<Command> {
+    let mut commands = box_commands(400, ObjectRef::Loaded(3), Some(after), fixtures::YELLOW);
+    commands.extend([
+        Command::Set {
+            object: ObjectRef::Id(400),
+            property: key("LayoutComponent", "name"),
+            value: CommandValue::Text("new".to_owned()),
+        },
+        Command::Create {
+            id: 405,
+            kind: kind("FocusData"),
+            parent: ObjectRef::Id(400),
+            after: Some(ObjectRef::Id(403)),
+        },
+    ]);
+    commands
+}
+
+/// The tree is built under a parent node from outside the artboard. A
+/// focusable box created with no scope above it joins that parent in tree
+/// order, as in a file that had it, in every build: the parent the build
+/// used is kept on the instance, not only the tools-only external parent
+/// (cleared here to show the batch does not read it).
+#[test]
+fn a_created_focus_record_joins_the_parent_the_tree_was_built_under() {
+    let built = |bytes: Vec<u8>| {
+        let live = Live::load(&bytes).expect("focus row");
+        let manager = live
+            .root
+            .with_downcast_mut::<Artboard, _>(Artboard::ensure_focus_manager)
+            .expect("live artboard");
+        let outside =
+            crate::mechanical_port::source::input::focus_node::FocusNode::make_structural_scope();
+        manager.with_focus_manager_mut(|manager| manager.add_child(None, outside.clone(), None));
+        Artboard::build_focus_tree_handle(&live.root, Some(manager), Some(outside.clone()));
+        live.root.with_downcast_mut::<Artboard, _>(|artboard| {
+            artboard.set_external_parent_focus_node(None);
+        });
+        live.frame(0.0);
+        (live, outside)
+    };
+    let (file, file_outside) = built(fixtures::focus_row(true));
+    let (live, outside) = built(fixtures::focus_row(false));
+    live.apply(&new_focus_box(ObjectRef::Loaded(6)))
+        .expect("created");
+    let children = |node: &FocusNodeRef| node.borrow().children().to_vec();
+    assert_eq!(
+        focus_labels(&live, &children(&outside)),
+        focus_labels(&file, &children(&file_outside)),
+    );
+    assert_eq!(
+        focus_labels(&file, &children(&file_outside)),
+        ["a", "new", "c"]
     );
 }

@@ -2089,7 +2089,8 @@ impl Artboard {
     }
 
     /// The node of the nearest focus scope at or above `parent`: a container
-    /// with a FocusData child scopes its subtree. None for the top.
+    /// with a FocusData child scopes its subtree. At the top, the parent the
+    /// tree was built under (None for a root artboard's own tree).
     fn focus_scope_above(root: &CoreHandle, parent: &CoreHandle) -> Option<FocusNodeRef> {
         let mut current = Some(parent.clone());
         while let Some(node) = current {
@@ -2106,15 +2107,8 @@ impl Artboard {
             }
             current = component_parent(&node);
         }
-        #[cfg(feature = "tools")]
-        {
-            root.with_downcast::<Artboard, _>(|artboard| {
-                artboard.external_parent_focus_node.clone()
-            })
+        root.with_downcast::<Artboard, _>(|artboard| artboard.focus_tree_parent.clone())
             .flatten()
-        }
-        #[cfg(not(feature = "tools"))]
-        None
     }
 
     /// Each focus node of this artboard's own focus records, by node, with

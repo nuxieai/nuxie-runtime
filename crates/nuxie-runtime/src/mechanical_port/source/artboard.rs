@@ -615,6 +615,10 @@ pub struct Artboard {
     active_focus_manager: Option<RuntimeFocusManagerWeakHandle>,
     active_semantic_manager: Option<RuntimeSemanticManagerHandle>,
     semantic_boundary_node: Option<SemanticNodeRef>,
+    /// Our layer (UNIV-7604): the parent node the last focus tree build put
+    /// this artboard's top nodes under, kept in every build so nodes made by
+    /// command join the same place.
+    focus_tree_parent: Option<FocusNodeRef>,
     #[cfg(feature = "tools")]
     external_parent_focus_node: Option<FocusNodeRef>,
     #[cfg(feature = "tools")]
@@ -725,6 +729,7 @@ impl Default for Artboard {
             active_focus_manager: None,
             active_semantic_manager: None,
             semantic_boundary_node: None,
+            focus_tree_parent: None,
             #[cfg(feature = "tools")]
             external_parent_focus_node: None,
             #[cfg(feature = "tools")]
@@ -1471,6 +1476,7 @@ impl Artboard {
             active_focus_manager: _,
             active_semantic_manager: _,
             semantic_boundary_node: _,
+            focus_tree_parent: _,
             #[cfg(feature = "tools")]
                 external_parent_focus_node: _,
             frame_origin: _,
@@ -7244,14 +7250,16 @@ impl Artboard {
                 artboard.focus_tree_deferred = false;
                 artboard.active_focus_manager = Some(focus_manager.downgrade());
                 #[cfg(feature = "tools")]
-                {
+                let effective = {
                     if let Some(parent) = parent_focus_node.clone() {
                         artboard.external_parent_focus_node = Some(parent);
                     }
                     parent_focus_node.or_else(|| artboard.external_parent_focus_node.clone())
-                }
+                };
                 #[cfg(not(feature = "tools"))]
-                parent_focus_node
+                let effective = parent_focus_node;
+                artboard.focus_tree_parent = effective.clone();
+                effective
             })
             .expect("focus tree root is a live Artboard");
         // Release the root before visiting children: their synchronous focus

@@ -1508,6 +1508,51 @@ mod fixtures {
         b
     }
 
+    /// A CSS artboard 300 by 100 holding a flex row "row" (id 3): a 40 by
+    /// 40 box "source" (id 6) holding, for each of `widths`, a 40 by 40 box
+    /// with a shape and a `width` by 20 rectangle (the first box is id 9,
+    /// its shape 12 and its rectangle 13; a second is id 14, 17 and 18);
+    /// then a red box "clipped" holding a clipping shape whose source is
+    /// box 6. Rectangles wider than 80 reach into the clipped box.
+    pub(super) fn clipped_by(widths: &[f32]) -> Vec<u8> {
+        use V::*;
+        let mut b = header(300.0, 100.0);
+        let mut next = 3;
+        let mut row = sized(300.0, 100.0);
+        row.push(("display", U(1)));
+        let row = css_box(&mut b, &mut next, 0, "row", &row, None);
+        let source = css_box(&mut b, &mut next, row, "source", &sized(40.0, 40.0), None);
+        assert_eq!(source, 6);
+        for width in widths {
+            let inner = css_box(&mut b, &mut next, source, "inner", &sized(40.0, 40.0), None);
+            obj(&mut b, "Shape", &[("parentId", U(inner))]);
+            obj(
+                &mut b,
+                "Rectangle",
+                &[
+                    ("parentId", U(next)),
+                    ("width", F(*width)),
+                    ("height", F(20.0)),
+                ],
+            );
+            next += 2;
+        }
+        let clipped = css_box(
+            &mut b,
+            &mut next,
+            row,
+            "clipped",
+            &sized(40.0, 40.0),
+            Some(RED),
+        );
+        obj(
+            &mut b,
+            "ClippingShape",
+            &[("parentId", U(clipped)), ("sourceId", U(source))],
+        );
+        b
+    }
+
     /// A 100 by 100 viewport "view" (id 3) holding a column "content"
     /// (id 6) that scrolls vertically (its ScrollConstraint is id 9) and
     /// holds four 100 by 40 boxes: red (10), green (15), blue (20) and
@@ -3218,5 +3263,43 @@ fn refuses_a_target_effect_naming_an_existing_object() {
     assert_eq!(
         format!("{:?}", error.problem),
         format!("RegistersOnExisting {{ property: {property} }}")
+    );
+}
+
+// ---- A clip's source changed by command ----
+
+/// Dropping one of two shape boxes in a clip's source leaves the clip the
+/// shape that remains, as in a file without the dropped one.
+#[test]
+fn a_clip_forgets_a_dropped_shape_of_its_source() {
+    let without = Live::load(&fixtures::clipped_by(&[100.0])).expect("clipped");
+    without.frame(0.0);
+    let live = Live::load(&fixtures::clipped_by(&[100.0, 140.0])).expect("clipped");
+    live.frame(0.0);
+    live.apply(&[Command::Drop {
+        element: ObjectRef::Loaded(14),
+    }])
+    .expect("dropped");
+    assert_eq!(
+        first_difference(&without.snapshots(), &live.snapshots()),
+        None
+    );
+}
+
+/// Dropping the last shape box in a clip's source leaves the clip with no
+/// shape, as in a file whose source never had one.
+#[test]
+fn a_clip_forgets_the_last_shape_of_its_source() {
+    let without = Live::load(&fixtures::clipped_by(&[])).expect("clipped");
+    without.frame(0.0);
+    let live = Live::load(&fixtures::clipped_by(&[100.0])).expect("clipped");
+    live.frame(0.0);
+    live.apply(&[Command::Drop {
+        element: ObjectRef::Loaded(9),
+    }])
+    .expect("dropped");
+    assert_eq!(
+        first_difference(&without.snapshots(), &live.snapshots()),
+        None
     );
 }

@@ -2194,6 +2194,16 @@ drawable proxy. That mark is its own flag (`InteractionTarget`), apart from
 an authored `ForceDrawableProxy`, so when a drop takes a constraint or bar
 away the marks are cleared and set again from those that remain.
 
+A clipping shape builds its path from its source's shapes only when it has
+path dirt, which a file's clip has at load. When the rebuild changes the
+shapes a clip collects (a shape box created or dropped under its source), the
+clip takes that dirt. A clip left with no shape depends on nothing, so the
+dependency sort leaves it out and it never updates; a file's clip with no
+shape never built a path, so its update runs once at the rebuild and clears
+the path it had. A layer mask needs nothing more: every rebuild marks its
+raster dirty (`forget_registration`), and it redraws from the source
+drawables collected again.
+
 Ids resolved at attach. Most objects that name another object by table id
 resolve the id once, when attached, and keep the handle: a box's and a text
 run's `styleId`, a clip's and a mask's `sourceId`, a draw target's

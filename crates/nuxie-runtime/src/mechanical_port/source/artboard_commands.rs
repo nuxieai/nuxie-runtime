@@ -12,11 +12,27 @@ use crate::mechanical_port::source::{
     core::{CoreObject, field_types::core_int_type::CoreIntType},
     generated::{
         component_base::ComponentBase,
-        layout::layout_component_style_base::LayoutComponentStyleBase,
+        draw_target_base::DrawTargetBase,
+        drawable_base::DrawableBase,
+        layout::{
+            layout_component_style_base::LayoutComponentStyleBase,
+            layout_sizing_style_base::LayoutSizingStyleBase,
+        },
+        nested_artboard_leaf_base::NestedArtboardLeafBase,
         semantic::semantic_data_base::SemanticDataBase,
+        shapes::{
+            clipping_shape_base::ClippingShapeBase,
+            image_base::ImageBase,
+            paint::{
+                paint_image_base::PaintImageBase, shape_paint_base::ShapePaintBase,
+                stroke_base::StrokeBase,
+            },
+            polygon_base::PolygonBase,
+        },
     },
     shapes::{image::Image, path_flags::PathFlags},
 };
+use std::ops::RangeInclusive;
 
 /// An object a command names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -127,6 +143,27 @@ pub enum BatchProblem {
     /// The value's kind does not fit the property's field kind, or an id
     /// property was given a plain number (or the other way round).
     ValueDoesNotFit {
+        property: u16,
+    },
+    /// The whole number is not one the property takes (`ACCEPTED_VALUES`):
+    /// not a value of the enum its reader turns it into, or a count past
+    /// what the engine builds. A file with that value would panic or run
+    /// out of memory where it is read; a batch is the host's input, and is
+    /// refused.
+    ValueOutOfRange {
+        property: u16,
+    },
+    /// The number is not a number or is infinite. No property's default is,
+    /// and what one would do in layout, paths and hit testing over later
+    /// frames is not worked out, so a batch carries finite numbers only.
+    NotFinite {
+        property: u16,
+    },
+    /// A table-id property names the object it is set on. An object that
+    /// resolves its own id when attached reads itself while it is being
+    /// written, and panics (a constraint's `targetId`, a joystick's
+    /// `handleSourceId`); none has a use for naming itself.
+    NamesItself {
         property: u16,
     },
     /// Bytes reach only an object created in the same batch.
@@ -364,6 +401,81 @@ const READ_AT_LOAD: &[(&str, &str)] = &[
     // ScrollConstraint::import clones the backboard's physics it names.
     ("ScrollConstraint", "physicsId"),
 ];
+
+/// The blend modes `Drawable::blend_mode` and a shape paint's blend mode
+/// read: source over, additive, and screen through luminosity.
+const BLEND_MODES: &[RangeInclusive<u32>] = &[3..=3, 12..=12, 14..=28];
+
+/// The most points a polygon or a star is built with. Its path makes one
+/// vertex per point (two for a star) when it is next built, whatever the
+/// count; past this a `Set` is refused rather than allocate without bound.
+pub const MAX_POLYGON_POINTS: u32 = 4096;
+
+/// Whole-number properties whose readers take only some values, by
+/// property key, with the values each takes. Each is turned into an enum
+/// by a reader that panics on any other value, or used as a count. A value
+/// outside these is refused (`ValueOutOfRange`) on any object.
+const ACCEPTED_VALUES: &[(u16, &[RangeInclusive<u32>])] = &[
+    // Drawable::blend_mode.
+    (DrawableBase::BLEND_MODE_VALUE_PROPERTY_KEY, BLEND_MODES),
+    // shape_paint.rs, the paint's blend mode.
+    (ShapePaintBase::BLEND_MODE_VALUE_PROPERTY_KEY, BLEND_MODES),
+    // StrokeCap and StrokeJoin: butt, round, square; miter, round, bevel.
+    (StrokeBase::CAP_PROPERTY_KEY, &[0..=2]),
+    (StrokeBase::JOIN_PROPERTY_KEY, &[0..=2]),
+    // ClippingShape::update: non-zero, even-odd, clockwise.
+    (ClippingShapeBase::FILL_RULE_PROPERTY_KEY, &[0..=2]),
+    // DrawTarget::placement: before, after.
+    (DrawTargetBase::PLACEMENT_VALUE_PROPERTY_KEY, &[0..=1]),
+    // NestedArtboardLeaf's fit: fill through layout.
+    (NestedArtboardLeafBase::FIT_PROPERTY_KEY, &[0..=7]),
+    // The renderer's image sampler: clamp, repeat, mirror; bilinear,
+    // nearest.
+    (ImageBase::SAMPLER_WRAP_X_PROPERTY_KEY, &[0..=2]),
+    (ImageBase::SAMPLER_WRAP_Y_PROPERTY_KEY, &[0..=2]),
+    (ImageBase::SAMPLER_FILTER_PROPERTY_KEY, &[0..=1]),
+    (PaintImageBase::IMAGE_SAMPLER_WRAP_X_PROPERTY_KEY, &[0..=2]),
+    (PaintImageBase::IMAGE_SAMPLER_WRAP_Y_PROPERTY_KEY, &[0..=2]),
+    (PaintImageBase::IMAGE_SAMPLER_FILTER_PROPERTY_KEY, &[0..=1]),
+    // layout_enums.rs and YGPositionType, read by LayoutComponentStyle.
+    (
+        LayoutComponentStyleBase::ANIMATION_STYLE_TYPE_PROPERTY_KEY,
+        &[0..=2],
+    ),
+    (
+        LayoutComponentStyleBase::INTERPOLATION_TYPE_PROPERTY_KEY,
+        &[0..=4],
+    ),
+    (
+        LayoutComponentStyleBase::LAYOUT_ALIGNMENT_TYPE_PROPERTY_KEY,
+        &[0..=11],
+    ),
+    (
+        LayoutComponentStyleBase::POSITION_TYPE_VALUE_PROPERTY_KEY,
+        &[0..=2],
+    ),
+    (
+        LayoutSizingStyleBase::LAYOUT_WIDTH_SCALE_TYPE_PROPERTY_KEY,
+        &[0..=2],
+    ),
+    (
+        LayoutSizingStyleBase::LAYOUT_HEIGHT_SCALE_TYPE_PROPERTY_KEY,
+        &[0..=2],
+    ),
+    // Polygon and Star vertex counts.
+    (PolygonBase::POINTS_PROPERTY_KEY, &[0..=MAX_POLYGON_POINTS]),
+];
+
+/// Whether a whole-number `value` is one `property` takes.
+fn value_accepted(property: u16, value: &CommandValue) -> bool {
+    let CommandValue::Unsigned(value) = value else {
+        return true;
+    };
+    ACCEPTED_VALUES
+        .iter()
+        .find(|(key, _)| *key == property)
+        .is_none_or(|(_, ranges)| ranges.iter().any(|range| range.contains(value)))
+}
 
 /// Whether `property` of `kind` is listed in `list`.
 fn listed(list: &[(&str, &str)], kind: u16, property: u16) -> bool {
@@ -1089,6 +1201,16 @@ impl Artboard {
                                 property: *property,
                             }));
                         }
+                        if matches!(value, CommandValue::Number(number) if !number.is_finite()) {
+                            return Err(refuse(BatchProblem::NotFinite {
+                                property: *property,
+                            }));
+                        }
+                        if !value_accepted(*property, value) {
+                            return Err(refuse(BatchProblem::ValueOutOfRange {
+                                property: *property,
+                            }));
+                        }
                         if !is_file_property(kind, *property) {
                             return Err(refuse(BatchProblem::NotAFileProperty {
                                 property: *property,
@@ -1107,6 +1229,11 @@ impl Artboard {
                         let id_slot = match value {
                             CommandValue::Id(reference) => {
                                 let named = resolve(*reference, &new_by_id)?;
+                                if named == target {
+                                    return Err(refuse(BatchProblem::NamesItself {
+                                        property: *property,
+                                    }));
+                                }
                                 if matches!(target, Target::New(_))
                                     && matches!(named, Target::Existing(..))
                                     && registers_on_named(kind, *property)

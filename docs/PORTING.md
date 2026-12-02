@@ -2173,9 +2173,13 @@ written before attach: a property a kind reads only when attached
 (`READ_WHEN_ATTACHED`): a joystick's `xId` and `yId`, the animations it
 takes by index and plays; a tile mode's `patchIndex` and `style`, which it
 registers on its n-slicer; a scroll constraint's `virtualize` and
-`infinite`, from which it decides its scroll mode. On an object that existed
-such a `Set` is refused as `ResolvedOnlyAtAttach`, as an id resolved at
-attach is (below).
+`infinite`, from which it decides its scroll mode; an IK constraint's
+`parentBoneCount`, the length of the bone chain it walks once; a skin's and a
+tendon's bind matrix (`xx` to `ty`), which the skin copies and the tendon
+inverts once. On an object that existed such a `Set` is refused as
+`ResolvedOnlyAtAttach`, as an id resolved at attach is (below). The rebuild
+does not help here: it wires edges and derives lists again, but does not redo
+what a kind copies or works out in its own attach callbacks.
 
 A batch is host input, so a `Set` never panics the engine, whatever a file
 with the same value would do. On any object the check refuses:

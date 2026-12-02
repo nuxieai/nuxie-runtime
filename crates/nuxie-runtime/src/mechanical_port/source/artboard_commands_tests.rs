@@ -4615,6 +4615,151 @@ fn a_set_on_an_existing_object_is_refused_or_read_back() {
     assert!(ignored.is_empty(), "{ignored:#?}");
 }
 
+/// A scene in which bones, a skin, its tendon, weights and an IK chain each
+/// show in the drawn frame. A root bone (140) at 20, 20 holds a bone (141,
+/// 30 long) holding a bone (142, 20 long) whose IK constraint (143) aims at
+/// box "b" (loaded 11). A red shape (110, fill 123 and color 124) has a
+/// points path (111) with three straight vertices (112, 117, 119) and a
+/// cubic one (121), each fully weighted to the tendon (weights 116, 118,
+/// 120, cubic weight 122), and a skin (113) whose tendon (114) is on bone
+/// 141.
+fn skinned_scene() -> Vec<Command> {
+    let make = |id: u32, name: &str, parent: u32, after: Option<u32>| Command::Create {
+        id,
+        kind: kind(name),
+        parent: ObjectRef::Id(parent),
+        after: after.map(ObjectRef::Id),
+    };
+    let set = |id: u32, owner: &str, name: &str, value: CommandValue| Command::Set {
+        object: ObjectRef::Id(id),
+        property: key(owner, name),
+        value,
+    };
+    let number = CommandValue::Number;
+    let mut scene = box_commands(100, ObjectRef::Loaded(3), Some(ObjectRef::Loaded(6)), 0);
+    scene.extend([
+        make(140, "RootBone", 100, Some(103)),
+        set(140, "RootBone", "x", number(20.0)),
+        set(140, "RootBone", "y", number(20.0)),
+        make(141, "Bone", 140, None),
+        set(141, "Bone", "length", number(30.0)),
+        make(142, "Bone", 141, None),
+        set(142, "Bone", "length", number(20.0)),
+        make(143, "IKConstraint", 142, None),
+        set(
+            143,
+            "IKConstraint",
+            "targetId",
+            CommandValue::Id(ObjectRef::Loaded(11)),
+        ),
+        make(110, "Shape", 100, Some(140)),
+        make(111, "PointsPath", 110, None),
+    ]);
+    let mut previous = None;
+    for (vertex, weight, x, y) in [
+        (112, 116, 0.0, 0.0),
+        (117, 118, 40.0, 0.0),
+        (119, 120, 40.0, 40.0),
+    ] {
+        scene.extend([
+            make(vertex, "StraightVertex", 111, previous),
+            set(vertex, "StraightVertex", "x", number(x)),
+            set(vertex, "StraightVertex", "y", number(y)),
+            make(weight, "Weight", vertex, None),
+            set(weight, "Weight", "values", CommandValue::Unsigned(255)),
+            set(weight, "Weight", "indices", CommandValue::Unsigned(1)),
+        ]);
+        previous = Some(vertex);
+    }
+    scene.extend([
+        make(121, "CubicDetachedVertex", 111, previous),
+        set(121, "CubicDetachedVertex", "x", number(0.0)),
+        set(121, "CubicDetachedVertex", "y", number(40.0)),
+        set(121, "CubicDetachedVertex", "inDistance", number(10.0)),
+        set(121, "CubicDetachedVertex", "outDistance", number(10.0)),
+        make(122, "CubicWeight", 121, None),
+    ]);
+    for name in ["values", "inValues", "outValues"] {
+        scene.push(set(122, "CubicWeight", name, CommandValue::Unsigned(255)));
+    }
+    for name in ["indices", "inIndices", "outIndices"] {
+        scene.push(set(122, "CubicWeight", name, CommandValue::Unsigned(1)));
+    }
+    scene.extend([
+        make(113, "Skin", 111, Some(121)),
+        make(114, "Tendon", 113, None),
+        set(
+            114,
+            "Tendon",
+            "boneId",
+            CommandValue::Id(ObjectRef::Id(141)),
+        ),
+        make(123, "Fill", 110, Some(111)),
+        make(124, "SolidColor", 123, None),
+        set(
+            124,
+            "SolidColor",
+            "colorValue",
+            CommandValue::Color(fixtures::RED),
+        ),
+    ]);
+    scene
+}
+
+/// For each `(id, kind, property, value)` of `skinned_scene`: a batch that
+/// creates the scene takes the value, and a later `Set` of it on the object
+/// is refused as `wanted(kind, property)`.
+fn set_only_on_a_new_object(
+    sets: &[(u32, &str, &str, CommandValue)],
+    wanted: impl Fn(u16, u16) -> BatchProblem,
+) {
+    let scene = skinned_scene();
+    for (id, owner, name, value) in sets {
+        let set = Command::Set {
+            object: ObjectRef::Id(*id),
+            property: key(owner, name),
+            value: value.clone(),
+        };
+        let mut created_with = scene.clone();
+        created_with.push(set.clone());
+        assert!(
+            made_by(&created_with).is_some(),
+            "a new {owner} takes {name}"
+        );
+        let live = made_by(&scene).expect("the skinned scene is made");
+        let error = live
+            .apply(&[set])
+            .expect_err("an existing object refuses the value");
+        assert_eq!(
+            error.problem,
+            wanted(kind(owner), key(owner, name)),
+            "{owner}.{name}"
+        );
+    }
+}
+
+/// An IK constraint walks its bone chain once when attached, and a skin and
+/// a tendon copy their bind matrices then: on an object that existed before
+/// the batch, a `Set` of any of them is refused, since nothing would read it
+/// again.
+#[test]
+fn a_bind_matrix_or_ik_chain_is_set_only_on_a_new_object() {
+    let mut sets = vec![(
+        143,
+        "IKConstraint",
+        "parentBoneCount",
+        CommandValue::Unsigned(1),
+    )];
+    for name in ["xx", "yx", "xy", "yy", "tx", "ty"] {
+        sets.push((113, "Skin", name, CommandValue::Number(2.0)));
+        sets.push((114, "Tendon", name, CommandValue::Number(2.0)));
+    }
+    set_only_on_a_new_object(&sets, |kind, property| BatchProblem::ResolvedOnlyAtAttach {
+        kind,
+        property,
+    });
+}
+
 /// Values a host might send for `property` of `kind` that are outside
 /// what it accepts or at its edges: for a number, not a number, the
 /// infinities and negatives; for an unsigned or signed int, the largest

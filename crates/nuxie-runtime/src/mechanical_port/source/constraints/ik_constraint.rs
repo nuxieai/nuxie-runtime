@@ -140,7 +140,20 @@ impl IKConstraint {
             });
         }
 
-        for index in 1..num_bones {
+        Self::add_chain_dependents(&bones);
+        self.base.on_added_clean(context)
+    }
+
+    /// The tip bone (`bones[0]`, the chain running up to the root) takes as
+    /// dependents the other transform children of each bone above it, so
+    /// they update after the solve. Our layer (UNIV-7604): split out of
+    /// `on_added_clean` so a rebuild that wires the graph again can add them
+    /// again (`wire_chain_dependents`).
+    fn add_chain_dependents(bones: &[CoreHandle]) {
+        let Some(tip) = bones.first() else {
+            return;
+        };
+        for index in 1..bones.len() {
             let ancestor = &bones[index];
             let chain_child = &bones[index - 1];
             let children = ancestor
@@ -159,10 +172,21 @@ impl IKConstraint {
                 if !is_transform || child == *chain_child {
                     continue;
                 }
-                Self::with_bone_mut(&tip, |tip| tip.add_dependent(child));
+                Self::with_bone_mut(tip, |tip| tip.add_dependent(child));
             }
         }
-        self.base.on_added_clean(context)
+    }
+
+    /// Our layer (UNIV-7604): the edges `on_added_clean` adds for the chain
+    /// it built, for a rebuild that wires the graph again.
+    pub(crate) fn wire_chain_dependents(&self) {
+        let bones: Vec<CoreHandle> = self
+            .fk_chain
+            .iter()
+            .rev()
+            .map(|link| link.bone.clone())
+            .collect();
+        Self::add_chain_dependents(&bones);
     }
 
     pub fn mark_constraint_dirty(&mut self) {

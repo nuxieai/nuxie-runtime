@@ -1683,6 +1683,13 @@ impl ScrollConstraint {
         self.base.build_dependencies();
         self.mark_interaction_target();
         self.has_list_children = false;
+        // Our layer (UNIV-7604): a rebuild wires the graph again, so the
+        // content children are collected again from scratch. A child already
+        // registered with this constraint (from an earlier build) keeps that
+        // registration and only rejoins the list. A first build starts empty
+        // and registers every child.
+        Rc::make_mut(&mut self.layout_children).clear();
+        let constraint = self.handle();
         let children = self
             .with_content(|content| content.children().to_vec())
             .expect("ScrollConstraint content remains LayoutComponent");
@@ -1690,14 +1697,28 @@ impl ScrollConstraint {
             let layout = layout_node_provider::from_component(&child);
             if let Some(layout) = layout {
                 self.base.add_dependent(child.clone());
-                layout
-                    .with_mut(|child| {
-                        child
-                            .as_layout_node_provider_mut()
-                            .expect("layout capability remains stable")
-                            .add_layout_constraint(self);
-                    })
-                    .expect("ScrollConstraint content retains live children");
+                let registered = constraint.as_ref().is_some_and(|constraint| {
+                    layout
+                        .with_mut(|child| {
+                            child
+                                .as_layout_node_provider_mut()
+                                .expect("layout capability remains stable")
+                                .has_layout_constraint(constraint)
+                        })
+                        .unwrap_or(false)
+                });
+                if registered {
+                    self.add_layout_child(layout);
+                } else {
+                    layout
+                        .with_mut(|child| {
+                            child
+                                .as_layout_node_provider_mut()
+                                .expect("layout capability remains stable")
+                                .add_layout_constraint(self);
+                        })
+                        .expect("ScrollConstraint content retains live children");
+                }
             }
             if child.is_type_of(ArtboardComponentList::TYPE_KEY) {
                 self.has_list_children = true;

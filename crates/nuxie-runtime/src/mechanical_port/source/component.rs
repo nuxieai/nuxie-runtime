@@ -1612,6 +1612,12 @@ impl Component {
             .remove_dependent(&ComponentOccurrenceHandle::Authored(dependent.clone()));
     }
 
+    /// Our layer (UNIV-7604): forget every dependent, before a rebuild wires
+    /// the graph again (`Artboard::rebuild_derived_lists`).
+    pub(crate) fn clear_dependents(&mut self) {
+        self.dependency_helper.forget_dependents_where(|_| true);
+    }
+
     /// Our layer (UNIV-7604): forget every dependent `gone` answers true for,
     /// for objects dropped by command.
     pub(crate) fn forget_dependents_where(

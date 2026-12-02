@@ -84,6 +84,11 @@ struct Lists {
     // targets, clipping shapes and layer masks; and the bitmap cache.
     kinds: [usize; 9],
     bitmap_cache: Option<u32>,
+    // Per component with dependents: its table id and its dependents in
+    // order; a shape's path composer is listed as "composer of" the shape.
+    dependents: Vec<(String, Vec<String>)>,
+    // The boxes marked as a scroll constraint's or bar's interaction target.
+    interaction_targets: Vec<u32>,
 }
 
 impl Lists {
@@ -125,6 +130,51 @@ impl Lists {
                 .collect();
             let mut registrations = Vec::new();
             let mut sources = Vec::new();
+            let name = |entry: &ComponentOccurrenceHandle| match entry {
+                ComponentOccurrenceHandle::Authored(handle) => id(handle).to_string(),
+                ComponentOccurrenceHandle::PathComposer(_) => "composer".to_owned(),
+                ComponentOccurrenceHandle::TextVariationHelper(_) => "helper".to_owned(),
+            };
+            let mut dependents = Vec::new();
+            let mut interaction_targets = Vec::new();
+            if let Some(component) = CoreCapabilities::as_component(artboard) {
+                dependents.push((
+                    "0".to_owned(),
+                    component.dependents().iter().map(name).collect(),
+                ));
+            }
+            for (index, object) in artboard.objects.iter().enumerate() {
+                let Some(object) = object else {
+                    continue;
+                };
+                if object == root {
+                    continue;
+                }
+                object.with(|object| {
+                    if let Some(component) = object.as_component() {
+                        dependents.push((
+                            index.to_string(),
+                            component.dependents().iter().map(name).collect(),
+                        ));
+                    }
+                    if let Some(shape) = object.as_shape() {
+                        let composer = shape
+                            .path_builder()
+                            .with_component(|composer| {
+                                composer.dependents().iter().map(name).collect()
+                            })
+                            .unwrap_or_default();
+                        dependents.push((format!("composer of {index}"), composer));
+                    }
+                    if let Some(layout) = object.as_layout_component()
+                        && layout.has_layout_flag(
+                            crate::mechanical_port::source::layout_component::LayoutComponentFlags::InteractionTarget,
+                        )
+                    {
+                        interaction_targets.push(index as u32);
+                    }
+                });
+            }
             for (index, object) in artboard.objects.iter().enumerate() {
                 let Some(object) = object else {
                     continue;
@@ -176,6 +226,8 @@ impl Lists {
                     artboard.layer_masks.size(),
                 ],
                 bitmap_cache: artboard.bitmap_cache.as_ref().map(id),
+                dependents,
+                interaction_targets,
             }
         })
         .expect("live artboard")

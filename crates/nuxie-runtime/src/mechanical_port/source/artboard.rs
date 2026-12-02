@@ -88,7 +88,7 @@ use crate::mechanical_port::source::{
     },
     shapes::{clipping_shape::ClippingShape, paint::shape_paint::ShapePaint, shape::Shape},
     status_code::StatusCode,
-    text::text_value_run::TextValueRun,
+    text::{text_style::TextStyle, text_value_run::TextValueRun},
     viewmodel::viewmodel_instance::ViewModelInstance,
 };
 
@@ -1970,20 +1970,29 @@ impl Artboard {
         StatusCode::Ok
     }
 
-    /// Our layer (UNIV-7604): derive this live instance's lists again, the
-    /// half of `initialize_handle` that reads the whole tree, as upstream's
-    /// editor build does after each batch of edits (`finalizeBatch`,
-    /// `include/rive/artboard.hpp:567-600`).
+    /// Our layer (UNIV-7604): derive this live instance's lists and its
+    /// dependency graph again, the half of `initialize_handle` that reads the
+    /// whole tree, as upstream's editor build does after each batch of edits
+    /// (`finalizeBatch`, `include/rive/artboard.hpp:567-600`).
     ///
-    /// It never runs an object's `on_added_dirty`, `on_added_clean` or
-    /// `build_dependencies` again: those attach an object once, and some of
-    /// them assert or add duplicates on a second run (skins, layout and list
-    /// constraints, paths, paints). Everything it does own it first clears:
-    /// the lists by kind, joystick dependents, clipping shape and layer mask
-    /// registrations, the draw list, the draw targets, the dependency order
-    /// (always sorted in full, never replayed from the source) and the
-    /// component graph. It ends by marking what the next advance redoes:
-    /// component updates, and the draw order with its CSS paint order.
+    /// It never runs an object's `on_added_dirty` or `on_added_clean` again:
+    /// those attach an object once. It does wire the graph again: every
+    /// component's dependents (and those of the helpers shapes and text
+    /// styles own) are cleared, then the edges load adds are added again in
+    /// load's order, in the order list: an IK constraint's chain edges (from
+    /// its `on_added_clean`), then every `build_dependencies`, then the draw
+    /// rules' edges. Each `build_dependencies` wires edges that can be wired
+    /// again and keeps any one-time work from a second run (skins, scroll and
+    /// list constraints).
+    ///
+    /// Everything else it owns it first clears: the lists by kind, joystick
+    /// dependents, clipping shape and layer mask registrations, interaction
+    /// marks, the draw list, the draw targets, the dependency order (always
+    /// sorted in full, never replayed from the source) and the component
+    /// graph. A box that is collapsed passes it to its children, by load's
+    /// own propagation. It ends by marking what the next advance redoes:
+    /// every clip's path, component updates, and the draw order with its CSS
+    /// paint order.
     ///
     /// Only an initialized instance can be rebuilt; anything else answers
     /// `InvalidObject` and is left as it was.
@@ -2009,17 +2018,6 @@ impl Artboard {
                 artboard.objects.iter().flatten().cloned().collect()
             })
             .unwrap_or_default();
-        // A clip builds its path from its source's shapes only when it has
-        // path dirt, which a file's clip has at load. One whose shapes the
-        // rebuild changes takes that dirt below.
-        let clip_shapes_before: Vec<(CoreHandle, Vec<CoreHandle>)> = objects
-            .iter()
-            .filter_map(|object| {
-                object
-                    .with_downcast::<ClippingShape, _>(|clip| clip.shapes().to_vec())
-                    .map(|shapes| (object.clone(), shapes))
-            })
-            .collect();
         Self::forget_derived_lists(root, &objects);
 
         let mut component_draw_rules = HashMap::<CoreHandle, CoreHandle>::new();
@@ -2043,27 +2041,47 @@ impl Artboard {
                 },
             );
         }
+        let ordered = root
+            .with_downcast::<Artboard, _>(Artboard::ordered_objects)
+            .unwrap_or_default();
+        // A box passes its collapse to its children when it attaches (its
+        // on_added_clean). Only a collapsed box passes it again: passing
+        // "not collapsed" would undo a collapse a solo or a display change
+        // set after load.
+        for object in &ordered {
+            let collapsed = object
+                .with(|object| {
+                    object
+                        .as_layout_component()
+                        .map(LayoutComponent::is_collapsed)
+                })
+                .flatten()
+                .unwrap_or(false);
+            if collapsed {
+                LayoutComponent::propagate_collapse_occurrence(object, true);
+            }
+        }
+        Self::wire_dependencies_again(&ordered);
         Self::derive_draw_and_dependency_lists(root, &component_draw_rules, DependencySort::InFull);
-        for (clip, before) in clip_shapes_before {
-            let now = clip.with_downcast::<ClippingShape, _>(|clip| {
-                (clip.shapes() != before.as_slice(), clip.shapes().is_empty())
-            });
-            match now {
-                // A clip with no shape depends on nothing, so the sort leaves
-                // it out and it never updates: a file's such clip never built
-                // a path. Its update, with no shape, clears the one it had.
-                Some((true, true)) => {
-                    clip.with_downcast_mut::<ClippingShape, _>(|clip| {
+        // A clip builds its path from its source's shapes only when it has
+        // path dirt, which a file's clip has at load. A clip with no shape
+        // depends on nothing, so the sort leaves it out and it never updates:
+        // its update, with no shape, clears any path it had.
+        for object in &objects {
+            let empty = object.with_downcast::<ClippingShape, _>(|clip| clip.shapes().is_empty());
+            match empty {
+                Some(true) => {
+                    object.with_downcast_mut::<ClippingShape, _>(|clip| {
                         clip.update(ComponentDirt::PATH);
                     });
                 }
-                Some((true, false)) => {
+                Some(false) => {
                     crate::mechanical_port::source::component::ComponentOccurrenceHandle::Authored(
-                        clip,
+                        object.clone(),
                     )
                     .add_dirt(ComponentDirt::PATH, false);
                 }
-                _ => {}
+                None => {}
             }
         }
         root.with_downcast::<Artboard, _>(|artboard| {
@@ -2071,6 +2089,47 @@ impl Artboard {
             artboard.dirty_state.mark_css_draw_order_dirty();
         });
         StatusCode::Ok
+    }
+
+    /// Our layer (UNIV-7604): clear the dependency graph and wire it again
+    /// as load does, in `ordered`: every component's dependents and those of
+    /// the helpers it owns go, the interaction marks scroll constraints and
+    /// bars set go, then each IK constraint adds its chain edges (load adds
+    /// them in `on_added_clean`, before any `build_dependencies`), then every
+    /// object runs `build_dependencies`. The draw rules' edges follow in the
+    /// derive.
+    fn wire_dependencies_again(ordered: &[CoreHandle]) {
+        for object in ordered {
+            object.with_mut(|object| {
+                if let Some(component) = object.as_component_mut() {
+                    component.clear_dependents();
+                }
+                if let Some(shape) = object.as_shape_mut() {
+                    shape
+                        .path_composer_mut()
+                        .occurrence()
+                        .with_component_mut(Component::clear_dependents);
+                }
+                if let Some(layout) = object.as_layout_component_mut() {
+                    layout.clear_interaction_target();
+                }
+            });
+            object.with_downcast::<TextStyle, _>(|style| {
+                if let Some(helper) = style.variation_helper() {
+                    helper.with_mut(|helper| helper.component.clear_dependents());
+                }
+            });
+        }
+        for object in ordered {
+            object.with_downcast::<crate::mechanical_port::source::constraints::ik_constraint::IKConstraint, _>(
+                |constraint| constraint.wire_chain_dependents(),
+            );
+        }
+        for object in ordered {
+            object.with_mut(|object| {
+                object.component_build_dependencies();
+            });
+        }
     }
 
     /// Clear every list `rebuild_derived_lists` derives again, so none keeps

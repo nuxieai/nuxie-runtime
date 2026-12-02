@@ -113,6 +113,10 @@ struct ArtboardDirtyState {
     draw_order_change_counter: Cell<u8>,
     host: RefCell<Option<ArtboardHostAttachment>>,
     quiet_host_row: Cell<u32>,
+    // Our layer (UNIV-7604): the state machine instances bound to this
+    // artboard instance, each by a weak anchor that dies with it. A batch
+    // refuses drops while one is alive (`DropWhileStateMachineBound`).
+    bound_machines: RefCell<Vec<std::rc::Weak<dyn std::any::Any>>>,
 }
 
 /// One mount relation, shared with the dirty state rather than duplicated in
@@ -151,10 +155,27 @@ impl Default for RuntimeArtboardDirtyHandle {
             draw_order_change_counter: Cell::new(0),
             host: RefCell::new(None),
             quiet_host_row: Cell::new(u32::MAX),
+            bound_machines: RefCell::new(Vec::new()),
         }))
     }
 }
 impl RuntimeArtboardDirtyHandle {
+    /// Our layer (UNIV-7604): a state machine instance bound to this
+    /// artboard instance, by an anchor that lives exactly as long as it.
+    pub(crate) fn bind_state_machine(&self, anchor: std::rc::Weak<dyn std::any::Any>) {
+        let mut machines = self.0.bound_machines.borrow_mut();
+        machines.retain(|machine| machine.strong_count() > 0);
+        machines.push(anchor);
+    }
+    /// Our layer (UNIV-7604): whether a state machine instance is bound to
+    /// this artboard instance and still alive.
+    pub(crate) fn has_bound_state_machine(&self) -> bool {
+        self.0
+            .bound_machines
+            .borrow()
+            .iter()
+            .any(|machine| machine.strong_count() > 0)
+    }
     pub fn collapse_changed(&self) {
         self.0.collapsed_runs_dirty.set(true);
     }

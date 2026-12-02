@@ -1544,6 +1544,13 @@ mod fixtures {
         b
     }
 
+    /// `flex_row`, with an empty state machine "machine".
+    pub(super) fn flex_row_with_a_state_machine() -> Vec<u8> {
+        let mut b = flex_row();
+        obj(&mut b, "StateMachine", &[("name", V::S("machine"))]);
+        b
+    }
+
     /// A CSS artboard 300 by 100 holding a flex row "row" (id 3): a 40 by
     /// 40 box "source" (id 6) holding, for each of `widths`, a 40 by 40 box
     /// with a shape and a `width` by 20 rectangle (the first box is id 9,
@@ -1593,6 +1600,75 @@ mod fixtures {
             &mut b,
             "ClippingShape",
             &[("parentId", U(clipped)), ("sourceId", U(source))],
+        );
+        b
+    }
+
+    /// `header`, for an artboard of its own name.
+    fn named_header(name: &str, width: f32, height: f32) -> Vec<u8> {
+        use V::*;
+        let mut b = paint_header();
+        obj(&mut b, "Backboard", &[]);
+        obj(
+            &mut b,
+            "Artboard",
+            &[
+                ("name", S(name)),
+                ("width", F(width)),
+                ("height", F(height)),
+                ("styleId", U(2)),
+            ],
+        );
+        obj(&mut b, "LayoutCssStyle", &[("parentId", U(0))]);
+        obj(&mut b, "LayoutComponentStyle", &[("parentId", U(0))]);
+        b
+    }
+
+    /// A page ("$nuxie.page", 300 by 100) with its "screens" list (id 3),
+    /// and a flex row "row" (id 4) holding a 40 by 40 box "holder" (id 7)
+    /// with a nested artboard "host" (id 10) showing the artboard "inner",
+    /// then a red 40 by 40 box "plain" (id 11).
+    pub(super) fn page_with_hosted_box() -> Vec<u8> {
+        use V::*;
+        let mut b = named_header("$nuxie.page", 300.0, 100.0);
+        obj(
+            &mut b,
+            "ArtboardComponentList",
+            &[("name", S("screens")), ("parentId", U(0))],
+        );
+        let mut next = 4;
+        let mut row = sized(300.0, 100.0);
+        row.push(("display", U(1)));
+        let row = css_box(&mut b, &mut next, 0, "row", &row, None);
+        let holder = css_box(&mut b, &mut next, row, "holder", &sized(40.0, 40.0), None);
+        assert_eq!(holder, 7);
+        obj(
+            &mut b,
+            "NestedArtboard",
+            &[
+                ("name", S("host")),
+                ("parentId", U(holder)),
+                ("artboardId", U(1)),
+            ],
+        );
+        next += 1;
+        let plain = css_box(
+            &mut b,
+            &mut next,
+            row,
+            "plain",
+            &sized(40.0, 40.0),
+            Some(RED),
+        );
+        assert_eq!(plain, 11);
+        obj(
+            &mut b,
+            "Artboard",
+            &[
+                ("name", S("inner")),
+                ("width", F(40.0)),
+                ("height", F(40.0)),
+            ],
         );
         b
     }
@@ -1932,7 +2008,7 @@ fn a_box_created_in_a_row_takes_its_place() {
             fixtures::YELLOW,
         ))
         .expect("the batch applies");
-    assert_eq!(applied.created, 5);
+    assert_eq!(applied.created, [100, 101, 102, 103, 104]);
     assert!(applied.rebuilt);
     live.frame(0.0);
     assert_eq!(frame_of(&live.loaded(6)).0, 0.0);
@@ -1971,7 +2047,7 @@ fn a_dropped_box_leaves_its_row() {
             element: ObjectRef::Loaded(11),
         }])
         .expect("the drop applies");
-    assert_eq!(applied.dropped, 5);
+    assert_eq!(applied.dropped.len(), 5);
     assert!(!b.is_alive(), "the dropped box is gone from the arena");
     let stream = live.frame(0.0);
     assert_eq!(frame_of(&live.loaded(16)).0, 40.0);
@@ -2284,13 +2360,27 @@ fn a_batch_that_fails_to_attach_leaves_nothing() {
     .expect("a good batch applies");
 }
 
-/// Dropping a created box and creating another reuses its table slot; the
-/// dropped id stays refused; a handle to the dropped object reads as gone;
-/// a stored id naming the freed slot no longer names anything.
+/// A slot a drop emptied is never given again, and neither is an id: a
+/// created object takes a slot past every slot the table has had, the
+/// dropped id stays refused, and a handle to the dropped object reads as
+/// gone. Something holding the old slot or handle never reaches the new
+/// object.
 #[test]
-fn slots_are_reused_and_ids_are_not() {
+fn slots_and_ids_are_never_given_again() {
     let live = Live::load(&fixtures::flex_row()).expect("flex row");
     let loaded_len = live.table().len();
+    let slots_of = |ids: std::ops::Range<u32>| -> Vec<usize> {
+        let mut slots: Vec<usize> = ids
+            .map(|id| {
+                live.root
+                    .with_downcast::<Artboard, _>(|artboard| artboard.command_slot(id))
+                    .flatten()
+                    .expect("slot")
+            })
+            .collect();
+        slots.sort();
+        slots
+    };
     live.apply(&box_commands(
         100,
         ObjectRef::Loaded(3),
@@ -2298,14 +2388,7 @@ fn slots_are_reused_and_ids_are_not() {
         fixtures::YELLOW,
     ))
     .expect("created");
-    let slots: Vec<usize> = (100..105)
-        .map(|id| {
-            live.root
-                .with_downcast::<Artboard, _>(|artboard| artboard.command_slot(id))
-                .flatten()
-                .expect("slot")
-        })
-        .collect();
+    let slots = slots_of(100..105);
     assert_eq!(slots, (loaded_len..loaded_len + 5).collect::<Vec<_>>());
     let old = live.object(100);
     live.apply(&[Command::Drop {
@@ -2324,6 +2407,11 @@ fn slots_are_reused_and_ids_are_not() {
         ))
         .expect_err("a dropped id is refused");
     assert_eq!(refused.problem, BatchProblem::IdDropped(100));
+    // A loaded box goes too: its slots stay empty as well.
+    live.apply(&[Command::Drop {
+        element: ObjectRef::Loaded(11),
+    }])
+    .expect("dropped");
     live.apply(&box_commands(
         200,
         ObjectRef::Loaded(3),
@@ -2331,17 +2419,20 @@ fn slots_are_reused_and_ids_are_not() {
         fixtures::YELLOW,
     ))
     .expect("created again");
-    let mut reused: Vec<usize> = (200..205)
-        .map(|id| {
-            live.root
-                .with_downcast::<Artboard, _>(|artboard| artboard.command_slot(id))
-                .flatten()
-                .expect("slot")
-        })
-        .collect();
-    reused.sort();
-    assert_eq!(reused, slots, "the freed slots are given again");
-    assert_eq!(live.table().len(), loaded_len + 5, "the table did not grow");
+    assert_eq!(
+        slots_of(200..205),
+        (loaded_len + 5..loaded_len + 10).collect::<Vec<_>>(),
+        "new slots past the emptied ones"
+    );
+    let table = live.table();
+    assert_eq!(table.len(), loaded_len + 10, "the table grew");
+    assert!(
+        slots
+            .iter()
+            .chain(&[11, 12, 13, 14, 15])
+            .all(|slot| table[*slot].is_none()),
+        "the emptied slots stay empty"
+    );
 }
 
 /// A stored id naming an object a drop removed is cleared, so a later
@@ -4000,4 +4091,198 @@ fn a_created_semantic_record_joins_the_parent_the_tree_was_built_under() {
             .any(|child| Rc::ptr_eq(child, &node)),
         "the node left the tree"
     );
+}
+
+// ---- The receipt and the tree revision ----
+
+/// The tree revision this instance is at.
+fn revision(live: &Live) -> u64 {
+    live.instance.tree_revision()
+}
+
+/// A batch that creates and drops answers with what it did: the ids it
+/// created, every object it removed (each dropped element and everything
+/// under it), and the tree revision it moved to.
+#[test]
+fn a_batch_answers_with_what_it_created_and_removed() {
+    let live = Live::load(&fixtures::flex_row()).expect("flex row");
+    assert_eq!(revision(&live), 0);
+    let applied = live
+        .apply(&box_commands(
+            100,
+            ObjectRef::Loaded(3),
+            None,
+            fixtures::YELLOW,
+        ))
+        .expect("created");
+    assert_eq!(applied.created, [100, 101, 102, 103, 104]);
+    assert!(applied.dropped.is_empty());
+    assert_eq!(applied.revision, 1);
+    assert_eq!(revision(&live), 1);
+    // Box "b" (11: its style 12, CSS record 13, fill 14 and color 15) and
+    // the created box go in one batch.
+    let applied = live
+        .apply(&[
+            Command::Drop {
+                element: ObjectRef::Id(100),
+            },
+            Command::Drop {
+                element: ObjectRef::Loaded(11),
+            },
+        ])
+        .expect("dropped");
+    assert!(applied.created.is_empty());
+    let mut dropped = applied.dropped.clone();
+    dropped.sort_by_key(|reference| format!("{reference:?}"));
+    let mut expected: Vec<ObjectRef> = (11..16)
+        .map(ObjectRef::Loaded)
+        .chain((100..105).map(ObjectRef::Id))
+        .collect();
+    expected.sort_by_key(|reference| format!("{reference:?}"));
+    assert_eq!(dropped, expected);
+    assert_eq!(applied.revision, 2);
+    // A batch of sets changes no tree: the revision stays.
+    let applied = live
+        .apply(&[Command::Set {
+            object: ObjectRef::Loaded(10),
+            property: key("SolidColor", "colorValue"),
+            value: CommandValue::Color(fixtures::GREEN),
+        }])
+        .expect("set");
+    assert!(applied.created.is_empty() && applied.dropped.is_empty());
+    assert_eq!(applied.revision, 2);
+    assert_eq!(revision(&live), 2);
+}
+
+/// A refused batch, and a batch that fails midway, answer with no receipt
+/// and leave the revision where it was.
+#[test]
+fn a_refused_or_failed_batch_moves_no_revision() {
+    let live = Live::load(&fixtures::flex_row()).expect("flex row");
+    live.apply(&box_commands(
+        100,
+        ObjectRef::Loaded(3),
+        None,
+        fixtures::YELLOW,
+    ))
+    .expect("created");
+    assert_eq!(revision(&live), 1);
+    live.apply(&[Command::Drop {
+        element: ObjectRef::Loaded(0),
+    }])
+    .expect_err("refused");
+    assert_eq!(revision(&live), 1, "refused");
+    let mut commands = box_commands(200, ObjectRef::Loaded(3), None, fixtures::RED);
+    commands.extend([
+        Command::Create {
+            id: 205,
+            kind: LAYOUT_COMPONENT,
+            parent: ObjectRef::Loaded(3),
+            after: Some(ObjectRef::Id(200)),
+        },
+        Command::Set {
+            object: ObjectRef::Id(205),
+            property: key("LayoutComponent", "styleId"),
+            value: CommandValue::Id(ObjectRef::Id(203)),
+        },
+    ]);
+    let error = live.apply(&commands).expect_err("the attach fails");
+    assert!(
+        matches!(error.problem, BatchProblem::Lifecycle { .. }),
+        "{error}"
+    );
+    assert_eq!(revision(&live), 1, "failed midway");
+}
+
+/// A drop is refused while a state machine instance is bound to the
+/// instance: the bound instance keeps the objects it was built from. A
+/// create is applied. Once no instance is bound, the drop applies.
+#[test]
+fn a_drop_is_refused_while_a_state_machine_instance_is_bound() {
+    let live = Live::load(&fixtures::flex_row_with_a_state_machine()).expect("flex row");
+    let machine = live
+        .instance
+        .state_machine_at(0)
+        .expect("a state machine instance");
+    let drop_b = [Command::Drop {
+        element: ObjectRef::Loaded(11),
+    }];
+    let error = live.apply(&drop_b).expect_err("refused");
+    assert_eq!(
+        error,
+        BatchError {
+            command: 0,
+            problem: BatchProblem::DropWhileStateMachineBound,
+        }
+    );
+    let applied = live
+        .apply(&box_commands(
+            100,
+            ObjectRef::Loaded(3),
+            None,
+            fixtures::YELLOW,
+        ))
+        .expect("a create applies");
+    assert_eq!(applied.created.len(), 5);
+    drop(machine);
+    live.apply(&drop_b)
+        .expect("the drop applies once no instance is bound");
+}
+
+// ---- The hosted-scene index of a page ----
+
+/// A page's hosted-scene index prunes by a batch's receipt: dropping a box
+/// that holds a nested artboard takes that artboard out of the index and
+/// moves the scene's membership; dropping a plain box leaves both.
+#[test]
+fn a_page_index_drops_a_host_a_batch_removed() {
+    use crate::hosted_scene::{HostedIndex, membership_revision, root_scene};
+    let live = Live::load(&fixtures::page_with_hosted_box()).expect("page");
+    assert!(root_scene(&live.instance).is_some(), "the page has a scene");
+    let mut index = HostedIndex;
+    let before = index.active(&live.instance);
+    assert_eq!(before.len(), 2, "the page and the artboard it hosts");
+    let membership = membership_revision(&live.root);
+    live.apply(&[Command::Drop {
+        element: ObjectRef::Loaded(11),
+    }])
+    .expect("the plain box is dropped");
+    assert_eq!(membership_revision(&live.root), membership, "no host went");
+    assert_eq!(index.active(&live.instance), before);
+    let applied = live
+        .apply(&[Command::Drop {
+            element: ObjectRef::Loaded(7),
+        }])
+        .expect("the holder is dropped");
+    assert!(applied.dropped.contains(&ObjectRef::Loaded(10)), "the host");
+    assert_ne!(membership_revision(&live.root), membership);
+    assert_eq!(index.active(&live.instance), [live.root.clone()]);
+}
+
+/// A nested artboard cannot be created by command until stage 1d, so no
+/// batch adds a host to a page's index; the refused batch leaves the index
+/// and the scene's membership as they were.
+#[test]
+fn a_refused_host_create_leaves_the_page_index() {
+    use crate::hosted_scene::{HostedIndex, membership_revision, root_scene};
+    let live = Live::load(&fixtures::page_with_hosted_box()).expect("page");
+    assert!(root_scene(&live.instance).is_some(), "the page has a scene");
+    let mut index = HostedIndex;
+    let before = index.active(&live.instance);
+    let membership = membership_revision(&live.root);
+    let mut commands = box_commands(100, ObjectRef::Loaded(4), None, fixtures::YELLOW);
+    commands.push(Command::Create {
+        id: 105,
+        kind: kind("NestedArtboard"),
+        parent: ObjectRef::Id(100),
+        after: Some(ObjectRef::Id(103)),
+    });
+    let error = live.apply(&commands).expect_err("refused");
+    assert!(
+        matches!(error.problem, BatchProblem::RefusedKind { kind: refused, .. } if refused == kind("NestedArtboard")),
+        "{error}"
+    );
+    assert_eq!(membership_revision(&live.root), membership);
+    assert_eq!(index.active(&live.instance), before);
+    assert_eq!(live.instance.tree_revision(), 0);
 }

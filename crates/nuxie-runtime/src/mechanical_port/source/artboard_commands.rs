@@ -390,6 +390,26 @@ const READ_WHEN_ATTACHED: &[(&str, &str)] = &[
     // n-slicer.
     ("NSlicerTileMode", "patchIndex"),
     ("NSlicerTileMode", "style"),
+    // IKConstraint::on_added_clean walks parentBoneCount bones up from its
+    // parent once and keeps that chain (src/constraints/ik_constraint.cpp:
+    // 23-74 at the pin).
+    ("IKConstraint", "parentBoneCount"),
+    // Skin::on_added_dirty copies the bind matrix into its world transform
+    // (src/bones/skin.cpp:16-28 at the pin).
+    ("Skin", "xx"),
+    ("Skin", "yx"),
+    ("Skin", "xy"),
+    ("Skin", "yy"),
+    ("Skin", "tx"),
+    ("Skin", "ty"),
+    // Tendon::on_added_dirty inverts the bind matrix once and keeps the
+    // inverse (src/bones/tendon.cpp:8-23 at the pin).
+    ("Tendon", "xx"),
+    ("Tendon", "yx"),
+    ("Tendon", "xy"),
+    ("Tendon", "yy"),
+    ("Tendon", "tx"),
+    ("Tendon", "ty"),
 ];
 
 /// Properties read only when the file loads: by the kind's `import`, which

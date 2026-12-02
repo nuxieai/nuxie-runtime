@@ -2194,6 +2194,50 @@ drawable proxy. That mark is its own flag (`InteractionTarget`), apart from
 an authored `ForceDrawableProxy`, so when a drop takes a constraint or bar
 away the marks are cleared and set again from those that remain.
 
+Ids resolved at attach. Most objects that name another object by table id
+resolve the id once, when attached, and keep the handle: a box's and a text
+run's `styleId`, a clip's and a mask's `sourceId`, a draw target's
+`drawableId`, a scroll bar's `scrollConstraintId`, a constraint's, text
+modifier's or target effect's `targetId`, a tendon's `boneId`, a modifier
+range's `runId`, a joystick's `handleSourceId`, a style's `interpolatorId`.
+Two read the id again: `Solo` resolves `activeComponentId` at each use, and
+`DrawRules` resolves `drawTargetId` again when it is set. That list is
+`IDS_READ_AGAIN`; every other id in `TABLE_ID_PROPERTIES` is resolved only at
+attach (`resolved_only_at_attach`). Three refusals follow from it, so that no
+object keeps a handle the batch made stale:
+
+- A `Set` of an id resolved only at attach, on an object that existed before
+  the batch, is refused (`ResolvedOnlyAtAttach`): the object would keep the
+  handle it resolved and never see the new value. Nothing rebinds it.
+- A `Drop` is refused (`DropCutsReference`, naming the survivor by machine
+  id or table index, its kind, the property that points and the dropped
+  object) when an object that survives names, by an id resolved only at
+  attach, an object the drop takes. A `Solo` naming a dropped child is
+  allowed: it reads the id at each use and finds nothing. Take the holder in
+  the same drop, or drop it first.
+- A target effect registers itself and its path provider on the group effect
+  it names, and nothing takes that back. So a new target effect may not name
+  an existing object (`RegistersOnExisting`), and a drop may not take a target
+  effect whose group survives (`DropCutsReference`).
+
+Registrations within the dropped subtree and from a dropped object onto a
+survivor are taken back: a survivor's clip, mask and mask-source lists are
+derived again by the rebuild, and dependents are forgotten. What stays is a
+path flag: a shape that was the source of a dropped clip keeps its clipping and
+world flags, and a path a dropped follow-path constraint followed keeps its
+follow-path flag. These are not handles; the shape still draws the same.
+
+A failed batch takes back what attach registered on existing objects, without
+a rebuild: before attach, the path flags of every shape and path within the
+existing objects the new ones name are recorded; on failure the new objects
+are taken out by the drop's code (which forgets their dependents and recounts
+scroll marks), every drawable forgets clips and masks that are no longer
+alive, and the recorded flags are put back. This is exact because attach only
+appends to a drawable's clip and mask lists and only sets flags on shapes and
+paths within the objects named, and a target effect, the one kind that
+registers elsewhere, cannot name an existing object. A rebuild would not take
+the flags back.
+
 Table slots. A created object takes the next slot past the table's end, or a
 slot a drop of a created object emptied. Slots of the loaded file are never
 given again, even when empty: loaded keyed objects and scene records name

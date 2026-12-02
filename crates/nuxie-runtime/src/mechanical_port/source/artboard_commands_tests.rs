@@ -1544,6 +1544,17 @@ mod fixtures {
         b
     }
 
+    /// `flex_row`, with a scripted drawable (id 21, no script) in box "b".
+    pub(super) fn flex_row_with_a_scripted_drawable() -> Vec<u8> {
+        let mut b = flex_row();
+        obj(
+            &mut b,
+            "ScriptedDrawable",
+            &[("name", V::S("script")), ("parentId", V::U(11))],
+        );
+        b
+    }
+
     /// `flex_row`, with an empty state machine "machine".
     pub(super) fn flex_row_with_a_state_machine() -> Vec<u8> {
         let mut b = flex_row();
@@ -4039,6 +4050,32 @@ fn a_dropped_objects_data_bind_goes_with_it() {
     assert!(!after.contains(&bound[0]), "the bind went with its target");
     assert!(!bound[0].is_alive(), "the bind is gone");
     assert_eq!(after.len(), before.len() - 1, "no other bind went");
+}
+
+/// A scripted object goes with its box: dropping the box takes it out of
+/// the artboard's scripted objects. (A scripted kind cannot be created by
+/// command: `refuses_kinds_tied_at_import`.)
+#[test]
+fn a_dropped_scripted_object_leaves_the_artboard_list() {
+    let live = Live::load(&fixtures::flex_row_with_a_scripted_drawable()).expect("flex row");
+    live.frame(0.0);
+    let scripted = |live: &Live| {
+        live.root
+            .with_downcast::<Artboard, _>(|artboard| artboard.scripted_objects.view().to_vec())
+            .expect("live artboard")
+    };
+    let drawable = live.loaded(21);
+    assert_eq!(
+        scripted(&live),
+        [drawable.clone()],
+        "the drawable is listed"
+    );
+    live.apply(&[Command::Drop {
+        element: ObjectRef::Loaded(11),
+    }])
+    .expect("dropped");
+    assert!(scripted(&live).is_empty());
+    live.frame(0.1);
 }
 
 // ---- Semantic records ----

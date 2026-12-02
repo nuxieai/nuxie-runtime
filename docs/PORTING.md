@@ -2392,6 +2392,18 @@ end, seated by the order list. So such an instance is not copied
 copy is told why). An instance whose batches only set copies as before.
 Nested artboards and lists copy file definitions, never a live instance.
 
+Page resets. A page player's reset (`page_player/reset.rs`) reads, for each
+object under the reset root, the object the file holds at the same table slot
+(`reset_subtree`, `sources.get(local_id)`). A loaded object's slot is its
+file slot, a dropped one is empty and skipped, and a created object's slot is
+past every slot of the file's table, so it reads no source: nothing panics and
+nothing reads the wrong object. Only a scroll constraint reads its source, for
+the offsets it goes back to and the physics it copies. A scroll constraint a
+batch created goes back to offsets (0, 0), not the offsets the batch gave it;
+one that existed goes back to the file's offsets, not those a batch set. No
+product path applies a batch to a page player's instance before stage 1d,
+which decides where a reset reads an edited object's start from.
+
 What a batch's rebuild costs. Every batch that creates or drops rebuilds the
 whole artboard's derived lists and wires its whole dependency graph again:
 every object's dependents are cleared and every `build_dependencies` runs,

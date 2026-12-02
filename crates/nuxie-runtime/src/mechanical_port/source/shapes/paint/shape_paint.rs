@@ -264,20 +264,7 @@ impl ShapePaint {
             return None;
         }
         let parent = self.base.parent_handle()?;
-        // Hidden paints are invalidated again when shown (see
-        // set_render_opacity). Clip sources still consume their effect
-        // geometry while hidden. Paints without a color or gradient never show.
-        if (self.paint_mutator.is_none() || self.render_opacity() == 0.0)
-            && !parent
-                .with(|container| {
-                    container
-                        .as_shape_paint_container()
-                        .is_some_and(|container| {
-                            !(container.path_flags() & PathFlags::CLIPPING).is_empty()
-                        })
-                })
-                .unwrap_or(false)
-        {
+        if self.can_defer_effects(&parent) {
             self.effects_deferred = true;
             return None;
         }
@@ -808,6 +795,33 @@ impl ShapePaint {
 
     pub fn paint(&self) -> Option<CoreHandle> {
         self.paint_mutator.clone()
+    }
+
+    /// Whether this paint may put off running its effects. Hidden paints are
+    /// invalidated again when shown (see set_render_opacity). Clip sources
+    /// still consume their effect geometry while hidden. Paints without a
+    /// color or gradient never show.
+    fn can_defer_effects(&self, container: &CoreHandle) -> bool {
+        (self.paint_mutator.is_none() || self.render_opacity() == 0.0)
+            && !container
+                .with(|container| {
+                    container
+                        .as_shape_paint_container()
+                        .is_some_and(|container| {
+                            !(container.path_flags() & PathFlags::CLIPPING).is_empty()
+                        })
+                })
+                .unwrap_or(false)
+    }
+
+    /// Our layer (UNIV-7604): whether this paint put off running its
+    /// effects while it could and now cannot, so it owes that run.
+    pub(crate) fn owes_effects(&self) -> bool {
+        self.effects_deferred
+            && self
+                .base
+                .parent_handle()
+                .is_some_and(|container| !self.can_defer_effects(&container))
     }
 
     pub fn mutator_is_translucent(&self) -> bool {

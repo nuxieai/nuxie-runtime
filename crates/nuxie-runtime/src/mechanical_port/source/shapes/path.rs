@@ -834,6 +834,13 @@ impl Path {
         }
     }
 
+    /// Our layer (UNIV-7604): whether this path put off building its
+    /// geometry while it could and now cannot, so it owes that build.
+    pub(crate) fn owes_build_occurrence(owner: &CoreHandle) -> bool {
+        Self::cells_of(owner)
+            .is_some_and(|cells| cells.deferred() && !cells.can_defer_path_update())
+    }
+
     fn cells_of(owner: &CoreHandle) -> Option<Rc<PathCells>> {
         owner
             .with(|object| object.as_path().map(|path| Rc::clone(path.cells())))

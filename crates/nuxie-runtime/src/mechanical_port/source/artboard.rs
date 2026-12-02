@@ -2092,6 +2092,40 @@ impl Artboard {
         }
         Self::wire_dependencies_again(&ordered);
         Self::derive_draw_and_dependency_lists(root, &component_draw_rules, DependencySort::InFull);
+        // A path, a path composer or a paint's effects may have put off
+        // their build in an earlier update, while their shape was
+        // transparent. What the batch attached (a clip source's flag, a
+        // follow path's, a paint's color) may forbid putting it off; a file
+        // that had it at load never did. Each that owes its build takes
+        // path dirt and builds now.
+        for object in &objects {
+            if crate::mechanical_port::source::shapes::path::Path::owes_build_occurrence(object) {
+                crate::mechanical_port::source::component::ComponentOccurrenceHandle::Authored(
+                    object.clone(),
+                )
+                .add_dirt(ComponentDirt::PATH, false);
+            }
+            if let Some(composer) =
+                crate::mechanical_port::source::shapes::shape::Shape::composer_owing_build_occurrence(
+                    object,
+                )
+            {
+                composer.add_dirt(ComponentDirt::PATH, false);
+            }
+            let owes_effects = object
+                .with(|object| {
+                    object
+                        .as_shape_paint()
+                        .is_some_and(|paint| paint.owes_effects())
+                })
+                .unwrap_or(false);
+            if owes_effects {
+                crate::mechanical_port::source::component::ComponentOccurrenceHandle::Authored(
+                    object.clone(),
+                )
+                .add_dirt(ComponentDirt::PATH, false);
+            }
+        }
         // A clip builds its path from its source's shapes only when it has
         // path dirt, which a file's clip has at load. A clip with no shape
         // depends on nothing, so the sort leaves it out and it never updates:

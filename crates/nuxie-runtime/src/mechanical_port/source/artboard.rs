@@ -1991,7 +1991,8 @@ impl Artboard {
     /// sorted in full, never replayed from the source) and the component
     /// graph. A box that is collapsed passes it to its children, by load's
     /// own propagation. It ends by marking what the next advance redoes:
-    /// every clip's path, component updates, and the draw order with its CSS
+    /// every clip's path and its source shapes' composed paths, component
+    /// updates, and the draw order with its CSS
     /// paint order.
     ///
     /// Only an initialized instance can be rebuilt; anything else answers
@@ -2066,16 +2067,22 @@ impl Artboard {
         // A clip builds its path from its source's shapes only when it has
         // path dirt, which a file's clip has at load. A clip with no shape
         // depends on nothing, so the sort leaves it out and it never updates:
-        // its update, with no shape, clears any path it had.
+        // its update, with no shape, clears any path it had. Each source
+        // shape's composer takes path dirt too: a clip created on a shape
+        // that existed flags it for a world path, which its composer builds
+        // only on path dirt, as a file's composer does at load.
         for object in &objects {
-            let empty = object.with_downcast::<ClippingShape, _>(|clip| clip.shapes().is_empty());
-            match empty {
-                Some(true) => {
+            let shapes = object.with_downcast::<ClippingShape, _>(|clip| clip.shapes().to_vec());
+            match shapes {
+                Some(shapes) if shapes.is_empty() => {
                     object.with_downcast_mut::<ClippingShape, _>(|clip| {
                         clip.update(ComponentDirt::PATH);
                     });
                 }
-                Some(false) => {
+                Some(shapes) => {
+                    for shape in &shapes {
+                        crate::mechanical_port::source::shapes::shape::Shape::compose_paths_again_occurrence(shape);
+                    }
                     crate::mechanical_port::source::component::ComponentOccurrenceHandle::Authored(
                         object.clone(),
                     )

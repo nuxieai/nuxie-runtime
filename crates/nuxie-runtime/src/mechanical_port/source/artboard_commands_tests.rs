@@ -103,6 +103,9 @@ struct Snapshot {
     tree: Vec<String>,
     draw_list: Vec<String>,
     dependency_order: Vec<String>,
+    /// Each component's dependents in order, and each shape's path
+    /// composer's, by tree place.
+    dependents: Vec<String>,
     frames: Vec<String>,
     stream: String,
 }
@@ -157,6 +160,37 @@ impl Snapshot {
                 Clone::clone,
             )
         };
+        let entry = |entry: &ComponentOccurrenceHandle| match entry {
+            ComponentOccurrenceHandle::Authored(handle) => place(handle),
+            ComponentOccurrenceHandle::PathComposer(composer) => composer.upgrade().map_or_else(
+                || "dead composer".to_owned(),
+                |composer| {
+                    format!(
+                        "composer of {}",
+                        place(&PathComposer::shape(&composer.borrow()))
+                    )
+                },
+            ),
+            ComponentOccurrenceHandle::TextVariationHelper(_) => "helper".to_owned(),
+        };
+        let mut dependents = Vec::new();
+        for (handle, path) in &order {
+            handle.with(|object| {
+                if let Some(component) = object.as_component() {
+                    let list: Vec<String> = component.dependents().iter().map(entry).collect();
+                    dependents.push(format!("{path}: {}", list.join(",")));
+                }
+                if let Some(shape) = object.as_shape() {
+                    let list: Vec<String> = shape
+                        .path_builder()
+                        .with_component(|composer| {
+                            composer.dependents().iter().map(entry).collect()
+                        })
+                        .unwrap_or_default();
+                    dependents.push(format!("composer of {path}: {}", list.join(",")));
+                }
+            });
+        }
         let (draw_list, dependency_order) = root
             .with_downcast::<Artboard, _>(|artboard| {
                 let draw_list = artboard
@@ -218,6 +252,7 @@ impl Snapshot {
             tree,
             draw_list,
             dependency_order,
+            dependents,
             frames,
             stream,
         }
@@ -251,6 +286,7 @@ impl Snapshot {
                     &other.dependency_order,
                 )
             })
+            .or_else(|| lists("dependents", &self.dependents, &other.dependents))
             .or_else(|| lists("layout frames", &self.frames, &other.frames))
             .or_else(|| {
                 (self.stream != other.stream).then(|| {
@@ -1515,6 +1551,11 @@ mod fixtures {
     /// then a red box "clipped" holding a clipping shape whose source is
     /// box 6. Rectangles wider than 80 reach into the clipped box.
     pub(super) fn clipped_by(widths: &[f32]) -> Vec<u8> {
+        clip_source(widths, true)
+    }
+
+    /// `clipped_by`, with the clipped box (and its clip) only when `clipped`.
+    pub(super) fn clip_source(widths: &[f32], clipped: bool) -> Vec<u8> {
         use V::*;
         let mut b = header(300.0, 100.0);
         let mut next = 3;
@@ -1536,6 +1577,9 @@ mod fixtures {
                 ],
             );
             next += 2;
+        }
+        if !clipped {
+            return b;
         }
         let clipped = css_box(
             &mut b,
@@ -3461,6 +3505,55 @@ fn a_clip_forgets_the_last_shape_of_its_source() {
     assert_eq!(
         first_difference(&without.snapshots(), &live.snapshots()),
         None
+    );
+}
+
+/// A clip created by command whose source holds shapes that existed: the
+/// clip joins each shape's path composer's dependents (a helper, not a
+/// table object) where a file puts it, and the instance equals a file that
+/// had the clip, its graph edges included.
+#[test]
+fn a_clip_created_on_existing_shapes_equals_the_file() {
+    let file = Live::load(&fixtures::clipped_by(&[100.0, 140.0])).expect("clipped");
+    file.frame(0.0);
+    let live = Live::load(&fixtures::clip_source(&[100.0, 140.0], false)).expect("source");
+    live.frame(0.0);
+    let mut commands = box_commands(
+        500,
+        ObjectRef::Loaded(3),
+        Some(ObjectRef::Loaded(6)),
+        fixtures::RED,
+    );
+    commands.extend([
+        Command::Create {
+            id: 505,
+            kind: kind("ClippingShape"),
+            parent: ObjectRef::Id(500),
+            after: Some(ObjectRef::Id(503)),
+        },
+        Command::Set {
+            object: ObjectRef::Id(505),
+            property: key("ClippingShape", "sourceId"),
+            value: CommandValue::Id(ObjectRef::Loaded(6)),
+        },
+    ]);
+    live.apply(&commands).expect("created");
+    let composers = |live: &Live| {
+        live.snapshots()[0]
+            .dependents
+            .iter()
+            .filter(|line| line.starts_with("composer of"))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(first_difference(&file.snapshots(), &live.snapshots()), None);
+    // Both shapes' composers have dependents (the clip among them), so the
+    // comparison above read the place the clip took in each.
+    let in_file = composers(&file);
+    assert_eq!(in_file.len(), 2, "{in_file:?}");
+    assert!(
+        in_file.iter().all(|line| !line.ends_with(": ")),
+        "{in_file:?}"
     );
 }
 

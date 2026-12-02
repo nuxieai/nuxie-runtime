@@ -275,7 +275,8 @@ pub struct BatchApplied {
     /// The instance's tree revision after the batch. A batch that creates
     /// or drops anything moves it by one; a batch of sets leaves it.
     pub revision: u64,
-    /// Whether the derived lists were rebuilt (anything created or dropped).
+    /// Whether the derived lists were rebuilt: anything created, dropped or
+    /// set.
     pub rebuilt: bool,
     /// The removed objects themselves (each reads as gone), in the order of
     /// `dropped`, for the crate's own indexes of this instance's objects to
@@ -813,9 +814,13 @@ impl Artboard {
     /// instance. The batch is checked whole first; a refused batch changes
     /// nothing. Creates are applied before drops, and if attaching a created
     /// object fails, everything the batch created is removed again and the
-    /// error is returned. After creates and drops the derived lists are
-    /// rebuilt once; then `Set`s on objects that existed before the batch go
-    /// through the setters, with their change callbacks.
+    /// error is returned. After creates and drops, `Set`s on objects that
+    /// existed before the batch go through the setters, with their change
+    /// callbacks; then, if the batch created, dropped or set anything, the
+    /// derived lists are rebuilt once. A value is written before what is
+    /// derived from it, as when a file loads: a set that decides what a
+    /// derived list holds (a box's `clip` decides its clip proxy in the draw
+    /// list) is read by the rebuild.
     ///
     /// A batch that applies answers its receipt: the ids it created and
     /// every object it removed, with the tree revision it moved to. Indexes
@@ -843,13 +848,14 @@ impl Artboard {
         if !plan.drops.is_empty() {
             removed = Self::apply_drops(root, &plan);
         }
-        let rebuilt = !plan.creates.is_empty() || !plan.drops.is_empty();
+        for set in &plan.sets {
+            Self::set_existing(set);
+        }
+        let tree_changed = !plan.creates.is_empty() || !plan.drops.is_empty();
+        let rebuilt = tree_changed || !plan.sets.is_empty();
         if rebuilt {
             let status = Self::rebuild_derived_lists(root);
             debug_assert_eq!(status, StatusCode::Ok, "a checked instance rebuilds");
-        }
-        for set in &plan.sets {
-            Self::set_existing(set);
         }
         if !plan.creates.is_empty() {
             Self::add_created_focus_and_semantics(root, &plan);
@@ -863,7 +869,7 @@ impl Artboard {
                         ..CommandTree::default()
                     })
                 });
-                if rebuilt {
+                if tree_changed {
                     tree.revision += 1;
                 }
                 tree.revision

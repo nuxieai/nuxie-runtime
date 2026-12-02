@@ -122,6 +122,27 @@ impl DerefMut for DraggableConstraint {
 }
 
 impl DraggableConstraint {
+    /// Write the strength, then mark the parent dirty once this constraint
+    /// is no longer borrowed: the parent's dirt reaches the constraint.
+    pub(crate) fn set_strength_occurrence(owner: &CoreHandle, value: f32) -> bool {
+        use crate::mechanical_port::source::generated::constraints::constraint_base::ConstraintBase;
+        let Some(changed) = owner
+            .with_mut(|object| {
+                object
+                    .as_draggable_constraint_mut()
+                    .map(|constraint| constraint.base.base.base.set_strength_value(value))
+            })
+            .flatten()
+        else {
+            return false;
+        };
+        if changed {
+            super::constraint::Constraint::mark_constraint_dirty_occurrence(owner);
+            owner.notify_property_changed(ConstraintBase::STRENGTH_PROPERTY_KEY);
+        }
+        true
+    }
+
     pub fn copy(&mut self, object: &Self, callbacks: &mut impl DraggableConstraintBaseCallbacks) {
         self.base.copy(&object.base, callbacks);
     }

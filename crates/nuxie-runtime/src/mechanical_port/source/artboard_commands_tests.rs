@@ -3925,6 +3925,346 @@ fn a_follow_path_created_on_a_transparent_shape_equals_the_file() {
     assert_eq!(first_difference(&file.snapshots(), &live.snapshots()), None);
 }
 
+// ---- Every property a Set reaches ----
+
+/// The parents an object of a kind is tried under, each as the commands
+/// that make it in flex_row and the id it has; the kind's object is made
+/// under the first that takes it.
+fn trial_parents() -> Vec<(Vec<Command>, ObjectRef, Option<ObjectRef>)> {
+    let make = |id: u32, name: &str, parent: u32, after: Option<u32>| Command::Create {
+        id,
+        kind: kind(name),
+        parent: ObjectRef::Id(parent),
+        after: after.map(ObjectRef::Id),
+    };
+    let boxed = || box_commands(100, ObjectRef::Loaded(3), Some(ObjectRef::Loaded(6)), 0);
+    let with = |extra: Vec<Command>| {
+        let mut commands = boxed();
+        commands.extend(extra);
+        commands
+    };
+    vec![
+        (Vec::new(), ObjectRef::Loaded(3), Some(ObjectRef::Loaded(6))),
+        (boxed(), ObjectRef::Id(100), Some(ObjectRef::Id(103))),
+        (
+            with(vec![make(110, "Shape", 100, Some(103))]),
+            ObjectRef::Id(110),
+            None,
+        ),
+        (
+            with(vec![
+                make(110, "Shape", 100, Some(103)),
+                make(111, "Fill", 110, None),
+            ]),
+            ObjectRef::Id(111),
+            None,
+        ),
+        (
+            with(vec![
+                make(110, "Shape", 100, Some(103)),
+                make(111, "Fill", 110, None),
+                make(112, "LinearGradient", 111, None),
+            ]),
+            ObjectRef::Id(112),
+            None,
+        ),
+        (
+            with(vec![
+                make(110, "Shape", 100, Some(103)),
+                make(111, "PointsPath", 110, None),
+            ]),
+            ObjectRef::Id(111),
+            None,
+        ),
+        (
+            with(vec![
+                make(110, "Shape", 100, Some(103)),
+                make(111, "Stroke", 110, None),
+            ]),
+            ObjectRef::Id(111),
+            None,
+        ),
+        (
+            with(vec![
+                make(110, "Shape", 100, Some(103)),
+                make(111, "Stroke", 110, None),
+                make(112, "DashPath", 111, None),
+            ]),
+            ObjectRef::Id(112),
+            None,
+        ),
+        (
+            with(vec![make(120, "Text", 100, Some(103))]),
+            ObjectRef::Id(120),
+            None,
+        ),
+        (
+            with(vec![
+                make(120, "Text", 100, Some(103)),
+                make(122, "TextStylePaint", 120, None),
+            ]),
+            ObjectRef::Id(120),
+            Some(ObjectRef::Id(122)),
+        ),
+        (
+            with(vec![
+                make(120, "Text", 100, Some(103)),
+                make(121, "TextModifierGroup", 120, None),
+            ]),
+            ObjectRef::Id(121),
+            None,
+        ),
+        (
+            with(vec![
+                make(120, "Text", 100, Some(103)),
+                make(122, "TextStylePaint", 120, None),
+            ]),
+            ObjectRef::Id(122),
+            None,
+        ),
+        (
+            with(vec![
+                make(130, "LayoutComponent", 100, Some(103)),
+                make(131, "LayoutComponentStyle", 130, None),
+            ]),
+            ObjectRef::Id(131),
+            None,
+        ),
+    ]
+}
+
+/// The batches that make an object of `kind` with id 200, one per way
+/// tried: under each of `trial_parents`, as made, then as a layout box
+/// with its style, then with every object id it names set to each object
+/// the batch or the file has.
+fn ways_to_make(made: u16) -> Vec<Vec<Command>> {
+    let definition = nuxie_schema::definition_by_type_key(made).expect("a kind");
+    let id_keys: Vec<u16> = std::iter::once(definition.name)
+        .chain(definition.ancestors.iter().copied())
+        .filter_map(nuxie_schema::definition_by_name)
+        .flat_map(|definition| definition.properties)
+        .map(|property| property.key.int)
+        .filter(|key| {
+            *key != ComponentBase::PARENT_ID_PROPERTY_KEY
+                && artboard_commands::is_table_id(made, *key)
+        })
+        .collect();
+    let mut ways = Vec::new();
+    for (setup, parent, after) in trial_parents() {
+        let mut base = setup.clone();
+        base.push(Command::Create {
+            id: 200,
+            kind: made,
+            parent,
+            after,
+        });
+        ways.push(base.clone());
+        let mut boxed = base.clone();
+        boxed.extend([
+            Command::Create {
+                id: 201,
+                kind: kind("LayoutComponentStyle"),
+                parent: ObjectRef::Id(200),
+                after: None,
+            },
+            Command::Set {
+                object: ObjectRef::Id(200),
+                property: key("LayoutComponent", "styleId"),
+                value: CommandValue::Id(ObjectRef::Id(201)),
+            },
+        ]);
+        ways.push(boxed);
+        if id_keys.is_empty() {
+            continue;
+        }
+        let named = setup
+            .iter()
+            .filter_map(|command| match command {
+                Command::Create { id, .. } => Some(ObjectRef::Id(*id)),
+                _ => None,
+            })
+            .chain([
+                ObjectRef::Loaded(11),
+                ObjectRef::Loaded(14),
+                ObjectRef::Loaded(12),
+            ]);
+        for named in named {
+            let mut naming = base.clone();
+            naming.extend(id_keys.iter().map(|key| Command::Set {
+                object: ObjectRef::Id(200),
+                property: *key,
+                value: CommandValue::Id(named),
+            }));
+            ways.push(naming);
+        }
+    }
+    ways
+}
+
+/// A changed value for `property` of `object`, made from what it reads
+/// now, with what its getter should read once the value is written; None
+/// for a field a `Set` carries no value for.
+fn changed_value(
+    object: &CoreHandle,
+    kind: u16,
+    property: &nuxie_schema::Property,
+) -> Option<(CommandValue, String)> {
+    use crate::mechanical_port::source::core::field_types::core_int_type::CoreIntType;
+    use nuxie_schema::FieldKind;
+    let key = i32::from(property.key.int);
+    Some(match property.runtime_type {
+        FieldKind::Double => {
+            let now = CoreRegistry::get_double_handle(object, key).unwrap_or(0.0);
+            let next = if now.is_finite() { now + 1.0 } else { 1.0 };
+            (CommandValue::Number(next), format!("{next:?}"))
+        }
+        FieldKind::Uint if artboard_commands::is_table_id(kind, property.key.int) => {
+            (CommandValue::Id(ObjectRef::Loaded(11)), "11".to_owned())
+        }
+        FieldKind::Uint => {
+            let now = CoreRegistry::get_uint_handle(object, key).unwrap_or(0);
+            let next = if now == 0 { 1 } else { now - 1 };
+            (CommandValue::Unsigned(next), next.to_string())
+        }
+        FieldKind::Int => {
+            let now = CoreRegistry::get_int_handle(object, key).unwrap_or(0);
+            let next = if now == 0 { 1 } else { now - 1 };
+            (
+                CommandValue::Unsigned(CoreIntType::zigzag_encode(next)),
+                next.to_string(),
+            )
+        }
+        FieldKind::Bool => {
+            let next = !CoreRegistry::get_bool_handle(object, key).unwrap_or(false);
+            (CommandValue::Bool(next), next.to_string())
+        }
+        FieldKind::Color => {
+            let next =
+                CoreRegistry::get_color_handle(object, key).unwrap_or(0) as u32 ^ 0x00ff_ffff;
+            (CommandValue::Color(next), next.to_string())
+        }
+        FieldKind::String => {
+            let next = CoreRegistry::get_string_handle(object, key).unwrap_or_default() + "x";
+            (CommandValue::Text(next.clone()), next)
+        }
+        FieldKind::Bytes => (CommandValue::Bytes(vec![1]), "bytes".to_owned()),
+        FieldKind::Callback => return None,
+    })
+}
+
+/// What `object`'s getter for `property` reads, in `changed_value`'s terms.
+fn read_value(object: &CoreHandle, property: &nuxie_schema::Property) -> String {
+    use nuxie_schema::FieldKind;
+    let key = i32::from(property.key.int);
+    match property.runtime_type {
+        FieldKind::Double => format!(
+            "{:?}",
+            CoreRegistry::get_double_handle(object, key).unwrap_or(f32::NAN)
+        ),
+        FieldKind::Uint => CoreRegistry::get_uint_handle(object, key)
+            .map(|value| value.to_string())
+            .unwrap_or_default(),
+        FieldKind::Int => CoreRegistry::get_int_handle(object, key)
+            .map(|value| value.to_string())
+            .unwrap_or_default(),
+        FieldKind::Bool => CoreRegistry::get_bool_handle(object, key)
+            .map(|value| value.to_string())
+            .unwrap_or_default(),
+        FieldKind::Color => CoreRegistry::get_color_handle(object, key)
+            .map(|value| (value as u32).to_string())
+            .unwrap_or_default(),
+        FieldKind::String => CoreRegistry::get_string_handle(object, key).unwrap_or_default(),
+        FieldKind::Bytes | FieldKind::Callback => String::new(),
+    }
+}
+
+/// Every property the schema gives every kind a batch creates, set with a
+/// changed value on an object of that kind that existed before the batch:
+/// the batch is refused, or the object's getter reads the new value. No
+/// property is accepted and ignored.
+#[test]
+fn a_set_on_an_existing_object_is_refused_or_read_back() {
+    let mut kinds = 0;
+    let mut made = Vec::new();
+    let mut not_made = Vec::new();
+    let (mut refused, mut read_back) = (0, 0);
+    let mut ignored = Vec::new();
+    for definition in nuxie_schema::generated::DEFINITIONS {
+        let kind = definition.type_key.int;
+        let is_component =
+            crate::make_core(kind.into()).is_some_and(|object| object.as_component().is_some());
+        if definition.abstract_
+            || !is_component
+            || artboard_commands::refused_kind(kind).is_some()
+            || kind == ArtboardBase::TYPE_KEY
+        {
+            continue;
+        }
+        kinds += 1;
+        let ways = ways_to_make(kind);
+        // Each set goes to an instance of its own, made the same way, so
+        // no value one set writes reaches another.
+        let made_by = |commands: &[Command]| {
+            let live = Live::load(&fixtures::flex_row()).expect("flex row");
+            live.frame(0.0);
+            let applied = catch_unwind(AssertUnwindSafe(|| live.apply(commands)));
+            matches!(applied, Ok(Ok(_))).then(|| {
+                live.frame(0.0);
+                live
+            })
+        };
+        let Some(way) = ways.iter().find(|commands| made_by(commands).is_some()) else {
+            not_made.push(definition.name);
+            continue;
+        };
+        made.push(definition.name);
+        let mut seen = HashSet::new();
+        let properties = std::iter::once(definition.name)
+            .chain(definition.ancestors.iter().copied())
+            .filter_map(nuxie_schema::definition_by_name)
+            .flat_map(|definition| definition.properties)
+            .filter(|property| seen.insert(property.key.int));
+        for property in properties {
+            let live = made_by(way).expect("made as before");
+            let object = live.object(200);
+            let Some((value, wanted)) = changed_value(&object, kind, property) else {
+                continue;
+            };
+            let set = Command::Set {
+                object: ObjectRef::Id(200),
+                property: property.key.int,
+                value: value.clone(),
+            };
+            match catch_unwind(AssertUnwindSafe(|| live.apply(&[set]))) {
+                Ok(Err(_)) => refused += 1,
+                Ok(Ok(_)) => {
+                    let read = read_value(&object, property);
+                    if read == wanted {
+                        read_back += 1;
+                    } else {
+                        ignored.push(format!(
+                            "{}.{} = {value:?} reads {read}",
+                            definition.name, property.name
+                        ));
+                    }
+                }
+                Err(_) => ignored.push(format!(
+                    "{}.{} = {value:?} panicked",
+                    definition.name, property.name
+                )),
+            }
+        }
+    }
+    eprintln!(
+        "kinds {kinds}, made {}, not made {}: {not_made:?}; sets refused {refused}, \
+         read back {read_back}, accepted and ignored {}",
+        made.len(),
+        not_made.len(),
+        ignored.len()
+    );
+    assert!(ignored.is_empty(), "{ignored:#?}");
+}
+
 // ---- Focus nodes a batch adds ----
 
 /// Each of `nodes` named by the component its focus record sits under, in

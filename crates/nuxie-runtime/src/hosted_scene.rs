@@ -354,6 +354,35 @@ pub(crate) fn membership_changed_for(owner: &CoreHandle) {
 pub fn membership_revision(root: &CoreHandle) -> u64 {
     scene_for(root).map_or(0, |s| s.revision.get())
 }
+/// Our layer (UNIV-7604): a batch applied to `root`
+/// (`Artboard::apply_commands`) prunes this scene's index by its receipt.
+/// When the batch removed a host the index lists, the host leaves the index
+/// and the scene's membership moves, so the index, the live-move plan and
+/// the scene's loans and storage drop the host and what it showed on their
+/// next read. A batch that removed no listed host leaves them. No batch
+/// adds a host: nested artboards and lists are refused until stage 1d.
+pub(crate) fn batch_applied(root: &CoreHandle, receipt: &crate::source::artboard::BatchApplied) {
+    if receipt.removed.is_empty() {
+        return;
+    }
+    let Some(scene) = scene_for(root) else {
+        return;
+    };
+    let removed_host = scene
+        .index
+        .borrow()
+        .hosts
+        .iter()
+        .any(|host| receipt.removed.contains(host));
+    if removed_host {
+        scene
+            .index
+            .borrow_mut()
+            .hosts
+            .retain(|host| !receipt.removed.contains(host));
+        scene.revision.set(scene.revision.get().wrapping_add(1));
+    }
+}
 /// True exactly when applying data binds would change the `screens` list's
 /// rows: an insertion, removal or move written to the page model's list since
 /// the list last took it. It compares the bound list's items with the list's

@@ -153,6 +153,14 @@ pub enum BatchProblem {
     },
     /// Only a layout box other than the artboard can be dropped.
     DropNotLayoutBox(ObjectRef),
+    /// Nothing is dropped while a state machine instance is bound to this
+    /// instance. A bound instance keeps the objects it was built from: its
+    /// hit components, the targets its listeners act on and hold during a
+    /// gesture, and the resets of the transitions it runs; a later advance
+    /// or pointer event would read a dropped one (some of those reads expect
+    /// a live object). Rebuilding them after a batch comes in stage 2. A
+    /// create is applied: the new objects are not hit-tested until then.
+    DropWhileStateMachineBound,
     DropRoot,
     /// An object created in this batch cannot be dropped in it.
     DropNewObject(ObjectRef),
@@ -200,15 +208,27 @@ impl std::fmt::Display for BatchError {
 
 impl std::error::Error for BatchError {}
 
-/// What a batch did.
+/// What a batch did: its receipt. Only `apply_commands` makes one, from what
+/// the batch did. A refused batch, and a batch that fails midway, answer an
+/// error instead and move no revision.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BatchApplied {
-    /// Objects created.
-    pub created: usize,
-    /// Objects dropped, each element with everything under it.
-    pub dropped: usize,
+    /// The command ids of the objects created, in batch order.
+    pub created: Vec<u32>,
+    /// Every object the batch took out of the table, in table order: each
+    /// dropped element with everything under it. Each is named as a command
+    /// names it: by its loaded table index, or by the id it was created
+    /// with.
+    pub dropped: Vec<ObjectRef>,
+    /// The instance's tree revision after the batch. A batch that creates
+    /// or drops anything moves it by one; a batch of sets leaves it.
+    pub revision: u64,
     /// Whether the derived lists were rebuilt (anything created or dropped).
     pub rebuilt: bool,
+    /// The removed objects themselves (each reads as gone), in the order of
+    /// `dropped`, for the crate's own indexes of this instance's objects to
+    /// prune by.
+    pub(crate) removed: Vec<CoreHandle>,
 }
 
 /// What commands applied to one instance keep.
@@ -219,13 +239,11 @@ pub(super) struct CommandTree {
     /// Every id ever given, live or dropped.
     given: HashSet<u32>,
     /// The table's length when the first batch came. Slots below it belong
-    /// to the loaded file and are never given to a created object, even
-    /// when empty: loaded animations and scene records name objects by
-    /// table index.
+    /// to the loaded file. No slot is given twice: a created object takes a
+    /// slot past every slot the table has had.
     loaded_len: usize,
-    /// Slots at or past `loaded_len` that a drop emptied, given again from
-    /// the next batch on, last emptied first.
-    free_slots: Vec<usize>,
+    /// Moves by one with each batch that creates or drops anything.
+    revision: u64,
 }
 
 /// The value written to a stored id that names a slot a drop emptied: it
@@ -620,6 +638,10 @@ impl Artboard {
     /// error is returned. After creates and drops the derived lists are
     /// rebuilt once; then `Set`s on objects that existed before the batch go
     /// through the setters, with their change callbacks.
+    ///
+    /// A batch that applies answers its receipt: the ids it created and
+    /// every object it removed, with the tree revision it moved to. Indexes
+    /// of this instance's objects kept outside the artboard prune by it.
     pub fn apply_commands(
         root: &CoreHandle,
         commands: &[Command],
@@ -636,15 +658,14 @@ impl Artboard {
             });
         }
         let mut plan = Self::check_commands(root, commands)?;
-        let created = plan.creates.len();
-        let dropped = plan.dropped.len();
-        if created > 0 {
+        if !plan.creates.is_empty() {
             Self::apply_creates(root, &mut plan)?;
         }
+        let mut removed = Vec::new();
         if !plan.drops.is_empty() {
-            Self::apply_drops(root, &plan);
+            removed = Self::apply_drops(root, &plan);
         }
-        let rebuilt = created > 0 || !plan.drops.is_empty();
+        let rebuilt = !plan.creates.is_empty() || !plan.drops.is_empty();
         if rebuilt {
             let status = Self::rebuild_derived_lists(root);
             debug_assert_eq!(status, StatusCode::Ok, "a checked instance rebuilds");
@@ -652,14 +673,39 @@ impl Artboard {
         for set in &plan.sets {
             Self::set_existing(set);
         }
-        if created > 0 {
+        if !plan.creates.is_empty() {
             Self::add_created_focus_and_semantics(root, &plan);
         }
-        Ok(BatchApplied {
-            created,
-            dropped,
+        let revision = root
+            .with_downcast_mut::<Artboard, _>(|artboard| {
+                let objects_len = artboard.objects.len();
+                let tree = artboard.command_tree.get_or_insert_with(|| {
+                    Box::new(CommandTree {
+                        loaded_len: objects_len,
+                        ..CommandTree::default()
+                    })
+                });
+                if rebuilt {
+                    tree.revision += 1;
+                }
+                tree.revision
+            })
+            .expect("a live artboard");
+        let receipt = BatchApplied {
+            created: plan.creates.iter().map(|created| created.id).collect(),
+            dropped: removed.iter().map(|(name, _)| *name).collect(),
+            revision,
             rebuilt,
-        })
+            removed: removed.into_iter().map(|(_, object)| object).collect(),
+        };
+        crate::hosted_scene::batch_applied(root, &receipt);
+        Ok(receipt)
+    }
+
+    /// The tree revision of this instance: how many batches created or
+    /// dropped anything in it.
+    pub fn tree_revision(&self) -> u64 {
+        self.command_tree.as_ref().map_or(0, |tree| tree.revision)
     }
 
     /// The object a command id names, while it is live.
@@ -677,7 +723,7 @@ impl Artboard {
     // ---- Check ----
 
     fn check_commands(root: &CoreHandle, commands: &[Command]) -> Result<Plan, BatchError> {
-        let (objects, loaded_len, ids, given, mut free_slots) = root
+        let (objects, loaded_len, ids, given) = root
             .with_downcast::<Artboard, _>(|artboard| {
                 let tree = artboard.command_tree.as_deref();
                 (
@@ -685,7 +731,6 @@ impl Artboard {
                     tree.map_or(artboard.objects.len(), |tree| tree.loaded_len),
                     tree.map(|tree| tree.ids.clone()).unwrap_or_default(),
                     tree.map(|tree| tree.given.clone()).unwrap_or_default(),
-                    tree.map(|tree| tree.free_slots.clone()).unwrap_or_default(),
                 )
             })
             .expect("a live artboard");
@@ -751,6 +796,19 @@ impl Artboard {
             } else {
                 drops.push((position, *element, handle));
             }
+        }
+        if let Some((position, ..)) = drops.first()
+            && root
+                .artboard_dirty_handle()
+                .is_some_and(|row| row.has_bound_state_machine())
+        {
+            note(
+                BatchError {
+                    command: *position,
+                    problem: BatchProblem::DropWhileStateMachineBound,
+                },
+                &mut first_error,
+            );
         }
         let mut kept_drops = Vec::new();
         let mut kept_positions = Vec::new();
@@ -897,10 +955,11 @@ impl Artboard {
                         );
                         debug_assert!(written, "every component reads parentId");
                         Self::read_current_format_version(object.as_mut());
-                        let slot = free_slots.pop().unwrap_or_else(|| {
-                            next_slot += 1;
-                            next_slot - 1
-                        });
+                        // A new object takes a slot past every slot the table
+                        // has had: a slot a drop emptied is never given again,
+                        // so a slot held from before names nothing new.
+                        let slot = next_slot;
+                        next_slot += 1;
                         let index = creates.len();
                         if let Target::New(parent_index) = parent_target {
                             last_child.insert(parent_index, index);
@@ -1223,7 +1282,6 @@ impl Artboard {
                 })
             });
             for created in &plan.creates {
-                tree.free_slots.retain(|slot| *slot != created.slot);
                 tree.given.insert(created.id);
                 tree.ids.insert(
                     created.id,
@@ -1524,7 +1582,26 @@ impl Artboard {
 
     // ---- Drop ----
 
-    fn apply_drops(root: &CoreHandle, plan: &Plan) {
+    /// Answers every object the drops removed from the table, in table
+    /// order, each with the name a command gives it.
+    fn apply_drops(root: &CoreHandle, plan: &Plan) -> Vec<(ObjectRef, CoreHandle)> {
+        let (before, names) = root
+            .with_downcast::<Artboard, _>(|artboard| {
+                (
+                    artboard.objects.clone(),
+                    artboard
+                        .command_tree
+                        .as_deref()
+                        .map(|tree| {
+                            tree.ids
+                                .iter()
+                                .map(|(id, (_, slot))| (*slot, *id))
+                                .collect::<HashMap<usize, u32>>()
+                        })
+                        .unwrap_or_default(),
+                )
+            })
+            .expect("a live artboard");
         let tops: Vec<(CoreHandle, CoreHandle, Option<CoreHandle>)> = plan
             .drops
             .iter()
@@ -1533,35 +1610,39 @@ impl Artboard {
         Self::forget_focus_and_semantics(root, &plan.dropped);
         Self::forget_data_binds(root, &plan.dropped);
         let freed = Self::remove_objects(root, &plan.dropped, &tops);
-        root.with_downcast_mut::<Artboard, _>(|artboard| {
-            let objects_len = artboard.objects.len();
-            let tree = artboard.command_tree.get_or_insert_with(|| {
-                Box::new(CommandTree {
-                    loaded_len: objects_len,
-                    ..CommandTree::default()
-                })
-            });
-            tree.ids.retain(|_, (handle, _)| handle.is_alive());
-            let loaded_len = tree.loaded_len;
-            tree.free_slots
-                .extend(freed.iter().copied().filter(|slot| *slot >= loaded_len));
-        });
-        let reusable: HashSet<usize> = root
-            .with_downcast::<Artboard, _>(|artboard| {
-                artboard
-                    .command_tree
-                    .as_ref()
-                    .map(|tree| tree.free_slots.iter().copied().collect())
-                    .unwrap_or_default()
+        let loaded_len = root
+            .with_downcast_mut::<Artboard, _>(|artboard| {
+                let objects_len = artboard.objects.len();
+                let tree = artboard.command_tree.get_or_insert_with(|| {
+                    Box::new(CommandTree {
+                        loaded_len: objects_len,
+                        ..CommandTree::default()
+                    })
+                });
+                tree.ids.retain(|_, (handle, _)| handle.is_alive());
+                tree.loaded_len
             })
-            .unwrap_or_default();
+            .expect("a live artboard");
+        let named: Vec<(ObjectRef, CoreHandle)> = freed
+            .iter()
+            .filter_map(|slot| {
+                let object = before.get(*slot).cloned().flatten()?;
+                let name = if *slot < loaded_len {
+                    ObjectRef::Loaded(*slot as u32)
+                } else {
+                    ObjectRef::Id(*names.get(slot)?)
+                };
+                Some((name, object))
+            })
+            .collect();
         Self::clear_stale_ids(
             root,
             &freed
                 .into_iter()
-                .filter(|slot| reusable.contains(slot))
+                .filter(|slot| *slot >= loaded_len)
                 .collect(),
         );
+        named
     }
 
     /// Take `gone` out of the instance: each top element out of its
@@ -1634,9 +1715,9 @@ impl Artboard {
         freed
     }
 
-    /// Objects that remain may hold a stored id naming a slot a drop emptied
-    /// and a later batch gives again. Point those at no object instead, as
-    /// the empty slot did, so they never name the new one.
+    /// Objects that remain may hold a stored id naming a created object's
+    /// slot a drop emptied. Point those at no object, as the empty slot
+    /// does; the slot is never given again either.
     fn clear_stale_ids(root: &CoreHandle, freed: &HashSet<usize>) {
         if freed.is_empty() {
             return;
@@ -1993,5 +2074,10 @@ impl RuntimeArtboardInstanceHandle {
     /// The object a command id names, while it is live.
     pub fn command_object(&self, id: u32) -> Option<CoreHandle> {
         self.with_artboard(|artboard| artboard.command_object(id))
+    }
+
+    /// The tree revision of this instance; see `Artboard::tree_revision`.
+    pub fn tree_revision(&self) -> u64 {
+        self.with_artboard(|artboard| artboard.tree_revision())
     }
 }

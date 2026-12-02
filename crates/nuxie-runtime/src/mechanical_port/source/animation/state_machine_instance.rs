@@ -4360,17 +4360,25 @@ impl StateMachineInstance {
         machine: CoreHandle,
         artboard_instance: RuntimeArtboardInstanceWeakHandle,
     ) -> RuntimeStateMachineInstanceHandle {
+        let settling = Rc::new(LayerSettling {
+            row: artboard_instance
+                .upgrade()
+                .and_then(|artboard| artboard.core_handle().artboard_dirty_handle()),
+            ..LayerSettling::default()
+        });
+        // Our layer (UNIV-7604): the artboard instance knows a state machine
+        // instance is bound to it while this settling state lives, which is
+        // as long as the machine does.
+        if let Some(row) = &settling.row {
+            let anchor: Rc<dyn std::any::Any> = settling.clone();
+            row.bind_state_machine(Rc::downgrade(&anchor));
+        }
         let instance = Self {
             occurrence: RuntimeStateMachineInstanceWeakHandle::default(),
             machine,
             artboard_instance: artboard_instance.clone(),
             needs_advance: Rc::new(Cell::new(false)),
-            settling: Rc::new(LayerSettling {
-                row: artboard_instance
-                    .upgrade()
-                    .and_then(|artboard| artboard.core_handle().artboard_dirty_handle()),
-                ..LayerSettling::default()
-            }),
+            settling,
             input_instances: Vec::new(),
             layers: Vec::new(),
             advance_change_serial: 0,

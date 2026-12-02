@@ -4315,6 +4315,72 @@ fn read_value(object: &CoreHandle, property: &nuxie_schema::Property) -> String 
     }
 }
 
+/// An instance of flex_row with `commands` applied and a frame drawn, or
+/// why not: the batch's refusal, or what it panicked with.
+fn try_made(commands: &[Command]) -> Result<Live, String> {
+    let live = Live::load(&fixtures::flex_row()).expect("flex row");
+    live.frame(0.0);
+    match catch_unwind(AssertUnwindSafe(|| {
+        live.apply(commands).map(|_| live.frame(0.0))
+    })) {
+        Ok(Ok(_)) => Ok(live),
+        Ok(Err(error)) => Err(format!("{:?}", error.problem)),
+        Err(payload) => Err(format!("panicked: {}", panic_message(payload.as_ref()))),
+    }
+}
+
+/// An instance of flex_row with `commands` applied and a frame drawn, or
+/// None when the batch is refused or panics.
+fn made_by(commands: &[Command]) -> Option<Live> {
+    try_made(commands).ok()
+}
+
+/// Every component kind a batch may create, other than the artboard, with
+/// the first of `ways_to_make` that makes it (object 200), or, when no way
+/// does, each distinct reason a way failed.
+type KindWay = (
+    &'static nuxie_schema::Definition,
+    Result<Vec<Command>, Vec<String>>,
+);
+
+fn kinds_and_ways() -> Vec<KindWay> {
+    nuxie_schema::generated::DEFINITIONS
+        .iter()
+        .filter(|definition| {
+            let kind = definition.type_key.int;
+            let is_component =
+                crate::make_core(kind.into()).is_some_and(|object| object.as_component().is_some());
+            !definition.abstract_
+                && is_component
+                && artboard_commands::refused_kind(kind).is_none()
+                && kind != ArtboardBase::TYPE_KEY
+        })
+        .map(|definition| {
+            let mut reasons = Vec::new();
+            for way in ways_to_make(definition.type_key.int) {
+                match try_made(&way) {
+                    Ok(_) => return (definition, Ok(way)),
+                    Err(reason) if !reasons.contains(&reason) => reasons.push(reason),
+                    Err(_) => {}
+                }
+            }
+            (definition, Err(reasons))
+        })
+        .collect()
+}
+
+/// Every property of `definition` and its ancestors, each once.
+fn properties_of(
+    definition: &'static nuxie_schema::Definition,
+) -> impl Iterator<Item = &'static nuxie_schema::Property> {
+    let mut seen = HashSet::new();
+    std::iter::once(definition.name)
+        .chain(definition.ancestors.iter().copied())
+        .filter_map(nuxie_schema::definition_by_name)
+        .flat_map(|definition| definition.properties)
+        .filter(move |property| seen.insert(property.key.int))
+}
+
 /// Every property the schema gives every kind a batch creates, set with a
 /// changed value on an object of that kind that existed before the batch:
 /// the batch is refused, or the object's getter reads the new value. No
@@ -4326,43 +4392,22 @@ fn a_set_on_an_existing_object_is_refused_or_read_back() {
     let mut not_made = Vec::new();
     let (mut refused, mut read_back) = (0, 0);
     let mut ignored = Vec::new();
-    for definition in nuxie_schema::generated::DEFINITIONS {
+    for (definition, way) in kinds_and_ways() {
         let kind = definition.type_key.int;
-        let is_component =
-            crate::make_core(kind.into()).is_some_and(|object| object.as_component().is_some());
-        if definition.abstract_
-            || !is_component
-            || artboard_commands::refused_kind(kind).is_some()
-            || kind == ArtboardBase::TYPE_KEY
-        {
-            continue;
-        }
         kinds += 1;
-        let ways = ways_to_make(kind);
         // Each set goes to an instance of its own, made the same way, so
         // no value one set writes reaches another.
-        let made_by = |commands: &[Command]| {
-            let live = Live::load(&fixtures::flex_row()).expect("flex row");
-            live.frame(0.0);
-            let applied = catch_unwind(AssertUnwindSafe(|| live.apply(commands)));
-            matches!(applied, Ok(Ok(_))).then(|| {
-                live.frame(0.0);
-                live
-            })
-        };
-        let Some(way) = ways.iter().find(|commands| made_by(commands).is_some()) else {
-            not_made.push(definition.name);
-            continue;
+        let way = match way {
+            Ok(way) => way,
+            Err(reasons) => {
+                eprintln!("not made: {} {reasons:?}", definition.name);
+                not_made.push(definition.name);
+                continue;
+            }
         };
         made.push(definition.name);
-        let mut seen = HashSet::new();
-        let properties = std::iter::once(definition.name)
-            .chain(definition.ancestors.iter().copied())
-            .filter_map(nuxie_schema::definition_by_name)
-            .flat_map(|definition| definition.properties)
-            .filter(|property| seen.insert(property.key.int));
-        for property in properties {
-            let live = made_by(way).expect("made as before");
+        for property in properties_of(definition) {
+            let live = made_by(&way).expect("made as before");
             let object = live.object(200);
             let Some((value, wanted)) = changed_value(&object, kind, property) else {
                 continue;
@@ -4400,6 +4445,212 @@ fn a_set_on_an_existing_object_is_refused_or_read_back() {
         ignored.len()
     );
     assert!(ignored.is_empty(), "{ignored:#?}");
+}
+
+/// Values a host might send for `property` of `kind` that are outside
+/// what it accepts or at its edges: for a number, not a number, the
+/// infinities and negatives; for an unsigned or signed int, the largest
+/// and smallest, and every small value, which passes one past the last
+/// value of any enum or list of up to a dozen; for a table id, each object
+/// of the table (`loaded` slots) and the object itself, of any kind; for
+/// bytes, none and bytes no reader expects. Colors, bools and strings have
+/// no value outside what they accept.
+fn edge_values(kind: u16, property: &nuxie_schema::Property, loaded: u32) -> Vec<CommandValue> {
+    use crate::mechanical_port::source::core::field_types::core_int_type::CoreIntType;
+    use nuxie_schema::FieldKind;
+    match property.runtime_type {
+        FieldKind::Double => [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0]
+            .map(CommandValue::Number)
+            .to_vec(),
+        FieldKind::Uint if artboard_commands::is_table_id(kind, property.key.int) => (0..loaded)
+            .map(ObjectRef::Loaded)
+            .chain([ObjectRef::Id(200)])
+            .map(CommandValue::Id)
+            .collect(),
+        FieldKind::Uint => [u32::MAX]
+            .into_iter()
+            .chain(0..=12)
+            .map(CommandValue::Unsigned)
+            .collect(),
+        FieldKind::Int => [i32::MIN, i32::MAX, -1, -2]
+            .into_iter()
+            .chain(0..=12)
+            .map(|value| CommandValue::Unsigned(CoreIntType::zigzag_encode(value)))
+            .collect(),
+        FieldKind::Bytes => vec![
+            CommandValue::Bytes(Vec::new()),
+            CommandValue::Bytes(vec![0xff; 9]),
+        ],
+        FieldKind::Bool | FieldKind::Color | FieldKind::String | FieldKind::Callback => Vec::new(),
+    }
+}
+
+/// What the check answers for values the engine would panic on, or build
+/// without bound: an enum value past the last, a count past the most, a
+/// number that is not finite, and an id naming the object it is set on.
+#[test]
+fn a_value_the_engine_cannot_take_is_refused() {
+    let live = Live::load(&fixtures::flex_row()).expect("flex row");
+    live.frame(0.0);
+    // Each after the one made before it, under the shape.
+    let make = |id: u32, name: &str| Command::Create {
+        id,
+        kind: kind(name),
+        parent: ObjectRef::Id(110),
+        after: (id > 111).then_some(ObjectRef::Id(id - 1)),
+    };
+    let set = |id: u32, property: u16, value: CommandValue| Command::Set {
+        object: ObjectRef::Id(id),
+        property,
+        value,
+    };
+    let mut base = box_commands(100, ObjectRef::Loaded(3), Some(ObjectRef::Loaded(6)), 0);
+    base.extend([
+        Command::Create {
+            id: 110,
+            kind: kind("Shape"),
+            parent: ObjectRef::Id(100),
+            after: Some(ObjectRef::Id(103)),
+        },
+        make(111, "Stroke"),
+        make(112, "DistanceConstraint"),
+        make(113, "Polygon"),
+    ]);
+    let refused = |extra: Command| {
+        let mut batch = base.clone();
+        batch.push(extra);
+        live.apply(&batch).expect_err("refused").problem
+    };
+    let cap = key("Stroke", "cap");
+    assert_eq!(
+        refused(set(111, cap, CommandValue::Unsigned(3))),
+        BatchProblem::ValueOutOfRange { property: cap }
+    );
+    let blend = key("Shape", "blendModeValue");
+    assert_eq!(
+        refused(set(110, blend, CommandValue::Unsigned(13))),
+        BatchProblem::ValueOutOfRange { property: blend }
+    );
+    let points = key("Polygon", "points");
+    assert_eq!(
+        refused(set(
+            113,
+            points,
+            CommandValue::Unsigned(artboard_commands::MAX_POLYGON_POINTS + 1)
+        )),
+        BatchProblem::ValueOutOfRange { property: points }
+    );
+    let width = key("Polygon", "width");
+    assert_eq!(
+        refused(set(113, width, CommandValue::Number(f32::NAN))),
+        BatchProblem::NotFinite { property: width }
+    );
+    let target = key("DistanceConstraint", "targetId");
+    assert_eq!(
+        refused(set(112, target, CommandValue::Id(ObjectRef::Id(112)))),
+        BatchProblem::NamesItself { property: target }
+    );
+    // The most points, a blend mode the reader takes and a target that is
+    // another object are applied.
+    let mut batch = base.clone();
+    batch.extend([
+        set(
+            113,
+            points,
+            CommandValue::Unsigned(artboard_commands::MAX_POLYGON_POINTS),
+        ),
+        set(110, blend, CommandValue::Unsigned(24)),
+        set(112, target, CommandValue::Id(ObjectRef::Id(100))),
+    ]);
+    live.apply(&batch).expect("applied");
+    live.frame(0.0);
+}
+
+/// What a panic's payload says.
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|message| (*message).to_owned())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_default()
+}
+
+/// Every property of every kind the mechanical test makes, set to each of
+/// `edge_values` on an object the same batch creates and on one that
+/// existed before it, then advanced and drawn once: the batch is refused,
+/// or nothing panics. A batch is host input; whatever a file with the same
+/// value would do, a `Set` never panics the engine.
+#[test]
+fn an_out_of_range_set_is_refused_or_nothing_panics() {
+    let loaded = u32::try_from(
+        Live::load(&fixtures::flex_row())
+            .expect("flex row")
+            .table()
+            .len(),
+    )
+    .expect("a small table");
+    let (mut refused, mut applied) = (0, 0);
+    let mut panicked = Vec::new();
+    for (definition, way) in kinds_and_ways() {
+        let kind = definition.type_key.int;
+        let Ok(way) = way else { continue };
+        for property in properties_of(definition) {
+            if property.key.int == ComponentBase::PARENT_ID_PROPERTY_KEY {
+                continue;
+            }
+            // A refused batch changes nothing, so the instance it was
+            // given takes the next trial made the same way.
+            let mut spare: [Option<Live>; 2] = [None, None];
+            for value in edge_values(kind, property, loaded) {
+                let set = Command::Set {
+                    object: ObjectRef::Id(200),
+                    property: property.key.int,
+                    value: value.clone(),
+                };
+                let mut created = way.clone();
+                created.push(set.clone());
+                let trials = [
+                    ("created", None, created),
+                    ("existing", Some(&way), vec![set]),
+                ];
+                for (index, (on, first, batch)) in trials.into_iter().enumerate() {
+                    let live = spare[index].take().unwrap_or_else(|| match first {
+                        Some(way) => made_by(way).expect("made as before"),
+                        None => {
+                            let live = Live::load(&fixtures::flex_row()).expect("flex row");
+                            live.frame(0.0);
+                            live
+                        }
+                    });
+                    let outcome = catch_unwind(AssertUnwindSafe(|| match live.apply(&batch) {
+                        Err(_) => false,
+                        Ok(_) => {
+                            live.frame(0.016);
+                            true
+                        }
+                    }));
+                    match outcome {
+                        Ok(false) => {
+                            refused += 1;
+                            spare[index] = Some(live);
+                        }
+                        Ok(true) => applied += 1,
+                        Err(payload) => panicked.push(format!(
+                            "{}.{} = {value:?} ({on}): {}",
+                            definition.name,
+                            property.name,
+                            panic_message(payload.as_ref())
+                        )),
+                    }
+                }
+            }
+        }
+    }
+    eprintln!(
+        "out of range: refused {refused}, applied and drawn {applied}, panicked {}",
+        panicked.len()
+    );
+    assert!(panicked.is_empty(), "{panicked:#?}");
 }
 
 // ---- Focus nodes a batch adds ----

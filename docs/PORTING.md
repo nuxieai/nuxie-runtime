@@ -2175,10 +2175,37 @@ registers on its n-slicer; a scroll constraint's `virtualize` and
 such a `Set` is refused as `ResolvedOnlyAtAttach`, as an id resolved at
 attach is (below).
 
+A batch is host input, so a `Set` never panics the engine, whatever a file
+with the same value would do. On any object the check refuses:
+
+- a whole number its reader does not take (`ValueOutOfRange`, from
+  `ACCEPTED_VALUES`): a blend mode, a stroke's cap and join, a clip's fill
+  rule, a draw target's placement, a leaf's fit, an image sampler's wrap and
+  filter, and the layout style's animation style, interpolation, alignment,
+  position type and scale types, each of which a reader turns into an enum
+  and panics on any other value; and a polygon's or a star's points past
+  `MAX_POLYGON_POINTS` (4096), since its path makes a vertex per point
+  without bound;
+- a number that is not finite (`NotFinite`). No property's default is, and
+  what one would do in layout, paths and hit testing over later frames is
+  not worked out;
+- a table id that names the object it is set on (`NamesItself`): an object
+  that resolves its own id when attached reads itself while it is being
+  written (a constraint's `targetId`, a joystick's `handleSourceId`).
+
 Every property the schema gives every kind a batch creates is checked by
 `a_set_on_an_existing_object_is_refused_or_read_back`: set with a changed
 value on an object that existed before the batch, it is refused or its
-getter reads the new value. None is taken and ignored.
+getter reads the new value. None is taken and ignored. And by
+`an_out_of_range_set_is_refused_or_nothing_panics`: set to values outside or
+at the edge of what it takes (not a number, the infinities, a negative; the
+largest whole number and every one from 0 to 12, which passes one past the
+last value of any enum of up to a dozen; each object of the table and the
+object itself for a table id; empty and stray bytes), on an object the batch
+creates and on one that existed, then advanced and drawn once, the batch is
+refused or nothing panics. Kinds a batch may not create (an image, a paint
+image, a nested artboard leaf) are not made by these tests; their entries in
+`ACCEPTED_VALUES` come from reading their readers.
 
 A created object is attached by the steps of `initialize_handle`, on the new
 objects only and in batch order: `validate`, every `on_added_dirty`, the

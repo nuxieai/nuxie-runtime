@@ -138,7 +138,15 @@ impl Weight {
             let bone_index = Self::encoded_weight_value(index_in_packed_values, indices);
             // Source reads one contiguous affine transform. Check its complete
             // extent once, after the zero-weight gate.
-            let transform = &transforms[bone_index];
+            //
+            // Our layer (UNIV-7604): an index past the skin's bones names no
+            // bone. Upstream reads past the end of its transforms there
+            // (src/bones/weight.cpp:46 at the pin), which is undefined; here
+            // such a lane adds nothing, as a zero weight does. A file and a
+            // batch reach this alike.
+            let Some(transform) = transforms.get(bone_index) else {
+                continue;
+            };
             for (sum, &value) in sum.iter_mut().zip(transform) {
                 *sum = value.mul_add(normalized_weight, *sum);
             }
@@ -175,20 +183,22 @@ mod tests {
         );
     }
 
+    /// A nonzero weight reads only a complete transform, the last bone's
+    /// included: a trailing partial transform is no bone, so the lane adds
+    /// nothing (it panicked before UNIV-7604; a file reaches it too).
     #[test]
-    fn nonzero_weight_requires_a_complete_transform_including_the_last_bone() {
+    fn nonzero_weight_reads_only_a_complete_transform_including_the_last_bone() {
         for length in 0..6 {
-            assert!(
-                std::panic::catch_unwind(|| {
-                    Weight::deform(
-                        Vec2D::new(2.0, 3.0),
-                        0,
-                        255,
-                        &Mat2D::default(),
-                        &vec![0.0; length],
-                    )
-                })
-                .is_err()
+            assert_eq!(
+                Weight::deform(
+                    Vec2D::new(2.0, 3.0),
+                    0,
+                    255,
+                    &Mat2D::default(),
+                    &vec![1.0; length],
+                ),
+                Vec2D::new(0.0, 0.0),
+                "{length} values are no transform"
             );
         }
         let mut transforms = vec![0.0; 256 * 6];
@@ -203,6 +213,28 @@ mod tests {
             ),
             Vec2D::new(12.0, 23.0),
         );
+    }
+
+    /// A lane whose index is past the skin's bones adds nothing, as a zero
+    /// weight does; the other lanes deform as before.
+    #[test]
+    fn a_lane_past_the_skins_bones_adds_nothing() {
+        // Two transforms: the skin's own (identity) and one bone.
+        let transforms = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 10.0, 20.0];
+        let point = Vec2D::new(2.0, 3.0);
+        // Lane 0 names bone 1 at full weight; lane 1 names bone 9, which the
+        // skin does not have.
+        let indices = 1 | (9 << 8);
+        let alone = Weight::deform(point, 1, 255, &Mat2D::default(), &transforms);
+        let with_missing = Weight::deform(
+            point,
+            indices,
+            255 | (255 << 8),
+            &Mat2D::default(),
+            &transforms,
+        );
+        assert_eq!(alone, Vec2D::new(12.0, 23.0));
+        assert_eq!(with_missing, alone);
     }
 
     #[test]

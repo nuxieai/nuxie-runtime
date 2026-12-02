@@ -1764,16 +1764,19 @@ impl Artboard {
             .iter()
             .filter_map(|created| created.handle.clone())
             .collect();
-        let (focus, deferred, semantics, boundary) = root
+        let (focus, deferred, semantics, semantic_parent) = root
             .with_downcast::<Artboard, _>(|artboard| {
                 (
                     artboard.focus_manager(),
                     artboard.focus_tree_deferred,
                     artboard.active_semantic_manager.clone(),
-                    artboard.semantic_boundary_node.clone(),
+                    artboard.semantic_tree_parent.clone(),
                 )
             })
             .expect("a live artboard");
+        // A record with no semantic parent of its own goes where the build
+        // put the loaded ones: under the boundary of a hosted artboard, or
+        // under the node the build was given.
         if let Some(manager) = semantics {
             for object in created
                 .iter()
@@ -1781,7 +1784,7 @@ impl Artboard {
             {
                 object.with_mut(|object| {
                     if let Some(data) = object.as_semantic_data_mut() {
-                        data.register_with_manager(manager.clone(), boundary.clone());
+                        data.register_with_manager(manager.clone(), semantic_parent.clone());
                     }
                 });
             }

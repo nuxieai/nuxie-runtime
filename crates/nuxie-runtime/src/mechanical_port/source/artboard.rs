@@ -619,6 +619,11 @@ pub struct Artboard {
     /// this artboard's top nodes under, kept in every build so nodes made by
     /// command join the same place.
     focus_tree_parent: Option<FocusNodeRef>,
+    /// Our layer (UNIV-7604): the node the last semantic tree build put this
+    /// artboard's records under when they have no semantic parent of their
+    /// own (the boundary for a hosted artboard, else the parent the build
+    /// was given), kept so records made by command join the same place.
+    semantic_tree_parent: Option<SemanticNodeRef>,
     #[cfg(feature = "tools")]
     external_parent_focus_node: Option<FocusNodeRef>,
     #[cfg(feature = "tools")]
@@ -730,6 +735,7 @@ impl Default for Artboard {
             active_semantic_manager: None,
             semantic_boundary_node: None,
             focus_tree_parent: None,
+            semantic_tree_parent: None,
             #[cfg(feature = "tools")]
             external_parent_focus_node: None,
             #[cfg(feature = "tools")]
@@ -1477,6 +1483,7 @@ impl Artboard {
             active_semantic_manager: _,
             semantic_boundary_node: _,
             focus_tree_parent: _,
+            semantic_tree_parent: _,
             #[cfg(feature = "tools")]
                 external_parent_focus_node: _,
             frame_origin: _,
@@ -7498,6 +7505,9 @@ impl Artboard {
             root.with_downcast_mut::<Artboard, _>(Artboard::mark_semantic_boundary_transform_dirty);
             effective_parent = Some(boundary);
         }
+        root.with_downcast_mut::<Artboard, _>(|artboard| {
+            artboard.semantic_tree_parent = effective_parent.clone();
+        });
 
         let objects = root
             .with_downcast::<Artboard, _>(|artboard| artboard.objects.clone())
@@ -7665,6 +7675,7 @@ impl Artboard {
         }
         root.with_downcast_mut::<Artboard, _>(|artboard| {
             artboard.semantic_boundary_node = None;
+            artboard.semantic_tree_parent = None;
             artboard.active_semantic_manager = None;
         });
     }

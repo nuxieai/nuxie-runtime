@@ -2210,6 +2210,23 @@ with the same value would do. On any object the check refuses:
   that resolves its own id when attached reads itself while it is being
   written (a constraint's `targetId`, a joystick's `handleSourceId`).
 
+Where a loaded file with the same value would also panic or hang, the reader
+is fixed instead, for file and batch alike, and the batch is not refused:
+
+- a weight lane whose index names no bone the skin has adds nothing to its
+  vertex, as a zero weight does (`Weight::deform`). Upstream reads past the
+  end of its bone transforms there (src/bones/weight.cpp:46 at the pin);
+- dashes whose lengths make no headway over a whole pass (lengths that sum to
+  zero or less, such as 1 and -1) end the dashing (`PathDasher::apply_dash`);
+  any pass that moves on goes on as upstream, whose loop
+  (src/shapes/paint/dash_path.cpp:56-96 at the pin) never ends on them;
+- a synchronized trim whose end is so far past its path that taking a
+  path's length off it no longer changes it ends there (`TrimPath`, as
+  src/shapes/paint/trim_path.cpp:159 at the pin would loop).
+
+Lengths that make headway but very little (dashes a ten-millionth long, a trim
+ending ten million paths past the end) still end, after that many steps.
+
 Every property the schema gives every kind a batch creates is checked by
 `a_set_on_an_existing_object_is_refused_or_read_back`: set with a changed
 value on an object that existed before the batch, it is refused or its
@@ -2224,12 +2241,30 @@ refused or nothing panics. Kinds a batch may not create (an image, a paint
 image, a nested artboard leaf) are not made by these tests; their entries in
 `ACCEPTED_VALUES` come from reading their readers.
 
-Not covered: 21 of the 100 kinds these tests try are not made by any of their
+And by `a_value_set_later_equals_the_value_created_with`, the set-equivalence
+oracle: for every property of every kind these tests make, and of every
+object of a scene in which bones, an IK chain, a skin, a tendon and straight
+and cubic weights show in the drawn frame, with a value other than the
+default that a batch takes when it creates the object, an instance whose
+object was created with the value is compared with one whose object was
+created with the default, drawn, and then given the value by a later batch:
+tree, draw list, dependency order, dependents, frames and the recorded frame,
+at time zero and 0.1 s later. The later `Set` is refused, or the two are
+equal. It also checks that it reaches each property upstream fixes once a
+file has loaded (an IK constraint's `parentBoneCount`, the skin's and the
+tendon's bind matrices, a tendon's `boneId`, a constraint's `targetId`, a
+draw target's `drawableId`, a style's `interpolatorId`, a box's `styleId` and
+`clip`, a clip's and a mask's `sourceId`) and that each comes to equal or
+refused. It sees only what the drawn frame and the derived lists show, so a
+value whose effect its scenes do not draw passes unseen.
+
+Not covered: 14 of the 100 kinds these tests try are not made by any of their
 ways (under a box, a shape, a fill, a gradient, a points path, a stroke, a
-dash, a text, a text style paint, a modifier group or a box style, with their
-ids set to objects the file or the batch has). The test prints each one's
-refusals. Their properties are covered only by `ACCEPTED_VALUES` where read
-and by the rules above.
+dash, a text, a text style paint, a modifier group, a box style, bones, a
+skin and a feather, with their ids set to objects the file or the batch has,
+and with every whole number set to 1). The test prints each one's refusals.
+Their properties are covered only by `ACCEPTED_VALUES` where read and by the
+rules above.
 
 - Not reachable by a batch at all, since their parent chain needs a kind a
   batch may not create and a non-box object only goes under an object made in
@@ -2237,19 +2272,13 @@ and by the rules above.
   nested artboard), `MeshVertex` and `ContourMeshVertex` (under a mesh),
   `NSlicerTileMode`, `AxisX` and `AxisY` (under an n-slicer).
 - Reachable, with a parent or a value the ways do not build:
-  - `Bone` (under a bone or a root bone) and `IKConstraint` (under a bone);
-  - `Tendon` (under a skin, naming a bone), `Weight` and `CubicWeight` (under
-    a path vertex, a cubic one for `CubicWeight`);
-  - `TrimPath`: its `modeValue` must be set, since the default 0 is no mode
-    (`InvalidObject`);
   - `ScrollBarConstraint`: its `scrollConstraintId` must name a scroll
     constraint;
   - `TextInput`: needs a text style among its children when attached
     (`MissingObject`); `TextInputCursor`, `TextInputText`,
     `TextInputSelection` and `TextInputSelectedText` go under a text input;
   - `TargetEffect`: its `targetId` must name a group effect made in the same
-    batch (`RegistersOnExisting`);
-  - `BoxShadow`: under a feather.
+    batch (`RegistersOnExisting`).
 
 A created object is attached by the steps of `initialize_handle`, on the new
 objects only and in batch order: `validate`, every `on_added_dirty`, the

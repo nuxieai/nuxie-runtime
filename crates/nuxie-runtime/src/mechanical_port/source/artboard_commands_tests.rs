@@ -4248,7 +4248,34 @@ fn trial_parents() -> Vec<(Vec<Command>, ObjectRef, Option<ObjectRef>)> {
         commands.extend(extra);
         commands
     };
-    vec![
+    // A root bone (140) holding a bone (141).
+    let bones = || {
+        with(vec![
+            make(140, "RootBone", 100, Some(103)),
+            make(141, "Bone", 140, None),
+        ])
+    };
+    // The bones, then a shape (110) whose points path (111) holds a
+    // straight vertex (112), a cubic vertex (115) and a skin (113) with one
+    // tendon (114) on bone 141.
+    let skinned = || {
+        let mut commands = bones();
+        commands.extend([
+            make(110, "Shape", 100, Some(140)),
+            make(111, "PointsPath", 110, None),
+            make(112, "StraightVertex", 111, None),
+            make(115, "CubicDetachedVertex", 111, Some(112)),
+            make(113, "Skin", 111, Some(115)),
+            make(114, "Tendon", 113, None),
+            Command::Set {
+                object: ObjectRef::Id(114),
+                property: key("Tendon", "boneId"),
+                value: CommandValue::Id(ObjectRef::Id(141)),
+            },
+        ]);
+        commands
+    };
+    let mut parents = vec![
         (Vec::new(), ObjectRef::Loaded(3), Some(ObjectRef::Loaded(6))),
         (boxed(), ObjectRef::Id(100), Some(ObjectRef::Id(103))),
         (
@@ -4335,13 +4362,33 @@ fn trial_parents() -> Vec<(Vec<Command>, ObjectRef, Option<ObjectRef>)> {
             ObjectRef::Id(131),
             None,
         ),
-    ]
+    ];
+    // Tried after the parents above, so each kind they make is made as
+    // before.
+    parents.extend([
+        (bones(), ObjectRef::Id(141), None),
+        (bones(), ObjectRef::Id(140), Some(ObjectRef::Id(141))),
+        (skinned(), ObjectRef::Id(113), Some(ObjectRef::Id(114))),
+        (skinned(), ObjectRef::Id(112), None),
+        (skinned(), ObjectRef::Id(115), None),
+        (
+            with(vec![
+                make(110, "Shape", 100, Some(103)),
+                make(111, "Fill", 110, None),
+                make(112, "Feather", 111, None),
+            ]),
+            ObjectRef::Id(112),
+            None,
+        ),
+    ]);
+    parents
 }
 
 /// The batches that make an object of `kind` with id 200, one per way
 /// tried: under each of `trial_parents`, as made, then as a layout box
 /// with its style, then with every object id it names set to each object
-/// the batch or the file has.
+/// the batch or the file has; last, under each, with every plain whole
+/// number it reads set to 1.
 fn ways_to_make(made: u16) -> Vec<Vec<Command>> {
     let definition = nuxie_schema::definition_by_type_key(made).expect("a kind");
     let id_keys: Vec<u16> = std::iter::once(definition.name)
@@ -4355,6 +4402,9 @@ fn ways_to_make(made: u16) -> Vec<Vec<Command>> {
         })
         .collect();
     let mut ways = Vec::new();
+    // Tried after every other way, so each kind those make is made as
+    // before.
+    let mut later = Vec::new();
     for (setup, parent, after) in trial_parents() {
         let mut base = setup.clone();
         base.push(Command::Create {
@@ -4379,6 +4429,26 @@ fn ways_to_make(made: u16) -> Vec<Vec<Command>> {
             },
         ]);
         ways.push(boxed);
+        // With every plain whole number the kind reads set to 1: a kind
+        // whose default 0 is no value (a trim path's mode) is made so.
+        let ones: Vec<Command> = properties_of(definition)
+            .filter(|property| {
+                property.runtime_type == nuxie_schema::FieldKind::Uint
+                    && property.deserializes
+                    && property.key.int != ComponentBase::PARENT_ID_PROPERTY_KEY
+                    && !artboard_commands::is_table_id(made, property.key.int)
+            })
+            .map(|property| Command::Set {
+                object: ObjectRef::Id(200),
+                property: property.key.int,
+                value: CommandValue::Unsigned(1),
+            })
+            .collect();
+        if !ones.is_empty() {
+            let mut with_ones = base.clone();
+            with_ones.extend(ones);
+            later.push(with_ones);
+        }
         if id_keys.is_empty() {
             continue;
         }
@@ -4403,6 +4473,7 @@ fn ways_to_make(made: u16) -> Vec<Vec<Command>> {
             ways.push(naming);
         }
     }
+    ways.extend(later);
     ways
 }
 
@@ -4615,6 +4686,98 @@ fn a_set_on_an_existing_object_is_refused_or_read_back() {
     assert!(ignored.is_empty(), "{ignored:#?}");
 }
 
+/// Values to try for `property` of `object`, each other than what it reads
+/// now: `changed_value`'s first, then for a plain whole number 1, 2 and 3.
+/// The first a batch takes when creating the object is the one compared.
+fn equivalence_values(
+    object: &CoreHandle,
+    kind: u16,
+    property: &nuxie_schema::Property,
+) -> Vec<CommandValue> {
+    let Some((first, _)) = changed_value(object, kind, property) else {
+        return Vec::new();
+    };
+    let mut values = vec![first];
+    let plain_uint = property.runtime_type == nuxie_schema::FieldKind::Uint
+        && !artboard_commands::is_table_id(kind, property.key.int);
+    if plain_uint {
+        let now = CoreRegistry::get_uint_handle(object, i32::from(property.key.int)).unwrap_or(0);
+        values.extend(
+            [1, 2, 3]
+                .into_iter()
+                .filter(|value| *value != now)
+                .map(CommandValue::Unsigned),
+        );
+    }
+    values
+}
+
+/// What the set-equivalence oracle found for one property of one object.
+enum Equivalence {
+    /// Set later, it equals the object created with the value.
+    Equal,
+    /// A `Set` of the value on the object once it exists is refused.
+    Refused,
+    /// No value tried was taken when the object was created.
+    NotTakenAtCreate,
+    /// Set later, it differs from the object created with the value, or
+    /// the `Set` panicked: the first difference, in words.
+    Different(String),
+}
+
+/// The set-equivalence oracle for `property` of object `id`, which `scene`
+/// creates in flex_row. A: `scene` with the `Set` of the value at its end,
+/// so the object is created with it. B: `scene`, drawn, then the `Set` in
+/// a batch of its own. Each is drawn once after its last batch, then both
+/// are compared at time zero and 0.1 s later. The value is the first of
+/// `equivalence_values` that A takes.
+fn set_equivalence(
+    scene: &[Command],
+    id: u32,
+    kind: u16,
+    property: &nuxie_schema::Property,
+) -> Equivalence {
+    let probe = made_by(scene).expect("the scene is made");
+    let values = equivalence_values(&probe.object(id), kind, property);
+    drop(probe);
+    for value in values {
+        let set = Command::Set {
+            object: ObjectRef::Id(id),
+            property: property.key.int,
+            value: value.clone(),
+        };
+        let created_with = Live::load(&fixtures::flex_row()).expect("flex row");
+        created_with.frame(0.0);
+        let mut batch = scene.to_vec();
+        batch.push(set.clone());
+        let taken = catch_unwind(AssertUnwindSafe(|| created_with.apply(&batch)));
+        if !matches!(taken, Ok(Ok(_))) {
+            continue;
+        }
+        created_with.frame(0.0);
+        let set_later = made_by(scene).expect("the scene is made");
+        let name = format!(
+            "{}.{} = {value:?}",
+            nuxie_schema::definition_by_type_key(kind).map_or("?", |definition| definition.name),
+            property.name
+        );
+        return match catch_unwind(AssertUnwindSafe(|| set_later.apply(&[set]))) {
+            Ok(Err(_)) => Equivalence::Refused,
+            Err(payload) => Equivalence::Different(format!(
+                "{name}: panicked: {}",
+                panic_message(payload.as_ref())
+            )),
+            Ok(Ok(_)) => {
+                match first_difference(&created_with.snapshots(), &set_later.snapshots()) {
+                    None => Equivalence::Equal,
+                    Some(difference) => Equivalence::Different(format!("{name}: {difference}")),
+                }
+            }
+        };
+    }
+    Equivalence::NotTakenAtCreate
+}
+
 /// A scene in which bones, a skin, its tendon, weights and an IK chain each
 /// show in the drawn frame. A root bone (140) at 20, 20 holds a bone (141,
 /// 30 long) holding a bone (142, 20 long) whose IK constraint (143) aims at
@@ -4782,6 +4945,130 @@ fn a_value_no_change_reports_is_set_only_on_a_new_object() {
         kind,
         property,
     });
+}
+
+/// The properties upstream fixes once a file has loaded: read or resolved
+/// when attached with no change callback (IK `parentBoneCount`,
+/// src/constraints/ik_constraint.cpp:23-74; the skin's and the tendon's
+/// bind matrices, src/bones/skin.cpp:16-28 and src/bones/tendon.cpp:8-23;
+/// the ids), or with a callback that only adds dirt (a box's `styleId`,
+/// src/layout_component.cpp:725-730; its `clip`, whose proxy
+/// src/artboard.cpp:707-745 decides once; a clip's and a mask's
+/// `sourceId`). Each must come to equal or refused on an existing object.
+const FIXED_AFTER_LOAD: &[(&str, &str)] = &[
+    ("IKConstraint", "parentBoneCount"),
+    ("Skin", "xx"),
+    ("Skin", "yx"),
+    ("Skin", "xy"),
+    ("Skin", "yy"),
+    ("Skin", "tx"),
+    ("Skin", "ty"),
+    ("Tendon", "xx"),
+    ("Tendon", "yx"),
+    ("Tendon", "xy"),
+    ("Tendon", "yy"),
+    ("Tendon", "tx"),
+    ("Tendon", "ty"),
+    ("Tendon", "boneId"),
+    ("TargetedConstraint", "targetId"),
+    ("DrawTarget", "drawableId"),
+    ("LayoutComponentStyle", "interpolatorId"),
+    ("LayoutComponent", "styleId"),
+    ("LayoutComponent", "clip"),
+    ("ClippingShape", "sourceId"),
+    ("LayerMask", "sourceId"),
+];
+
+/// Set equivalence. For every property of every kind the harness makes (as
+/// object 200 in its first way), and of every object of `skinned_scene`,
+/// with a value other than its default that a batch takes when it creates
+/// the object: an instance whose object was created with the value equals
+/// one whose object was created with the default, drawn, and then given the
+/// value by a later batch. They are compared by tree, draw list, dependency
+/// order, dependents, layout frames and the recorded frame. A `Set` on the
+/// existing object is refused, or the two are equal.
+#[test]
+fn a_value_set_later_equals_the_value_created_with() {
+    let (mut equal, mut refused) = (0, 0);
+    let mut not_taken = Vec::new();
+    let mut different = Vec::new();
+    // What each property upstream fixes after load came to.
+    let mut fixed = Vec::new();
+    let mut tally = |outcome: Equivalence, name: String| match outcome {
+        Equivalence::Equal => equal += 1,
+        Equivalence::Refused => refused += 1,
+        Equivalence::NotTakenAtCreate => not_taken.push(name),
+        Equivalence::Different(difference) => different.push(difference),
+    };
+    let mut cases: Vec<(Vec<Command>, u32, &'static nuxie_schema::Definition)> = kinds_and_ways()
+        .into_iter()
+        .filter_map(|(definition, way)| way.ok().map(|way| (way, 200, definition)))
+        .collect();
+    let scene = skinned_scene();
+    assert!(made_by(&scene).is_some(), "the skinned scene is made");
+    cases.extend(scene.iter().filter_map(|command| match command {
+        Command::Create { id, kind, .. } => Some((
+            scene.clone(),
+            *id,
+            nuxie_schema::definition_by_type_key(*kind).expect("a kind"),
+        )),
+        _ => None,
+    }));
+    for (way, id, definition) in &cases {
+        for property in properties_of(definition) {
+            if property.key.int == ComponentBase::PARENT_ID_PROPERTY_KEY {
+                continue;
+            }
+            let kind = definition.type_key.int;
+            let outcome = set_equivalence(way, *id, kind, property);
+            let name = format!("{}.{}", definition.name, property.name);
+            if FIXED_AFTER_LOAD
+                .iter()
+                .any(|(owner, read)| definition.is_a(owner) && *read == property.name)
+            {
+                let refused_by_rule =
+                    artboard_commands::resolved_only_at_attach(kind, property.key.int)
+                        || artboard_commands::no_change_callback(kind, property.key.int);
+                let came_to = match &outcome {
+                    Equivalence::Equal => "equal",
+                    Equivalence::Refused => "refused",
+                    Equivalence::NotTakenAtCreate if refused_by_rule => "refused (not compared)",
+                    Equivalence::NotTakenAtCreate => "not compared",
+                    Equivalence::Different(_) => "different",
+                };
+                fixed.push(format!("{name}: {came_to}"));
+            }
+            tally(outcome, name);
+        }
+    }
+    fixed.dedup();
+    eprintln!("fixed after load upstream: {fixed:#?}");
+    for (owner, read) in FIXED_AFTER_LOAD {
+        assert!(
+            fixed.iter().any(|line| {
+                let (name, _) = line.split_once(": ").expect("name: outcome");
+                name.ends_with(&format!(".{read}"))
+                    && cases.iter().any(|(_, _, definition)| {
+                        definition.is_a(owner) && name.starts_with(&format!("{}.", definition.name))
+                    })
+            }),
+            "the harness reaches {owner}.{read}"
+        );
+    }
+    assert!(
+        fixed.iter().all(|line| line.ends_with(": equal")
+            || line.ends_with(": refused")
+            || line.ends_with(": refused (not compared)")),
+        "{fixed:#?}"
+    );
+    eprintln!(
+        "set equivalence: objects {}, equal {equal}, refused on an existing object {refused}, \
+         accepted and different {}, no value taken at create {}: {not_taken:?}",
+        cases.len(),
+        different.len(),
+        not_taken.len()
+    );
+    assert!(different.is_empty(), "{different:#?}");
 }
 
 /// Values a host might send for `property` of `kind` that are outside

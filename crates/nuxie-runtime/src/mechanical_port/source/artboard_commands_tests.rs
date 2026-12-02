@@ -1646,6 +1646,72 @@ mod fixtures {
         b
     }
 
+    /// A CSS artboard 300 by 100 holding a flex row "row" (id 3) with a box
+    /// "holder" (id 6) holding a root bone (9) with a bone (10), and a red
+    /// shape (11) whose points path (12) is skinned (skin 19, one tendon 20
+    /// on bone 10) and has three vertices, each fully weighted: the first to
+    /// bone index `first` (13, its weight 14), the others to bone 1 (the
+    /// tendon). Index 0 is the skin's own transform and 1 the tendon's.
+    pub(super) fn skinned_path(first: u64) -> Vec<u8> {
+        use V::*;
+        let mut b = header(300.0, 100.0);
+        let mut next = 3;
+        let mut row = sized(300.0, 100.0);
+        row.push(("display", U(1)));
+        let row = css_box(&mut b, &mut next, 0, "row", &row, None);
+        let holder = css_box(&mut b, &mut next, row, "holder", &sized(120.0, 60.0), None);
+        assert_eq!(holder, 6);
+        obj(
+            &mut b,
+            "RootBone",
+            &[("parentId", U(holder)), ("x", F(10.0)), ("y", F(10.0))],
+        );
+        obj(&mut b, "Bone", &[("parentId", U(9)), ("length", F(40.0))]);
+        obj(&mut b, "Shape", &[("parentId", U(holder))]);
+        obj(&mut b, "PointsPath", &[("parentId", U(11))]);
+        let mut vertex = 13;
+        for (x, y, index) in [(0.0, 0.0, first), (60.0, 0.0, 1), (60.0, 40.0, 1)] {
+            obj(
+                &mut b,
+                "StraightVertex",
+                &[("parentId", U(12)), ("x", F(x)), ("y", F(y))],
+            );
+            obj(
+                &mut b,
+                "Weight",
+                &[
+                    ("parentId", U(vertex)),
+                    ("values", U(255)),
+                    ("indices", U(index)),
+                ],
+            );
+            vertex += 2;
+        }
+        assert_eq!(vertex, 19);
+        obj(
+            &mut b,
+            "Skin",
+            &[("parentId", U(12)), ("xx", F(1.0)), ("yy", F(1.0))],
+        );
+        obj(
+            &mut b,
+            "Tendon",
+            &[
+                ("parentId", U(19)),
+                ("boneId", U(10)),
+                ("xx", F(1.0)),
+                ("yy", F(1.0)),
+            ],
+        );
+        obj(&mut b, "Fill", &[("parentId", U(11))]);
+        obj(
+            &mut b,
+            "SolidColor",
+            &[("parentId", U(21)), ("colorValue", Color(RED))],
+        );
+        b
+    }
+
     /// `clip_source_shapes(&[100.0], false, true)`: a transparent shape (id
     /// 12) in box 9 of box 6; with `follower`, a red box "follower" (id 17)
     /// after box 6 holding a blue 10 by 10 shape (id 22) whose follow path
@@ -4564,6 +4630,35 @@ fn a_value_the_engine_cannot_take_is_refused() {
     ]);
     live.apply(&batch).expect("applied");
     live.frame(0.0);
+}
+
+/// Whether `bytes` loads and draws two frames within a minute, on a thread
+/// of its own so a loop that never ends fails the test instead of hanging
+/// it; what it panicked with, if it did.
+fn loads_and_draws(bytes: Vec<u8>) -> Result<(), String> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            let live = Live::load(&bytes).expect("loads");
+            live.frame(0.0);
+            live.frame(0.1);
+        }))
+        .map_err(|payload| panic_message(payload.as_ref()));
+        let _ = sender.send(outcome);
+    });
+    receiver
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .unwrap_or_else(|_| Err("did not finish drawing within a minute".to_owned()))
+}
+
+/// A file whose weight names a bone index past its skin's bones loads and
+/// draws: the lane adds nothing. It panicked in `Weight::deform`, for a
+/// loaded file as for a weight a batch creates.
+#[test]
+fn a_weight_naming_a_bone_its_skin_lacks_draws() {
+    assert_eq!(loads_and_draws(fixtures::skinned_path(1)), Ok(()));
+    assert_eq!(loads_and_draws(fixtures::skinned_path(2)), Ok(()));
+    assert_eq!(loads_and_draws(fixtures::skinned_path(255)), Ok(()));
 }
 
 /// What a panic's payload says.

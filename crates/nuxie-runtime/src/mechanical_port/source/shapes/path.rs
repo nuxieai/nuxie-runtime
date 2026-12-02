@@ -402,6 +402,14 @@ impl Path {
     pub fn is_flagged(&self, flags: PathFlags) -> bool {
         self.cells().is_flagged(flags)
     }
+    /// Our layer (UNIV-7604): this path's flags, and putting them back
+    /// after a failed batch.
+    pub(crate) fn flags(&self) -> PathFlags {
+        self.cells().flags()
+    }
+    pub(crate) fn restore_flags(&self, flags: PathFlags) {
+        self.cells().set_flags(flags);
+    }
     pub fn can_defer_path_update(&self, _active_points_path_has_skin: Option<bool>) -> bool {
         self.cells().can_defer_path_update()
     }

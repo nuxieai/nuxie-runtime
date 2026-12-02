@@ -122,6 +122,14 @@ impl ShapePaintContainer {
         self.cells.flags.set(self.cells.flags.get() | flags);
     }
 
+    pub(crate) fn own_path_flags(&self) -> PathFlags {
+        self.cells.flags.get()
+    }
+
+    pub(crate) fn restore_own_path_flags(&self, flags: PathFlags) {
+        self.cells.flags.set(flags);
+    }
+
     pub fn from_component(component: &dyn CoreObject) -> Option<&Self> {
         component.as_shape_paint_container()
     }

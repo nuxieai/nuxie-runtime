@@ -155,6 +155,14 @@ impl PathCells {
         self.flags.set(self.flags.get() | flags);
     }
 
+    pub(crate) fn flags(&self) -> PathFlags {
+        self.flags.get()
+    }
+
+    pub(crate) fn set_flags(&self, flags: PathFlags) {
+        self.flags.set(flags);
+    }
+
     pub(crate) fn deferred(&self) -> bool {
         self.deferred.get()
     }

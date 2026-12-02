@@ -24,7 +24,7 @@ use crate::mechanical_port::source::{
         semantic::semantic_data_base::SemanticDataBase,
     },
     layer_mask::LayerMask,
-    shapes::image::Image,
+    shapes::{image::Image, path_flags::PathFlags},
 };
 
 /// An object a command names.
@@ -164,6 +164,13 @@ pub enum BatchProblem {
         outer: ObjectRef,
     },
     DropTwice(ObjectRef),
+    /// A new object of a kind that registers itself on the object its
+    /// `property` names (`REGISTERS_ON_NAMED`: a TargetEffect on its group
+    /// effect) names an object that existed before the batch. Nothing takes
+    /// that registration back, so the two are made in one batch.
+    RegistersOnExisting {
+        property: u16,
+    },
     /// The drop would leave `survivor` (its machine id, or its table index
     /// when it was loaded), of kind `survivor_kind`, pointing at `dropped`.
     /// Either the survivor's `property` names `dropped` by an id it resolved
@@ -539,6 +546,12 @@ struct ExistingSet {
     property: u16,
     value: CommandValue,
     id_slot: u32,
+}
+
+/// A shape's or a path's own path flags, read before a batch attaches.
+enum PathFlagsBefore {
+    Shape(CoreHandle, PathFlags),
+    Path(CoreHandle, PathFlags),
 }
 
 struct Plan {
@@ -925,6 +938,14 @@ impl Artboard {
                         let id_slot = match value {
                             CommandValue::Id(reference) => {
                                 let named = resolve(*reference, &new_by_id)?;
+                                if matches!(target, Target::New(_))
+                                    && matches!(named, Target::Existing(..))
+                                    && registers_on_named(kind, *property)
+                                {
+                                    return Err(refuse(BatchProblem::RegistersOnExisting {
+                                        property: *property,
+                                    }));
+                                }
                                 slot_of(&named, &creates) as u32
                             }
                             _ => 0,
@@ -1150,17 +1171,21 @@ impl Artboard {
                 )
             })
             .collect();
+        let made: HashSet<CoreHandle> = handles
+            .iter()
+            .map(|(_, _, handle)| handle.clone())
+            .collect();
+        let flags_before = Self::path_flags_named_by(root, &made);
         if let Err(error) = Self::attach_created(root, &handles) {
-            // Take back everything the batch made, by the drop's own code.
-            let made: HashSet<CoreHandle> = handles
-                .iter()
-                .map(|(_, _, handle)| handle.clone())
-                .collect();
+            // Take back everything the batch made, by the drop's own code,
+            // then what attaching it wrote on objects that existed before.
             let tops = Self::created_tops(plan);
             Self::remove_objects(root, &made, &tops);
             root.with_downcast_mut::<Artboard, _>(|artboard| {
                 artboard.objects.truncate(table_len);
             });
+            Self::forget_dead_clips_and_masks(root);
+            Self::restore_path_flags(&flags_before);
             return Err(error);
         }
 
@@ -1273,6 +1298,102 @@ impl Artboard {
                     }
                 });
             }
+        }
+    }
+
+    /// Path flags a new object may set on objects that existed before the
+    /// batch, read before attaching: a clipping shape sets them on the
+    /// shapes under its source, a follow path constraint or modifier on its
+    /// target shape and its paths. Those are objects the new objects name by
+    /// a table-id property, and their subtrees.
+    fn path_flags_named_by(root: &CoreHandle, made: &HashSet<CoreHandle>) -> Vec<PathFlagsBefore> {
+        let objects = root
+            .with_downcast::<Artboard, _>(|artboard| artboard.objects.clone())
+            .expect("a live artboard");
+        let mut named: Vec<CoreHandle> = Vec::new();
+        for object in made {
+            let Some(kind) = object.core_type() else {
+                continue;
+            };
+            for key in table_id_keys(kind) {
+                let Some(value) = CoreRegistry::get_uint_handle(object, key.into()) else {
+                    continue;
+                };
+                if let Some(Some(existing)) = objects.get(value as usize)
+                    && !made.contains(existing)
+                    && !named.contains(existing)
+                {
+                    named.push(existing.clone());
+                }
+            }
+        }
+        let mut before = Vec::new();
+        for root in named {
+            let mut read = |handle: CoreHandle| {
+                let flags = handle
+                    .with(|object| {
+                        if let Some(shape) = object.as_shape() {
+                            Some(PathFlagsBefore::Shape(handle.clone(), shape.own_flags()))
+                        } else {
+                            object
+                                .as_path()
+                                .map(|path| PathFlagsBefore::Path(handle.clone(), path.flags()))
+                        }
+                    })
+                    .flatten();
+                before.extend(flags);
+                true
+            };
+            // A named object may be no container (a scroll constraint, a
+            // group effect); then it is its whole subtree.
+            if root.is_type_of(
+                crate::mechanical_port::source::generated::container_component_base::ContainerComponentBase::TYPE_KEY,
+            ) {
+                crate::mechanical_port::source::container_component::ContainerComponent::for_all(
+                    &root, read,
+                );
+            } else {
+                read(root);
+            }
+        }
+        before
+    }
+
+    fn restore_path_flags(before: &[PathFlagsBefore]) {
+        for entry in before {
+            match entry {
+                PathFlagsBefore::Shape(shape, flags) => {
+                    shape.with(|object| {
+                        if let Some(shape) = object.as_shape() {
+                            shape.restore_own_flags(*flags);
+                        }
+                    });
+                }
+                PathFlagsBefore::Path(path, flags) => {
+                    path.with(|object| {
+                        if let Some(path) = object.as_path() {
+                            path.restore_flags(*flags);
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    /// A new clipping shape or layer mask registers on drawables when it is
+    /// attached, some of which (under its source) existed before the batch.
+    /// Each registration is appended, so taking out the ones that name a
+    /// removed object leaves each list as it was before the batch.
+    fn forget_dead_clips_and_masks(root: &CoreHandle) {
+        let objects = root
+            .with_downcast::<Artboard, _>(|artboard| artboard.objects.clone())
+            .expect("a live artboard");
+        for object in objects.iter().flatten() {
+            object.with_mut(|object| {
+                if let Some(drawable) = object.as_drawable_mut() {
+                    drawable.forget_dead_clips_and_masks();
+                }
+            });
         }
     }
 

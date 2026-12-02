@@ -1583,6 +1583,54 @@ mod fixtures {
         b
     }
 
+    /// A CSS artboard 300 by 100 holding a flex row "row" (id 3): with
+    /// `with_new`, a 40 by 40 yellow focusable box "new"; then a nested
+    /// artboard "host" showing the artboard "inner", whose own focus record
+    /// sits right under it; then a 40 by 40 blue focusable box "c".
+    pub(super) fn focus_beside_nested(with_new: bool) -> Vec<u8> {
+        use V::*;
+        let mut b = header(300.0, 100.0);
+        let mut next = 3;
+        let mut row = sized(300.0, 100.0);
+        row.push(("display", U(1)));
+        let row = css_box(&mut b, &mut next, 0, "row", &row, None);
+        if with_new {
+            let id = css_box(
+                &mut b,
+                &mut next,
+                row,
+                "new",
+                &sized(40.0, 40.0),
+                Some(YELLOW),
+            );
+            obj(&mut b, "FocusData", &[("parentId", U(id))]);
+            next += 1;
+        }
+        obj(
+            &mut b,
+            "NestedArtboard",
+            &[
+                ("name", S("host")),
+                ("parentId", U(row)),
+                ("artboardId", U(1)),
+            ],
+        );
+        next += 1;
+        let id = css_box(&mut b, &mut next, row, "c", &sized(40.0, 40.0), Some(BLUE));
+        obj(&mut b, "FocusData", &[("parentId", U(id))]);
+        obj(
+            &mut b,
+            "Artboard",
+            &[
+                ("name", S("inner")),
+                ("width", F(40.0)),
+                ("height", F(40.0)),
+            ],
+        );
+        obj(&mut b, "FocusData", &[("parentId", U(0))]);
+        b
+    }
+
     /// A 100 by 100 viewport "view" (id 3) holding a column "content"
     /// (id 6) that scrolls vertically (its ScrollConstraint is id 9) and
     /// holds four 100 by 40 boxes: red (10), green (15), blue (20) and
@@ -3523,5 +3571,39 @@ fn a_created_focus_record_joins_the_parent_the_tree_was_built_under() {
     assert_eq!(
         focus_labels(&file, &children(&file_outside)),
         ["a", "new", "c"]
+    );
+}
+
+/// A scope also holds the nodes of an artboard a nested artboard shows. A
+/// focusable box created before the nested artboard goes before those
+/// nodes, as in a file that had it. (The instance builds its focus tree
+/// when loaded; building it again would move this artboard's own nodes
+/// after the nested ones, which a shared manager does not rebuild.)
+#[test]
+fn a_created_focus_record_goes_before_a_later_nested_artboards_nodes() {
+    let built = |bytes: Vec<u8>| {
+        let live = Live::load(&bytes).expect("focus beside nested");
+        let manager = live
+            .root
+            .with_downcast_mut::<Artboard, _>(Artboard::ensure_focus_manager)
+            .expect("live artboard");
+        live.frame(0.0);
+        (live, manager)
+    };
+    let (file, file_manager) = built(fixtures::focus_beside_nested(true));
+    let (live, manager) = built(fixtures::focus_beside_nested(false));
+    // After the row's CSS record (5): first among the row's boxes.
+    live.apply(&new_focus_box(ObjectRef::Loaded(5)))
+        .expect("created");
+    let roots = |manager: &RuntimeFocusManagerHandle| {
+        manager.with_focus_manager(|manager| manager.root_nodes().to_vec())
+    };
+    assert_eq!(
+        focus_labels(&file, &roots(&file_manager)),
+        ["new", "inner", "c"]
+    );
+    assert_eq!(
+        focus_labels(&live, &roots(&manager)),
+        focus_labels(&file, &roots(&file_manager)),
     );
 }

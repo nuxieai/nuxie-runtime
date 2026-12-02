@@ -2111,28 +2111,65 @@ impl Artboard {
             .flatten()
     }
 
-    /// Each focus node of this artboard's own focus records, by node, with
-    /// the record that owns it.
+    /// Each focus node that can sit in one of this artboard's scopes, by
+    /// node, with the object of this artboard whose place in the tree it
+    /// takes: a focus record's own node; a nested artboard's scope node and
+    /// every node of the artboard it shows; a component list's scope node
+    /// (its rows' nodes sit under that).
     fn focus_node_owners(
         root: &CoreHandle,
     ) -> HashMap<
         *const RefCell<crate::mechanical_port::source::input::focus_node::FocusNode>,
         CoreHandle,
     > {
-        root.with_downcast::<Artboard, _>(|artboard| {
-            artboard
-                .objects
-                .iter()
-                .flatten()
-                .filter_map(|object| {
-                    let node = object
-                        .with_downcast::<FocusData, _>(FocusData::existing_focus_node)
-                        .flatten()?;
-                    Some((Rc::as_ptr(&node), object.clone()))
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+        let objects = root
+            .with_downcast::<Artboard, _>(|artboard| artboard.objects.clone())
+            .unwrap_or_default();
+        let mut owners = HashMap::new();
+        for object in objects.iter().flatten() {
+            let mut nodes = Vec::new();
+            Self::focus_nodes_of(object, &mut nodes);
+            for node in nodes {
+                owners.insert(Rc::as_ptr(&node), object.clone());
+            }
+        }
+        owners
+    }
+
+    /// The focus nodes `object` puts in a scope of its artboard: a focus
+    /// record's node; a nested artboard's scope node, and the nodes of every
+    /// object of the artboard it shows (which go in that scope, or in this
+    /// one when the host has none); a component list's scope node.
+    fn focus_nodes_of(object: &CoreHandle, nodes: &mut Vec<FocusNodeRef>) {
+        nodes.extend(
+            object
+                .with_downcast::<FocusData, _>(FocusData::existing_focus_node)
+                .flatten(),
+        );
+        nodes.extend(
+            object
+                .with_downcast::<ArtboardComponentList, _>(
+                    ArtboardComponentList::list_scope_focus_node,
+                )
+                .flatten(),
+        );
+        nodes.extend(
+            object
+                .with_downcast::<NestedArtboard, _>(|nested| nested.focus_scope.clone())
+                .flatten(),
+        );
+        let shown = object
+            .with(|object| object.nested_artboard_instance_handle())
+            .flatten()
+            .and_then(|instance| {
+                instance
+                    .core_handle()
+                    .with_downcast::<Artboard, _>(|artboard| artboard.objects.clone())
+            })
+            .unwrap_or_default();
+        for inner in shown.iter().flatten() {
+            Self::focus_nodes_of(inner, nodes);
+        }
     }
 
     /// Each object's place in a walk of the tree, parents before children.

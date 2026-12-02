@@ -3268,6 +3268,88 @@ fn refuses_a_target_effect_naming_an_existing_object() {
 
 // ---- A clip's source changed by command ----
 
+/// The commands for a 40 by 40 box `id` (style `id + 1`, CSS record
+/// `id + 2`) holding a shape `id + 3` with a `width` by 20 rectangle
+/// `id + 4`, as `fixtures::clipped_by` writes one.
+fn shape_box_commands(
+    id: u32,
+    parent: ObjectRef,
+    after: Option<ObjectRef>,
+    width: f32,
+) -> Vec<Command> {
+    // The box, its style and its CSS record, without the fill.
+    let mut commands: Vec<Command> = box_commands(id, parent, after, 0)
+        .into_iter()
+        .take(8)
+        .collect();
+    commands.extend([
+        Command::Create {
+            id: id + 3,
+            kind: kind("Shape"),
+            parent: ObjectRef::Id(id),
+            after: Some(ObjectRef::Id(id + 2)),
+        },
+        Command::Create {
+            id: id + 4,
+            kind: kind("Rectangle"),
+            parent: ObjectRef::Id(id + 3),
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(id + 4),
+            property: key("Rectangle", "width"),
+            value: CommandValue::Number(width),
+        },
+        Command::Set {
+            object: ObjectRef::Id(id + 4),
+            property: key("Rectangle", "height"),
+            value: CommandValue::Number(20.0),
+        },
+    ]);
+    commands
+}
+
+/// A shape created inside the source of a clip that existed joins the
+/// clip, and a later edit of its path reaches the clip, as in a file that
+/// had the shape from the start.
+#[test]
+fn a_shape_created_in_a_clip_source_drives_the_clip() {
+    let file = Live::load(&fixtures::clipped_by(&[100.0])).expect("clipped");
+    file.frame(0.0);
+    let edited = Live::load(&fixtures::clipped_by(&[])).expect("clipped");
+    edited.frame(0.0);
+    edited
+        .apply(&shape_box_commands(
+            400,
+            ObjectRef::Loaded(6),
+            Some(ObjectRef::Loaded(8)),
+            100.0,
+        ))
+        .expect("created");
+    assert_eq!(
+        first_difference(&file.snapshots(), &edited.snapshots()),
+        None,
+        "after the create"
+    );
+    let width = key("Rectangle", "width");
+    for (live, rectangle) in [
+        (&file, ObjectRef::Loaded(13)),
+        (&edited, ObjectRef::Id(404)),
+    ] {
+        live.apply(&[Command::Set {
+            object: rectangle,
+            property: width,
+            value: CommandValue::Number(160.0),
+        }])
+        .expect("the width is set");
+    }
+    assert_eq!(
+        first_difference(&file.snapshots(), &edited.snapshots()),
+        None,
+        "after the edit"
+    );
+}
+
 /// Dropping one of two shape boxes in a clip's source leaves the clip the
 /// shape that remains, as in a file without the dropped one.
 #[test]

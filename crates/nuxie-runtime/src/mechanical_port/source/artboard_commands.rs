@@ -22,9 +22,15 @@ use crate::mechanical_port::source::{
         },
         layout::layout_component_style_base::LayoutComponentStyleBase,
         semantic::semantic_data_base::SemanticDataBase,
+        shapes::shape_base::ShapeBase,
     },
     layer_mask::LayerMask,
-    shapes::{image::Image, path_flags::PathFlags},
+    shapes::{
+        clipping_shape::ClippingShape,
+        image::Image,
+        paint::{effects_container::EffectsContainer, fill::Fill},
+        path_flags::PathFlags,
+    },
 };
 
 /// An object a command names.
@@ -1264,7 +1270,84 @@ impl Artboard {
         }
         Self::place_new_dependents(root, &new_handles);
         Self::add_mask_dependents(root, &new_handles);
+        Self::add_clip_dependents(root, &new_handles);
         Ok(())
+    }
+
+    /// A clipping shape depends on the path composer of every shape under
+    /// its source, and on each of their fills that has effects, wired once
+    /// by its `build_dependencies`. A shape created under the source later
+    /// gets those edges, as it would have had in a file, each placed among
+    /// the dependents it joins by the order list. (The rebuild collects the
+    /// new shape into the clip.)
+    fn add_clip_dependents(root: &CoreHandle, new_handles: &HashSet<CoreHandle>) {
+        let (objects, rank) = root
+            .with_downcast::<Artboard, _>(|artboard| {
+                let rank: HashMap<CoreHandle, usize> = artboard
+                    .ordered_objects()
+                    .into_iter()
+                    .enumerate()
+                    .map(|(at, object)| (object, at))
+                    .collect();
+                (artboard.objects.clone(), rank)
+            })
+            .expect("a live artboard");
+        let clips: Vec<(CoreHandle, CoreHandle)> = objects
+            .iter()
+            .flatten()
+            .filter(|object| !new_handles.contains(*object))
+            .filter_map(|object| {
+                let source = object
+                    .with_downcast::<ClippingShape, _>(ClippingShape::source)
+                    .flatten()?;
+                Some((object.clone(), source))
+            })
+            .collect();
+        if clips.is_empty() {
+            return;
+        }
+        let rank_of = |dependent: &ComponentOccurrenceHandle| {
+            dependent
+                .authored()
+                .and_then(|handle| rank.get(handle).copied())
+        };
+        let mut shapes: Vec<&CoreHandle> = new_handles
+            .iter()
+            .filter(|handle| handle.is_type_of(ShapeBase::TYPE_KEY))
+            .collect();
+        shapes.sort_by_key(|handle| rank.get(*handle).copied());
+        for (clip, source) in clips {
+            let placed =
+                |dependent: &ComponentOccurrenceHandle| dependent.authored() == Some(&clip);
+            for shape in shapes.iter().filter(|shape| is_within(shape, &source)) {
+                let Some((composer, paints)) = shape
+                    .with_mut(|object| {
+                        let shape = object.as_shape_mut()?;
+                        Some((
+                            shape.path_composer_mut().clone(),
+                            shape.paint_container.shape_paints().to_vec(),
+                        ))
+                    })
+                    .flatten()
+                else {
+                    continue;
+                };
+                composer.add_dependent(clip.clone());
+                composer.with_mut(|composer| {
+                    composer.component.place_dependents(&placed, &rank_of);
+                });
+                // As the clip's build_dependencies: cached fill effects
+                // finish updating before the clip reads them.
+                for paint in paints {
+                    paint.with_downcast_mut::<Fill, _>(|fill| {
+                        if fill.base.base.has_effects() {
+                            fill.base.add_dependent(clip.clone());
+                            fill.base.place_dependents(&placed, &rank_of);
+                        }
+                    });
+                }
+            }
+        }
     }
 
     /// A layer mask depends on every object in its parent's subtree and its

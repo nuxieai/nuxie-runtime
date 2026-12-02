@@ -2207,6 +2207,33 @@ refused or nothing panics. Kinds a batch may not create (an image, a paint
 image, a nested artboard leaf) are not made by these tests; their entries in
 `ACCEPTED_VALUES` come from reading their readers.
 
+Not covered: 21 of the 100 kinds these tests try are not made by any of their
+ways (under a box, a shape, a fill, a gradient, a points path, a stroke, a
+dash, a text, a text style paint, a modifier group or a box style, with their
+ids set to objects the file or the batch has). The test prints each one's
+refusals. Their properties are covered only by `ACCEPTED_VALUES` where read
+and by the rules above.
+
+- Not reachable by a batch at all, since their parent chain needs a kind a
+  batch may not create and a non-box object only goes under an object made in
+  the same batch: `Mesh` and `NSlicer` (a mesh host: an image, a video or a
+  nested artboard), `MeshVertex` and `ContourMeshVertex` (under a mesh),
+  `NSlicerTileMode`, `AxisX` and `AxisY` (under an n-slicer).
+- Reachable, with a parent or a value the ways do not build:
+  - `Bone` (under a bone or a root bone) and `IKConstraint` (under a bone);
+  - `Tendon` (under a skin, naming a bone), `Weight` and `CubicWeight` (under
+    a path vertex, a cubic one for `CubicWeight`);
+  - `TrimPath`: its `modeValue` must be set, since the default 0 is no mode
+    (`InvalidObject`);
+  - `ScrollBarConstraint`: its `scrollConstraintId` must name a scroll
+    constraint;
+  - `TextInput`: needs a text style among its children when attached
+    (`MissingObject`); `TextInputCursor`, `TextInputText`,
+    `TextInputSelection` and `TextInputSelectedText` go under a text input;
+  - `TargetEffect`: its `targetId` must name a group effect made in the same
+    batch (`RegistersOnExisting`);
+  - `BoxShadow`: under a feather.
+
 A created object is attached by the steps of `initialize_handle`, on the new
 objects only and in batch order: `validate`, every `on_added_dirty`, the
 picture mode cache, every `on_added_clean` (with the layout participant's own

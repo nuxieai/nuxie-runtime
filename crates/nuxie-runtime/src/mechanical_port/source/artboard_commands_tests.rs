@@ -1597,6 +1597,64 @@ mod fixtures {
         b
     }
 
+    /// A CSS artboard 300 by 100 with a view model "m" of one number "n":
+    /// a flex row "row" (id 3) of 40 by 40 boxes "a" red (id 6) and "b"
+    /// green (id 11), whose opacity is bound to "n" by a data bind (which
+    /// takes no table slot).
+    pub(super) fn bound_row() -> Vec<u8> {
+        use V::*;
+        let mut b = paint_header();
+        obj(&mut b, "Backboard", &[]);
+        obj(&mut b, "ViewModel", &[("name", S("m"))]);
+        obj(&mut b, "ViewModelPropertyNumber", &[("name", S("n"))]);
+        obj(&mut b, "ViewModelInstance", &[("viewModelId", U(0))]);
+        obj(
+            &mut b,
+            "ViewModelInstanceNumber",
+            &[("viewModelPropertyId", U(0)), ("propertyValue", F(60.0))],
+        );
+        obj(
+            &mut b,
+            "Artboard",
+            &[
+                ("name", S("commands")),
+                ("width", F(300.0)),
+                ("height", F(100.0)),
+                ("styleId", U(2)),
+                ("viewModelId", U(0)),
+            ],
+        );
+        obj(&mut b, "LayoutCssStyle", &[("parentId", U(0))]);
+        obj(&mut b, "LayoutComponentStyle", &[("parentId", U(0))]);
+        let mut next = 3;
+        let mut row = sized(300.0, 100.0);
+        row.push(("display", U(1)));
+        let row = css_box(&mut b, &mut next, 0, "row", &row, None);
+        css_box(&mut b, &mut next, row, "a", &sized(40.0, 40.0), Some(RED));
+        assert_eq!(next, 11);
+        obj(
+            &mut b,
+            "LayoutComponent",
+            &[("name", S("b")), ("parentId", U(row)), ("styleId", U(12))],
+        );
+        crate::live_move_fixture::bind(
+            &mut b,
+            u64::from(super::key("LayoutComponent", "opacity")),
+            &[0, 0],
+        );
+        obj(&mut b, "LayoutComponentStyle", &[("parentId", U(11))]);
+        let mut record = vec![("parentId", U(11))];
+        record.extend(sized(40.0, 40.0));
+        obj(&mut b, "LayoutCssStyle", &record);
+        obj(&mut b, "Fill", &[("parentId", U(11))]);
+        obj(
+            &mut b,
+            "SolidColor",
+            &[("parentId", U(14)), ("colorValue", Color(GREEN))],
+        );
+        b
+    }
+
     /// A CSS artboard 300 by 100 holding a flex row "row" (id 3) of 40 by
     /// 40 focusable boxes: "a" red (id 6, its focus record 11), then, with
     /// `with_new`, "new" yellow, then "c" blue.
@@ -3698,5 +3756,136 @@ fn a_created_focus_record_goes_before_a_later_nested_artboards_nodes() {
     assert_eq!(
         focus_labels(&live, &roots(&manager)),
         focus_labels(&file, &roots(&file_manager)),
+    );
+}
+
+// ---- The artboard's own sets and data binds ----
+
+/// A box made dirty for layout and dropped before the next layout leaves
+/// the artboard's set of dirty boxes, created or loaded.
+#[test]
+fn a_dropped_box_leaves_the_dirty_layout_set() {
+    let live = Live::load(&fixtures::flex_row()).expect("flex row");
+    live.frame(0.0);
+    let dirty = |object: &CoreHandle| {
+        live.root
+            .with_downcast::<Artboard, _>(|artboard| artboard.layout_is_dirty(object))
+            .expect("live artboard")
+    };
+    live.apply(&box_commands(
+        100,
+        ObjectRef::Loaded(3),
+        None,
+        fixtures::YELLOW,
+    ))
+    .expect("created");
+    let made = live.object(100);
+    assert!(dirty(&made), "a created box waits for its first layout");
+    live.apply(&[Command::Drop {
+        element: ObjectRef::Id(100),
+    }])
+    .expect("dropped");
+    assert!(!dirty(&made));
+    live.frame(0.0);
+    let loaded = live.loaded(11);
+    live.apply(&[Command::Set {
+        object: ObjectRef::Loaded(13),
+        property: key("LayoutCssStyle", "width"),
+        value: CommandValue::Number(50.0),
+    }])
+    .expect("set");
+    assert!(dirty(&loaded), "the set marks the box for layout");
+    live.apply(&[Command::Drop {
+        element: ObjectRef::Loaded(11),
+    }])
+    .expect("dropped");
+    assert!(!dirty(&loaded));
+}
+
+/// A data bind goes with the object it targets: dropping a bound box takes
+/// the bind out of the artboard's binds. (A data bind cannot be created by command:
+/// `refuses_a_kind_that_is_not_a_component`.)
+#[test]
+fn a_dropped_objects_data_bind_goes_with_it() {
+    let live = Live::load(&fixtures::bound_row()).expect("bound row");
+    live.frame(0.0);
+    let bound_box = live.loaded(11);
+    let binds = |live: &Live| {
+        live.root
+            .with_downcast::<Artboard, _>(|artboard| {
+                artboard.data_bind_container.data_binds().to_vec()
+            })
+            .expect("live artboard")
+    };
+    let targets = |bind: &CoreHandle| {
+        bind.with(|bind| bind.as_data_bind().and_then(|bind| bind.target()))
+            .flatten()
+    };
+    let before = binds(&live);
+    let bound: Vec<CoreHandle> = before
+        .iter()
+        .filter(|bind| targets(bind).as_ref() == Some(&bound_box))
+        .cloned()
+        .collect();
+    assert_eq!(bound.len(), 1, "the box's bind is listed");
+    live.apply(&[Command::Drop {
+        element: ObjectRef::Loaded(11),
+    }])
+    .expect("dropped");
+    let after = binds(&live);
+    assert!(!after.contains(&bound[0]), "the bind went with its target");
+    assert!(!bound[0].is_alive(), "the bind is gone");
+    assert_eq!(after.len(), before.len() - 1, "no other bind went");
+}
+
+// ---- Semantic records ----
+
+/// An instance whose semantic tree was built under a node from outside the
+/// artboard puts a created semantic record's node under that node, as the
+/// build put the loaded ones, not at the top of the tree; dropping its box
+/// takes the node out of the tree.
+#[test]
+fn a_created_semantic_record_joins_the_parent_the_tree_was_built_under() {
+    use crate::mechanical_port::source::semantic::{
+        semantic_manager::{RuntimeSemanticManagerHandle, SemanticManager},
+        semantic_node::SemanticNode,
+    };
+    let live = Live::load(&fixtures::flex_row()).expect("flex row");
+    let manager = RuntimeSemanticManagerHandle::new(SemanticManager::new());
+    let outside = SemanticNode::new(0);
+    manager.add_child(None, outside.clone());
+    live.instance
+        .build_semantic_tree(Some(manager.clone()), Some(outside.clone()));
+    let mut commands = box_commands(100, ObjectRef::Loaded(3), None, fixtures::YELLOW);
+    commands.push(Command::Create {
+        id: 105,
+        kind: kind("SemanticData"),
+        parent: ObjectRef::Id(100),
+        after: Some(ObjectRef::Id(103)),
+    });
+    live.apply(&commands).expect("created");
+    let node = live
+        .object(105)
+        .with(|object| {
+            object
+                .as_semantic_data()
+                .and_then(|data| data.existing_semantic_node())
+        })
+        .flatten()
+        .expect("a semantic node");
+    let parent = node.borrow().parent().expect("a parent");
+    assert!(Rc::ptr_eq(&parent, &outside), "under the outside node");
+    assert!(!manager.with_semantic_manager(|manager| manager.contains_root(&node)));
+    live.apply(&[Command::Drop {
+        element: ObjectRef::Id(100),
+    }])
+    .expect("dropped");
+    assert!(
+        !outside
+            .borrow()
+            .children()
+            .iter()
+            .any(|child| Rc::ptr_eq(child, &node)),
+        "the node left the tree"
     );
 }

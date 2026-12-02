@@ -1482,17 +1482,28 @@ mod fixtures {
         css: &[(&str, V<'_>)],
         color: Option<u32>,
     ) -> u64 {
+        css_box_with(b, next, parent, name, &[], css, color)
+    }
+
+    /// `css_box`, with `own` properties on the box itself.
+    fn css_box_with(
+        b: &mut Vec<u8>,
+        next: &mut u64,
+        parent: u64,
+        name: &str,
+        own: &[(&str, V<'_>)],
+        css: &[(&str, V<'_>)],
+        color: Option<u32>,
+    ) -> u64 {
         use V::*;
         let id = *next;
-        obj(
-            b,
-            "LayoutComponent",
-            &[
-                ("name", S(name)),
-                ("parentId", U(parent)),
-                ("styleId", U(id + 1)),
-            ],
-        );
+        let mut properties = vec![
+            ("name", S(name)),
+            ("parentId", U(parent)),
+            ("styleId", U(id + 1)),
+        ];
+        properties.extend_from_slice(own);
+        obj(b, "LayoutComponent", &properties);
         obj(b, "LayoutComponentStyle", &[("parentId", U(id))]);
         let mut record = vec![("parentId", U(id))];
         record.extend_from_slice(css);
@@ -1532,11 +1543,22 @@ mod fixtures {
     /// A CSS artboard 300 by 100 holding a flex row "row" (id 3) of three
     /// 40 by 40 boxes: "a" red (id 6), "b" green (id 11), "c" blue (id 16).
     pub(super) fn flex_row() -> Vec<u8> {
+        flex_row_with(&[])
+    }
+
+    /// `flex_row`, with the row (id 3, no paint of its own) clipping its
+    /// content when `clip`.
+    pub(super) fn flex_row_clipping(clip: bool) -> Vec<u8> {
+        flex_row_with(&[("clip", V::B(clip))])
+    }
+
+    /// `flex_row`, with `own` properties on the row itself.
+    fn flex_row_with(own: &[(&str, V<'_>)]) -> Vec<u8> {
         let mut b = header(300.0, 100.0);
         let mut next = 3;
         let mut row = sized(300.0, 100.0);
         row.push(("display", V::U(1)));
-        let row = css_box(&mut b, &mut next, 0, "row", &row, None);
+        let row = css_box_with(&mut b, &mut next, 0, "row", own, &row, None);
         assert_eq!(row, 3);
         css_box(&mut b, &mut next, row, "a", &sized(40.0, 40.0), Some(RED));
         css_box(&mut b, &mut next, row, "b", &sized(40.0, 40.0), Some(GREEN));
@@ -2215,10 +2237,11 @@ fn a_box_created_in_a_row_takes_its_place() {
     assert_eq!(frame_of(&live.loaded(16)).0, 120.0);
 }
 
-/// Changing a loaded box's CSS record by command goes through its setter
-/// and needs no rebuild.
+/// Changing a loaded box's CSS record by command goes through its setter,
+/// then the derived lists are rebuilt (a set may decide what they hold); the
+/// tree revision stays, since the tree did not change.
 #[test]
-fn a_set_on_a_loaded_object_needs_no_rebuild() {
+fn a_set_on_a_loaded_object_rebuilds_and_leaves_the_revision() {
     let live = Live::load(&fixtures::flex_row()).expect("flex row");
     live.frame(0.0);
     let applied = live
@@ -2228,10 +2251,44 @@ fn a_set_on_a_loaded_object_needs_no_rebuild() {
             value: CommandValue::Number(60.0),
         }])
         .expect("the set applies");
-    assert_eq!(applied, BatchApplied::default());
+    assert_eq!(
+        applied,
+        BatchApplied {
+            rebuilt: true,
+            ..BatchApplied::default()
+        }
+    );
     live.frame(0.0);
     assert_eq!(frame_of(&live.loaded(6)).2, 60.0);
     assert_eq!(frame_of(&live.loaded(11)).0, 60.0);
+}
+
+/// A box that existed before the batch, with no paint of its own, set to
+/// clip: the rebuild reads the value, so its clip proxy goes into the draw
+/// list as in a file whose box clips. `Set`s go through before the rebuild.
+#[test]
+fn clip_set_on_an_existing_box_equals_a_file_whose_box_clips() {
+    let file = Live::load(&fixtures::flex_row_clipping(true)).expect("clipping row");
+    let set_later = Live::load(&fixtures::flex_row_clipping(false)).expect("row");
+    file.frame(0.0);
+    set_later.frame(0.0);
+    let applied = set_later
+        .apply(&[Command::Set {
+            object: ObjectRef::Loaded(3),
+            property: key("LayoutComponent", "clip"),
+            value: CommandValue::Bool(true),
+        }])
+        .expect("a clip is set");
+    assert!(applied.rebuilt, "a batch that sets rebuilds");
+    assert_eq!(
+        applied.revision, 0,
+        "a batch of sets leaves the tree revision"
+    );
+    set_later.frame(0.0);
+    assert_eq!(
+        first_difference(&file.snapshots(), &set_later.snapshots()),
+        None
+    );
 }
 
 /// A dropped box leaves its row, and the boxes after it move back.

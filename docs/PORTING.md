@@ -2108,11 +2108,11 @@ Our layer (UNIV-7604, `artboard_commands.rs`). `Artboard::apply_commands` (and
 `RuntimeArtboardInstanceHandle::apply_commands`) takes a batch of `Create`,
 `Set` and `Drop` commands for one live, set-up instance. The batch is checked
 whole; a refused batch changes nothing and names the first refused command by
-its position. A checked batch applies creates, then drops, then one
-`rebuild_derived_lists`, then the `Set`s on objects that existed before the
-batch, then adds created focus and semantic records to the instance's trees.
-A batch of only such `Set`s does no rebuild. Loading a file calls none of
-this, and an instance no batch touched reads none of what it keeps.
+its position. A checked batch applies creates, then drops, then the `Set`s on
+objects that existed before the batch, then one `rebuild_derived_lists` if it
+created, dropped or set anything, then adds created focus and semantic records
+to the instance's trees. Loading a file calls none of this, and an instance no
+batch touched reads none of what it keeps.
 
 Commands name objects two ways: `ObjectRef::Loaded(index)`, an object the
 instance was loaded with, by its index in the file's object table, and
@@ -2143,8 +2143,10 @@ the last one made there so far.
 A `Set` on an object created in the batch is written by the object's file
 decoder (`deserialize`) before the object is attached, as a file's value
 would be. A `Set` on an object that existed goes through its setter by key,
-with its change callbacks, after the rebuild. `parentId` is given by `Create`
-only. The value's kind must fit the property's field kind. A property that
+with its change callbacks, before the rebuild: a value is written before what
+is derived from it, as when a file loads, so a value that decides what a
+derived list holds is read by the rebuild (a box's `clip` decides whether its
+clip proxy is in the draw list). `parentId` is given by `Create` only. The value's kind must fit the property's field kind. A property that
 names an object of the artboard by table index (`styleId`, `sourceId`,
 `drawTargetId` and the others in `TABLE_ID_PROPERTIES`) takes
 `CommandValue::Id`, which is written as the object's current slot; other
@@ -2435,8 +2437,11 @@ What a batch's rebuild costs. Every batch that creates or drops rebuilds the
 whole artboard's derived lists and wires its whole dependency graph again:
 every object's dependents are cleared and every `build_dependencies` runs,
 then the graph is sorted in full, whatever the batch touched. That is linear
-in the artboard's objects per batch. It is a known cost, not optimized here;
-a batch of sets alone pays none of it.
+in the artboard's objects per batch. It is a known cost, not optimized here
+(UNIV-7695). A batch of only `Set`s on objects that existed pays it too, since
+sets go before the rebuild and some decide what the derived lists hold;
+most sets (a color, a width) decide nothing there, and a batch of them still
+rebuilds. The tree revision does not move for a batch of sets.
 
 What is not done by command: copying an edited instance, moving an object,
 assets named by name, scroll physics, nested

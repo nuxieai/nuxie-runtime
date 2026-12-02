@@ -296,6 +296,17 @@ impl Shape {
         self.paint_container.invalidate_stroke_effects();
     }
 
+    /// Our layer (UNIV-7604): give this shape's path composer path dirt, so
+    /// it builds every path its flags ask for. A clip created on a shape
+    /// that existed flags it for a world path its composer never built.
+    pub(crate) fn compose_paths_again_occurrence(owner: &CoreHandle) {
+        if let Some(composer) =
+            owner.with_downcast::<Self, _>(|shape| shape.path_composer.occurrence())
+        {
+            composer.add_dirt(ComponentDirt::PATH, false);
+        }
+    }
+
     pub(crate) fn path_changed_occurrence(owner: &CoreHandle) {
         if let Some(cells) = owner.with_downcast::<Self, _>(|shape| Rc::clone(&shape.cells)) {
             cells.path_changed(owner);

@@ -1617,25 +1617,6 @@ impl Component {
     pub(crate) fn clear_dependents(&mut self) {
         self.dependency_helper.forget_dependents_where(|_| true);
     }
-
-    /// Our layer (UNIV-7604): forget every dependent `gone` answers true for,
-    /// for objects dropped by command.
-    pub(crate) fn forget_dependents_where(
-        &mut self,
-        gone: impl FnMut(&ComponentOccurrenceHandle) -> bool,
-    ) {
-        self.dependency_helper.forget_dependents_where(gone);
-    }
-
-    /// Our layer (UNIV-7604): place dependents added by command where a
-    /// file would have added them; see `DependencyHelper::place_dependents`.
-    pub(crate) fn place_dependents(
-        &mut self,
-        placed: impl Fn(&ComponentOccurrenceHandle) -> bool,
-        rank: impl Fn(&ComponentOccurrenceHandle) -> Option<usize>,
-    ) {
-        self.dependency_helper.place_dependents(placed, rank);
-    }
 }
 
 impl DirtDependent for Component {

@@ -9,28 +9,13 @@
 //! instance no batch touched never reads what this module keeps.
 use super::*;
 use crate::mechanical_port::source::{
-    component::ComponentOccurrenceHandle,
-    constraints::scrolling::{
-        scroll_bar_constraint::ScrollBarConstraint, scroll_constraint::ScrollConstraint,
-    },
     core::CoreObject,
     generated::{
         component_base::ComponentBase,
-        constraints::scrolling::{
-            scroll_bar_constraint_base::ScrollBarConstraintBase,
-            scroll_constraint_base::ScrollConstraintBase,
-        },
         layout::layout_component_style_base::LayoutComponentStyleBase,
         semantic::semantic_data_base::SemanticDataBase,
-        shapes::shape_base::ShapeBase,
     },
-    layer_mask::LayerMask,
-    shapes::{
-        clipping_shape::ClippingShape,
-        image::Image,
-        paint::{effects_container::EffectsContainer, fill::Fill},
-        path_flags::PathFlags,
-    },
+    shapes::{image::Image, path_flags::PathFlags},
 };
 
 /// An object a command names.
@@ -1240,27 +1225,6 @@ impl Artboard {
                 .filter(|handle| is_within(handle, &element))
                 .collect();
             Self::seat_block(root, &parent, after.as_ref(), &block);
-            for constraint in children_of(&parent)
-                .into_iter()
-                .filter(|child| child.is_type_of(ScrollConstraintBase::TYPE_KEY))
-            {
-                constraint.with_downcast_mut::<ScrollConstraint, _>(|constraint| {
-                    constraint.add_content_child(&element)
-                });
-            }
-            // A box passes its collapse to its children when it changes; a
-            // child that comes later takes it now.
-            let parent_collapsed = parent
-                .with(|object| match object.as_layout_component() {
-                    Some(layout) => layout.is_collapsed(),
-                    None => object
-                        .as_component()
-                        .is_some_and(|component| component.is_collapsed()),
-                })
-                .unwrap_or(false);
-            if parent_collapsed {
-                ComponentOccurrenceHandle::Authored(element.clone()).collapse(true);
-            }
             if !resync.contains(&parent) {
                 resync.push(parent);
             }
@@ -1268,120 +1232,7 @@ impl Artboard {
         for parent in resync {
             Self::resync_layout_parent(&parent);
         }
-        Self::place_new_dependents(root, &new_handles);
-        Self::add_mask_dependents(root, &new_handles);
-        Self::add_clip_dependents(root, &new_handles);
         Ok(())
-    }
-
-    /// A clipping shape depends on the path composer of every shape under
-    /// its source, and on each of their fills that has effects, wired once
-    /// by its `build_dependencies`. A shape created under the source later
-    /// gets those edges, as it would have had in a file, each placed among
-    /// the dependents it joins by the order list. (The rebuild collects the
-    /// new shape into the clip.)
-    fn add_clip_dependents(root: &CoreHandle, new_handles: &HashSet<CoreHandle>) {
-        let (objects, rank) = root
-            .with_downcast::<Artboard, _>(|artboard| {
-                let rank: HashMap<CoreHandle, usize> = artboard
-                    .ordered_objects()
-                    .into_iter()
-                    .enumerate()
-                    .map(|(at, object)| (object, at))
-                    .collect();
-                (artboard.objects.clone(), rank)
-            })
-            .expect("a live artboard");
-        let clips: Vec<(CoreHandle, CoreHandle)> = objects
-            .iter()
-            .flatten()
-            .filter(|object| !new_handles.contains(*object))
-            .filter_map(|object| {
-                let source = object
-                    .with_downcast::<ClippingShape, _>(ClippingShape::source)
-                    .flatten()?;
-                Some((object.clone(), source))
-            })
-            .collect();
-        if clips.is_empty() {
-            return;
-        }
-        let rank_of = |dependent: &ComponentOccurrenceHandle| {
-            dependent
-                .authored()
-                .and_then(|handle| rank.get(handle).copied())
-        };
-        let mut shapes: Vec<&CoreHandle> = new_handles
-            .iter()
-            .filter(|handle| handle.is_type_of(ShapeBase::TYPE_KEY))
-            .collect();
-        shapes.sort_by_key(|handle| rank.get(*handle).copied());
-        for (clip, source) in clips {
-            let placed =
-                |dependent: &ComponentOccurrenceHandle| dependent.authored() == Some(&clip);
-            for shape in shapes.iter().filter(|shape| is_within(shape, &source)) {
-                let Some((composer, paints)) = shape
-                    .with_mut(|object| {
-                        let shape = object.as_shape_mut()?;
-                        Some((
-                            shape.path_composer_mut().clone(),
-                            shape.paint_container.shape_paints().to_vec(),
-                        ))
-                    })
-                    .flatten()
-                else {
-                    continue;
-                };
-                composer.add_dependent(clip.clone());
-                composer.with_mut(|composer| {
-                    composer.component.place_dependents(&placed, &rank_of);
-                });
-                // As the clip's build_dependencies: cached fill effects
-                // finish updating before the clip reads them.
-                for paint in paints {
-                    paint.with_downcast_mut::<Fill, _>(|fill| {
-                        if fill.base.base.has_effects() {
-                            fill.base.add_dependent(clip.clone());
-                            fill.base.place_dependents(&placed, &rank_of);
-                        }
-                    });
-                }
-            }
-        }
-    }
-
-    /// A layer mask depends on every object in its parent's subtree and its
-    /// source's subtree, wired once by its `build_dependencies`. An object
-    /// created inside one of those subtrees later gets the mask as a
-    /// dependent, as it would have had in a file.
-    fn add_mask_dependents(root: &CoreHandle, new_handles: &HashSet<CoreHandle>) {
-        let masks: Vec<(CoreHandle, [Option<CoreHandle>; 2])> = root
-            .with_downcast::<Artboard, _>(|artboard| artboard.objects.clone())
-            .expect("a live artboard")
-            .into_iter()
-            .flatten()
-            .filter(|object| !new_handles.contains(object))
-            .filter_map(|object| {
-                let roots = object
-                    .with_downcast::<LayerMask, _>(LayerMask::dependency_roots)
-                    .flatten()?;
-                Some((object, roots))
-            })
-            .collect();
-        for (mask, roots) in masks {
-            for object in new_handles {
-                if object.is_type_of(LayerMask::TYPE_KEY)
-                    || !roots.iter().flatten().any(|root| is_within(object, root))
-                {
-                    continue;
-                }
-                object.with_mut(|object| {
-                    if let Some(component) = object.as_component_mut() {
-                        component.add_dependent(mask.clone());
-                    }
-                });
-            }
-        }
     }
 
     /// Path flags a new object may set on objects that existed before the
@@ -1480,44 +1331,6 @@ impl Artboard {
         }
     }
 
-    /// An object that existed before the batch got its new dependents
-    /// last. A file adds dependents in table order, and the dependency sort
-    /// walks them in that order, so move each new one to its place by the
-    /// order list.
-    fn place_new_dependents(root: &CoreHandle, new_handles: &HashSet<CoreHandle>) {
-        let (objects, rank) = root
-            .with_downcast::<Artboard, _>(|artboard| {
-                let rank: HashMap<CoreHandle, usize> = artboard
-                    .ordered_objects()
-                    .into_iter()
-                    .enumerate()
-                    .map(|(at, object)| (object, at))
-                    .collect();
-                (artboard.objects.clone(), rank)
-            })
-            .expect("a live artboard");
-        let placed = |dependent: &ComponentOccurrenceHandle| {
-            dependent
-                .authored()
-                .is_some_and(|handle| new_handles.contains(handle))
-        };
-        let rank_of = |dependent: &ComponentOccurrenceHandle| {
-            dependent
-                .authored()
-                .and_then(|handle| rank.get(handle).copied())
-        };
-        for object in objects.iter().flatten() {
-            if new_handles.contains(object) {
-                continue;
-            }
-            object.with_mut(|object| {
-                if let Some(component) = object.as_component_mut() {
-                    component.place_dependents(placed, rank_of);
-                }
-            });
-        }
-    }
-
     /// The elements made under objects that existed before the batch, in
     /// batch order: each with its parent and the sibling it goes after.
     fn created_tops(plan: &Plan) -> Vec<(CoreHandle, CoreHandle, Option<CoreHandle>)> {
@@ -1541,8 +1354,10 @@ impl Artboard {
 
     /// The lifecycle of `initialize_handle`, on the batch's new objects only,
     /// in batch order: validate, every `on_added_dirty`, the picture mode
-    /// cache, every `on_added_clean` with its special cases, then every
-    /// `build_dependencies`. Any status other than `Ok` fails the batch.
+    /// cache, every `on_added_clean` with its special cases. Any status
+    /// other than `Ok` fails the batch. The dependency edges are not wired
+    /// here: the rebuild after the batch wires the whole graph, the new
+    /// objects with it, in the order list's order.
     fn attach_created(
         root: &CoreHandle,
         created: &[(usize, u16, CoreHandle)],
@@ -1591,9 +1406,6 @@ impl Artboard {
             if status != StatusCode::Ok {
                 return Err(failed(*command, *kind, status));
             }
-        }
-        for (_, _, object) in created {
-            object.with_mut(|object| object.component_build_dependencies());
         }
         Ok(())
     }
@@ -1719,11 +1531,11 @@ impl Artboard {
     }
 
     /// Take `gone` out of the instance: each top element out of its
-    /// parent's children (and the parent's scroll constraints), every
-    /// remaining object's dependents, the order list, the table, the
-    /// artboard's own sets, and the arena; then each old parent solves its
-    /// children again. Answers the table slots it emptied. Used by `Drop`
-    /// and to take back a batch whose attach failed.
+    /// parent's children, the order list, the table, the artboard's own
+    /// sets, and the arena; then each old
+    /// parent solves its children again. Answers the table slots it emptied.
+    /// Used by `Drop` and to take back a batch whose attach failed. The
+    /// graph edges and scroll content lists are the rebuild's.
     fn remove_objects(
         root: &CoreHandle,
         gone: &HashSet<CoreHandle>,
@@ -1736,19 +1548,11 @@ impl Artboard {
                     container.remove_child(element);
                 }
             });
-            for constraint in children_of(parent)
-                .into_iter()
-                .filter(|child| child.is_type_of(ScrollConstraintBase::TYPE_KEY))
-            {
-                constraint.with_downcast_mut::<ScrollConstraint, _>(|constraint| {
-                    constraint.forget_content_child(element)
-                });
-            }
             if !parents.contains(parent) {
                 parents.push(parent.clone());
             }
         }
-        let (freed, arena, helpers) = root
+        let (freed, arena) = root
             .with_downcast_mut::<Artboard, _>(|artboard| {
                 if let Some(order) = artboard.object_order.as_mut() {
                     order.retain(|object| !gone.contains(object));
@@ -1770,77 +1574,21 @@ impl Artboard {
                     .scripted_interpolators
                     .borrow_mut()
                     .retain(|object, _| !gone.contains(object));
-                let helpers: Vec<
-                    crate::mechanical_port::source::component::ComponentOccurrenceHandle,
-                > = artboard
-                    .dependency_order
-                    .iter()
-                    .filter(|entry| entry.authored().is_none())
-                    .cloned()
-                    .collect();
-                (freed, artboard.core_arena.clone(), helpers)
+                (freed, artboard.core_arena.clone())
             })
             .expect("a live artboard");
-        // Whether a scroll constraint or bar goes, read while it is live.
-        let drops_a_drag = gone.iter().any(|object| {
-            object.is_type_of(ScrollConstraintBase::TYPE_KEY)
-                || object.is_type_of(ScrollBarConstraintBase::TYPE_KEY)
-        });
-        // Drop the removed objects only once all are out of the arena.
+        // Drop the removed objects only once all are out of the arena. The
+        // edges that survivors had to them go with the rebuild that follows,
+        // which wires the graph again from what remains.
         let removed: Vec<Box<dyn CoreObject>> = gone
             .iter()
             .filter_map(|object| arena.remove(object))
             .collect();
         drop(removed);
-
-        let is_gone =
-            |dependent: &crate::mechanical_port::source::component::ComponentOccurrenceHandle| {
-                match dependent.authored() {
-                    Some(handle) => !handle.is_alive(),
-                    None => !dependent.is_live_helper(),
-                }
-            };
-        let remaining: Vec<CoreHandle> = root
-            .with_downcast::<Artboard, _>(|artboard| {
-                artboard.objects.iter().flatten().cloned().collect()
-            })
-            .expect("a live artboard");
-        for object in &remaining {
-            object.with_mut(|object| {
-                if let Some(component) = object.as_component_mut() {
-                    component.forget_dependents_where(&is_gone);
-                }
-            });
-        }
-        for helper in helpers.iter().filter(|helper| helper.is_live_helper()) {
-            helper.with_component_mut(|component| component.forget_dependents_where(&is_gone));
-        }
-        if drops_a_drag {
-            Self::mark_interaction_targets_again(&remaining);
-        }
         for parent in parents.iter().filter(|parent| parent.is_alive()) {
             Self::resync_layout_parent(parent);
         }
         freed
-    }
-
-    /// A box a scroll constraint or scroll bar drags keeps a drawable proxy.
-    /// When a drop takes one of those away, work the marks out again from
-    /// the ones that remain, so the box is as if the dropped one never was.
-    fn mark_interaction_targets_again(remaining: &[CoreHandle]) {
-        for object in remaining {
-            object.with_mut(|object| {
-                if let Some(layout) = object.as_layout_component_mut() {
-                    layout.clear_interaction_target();
-                }
-            });
-        }
-        for object in remaining {
-            object.with_downcast::<ScrollConstraint, _>(ScrollConstraint::mark_interaction_target);
-            object.with_downcast::<ScrollBarConstraint, _>(
-                ScrollBarConstraint::mark_interaction_targets,
-            );
-        }
     }
 
     /// Objects that remain may hold a stored id naming a slot a drop emptied

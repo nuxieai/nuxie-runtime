@@ -55,38 +55,6 @@ impl<U: DirtDependent> DependencyHelper<U> {
         self.dependents.erase_if(gone);
     }
 
-    /// Our layer (UNIV-7604): move each dependent `placed` answers true for
-    /// to just before the first other dependent that ranks after it, so
-    /// dependents added late sit where a file would have added them. The
-    /// others keep their order; a dependent with no rank goes last.
-    pub(crate) fn place_dependents(
-        &mut self,
-        placed: impl Fn(&ComponentOccurrenceHandle) -> bool,
-        rank: impl Fn(&ComponentOccurrenceHandle) -> Option<usize>,
-    ) {
-        if !self.dependents.iter().any(&placed) {
-            return;
-        }
-        let (moving, mut kept): (Vec<_>, Vec<_>) = self
-            .dependents
-            .iter()
-            .cloned()
-            .partition(|dependent| placed(dependent));
-        for dependent in moving {
-            let at = rank(&dependent)
-                .and_then(|own| {
-                    kept.iter()
-                        .position(|other| rank(other).is_some_and(|other| other > own))
-                })
-                .unwrap_or(kept.len());
-            kept.insert(at, dependent);
-        }
-        self.dependents.clear();
-        for dependent in kept {
-            self.dependents.push_back(dependent);
-        }
-    }
-
     pub fn add_dirt_to_dependents(&mut self, value: ComponentDirt) {
         if self.dependents.empty() {
             return;

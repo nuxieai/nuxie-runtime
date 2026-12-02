@@ -754,6 +754,15 @@ impl Artboard {
         Ok(receipt)
     }
 
+    /// Our layer (UNIV-7604): whether this artboard can be copied. A copy
+    /// is made from the table, in table order, and an instance whose tree
+    /// a batch changed (it created or dropped something) has a table whose
+    /// order is not its tree's: what it created sits at the end, seated in
+    /// its tree by the order list. Copying it is refused.
+    pub fn is_copyable(&self) -> bool {
+        self.tree_revision() == 0
+    }
+
     /// The tree revision of this instance: how many batches created or
     /// dropped anything in it.
     pub fn tree_revision(&self) -> u64 {

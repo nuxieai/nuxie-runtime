@@ -8457,6 +8457,16 @@ impl Artboard {
         retain_definitions: bool,
         factory: Option<RuntimeFactoryHandle>,
     ) -> Option<RuntimeArtboardInstanceHandle> {
+        // Our layer (UNIV-7604): a copy is made from the table, in table
+        // order. A batch that created or dropped anything leaves a table
+        // whose order is not its tree's, so an instance whose tree a batch
+        // changed is not copied (`is_copyable`).
+        if !source
+            .with_downcast::<Artboard, _>(Artboard::is_copyable)
+            .unwrap_or(true)
+        {
+            return None;
+        }
         let (mut definition, objects, data_binds) =
             source.with_downcast::<Artboard, _>(|source| {
                 (
@@ -9093,10 +9103,13 @@ impl RuntimeArtboardInstanceHandle {
         });
         self.set_size(width, height);
     }
+    /// A copy of this instance. None when a batch changed its tree
+    /// (`Artboard::is_copyable`).
     pub fn instance(&self) -> Option<Self> {
         Artboard::instance_from_handle(&self.core_handle())
     }
 
+    /// `instance`, drawing through `factory`.
     pub fn instance_with_factory(&self, factory: Option<RuntimeFactoryHandle>) -> Option<Self> {
         Artboard::instance_from_handle_with_factory(&self.core_handle(), factory)
     }

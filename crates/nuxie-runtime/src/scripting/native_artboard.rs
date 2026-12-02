@@ -156,6 +156,15 @@ impl ScriptArtboard for NativeScriptArtboard {
                 })
             })
             .transpose()?;
+        if !self
+            .owner
+            .artboard
+            .with_artboard(|artboard| artboard.base.is_copyable())
+        {
+            return Err(ScriptError::new(
+                "an artboard whose tree was changed by command is not copied",
+            ));
+        }
         let artboard = Artboard::instance_from_handle(&self.owner.artboard.core_handle())
             .ok_or_else(|| ScriptError::new("Could not instantiate artboard"))?;
         artboard.with_artboard_mut(|artboard| artboard.base.set_frame_origin(false));

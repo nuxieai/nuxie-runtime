@@ -153,8 +153,9 @@ pub enum BatchProblem {
     NotAFileProperty {
         property: u16,
     },
-    /// The property is read only when the file loads (`READ_AT_LOAD`), so a
-    /// value written by command would never be read.
+    /// The property is read only when the file loads (`READ_AT_LOAD`): by
+    /// its kind's import, which a created object never runs, or by a pass
+    /// over the loaded file. A value written by command would never be read.
     ReadOnlyAtLoad {
         property: u16,
     },
@@ -353,11 +354,15 @@ const READ_WHEN_ATTACHED: &[(&str, &str)] = &[
     ("NSlicerTileMode", "style"),
 ];
 
-/// Properties read only when the file loads. A value written by command,
-/// on a created object or an existing one, is never read.
+/// Properties read only when the file loads: by the kind's `import`, which
+/// a created object never runs, or by a pass over the loaded file. A value
+/// written by command, on a created object or an existing one, is never
+/// read.
 const READ_AT_LOAD: &[(&str, &str)] = &[
     // The live move plan reads each box's flight key when the file loads.
     ("LayoutCssStyle", "flightKey"),
+    // ScrollConstraint::import clones the backboard's physics it names.
+    ("ScrollConstraint", "physicsId"),
 ];
 
 /// Whether `property` of `kind` is listed in `list`.

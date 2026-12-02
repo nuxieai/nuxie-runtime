@@ -2181,6 +2181,17 @@ inverts once. On an object that existed such a `Set` is refused as
 does not help here: it wires edges and derives lists again, but does not redo
 what a kind copies or works out in its own attach callbacks.
 
+And some kinds read a property at each update but have no change callback
+for it, at the pin as here (`NO_CHANGE_CALLBACK`): a path's `pathFlags` and
+`isClosed`, read when the path is built, and a weight's values and indices
+(and a cubic weight's in and out ones), read when the skin deforms. A change
+marks nothing dirty, so a drawn instance keeps what it drew until something
+else dirties the path or the skin. On an object created in the batch they are
+written before attach and take effect; on one that existed a `Set` is refused
+(`NoChangeCallback`). A change callback that adds the dirt would take them; the
+generated callbacks have no hook for `pathFlags`, so that is left for the
+generator.
+
 A batch is host input, so a `Set` never panics the engine, whatever a file
 with the same value would do. On any object the check refuses:
 

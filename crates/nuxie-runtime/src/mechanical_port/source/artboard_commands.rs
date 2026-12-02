@@ -180,6 +180,14 @@ pub enum BatchProblem {
         kind: u16,
         property: u16,
     },
+    /// A `Set` on an object that existed before the batch, of a property
+    /// its kind reads at each use but reports no change of
+    /// (`NO_CHANGE_CALLBACK`): nothing would be marked dirty, so a drawn
+    /// instance would keep what it drew with the old value.
+    NoChangeCallback {
+        kind: u16,
+        property: u16,
+    },
     /// The object's decoder did not take the value.
     ValueNotRead {
         property: u16,
@@ -412,6 +420,28 @@ const READ_WHEN_ATTACHED: &[(&str, &str)] = &[
     ("Tendon", "ty"),
 ];
 
+/// Properties read at each use whose change nothing reports: the kind has
+/// no change callback for them (none at the pin either), so a change marks
+/// nothing dirty and a drawn instance keeps what it drew until something
+/// else dirties it. On an object created in the batch they are written
+/// before it is attached and take effect; on one that existed, a `Set` is
+/// refused (`NoChangeCallback`).
+const NO_CHANGE_CALLBACK: &[(&str, &str)] = &[
+    // Read by the path's update (`PathCells::authored_flags`, the hidden
+    // flag), which only path dirt starts.
+    ("Path", "pathFlags"),
+    // Read by the path's update, which only path dirt starts.
+    ("PointsCommonPath", "isClosed"),
+    // Read by the skin's deform of each vertex, which only skin dirt
+    // starts.
+    ("Weight", "values"),
+    ("Weight", "indices"),
+    ("CubicWeight", "inValues"),
+    ("CubicWeight", "inIndices"),
+    ("CubicWeight", "outValues"),
+    ("CubicWeight", "outIndices"),
+];
+
 /// Properties read only when the file loads: by the kind's `import`, which
 /// a created object never runs, or by a pass over the loaded file. A value
 /// written by command, on a created object or an existing one, is never
@@ -516,6 +546,12 @@ fn listed(list: &[(&str, &str)], kind: u16, property: u16) -> bool {
 pub(super) fn resolved_only_at_attach(kind: u16, property: u16) -> bool {
     (is_table_id(kind, property) && id_read_again(kind, property).is_none())
         || listed(READ_WHEN_ATTACHED, kind, property)
+}
+
+/// Whether a `Set` of `property` on an existing object of `kind` is
+/// refused because no change callback reports it (`NO_CHANGE_CALLBACK`).
+pub(super) fn no_change_callback(kind: u16, property: u16) -> bool {
+    listed(NO_CHANGE_CALLBACK, kind, property)
 }
 
 /// Whether the file format carries `property` of `kind`: a property its
@@ -1278,6 +1314,14 @@ impl Artboard {
                             && resolved_only_at_attach(kind, *property)
                         {
                             return Err(refuse(BatchProblem::ResolvedOnlyAtAttach {
+                                kind,
+                                property: *property,
+                            }));
+                        }
+                        if matches!(target, Target::Existing(..))
+                            && no_change_callback(kind, *property)
+                        {
+                            return Err(refuse(BatchProblem::NoChangeCallback {
                                 kind,
                                 property: *property,
                             }));

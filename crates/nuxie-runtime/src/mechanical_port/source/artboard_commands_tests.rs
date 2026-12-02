@@ -4760,6 +4760,30 @@ fn a_bind_matrix_or_ik_chain_is_set_only_on_a_new_object() {
     });
 }
 
+/// A path's flags and whether it is closed, and a weight's values and
+/// indices, are read at each update, but no change of them marks anything
+/// dirty: on an object that existed before the batch, a `Set` of any of
+/// them is refused, since a drawn instance would keep what it drew.
+#[test]
+fn a_value_no_change_reports_is_set_only_on_a_new_object() {
+    let mut sets = vec![
+        (111, "PointsPath", "isClosed", CommandValue::Bool(true)),
+        (111, "PointsPath", "pathFlags", CommandValue::Unsigned(1)),
+        (116, "Weight", "values", CommandValue::Unsigned(254)),
+        (116, "Weight", "indices", CommandValue::Unsigned(0)),
+    ];
+    for name in ["values", "inValues", "outValues"] {
+        sets.push((122, "CubicWeight", name, CommandValue::Unsigned(254)));
+    }
+    for name in ["indices", "inIndices", "outIndices"] {
+        sets.push((122, "CubicWeight", name, CommandValue::Unsigned(0)));
+    }
+    set_only_on_a_new_object(&sets, |kind, property| BatchProblem::NoChangeCallback {
+        kind,
+        property,
+    });
+}
+
 /// Values a host might send for `property` of `kind` that are outside
 /// what it accepts or at its edges: for a number, not a number, the
 /// infinities and negatives; for an unsigned or signed int, the largest

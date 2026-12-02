@@ -1647,6 +1647,51 @@ mod fixtures {
     }
 
     /// A CSS artboard 300 by 100 holding a flex row "row" (id 3) with a box
+    /// "holder" (id 6) holding a shape (id 9) with a stroked 100 by 40
+    /// rectangle; `effect` adds the stroke's effect (`(kind, properties)`
+    /// records under the stroke, the first one under the stroke and each
+    /// later one under the first).
+    pub(super) fn stroked_rectangle(effect: &[(&str, Vec<(&str, V<'static>)>)]) -> Vec<u8> {
+        use V::*;
+        let mut b = header(300.0, 100.0);
+        let mut next = 3;
+        let mut row = sized(300.0, 100.0);
+        row.push(("display", U(1)));
+        let row = css_box(&mut b, &mut next, 0, "row", &row, None);
+        let holder = css_box(&mut b, &mut next, row, "holder", &sized(120.0, 60.0), None);
+        let shape = next;
+        obj(&mut b, "Shape", &[("parentId", U(holder))]);
+        obj(
+            &mut b,
+            "Rectangle",
+            &[
+                ("parentId", U(shape)),
+                ("width", F(100.0)),
+                ("height", F(40.0)),
+            ],
+        );
+        let stroke = shape + 2;
+        obj(
+            &mut b,
+            "Stroke",
+            &[("parentId", U(shape)), ("thickness", F(4.0))],
+        );
+        obj(
+            &mut b,
+            "SolidColor",
+            &[("parentId", U(stroke)), ("colorValue", Color(RED))],
+        );
+        let first = stroke + 2;
+        for (index, (kind, properties)) in effect.iter().enumerate() {
+            let parent = if index == 0 { stroke } else { first };
+            let mut record = vec![("parentId", U(parent))];
+            record.extend(properties.iter().cloned());
+            obj(&mut b, kind, &record);
+        }
+        b
+    }
+
+    /// A CSS artboard 300 by 100 holding a flex row "row" (id 3) with a box
     /// "holder" (id 6) holding a root bone (9) with a bone (10), and a red
     /// shape (11) whose points path (12) is skinned (skin 19, one tendon 20
     /// on bone 10) and has three vertices, each fully weighted: the first to
@@ -4659,6 +4704,39 @@ fn a_weight_naming_a_bone_its_skin_lacks_draws() {
     assert_eq!(loads_and_draws(fixtures::skinned_path(1)), Ok(()));
     assert_eq!(loads_and_draws(fixtures::skinned_path(2)), Ok(()));
     assert_eq!(loads_and_draws(fixtures::skinned_path(255)), Ok(()));
+}
+
+/// A file whose dashes make no headway (lengths 1 and -1, or 5 and -6)
+/// loads and draws. It looped forever, for a loaded file as for a batch.
+#[test]
+fn dashes_that_make_no_headway_draw() {
+    use crate::live_move_fixture::V::*;
+    let dashes = |lengths: &[f32]| {
+        let mut effect: Vec<(&str, Vec<(&str, crate::live_move_fixture::V<'static>)>)> =
+            vec![("DashPath", Vec::new())];
+        effect.extend(
+            lengths
+                .iter()
+                .map(|length| ("Dash", vec![("length", F(*length))])),
+        );
+        fixtures::stroked_rectangle(&effect)
+    };
+    assert_eq!(loads_and_draws(dashes(&[4.0, 2.0])), Ok(()));
+    assert_eq!(loads_and_draws(dashes(&[1.0, -1.0])), Ok(()));
+    assert_eq!(loads_and_draws(dashes(&[5.0, -6.0])), Ok(()));
+}
+
+/// A file whose synchronized trim ends so far past its path that taking a
+/// length off leaves the end as it was loads and draws. It looped forever,
+/// for a loaded file as for a batch.
+#[test]
+fn a_trim_ending_far_past_its_path_draws() {
+    use crate::live_move_fixture::V::*;
+    let trim = |end: f32| {
+        fixtures::stroked_rectangle(&[("TrimPath", vec![("end", F(end)), ("modeValue", U(2))])])
+    };
+    assert_eq!(loads_and_draws(trim(2.5)), Ok(()));
+    assert_eq!(loads_and_draws(trim(1.0e12)), Ok(()));
 }
 
 /// What a panic's payload says.

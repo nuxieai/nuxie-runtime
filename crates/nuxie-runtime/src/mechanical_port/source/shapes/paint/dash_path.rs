@@ -74,7 +74,21 @@ pub trait PathDasher {
             let mut dashed = 0.0;
             let mut distance = offset.normalized_length(measure.length(), true);
             let mut draw = true;
+            // Our layer (UNIV-7604): how far the dashes had gone when the
+            // current pass over them began. Upstream loops until the dashes
+            // cover the path (src/shapes/paint/dash_path.cpp:56-96 at the
+            // pin), which never happens when a pass makes no headway: the
+            // lengths sum to zero or less (a negative length), or each is
+            // lost to rounding against what is dashed. Such a pass ends the
+            // dashing here; any pass that makes headway goes on as upstream.
+            let mut pass_start = dashed;
             while dashed < measure.length() {
+                if dash_index > 0 && dash_index % dashes.len() == 0 {
+                    if dashed <= pass_start {
+                        break;
+                    }
+                    pass_start = dashed;
+                }
                 let dash = &dashes[dash_index % dashes.len()];
                 dash_index += 1;
                 let mut length = dash

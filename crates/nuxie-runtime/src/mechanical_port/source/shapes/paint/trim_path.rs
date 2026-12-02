@@ -203,6 +203,14 @@ impl TrimPath {
                     }
                     contour.get_segment(start, end, raw, true);
                     while end > length {
+                        // Our layer (UNIV-7604): an end so far past the
+                        // contour that taking one length off leaves it as it
+                        // was would never end (upstream loops there,
+                        // src/shapes/paint/trim_path.cpp:159 at the pin);
+                        // the trim stops wrapping instead.
+                        if end - length >= end {
+                            break;
+                        }
                         start = 0.0;
                         end -= length;
                         contour.get_segment(start, end, raw, !contour.is_closed());

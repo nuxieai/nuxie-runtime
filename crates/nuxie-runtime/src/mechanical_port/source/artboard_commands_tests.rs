@@ -1597,6 +1597,50 @@ mod fixtures {
         b
     }
 
+    /// A CSS artboard 300 by 100 whose file holds one image asset: a flex
+    /// row "row" (id 3) holding a 40 by 40 box "picture" (id 6) with an
+    /// image of that asset (id 9), then a blue box "c" (id 10).
+    pub(super) fn image_in_box() -> Vec<u8> {
+        use V::*;
+        let mut b = paint_header();
+        obj(&mut b, "Backboard", &[]);
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        png.extend_from_slice(&40u32.to_be_bytes());
+        png.extend_from_slice(&40u32.to_be_bytes());
+        obj(
+            &mut b,
+            "ImageAsset",
+            &[("assetId", U(0)), ("width", F(40.0)), ("height", F(40.0))],
+        );
+        obj(&mut b, "FileAssetContents", &[("bytes", Bytes(&png))]);
+        obj(
+            &mut b,
+            "Artboard",
+            &[
+                ("name", S("commands")),
+                ("width", F(300.0)),
+                ("height", F(100.0)),
+                ("styleId", U(2)),
+            ],
+        );
+        obj(&mut b, "LayoutCssStyle", &[("parentId", U(0))]);
+        obj(&mut b, "LayoutComponentStyle", &[("parentId", U(0))]);
+        let mut next = 3;
+        let mut row = sized(300.0, 100.0);
+        row.push(("display", U(1)));
+        let row = css_box(&mut b, &mut next, 0, "row", &row, None);
+        let picture = css_box(&mut b, &mut next, row, "picture", &sized(40.0, 40.0), None);
+        assert_eq!(picture, 6);
+        obj(
+            &mut b,
+            "Image",
+            &[("parentId", U(picture)), ("assetId", U(0))],
+        );
+        next += 1;
+        css_box(&mut b, &mut next, row, "c", &sized(40.0, 40.0), Some(BLUE));
+        b
+    }
+
     /// A CSS artboard 300 by 100 with a view model "m" of one number "n":
     /// a flex row "row" (id 3) of 40 by 40 boxes "a" red (id 6) and "b"
     /// green (id 11), whose opacity is bound to "n" by a data bind (which
@@ -2449,6 +2493,7 @@ fn refuses_kinds_tied_at_import() {
         "Video",
         "PaintImage",
         "TextStyleGlobal",
+        "Image",
     ] {
         let error = refused(&[create(1, kind(name), ObjectRef::Loaded(3))]);
         assert!(
@@ -3757,6 +3802,73 @@ fn a_created_focus_record_goes_before_a_later_nested_artboards_nodes() {
         focus_labels(&live, &roots(&manager)),
         focus_labels(&file, &roots(&file_manager)),
     );
+}
+
+// ---- File assets ----
+
+/// A dropped image leaves the list of referencers on the image asset it
+/// showed. (An image cannot be created by command until assets are named
+/// by name: `refuses_kinds_tied_at_import`.)
+#[test]
+fn a_dropped_image_leaves_its_asset() {
+    use crate::mechanical_port::source::{
+        generated::core_registry::FileAssetCapability, shapes::image::Image,
+    };
+    let live = Live::load(&fixtures::image_in_box()).expect("image in a box");
+    let image = live.loaded(9);
+    let asset = image
+        .with_downcast::<Image, _>(|image| image.file_asset_referencer.asset())
+        .flatten()
+        .expect("the image has its asset");
+    let listed = |image: &CoreHandle| {
+        asset
+            .with(|asset| {
+                asset.as_file_asset().map(|asset| {
+                    asset
+                        .file_asset_base()
+                        .file_asset_referencers()
+                        .contains(image)
+                })
+            })
+            .flatten()
+            .unwrap_or(false)
+    };
+    assert!(listed(&image), "the loaded image is listed");
+    live.apply(&[Command::Drop {
+        element: ObjectRef::Loaded(6),
+    }])
+    .expect("dropped");
+    assert!(!listed(&image), "the dropped image is not");
+}
+
+/// A text style's font names a file asset by index, which only import
+/// resolves: setting it by command is refused.
+#[test]
+fn refuses_a_font_asset_on_a_text_style() {
+    let font = key("TextStyle", "fontAssetId");
+    let mut commands = box_commands(100, ObjectRef::Loaded(3), None, fixtures::RED);
+    commands.extend([
+        Command::Create {
+            id: 110,
+            kind: kind("Text"),
+            parent: ObjectRef::Id(100),
+            after: Some(ObjectRef::Id(103)),
+        },
+        Command::Create {
+            id: 111,
+            kind: kind("TextStylePaint"),
+            parent: ObjectRef::Id(110),
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(111),
+            property: font,
+            value: CommandValue::Unsigned(0),
+        },
+    ]);
+    let error = refused(&commands);
+    assert_eq!(error.command, commands.len() - 1);
+    assert_eq!(error.problem, BatchProblem::NamesAnAsset { property: font });
 }
 
 // ---- The artboard's own sets and data binds ----

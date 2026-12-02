@@ -10857,6 +10857,13 @@ impl CoreRegistry {
         {
             return crate::mechanical_port::source::constraints::ik_constraint::IKConstraint::set_strength_occurrence(handle, value);
         }
+        // A draggable constraint marks its parent dirty after it lets go of
+        // itself: the parent's dirt reaches the constraint again.
+        if property_key == i32::from(ConstraintBase::STRENGTH_PROPERTY_KEY)
+            && handle.is_type_of(crate::mechanical_port::source::generated::constraints::draggable_constraint_base::DraggableConstraintBase::TYPE_KEY)
+        {
+            return crate::mechanical_port::source::constraints::draggable_constraint::DraggableConstraint::set_strength_occurrence(handle, value);
+        }
         use crate::mechanical_port::source::generated::constraints::{
             constraint_base::ConstraintBase, follow_path_constraint_base::FollowPathConstraintBase,
             list_follow_path_constraint_base::ListFollowPathConstraintBase,

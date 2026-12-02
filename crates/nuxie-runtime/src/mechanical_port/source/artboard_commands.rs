@@ -9,7 +9,7 @@
 //! instance no batch touched never reads what this module keeps.
 use super::*;
 use crate::mechanical_port::source::{
-    core::CoreObject,
+    core::{CoreObject, field_types::core_int_type::CoreIntType},
     generated::{
         component_base::ComponentBase,
         layout::layout_component_style_base::LayoutComponentStyleBase,
@@ -32,6 +32,8 @@ pub enum ObjectRef {
 #[derive(Clone, Debug, PartialEq)]
 pub enum CommandValue {
     Number(f32),
+    /// A whole number, as the file format writes it: a signed property
+    /// takes it zigzag encoded, as a file stores it.
     Unsigned(u32),
     Bool(bool),
     Color(u32),
@@ -132,16 +134,28 @@ pub enum BatchProblem {
         property: u16,
     },
     /// A `Set` on an object that existed before the batch, of a property
-    /// that names an object by table index and that its kind resolves only
-    /// when the object is attached (every table-id property but those in
-    /// `IDS_READ_AGAIN`). The stored id would change while the object kept
-    /// the handle it resolved. Rebinding is not built.
+    /// its kind reads only when the object is attached: a property that
+    /// names an object by table index (every one but those in
+    /// `IDS_READ_AGAIN`), or one in `READ_WHEN_ATTACHED`. The stored value
+    /// would change while the object kept what it read. Rebinding is not
+    /// built.
     ResolvedOnlyAtAttach {
         kind: u16,
         property: u16,
     },
     /// The object's decoder did not take the value.
     ValueNotRead {
+        property: u16,
+    },
+    /// The property is the runtime's own state, which the file format does
+    /// not carry: a computed layout value, a scroll position or velocity.
+    /// A file never writes it, so neither does a batch.
+    NotAFileProperty {
+        property: u16,
+    },
+    /// The property is read only when the file loads (`READ_AT_LOAD`), so a
+    /// value written by command would never be read.
+    ReadOnlyAtLoad {
         property: u16,
     },
     /// A `Set` would name a file asset (an image's or a text style's font):
@@ -319,10 +333,48 @@ fn id_read_again(kind: u16, property: u16) -> Option<IdRead> {
         .map(|(_, _, how)| *how)
 }
 
+/// Properties other than table ids that a kind reads only when its object
+/// is attached. On an object created in the batch they are written before
+/// it is attached and take effect; on one that existed, nothing reads them
+/// again.
+const READ_WHEN_ATTACHED: &[(&str, &str)] = &[
+    // ScrollConstraint::on_added_clean decides the scroll mode from them;
+    // a viewport in CSS mode ignores a later change.
+    ("ScrollConstraint", "virtualize"),
+    ("ScrollConstraint", "infinite"),
+];
+
+/// Properties read only when the file loads. A value written by command,
+/// on a created object or an existing one, is never read.
+const READ_AT_LOAD: &[(&str, &str)] = &[
+    // The live move plan reads each box's flight key when the file loads.
+    ("LayoutCssStyle", "flightKey"),
+];
+
+/// Whether `property` of `kind` is listed in `list`.
+fn listed(list: &[(&str, &str)], kind: u16, property: u16) -> bool {
+    let (Some(definition), Some(property)) = (
+        nuxie_schema::definition_by_type_key(kind),
+        schema_property(kind, property),
+    ) else {
+        return false;
+    };
+    list.iter()
+        .any(|(owner, name)| definition.is_a(owner) && *name == property.name)
+}
+
 /// Whether a `Set` of `property` on an existing object of `kind` is
-/// refused: a table-id property its kind resolves only when attached.
+/// refused: a property its kind reads only when attached, a table id it
+/// resolves then or one in `READ_WHEN_ATTACHED`.
 pub(super) fn resolved_only_at_attach(kind: u16, property: u16) -> bool {
-    is_table_id(kind, property) && id_read_again(kind, property).is_none()
+    (is_table_id(kind, property) && id_read_again(kind, property).is_none())
+        || listed(READ_WHEN_ATTACHED, kind, property)
+}
+
+/// Whether the file format carries `property` of `kind`: a property its
+/// decoder reads. The others are the runtime's own state.
+fn is_file_property(kind: u16, property: u16) -> bool {
+    schema_property(kind, property).is_none_or(|property| property.deserializes)
 }
 
 /// Properties that name a file asset by its index in the file. Only import
@@ -1014,8 +1066,18 @@ impl Artboard {
                                 property: *property,
                             }));
                         }
+                        if !is_file_property(kind, *property) {
+                            return Err(refuse(BatchProblem::NotAFileProperty {
+                                property: *property,
+                            }));
+                        }
                         if names_an_asset(kind, *property) {
                             return Err(refuse(BatchProblem::NamesAnAsset {
+                                property: *property,
+                            }));
+                        }
+                        if listed(READ_AT_LOAD, kind, *property) {
+                            return Err(refuse(BatchProblem::ReadOnlyAtLoad {
                                 property: *property,
                             }));
                         }
@@ -1855,11 +1917,24 @@ impl Artboard {
 
     // ---- After the rebuild ----
 
+    /// Whether `property` of `object` is a signed integer in the schema.
+    fn is_signed(object: &CoreHandle, property: u16) -> bool {
+        object.core_type().is_some_and(|kind| {
+            schema_property(kind, property)
+                .is_some_and(|property| property.runtime_type == nuxie_schema::FieldKind::Int)
+        })
+    }
+
     fn set_existing(set: &ExistingSet) {
         let key = i32::from(set.property);
         let object = &set.object;
         let applied = match &set.value {
             CommandValue::Number(value) => CoreRegistry::set_double_handle(object, key, *value),
+            // A signed property takes its value by the int setter, decoded
+            // as its decoder decodes the file's.
+            CommandValue::Unsigned(value) if Self::is_signed(object, set.property) => {
+                CoreRegistry::set_int_handle(object, key, CoreIntType::zigzag_decode(*value))
+            }
             CommandValue::Unsigned(value) => CoreRegistry::set_uint_handle(object, key, *value),
             CommandValue::Id(_) => CoreRegistry::set_uint_handle(object, key, set.id_slot),
             CommandValue::Bool(value) => CoreRegistry::set_bool_handle(object, key, *value),

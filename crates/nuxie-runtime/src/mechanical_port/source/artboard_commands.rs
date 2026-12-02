@@ -144,6 +144,13 @@ pub enum BatchProblem {
     ValueNotRead {
         property: u16,
     },
+    /// A `Set` would name a file asset (an image's or a text style's font):
+    /// a file names its assets by index, and only import resolves that index
+    /// into the asset, so a value written by command would never be read.
+    /// Assets named by name come in stage 1d.
+    NamesAnAsset {
+        property: u16,
+    },
     /// Only a layout box other than the artboard can be dropped.
     DropNotLayoutBox(ObjectRef),
     DropRoot,
@@ -300,6 +307,23 @@ pub(super) fn resolved_only_at_attach(kind: u16, property: u16) -> bool {
     is_table_id(kind, property) && id_read_again(kind, property).is_none()
 }
 
+/// Properties that name a file asset by its index in the file. Only import
+/// resolves that index into the asset (`NamesAnAsset`).
+const ASSET_ID_PROPERTIES: &[(&str, &str)] = &[("TextStyle", "fontAssetId"), ("Image", "assetId")];
+
+/// Whether `property` of `kind` names a file asset.
+fn names_an_asset(kind: u16, property: u16) -> bool {
+    let (Some(definition), Some(property)) = (
+        nuxie_schema::definition_by_type_key(kind),
+        schema_property(kind, property),
+    ) else {
+        return false;
+    };
+    ASSET_ID_PROPERTIES
+        .iter()
+        .any(|(owner, name)| definition.is_a(owner) && *name == property.name)
+}
+
 /// Whether `kind` registers itself on the object its `property` names.
 fn registers_on_named(kind: u16, property: u16) -> bool {
     let (Some(definition), Some(property)) = (
@@ -369,6 +393,11 @@ const REFUSED_KINDS: &[(&str, &str)] = &[
         "belongs to the backboard; a scroll constraint takes it at import",
     ),
     ("AudioEvent", "plays an audio asset, tied at import"),
+    (
+        "Image",
+        "shows an image asset, which a file names by index and only import \
+         resolves; assets by name come in stage 1d",
+    ),
     ("Video", "plays a media asset, tied at import"),
     (
         "PaintImage",
@@ -923,6 +952,11 @@ impl Artboard {
                         }
                         if !value_fits(kind, *property, value) {
                             return Err(refuse(BatchProblem::ValueDoesNotFit {
+                                property: *property,
+                            }));
+                        }
+                        if names_an_asset(kind, *property) {
+                            return Err(refuse(BatchProblem::NamesAnAsset {
                                 property: *property,
                             }));
                         }
@@ -1532,7 +1566,7 @@ impl Artboard {
 
     /// Take `gone` out of the instance: each top element out of its
     /// parent's children, the order list, the table, the artboard's own
-    /// sets, and the arena; then each old
+    /// sets, the file assets that list them, and the arena; then each old
     /// parent solves its children again. Answers the table slots it emptied.
     /// Used by `Drop` and to take back a batch whose attach failed. The
     /// graph edges and scroll content lists are the rebuild's.
@@ -1577,6 +1611,15 @@ impl Artboard {
                 (freed, artboard.core_arena.clone())
             })
             .expect("a live artboard");
+        // An image or a text style is listed on the file asset it shows; it
+        // leaves that list as it leaves the instance.
+        for object in gone {
+            object.with_mut(|core| {
+                if let Some(referencer) = core.as_file_asset_referencer_mut() {
+                    referencer.detach(object.clone());
+                }
+            });
+        }
         // Drop the removed objects only once all are out of the arena. The
         // edges that survivors had to them go with the rebuild that follows,
         // which wires the graph again from what remains.

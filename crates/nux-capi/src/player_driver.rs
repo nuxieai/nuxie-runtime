@@ -772,8 +772,12 @@ pub struct NuxSceneCommandObject {
 /// and then the receipt fields hold what it did; otherwise it is the kind of
 /// refusal, `problem` its stable code within that kind, and nothing changed.
 /// `reason` describes a refusal in words, for logs. The views (`reason`,
-/// `created`, `dropped`, `moved`) are valid until the `drive` call that
-/// received the writer returns.
+/// `created`, `dropped`, `moved`) point into memory the writer owns. Each
+/// call's views stay valid and unchanged, later calls in the same turn
+/// included, until the `drive` call that received the writer returns; the
+/// writer and every view it gave are then freed. Copy what is needed before
+/// `drive` returns, and never free or write through a view. A view with a
+/// count of zero may hold any pointer and is not read.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct NuxSceneCommandOutcome {
@@ -853,7 +857,8 @@ fn command_object(object: &ObjectRef) -> NuxSceneCommandObject {
 /// refused and creates and sets apply. NULL_ARGUMENT for a NULL
 /// `out_outcome` or a NULL `commands` with a length, INVALID_STRUCT_SIZE
 /// for an outcome too small, and HANDLE_MISMATCH for a writer whose turn has
-/// ended; none of these applies anything.
+/// ended; none of these applies anything or writes `out_outcome`, and
+/// neither does the NOT_FOUND of a target that names list rows with no path.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nux_scene_writer_apply_commands(
     writer: *mut NuxSceneWriter,

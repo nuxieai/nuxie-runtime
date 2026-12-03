@@ -29,7 +29,9 @@
 use crate::live_move::{Driven, blend_color, effectively_hidden};
 use crate::mechanical_port::source::animation::keyframe_interpolator::transform_occurrence;
 use crate::property_transition::PropertyTransition;
-use crate::spring_interpolator::SpringInterpolator;
+use crate::spring_interpolator::{
+    Spring, SpringInterpolator, physics_progress_from, rest_time_from,
+};
 use crate::{CoreHandle, RuntimeArtboardInstanceHandle};
 use std::cell::Cell;
 
@@ -73,21 +75,104 @@ struct Running {
     /// The easing's length in seconds, already shortened.
     duration: f32,
     curve: Option<CoreHandle>,
+    /// The curve's physics form, when it is a spring in that form.
+    physics: Option<Physics>,
     reducible: bool,
-    /// The share of the way per second it starts with. See
-    /// [`retarget_speed`]: zero for every transition today.
+    /// The share of the way per second it starts with: zero but for a
+    /// spring given a new end while it ran ([`retarget_speed`]).
     start_speed: f32,
+}
+
+/// A spring's physics form (`crate::spring_interpolator`), as a transition
+/// starts with it: it plays in real time and runs until it rests, so its
+/// length is its rest time, not the record's `duration`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Physics {
+    stiffness: f32,
+    damping: f32,
+    mass: f32,
+}
+
+impl Physics {
+    /// Its length in seconds when it starts at `speed` shares of the way
+    /// per second: its rest time from that start, or `otherwise` for a
+    /// spring that never rests (no damping), which then moves to its end
+    /// there, as a key's segment shorter than the rest time does.
+    fn length(&self, speed: f32, otherwise: f32) -> f32 {
+        let rest = rest_time_from(self.stiffness, self.damping, self.mass, speed);
+        if rest.is_finite() {
+            rest as f32
+        } else {
+            otherwise
+        }
+    }
+
+    /// Its share of the way `seconds` after it starts at `speed`.
+    fn progress(&self, speed: f32, seconds: f32) -> f32 {
+        physics_progress_from(self.stiffness, self.damping, self.mass, speed, seconds)
+    }
 }
 
 /// A record's numbers, read when a write starts a transition: the running
 /// transition keeps them.
 #[derive(Clone)]
 struct Timing {
-    /// Seconds, not below zero.
+    /// Seconds, not below zero: the record's `duration`, or a physics
+    /// spring's rest time.
     duration: f32,
     delay: f32,
     curve: Option<CoreHandle>,
+    /// The curve is a spring, in either form.
+    spring: bool,
+    physics: Option<Physics>,
     reducible: bool,
+}
+
+impl Timing {
+    /// The numbers of the `PropertyTransition` record `record` and of its
+    /// curve. A physics spring's length is its rest time (from rest), and
+    /// the record's `duration` only where it never rests.
+    fn of(record: &CoreHandle) -> Option<Self> {
+        let (duration, delay, curve, reducible) =
+            record.with_downcast::<PropertyTransition, _>(|record| {
+                (
+                    record.duration().max(0.0),
+                    record.delay(),
+                    record.interpolator(),
+                    record.reducible(),
+                )
+            })?;
+        Some(Self::new(duration, delay, curve, reducible))
+    }
+
+    /// The timing a record gives with these numbers, its curve read for a
+    /// spring's form.
+    fn new(duration: f32, delay: f32, curve: Option<CoreHandle>, reducible: bool) -> Self {
+        let spring = curve
+            .as_ref()
+            .filter(|curve| curve.is_alive())
+            .and_then(|curve| curve.with_downcast::<SpringInterpolator, _>(|s| s.spring()));
+        let physics = match spring {
+            Some(Spring::Physics {
+                stiffness,
+                damping,
+                mass,
+            }) => Some(Physics {
+                stiffness,
+                damping,
+                mass,
+            }),
+            _ => None,
+        };
+        Self {
+            duration: physics.map_or(duration, |physics| physics.length(0.0, duration)),
+            delay,
+            curve,
+            spring: spring.is_some(),
+            physics,
+            reducible,
+        }
+    }
 }
 
 impl Running {
@@ -114,8 +199,15 @@ impl Running {
             } else {
                 timing.delay
             },
-            duration: timing.duration * shortening,
+            // A physics spring runs until it rests: CSS's shortening, which
+            // fits a timed curve into less time, does not apply to it.
+            duration: if timing.physics.is_some() {
+                timing.duration
+            } else {
+                timing.duration * shortening
+            },
             curve: timing.curve.clone(),
+            physics: timing.physics,
             reducible: timing.reducible,
             start_speed: 0.0,
         }
@@ -151,7 +243,12 @@ impl Running {
                 timing,
             )
         };
-        next.start_speed = retarget_speed(self, current, value, timing.curve.as_ref());
+        next.start_speed = retarget_speed(self, current, value, timing);
+        if let Some(physics) = next.physics {
+            // It runs from its new state, moving at the kept speed, until
+            // it rests from there.
+            next.duration = physics.length(next.start_speed, timing.duration);
+        }
         next
     }
 
@@ -169,8 +266,12 @@ impl Running {
     }
 
     /// The timing function's output at input progress `f`: the curve's, or
-    /// `f` itself with no curve or one that has gone.
+    /// `f` itself with no curve or one that has gone. A physics spring is
+    /// the oscillator `f · duration` seconds in, started at its start speed.
     fn output(&self, f: f32) -> f32 {
+        if let Some(physics) = self.physics {
+            return physics.progress(self.start_speed, f * self.duration);
+        }
         let eased = self
             .curve
             .as_ref()
@@ -180,9 +281,11 @@ impl Running {
         if self.start_speed == 0.0 || f >= 1.0 {
             return eased;
         }
-        // The speed it starts with fades out by the end: a Hermite term
-        // whose slope at the start is `start_speed` and which is zero, with
-        // zero slope, at the end.
+        // A spring in its duration form fills its length and lands on its
+        // end, so the speed it starts with fades out by then: a Hermite
+        // term whose slope at the start is `start_speed` and which is zero,
+        // with zero slope, at the end. The spring's own curve starts with
+        // zero slope, so the run starts at exactly the kept speed.
         eased + self.start_speed * self.duration * f * (1.0 - f) * (1.0 - f)
     }
 
@@ -215,7 +318,7 @@ impl Running {
 
     /// The speed of a number's value now, in its units per second.
     fn value_speed(&self) -> f32 {
-        const STEP: f32 = 1.0 / 1000.0;
+        const STEP: f32 = 1.0 / 10_000.0;
         match (
             self.value_at(self.elapsed),
             self.value_at(self.elapsed + STEP),
@@ -227,17 +330,18 @@ impl Running {
 }
 
 /// The speed, as a share of the new way per second, that a transition
-/// started over `running` from `from` to `to` along `curve` starts with.
+/// started over `running` from `from` to `to` with `timing` starts with.
 /// This is the one place it is decided (Levi, 2026-12-03, recorded in
 /// DECISIONS-settled: an interrupted spring keeps its speed). A spring
-/// (`SpringInterpolator`, 60004) carries the running value's speed into
-/// the new run, so it goes on at the speed it had, as an iOS spring does.
-/// Every timed curve (linear, cubic, elastic and the rest) starts from the
-/// value shown at rest, as CSS has it (rule 4.4). Only a number has a
-/// speed; a color starts at rest.
-fn retarget_speed(running: &Running, from: Driven, to: Driven, curve: Option<&CoreHandle>) -> f32 {
-    let spring = curve.is_some_and(|curve| curve.is_type_of(SpringInterpolator::TYPE_KEY));
-    if !spring {
+/// (`SpringInterpolator`, 60004, in either form) carries the speed the
+/// running value has at the retarget into the new run, so it goes on from
+/// its new state at the speed it had, as an iOS spring does: the physics
+/// form as its oscillator started at that speed, the duration form with
+/// the speed fading out over its length. Every timed curve (linear, cubic,
+/// elastic and the rest) starts from the value shown at rest, as CSS has it
+/// (rule 4.4). Only a number has a speed; a color starts at rest.
+fn retarget_speed(running: &Running, from: Driven, to: Driven, timing: &Timing) -> f32 {
+    if !timing.spring {
         return 0.0;
     }
     speed_share(running.value_speed(), from, to)
@@ -313,23 +417,16 @@ impl Transitions {
     pub(crate) fn write(&mut self, target: &CoreHandle, key: u16, value: Driven) -> Option<bool> {
         let at = self.position(target, key);
         let record = record_for(target, key);
-        let lands = match &record {
-            None => true,
-            Some(record) => self.lands_at_once(record, target),
-        };
-        if lands {
-            if let Some(at) = at {
-                self.running.remove(at);
+        let timing = record.as_ref().and_then(Timing::of);
+        let timing = match (&record, timing) {
+            (Some(record), Some(timing)) if !self.lands_at_once(record, &timing, target) => timing,
+            _ => {
+                if let Some(at) = at {
+                    self.running.remove(at);
+                }
+                return None;
             }
-            return None;
-        }
-        let record = record?;
-        let timing = record.with_downcast::<PropertyTransition, _>(|record| Timing {
-            duration: record.duration().max(0.0),
-            delay: record.delay(),
-            curve: record.interpolator(),
-            reducible: record.reducible(),
-        })?;
+        };
         match at {
             None => {
                 // Rule 1: the before-change value, read where any animation
@@ -366,22 +463,15 @@ impl Transitions {
         }
     }
 
-    /// Whether a write under `record` lands at once.
-    fn lands_at_once(&self, record: &CoreHandle, target: &CoreHandle) -> bool {
-        let Some((duration, delay, reducible, attached_at)) = record
-            .with_downcast::<PropertyTransition, _>(|record| {
-                (
-                    record.duration(),
-                    record.delay(),
-                    record.reducible(),
-                    record.attached_at(),
-                )
-            })
+    /// Whether a write under `record`, timed by `timing`, lands at once.
+    fn lands_at_once(&self, record: &CoreHandle, timing: &Timing, target: &CoreHandle) -> bool {
+        let Some(attached_at) =
+            record.with_downcast::<PropertyTransition, _>(|record| record.attached_at())
         else {
             return true;
         };
-        duration.max(0.0) + delay <= 0.0
-            || (self.reduce_motion && reducible)
+        timing.duration + timing.delay <= 0.0
+            || (self.reduce_motion && timing.reducible)
             || attached_at >= self.presented
             || target
                 .with(|object| effectively_hidden(object, None))
@@ -516,9 +606,35 @@ mod tests {
             delay,
             duration,
             curve: None,
+            physics: None,
             reducible: false,
             start_speed: 0.0,
         }
+    }
+
+    /// A transition from `start` to `end` that a write starts with `timing`.
+    fn started(start: f32, end: f32, timing: &Timing) -> Running {
+        let target = ARENA.with(|arena| arena.insert(PropertyTransition::default()));
+        let (start, end) = (Driven::Number(start), Driven::Number(end));
+        Running::new(&target, 0, (start, end), (start, 1.0), timing)
+    }
+
+    fn spring(set: impl FnOnce(&mut SpringInterpolator)) -> CoreHandle {
+        let mut spring = SpringInterpolator::default();
+        set(&mut spring);
+        ARENA.with(|arena| arena.insert(spring))
+    }
+
+    /// The physics spring the tests use: underdamped (ζ ≈ 0.35), so it
+    /// overshoots, resting after about 1.4 s.
+    const PHYSICS: (f32, f32, f32) = (200.0, 10.0, 1.0);
+
+    fn physics_spring() -> CoreHandle {
+        spring(|spring| {
+            spring.set_stiffness(PHYSICS.0);
+            spring.set_damping(PHYSICS.1);
+            spring.set_mass(PHYSICS.2);
+        })
     }
 
     fn number(value: Driven) -> f32 {
@@ -529,12 +645,7 @@ mod tests {
     }
 
     fn timing(curve: Option<CoreHandle>) -> Timing {
-        Timing {
-            duration: 1.0,
-            delay: 0.0,
-            curve,
-            reducible: false,
-        }
+        Timing::new(1.0, 0.0, curve, false)
     }
 
     /// A start speed shapes the way out and nothing else: the ends hold,
@@ -577,6 +688,88 @@ mod tests {
             "the same speed at the retarget: {speed} before, {kept} after"
         );
         assert_eq!(next.value_at(1.0), Driven::Number(200.0));
+    }
+
+    /// The duration form with a bounce, which overshoots: retargeted mid-run
+    /// it goes on from the value shown at the speed it had, and lands on
+    /// the new end at the end of its length.
+    #[test]
+    fn a_bouncy_duration_spring_retargeted_mid_run_keeps_its_speed() {
+        let curve = spring(|spring| {
+            spring.set_bounce(0.5);
+        });
+        let timing = timing(Some(curve));
+        assert!(
+            timing.spring && timing.physics.is_none(),
+            "the duration form"
+        );
+        let mut old = started(0.0, 100.0, &timing);
+        old.elapsed = 0.2;
+        let (shown, speed) = (number(old.value()), old.value_speed());
+        assert!(speed > 50.0, "the spring is moving: {speed}");
+
+        let next = old.retarget(Driven::Number(200.0), &timing);
+        assert_eq!(number(next.value_at(0.0)), shown, "no jump");
+        let kept = next.value_speed();
+        assert!(
+            (kept - speed).abs() < speed * 0.02,
+            "the same speed at the retarget: {speed} before, {kept} after"
+        );
+        assert_eq!(next.duration, 1.0, "the record's length");
+        assert_eq!(next.value_at(1.0), Driven::Number(200.0));
+    }
+
+    /// A physics spring's transition lasts its rest time, whatever the
+    /// record's `duration` says, and follows the oscillator in real time.
+    /// Oracle: the spring module's `rest_time` and `physics_progress`, the
+    /// physics form as a key plays it from rest.
+    #[test]
+    fn a_physics_spring_runs_for_its_rest_time() {
+        let (k, c, m) = PHYSICS;
+        let timing = Timing::new(5.0, 0.0, Some(physics_spring()), false);
+        let rest = crate::spring_interpolator::rest_time(k, c, m) as f32;
+        assert_eq!(timing.duration, rest, "its rest time, not 5 s");
+        let run = started(0.0, 100.0, &timing);
+        for t in [0.05_f32, 0.2, 0.5] {
+            let want = 100.0 * crate::spring_interpolator::physics_progress(k, c, m, t);
+            let got = number(run.value_at(t));
+            assert!((got - want).abs() < 1e-3, "at {t}: {got} against {want}");
+        }
+        assert!(
+            number(run.value_at(0.2)) > 100.0,
+            "it overshoots in real time"
+        );
+        assert!(!run.done_at(rest - 0.01));
+        assert!(run.done_at(rest));
+        assert_eq!(run.value_at(rest), Driven::Number(100.0));
+    }
+
+    /// A physics spring given a new end mid-run goes on from its new state:
+    /// from the value shown, at the speed it had there, until it rests from
+    /// that start. Given its start back, it reverses at the speed it had and
+    /// is not shortened: a spring runs until it rests.
+    #[test]
+    fn a_physics_spring_retargeted_mid_run_keeps_its_speed() {
+        let (k, c, m) = PHYSICS;
+        let timing = Timing::new(1.0, 0.0, Some(physics_spring()), false);
+        let mut old = started(0.0, 100.0, &timing);
+        old.elapsed = 0.06;
+        let (shown, speed) = (number(old.value()), old.value_speed());
+        assert!(speed > 100.0, "the spring is moving: {speed}");
+
+        for end in [200.0_f32, 0.0] {
+            let next = old.retarget(Driven::Number(end), &timing);
+            assert_eq!(number(next.value_at(0.0)), shown, "no jump to {end}");
+            let kept = next.value_speed();
+            assert!(
+                (kept - speed).abs() < speed.abs() * 0.02,
+                "the same speed toward {end}: {speed} before, {kept} after"
+            );
+            let rest = rest_time_from(k, c, m, next.start_speed) as f32;
+            assert_eq!(next.duration, rest, "its rest time from its new state");
+            assert!(rest > 0.5, "{rest}");
+            assert_eq!(next.value_at(rest), Driven::Number(end));
+        }
     }
 
     /// A timed curve given a new target mid-run starts from the value it

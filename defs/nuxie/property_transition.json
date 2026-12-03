@@ -20,7 +20,7 @@
         "int": 60034
       },
       "initialValue": "0",
-      "description": "The transition's length in seconds. With the delay, a combined length of 0 or less lands every write at once."
+      "description": "The transition's length in seconds. With the delay, a combined length of 0 or less lands every write at once. A spring curve in its physics form runs for its own rest time instead, and uses this only when it never rests."
     },
     "delay": {
       "type": "double",

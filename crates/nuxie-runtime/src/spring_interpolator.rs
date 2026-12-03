@@ -233,6 +233,93 @@ impl Oscillator {
         }
         1.0 - self.remaining(t)
     }
+
+    /// The rate the envelope falls at: `ζω₀` below critical damping, `ω₀`
+    /// at it and the slow rate `a` above it.
+    fn decay(&self) -> f64 {
+        match self.damping() {
+            Damping::Under(_) => self.zeta * self.omega,
+            Damping::Critical => self.omega,
+            Damping::Over(a, _) => a,
+        }
+    }
+
+    /// `y(t)` for a spring that starts moving: `x(0) = 0` and `x'(0) = v`,
+    /// a share of the way per second. The free response from `y(0) = 1`,
+    /// `y'(0) = −v`; with `v = 0` it is [`Self::remaining`].
+    fn remaining_from(&self, t: f64, v: f64) -> f64 {
+        if v == 0.0 {
+            return self.remaining(t);
+        }
+        let w = self.omega;
+        match self.damping() {
+            Damping::Under(wd) => {
+                let s = self.zeta * w;
+                (-s * t).exp() * ((wd * t).cos() + (s - v) * (wd * t).sin() / wd)
+            }
+            Damping::Critical => (-w * t).exp() * (1.0 + (w - v) * t),
+            // y = C₁e^(−at) + C₂e^(−bt) with C₁ + C₂ = 1 and aC₁ + bC₂ = v.
+            Damping::Over(a, gap) => (-a * t).exp() * (1.0 + (v - a) * (-gap * t).exp_m1() / gap),
+        }
+    }
+
+    /// The rest time of a spring that starts at speed `v`: from it on `|y|`
+    /// never exceeds [`REST_TOLERANCE`]. With `v = 0` it is [`Self::rest`].
+    /// Otherwise it is read from two envelopes, as [`Self::rest`] reads them,
+    /// so it is never early: with σ the [`Self::decay`] rate and
+    /// `c = |σ − v|`, `|y| ≤ (1 + ct) e^(−σt)` in every case (as
+    /// `|sin θ| ≤ θ` and `|expm1(−x)| ≤ x`), and `|y| ≤ R e^(−σt)` with
+    /// `R = √(1 + (c/ω_d)²)` below critical damping and `R = |C₁| + |C₂|`
+    /// above it.
+    fn rest_from(&self, v: f64) -> f64 {
+        if v == 0.0 {
+            return self.rest();
+        }
+        let (w, z) = (self.omega, self.zeta);
+        if w.is_infinite() {
+            return 0.0;
+        }
+        if !(w > 0.0 && z > 0.0) || z.is_infinite() || !v.is_finite() {
+            return f64::INFINITY;
+        }
+        let sigma = self.decay();
+        if !(sigma > 0.0) {
+            return f64::INFINITY;
+        }
+        let c = (sigma - v).abs();
+        let reach = match self.damping() {
+            Damping::Under(wd) => (1.0 + (c / wd).powi(2)).sqrt(),
+            Damping::Critical => f64::INFINITY,
+            Damping::Over(a, gap) => {
+                let c2 = (v - a) / gap;
+                (1.0 - c2).abs() + c2.abs()
+            }
+        };
+        let envelope = if reach.is_finite() {
+            (reach / REST_TOLERANCE).ln().max(0.0) / sigma
+        } else {
+            f64::INFINITY
+        };
+        // (1 + ku) e^(−u) in units u = σt, with k = c/σ: it falls from its
+        // peak at u = max(0, 1 − 1/k), so bisect on the falling side.
+        let k = c / sigma;
+        let bound = |u: f64| (1.0 + k * u) * (-u).exp();
+        let mut low = if k > 1.0 { 1.0 - 1.0 / k } else { 0.0 };
+        let mut high = low + 1.0;
+        while bound(high) > REST_TOLERANCE {
+            low = high;
+            high *= 2.0;
+        }
+        for _ in 0..100 {
+            let middle = 0.5 * (low + high);
+            if bound(middle) > REST_TOLERANCE {
+                low = middle;
+            } else {
+                high = middle;
+            }
+        }
+        envelope.min(high / sigma)
+    }
 }
 
 /// The damping ratio a bounce stands for: `1 − bounce` from 0 to 1 and
@@ -344,6 +431,46 @@ pub fn physics_ease(stiffness: f32, damping: f32, mass: f32, factor: f32, span: 
         rest
     };
     spring.progress(f * span) as f32
+}
+
+/// The physics form started at a speed: its share of the way `seconds`
+/// after it starts, when it starts at 0 moving at `speed` shares of the way
+/// per second, and exactly 1 from [`rest_time_from`] on. A transition
+/// given a new end while it runs starts so, keeping its speed. With a
+/// `speed` of 0 it is [`physics_progress`].
+pub fn physics_progress_from(
+    stiffness: f32,
+    damping: f32,
+    mass: f32,
+    speed: f32,
+    seconds: f32,
+) -> f32 {
+    let v = speed as f64;
+    if v == 0.0 || !v.is_finite() {
+        return physics_progress(stiffness, damping, mass, seconds);
+    }
+    if !(seconds > 0.0) {
+        return 0.0;
+    }
+    let spring = Oscillator::physics(stiffness, damping, mass);
+    let t = seconds as f64;
+    if t >= spring.rest_from(v) {
+        return 1.0;
+    }
+    (1.0 - spring.remaining_from(t, v)) as f32
+}
+
+/// The rest time in seconds of the physics form started at `speed` shares
+/// of the way per second, as [`physics_progress_from`] reads it: never
+/// earlier than the time from which it stays within [`REST_TOLERANCE`] of
+/// the way's end. With a `speed` of 0 it is [`rest_time`]; infinite when it
+/// never rests.
+pub fn rest_time_from(stiffness: f32, damping: f32, mass: f32, speed: f32) -> f64 {
+    let v = speed as f64;
+    if !v.is_finite() {
+        return rest_time(stiffness, damping, mass);
+    }
+    Oscillator::physics(stiffness, damping, mass).rest_from(v)
 }
 
 pub struct SpringInterpolator {
@@ -971,5 +1098,91 @@ mod tests {
                 &mut completion
             ));
         }
+    }
+}
+
+/// The physics form started at a speed (a transition given a new end while
+/// it runs).
+#[cfg(test)]
+mod speed_tests {
+    use super::*;
+
+    /// Under, at and over critical damping.
+    const SPRINGS: [(f32, f32, f32); 3] =
+        [(200.0, 10.0, 1.0), (100.0, 20.0, 1.0), (100.0, 50.0, 1.0)];
+
+    /// `m x'' + c x' + k (x − 1) = 0` from `x(0) = 0`, `x'(0) = v`, worked
+    /// by fourth-order Runge-Kutta in steps of 10 µs, apart from the closed
+    /// forms.
+    fn integrated(k: f64, c: f64, m: f64, v: f64, seconds: f64) -> f64 {
+        let acceleration = |x: f64, s: f64| (k * (1.0 - x) - c * s) / m;
+        let (mut x, mut s) = (0.0, v);
+        let h = 1e-5;
+        for _ in 0..(seconds / h).round() as usize {
+            let (k1x, k1s) = (s, acceleration(x, s));
+            let (k2x, k2s) = (
+                s + h / 2.0 * k1s,
+                acceleration(x + h / 2.0 * k1x, s + h / 2.0 * k1s),
+            );
+            let (k3x, k3s) = (
+                s + h / 2.0 * k2s,
+                acceleration(x + h / 2.0 * k2x, s + h / 2.0 * k2s),
+            );
+            let (k4x, k4s) = (s + h * k3s, acceleration(x + h * k3x, s + h * k3s));
+            x += h / 6.0 * (k1x + 2.0 * k2x + 2.0 * k3x + k4x);
+            s += h / 6.0 * (k1s + 2.0 * k2s + 2.0 * k3s + k4s);
+        }
+        x
+    }
+
+    #[test]
+    fn a_spring_started_at_a_speed_follows_the_oscillator() {
+        for (k, c, m) in SPRINGS {
+            for v in [-7.0_f32, 4.0, 25.0] {
+                for t in [0.02_f32, 0.1, 0.3] {
+                    let got = physics_progress_from(k, c, m, v, t) as f64;
+                    let want = integrated(k as f64, c as f64, m as f64, v as f64, t as f64);
+                    assert!(
+                        (got - want).abs() < 1e-5,
+                        "k {k} c {c} m {m} v {v} at {t}: {got} against {want}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_spring_started_at_a_speed_rests_and_stays_at_rest() {
+        for (k, c, m) in SPRINGS {
+            for v in [-7.0_f32, 4.0, 25.0] {
+                let rest = rest_time_from(k, c, m, v);
+                assert!(rest.is_finite() && rest > 0.0, "k {k} c {c} v {v}: {rest}");
+                let spring = Oscillator::physics(k, c, m);
+                for i in 0..=4000 {
+                    let t = rest * (1.0 + i as f64 / 1000.0);
+                    let y = spring.remaining_from(t, v as f64);
+                    assert!(
+                        y.abs() <= REST_TOLERANCE,
+                        "k {k} c {c} v {v}: {y} at {t}, rest {rest}"
+                    );
+                }
+                assert_eq!(physics_progress_from(k, c, m, v, rest as f32 + 1e-3), 1.0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_spring_started_at_rest_is_the_physics_form() {
+        for (k, c, m) in SPRINGS {
+            assert_eq!(rest_time_from(k, c, m, 0.0), rest_time(k, c, m));
+            for t in [0.05_f32, 0.2, 0.6] {
+                assert_eq!(
+                    physics_progress_from(k, c, m, 0.0, t),
+                    physics_progress(k, c, m, t)
+                );
+            }
+        }
+        // No damping never rests.
+        assert_eq!(rest_time_from(100.0, 0.0, 1.0, 3.0), f64::INFINITY);
     }
 }

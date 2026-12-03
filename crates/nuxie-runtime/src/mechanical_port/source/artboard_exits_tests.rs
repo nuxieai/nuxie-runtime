@@ -782,6 +782,45 @@ fn a_drop_of_a_leaving_boxs_parent_takes_it_at_once() {
     assert_eq!(Artboard::rebuilds(), start, "the exit's end never comes");
 }
 
+/// A leaving box whose parent then leaves goes on as part of it: its own
+/// exit plays on. When the parent's exit ends first, the engine's one
+/// batch drops the parent with the child, whose exit is cut short and
+/// forgotten. (The child ending first is
+/// `a_box_leaving_inside_a_leaving_box_goes_with_it`.)
+#[test]
+fn a_leaving_parent_that_ends_first_takes_a_leaving_child() {
+    let live = nested();
+    // A half-second fade at 3000.
+    let mut short = fade(3000, 0, &[0]);
+    short.insert(
+        4,
+        set(
+            3000,
+            "LinearAnimation",
+            "duration",
+            CommandValue::Unsigned(30),
+        ),
+    );
+    live.apply(&short).expect("a short fade");
+    live.apply(&[fade_out(300, 1000)])
+        .expect("the child leaves");
+    live.frame(0.25);
+    live.apply(&[fade_out(100, 3000)])
+        .expect("its parent leaves");
+    live.frame(0.25);
+    let child = opacity(&live.object(300));
+    assert!((child - 0.5).abs() < 1e-5, "the child's exit plays on");
+    let start = Artboard::rebuilds();
+    live.frame(0.25);
+    assert_eq!(Artboard::rebuilds(), start + 1, "one engine batch");
+    for id in [100, 300] {
+        assert!(live.instance.command_object(id).is_none(), "{id} dropped");
+    }
+    assert!(!any_leaving(&live));
+    live.frame(1.0);
+    assert_eq!(Artboard::rebuilds(), start + 1);
+}
+
 /// An exit's end whose drop a state machine bound since refuses leaves
 /// the box leaving; the next advance with none bound drops it.
 #[test]

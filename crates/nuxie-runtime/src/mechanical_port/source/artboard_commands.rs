@@ -1057,6 +1057,8 @@ impl Artboard {
     /// value is written before what is derived from it, as when a file
     /// loads: a set that decides what a derived list holds (a box's `clip`
     /// decides its clip proxy in the draw list) is read by the rebuild.
+    /// Last, a batch that created or moved anything fits the focus and
+    /// semantic trees to its final tree, once.
     ///
     /// A batch that applies answers its receipt: the ids it created, every
     /// object it removed and the boxes it moved, with the tree revision it
@@ -1101,8 +1103,8 @@ impl Artboard {
         if !plan.moves.is_empty() {
             Self::moved_after_rebuild(root, &plan);
         }
-        if !plan.creates.is_empty() {
-            Self::add_created_focus_and_semantics(root, &plan);
+        if tree_changed {
+            Self::reconcile_focus_and_semantics(root, &plan);
         }
         let revision = root
             .with_downcast_mut::<Artboard, _>(|artboard| {
@@ -2364,10 +2366,9 @@ impl Artboard {
     /// After the rebuild, for each moved box: its transform, world
     /// transform and opacity are marked dirty through the rebuilt graph, so
     /// they reach everything under it; each box in it marks its layout node;
-    /// a box that left its parent takes its next layout at once (a
-    /// transition would run from a frame measured in the old parent); and
-    /// its focus and semantic nodes move under the scope and node above
-    /// its new place, keeping their identity.
+    /// and a box that left its parent takes its next layout at once (a
+    /// transition would run from a frame measured in the old parent). Its
+    /// focus and semantic nodes are `reconcile_focus_and_semantics`'s.
     fn moved_after_rebuild(root: &CoreHandle, plan: &Plan) {
         for planned in &plan.moves {
             let element = &planned.element;
@@ -2395,151 +2396,229 @@ impl Artboard {
                 });
             }
         }
-        Self::move_focus_and_semantics(root, plan);
     }
 
-    /// Each moved box's focus and semantic nodes that sit under a node from
-    /// outside it are detached and inserted again under the scope or node
-    /// above its new place: no blur, the same nodes, the same semantic ids.
-    /// A focus node goes among that scope's nodes in tree order, as a
-    /// created one does; a semantic node is placed by its own record, as
-    /// when it registered.
-    fn move_focus_and_semantics(root: &CoreHandle, plan: &Plan) {
-        let (focus, deferred, semantics, semantic_parent) = root
+    /// Our layer (UNIV-7604): fit the focus and semantic trees to the
+    /// batch's final tree, once per batch, after the rebuild, when every
+    /// record the batch created is attached. Only records within a moved box
+    /// or created by the batch can be out of place: no other object's
+    /// ancestors changed. Each tree goes in three steps that read only the
+    /// final tree, never the order of the batch's commands:
+    /// - every node out of place is detached, without blur, keeping its
+    ///   identity and its semantic id (for focus, every node of those
+    ///   records, since its place among its siblings may have changed; for
+    ///   semantics, whose children have no order, a new node or one whose
+    ///   parent is not the node the final tree puts above it);
+    /// - those nodes go back in tree order, parents before children, each
+    ///   under the node the final tree puts above it;
+    /// - the focus flags: the chain above the focused node is cleared
+    ///   before the first step and set again, from the final tree, after
+    ///   the last.
+    ///
+    /// No cycle can form. A node goes in under a node above it in the final
+    /// tree, and at that point every attached node is under the node the
+    /// final tree puts above it (or under a detached node), so the chain
+    /// above the target leads up the final tree and never reaches the node
+    /// going in.
+    fn reconcile_focus_and_semantics(root: &CoreHandle, plan: &Plan) {
+        let moved: Vec<&CoreHandle> = plan.moves.iter().map(|planned| &planned.element).collect();
+        let created: HashSet<CoreHandle> = plan
+            .creates
+            .iter()
+            .filter_map(|created| created.handle.clone())
+            .collect();
+        let tree_order = Self::tree_positions(root);
+        let mut records: Vec<CoreHandle> = root
+            .with_downcast::<Artboard, _>(|artboard| artboard.objects.clone())
+            .unwrap_or_default()
+            .into_iter()
+            .flatten()
+            .filter(|object| {
+                (object.is_type_of(FocusData::TYPE_KEY)
+                    || object.is_type_of(SemanticDataBase::TYPE_KEY))
+                    && (created.contains(object)
+                        || moved.iter().any(|element| is_within(object, element)))
+            })
+            .collect();
+        records.sort_by_key(|record| tree_order.get(record).copied().unwrap_or(usize::MAX));
+        Self::reconcile_semantics(root, &records, &created);
+        Self::reconcile_focus(root, &records, &created, &tree_order);
+    }
+
+    /// The semantic step of `reconcile_focus_and_semantics`. A record goes
+    /// under its own semantic parent's node or, with none, where the build
+    /// put the loaded ones (`register_with_manager`, as when it registered).
+    fn reconcile_semantics(
+        root: &CoreHandle,
+        records: &[CoreHandle],
+        created: &HashSet<CoreHandle>,
+    ) {
+        let (manager, fallback) = root
             .with_downcast::<Artboard, _>(|artboard| {
                 (
-                    artboard.focus_manager(),
-                    artboard.focus_tree_deferred,
                     artboard.active_semantic_manager.clone(),
                     artboard.semantic_tree_parent.clone(),
                 )
             })
             .expect("a live artboard");
-        if let Some(manager) = semantics {
-            for planned in &plan.moves {
-                let records: Vec<CoreHandle> = root
-                    .with_downcast::<Artboard, _>(|artboard| artboard.objects.clone())
-                    .unwrap_or_default()
-                    .into_iter()
-                    .flatten()
-                    .filter(|object| {
-                        object.is_type_of(SemanticDataBase::TYPE_KEY)
-                            && is_within(object, &planned.element)
-                    })
-                    .collect();
-                for record in records {
-                    let above = record
-                        .with(|object| {
-                            object
-                                .as_semantic_data()
-                                .and_then(|data| data.find_parent_semantic_data_handle())
-                        })
-                        .flatten();
-                    if above.is_some_and(|above| is_within(&above, &planned.element)) {
-                        continue;
-                    }
-                    record.with_mut(|object| {
-                        if let Some(data) = object.as_semantic_data_mut()
-                            && data.manager_is(&manager)
-                            && let Some(node) = data.existing_semantic_node()
-                        {
-                            manager.remove_child(&node);
-                            data.register_with_manager(manager.clone(), semantic_parent.clone());
-                        }
-                    });
-                }
-            }
-        }
-        let Some(manager) = focus.filter(|_| !deferred) else {
+        let Some(manager) = manager else {
             return;
         };
-        for planned in &plan.moves {
-            let owners = Self::focus_node_owners(root);
-            let tree_order = Self::tree_positions(root);
-            // The nodes the box's objects own whose parent node is owned by
-            // nothing in the box, in tree order.
-            let mut tops: Vec<(usize, FocusNodeRef)> = Vec::new();
-            let objects = root
-                .with_downcast::<Artboard, _>(|artboard| artboard.objects.clone())
-                .unwrap_or_default();
-            for owner in objects
-                .iter()
-                .flatten()
-                .filter(|object| is_within(object, &planned.element))
-            {
-                let mut nodes = Vec::new();
-                Self::focus_nodes_of(owner, &mut nodes);
-                for node in nodes {
-                    let parent_inside = node.borrow().parent().is_some_and(|parent| {
-                        owners
-                            .get(&Rc::as_ptr(&parent))
-                            .is_some_and(|owner| is_within(owner, &planned.element))
-                    });
-                    if !parent_inside {
-                        let at = tree_order.get(owner).copied().unwrap_or(usize::MAX);
-                        tops.push((at, node));
-                    }
+        let boundary = root
+            .with_downcast::<Artboard, _>(Artboard::semantic_boundary_node)
+            .flatten();
+        let out_of_place: Vec<CoreHandle> = records
+            .iter()
+            .filter(|record| record.is_type_of(SemanticDataBase::TYPE_KEY))
+            .filter(|record| {
+                if created.contains(*record) {
+                    return true;
                 }
-            }
-            tops.sort_by_key(|(at, _)| *at);
-            let tops: Vec<FocusNodeRef> = tops.into_iter().map(|(_, node)| node).collect();
-            if tops.is_empty() {
-                continue;
-            }
-            let parent = Self::handle_of(&planned.parent, plan);
-            let scope = Self::focus_scope_above(root, &parent);
-            let focused = manager.with_focus_manager(|manager| manager.primary_focus());
-            let holds_focus = |node: &FocusNodeRef| {
-                let mut current = focused.clone();
-                while let Some(at) = current {
-                    if Rc::ptr_eq(&at, node) {
-                        return true;
-                    }
-                    current = at.borrow().parent();
-                }
-                false
-            };
-            let holding = tops.iter().find(|node| holds_focus(node)).cloned();
-            let set_focus_above = |node: &FocusNodeRef, value: bool| {
-                let mut current = node.borrow().parent();
-                while let Some(at) = current {
-                    at.borrow_mut().set_has_focus(value);
-                    current = at.borrow().parent();
-                }
-            };
-            // The focused node keeps its focus; the scopes above it change.
-            if let Some(node) = &holding {
-                set_focus_above(node, false);
-            }
-            for node in &tops {
-                manager.with_focus_manager_mut(|manager| manager.detach_child(node));
-            }
-            let element_at = tree_order
-                .get(&planned.element)
-                .copied()
-                .unwrap_or(usize::MAX);
-            let before: Vec<FocusNodeRef> = match &scope {
-                Some(scope) => scope.borrow().children().to_vec(),
-                None => manager.with_focus_manager(|manager| manager.root_nodes().to_vec()),
-            };
-            let index = before
-                .iter()
-                .position(|node| {
-                    owners
-                        .get(&Rc::as_ptr(node))
-                        .and_then(|owner| tree_order.get(owner))
-                        .is_some_and(|at| *at > element_at)
+                record
+                    .with(|object| {
+                        let data = object.as_semantic_data()?;
+                        // A record the tree does not hold stays out of it.
+                        if !data.manager_is(&manager) {
+                            return Some(false);
+                        }
+                        let node = data.existing_semantic_node()?;
+                        let target = match data.find_parent_semantic_data_handle() {
+                            Some(above) => above
+                                .with(|above| {
+                                    above
+                                        .as_semantic_data()
+                                        .and_then(SemanticData::existing_semantic_node)
+                                })
+                                .flatten(),
+                            None => boundary.clone().or_else(|| fallback.clone()),
+                        };
+                        let now = node.borrow().parent();
+                        Some(match (&now, &target) {
+                            (Some(now), Some(target)) => !Rc::ptr_eq(now, target),
+                            (None, None) => false,
+                            _ => true,
+                        })
+                    })
+                    .flatten()
+                    .unwrap_or(false)
+            })
+            .cloned()
+            .collect();
+        for record in &out_of_place {
+            let node = record
+                .with(|object| {
+                    object
+                        .as_semantic_data()
+                        .and_then(SemanticData::existing_semantic_node)
                 })
-                .unwrap_or(before.len());
-            for (offset, node) in tops.iter().enumerate() {
-                manager.with_focus_manager_mut(|manager| {
-                    manager.add_child(scope.clone(), node.clone(), Some(index + offset))
-                });
-            }
-            if let Some(node) = &holding {
-                set_focus_above(node, true);
+                .flatten();
+            if let Some(node) = node.filter(|_| !created.contains(record)) {
+                manager.remove_child(&node);
             }
         }
+        for record in &out_of_place {
+            record.with_mut(|object| {
+                if let Some(data) = object.as_semantic_data_mut() {
+                    data.register_with_manager(manager.clone(), fallback.clone());
+                }
+            });
+        }
+    }
+
+    /// The focus step of `reconcile_focus_and_semantics`. A focus record
+    /// that is the first of its container's (the one the build gives a node)
+    /// scopes the container's subtree; its node goes under the scope above
+    /// the container, among that scope's nodes in tree order, as the build
+    /// puts it.
+    fn reconcile_focus(
+        root: &CoreHandle,
+        records: &[CoreHandle],
+        created: &HashSet<CoreHandle>,
+        tree_order: &HashMap<CoreHandle, usize>,
+    ) {
+        let (manager, deferred, top) = root
+            .with_downcast::<Artboard, _>(|artboard| {
+                (
+                    artboard.focus_manager(),
+                    artboard.focus_tree_deferred,
+                    artboard.focus_tree_parent.clone(),
+                )
+            })
+            .expect("a live artboard");
+        // A deferred tree takes created records when it is built.
+        let Some(manager) = manager.filter(|_| !deferred) else {
+            return;
+        };
+        let scopes: Vec<CoreHandle> = records
+            .iter()
+            .filter(|record| {
+                record.is_type_of(FocusData::TYPE_KEY)
+                    && component_parent(record).is_some_and(|container| {
+                        children_of(&container)
+                            .into_iter()
+                            .find(|child| child.is_type_of(FocusData::TYPE_KEY))
+                            .is_some_and(|first| &first == *record)
+                    })
+            })
+            .cloned()
+            .collect();
+        for record in scopes.iter().filter(|record| created.contains(*record)) {
+            record.with_downcast_mut::<FocusData, _>(|data| {
+                data.focus_node();
+            });
+        }
+        // Every scope here goes out and back in: a moved one can keep its
+        // parent and still change its place among that parent's nodes.
+        let out_of_place: Vec<(CoreHandle, FocusNodeRef, Option<FocusNodeRef>)> = scopes
+            .iter()
+            .filter_map(|record| {
+                let node = record
+                    .with_downcast::<FocusData, _>(FocusData::existing_focus_node)
+                    .flatten()?;
+                let container = component_parent(record)?;
+                let target = match component_parent(&container).filter(|_| &container != root) {
+                    Some(above) => Self::focus_scope_above(root, &above),
+                    None => top.clone(),
+                };
+                Some((record.clone(), node, target))
+            })
+            .collect();
+        if out_of_place.is_empty() {
+            return;
+        }
+        let focused = manager.with_focus_manager(|manager| manager.primary_focus());
+        let set_focus_above = |value: bool| {
+            let mut current = focused.as_ref().and_then(|node| node.borrow().parent());
+            while let Some(at) = current {
+                at.borrow_mut().set_has_focus(value);
+                current = at.borrow().parent();
+            }
+        };
+        set_focus_above(false);
+        for (_, node, _) in &out_of_place {
+            manager.with_focus_manager_mut(|manager| manager.detach_child(node));
+        }
+        let owners = Self::focus_node_owners(root);
+        for (record, node, target) in &out_of_place {
+            let at = tree_order.get(record).copied().unwrap_or(usize::MAX);
+            let siblings: Vec<FocusNodeRef> = match target {
+                Some(target) => target.borrow().children().to_vec(),
+                None => manager.with_focus_manager(|manager| manager.root_nodes().to_vec()),
+            };
+            let index = siblings
+                .iter()
+                .position(|sibling| {
+                    owners
+                        .get(&Rc::as_ptr(sibling))
+                        .and_then(|owner| tree_order.get(owner))
+                        .is_some_and(|sibling_at| *sibling_at > at)
+                })
+                .unwrap_or(siblings.len());
+            manager.with_focus_manager_mut(|manager| {
+                manager.add_child(target.clone(), node.clone(), Some(index))
+            });
+        }
+        set_focus_above(true);
     }
 
     // ---- Drop ----
@@ -2847,91 +2926,6 @@ impl Artboard {
             CommandValue::Bytes(_) => false,
         };
         debug_assert!(applied, "a checked set has a setter");
-    }
-
-    /// Give created focus and semantic records their nodes, when this
-    /// instance's trees are built. A focus node goes under the scope its
-    /// element sits in, among that scope's nodes in tree order; a semantic
-    /// node is placed by its own record and sorted by the manager.
-    fn add_created_focus_and_semantics(root: &CoreHandle, plan: &Plan) {
-        let created: Vec<CoreHandle> = plan
-            .creates
-            .iter()
-            .filter_map(|created| created.handle.clone())
-            .collect();
-        let (focus, deferred, semantics, semantic_parent) = root
-            .with_downcast::<Artboard, _>(|artboard| {
-                (
-                    artboard.focus_manager(),
-                    artboard.focus_tree_deferred,
-                    artboard.active_semantic_manager.clone(),
-                    artboard.semantic_tree_parent.clone(),
-                )
-            })
-            .expect("a live artboard");
-        // A record with no semantic parent of its own goes where the build
-        // put the loaded ones: under the boundary of a hosted artboard, or
-        // under the node the build was given.
-        if let Some(manager) = semantics {
-            for object in created
-                .iter()
-                .filter(|object| object.is_type_of(SemanticDataBase::TYPE_KEY))
-            {
-                object.with_mut(|object| {
-                    if let Some(data) = object.as_semantic_data_mut() {
-                        data.register_with_manager(manager.clone(), semantic_parent.clone());
-                    }
-                });
-            }
-        }
-        let Some(manager) = focus.filter(|_| !deferred) else {
-            return;
-        };
-        if !created
-            .iter()
-            .any(|object| object.is_type_of(FocusData::TYPE_KEY))
-        {
-            return;
-        }
-        let tree_order = Self::tree_positions(root);
-        for (element, parent, _) in Self::created_tops(plan) {
-            let has_focus = created.iter().any(|object| {
-                object.is_type_of(FocusData::TYPE_KEY) && is_within(object, &element)
-            });
-            if !has_focus {
-                continue;
-            }
-            let scope = Self::focus_scope_above(root, &parent);
-            let before: Vec<FocusNodeRef> = match &scope {
-                Some(scope) => scope.borrow().children().to_vec(),
-                None => manager.with_focus_manager(|manager| manager.root_nodes().to_vec()),
-            };
-            Self::build_focus_tree_visit(&manager, element.clone(), scope.clone());
-            let after: Vec<FocusNodeRef> = match &scope {
-                Some(scope) => scope.borrow().children().to_vec(),
-                None => manager.with_focus_manager(|manager| manager.root_nodes().to_vec()),
-            };
-            let added: Vec<FocusNodeRef> = after
-                .into_iter()
-                .filter(|node| !before.iter().any(|old| Rc::ptr_eq(old, node)))
-                .collect();
-            let owners = Self::focus_node_owners(root);
-            let element_at = tree_order.get(&element).copied().unwrap_or(usize::MAX);
-            let index = before
-                .iter()
-                .position(|node| {
-                    owners
-                        .get(&Rc::as_ptr(node))
-                        .and_then(|owner| tree_order.get(owner))
-                        .is_some_and(|at| *at > element_at)
-                })
-                .unwrap_or(before.len());
-            for (offset, node) in added.into_iter().enumerate() {
-                manager.with_focus_manager_mut(|manager| {
-                    manager.add_child(scope.clone(), node, Some(index + offset))
-                });
-            }
-        }
     }
 
     /// The node of the nearest focus scope at or above `parent`: a container

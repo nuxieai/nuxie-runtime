@@ -863,7 +863,10 @@ pub(super) enum SetClass {
 /// it, as for an animation or a driver writing it. A test sets values
 /// later, with no rebuild, and compares the frame with the file loaded with
 /// them, for every value its scenes show
-/// (`a_value_set_later_equals_the_value_created_with`).
+/// (`a_value_set_later_equals_the_value_created_with`); the values whose
+/// setters ran no change callback until UNIV-7695 gave them one are shown
+/// the same way in a scene of their own
+/// (`a_value_no_callback_reported_set_later_draws_as_one_loaded_with_it`).
 /// The `Tree` rows after the clip are properties whose setters run no
 /// change callback, not yet shown current without the rebuild's dirt
 /// (UNIV-7738); an animation's or a driver's write of one, which never
@@ -901,8 +904,8 @@ pub(super) const SET_CLASSES: &[(&str, SetClass, &[&str])] = &[
     ("DraggableConstraint", SetClass::Value, &["directionValue"]),
     ("DrawRules", SetClass::Value, &["drawTargetId"]),
     ("DrawTarget", SetClass::Value, &["placementValue"]),
-    ("Drawable", SetClass::Value, &["additiveAmount", "blendModeValue"]),
-    ("Feather", SetClass::Value, &["inner", "offsetX", "offsetY", "strength"]),
+    ("Drawable", SetClass::Value, &["additiveAmount", "blendModeValue", "drawableFlags"]),
+    ("Feather", SetClass::Value, &["inner", "offsetX", "offsetY", "spaceValue", "strength"]),
     ("Fill", SetClass::Value, &["fillRule"]),
     ("FocusData", SetClass::Value, &["edgeBehaviorValue", "focusFlags"]),
     ("FollowPathConstraint", SetClass::Value, &["distance", "orient"]),
@@ -951,7 +954,7 @@ pub(super) const SET_CLASSES: &[(&str, SetClass, &[&str])] = &[
     ("Solo", SetClass::Value, &["activeComponentId"]),
     ("Star", SetClass::Value, &["innerRadius"]),
     ("StraightVertex", SetClass::Value, &["radius"]),
-    ("Stroke", SetClass::Value, &["cap", "join", "position", "thickness"]),
+    ("Stroke", SetClass::Value, &["cap", "join", "position", "thickness", "transformAffectsStroke"]),
     ("Text", SetClass::Value, &["alignValue", "fitFontSizeResizesBox", "height", "originValue", "originX", "originY", "overflowValue", "paragraphSpacing", "sizingValue", "verticalAlignValue", "verticalTrimValue", "width", "wordBreakValue"]),
     ("TextFollowPathModifier", SetClass::Value, &["end", "offset", "orient", "radial", "start", "strength"]),
     ("TextInput", SetClass::Value, &["alignValue", "multiline", "obscured", "selectAllOnFocus", "selectionRadius", "text", "verticalAlignValue"]),
@@ -967,7 +970,10 @@ pub(super) const SET_CLASSES: &[(&str, SetClass, &[&str])] = &[
     ("TextValueRun", SetClass::Value, &["styleId", "text"]),
     ("TextVariationModifier", SetClass::Value, &["axisValue"]),
     ("TransformComponent", SetClass::Value, &["rotation", "scaleX", "scaleY"]),
+    ("TransformComponentConstraint", SetClass::Value, &["doesCopy", "max", "min", "minMaxSpaceValue", "offset"]),
+    ("TransformComponentConstraintY", SetClass::Value, &["doesCopyY", "maxY", "minY"]),
     ("TransformConstraint", SetClass::Value, &["originX", "originY"]),
+    ("TransformSpaceConstraint", SetClass::Value, &["destSpaceValue", "sourceSpaceValue"]),
     ("TrimPath", SetClass::Value, &["end", "modeValue", "offset", "start"]),
     ("Vertex", SetClass::Value, &["x", "y"]),
     ("Video", SetClass::Value, &["duration", "ended", "loop", "loopEnd", "loopStart", "muted", "paused", "playbackRate", "position", "state", "volume"]),
@@ -994,9 +1000,7 @@ pub(super) const SET_CLASSES: &[(&str, SetClass, &[&str])] = &[
     ("CubicInterpolatorComponent", SetClass::Tree, &["x1", "x2", "y1", "y2"]),
     ("CustomProperty", SetClass::Tree, &["nameId"]),
     ("CustomPropertyEnum", SetClass::Tree, &["enumId"]),
-    ("Drawable", SetClass::Tree, &["drawableFlags"]),
     ("ElasticScrollPhysics", SetClass::Tree, &["elasticFactor", "friction", "speedMultiplier"]),
-    ("Feather", SetClass::Tree, &["spaceValue"]),
     ("FollowPathConstraint", SetClass::Tree, &["offset"]),
     ("Image", SetClass::Tree, &["alignmentX", "alignmentY", "samplerFilter", "samplerWrapX", "samplerWrapY"]),
     ("Joystick", SetClass::Tree, &["joystickFlags"]),
@@ -1014,13 +1018,11 @@ pub(super) const SET_CLASSES: &[(&str, SetClass, &[&str])] = &[
     ("ScrollBarConstraint", SetClass::Tree, &["autoSize"]),
     ("ScrollConstraint", SetClass::Tree, &["dragMultiplier", "interactive", "physicsTypeValue", "scrollFlags", "snap", "threshold"]),
     ("ScrollPhysics", SetClass::Tree, &["constraintId"]),
-    ("Stroke", SetClass::Tree, &["transformAffectsStroke"]),
     ("Text", SetClass::Tree, &["fitFromBaseline", "textRunListSource", "wrapValue"]),
     ("TextStyleFeature", SetClass::Tree, &["featureValue"]),
     ("TextVariationModifier", SetClass::Tree, &["axisTag"]),
-    ("TransformComponentConstraint", SetClass::Tree, &["copyFactor", "doesCopy", "max", "maxValue", "min", "minMaxSpaceValue", "minValue", "offset"]),
-    ("TransformComponentConstraintY", SetClass::Tree, &["copyFactorY", "doesCopyY", "maxValueY", "maxY", "minValueY", "minY"]),
-    ("TransformSpaceConstraint", SetClass::Tree, &["destSpaceValue", "sourceSpaceValue"]),
+    ("TransformComponentConstraint", SetClass::Tree, &["copyFactor", "maxValue", "minValue"]),
+    ("TransformComponentConstraintY", SetClass::Tree, &["copyFactorY", "maxValueY", "minValueY"]),
     ("ViewModelInstanceValue", SetClass::Tree, &["viewModelPropertyId"]),
 ];
 

@@ -5,6 +5,18 @@ pub trait ConstraintBaseCallbacks:
 {
     fn notify_property_changed(&mut self, property_key: u16);
     fn strength_changed(&mut self) {}
+    /// Our layer (UNIV-7695): a value this constraint reads when it
+    /// constrains changed after load. The pin runs no callback for most of
+    /// them (include/rive/generated/constraints/
+    /// transform_component_constraint_base.hpp,
+    /// transform_component_constraint_y_base.hpp,
+    /// transform_space_constraint_base.hpp), since nothing writes them after
+    /// load there; here a batch, a driver and an animation do. The
+    /// constraint marks itself dirty, as a strength change does
+    /// (src/constraints/constraint.cpp:31).
+    fn constraint_value_changed(&mut self) {
+        self.strength_changed();
+    }
 }
 
 pub struct ConstraintBase {

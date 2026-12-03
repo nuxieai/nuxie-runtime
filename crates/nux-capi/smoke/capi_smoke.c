@@ -119,6 +119,74 @@ typedef struct SmokeDriver
 
 #define SMOKE_WIDTH_PROPERTY_KEY 7
 
+static void smoke_put(uint8_t* at, uint64_t value, size_t size)
+{
+    for (size_t i = 0; i < size; i++)
+    {
+        at[i] = (uint8_t)(value >> (8 * i));
+    }
+}
+
+/* A command buffer of one Set: the artboard's (loaded object 0) width to
+ * 321, little-endian as the format writes it. */
+static size_t smoke_width_batch(uint8_t* out)
+{
+    /* A record header (8), an object reference (kind 4, value 8), the
+     * property key (2), the value kind and a reserved byte (2), the value
+     * (4). */
+    const size_t record_length = 28;
+    const size_t length = NUX_SCENE_COMMAND_BUFFER_HEADER_SIZE + record_length;
+    memset(out, 0, length);
+    smoke_put(out, NUX_SCENE_COMMAND_BUFFER_MAGIC, 4);
+    smoke_put(out + 4, NUX_SCENE_COMMAND_BUFFER_REVISION, 2);
+    smoke_put(out + 8, length, 8);
+    smoke_put(out + 16, NUX_SCENE_COMMAND_SCHEMA_DIGEST, 8);
+    uint8_t* record = out + NUX_SCENE_COMMAND_BUFFER_HEADER_SIZE;
+    smoke_put(record, NUX_SCENE_COMMAND_TAG_SET, 2);
+    smoke_put(record + 4, record_length, 4);
+    smoke_put(record + 8, NUX_SCENE_COMMAND_OBJECT_LOADED, 4);
+    smoke_put(record + 12, 0, 8);
+    smoke_put(record + 20, SMOKE_WIDTH_PROPERTY_KEY, 2);
+    record[22] = NUX_SCENE_COMMAND_VALUE_NUMBER;
+    float width = 321.0f;
+    uint32_t bits;
+    memcpy(&bits, &width, sizeof bits);
+    smoke_put(record + 24, bits, 4);
+    return length;
+}
+
+/* A batch of commands in a round: a valid one applies and its receipt reads
+ * back; a malformed one is refused whole, naming its byte; a call with no
+ * outcome applies nothing. */
+static void smoke_apply_commands(NuxSceneWriter* writer,
+                                 const NuxSceneObject* artboard)
+{
+    uint8_t batch[64];
+    size_t length = smoke_width_batch(batch);
+    NuxSceneCommandOutcome outcome = {.struct_size =
+                                          sizeof(NuxSceneCommandOutcome)};
+    CHECK(nux_scene_writer_apply_commands(writer, artboard, batch, length,
+                                          NULL) == NUX_STATUS_NULL_ARGUMENT);
+    CHECK(nux_scene_writer_apply_commands(writer, artboard, batch, length,
+                                          &outcome) == NUX_STATUS_OK);
+    CHECK(outcome.refusal == NUX_SCENE_COMMAND_REFUSAL_NONE);
+    CHECK(outcome.rebuilt);
+    CHECK(outcome.created_count == 0);
+    CHECK(outcome.dropped_count == 0);
+    CHECK(outcome.moved_count == 0);
+
+    batch[0] = 'X';
+    outcome = (NuxSceneCommandOutcome){.struct_size =
+                                           sizeof(NuxSceneCommandOutcome)};
+    CHECK(nux_scene_writer_apply_commands(writer, artboard, batch, length,
+                                          &outcome) ==
+          NUX_STATUS_INVALID_ARGUMENT);
+    CHECK(outcome.refusal == NUX_SCENE_COMMAND_REFUSAL_BUFFER);
+    CHECK(outcome.has_byte_offset);
+    CHECK(outcome.byte_offset == 0);
+    CHECK(outcome.reason.len > 0 && outcome.reason.data != NULL);
+}
+
 static NuxStatus smoke_drive(void* context,
                              const NuxPlayerDriverRound* round,
                              NuxSceneWriter* writer)
@@ -171,6 +239,10 @@ static NuxStatus smoke_drive(void* context,
                                           SMOKE_WIDTH_PROPERTY_KEY, 321.0f,
                                           &changed) == NUX_STATUS_OK);
         CHECK(changed == (driver->round_zeroes == 1));
+    }
+    if (round->index == 0 && driver->round_zeroes == 1)
+    {
+        smoke_apply_commands(writer, &artboard);
     }
     return NUX_STATUS_OK;
 }
@@ -501,6 +573,14 @@ static int run_smoke(int argc, char** argv)
                                       .local_id = 0};
     CHECK(nux_scene_writer_reset(smoke_driver.last_writer, &artboard_object,
                                  NULL) == NUX_STATUS_HANDLE_MISMATCH);
+    uint8_t late_batch[64];
+    size_t late_length = smoke_width_batch(late_batch);
+    NuxSceneCommandOutcome late_outcome = {
+        .struct_size = sizeof(NuxSceneCommandOutcome)};
+    CHECK(nux_scene_writer_apply_commands(smoke_driver.last_writer,
+                                          &artboard_object, late_batch,
+                                          late_length, &late_outcome) ==
+          NUX_STATUS_HANDLE_MISMATCH);
     CHECK(nux_player_step(player, &driven_step, &step_result) == NUX_STATUS_OK);
     CHECK(smoke_driver.rounds == 3);
     CHECK(nux_player_step_result_free(step_result) == NUX_STATUS_OK);

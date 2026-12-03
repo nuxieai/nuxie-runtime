@@ -131,6 +131,97 @@
 
 #define NUX_PLAYER_STEP_MAX_TEXT_BYTES_TOTAL ((4 * 1024) * 1024)
 
+/**
+ * The command buffer header's size in bytes.
+ */
+#define NUX_SCENE_COMMAND_BUFFER_HEADER_SIZE 24
+
+/**
+ * The first four bytes of a command buffer, "NXCB", read as a
+ * little-endian `uint32_t`.
+ */
+#define NUX_SCENE_COMMAND_BUFFER_MAGIC 1111709774
+
+/**
+ * The command buffer revision this runtime reads.
+ */
+#define NUX_SCENE_COMMAND_BUFFER_REVISION 1
+
+#define NUX_SCENE_COMMAND_OBJECT_ID 2
+
+#define NUX_SCENE_COMMAND_OBJECT_LOADED 1
+
+/**
+ * Object reference kinds, in a buffer and in `NuxSceneCommandObject`: none
+ * (where a command takes none), an object the instance was loaded with by
+ * its table index, an object created by command by its id.
+ */
+#define NUX_SCENE_COMMAND_OBJECT_NONE 0
+
+/**
+ * The buffer is malformed, refused whole: `byte_offset` names the byte
+ * where it went wrong and `command_index`, when set, the record it was in.
+ */
+#define NUX_SCENE_COMMAND_REFUSAL_BUFFER 1
+
+/**
+ * The engine refused the command at `command_index`, or attaching what the
+ * batch created failed; nothing changed.
+ */
+#define NUX_SCENE_COMMAND_REFUSAL_COMMAND 4
+
+/**
+ * `NuxSceneCommandOutcome::refusal`: the batch applied.
+ */
+#define NUX_SCENE_COMMAND_REFUSAL_NONE 0
+
+/**
+ * The buffer was made against another schema, refused whole; `reason`
+ * names both digests.
+ */
+#define NUX_SCENE_COMMAND_REFUSAL_SCHEMA 2
+
+/**
+ * The target names no artboard instance the round can reach.
+ */
+#define NUX_SCENE_COMMAND_REFUSAL_TARGET 3
+
+/**
+ * The schema digest this runtime reads command buffers by. A buffer that
+ * carries another is refused whole.
+ */
+#define NUX_SCENE_COMMAND_SCHEMA_DIGEST 9529843034257134488ull
+
+/**
+ * Command record tags.
+ */
+#define NUX_SCENE_COMMAND_TAG_CREATE 1
+
+#define NUX_SCENE_COMMAND_TAG_DROP 3
+
+#define NUX_SCENE_COMMAND_TAG_MOVE 4
+
+#define NUX_SCENE_COMMAND_TAG_SET 2
+
+#define NUX_SCENE_COMMAND_VALUE_ASSET 8
+
+#define NUX_SCENE_COMMAND_VALUE_BOOL 3
+
+#define NUX_SCENE_COMMAND_VALUE_BYTES 6
+
+#define NUX_SCENE_COMMAND_VALUE_COLOR 4
+
+#define NUX_SCENE_COMMAND_VALUE_ID 7
+
+/**
+ * Value kinds of a `Set` record.
+ */
+#define NUX_SCENE_COMMAND_VALUE_NUMBER 1
+
+#define NUX_SCENE_COMMAND_VALUE_TEXT 5
+
+#define NUX_SCENE_COMMAND_VALUE_UNSIGNED 2
+
 #define NUX_SCRIPT_INTERRUPTS_PER_CALLBACK_HARD_MAX 10000000
 
 #define NUX_SCRIPT_VM_MEMORY_BYTES_HARD_MAX ((1024 * 1024) * 1024)
@@ -2112,6 +2203,83 @@ typedef struct NuxMetalRenderOperation {
 } NuxMetalRenderOperation;
 #endif
 
+/**
+ * An object as a batch's receipt names it: `kind` is
+ * `NUX_SCENE_COMMAND_OBJECT_LOADED` with its table index in `value`, or
+ * `NUX_SCENE_COMMAND_OBJECT_ID` with the id its create gave it. A command
+ * id is 64 bits wide, as in a buffer: ids are never given twice, and a
+ * 32-bit counter at a sustained thousand creates a second runs out in
+ * about 49 days. `reserved` is zero. This record's layout is fixed.
+ */
+typedef struct NuxSceneCommandObject {
+  uint32_t kind;
+  uint32_t reserved;
+  uint64_t value;
+} NuxSceneCommandObject;
+
+/**
+ * What `nux_scene_writer_apply_commands` answered. Fields may be appended;
+ * initialize `struct_size` to `sizeof(NuxSceneCommandOutcome)`.
+ *
+ * `refusal` is `NUX_SCENE_COMMAND_REFUSAL_NONE` for a batch that applied,
+ * and then the receipt fields hold what it did; otherwise it is the kind of
+ * refusal, `problem` its stable code within that kind, and nothing changed.
+ * `reason` describes a refusal in words, for logs. The views (`reason`,
+ * `created`, `dropped`, `moved`) are valid until the `drive` call that
+ * received the writer returns.
+ */
+typedef struct NuxSceneCommandOutcome {
+  uint32_t struct_size;
+  /**
+   * One of the `NUX_SCENE_COMMAND_REFUSAL_*` constants.
+   */
+  uint32_t refusal;
+  /**
+   * The refusal's code within its kind; 0 for a batch that applied.
+   */
+  uint32_t problem;
+  /**
+   * Whether `command_index` names the command refused, or the record a
+   * malformation is in.
+   */
+  bool has_command_index;
+  size_t command_index;
+  /**
+   * Whether `byte_offset` names the byte of the buffer where it went
+   * wrong (a malformed buffer only).
+   */
+  bool has_byte_offset;
+  size_t byte_offset;
+  struct NuxStringView reason;
+  /**
+   * The instance's tree revision after the batch: a batch that creates,
+   * drops or moves anything moves it by one.
+   */
+  uint64_t revision;
+  /**
+   * Whether the batch changed anything the instance derives (anything
+   * created, dropped, moved or set).
+   */
+  bool rebuilt;
+  /**
+   * The ids of the objects created, in batch order (64 bits, as in a
+   * buffer).
+   */
+  const uint64_t *created;
+  size_t created_count;
+  /**
+   * Every object taken out, in table order: each dropped element with
+   * everything under it.
+   */
+  const struct NuxSceneCommandObject *dropped;
+  size_t dropped_count;
+  /**
+   * The boxes moved, in batch order, each as its move named it.
+   */
+  const struct NuxSceneCommandObject *moved;
+  size_t moved_count;
+} NuxSceneCommandOutcome;
+
 typedef struct NuxSemanticSnapshotInfo {
   uint32_t struct_size;
   uint64_t render_revision;
@@ -4003,6 +4171,33 @@ NuxStatus nux_renderer_resize(struct NuxRenderer *renderer,
                               struct NuxRendererOutcome *out_outcome,
                               struct NuxCapiResult **out_result);
 #endif
+
+/**
+ * Apply the batch of commands in the buffer `commands` to the artboard
+ * instance `target` names, inside this round: the player's own artboard
+ * (local id 0 with no path), or the artboard of the nested occurrence or
+ * keyed list row its path and rows lead to (local id 0 there). The buffer
+ * is read during the call and not kept; its layout is the
+ * `NUX_SCENE_COMMAND_BUFFER_*` header followed by one record per command
+ * (docs/page-player.md, "Host driver"). The batch is checked whole and
+ * applied whole or not at all, and a batch that applied counts as a change,
+ * so the round settles and lays it out in this step.
+ *
+ * `out_outcome` is required and receives the receipt or the refusal. OK
+ * for a batch that applied; INVALID_ARGUMENT for a malformed buffer, one
+ * made against another schema, or a batch the engine refused; NOT_FOUND
+ * for a target path that leads nowhere. On a player whose state machine is
+ * bound to its artboard (every page with a machine), drops and moves are
+ * refused and creates and sets apply. NULL_ARGUMENT for a NULL
+ * `out_outcome` or a NULL `commands` with a length, INVALID_STRUCT_SIZE
+ * for an outcome too small, and HANDLE_MISMATCH for a writer whose turn has
+ * ended; none of these applies anything.
+ */
+NuxStatus nux_scene_writer_apply_commands(struct NuxSceneWriter *writer,
+                                          const struct NuxSceneObject *target,
+                                          const uint8_t *commands,
+                                          size_t commands_len,
+                                          struct NuxSceneCommandOutcome *out_outcome);
 
 /**
  * Mount a row by `key` at the end of the keyed list `list`: a fresh

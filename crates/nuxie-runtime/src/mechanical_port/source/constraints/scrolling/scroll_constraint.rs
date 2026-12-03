@@ -1678,18 +1678,34 @@ impl ScrollConstraint {
         }
     }
 
+    /// Our layer (UNIV-7604): take this constraint's registration off every
+    /// provider it registered on (its content children when it was last
+    /// wired) and forget them, so that the next `build_dependencies`
+    /// registers on the content children as they are then: a box moved out
+    /// of the content stops scrolling with it, one moved in starts. The
+    /// rebuild runs this on every scroll constraint before any wires again.
+    pub(crate) fn forget_layout_children(&mut self) {
+        let Some(constraint) = self.handle() else {
+            return;
+        };
+        let children = std::mem::take(Rc::make_mut(&mut self.layout_children));
+        for child in children {
+            child.with_mut(|child| {
+                if let Some(provider) = child.as_layout_node_provider_mut() {
+                    provider.remove_layout_constraint(&constraint);
+                }
+            });
+        }
+    }
+
     pub fn build_dependencies(&mut self) {
         self.decide_scroll_mode();
         self.base.build_dependencies();
         self.mark_interaction_target();
         self.has_list_children = false;
-        // Our layer (UNIV-7604): a rebuild wires the graph again, so the
-        // content children are collected again from scratch. A child already
-        // registered with this constraint (from an earlier build) keeps that
-        // registration and only rejoins the list. A first build starts empty
-        // and registers every child.
-        Rc::make_mut(&mut self.layout_children).clear();
-        let constraint = self.handle();
+        // A rebuild runs `forget_layout_children` on every scroll constraint
+        // before any wires again, so this registers on the content children
+        // as they are now, as the first build does.
         let children = self
             .with_content(|content| content.children().to_vec())
             .expect("ScrollConstraint content remains LayoutComponent");
@@ -1697,28 +1713,14 @@ impl ScrollConstraint {
             let layout = layout_node_provider::from_component(&child);
             if let Some(layout) = layout {
                 self.base.add_dependent(child.clone());
-                let registered = constraint.as_ref().is_some_and(|constraint| {
-                    layout
-                        .with_mut(|child| {
-                            child
-                                .as_layout_node_provider_mut()
-                                .expect("layout capability remains stable")
-                                .has_layout_constraint(constraint)
-                        })
-                        .unwrap_or(false)
-                });
-                if registered {
-                    self.add_layout_child(layout);
-                } else {
-                    layout
-                        .with_mut(|child| {
-                            child
-                                .as_layout_node_provider_mut()
-                                .expect("layout capability remains stable")
-                                .add_layout_constraint(self);
-                        })
-                        .expect("ScrollConstraint content retains live children");
-                }
+                layout
+                    .with_mut(|child| {
+                        child
+                            .as_layout_node_provider_mut()
+                            .expect("layout capability remains stable")
+                            .add_layout_constraint(self);
+                    })
+                    .expect("ScrollConstraint content retains live children");
             }
             if child.is_type_of(ArtboardComponentList::TYPE_KEY) {
                 self.has_list_children = true;

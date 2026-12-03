@@ -91,6 +91,10 @@ struct Lists {
     interaction_targets: Vec<u32>,
     // The components whose collapse is set.
     collapsed: Vec<u32>,
+    // Per scroll constraint: its table id and the providers it registered
+    // on; per layout box: its table id and the constraints registered on it.
+    scroll_registrations: Vec<(u32, Vec<u32>)>,
+    box_registrations: Vec<(u32, Vec<u32>)>,
 }
 
 impl Lists {
@@ -140,6 +144,8 @@ impl Lists {
             let mut dependents = Vec::new();
             let mut interaction_targets = Vec::new();
             let mut collapsed = Vec::new();
+            let mut scroll_registrations = Vec::new();
+            let mut box_registrations = Vec::new();
             if let Some(component) = CoreCapabilities::as_component(artboard) {
                 if component.is_collapsed() {
                     collapsed.push(0);
@@ -174,6 +180,13 @@ impl Lists {
                             })
                             .unwrap_or_default();
                         dependents.push((format!("composer of {index}"), composer));
+                    }
+                    if let Some(layout) = object.as_layout_component() {
+                        let constraints = layout.layout_constraint_handles();
+                        if !constraints.is_empty() {
+                            box_registrations
+                                .push((index as u32, constraints.iter().map(id).collect()));
+                        }
                     }
                     if let Some(layout) = object.as_layout_component()
                         && layout.has_layout_flag(
@@ -217,6 +230,12 @@ impl Lists {
                 object.with_downcast::<LayerMask, _>(|mask| {
                     sources.push((index, mask.source_drawables().len()));
                 });
+                object.with_downcast::<crate::mechanical_port::source::constraints::scrolling::scroll_constraint::ScrollConstraint, _>(
+                    |scroll| {
+                        scroll_registrations
+                            .push((index, scroll.scroll_children().iter().map(id).collect()));
+                    },
+                );
             }
             Self {
                 draw_list,
@@ -238,6 +257,8 @@ impl Lists {
                 dependents,
                 interaction_targets,
                 collapsed,
+                scroll_registrations,
+                box_registrations,
             }
         })
         .expect("live artboard")
@@ -385,8 +406,9 @@ fn check_file(bytes: &[u8]) -> Outcome {
 }
 
 /// A rebuild of loaded content nobody edited leaves the draw list, the
-/// dependency order, every registration, every collapse and the frame as
-/// they were, both in table order and with a seeded order list.
+/// dependency order, every registration (scroll content's too), every
+/// collapse and the frame as they were, both in table order and with a
+/// seeded order list.
 #[test]
 fn rebuild_changes_nothing_on_loaded_content() {
     let files = corpus();

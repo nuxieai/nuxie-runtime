@@ -4,6 +4,11 @@ pub trait DrawableBaseCallbacks:
     crate::mechanical_port::source::generated::node_base::NodeBaseCallbacks
 {
     fn notify_property_changed(&mut self, property_key: u16);
+    /// Our layer (UNIV-7695): the pin's setter has no change callback for
+    /// blendModeValue (include/rive/generated/drawable_base.hpp:31-39),
+    /// since nothing there writes it after load. A batch, a driver and an
+    /// animation do here, so its paints take it as `additiveAmount`'s do.
+    fn blend_mode_value_changed(&mut self) {}
     fn additive_amount_changed(&mut self) {}
 }
 
@@ -49,6 +54,7 @@ impl DrawableBase {
         if !self.set_blend_mode_value_value(value) {
             return;
         }
+        callbacks.blend_mode_value_changed();
         DrawableBaseCallbacks::notify_property_changed(
             callbacks,
             Self::BLEND_MODE_VALUE_PROPERTY_KEY,

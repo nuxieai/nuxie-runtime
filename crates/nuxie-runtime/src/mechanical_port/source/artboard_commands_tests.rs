@@ -5941,6 +5941,120 @@ mod fixtures {
         }
         b
     }
+
+    /// A CSS artboard 300 by 100 with a yellow fill of its own (3, color
+    /// 4), holding a flex row "row" (5) of a 40 by 40 box "a" (8) with a red
+    /// fill (11, color 12) and a 120 by 60 box "holder" (13) holding a shape
+    /// (16) with a 100 by 40 rectangle (17) and a blue stroke (18, color
+    /// 19). `blends` gives objects their blendModeValue, by id. Each of
+    /// `keyed` (object, property, value) is keyed at frame 0 of the file's
+    /// one animation, which the file has when `keyed` is not empty.
+    pub(super) fn blended(blends: &[(u64, u64)], keyed: &[(u64, u16, u64)]) -> Vec<u8> {
+        use V::*;
+        let blend = |id: u64| -> Vec<(&'static str, V<'static>)> {
+            blends
+                .iter()
+                .filter(|(object, _)| *object == id)
+                .map(|(_, value)| ("blendModeValue", U(*value)))
+                .collect()
+        };
+        let with = |id: u64, mut properties: Vec<(&'static str, V<'static>)>| {
+            properties.extend(blend(id));
+            properties
+        };
+        let mut b = paint_header();
+        obj(&mut b, "Backboard", &[]);
+        obj(
+            &mut b,
+            "Artboard",
+            &with(
+                0,
+                vec![
+                    ("name", S("commands")),
+                    ("width", F(300.0)),
+                    ("height", F(100.0)),
+                    ("styleId", U(2)),
+                ],
+            ),
+        );
+        obj(&mut b, "LayoutCssStyle", &[("parentId", U(0))]);
+        obj(&mut b, "LayoutComponentStyle", &[("parentId", U(0))]);
+        obj(&mut b, "Fill", &with(3, vec![("parentId", U(0))]));
+        obj(
+            &mut b,
+            "SolidColor",
+            &[("parentId", U(3)), ("colorValue", Color(YELLOW))],
+        );
+        let mut next = 5;
+        let mut row = sized(300.0, 100.0);
+        row.push(("display", U(1)));
+        let row = css_box(&mut b, &mut next, 0, "row", &row, None);
+        let a = css_box_with(
+            &mut b,
+            &mut next,
+            row,
+            "a",
+            &blend(8),
+            &sized(40.0, 40.0),
+            None,
+        );
+        assert_eq!(a, 8);
+        obj(&mut b, "Fill", &with(11, vec![("parentId", U(a))]));
+        obj(
+            &mut b,
+            "SolidColor",
+            &[("parentId", U(11)), ("colorValue", Color(RED))],
+        );
+        next += 2;
+        let holder = css_box(&mut b, &mut next, row, "holder", &sized(120.0, 60.0), None);
+        assert_eq!((holder, next), (13, 16));
+        obj(&mut b, "Shape", &with(16, vec![("parentId", U(holder))]));
+        obj(
+            &mut b,
+            "Rectangle",
+            &[
+                ("parentId", U(16)),
+                ("width", F(100.0)),
+                ("height", F(40.0)),
+            ],
+        );
+        obj(
+            &mut b,
+            "Stroke",
+            &with(18, vec![("parentId", U(16)), ("thickness", F(4.0))]),
+        );
+        obj(
+            &mut b,
+            "SolidColor",
+            &[("parentId", U(18)), ("colorValue", Color(BLUE))],
+        );
+        if !keyed.is_empty() {
+            obj(
+                &mut b,
+                "LinearAnimation",
+                &[
+                    ("name", S("blends")),
+                    ("fps", U(60)),
+                    ("duration", U(60)),
+                    ("loopValue", U(0)),
+                ],
+            );
+            for (object, property, value) in keyed {
+                obj(&mut b, "KeyedObject", &[("objectId", U(*object))]);
+                obj(
+                    &mut b,
+                    "KeyedProperty",
+                    &[("propertyKey", U(u64::from(*property)))],
+                );
+                obj(
+                    &mut b,
+                    "KeyFrameUint",
+                    &[("frame", U(0)), ("value", U(*value))],
+                );
+            }
+        }
+        b
+    }
 }
 
 // ---- Engine behavior ----
@@ -6122,6 +6236,148 @@ fn clip_set_on_an_existing_box_equals_a_file_whose_box_clips() {
         first_difference(&file.snapshots(), &set_later.snapshots()),
         None
     );
+}
+
+// ---- A blend written after load ----
+
+/// Multiply: a blend mode other than the default, source over.
+const MULTIPLY: u32 = 24;
+/// The shape paint blend value that takes its parent's blend.
+const INHERIT: u32 = 127;
+
+/// One blend written to an object of `fixtures::blended`.
+struct BlendWrite {
+    /// What is written to, in words.
+    name: String,
+    /// The object's table slot.
+    object: u32,
+    /// Its blend key: the drawable's or the shape paint's.
+    key: u16,
+    /// The blends the file starts with.
+    before: Vec<(u64, u64)>,
+    value: u32,
+    /// The blends of the file that has the value from the start.
+    after: Vec<(u64, u64)>,
+}
+
+/// Every blend write the blend tests make: multiply written to the
+/// artboard, its fill, a box, the box's fill, a shape and its stroke; and
+/// each paint, loaded with multiply, written back to inherit.
+fn blend_writes() -> Vec<BlendWrite> {
+    use crate::mechanical_port::source::generated::{
+        drawable_base::DrawableBase, shapes::paint::shape_paint_base::ShapePaintBase,
+    };
+    let drawable = DrawableBase::BLEND_MODE_VALUE_PROPERTY_KEY;
+    let paint = ShapePaintBase::BLEND_MODE_VALUE_PROPERTY_KEY;
+    let objects = [
+        ("artboard", 0, drawable),
+        ("artboard's fill", 3, paint),
+        ("box", 8, drawable),
+        ("box's fill", 11, paint),
+        ("shape", 16, drawable),
+        ("shape's stroke", 18, paint),
+    ];
+    let mut writes = Vec::new();
+    for (name, object, key) in objects {
+        let id = u64::from(object);
+        writes.push(BlendWrite {
+            name: format!("{name} to multiply"),
+            object,
+            key,
+            before: Vec::new(),
+            value: MULTIPLY,
+            after: vec![(id, u64::from(MULTIPLY))],
+        });
+        if key == paint {
+            writes.push(BlendWrite {
+                name: format!("{name} from multiply to inherit"),
+                object,
+                key,
+                before: vec![(id, u64::from(MULTIPLY))],
+                value: INHERIT,
+                after: Vec::new(),
+            });
+        }
+    }
+    writes
+}
+
+/// The two frames of `fixtures::blended` with `blends`, loaded whole and
+/// drawn once first, as the instance it is compared with was.
+fn blended_snapshots(blends: &[(u64, u64)]) -> [Snapshot; 2] {
+    let live = Live::load(&fixtures::blended(blends, &[])).expect("the blended scene");
+    live.frame(0.0);
+    live.snapshots()
+}
+
+/// Each write in `blend_writes` changes what is drawn: the file with the
+/// value from the start differs from the file without it, so the blend
+/// tests compare something.
+#[test]
+fn each_blend_the_blend_tests_write_shows_in_the_frame() {
+    for write in blend_writes() {
+        assert!(
+            first_difference(
+                &blended_snapshots(&write.before),
+                &blended_snapshots(&write.after)
+            )
+            .is_some(),
+            "{} draws the same",
+            write.name
+        );
+    }
+}
+
+/// A blend a batch writes to an object that existed draws as the same
+/// object loaded with that blend: the drawable's blend reaches its paints
+/// and a paint's own blend reaches its render paint when written, as when
+/// built (UNIV-7695).
+#[test]
+fn a_blend_set_by_a_batch_draws_as_one_created_with_it() {
+    let mut different = Vec::new();
+    for write in blend_writes() {
+        let live = Live::load(&fixtures::blended(&write.before, &[])).expect("blended");
+        live.frame(0.0);
+        live.apply(&[Command::Set {
+            object: ObjectRef::Loaded(write.object),
+            property: write.key,
+            value: CommandValue::Unsigned(write.value),
+        }])
+        .unwrap_or_else(|error| panic!("{}: {error}", write.name));
+        if let Some(difference) =
+            first_difference(&blended_snapshots(&write.after), &live.snapshots())
+        {
+            different.push(format!("{}: {difference}", write.name));
+        }
+    }
+    assert!(different.is_empty(), "{different:#?}");
+}
+
+/// A blend an animation keys on an object draws as the same object loaded
+/// with that blend (UNIV-7695).
+#[test]
+fn a_blend_an_animation_keys_draws_as_one_created_with_it() {
+    let mut different = Vec::new();
+    for write in blend_writes() {
+        let keyed = [(u64::from(write.object), write.key, u64::from(write.value))];
+        let live = Live::load(&fixtures::blended(&write.before, &keyed)).expect("blended");
+        live.frame(0.0);
+        let board = crate::ArtboardInstance::from_native_handle(
+            live._file.clone(),
+            0,
+            live.instance.clone(),
+        );
+        board
+            .linear_animation_instance(0)
+            .expect("the blend animation")
+            .advance_and_apply(0.0);
+        if let Some(difference) =
+            first_difference(&blended_snapshots(&write.after), &live.snapshots())
+        {
+            different.push(format!("{}: {difference}", write.name));
+        }
+    }
+    assert!(different.is_empty(), "{different:#?}");
 }
 
 /// A dropped box leaves its row, and the boxes after it move back.

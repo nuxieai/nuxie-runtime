@@ -27,7 +27,7 @@ use crate::mechanical_port::source::artboard_component_list::{
     ArtboardComponentList, KeyedRowRefusal,
 };
 use crate::mechanical_port::source::{
-    artboard::Artboard,
+    artboard::{Artboard, whole_number_accepted},
     core::field_types::{
         core_bool_type::CoreBoolType, core_color_type::CoreColorType,
         core_double_type::CoreDoubleType, core_string_type::CoreStringType,
@@ -113,7 +113,8 @@ pub enum SceneWriteError {
     PathNotFound,
     /// The object has no property of this key and kind.
     UnknownProperty,
-    /// The value cannot be written: a number that is not finite.
+    /// The value cannot be written: a number that is not finite, or an enum
+    /// value its readers do not take.
     InvalidValue,
     /// A row operation named an object that is not a keyed list: not a list,
     /// or a list whose record names no artboard for keyed rows.
@@ -412,12 +413,19 @@ impl<'a> SceneWriter<'a> {
 
     /// Set an unsigned property: a count, an id or an enum such as a layout
     /// record's `display`. Whether its value changed.
+    ///
+    /// An enum value its readers do not take (a blend mode, a stroke's cap,
+    /// and the others a batch refuses as `BatchProblem::ValueOutOfRange`) is
+    /// refused as [`SceneWriteError::InvalidValue`].
     pub fn set_unsigned(
         &mut self,
         object: &SceneObject,
         key: u16,
         value: u32,
     ) -> Result<bool, SceneWriteError> {
+        if !whole_number_accepted(key, value) {
+            return Err(SceneWriteError::InvalidValue);
+        }
         let handle = self.property(object, key, CoreUintType::ID)?;
         let key = i32::from(key);
         self.written(

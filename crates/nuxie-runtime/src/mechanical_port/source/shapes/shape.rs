@@ -531,6 +531,13 @@ impl Shape {
     pub fn additive_amount_changed(&mut self) {
         self.sync_shape_paint_blend_modes();
     }
+    /// Our layer (UNIV-7695): the pin syncs the blend into the paints only
+    /// in buildDependencies, since "blendModeValue itself never animates"
+    /// there (src/shapes/shape.cpp:343-345). A batch, a driver and an
+    /// animation write it here, so it syncs as `additiveAmount` does.
+    pub fn blend_mode_value_changed(&mut self) {
+        self.sync_shape_paint_blend_modes();
+    }
     pub fn sync_shape_paint_blend_modes(&mut self) {
         let blend = self.base.blend_mode();
         let amount = self.base.additive_amount();

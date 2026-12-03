@@ -538,3 +538,98 @@ fn a_reset_of_an_edited_instance_reads_the_file_by_slot_and_keeps_the_edits() {
     assert_eq!(frame_of(&page.live.loaded(25)).1, 0.0, "laid out first");
     assert!(page.live.object(100).is_alive(), "the created box stays");
 }
+
+// ---- A blend the scene writer writes ----
+
+/// What a driver round answered for each unsigned write.
+type WriteAnswers = Rc<RefCell<Vec<Result<bool, SceneWriteError>>>>;
+
+/// A driver that writes each pending (local id, key, value) by the scene
+/// writer's `set_unsigned` in round 0 of the next step, and keeps the
+/// answers.
+struct UnsignedWrites {
+    pending: Rc<RefCell<Vec<(usize, u16, u32)>>>,
+    answers: WriteAnswers,
+}
+
+impl HostDriver for UnsignedWrites {
+    fn drive(
+        &mut self,
+        round: DriverRound<'_>,
+        scene: &mut SceneWriter<'_>,
+    ) -> Result<(), DriverFault> {
+        if round.index == 0 {
+            let writes: Vec<_> = self.pending.borrow_mut().drain(..).collect();
+            for (object, key, value) in writes {
+                let answer = scene.set_unsigned(&SceneObject::root(object), key, value);
+                self.answers.borrow_mut().push(answer);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Hand `writes` to a driver on `page` and take one step: the driver
+/// writes them in that step's first round. What it answered for each.
+fn write_unsigned(
+    page: &mut Page,
+    writes: Vec<(usize, u16, u32)>,
+) -> Vec<Result<bool, SceneWriteError>> {
+    let answers: WriteAnswers = Rc::new(RefCell::new(Vec::new()));
+    page.player
+        .set_driver(Some(Box::new(UnsignedWrites {
+            pending: Rc::new(RefCell::new(writes)),
+            answers: answers.clone(),
+        })))
+        .expect("no step is running");
+    page.step(FRAME);
+    answers.take()
+}
+
+/// A blend the scene writer writes to an object draws as the same object
+/// loaded with that blend: the drawable's blend reaches its paints and a
+/// paint's own blend reaches its render paint (UNIV-7695).
+#[test]
+fn a_blend_the_scene_writer_writes_draws_as_one_created_with_it() {
+    let mut different = Vec::new();
+    for write in blend_writes() {
+        let live = Live::load(&fixtures::blended(&write.before, &[])).expect("blended");
+        let mut page = Page::new(live, false);
+        page.live.frame(0.0);
+        let answers = write_unsigned(
+            &mut page,
+            vec![(write.object as usize, write.key, write.value)],
+        );
+        assert_eq!(answers, [Ok(true)], "{}", write.name);
+        if let Some(difference) =
+            first_difference(&blended_snapshots(&write.after), &page.live.snapshots())
+        {
+            different.push(format!("{}: {difference}", write.name));
+        }
+    }
+    assert!(different.is_empty(), "{different:#?}");
+}
+
+/// The scene writer refuses a blend value no blend reader takes, on a
+/// drawable and on a paint, as a batch does (`ValueOutOfRange`): the
+/// readers panic on any other value. Inherit is a paint's value only.
+#[test]
+fn the_scene_writer_refuses_a_blend_no_reader_takes() {
+    use crate::mechanical_port::source::generated::{
+        drawable_base::DrawableBase, shapes::paint::shape_paint_base::ShapePaintBase,
+    };
+    let live = Live::load(&fixtures::blended(&[], &[])).expect("blended");
+    let mut page = Page::new(live, false);
+    let drawable = DrawableBase::BLEND_MODE_VALUE_PROPERTY_KEY;
+    let paint = ShapePaintBase::BLEND_MODE_VALUE_PROPERTY_KEY;
+    let answers = write_unsigned(
+        &mut page,
+        vec![
+            (8, drawable, 99),
+            (8, drawable, INHERIT),
+            (11, paint, 99),
+            (11, paint, 4),
+        ],
+    );
+    assert_eq!(answers, [Err(SceneWriteError::InvalidValue); 4]);
+}

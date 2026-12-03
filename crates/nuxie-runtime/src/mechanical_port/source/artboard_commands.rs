@@ -720,6 +720,10 @@ pub(super) const READ_AT_LOAD: &[(&str, &str)] = &[
 /// read: source over, additive, and screen through luminosity.
 const BLEND_MODES: &[RangeInclusive<u32>] = &[3..=3, 12..=12, 14..=28];
 
+/// The blend modes a shape paint takes: those of `BLEND_MODES`, and 127,
+/// its parent's (`ShapePaint::inherits_blend_mode`, the paint's default).
+const PAINT_BLEND_MODES: &[RangeInclusive<u32>] = &[3..=3, 12..=12, 14..=28, 127..=127];
+
 /// Whole-number properties whose readers take only some values, by
 /// property key, with the values each takes. Each is turned into an enum
 /// by a reader that panics on any other value. A value outside these is
@@ -730,7 +734,10 @@ const ACCEPTED_VALUES: &[(u16, &[RangeInclusive<u32>])] = &[
     // Drawable::blend_mode.
     (DrawableBase::BLEND_MODE_VALUE_PROPERTY_KEY, BLEND_MODES),
     // shape_paint.rs, the paint's blend mode.
-    (ShapePaintBase::BLEND_MODE_VALUE_PROPERTY_KEY, BLEND_MODES),
+    (
+        ShapePaintBase::BLEND_MODE_VALUE_PROPERTY_KEY,
+        PAINT_BLEND_MODES,
+    ),
     // StrokeCap and StrokeJoin: butt, round, square; miter, round, bevel.
     (StrokeBase::CAP_PROPERTY_KEY, &[0..=2]),
     (StrokeBase::JOIN_PROPERTY_KEY, &[0..=2]),
@@ -788,10 +795,16 @@ pub(super) fn value_accepted(property: u16, value: &CommandValue) -> bool {
     let CommandValue::Unsigned(value) = value else {
         return true;
     };
+    whole_number_accepted(property, *value)
+}
+
+/// Whether `value` is one the readers of `property` take (`ACCEPTED_VALUES`),
+/// for a batch's `Set` and a driver's unsigned write alike.
+pub(crate) fn whole_number_accepted(property: u16, value: u32) -> bool {
     ACCEPTED_VALUES
         .iter()
         .find(|(key, _)| *key == property)
-        .is_none_or(|(_, ranges)| ranges.iter().any(|range| range.contains(value)))
+        .is_none_or(|(_, ranges)| ranges.iter().any(|range| range.contains(&value)))
 }
 
 /// Whether `property` of `kind` is listed in `list`.

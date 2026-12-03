@@ -346,21 +346,15 @@ impl ShapePaint {
         blend_mode_for_value(self.base.blend_mode_value())
     }
     pub fn blend_mode(&mut self, parent_value: BlendMode, parent_additive_amount: u8) {
-        let inherits = self.inherits_blend_mode();
-        let mode = if inherits {
-            parent_value
-        } else {
-            self.authored_blend_mode()
-        };
-        let amount = if inherits {
-            parent_additive_amount
-        } else {
-            self.base.additive_amount()
-        };
-        let render_paint = self.cells.render_paint().expect("initialized paint");
-        let mut render_paint = render_paint.borrow_mut();
-        render_paint.blend_mode(mode);
-        render_paint.additiveness(super::blend_mode::additiveness_for(mode, amount));
+        self.cells
+            .apply_blend_mode(parent_value, parent_additive_amount);
+    }
+    /// Our layer (UNIV-7695): the paint's own blendModeValue changed after
+    /// load (src/shapes/paint/shape_paint.cpp:109-133 has no hook for it).
+    /// Its render paint takes it at once, or its parent's blend when it now
+    /// inherits, as `blend_mode` gives it.
+    pub fn blend_mode_value_changed(&mut self) {
+        self.cells.reapply_blend_mode();
     }
     pub fn additive_amount_changed(&mut self) {
         let Some(render_paint) = self.cells.render_paint() else {

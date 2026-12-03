@@ -2540,7 +2540,14 @@ style, the box goes from its old frame to its new one as it would after a
 `Set` that moved it, frame for frame, with no code of its own. A box moved
 to another parent takes its new frame at once, since a transition from a
 frame measured in another parent would cross the screen from the wrong
-place (`snap_bounds_once`).
+place (`snap_bounds_once`). The snap ends any transition the box had in
+flight, a smoothed retarget included: both animation frames become the new
+frame (`LayoutComponent::commit_solved_layout`). A CSS box's commit did this
+already; a translated box's keeps upstream's protocol for a bounds update
+that does not animate (`updateLayoutBounds` sets only `a.to`), under which a
+transition in flight resumed toward a frame solved in the old parent
+(`a_box_moved_to_another_parent_mid_transition_stays_snapped`, a translated
+row and a CSS one).
 
 The focus and semantic trees are reconciled once per batch against the final
 tree (`reconcile_focus_and_semantics`), after the rebuild, when every record
@@ -2605,6 +2612,17 @@ as upstream's virtual `isCollapsed` reads it
 host under a hidden box was shown, at load and after a rebuild alike
 (`css_display_none_box_hides_its_participants`). No oracle compared with
 our own load could see it, since load had the same rule.
+
+Row sleep (ours, `live_move`) keeps a row's root awake and passes its
+children the row's sleep (`apply_row_collapse`). A host directly under the
+root reads that sleep in its participant's request through the same
+`sleeping_row_of`, so a style sync on a sleeping row or a rebuild of its
+lists does not wake it. Before, either did: the request read the root,
+which is not collapsed. The page's own advance never did, since the list
+skips sleeping rows' style sync. `a_rebuild_keeps_a_sleeping_rows_collapse`
+runs the rebuild oracle on every row of six pages put to sleep (13 rows),
+rows whose root holds a text, an image or a video with a participant among
+them.
 
 The proof is the move oracle, `a_moved_element_equals_a_build_in_its_new_place`.
 For each element of every source the three oracles above qualify (up to 12

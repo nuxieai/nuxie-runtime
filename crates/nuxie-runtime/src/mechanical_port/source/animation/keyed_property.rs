@@ -20,7 +20,7 @@ use crate::mechanical_port::source::{
     generated::core_registry::CoreRegistry,
     importers::{
         import_stack::ImportStack, keyed_object_importer::KeyedObjectImporter,
-        linear_animation_importer::LinearAnimationImporter,
+        linear_animation_importer::{LinearAnimationImporter, note_keyed_property},
     },
     status_code::StatusCode,
 };
@@ -407,17 +407,16 @@ impl KeyedProperty {
             return StatusCode::MissingObject;
         };
         i.add_keyed_property(this, Rc::clone(self.base.cells()));
-        if CoreRegistry::is_callback(self.base.property_key()) {
-            if let Some(importer) =
-                stack.latest::<LinearAnimationImporter>(LinearAnimationBase::TYPE_KEY)
-            {
-                importer
-                    .animation()
-                    .with_downcast_mut::<LinearAnimation, _>(|animation| {
-                        animation.set_has_keyed_callbacks(true);
-                    })
-                    .expect("LinearAnimationImporter retains a LinearAnimation");
-            }
+        if let Some(importer) =
+            stack.latest::<LinearAnimationImporter>(LinearAnimationBase::TYPE_KEY)
+        {
+            let key = self.base.property_key();
+            importer
+                .animation()
+                .with_downcast_mut::<LinearAnimation, _>(|animation| {
+                    note_keyed_property(animation, key)
+                })
+                .expect("LinearAnimationImporter retains a LinearAnimation");
         }
         self.base.base.import(stack)
     }

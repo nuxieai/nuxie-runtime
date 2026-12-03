@@ -9345,15 +9345,6 @@ impl CoreRegistry {
         value: u32,
         completion: &mut crate::mechanical_port::source::core::PropertySetterCompletion,
     ) {
-        // Nuxie SpringInterpolator.kind.
-        if crate::spring_interpolator::SpringInterpolator::set_uint_property(
-            object.as_registry_any_mut(),
-            property_key,
-            value,
-            completion,
-        ) {
-            return;
-        }
         if crate::css_text::is_property(property_key)
             && let Some(record) = object
                 .as_registry_any_mut()
@@ -9915,7 +9906,7 @@ impl CoreRegistry {
         value: f32,
         completion: &mut crate::mechanical_port::source::core::PropertySetterCompletion,
     ) {
-        // Nuxie SpringInterpolator.strength.
+        // Nuxie SpringInterpolator's bounce, stiffness, damping and mass.
         if crate::spring_interpolator::SpringInterpolator::set_double_property(
             object.as_registry_any_mut(),
             property_key,
@@ -10101,18 +10092,6 @@ impl CoreRegistry {
         object.get_uint(field)
     }
     pub fn get_uint<O: CoreRegistryObject + ?Sized>(object: &mut O, property_key: i32) -> u32 {
-        // Nuxie SpringInterpolator.kind.
-        if crate::spring_interpolator::SpringInterpolator::field_id(property_key)
-            == Some(
-                crate::mechanical_port::source::core::field_types::core_uint_type::CoreUintType::ID,
-            )
-        {
-            return crate::spring_interpolator::SpringInterpolator::property(
-                object.as_registry_any(),
-                property_key,
-            )
-            .map_or(0, |kind| kind as u32);
-        }
         if crate::css_text::is_property(property_key)
             && let Some(record) = object
                 .as_registry_any_mut()
@@ -10578,7 +10557,7 @@ impl CoreRegistry {
         object.get_bool(field)
     }
     pub fn get_double<O: CoreRegistryObject + ?Sized>(object: &mut O, property_key: i32) -> f32 {
-        // Nuxie SpringInterpolator.strength.
+        // Nuxie SpringInterpolator's bounce, stiffness, damping and mass.
         if crate::spring_interpolator::SpringInterpolator::field_id(property_key)
             == Some(crate::mechanical_port::source::core::field_types::core_double_type::CoreDoubleType::ID)
         {
@@ -11030,7 +11009,7 @@ impl CoreRegistry {
         if property_key == i32::from(crate::text_decoration::LINE_PROPERTY_KEY) {
             return 0;
         }
-        // Nuxie SpringInterpolator.kind is a uint and its strength a double.
+        // Nuxie SpringInterpolator's bounce, stiffness, damping and mass are doubles.
         if let Some(field) = crate::spring_interpolator::SpringInterpolator::field_id(property_key)
         {
             return field;
@@ -12406,7 +12385,7 @@ impl CoreRegistry {
                 .as_registry_any()
                 .is::<crate::css_text::TextStyleCssText>();
         }
-        // Nuxie SpringInterpolator.kind and strength.
+        // Nuxie SpringInterpolator's bounce, stiffness, damping and mass.
         if crate::spring_interpolator::SpringInterpolator::field_id(property_key as i32).is_some() {
             return object
                 .as_registry_any()

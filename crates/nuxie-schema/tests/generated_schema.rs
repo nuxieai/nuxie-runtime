@@ -61,8 +61,8 @@ fn generated_schema_exposes_current_runtime_definition_set() {
     // StateTransition's isHold (60023) and ArtboardComponentList's
     // rowArtboardId (60024) and isPageRows (60026) are Nuxie augmentations,
     // and KeyedRowArtboard adds its artboardId (60025). SpringInterpolator
-    // adds its kind and strength (60027, 60028).
-    assert_eq!(runtime_property_count, 839);
+    // adds its bounce, stiffness, damping and mass (60029 to 60032).
+    assert_eq!(runtime_property_count, 841);
 
     let animatable_property_count = DEFINITIONS
         .iter()
@@ -107,8 +107,8 @@ fn generated_schema_exposes_current_runtime_definition_set() {
     // transfers (62029), LiveFlight's key and sizeMode (62031, 62032), and
     // upstream 515eb61d's aspectRatioAxisValue (546), KeyedRowArtboard's
     // artboardId (60025) and ArtboardComponentList's isPageRows (60026), and
-    // SpringInterpolator's kind and strength (60027, 60028).
-    assert_eq!(described_property_count, 595);
+    // SpringInterpolator's bounce, stiffness, damping and mass (60029 to 60032).
+    assert_eq!(described_property_count, 597);
 }
 
 #[test]

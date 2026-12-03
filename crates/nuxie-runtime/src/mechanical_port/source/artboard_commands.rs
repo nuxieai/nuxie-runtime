@@ -1,5 +1,6 @@
 //! Our layer (UNIV-7604): build and edit a live artboard instance's tree by
-//! command. A batch of `Create`, `Set`, `Drop` and `Move` commands is
+//! command, and play motions on it (`artboard_motions`). A batch of
+//! `Create`, `Set`, `Drop`, `Move`, `Play` and `End` commands is
 //! checked whole, then applied whole or not at all, then followed by one
 //! `Artboard::rebuild_derived_lists`. The rules, and why they are as they
 //! are, are in docs/PORTING.md ("Building an instance's tree by command").
@@ -11,6 +12,7 @@ use super::*;
 use crate::mechanical_port::source::{
     core::{CoreObject, field_types::core_int_type::CoreIntType},
     generated::{
+        animation::linear_animation_base::LinearAnimationBase,
         component_base::ComponentBase,
         draw_target_base::DrawTargetBase,
         drawable_base::DrawableBase,
@@ -34,6 +36,10 @@ use crate::mechanical_port::source::{
     shapes::{image::Image, path_flags::PathFlags},
 };
 use std::ops::RangeInclusive;
+
+#[path = "artboard_motions.rs"]
+pub(super) mod artboard_motions;
+pub(crate) use artboard_motions::MotionTargets;
 
 /// An object a command names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -67,11 +73,14 @@ pub enum CommandValue {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     /// Make an object of `kind` (a type key) under `parent`, right after its
-    /// sibling `after`, or first when `after` is none.
+    /// sibling `after`, or first when `after` is none. With no parent it
+    /// makes a part of a motion's definition (`artboard_motions`): a
+    /// LinearAnimation, a KeyedObject, a KeyedProperty, a key frame, or a
+    /// key frame interpolator.
     Create {
         id: u32,
         kind: u16,
-        parent: ObjectRef,
+        parent: Option<ObjectRef>,
         after: Option<ObjectRef>,
     },
     /// Write one property. On an object created in the same batch the value
@@ -92,6 +101,18 @@ pub enum Command {
         parent: ObjectRef,
         after: Option<ObjectRef>,
     },
+    /// Start motion `motion` on this instance: the LinearAnimation
+    /// `definition` (made by command, in this batch or an earlier one) on
+    /// `targets`, the objects its keyed objects name by slot. It advances
+    /// with the instance from the next advance, from its start.
+    Play {
+        motion: u32,
+        definition: ObjectRef,
+        targets: Vec<Option<ObjectRef>>,
+    },
+    /// Stop motion `motion` where it is. A motion that ended already is
+    /// left as it is.
+    End { motion: u32 },
 }
 
 /// A batch that was refused, or that failed while attaching what it made.
@@ -115,8 +136,8 @@ pub enum BatchProblem {
     /// No object of this type key can be made.
     UnknownKind(u16),
     /// The kind is not a component, so it has no place in the tree (every
-    /// animation, state machine, listener, asset, data bind and the
-    /// backboard).
+    /// state machine, listener, asset, data bind and the backboard), and is
+    /// no part of a motion's definition either.
     NotAComponent(u16),
     /// The kind is a component this layer refuses; see `refused_kind`.
     RefusedKind {
@@ -317,6 +338,38 @@ pub enum BatchProblem {
         kind: u16,
         status: StatusCode,
     },
+    /// A `Create` of a tree object gives no parent. Only a part of a
+    /// motion's definition is made with none.
+    ParentMissing,
+    /// A part of a motion's definition is made with a parent or an `after`:
+    /// it belongs to no tree.
+    DefinitionHasParent,
+    /// The parent is a key frame interpolator, which is in no tree.
+    ParentNotInTree(ObjectRef),
+    /// A keyed object, keyed property or key frame is made before any part
+    /// of the level above it in the batch: an animation, a keyed object, a
+    /// keyed property. Each belongs to the latest one made before it, as in
+    /// a file.
+    NoOwner { kind: u16 },
+    /// A `Set` on a part of a motion's definition an earlier batch made. A
+    /// definition is fixed once made; every motion playing it shares it.
+    DefinitionIsFixed(ObjectRef),
+    /// The id value names an object of `kind`, which the property cannot
+    /// name: a key frame's interpolator must be a key frame interpolator.
+    WrongKind { property: u16, kind: u16 },
+    /// A keyed property is made with no key frame.
+    NoKeyFrames,
+    /// `Play` names no LinearAnimation made by command before it.
+    NotAMotionDefinition(ObjectRef),
+    /// The definition keys slot `slot`, past the end of the targets given.
+    SlotOutOfRange { slot: u32 },
+    /// The definition keys slot `slot`, which the targets leave empty.
+    SlotEmpty { slot: u32 },
+    /// The target in slot `slot` has no property `property`, which the
+    /// definition keys on it.
+    TargetLacksProperty { slot: u32, property: u32 },
+    /// `End` names a motion never played on this instance.
+    NoSuchMotion(u32),
 }
 
 /// What a caller does instead of a move or drop refused as `ShapeAboveBox`.
@@ -340,7 +393,8 @@ impl std::error::Error for BatchError {}
 /// error instead and move no revision.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BatchApplied {
-    /// The command ids of the objects created, in batch order.
+    /// The command ids of the objects created, in batch order, the parts of
+    /// motion definitions among them.
     pub created: Vec<u32>,
     /// Every object the batch took out of the table, in table order: each
     /// dropped element with everything under it. Each is named as a command
@@ -354,8 +408,12 @@ pub struct BatchApplied {
     /// drops or moves anything moves it by one; a batch of sets leaves it.
     pub revision: u64,
     /// Whether the derived lists were rebuilt: anything created, dropped,
-    /// moved or set.
+    /// moved or set, or a motion played.
     pub rebuilt: bool,
+    /// The motions the batch started, in batch order.
+    pub played: Vec<u32>,
+    /// The motions the batch stopped with `End`, in batch order.
+    pub ended: Vec<u32>,
     /// The removed objects themselves (each reads as gone), in the order of
     /// `dropped`, for the crate's own indexes of this instance's objects to
     /// prune by.
@@ -375,6 +433,8 @@ pub(super) struct CommandTree {
     pub(super) loaded_len: usize,
     /// Moves by one with each batch that creates, drops or moves anything.
     revision: u64,
+    /// The motion definitions made by command and the motions playing.
+    motions: artboard_motions::Motions,
 }
 
 /// The value written to a stored id that names a slot a drop emptied: it
@@ -401,6 +461,16 @@ const TABLE_ID_PROPERTIES: &[&str] = &[
     "nestedInputId",
 ];
 
+/// Properties named in `TABLE_ID_PROPERTIES` that do not name an object of
+/// the table on these kinds: a keyed object made by command names its
+/// target by slot, a number into the targets each `Play` gives.
+const NOT_TABLE_IDS: &[(&str, &str)] = &[("KeyedObject", "objectId")];
+
+/// Id properties with names other than those in `TABLE_ID_PROPERTIES` that
+/// name an object of the table: an id key frame's value, which it writes
+/// into an id property of its target.
+const MORE_TABLE_IDS: &[(&str, &str)] = &[("KeyFrameId", "value")];
+
 /// How a kind reads a table-id property once its object is attached.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum IdRead {
@@ -415,7 +485,7 @@ pub(super) enum IdRead {
 /// The table-id properties a kind reads again after its object is
 /// attached. Every other one in `TABLE_ID_PROPERTIES` is resolved once,
 /// when the object is attached, into a handle the object keeps:
-/// LayoutComponent and TextValueRun `styleId`, ClippingShape and LayerMask
+/// LayoutComponent `styleId`, ClippingShape and LayerMask
 /// `sourceId`, DrawTarget `drawableId`, ScrollBarConstraint
 /// `scrollConstraintId`, TargetedConstraint, TextTargetModifier and
 /// TargetEffect `targetId`, Tendon `boneId`, TextModifierRange `runId`,
@@ -427,6 +497,9 @@ const IDS_READ_AGAIN: &[(&str, &str, IdRead)] = &[
     ("Solo", "activeComponentId", IdRead::AtEachUse),
     // DrawRules::draw_target_id_changed resolves it again.
     ("DrawRules", "drawTargetId", IdRead::WhenSet),
+    // TextValueRun::style_id_changed resolves it again (resolve_style) and
+    // marks its text's shape dirty.
+    ("TextValueRun", "styleId", IdRead::WhenSet),
 ];
 
 /// Table-id properties whose kind, when attached, registers itself on the
@@ -580,6 +653,9 @@ const ACCEPTED_VALUES: &[(u16, &[RangeInclusive<u32>])] = &[
         LayoutSizingStyleBase::LAYOUT_HEIGHT_SCALE_TYPE_PROPERTY_KEY,
         &[0..=2],
     ),
+    // Loop: one shot, loop, ping-pong; the timing reads reach unreachable
+    // on any other.
+    (LinearAnimationBase::LOOP_VALUE_PROPERTY_KEY, &[0..=2]),
 ];
 
 /// Whether a whole-number `value` is one `property` takes.
@@ -706,6 +782,7 @@ const REFUSED_KINDS: &[(&str, &str)] = &[
     ("ScriptedDrawable", "runs a script asset, tied at import"),
     ("ScriptedLayout", "runs a script asset, tied at import"),
     ("ScriptedPathEffect", "runs a script asset, tied at import"),
+    ("ScriptedInterpolator", "runs a script asset, tied at import"),
     (
         "ScrollPhysics",
         "belongs to the backboard; a scroll constraint takes it at import",
@@ -767,8 +844,11 @@ fn schema_property(kind: u16, property: u16) -> Option<&'static nuxie_schema::Pr
 }
 
 pub(super) fn is_table_id(kind: u16, property: u16) -> bool {
-    schema_property(kind, property).is_some_and(|property| {
-        property.declared_type == "Id" && TABLE_ID_PROPERTIES.contains(&property.name)
+    schema_property(kind, property).is_some_and(|named| {
+        named.declared_type == "Id"
+            && ((TABLE_ID_PROPERTIES.contains(&named.name)
+                && !listed(NOT_TABLE_IDS, kind, property))
+                || listed(MORE_TABLE_IDS, kind, property))
     })
 }
 
@@ -786,12 +866,10 @@ pub(super) fn table_id_keys(kind: u16) -> Vec<u16> {
                 .filter_map(|name| nuxie_schema::definition_by_name(name)),
         )
         .flat_map(|definition| definition.properties.iter())
-        .filter(|property| {
-            property.declared_type == "Id"
-                && property.key.int != ComponentBase::PARENT_ID_PROPERTY_KEY
-                && TABLE_ID_PROPERTIES.contains(&property.name)
-        })
         .map(|property| property.key.int)
+        .filter(|&property| {
+            property != ComponentBase::PARENT_ID_PROPERTY_KEY && is_table_id(kind, property)
+        })
         .collect()
 }
 
@@ -858,6 +936,27 @@ pub(super) fn value_fits(kind: u16, property: u16, value: &CommandValue) -> bool
     }
 }
 
+/// Why `value` cannot be written to `property` of `kind`, whatever object
+/// it is set on: it does not fit, is not finite, is not a value the
+/// property takes, or the property is not one a batch writes.
+fn value_problem(kind: u16, property: u16, value: &CommandValue) -> Option<BatchProblem> {
+    if !value_fits(kind, property, value) {
+        Some(BatchProblem::ValueDoesNotFit { property })
+    } else if matches!(value, CommandValue::Number(number) if !number.is_finite()) {
+        Some(BatchProblem::NotFinite { property })
+    } else if !value_accepted(property, value) {
+        Some(BatchProblem::ValueOutOfRange { property })
+    } else if !is_file_property(kind, property) {
+        Some(BatchProblem::NotAFileProperty { property })
+    } else if names_an_asset(kind, property) {
+        Some(BatchProblem::NamesAnAsset { property })
+    } else if listed(READ_AT_LOAD, kind, property) {
+        Some(BatchProblem::ReadOnlyAtLoad { property })
+    } else {
+        None
+    }
+}
+
 /// A command's object, resolved at check time.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Target {
@@ -875,7 +974,8 @@ pub(super) struct NewObject {
     pub(super) object: Option<Box<dyn CoreObject>>,
     pub(super) handle: Option<CoreHandle>,
     pub(super) slot: usize,
-    pub(super) parent: Target,
+    /// None for a key frame interpolator, which takes a slot and no place.
+    pub(super) parent: Option<Target>,
     pub(super) after: Option<Target>,
 }
 
@@ -913,6 +1013,8 @@ pub(super) struct Plan {
     pub(super) dropped: HashSet<CoreHandle>,
     /// Each move in batch order, no-op moves left out.
     pub(super) moves: Vec<PlannedMove>,
+    /// The motion definitions the batch makes, and its plays and ends.
+    pub(super) motions: artboard_motions::MotionPlan,
 }
 
 // The live tree helpers below are private to the side that applies a batch:
@@ -957,8 +1059,10 @@ impl Artboard {
     /// everything the batch created is removed again and the error is
     /// returned. Then drops, then moves (a move cannot fail once checked).
     /// Then `Set`s on objects that existed before the batch go through the
-    /// setters, with their change callbacks; then, if the batch created,
-    /// dropped, moved or set anything, the derived lists are rebuilt once. A
+    /// setters, with their change callbacks; then the motion definitions it
+    /// made are finished and its motions start and stop
+    /// (`artboard_motions`); then, if the batch created, dropped, moved or
+    /// set anything, or played a motion, the derived lists are rebuilt once. A
     /// value is written before what is derived from it, as when a file
     /// loads: a set that decides what a derived list holds (a box's `clip`
     /// decides its clip proxy in the draw list) is read by the rebuild.
@@ -999,9 +1103,11 @@ impl Artboard {
         for set in &plan.sets {
             Self::set_existing(set);
         }
+        let (played, ended) = Self::apply_motions(root, &mut plan.motions, &plan.creates);
         let tree_changed =
             !plan.creates.is_empty() || !plan.drops.is_empty() || !plan.moves.is_empty();
-        let rebuilt = tree_changed || !plan.sets.is_empty();
+        // A motion played marks its targets, which the rebuild reads.
+        let rebuilt = tree_changed || !plan.sets.is_empty() || !played.is_empty();
         if rebuilt {
             let status = Self::rebuild_derived_lists(root);
             debug_assert_eq!(status, StatusCode::Ok, "a checked instance rebuilds");
@@ -1027,12 +1133,21 @@ impl Artboard {
                 tree.revision
             })
             .expect("a live artboard");
+        let mut created: Vec<(usize, u32)> = plan
+            .creates
+            .iter()
+            .map(|created| (created.command, created.id))
+            .chain(plan.motions.created())
+            .collect();
+        created.sort_unstable();
         let receipt = BatchApplied {
-            created: plan.creates.iter().map(|created| created.id).collect(),
+            created: created.into_iter().map(|(_, id)| id).collect(),
             dropped: removed.iter().map(|(name, _)| *name).collect(),
             moved: plan.moves.iter().map(|planned| planned.id).collect(),
             revision,
             rebuilt,
+            played,
+            ended,
             removed: removed.into_iter().map(|(_, object)| object).collect(),
         };
         crate::hosted_scene::batch_applied(root, &receipt);
@@ -1189,6 +1304,20 @@ impl Artboard {
         for parent in resync {
             Self::resync_layout_parent(&parent);
         }
+        // A key frame interpolator has no place in the tree; it goes last.
+        let placeless: Vec<CoreHandle> = plan
+            .creates
+            .iter()
+            .filter(|created| created.parent.is_none())
+            .filter_map(|created| created.handle.clone())
+            .collect();
+        if !placeless.is_empty() {
+            root.with_downcast_mut::<Artboard, _>(|artboard| {
+                if let Some(order) = artboard.object_order.as_mut() {
+                    order.extend(placeless);
+                }
+            });
+        }
         Ok(())
     }
 
@@ -1294,7 +1423,7 @@ impl Artboard {
         plan.creates
             .iter()
             .filter_map(|created| {
-                let Target::Existing(parent, _) = &created.parent else {
+                let Some(Target::Existing(parent, _)) = &created.parent else {
                     return None;
                 };
                 let after = created.after.as_ref().map(|after| match after {

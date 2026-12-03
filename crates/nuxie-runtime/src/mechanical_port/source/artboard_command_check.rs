@@ -12,7 +12,7 @@
 //! private: the check has no way to read the live tree's ancestry but
 //! through the tree the batch leaves.
 use super::artboard_commands::{
-    ExistingSet, IdRead, NewObject, Plan, PlannedMove, READ_AT_LOAD, Target, id_read_again,
+    ExistingSet, IdRead, artboard_motions, NewObject, Plan, PlannedMove, READ_AT_LOAD, Target, id_read_again,
     is_file_property, is_layout_kind, listed, names_an_asset, no_change_callback, refused_kind,
     registers_on_named, resolved_only_at_attach, table_id_keys, value_accepted, value_fits,
     write_field,
@@ -166,6 +166,7 @@ impl Artboard {
         let mut last_child: HashMap<usize, usize> = HashMap::new();
         let mut sets = Vec::new();
         let mut next_slot = objects.len();
+        let mut motions = artboard_motions::MotionPlan::new(root);
         let result: Result<(), BatchError> = (|| {
             for (position, command) in commands.iter().enumerate() {
                 let refuse = |problem| BatchError {
@@ -199,7 +200,10 @@ impl Artboard {
                         parent,
                         after,
                     } => {
-                        if ids.contains_key(id) || new_by_id.contains_key(id) {
+                        if ids.contains_key(id)
+                            || new_by_id.contains_key(id)
+                            || motions.names(*id)
+                        {
                             return Err(refuse(BatchProblem::IdInUse(*id)));
                         }
                         if given.contains(id) {
@@ -208,7 +212,8 @@ impl Artboard {
                         let Some(mut object) = crate::make_core((*kind).into()) else {
                             return Err(refuse(BatchProblem::UnknownKind(*kind)));
                         };
-                        if object.as_component().is_none() {
+                        let part = artboard_motions::definition_part(*kind);
+                        if object.as_component().is_none() && part.is_none() {
                             return Err(refuse(BatchProblem::NotAComponent(*kind)));
                         }
                         if let Some(reason) = refused_kind(*kind) {
@@ -217,7 +222,47 @@ impl Artboard {
                                 reason,
                             }));
                         }
+                        let Some(parent) = parent else {
+                            // A part of a motion's definition, in no tree.
+                            let Some(part) = part else {
+                                return Err(refuse(BatchProblem::ParentMissing));
+                            };
+                            if after.is_some() {
+                                return Err(refuse(BatchProblem::DefinitionHasParent));
+                            }
+                            if part == artboard_motions::Part::Interpolator {
+                                // Takes a table slot, as at import, for key
+                                // frames to name it by.
+                                let slot = next_slot;
+                                next_slot += 1;
+                                new_by_id.insert(*id, creates.len());
+                                tree.place_placeless(*kind);
+                                creates.push(NewObject {
+                                    command: position,
+                                    id: *id,
+                                    kind: *kind,
+                                    object: Some(object),
+                                    handle: None,
+                                    slot,
+                                    parent: None,
+                                    after: None,
+                                });
+                            } else {
+                                motions
+                                    .create(position, *id, *kind, part, object)
+                                    .map_err(refuse)?;
+                            }
+                            continue;
+                        };
+                        if part.is_some() {
+                            return Err(refuse(BatchProblem::DefinitionHasParent));
+                        }
                         let parent_target = resolve(*parent, &new_by_id)?;
+                        if let Target::New(index) = parent_target
+                            && creates[index].parent.is_none()
+                        {
+                            return Err(refuse(BatchProblem::ParentNotInTree(*parent)));
+                        }
                         if is_layout_kind(*kind) {
                             let parent_is_box = match &parent_target {
                                 Target::Existing(handle, _) => {
@@ -295,7 +340,7 @@ impl Artboard {
                             object: Some(object),
                             handle: None,
                             slot,
-                            parent: parent_target,
+                            parent: Some(parent_target),
                             after: after_target,
                         });
                     }
@@ -304,7 +349,39 @@ impl Artboard {
                         property,
                         value,
                     } => {
+                        if let ObjectRef::Id(id) = object {
+                            if motions.is_new_part(*id) {
+                                // An id value names a tree object or an
+                                // interpolator, by its table slot.
+                                let named = match value {
+                                    CommandValue::Id(reference) => {
+                                        let named = resolve(*reference, &new_by_id)?;
+                                        let kind = match &named {
+                                            Target::Existing(handle, _) => {
+                                                handle.core_type().unwrap_or_default()
+                                            }
+                                            Target::New(index) => creates[*index].kind,
+                                        };
+                                        Some((slot_of(&named, &creates) as u32, kind))
+                                    }
+                                    _ => None,
+                                };
+                                motions
+                                    .set(*id, *property, value, named)
+                                    .map_err(refuse)?;
+                                continue;
+                            }
+                            if motions.is_fixed_definition(*id) {
+                                return Err(refuse(BatchProblem::DefinitionIsFixed(*object)));
+                            }
+                        }
                         let target = resolve(*object, &new_by_id)?;
+                        if let Target::Existing(handle, _) = &target
+                            && handle.core_type().and_then(artboard_motions::definition_part)
+                                == Some(artboard_motions::Part::Interpolator)
+                        {
+                            return Err(refuse(BatchProblem::DefinitionIsFixed(*object)));
+                        }
                         if *property == ComponentBase::PARENT_ID_PROPERTY_KEY {
                             return Err(refuse(BatchProblem::ParentIdNotSettable));
                         }
@@ -434,19 +511,57 @@ impl Artboard {
                             }
                         }
                     }
-                    Command::Drop { .. } | Command::Move { .. } => {}
+                    Command::Drop { .. }
+                    | Command::Move { .. }
+                    | Command::Play { .. }
+                    | Command::End { .. } => {}
                 }
             }
             Ok(())
         })();
-        // Moves are checked against the tree as the creates and drops leave
-        // it, so after every create is known; those after a refused command
-        // are not reached, as the other commands after it are not.
+        // Moves, plays and ends are checked against what the creates make,
+        // so after every create is known; those after a refused command are
+        // not reached, as the other commands after it are not.
         let reached = result
             .as_ref()
             .err()
             .map_or(commands.len(), |error| error.command);
         if let Err(error) = result {
+            note(error, &mut first_error);
+        }
+        if let Some(error) = motions.check_frames() {
+            note(error, &mut first_error);
+        }
+        let taken = |motion: u32| {
+            if ids.contains_key(&motion) || created_ids.contains(&motion) {
+                Some(BatchProblem::IdInUse(motion))
+            } else if given.contains(&motion) {
+                Some(BatchProblem::IdDropped(motion))
+            } else {
+                None
+            }
+        };
+        let target_at = |reference: ObjectRef, position: usize| -> Result<Target, BatchProblem> {
+            if let ObjectRef::Id(id) = reference
+                && let Some(&index) = new_by_id.get(&id)
+            {
+                return if creates[index].command < position {
+                    Ok(Target::New(index))
+                } else {
+                    Err(BatchProblem::NoSuchObject(reference))
+                };
+            }
+            let Some((handle, slot)) = live(reference) else {
+                return Err(BatchProblem::NoSuchObject(reference));
+            };
+            if dropped.contains(&handle) {
+                return Err(BatchProblem::BeingDropped(reference));
+            }
+            Ok(Target::Existing(handle, slot))
+        };
+        if let Err(error) =
+            motions.check_steps(root, &commands[..reached], &taken, &target_at, &creates)
+        {
             note(error, &mut first_error);
         }
         let moves = match Self::check_moves(
@@ -475,6 +590,7 @@ impl Artboard {
             drops: kept_drops,
             dropped,
             moves,
+            motions,
         })
     }
 

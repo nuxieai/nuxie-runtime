@@ -97,6 +97,7 @@ impl TransformComponentConstraintBase {
         if !self.set_copy_factor_value(value) {
             return;
         }
+        callbacks.constraint_value_changed();
         TransformComponentConstraintBaseCallbacks::notify_property_changed(
             callbacks,
             Self::COPY_FACTOR_PROPERTY_KEY,
@@ -121,6 +122,7 @@ impl TransformComponentConstraintBase {
         if !self.set_min_value_value(value) {
             return;
         }
+        callbacks.constraint_value_changed();
         TransformComponentConstraintBaseCallbacks::notify_property_changed(
             callbacks,
             Self::MIN_VALUE_PROPERTY_KEY,
@@ -145,6 +147,7 @@ impl TransformComponentConstraintBase {
         if !self.set_max_value_value(value) {
             return;
         }
+        callbacks.constraint_value_changed();
         TransformComponentConstraintBaseCallbacks::notify_property_changed(
             callbacks,
             Self::MAX_VALUE_PROPERTY_KEY,

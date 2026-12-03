@@ -2917,7 +2917,11 @@ switches, its limit space, its source and destination spaces and its offset)
 mark the constraint dirty through one callback,
 `ConstraintBaseCallbacks::constraint_value_changed`, run after the setter
 lets go of the constraint, since a shape parent gives its constraints path
-dirt; a constraint with no parent yet marks nothing. A stroke's `transformAffectsStroke` gives its shape's composer path dirt,
+dirt; a constraint with no parent yet marks nothing. The same callback runs for
+the seven such values a Rive file can bind (a transform constraint's copy
+factors and limit values, a follow-path constraint's offset), which the pin
+leaves without one: a bound value shows on the next frame, where the pin shows
+it when something else next moves the constraint. A stroke's `transformAffectsStroke` gives its shape's composer path dirt,
 so it builds the other path. The check borrows the instance's object table for
 a batch of only `Set`s instead of copying it, so a batch of value sets copies
 nothing the size of the artboard. The tree revision does not move for a batch of

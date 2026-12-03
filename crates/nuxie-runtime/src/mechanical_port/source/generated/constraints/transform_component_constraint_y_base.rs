@@ -61,6 +61,7 @@ impl TransformComponentConstraintYBase {
         if !self.set_copy_factor_y_value(value) {
             return;
         }
+        callbacks.constraint_value_changed();
         TransformComponentConstraintYBaseCallbacks::notify_property_changed(
             callbacks,
             Self::COPY_FACTOR_Y_PROPERTY_KEY,
@@ -85,6 +86,7 @@ impl TransformComponentConstraintYBase {
         if !self.set_min_value_y_value(value) {
             return;
         }
+        callbacks.constraint_value_changed();
         TransformComponentConstraintYBaseCallbacks::notify_property_changed(
             callbacks,
             Self::MIN_VALUE_Y_PROPERTY_KEY,
@@ -109,6 +111,7 @@ impl TransformComponentConstraintYBase {
         if !self.set_max_value_y_value(value) {
             return;
         }
+        callbacks.constraint_value_changed();
         TransformComponentConstraintYBaseCallbacks::notify_property_changed(
             callbacks,
             Self::MAX_VALUE_Y_PROPERTY_KEY,

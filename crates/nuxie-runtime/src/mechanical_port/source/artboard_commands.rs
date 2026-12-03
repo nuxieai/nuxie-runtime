@@ -1001,7 +1001,6 @@ pub(super) const SET_CLASSES: &[(&str, SetClass, &[&str])] = &[
     ("CustomProperty", SetClass::Tree, &["nameId"]),
     ("CustomPropertyEnum", SetClass::Tree, &["enumId"]),
     ("ElasticScrollPhysics", SetClass::Tree, &["elasticFactor", "friction", "speedMultiplier"]),
-    ("FollowPathConstraint", SetClass::Tree, &["offset"]),
     ("Image", SetClass::Tree, &["alignmentX", "alignmentY", "samplerFilter", "samplerWrapX", "samplerWrapY"]),
     ("Joystick", SetClass::Tree, &["joystickFlags"]),
     ("LayoutComponentStyle", SetClass::Tree, &["animationStyleType", "aspectRatioAxisValue", "flexBasisUnitsValue", "interpolationType"]),
@@ -1021,9 +1020,13 @@ pub(super) const SET_CLASSES: &[(&str, SetClass, &[&str])] = &[
     ("Text", SetClass::Tree, &["fitFromBaseline", "textRunListSource", "wrapValue"]),
     ("TextStyleFeature", SetClass::Tree, &["featureValue"]),
     ("TextVariationModifier", SetClass::Tree, &["axisTag"]),
-    ("TransformComponentConstraint", SetClass::Tree, &["copyFactor", "maxValue", "minValue"]),
-    ("TransformComponentConstraintY", SetClass::Tree, &["copyFactorY", "maxValueY", "minValueY"]),
     ("ViewModelInstanceValue", SetClass::Tree, &["viewModelPropertyId"]),
+    // Bindable in a Rive file, with no change callback at the pin: ours marks
+    // the constraint dirty, so a bound value shows on the next frame
+    // (UNIV-7695; one commit, reverted alone if that ruling changes).
+    ("FollowPathConstraint", SetClass::Value, &["offset"]),
+    ("TransformComponentConstraint", SetClass::Value, &["copyFactor", "maxValue", "minValue"]),
+    ("TransformComponentConstraintY", SetClass::Value, &["copyFactorY", "maxValueY", "minValueY"]),
 ];
 
 /// The class of a `Set` of `property` on an existing object of `kind`, or

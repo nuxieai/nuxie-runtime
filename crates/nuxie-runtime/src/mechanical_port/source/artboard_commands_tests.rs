@@ -1556,7 +1556,9 @@ fn a_tree_built_by_command_equals_the_file() {
 const ELEMENTS_PER_SOURCE: usize = 12;
 
 /// Each element of a qualifying source, created by a second batch after a
-/// frame, gives the same instance as the whole build.
+/// frame, gives the same instance as the whole build: its snapshot, and its
+/// focus and semantic trees as a host reads them (the semantic tree built at
+/// the top), the late instance read once before the batch.
 ///
 /// The frame the element is created on is compared strictly, with one
 /// excuse: a source whose loaded file is not steady on its own first frame
@@ -1574,10 +1576,33 @@ fn an_element_created_late_equals_the_whole_build() {
     for (family, name, translation, reference) in qualifying(&mut tallies) {
         let tally = tallies.get_mut(&family).expect("tallied");
         let mut all_matched = true;
-        for &element in translation.elements.iter().take(ELEMENTS_PER_SOURCE) {
-            let late = |more_frames: usize| -> Result<[Snapshot; 2], Unwritable> {
-                let live = build_without(&translation, element)?;
+        let semantic = SemanticTree::for_source(&translation, true);
+        // The focus and semantic trees as a host reads them.
+        let read = |live: &Live, trees: &Trees| -> Vec<String> {
+            move_extras(live, trees)
+                .into_iter()
+                .filter(|line| {
+                    ["focus", "semantic", "emitted"]
+                        .iter()
+                        .any(|kind| line.starts_with(kind))
+                })
+                .collect()
+        };
+        let whole_read = |more_frames: usize| -> Result<Vec<String>, Unwritable> {
+            let live = build_whole(&translation).map_err(Unwritable::Other)?;
+            let trees = with_trees(&live, semantic);
+            for _ in 0..=more_frames {
                 live.frame(0.0);
+            }
+            live.snapshots();
+            Ok(read(&live, &trees))
+        };
+        for &element in translation.elements.iter().take(ELEMENTS_PER_SOURCE) {
+            let late = |more_frames: usize| -> Result<([Snapshot; 2], Vec<String>), Unwritable> {
+                let live = build_without(&translation, element)?;
+                let trees = with_trees(&live, semantic);
+                live.frame(0.0);
+                read(&live, &trees);
                 let within = translation.within(element);
                 let made: Vec<bool> = translation
                     .all()
@@ -1591,18 +1616,35 @@ fn an_element_created_late_equals_the_whole_build() {
                 for _ in 0..more_frames {
                     live.frame(0.0);
                 }
-                Ok(live.snapshots())
+                let snapshots = live.snapshots();
+                Ok((snapshots, read(&live, &trees)))
+            };
+            let compared = |more_frames: usize,
+                            reference: &[Snapshot; 2]|
+             -> Result<Option<String>, Unwritable> {
+                let (snapshots, trees) = late(more_frames)?;
+                if let Some(difference) = first_difference(reference, &snapshots) {
+                    return Ok(Some(difference));
+                }
+                let expected = whole_read(more_frames)?;
+                Ok((trees != expected).then(|| {
+                    let at = trees
+                        .iter()
+                        .zip(&expected)
+                        .position(|(a, b)| a != b)
+                        .unwrap_or(trees.len().min(expected.len()));
+                    format!("trees {:?} vs {:?}", expected.get(at), trees.get(at))
+                }))
             };
             let outcome = catch_unwind(AssertUnwindSafe(
                 || -> Result<Option<String>, Unwritable> {
-                    let Some(difference) = first_difference(&reference.after_a_frame, &late(0)?)
-                    else {
+                    let Some(difference) = compared(0, &reference.after_a_frame)? else {
                         return Ok(None);
                     };
                     if !reference.unsteady_first_frame {
                         return Ok(Some(difference));
                     }
-                    match first_difference(&reference.after_two_frames, &late(1)?) {
+                    match compared(1, &reference.after_two_frames)? {
                         None => {
                             excused.insert(name.clone());
                             Ok(None)
@@ -1788,7 +1830,9 @@ fn with_trees(live: &Live, semantic: SemanticTree) -> Trees {
 /// object's parent, the object its `parentId` names, its collapse, its
 /// world transform and opacity, each scroll offset, the focus tree, and the
 /// semantic tree of `trees`: each node's parent, and the tree under the node
-/// from outside it.
+/// from outside it. And what a host reads: the focus traversal order and
+/// whether there is focusable content, and the semantic nodes in the order
+/// a refresh emits them.
 fn move_extras(live: &Live, trees: &Trees) -> Vec<String> {
     use crate::mechanical_port::source::constraints::scrolling::scroll_constraint::ScrollConstraint;
     let (_, order) = tree_paths(&live.root);
@@ -1913,6 +1957,29 @@ fn move_extras(live: &Live, trees: &Trees) -> Vec<String> {
                 }
             )
         ));
+        // The traversal a host walks, scope by scope.
+        let content = manager.with_focus_manager_mut(|manager| manager.has_focusable_content());
+        let mut traversal = Vec::new();
+        let mut stack: Vec<FocusNodeRef> = manager
+            .with_focus_manager(|manager| manager.get_traversable_nodes(None))
+            .into_iter()
+            .rev()
+            .collect();
+        while let Some(node) = stack.pop() {
+            traversal.push(
+                focus_owner
+                    .get(&Rc::as_ptr(&node))
+                    .cloned()
+                    .unwrap_or_else(|| "?".to_owned()),
+            );
+            let children =
+                manager.with_focus_manager(|manager| manager.get_traversable_nodes(Some(&node)));
+            stack.extend(children.into_iter().rev());
+        }
+        lines.push(format!(
+            "focusable content {content}, traversal {}",
+            traversal.join(", ")
+        ));
     }
     // Each semantic node's parent, by the place of the record that owns
     // each ("top" for the node from outside the tree): a tree built at the
@@ -1941,6 +2008,36 @@ fn move_extras(live: &Live, trees: &Trees) -> Vec<String> {
             .collect();
         parents.sort();
         lines.extend(parents);
+    }
+    // What a host reads after a refresh: the nodes in emitted order, each
+    // with its parent and its place among its siblings.
+    if let Some(manager) = &trees.semantic {
+        let owners: HashMap<u32, String> = semantic_nodes
+            .iter()
+            .map(|(node, owner)| (node.borrow().id(), owner.clone()))
+            .collect();
+        let top = trees.top.as_ref().map(|top| top.borrow().id());
+        let name = |id: i64| {
+            if id < 0 {
+                "none".to_owned()
+            } else if top.is_some_and(|top| i64::from(top) == id) {
+                "top".to_owned()
+            } else {
+                u32::try_from(id)
+                    .ok()
+                    .and_then(|id| owners.get(&id).cloned())
+                    .unwrap_or_else(|| "?".to_owned())
+            }
+        };
+        let emitted = manager.with_semantic_manager_mut(|manager| manager.snapshot().to_vec());
+        for node in &emitted {
+            lines.push(format!(
+                "emitted {} under {} at {}",
+                name(i64::from(node.id)),
+                name(i64::from(node.parent_id)),
+                node.sibling_index
+            ));
+        }
     }
     // Semantic nodes are kept in the order they joined, so each node's
     // children are compared as a set.
@@ -2160,7 +2257,10 @@ fn settle(live: &Live) {
 /// must leave no node with focus in either. Every focus and semantic node
 /// a record had before the batches is the same node after them, with the
 /// same semantic id. The semantic tree is built under a node from outside
-/// it, or at the top when `at_root`.
+/// it, or at the top when `at_root`. The instance the batches go to is read
+/// once before them as a host reads it (an advance and a draw, a semantic
+/// refresh and a focus traversal), so what it caches from that read must
+/// follow the batches.
 #[allow(clippy::too_many_arguments)]
 fn compare_batches(
     translation: &Translation,
@@ -2181,6 +2281,7 @@ fn compare_batches(
     {
         return Ok(MoveOutcome::NotFocusable);
     }
+    move_extras(&live, &live_trees);
     let nodes = node_identities(&live);
     let (listed, in_tree) = order_lists(&live);
     let in_tree_order = listed == in_tree;
@@ -2495,12 +2596,14 @@ fn move_command(
 /// that tree. With the first element that moves under another box, also a
 /// mixed batch (a late create, a drop and the move) and a refused batch
 /// with the move, which must change nothing. `before` runs on each side
-/// before it is compared.
+/// before it is compared. The semantic tree is built at the top when
+/// `at_root`, else under a node from outside it.
 fn move_fan_out(
     name: &str,
     translation: &Translation,
     limit: usize,
     before: &dyn Fn(&Live),
+    at_root: bool,
     tally: &mut MoveTally,
 ) {
     let none = vec![false; translation.table.len()];
@@ -2510,7 +2613,12 @@ fn move_fan_out(
         tally.elements += 1;
         let within = translation.within(element);
         let parent = translation.parents[element];
-        let label = |what: &str| format!("{name} element {element} {what}");
+        let tree = if at_root {
+            ", semantic tree at the top"
+        } else {
+            ""
+        };
+        let label = |what: &str| format!("{name} element {element} {what}{tree}");
         let mut run =
             |what: &str, batches: Vec<Vec<Command>>, reference: Arrangement, without: &[bool]| {
                 let outcome = catch_unwind(AssertUnwindSafe(|| {
@@ -2522,9 +2630,10 @@ fn move_fan_out(
                         without,
                         before,
                         None,
-                        false,
+                        at_root,
                     )
                 }));
+                tally.at_root += usize::from(at_root);
                 tally.count(&label(what), outcome);
             };
         if !translation.is_box(parent) {
@@ -2656,7 +2765,7 @@ fn move_fan_out(
                     &translation.within(dropped),
                     before,
                     None,
-                    false,
+                    at_root,
                 )
             }));
             tally.mixed += 1;
@@ -2962,7 +3071,23 @@ fn moves_in_one_batch_equal_a_build_in_the_final_tree() {
             translate(&fixtures::focus_nest(focus, semantic)).expect("a nest scene qualifies");
         scenes.sources += 1;
         scenes.elements += translation.elements.len();
-        move_fan_out(&name, &translation, usize::MAX, &|_| {}, &mut scenes);
+        // A scene's semantic tree read at the top keeps the written order of
+        // a CSS artboard, which a move among siblings changes.
+        let roots: &[bool] = if SemanticTree::for_source(&translation, false) == SemanticTree::Off {
+            &[false]
+        } else {
+            &[false, true]
+        };
+        for &at_root in roots {
+            move_fan_out(
+                &name,
+                &translation,
+                usize::MAX,
+                &|_| {},
+                at_root,
+                &mut scenes,
+            );
+        }
         multi_move_fan_out(&name, &translation, usize::MAX, usize::MAX, &mut scenes);
     }
     scenes.report("several moves in a batch, nest scenes");
@@ -2992,7 +3117,14 @@ fn a_moved_element_equals_a_build_in_its_new_place() {
     let mut tally = MoveTally::default();
     for (_, name, translation, _) in qualifying(&mut tallies) {
         tally.sources += 1;
-        move_fan_out(&name, &translation, MOVED_PER_SOURCE, &|_| {}, &mut tally);
+        move_fan_out(
+            &name,
+            &translation,
+            MOVED_PER_SOURCE,
+            &|_| {},
+            false,
+            &mut tally,
+        );
     }
     tally.report(&format!(
         "move (first {MOVED_PER_SOURCE} elements of each source)"
@@ -3025,7 +3157,14 @@ fn a_moved_element_in_a_scroll_equals_a_build_in_its_new_place() {
         sources: 1,
         ..MoveTally::default()
     };
-    move_fan_out("scroller", &translation, usize::MAX, &scroll, &mut tally);
+    move_fan_out(
+        "scroller",
+        &translation,
+        usize::MAX,
+        &scroll,
+        false,
+        &mut tally,
+    );
     tally.report("move in a scroll");
     assert!(tally.compared >= 12, "{} compared", tally.compared);
     assert!(
@@ -8462,6 +8601,46 @@ fn a_semantic_box_moved_into_a_semantic_box_created_with_it_joins_its_node() {
             "nested {nested}: under the created box's node"
         );
     }
+}
+
+/// A CSS artboard reads semantic siblings in written order. After a host
+/// has read the tree once, a move among siblings that keeps every semantic
+/// parent changes the order it reads next.
+#[test]
+fn a_move_among_semantic_siblings_changes_the_order_read_after_a_snapshot() {
+    let live = Live::load(&fixtures::flex_row()).expect("flex row");
+    let mut setup = focusable_box(100, ObjectRef::Loaded(3), Some(ObjectRef::Loaded(16)), true);
+    setup.extend(focusable_box(
+        200,
+        ObjectRef::Loaded(3),
+        Some(ObjectRef::Id(100)),
+        true,
+    ));
+    live.apply(&setup).expect("setup");
+    let manager = RuntimeSemanticManagerHandle::new(SemanticManager::new());
+    live.instance
+        .build_semantic_tree(Some(manager.clone()), None);
+    live.frame(0.0);
+    let read = || {
+        manager.with_semantic_manager_mut(|manager| {
+            manager
+                .snapshot()
+                .iter()
+                .map(|node| node.id)
+                .collect::<Vec<u32>>()
+        })
+    };
+    let first = semantic_node_of(&live, 106).borrow().id();
+    let second = semantic_node_of(&live, 206).borrow().id();
+    assert_eq!(read(), [first, second]);
+    live.apply(&[move_to(
+        ObjectRef::Id(100),
+        ObjectRef::Loaded(3),
+        Some(ObjectRef::Id(200)),
+    )])
+    .expect("100 after 200");
+    live.frame(0.0);
+    assert_eq!(read(), [second, first], "read in the new written order");
 }
 
 /// Every focus node of `records` reaches a root node of the instance's

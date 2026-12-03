@@ -89,7 +89,7 @@ impl Live {
         self.instance.apply_commands(commands)
     }
 
-    pub(super) fn object(&self, id: u32) -> CoreHandle {
+    pub(super) fn object(&self, id: CommandId) -> CoreHandle {
         self.instance
             .command_object(id)
             .unwrap_or_else(|| panic!("command object {id}"))
@@ -945,7 +945,7 @@ impl Translation {
     fn reference(&self, index: usize) -> ObjectRef {
         match self.in_prelude[index] {
             Some(place) => ObjectRef::Loaded(place),
-            None => ObjectRef::Id(index as u32),
+            None => ObjectRef::Id(index as CommandId),
         }
     }
 
@@ -1038,7 +1038,7 @@ impl Translation {
                     .map(|sibling| self.reference(*sibling)),
             };
             commands.push(Command::Create {
-                id: index as u32,
+                id: index as CommandId,
                 kind: record.kind,
                 parent: Some(self.reference(parent)),
                 after,
@@ -1075,7 +1075,7 @@ impl Translation {
                             return Err(Unwritable::Crossed);
                         }
                         let set = Command::Set {
-                            object: ObjectRef::Id(index as u32),
+                            object: ObjectRef::Id(index as CommandId),
                             property: *key,
                             value: CommandValue::Id(self.reference(named)),
                         };
@@ -1117,7 +1117,7 @@ impl Translation {
                     }
                 };
                 commands.push(Command::Set {
-                    object: ObjectRef::Id(index as u32),
+                    object: ObjectRef::Id(index as CommandId),
                     property: *key,
                     value,
                 });
@@ -5284,11 +5284,29 @@ mod fixtures {
         if !content {
             return b;
         }
-        let picture = css_box(&mut b, &mut next, row, "picture", &sized(40.0, 40.0), Some(RED));
+        let picture = css_box(
+            &mut b,
+            &mut next,
+            row,
+            "picture",
+            &sized(40.0, 40.0),
+            Some(RED),
+        );
         assert_eq!(picture, 6);
-        obj(&mut b, "Image", &[("parentId", U(picture)), ("assetId", U(0))]);
+        obj(
+            &mut b,
+            "Image",
+            &[("parentId", U(picture)), ("assetId", U(0))],
+        );
         next += 1;
-        let words = css_box(&mut b, &mut next, row, "words", &sized(40.0, 40.0), Some(BLUE));
+        let words = css_box(
+            &mut b,
+            &mut next,
+            row,
+            "words",
+            &sized(40.0, 40.0),
+            Some(BLUE),
+        );
         assert_eq!((words, next), (12, 17));
         obj(&mut b, "Text", &[("parentId", U(words))]);
         obj(
@@ -5648,7 +5666,12 @@ pub(super) fn key(kind_name: &str, property: &str) -> u16 {
 
 /// The commands for a 40 by 40 box with a fill: the box `id`, its style
 /// `id + 1`, its CSS record `id + 2`, its fill `id + 3` and color `id + 4`.
-fn box_commands(id: u32, parent: ObjectRef, after: Option<ObjectRef>, color: u32) -> Vec<Command> {
+fn box_commands(
+    id: CommandId,
+    parent: ObjectRef,
+    after: Option<ObjectRef>,
+    color: u32,
+) -> Vec<Command> {
     vec![
         Command::Create {
             id,
@@ -7394,13 +7417,13 @@ struct Kept {
     table: Vec<Option<CoreHandle>>,
     kinds: Vec<String>,
     order: Option<Vec<CoreHandle>>,
-    ids: Vec<(u32, Option<usize>)>,
+    ids: Vec<(CommandId, Option<usize>)>,
     dependents: Vec<String>,
     registrations: Vec<String>,
     snapshot: Snapshot,
 }
 
-fn kept(live: &Live, ids: &[u32]) -> Kept {
+fn kept(live: &Live, ids: &[CommandId]) -> Kept {
     let (order, slots) = live
         .root
         .with_downcast::<Artboard, _>(|artboard| {
@@ -7604,7 +7627,7 @@ fn a_batch_that_fails_to_attach_leaves_nothing() {
 fn slots_and_ids_are_never_given_again() {
     let live = Live::load(&fixtures::flex_row()).expect("flex row");
     let loaded_len = live.table().len();
-    let slots_of = |ids: std::ops::Range<u32>| -> Vec<usize> {
+    let slots_of = |ids: std::ops::Range<CommandId>| -> Vec<usize> {
         let mut slots: Vec<usize> = ids
             .map(|id| {
                 live.root
@@ -7758,7 +7781,7 @@ fn refused(commands: &[Command]) -> BatchError {
     error
 }
 
-fn create(id: u32, kind: u16, parent: ObjectRef) -> Command {
+fn create(id: CommandId, kind: u16, parent: ObjectRef) -> Command {
     Command::Create {
         id,
         kind,
@@ -8165,7 +8188,7 @@ fn refuses_a_source_artboard() {
 fn a_created_focus_record_joins_the_focus_tree_in_order() {
     let live = Live::load(&fixtures::flex_row()).expect("flex row");
     // Focus records on the loaded boxes "a" (6) and "c" (16).
-    let focus = |id: u32, parent: ObjectRef| create(id, kind("FocusData"), parent);
+    let focus = |id: CommandId, parent: ObjectRef| create(id, kind("FocusData"), parent);
     // A focus record cannot go under a loaded box by command (the parent
     // rule), so the loaded focus records come from a box made first.
     let mut commands = box_commands(
@@ -8199,7 +8222,7 @@ fn a_created_focus_record_joins_the_focus_tree_in_order() {
         .with_downcast_mut::<Artboard, _>(Artboard::ensure_focus_manager)
         .expect("live artboard");
     Artboard::build_focus_tree_handle(&live.root, Some(manager.clone()), None);
-    let node_of = |id: u32| {
+    let node_of = |id: CommandId| {
         live.object(id)
             .with_downcast::<FocusData, _>(FocusData::existing_focus_node)
             .flatten()
@@ -8353,10 +8376,10 @@ fn target_and_holder() -> Vec<Command> {
 /// dropping box 200, which holds the holder, applies.
 fn a_drop_is_refused_for(
     holder: Vec<Command>,
-    holder_id: u32,
+    holder_id: CommandId,
     holder_kind: &str,
     property: u16,
-    named: u32,
+    named: CommandId,
 ) {
     let live = Live::load(&fixtures::flex_row()).expect("flex row");
     let mut commands = target_and_holder();
@@ -8729,7 +8752,7 @@ fn mask_and_clip_on_existing_then(last: Vec<Command>) -> Vec<Command> {
     commands
 }
 
-const MASK_AND_CLIP_IDS: &[u32] = &[100, 105, 200, 300, 310, 311, 312];
+const MASK_AND_CLIP_IDS: &[CommandId] = &[100, 105, 200, 300, 310, 311, 312];
 
 /// The batch fails a check at its last command, after a new mask and clip
 /// whose sources existed before: the whole tree is as it was.
@@ -8822,7 +8845,7 @@ fn refuses_a_target_effect_naming_an_existing_object() {
 /// `id + 2`) holding a shape `id + 3` with a `width` by 20 rectangle
 /// `id + 4`, as `fixtures::clipped_by` writes one.
 fn shape_box_commands(
-    id: u32,
+    id: CommandId,
     parent: ObjectRef,
     after: Option<ObjectRef>,
     width: f32,
@@ -9037,7 +9060,7 @@ fn a_follow_path_created_on_a_transparent_shape_equals_the_file() {
         Some(ObjectRef::Loaded(6)),
         fixtures::RED,
     );
-    let create = |id, name: &str, parent, after: Option<u32>| Command::Create {
+    let create = |id, name: &str, parent, after: Option<CommandId>| Command::Create {
         id,
         kind: kind(name),
         parent: Some(ObjectRef::Id(parent)),
@@ -9215,12 +9238,13 @@ fn an_instance_whose_tree_a_batch_changed_is_not_copied() {
 /// that make it in flex_row and the id it has; the kind's object is made
 /// under the first that takes it.
 fn trial_parents() -> Vec<(Vec<Command>, ObjectRef, Option<ObjectRef>)> {
-    let make = |id: u32, name: &str, parent: u32, after: Option<u32>| Command::Create {
-        id,
-        kind: kind(name),
-        parent: Some(ObjectRef::Id(parent)),
-        after: after.map(ObjectRef::Id),
-    };
+    let make =
+        |id: CommandId, name: &str, parent: CommandId, after: Option<CommandId>| Command::Create {
+            id,
+            kind: kind(name),
+            parent: Some(ObjectRef::Id(parent)),
+            after: after.map(ObjectRef::Id),
+        };
     let boxed = || box_commands(100, ObjectRef::Loaded(3), Some(ObjectRef::Loaded(6)), 0);
     let with = |extra: Vec<Command>| {
         let mut commands = boxed();
@@ -9712,7 +9736,7 @@ enum Equivalence {
 /// `equivalence_values` that A takes.
 fn set_equivalence(
     scene: &[Command],
-    id: u32,
+    id: CommandId,
     kind: u16,
     property: &nuxie_schema::Property,
 ) -> Equivalence {
@@ -9777,13 +9801,14 @@ fn set_equivalence_with(
 /// 120, cubic weight 122), and a skin (113) whose tendon (114) is on bone
 /// 141.
 fn skinned_scene() -> Vec<Command> {
-    let make = |id: u32, name: &str, parent: u32, after: Option<u32>| Command::Create {
-        id,
-        kind: kind(name),
-        parent: Some(ObjectRef::Id(parent)),
-        after: after.map(ObjectRef::Id),
-    };
-    let set = |id: u32, owner: &str, name: &str, value: CommandValue| Command::Set {
+    let make =
+        |id: CommandId, name: &str, parent: CommandId, after: Option<CommandId>| Command::Create {
+            id,
+            kind: kind(name),
+            parent: Some(ObjectRef::Id(parent)),
+            after: after.map(ObjectRef::Id),
+        };
+    let set = |id: CommandId, owner: &str, name: &str, value: CommandValue| Command::Set {
         object: ObjectRef::Id(id),
         property: key(owner, name),
         value,
@@ -9863,7 +9888,7 @@ fn skinned_scene() -> Vec<Command> {
 /// creates the scene takes the value, and a later `Set` of it on the object
 /// is refused as `wanted(kind, property)`.
 fn set_only_on_a_new_object(
-    sets: &[(u32, &str, &str, CommandValue)],
+    sets: &[(CommandId, &str, &str, CommandValue)],
     wanted: impl Fn(u16, u16) -> BatchProblem,
 ) {
     let scene = skinned_scene();
@@ -9990,10 +10015,11 @@ fn a_value_set_later_equals_the_value_created_with() {
         Equivalence::NotTakenAtCreate => not_taken.push(name),
         Equivalence::Different(difference) => different.push(difference),
     };
-    let mut cases: Vec<(Vec<Command>, u32, &'static nuxie_schema::Definition)> = kinds_and_ways()
-        .into_iter()
-        .filter_map(|(definition, way)| way.ok().map(|way| (way, 200, definition)))
-        .collect();
+    let mut cases: Vec<(Vec<Command>, CommandId, &'static nuxie_schema::Definition)> =
+        kinds_and_ways()
+            .into_iter()
+            .filter_map(|(definition, way)| way.ok().map(|way| (way, 200, definition)))
+            .collect();
     let scene = skinned_scene();
     assert!(made_by(&scene).is_some(), "the skinned scene is made");
     cases.extend(scene.iter().filter_map(|command| match command {
@@ -10107,13 +10133,13 @@ fn a_value_the_engine_cannot_take_is_refused() {
     let live = Live::load(&fixtures::flex_row()).expect("flex row");
     live.frame(0.0);
     // Each after the one made before it, under the shape.
-    let make = |id: u32, name: &str| Command::Create {
+    let make = |id: CommandId, name: &str| Command::Create {
         id,
         kind: kind(name),
         parent: Some(ObjectRef::Id(110)),
         after: (id > 111).then_some(ObjectRef::Id(id - 1)),
     };
-    let set = |id: u32, property: u16, value: CommandValue| Command::Set {
+    let set = |id: CommandId, property: u16, value: CommandValue| Command::Set {
         object: ObjectRef::Id(id),
         property,
         value,
@@ -10727,7 +10753,7 @@ fn refuses_a_font_asset_on_a_text_style() {
 
 /// The commands for `named_assets`' "picture" box at `id` (`id + 5` its
 /// image), after `after` in the row, showing the image named `image`.
-fn picture_commands(id: u32, after: Option<ObjectRef>, image: &str) -> Vec<Command> {
+fn picture_commands(id: CommandId, after: Option<ObjectRef>, image: &str) -> Vec<Command> {
     let mut commands = box_commands(id, ObjectRef::Loaded(3), after, fixtures::RED);
     commands.extend([
         Command::Create {
@@ -10748,16 +10774,17 @@ fn picture_commands(id: u32, after: Option<ObjectRef>, image: &str) -> Vec<Comma
 /// The commands for `named_assets`' "words" box at `id`, after `after` in
 /// the row: its text `id + 5` reads "Hi" in the style `id + 6` of the font
 /// named `font`.
-fn words_commands(id: u32, after: Option<ObjectRef>, font: &str) -> Vec<Command> {
+fn words_commands(id: CommandId, after: Option<ObjectRef>, font: &str) -> Vec<Command> {
     let mut commands = box_commands(id, ObjectRef::Loaded(3), after, fixtures::BLUE);
     let (text, style, fill, color, run) = (id + 5, id + 6, id + 7, id + 8, id + 9);
-    let create = |id: u32, name: &str, parent: u32, after: Option<u32>| Command::Create {
-        id,
-        kind: kind(name),
-        parent: ObjectRef::Id(parent),
-        after: after.map(ObjectRef::Id),
-    };
-    let set = |object: u32, owner: &str, property: &str, value: CommandValue| Command::Set {
+    let create =
+        |id: CommandId, name: &str, parent: CommandId, after: Option<CommandId>| Command::Create {
+            id,
+            kind: kind(name),
+            parent: ObjectRef::Id(parent),
+            after: after.map(ObjectRef::Id),
+        };
+    let set = |object: CommandId, owner: &str, property: &str, value: CommandValue| Command::Set {
         object: ObjectRef::Id(object),
         property: key(owner, property),
         value,
@@ -10771,7 +10798,12 @@ fn words_commands(id: u32, after: Option<ObjectRef>, font: &str) -> Vec<Command>
             "fontAssetId",
             CommandValue::Asset(font.to_owned()),
         ),
-        set(style, "TextStylePaint", "fontSize", CommandValue::Number(16.0)),
+        set(
+            style,
+            "TextStylePaint",
+            "fontSize",
+            CommandValue::Number(16.0),
+        ),
         create(fill, "Fill", style, None),
         create(color, "SolidColor", fill, None),
         set(
@@ -10857,10 +10889,7 @@ fn a_created_image_and_text_style_naming_assets_equal_the_file() {
     assert_eq!(held_asset(&live.object(206)), Some(file_asset(&live, 2)));
     assert_eq!(held_asset(&file.loaded(11)), Some(file_asset(&file, 0)));
     assert_eq!(held_asset(&file.loaded(18)), Some(file_asset(&file, 2)));
-    assert_eq!(
-        first_difference(&file.snapshots(), &live.snapshots()),
-        None
-    );
+    assert_eq!(first_difference(&file.snapshots(), &live.snapshots()), None);
 }
 
 /// Two text styles naming one font share the asset: both are its
@@ -10879,7 +10908,10 @@ fn two_styles_naming_one_face_share_it_and_dropping_both_releases_it() {
     assert_eq!(held_asset(&first), Some(face.clone()));
     assert_eq!(held_asset(&second), Some(face.clone()));
     let listed = referencers(&face);
-    assert!(listed.contains(&first) && listed.contains(&second), "both listed");
+    assert!(
+        listed.contains(&first) && listed.contains(&second),
+        "both listed"
+    );
     live.frame(0.1);
     live.apply(&[
         Command::Drop {
@@ -11695,7 +11727,7 @@ fn a_moved_box_keeps_its_semantic_node() {
         semantic_node::SemanticNode,
     };
     let live = Live::load(&fixtures::flex_row()).expect("flex row");
-    let semantic = |id: u32, parent: u32| Command::Create {
+    let semantic = |id: CommandId, parent: CommandId| Command::Create {
         id,
         kind: kind("SemanticData"),
         parent: Some(ObjectRef::Id(parent)),
@@ -11716,7 +11748,7 @@ fn a_moved_box_keeps_its_semantic_node() {
     manager.add_child(None, outside.clone());
     live.instance
         .build_semantic_tree(Some(manager.clone()), Some(outside.clone()));
-    let node_of = |id: u32| {
+    let node_of = |id: CommandId| {
         live.object(id)
             .with(|object| {
                 object
@@ -11818,7 +11850,7 @@ fn finishes_within_a_minute(
 /// A focusable box made by command: the box `id`, its focus record
 /// `id + 5` and, when `semantic`, its semantic record `id + 6`.
 fn focusable_box(
-    id: u32,
+    id: CommandId,
     parent: ObjectRef,
     after: Option<ObjectRef>,
     semantic: bool,
@@ -11842,12 +11874,12 @@ fn focusable_box(
 }
 
 /// The last child of a box `focusable_box` made.
-fn last_of_focusable(id: u32, semantic: bool) -> ObjectRef {
+fn last_of_focusable(id: CommandId, semantic: bool) -> ObjectRef {
     ObjectRef::Id(id + if semantic { 6 } else { 5 })
 }
 
 /// The focus node of the focus record `id`.
-fn focus_node_of(live: &Live, id: u32) -> FocusNodeRef {
+fn focus_node_of(live: &Live, id: CommandId) -> FocusNodeRef {
     live.object(id)
         .with_downcast::<FocusData, _>(FocusData::existing_focus_node)
         .flatten()
@@ -11855,7 +11887,7 @@ fn focus_node_of(live: &Live, id: u32) -> FocusNodeRef {
 }
 
 /// The semantic node of the semantic record `id`.
-fn semantic_node_of(live: &Live, id: u32) -> SemanticNodeRef {
+fn semantic_node_of(live: &Live, id: CommandId) -> SemanticNodeRef {
     live.object(id)
         .with(|object| {
             object
@@ -12172,7 +12204,7 @@ fn a_move_among_semantic_siblings_changes_the_order_read_after_a_snapshot() {
 /// focus manager within a few steps (no cycle, nothing left detached);
 /// exactly the focused node and those above it say they have focus; and
 /// clearing focus leaves none that says so.
-fn focus_tree_is_sound(live: &Live, records: &[u32]) -> Result<(), String> {
+fn focus_tree_is_sound(live: &Live, records: &[CommandId]) -> Result<(), String> {
     let manager = live
         .root
         .with_downcast::<Artboard, _>(Artboard::focus_manager)
@@ -12224,7 +12256,10 @@ fn focus_tree_is_sound(live: &Live, records: &[u32]) -> Result<(), String> {
 /// What a check expects of one case: each focus record's node under the
 /// node of the record given (None: a root node), and each semantic record's
 /// node under the node of the record given (None: the outside node).
-type Expected = (Vec<(u32, Option<u32>)>, Vec<(u32, Option<u32>)>);
+type Expected = (
+    Vec<(CommandId, Option<CommandId>)>,
+    Vec<(CommandId, Option<CommandId>)>,
+);
 
 /// Applies `batch` to an instance made by `setup` (given focus and semantic
 /// trees and a frame, with `hold` focused when given), then checks the
@@ -12233,7 +12268,7 @@ type Expected = (Vec<(u32, Option<u32>)>, Vec<(u32, Option<u32>)>);
 fn check_trees_after(
     setup: Vec<Command>,
     batch: Vec<Command>,
-    hold: Option<u32>,
+    hold: Option<CommandId>,
     semantic: bool,
     expected: Expected,
 ) -> Result<(), String> {
@@ -12263,12 +12298,12 @@ fn check_trees_after(
         }
     }
     let (focus, semantics) = expected;
-    let kept_focus: Vec<(u32, FocusNodeRef)> = focus
+    let kept_focus: Vec<(CommandId, FocusNodeRef)> = focus
         .iter()
         .filter(|(id, _)| live.instance.command_object(*id).is_some())
         .map(|(id, _)| (*id, focus_node_of(&live, *id)))
         .collect();
-    let kept_semantic: Vec<(u32, SemanticNodeRef, u32)> = semantics
+    let kept_semantic: Vec<(CommandId, SemanticNodeRef, u32)> = semantics
         .iter()
         .filter(|(id, _)| semantic && live.instance.command_object(*id).is_some())
         .map(|(id, _)| {
@@ -12318,7 +12353,7 @@ fn check_trees_after(
             }
         }
     }
-    let records: Vec<u32> = focus.iter().map(|(id, _)| *id).collect();
+    let records: Vec<CommandId> = focus.iter().map(|(id, _)| *id).collect();
     focus_tree_is_sound(&live, &records)
 }
 

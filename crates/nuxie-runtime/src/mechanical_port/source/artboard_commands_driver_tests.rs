@@ -11,9 +11,8 @@ use crate::page_player::{
     SceneObject, SceneWriteError, SceneWriter, Step,
 };
 use crate::source::generated::animation::{
-    any_state_base::AnyStateBase, entry_state_base::EntryStateBase,
-    exit_state_base::ExitStateBase, state_machine_base::StateMachineBase,
-    state_machine_layer_base::StateMachineLayerBase,
+    any_state_base::AnyStateBase, entry_state_base::EntryStateBase, exit_state_base::ExitStateBase,
+    state_machine_base::StateMachineBase, state_machine_layer_base::StateMachineLayerBase,
 };
 
 const FRAME: f32 = 1.0 / 60.0;
@@ -162,7 +161,11 @@ impl Page {
     fn step_with_batch(&mut self, batch: Batch) -> (Output, Result<BatchApplied, CommandRefusal>) {
         self.pending.borrow_mut().push(batch);
         let output = self.step(FRAME);
-        let answer = self.answers.borrow_mut().pop().expect("the driver answered");
+        let answer = self
+            .answers
+            .borrow_mut()
+            .pop()
+            .expect("the driver answered");
         (output, answer)
     }
 }
@@ -231,7 +234,7 @@ fn page_without(translation: &Translation, element: usize, machine: bool) -> Pag
 }
 
 /// The width of the box with the command id `id`.
-fn width(page: &Page, id: u32) -> f32 {
+fn width(page: &Page, id: CommandId) -> f32 {
     frame_of(&page.live.object(id)).2
 }
 
@@ -247,15 +250,22 @@ fn a_box_created_in_a_driver_round_takes_its_measured_size_in_that_step() {
     let mut page = page_without(&translation, element, true);
     let (output, answer) = page.step_with(late_commands(&translation, element));
     let receipt = answer.expect("a create applies under a bound machine");
-    assert!(receipt.created.contains(&(element as u32)));
-    assert_eq!(output.driver_rounds, 2, "the batch is a change: a second round");
-    assert_eq!(width(&page, element as u32), 160.0, "measured in its step");
+    assert!(receipt.created.contains(&(element as CommandId)));
+    assert_eq!(
+        output.driver_rounds, 2,
+        "the batch is a change: a second round"
+    );
+    assert_eq!(
+        width(&page, element as CommandId),
+        160.0,
+        "measured in its step"
+    );
 
     let whole = build_whole(&translation).expect("the whole build");
     let whole_page = Page::new(whole, true);
     assert_eq!(
-        frame_of(&whole_page.live.object(element as u32)),
-        frame_of(&page.live.object(element as u32)),
+        frame_of(&whole_page.live.object(element as CommandId)),
+        frame_of(&page.live.object(element as CommandId)),
         "as a page that had it from the start"
     );
 }
@@ -273,10 +283,10 @@ fn a_box_created_in_a_driver_round_with_a_transition_does_not_glide_from_a_stale
     page.step_with(with_transition(&translation, element))
         .1
         .expect("a create applies");
-    let mut widths = vec![width(&page, element as u32)];
+    let mut widths = vec![width(&page, element as CommandId)];
     for _ in 0..3 {
         page.step(0.1);
-        widths.push(width(&page, element as u32));
+        widths.push(width(&page, element as CommandId));
     }
     assert_eq!(widths, [160.0; 4], "no glide from the stale size");
 }
@@ -306,10 +316,10 @@ fn a_box_created_in_a_driver_round_glides_once_its_step_has_settled() {
     ])
     .1
     .expect("the set applies");
-    let mut widths = vec![width(&page, element as u32)];
+    let mut widths = vec![width(&page, element as CommandId)];
     for _ in 0..6 {
         page.step(0.1);
-        widths.push(width(&page, element as u32));
+        widths.push(width(&page, element as CommandId));
     }
     assert_eq!(widths.first(), Some(&160.0), "{widths:?}");
     assert!(
@@ -479,7 +489,11 @@ fn a_reset_of_an_edited_instance_reads_the_file_by_slot_and_keeps_the_edits() {
     let loaded = page.live.loaded(9);
     let created = page.live.object(105);
     for (constraint, y) in [(&loaded, -30.0), (&created, -10.0)] {
-        assert!(CoreRegistry::set_double_handle(constraint, offset.into(), y));
+        assert!(CoreRegistry::set_double_handle(
+            constraint,
+            offset.into(),
+            y
+        ));
     }
     let offset_of = |constraint: &CoreHandle| {
         constraint
@@ -498,7 +512,10 @@ fn a_reset_of_an_edited_instance_reads_the_file_by_slot_and_keeps_the_edits() {
         Some(0.5),
         "the set opacity stays"
     );
-    assert!(page.live.table()[15].is_none(), "the dropped box stays gone");
+    assert!(
+        page.live.table()[15].is_none(),
+        "the dropped box stays gone"
+    );
     let content = page.live.loaded(6);
     let children = content
         .with(|object| {

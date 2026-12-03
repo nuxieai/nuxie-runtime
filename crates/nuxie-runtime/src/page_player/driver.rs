@@ -18,13 +18,13 @@ use crate::mechanical_port::source::animation::{
     nested_state_machine::NestedStateMachine,
     state_machine_instance::RuntimeStateMachineInstanceHandle,
 };
-use crate::mechanical_port::source::artboard_component_list::{
-    ArtboardComponentList, KeyedRowRefusal,
-};
 /// The commands a round's batch carries, its receipt and the engine's
 /// refusals (`SceneWriter::apply_commands`).
 pub use crate::mechanical_port::source::artboard::{
-    BatchApplied, BatchError, BatchProblem, Command, CommandValue, ObjectRef,
+    BatchApplied, BatchError, BatchProblem, Command, CommandId, CommandValue, ObjectRef,
+};
+use crate::mechanical_port::source::artboard_component_list::{
+    ArtboardComponentList, KeyedRowRefusal,
 };
 use crate::mechanical_port::source::{
     artboard::Artboard,

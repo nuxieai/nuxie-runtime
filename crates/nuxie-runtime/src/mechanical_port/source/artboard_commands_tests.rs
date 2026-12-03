@@ -6467,6 +6467,137 @@ fn an_out_of_range_set_is_refused_or_nothing_panics() {
     assert!(panicked.is_empty(), "{panicked:#?}");
 }
 
+/// Batches per kind in the random multi-property sweep.
+const SWEEP_BATCHES_PER_KIND: usize = 8;
+/// Properties set together in each batch of the sweep.
+const SWEEP_PROPERTIES_PER_BATCH: usize = 3;
+
+/// A small fixed-seed generator, so a sweep that finds something finds it
+/// again.
+struct Xorshift(u64);
+
+impl Xorshift {
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+
+    fn below(&mut self, bound: usize) -> usize {
+        (self.next() % bound as u64) as usize
+    }
+}
+
+/// Values valid alone can be wrong together (UNIV-7738): for every kind a
+/// batch creates, batches that set several of its properties at once, each
+/// to a value picked at random (fixed seed) from the changed values and the
+/// edge values of the sweeps above, on an object the same batch creates and
+/// on one that existed before it, then advance and draw. The batch is
+/// refused, or nothing panics. Every trial is timed and the slowest are
+/// reported: none is cut short, since a slow trial is a defect to fix.
+#[test]
+fn random_sets_of_several_properties_are_refused_or_nothing_panics() {
+    let loaded = u32::try_from(
+        Live::load(&fixtures::flex_row())
+            .expect("flex row")
+            .table()
+            .len(),
+    )
+    .expect("a small table");
+    let mut random = Xorshift(0x7738_1c1c_5eed_0001);
+    let (mut refused, mut applied) = (0, 0);
+    let mut panicked = Vec::new();
+    let mut slowest: Vec<(std::time::Duration, String)> = Vec::new();
+    for (definition, way) in kinds_and_ways() {
+        let kind = definition.type_key.int;
+        let Ok(way) = way else { continue };
+        let Some(made) = made_by(&way) else { continue };
+        let object = made.object(200);
+        let pool: Vec<(u16, &str, Vec<CommandValue>)> = properties_of(definition)
+            .filter(|property| property.key.int != ComponentBase::PARENT_ID_PROPERTY_KEY)
+            .map(|property| {
+                let mut values = equivalence_values(&object, kind, property);
+                values.extend(edge_values(kind, property, loaded));
+                (property.key.int, property.name, values)
+            })
+            .filter(|(_, _, values)| !values.is_empty())
+            .collect();
+        if pool.is_empty() {
+            continue;
+        }
+        for _ in 0..SWEEP_BATCHES_PER_KIND {
+            let sets: Vec<(Command, String)> = (0..SWEEP_PROPERTIES_PER_BATCH)
+                .map(|_| {
+                    let (property, name, values) = &pool[random.below(pool.len())];
+                    let value = values[random.below(values.len())].clone();
+                    let label = format!("{name} = {value:?}");
+                    (
+                        Command::Set {
+                            object: ObjectRef::Id(200),
+                            property: *property,
+                            value,
+                        },
+                        label,
+                    )
+                })
+                .collect();
+            let label = sets
+                .iter()
+                .map(|(_, label)| label.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let commands: Vec<Command> = sets.into_iter().map(|(set, _)| set).collect();
+            let mut created = way.clone();
+            created.extend(commands.iter().cloned());
+            for (on, first, batch) in [
+                ("created", None, created),
+                ("existing", Some(&way), commands),
+            ] {
+                let live = match first {
+                    Some(way) => made_by(way).expect("made as before"),
+                    None => {
+                        let live = Live::load(&fixtures::flex_row()).expect("flex row");
+                        live.frame(0.0);
+                        live
+                    }
+                };
+                let started = std::time::Instant::now();
+                let outcome = catch_unwind(AssertUnwindSafe(|| match live.apply(&batch) {
+                    Err(_) => false,
+                    Ok(_) => {
+                        live.frame(0.016);
+                        live.frame(0.016);
+                        true
+                    }
+                }));
+                let took = started.elapsed();
+                let trial = format!("{} {label} ({on})", definition.name);
+                slowest.push((took, trial.clone()));
+                slowest.sort_by(|a, b| b.0.cmp(&a.0));
+                slowest.truncate(3);
+                match outcome {
+                    Ok(false) => refused += 1,
+                    Ok(true) => applied += 1,
+                    Err(payload) => {
+                        panicked.push(format!("{trial}: {}", panic_message(payload.as_ref())));
+                    }
+                }
+            }
+        }
+    }
+    eprintln!(
+        "random sets: refused {refused}, applied and drawn {applied}, panicked {}",
+        panicked.len()
+    );
+    for (took, trial) in &slowest {
+        eprintln!("random sets: slow {took:?}: {trial}");
+    }
+    assert!(panicked.is_empty(), "{panicked:#?}");
+}
+
 // ---- Focus nodes a batch adds ----
 
 /// Each of `nodes` named by the component its focus record sits under, in

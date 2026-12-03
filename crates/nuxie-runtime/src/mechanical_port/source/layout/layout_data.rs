@@ -118,9 +118,7 @@ impl LayoutData {
     /// snap was asked (`snap_bounds_once`, `land`), while held, and while
     /// created in the running round (`set_created_in_round`).
     pub(crate) fn take_snap(&mut self) -> bool {
-        std::mem::take(&mut self.snap_bounds)
-            || self.flight_hold.is_some()
-            || self.created_in_round
+        std::mem::take(&mut self.snap_bounds) || self.flight_hold.is_some() || self.created_in_round
     }
     /// Our layer (UNIV-7661): mark the owner created by a batch of the
     /// running driver round, or clear that once the round's settle ends.

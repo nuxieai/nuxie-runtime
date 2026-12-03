@@ -282,11 +282,17 @@ impl<'a> SceneWriter<'a> {
     /// A number or a color a `PropertyTransition` record eases: it starts
     /// or retargets a CSS transition, and whether where it eases to moved
     /// is the answer. None when the write lands at once (transition.rs).
-    /// Starting changes nothing on screen yet, so it is not counted as a
-    /// change: the round needs no settle, and the step goes on while the
-    /// transition runs.
+    /// Starting usually changes nothing on screen yet, so it is not counted
+    /// as a change and the step goes on while the transition runs; one that
+    /// starts part of the way in (a negative delay) shows its value at once,
+    /// and that counts, so the round lays it out.
     fn eased(&mut self, handle: &CoreHandle, key: u16, value: Driven) -> Option<bool> {
-        self.transitions.borrow_mut().write(handle, key, value)
+        let before = value.read(handle, key);
+        let eased = self.transitions.borrow_mut().write(handle, key, value)?;
+        if value.read(handle, key) != before {
+            self.changes += 1;
+        }
+        Some(eased)
     }
 
     /// Set a number property. Whether its value changed.
@@ -457,12 +463,13 @@ impl<'a> SceneWriter<'a> {
     /// reset that names the list rebuilds each row it lays out, under its key
     /// and in its place, and keeps none for reuse. A transition running on a
     /// property under the object lands at its end. Whether anything was
-    /// reset.
+    /// reset or landed.
     pub fn reset(&mut self, object: &SceneObject) -> Result<bool, SceneWriteError> {
-        if let Ok(handle) = scene_object_handle(self.artboard, object) {
-            self.transitions.borrow_mut().land_under(&handle);
-        }
-        let changed = match scene_occurrence(self.artboard, object)? {
+        // Landing a transition writes its end, which the round lays out as
+        // any change: it counts even where the reset itself changes nothing.
+        let landed = scene_object_handle(self.artboard, object)
+            .is_ok_and(|handle| self.transitions.borrow_mut().land_under(&handle));
+        let reset = match scene_occurrence(self.artboard, object)? {
             None => {
                 let handle = self
                     .artboard
@@ -487,6 +494,7 @@ impl<'a> SceneWriter<'a> {
                 super::reset::reset_subtree(&artboard, &machines, &handle)
             }
         };
+        let changed = reset || landed;
         if changed {
             self.changes += 1;
         }

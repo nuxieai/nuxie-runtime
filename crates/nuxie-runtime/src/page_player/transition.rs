@@ -413,11 +413,23 @@ impl Transitions {
     /// record eases the property, or the write is one CSS does not ease; a
     /// running transition of the property is cancelled first, and the
     /// caller writes `value` itself. The instance is `target`'s own
-    /// artboard, where its record is found.
+    /// artboard, where its record is found. A transition that starts part
+    /// of the way in (a negative delay) writes the value it shows now
+    /// before this returns, so the property may have changed with Some.
     pub(crate) fn write(&mut self, target: &CoreHandle, key: u16, value: Driven) -> Option<bool> {
         let at = self.position(target, key);
         let record = record_for(target, key);
         let timing = record.as_ref().and_then(Timing::of);
+        // Rule 4 applies only to a new end: a write of a running
+        // transition's own end leaves it running on the timing it started
+        // with, while a record still names the property, whatever its
+        // numbers say now. Reduced motion still lands a reducible one.
+        if let (Some(at), Some(_)) = (at, &timing) {
+            let running = &self.running[at];
+            if running.end == value && !(self.reduce_motion && running.reducible) {
+                return Some(false);
+            }
+        }
         let timing = match (&record, timing) {
             (Some(record), Some(timing)) if !self.lands_at_once(record, &timing, target) => timing,
             _ => {
@@ -435,13 +447,9 @@ impl Transitions {
                 if before == value {
                     return None;
                 }
-                self.running.push(Running::new(
-                    target,
-                    key,
-                    (before, value),
-                    (before, 1.0),
-                    &timing,
-                ));
+                let running = Running::new(target, key, (before, value), (before, 1.0), &timing);
+                show_now(&running, before);
+                self.running.push(running);
                 Some(true)
             }
             Some(at) => {
@@ -452,12 +460,15 @@ impl Transitions {
                 }
                 // Rule 4.1: back where it shows now: cancel, and the write
                 // lands.
-                if old.value() == value {
+                let shown = old.value();
+                if shown == value {
                     self.running.remove(at);
                     return None;
                 }
                 // Rules 4.3 and 4.4.
-                self.running[at] = old.retarget(value, &timing);
+                let next = old.retarget(value, &timing);
+                show_now(&next, shown);
+                self.running[at] = next;
                 Some(true)
             }
         }
@@ -513,8 +524,10 @@ impl Transitions {
     }
 
     /// A reset of `root`: each running transition of an object under it, in
-    /// its artboard or an occurrence it hosts, lands at its end.
-    pub(crate) fn land_under(&mut self, root: &CoreHandle) {
+    /// its artboard or an occurrence it hosts, lands at its end. Whether
+    /// one landed.
+    pub(crate) fn land_under(&mut self, root: &CoreHandle) -> bool {
+        let mut landed = false;
         self.running.retain(|running| {
             if !running.target.is_alive() {
                 return false;
@@ -523,8 +536,10 @@ impl Transitions {
                 return true;
             }
             running.end.write(&running.target, running.key);
+            landed = true;
             false
         });
+        landed
     }
 
     /// A flight took off: each running transition of an object in an
@@ -566,6 +581,16 @@ fn shown_since(target: &CoreHandle, presented: u64) -> bool {
             .flatten()
             .is_some_and(|shown| shown != 0 && shown >= presented)
     })
+}
+
+/// A transition just started over `shown`, the value on screen: one that
+/// starts part of the way in (a negative delay) shows its value at once,
+/// written as the tick writes it in the steps after.
+fn show_now(running: &Running, shown: Driven) {
+    let now = running.value();
+    if now != shown {
+        now.write(&running.target, running.key);
+    }
 }
 
 /// The `PropertyTransition` record of `target`'s `key`: the first in its

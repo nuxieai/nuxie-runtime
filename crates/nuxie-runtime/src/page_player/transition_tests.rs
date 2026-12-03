@@ -766,3 +766,62 @@ fn a_cubic_given_a_new_end_mid_run_starts_at_rest() {
         "the new run's own start",
     );
 }
+
+/// A reset that only lands a transition is a change: the round lays out the
+/// end it wrote. A width started and its CSS record reset in one round
+/// answers that the reset changed something, shows the end, and leaves the
+/// step dirty, so it is drawn.
+#[test]
+fn a_reset_that_lands_a_transition_is_a_change() {
+    let mut p = Played::new(Anim::None);
+    let reset: Write = Box::new(|scene| scene.reset(&SceneObject::root(CSS)));
+    p.queued
+        .borrow_mut()
+        .extend(vec![number(CSS, WIDTH, 140.0), reset]);
+    let out = p.step(FRAME);
+    assert_eq!(p.answers.take(), [Ok(true), Ok(true)]);
+    assert_eq!(p.number(CSS, WIDTH), 140.0, "landed");
+    assert!(out.dirty, "the landed end is drawn");
+    assert!(!p.player.transitions.borrow().is_running());
+}
+
+/// A negative delay starts the easing that far in, and the write's own
+/// round shows it (CSS Transitions 1, 3: the transition starts at the
+/// write, part of the way along): the height from 40 to 100 over a second
+/// with a delay of -0.5 shows 70 at once, and 85 a quarter second later.
+#[test]
+fn a_negative_delay_shows_its_first_value_at_once() {
+    let mut p = Played::new(Anim::None);
+    CoreRegistry::set_double_handle(
+        &p.handle(11),
+        i32::from(property("PropertyTransition", "delay")),
+        -0.5,
+    );
+    p.queued.borrow_mut().push(number(CSS, HEIGHT, 100.0));
+    let out = p.step(FRAME);
+    assert_eq!(p.answers.take(), [Ok(true)]);
+    close(p.number(CSS, HEIGHT), 70.0, "half way at once");
+    assert!(out.dirty && !out.settled, "drawn, and still running");
+    p.step(0.25);
+    close(p.number(CSS, HEIGHT), 85.0, "three quarters");
+}
+
+/// Rule 4 applies only to a new end: a running width written its own end
+/// again keeps running on the timing it started with, even after its
+/// record's duration became 0, which would land a new write at once.
+#[test]
+fn a_write_of_the_running_end_keeps_its_timing() {
+    let mut p = Played::new(Anim::None);
+    p.written(FRAME, vec![number(CSS, WIDTH, 140.0)]);
+    p.step(0.25);
+    close(p.number(CSS, WIDTH), 65.0, "running");
+    CoreRegistry::set_double_handle(
+        &p.handle(8),
+        i32::from(property("PropertyTransition", "duration")),
+        0.0,
+    );
+    assert_eq!(p.written(0.0, vec![number(CSS, WIDTH, 140.0)]), [Ok(false)]);
+    close(p.number(CSS, WIDTH), 65.0, "still running");
+    p.step(0.25);
+    close(p.number(CSS, WIDTH), 90.0, "on the timing it started with");
+}

@@ -2039,6 +2039,40 @@ fn move_extras(live: &Live, trees: &Trees) -> Vec<String> {
             ));
         }
     }
+    // The manager's index, by the place of the record that owns each node
+    // ("top" for the node from outside the tree, "?" for a node no record
+    // of this artboard owns): where each entry sits against its node's own
+    // id, and whether the manager still holds that node.
+    if let Some(manager) = &trees.semantic {
+        let mut indexed: Vec<String> = manager
+            .with_semantic_manager(SemanticManager::indexed_nodes)
+            .into_iter()
+            .map(|(id, node)| {
+                let owner = if trees.top.as_ref().is_some_and(|top| Rc::ptr_eq(top, &node)) {
+                    "top".to_owned()
+                } else {
+                    semantic_owner
+                        .get(&Rc::as_ptr(&node))
+                        .cloned()
+                        .unwrap_or_else(|| "?".to_owned())
+                };
+                let node = node.borrow();
+                let held = node.manager().is_some_and(|holder| holder.ptr_eq(manager));
+                let at = if id == 0 {
+                    "under 0"
+                } else if node.id() != id {
+                    "under another node's id"
+                } else if !held {
+                    "at its id, not held"
+                } else {
+                    "at its id"
+                };
+                format!("indexed {owner} {at}")
+            })
+            .collect();
+        indexed.sort();
+        lines.extend(indexed);
+    }
     // Semantic nodes are kept in the order they joined, so each node's
     // children are compared as a set.
     if let Some(top) = &trees.top {
@@ -2329,6 +2363,20 @@ fn compare_batches(
     let scrolls_carried = carry_scroll_offsets(&live, &expected);
     let seen = |live: &Live, trees: &Trees| Seen::of(live, trees, before);
     let (expected_seen, live_seen) = (seen(&expected, &expected_trees), seen(&live, &live_trees));
+    // The file is not a reference for its own index: an entry away from its
+    // node's id, or of a node the manager no longer holds, is wrong on
+    // either side, the same on both or not.
+    for (side, seen) in [("the build", &expected_seen), ("the batch", &live_seen)] {
+        if let Some(line) = seen
+            .extras
+            .iter()
+            .find(|line| line.starts_with("indexed ") && !line.ends_with(" at its id"))
+        {
+            return Ok(MoveOutcome::Different(format!(
+                "{side}'s semantic index: {line}"
+            )));
+        }
+    }
     let notes = |live_seen: &Seen, expected_seen: &Seen| Notes {
         scrolls_carried,
         listed_as_a_file: live_seen.listed_as_a_file(expected_seen),
@@ -2477,6 +2525,9 @@ struct MoveTally {
     /// them whose created box holds a focus record (a scope).
     created_into: usize,
     created_into_scope: usize,
+    /// Of those, the ones whose moved box goes ahead of a focus or semantic
+    /// record of the created box.
+    created_into_ahead_of_records: usize,
     /// Of those, the ones whose created box holds a semantic record, with
     /// the moved box's own semantic record at the top of the semantic tree
     /// or under another.
@@ -2553,12 +2604,14 @@ impl MoveTally {
         );
         eprintln!(
             "[move] {title}: two boxes reversed {}, three reversed {}, created and moved into {} \
-             ({} with a focus scope on the created box, {} with a semantic record on it: the \
-             moved box's semantic record at the top {}, under another {}), with focus held \
-             inside {}, focus not taken {}, run again with the semantic tree at the top {}",
+             ({} ahead of the created box's records, {} with a focus scope on the created box, \
+             {} with a semantic record on it: the moved box's semantic record at the top {}, \
+             under another {}), with focus held inside {}, focus not taken {}, run again with \
+             the semantic tree at the top {}",
             self.reversed_pairs,
             self.reversed_chains,
             self.created_into,
+            self.created_into_ahead_of_records,
             self.created_into_scope,
             self.created_into_semantic,
             self.created_into_semantic_top,
@@ -2823,7 +2876,9 @@ fn refused_with_a_move(
 /// three, the innermost goes up and the other two go under it in reverse;
 /// and per element, a batch that creates another element and moves this
 /// one into it, choosing one that holds a focus record when there is one,
-/// and also one that holds a semantic record. Each runs with no focus held,
+/// and also one that holds a semantic record; into one that holds either,
+/// at every place among what it holds (first, and after each of its
+/// children, its records included), else last. Each runs with no focus held,
 /// and again with focus held by the first focus node inside the moved boxes
 /// when there is one; a source with semantic records runs each again with
 /// the semantic tree built at the top.
@@ -3007,32 +3062,61 @@ fn multi_move_fan_out(
                 .zip(&target_within)
                 .map(|(all, within)| *all && !within)
                 .collect();
-            let Ok(mut batch) = translation.commands(&target_within, &made) else {
+            let Ok(created) = translation.commands(&target_within, &made) else {
                 tally.unwritable += 1;
                 continue;
             };
-            let last = translation.children(target).last().copied();
-            batch.push(move_command(translation, element, target, last));
-            tally.created_into += 1;
-            tally.created_into_scope += usize::from(holds_scope(target));
-            if holds_semantic(target) {
-                tally.created_into_semantic += 1;
-                if holds_semantic(element) {
-                    if semantic_above(element) {
-                        tally.created_into_semantic_nested += 1;
-                    } else {
-                        tally.created_into_semantic_top += 1;
+            // Into a created box with a focus or semantic record, at every
+            // place among what it holds, its records included: ahead of
+            // them, the moved records come before the created box's own.
+            let children = translation.children(target);
+            let positions: Vec<Option<usize>> = if holds_scope(target) || holds_semantic(target) {
+                std::iter::once(None)
+                    .chain(children.iter().copied().map(Some))
+                    .collect()
+            } else {
+                vec![children.last().copied()]
+            };
+            let is_record = |index: usize| {
+                translation.table[index].is_a("FocusData")
+                    || translation.table[index].is_a("SemanticData")
+            };
+            for after in positions {
+                let following = match after {
+                    None => &children[..],
+                    Some(after) => {
+                        let at = children
+                            .iter()
+                            .position(|child| *child == after)
+                            .expect("a child");
+                        &children[at + 1..]
+                    }
+                };
+                let mut batch = created.clone();
+                batch.push(move_command(translation, element, target, after));
+                tally.created_into += 1;
+                tally.created_into_ahead_of_records +=
+                    usize::from(following.iter().any(|child| is_record(*child)));
+                tally.created_into_scope += usize::from(holds_scope(target));
+                if holds_semantic(target) {
+                    tally.created_into_semantic += 1;
+                    if holds_semantic(element) {
+                        if semantic_above(element) {
+                            tally.created_into_semantic_nested += 1;
+                        } else {
+                            tally.created_into_semantic_top += 1;
+                        }
                     }
                 }
+                run(
+                    format!("{element} moved into {target} after {after:?}, created with it"),
+                    &|| build_without(translation, target),
+                    batch,
+                    translation.moved(element, target, after),
+                    &[element],
+                    tally,
+                );
             }
-            run(
-                format!("{element} moved into {target}, created with it"),
-                &|| build_without(translation, target),
-                batch,
-                translation.moved(element, target, last),
-                &[element],
-                tally,
-            );
         }
     }
 }
@@ -3043,7 +3127,9 @@ const REVERSED_PER_SOURCE: usize = 8;
 /// Batches of several moves, and a box moved into a box created with it,
 /// equal a build in the final tree: the whole snapshot, the focus tree
 /// with each node's focus flag and the focused node, clearing focus, and
-/// the semantic tree, with every node and semantic id kept. On every
+/// the semantic tree, with every node and semantic id kept, and the
+/// semantic manager's index, every entry at its own node's id on both
+/// sides. On every
 /// qualifying source, and on scenes of three nested boxes and one beside
 /// them in every mix of focus and semantic records.
 #[test]
@@ -3095,6 +3181,7 @@ fn moves_in_one_batch_equal_a_build_in_the_final_tree() {
         tally.reversed_pairs > 0
             && scenes.focus_held > 0
             && scenes.created_into_scope > 0
+            && scenes.created_into_ahead_of_records > 0
             && scenes.created_into_semantic_top > 0
             && scenes.created_into_semantic_nested > 0
             && scenes.at_root > 0,

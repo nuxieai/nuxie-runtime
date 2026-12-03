@@ -12445,6 +12445,16 @@ impl CoreRegistry {
         if matches!(property_key, 118 | 136 | 210 | 218) {
             return ColorChannelsBase::from(object).is_some();
         }
+        // Nuxie StateTransition.isHold, so a batch can make a state hold.
+        if property_key
+            == u32::from(
+                crate::mechanical_port::source::animation::state_transition::StateTransition::IS_HOLD_PROPERTY_KEY,
+            )
+        {
+            return object.is_type_of(
+                crate::mechanical_port::source::generated::animation::state_transition_base::StateTransitionBase::TYPE_KEY,
+            );
+        }
         let owner_type = Self::property_owner_type_key(property_key);
         owner_type != 0 && object.is_type_of(owner_type)
     }

@@ -451,6 +451,14 @@ impl Artboard {
                     } => {
                         if let ObjectRef::Id(id) = object {
                             if motions.is_new_part(*id) {
+                                // A state's or a blend animation's animation
+                                // is a motion definition, named by its id.
+                                if motions.links_an_animation(*id, *property) {
+                                    motions
+                                        .link_animation(*id, *property, value)
+                                        .map_err(refuse)?;
+                                    continue;
+                                }
                                 // An id value names a tree object or an
                                 // interpolator, by its table slot.
                                 let named = match value {
@@ -633,7 +641,10 @@ impl Artboard {
                     Command::Drop { .. }
                     | Command::Move { .. }
                     | Command::Play { .. }
-                    | Command::End { .. } => {}
+                    | Command::End { .. }
+                    | Command::Bind { .. }
+                    | Command::Input { .. }
+                    | Command::Fire { .. } => {}
                 }
             }
             Ok(())
@@ -652,6 +663,9 @@ impl Artboard {
             note(error, &mut first_error);
         }
         if let Some(error) = motions.check_timing() {
+            note(error, &mut first_error);
+        }
+        if let Some(error) = motions.check_machines() {
             note(error, &mut first_error);
         }
         let taken = |motion: CommandId| {

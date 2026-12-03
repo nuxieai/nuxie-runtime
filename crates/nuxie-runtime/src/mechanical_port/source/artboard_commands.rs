@@ -1,6 +1,7 @@
 //! Our layer (UNIV-7604): build and edit a live artboard instance's tree by
 //! command, and play motions on it (`artboard_motions`). A batch of
-//! `Create`, `Set`, `Drop`, `Move`, `Play` and `End` commands is
+//! `Create`, `Set`, `Drop`, `Move`, `Play`, `End`, `Bind`, `Input` and
+//! `Fire` commands is
 //! checked whole, then applied whole or not at all, then followed by one
 //! `Artboard::rebuild_derived_lists`. The rules, and why they are as they
 //! are, are in docs/PORTING.md ("Building an instance's tree by command").
@@ -12,7 +13,11 @@ use super::*;
 use crate::mechanical_port::source::{
     core::{CoreObject, field_types::core_int_type::CoreIntType},
     generated::{
-        animation::linear_animation_base::LinearAnimationBase,
+        animation::{
+            blend_animation_direct_base::BlendAnimationDirectBase,
+            linear_animation_base::LinearAnimationBase,
+            transition_value_condition_base::TransitionValueConditionBase,
+        },
         assets::asset_base::AssetBase,
         component_base::ComponentBase,
         draw_target_base::DrawTargetBase,
@@ -92,7 +97,9 @@ pub enum Command {
     /// sibling `after`, or first when `after` is none. With no parent it
     /// makes a part of a motion's definition (`artboard_motions`): a
     /// LinearAnimation, a KeyedObject, a KeyedProperty, a key frame, or a
-    /// key frame interpolator.
+    /// key frame interpolator; or a part of an animator's: a StateMachine,
+    /// its inputs and layers, a layer's states, a state's transitions and
+    /// blend animations, and a transition's conditions.
     Create {
         id: CommandId,
         kind: u16,
@@ -126,10 +133,12 @@ pub enum Command {
         parent: ObjectRef,
         after: Option<ObjectRef>,
     },
-    /// Start motion `motion` on this instance: the LinearAnimation
-    /// `definition` (made by command, in this batch or an earlier one) on
-    /// `targets`, the objects its keyed objects name by slot. It advances
-    /// with the instance from the next advance, from its start.
+    /// Start motion `motion` on this instance: the LinearAnimation or the
+    /// StateMachine `definition` (made by command, in this batch or an
+    /// earlier one) on `targets`, the objects its keyed objects name by slot.
+    /// A slot may be left empty for a later `Bind`. It advances with the
+    /// instance from the next advance, from its start. A StateMachine plays
+    /// as an animator, which runs until it is ended.
     Play {
         motion: CommandId,
         definition: ObjectRef,
@@ -138,6 +147,23 @@ pub enum Command {
     /// Stop motion `motion` where it is. A motion that ended already is
     /// left as it is.
     End { motion: CommandId },
+    /// Put `object` in slot `slot` of playing motion `motion`, in place of
+    /// what the slot held. The motion goes on from where it is; the object
+    /// takes the motion's values at its next advance.
+    Bind {
+        motion: CommandId,
+        slot: u32,
+        object: ObjectRef,
+    },
+    /// Set the bool or number input `input` (the id its `Create` gave it)
+    /// of animator `motion` to `value`.
+    Input {
+        motion: CommandId,
+        input: CommandId,
+        value: CommandValue,
+    },
+    /// Fire the trigger input `input` of animator `motion`.
+    Fire { motion: CommandId, input: CommandId },
 }
 
 /// A batch that was refused, or that failed while attaching what it made.
@@ -161,8 +187,8 @@ pub enum BatchProblem {
     /// No object of this type key can be made.
     UnknownKind(u16),
     /// The kind is not a component, so it has no place in the tree (every
-    /// state machine, listener, asset, data bind and the backboard), and is
-    /// no part of a motion's definition either.
+    /// listener, asset, data bind and the backboard), and is no part of a
+    /// motion's definition either (`artboard_motions::definition_part`).
     NotAComponent(u16),
     /// The kind is a component this layer refuses; see `refused_kind`.
     RefusedKind {
@@ -399,13 +425,18 @@ pub enum BatchProblem {
     },
     /// A keyed property is made with no key frame.
     NoKeyFrames,
-    /// `Play` names no LinearAnimation made by command before it.
+    /// `Play` names no LinearAnimation or StateMachine made by command
+    /// before it; or a state's or blend animation's `animationId` names no
+    /// LinearAnimation made by command before it.
     NotAMotionDefinition(ObjectRef),
-    /// The definition keys slot `slot`, past the end of the targets given.
+    /// The definition keys slot `slot`, past the end of the targets given;
+    /// or a `Bind` names a slot past the end of the motion's targets.
     SlotOutOfRange {
         slot: u32,
     },
-    /// The definition keys slot `slot`, which the targets leave empty.
+    /// An exit's definition keys slot `slot`, which its targets leave
+    /// empty. A `Play` may leave a slot empty for a later `Bind`; an exit
+    /// has no id, so nothing could fill it.
     SlotEmpty {
         slot: u32,
     },
@@ -415,7 +446,8 @@ pub enum BatchProblem {
         slot: u32,
         property: u32,
     },
-    /// `End` names a motion never played on this instance.
+    /// `End`, `Bind`, `Input` or `Fire` names a motion never played on
+    /// this instance.
     NoSuchMotion(CommandId),
     /// An animation that loops or ping-pongs over no frames: its end (its
     /// work area's end when that is on, else its duration) is not after
@@ -460,6 +492,47 @@ pub enum BatchProblem {
         named: ObjectRef,
         instead: &'static str,
     },
+    /// The part of `kind` belongs to the latest part of the level above it,
+    /// which is of `owner` kind and cannot hold it: a one-dimensional blend
+    /// animation belongs to a one-dimensional blend state, a direct one to a
+    /// direct blend state.
+    OwnerOfWrongKind {
+        kind: u16,
+        owner: u16,
+    },
+    /// A layer is made with no entry state, where every layer starts.
+    NoEntryState,
+    /// A transition's `stateToId` is not the index of a state of its layer.
+    StateOutOfRange {
+        state: u32,
+    },
+    /// A state hold (`isHold`) breaks one of its rules.
+    InvalidHold {
+        rule: &'static str,
+    },
+    /// The part's `inputId` is not the index of an input of its machine.
+    NoSuchInput {
+        input: u32,
+    },
+    /// The part's `inputId` is the index of an input of another kind than
+    /// the one it reads.
+    InputOfWrongKind {
+        input: u32,
+    },
+    /// `Input` or `Fire` names a motion that is a LinearAnimation, which has
+    /// no inputs.
+    NotAnAnimator(CommandId),
+    /// `Bind`, `Input` or `Fire` names a motion that ended.
+    NotPlaying(CommandId),
+    /// `Input` or `Fire` names no input of the animator's machine.
+    NotAnInput(CommandId),
+    /// `Input` names a trigger, or gives a value of the other kind (a bool
+    /// input takes a bool, a number input a number); or `Fire` names an
+    /// input that is not a trigger.
+    WrongInputKind(CommandId),
+    /// `Input` gives a number input a number that is not a number or is
+    /// infinite.
+    InputNotFinite(CommandId),
 }
 
 /// What a caller does instead of a batch refused as `ExitSplitsReference`.
@@ -774,6 +847,17 @@ const ACCEPTED_VALUES: &[(u16, &[RangeInclusive<u32>])] = &[
     // A frame rate of 0 is not listed here: it is refused by the judge the
     // reader holds on (`LinearAnimationCells::hold`), which the batch asks
     // of the animation once its sets are read (`MotionPlan::check_timing`).
+    // TransitionValueCondition::op: equal through greater than.
+    (
+        TransitionValueConditionBase::OP_VALUE_PROPERTY_KEY,
+        &[0..=5],
+    ),
+    // DirectBlendSource: an input or the mix value. A data bind (2) is not
+    // taken: an animator has no data binds, and its blend would never mix.
+    (
+        BlendAnimationDirectBase::BLEND_SOURCE_PROPERTY_KEY,
+        &[0..=1],
+    ),
 ];
 
 /// Whether a whole-number `value` is one `property` takes.
@@ -1321,15 +1405,15 @@ impl Artboard {
             Self::set_existing(set);
         }
         let exits_started = plan.motions.starts_exits();
-        let (played, ended) = Self::apply_motions(root, &mut plan.motions, &plan.creates);
+        let (played, ended, bound) = Self::apply_motions(root, &mut plan.motions, &plan.creates);
         // A box that starts leaving goes out of layout: its parent's layout
         // children change, as for a drop.
         let tree_changed = !plan.creates.is_empty()
             || !plan.drops.is_empty()
             || !plan.moves.is_empty()
             || exits_started;
-        // A motion played marks its targets, which the rebuild reads.
-        let rebuilt = tree_changed || !plan.sets.is_empty() || !played.is_empty();
+        // A motion played or bound marks its targets, which the rebuild reads.
+        let rebuilt = tree_changed || !plan.sets.is_empty() || !played.is_empty() || bound;
         if rebuilt {
             let status = Self::rebuild_derived_lists(root);
             debug_assert_eq!(status, StatusCode::Ok, "a checked instance rebuilds");

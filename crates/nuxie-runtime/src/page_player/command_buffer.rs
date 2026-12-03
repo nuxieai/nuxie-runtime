@@ -43,8 +43,9 @@
 //!   references (0 for first).
 //!
 //! Revision 1 carries these four and nothing else: a `Create` with no
-//! parent (a part of a motion's definition), `Play`, `End` and a `Drop`
-//! with an exit have no record yet (stage 3e), so a batch with one is not
+//! parent (a part of a motion's definition), `Play`, `End`, `Bind`,
+//! `Input`, `Fire` and a `Drop` with an exit have no record yet (stage
+//! 3e), so a batch with one is not
 //! encoded
 //! ([`EncodeError::NotInRevision`]) and travels as values. What the decoder
 //! reads is exactly what the encoder writes.
@@ -157,8 +158,8 @@ pub enum EncodeError {
     /// `u32`.
     TooLong { command: usize },
     /// The command has no record in this revision: a `Create` with no
-    /// parent (a definition part), a `Play`, an `End` or a `Drop` with an
-    /// exit (stage 3e).
+    /// parent (a definition part), a `Play`, an `End`, a `Bind`, an
+    /// `Input`, a `Fire` or a `Drop` with an exit (stage 3e).
     NotInRevision { command: usize },
 }
 
@@ -258,6 +259,9 @@ pub fn encode_commands(commands: &[Command]) -> Result<Vec<u8>, EncodeError> {
             Command::Create { parent: None, .. }
             | Command::Play { .. }
             | Command::End { .. }
+            | Command::Bind { .. }
+            | Command::Input { .. }
+            | Command::Fire { .. }
             | Command::Drop { exit: Some(_), .. } => {
                 return Err(EncodeError::NotInRevision { command: index });
             }
@@ -839,6 +843,19 @@ pub fn batch_problem_code(problem: &BatchProblem) -> u32 {
         BatchProblem::ExitLoops => 62,
         BatchProblem::ExitTargetOutside { .. } => 63,
         BatchProblem::ExitSplitsReference { .. } => 64,
+        // 65 and 66 are taken by the change that creates objects by id;
+        // a code is never reused.
+        BatchProblem::OwnerOfWrongKind { .. } => 67,
+        BatchProblem::NoEntryState => 68,
+        BatchProblem::StateOutOfRange { .. } => 69,
+        BatchProblem::InvalidHold { .. } => 70,
+        BatchProblem::NoSuchInput { .. } => 71,
+        BatchProblem::InputOfWrongKind { .. } => 72,
+        BatchProblem::NotAnAnimator(_) => 73,
+        BatchProblem::NotPlaying(_) => 74,
+        BatchProblem::NotAnInput(_) => 75,
+        BatchProblem::WrongInputKind(_) => 76,
+        BatchProblem::InputNotFinite(_) => 77,
     }
 }
 

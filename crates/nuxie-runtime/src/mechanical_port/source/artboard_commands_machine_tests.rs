@@ -282,7 +282,8 @@ impl View {
 }
 
 /// What one batch did to the oracle.
-enum Outcome {
+#[derive(Debug)]
+pub(super) enum Outcome {
     Same,
     Differs(String),
     /// The engine refused the batch, which is not the oracle's to judge.
@@ -291,7 +292,7 @@ enum Outcome {
 
 /// A machine bound before `batch` against one bound right after it. `build`
 /// makes the instance the batch applies to; it is called twice.
-fn bound_before_equals_bound_after(
+pub(super) fn bound_before_equals_bound_after(
     build: &dyn Fn() -> Result<Live, Unwritable>,
     batch: &[Command],
 ) -> Result<Outcome, Unwritable> {

@@ -46,6 +46,13 @@ impl BlendAnimation {
         )
     }
 
+    /// Nuxie: the animation it blends, given when a batch finishes the
+    /// definition it belongs to (`artboard_motions`), as import gives it from
+    /// `animationId`.
+    pub(crate) fn set_animation(&mut self, animation: CoreHandle) {
+        self.animation = Some(animation);
+    }
+
     pub fn import(&mut self, import_stack: &mut ImportStack) -> StatusCode {
         let Some(importer) = import_stack.latest::<LayerStateImporter>(LayerStateBase::TYPE_KEY)
         else {

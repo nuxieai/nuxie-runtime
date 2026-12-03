@@ -3,7 +3,7 @@ use crate::mechanical_port::source::{
         linear_animation_instance::LinearAnimationInstance,
         state_machine_instance::StateMachineInstance,
     },
-    artboard::RuntimeArtboardInstanceWeakHandle,
+    artboard::{MotionTargets, RuntimeArtboardInstanceWeakHandle},
     core::CoreHandle,
 };
 use std::{cell::RefCell, hash::Hash, rc::Rc};
@@ -138,4 +138,9 @@ pub trait StateInstanceBehavior {
         _callback: &mut dyn FnMut(&mut LinearAnimationInstance),
     ) {
     }
+    /// Nuxie: play this state on `targets`, an animator's targets by slot
+    /// (`artboard_motions`): its animations and its resets resolve their
+    /// keyed objects through them, not the artboard's table. A state with
+    /// no animation has nothing to point.
+    fn play_on(&mut self, _targets: &Rc<MotionTargets>) {}
 }

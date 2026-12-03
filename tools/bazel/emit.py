@@ -40,6 +40,15 @@ TEST_DATA["nuxie-runtime"] += [
 # Packages whose unit tests share process-global native state and run on one
 # thread in every Bazel run.
 SERIAL_UNIT_TEST_PACKAGES = {"nuxie-renderer"}
+# Packages whose unit tests include oracle sweeps: tests over a corpus of
+# scenes, marked #[ignore = "oracle: ..."]. The unit test target leaves them
+# out, as it leaves out every ignored test; a second target over the same
+# crate runs only them (--ignored), each target under its own time limit.
+# That target compiles with ORACLE_TEST_CFG set, so a test that is ignored
+# for another reason (an upstream hidden sweep, run only on request) writes
+# #[cfg_attr(not(nuxie_oracle_tests), ignore = "...")] and runs in neither.
+ORACLE_TEST_PACKAGES = {"nuxie-runtime"}
+ORACLE_TEST_CFG = "nuxie_oracle_tests"
 
 
 def quoted(value):
@@ -304,6 +313,14 @@ def render_package(package, graphs, label_for, registry_prefix="bazel/cargo", re
                 f'    deps = {test_deps},', f'    data = {unit_data},', *unit_env,
                 f'    proc_macro_deps = all_crate_deps(proc_macro_dev = True, package_name = {quoted(registry_package)}),', ')', '',
             ])
+            if package.name in ORACLE_TEST_PACKAGES:
+                lines.extend([
+                    'rust_test(', f'    name = {quoted(package.name + "__oracle_test")},', f'    crate = {quoted(":" + target)},',
+                    *tags, f'    crate_features = {compiler_features},',
+                    f'    deps = {test_deps},', f'    data = {unit_data},', *unit_env,
+                    f'    rustc_flags = {quoted(["--cfg=" + ORACLE_TEST_CFG])},', '    args = ["--ignored"],',
+                    f'    proc_macro_deps = all_crate_deps(proc_macro_dev = True, package_name = {quoted(registry_package)}),', ')', '',
+                ])
         elif unit_tests and package.name in binaries:
             lines.extend([
                 'rust_test(', f'    name = {quoted(package.name + "__unit_test")},', f'    crate = {quoted(":" + target)},',

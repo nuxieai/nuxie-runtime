@@ -8,7 +8,7 @@ import tempfile
 import tomllib
 
 from cargo_graph import collect_packages, graph_feature_union, resolve_features, resolve_native_features, write_registry_workspace
-from emit import render_package
+from emit import ORACLE_TEST_PACKAGES, render_package
 from runtime_features import NATIVE_TOOLS_ROOTS
 
 
@@ -107,9 +107,10 @@ def main():
             "main.cpp", "testing_random_provider.cpp", "build/premake5.lua", "build.sh")]) + ')',
         'filegroup(name = "workspace", srcs = [package_label(label) for label in ' + json.dumps(sorted(label_for(name, "")[2:] for name in workspace_names)) + '])',
         'test_suite(name = "unit_tests", tests = [package_label(label) for label in ' + json.dumps(sorted(
-            f"{package.directory.relative_to(ROOT).as_posix()}:{package.name}__unit_test"
+            f"{package.directory.relative_to(ROOT).as_posix()}:{package.name}{kind}"
             for package in packages.values()
             if package.directory.parent.name == "crates" and (package.directory / package.manifest.get("lib", {}).get("path", "src/lib.rs")).is_file()
+            for kind in ("__unit_test", "__oracle_test") if kind == "__unit_test" or package.name in ORACLE_TEST_PACKAGES
         )) + '])',
     ]
     outputs[ROOT / "BUILD.bazel"] = "\n\n".join(root_lines) + "\n"

@@ -203,6 +203,39 @@ class RuntimeBuildTest(unittest.TestCase):
         labels = runtime.materialize(runtime.command_options(["test", "-p", "core", "--lib", "--test", "stroke"]), collect_packages([manifest]))
         self.assertEqual({label.split(":")[1] for label in labels}, {"core__unit_test", "core__test_stroke"})
 
+    def test_oracle_tests_run_in_their_own_target_beside_the_unit_tests(self):
+        manifest = self.package("nuxie-runtime")
+        (manifest.parent / "tests").mkdir()
+        (manifest.parent / "tests/stroke.rs").write_text("#[test] fn strokes() {}\n")
+        packages = collect_packages([manifest])
+
+        def selected(*arguments):
+            labels = runtime.materialize(runtime.command_options(["test", "-p", "nuxie-runtime", *arguments]), packages)
+            return {label.split(":")[1] for label in labels}
+
+        unit = {"nuxie-runtime__unit_test", "nuxie-runtime__oracle_test"}
+        self.assertEqual(selected(), unit | {"nuxie-runtime__test_stroke"})
+        self.assertEqual(selected("--lib"), unit)
+        self.assertEqual(selected("--lib", "--test", "stroke"), unit | {"nuxie-runtime__test_stroke"})
+        # A filter reaches a test in either target.
+        self.assertEqual(selected("--lib", "--", "some_test_name"), unit)
+        self.assertEqual(selected("--lib", "some_test_name"), unit)
+        # A run that asks for ignored tests gets them all from the unit tests.
+        self.assertEqual(selected("--lib", "--", "--ignored"), {"nuxie-runtime__unit_test"})
+        self.assertEqual(selected("--lib", "--", "--include-ignored", "x"), {"nuxie-runtime__unit_test"})
+        build = (self.root / runtime.materialize(runtime.command_options(["test", "-p", "nuxie-runtime", "--lib"]), packages)[0][2:].split(":")[0] / "BUILD.bazel").read_text()
+        rules = {rule.split('"')[1]: rule.split("\n)", 1)[0] for rule in build.split("rust_test(")[1:]}
+        oracle = rules["nuxie-runtime__oracle_test"]
+        self.assertIn('crate = ":nuxie-runtime__test"', oracle)
+        self.assertIn('args = ["--ignored"]', oracle)
+        self.assertIn('rustc_flags = ["--cfg=nuxie_oracle_tests"]', oracle)
+        self.assertNotIn("args =", rules["nuxie-runtime__unit_test"])
+        self.assertNotIn("rustc_flags =", rules["nuxie-runtime__unit_test"])
+        # Other packages keep one unit test target.
+        core = self.package("core")
+        labels = runtime.materialize(runtime.command_options(["test", "-p", "core", "--lib"]), collect_packages([core]))
+        self.assertEqual({label.split(":")[1] for label in labels}, {"core__unit_test"})
+
     def test_windows_paths_emit_valid_bazel_labels_and_source_roots(self):
         # Keep real temporary files, but expose Windows spelling from every
         # relative path, including paths discovered by glob in the emitter.

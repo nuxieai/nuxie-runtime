@@ -9,7 +9,7 @@ import shutil
 from unittest.mock import patch
 
 from cargo_graph import collect_packages, resolve_features, resolve_native_features, cfg_matches, write_registry_workspace
-from emit import dependency_expression, feature_expression, render_package
+from emit import ORACLE_TEST_PACKAGES, dependency_expression, feature_expression, render_package
 
 
 class CargoGraphTest(unittest.TestCase):
@@ -130,7 +130,9 @@ class CargoGraphTest(unittest.TestCase):
                          "rust_library": lambda **kwargs: libraries.append(kwargs),
                          "rust_test": lambda **kwargs: tests.append(kwargs)}
                 exec(rendered, scope)
-                self.assertEqual(len(tests), 2)
+                # The unit tests, the oracle tests for a package that has them,
+                # and the integration test.
+                self.assertEqual(len(tests), 3 if name in ORACLE_TEST_PACKAGES else 2)
                 for test in tests:
                     self.assertEqual(label in test["data"], name == "nuxie-runtime")
                 for target in libraries + tests:

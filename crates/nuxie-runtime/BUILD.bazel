@@ -97,6 +97,18 @@ rust_test(
 )
 
 rust_test(
+    name = "nuxie-runtime__oracle_test",
+    crate = ":nuxie-runtime__test",
+    crate_features = ["artboard-replace", "default", "js-host-seed", "policy-pass-counter", "test-support", "testing", "tools"],
+    deps = ["//crates/nuxie-binary:nuxie-binary__test", "//crates/nuxie-render-stream:nuxie-render-stream__test", "//crates/nuxie-scripting:nuxie-scripting__test", "//crates/nuxie-sriv:nuxie-sriv__test", "//vendor/luaur-common-0.1.8:luaur-common__test", "//vendor/luaur-compiler-0.1.8:luaur-compiler__test"] + crate_deps(["png", "sha2"], package_name = "bazel/cargo/nuxie-runtime"),
+    data = _compile_data + ["//:cpp_probe_sources", "//crates/nux-capi:tests/fixtures/duo-twobindrel.nux", "//crates/nux-capi:tests/fixtures/emit-values-scene.nux"],
+    rustc_flags = ["--cfg=nuxie_oracle_tests"],
+    args = ["--ignored"],
+    proc_macro_deps = all_crate_deps(proc_macro_dev = True, package_name = "bazel/cargo/nuxie-runtime"),
+    lint_config = ":cargo_lints",
+)
+
+rust_test(
     name = "nuxie-runtime__test_angular_gradient_public_delta",
     crate_name = "angular_gradient_public_delta",
     crate_root = "tests/angular_gradient_public_delta.rs",

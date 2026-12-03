@@ -19,7 +19,8 @@ use crate::mechanical_port::source::{
     },
     generated::core_registry::CoreRegistry,
     importers::{
-        import_stack::ImportStack, keyed_object_importer::KeyedObjectImporter,
+        import_stack::ImportStack,
+        keyed_object_importer::KeyedObjectImporter,
         linear_animation_importer::{LinearAnimationImporter, note_keyed_property},
     },
     status_code::StatusCode,

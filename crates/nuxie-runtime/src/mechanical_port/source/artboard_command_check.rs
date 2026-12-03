@@ -12,10 +12,10 @@
 //! private: the check has no way to read the live tree's ancestry but
 //! through the tree the batch leaves.
 use super::artboard_commands::{
-    ExistingSet, IdRead, artboard_motions, NewObject, Plan, PlannedMove, READ_AT_LOAD, Target, id_read_again,
-    is_file_property, is_layout_kind, listed, names_an_asset, no_change_callback, refused_kind,
-    registers_on_named, resolved_only_at_attach, table_id_keys, value_accepted, value_fits,
-    write_field,
+    ExistingSet, IdRead, NewObject, Plan, PlannedMove, READ_AT_LOAD, Target, artboard_motions,
+    id_read_again, is_file_property, is_layout_kind, listed, names_an_asset, no_change_callback,
+    refused_kind, registers_on_named, resolved_only_at_attach, table_id_keys, value_accepted,
+    value_fits, write_field,
 };
 use super::*;
 use crate::mechanical_port::source::generated::{
@@ -200,9 +200,7 @@ impl Artboard {
                         parent,
                         after,
                     } => {
-                        if ids.contains_key(id)
-                            || new_by_id.contains_key(id)
-                            || motions.names(*id)
+                        if ids.contains_key(id) || new_by_id.contains_key(id) || motions.names(*id)
                         {
                             return Err(refuse(BatchProblem::IdInUse(*id)));
                         }
@@ -366,9 +364,7 @@ impl Artboard {
                                     }
                                     _ => None,
                                 };
-                                motions
-                                    .set(*id, *property, value, named)
-                                    .map_err(refuse)?;
+                                motions.set(*id, *property, value, named).map_err(refuse)?;
                                 continue;
                             }
                             if motions.is_fixed_definition(*id) {
@@ -377,7 +373,9 @@ impl Artboard {
                         }
                         let target = resolve(*object, &new_by_id)?;
                         if let Target::Existing(handle, _) = &target
-                            && handle.core_type().and_then(artboard_motions::definition_part)
+                            && handle
+                                .core_type()
+                                .and_then(artboard_motions::definition_part)
                                 == Some(artboard_motions::Part::Interpolator)
                         {
                             return Err(refuse(BatchProblem::DefinitionIsFixed(*object)));

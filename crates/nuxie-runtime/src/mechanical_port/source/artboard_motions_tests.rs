@@ -92,7 +92,9 @@ impl MotionFrame {
             .map(|(target, key, elapsed)| {
                 format!(
                     "{} {key} {elapsed:?}",
-                    paths.get(&target).map_or("outside the tree", String::as_str)
+                    paths
+                        .get(&target)
+                        .map_or("outside the tree", String::as_str)
                 )
             })
             .collect();
@@ -259,8 +261,7 @@ fn motion_case(
                 if named >= table.len() {
                     continue;
                 }
-                let reference = if make_interpolators && table[named].is_a("KeyFrameInterpolator")
-                {
+                let reference = if make_interpolators && table[named].is_a("KeyFrameInterpolator") {
                     if !interpolators.contains(&named) {
                         interpolators.push(named);
                     }
@@ -648,12 +649,21 @@ fn animated_by_hand() -> Vec<u8> {
     obj(
         &mut b,
         "CubicEaseInterpolator",
-        &[("x1", F(0.42)), ("y1", F(0.0)), ("x2", F(0.58)), ("y2", F(1.0))],
+        &[
+            ("x1", F(0.42)),
+            ("y1", F(0.0)),
+            ("x2", F(0.58)),
+            ("y2", F(1.0)),
+        ],
     );
     obj(
         &mut b,
         "ElasticInterpolator",
-        &[("easingValue", U(1)), ("amplitude", F(1.0)), ("period", F(0.5))],
+        &[
+            ("easingValue", U(1)),
+            ("amplitude", F(1.0)),
+            ("period", F(0.5)),
+        ],
     );
     obj(
         &mut b,
@@ -663,7 +673,10 @@ fn animated_by_hand() -> Vec<u8> {
     let double = |b: &mut Vec<u8>, frame: u64, value: f32, interpolator: Option<u64>| {
         let mut props = vec![("frame", U(frame)), ("value", F(value))];
         if let Some(interpolator) = interpolator {
-            props.extend([("interpolationType", U(2)), ("interpolatorId", U(interpolator))]);
+            props.extend([
+                ("interpolationType", U(2)),
+                ("interpolatorId", U(interpolator)),
+            ]);
         } else {
             props.push(("interpolationType", U(1)));
         }
@@ -677,8 +690,16 @@ fn animated_by_hand() -> Vec<u8> {
     double(&mut b, 0, 1.0, Some(22));
     double(&mut b, 60, 0.25, None);
     keyed(&mut b, key("LayoutComponent", "clip"));
-    obj(&mut b, "KeyFrameBool", &[("frame", U(0)), ("value", B(true))]);
-    obj(&mut b, "KeyFrameBool", &[("frame", U(30)), ("value", B(false))]);
+    obj(
+        &mut b,
+        "KeyFrameBool",
+        &[("frame", U(0)), ("value", B(true))],
+    );
+    obj(
+        &mut b,
+        "KeyFrameBool",
+        &[("frame", U(30)), ("value", B(false))],
+    );
     keyed(&mut b, key("LayoutComponent", "rotation"));
     double(&mut b, 0, 0.0, Some(23));
     double(&mut b, 60, 0.5, None);
@@ -741,7 +762,12 @@ fn fade(id: u32, loop_value: u32, slots: &[u32]) -> Vec<Command> {
     let mut commands = vec![
         part(id, "LinearAnimation"),
         set(id, "LinearAnimation", "fps", CommandValue::Unsigned(60)),
-        set(id, "LinearAnimation", "duration", CommandValue::Unsigned(60)),
+        set(
+            id,
+            "LinearAnimation",
+            "duration",
+            CommandValue::Unsigned(60),
+        ),
         set(
             id,
             "LinearAnimation",
@@ -753,7 +779,12 @@ fn fade(id: u32, loop_value: u32, slots: &[u32]) -> Vec<Command> {
     for slot in slots {
         commands.extend([
             part(next, "KeyedObject"),
-            set(next, "KeyedObject", "objectId", CommandValue::Unsigned(*slot)),
+            set(
+                next,
+                "KeyedObject",
+                "objectId",
+                CommandValue::Unsigned(*slot),
+            ),
             part(next + 1, "KeyedProperty"),
             set(
                 next + 1,
@@ -820,7 +851,11 @@ fn a_motion_plays_from_its_batch_to_its_end() {
     assert_eq!(applied.played, [1]);
     assert_eq!(applied.created.first(), Some(&1000));
     let boxed = live.object(100);
-    assert_eq!(opacity(&boxed), 1.0, "nothing applies before the first advance");
+    assert_eq!(
+        opacity(&boxed),
+        1.0,
+        "nothing applies before the first advance"
+    );
     live.frame(0.25);
     assert!((opacity(&boxed) - 0.75).abs() < 1e-5);
     live.frame(0.5);
@@ -887,7 +922,11 @@ fn motions_play_with_no_rebuild() {
     for _ in 0..60 {
         live.frame(1.0 / 60.0);
     }
-    assert_eq!(Artboard::rebuilds(), before, "no rebuild while motions play");
+    assert_eq!(
+        Artboard::rebuilds(),
+        before,
+        "no rebuild while motions play"
+    );
     assert!(opacity(&live.object(200)) < 1.0);
 }
 
@@ -1177,7 +1216,12 @@ fn each_motion_refusal_restores_exactly() {
                 part(1100, "CubicEaseInterpolator"),
                 play(1, 1000, &[Some(ObjectRef::Loaded(6))]),
             ]),
-            vec![set(1000, "LinearAnimation", "fps", CommandValue::Unsigned(30))],
+            vec![set(
+                1000,
+                "LinearAnimation",
+                "fps",
+                CommandValue::Unsigned(30),
+            )],
             BatchProblem::DefinitionIsFixed(ObjectRef::Id(1000)),
         ),
         (

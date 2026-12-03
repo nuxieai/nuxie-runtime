@@ -350,24 +350,36 @@ pub enum BatchProblem {
     /// of the level above it in the batch: an animation, a keyed object, a
     /// keyed property. Each belongs to the latest one made before it, as in
     /// a file.
-    NoOwner { kind: u16 },
+    NoOwner {
+        kind: u16,
+    },
     /// A `Set` on a part of a motion's definition an earlier batch made. A
     /// definition is fixed once made; every motion playing it shares it.
     DefinitionIsFixed(ObjectRef),
     /// The id value names an object of `kind`, which the property cannot
     /// name: a key frame's interpolator must be a key frame interpolator.
-    WrongKind { property: u16, kind: u16 },
+    WrongKind {
+        property: u16,
+        kind: u16,
+    },
     /// A keyed property is made with no key frame.
     NoKeyFrames,
     /// `Play` names no LinearAnimation made by command before it.
     NotAMotionDefinition(ObjectRef),
     /// The definition keys slot `slot`, past the end of the targets given.
-    SlotOutOfRange { slot: u32 },
+    SlotOutOfRange {
+        slot: u32,
+    },
     /// The definition keys slot `slot`, which the targets leave empty.
-    SlotEmpty { slot: u32 },
+    SlotEmpty {
+        slot: u32,
+    },
     /// The target in slot `slot` has no property `property`, which the
     /// definition keys on it.
-    TargetLacksProperty { slot: u32, property: u32 },
+    TargetLacksProperty {
+        slot: u32,
+        property: u32,
+    },
     /// `End` names a motion never played on this instance.
     NoSuchMotion(u32),
 }
@@ -782,7 +794,10 @@ const REFUSED_KINDS: &[(&str, &str)] = &[
     ("ScriptedDrawable", "runs a script asset, tied at import"),
     ("ScriptedLayout", "runs a script asset, tied at import"),
     ("ScriptedPathEffect", "runs a script asset, tied at import"),
-    ("ScriptedInterpolator", "runs a script asset, tied at import"),
+    (
+        "ScriptedInterpolator",
+        "runs a script asset, tied at import",
+    ),
     (
         "ScrollPhysics",
         "belongs to the backboard; a scroll constraint takes it at import",

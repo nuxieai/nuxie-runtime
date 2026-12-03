@@ -156,9 +156,17 @@ def materialize(options, packages):
         build = (directory / name / "BUILD.bazel").read_text()
         targets = re.findall(r'name = "([^"]+)"', build)
         product = name + ("__test" if testing else "")
+        # A package's unit tests: its unit test target, and its oracle target
+        # when it has one (emit.ORACLE_TEST_PACKAGES). The oracle target runs
+        # the ignored tests; a run that asks for ignored tests itself gets
+        # every one of them from the unit test target alone.
+        unit = [name + "__unit_test"]
+        if (name + "__oracle_test" in targets
+                and not {"--ignored", "--include-ignored"} & set(options["runtime_args"])):
+            unit.append(name + "__oracle_test")
         if options["selection"] == "--test":
             if options["lib"]:
-                labels.append(prefix + name + "__unit_test")
+                labels += [prefix + target for target in unit]
             labels.extend(prefix + name + "__test_" + test for test in options["tests"])
         elif options["selection"] == "--bin":
             binary = options["selector"] + ("__test" if testing else "")
@@ -168,7 +176,7 @@ def materialize(options, packages):
         elif options["selection"] == "--example":
             labels.append(prefix + options["selector"] + ("__test" if testing else ""))
         elif options["command"] == "test":
-            labels += [prefix + target for target in targets if target == name + "__unit_test" or
+            labels += [prefix + target for target in targets if target in unit or
                        (options["selection"] != "--lib" and target.startswith(name + "__test_"))]
         else:
             if product in targets:
@@ -179,7 +187,7 @@ def materialize(options, packages):
                 binaries.update(path.stem for path in package.directory.glob("src/bin/*.rs"))
                 labels += [prefix + target for target in targets if target == product + "__bin" or target in {binary + ("__test" if testing else "") for binary in binaries}]
             if options["all_targets"]:
-                labels += [prefix + target for target in targets if target == name + "__unit_test" or target.startswith(name + "__test_")]
+                labels += [prefix + target for target in targets if target in unit or target.startswith(name + "__test_")]
                 examples = {example["name"] for example in package.manifest.get("example", [])}
                 examples.update(path.stem for path in package.directory.glob("examples/*.rs"))
                 labels += [prefix + target for target in targets if target in {example + "__test" for example in examples}]

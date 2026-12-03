@@ -159,8 +159,13 @@ const FILES: &[&str] = &[
     "assets/superbowl.riv",
 ];
 
+// Run only on request: ignored, and left out of the oracle target, which
+// runs this crate's ignored tests (tools/bazel/emit.py).
 #[test]
-#[ignore = "upstream hidden [.frame_probe] report-only sweep"]
+#[cfg_attr(
+    not(nuxie_oracle_tests),
+    ignore = "upstream hidden [.frame_probe] report-only sweep"
+)]
 fn settled_artboards_without_a_state_machine() {
     let _random_mode = TestingRandomMode::enter();
     for path in FILES {
@@ -169,7 +174,10 @@ fn settled_artboards_without_a_state_machine() {
 }
 
 #[test]
-#[ignore = "upstream hidden [.frame_probe] report-only sweep"]
+#[cfg_attr(
+    not(nuxie_oracle_tests),
+    ignore = "upstream hidden [.frame_probe] report-only sweep"
+)]
 fn settled_scenes_with_their_state_machine() {
     let _random_mode = TestingRandomMode::enter();
     for path in FILES {

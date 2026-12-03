@@ -50,6 +50,21 @@ tools/bazel/runtime.py test -p nux-capi --lib --test capi
 tools/bazel/runtime.py run -p nuxie-codegen -- --help
 ```
 
+`nuxie-runtime` has two unit test targets over the same crate, each under
+Bazel's default time limit. `nuxie-runtime__oracle_test` runs the oracle
+sweeps, tests over a corpus of scenes, which are marked
+`#[ignore = "oracle: runs in nuxie-runtime__oracle_test"]`; it runs the
+crate's ignored tests (`--ignored`). `nuxie-runtime__unit_test` runs every
+other test and leaves the ignored ones out, as it always has. `--lib` and a
+whole-package `test` run both targets, and a name filter
+(`--lib -- some_test_name`) reaches a test in either. A run that asks for
+ignored tests itself (`-- --ignored`, `-- --include-ignored`) runs only
+`nuxie-runtime__unit_test`, which then has them all. Mark a new corpus sweep
+the same way. A test that is ignored for another reason, such as an upstream
+hidden sweep run only on request, writes
+`#[cfg_attr(not(nuxie_oracle_tests), ignore = "...")]`, so it runs in neither
+target; `tools/bazel/emit.py` describes the mechanism.
+
 Rust builds and tests carry no debug info by default, so test binaries do not
 each write a large `.dSYM` on macOS. Panic messages keep their file and line.
 For backtraces with line numbers or source-level debugging, pass

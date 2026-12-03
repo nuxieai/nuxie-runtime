@@ -378,6 +378,7 @@ fn check_file(bytes: &[u8]) -> Outcome {
 /// dependency order, every registration and the frame as they were, both
 /// in table order and with a seeded order list.
 #[test]
+#[ignore = "oracle: runs in nuxie-runtime__oracle_test"]
 fn rebuild_changes_nothing_on_loaded_content() {
     let files = corpus();
     let (mut same, mut not_loaded, mut panics, mut unsteady) = (0, 0, Vec::new(), Vec::new());
@@ -498,6 +499,7 @@ fn two_rebuilds_in_a_row_keep_clip_and_mask_registrations() {
 /// The same on corpus files with clips or masks, when the upstream corpus
 /// is reachable; the counts are printed.
 #[test]
+#[ignore = "oracle: runs in nuxie-runtime__oracle_test"]
 fn two_rebuilds_in_a_row_keep_corpus_registrations() {
     let (mut with_clips, mut with_masks, mut differing) = (Vec::new(), Vec::new(), Vec::new());
     for (path, bytes) in corpus() {

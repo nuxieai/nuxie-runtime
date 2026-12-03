@@ -1232,6 +1232,7 @@ fn qualifying(
 /// Every qualifying source, built by one batch on its prelude, equals the
 /// file loaded whole.
 #[test]
+#[ignore = "oracle: runs in nuxie-runtime__oracle_test"]
 fn a_tree_built_by_command_equals_the_file() {
     let mut tallies = std::collections::BTreeMap::new();
     for (family, name, translation, reference) in qualifying(&mut tallies) {
@@ -1267,6 +1268,7 @@ const ELEMENTS_PER_SOURCE: usize = 12;
 /// measures shape content is one such file: its measured size arrives one
 /// advance late (`a_box_measures_a_new_shape_one_advance_late`).
 #[test]
+#[ignore = "oracle: runs in nuxie-runtime__oracle_test"]
 fn an_element_created_late_equals_the_whole_build() {
     let mut tallies = std::collections::BTreeMap::new();
     let mut crossed = 0;
@@ -1357,6 +1359,7 @@ fn an_element_created_late_equals_the_whole_build() {
 /// Each element of a qualifying source, dropped after a frame, gives the
 /// same instance as a build that never had it; and more frames run.
 #[test]
+#[ignore = "oracle: runs in nuxie-runtime__oracle_test"]
 fn a_dropped_element_equals_a_build_without_it() {
     let mut tallies = std::collections::BTreeMap::new();
     let mut crossed = 0;
@@ -3298,6 +3301,7 @@ fn a_created_focus_record_joins_the_focus_tree_in_order() {
 /// first frame, so a whole build by command and a late create match it
 /// frame for frame.
 #[test]
+#[ignore = "oracle: runs in nuxie-runtime__oracle_test"]
 fn a_box_measures_a_new_shape_one_advance_late() {
     let name = "css_shape_content_is_measured_with_its_path_transform #0";
     let (_, _, bytes) = sources()

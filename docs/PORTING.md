@@ -2378,13 +2378,16 @@ mask needs nothing more: every rebuild marks its raster dirty
 again.
 
 Ids resolved at attach. Most objects that name another object by table id
-resolve the id once, when attached, and keep the handle: a box's and a text
-run's `styleId`, a clip's and a mask's `sourceId`, a draw target's
+resolve the id once, when attached, and keep the handle: a box's `styleId`,
+a clip's and a mask's `sourceId`, a draw target's
 `drawableId`, a scroll bar's `scrollConstraintId`, a constraint's, text
 modifier's or target effect's `targetId`, a tendon's `boneId`, a modifier
-range's `runId`, a joystick's `handleSourceId`, a style's `interpolatorId`.
-Two read the id again: `Solo` resolves `activeComponentId` at each use, and
-`DrawRules` resolves `drawTargetId` again when it is set. That list is
+range's `runId`, a joystick's `handleSourceId`, a style's `interpolatorId`,
+an id key frame's `value`.
+Three read the id again: `Solo` resolves `activeComponentId` at each use,
+`DrawRules` resolves `drawTargetId` again when it is set, and a text run
+resolves `styleId` again when it is set (`TextValueRun::style_id_changed`,
+proven by the set-equivalence oracle). That list is
 `IDS_READ_AGAIN`; every other id in `TABLE_ID_PROPERTIES` is resolved only at
 attach (`resolved_only_at_attach`). Three refusals follow from it, so that no
 object keeps a handle the batch made stale:
@@ -2848,7 +2851,8 @@ rebuilds. The tree revision does not move for a batch of sets.
 What is not done by command: copying an edited instance, moving anything
 but a layout box, moving a box under a group or a solo or one that holds a
 host, assets named by name, scroll physics, nested artboards and component
-lists, animations, state machines and listeners, drops and moves while a
+lists, animators, blends and state machines and listeners (linear motions are
+made and played by command, below), drops and moves while a
 state machine instance is bound, and the pressable and hit lists of state
 machines. Left for later: the receipt reaches the C interface
 in stage 1d; in stage 2 a bound state machine instance rebuilds its hit lists
@@ -2903,6 +2907,114 @@ with no frame between batches, 32 differed, all in layout frames and all
 with a drop. `a_box_dropped_from_a_group_leaves_its_row` is the case as
 found: a box created after the group, a frame, then the group's box
 dropped.
+
+### Motion by command
+
+Our layer (UNIV-7604 stage 3b, `artboard_motions.rs`, a child of
+`artboard_commands.rs`). A batch makes a motion's definition and plays it on
+the instance's own objects.
+
+The definition. A `Create` with no parent (`parent: None`, no `after`) makes a
+part of a definition: a `LinearAnimation`, a `KeyedObject`, a `KeyedProperty`,
+a key frame of any kind, or a key frame interpolator (cubic, value cubic,
+elastic, spring; the scripted interpolator is refused, it runs a script asset).
+Each keyed object, keyed property and key frame belongs to the latest part of
+the level above made before it in the batch, as import's stack gives it; one
+with none is refused (`NoOwner`). A tree object with no parent is refused
+(`ParentMissing`), and a part with a parent or an `after` is refused
+(`DefinitionHasParent`). `Set`s on a part made in the batch are written by its
+decoder, with the same value rules as any object (`value_problem`, one owner
+for both); an animation's `loopValue` takes 0 to 2 only. A key frame's
+`interpolatorId` must name a key frame interpolator (`WrongKind`), and a keyed
+property needs a key frame (`NoKeyFrames`). When the batch applies, the parts
+go through import's own steps, now shared functions: an animation's
+keyed-callback flag is reset and then set by each callback property
+(`reset_keyed_callbacks`, `note_keyed_property`), a key frame's seconds come
+from its frame and the animation's fps (`add_key_frame_to`); then each keyed
+property's attach and each animation's `on_added_clean`, as the artboard runs
+them for a file's animations. A keyed object's own attach never runs on a
+definition: it would read its object id as a table index, and prune and mark.
+
+A definition is fixed once made and shared by every motion that plays it: a
+`Set` on a part from an earlier batch is refused (`DefinitionIsFixed`), and so
+is a `Set` on an interpolator from an earlier batch. Definition parts live in
+the arena, outside the object table and the tree; the parts by id are kept on
+the instance's command record. Definitions are never dropped yet.
+
+Interpolators take a table slot, as at import, because a key frame names its
+interpolator by table index and its attach resolves it there. An interpolator
+has no place in the tree: it goes into the order list last, and a `Create`
+under it is refused (`ParentNotInTree`). A key frame may name an interpolator
+the file loaded or one the batch makes.
+
+Targets by slot. A keyed object's `objectId` is not a table index here: it is
+a slot, a number into the target list each `Play` gives (`KeyedObject.objectId`
+is in `NOT_TABLE_IDS`, so it takes a plain number). An id key frame's `value`
+names a table object (`MORE_TABLE_IDS`). A motion applies through its own
+target context (`MotionTargets`, threaded into `LinearAnimationInstance`):
+keyed objects and keyed callbacks resolve their slot there; every other id (a
+key frame's interpolator) still reads the table. A slot whose object was
+dropped reads as empty, and what keys it is not applied; nothing else changes.
+One definition plays on any objects that have its keyed properties.
+
+`Play { motion, definition, targets }` starts motion `motion`, an id of the
+same space as the batch's other ids, on the instance. The definition is a
+`LinearAnimation` made by command, earlier in the batch or in an earlier one
+(`NotAMotionDefinition` otherwise). Each slot the definition keys must be
+given (`SlotOutOfRange`, `SlotEmpty`) and its target must have every property
+keyed on it (`TargetLacksProperty`); the batch is refused whole, and the
+definition is never pruned to fit. A target created earlier in the batch may
+be named. Starting a motion writes on each target what keying marks
+(`mark_keyed_target`, split from attach's pruning in `keyed_object.rs`): a
+keyed clip marks the box's clip as dynamic, a keyed transform marks it
+authored and keyed, a keyed layout key marks its CSS record. Those marks are
+written before the batch's one rebuild, which a `Play` asks for, so the draw
+list reads them; the definition is not touched. `End { motion }` stops a
+playing motion where it is; ending one that ended already changes nothing,
+and one never played is refused (`NoSuchMotion`). A motion id is given once.
+The receipt lists the definition parts among `created`, in batch order, and
+the motions in `played` and `ended`. The tree revision moves only for creates,
+drops and moves.
+
+The one advance. The instance owns its playing motions. They advance inside
+`Artboard::advance_internal_handle`, before its components, each on its own
+start time of the frame clock (zero at the advance after its batch): every
+route that advances the artboard (a page player's step, a host's advance, a
+settle pass at zero) advances them, once per call. Each motion advances by the
+elapsed time, reporting its keyed callbacks to itself, and applies at full mix.
+A one-shot motion that reaches its end applies that pose, stops, and is
+queued; a page player takes the queue after its advance and after each settle
+of its driver, and reports each as an event with `motion_ended` set
+(docs/page-player.md). A loop or ping-pong motion plays until ended. Nothing
+runs per frame on the command side, and no rebuild happens while motions
+play: a motion writes keyed values through the setters, as a file's animation
+does.
+
+What it costs. A `Play` pays one rebuild (the marks). Each advance pays, per
+playing motion, what a file's linear animation pays to advance and apply, plus
+a slot lookup per keyed object instead of a table lookup. A definition's parts
+cost what the same records cost at import.
+
+Not built here: animators, `Bind`, inputs and triggers (3c), exits (3d), the C
+records (3e), and a reset or blend that skips a gone target (stage 2). For 3c,
+an animator makes a `LinearAnimationInstance` and gives it the same
+`MotionTargets` (`set_targets`); the targets are shared by reference and a slot
+is read at each apply, so binding a slot later is a write to it.
+
+The proof is `artboard_motions_tests.rs`. It replays the animations of the
+same sources as the tree oracle (`translate_in` cuts the artboard's records at
+its first animation, keeps its interpolators in the prelude, and leaves its
+state machines out): each animation, made as a definition by command and
+played on the objects its keyed objects name, against the file loaded with
+that animation alone, frame for frame, comparing the snapshot (tree, draw
+list, dependency order, dependents, layout frames, recorded frame), every
+keyed value, every target's world transform and opacity, and the keyed
+callbacks. Sequences: fixed 1/60 s frames, an irregular run with zero steps,
+steps across the ends under one shot, loop and ping-pong, a late play after
+idle frames, and the interpolators made by the batch. Beside it: a dropped
+target with no machine bound, a moved target, the marks, every refusal
+restoring exactly, the rebuild counter flat while motions play, every
+definition kind's `Set`s read back or refused, and the player's report.
 
 ### Known: measured size arrives one advance late
 

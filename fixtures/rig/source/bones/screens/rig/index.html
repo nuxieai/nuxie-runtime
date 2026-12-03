@@ -1,0 +1,23 @@
+<!doctype html>
+<html>
+<head><link rel="stylesheet" href="style.css">
+<template data-motion>
+  <nux-bone name="spine" target="#owl" from="100 210" to="100 120" holds="#body">
+    <nux-bone name="neck" to="100 90" holds="#head"/>
+    <nux-bone name="shoulder" from="140 140" to="172 146" holds="#upper-wing">
+      <nux-bone name="elbow" to="198 116" holds="#lower-wing"/>
+    </nux-bone>
+  </nux-bone>
+</template>
+</head>
+<body>
+<main>
+<svg id="owl" viewBox="0 0 210 240" width="210" height="240">
+  <g id="body"><ellipse cx="100" cy="160" rx="55" ry="65" fill="#8a6a4f"/><ellipse cx="100" cy="175" rx="35" ry="42" fill="#d9c3a0"/></g>
+  <path id="upper-wing" d="M140 130 Q172 132 176 150 Q160 158 140 150 Z" fill="#6f523c"/>
+  <path id="lower-wing" d="M170 140 Q196 128 200 112 Q186 150 172 156 Z" fill="#5c4331"/>
+  <g id="head"><circle cx="100" cy="78" r="44" fill="#8a6a4f"/><circle cx="84" cy="74" r="12" fill="#ffffff"/><circle cx="116" cy="74" r="12" fill="#ffffff"/><path d="M94 92 L106 92 L100 102 Z" fill="#e0a43a"/></g>
+</svg>
+</main>
+</body>
+</html>

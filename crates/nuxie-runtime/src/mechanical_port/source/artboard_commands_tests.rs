@@ -1724,30 +1724,72 @@ use crate::mechanical_port::source::semantic::{
     semantic_node::{SemanticNode, SemanticNodeRef},
 };
 
-/// Give an instance a focus tree, and, when `semantic`, a semantic tree
-/// built under a node from outside it, which is answered.
-fn with_trees(live: &Live, semantic: bool) -> Option<SemanticNodeRef> {
+/// Which semantic tree `with_trees` gives an instance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SemanticTree {
+    Off,
+    /// Built under a node from outside it, as a nested artboard's is.
+    Outside,
+    /// Built at the top with no node outside it, as a root artboard's is.
+    Root,
+}
+
+impl SemanticTree {
+    /// `Off` for a source with no semantic record, else `Outside`, or
+    /// `Root` when `at_root`.
+    fn for_source(translation: &Translation, at_root: bool) -> Self {
+        let semantic = translation
+            .table
+            .iter()
+            .any(|record| record.is_a("SemanticData"));
+        match (semantic, at_root) {
+            (false, _) => Self::Off,
+            (true, false) => Self::Outside,
+            (true, true) => Self::Root,
+        }
+    }
+}
+
+/// The trees `with_trees` gave an instance.
+struct Trees {
+    semantic: Option<RuntimeSemanticManagerHandle>,
+    /// The node from outside the semantic tree, when there is one.
+    top: Option<SemanticNodeRef>,
+}
+
+/// Give an instance a focus tree and the semantic tree `semantic` names.
+fn with_trees(live: &Live, semantic: SemanticTree) -> Trees {
     let manager = live
         .root
         .with_downcast_mut::<Artboard, _>(Artboard::ensure_focus_manager)
         .expect("live artboard");
     Artboard::build_focus_tree_handle(&live.root, Some(manager), None);
-    if !semantic {
-        return None;
+    if semantic == SemanticTree::Off {
+        return Trees {
+            semantic: None,
+            top: None,
+        };
     }
     let manager = RuntimeSemanticManagerHandle::new(SemanticManager::new());
-    let outside = SemanticNode::new(0);
-    manager.add_child(None, outside.clone());
+    let top = (semantic == SemanticTree::Outside).then(|| {
+        let outside = SemanticNode::new(0);
+        manager.add_child(None, outside.clone());
+        outside
+    });
     live.instance
-        .build_semantic_tree(Some(manager), Some(outside.clone()));
-    Some(outside)
+        .build_semantic_tree(Some(manager.clone()), top.clone());
+    Trees {
+        semantic: Some(manager),
+        top,
+    }
 }
 
 /// What the move oracle compares beyond a snapshot, by tree place: each
 /// object's parent, the object its `parentId` names, its collapse, its
 /// world transform and opacity, each scroll offset, the focus tree, and the
-/// semantic tree under `semantic_top`.
-fn move_extras(live: &Live, semantic_top: Option<&SemanticNodeRef>) -> Vec<String> {
+/// semantic tree of `trees`: each node's parent, and the tree under the node
+/// from outside it.
+fn move_extras(live: &Live, trees: &Trees) -> Vec<String> {
     use crate::mechanical_port::source::constraints::scrolling::scroll_constraint::ScrollConstraint;
     let (_, order) = tree_paths(&live.root);
     let paths: HashMap<CoreHandle, String> = order.iter().cloned().collect();
@@ -1809,6 +1851,7 @@ fn move_extras(live: &Live, semantic_top: Option<&SemanticNodeRef>) -> Vec<Strin
     > = HashMap::new();
     let mut semantic_owner: HashMap<*const std::cell::RefCell<SemanticNode>, String> =
         HashMap::new();
+    let mut semantic_nodes: Vec<(SemanticNodeRef, String)> = Vec::new();
     for object in table.iter().flatten() {
         if let Some(node) = object
             .with_downcast::<FocusData, _>(FocusData::existing_focus_node)
@@ -1831,6 +1874,7 @@ fn move_extras(live: &Live, semantic_top: Option<&SemanticNodeRef>) -> Vec<Strin
             .flatten()
         {
             semantic_owner.insert(Rc::as_ptr(&node), place(object));
+            semantic_nodes.push((node, place(object)));
         }
     }
     let manager = live
@@ -1870,9 +1914,37 @@ fn move_extras(live: &Live, semantic_top: Option<&SemanticNodeRef>) -> Vec<Strin
             )
         ));
     }
+    // Each semantic node's parent, by the place of the record that owns
+    // each ("top" for the node from outside the tree): a tree built at the
+    // top has no node above its own to walk from.
+    if trees.semantic.is_some() {
+        let mut parents: Vec<String> = semantic_nodes
+            .iter()
+            .map(|(node, owner)| {
+                let parent = match node.borrow().parent() {
+                    None => "none".to_owned(),
+                    Some(parent)
+                        if trees
+                            .top
+                            .as_ref()
+                            .is_some_and(|top| Rc::ptr_eq(top, &parent)) =>
+                    {
+                        "top".to_owned()
+                    }
+                    Some(parent) => semantic_owner
+                        .get(&Rc::as_ptr(&parent))
+                        .cloned()
+                        .unwrap_or_else(|| "?".to_owned()),
+                };
+                format!("semantic parent of {owner}: {parent}")
+            })
+            .collect();
+        parents.sort();
+        lines.extend(parents);
+    }
     // Semantic nodes are kept in the order they joined, so each node's
     // children are compared as a set.
-    if let Some(top) = semantic_top {
+    if let Some(top) = &trees.top {
         let label = |node: &SemanticNodeRef| {
             semantic_owner
                 .get(&Rc::as_ptr(node))
@@ -1949,10 +2021,10 @@ struct Seen {
 }
 
 impl Seen {
-    fn of(live: &Live, semantic_top: Option<&SemanticNodeRef>, before: &dyn Fn(&Live)) -> Self {
+    fn of(live: &Live, trees: &Trees, before: &dyn Fn(&Live)) -> Self {
         before(live);
         let mut snapshots = live.snapshots();
-        let extras = move_extras(live, semantic_top);
+        let extras = move_extras(live, trees);
         // A collapsed box is not laid out, so its frame is the last one it
         // was given: none in a file that loads it hidden, its old frame in an
         // instance that hid it later (by a move or by a set). Whether it is
@@ -2087,7 +2159,9 @@ fn settle(live: &Live) {
 /// in the one and once built in the other, and clearing focus afterwards
 /// must leave no node with focus in either. Every focus and semantic node
 /// a record had before the batches is the same node after them, with the
-/// same semantic id.
+/// same semantic id. The semantic tree is built under a node from outside
+/// it, or at the top when `at_root`.
+#[allow(clippy::too_many_arguments)]
 fn compare_batches(
     translation: &Translation,
     start: &dyn Fn() -> Result<Live, Unwritable>,
@@ -2096,13 +2170,11 @@ fn compare_batches(
     without: &[bool],
     before: &dyn Fn(&Live),
     hold: Option<usize>,
+    at_root: bool,
 ) -> Result<MoveOutcome, Unwritable> {
-    let semantic = translation
-        .table
-        .iter()
-        .any(|record| record.is_a("SemanticData"));
+    let semantic = SemanticTree::for_source(translation, at_root);
     let live = start()?;
-    let live_top = with_trees(&live, semantic);
+    let live_trees = with_trees(&live, semantic);
     live.frame(0.0);
     if let Some(hold) = hold
         && !take_focus(&live, translation, hold)
@@ -2130,7 +2202,7 @@ fn compare_batches(
         )));
     }
     let expected = build_arranged(translation, reference, without)?;
-    let expected_top = with_trees(&expected, semantic);
+    let expected_trees = with_trees(&expected, semantic);
     expected.frame(0.0);
     if let Some(hold) = hold
         && !take_focus(&expected, translation, hold)
@@ -2154,11 +2226,8 @@ fn compare_batches(
         }
     };
     let scrolls_carried = carry_scroll_offsets(&live, &expected);
-    let seen = |live: &Live, top: Option<&SemanticNodeRef>| Seen::of(live, top, before);
-    let (expected_seen, live_seen) = (
-        seen(&expected, expected_top.as_ref()),
-        seen(&live, live_top.as_ref()),
-    );
+    let seen = |live: &Live, trees: &Trees| Seen::of(live, trees, before);
+    let (expected_seen, live_seen) = (seen(&expected, &expected_trees), seen(&live, &live_trees));
     let notes = |live_seen: &Seen, expected_seen: &Seen| Notes {
         scrolls_carried,
         listed_as_a_file: live_seen.listed_as_a_file(expected_seen),
@@ -2171,10 +2240,7 @@ fn compare_batches(
     };
     settle(&expected);
     settle(&live);
-    let (expected_seen, live_seen) = (
-        seen(&expected, expected_top.as_ref()),
-        seen(&live, live_top.as_ref()),
-    );
+    let (expected_seen, live_seen) = (seen(&expected, &expected_trees), seen(&live, &live_trees));
     Ok(cleared(match live_seen.difference(&expected_seen) {
         None => MoveOutcome::EqualAfterSettling(notes(&live_seen, &expected_seen)),
         Some(settled) => MoveOutcome::Different(format!("{at_once}; once settled: {settled}")),
@@ -2310,6 +2376,14 @@ struct MoveTally {
     /// them whose created box holds a focus record (a scope).
     created_into: usize,
     created_into_scope: usize,
+    /// Of those, the ones whose created box holds a semantic record, with
+    /// the moved box's own semantic record at the top of the semantic tree
+    /// or under another.
+    created_into_semantic: usize,
+    created_into_semantic_top: usize,
+    created_into_semantic_nested: usize,
+    /// Batches run again with the semantic tree built at the top.
+    at_root: usize,
     /// Batches run with a focus node inside the moved boxes holding focus,
     /// and those whose node did not take focus.
     focus_held: usize,
@@ -2378,14 +2452,19 @@ impl MoveTally {
         );
         eprintln!(
             "[move] {title}: two boxes reversed {}, three reversed {}, created and moved into {} \
-             ({} with a focus scope on the created box), with focus held inside {}, focus not \
-             taken {}",
+             ({} with a focus scope on the created box, {} with a semantic record on it: the \
+             moved box's semantic record at the top {}, under another {}), with focus held \
+             inside {}, focus not taken {}, run again with the semantic tree at the top {}",
             self.reversed_pairs,
             self.reversed_chains,
             self.created_into,
             self.created_into_scope,
+            self.created_into_semantic,
+            self.created_into_semantic_top,
+            self.created_into_semantic_nested,
             self.focus_held,
             self.not_focusable,
+            self.at_root,
         );
         for (problem, count) in &self.refused {
             eprintln!("[move]   refused ({count}): {problem}");
@@ -2443,6 +2522,7 @@ fn move_fan_out(
                         without,
                         before,
                         None,
+                        false,
                     )
                 }));
                 tally.count(&label(what), outcome);
@@ -2576,6 +2656,7 @@ fn move_fan_out(
                     &translation.within(dropped),
                     before,
                     None,
+                    false,
                 )
             }));
             tally.mixed += 1;
@@ -2632,9 +2713,11 @@ fn refused_with_a_move(
 /// beside the outer one and the outer one goes under it; for each nested
 /// three, the innermost goes up and the other two go under it in reverse;
 /// and per element, a batch that creates another element and moves this
-/// one into it, choosing one that holds a focus record when there is one.
-/// Each runs with no focus held, and again with focus held by the first
-/// focus node inside the moved boxes when there is one.
+/// one into it, choosing one that holds a focus record when there is one,
+/// and also one that holds a semantic record. Each runs with no focus held,
+/// and again with focus held by the first focus node inside the moved boxes
+/// when there is one; a source with semantic records runs each again with
+/// the semantic tree built at the top.
 fn multi_move_fan_out(
     name: &str,
     translation: &Translation,
@@ -2663,26 +2746,40 @@ fn multi_move_fan_out(
         });
         std::iter::once(None).chain(first.map(Some)).collect()
     };
+    let roots: &[bool] = if SemanticTree::for_source(translation, false) == SemanticTree::Off {
+        &[false]
+    } else {
+        &[false, true]
+    };
     let run = |what: String,
                start: &dyn Fn() -> Result<Live, Unwritable>,
                batch: Vec<Command>,
                reference: Arrangement,
                inside: &[usize],
                tally: &mut MoveTally| {
-        for hold in holds(inside) {
-            let outcome = catch_unwind(AssertUnwindSafe(|| {
-                compare_batches(
-                    translation,
-                    start,
-                    std::slice::from_ref(&batch),
-                    &reference,
-                    &none,
-                    &|_| {},
-                    hold,
-                )
-            }));
-            tally.focus_held += usize::from(hold.is_some());
-            tally.count(&format!("{name} {what}, holding {hold:?}"), outcome);
+        for &at_root in roots {
+            for hold in holds(inside) {
+                let outcome = catch_unwind(AssertUnwindSafe(|| {
+                    compare_batches(
+                        translation,
+                        start,
+                        std::slice::from_ref(&batch),
+                        &reference,
+                        &none,
+                        &|_| {},
+                        hold,
+                        at_root,
+                    )
+                }));
+                tally.focus_held += usize::from(hold.is_some());
+                tally.at_root += usize::from(at_root);
+                let tree = if at_root {
+                    ", semantic tree at the top"
+                } else {
+                    ""
+                };
+                tally.count(&format!("{name} {what}, holding {hold:?}{tree}"), outcome);
+            }
         }
     };
     let nested = |outer: usize, inner: usize| {
@@ -2752,47 +2849,82 @@ fn multi_move_fan_out(
             .into_iter()
             .any(|child| is_scope(child))
     };
+    let holds_semantic = |element: usize| {
+        translation
+            .children(element)
+            .into_iter()
+            .any(|child| translation.table[child].is_a("SemanticData"))
+    };
+    let semantic_above = |element: usize| {
+        let mut at = translation.parents[element];
+        while at != 0 {
+            if holds_semantic(at) {
+                return true;
+            }
+            at = translation.parents[at];
+        }
+        false
+    };
     for &element in &elements {
         if !movable(element) {
             continue;
         }
-        let apart = |other: usize| {
-            other != element
-                && !translation.within(other)[element]
-                && !translation.within(element)[other]
-        };
-        let target = elements
+        let apart: Vec<usize> = elements
             .iter()
             .copied()
-            .filter(|other| apart(*other))
-            .find(|other| holds_scope(*other))
-            .or_else(|| elements.iter().copied().find(|other| apart(*other)));
-        let Some(target) = target else {
-            continue;
-        };
-        let target_within = translation.within(target);
-        let made: Vec<bool> = translation
-            .all()
-            .iter()
-            .zip(&target_within)
-            .map(|(all, within)| *all && !within)
+            .filter(|other| {
+                *other != element
+                    && !translation.within(*other)[element]
+                    && !translation.within(element)[*other]
+            })
             .collect();
-        let Ok(mut batch) = translation.commands(&target_within, &made) else {
-            tally.unwritable += 1;
-            continue;
-        };
-        let last = translation.children(target).last().copied();
-        batch.push(move_command(translation, element, target, last));
-        tally.created_into += 1;
-        tally.created_into_scope += usize::from(holds_scope(target));
-        run(
-            format!("{element} moved into {target}, created with it"),
-            &|| build_without(translation, target),
-            batch,
-            translation.moved(element, target, last),
-            &[element],
-            tally,
-        );
+        let mut targets: Vec<usize> = apart
+            .iter()
+            .copied()
+            .find(|other| holds_scope(*other))
+            .or_else(|| apart.first().copied())
+            .into_iter()
+            .collect();
+        if let Some(semantic) = apart.iter().copied().find(|other| holds_semantic(*other))
+            && !targets.contains(&semantic)
+        {
+            targets.push(semantic);
+        }
+        for target in targets {
+            let target_within = translation.within(target);
+            let made: Vec<bool> = translation
+                .all()
+                .iter()
+                .zip(&target_within)
+                .map(|(all, within)| *all && !within)
+                .collect();
+            let Ok(mut batch) = translation.commands(&target_within, &made) else {
+                tally.unwritable += 1;
+                continue;
+            };
+            let last = translation.children(target).last().copied();
+            batch.push(move_command(translation, element, target, last));
+            tally.created_into += 1;
+            tally.created_into_scope += usize::from(holds_scope(target));
+            if holds_semantic(target) {
+                tally.created_into_semantic += 1;
+                if holds_semantic(element) {
+                    if semantic_above(element) {
+                        tally.created_into_semantic_nested += 1;
+                    } else {
+                        tally.created_into_semantic_top += 1;
+                    }
+                }
+            }
+            run(
+                format!("{element} moved into {target}, created with it"),
+                &|| build_without(translation, target),
+                batch,
+                translation.moved(element, target, last),
+                &[element],
+                tally,
+            );
+        }
     }
 }
 
@@ -2835,7 +2967,12 @@ fn moves_in_one_batch_equal_a_build_in_the_final_tree() {
     }
     scenes.report("several moves in a batch, nest scenes");
     assert!(
-        tally.reversed_pairs > 0 && scenes.focus_held > 0 && scenes.created_into_scope > 0,
+        tally.reversed_pairs > 0
+            && scenes.focus_held > 0
+            && scenes.created_into_scope > 0
+            && scenes.created_into_semantic_top > 0
+            && scenes.created_into_semantic_nested > 0
+            && scenes.at_root > 0,
         "every kind of case is reached"
     );
     let different: Vec<&String> = tally.different.iter().chain(&scenes.different).collect();
@@ -8286,6 +8423,47 @@ fn semantic_node_of(live: &Live, id: u32) -> SemanticNodeRef {
         .expect("a semantic node")
 }
 
+/// A root artboard's semantic tree (no node outside it): a box with a
+/// semantic record, at the top of the tree or under another semantic box,
+/// moved into a box created with a semantic record in the same batch, goes
+/// under the created box's node.
+#[test]
+fn a_semantic_box_moved_into_a_semantic_box_created_with_it_joins_its_node() {
+    for nested in [false, true] {
+        let live = Live::load(&fixtures::flex_row()).expect("flex row");
+        let mut setup = Vec::new();
+        let (parent, after) = if nested {
+            setup.extend(focusable_box(
+                400,
+                ObjectRef::Loaded(3),
+                Some(ObjectRef::Loaded(16)),
+                true,
+            ));
+            (ObjectRef::Id(400), Some(last_of_focusable(400, true)))
+        } else {
+            (ObjectRef::Loaded(3), Some(ObjectRef::Loaded(16)))
+        };
+        setup.extend(focusable_box(100, parent, after, true));
+        live.apply(&setup).expect("setup");
+        let manager = RuntimeSemanticManagerHandle::new(SemanticManager::new());
+        live.instance.build_semantic_tree(Some(manager), None);
+        live.frame(0.0);
+        let mut batch = focusable_box(300, ObjectRef::Loaded(3), Some(ObjectRef::Loaded(16)), true);
+        batch.push(move_to(
+            ObjectRef::Id(100),
+            ObjectRef::Id(300),
+            Some(last_of_focusable(300, true)),
+        ));
+        live.apply(&batch).expect("created and moved into");
+        live.frame(0.0);
+        let parent = semantic_node_of(&live, 106).borrow().parent();
+        assert!(
+            parent.is_some_and(|parent| Rc::ptr_eq(&parent, &semantic_node_of(&live, 306))),
+            "nested {nested}: under the created box's node"
+        );
+    }
+}
+
 /// Every focus node of `records` reaches a root node of the instance's
 /// focus manager within a few steps (no cycle, nothing left detached);
 /// exactly the focused node and those above it say they have focus; and
@@ -8358,7 +8536,15 @@ fn check_trees_after(
     let live = Live::load(&fixtures::flex_row()).expect("flex row");
     live.apply(&setup)
         .map_err(|error| format!("setup: {error}"))?;
-    let outside = with_trees(&live, semantic);
+    let outside = with_trees(
+        &live,
+        if semantic {
+            SemanticTree::Outside
+        } else {
+            SemanticTree::Off
+        },
+    )
+    .top;
     live.frame(0.0);
     let manager = live
         .root

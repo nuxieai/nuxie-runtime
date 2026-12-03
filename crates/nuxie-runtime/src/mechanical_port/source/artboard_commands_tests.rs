@@ -4022,6 +4022,24 @@ mod fixtures {
         b
     }
 
+    /// A CSS artboard 300 by 300 holding a flex row "row" (id 3) with a 40
+    /// by 40 box "a" red holding a box "b" blue, b's semantic record, and
+    /// then a's focus and semantic records, written after the box a holds.
+    pub(super) fn records_written_after_a_held_box() -> Vec<u8> {
+        use V::*;
+        let mut b = header(300.0, 300.0);
+        let mut next = 3;
+        let mut row = sized(300.0, 300.0);
+        row.push(("display", U(1)));
+        let row = css_box(&mut b, &mut next, 0, "row", &row, None);
+        let a = css_box(&mut b, &mut next, row, "a", &sized(40.0, 40.0), Some(RED));
+        let held = css_box(&mut b, &mut next, a, "b", &sized(40.0, 40.0), Some(BLUE));
+        obj(&mut b, "SemanticData", &[("parentId", U(held))]);
+        obj(&mut b, "FocusData", &[("parentId", U(a))]);
+        obj(&mut b, "SemanticData", &[("parentId", U(a))]);
+        b
+    }
+
     /// A CSS artboard 300 by 100 holding a flex row "row" (id 3) of three
     /// 40 by 40 boxes: "a" (id 6), "c" blue (id 9) and "d" green (id 14),
     /// with "a"'s red fill (id 19) written last, after "d", as the CSS
@@ -8816,6 +8834,63 @@ fn a_box_moved_to_the_front_of_a_box_created_with_it_registers_under_its_nodes()
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A file that writes a box's records after a box it holds: loading
+/// registers the held box's record first, under the outer record's node
+/// before that node has an id. The manager indexes nothing under 0, focus
+/// by 0 reaches nothing, and the outer node is indexed at its own id.
+#[test]
+fn a_file_writing_a_boxs_records_after_a_held_box_indexes_nothing_under_0() {
+    let live =
+        Live::load(&fixtures::records_written_after_a_held_box()).expect("records written last");
+    let trees = with_trees(&live, SemanticTree::Root);
+    live.frame(0.0);
+    let manager = trees.semantic.expect("a semantic tree");
+    let records: Vec<CoreHandle> = live
+        .table()
+        .into_iter()
+        .flatten()
+        .filter(|object| object.is_type_of(kind("SemanticData")))
+        .collect();
+    let node = |record: &CoreHandle| {
+        record
+            .with(|object| {
+                object
+                    .as_semantic_data()
+                    .and_then(|data| data.existing_semantic_node())
+            })
+            .flatten()
+            .expect("a semantic node")
+    };
+    let (held, outer) = (node(&records[0]), node(&records[1]));
+    let parent = held.borrow().parent();
+    assert!(
+        parent.is_some_and(|parent| Rc::ptr_eq(&parent, &outer)),
+        "the held box's node under the outer one"
+    );
+    manager.with_semantic_manager_mut(|manager| {
+        manager.snapshot();
+    });
+    let mut wrong = Vec::new();
+    if manager
+        .with_semantic_manager(|manager| manager.node_by_id(0))
+        .is_some()
+    {
+        wrong.push("a node indexed under 0");
+    }
+    if manager.request_focus(0) {
+        wrong.push("focus by 0 reaches a node");
+    }
+    let id = outer.borrow().id();
+    if id == 0
+        || !manager
+            .with_semantic_manager(|manager| manager.node_by_id(id))
+            .is_some_and(|indexed| Rc::ptr_eq(&indexed, &outer))
+    {
+        wrong.push("the outer node not indexed at its id");
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
 }
 
 /// A CSS artboard reads semantic siblings in written order. After a host

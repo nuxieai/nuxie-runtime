@@ -322,9 +322,20 @@ impl SemanticManager {
         let id = child.borrow().id;
         self.nodes_by_id.entry(id).or_insert_with(|| child.clone());
         if let Some(parent) = parent {
-            self.nodes_by_id
-                .entry(parent.borrow().id)
-                .or_insert_with(|| parent.clone());
+            // Our layer (UNIV-7604): a parent with no id has not joined yet,
+            // and its own `add_child` gives it one and indexes it. Indexed
+            // here it would sit under 0, where a request for 0 reaches it and
+            // no removal takes it out. Upstream indexes it under its id, 0
+            // included (src/semantic/semantic_manager.cpp, addChild), and
+            // registers records in table order, so a file that writes a box's
+            // record after a box it holds reaches it on load. A parent from
+            // another artboard's tree has its id already.
+            let parent_id = parent.borrow().id;
+            if parent_id != 0 {
+                self.nodes_by_id
+                    .entry(parent_id)
+                    .or_insert_with(|| parent.clone());
+            }
             child.borrow_mut().parent = Rc::downgrade(&parent);
             parent.borrow_mut().children.push(child);
         } else {

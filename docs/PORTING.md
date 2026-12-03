@@ -2500,8 +2500,13 @@ with its artboard instance when it is made. When a batch rebuilt
 (`needs_tree_part_derived`), each live one derives its tree part again,
 keeping groups by source: a focus, keyboard, semantic or gamepad group by
 its listener and the data it is on, what a component provides by the
-component, a nested artboard's or list's hit by its host and a text input's
-group by the text input. The hits are made again. The scroll latch, the CSS
+component while it targets what it did (a scroll whose content box moved to
+another parent drags a new viewport, so its groups are made again), a nested
+artboard's or list's hit by its host and a text input's group by the text
+input. The hits are made again. A text link's hit marks its text dirty
+through the component graph, not a borrow of the text: a clean text's dirt
+comes back to it through its styles, which panicked for an instance bound
+after a frame. The scroll latch, the CSS
 drag owners, the pointer claims and the pointers turned off are fitted to the
 part derived again, and focus and semantic events queued for a group that
 went are dropped. A group whose targets a batch dropped cancels the pointers
@@ -3344,16 +3349,21 @@ finds no writer (HANDLE_MISMATCH).
 
 Stage 2's proof is `artboard_commands_machine_tests.rs`: a machine bound
 before a batch equals one bound right after it on the same tree, for a
-`Create`, a `Drop`, a `Move` and a `Set` of the first four elements of each
-qualifying source and of each CSS scene that holds a state machine. They
+`Create`, a `Drop`, a `Move` and a `Set` of the first two elements of each
+qualifying source (bound to a machine with no listeners) and of each CSS
+scene that holds a state machine (bound to it), two tests, taking the first
+scene of each CSS test (a test imports one scene per case it checks; every
+scene would not fit the unit test target's time). They
 compare by the hits as tree places in order, by what a grid of points hits,
 listens to, is covered by and scrolls, and by what a script of presses,
 drags and scrolls reports, takes and scrolls, with the focus after it. A
 press whose target is dropped reports nothing; one whose target moves lands
 in its new place; a press and a scroll drag go on across an unrelated batch;
 a keyed target dropped mid-transition and under a blend state applies
-nothing; and a seeded sweep of creates, drops and moves with taps between
-keeps the bound machine equal to a fresh one.
+nothing; a seeded sweep of creates, drops and moves with taps between
+keeps the bound machine equal to a fresh one; and the two things the scene
+oracle found stay fixed (a text link under a machine bound after a frame, a
+scroll's new viewport after a move).
 
 ### Exits
 

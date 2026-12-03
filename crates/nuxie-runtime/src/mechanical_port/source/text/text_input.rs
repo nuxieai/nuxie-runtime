@@ -349,20 +349,10 @@ impl TextInput {
     pub fn local_bounds(&self) -> Aabb {
         self.raw_text_input.bounds()
     }
-    pub fn on_added_clean(&mut self, context: &mut dyn CoreContext) -> StatusCode {
-        self.base.on_added_clean(context);
-        self.source_text = self.base.text().to_owned();
-        self.written_text = self.source_text.clone();
-        self.text_style = self
-            .base
-            .children()
-            .iter()
-            .find(|child| {
-                child
-                    .is_type_of(crate::mechanical_port::source::generated::text::text_style_base::TextStyleBase::TYPE_KEY)
-            })
-            .cloned();
-        self.configure_edit_state();
+    /// The scroll constraint the field scrolls into view by: the one on its
+    /// grandparent. Attach reads it, and so does a move of the field's
+    /// parent (UNIV-7604), which changes that grandparent.
+    pub(crate) fn find_scroll_constraint(&mut self) {
         self.scroll_constraint = self
             .base
             .parent_handle()
@@ -387,6 +377,23 @@ impl TextInput {
                     })
                 })?
             });
+    }
+
+    pub fn on_added_clean(&mut self, context: &mut dyn CoreContext) -> StatusCode {
+        self.base.on_added_clean(context);
+        self.source_text = self.base.text().to_owned();
+        self.written_text = self.source_text.clone();
+        self.text_style = self
+            .base
+            .children()
+            .iter()
+            .find(|child| {
+                child
+                    .is_type_of(crate::mechanical_port::source::generated::text::text_style_base::TextStyleBase::TYPE_KEY)
+            })
+            .cloned();
+        self.configure_edit_state();
+        self.find_scroll_constraint();
         self.update_multiline(false);
         self.update_alignment();
         if self.text_style.is_none() {

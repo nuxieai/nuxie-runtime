@@ -1585,7 +1585,7 @@ impl Artboard {
         });
         let mut resync: Vec<CoreHandle> = Vec::new();
         for (element, parent, after) in Self::created_tops(plan) {
-            Self::place_created_element(&parent, &element, after.as_ref());
+            Self::place_element(&parent, &element, after.as_ref());
             let block: Vec<CoreHandle> = handles
                 .iter()
                 .map(|(_, _, handle)| handle.clone())
@@ -1777,14 +1777,10 @@ impl Artboard {
         Ok(())
     }
 
-    /// Lifecycle appended `element` to its parent's children; move it to
-    /// where `after` asks. With no `after` it goes first, after the
-    /// parent's own style, which a box holds as its first child.
-    fn place_created_element(
-        parent: &CoreHandle,
-        element: &CoreHandle,
-        after: Option<&CoreHandle>,
-    ) {
+    /// `element` was appended to its parent's children (by attach, or by a
+    /// move); move it to where `after` asks. With no `after` it goes first,
+    /// after the parent's own style, which a box holds as its first child.
+    fn place_element(parent: &CoreHandle, element: &CoreHandle, after: Option<&CoreHandle>) {
         let children = children_of(parent);
         let index = match after {
             Some(after) => children
@@ -1841,6 +1837,93 @@ impl Artboard {
             let order = artboard.object_order.as_mut().expect("seeded");
             order.splice(at..at, block.iter().cloned());
         });
+    }
+
+    /// Our layer (UNIV-7604): what hangs on `element`'s parent, done again
+    /// for `parent` (at table slot `parent_slot`), by the pieces attach runs,
+    /// so attach and a move share them. It runs no `on_added_dirty` or
+    /// `on_added_clean` on the subtree, whose own state stays; and it runs
+    /// again as often as the parent changes.
+    ///
+    /// In order: a scroll constraint on `element` restyles the viewport it
+    /// leaves; `element` leaves the old parent's children; `parentId` and
+    /// the cached parent name the new one, which takes `element` among its
+    /// children where `after` asks; the transform parent is read again; the
+    /// old parent's layout children are synced, then the new parent's (the
+    /// old first, so a node leaves one tree before it joins another);
+    /// `element` restyles, which takes its layout context and inherited
+    /// animation from the new parent on the next update; a scroll
+    /// constraint on `element` restyles its new viewport; and a text input
+    /// under `element` finds the scroll constraint above it again.
+    ///
+    /// Dependency edges, collapse, scroll registration, draw order and the
+    /// other derived lists are the rebuild's.
+    // Move (the next commit) calls it; until then only its test does.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn parent_changed(
+        root: &CoreHandle,
+        element: &CoreHandle,
+        parent: &CoreHandle,
+        parent_slot: usize,
+        after: Option<&CoreHandle>,
+    ) {
+        let below = children_of(element);
+        let restyle_viewports = || {
+            for child in &below {
+                child.with_downcast::<
+                    crate::mechanical_port::source::constraints::scrolling::scroll_constraint::ScrollConstraint,
+                    _,
+                >(|scroll| scroll.mark_viewport_layout_style_dirty());
+            }
+        };
+        restyle_viewports();
+        let old = component_parent(element);
+        if let Some(old) = &old {
+            old.with_mut(|object| {
+                if let Some(container) = object.as_container_component_mut() {
+                    container.remove_child(element);
+                }
+            });
+        }
+        let arena = root
+            .with_downcast::<Artboard, _>(|artboard| artboard.core_arena.clone())
+            .expect("a live artboard");
+        let mut context = RuntimeArtboardObjectContext {
+            arena,
+            root: root.clone(),
+            instance: None,
+        };
+        element.with_mut(|object| {
+            let written = write_field(
+                object,
+                ComponentBase::PARENT_ID_PROPERTY_KEY,
+                &CommandValue::Unsigned(parent_slot as u32),
+                0,
+            );
+            debug_assert!(written, "every component reads parentId");
+            if let Some(component) = object.as_component_mut() {
+                component.resolve_parent(&mut context);
+            }
+        });
+        Component::add_child_to_parent(parent, element.clone());
+        Self::place_element(parent, element, after);
+        element.with_mut(|object| {
+            if let Some(transform) = object.as_transform_component_mut() {
+                transform.cache_parent();
+            }
+        });
+        if let Some(old) = &old {
+            Self::resync_layout_parent(old);
+        }
+        Self::resync_layout_parent(parent);
+        LayoutComponent::mark_layout_style_dirty_occurrence(element);
+        LayoutComponent::mark_layout_node_dirty_occurrence(element, false);
+        restyle_viewports();
+        for child in &below {
+            child.with_downcast_mut::<crate::mechanical_port::source::text::text_input::TextInput, _>(
+                |input| input.find_scroll_constraint(),
+            );
+        }
     }
 
     /// A box whose children changed solves its children again on the next

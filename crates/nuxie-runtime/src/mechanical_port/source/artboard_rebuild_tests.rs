@@ -243,9 +243,10 @@ impl Lists {
 }
 
 /// Every `.riv` the tests can reach: the committed fixtures, and the
-/// upstream corpus when `RIVE_RUNTIME_DIR` names it. A file whose bytes
-/// equal an earlier one's (a build host may stage the upstream corpus under
-/// the fixtures too) is listed once.
+/// upstream checkout's test files when `RIVE_RUNTIME_DIR` names it. A file
+/// whose bytes equal an earlier one's is listed once, so a file reached
+/// through both roots counts once: a pool worker stages the upstream
+/// checkout under the fixtures, and every host reads the same files.
 pub(super) fn corpus() -> Vec<(PathBuf, Vec<u8>)> {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let mut seen = std::collections::HashSet::new();
@@ -265,8 +266,10 @@ fn corpus_paths() -> Vec<PathBuf> {
         Path::new(option_env!("BAZEL_CARGO_MANIFEST_DIR").unwrap_or(env!("CARGO_MANIFEST_DIR")))
             .join("../../fixtures"),
     ];
+    // All of the checkout's `tests` (the unit test assets and the web
+    // scripting fixtures), as a worker reaches through the fixtures.
     if let Some(upstream) = std::env::var_os("RIVE_RUNTIME_DIR") {
-        roots.push(PathBuf::from(upstream).join("tests/unit_tests/assets"));
+        roots.push(PathBuf::from(upstream).join("tests"));
     }
     let mut files = Vec::new();
     for root in roots {

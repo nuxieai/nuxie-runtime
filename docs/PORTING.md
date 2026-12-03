@@ -2111,10 +2111,11 @@ checked whole; a refused batch changes nothing and names the first refused
 command by its position. A checked batch applies creates, then drops, then
 moves, then the `Set`s on objects that existed before the batch, then one
 `rebuild_derived_lists` if it created, dropped, moved or set anything, then
-marks what the moves need marked through the rebuilt graph and moves their
-focus and semantic nodes, then adds created focus and semantic records to the
-instance's trees. Loading a file calls none of this, and an instance no
-batch touched reads none of what it keeps.
+marks what the moves need marked through the rebuilt graph, then, if it
+created or moved anything, fits the focus and semantic trees to its final
+tree once (`reconcile_focus_and_semantics`, under "Moving a box"). Loading a
+file calls none of this, and an instance no batch touched reads none of what
+it keeps.
 
 Commands name objects two ways: `ObjectRef::Loaded(index)`, an object the
 instance was loaded with, by its index in the file's object table, and
@@ -2304,7 +2305,13 @@ have placed it:
   right after the parent), so it draws, sorts its CSS paint ties and reads in
   that place. The order list is seeded from the table on the first batch. The
   run is what is in the list, not table order: a CSS builder file writes its
-  `LayoutComponentStyle` records at the end of the table.
+  `LayoutComponentStyle` records at the end of the table. The element never
+  goes past an entry listed after the parent that follows it in the tree:
+  when `after` is a style or paint the file wrote at its end, the element goes
+  before the parent's later siblings, not after them, so boxes and shapes
+  stay listed in tree order, as a file lists them, and the element draws
+  inside its parent's place (`seat_block`; found by the several-moves oracle
+  below).
 
 Then the box syncs its layout children and marks its layout topology dirty.
 
@@ -2473,6 +2480,8 @@ registers with it, under its own semantic parent or, with none, where the
 build put the loaded records: the boundary of a hosted artboard, or the node
 the build was given (`semantic_tree_parent`, kept on the instance by every
 build). Reading order for an edited instance comes from the order list.
+Both are done in the batch's one fitting of these trees to its final tree,
+described under "Moving a box".
 
 Moving a box. A `Move` places a layout box other than the artboard, with
 everything under it, under a live layout box, right after its child `after`,
@@ -2531,10 +2540,42 @@ style, the box goes from its old frame to its new one as it would after a
 `Set` that moved it, frame for frame, with no code of its own. A box moved
 to another parent takes its new frame at once, since a transition from a
 frame measured in another parent would cross the screen from the wrong
-place (`snap_bounds_once`). Focus and semantic nodes move with the box,
-under the scope and semantic node above its new place: the same nodes and
-semantic ids, and a focused node keeps focus. A focus node goes among the
-scope's nodes in tree order, as a created one does.
+place (`snap_bounds_once`).
+
+The focus and semantic trees are reconciled once per batch against the final
+tree (`reconcile_focus_and_semantics`), after the rebuild, when every record
+the batch created has its node, never move by move. The records in question
+are those within a moved box or created by the batch: no other record's
+ancestors changed. Each tree goes in three steps that read only the final
+tree, never the order of the batch's commands:
+
+- every node out of place is detached, without blur, keeping its identity and
+  its semantic id. For focus that is the node of every scope record in
+  question, since a moved one may keep its parent and still change its place
+  among that parent's nodes. For semantics, whose children have no order, it
+  is a new node or one whose parent is not the node the final tree puts above
+  it;
+- those nodes go back in tree order, parents before children, each under the
+  node the final tree puts above it (the scope above the record's box; the
+  record's semantic parent, or the boundary or given node) and, for focus,
+  among that node's children in tree order, a nested host's nodes taking the
+  host's place;
+- the focus flags on the focused node's ancestor chain are cleared before the
+  first step and set again, from the final tree, after the last.
+
+No cycle can form, whatever the batch. When a node goes in, every attached
+node hangs under the node the final tree puts above it or under a node still
+detached, so the chain above its target runs up the final tree and never
+reaches the node going in. Reconciling move by move did not hold this:
+reversing two nested scopes in one batch (B up to the root, then A under B)
+put A's node under B's while B's was still under A's, a cycle, so a walk up
+from a focused node never ended; and a focused box moved into a box
+created in the same batch was moved before the new scope had a node, so the
+scope's flag stayed false and clearing focus stopped early. The semantic tree
+had neither problem (each register finds its parent from the tree as it
+stands and creates the parent's node on demand) and now goes through the
+same three steps. The same nodes and semantic ids stay, and a focused node
+keeps focus.
 
 A batch that moves anything moves the tree revision by one (the receipt,
 below), so an instance with a moved box is not copied.
@@ -2564,10 +2605,39 @@ that fails midway is checked by
 `a_refused_or_failed_batch_with_moves_changes_nothing`, and
 `a_moved_element_in_a_scroll_equals_a_build_in_its_new_place` does the same
 on a scrolled scene. Of 5774 moves compared over 477 sources, all are equal;
-8 are equal with the order list in tree order where the build's is not (a
+7 are equal with the order list in tree order where the build's is not (a
 whole build by command seats a box's later siblings ahead of what the box
 holds, since those are not yet linked to it when seated), and 4 carry a
-scroll offset.
+scroll offset. Both move oracles also fail a batch that takes an order list
+that was in tree order out of it, whatever the build does: the build places
+a moved run as the instance does, so it cannot catch a wrong placement alone.
+
+Several moves in a batch. `moves_in_one_batch_equal_a_build_in_the_final_tree`
+compares batches of several moves with a build in the final tree, by the same
+whole snapshot: every pair of nested boxes reversed in one batch (the inner
+one up beside the outer, then the outer under it), chains of three reversed,
+and a box moved into a box created in the same batch, one with a focus scope
+where the source has one. Each runs with no focus and with focus held by the
+first focus scope inside the moved boxes, given the same focus in the build.
+It also compares each focus node's flag and the focused node, checks that
+clearing focus leaves no node with focus on either side, and that every focus
+and semantic node and semantic id the instance had before the batch is the
+one it has after. It runs on every qualifying source (up to 8 pairs and 8
+chains each) and on 64 scenes of three nested boxes and one beside them, in
+every mix of focus and semantic records. Sources: 4164 batches compared, all
+equal (2195 pairs, 1208 chains, 761 moves into a created box), 76 not
+writable. Scenes: 2912 compared, all equal (448 pairs, 256 chains, 256 moves
+into a created box, 248 of them with a focus scope on it), focus held in
+864. It found the seating bound above: a box placed after a paint its new
+parent's file writes at its end was listed, and drawn, after the parent's
+later siblings (`a_box_placed_after_a_paint_written_last_stays_in_tree_order`).
+
+No step of a move other than the focus and semantic trees depends on the
+order of two moves in a batch. The parent-changed step, the seating and the
+layout resync of the old parent, then the new, run move by move on the tree
+as it stands, as the check walks it, and a parent is resynced at each change;
+the snap reads only whether that move changed the parent. The whole-snapshot
+comparison of these batches found no difference from order.
 
 Copies. A copy of an instance (`instance`, `instance_with_factory`) is made
 from its table, in table order, and an instance whose tree a batch changed

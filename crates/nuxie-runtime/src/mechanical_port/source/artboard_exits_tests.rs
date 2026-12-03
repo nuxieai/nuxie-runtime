@@ -1,0 +1,974 @@
+//! Our layer (UNIV-7710, stage 3d): exits. A `Drop` with an exit starts its
+//! box leaving: out of its parent's layout at once, drawn where it stood
+//! while the exit plays, skipped by hits, focus and semantics, and dropped
+//! by the engine when the exit ends. Every case here runs with no state
+//! machine bound; a bound one refuses the drop, as it refuses any.
+use super::*;
+use crate::mechanical_port::source::{
+    hit_info::HitInfo,
+    math::{aabb::IAabb, mat2d::Mat2D},
+    semantic::semantic_manager::{RuntimeSemanticManagerHandle, SemanticManager},
+};
+
+/// A drop of `element` with the exit `definition` played on `targets`.
+fn exit(element: ObjectRef, definition: u32, targets: &[Option<ObjectRef>]) -> Command {
+    Command::Drop {
+        element,
+        exit: Some((ObjectRef::Id(definition), targets.to_vec())),
+    }
+}
+
+/// A drop of `element` with its own fade `definition` as its exit.
+fn fade_out(element: u32, definition: u32) -> Command {
+    exit(
+        ObjectRef::Id(element),
+        definition,
+        &[Some(ObjectRef::Id(element))],
+    )
+}
+
+fn plain_drop(element: ObjectRef) -> Command {
+    Command::Drop {
+        element,
+        exit: None,
+    }
+}
+
+/// Whether any box of `live` is leaving.
+fn any_leaving(live: &Live) -> bool {
+    live.root
+        .with_downcast::<Artboard, _>(|artboard| {
+            artboard
+                .command_tree
+                .as_ref()
+                .is_some_and(|tree| tree.has_exits())
+        })
+        .expect("live artboard")
+}
+
+/// Whether the box `id` is leaving itself.
+fn is_leaving(live: &Live, id: u32) -> bool {
+    live.object(id)
+        .with_downcast::<LayoutComponent, _>(LayoutComponent::is_leaving)
+        .expect("a box")
+}
+
+fn world(object: &CoreHandle) -> Mat2D {
+    object
+        .with(|object| {
+            object
+                .as_world_transform_component()
+                .map(|component| component.world_transform())
+        })
+        .flatten()
+        .expect("a world transform")
+}
+
+/// Each loaded box of flex_row and each box `ids` names: its frame, world
+/// transform and opacity.
+fn placed_boxes(live: &Live, ids: &[u32]) -> Vec<String> {
+    let mut boxes: Vec<(String, CoreHandle)> = [6, 11, 16]
+        .map(|index| (format!("loaded {index}"), live.loaded(index)))
+        .into();
+    boxes.extend(ids.iter().map(|id| (format!("box {id}"), live.object(*id))));
+    boxes
+        .iter()
+        .map(|(name, object)| format!("{name} {:?} {}", frame_of(object), placed(object)))
+        .collect()
+}
+
+/// flex_row with a fade at 1000, and the boxes `boxes` made in order, each
+/// after the object given with it.
+fn row_with(boxes: &[(u32, ObjectRef)]) -> Live {
+    let live = Live::load(&fixtures::flex_row()).expect("flex row");
+    let mut commands = fade(1000, 0, &[0]);
+    for (id, after) in boxes {
+        commands.extend(box_commands(
+            *id,
+            ObjectRef::Loaded(3),
+            Some(*after),
+            fixtures::RED,
+        ));
+    }
+    live.apply(&commands).expect("the boxes");
+    live.frame(0.0);
+    live
+}
+
+/// Elapsed times that pass one second, the length of `fade`, on the last.
+const TO_THE_END: [f32; 15] = [
+    0.0,
+    1.0 / 60.0,
+    1.0 / 60.0,
+    1.0 / 60.0,
+    1.0 / 60.0,
+    1.0 / 60.0,
+    1.0 / 60.0,
+    1.0 / 60.0,
+    1.0 / 60.0,
+    1.0 / 60.0,
+    1.0 / 60.0,
+    0.3,
+    0.0,
+    0.25,
+    0.3,
+];
+
+/// The neighbors of a leaving box are laid out, frame for frame, as in a
+/// tree that never had it; once its exit ends the whole instance equals
+/// that tree. Its own frame and place stay as they were when it began to
+/// leave.
+#[test]
+fn neighbors_reflow_as_if_the_leaving_box_were_absent() {
+    let present = two_boxes();
+    present.apply(&fade(1000, 0, &[0])).expect("the definition");
+    let absent = row_with(&[(200, ObjectRef::Loaded(6))]);
+    let frame = frame_of(&present.object(100));
+    let at = world(&present.object(100));
+    let revision = present.instance.tree_revision();
+    let applied = present
+        .apply(&[fade_out(100, 1000)])
+        .expect("the box leaves");
+    assert!(applied.rebuilt && applied.played.is_empty());
+    assert_eq!(applied.revision, revision + 1);
+    assert!(is_leaving(&present, 100));
+    let mut elapsed_total = 0.0;
+    for elapsed in TO_THE_END {
+        elapsed_total += elapsed;
+        let ending = elapsed_total >= 1.0;
+        let a = present.frame(elapsed);
+        let b = absent.frame(elapsed);
+        if ending {
+            assert!(present.instance.command_object(100).is_none());
+            let a = Snapshot::of(&present.root, a);
+            let b = Snapshot::of(&absent.root, b);
+            assert_eq!(a.difference(&b), None, "after the end");
+        } else {
+            assert_eq!(
+                placed_boxes(&present, &[200]),
+                placed_boxes(&absent, &[200]),
+                "at {elapsed_total}"
+            );
+            let boxed = present.object(100);
+            assert_eq!(frame_of(&boxed), frame, "its frame is kept");
+            assert_eq!(world(&boxed), at, "its place is kept");
+        }
+    }
+    assert!(!any_leaving(&present));
+    for elapsed in [0.0, 0.1] {
+        let a = Snapshot::of(&present.root, present.frame(elapsed));
+        let b = Snapshot::of(&absent.root, absent.frame(elapsed));
+        assert_eq!(a.difference(&b), None);
+    }
+}
+
+/// A leaving box is drawn as its exit played on it with layout frozen: as
+/// the same definition played on the same box that stays. Last in its row,
+/// where nothing moves when it leaves, the whole drawing is the same; in
+/// the middle, its own frame, place and opacity are.
+#[test]
+fn a_leaving_box_is_drawn_as_its_exit_played_on_a_box_that_stays() {
+    for (after, whole) in [(ObjectRef::Loaded(16), true), (ObjectRef::Loaded(6), false)] {
+        let leaving = row_with(&[(400, after)]);
+        let staying = row_with(&[(400, after)]);
+        leaving
+            .apply(&[fade_out(400, 1000)])
+            .expect("the box leaves");
+        staying
+            .apply(&[play(1, 1000, &[Some(ObjectRef::Id(400))])])
+            .expect("the same fade plays");
+        let mut elapsed_total = 0.0;
+        for elapsed in TO_THE_END {
+            elapsed_total += elapsed;
+            let a = leaving.frame(elapsed);
+            let b = staying.frame(elapsed);
+            if elapsed_total >= 1.0 {
+                assert!(leaving.instance.command_object(400).is_none());
+                break;
+            }
+            let (left, stayed) = (leaving.object(400), staying.object(400));
+            assert_eq!(
+                (frame_of(&left), placed(&left)),
+                (frame_of(&stayed), placed(&stayed)),
+                "after {after:?} at {elapsed_total}"
+            );
+            if whole {
+                assert_eq!(a, b, "drawn the same at {elapsed_total}");
+            }
+        }
+    }
+}
+
+// ---- Hits, focus and semantics ----
+
+/// A focusable, semantic box `focusable_box` makes, holding a shape that
+/// hits: the shape `id + 10`, its rectangle `id + 11`, its fill `id + 12`
+/// and color `id + 13`.
+fn hit_box(id: u32, after: ObjectRef) -> Vec<Command> {
+    let mut commands = focusable_box(id, ObjectRef::Loaded(3), Some(after), true);
+    commands.extend([
+        Command::Create {
+            id: id + 10,
+            kind: kind("Shape"),
+            parent: Some(ObjectRef::Id(id)),
+            after: Some(ObjectRef::Id(id + 6)),
+        },
+        Command::Create {
+            id: id + 11,
+            kind: kind("Rectangle"),
+            parent: Some(ObjectRef::Id(id + 10)),
+            after: None,
+        },
+        set(id + 11, "Rectangle", "width", CommandValue::Number(30.0)),
+        set(id + 11, "Rectangle", "height", CommandValue::Number(30.0)),
+        Command::Create {
+            id: id + 12,
+            kind: kind("Fill"),
+            parent: Some(ObjectRef::Id(id + 10)),
+            after: Some(ObjectRef::Id(id + 11)),
+        },
+        Command::Create {
+            id: id + 13,
+            kind: kind("SolidColor"),
+            parent: Some(ObjectRef::Id(id + 12)),
+            after: None,
+        },
+        set(
+            id + 13,
+            "SolidColor",
+            "colorValue",
+            CommandValue::Color(fixtures::BLUE),
+        ),
+    ]);
+    commands
+}
+
+/// What a host reads of an instance's input and semantics, by command id:
+/// the drawable hit at each point of a grid, the focus traversal, whether
+/// there is focusable content and what holds focus, and the semantic nodes
+/// as a host reads them.
+#[derive(Debug, PartialEq)]
+struct Reads {
+    hits: Vec<String>,
+    traversal: Vec<String>,
+    focusable_content: bool,
+    focused: Option<String>,
+    semantics: Vec<String>,
+}
+
+impl Reads {
+    fn of(live: &Live, semantics: &RuntimeSemanticManagerHandle, boxes: &[u32]) -> Self {
+        let present: Vec<u32> = boxes
+            .iter()
+            .copied()
+            .filter(|id| live.instance.command_object(*id).is_some())
+            .collect();
+        let shapes: Vec<(CoreHandle, u32)> = present
+            .iter()
+            .map(|id| (live.object(id + 10), *id))
+            .collect();
+        let mut hits = Vec::new();
+        for y in (0..100).step_by(5) {
+            for x in (0..300).step_by(5) {
+                let mut info = HitInfo {
+                    area: IAabb {
+                        left: x,
+                        top: y,
+                        right: x + 1,
+                        bottom: y + 1,
+                    },
+                    mounts: Vec::new(),
+                };
+                let hit = live
+                    .root
+                    .with_downcast_mut::<Artboard, _>(|artboard| {
+                        artboard.hit_test(&mut info, &Mat2D::identity())
+                    })
+                    .flatten();
+                if let Some(hit) = hit {
+                    let name = shapes
+                        .iter()
+                        .find(|(shape, _)| shape == &hit)
+                        .map_or_else(|| kind_name(&hit), |(_, id)| id.to_string());
+                    hits.push(format!("{x},{y} {name}"));
+                }
+            }
+        }
+        let focus_ids: Vec<(FocusNodeRef, u32)> = present
+            .iter()
+            .map(|id| (focus_node_of(live, id + 5), *id))
+            .collect();
+        let focus_name = |node: &FocusNodeRef| {
+            focus_ids
+                .iter()
+                .find(|(other, _)| Rc::ptr_eq(other, node))
+                .map_or_else(|| "?".to_owned(), |(_, id)| id.to_string())
+        };
+        let manager = live
+            .root
+            .with_downcast::<Artboard, _>(Artboard::focus_manager)
+            .flatten()
+            .expect("a focus manager");
+        let traversal = manager
+            .with_focus_manager(|manager| manager.get_traversable_nodes(None))
+            .iter()
+            .map(focus_name)
+            .collect();
+        let focusable_content =
+            manager.with_focus_manager_mut(|manager| manager.has_focusable_content());
+        let focused = manager
+            .with_focus_manager(|manager| manager.primary_focus())
+            .map(|node| focus_name(&node));
+        let semantic_ids: HashMap<u32, u32> = present
+            .iter()
+            .map(|id| (semantic_node_of(live, id + 6).borrow().id(), *id))
+            .collect();
+        let semantic_name = |node: u32| {
+            semantic_ids
+                .get(&node)
+                .map_or_else(|| format!("node {node}"), u32::to_string)
+        };
+        let semantics = semantics.with_semantic_manager_mut(|manager| {
+            manager
+                .snapshot()
+                .iter()
+                .map(|node| {
+                    format!(
+                        "{} role {} parent {} sibling {} bounds {} {} {} {}",
+                        semantic_name(node.id),
+                        node.role,
+                        u32::try_from(node.parent_id)
+                            .map_or_else(|_| "none".to_owned(), semantic_name),
+                        node.sibling_index,
+                        node.min_x,
+                        node.min_y,
+                        node.max_x,
+                        node.max_y
+                    )
+                })
+                .collect()
+        });
+        Self {
+            hits,
+            traversal,
+            focusable_content,
+            focused,
+            semantics,
+        }
+    }
+}
+
+/// flex_row with a fade at 1000 and the hit boxes `boxes` made in order,
+/// each after the object given with it, with a focus tree and a root
+/// semantic tree.
+fn input_row(boxes: &[(u32, ObjectRef)]) -> (Live, RuntimeSemanticManagerHandle) {
+    let live = Live::load(&fixtures::flex_row()).expect("flex row");
+    let mut commands = fade(1000, 0, &[0]);
+    for (id, after) in boxes {
+        commands.extend(hit_box(*id, *after));
+    }
+    live.apply(&commands).expect("the boxes");
+    let manager = live
+        .root
+        .with_downcast_mut::<Artboard, _>(Artboard::ensure_focus_manager)
+        .expect("live artboard");
+    Artboard::build_focus_tree_handle(&live.root, Some(manager), None);
+    let semantics = RuntimeSemanticManagerHandle::new(SemanticManager::new());
+    live.instance
+        .build_semantic_tree(Some(semantics.clone()), None);
+    live.frame(0.0);
+    (live, semantics)
+}
+
+/// A leaving box is not hit, takes no focus (focus it held moves as from a
+/// hidden box) and is not in the semantic tree: an instance whose box 400
+/// is leaving reads as one that never had it, while 400 is still drawn
+/// where it stood.
+#[test]
+fn a_leaving_box_is_not_hit_focused_or_read() {
+    let boxes = [400, 500];
+    let (present, present_semantics) =
+        input_row(&[(500, ObjectRef::Loaded(6)), (400, ObjectRef::Loaded(16))]);
+    let (absent, absent_semantics) = input_row(&[(500, ObjectRef::Loaded(6))]);
+    let before = Reads::of(&present, &present_semantics, &boxes);
+    assert!(
+        before.hits.iter().any(|hit| hit.ends_with(" 400")),
+        "400 is hit before it leaves: {:?}",
+        before.hits
+    );
+    assert!(before.traversal.contains(&"400".to_owned()));
+    assert!(before.semantics.iter().any(|node| node.starts_with("400 ")));
+    let focus = present
+        .root
+        .with_downcast::<Artboard, _>(Artboard::focus_manager)
+        .flatten()
+        .expect("a focus manager");
+    let node = focus_node_of(&present, 405);
+    focus.with_focus_manager_mut(|manager| manager.set_focus(node.clone()));
+    assert_eq!(
+        Reads::of(&present, &present_semantics, &boxes).focused,
+        Some("400".to_owned())
+    );
+    present
+        .apply(&[fade_out(400, 1000)])
+        .expect("the box leaves");
+    for elapsed in [0.0, 0.25, 0.25] {
+        present.frame(elapsed);
+        absent.frame(elapsed);
+        assert_eq!(
+            Reads::of(&present, &present_semantics, &boxes),
+            Reads::of(&absent, &absent_semantics, &boxes),
+            "read as absent"
+        );
+        focus.with_focus_manager_mut(|manager| manager.set_focus(node.clone()));
+        assert_eq!(
+            Reads::of(&present, &present_semantics, &boxes).focused,
+            None,
+            "focus is refused"
+        );
+    }
+    assert!(present.instance.command_object(400).is_some());
+}
+
+// ---- The end ----
+
+/// The exit's end drops the box on the frame it ends, with one rebuild and
+/// nothing reported; its id stays dropped. No rebuild before it or after.
+#[test]
+fn an_exit_that_ends_drops_its_box_with_one_rebuild() {
+    let live = two_boxes();
+    let mut commands = fade(1000, 0, &[0]);
+    commands.push(fade_out(100, 1000));
+    let applied = live.apply(&commands).expect("the box leaves");
+    assert!(applied.played.is_empty() && applied.ended.is_empty());
+    let revision = applied.revision;
+    let start = Artboard::rebuilds();
+    // Steps a float sums exactly, so the end falls on the fourth.
+    for _ in 0..3 {
+        live.frame(0.25);
+    }
+    assert_eq!(Artboard::rebuilds(), start, "no rebuild while it leaves");
+    assert!(live.instance.command_object(100).is_some());
+    assert!(opacity(&live.object(100)) > 0.0);
+    live.frame(0.25);
+    assert_eq!(Artboard::rebuilds(), start + 1, "one rebuild on the end");
+    assert_eq!(live.instance.tree_revision(), revision + 1);
+    for id in 100..=104 {
+        assert!(live.instance.command_object(id).is_none(), "{id} dropped");
+    }
+    assert!(!any_leaving(&live));
+    assert_eq!(
+        Artboard::take_ended_motions(&live.root),
+        Vec::<CommandId>::new()
+    );
+    for _ in 0..5 {
+        live.frame(1.0 / 60.0);
+    }
+    assert_eq!(Artboard::rebuilds(), start + 1, "none after");
+    let error = live
+        .apply(&box_commands(
+            100,
+            ObjectRef::Loaded(3),
+            None,
+            fixtures::RED,
+        ))
+        .expect_err("the id is dropped");
+    assert_eq!(error.problem, BatchProblem::IdDropped(100));
+    let error = live
+        .apply(&[plain_drop(ObjectRef::Id(100))])
+        .expect_err("gone");
+    assert_eq!(
+        error.problem,
+        BatchProblem::NoSuchObject(ObjectRef::Id(100))
+    );
+}
+
+/// A one-shot exit over no frames (a duration of 0) is taken and ends at
+/// its first advance: the box leaves with its batch, is drawn at its
+/// pose for no frame, and is dropped at the next batch point, right after
+/// that advance, even an advance of no time.
+#[test]
+fn an_exit_over_no_frames_drops_at_the_next_advance() {
+    for elapsed in [0.0, 1.0 / 60.0] {
+        let live = two_boxes();
+        let mut commands = fade(1000, 0, &[0]);
+        commands.insert(
+            4,
+            set(
+                1000,
+                "LinearAnimation",
+                "duration",
+                CommandValue::Unsigned(0),
+            ),
+        );
+        commands.push(fade_out(100, 1000));
+        live.apply(&commands).expect("the box leaves");
+        assert!(is_leaving(&live, 100));
+        let start = Artboard::rebuilds();
+        live.frame(elapsed);
+        assert_eq!(Artboard::rebuilds(), start + 1, "after {elapsed}");
+        assert!(live.instance.command_object(100).is_none());
+        assert!(!any_leaving(&live));
+    }
+}
+
+/// An exit on a static page plays: the page advances by the step's elapsed
+/// time and keeps going while the box leaves; the step its exit ends in
+/// drops the box, reports nothing and settles.
+#[test]
+fn an_exit_plays_on_a_static_page() {
+    use crate::ArtboardInstance;
+    use crate::page_player::{PagePlayer, Playback};
+    let live = Live::load(&fixtures::flex_row()).expect("flex row");
+    let mut board =
+        ArtboardInstance::from_native_handle(live._file.clone(), 0, live.instance.clone());
+    let mut playback = Playback::StaticArtboard;
+    let player = PagePlayer::default();
+    player_step(&player, &mut board, &mut playback, 0.25);
+    let mut commands = fade(1000, 0, &[0]);
+    commands.push(exit(
+        ObjectRef::Loaded(6),
+        1000,
+        &[Some(ObjectRef::Loaded(6))],
+    ));
+    live.apply(&commands).expect("the box leaves");
+    let boxed = live.loaded(6);
+    for expected in [0.75, 0.5, 0.25] {
+        let output = player_step(&player, &mut board, &mut playback, 0.25);
+        assert!((opacity(&boxed) - expected).abs() < 1e-5);
+        assert!(output.keep_going && !output.settled);
+    }
+    let last = player_step(&player, &mut board, &mut playback, 0.25);
+    assert!(!boxed.is_alive(), "dropped in the step it ends");
+    assert!(last.settled);
+    assert!(last.events.iter().all(|event| event.motion_ended.is_none()));
+    let after = player_step(&player, &mut board, &mut playback, 0.25);
+    assert!(!after.keep_going && after.settled);
+}
+
+/// Several exits that end on one frame drop in one batch: one rebuild.
+#[test]
+fn exits_ending_together_drop_in_one_batch() {
+    let live = two_boxes();
+    let mut commands = fade(1000, 0, &[0]);
+    commands.push(fade_out(100, 1000));
+    commands.push(fade_out(200, 1000));
+    live.apply(&commands).expect("both leave");
+    let start = Artboard::rebuilds();
+    for _ in 0..4 {
+        live.frame(0.25);
+    }
+    assert_eq!(Artboard::rebuilds(), start + 1);
+    assert!(live.instance.command_object(100).is_none());
+    assert!(live.instance.command_object(200).is_none());
+}
+
+// ---- Nested, moved and dropped mid-exit ----
+
+/// two_boxes with a child box 300 in box 100, and fades at 1000 and 2000.
+fn nested() -> Live {
+    let live = two_boxes();
+    let mut commands = box_commands(
+        300,
+        ObjectRef::Id(100),
+        Some(ObjectRef::Id(103)),
+        fixtures::BLUE,
+    );
+    commands.extend(fade(1000, 0, &[0]));
+    commands.extend(fade(2000, 0, &[0]));
+    live.apply(&commands).expect("the child and the fades");
+    live.frame(0.0);
+    live
+}
+
+/// A child leaving when its parent starts to leave keeps playing; when it
+/// ends first nothing drops, and it goes with its parent when the parent's
+/// exit ends. Once the parent leaves, nothing gives the child an exit or
+/// drops it alone.
+#[test]
+fn a_box_leaving_inside_a_leaving_box_goes_with_it() {
+    let live = nested();
+    live.apply(&[fade_out(300, 1000)])
+        .expect("the child leaves");
+    live.frame(0.5);
+    live.apply(&[fade_out(100, 2000)])
+        .expect("its parent leaves");
+    assert!(is_leaving(&live, 100) && is_leaving(&live, 300));
+    for (command, problem) in [
+        (
+            fade_out(300, 1000),
+            BatchProblem::ExitWhileLeaving(ObjectRef::Id(300)),
+        ),
+        (
+            plain_drop(ObjectRef::Id(300)),
+            BatchProblem::Leaving(ObjectRef::Id(300)),
+        ),
+    ] {
+        let error = live.apply(&[command]).expect_err("refused");
+        assert_eq!(error.problem, problem);
+    }
+    let start = Artboard::rebuilds();
+    live.frame(0.5);
+    assert!(
+        live.instance.command_object(300).is_some(),
+        "the child's end drops nothing"
+    );
+    assert_eq!(opacity(&live.object(300)), 0.0);
+    live.frame(0.25);
+    assert_eq!(Artboard::rebuilds(), start);
+    live.frame(0.25);
+    assert_eq!(Artboard::rebuilds(), start + 1);
+    for id in [100, 300] {
+        assert!(live.instance.command_object(id).is_none(), "{id} dropped");
+    }
+    assert!(!any_leaving(&live));
+}
+
+/// A leaving box moves with its parent: its offset from the parent and
+/// its frame are kept when the parent moves, and a move of the leaving
+/// box itself is refused.
+#[test]
+fn a_leaving_box_moves_with_its_parent() {
+    let live = two_boxes();
+    let mut commands = box_commands(
+        300,
+        ObjectRef::Id(200),
+        Some(ObjectRef::Id(203)),
+        fixtures::BLUE,
+    );
+    commands.extend(fade(1000, 0, &[0]));
+    live.apply(&commands).expect("a child of 200");
+    live.frame(0.0);
+    live.apply(&[fade_out(300, 1000)])
+        .expect("the child leaves");
+    live.frame(0.25);
+    let offset = |live: &Live| {
+        world(&live.object(300)).translation() - world(&live.object(200)).translation()
+    };
+    let (frame, at, parent) = (
+        frame_of(&live.object(300)),
+        offset(&live),
+        world(&live.object(200)),
+    );
+    let applied = live
+        .apply(&[move_to(
+            ObjectRef::Id(200),
+            ObjectRef::Loaded(3),
+            Some(ObjectRef::Loaded(16)),
+        )])
+        .expect("the parent moves");
+    assert_eq!(applied.moved, [ObjectRef::Id(200)]);
+    let error = live
+        .apply(&[move_to(ObjectRef::Id(300), ObjectRef::Loaded(3), None)])
+        .expect_err("the leaving box moves");
+    assert_eq!(error.problem, BatchProblem::Leaving(ObjectRef::Id(300)));
+    live.frame(0.25);
+    assert_ne!(world(&live.object(200)), parent, "the parent moved");
+    assert_eq!(offset(&live), at);
+    assert_eq!(frame_of(&live.object(300)), frame);
+    live.frame(0.5);
+    assert!(live.instance.command_object(300).is_none());
+    assert!(live.instance.command_object(200).is_some());
+}
+
+/// A drop with no exit of a leaving box drops it now, as a drop of a box
+/// that was not leaving would; a drop of the box a leaving box is in takes
+/// both, and the exit goes with them.
+#[test]
+fn a_drop_mid_exit_drops_at_once() {
+    let leaving = two_boxes();
+    let outright = two_boxes();
+    for live in [&leaving, &outright] {
+        live.apply(&fade(1000, 0, &[0])).expect("the definition");
+    }
+    leaving
+        .apply(&[fade_out(100, 1000)])
+        .expect("the box leaves");
+    leaving.frame(0.25);
+    outright.frame(0.25);
+    for live in [&leaving, &outright] {
+        live.apply(&[plain_drop(ObjectRef::Id(100))])
+            .expect("dropped now");
+    }
+    assert!(!any_leaving(&leaving));
+    let start = Artboard::rebuilds();
+    for elapsed in [0.0, 0.5, 0.5, 0.1] {
+        let a = Snapshot::of(&leaving.root, leaving.frame(elapsed));
+        let b = Snapshot::of(&outright.root, outright.frame(elapsed));
+        assert_eq!(a.difference(&b), None);
+    }
+    assert_eq!(Artboard::rebuilds(), start, "the exit's end does not come");
+
+    let live = nested();
+    live.apply(&[fade_out(300, 1000)])
+        .expect("the child leaves");
+    live.frame(0.25);
+    live.apply(&[plain_drop(ObjectRef::Id(100))])
+        .expect("its parent drops");
+    assert!(live.instance.command_object(300).is_none());
+    assert!(!any_leaving(&live));
+    let start = Artboard::rebuilds();
+    live.frame(1.0);
+    assert_eq!(Artboard::rebuilds(), start);
+}
+
+/// An exit's end whose drop a state machine bound since refuses leaves
+/// the box leaving; the next advance with none bound drops it.
+#[test]
+fn an_ended_exit_waits_for_a_bound_machine() {
+    let live = Live::load(&fixtures::flex_row_with_a_state_machine()).expect("flex row");
+    let mut commands = fade(1000, 0, &[0]);
+    commands.push(exit(
+        ObjectRef::Loaded(11),
+        1000,
+        &[Some(ObjectRef::Loaded(11))],
+    ));
+    live.apply(&commands).expect("the box leaves");
+    let machine = live
+        .instance
+        .state_machine_at(0)
+        .expect("a state machine instance");
+    live.frame(1.0);
+    assert!(live.loaded(11).is_alive(), "held while bound");
+    assert!(any_leaving(&live));
+    drop(machine);
+    live.frame(0.0);
+    assert!(
+        live.root
+            .with_downcast::<Artboard, _>(|artboard| artboard.objects[11].is_none())
+            .expect("live artboard"),
+        "dropped once none is bound"
+    );
+    assert!(!any_leaving(&live));
+}
+
+// ---- Refusals and rebuilds ----
+
+/// A batch refused for any exit rule changes nothing: the table, ids,
+/// order, dependents, registrations and frame (`kept`), the leaving state
+/// and the motions.
+#[test]
+fn each_exit_refusal_restores_exactly() {
+    let leave = || vec![fade_out(100, 1000)];
+    let opacity_number = || CommandValue::Number(0.5);
+    let cases: Vec<(Vec<Command>, Vec<Command>, BatchProblem)> = vec![
+        (
+            Vec::new(),
+            vec![fade_out(100, 1100)],
+            BatchProblem::ExitLoops,
+        ),
+        (
+            Vec::new(),
+            vec![exit(ObjectRef::Id(100), 1000, &[Some(ObjectRef::Id(200))])],
+            BatchProblem::ExitTargetOutside { slot: 0 },
+        ),
+        (
+            Vec::new(),
+            vec![exit(ObjectRef::Id(100), 1000, &[None])],
+            BatchProblem::SlotEmpty { slot: 0 },
+        ),
+        (
+            Vec::new(),
+            vec![exit(ObjectRef::Id(100), 1000, &[])],
+            BatchProblem::SlotOutOfRange { slot: 0 },
+        ),
+        (
+            Vec::new(),
+            vec![exit(ObjectRef::Id(100), 1000, &[Some(ObjectRef::Id(101))])],
+            BatchProblem::TargetLacksProperty {
+                slot: 0,
+                property: OPACITY.into(),
+            },
+        ),
+        (
+            Vec::new(),
+            vec![exit(ObjectRef::Id(100), 1000, &[Some(ObjectRef::Id(5))])],
+            BatchProblem::NoSuchObject(ObjectRef::Id(5)),
+        ),
+        (
+            Vec::new(),
+            vec![fade_out(100, 1001)],
+            BatchProblem::NotAMotionDefinition(ObjectRef::Id(1001)),
+        ),
+        (
+            Vec::new(),
+            vec![fade_out(100, 1000), fade_out(300, 1000)],
+            BatchProblem::DropInsideDrop {
+                outer: ObjectRef::Id(100),
+            },
+        ),
+        // Named in the batch that starts the exit.
+        (
+            Vec::new(),
+            vec![
+                fade_out(100, 1000),
+                set(100, "LayoutComponent", "opacity", opacity_number()),
+            ],
+            BatchProblem::Leaving(ObjectRef::Id(100)),
+        ),
+        (
+            Vec::new(),
+            vec![
+                fade_out(100, 1000),
+                set(300, "LayoutComponent", "opacity", opacity_number()),
+            ],
+            BatchProblem::Leaving(ObjectRef::Id(300)),
+        ),
+        (
+            Vec::new(),
+            vec![
+                fade_out(100, 1000),
+                play(1, 1000, &[Some(ObjectRef::Id(300))]),
+            ],
+            BatchProblem::Leaving(ObjectRef::Id(300)),
+        ),
+        // Against a box an earlier batch started leaving.
+        (
+            leave(),
+            vec![fade_out(100, 1000)],
+            BatchProblem::ExitWhileLeaving(ObjectRef::Id(100)),
+        ),
+        (
+            leave(),
+            vec![fade_out(300, 1000)],
+            BatchProblem::ExitWhileLeaving(ObjectRef::Id(300)),
+        ),
+        (
+            leave(),
+            vec![plain_drop(ObjectRef::Id(300))],
+            BatchProblem::Leaving(ObjectRef::Id(300)),
+        ),
+        (
+            leave(),
+            vec![set(100, "LayoutComponent", "opacity", opacity_number())],
+            BatchProblem::Leaving(ObjectRef::Id(100)),
+        ),
+        (
+            leave(),
+            vec![set(303, "Fill", "isVisible", CommandValue::Bool(false))],
+            BatchProblem::Leaving(ObjectRef::Id(303)),
+        ),
+        (
+            leave(),
+            vec![move_to(ObjectRef::Id(100), ObjectRef::Loaded(3), None)],
+            BatchProblem::Leaving(ObjectRef::Id(100)),
+        ),
+        (
+            leave(),
+            vec![move_to(
+                ObjectRef::Id(200),
+                ObjectRef::Loaded(3),
+                Some(ObjectRef::Id(100)),
+            )],
+            BatchProblem::Leaving(ObjectRef::Id(100)),
+        ),
+        (
+            leave(),
+            vec![move_to(ObjectRef::Id(200), ObjectRef::Id(100), None)],
+            BatchProblem::Leaving(ObjectRef::Id(100)),
+        ),
+        (
+            leave(),
+            vec![create(1, LAYOUT_COMPONENT, ObjectRef::Id(100))],
+            BatchProblem::Leaving(ObjectRef::Id(100)),
+        ),
+        (
+            leave(),
+            vec![play(1, 1000, &[Some(ObjectRef::Id(100))])],
+            BatchProblem::Leaving(ObjectRef::Id(100)),
+        ),
+        (
+            leave(),
+            vec![
+                fade_out(200, 1000),
+                play(1, 1000, &[Some(ObjectRef::Id(200))]),
+            ],
+            BatchProblem::Leaving(ObjectRef::Id(200)),
+        ),
+    ];
+    for (setup, commands, wanted) in cases {
+        let live = nested();
+        live.apply(&fade(1100, 1, &[0])).expect("a looping fade");
+        if !setup.is_empty() {
+            live.apply(&setup).expect("the setup applies");
+        }
+        let state = |live: &Live| {
+            (
+                [100, 200, 300].map(|id| is_leaving(live, id)),
+                any_leaving(live),
+                live.root
+                    .with_downcast::<Artboard, _>(Artboard::playing_motions)
+                    .expect("live artboard"),
+            )
+        };
+        let before = (kept(&live, &[1, 100, 200, 300]), state(&live));
+        let error = live.apply(&commands).expect_err("refused");
+        assert_eq!(error.problem, wanted, "{commands:?}");
+        assert_eq!(
+            (kept(&live, &[1, 100, 200, 300]), state(&live)),
+            before,
+            "a refused batch changes nothing: {wanted:?}"
+        );
+    }
+    // A bound machine refuses the drop an exit begins with.
+    let live = Live::load(&fixtures::flex_row_with_a_state_machine()).expect("flex row");
+    let _machine = live
+        .instance
+        .state_machine_at(0)
+        .expect("a state machine instance");
+    let mut commands = fade(1000, 0, &[0]);
+    commands.push(exit(
+        ObjectRef::Loaded(11),
+        1000,
+        &[Some(ObjectRef::Loaded(11))],
+    ));
+    let before = kept(&live, &[1000]);
+    let error = live.apply(&commands).expect_err("refused");
+    assert_eq!(error.problem, BatchProblem::DropWhileStateMachineBound);
+    assert_eq!(kept(&live, &[1000]), before);
+    assert!(!any_leaving(&live));
+}
+
+/// A rebuild of the derived lists mid-exit changes nothing: the lists, the
+/// leaving state, the frames and the drawing; and the exit still ends and
+/// drops its box. (The order list is not seeded again here: a seed lists
+/// the table in slot order, which is not the tree order of objects made by
+/// command.)
+#[test]
+fn a_rebuild_mid_exit_changes_nothing() {
+    use super::super::super::artboard_rebuild_tests::Lists;
+    for twice in [false, true] {
+        let live = nested();
+        live.apply(&[fade_out(300, 1000)])
+            .expect("the child leaves");
+        live.frame(0.25);
+        live.apply(&[fade_out(100, 2000)])
+            .expect("its parent leaves");
+        live.frame(0.25);
+        // Read after a frame of no time: the exits stand still.
+        let read = |live: &Live| {
+            let stream = live.frame(0.0);
+            (
+                Lists::of(&live.root),
+                placed_boxes(live, &[100, 200, 300]),
+                Snapshot::of(&live.root, stream),
+            )
+        };
+        let before = read(&live);
+        for _ in 0..if twice { 2 } else { 1 } {
+            assert_eq!(Artboard::rebuild_derived_lists(&live.root), StatusCode::Ok);
+        }
+        let after = read(&live);
+        assert_eq!(after.0, before.0, "twice {twice}: the lists");
+        assert_eq!(after.1, before.1, "twice {twice}: the frames");
+        assert_eq!(
+            after.2.difference(&before.2),
+            None,
+            "twice {twice}: the snapshot"
+        );
+        assert!(is_leaving(&live, 100) && is_leaving(&live, 300));
+        live.frame(1.0);
+        assert!(live.instance.command_object(100).is_none());
+        assert!(!any_leaving(&live));
+    }
+}

@@ -2728,3 +2728,6 @@ fn degenerate_timing_in_the_corpus() {
     );
     assert!(animations > 0, "the corpus has animations");
 }
+
+#[path = "artboard_exits_tests.rs"]
+mod exits;

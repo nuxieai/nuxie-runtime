@@ -94,6 +94,15 @@ use crate::mechanical_port::source::core::{
     CoreHandle, CoreType, field_types::core_callback_type::CallbackData,
 };
 use crate::mechanical_port::source::generated::shapes::paint::color_channels_base::ColorChannelsBase;
+// Modules named in signatures, so each fits within the line width and every
+// rustfmt version lays it out the same way.
+use crate::mechanical_port::source::{
+    constraints::list_constraint,
+    data_bind::converters::{data_converter, data_converter_interpolator},
+    layout::{layout_node_provider, layout_style_applier},
+    scripted::scripted_data_converter,
+    viewmodel::{viewmodel_instance, viewmodel_property},
+};
 
 // Source type metadata is available for abstract owners as well as arena objects.
 // Each key comes from the matching generated owner; no instance is needed.
@@ -4769,16 +4778,14 @@ pub trait DataConverterCapability {
     /// (an owner may project an interpolator it is not).
     fn as_data_converter_interpolator_mut(
         &mut self,
-    ) -> Option<&mut crate::mechanical_port::source::data_bind::converters::data_converter_interpolator::DataConverterInterpolator>
-    {
+    ) -> Option<&mut data_converter_interpolator::DataConverterInterpolator> {
         None
     }
     /// The scripted converter behind this capability, for its handle-level
     /// advance (an owner may project a scripted converter it is not).
     fn as_scripted_data_converter_mut(
         &mut self,
-    ) -> Option<&mut crate::mechanical_port::source::scripted::scripted_data_converter::ScriptedDataConverter>
-    {
+    ) -> Option<&mut scripted_data_converter::ScriptedDataConverter> {
         None
     }
     fn convert(
@@ -4810,10 +4817,7 @@ pub trait DataConverterCapability {
     /// Select an occurrence operation without keeping this receiver borrowed.
     /// Custom converters retain their virtual unbind unless they provide a
     /// released implementation, as the builtin owners do.
-    fn unbind_handler(
-        &self,
-    ) -> crate::mechanical_port::source::data_bind::converters::data_converter::ConverterUnbindHandler
-    {
+    fn unbind_handler(&self) -> data_converter::ConverterUnbindHandler {
         |owner| {
             owner.with_mut(|owner| {
                 if let Some(converter) = owner.as_data_converter_capability_mut() {
@@ -6039,16 +6043,10 @@ pub trait CoreCapabilities: Any {
     fn as_bone_mut(&mut self) -> Option<&mut crate::mechanical_port::source::bones::bone::Bone> {
         None
     }
-    fn as_layout_node_provider(
-        &self,
-    ) -> Option<&dyn crate::mechanical_port::source::layout::layout_node_provider::LayoutNodeProvider>
-    {
+    fn as_layout_node_provider(&self) -> Option<&dyn layout_node_provider::LayoutNodeProvider> {
         None
     }
-    fn as_layout_style_applier(
-        &self,
-    ) -> Option<&dyn crate::mechanical_port::source::layout::layout_style_applier::LayoutStyleApplier>
-    {
+    fn as_layout_style_applier(&self) -> Option<&dyn layout_style_applier::LayoutStyleApplier> {
         None
     }
     fn as_layout_node_provider_mut(
@@ -6133,10 +6131,7 @@ pub trait CoreCapabilities: Any {
     {
         None
     }
-    fn as_list_constraint_mut(
-        &mut self,
-    ) -> Option<&mut dyn crate::mechanical_port::source::constraints::list_constraint::ListConstraint>
-    {
+    fn as_list_constraint_mut(&mut self) -> Option<&mut dyn list_constraint::ListConstraint> {
         None
     }
     fn list_constraint_constrain_list(&mut self, child: CoreHandle) -> bool {
@@ -7010,10 +7005,7 @@ pub trait CoreCapabilities: Any {
     {
         None
     }
-    fn as_view_model_property_mut(
-        &mut self,
-    ) -> Option<&mut crate::mechanical_port::source::viewmodel::viewmodel_property::ViewModelProperty>
-    {
+    fn as_view_model_property_mut(&mut self) -> Option<&mut viewmodel_property::ViewModelProperty> {
         None
     }
     fn as_view_model_instance(
@@ -7022,10 +7014,7 @@ pub trait CoreCapabilities: Any {
     {
         None
     }
-    fn as_view_model_instance_mut(
-        &mut self,
-    ) -> Option<&mut crate::mechanical_port::source::viewmodel::viewmodel_instance::ViewModelInstance>
-    {
+    fn as_view_model_instance_mut(&mut self) -> Option<&mut viewmodel_instance::ViewModelInstance> {
         None
     }
     fn as_view_model_instance_value(&self) -> Option<&crate::mechanical_port::source::viewmodel::viewmodel_instance_value::ViewModelInstanceValue>{
@@ -7160,10 +7149,7 @@ pub trait CoreCapabilities: Any {
     ) -> Option<&mut crate::mechanical_port::source::data_bind::data_bind::DataBind> {
         None
     }
-    fn as_data_converter(
-        &self,
-    ) -> Option<&crate::mechanical_port::source::data_bind::converters::data_converter::DataConverter>
-    {
+    fn as_data_converter(&self) -> Option<&data_converter::DataConverter> {
         None
     }
     fn as_data_converter_mut(
@@ -62882,10 +62868,7 @@ impl CoreCapabilities
     {
         Some(self)
     }
-    fn as_view_model_property_mut(
-        &mut self,
-    ) -> Option<&mut crate::mechanical_port::source::viewmodel::viewmodel_property::ViewModelProperty>
-    {
+    fn as_view_model_property_mut(&mut self) -> Option<&mut viewmodel_property::ViewModelProperty> {
         Some(self)
     }
 }
@@ -63036,10 +63019,7 @@ impl CoreCapabilities
     {
         Some(&self.base.base)
     }
-    fn as_view_model_property_mut(
-        &mut self,
-    ) -> Option<&mut crate::mechanical_port::source::viewmodel::viewmodel_property::ViewModelProperty>
-    {
+    fn as_view_model_property_mut(&mut self) -> Option<&mut viewmodel_property::ViewModelProperty> {
         Some(&mut self.base.base)
     }
 }
@@ -63327,10 +63307,7 @@ impl CoreCapabilities
     {
         Some(&self.base.base)
     }
-    fn as_view_model_property_mut(
-        &mut self,
-    ) -> Option<&mut crate::mechanical_port::source::viewmodel::viewmodel_property::ViewModelProperty>
-    {
+    fn as_view_model_property_mut(&mut self) -> Option<&mut viewmodel_property::ViewModelProperty> {
         Some(&mut self.base.base)
     }
 }
@@ -63376,10 +63353,7 @@ impl CoreCapabilities
     {
         Some(&self.base.base)
     }
-    fn as_view_model_property_mut(
-        &mut self,
-    ) -> Option<&mut crate::mechanical_port::source::viewmodel::viewmodel_property::ViewModelProperty>
-    {
+    fn as_view_model_property_mut(&mut self) -> Option<&mut viewmodel_property::ViewModelProperty> {
         Some(&mut self.base.base)
     }
 }
@@ -63460,10 +63434,7 @@ impl CoreCapabilities
     {
         Some(self)
     }
-    fn as_view_model_instance_mut(
-        &mut self,
-    ) -> Option<&mut crate::mechanical_port::source::viewmodel::viewmodel_instance::ViewModelInstance>
-    {
+    fn as_view_model_instance_mut(&mut self) -> Option<&mut viewmodel_instance::ViewModelInstance> {
         Some(self)
     }
     fn as_component(&self) -> Option<&crate::mechanical_port::source::component::Component> {
@@ -63520,10 +63491,7 @@ impl CoreCapabilities
     {
         Some(&self.base.base)
     }
-    fn as_view_model_property_mut(
-        &mut self,
-    ) -> Option<&mut crate::mechanical_port::source::viewmodel::viewmodel_property::ViewModelProperty>
-    {
+    fn as_view_model_property_mut(&mut self) -> Option<&mut viewmodel_property::ViewModelProperty> {
         Some(&mut self.base.base)
     }
 }
@@ -65602,10 +65570,7 @@ impl CoreCapabilities
     ) -> Option<&mut crate::mechanical_port::source::drawable::Drawable> {
         Some(&mut self.base.base)
     }
-    fn as_layout_node_provider(
-        &self,
-    ) -> Option<&dyn crate::mechanical_port::source::layout::layout_node_provider::LayoutNodeProvider>
-    {
+    fn as_layout_node_provider(&self) -> Option<&dyn layout_node_provider::LayoutNodeProvider> {
         Some(self)
     }
     fn as_layout_node_provider_mut(
@@ -66232,10 +66197,7 @@ impl CoreCapabilities
         self.scripted.set_asset(owner, Some(asset));
         true
     }
-    fn as_data_converter(
-        &self,
-    ) -> Option<&crate::mechanical_port::source::data_bind::converters::data_converter::DataConverter>
-    {
+    fn as_data_converter(&self) -> Option<&data_converter::DataConverter> {
         Some(&self.base.base)
     }
     fn as_data_converter_mut(
@@ -66949,10 +66911,7 @@ impl CoreCapabilities
     ) -> Option<&mut crate::mechanical_port::source::drawable::Drawable> {
         Some(&mut self.base.base.base.base)
     }
-    fn as_layout_node_provider(
-        &self,
-    ) -> Option<&dyn crate::mechanical_port::source::layout::layout_node_provider::LayoutNodeProvider>
-    {
+    fn as_layout_node_provider(&self) -> Option<&dyn layout_node_provider::LayoutNodeProvider> {
         Some(self)
     }
     fn as_layout_node_provider_mut(
@@ -67238,10 +67197,7 @@ impl CoreCapabilities
     fn component_on_dirty_is_noop(&self) -> bool {
         true
     }
-    fn as_layout_style_applier(
-        &self,
-    ) -> Option<&dyn crate::mechanical_port::source::layout::layout_style_applier::LayoutStyleApplier>
-    {
+    fn as_layout_style_applier(&self) -> Option<&dyn layout_style_applier::LayoutStyleApplier> {
         Some(self)
     }
     fn component_build_dependencies(&mut self) -> bool {
@@ -67370,19 +67326,13 @@ impl CoreCapabilities
     fn is_advancing_component(&self) -> bool {
         true
     }
-    fn as_layout_style_applier(
-        &self,
-    ) -> Option<&dyn crate::mechanical_port::source::layout::layout_style_applier::LayoutStyleApplier>
-    {
+    fn as_layout_style_applier(&self) -> Option<&dyn layout_style_applier::LayoutStyleApplier> {
         Some(self)
     }
     fn layout_provider_handle(&self) -> Option<crate::mechanical_port::source::core::CoreHandle> {
         self.base.base.base.base.base.base.handle()
     }
-    fn as_layout_node_provider(
-        &self,
-    ) -> Option<&dyn crate::mechanical_port::source::layout::layout_node_provider::LayoutNodeProvider>
-    {
+    fn as_layout_node_provider(&self) -> Option<&dyn layout_node_provider::LayoutNodeProvider> {
         Some(self)
     }
     fn as_layout_node_provider_mut(
@@ -67545,10 +67495,7 @@ impl CoreCapabilities
     fn component_on_dirty_is_noop(&self) -> bool {
         true
     }
-    fn as_layout_style_applier(
-        &self,
-    ) -> Option<&dyn crate::mechanical_port::source::layout::layout_style_applier::LayoutStyleApplier>
-    {
+    fn as_layout_style_applier(&self) -> Option<&dyn layout_style_applier::LayoutStyleApplier> {
         Some(self)
     }
     fn lifecycle_validate(
@@ -75701,16 +75648,10 @@ impl CoreCapabilities for crate::mechanical_port::source::layout_component::Layo
     ) -> Option<crate::mechanical_port::source::core::CoreHandle> {
         self.hit_test(info, transform)
     }
-    fn as_layout_style_applier(
-        &self,
-    ) -> Option<&dyn crate::mechanical_port::source::layout::layout_style_applier::LayoutStyleApplier>
-    {
+    fn as_layout_style_applier(&self) -> Option<&dyn layout_style_applier::LayoutStyleApplier> {
         Some(self)
     }
-    fn as_layout_node_provider(
-        &self,
-    ) -> Option<&dyn crate::mechanical_port::source::layout::layout_node_provider::LayoutNodeProvider>
-    {
+    fn as_layout_node_provider(&self) -> Option<&dyn layout_node_provider::LayoutNodeProvider> {
         Some(self)
     }
     fn as_layout_node_provider_mut(
@@ -75944,10 +75885,7 @@ impl CoreCapabilities for crate::mechanical_port::source::artboard::Artboard {
     fn component_constraints_handler(&self) -> Option<fn(&CoreHandle)> {
         Some(<Self as crate::mechanical_port::source::transform_component::TransformUpdate>::update_constraints)
     }
-    fn as_layout_style_applier(
-        &self,
-    ) -> Option<&dyn crate::mechanical_port::source::layout::layout_style_applier::LayoutStyleApplier>
-    {
+    fn as_layout_style_applier(&self) -> Option<&dyn layout_style_applier::LayoutStyleApplier> {
         Some(&self.base.base)
     }
     fn as_artboard(&self) -> Option<&crate::mechanical_port::source::artboard::Artboard> {

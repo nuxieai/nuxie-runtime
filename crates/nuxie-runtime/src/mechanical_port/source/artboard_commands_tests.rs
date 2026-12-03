@@ -8777,6 +8777,87 @@ fn a_semantic_box_moved_into_a_semantic_box_created_with_it_joins_its_node() {
     }
 }
 
+/// A box with focus and semantic records moved to the front of a box created
+/// with its own records in the same batch (`after: None`, so the moved
+/// records come before the new box's records in the tree): the moved nodes
+/// go under the new box's nodes, the semantic manager indexes nothing under
+/// 0, focus by 0 reaches nothing, and once the new box is dropped the
+/// manager holds nothing of its node.
+#[test]
+fn a_box_moved_to_the_front_of_a_box_created_with_it_registers_under_its_nodes() {
+    let mut wrong = Vec::new();
+    for nested in [false, true] {
+        let live = Live::load(&fixtures::flex_row()).expect("flex row");
+        let mut setup = Vec::new();
+        let (parent, after) = if nested {
+            setup.extend(focusable_box(
+                400,
+                ObjectRef::Loaded(3),
+                Some(ObjectRef::Loaded(16)),
+                true,
+            ));
+            (ObjectRef::Id(400), Some(last_of_focusable(400, true)))
+        } else {
+            (ObjectRef::Loaded(3), Some(ObjectRef::Loaded(16)))
+        };
+        setup.extend(focusable_box(100, parent, after, true));
+        live.apply(&setup).expect("setup");
+        let manager = RuntimeSemanticManagerHandle::new(SemanticManager::new());
+        live.instance
+            .build_semantic_tree(Some(manager.clone()), None);
+        live.frame(0.0);
+        let mut batch = focusable_box(300, ObjectRef::Loaded(3), Some(ObjectRef::Loaded(16)), true);
+        batch.push(move_to(ObjectRef::Id(100), ObjectRef::Id(300), None));
+        live.apply(&batch).expect("created and moved into");
+        live.frame(0.0);
+        let created = semantic_node_of(&live, 306);
+        let parent = semantic_node_of(&live, 106).borrow().parent();
+        assert!(
+            parent.is_some_and(|parent| Rc::ptr_eq(&parent, &created)),
+            "nested {nested}: under the created box's semantic node"
+        );
+        let parent = focus_node_of(&live, 105).borrow().parent();
+        assert!(
+            parent.is_some_and(|parent| Rc::ptr_eq(&parent, &focus_node_of(&live, 305))),
+            "nested {nested}: under the created box's focus node"
+        );
+        focus_tree_is_sound(&live, &[105, 305]).unwrap_or_else(|error| panic!("{error}"));
+        assert_ne!(
+            created.borrow().id(),
+            0,
+            "nested {nested}: the created node has an id"
+        );
+        manager.with_semantic_manager_mut(|manager| {
+            manager.snapshot();
+        });
+        if manager
+            .with_semantic_manager(|manager| manager.node_by_id(0))
+            .is_some()
+        {
+            wrong.push(format!("nested {nested}: a node indexed under 0"));
+        }
+        if manager.request_focus(0) {
+            wrong.push(format!("nested {nested}: focus by 0 reaches a node"));
+        }
+        let held = Rc::downgrade(&created);
+        drop(created);
+        live.apply(&[Command::Drop {
+            element: ObjectRef::Id(300),
+        }])
+        .expect("the created box dropped");
+        live.frame(0.0);
+        manager.with_semantic_manager_mut(|manager| {
+            manager.snapshot();
+        });
+        if held.upgrade().is_some() {
+            wrong.push(format!(
+                "nested {nested}: the dropped box's node is still held"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// A CSS artboard reads semantic siblings in written order. After a host
 /// has read the tree once, a move among siblings that keeps every semantic
 /// parent changes the order it reads next.

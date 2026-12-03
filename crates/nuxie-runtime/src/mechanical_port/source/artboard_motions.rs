@@ -1320,7 +1320,8 @@ impl Artboard {
     /// An exit that ended drops its box: at the instance's next batch
     /// point, which with no driver is here, right after the advance
     /// (`Artboard::advance_internal_handle`). The drops go through
-    /// `apply_commands` as one batch of the engine's own, so one rebuild
+    /// `apply_exit_ends`, the one batch that may name a leaving box, with
+    /// every other rule of a producer's batch, so one rebuild
     /// serves them all, and its receipt reaches the indexes that prune by
     /// one; nothing is reported. Only the outermost leaving box drops: one
     /// leaving inside another goes with it. A refused batch (a state machine
@@ -1351,7 +1352,7 @@ impl Artboard {
                 exit: None,
             })
             .collect();
-        !drops.is_empty() && Self::apply_commands(root, &drops).is_ok()
+        !drops.is_empty() && Self::apply_exit_ends(root, &drops).is_ok()
     }
 
     /// After a batch's drops: an exit whose box was dropped, by the engine

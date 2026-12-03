@@ -111,8 +111,8 @@ pub enum Command {
     /// targets its keyed objects name by slot (each the box or under it),
     /// the box leaves instead (`artboard_motions`): it goes out of layout
     /// at once, is drawn where it stood while the exit plays, and the engine
-    /// drops it when the exit ends. With no exit, a drop of a leaving box
-    /// cuts its exit short.
+    /// drops it when the exit ends. A leaving box is never named again; a
+    /// drop of a box it is in takes it at once and cuts its exit short.
     Drop {
         element: ObjectRef,
         exit: Option<(ObjectRef, Vec<Option<ObjectRef>>)>,
@@ -433,10 +433,10 @@ pub enum BatchProblem {
     /// frames holds its pose and is taken.
     LoopHasNoLength,
     /// The object is leaving, or is under a box that is: a box dropped with
-    /// an exit that has not ended. Nothing names it again, not a `Set`, a
-    /// `Move`, a parent, an `after`, a target nor an id value. One command
-    /// is the exception: a `Drop` with no exit of the leaving box itself,
-    /// the outermost, drops it now.
+    /// an exit that has not ended. Nothing names it again, not a `Drop`, a
+    /// `Set`, a `Move`, a parent, an `after`, a target nor an id value, so
+    /// a batch's result never hangs on whether an exit has ended. A drop of
+    /// a live box it is in takes it with that box.
     Leaving(ObjectRef),
     /// An exit is given to a box that is leaving, or under one: only the
     /// outermost leaving box plays an exit, and what leaves inside it goes
@@ -1204,6 +1204,14 @@ fn children_of(object: &CoreHandle) -> Vec<CoreHandle> {
         .unwrap_or_default()
 }
 
+/// Who made a batch: a producer, or the engine dropping the boxes whose
+/// exits ended (UNIV-7710).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Origin {
+    Producer,
+    ExitEnds,
+}
+
 /// Whether `object` is `ancestor` or under it.
 fn is_within(object: &CoreHandle, ancestor: &CoreHandle) -> bool {
     let mut current = Some(object.clone());
@@ -1249,6 +1257,24 @@ impl Artboard {
         root: &CoreHandle,
         commands: &[Command],
     ) -> Result<BatchApplied, BatchError> {
+        Self::apply_batch(root, commands, Origin::Producer)
+    }
+
+    /// Our layer (UNIV-7710): the engine's own batch that drops the boxes
+    /// whose exits ended (`drop_ended_exits`). It is a producer's batch in
+    /// every rule but one: it may name a leaving box to drop it.
+    pub(super) fn apply_exit_ends(
+        root: &CoreHandle,
+        drops: &[Command],
+    ) -> Result<BatchApplied, BatchError> {
+        Self::apply_batch(root, drops, Origin::ExitEnds)
+    }
+
+    fn apply_batch(
+        root: &CoreHandle,
+        commands: &[Command],
+        origin: Origin,
+    ) -> Result<BatchApplied, BatchError> {
         let ready = root
             .with_downcast::<Artboard, _>(|artboard| {
                 artboard.is_instance && artboard.component_graph.is_some()
@@ -1260,7 +1286,7 @@ impl Artboard {
                 problem: BatchProblem::NotAnInstance,
             });
         }
-        let mut plan = Self::check_commands(root, commands)?;
+        let mut plan = Self::check_commands(root, commands, origin)?;
         if !plan.creates.is_empty() {
             Self::apply_creates(root, &mut plan)?;
         }

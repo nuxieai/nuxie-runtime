@@ -1247,13 +1247,17 @@ impl LayoutComponent {
         }
         false
     }
-    /// Our layer (UNIV-7710): whether `child` is out of its parent's layout,
-    /// a leaving box. The one rule both readers of a box's layout children
-    /// ask: its layout (`layout_providers_children_with_solo`) and a scroll
-    /// constraint's items (`ScrollConstraint::add_layout_child`).
+    /// Our layer (UNIV-7710): whether `child` is out of its parent's layout:
+    /// it is a leaving box. The one rule both readers of a box's layout
+    /// children ask: its layout (`layout_providers_children_with_solo`) and
+    /// a scroll constraint's items (`ScrollConstraint::build_dependencies`).
     pub(crate) fn is_out_of_parent_layout(child: &CoreHandle) -> bool {
-        child.is_type_of(LayoutComponentBase::TYPE_KEY)
-            && child
+        Self::is_leaving_box(child)
+    }
+    /// Our layer (UNIV-7710): whether `object` is itself a leaving box.
+    pub(crate) fn is_leaving_box(object: &CoreHandle) -> bool {
+        object.is_type_of(LayoutComponentBase::TYPE_KEY)
+            && object
                 .with(|object| {
                     object
                         .as_layout_component()

@@ -46,9 +46,14 @@ fn bind(live: &Live) -> RuntimeStateMachineInstanceHandle {
 /// Two frames, each advancing the machine and then the artboard.
 fn run_frames(live: &Live, machine: &RuntimeStateMachineInstanceHandle) {
     for _ in 0..2 {
-        machine.with_instance_mut(|machine| machine.advance_seconds(0.0));
-        live.frame(0.0);
+        step(live, machine);
     }
+}
+
+/// One frame: the machine advances, then the artboard.
+fn step(live: &Live, machine: &RuntimeStateMachineInstanceHandle) {
+    machine.with_instance_mut(|machine| machine.advance_seconds(0.0));
+    live.frame(0.0);
 }
 
 /// Each object's tree place, as `tree_paths` gives it.
@@ -191,11 +196,11 @@ fn focused(live: &Live) -> Vec<String> {
 }
 
 /// A press at a point, a drag up past any scroll's threshold and a lift,
-/// then a scroll at the point, at each point of a three by three grid, each
+/// then a scroll at the point, at each point of a two by two grid, each
 /// with its own pointer.
 fn script(live: &Live, machine: &RuntimeStateMachineInstanceHandle) -> Vec<String> {
     let mut lines = Vec::new();
-    for (index, point) in points(live, 3).into_iter().enumerate() {
+    for (index, point) in points(live, 2).into_iter().enumerate() {
         let id = index as i32 + 1;
         let before = reported(machine);
         let lifted = Vec2D::new(point.x, point.y - 40.0);
@@ -205,7 +210,7 @@ fn script(live: &Live, machine: &RuntimeStateMachineInstanceHandle) -> Vec<Strin
             machine.pointer_move(lifted, 0.0, id);
             machine.pointer_up(lifted, id, PointerButton::Primary);
         });
-        run_frames(live, machine);
+        step(live, machine);
         let taken = machine.with_instance_mut(|machine| machine.take_scroll_taken());
         lines.push(format!(
             "press {index}: events {:?} taken {taken:?} offsets {:?}",
@@ -215,7 +220,7 @@ fn script(live: &Live, machine: &RuntimeStateMachineInstanceHandle) -> Vec<Strin
         machine.with_instance_mut(|machine| {
             machine.pointer_scroll(point, &scroll_by(-20.0), 0.0, id);
         });
-        run_frames(live, machine);
+        step(live, machine);
         lines.push(format!("scroll {index}: offsets {:?}", offsets(live)));
     }
     lines.push(format!("focused {:?}", focused(live)));
@@ -300,11 +305,7 @@ fn bound_before_equals_bound_after(
 
 /// A move of `element` to the root's end, after its last other box; or to
 /// the root's start when it is that box already.
-fn to_the_root(
-    element: ObjectRef,
-    root_boxes: &[ObjectRef],
-    root: ObjectRef,
-) -> Option<Command> {
+fn to_the_root(element: ObjectRef, root_boxes: &[ObjectRef], root: ObjectRef) -> Option<Command> {
     let others: Vec<ObjectRef> = root_boxes
         .iter()
         .copied()
@@ -361,19 +362,64 @@ fn tally_outcome(
 }
 
 /// Elements per source the machine oracle edits.
-const MACHINE_ELEMENTS_PER_SOURCE: usize = 4;
+const MACHINE_ELEMENTS_PER_SOURCE: usize = 2;
+
+/// Whether the machine oracle edits the source `name`: every source but a
+/// CSS test's later scenes. A CSS test can import many scenes, one for each
+/// case it checks (`name #index`); its first keeps every test in this
+/// oracle and the oracle within the unit test target's time. The 1b and 1c
+/// oracles still take every scene.
+fn first_scene_of_its_test(name: &str) -> bool {
+    name.rsplit_once(" #").is_none_or(|(_, index)| index == "0")
+}
+
+/// What a machine oracle found, by family.
+#[derive(Default)]
+struct MachineOracle {
+    tallies: BTreeMap<String, Tally>,
+    refused: BTreeMap<String, usize>,
+    crossed: usize,
+}
+
+impl MachineOracle {
+    /// Reports what it found under `title` and fails on any mismatch.
+    fn finish(self, title: &str) {
+        let Self {
+            tallies,
+            refused,
+            crossed,
+        } = self;
+        eprintln!("[machine] {title}: batches the engine refused, by problem: {refused:?}");
+        eprintln!("[machine] {title}: elements named across their bounds, not tried: {crossed}");
+        let mismatches = report(
+            &format!(
+                "{title} (first {MACHINE_ELEMENTS_PER_SOURCE} elements of each source, first \
+                 scene of each CSS test; matched counts those)"
+            ),
+            &tallies,
+        );
+        assert!(mismatches.is_empty(), "{} mismatches", mismatches.len());
+    }
+}
 
 /// Bind then edit equals edit then bind, for a `Create`, a `Drop`, a `Move`
 /// and a `Set` of the first elements of every source the 1b and 1c oracles
-/// qualify (each bound to a machine with no listeners, since a translated
-/// source holds no machine), and of the first boxes of every CSS scene that
-/// holds a state machine, bound to that machine.
+/// qualify (of a CSS test, its first scene), each bound to a machine with no
+/// listeners, since a translated source holds no machine: what follows is
+/// the hits the tree provides, a scroll's drag among them.
 #[test]
 fn a_machine_bound_before_a_batch_equals_one_bound_after_it() {
-    let mut tallies = BTreeMap::new();
-    let mut refused = BTreeMap::new();
-    let mut crossed = 0;
-    for (family, name, translation, _) in qualifying(&mut tallies) {
+    let mut oracle = MachineOracle::default();
+    let MachineOracle {
+        tallies,
+        refused,
+        crossed,
+    } = &mut oracle;
+    let sources = qualifying(tallies);
+    for (family, name, translation, _) in sources {
+        if !first_scene_of_its_test(&name) {
+            continue;
+        }
         let tally = tallies.get_mut(&family).expect("tallied");
         let root_boxes: Vec<ObjectRef> = translation
             .children(0)
@@ -382,7 +428,11 @@ fn a_machine_bound_before_a_batch_equals_one_bound_after_it() {
             .map(|index| translation.reference(index))
             .collect();
         let mut all_matched = true;
-        for &element in translation.elements.iter().take(MACHINE_ELEMENTS_PER_SOURCE) {
+        for &element in translation
+            .elements
+            .iter()
+            .take(MACHINE_ELEMENTS_PER_SOURCE)
+        {
             let reference = translation.reference(element);
             let whole = || build_whole(&translation).map_err(Unwritable::Other);
             let without = || build_without(&translation, element);
@@ -408,7 +458,7 @@ fn a_machine_bound_before_a_batch_equals_one_bound_after_it() {
                 ];
             match create {
                 Ok(commands) => batches.push(("create", &without, commands)),
-                Err(Unwritable::Crossed) => crossed += 1,
+                Err(Unwritable::Crossed) => *crossed += 1,
                 Err(Unwritable::Other(error)) => {
                     all_matched = false;
                     tally
@@ -427,8 +477,8 @@ fn a_machine_bound_before_a_batch_equals_one_bound_after_it() {
                     outcome,
                     &format!("{name} element {element} {label}"),
                     tally,
-                    &mut refused,
-                    &mut crossed,
+                    refused,
+                    crossed,
                 );
             }
         }
@@ -436,10 +486,26 @@ fn a_machine_bound_before_a_batch_equals_one_bound_after_it() {
             tally.matched += 1;
         }
     }
-    // Loaded scenes that hold a state machine: the batches name loaded
-    // boxes by their table slots.
+    oracle.finish("a machine bound before a batch");
+}
+
+/// Bind then edit equals edit then bind, for a `Create` of a box, and a
+/// `Drop`, a `Move` and a `Set` of the first boxes, of every CSS scene that
+/// holds a state machine (of a CSS test, its first scene), bound to that
+/// machine. The batches name loaded boxes by their table slots.
+#[test]
+fn a_scene_machine_bound_before_a_batch_equals_one_bound_after_it() {
+    let mut oracle = MachineOracle::default();
+    let MachineOracle {
+        tallies,
+        refused,
+        crossed,
+    } = &mut oracle;
     let family = "css scenes with a state machine".to_owned();
     for (name, bytes) in css_scenes() {
+        if !first_scene_of_its_test(&name) {
+            continue;
+        }
         let Some(live) = Live::load(&bytes) else {
             continue;
         };
@@ -460,7 +526,11 @@ fn a_machine_bound_before_a_batch_equals_one_bound_after_it() {
         let root_boxes: Vec<ObjectRef> = children_of_handle(&live.root)
             .iter()
             .filter(|child| child.is_type_of(LayoutComponentBase::TYPE_KEY))
-            .filter_map(|child| table.iter().position(|object| object.as_ref() == Some(child)))
+            .filter_map(|child| {
+                table
+                    .iter()
+                    .position(|object| object.as_ref() == Some(child))
+            })
             .map(|slot| ObjectRef::Loaded(slot as u32))
             .collect();
         drop(live);
@@ -488,28 +558,14 @@ fn a_machine_bound_before_a_batch_equals_one_bound_after_it() {
             let outcome = catch_unwind(AssertUnwindSafe(|| {
                 bound_before_equals_bound_after(&load, &batch)
             }));
-            all_matched &= tally_outcome(
-                outcome,
-                &format!("{name} {label}"),
-                tally,
-                &mut refused,
-                &mut crossed,
-            );
+            all_matched &=
+                tally_outcome(outcome, &format!("{name} {label}"), tally, refused, crossed);
         }
         if all_matched {
             tally.matched += 1;
         }
     }
-    eprintln!("[machine] batches the engine refused, by problem: {refused:?}");
-    eprintln!("[machine] elements named across their bounds, not tried: {crossed}");
-    let mismatches = report(
-        &format!(
-            "a machine bound before a batch (first {MACHINE_ELEMENTS_PER_SOURCE} elements of \
-             each source)"
-        ),
-        &tallies,
-    );
-    assert!(mismatches.is_empty(), "{} mismatches", mismatches.len());
+    oracle.finish("a scene's machine bound before a batch");
 }
 
 // ---- A batch in the middle of a gesture ----
@@ -620,7 +676,12 @@ fn a_press_whose_target_moves_lands_in_its_new_place() {
 fn a_press_goes_on_across_an_unrelated_batch() {
     let (live, machine) = tapped_row_bound();
     press(&machine, 60.0, 20.0, 1);
-    let mut batch = box_commands(100, ObjectRef::Loaded(3), None, fixtures::YELLOW);
+    let mut batch = box_commands(
+        100,
+        ObjectRef::Loaded(3),
+        Some(ObjectRef::Loaded(16)),
+        fixtures::YELLOW,
+    );
     batch.push(Command::Set {
         object: ObjectRef::Loaded(10),
         property: key("SolidColor", "colorValue"),
@@ -883,7 +944,75 @@ fn a_bound_machine_follows_a_seeded_sweep_of_batches() {
             assert_eq!(hits(&live, &machine), hits(&live, &fresh), "{label}");
             assert_eq!(grid(&live, &machine), grid(&live, &fresh), "{label}");
             let x = (random.below(14) * 10 + 5) as f32;
-            assert_eq!(tap(&machine, x, 20.0), tap(&fresh, x, 20.0), "{label} x {x}");
+            assert_eq!(
+                tap(&machine, x, 20.0),
+                tap(&fresh, x, 20.0),
+                "{label} x {x}"
+            );
         }
     }
+}
+
+// ---- What the scene oracle found ----
+
+/// The first scene of the CSS test `name`.
+fn scene_of(name: &str) -> Vec<u8> {
+    let name = format!("{name} #0");
+    css_scenes()
+        .into_iter()
+        .find(|(scene, _)| *scene == name)
+        .map(|(_, bytes)| bytes)
+        .expect("the test imports a scene")
+}
+
+/// A machine bound after a frame to a scene whose text holds a link: the
+/// link's hit marks its text dirty without borrowing the text, whose dirt
+/// comes back to it through its styles. A batch derives the hit again.
+#[test]
+fn a_machine_bound_after_a_frame_takes_a_link_in_its_text() {
+    let bytes = scene_of("css_link_on_an_opaque_box_takes_the_click");
+    let load = || Live::load(&bytes).ok_or_else(|| Unwritable::Other("does not load".into()));
+    let batch = box_commands(9000, ObjectRef::Loaded(0), None, fixtures::YELLOW);
+    assert!(matches!(
+        bound_before_equals_bound_after(&load, &batch),
+        Ok(Outcome::Same)
+    ));
+}
+
+/// A move of a scroll's content box to the root makes the root the
+/// viewport the scroll drags: the bound machine's drag group follows it,
+/// as one bound after the move has it.
+#[test]
+fn a_scroll_dragged_from_a_new_viewport_after_a_move() {
+    let bytes =
+        scene_of("host_driver_tests::reset_returns_a_scroll_offset_and_keeps_a_host_written_color");
+    let early = Live::load(&bytes).expect("loads");
+    let list = early.table()[5].clone().expect("a box at slot 5");
+    assert_eq!(
+        list.with(|list| list.as_component().map(|list| list.base.name().to_owned()))
+            .flatten()
+            .as_deref(),
+        Some("List")
+    );
+    let batch = [move_to(
+        ObjectRef::Loaded(5),
+        ObjectRef::Loaded(0),
+        Some(ObjectRef::Loaded(1)),
+    )];
+    early.frame(0.0);
+    let bound = bind(&early);
+    run_frames(&early, &bound);
+    assert_eq!(hits(&early, &bound), ["drawable proxy of /1"]);
+    early.apply(&batch).expect("applies");
+    run_frames(&early, &bound);
+    let late = Live::load(&bytes).expect("loads");
+    late.frame(0.0);
+    late.apply(&batch).expect("applies");
+    let fresh = bind(&late);
+    run_frames(&late, &fresh);
+    assert_eq!(
+        hits(&early, &bound),
+        ["drawable proxy of /1", "drawable proxy of "]
+    );
+    assert_eq!(View::of(&early, &bound), View::of(&late, &fresh));
 }

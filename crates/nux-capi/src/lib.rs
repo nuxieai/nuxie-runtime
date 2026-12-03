@@ -4575,6 +4575,32 @@ pub unsafe extern "C" fn nux_player_trust_pointer_times(player: *mut NuxPlayer) 
     })
 }
 
+/// Say whether the person asks for reduced motion. While `on`, a write of
+/// the scene writer that a `PropertyTransition` record marked `reducible`
+/// would ease lands at once, and such a transition that is running lands at
+/// its end on the next step; the compiler marks the properties that move or
+/// resize an element, so opacity and colors still ease. Call it whenever
+/// the setting changes; the host's Experience session owns the setting and
+/// this call only passes it on. A player that is never told plays every
+/// transition as written. Any kind of player takes it. `on` is 0 or 1;
+/// another value returns INVALID_ARGUMENT.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nux_player_set_reduce_motion(player: *mut NuxPlayer, on: u8) -> NuxStatus {
+    ffi_guard(NuxStatus::RuntimeError, || {
+        let _call = enter_status_handle!(player, HandleKind::Player);
+        let player = unsafe { &*player };
+        let on = match on {
+            0 => false,
+            1 => true,
+            _ => return NuxStatus::InvalidArgument,
+        };
+        match player.page_player.set_reduce_motion(on) {
+            Ok(()) => NuxStatus::Ok,
+            Err(error) => page_status(error.kind),
+        }
+    })
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nux_player_step_result_pointer(
     result: *const NuxPlayerStepResult,

@@ -1817,7 +1817,8 @@ impl Artboard {
     /// Our layer (UNIV-7709): whether a batch needs the state machine
     /// instances bound to the instance to derive their tree part again. A
     /// machine derives it from the lists a rebuild makes again, so every
-    /// batch that rebuilt does.
+    /// batch that rebuilt does. A property whose value the derive keeps
+    /// must rebuild when set, or be named here (docs/PORTING.md).
     fn needs_tree_part_derived(receipt: &BatchApplied) -> bool {
         receipt.rebuilt
     }

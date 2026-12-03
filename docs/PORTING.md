@@ -2536,10 +2536,6 @@ after the drops and before the `Set`s, in batch order. The check refuses:
   (`MoveHoldsHost`): their focus scope, semantic boundary, rows and page
   index key on their ancestors (UNIV-7744). Such hosts cannot be created by
   command either;
-- every move while a state machine instance is bound to the instance
-  (`MoveWhileStateMachineBound`): each hit drawable it built keeps facts
-  about its ancestors from when it was bound. Stage 2 lifts this with the
-  drop refusal (UNIV-7709);
 - a box with a shape above it, where it is or where it would go
   (`ShapeAboveBox`, also for a `Drop`): a path finds its shape when it
   attaches, walking up past any box, and the shape lists it among its

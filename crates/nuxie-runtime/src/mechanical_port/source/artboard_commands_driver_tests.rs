@@ -363,8 +363,8 @@ fn with_transition(translation: &Translation, element: usize) -> Vec<Command> {
 }
 
 /// A batch on the driver route answers the engine's refusals as values: a
-/// drop and a move are refused while the page's machine is bound to its
-/// root (until stage 2), a target that leads nowhere is refused before any
+/// drop is refused while the page's machine is bound to its root (until
+/// stage 2) and a move applies, a target that leads nowhere is refused before any
 /// command is read, and a target naming an object other than an artboard is
 /// not an instance. Nothing changes and no round is added.
 #[test]
@@ -390,13 +390,7 @@ fn a_page_on_a_machine_refuses_drops_and_moves_and_a_target_that_is_no_instance(
         parent: ObjectRef::Loaded(0),
         after: None,
     }]);
-    assert_eq!(
-        moved,
-        Err(CommandRefusal::Batch(BatchError {
-            command: 0,
-            problem: BatchProblem::MoveWhileStateMachineBound,
-        }))
-    );
+    assert!(moved.is_ok(), "a move applies under a bound machine: {moved:?}");
     page.drive_target(SceneObject::nested(
         vec![crate::RuntimeGeometryHitPathSegment {
             artboard_global_id: 0,

@@ -812,7 +812,8 @@ pub fn batch_problem_code(problem: &BatchProblem) -> u32 {
         BatchProblem::MoveNewObject(_) => 37,
         BatchProblem::MoveTwice(_) => 38,
         BatchProblem::MoveUnderItself(_) => 39,
-        BatchProblem::MoveWhileStateMachineBound => 40,
+        // 40 was `MoveWhileStateMachineBound`, which stage 2 lifted
+        // (UNIV-7709); it is retired.
         BatchProblem::MoveHoldsHost { .. } => 41,
         BatchProblem::Lifecycle { .. } => 42,
         BatchProblem::UnknownAsset { .. } => 43,

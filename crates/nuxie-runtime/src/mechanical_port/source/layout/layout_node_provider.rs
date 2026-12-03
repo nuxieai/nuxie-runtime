@@ -146,14 +146,17 @@ pub trait LayoutNodeProvider {
         false
     }
 
-    /// Our layer (UNIV-7604): whether `constraint` is already registered on
-    /// this provider, so a rebuild that wires the graph again does not
-    /// register it twice.
-    fn has_layout_constraint(&mut self, constraint: &CoreHandle) -> bool {
-        self.provider_state()
-            .layout_constraints
-            .as_ref()
-            .is_some_and(|constraints| constraints.contains(constraint))
+    /// Our layer (UNIV-7604): take `constraint`'s registration off this
+    /// provider, for a rebuild that wires the graph again: the constraint
+    /// registers again on the providers its target holds then.
+    fn remove_layout_constraint(&mut self, constraint: &CoreHandle) {
+        let state = self.provider_state();
+        if let Some(constraints) = state.layout_constraints.as_mut() {
+            constraints.retain(|registered| registered != constraint);
+            if constraints.is_empty() {
+                state.layout_constraints = None;
+            }
+        }
     }
 
     fn add_layout_constraint(&mut self, constraint: &mut dyn LayoutConstraint) {

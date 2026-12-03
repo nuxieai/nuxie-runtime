@@ -867,3 +867,45 @@ fn a_write_of_the_running_end_on_a_hidden_box_lands() {
     assert_eq!(p.number(CSS, WIDTH), 140.0, "landed");
     assert!(!p.player.transitions.borrow().is_running());
 }
+
+/// CSS's cancel without a write: a running width whose box is hidden
+/// (`display: none`) lands at its end at the next step, so it asks for no
+/// more frames and does not resume easing when the box shows again.
+#[test]
+fn a_transition_on_a_box_hidden_while_it_runs_lands() {
+    let mut p = Played::new(Anim::None);
+    p.written(FRAME, vec![number(CSS, WIDTH, 140.0)]);
+    p.step(0.25);
+    close(p.number(CSS, WIDTH), 65.0, "running");
+    let display = property("LayoutCssStyle", "display");
+    let shown = CoreRegistry::get_uint_handle(&p.handle(CSS), i32::from(display)).unwrap();
+    let hide: Write =
+        Box::new(move |scene| scene.set_unsigned(&SceneObject::root(CSS), display, 3));
+    p.written(0.0, vec![hide]);
+    p.step(FRAME);
+    assert_eq!(p.number(CSS, WIDTH), 140.0, "landed");
+    assert!(!p.player.transitions.borrow().is_running());
+    let show: Write =
+        Box::new(move |scene| scene.set_unsigned(&SceneObject::root(CSS), display, shown));
+    p.written(0.0, vec![show]);
+    p.step(0.25);
+    assert_eq!(p.number(CSS, WIDTH), 140.0, "shown at its end");
+}
+
+/// Rule 3: a running width whose record stops naming the property (its
+/// `propertyKey` set to another key) lands at its end at the next step.
+#[test]
+fn a_transition_no_record_names_any_more_lands() {
+    let mut p = Played::new(Anim::None);
+    p.written(FRAME, vec![number(CSS, WIDTH, 140.0)]);
+    p.step(0.25);
+    close(p.number(CSS, WIDTH), 65.0, "running");
+    CoreRegistry::set_uint_handle(
+        &p.handle(8),
+        i32::from(property("PropertyTransition", "propertyKey")),
+        0,
+    );
+    p.step(FRAME);
+    assert_eq!(p.number(CSS, WIDTH), 140.0, "landed");
+    assert!(!p.player.transitions.borrow().is_running());
+}

@@ -29,6 +29,7 @@ use crate::mechanical_port::source::{
             },
         },
     },
+    semantic::semantic_dirt::SemanticDirt,
     shapes::{image::Image, path_flags::PathFlags},
 };
 use std::ops::RangeInclusive;
@@ -2552,6 +2553,16 @@ impl Artboard {
                     data.register_with_manager(manager.clone(), fallback.clone());
                 }
             });
+        }
+        // A move can change the written order of semantic siblings without
+        // changing a parent, and a CSS artboard reads its siblings in written
+        // order, which a refresh only sorts again for a change of structure.
+        if records
+            .iter()
+            .any(|record| record.is_type_of(SemanticDataBase::TYPE_KEY))
+        {
+            manager
+                .with_semantic_manager_mut(|manager| manager.mark_dirty(SemanticDirt::STRUCTURE));
         }
     }
 

@@ -213,7 +213,19 @@ impl Feather {
         offset_in_artboard: bool,
     ) {
         self.effect_path_dirty = false;
-        let bounds = path.raw_path().bounds().pad(self.base.strength() * 1.5);
+        // Upstream pads by strength * 1.5 (src/shapes/paint/feather.cpp:91)
+        // through AABB::inset, whose assert that the rect does not flip is
+        // compiled out of its release build. A negative strength that flips
+        // an axis builds the same flipped rect here, where `Aabb::inset`'s
+        // assert is always on, so a file draws what upstream release draws.
+        let raw = path.raw_path().bounds();
+        let pad = self.base.strength() * 1.5;
+        let bounds = crate::mechanical_port::source::math::aabb::Aabb::new(
+            raw.min_x - pad,
+            raw.min_y - pad,
+            raw.max_x + pad,
+            raw.max_y + pad,
+        );
         let mut offset = Vec2D::new(self.base.offset_x(), self.base.offset_y());
         if offset_in_artboard {
             offset = Vec2D::transform_dir(offset, &shape_transform.invert_or_identity());

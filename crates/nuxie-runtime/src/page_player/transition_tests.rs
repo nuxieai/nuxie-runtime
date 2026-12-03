@@ -951,3 +951,35 @@ fn a_transition_no_record_names_any_more_lands() {
     assert_eq!(p.number(CSS, WIDTH), 140.0, "landed");
     assert!(!p.player.transitions.borrow().is_running());
 }
+
+/// The rule: a plain driver call is its own style change, judged when it
+/// is made under the record as it stands then. (A batch is one style
+/// change that applies its record Sets before judging any value Set;
+/// that half is UNIV-7695's.) So within one round, a record edit made
+/// before a write governs it, and one made after does not: the width's
+/// record set to a duration of 0 and then the width written lands at
+/// once; the width written and then its record set to 0 eases over the
+/// second it started with.
+#[test]
+fn a_driver_call_is_judged_when_made_in_either_order() {
+    let duration = property("PropertyTransition", "duration");
+    let zero = move || -> Write {
+        Box::new(move |scene| scene.set_number(&SceneObject::root(8), duration, 0.0))
+    };
+
+    let mut record_first = Played::new(Anim::None);
+    record_first.written(FRAME, vec![zero(), number(CSS, WIDTH, 140.0)]);
+    assert_eq!(record_first.number(CSS, WIDTH), 140.0, "landed at once");
+    assert!(!record_first.player.transitions.borrow().is_running());
+
+    let mut value_first = Played::new(Anim::None);
+    value_first.written(FRAME, vec![number(CSS, WIDTH, 140.0), zero()]);
+    assert_eq!(value_first.number(CSS, WIDTH), 40.0, "starts where it was");
+    assert!(value_first.player.transitions.borrow().is_running());
+    value_first.step(0.5);
+    close(
+        value_first.number(CSS, WIDTH),
+        90.0,
+        "half way over the second it started with",
+    );
+}

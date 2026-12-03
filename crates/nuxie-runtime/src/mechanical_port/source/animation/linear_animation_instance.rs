@@ -233,6 +233,10 @@ impl LinearAnimationInstance {
         self.keep_going_with_multiplier(1.0)
     }
     pub fn keep_going_with_multiplier(&self, m: f32) -> bool {
+        // Our layer (UNIV-7604): a held animation has nothing to play.
+        if self.cells.holds_pose() {
+            return false;
+        }
         self.loop_value() != Loop::OneShot.value() as i32
             || (self.directed_speed() * m > 0.0 && self.time < self.cells.end_seconds())
             || (self.directed_speed() * m < 0.0 && self.time > self.cells.start_seconds())
@@ -533,6 +537,15 @@ impl LinearAnimationInstance {
             self.did_loop = false;
             return false;
         }
+        // Our layer (UNIV-7604): an animation at rate 0, or a loop or
+        // ping-pong over no frames, holds its pose; upstream's wrap below
+        // would take a time modulo 0 or walk a ping-pong forever
+        // (`LinearAnimationCells::holds_pose`). The time stays where it is,
+        // no keyed callback is crossed, and the instance does not keep going.
+        if self.cells.holds_pose() {
+            self.did_loop = false;
+            return false;
+        }
 
         self.last_total_time = self.total_time;
         self.total_time += delta.abs();
@@ -543,7 +556,7 @@ impl LinearAnimationInstance {
 
         // These reads occur after the first synchronous report in C++.
         let timing = &self.cells;
-        let fps = timing.fps() as f32;
+        let fps = timing.rate();
         let start = if timing.enable_work_area() {
             timing.work_start() as f32
         } else {

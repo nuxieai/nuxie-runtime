@@ -2938,7 +2938,23 @@ work area whose end is not after its start) is refused at the animation
 (`linear_animation_instance.cpp:376`, `:395`) and walks a ping-pong in a loop
 that never ends on a range of 0 (`:412-450`). A one-shot over no frames is
 accepted: it holds its pose, applies finite values and ends at its first
-advance. A file's animations are read as before. A key frame's
+advance.
+
+A file with the same values is read, never refused, and holds its pose; the
+fix is in the reader, so an animation from a file and one made by a batch go
+through the same code. Where frames become seconds
+(`LinearAnimationCells::rate`, `KeyFrame::compute_seconds`, quantizing), a
+rate of 0 reads as 1, so every derived second is finite and the key frames
+keep their order. Where the instance wraps time
+(`LinearAnimationInstance::advance`, `keep_going`, `global_to_local_seconds`),
+an animation at rate 0, or a loop or ping-pong whose end is not after its
+start, holds (`LinearAnimationCells::holds_pose`): its advance moves nothing
+and crosses no keyed callback, and it does not keep going. The pose held is
+the one at its start: with no work area, frame 0, where each keyed property
+shows its first key frame's value (time 0 is at or before every first key
+frame). For every other animation the arithmetic is the same, bit for bit; no
+corpus file has such an animation (`degenerate_timing_in_the_corpus`). A key
+frame's
 `interpolatorId` must name a key frame interpolator (`WrongKind`), and a keyed
 property needs a key frame (`NoKeyFrames`). When the batch applies, the parts
 go through import's own steps, now shared functions: an animation's

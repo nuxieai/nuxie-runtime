@@ -27,9 +27,14 @@ impl KeyFrame {
         self.cells.seconds()
     }
 
+    /// keyframe.cpp:10 divides by the rate unchecked. Our layer (UNIV-7604):
+    /// a rate of 0 reads as 1 (`LinearAnimationCells::rate`), so the frames
+    /// keep their order and no seconds are NaN or infinite; an animation at
+    /// rate 0 holds its pose, so these seconds are never reached in time.
     pub fn compute_seconds(&mut self, fps: i32) {
+        let rate = if fps == 0 { 1 } else { fps };
         self.cells
-            .set_seconds(self.base.frame() as f32 / fps as f32);
+            .set_seconds(self.base.frame() as f32 / rate as f32);
     }
 
     pub(crate) fn cells(&self) -> &Rc<KeyFrameCells> {

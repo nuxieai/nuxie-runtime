@@ -713,11 +713,7 @@ impl StateMachineLayerInstance {
                     return;
                 }
                 FROZEN_POSE_ADVANCES.with(|count| count.set(count.get().wrapping_add(1)));
-                let mut seconds = instance.time();
-                if animation.base.quantize() {
-                    let fps = animation.base.fps() as f32;
-                    seconds = (seconds * fps).floor() / fps;
-                }
+                let seconds = animation.base.cells().quantized(instance.time());
                 for o in 0..animation.num_keyed_objects() {
                     let keyed_object = animation.get_object(o).expect("keyed object");
                     let (object_id, properties) = keyed_object.with_downcast::<KeyedObject, _>(|object| {

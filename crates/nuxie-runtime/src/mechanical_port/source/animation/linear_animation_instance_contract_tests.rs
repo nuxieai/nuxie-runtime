@@ -99,20 +99,23 @@ fn loop_accessors_preserve_unnamed_wire_values_and_signed_override_bits() {
     }
 }
 
-#[cfg(debug_assertions)]
+/// Upstream asserts a positive range here (linear_animation.cpp:203-206).
+/// Our layer (UNIV-7604): a loop or ping-pong over no range, or any
+/// animation at rate 0, holds its pose, so every time maps to its start.
 #[test]
-fn global_to_local_seconds_preserves_source_positive_range_assertion() {
+fn global_to_local_seconds_holds_an_animation_with_no_range() {
     for raw in [1, 2] {
         let mut animation = LinearAnimation::default();
         animation.base.set_duration_value(0);
         animation.base.set_loop_value_value(raw);
-        assert!(
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                animation.global_to_local_seconds(1.0)
-            }))
-            .is_err()
-        );
+        for seconds in [0.0, 1.0, -3.5, 1.0e6] {
+            assert_eq!(animation.global_to_local_seconds(seconds), 0.0);
+        }
     }
+    let mut animation = LinearAnimation::default();
+    animation.base.set_fps_value(0);
+    animation.base.set_loop_value_value(1);
+    assert_eq!(animation.global_to_local_seconds(2.5), 0.0);
 }
 
 #[test]

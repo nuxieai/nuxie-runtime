@@ -435,9 +435,11 @@ impl PaintCells {
 
     /// Our layer (UNIV-7695): the paint's blend applied again after its own
     /// blendModeValue changed, with what its parent last passed down. A
-    /// paint with no render paint yet takes it when its parent first syncs.
+    /// paint with no render paint yet takes it when its parent first syncs,
+    /// and a value that names no blend mode is not applied.
     pub(crate) fn reapply_blend_mode(&self) {
-        if self.render_paint().is_none() {
+        let value = self.blend.mode_value();
+        if self.render_paint().is_none() || !matches!(value, 3 | 12 | 14..=28 | 127) {
             return;
         }
         let (parent_value, parent_additive_amount) = self.blend.inherited.get();

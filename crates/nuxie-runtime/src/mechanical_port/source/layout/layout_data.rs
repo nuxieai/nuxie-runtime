@@ -34,6 +34,13 @@ pub struct LayoutData {
     /// its own interpolation. Set only with a new layout or a solve that
     /// makes one, so it never outlives the flight's last layout.
     snap_bounds: bool,
+    /// Our layer (UNIV-7661): the owner was created by a batch in the
+    /// driver round now running, so every bounds update takes its layout at
+    /// once until that round's settle ends (`SceneWriter::apply_commands`
+    /// sets it, the page player's drive clears it). An early update can
+    /// measure it before its content's transforms are known; appearing is
+    /// not a move or a resize, so its transition must not glide from that.
+    created_in_round: bool,
 }
 
 impl Default for LayoutData {
@@ -54,6 +61,7 @@ impl Default for LayoutData {
             node: None,
             flight_hold: None,
             snap_bounds: false,
+            created_in_round: false,
         }
     }
 }
@@ -107,9 +115,17 @@ impl LayoutData {
         animate && !self.take_snap()
     }
     /// Whether this bounds update takes the layout at once: once after a
-    /// snap was asked (`snap_bounds_once`, `land`), and while held.
+    /// snap was asked (`snap_bounds_once`, `land`), while held, and while
+    /// created in the running round (`set_created_in_round`).
     pub(crate) fn take_snap(&mut self) -> bool {
-        std::mem::take(&mut self.snap_bounds) || self.flight_hold.is_some()
+        std::mem::take(&mut self.snap_bounds)
+            || self.flight_hold.is_some()
+            || self.created_in_round
+    }
+    /// Our layer (UNIV-7661): mark the owner created by a batch of the
+    /// running driver round, or clear that once the round's settle ends.
+    pub(crate) fn set_created_in_round(&mut self, created: bool) {
+        self.created_in_round = created;
     }
     /// Whether the node changed since its layout tree last solved.
     pub fn is_dirty(&self) -> bool {

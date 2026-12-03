@@ -208,6 +208,98 @@ fn a_box_created_in_a_driver_round_takes_its_measured_size_in_that_step() {
     );
 }
 
+/// UNIV-7661: a box created inside a driver round with a layout transition
+/// on its style appears at its measured size and does not glide there from
+/// the size measured before its shape's transforms were known. A transition
+/// glides a box that layout moves or resizes; appearing is neither. Without
+/// the created box's mark its widths were 80, 80, 88, 96: the round's
+/// second settle pass started a glide from the first pass's 80.
+#[test]
+fn a_box_created_in_a_driver_round_with_a_transition_does_not_glide_from_a_stale_size() {
+    let (translation, element) = measuring_scene();
+    let mut page = page_without(&translation, element, true);
+    page.step_with(with_transition(&translation, element))
+        .1
+        .expect("a create applies");
+    let mut widths = vec![width(&page, element as u32)];
+    for _ in 0..3 {
+        page.step(0.1);
+        widths.push(width(&page, element as u32));
+    }
+    assert_eq!(widths, [160.0; 4], "no glide from the stale size");
+}
+
+/// After the step that created it, a created box with a transition glides
+/// as any box does: the mark ends with the step's drive. Its width written
+/// by a later batch eases from 160 to 200 over its one second.
+#[test]
+fn a_box_created_in_a_driver_round_glides_once_its_step_has_settled() {
+    let (translation, element) = measuring_scene();
+    let mut page = page_without(&translation, element, true);
+    page.step_with(with_transition(&translation, element))
+        .1
+        .expect("a create applies");
+    let record = css_record(&translation, element);
+    page.step_with(vec![
+        Command::Set {
+            object: record,
+            property: key("LayoutCssStyle", "widthKind"),
+            value: CommandValue::Unsigned(1),
+        },
+        Command::Set {
+            object: record,
+            property: key("LayoutCssStyle", "width"),
+            value: CommandValue::Number(200.0),
+        },
+    ])
+    .1
+    .expect("the set applies");
+    let mut widths = vec![width(&page, element as u32)];
+    for _ in 0..6 {
+        page.step(0.1);
+        widths.push(width(&page, element as u32));
+    }
+    assert_eq!(widths.first(), Some(&160.0), "{widths:?}");
+    assert!(
+        widths.windows(2).all(|pair| pair[0] <= pair[1]) && widths[6] > 160.0 && widths[6] < 200.0,
+        "glides: {widths:?}"
+    );
+}
+
+/// The CSS record of the box at `element`.
+fn css_record(translation: &Translation, element: usize) -> ObjectRef {
+    let record = (1..translation.table.len())
+        .find(|index| {
+            translation.parents[*index] == element
+                && translation.table[*index].is_a("LayoutCssStyle")
+        })
+        .expect("the box has a CSS record");
+    translation.reference(record)
+}
+
+/// The batch that creates the measuring scene's box late, with a linear
+/// transition of one second on the box's style.
+fn with_transition(translation: &Translation, element: usize) -> Vec<Command> {
+    let style = translation.table[element]
+        .uint(LayoutComponentBase::STYLE_ID_PROPERTY_KEY)
+        .expect("the box has a style") as usize;
+    assert!(translation.table[style].is_a("LayoutComponentStyle"));
+    let mut batch = late_commands(translation, element);
+    let style = translation.reference(style);
+    for (property, value) in [
+        ("animationStyleType", CommandValue::Unsigned(2)),
+        ("interpolationType", CommandValue::Unsigned(1)),
+        ("interpolationTime", CommandValue::Number(1.0)),
+    ] {
+        batch.push(Command::Set {
+            object: style,
+            property: key("LayoutComponentStyle", property),
+            value,
+        });
+    }
+    batch
+}
+
 /// A batch on the driver route answers the engine's refusals as values: a
 /// drop and a move are refused while the page's machine is bound to its
 /// root (until stage 2), a target that leads nowhere is refused before any

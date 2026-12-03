@@ -2217,10 +2217,12 @@ impl Artboard {
     /// `element` restyles, which takes its layout context and inherited
     /// animation from the new parent on the next update; a scroll
     /// constraint on `element` restyles its new viewport; and a text input
-    /// under `element` finds the scroll constraint above it again.
+    /// under `element` finds the scroll constraint above it again. A scroll
+    /// constraint on `element` also forgets its scroll mode, which it
+    /// decided from the viewport it leaves.
     ///
-    /// Dependency edges, collapse, scroll registration, draw order and the
-    /// other derived lists are the rebuild's.
+    /// Dependency edges, collapse, scroll registration, the scroll mode,
+    /// draw order and the other derived lists are the rebuild's.
     pub(super) fn parent_changed(
         root: &CoreHandle,
         element: &CoreHandle,
@@ -2238,6 +2240,12 @@ impl Artboard {
             }
         };
         restyle_viewports();
+        for child in &below {
+            child.with_downcast_mut::<
+                crate::mechanical_port::source::constraints::scrolling::scroll_constraint::ScrollConstraint,
+                _,
+            >(|scroll| scroll.forget_scroll_mode());
+        }
         let old = component_parent(element);
         if let Some(old) = &old {
             old.with_mut(|object| {

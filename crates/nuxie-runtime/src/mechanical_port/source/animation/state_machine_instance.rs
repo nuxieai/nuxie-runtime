@@ -6076,6 +6076,14 @@ impl StateMachineInstance {
         hit
     }
 
+    /// Hits sort to draw order as upstream's sort does
+    /// (`state_machine_instance.cpp:4947-4997`): the artboard's hits first,
+    /// then, walking the draw chain from its start, each drawable takes the
+    /// hits that draw at it, each swapped with the first hit not yet sorted.
+    /// Our layer (UNIV-7709): the swaps are done in one walk of the hits.
+    /// Each drawable finds its hits by a map from where they draw, built
+    /// once, instead of a scan of every hit not yet sorted; the hits sit
+    /// where the same swaps would leave them.
     fn sort_hit_components(&mut self) {
         let count = self.hit_components.len();
         let mut sorted = 0;
@@ -6085,6 +6093,24 @@ impl StateMachineInstance {
                 self.hit_components.swap(sorted, index);
                 sorted += 1;
             }
+        }
+        // Each hit is named by its place after the artboard's hits sorted;
+        // `hit_at` says which hit sits at each place, and `place` where
+        // each hit sits, as the swaps move them.
+        let mut hit_at: Vec<usize> = (0..count).collect();
+        let mut place: Vec<usize> = (0..count).collect();
+        let mut by_drawable: HashMap<RuntimeDrawableOccurrence, Vec<usize>> = HashMap::new();
+        for (index, hit) in self.hit_components.iter().enumerate().skip(sorted) {
+            // A CSS-content hit sorts where its drawable draws, as hits
+            // follow paint order there (docs/CSS_LAYOUT.md, 4.5): a text
+            // run's hit sits at its Text. Only a run's hit has the two
+            // differ. Translated content keeps upstream's order, where a
+            // run is no drawable and its hit stays at the end.
+            let draws_at = match hit.as_hit_drawable() {
+                Some(hit) if hit.in_css => hit.drawable.clone(),
+                _ => hit.component(),
+            };
+            by_drawable.entry(draws_at).or_default().push(index);
         }
         let mut last = self
             .artboard_instance
@@ -6102,19 +6128,17 @@ impl StateMachineInstance {
             last = Some(previous);
         }
         while let Some(drawable) = last {
-            for index in sorted..count {
-                // A CSS-content hit sorts where its drawable draws, as hits
-                // follow paint order there (docs/CSS_LAYOUT.md, 4.5): a text
-                // run's hit sits at its Text. Only a run's hit has the two
-                // differ. Translated content keeps upstream's order, where a
-                // run is no drawable and its hit stays at the end.
-                let hit = &self.hit_components[index];
-                let draws_here = match hit.as_hit_drawable() {
-                    Some(hit) if hit.in_css => hit.drawable.ptr_eq(&drawable),
-                    _ => hit.component().ptr_eq(&drawable),
-                };
-                if draws_here {
-                    self.hit_components.swap(sorted, index);
+            if let Some(hits) = by_drawable.remove(&drawable) {
+                // The scan this replaces met these hits in the order they
+                // sit, and each swap moves only places at or past the one
+                // it is at, so taking them by place in turn swaps alike.
+                let mut places: Vec<usize> = hits.iter().map(|hit| place[*hit]).collect();
+                places.sort_unstable();
+                for at in places {
+                    let (moved, taken) = (hit_at[sorted], hit_at[at]);
+                    hit_at.swap(sorted, at);
+                    place[moved] = at;
+                    place[taken] = sorted;
                     sorted += 1;
                 }
             }
@@ -6125,6 +6149,12 @@ impl StateMachineInstance {
                 .with(|drawable| drawable.next.as_ref().and_then(|next| next.upgrade()))
                 .flatten();
         }
+        let mut hits: Vec<Option<Rc<dyn HitComponent>>> =
+            std::mem::take(&mut self.hit_components).into_iter().map(Some).collect();
+        self.hit_components = hit_at
+            .into_iter()
+            .map(|hit| hits[hit].take().expect("each hit sits in one place"))
+            .collect();
         self.css_hits = self
             .hit_components
             .iter()
@@ -6144,13 +6174,17 @@ impl StateMachineInstance {
         if let Some(mut extras) =
             std::cell::RefMut::filter_map(self.input_extras.borrow_mut(), Sidecar::get_mut).ok()
         {
-            for capture in &mut extras.capture_hits {
-                if let Some(index) = self
+            if !extras.capture_hits.is_empty() {
+                let draw_index: HashMap<*const (), usize> = self
                     .hit_components
                     .iter()
-                    .position(|hit| Rc::ptr_eq(hit, &capture.hit))
-                {
-                    capture.draw_index = index;
+                    .enumerate()
+                    .map(|(index, hit)| (Rc::as_ptr(hit) as *const (), index))
+                    .collect();
+                for capture in &mut extras.capture_hits {
+                    if let Some(&index) = draw_index.get(&(Rc::as_ptr(&capture.hit) as *const ())) {
+                        capture.draw_index = index;
+                    }
                 }
             }
             extras

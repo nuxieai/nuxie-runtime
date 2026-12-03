@@ -246,7 +246,11 @@ impl LinearAnimationCells {
                     self.end_time() - local
                 }
             }
-            _ => unreachable!("source globalToLocalSeconds requires a named loop value"),
+            // Upstream reaches RIVE_UNREACHABLE (linear_animation.cpp:222) for
+            // a loop value the file gives outside 0 to 2. Our layer
+            // (UNIV-7604): as the advance, which does not wrap such a value,
+            // map it as a one-shot.
+            _ => seconds + self.start_time(),
         }
     }
 }

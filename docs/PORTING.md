@@ -2391,8 +2391,8 @@ unchanged: a rebuild of every loaded corpus file equals its first build
 
 A `Drop` takes a layout box other than the artboard, with everything under it.
 An element inside another element dropped in the same batch is refused; drop
-the outer one. Every drop is refused while a state machine instance is bound
-to the instance (below). A drop takes the element out of its parent's
+the outer one. A state machine instance bound to the instance follows the
+drop (below). A drop takes the element out of its parent's
 children; takes dropped focus nodes and semantic nodes out of their trees;
 deletes data binds whose target is dropped; takes the objects out of the order
 list, the table, the artboard's own sets, the referencer lists of the file
@@ -2487,19 +2487,31 @@ storage drop the host and what it showed on their next read. A batch that
 removed no host leaves them. A C host reads the receipt in
 `NuxSceneCommandOutcome` (below, "A batch through a driver round").
 
-A state machine instance keeps the objects it was built from: its hit
-components, the targets its listeners act on and hold during a gesture, and
-the animation resets of the transitions it runs. A later advance or pointer
-event reads them, and some of those reads expect a live object. So a `Drop`
-is refused while a state machine instance is bound to the instance
-(`DropWhileStateMachineBound`). Each state machine instance registers a weak
-anchor with its artboard instance when it is made, so the check sees only
-live ones. Stage 2 has the instance rebuild its hit lists and listener groups
-by its own setup when the tree revision moved, and lifts the refusal. A
-create is applied under a bound instance: the new objects are not hit-tested
-until then. An animation instance outside a state machine holds no object
-across frames: its keyed objects resolve their table id at each apply, and an
-empty slot reads as nothing.
+A state machine instance bound to the instance follows each batch (stage 2,
+UNIV-7709). An instance is made in two parts. Its once part comes from its
+definition and lives as long as it does: inputs, layers, data binds, view
+model watchers, a listener group for each pointer listener (which tracks
+each pointer's gesture), nested event links and script instances. Its tree
+part is derived from the tree in one place (`derive_tree_part`): the hit
+components, the focus, keyboard, semantic and gamepad groups, the groups a
+scroll provides, a scripted drawable's hit, the text inputs' groups and the
+capture hits, sorted to draw order. Each instance registers a weak handle
+with its artboard instance when it is made. When a batch rebuilt
+(`needs_tree_part_derived`), each live one derives its tree part again,
+keeping groups by source: a focus, keyboard, semantic or gamepad group by
+its listener and the data it is on, what a component provides by the
+component, a nested artboard's or list's hit by its host and a text input's
+group by the text input. The hits are made again. The scroll latch, the CSS
+drag owners, the pointer claims and the pointers turned off are fitted to the
+part derived again, and focus and semantic events queued for a group that
+went are dropped. A group whose targets a batch dropped cancels the pointers
+it tracks, as collapsed content does: its press reports nothing. A target
+that moved keeps its gesture and is judged in its new place. An animation
+reset skips a target that has gone, in its writes and in the seeds of a blend
+accumulator, by one rule (`AnimationReset::applies_to`): a target that has
+gone applies nothing, as for a keyed object. An animation instance outside a
+state machine holds no object across frames: its keyed objects resolve their
+table id at each apply, and an empty slot reads as nothing.
 
 File assets. A file names its assets by index, and only import resolves the
 index into the asset and lists the referencing object on it. A batch names an
@@ -2605,6 +2617,10 @@ the live tree in a test that ties the walk to the pass's downward
 collection (`layout_providers_occurrence`). When a batch is refused, the
 earliest refused command is reported; a new parent no layout reaches is
 read from the moves checked up to that command.
+
+A move applies while a state machine instance is bound to the instance: the
+instance derives its tree part again (above), and each hit it makes reads
+its target's ancestors where the move left it.
 
 A move to where the box already is (the same parent, after the sibling it
 already follows) is accepted and does nothing: it is not in the receipt,
@@ -2971,17 +2987,13 @@ its values are written before it is attached, so each lands at once.
 
 What is not done by command: copying an edited instance, moving anything
 but a layout box, moving a box under a group or a solo or one that holds a
-host, a new asset for an existing image, Rive file values, scroll physics of
-its own (a created scroll constraint takes a clone of one of the file's;
-the physics kinds themselves are not created), new physics for an existing
-scroll constraint, nested artboards and component lists, animators, blends and state machines
-and listeners (linear motions are made and played by command, below), drops
-and moves while a state machine instance is bound, and the pressable and hit
-lists of state machines. Left for later: in stage 2 a bound state machine
-instance rebuilds its hit lists
-and listener groups by its own setup when the tree revision moved, and checks
-the targets it holds again; in stage 3 animation instances prune by the
-receipt's dropped objects.
+host, a new asset for an existing image, Rive file values, scroll physics,
+nested artboards and component lists, animators, blends and state machines
+and listeners (linear motions are made and played by command, below), and the
+pressable lists of state machines. A bound state machine instance derives its
+tree part again after a batch that rebuilt, keeping groups by source (stage
+2, above), so drops and moves apply while one is bound. Left for later: in
+stage 3 animation instances prune by the receipt's dropped objects.
 
 The proof is `artboard_commands_tests.rs`. It reads real files: every CSS
 scene the CSS-mode test builders import, the live move and group opacity
@@ -3238,25 +3250,12 @@ A batch that applied counts as a change, so the round's settle lays the
 instance out before the frame is drawn, as for any other write; a refused
 batch is no change.
 
-A host names an object a batch created by the id the batch gave it:
-`SceneObject::created(path, rows, id)`, and in C a `NuxSceneObject` whose
-`object_kind` is `NUX_SCENE_COMMAND_OBJECT_ID`, the kind a command buffer
-names a created object by, with the id in `created_id`.
-Every write, reset, row call, instance replacement and read (island frames,
-text field looks, text copy, semantic node lookup) resolves an object through
-one function (`object_in`, page_player/driver.rs): a loaded object by its
-slot, a created one by its id while it lives. A dropped id, or one never
-given, is `NotFound` (C `NOT_FOUND`). A created box that is leaving, or an
-object within one, is still live until its exit ends, and answers as a
-loaded one leaving does: its island frame is the frame it is drawn at, held
-where it stood when it began to leave, with its exit's opacity; it has no
-semantic node (`NOT_FOUND`), as a leaving box is out of the semantic tree; a
-text field within it keeps its look and its text.
-
-Through a page, a batch neither drops nor moves: every page player's machine
-binds the page's root artboard, and every keyed list's machine binds its row,
-so `Drop` and `Move` are refused there (`DropWhileStateMachineBound`) until
-stage 2. A player with no machine (a static page) takes them too.
+Through a page, a batch drops and moves as it does anywhere: every page
+player's machine binds the page's root artboard, and every keyed list's
+machine binds its row, and each follows the batch (stage 2, above). A player
+with no machine (a static page) takes them too. The refusal codes 27 and 40,
+which named a drop and a move refused while a machine was bound, are
+retired.
 
 A box created in a round takes its measured size in that step (UNIV-7661).
 The round's first settle can lay a new box out before its content's
@@ -3331,6 +3330,19 @@ them, `NUX_SCENE_COMMAND_OUTCOME_MIN_SIZE`, is written up to `moved_count`
 and not past it). Its views live until the `drive` call returns. A call
 with no outcome or one too small applies nothing, and a call after the turn
 finds no writer (HANDLE_MISMATCH).
+
+Stage 2's proof is `artboard_commands_machine_tests.rs`: a machine bound
+before a batch equals one bound right after it on the same tree, for a
+`Create`, a `Drop`, a `Move` and a `Set` of the first four elements of each
+qualifying source and of each CSS scene that holds a state machine. They
+compare by the hits as tree places in order, by what a grid of points hits,
+listens to, is covered by and scrolls, and by what a script of presses,
+drags and scrolls reports, takes and scrolls, with the focus after it. A
+press whose target is dropped reports nothing; one whose target moves lands
+in its new place; a press and a scroll drag go on across an unrelated batch;
+a keyed target dropped mid-transition and under a blend state applies
+nothing; and a seeded sweep of creates, drops and moves with taps between
+keeps the bound machine equal to a fresh one.
 
 ### Exits
 

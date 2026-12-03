@@ -889,6 +889,20 @@ impl LayoutParticipant {
             })
             .unwrap_or_else(|| YGDisplay::from(self.base.display_value()) == YGDisplay::None)
     }
+    /// Our layer (UNIV-7604): the collapse `owner`, a participant, asks of its
+    /// host, as its style sync asks it (only once it has layout data).
+    pub(crate) fn host_collapse_occurrence(owner: &CoreHandle) -> Option<(CoreHandle, bool)> {
+        owner
+            .with_downcast::<Self, _>(|participant| {
+                participant
+                    .layout_data
+                    .is_some()
+                    .then(|| participant.host_collapse_request())
+                    .flatten()
+            })
+            .flatten()
+    }
+
     fn host_collapse_request(&self) -> Option<(CoreHandle, bool)> {
         let owner = self.owner_handle();
         let mut parent_hides_host = owner

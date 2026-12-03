@@ -89,6 +89,8 @@ struct Lists {
     dependents: Vec<(String, Vec<String>)>,
     // The boxes marked as a scroll constraint's or bar's interaction target.
     interaction_targets: Vec<u32>,
+    // The components whose collapse is set.
+    collapsed: Vec<u32>,
 }
 
 impl Lists {
@@ -137,7 +139,11 @@ impl Lists {
             };
             let mut dependents = Vec::new();
             let mut interaction_targets = Vec::new();
+            let mut collapsed = Vec::new();
             if let Some(component) = CoreCapabilities::as_component(artboard) {
+                if component.is_collapsed() {
+                    collapsed.push(0);
+                }
                 dependents.push((
                     "0".to_owned(),
                     component.dependents().iter().map(name).collect(),
@@ -152,6 +158,9 @@ impl Lists {
                 }
                 object.with(|object| {
                     if let Some(component) = object.as_component() {
+                        if component.is_collapsed() {
+                            collapsed.push(index as u32);
+                        }
                         dependents.push((
                             index.to_string(),
                             component.dependents().iter().map(name).collect(),
@@ -228,6 +237,7 @@ impl Lists {
                 bitmap_cache: artboard.bitmap_cache.as_ref().map(id),
                 dependents,
                 interaction_targets,
+                collapsed,
             }
         })
         .expect("live artboard")
@@ -378,8 +388,8 @@ fn check_file(bytes: &[u8]) -> Outcome {
 }
 
 /// A rebuild of loaded content nobody edited leaves the draw list, the
-/// dependency order, every registration and the frame as they were, both
-/// in table order and with a seeded order list.
+/// dependency order, every registration, every collapse and the frame as
+/// they were, both in table order and with a seeded order list.
 #[test]
 #[ignore = "oracle: runs in nuxie-runtime__oracle_test"]
 fn rebuild_changes_nothing_on_loaded_content() {

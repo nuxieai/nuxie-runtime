@@ -232,6 +232,7 @@ class AbiAndElfContractTests(unittest.TestCase):
         self.assertIn("nux_player_step_result_rule_report_list_item", partitions["portable"])
         self.assertIn("nux_view_model_mutation_result_rule_report", partitions["portable"])
         self.assertIn("nux_view_model_mutation_result_rule_report_list_item", partitions["portable"])
+        self.assertIn("nux_scene_writer_apply_commands", partitions["portable"])
 
     def test_contract_fingerprint_covers_header_layout_and_all_four_partitions(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

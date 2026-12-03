@@ -4,20 +4,22 @@
 //! every ordinary `nux_player_step` the player calls `drive` once after its
 //! advance and again after each round that changed the scene, up to
 //! `NUX_PLAYER_DRIVER_MAX_ROUNDS`. During that call the host may write
-//! properties and reset subtrees through the `NuxSceneWriter` it receives;
+//! properties, reset subtrees and apply batches of commands that build and
+//! edit an instance's tree through the `NuxSceneWriter` it receives;
 //! the writer is valid only until `drive` returns.
 use std::ffi::c_void;
 use std::thread;
 
 use nuxie::page_player::{
-    DriverFault, DriverRound, FieldText, HostDriver, MAX_DRIVER_ROUNDS, OwnedPlayerEvent,
-    RuntimeGeometryHitPathSegment, RuntimeListRowKey, SceneObject, SceneWriteError, SceneWriter,
+    CommandRefusal, DriverFault, DriverRound, FieldText, HostDriver, MAX_DRIVER_ROUNDS, ObjectRef,
+    OwnedPlayerEvent, RuntimeGeometryHitPathSegment, RuntimeListRowKey, SceneObject,
+    SceneWriteError, SceneWriter,
 };
 
 use super::{
     HandleKind, NuxByteView, NuxPlayer, NuxPlayerEventPropertyView, NuxStatus, NuxStringView,
     enter_handle, event_property_view, ffi_guard, optional_byte_view, page_status, register_handle,
-    remove_handle, status_code, struct_size_supports, with_utf8_view,
+    remove_handle, status_code, struct_size_supports, with_utf8_view, write_caller_struct,
 };
 
 /// The most rounds a driver is asked in one step. A driver still writing in
@@ -157,6 +159,9 @@ pub struct NuxPlayerDriverRound {
 /// Writes into the player's artboard, valid for one `drive` call.
 pub struct NuxSceneWriter {
     scene: *mut SceneWriter<'static>,
+    /// What each `nux_scene_writer_apply_commands` call of this turn
+    /// answered, which its outcome's views borrow until the turn ends.
+    outcomes: Vec<CommandOutcome>,
 }
 
 /// A host driver: `drive` is required; `release`, when set, is called once
@@ -330,6 +335,7 @@ impl HostDriver for CDriver {
         };
         let writer = Box::into_raw(Box::new(NuxSceneWriter {
             scene: (scene as *mut SceneWriter<'_>).cast::<SceneWriter<'static>>(),
+            outcomes: Vec::new(),
         }));
         register_handle(writer, HandleKind::SceneWriter, thread::current().id());
         let status = unsafe { (self.drive)(self.context, &round_view, writer) };
@@ -669,6 +675,294 @@ pub unsafe extern "C" fn nux_scene_writer_reset(
         })
     })
 }
+
+/// `NuxSceneCommandOutcome::refusal`: the batch applied.
+pub const NUX_SCENE_COMMAND_REFUSAL_NONE: u32 = 0;
+/// The buffer is malformed, refused whole: `byte_offset` names the byte
+/// where it went wrong and `command_index`, when set, the record it was in.
+pub const NUX_SCENE_COMMAND_REFUSAL_BUFFER: u32 = 1;
+/// The buffer was made against another schema, refused whole; `reason`
+/// names both digests.
+pub const NUX_SCENE_COMMAND_REFUSAL_SCHEMA: u32 = 2;
+/// The target names no artboard instance the round can reach.
+pub const NUX_SCENE_COMMAND_REFUSAL_TARGET: u32 = 3;
+/// The engine refused the command at `command_index`, or attaching what the
+/// batch created failed; nothing changed.
+pub const NUX_SCENE_COMMAND_REFUSAL_COMMAND: u32 = 4;
+
+/// The first four bytes of a command buffer, "NXCB", read as a
+/// little-endian `uint32_t`.
+pub const NUX_SCENE_COMMAND_BUFFER_MAGIC: u32 = 0x4243584E;
+/// The command buffer revision this runtime reads.
+pub const NUX_SCENE_COMMAND_BUFFER_REVISION: u16 = 1;
+/// The command buffer header's size in bytes.
+pub const NUX_SCENE_COMMAND_BUFFER_HEADER_SIZE: usize = 24;
+/// The schema digest this runtime reads command buffers by. A buffer that
+/// carries another is refused whole.
+pub const NUX_SCENE_COMMAND_SCHEMA_DIGEST: u64 = 0x8440cdbf96209398;
+/// Command record tags.
+pub const NUX_SCENE_COMMAND_TAG_CREATE: u16 = 1;
+pub const NUX_SCENE_COMMAND_TAG_SET: u16 = 2;
+pub const NUX_SCENE_COMMAND_TAG_DROP: u16 = 3;
+pub const NUX_SCENE_COMMAND_TAG_MOVE: u16 = 4;
+/// Object reference kinds, in a buffer and in `NuxSceneCommandObject`: none
+/// (where a command takes none), an object the instance was loaded with by
+/// its table index, an object created by command by its id.
+pub const NUX_SCENE_COMMAND_OBJECT_NONE: u32 = 0;
+pub const NUX_SCENE_COMMAND_OBJECT_LOADED: u32 = 1;
+pub const NUX_SCENE_COMMAND_OBJECT_ID: u32 = 2;
+/// Value kinds of a `Set` record.
+pub const NUX_SCENE_COMMAND_VALUE_NUMBER: u8 = 1;
+pub const NUX_SCENE_COMMAND_VALUE_UNSIGNED: u8 = 2;
+pub const NUX_SCENE_COMMAND_VALUE_BOOL: u8 = 3;
+pub const NUX_SCENE_COMMAND_VALUE_COLOR: u8 = 4;
+pub const NUX_SCENE_COMMAND_VALUE_TEXT: u8 = 5;
+pub const NUX_SCENE_COMMAND_VALUE_BYTES: u8 = 6;
+pub const NUX_SCENE_COMMAND_VALUE_ID: u8 = 7;
+pub const NUX_SCENE_COMMAND_VALUE_ASSET: u8 = 8;
+
+// The header carries these as literals; each is the runtime's own.
+const _: () = {
+    use nuxie::page_player::command_buffer as buffer;
+    use nuxie::page_player::command_buffer::refusal;
+    assert!(NUX_SCENE_COMMAND_REFUSAL_NONE == refusal::APPLIED);
+    assert!(NUX_SCENE_COMMAND_REFUSAL_BUFFER == refusal::BUFFER);
+    assert!(NUX_SCENE_COMMAND_REFUSAL_SCHEMA == refusal::SCHEMA);
+    assert!(NUX_SCENE_COMMAND_REFUSAL_TARGET == refusal::TARGET);
+    assert!(NUX_SCENE_COMMAND_REFUSAL_COMMAND == refusal::COMMAND);
+    assert!(NUX_SCENE_COMMAND_BUFFER_MAGIC == u32::from_le_bytes(buffer::MAGIC));
+    assert!(NUX_SCENE_COMMAND_BUFFER_REVISION == buffer::REVISION);
+    assert!(NUX_SCENE_COMMAND_BUFFER_HEADER_SIZE == buffer::HEADER_LEN);
+    assert!(NUX_SCENE_COMMAND_SCHEMA_DIGEST == buffer::SCHEMA_DIGEST);
+    assert!(NUX_SCENE_COMMAND_TAG_CREATE == buffer::TAG_CREATE);
+    assert!(NUX_SCENE_COMMAND_TAG_SET == buffer::TAG_SET);
+    assert!(NUX_SCENE_COMMAND_TAG_DROP == buffer::TAG_DROP);
+    assert!(NUX_SCENE_COMMAND_TAG_MOVE == buffer::TAG_MOVE);
+    assert!(NUX_SCENE_COMMAND_OBJECT_NONE == buffer::REFERENCE_NONE);
+    assert!(NUX_SCENE_COMMAND_OBJECT_LOADED == buffer::REFERENCE_LOADED);
+    assert!(NUX_SCENE_COMMAND_OBJECT_ID == buffer::REFERENCE_ID);
+    assert!(NUX_SCENE_COMMAND_VALUE_NUMBER == buffer::VALUE_NUMBER);
+    assert!(NUX_SCENE_COMMAND_VALUE_UNSIGNED == buffer::VALUE_UNSIGNED);
+    assert!(NUX_SCENE_COMMAND_VALUE_BOOL == buffer::VALUE_BOOL);
+    assert!(NUX_SCENE_COMMAND_VALUE_COLOR == buffer::VALUE_COLOR);
+    assert!(NUX_SCENE_COMMAND_VALUE_TEXT == buffer::VALUE_TEXT);
+    assert!(NUX_SCENE_COMMAND_VALUE_BYTES == buffer::VALUE_BYTES);
+    assert!(NUX_SCENE_COMMAND_VALUE_ID == buffer::VALUE_ID);
+    assert!(NUX_SCENE_COMMAND_VALUE_ASSET == buffer::VALUE_ASSET);
+};
+
+/// An object as a batch's receipt names it: `kind` is
+/// `NUX_SCENE_COMMAND_OBJECT_LOADED` with its table index in `value`, or
+/// `NUX_SCENE_COMMAND_OBJECT_ID` with the id its create gave it. A command
+/// id is 64 bits wide, as in a buffer: ids are never given twice, and a
+/// 32-bit counter at a sustained thousand creates a second runs out in
+/// about 49 days. `reserved` is zero. This record's layout is fixed.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NuxSceneCommandObject {
+    pub kind: u32,
+    pub reserved: u32,
+    pub value: u64,
+}
+
+/// What `nux_scene_writer_apply_commands` answered. Fields may be appended;
+/// initialize `struct_size` to `sizeof(NuxSceneCommandOutcome)`.
+///
+/// `refusal` is `NUX_SCENE_COMMAND_REFUSAL_NONE` for a batch that applied,
+/// and then the receipt fields hold what it did; otherwise it is the kind of
+/// refusal, `problem` its stable code within that kind, and nothing changed.
+/// `reason` describes a refusal in words, for logs. The views (`reason`,
+/// `created`, `dropped`, `moved`) are valid until the `drive` call that
+/// received the writer returns.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct NuxSceneCommandOutcome {
+    pub struct_size: u32,
+    /// One of the `NUX_SCENE_COMMAND_REFUSAL_*` constants.
+    pub refusal: u32,
+    /// The refusal's code within its kind; 0 for a batch that applied.
+    pub problem: u32,
+    /// Whether `command_index` names the command refused, or the record a
+    /// malformation is in.
+    pub has_command_index: bool,
+    pub command_index: usize,
+    /// Whether `byte_offset` names the byte of the buffer where it went
+    /// wrong (a malformed buffer only).
+    pub has_byte_offset: bool,
+    pub byte_offset: usize,
+    pub reason: NuxStringView,
+    /// The instance's tree revision after the batch: a batch that creates,
+    /// drops or moves anything moves it by one.
+    pub revision: u64,
+    /// Whether the batch changed anything the instance derives (anything
+    /// created, dropped, moved or set).
+    pub rebuilt: bool,
+    /// The ids of the objects created, in batch order (64 bits, as in a
+    /// buffer).
+    pub created: *const u64,
+    pub created_count: usize,
+    /// Every object taken out, in table order: each dropped element with
+    /// everything under it.
+    pub dropped: *const NuxSceneCommandObject,
+    pub dropped_count: usize,
+    /// The boxes moved, in batch order, each as its move named it.
+    pub moved: *const NuxSceneCommandObject,
+    pub moved_count: usize,
+}
+
+pub const NUX_SCENE_COMMAND_OUTCOME_MIN_SIZE: usize = std::mem::size_of::<NuxSceneCommandOutcome>();
+
+/// The storage an outcome's views borrow.
+struct CommandOutcome {
+    reason: String,
+    created: Vec<u64>,
+    dropped: Vec<NuxSceneCommandObject>,
+    moved: Vec<NuxSceneCommandObject>,
+}
+
+fn command_object(object: &ObjectRef) -> NuxSceneCommandObject {
+    match *object {
+        ObjectRef::Loaded(index) => NuxSceneCommandObject {
+            kind: NUX_SCENE_COMMAND_OBJECT_LOADED,
+            reserved: 0,
+            value: u64::from(index),
+        },
+        ObjectRef::Id(value) => NuxSceneCommandObject {
+            kind: NUX_SCENE_COMMAND_OBJECT_ID,
+            reserved: 0,
+            value,
+        },
+    }
+}
+
+/// Apply the batch of commands in the buffer `commands` to the artboard
+/// instance `target` names, inside this round: the player's own artboard
+/// (local id 0 with no path), or the artboard of the nested occurrence or
+/// keyed list row its path and rows lead to (local id 0 there). The buffer
+/// is read during the call and not kept; its layout is the
+/// `NUX_SCENE_COMMAND_BUFFER_*` header followed by one record per command
+/// (docs/page-player.md, "Host driver"). The batch is checked whole and
+/// applied whole or not at all, and a batch that applied counts as a change,
+/// so the round settles and lays it out in this step.
+///
+/// `out_outcome` is required and receives the receipt or the refusal. OK
+/// for a batch that applied; INVALID_ARGUMENT for a malformed buffer, one
+/// made against another schema, or a batch the engine refused; NOT_FOUND
+/// for a target path that leads nowhere. On a player whose state machine is
+/// bound to its artboard (every page with a machine), drops and moves are
+/// refused and creates and sets apply. NULL_ARGUMENT for a NULL
+/// `out_outcome` or a NULL `commands` with a length, INVALID_STRUCT_SIZE
+/// for an outcome too small, and HANDLE_MISMATCH for a writer whose turn has
+/// ended; none of these applies anything.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nux_scene_writer_apply_commands(
+    writer: *mut NuxSceneWriter,
+    target: *const NuxSceneObject,
+    commands: *const u8,
+    commands_len: usize,
+    out_outcome: *mut NuxSceneCommandOutcome,
+) -> NuxStatus {
+    ffi_guard(NuxStatus::RuntimeError, || {
+        let _writer_call = match enter_handle(writer, HandleKind::SceneWriter) {
+            Ok(guard) => guard,
+            Err(status) => return status,
+        };
+        // The outcome is checked before anything applies, so an applied
+        // batch always has its receipt read back.
+        if out_outcome.is_null() {
+            return NuxStatus::NullArgument;
+        }
+        let caller_size = unsafe { out_outcome.cast::<u32>().read() };
+        if !struct_size_supports(caller_size, NUX_SCENE_COMMAND_OUTCOME_MIN_SIZE) {
+            return NuxStatus::InvalidStructSize;
+        }
+        let target = match unsafe { read_scene_object(target) } {
+            Ok(target) => target,
+            Err(status) => return status,
+        };
+        let bytes = match unsafe { byte_slice(commands, commands_len) } {
+            Ok(bytes) => bytes,
+            Err(status) => return status,
+        };
+        // The handle is registered only while its turn's `drive` call runs,
+        // and the turn holds the scene borrowed for exactly that long.
+        let Some(writer) = (unsafe { writer.as_mut() }) else {
+            return NuxStatus::RuntimeError;
+        };
+        let Some(scene) = (unsafe { writer.scene.as_mut() }) else {
+            return NuxStatus::RuntimeError;
+        };
+        let answer = scene.apply_command_buffer(&target, bytes);
+        let (status, stored) = match &answer {
+            Ok(receipt) => (
+                NuxStatus::Ok,
+                CommandOutcome {
+                    reason: String::new(),
+                    created: receipt.created.clone(),
+                    dropped: receipt.dropped.iter().map(command_object).collect(),
+                    moved: receipt.moved.iter().map(command_object).collect(),
+                },
+            ),
+            Err(refusal) => (
+                match refusal {
+                    CommandRefusal::Target(error) => write_status(*error),
+                    CommandRefusal::Batch(_) | CommandRefusal::Buffer(_) => {
+                        NuxStatus::InvalidArgument
+                    }
+                },
+                CommandOutcome {
+                    reason: refusal.to_string(),
+                    created: Vec::new(),
+                    dropped: Vec::new(),
+                    moved: Vec::new(),
+                },
+            ),
+        };
+        writer.outcomes.push(stored);
+        let stored = writer.outcomes.last().expect("just stored");
+        let (refusal, problem, command_index, byte_offset) = match &answer {
+            Ok(_) => (NUX_SCENE_COMMAND_REFUSAL_NONE, 0, None, None),
+            Err(refusal) => (
+                refusal.kind(),
+                refusal.problem_code(),
+                refusal.command_index(),
+                refusal.byte_offset(),
+            ),
+        };
+        let (revision, rebuilt) = answer
+            .as_ref()
+            .map_or((0, false), |receipt| (receipt.revision, receipt.rebuilt));
+        let outcome = NuxSceneCommandOutcome {
+            struct_size: u32::try_from(std::mem::size_of::<NuxSceneCommandOutcome>())
+                .unwrap_or(u32::MAX),
+            refusal,
+            problem,
+            has_command_index: command_index.is_some(),
+            command_index: command_index.unwrap_or(0),
+            has_byte_offset: byte_offset.is_some(),
+            byte_offset: byte_offset.unwrap_or(0),
+            reason: optional_byte_view(Some(stored.reason.as_bytes())),
+            revision,
+            rebuilt,
+            created: stored.created.as_ptr(),
+            created_count: stored.created.len(),
+            dropped: stored.dropped.as_ptr(),
+            dropped_count: stored.dropped.len(),
+            moved: stored.moved.as_ptr(),
+            moved_count: stored.moved.len(),
+        };
+        match unsafe {
+            write_caller_struct(out_outcome, &outcome, NUX_SCENE_COMMAND_OUTCOME_MIN_SIZE)
+        } {
+            Ok(()) => status,
+            Err(status) => status,
+        }
+    })
+}
+
+#[cfg(test)]
+#[path = "scene_commands_tests.rs"]
+mod scene_commands_tests;
 
 /// Replace the instance the nested artboard host `host` holds with a fresh
 /// instance of the same artboard, made from the file: its objects hold the

@@ -1603,6 +1603,96 @@
       ]
     },
     {
+      "name": "NuxSceneCommandObject",
+      "size": 16,
+      "alignment": 8,
+      "fields": [
+        {
+          "name": "kind",
+          "offset": 0
+        },
+        {
+          "name": "reserved",
+          "offset": 4
+        },
+        {
+          "name": "value",
+          "offset": 8
+        }
+      ]
+    },
+    {
+      "name": "NuxSceneCommandOutcome",
+      "size": 120,
+      "alignment": 8,
+      "fields": [
+        {
+          "name": "struct_size",
+          "offset": 0
+        },
+        {
+          "name": "refusal",
+          "offset": 4
+        },
+        {
+          "name": "problem",
+          "offset": 8
+        },
+        {
+          "name": "has_command_index",
+          "offset": 12
+        },
+        {
+          "name": "command_index",
+          "offset": 16
+        },
+        {
+          "name": "has_byte_offset",
+          "offset": 24
+        },
+        {
+          "name": "byte_offset",
+          "offset": 32
+        },
+        {
+          "name": "reason",
+          "offset": 40
+        },
+        {
+          "name": "revision",
+          "offset": 56
+        },
+        {
+          "name": "rebuilt",
+          "offset": 64
+        },
+        {
+          "name": "created",
+          "offset": 72
+        },
+        {
+          "name": "created_count",
+          "offset": 80
+        },
+        {
+          "name": "dropped",
+          "offset": 88
+        },
+        {
+          "name": "dropped_count",
+          "offset": 96
+        },
+        {
+          "name": "moved",
+          "offset": 104
+        },
+        {
+          "name": "moved_count",
+          "offset": 112
+        }
+      ]
+    },
+    {
       "name": "NuxSceneListItem",
       "size": 32,
       "alignment": 8,

@@ -14214,9 +14214,9 @@ fn css_drag_lifted_past_its_edge_over_a_cover_skips_its_drag_end() {
 
 impl Scene {
     /// The file's one state machine, started, in a scene with a link. It is
-    /// built before the first frame, as a host builds it: a run's hit dirties
-    /// its Text, and a Text already clean takes that back through its style
-    /// while it is borrowed. The frames after it lay the words out.
+    /// built before the first frame; one built after a frame takes the link
+    /// too (`css_link_machine_made_after_a_frame_takes_the_click`). The
+    /// frames after it lay the words out.
     fn link_machine(&self) -> crate::RuntimeStateMachineInstanceHandle {
         let machine = self.machine();
         self.advance(3);
@@ -14266,6 +14266,22 @@ fn css_link_on_an_opaque_box_takes_the_click() {
         click(&machine, 100.0, 10.0),
         (true, vec!["link clicked".to_owned()]),
         "the link on the box"
+    );
+}
+
+/// A machine made after the scene's first frames takes a link in its text:
+/// the run's hit dirties a Text already clean, whose dirt comes back to it
+/// through its style.
+#[test]
+fn css_link_machine_made_after_a_frame_takes_the_click() {
+    let f = link_on_a_button(true, true);
+    f.advance(3);
+    let machine = f.machine();
+    f.advance(3);
+    machine.with_instance_mut(|machine| machine.advance_seconds(0.0));
+    assert_eq!(
+        click(&machine, 30.0, 10.0),
+        (true, vec!["link clicked".to_owned()])
     );
 }
 
@@ -28212,6 +28228,10 @@ pub(crate) const EVERY_TEST: &[(&str, fn())] = &[
     (
         "css_link_on_an_opaque_box_takes_the_click",
         css_link_on_an_opaque_box_takes_the_click,
+    ),
+    (
+        "css_link_machine_made_after_a_frame_takes_the_click",
+        css_link_machine_made_after_a_frame_takes_the_click,
     ),
     (
         "css_link_in_an_opaque_box_clicks_both_the_link_first",

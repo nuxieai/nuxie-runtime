@@ -236,6 +236,8 @@ struct B {
     /// Images of the file's one image asset hosting a LayoutParticipant,
     /// each with a LayoutCssStyle of these properties on the image.
     image_participants: Vec<(&'static str, Vec<P>)>,
+    /// An empty Text (named "Note") hosting a LayoutParticipant.
+    text_participant: bool,
 }
 
 /// A paint on a box, with its CSS additions (docs/CSS_LAYOUT.md, 4).
@@ -636,6 +638,11 @@ fn try_scene_spec(size: (f32, f32), spec: ArtboardSpec, root: Option<B>) -> Opti
             let host = slots(entries);
             entries.push(Entry::Participant(host));
             entries.push(Entry::Record(LAYOUT_CSS_STYLE, props.clone(), host));
+        }
+        if node.text_participant {
+            entries.push(Entry::EmptyText(index));
+            let host = slots(entries);
+            entries.push(Entry::Participant(host));
         }
         if let Some(placement) = node.placement {
             entries.push(Entry::Placement(placement, index));
@@ -3063,6 +3070,75 @@ fn css_display_none_on_a_participant_hides_its_host() {
         .find(|bounds| bounds.width() == 40.0)
         .expect("the kept participant");
     assert_eq!(kept.left(), 0.0);
+}
+
+/// A `display: none` box hides what it holds through participants too: a
+/// shape, an image and a text, each hosting a LayoutParticipant that is
+/// itself shown, stay collapsed with their hosts, and the box's sibling
+/// starts the row. A second scene holds the shape alone, which has no asset
+/// and so is also built by command in the command oracles.
+#[test]
+fn css_display_none_box_hides_its_participants() {
+    for every_kind in [true, false] {
+        let f = scene(
+            (400.0, 300.0),
+            css(
+                "Row",
+                [[U(DISPLAY, 1)].as_slice(), &width(300.0), &height(40.0)].concat(),
+                vec![
+                    B {
+                        participants: vec![(
+                            Rect {
+                                name: "Shape",
+                                size: (80.0, 30.0),
+                                grouped: false,
+                                path_scale_x: 1.0,
+                            },
+                            Some(width(40.0).to_vec()),
+                        )],
+                        image_participants: if every_kind {
+                            vec![("Picture", width(40.0).to_vec())]
+                        } else {
+                            vec![]
+                        },
+                        text_participant: every_kind,
+                        ..css(
+                            "Gone",
+                            [[U(DISPLAY, NONE as u64)].as_slice(), &width(100.0)].concat(),
+                            vec![],
+                        )
+                    },
+                    css("Next", width(50.0), vec![]),
+                ],
+            ),
+        );
+        assert_eq!(f.bounds("Next")[0], 0.0);
+        let collapsed = |name: &str| {
+            f.artboard
+                .with_artboard(|artboard| artboard.objects().to_vec())
+                .into_iter()
+                .flatten()
+                .find_map(|handle: CoreHandle| {
+                    handle
+                        .with(|object| {
+                            object
+                                .as_component()
+                                .filter(|component| component.base.name() == name)
+                                .map(|component| component.is_collapsed())
+                        })
+                        .flatten()
+                })
+                .unwrap_or_else(|| panic!("{name}"))
+        };
+        let hosts: &[&str] = if every_kind {
+            &["Shape", "Picture", "Note"]
+        } else {
+            &["Shape"]
+        };
+        for host in hosts {
+            assert!(collapsed(host), "{host} is hidden with its box");
+        }
+    }
 }
 
 /// `display: grid` in CSS mode lays out with Rive's own GridTrack records:
@@ -27232,6 +27308,10 @@ pub(crate) const EVERY_TEST: &[(&str, fn())] = &[
     (
         "css_display_none_on_a_participant_hides_its_host",
         css_display_none_on_a_participant_hides_its_host,
+    ),
+    (
+        "css_display_none_box_hides_its_participants",
+        css_display_none_box_hides_its_participants,
     ),
     (
         "css_grid_uses_rive_grid_tracks",

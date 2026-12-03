@@ -1,4 +1,5 @@
 //! One transactional page operation for every embedding host.
+pub mod command_buffer;
 mod driver;
 mod island;
 mod renew;

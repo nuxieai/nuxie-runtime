@@ -21,11 +21,17 @@ const FRAME: f32 = 1.0 / 60.0;
 /// What a driver round answered for a batch.
 type Answer = Rc<RefCell<Vec<Result<BatchApplied, CommandRefusal>>>>;
 
+/// A batch as a driver hands it to its round: Rust values, or a buffer.
+pub(super) enum Batch {
+    Values(Vec<Command>),
+    Bytes(Vec<u8>),
+}
+
 /// A driver that applies each batch it is handed in round 0 of the next
 /// step, to `target`, and keeps the answer.
 struct Batches {
     target: SceneObject,
-    pending: Rc<RefCell<Vec<Vec<Command>>>>,
+    pending: Rc<RefCell<Vec<Batch>>>,
     answers: Answer,
 }
 
@@ -38,7 +44,10 @@ impl HostDriver for Batches {
         if round.index == 0 {
             let batches: Vec<_> = self.pending.borrow_mut().drain(..).collect();
             for batch in batches {
-                let answer = scene.apply_commands(&self.target, &batch);
+                let answer = match batch {
+                    Batch::Values(commands) => scene.apply_commands(&self.target, &commands),
+                    Batch::Bytes(bytes) => scene.apply_command_buffer(&self.target, &bytes),
+                };
                 self.answers.borrow_mut().push(answer);
             }
         }
@@ -48,17 +57,17 @@ impl HostDriver for Batches {
 
 /// An instance played by a page player, on a state machine bound to it
 /// when `machine`, as every page with a machine binds its root.
-struct Page {
-    live: Live,
+pub(super) struct Page {
+    pub(super) live: Live,
     board: ArtboardInstance,
     playback: Playback,
     player: PagePlayer,
-    pending: Rc<RefCell<Vec<Vec<Command>>>>,
+    pending: Rc<RefCell<Vec<Batch>>>,
     answers: Answer,
 }
 
 impl Page {
-    fn new(live: Live, machine: bool) -> Self {
+    pub(super) fn new(live: Live, machine: bool) -> Self {
         let mut board =
             ArtboardInstance::from_native_handle(live._file.clone(), 0, live.instance.clone());
         let playback = if machine {
@@ -90,7 +99,7 @@ impl Page {
         page
     }
 
-    fn step(&mut self, elapsed_seconds: f32) -> Output {
+    pub(super) fn step(&mut self, elapsed_seconds: f32) -> Output {
         self.player
             .step(
                 &mut self.board,
@@ -107,7 +116,22 @@ impl Page {
 
     /// Hand `batch` to the driver and take one step: the driver applies it
     /// in that step's first round.
-    fn step_with(&mut self, batch: Vec<Command>) -> (Output, Result<BatchApplied, CommandRefusal>) {
+    pub(super) fn step_with(
+        &mut self,
+        batch: Vec<Command>,
+    ) -> (Output, Result<BatchApplied, CommandRefusal>) {
+        self.step_with_batch(Batch::Values(batch))
+    }
+
+    /// `step_with`, the batch handed as a buffer.
+    pub(super) fn step_with_bytes(
+        &mut self,
+        bytes: Vec<u8>,
+    ) -> (Output, Result<BatchApplied, CommandRefusal>) {
+        self.step_with_batch(Batch::Bytes(bytes))
+    }
+
+    fn step_with_batch(&mut self, batch: Batch) -> (Output, Result<BatchApplied, CommandRefusal>) {
         self.pending.borrow_mut().push(batch);
         let output = self.step(FRAME);
         let answer = self.answers.borrow_mut().pop().expect("the driver answered");
@@ -145,7 +169,7 @@ fn with_machine(bytes: &[u8]) -> Translation {
 
 /// The scene whose box (element 3) measures a shape drawn twice as wide as
 /// its path (`a_box_measures_a_new_shape_one_advance_late`), with a machine.
-fn measuring_scene() -> (Translation, usize) {
+pub(super) fn measuring_scene() -> (Translation, usize) {
     let name = "css_shape_content_is_measured_with_its_path_transform #0";
     let (_, _, bytes) = sources()
         .iter()

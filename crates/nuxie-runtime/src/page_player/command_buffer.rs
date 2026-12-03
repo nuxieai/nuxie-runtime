@@ -1,0 +1,768 @@
+//! Our layer (UNIV-7604): the byte form of a batch of commands, as a host
+//! hands one to a driver round across the C interface
+//! (`nux_scene_writer_apply_commands`), and the codes a refusal carries
+//! there.
+//!
+//! A buffer decodes into the same `Command` values the Rust route takes, so
+//! there is one check and one apply (`Artboard::apply_commands`): the bytes
+//! route and the in-process route answer the same for the same batch. A
+//! buffer is borrowed for the call and kept by nothing.
+//!
+//! The layout, every number little-endian:
+//!
+//! - A header of 24 bytes: the magic `NXCB`; the format revision (`u16`,
+//!   1); two reserved bytes, zero; the buffer's exact length in bytes
+//!   (`u64`); and the schema digest the producer was built against (`u64`,
+//!   [`SCHEMA_DIGEST`]).
+//! - Then records, one per command, in batch order, up to the end. There is
+//!   no record count: the header's length ends them. Each starts with its
+//!   tag (`u16`), two reserved bytes (zero) and its own length in bytes
+//!   (`u32`, the header included), which is a multiple of four, so every
+//!   record starts four-aligned; and that length is exactly what its
+//!   contents take.
+//! - An object reference is 8 bytes: its kind (`u32`: 1 an object the
+//!   instance was loaded with, by table index; 2 an object created by
+//!   command, by its id; 0 none, only where the command takes none) and its
+//!   value (`u32`, zero with kind 0).
+//! - `Create` (tag 1, 32 bytes): id (`u32`), kind (`u16`, a type key), two
+//!   reserved bytes, parent reference, after reference (0 for first).
+//! - `Set` (tag 2): object reference, property key (`u16`), value kind
+//!   (`u8`), a reserved byte, then the value: a number (1) as its `f32` bit
+//!   pattern, a whole number (2) as `u32`, a bool (3) as a `u32` that is 0
+//!   or 1, a color (4) as `u32` (0xAARRGGBB); text (5) and bytes (6) as a
+//!   `u32` length, the bytes, and zero bytes up to the next multiple of
+//!   four; an object (7) as a reference.
+//! - `Drop` (tag 3, 16 bytes): the element's reference.
+//! - `Move` (tag 4, 32 bytes): the box's, the parent's and the after
+//!   references (0 for first).
+//!
+//! A buffer is a compiler's output, not an author's file, so a malformed
+//! one is refused whole, naming the byte where it went wrong and the record
+//! it was in: a short or over-long buffer, another magic, revision or
+//! schema digest, a reserved or padding byte that is not zero, an unknown
+//! tag, reference kind or value kind, a bool other than 0 or 1, text that
+//! is not UTF-8, a record cut short or longer than its contents. Nothing
+//! in a well-formed buffer is held to a bound of the format's own: a text
+//! or bytes value is bounded by its record's `u32` length, which is all a
+//! record can hold, and whatever the engine does with a value it does on
+//! both routes alike (a number that is not finite is the engine's refusal;
+//! a value past a limit the engine keeps is held there, never refused).
+use super::{CommandRefusal, SceneObject, SceneWriteError, SceneWriter};
+use crate::mechanical_port::source::artboard::{
+    BatchApplied, BatchProblem, Command, CommandValue, ObjectRef,
+};
+
+/// The first four bytes of every buffer.
+pub const MAGIC: [u8; 4] = *b"NXCB";
+/// The format revision this runtime reads.
+pub const REVISION: u16 = 1;
+/// The header's length in bytes.
+pub const HEADER_LEN: usize = 24;
+/// A record header's length in bytes: tag, reserved, length.
+const RECORD_HEADER_LEN: usize = 8;
+/// A reference's length in bytes: kind and value.
+const REFERENCE_LEN: usize = 8;
+/// What a `Set` record holds before its value: header, object reference,
+/// property key, value kind, reserved byte.
+const SET_PREFIX_LEN: usize = RECORD_HEADER_LEN + REFERENCE_LEN + 4;
+
+const TAG_CREATE: u16 = 1;
+const TAG_SET: u16 = 2;
+const TAG_DROP: u16 = 3;
+const TAG_MOVE: u16 = 4;
+
+const REFERENCE_NONE: u32 = 0;
+const REFERENCE_LOADED: u32 = 1;
+const REFERENCE_ID: u32 = 2;
+
+const VALUE_NUMBER: u8 = 1;
+const VALUE_UNSIGNED: u8 = 2;
+const VALUE_BOOL: u8 = 3;
+const VALUE_COLOR: u8 = 4;
+const VALUE_TEXT: u8 = 5;
+const VALUE_BYTES: u8 = 6;
+const VALUE_ID: u8 = 7;
+
+/// A digest of the schema the runtime reads commands by: every definition's
+/// type key and name, and each of its properties' key, name, declared type
+/// and field kind, in the schema's order. A producer writes the digest it
+/// was built against into each buffer; a buffer with another is refused
+/// whole, since its type and property keys may mean something else here.
+pub const SCHEMA_DIGEST: u64 = schema_digest(nuxie_schema::generated::DEFINITIONS);
+
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+const fn fnv(mut hash: u64, bytes: &[u8]) -> u64 {
+    let mut at = 0;
+    while at < bytes.len() {
+        hash ^= bytes[at] as u64;
+        hash = hash.wrapping_mul(FNV_PRIME);
+        at += 1;
+    }
+    hash
+}
+
+/// `fnv` over `text` and a zero byte, so that names run together cannot
+/// collide.
+const fn fnv_text(hash: u64, text: &str) -> u64 {
+    fnv(fnv(hash, text.as_bytes()), &[0])
+}
+
+const fn schema_digest(definitions: &[nuxie_schema::Definition]) -> u64 {
+    let mut hash = FNV_OFFSET;
+    let mut index = 0;
+    while index < definitions.len() {
+        let definition = &definitions[index];
+        hash = fnv(hash, &definition.type_key.int.to_le_bytes());
+        hash = fnv_text(hash, definition.name);
+        let properties = definition.properties;
+        let mut property = 0;
+        while property < properties.len() {
+            let entry = &properties[property];
+            hash = fnv(hash, &entry.key.int.to_le_bytes());
+            hash = fnv_text(hash, entry.name);
+            hash = fnv_text(hash, entry.declared_type);
+            hash = fnv(hash, &[entry.runtime_type as u8]);
+            property += 1;
+        }
+        index += 1;
+    }
+    hash
+}
+
+/// A command whose value is too long for a record, whose length is a `u32`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TooLong {
+    pub command: usize,
+}
+
+impl std::fmt::Display for TooLong {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "command {} does not fit a record of 4 GiB less one byte",
+            self.command
+        )
+    }
+}
+
+impl std::error::Error for TooLong {}
+
+/// The buffer for `commands`, with this runtime's schema digest.
+pub fn encode_commands(commands: &[Command]) -> Result<Vec<u8>, TooLong> {
+    let mut out = Vec::with_capacity(HEADER_LEN + 32 * commands.len());
+    out.extend_from_slice(&MAGIC);
+    out.extend_from_slice(&REVISION.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    // The length, written once the records are.
+    out.extend_from_slice(&0u64.to_le_bytes());
+    out.extend_from_slice(&SCHEMA_DIGEST.to_le_bytes());
+    for (index, command) in commands.iter().enumerate() {
+        let too_long = TooLong { command: index };
+        let start = out.len();
+        let tag = match command {
+            Command::Create { .. } => TAG_CREATE,
+            Command::Set { .. } => TAG_SET,
+            Command::Drop { .. } => TAG_DROP,
+            Command::Move { .. } => TAG_MOVE,
+        };
+        out.extend_from_slice(&tag.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        match command {
+            Command::Create {
+                id,
+                kind,
+                parent,
+                after,
+            } => {
+                out.extend_from_slice(&id.to_le_bytes());
+                out.extend_from_slice(&kind.to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                put_reference(&mut out, Some(*parent));
+                put_reference(&mut out, *after);
+            }
+            Command::Set {
+                object,
+                property,
+                value,
+            } => {
+                put_reference(&mut out, Some(*object));
+                out.extend_from_slice(&property.to_le_bytes());
+                let kind = match value {
+                    CommandValue::Number(_) => VALUE_NUMBER,
+                    CommandValue::Unsigned(_) => VALUE_UNSIGNED,
+                    CommandValue::Bool(_) => VALUE_BOOL,
+                    CommandValue::Color(_) => VALUE_COLOR,
+                    CommandValue::Text(_) => VALUE_TEXT,
+                    CommandValue::Bytes(_) => VALUE_BYTES,
+                    CommandValue::Id(_) => VALUE_ID,
+                };
+                out.extend_from_slice(&[kind, 0]);
+                match value {
+                    CommandValue::Number(number) => {
+                        out.extend_from_slice(&number.to_bits().to_le_bytes())
+                    }
+                    CommandValue::Unsigned(value) | CommandValue::Color(value) => {
+                        out.extend_from_slice(&value.to_le_bytes())
+                    }
+                    CommandValue::Bool(value) => {
+                        out.extend_from_slice(&u32::from(*value).to_le_bytes())
+                    }
+                    CommandValue::Text(text) => put_bytes(&mut out, text.as_bytes(), too_long)?,
+                    CommandValue::Bytes(bytes) => put_bytes(&mut out, bytes, too_long)?,
+                    CommandValue::Id(object) => put_reference(&mut out, Some(*object)),
+                }
+            }
+            Command::Drop { element } => put_reference(&mut out, Some(*element)),
+            Command::Move { id, parent, after } => {
+                put_reference(&mut out, Some(*id));
+                put_reference(&mut out, Some(*parent));
+                put_reference(&mut out, *after);
+            }
+        }
+        let length = u32::try_from(out.len() - start).map_err(|_| too_long)?;
+        out[start + 4..start + 8].copy_from_slice(&length.to_le_bytes());
+    }
+    let total = out.len() as u64;
+    out[8..16].copy_from_slice(&total.to_le_bytes());
+    Ok(out)
+}
+
+fn put_reference(out: &mut Vec<u8>, object: Option<ObjectRef>) {
+    let (kind, value) = match object {
+        None => (REFERENCE_NONE, 0),
+        Some(ObjectRef::Loaded(index)) => (REFERENCE_LOADED, index),
+        Some(ObjectRef::Id(id)) => (REFERENCE_ID, id),
+    };
+    out.extend_from_slice(&kind.to_le_bytes());
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn put_bytes(out: &mut Vec<u8>, bytes: &[u8], too_long: TooLong) -> Result<(), TooLong> {
+    let length = u32::try_from(bytes.len()).map_err(|_| too_long)?;
+    out.extend_from_slice(&length.to_le_bytes());
+    out.extend_from_slice(bytes);
+    out.resize(out.len() + padding(bytes.len()), 0);
+    Ok(())
+}
+
+/// The zero bytes after `length` bytes up to the next multiple of four.
+fn padding(length: usize) -> usize {
+    (4 - length % 4) % 4
+}
+
+/// Why a buffer was refused whole, where, and in which record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodeError {
+    /// The byte the problem is at, from the start of the buffer.
+    pub offset: usize,
+    /// The position in the batch of the record it is in; none in the
+    /// header.
+    pub command: Option<usize>,
+    pub problem: DecodeProblem,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DecodeProblem {
+    /// Shorter than a header.
+    TooShort { length: usize },
+    /// The first four bytes are not `NXCB`.
+    BadMagic,
+    /// A format revision this runtime does not read.
+    UnknownRevision(u16),
+    /// The header's length is not the buffer's.
+    LengthMismatch { declared: u64, actual: u64 },
+    /// The producer was built against another schema ([`SCHEMA_DIGEST`]).
+    SchemaMismatch { buffer: u64, runtime: u64 },
+    /// A reserved byte is not zero.
+    ReservedNotZero,
+    /// Fewer bytes are left than a record header, or than the record's
+    /// length.
+    Truncated,
+    /// A record length shorter than a record header, or not a multiple of
+    /// four.
+    BadRecordLength(u32),
+    UnknownTag(u16),
+    /// The record's length is not what its contents take.
+    RecordLength { declared: u32, expected: u64 },
+    UnknownReferenceKind(u32),
+    /// A reference the command needs names no object (kind 0).
+    MissingReference,
+    UnknownValueKind(u8),
+    /// A bool other than 0 or 1.
+    BoolNotCanonical(u32),
+    /// Text that is not UTF-8.
+    NotUtf8,
+    /// A byte after text or bytes, up to the record's end, is not zero.
+    PaddingNotZero,
+}
+
+impl DecodeProblem {
+    /// The problem's stable code: what a refusal carries across the C
+    /// interface (`NuxSceneCommandOutcome::problem`).
+    pub fn code(&self) -> u32 {
+        match self {
+            Self::TooShort { .. } => 1,
+            Self::BadMagic => 2,
+            Self::UnknownRevision(_) => 3,
+            Self::LengthMismatch { .. } => 4,
+            Self::SchemaMismatch { .. } => 5,
+            Self::ReservedNotZero => 6,
+            Self::Truncated => 7,
+            Self::BadRecordLength(_) => 8,
+            Self::UnknownTag(_) => 9,
+            Self::RecordLength { .. } => 10,
+            Self::UnknownReferenceKind(_) => 11,
+            Self::MissingReference => 12,
+            Self::UnknownValueKind(_) => 13,
+            Self::BoolNotCanonical(_) => 14,
+            Self::NotUtf8 => 15,
+            Self::PaddingNotZero => 16,
+        }
+    }
+}
+
+impl std::fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "byte {}", self.offset)?;
+        if let Some(command) = self.command {
+            write!(f, ", command {command}")?;
+        }
+        match &self.problem {
+            DecodeProblem::SchemaMismatch { buffer, runtime } => write!(
+                f,
+                ": the buffer's schema digest {buffer:#018x} is not this runtime's \
+                 {runtime:#018x}"
+            ),
+            problem => write!(f, ": {problem:?}"),
+        }
+    }
+}
+
+impl std::error::Error for DecodeError {}
+
+/// Reads one buffer, front to back, never past its end.
+struct Reader<'a> {
+    bytes: &'a [u8],
+    at: usize,
+    command: Option<usize>,
+}
+
+impl<'a> Reader<'a> {
+    fn fail(&self, offset: usize, problem: DecodeProblem) -> DecodeError {
+        DecodeError {
+            offset,
+            command: self.command,
+            problem,
+        }
+    }
+
+    /// The next `N` bytes. Every read is inside a record whose length was
+    /// checked against the buffer, or inside the header.
+    fn take<const N: usize>(&mut self) -> Result<[u8; N], DecodeError> {
+        let bytes = self
+            .bytes
+            .get(self.at..self.at + N)
+            .and_then(|bytes| <[u8; N]>::try_from(bytes).ok())
+            .ok_or_else(|| self.fail(self.at, DecodeProblem::Truncated))?;
+        self.at += N;
+        Ok(bytes)
+    }
+
+    fn u8(&mut self) -> Result<u8, DecodeError> {
+        Ok(self.take::<1>()?[0])
+    }
+
+    fn u16(&mut self) -> Result<u16, DecodeError> {
+        self.take().map(u16::from_le_bytes)
+    }
+
+    fn u32(&mut self) -> Result<u32, DecodeError> {
+        self.take().map(u32::from_le_bytes)
+    }
+
+    fn u64(&mut self) -> Result<u64, DecodeError> {
+        self.take().map(u64::from_le_bytes)
+    }
+
+    fn reserved_u8(&mut self) -> Result<(), DecodeError> {
+        let at = self.at;
+        match self.u8()? {
+            0 => Ok(()),
+            _ => Err(self.fail(at, DecodeProblem::ReservedNotZero)),
+        }
+    }
+
+    fn reserved_u16(&mut self) -> Result<(), DecodeError> {
+        let at = self.at;
+        match self.u16()? {
+            0 => Ok(()),
+            _ => Err(self.fail(at, DecodeProblem::ReservedNotZero)),
+        }
+    }
+
+    /// A reference; none only when `optional`.
+    fn reference(&mut self, optional: bool) -> Result<Option<ObjectRef>, DecodeError> {
+        let at = self.at;
+        let kind = self.u32()?;
+        let value_at = self.at;
+        let value = self.u32()?;
+        match kind {
+            REFERENCE_NONE if !optional => Err(self.fail(at, DecodeProblem::MissingReference)),
+            REFERENCE_NONE if value != 0 => {
+                Err(self.fail(value_at, DecodeProblem::ReservedNotZero))
+            }
+            REFERENCE_NONE => Ok(None),
+            REFERENCE_LOADED => Ok(Some(ObjectRef::Loaded(value))),
+            REFERENCE_ID => Ok(Some(ObjectRef::Id(value))),
+            kind => Err(self.fail(at, DecodeProblem::UnknownReferenceKind(kind))),
+        }
+    }
+
+    fn object(&mut self) -> Result<ObjectRef, DecodeError> {
+        Ok(self.reference(false)?.expect("a required reference"))
+    }
+}
+
+/// The commands `bytes` holds, or why the buffer is refused whole.
+pub fn decode_commands(bytes: &[u8]) -> Result<Vec<Command>, DecodeError> {
+    let mut reader = Reader {
+        bytes,
+        at: 0,
+        command: None,
+    };
+    if bytes.len() < HEADER_LEN {
+        return Err(reader.fail(
+            0,
+            DecodeProblem::TooShort {
+                length: bytes.len(),
+            },
+        ));
+    }
+    if reader.take::<4>()? != MAGIC {
+        return Err(reader.fail(0, DecodeProblem::BadMagic));
+    }
+    let revision = reader.u16()?;
+    if revision != REVISION {
+        return Err(reader.fail(4, DecodeProblem::UnknownRevision(revision)));
+    }
+    reader.reserved_u16()?;
+    let declared = reader.u64()?;
+    let actual = bytes.len() as u64;
+    if declared != actual {
+        return Err(reader.fail(8, DecodeProblem::LengthMismatch { declared, actual }));
+    }
+    let digest = reader.u64()?;
+    if digest != SCHEMA_DIGEST {
+        return Err(reader.fail(
+            16,
+            DecodeProblem::SchemaMismatch {
+                buffer: digest,
+                runtime: SCHEMA_DIGEST,
+            },
+        ));
+    }
+    let mut commands = Vec::new();
+    while reader.at < bytes.len() {
+        reader.command = Some(commands.len());
+        let start = reader.at;
+        if bytes.len() - start < RECORD_HEADER_LEN {
+            return Err(reader.fail(start, DecodeProblem::Truncated));
+        }
+        let tag = reader.u16()?;
+        reader.reserved_u16()?;
+        let length = reader.u32()?;
+        let length_at = start + 4;
+        let size = length as usize;
+        if size < RECORD_HEADER_LEN || size % 4 != 0 {
+            return Err(reader.fail(length_at, DecodeProblem::BadRecordLength(length)));
+        }
+        if size > bytes.len() - start {
+            return Err(reader.fail(length_at, DecodeProblem::Truncated));
+        }
+        let wrong_length = |reader: &Reader<'_>, expected: usize| {
+            reader.fail(
+                length_at,
+                DecodeProblem::RecordLength {
+                    declared: length,
+                    expected: expected as u64,
+                },
+            )
+        };
+        let expect = |reader: &Reader<'_>, expected: usize| {
+            if size == expected {
+                Ok(())
+            } else {
+                Err(wrong_length(reader, expected))
+            }
+        };
+        // Within the record only: each length is checked before what it
+        // covers is read, so a read never passes the record's end.
+        let mut record = Reader {
+            bytes: &bytes[..start + size],
+            at: reader.at,
+            command: reader.command,
+        };
+        let command = match tag {
+            TAG_CREATE => {
+                expect(&reader, RECORD_HEADER_LEN + 8 + 2 * REFERENCE_LEN)?;
+                let id = record.u32()?;
+                let kind = record.u16()?;
+                record.reserved_u16()?;
+                let parent = record.object()?;
+                let after = record.reference(true)?;
+                Command::Create {
+                    id,
+                    kind,
+                    parent,
+                    after,
+                }
+            }
+            TAG_SET => {
+                if size < SET_PREFIX_LEN + 4 {
+                    return Err(wrong_length(&reader, SET_PREFIX_LEN + 4));
+                }
+                let object = record.object()?;
+                let property = record.u16()?;
+                let kind_at = record.at;
+                let kind = record.u8()?;
+                record.reserved_u8()?;
+                let value = match kind {
+                    VALUE_NUMBER | VALUE_UNSIGNED | VALUE_BOOL | VALUE_COLOR => {
+                        expect(&reader, SET_PREFIX_LEN + 4)?;
+                        let value_at = record.at;
+                        let bits = record.u32()?;
+                        match kind {
+                            VALUE_NUMBER => CommandValue::Number(f32::from_bits(bits)),
+                            VALUE_UNSIGNED => CommandValue::Unsigned(bits),
+                            VALUE_COLOR => CommandValue::Color(bits),
+                            _ => match bits {
+                                0 => CommandValue::Bool(false),
+                                1 => CommandValue::Bool(true),
+                                bits => {
+                                    return Err(
+                                        record.fail(value_at, DecodeProblem::BoolNotCanonical(bits))
+                                    );
+                                }
+                            },
+                        }
+                    }
+                    VALUE_ID => {
+                        expect(&reader, SET_PREFIX_LEN + REFERENCE_LEN)?;
+                        CommandValue::Id(record.object()?)
+                    }
+                    VALUE_TEXT | VALUE_BYTES => {
+                        let count = record.u32()?;
+                        let expected = (SET_PREFIX_LEN as u64 + 4)
+                            + u64::from(count)
+                            + padding(count as usize) as u64;
+                        if size as u64 != expected {
+                            return Err(record.fail(
+                                length_at,
+                                DecodeProblem::RecordLength {
+                                    declared: length,
+                                    expected,
+                                },
+                            ));
+                        }
+                        let content_at = record.at;
+                        let content = &bytes[content_at..content_at + count as usize];
+                        let pad_at = content_at + count as usize;
+                        if let Some(nonzero) =
+                            bytes[pad_at..start + size].iter().position(|byte| *byte != 0)
+                        {
+                            return Err(
+                                record.fail(pad_at + nonzero, DecodeProblem::PaddingNotZero)
+                            );
+                        }
+                        record.at = start + size;
+                        if kind == VALUE_TEXT {
+                            let text = std::str::from_utf8(content).map_err(|error| {
+                                record.fail(
+                                    content_at + error.valid_up_to(),
+                                    DecodeProblem::NotUtf8,
+                                )
+                            })?;
+                            CommandValue::Text(text.to_owned())
+                        } else {
+                            CommandValue::Bytes(content.to_vec())
+                        }
+                    }
+                    kind => {
+                        return Err(record.fail(kind_at, DecodeProblem::UnknownValueKind(kind)));
+                    }
+                };
+                Command::Set {
+                    object,
+                    property,
+                    value,
+                }
+            }
+            TAG_DROP => {
+                expect(&reader, RECORD_HEADER_LEN + REFERENCE_LEN)?;
+                Command::Drop {
+                    element: record.object()?,
+                }
+            }
+            TAG_MOVE => {
+                expect(&reader, RECORD_HEADER_LEN + 3 * REFERENCE_LEN)?;
+                let id = record.object()?;
+                let parent = record.object()?;
+                let after = record.reference(true)?;
+                Command::Move { id, parent, after }
+            }
+            tag => return Err(reader.fail(start, DecodeProblem::UnknownTag(tag))),
+        };
+        debug_assert_eq!(record.at, start + size, "a record is read to its end");
+        reader.at = start + size;
+        commands.push(command);
+    }
+    Ok(commands)
+}
+
+/// The kind of a refusal, as the C interface reports it
+/// (`NuxSceneCommandOutcome::refusal`); 0 is a batch that applied.
+pub mod refusal {
+    /// The batch applied.
+    pub const APPLIED: u32 = 0;
+    /// The buffer is malformed (`DecodeProblem`), refused whole.
+    pub const BUFFER: u32 = 1;
+    /// The buffer was made against another schema
+    /// (`DecodeProblem::SchemaMismatch`), refused whole.
+    pub const SCHEMA: u32 = 2;
+    /// The target names no instance the round can reach
+    /// (`SceneWriteError`).
+    pub const TARGET: u32 = 3;
+    /// The engine refused a command, or attaching what the batch created
+    /// failed (`BatchProblem`).
+    pub const COMMAND: u32 = 4;
+}
+
+impl CommandRefusal {
+    /// The kind of refusal ([`refusal`]).
+    pub fn kind(&self) -> u32 {
+        match self {
+            Self::Buffer(DecodeError {
+                problem: DecodeProblem::SchemaMismatch { .. },
+                ..
+            }) => refusal::SCHEMA,
+            Self::Buffer(_) => refusal::BUFFER,
+            Self::Target(_) => refusal::TARGET,
+            Self::Batch(_) => refusal::COMMAND,
+        }
+    }
+
+    /// The problem's stable code within its kind: `DecodeProblem::code`,
+    /// `scene_write_error_code` or `batch_problem_code`.
+    pub fn problem_code(&self) -> u32 {
+        match self {
+            Self::Buffer(error) => error.problem.code(),
+            Self::Target(error) => scene_write_error_code(*error),
+            Self::Batch(error) => batch_problem_code(&error.problem),
+        }
+    }
+
+    /// The position in the batch of the command refused, or of the record
+    /// a malformation is in.
+    pub fn command_index(&self) -> Option<usize> {
+        match self {
+            Self::Buffer(error) => error.command,
+            Self::Target(_) => None,
+            Self::Batch(error) => Some(error.command),
+        }
+    }
+
+    /// The byte a malformation is at.
+    pub fn byte_offset(&self) -> Option<usize> {
+        match self {
+            Self::Buffer(error) => Some(error.offset),
+            Self::Target(_) | Self::Batch(_) => None,
+        }
+    }
+}
+
+/// A target refusal's stable code.
+pub fn scene_write_error_code(error: SceneWriteError) -> u32 {
+    match error {
+        SceneWriteError::NotFound => 1,
+        SceneWriteError::PathNotFound => 2,
+        SceneWriteError::UnknownProperty => 3,
+        SceneWriteError::InvalidValue => 4,
+        SceneWriteError::NotKeyedList => 5,
+        SceneWriteError::NoRowArtboard => 6,
+        SceneWriteError::NotRowArtboard => 7,
+        SceneWriteError::KeyExists => 8,
+        SceneWriteError::KeyNotFound => 9,
+        SceneWriteError::PlaceOutOfRange => 10,
+        SceneWriteError::NotReplaceable => 11,
+        SceneWriteError::UnknownInput => 12,
+    }
+}
+
+/// An engine refusal's stable code. A new problem takes the next code; a
+/// code is never given to another problem.
+pub fn batch_problem_code(problem: &BatchProblem) -> u32 {
+    match problem {
+        BatchProblem::NotAnInstance => 1,
+        BatchProblem::IdInUse(_) => 2,
+        BatchProblem::IdDropped(_) => 3,
+        BatchProblem::UnknownKind(_) => 4,
+        BatchProblem::NotAComponent(_) => 5,
+        BatchProblem::RefusedKind { .. } => 6,
+        BatchProblem::NoSuchObject(_) => 7,
+        BatchProblem::BeingDropped(_) => 8,
+        BatchProblem::ParentNotLayoutBox(_) => 9,
+        BatchProblem::ParentNotNew(_) => 10,
+        BatchProblem::AfterNotChild { .. } => 11,
+        BatchProblem::AfterNotLast { .. } => 12,
+        BatchProblem::ParentIdNotSettable => 13,
+        BatchProblem::PropertyNotOnKind { .. } => 14,
+        BatchProblem::ValueDoesNotFit { .. } => 15,
+        BatchProblem::ValueOutOfRange { .. } => 16,
+        BatchProblem::NotFinite { .. } => 17,
+        BatchProblem::NamesItself { .. } => 18,
+        BatchProblem::BytesOnExistingObject { .. } => 19,
+        BatchProblem::ResolvedOnlyAtAttach { .. } => 20,
+        BatchProblem::NoChangeCallback { .. } => 21,
+        BatchProblem::ValueNotRead { .. } => 22,
+        BatchProblem::NotAFileProperty { .. } => 23,
+        BatchProblem::ReadOnlyAtLoad { .. } => 24,
+        BatchProblem::NamesAnAsset { .. } => 25,
+        BatchProblem::DropNotLayoutBox(_) => 26,
+        BatchProblem::DropWhileStateMachineBound => 27,
+        BatchProblem::DropRoot => 28,
+        BatchProblem::DropNewObject(_) => 29,
+        BatchProblem::DropInsideDrop { .. } => 30,
+        BatchProblem::DropTwice(_) => 31,
+        BatchProblem::RegistersOnExisting { .. } => 32,
+        BatchProblem::DropCutsReference { .. } => 33,
+        BatchProblem::MoveNotLayoutBox(_) => 34,
+        BatchProblem::MoveRoot => 35,
+        BatchProblem::MoveFromNonLayoutBox(_) => 36,
+        BatchProblem::MoveNewObject(_) => 37,
+        BatchProblem::MoveTwice(_) => 38,
+        BatchProblem::MoveUnderItself(_) => 39,
+        BatchProblem::MoveWhileStateMachineBound => 40,
+        BatchProblem::MoveHoldsHost { .. } => 41,
+        BatchProblem::Lifecycle { .. } => 42,
+    }
+}
+
+impl SceneWriter<'_> {
+    /// Apply the batch the buffer `bytes` holds to the instance `target`
+    /// names (`apply_commands`), inside the driver round. A malformed
+    /// buffer, or one made against another schema, is refused whole before
+    /// any command is read (`CommandRefusal::Buffer`) and changes nothing;
+    /// a well-formed one is the batch its commands are, on the same check
+    /// and apply as `apply_commands`.
+    pub fn apply_command_buffer(
+        &mut self,
+        target: &SceneObject,
+        bytes: &[u8],
+    ) -> Result<BatchApplied, CommandRefusal> {
+        let commands = decode_commands(bytes).map_err(CommandRefusal::Buffer)?;
+        self.apply_commands(target, &commands)
+    }
+}

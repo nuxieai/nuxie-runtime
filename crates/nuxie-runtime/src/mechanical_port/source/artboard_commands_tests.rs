@@ -21,6 +21,10 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 #[path = "artboard_commands_driver_tests.rs"]
 mod driver_tests;
 
+// The byte form of a batch: round trip, refusals, fuzz, bytes against values.
+#[path = "artboard_commands_buffer_tests.rs"]
+mod buffer_tests;
+
 // ---- A live instance ----
 
 /// A file's default artboard, instanced as a player would, drawn into a
@@ -65,7 +69,23 @@ impl Live {
             .to_owned()
     }
 
+    /// Apply `commands` as a host's buffer brings them (stage 1d): encoded,
+    /// decoded to the same commands bit for bit, then applied. Every oracle
+    /// and test that applies through here takes the bytes route.
     pub(super) fn apply(&self, commands: &[Command]) -> Result<BatchApplied, BatchError> {
+        use crate::page_player::command_buffer::{decode_commands, encode_commands};
+        let bytes = encode_commands(commands).expect("the batch encodes");
+        let decoded = decode_commands(&bytes).expect("the buffer decodes");
+        assert_eq!(
+            encode_commands(&decoded).expect("encodes again"),
+            bytes,
+            "the buffer decodes to the batch"
+        );
+        self.instance.apply_commands(&decoded)
+    }
+
+    /// Apply `commands` as Rust values, the in-process route.
+    pub(super) fn apply_values(&self, commands: &[Command]) -> Result<BatchApplied, BatchError> {
         self.instance.apply_commands(commands)
     }
 

@@ -152,6 +152,9 @@ pub enum CommandRefusal {
     /// The engine refused a command of the batch, or attaching what it
     /// created failed (`BatchError` names the command).
     Batch(BatchError),
+    /// The batch's buffer is malformed or was made against another schema,
+    /// and is refused whole (`command_buffer`).
+    Buffer(super::command_buffer::DecodeError),
 }
 
 impl std::fmt::Display for CommandRefusal {
@@ -159,6 +162,7 @@ impl std::fmt::Display for CommandRefusal {
         match self {
             Self::Target(error) => write!(f, "target: {error:?}"),
             Self::Batch(error) => write!(f, "{error}"),
+            Self::Buffer(error) => write!(f, "buffer: {error}"),
         }
     }
 }

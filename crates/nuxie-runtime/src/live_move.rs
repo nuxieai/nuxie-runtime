@@ -23,7 +23,7 @@ pub use plan::{LiveMoves, screens, zoom::Ends};
 pub use transport::refill_slot;
 pub(crate) use transport::{SlotState, reconcile_slot, settle_leaving_rows};
 pub use transport::{carry, validate_move};
-pub(crate) use values::{Driven, ValueBlend};
+pub(crate) use values::{Driven, ValueBlend, blend_color};
 
 /// A host driver's write of a number or a color, `value`, to `target`'s
 /// `key`, where `root` is the player's artboard: while a step carries the
@@ -56,6 +56,38 @@ pub(crate) fn drive_carried(
         .filter_map(|flight| flight.carried.as_ref())
         .find(|carried| carried.holds(&board))?;
     Some(carried.driven.write(target, key, value))
+}
+
+/// Whether a flight carries the instance `target` lies in, where `root` is
+/// the player's artboard: a driver write there eases with the flight
+/// ([`drive_carried`]), so nothing else eases it.
+pub(crate) fn carries(
+    root: &crate::RuntimeArtboardInstanceHandle,
+    target: &crate::CoreHandle,
+) -> bool {
+    let Some(scene) = crate::hosted_scene::root_scene(root) else {
+        return false;
+    };
+    let plan = scene.plan.borrow();
+    if plan.lifted.is_empty() {
+        return false;
+    }
+    let Some(board) = target
+        .with(|o| {
+            if o.as_artboard().is_some() {
+                Some(target.clone())
+            } else {
+                o.as_component().and_then(|c| c.artboard_handle())
+            }
+        })
+        .flatten()
+    else {
+        return false;
+    };
+    plan.lifted
+        .iter()
+        .filter_map(|flight| flight.carried.as_ref())
+        .any(|carried| carried.holds(&board))
 }
 
 #[cfg(feature = "test-support")]

@@ -64,7 +64,7 @@ impl ValueBlend {
 
 /// CSS blends colors premultiplied (CSS Color 4, 13.4): each end counts by its
 /// alpha, so a clear end adds no color and the other end keeps its own.
-fn blend_color(from: ColorInt, to: ColorInt, t: f32) -> ColorInt {
+pub(crate) fn blend_color(from: ColorInt, to: ColorInt, t: f32) -> ColorInt {
     let (a, b) = (color_alpha(from) as f32, color_alpha(to) as f32);
     if a == b {
         return color_lerp(from, to, t);
@@ -97,7 +97,7 @@ pub(crate) enum Driven {
 }
 impl Driven {
     /// What `target` holds now under `key`, of this kind.
-    fn read(&self, target: &CoreHandle, key: u16) -> Option<Self> {
+    pub(crate) fn read(&self, target: &CoreHandle, key: u16) -> Option<Self> {
         let key = i32::from(key);
         match self {
             Self::Number(_) => CoreRegistry::get_double_handle(target, key).map(Self::Number),
@@ -105,7 +105,7 @@ impl Driven {
         }
     }
     /// Writes it through the property's setter, as the driver's own write.
-    fn write(&self, target: &CoreHandle, key: u16) {
+    pub(crate) fn write(&self, target: &CoreHandle, key: u16) {
         let key = i32::from(key);
         match *self {
             Self::Number(value) => CoreRegistry::set_double_handle(target, key, value),

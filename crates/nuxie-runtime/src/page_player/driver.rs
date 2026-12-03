@@ -6,6 +6,7 @@
 //! whatever the settle reported, up to [`MAX_DRIVER_ROUNDS`]. The frame drawn
 //! after the step already shows every write.
 use super::OwnedPlayerEvent;
+use super::transition::Transitions;
 /// One step of a [`SceneObject`]'s path, the type a reported event's path
 /// is made of.
 pub use crate::RuntimeGeometryHitPathSegment;
@@ -30,6 +31,7 @@ use crate::mechanical_port::source::{
     text::text_input::TextInput,
 };
 use crate::{ArtboardInstance, CoreHandle, RuntimeNestedArtboardOccurrence, StateMachineInstance};
+use std::cell::RefCell;
 
 /// The most driver rounds one step runs. A driver still writing in the last
 /// round is cut off: its writes are laid out, the step returns unsettled, and
@@ -194,6 +196,8 @@ pub fn scene_object_handle(
 pub struct SceneWriter<'a> {
     artboard: &'a ArtboardInstance,
     machine: Option<&'a StateMachineInstance>,
+    /// The player's running transitions (transition.rs).
+    transitions: &'a RefCell<Transitions>,
     changes: usize,
     /// The keyed lists this round's row operations changed.
     row_lists: Vec<CoreHandle>,
@@ -203,10 +207,12 @@ impl<'a> SceneWriter<'a> {
     pub(crate) fn new(
         artboard: &'a ArtboardInstance,
         machine: Option<&'a StateMachineInstance>,
+        transitions: &'a RefCell<Transitions>,
     ) -> Self {
         Self {
             artboard,
             machine,
+            transitions,
             changes: 0,
             row_lists: Vec::new(),
         }
@@ -273,12 +279,27 @@ impl<'a> SceneWriter<'a> {
         Some(changed)
     }
 
+    /// A number or a color a `PropertyTransition` record eases: it starts
+    /// or retargets a CSS transition, and whether where it eases to moved
+    /// is the answer. None when the write lands at once (transition.rs).
+    /// Starting changes nothing on screen yet, so it is not counted as a
+    /// change: the round needs no settle, and the step goes on while the
+    /// transition runs.
+    fn eased(&mut self, handle: &CoreHandle, key: u16, value: Driven) -> Option<bool> {
+        self.transitions.borrow_mut().write(handle, key, value)
+    }
+
     /// Set a number property. Whether its value changed.
     ///
     /// Inside an instance a live move carries between two placements, while
     /// it flies, the number eases from its value at take-off to `value` by
     /// the flight's progress, and lands at `value`; a later write in the
     /// flight moves where it eases to. Whether where it eases to moved.
+    ///
+    /// A number with a `PropertyTransition` record under its object eases
+    /// there as a CSS transition, from the value shown to `value`, ticked
+    /// once per step before the playback advance (docs/page-player.md, Host
+    /// driver). Whether where it eases to moved.
     pub fn set_number(
         &mut self,
         object: &SceneObject,
@@ -291,6 +312,9 @@ impl<'a> SceneWriter<'a> {
         let handle = self.property(object, key, CoreDoubleType::ID)?;
         if let Some(changed) = self.carried(&handle, key, Driven::Number(value)) {
             return Ok(changed);
+        }
+        if let Some(moved) = self.eased(&handle, key, Driven::Number(value)) {
+            return Ok(moved);
         }
         let key = i32::from(key);
         self.written(
@@ -340,7 +364,8 @@ impl<'a> SceneWriter<'a> {
     ///
     /// Inside an instance a live move carries, while it flies, the color
     /// eases to `value` as a number does ([`Self::set_number`]), blended
-    /// premultiplied as a bound color is.
+    /// premultiplied as a bound color is. A `PropertyTransition` record eases
+    /// it as it eases a number, blended premultiplied the same way.
     pub fn set_color(
         &mut self,
         object: &SceneObject,
@@ -350,6 +375,9 @@ impl<'a> SceneWriter<'a> {
         let handle = self.property(object, key, CoreColorType::ID)?;
         if let Some(changed) = self.carried(&handle, key, Driven::Color(value as i32)) {
             return Ok(changed);
+        }
+        if let Some(moved) = self.eased(&handle, key, Driven::Color(value as i32)) {
+            return Ok(moved);
         }
         let key = i32::from(key);
         self.written(
@@ -427,8 +455,13 @@ impl<'a> SceneWriter<'a> {
     /// their entry states and a reset inside the occurrence does not. Inside a
     /// keyed list's row, that is the machine the list plays on the row; a
     /// reset that names the list rebuilds each row it lays out, under its key
-    /// and in its place, and keeps none for reuse. Whether anything was reset.
+    /// and in its place, and keeps none for reuse. A transition running on a
+    /// property under the object lands at its end. Whether anything was
+    /// reset.
     pub fn reset(&mut self, object: &SceneObject) -> Result<bool, SceneWriteError> {
+        if let Ok(handle) = scene_object_handle(self.artboard, object) {
+            self.transitions.borrow_mut().land_under(&handle);
+        }
         let changed = match scene_occurrence(self.artboard, object)? {
             None => {
                 let handle = self

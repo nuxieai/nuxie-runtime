@@ -557,6 +557,10 @@ pub struct Artboard {
     clipping_shapes: LazyVector<CoreHandle>,
     layer_masks: LazyVector<CoreHandle>,
     draw_targets: LazyVector<CoreHandle>,
+    // Nuxie: the PropertyTransition records, which a driver write looks in
+    // for the one that eases it (page_player/transition.rs). Derived with
+    // the other lists, at setup and by `rebuild_derived_lists`.
+    property_transitions: Vec<CoreHandle>,
     nested_artboards: LazyVector<CoreHandle>,
     component_lists: LazyVector<CoreHandle>,
     // Fixed once the artboard is initialized; shared so walks need no copy.
@@ -708,6 +712,7 @@ impl Default for Artboard {
             clipping_shapes: LazyVector::default(),
             layer_masks: LazyVector::default(),
             draw_targets: LazyVector::default(),
+            property_transitions: Vec::new(),
             nested_artboards: LazyVector::default(),
             component_lists: LazyVector::default(),
             artboard_hosts: Rc::default(),
@@ -991,6 +996,11 @@ impl Artboard {
         artboard.factory = Some(factory);
         artboard.base.base.set_clip(true);
         artboard
+    }
+
+    /// Nuxie: the PropertyTransition records of this artboard.
+    pub(crate) fn property_transitions(&self) -> &[CoreHandle] {
+        &self.property_transitions
     }
 
     /// The frames this artboard has advanced (`NEW_FRAME`).
@@ -1464,6 +1474,7 @@ impl Artboard {
             clipping_shapes: _,
             layer_masks: _,
             draw_targets: _,
+            property_transitions: _,
             nested_artboards: _,
             component_lists: _,
             artboard_hosts: _,
@@ -2214,6 +2225,7 @@ impl Artboard {
             artboard.advancing_components = Rc::new([]);
             artboard.host_data_context_consumers = Rc::default();
             artboard.draw_targets.clear();
+            artboard.property_transitions.clear();
         });
         for object in objects {
             object.with_mut(|object| {
@@ -2304,6 +2316,8 @@ impl Artboard {
             root.with_downcast_mut::<Artboard, _>(|artboard| artboard.joysticks.push_back(object.clone()));
         } else if object.is_type_of(crate::mechanical_port::source::generated::bitmap_cache_base::BitmapCacheBase::TYPE_KEY) {
             root.with_downcast_mut::<Artboard, _>(|artboard| artboard.bitmap_cache = Some(object.clone()));
+        } else if object.is_type_of(crate::property_transition::PropertyTransition::TYPE_KEY) {
+            root.with_downcast_mut::<Artboard, _>(|artboard| artboard.property_transitions.push(object.clone()));
         }
         if object
             .with(|object| object.is_advancing_component())

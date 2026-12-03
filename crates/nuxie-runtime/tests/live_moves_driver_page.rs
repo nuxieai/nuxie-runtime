@@ -1222,6 +1222,45 @@ fn a_driver_write_into_a_carried_instance_eases_over_the_flight_in(kind: DriverC
     assert!(!c.scene.poisoned());
 }
 
+/// A CSS transition (`PropertyTransition`, docs/page-player.md) running on
+/// the carried instance's rectangle width when a step's flight takes off
+/// lands at its end then: the flight carries the instance, and what the
+/// driver writes during it eases by the flight's progress instead. Nothing
+/// eases the width on after take-off.
+#[test]
+fn a_flight_taking_off_lands_a_running_transition() {
+    let kind = DriverCarry::Use;
+    let mut c = Carry {
+        scene: DriverScene::of(
+            &fixture::driver_carry_transition_fixture(kind),
+            &[("a", A), ("b", B)],
+        ),
+        ids: fixture::driver_carry_ids(kind),
+    };
+    let carried = c.held("a").unwrap();
+    let width_of = |instance: &CoreHandle| val(&inside(instance, CARRY_RECT), i32::from(WIDTH));
+    // A presented frame after the mount, so the record has been drawn.
+    c.scene.step(1.0 / 60.0);
+    let width = c.object("a", CARRY_RECT);
+    assert_eq!(
+        c.written(1.0 / 60.0, move |scene| scene
+            .set_number(&width, WIDTH, 80.0)),
+        Ok(true)
+    );
+    close(width_of(&carried), 40.0);
+    c.scene.step(0.25);
+    close(width_of(&carried), 50.0);
+
+    c.scene.begin("a", "b", "t1").expect("the step begins");
+    close(width_of(&carried), 80.0);
+    set(&c.record("b", 11), PROGRESS, 0.0);
+    c.scene.step(0.25);
+    close(width_of(&carried), 80.0);
+    c.scene.end("a", "b", "t1").expect("the step lands");
+    close(width_of(&carried), 80.0);
+    assert!(!c.scene.poisoned());
+}
+
 /// 4.5: while the instance flies, the placement it left is empty, so a
 /// write through it leads nowhere: it is refused with `PathNotFound` and
 /// writes nothing, and the page is not hurt. After landing the same path

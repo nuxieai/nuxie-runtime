@@ -249,8 +249,17 @@ pub(crate) fn apply_row_collapse(row: &crate::RuntimeArtboardInstanceHandle, hid
             .component_children()
             .to_vec()
     });
+    let mut woke = false;
     for child in children {
-        child.collapse(hidden);
+        woke |= child.collapse(hidden) && !hidden;
+    }
+    if woke {
+        // A row woken now was not drawn asleep: a driver write into it
+        // lands at once (page_player/transition.rs).
+        row.core_handle().with_mut(|o| {
+            o.as_layout_component_mut()
+                .map(crate::source::layout_component::LayoutComponent::mark_shown)
+        });
     }
 }
 /// The only feature visibility rule. `row` selects an item of `object` when it

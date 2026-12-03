@@ -11,6 +11,11 @@
 //! that have its keyed properties. The instance owns its playing motions;
 //! they advance inside its one advance (`Artboard::advance_internal_handle`),
 //! before its components.
+//!
+//! Exits (UNIV-7710): a `Drop` with an exit starts the box leaving and plays
+//! the exit, a one-shot motion of its own, on the box. When the exit ends the
+//! engine drops the box with a batch of its own, right after the advance
+//! (`drop_ended_exits`). The rules are in docs/PORTING.md ("Exits").
 use super::*;
 use crate::mechanical_port::source::{
     animation::{
@@ -21,6 +26,7 @@ use crate::mechanical_port::source::{
         keyframe_id::KeyFrameId,
         linear_animation::{Hold, LinearAnimation, LinearAnimationArtboard, LinearAnimationOwner},
         linear_animation_instance::LinearAnimationInstance,
+        r#loop::Loop,
     },
     core_context::CoreContext,
     importers::{
@@ -29,7 +35,7 @@ use crate::mechanical_port::source::{
     },
 };
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{HashMap, VecDeque},
     rc::Rc,
 };
@@ -284,6 +290,26 @@ mod roster {
 
 use roster::{Change, Roster};
 
+/// One leaving box and its exit. The exit is a motion of the engine's own:
+/// it has no id, nothing ends it but the box's drop, and its end is never
+/// reported.
+pub(super) struct Exit {
+    element: CoreHandle,
+    /// The box as its `Drop` named it, for the engine's own drop.
+    name: ObjectRef,
+    instance: RefCell<LinearAnimationInstance>,
+    /// Reached its end: the box is dropped at the next batch point.
+    ended: Cell<bool>,
+}
+
+/// A box a batch's `Drop` starts leaving, checked with the drops: the box,
+/// as the command named it, and its exit's targets.
+pub(in super::super) struct Leaves {
+    pub(in super::super) element: CoreHandle,
+    pub(in super::super) name: ObjectRef,
+    pub(in super::super) targets: Vec<Option<Target>>,
+}
+
 /// What commands keep for motions on one instance.
 #[derive(Default)]
 pub(super) struct Motions {
@@ -295,6 +321,9 @@ pub(super) struct Motions {
     /// One-shot motions that reached their end, in that order, until the
     /// player takes them from the front.
     ended: VecDeque<CommandId>,
+    /// The leaving boxes, in the order they started leaving, until each is
+    /// dropped.
+    exits: Vec<Rc<Exit>>,
 }
 
 impl std::fmt::Debug for Motions {
@@ -311,6 +340,10 @@ impl std::fmt::Debug for Motions {
                     .collect::<Vec<_>>(),
             )
             .field("ended", &self.ended)
+            .field(
+                "exits",
+                &self.exits.iter().map(|exit| exit.name).collect::<Vec<_>>(),
+            )
             .finish()
     }
 }
@@ -321,11 +354,23 @@ impl Motions {
         self.definitions.contains_key(&id) || self.roster.is_playing(id)
     }
 
+    /// Whether any box is leaving.
+    pub(super) fn has_exits(&self) -> bool {
+        !self.exits.is_empty()
+    }
+
+    /// The leaving boxes, outermost or not: each box an exit plays on,
+    /// until it is dropped. A box is leaving exactly while it has one.
+    pub(super) fn leaving_boxes(&self) -> Vec<CoreHandle> {
+        self.exits.iter().map(|exit| exit.element.clone()).collect()
+    }
+
     fn snapshot(&self) -> Self {
         Self {
             definitions: self.definitions.clone(),
             roster: self.roster.clone(),
             ended: VecDeque::new(),
+            exits: self.exits.clone(),
         }
     }
 }
@@ -508,6 +553,13 @@ enum Step {
         targets: Vec<Option<Target>>,
     },
     End(CommandId),
+    /// A box starts leaving and plays its exit.
+    Exit {
+        element: CoreHandle,
+        name: ObjectRef,
+        definition: Definition,
+        targets: Vec<Option<Target>>,
+    },
 }
 
 /// What a batch does to motions, checked: the definition parts it makes, in
@@ -595,6 +647,13 @@ impl MotionPlan {
     /// The parts made, as `(command, id)`, for the receipt.
     pub(super) fn created(&self) -> impl Iterator<Item = (usize, CommandId)> + '_ {
         self.parts.iter().map(|part| (part.command, part.id))
+    }
+
+    /// Whether the batch starts a box leaving.
+    pub(super) fn starts_exits(&self) -> bool {
+        self.steps
+            .iter()
+            .any(|step| matches!(step, Step::Exit { .. }))
     }
 
     /// A `Create` with no parent of a part other than an interpolator. It
@@ -774,10 +833,79 @@ impl MotionPlan {
             .map(|(index, _)| index)
     }
 
-    /// Check each `Play` and `End` of `commands`, the commands before the
-    /// first one refused, in batch order. `taken` answers why a motion id
-    /// cannot be given because of the tree's ids, if it cannot; `target`
-    /// resolves a tree object a command at a position names.
+    /// The animation `definition` names for a command at `position`: one
+    /// made earlier in this batch or by an earlier one.
+    fn definition(&self, definition: &ObjectRef, position: usize) -> Option<Definition> {
+        match definition {
+            ObjectRef::Id(id) => match self.by_id.get(id) {
+                Some(&index) => (self.parts[index].part == Part::Animation
+                    && self.parts[index].command < position)
+                    .then_some(Definition::New(index)),
+                None => self
+                    .before
+                    .definitions
+                    .get(id)
+                    .filter(|handle| handle.is_type_of(LinearAnimationBase::TYPE_KEY))
+                    .map(|handle| Definition::Existing(handle.clone())),
+            },
+            ObjectRef::Loaded(_) => None,
+        }
+    }
+
+    /// Whether animation `definition` plays to an end: it is one shot.
+    fn is_one_shot(&self, definition: &Definition) -> bool {
+        let value = match definition {
+            Definition::New(index) => self.parts[*index].object.as_deref().and_then(|boxed| {
+                boxed
+                    .as_registry_any()
+                    .downcast_ref::<LinearAnimation>()
+                    .map(|animation| animation.base.loop_value())
+            }),
+            Definition::Existing(animation) => animation
+                .with_downcast::<LinearAnimation, _>(|animation| animation.base.loop_value()),
+        };
+        value == Some(Loop::OneShot.value())
+    }
+
+    /// Each slot `definition` keys is given in `targets`, and its target has
+    /// every property keyed on it.
+    fn check_targets(
+        &self,
+        definition: &Definition,
+        targets: &[Option<Target>],
+        creates: &[NewObject],
+    ) -> Result<(), BatchProblem> {
+        for (slot, keys) in self.shape(definition) {
+            let Some(slot_target) = targets.get(slot as usize) else {
+                return Err(BatchProblem::SlotOutOfRange { slot });
+            };
+            let Some(slot_target) = slot_target else {
+                return Err(BatchProblem::SlotEmpty { slot });
+            };
+            for property in keys {
+                let supported = match slot_target {
+                    Target::Existing(handle, _) => handle
+                        .with(|object| CoreRegistry::object_supports_property(object, property))
+                        .unwrap_or(false),
+                    Target::New(index) => CoreRegistry::object_supports_property(
+                        creates[*index].object.as_deref().expect("made at check"),
+                        property,
+                    ),
+                };
+                if !supported {
+                    return Err(BatchProblem::TargetLacksProperty { slot, property });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Check each `Play`, `End` and exit of `commands`, the commands before
+    /// the first one refused, in batch order. `taken` answers why a motion
+    /// id cannot be given because of the tree's ids, if it cannot; `target`
+    /// resolves a tree object a command at a position names. `exits` holds
+    /// the boxes the batch's drops start leaving, by command, with their
+    /// targets, checked with the drops; a drop refused there is not here.
     pub(in super::super) fn check_steps(
         &mut self,
         root: &CoreHandle,
@@ -785,6 +913,7 @@ impl MotionPlan {
         taken: &dyn Fn(CommandId) -> Option<BatchProblem>,
         target: &dyn Fn(ObjectRef, usize) -> Result<Target, BatchProblem>,
         creates: &[NewObject],
+        exits: &HashMap<usize, Leaves>,
     ) -> Result<(), BatchError> {
         let mut forecast = self.before.roster.forecast();
         for (position, command) in commands.iter().enumerate() {
@@ -807,21 +936,7 @@ impl MotionPlan {
                     if root.runtime_artboard_instance().is_none() {
                         return Err(refuse(BatchProblem::NotAnInstance));
                     }
-                    let found = match definition {
-                        ObjectRef::Id(id) => match self.by_id.get(id) {
-                            Some(&index) => (self.parts[index].part == Part::Animation
-                                && self.parts[index].command < position)
-                                .then_some(Definition::New(index)),
-                            None => self
-                                .before
-                                .definitions
-                                .get(id)
-                                .filter(|handle| handle.is_type_of(LinearAnimationBase::TYPE_KEY))
-                                .map(|handle| Definition::Existing(handle.clone())),
-                        },
-                        ObjectRef::Loaded(_) => None,
-                    };
-                    let Some(found) = found else {
+                    let Some(found) = self.definition(definition, position) else {
                         return Err(refuse(BatchProblem::NotAMotionDefinition(*definition)));
                     };
                     let resolved = targets
@@ -840,33 +955,8 @@ impl MotionPlan {
                         })
                         .collect::<Result<Vec<_>, _>>()
                         .map_err(refuse)?;
-                    for (slot, keys) in self.shape(&found) {
-                        let Some(slot_target) = resolved.get(slot as usize) else {
-                            return Err(refuse(BatchProblem::SlotOutOfRange { slot }));
-                        };
-                        let Some(slot_target) = slot_target else {
-                            return Err(refuse(BatchProblem::SlotEmpty { slot }));
-                        };
-                        for property in keys {
-                            let supported = match slot_target {
-                                Target::Existing(handle, _) => handle
-                                    .with(|object| {
-                                        CoreRegistry::object_supports_property(object, property)
-                                    })
-                                    .unwrap_or(false),
-                                Target::New(index) => CoreRegistry::object_supports_property(
-                                    creates[*index].object.as_deref().expect("made at check"),
-                                    property,
-                                ),
-                            };
-                            if !supported {
-                                return Err(refuse(BatchProblem::TargetLacksProperty {
-                                    slot,
-                                    property,
-                                }));
-                            }
-                        }
-                    }
+                    self.check_targets(&found, &resolved, creates)
+                        .map_err(refuse)?;
                     forecast.play(*motion);
                     self.steps.push(Step::Play {
                         motion: *motion,
@@ -882,6 +972,34 @@ impl MotionPlan {
                     if ends {
                         self.steps.push(Step::End(*motion));
                     }
+                }
+                Command::Drop {
+                    exit: Some((definition, _)),
+                    ..
+                } => {
+                    let Some(leaves) = exits.get(&position) else {
+                        continue;
+                    };
+                    if root.runtime_artboard_instance().is_none() {
+                        return Err(refuse(BatchProblem::NotAnInstance));
+                    }
+                    let Some(found) = self.definition(definition, position) else {
+                        return Err(refuse(BatchProblem::NotAMotionDefinition(*definition)));
+                    };
+                    // A looping exit is refused rather than held at an end:
+                    // it has none, and the same definition would mean one
+                    // thing played and another as an exit.
+                    if !self.is_one_shot(&found) {
+                        return Err(refuse(BatchProblem::ExitLoops));
+                    }
+                    self.check_targets(&found, &leaves.targets, creates)
+                        .map_err(refuse)?;
+                    self.steps.push(Step::Exit {
+                        element: leaves.element.clone(),
+                        name: leaves.name,
+                        definition: found,
+                        targets: leaves.targets.clone(),
+                    });
                 }
                 _ => {}
             }
@@ -919,9 +1037,11 @@ fn existing_shape(animation: &CoreHandle) -> Vec<(u32, Vec<u32>)> {
 impl Artboard {
     /// The motion step of a batch, after its sets and before its rebuild:
     /// insert the definition parts it made and finish them as import does,
-    /// then start and stop its motions in batch order. Starting one writes
-    /// on each target what keying it marks; the definition is not touched.
-    /// Answers the motions played and the motions ended.
+    /// then start and stop its motions and start its exits, in batch order.
+    /// Starting one writes on each target what keying it marks; the
+    /// definition is not touched. An exit's box starts leaving
+    /// (`Artboard::start_leaving`). Answers the motions played and the
+    /// motions ended.
     pub(super) fn apply_motions(
         root: &CoreHandle,
         plan: &mut MotionPlan,
@@ -1026,6 +1146,35 @@ impl Artboard {
             .flatten();
         let (mut played, mut ended) = (Vec::new(), Vec::new());
         let mut started = Vec::new();
+        let mut leaving = Vec::new();
+        // A motion's start: the marks its keys write on its targets, then
+        // its instance on those targets, from its start.
+        let start = |definition: &Definition, targets: &[Option<Target>]| {
+            let definition = match definition {
+                Definition::New(index) => handle(*index),
+                Definition::Existing(animation) => animation.clone(),
+            };
+            let slots: Vec<Option<CoreHandle>> = targets
+                .iter()
+                .map(|target| {
+                    target.as_ref().map(|target| match target {
+                        Target::Existing(object, _) => object.clone(),
+                        Target::New(index) => creates[*index].handle.clone().expect("inserted"),
+                    })
+                })
+                .collect();
+            for (slot, keys) in existing_shape(&definition) {
+                if let Some(Some(target)) = slots.get(slot as usize) {
+                    for key in keys {
+                        mark_keyed_target(target, key);
+                    }
+                }
+            }
+            let instance = instance.as_ref().expect("checked");
+            let mut animation = LinearAnimationInstance::new(definition, instance.downgrade(), 1.0);
+            animation.set_targets(Rc::new(MotionTargets::new(slots)));
+            RefCell::new(animation)
+        };
         for step in &plan.steps {
             match step {
                 Step::Play {
@@ -1033,39 +1182,28 @@ impl Artboard {
                     definition,
                     targets,
                 } => {
-                    let definition = match definition {
-                        Definition::New(index) => handle(*index),
-                        Definition::Existing(animation) => animation.clone(),
-                    };
-                    let slots: Vec<Option<CoreHandle>> = targets
-                        .iter()
-                        .map(|target| {
-                            target.as_ref().map(|target| match target {
-                                Target::Existing(object, _) => object.clone(),
-                                Target::New(index) => {
-                                    creates[*index].handle.clone().expect("inserted")
-                                }
-                            })
-                        })
-                        .collect();
-                    for (slot, keys) in existing_shape(&definition) {
-                        if let Some(Some(target)) = slots.get(slot as usize) {
-                            for key in keys {
-                                mark_keyed_target(target, key);
-                            }
-                        }
-                    }
-                    let instance = instance.as_ref().expect("checked");
-                    let mut animation =
-                        LinearAnimationInstance::new(definition, instance.downgrade(), 1.0);
-                    animation.set_targets(Rc::new(MotionTargets::new(slots)));
                     started.push(Rc::new(Motion {
                         id: *motion,
-                        instance: RefCell::new(animation),
+                        instance: start(definition, targets),
                     }));
                     played.push(*motion);
                 }
                 Step::End(motion) => ended.push(*motion),
+                Step::Exit {
+                    element,
+                    name,
+                    definition,
+                    targets,
+                } => {
+                    let instance = start(definition, targets);
+                    Artboard::start_leaving(element);
+                    leaving.push(Rc::new(Exit {
+                        element: element.clone(),
+                        name: *name,
+                        instance,
+                        ended: Cell::new(false),
+                    }));
+                }
             }
         }
 
@@ -1083,6 +1221,7 @@ impl Artboard {
                 tree.given.insert(part.id);
                 tree.motions.definitions.insert(part.id, handle(index));
             }
+            tree.motions.exits.extend(leaving);
             for motion in &played {
                 tree.given.insert(*motion);
             }
@@ -1098,20 +1237,28 @@ impl Artboard {
     /// motion advances by `elapsed_seconds` (reporting its keyed callbacks)
     /// and applies, before the components advance. A one-shot motion that
     /// reaches its end applies that last pose, stops, and is queued for the
-    /// player to report. Runs whatever the flags, so every route that
+    /// player to report. Then each exit that has not ended advances and
+    /// applies the same way, after the motions, reporting nothing; one that
+    /// reaches its end applies that pose and is marked for the drop
+    /// (`drop_ended_exits`). Runs whatever the flags, so every route that
     /// advances the artboard advances its motions once. Answers whether a
     /// motion moved.
     pub(crate) fn advance_motions_handle(root: &CoreHandle, elapsed_seconds: f32) -> bool {
-        let playing = root
+        let (playing, exits) = root
             .with_downcast::<Artboard, _>(|artboard| {
                 artboard
                     .command_tree
                     .as_ref()
-                    .map(|tree| tree.motions.roster.playing().to_vec())
+                    .map(|tree| {
+                        (
+                            tree.motions.roster.playing().to_vec(),
+                            tree.motions.exits.clone(),
+                        )
+                    })
             })
             .flatten()
             .unwrap_or_default();
-        if playing.is_empty() {
+        if playing.is_empty() && exits.is_empty() {
             return false;
         }
         // One pass: each motion advances, and the walk sorts it as it goes,
@@ -1144,20 +1291,77 @@ impl Artboard {
                 }
             });
         }
+        for exit in exits.iter().filter(|exit| !exit.ended.get()) {
+            let Ok(mut instance) = exit.instance.try_borrow_mut() else {
+                continue;
+            };
+            instance.advance(elapsed_seconds, None);
+            instance.apply(1.0);
+            if !instance.keep_going() {
+                exit.ended.set(true);
+            }
+        }
         elapsed_seconds != 0.0
     }
 
-    /// Whether a motion plays on the instance `root`: a page with no clock
-    /// of its own (a static page) takes the step's elapsed time while one
-    /// does.
+    /// Whether a motion plays on the instance `root`, or a box is leaving
+    /// (UNIV-7710: its exit plays, or has ended and drops at the next
+    /// advance): a page with no clock of its own (a static page) takes the
+    /// step's elapsed time while one does.
     pub(crate) fn has_playing_motions(root: &CoreHandle) -> bool {
         root.with_downcast::<Artboard, _>(|artboard| {
-            artboard
-                .command_tree
-                .as_ref()
-                .is_some_and(|tree| !tree.motions.roster.playing().is_empty())
+            artboard.command_tree.as_ref().is_some_and(|tree| {
+                !tree.motions.roster.playing().is_empty() || !tree.motions.exits.is_empty()
+            })
         })
         .unwrap_or(false)
+    }
+
+    /// An exit that ended drops its box: at the instance's next batch
+    /// point, which with no driver is here, right after the advance
+    /// (`Artboard::advance_internal_handle`). The drops go through
+    /// `apply_commands` as one batch of the engine's own, so one rebuild
+    /// serves them all, and its receipt reaches the indexes that prune by
+    /// one; nothing is reported. Only the outermost leaving box drops: one
+    /// leaving inside another goes with it. A refused batch (a state machine
+    /// bound since the exit began) leaves them leaving, and the next advance
+    /// tries again. Answers whether anything was dropped.
+    pub(crate) fn drop_ended_exits(root: &CoreHandle) -> bool {
+        let ended: Vec<Rc<Exit>> = root
+            .with_downcast::<Artboard, _>(|artboard| {
+                artboard.command_tree.as_ref().map(|tree| {
+                    tree.motions
+                        .exits
+                        .iter()
+                        .filter(|exit| exit.ended.get())
+                        .cloned()
+                        .collect()
+                })
+            })
+            .flatten()
+            .unwrap_or_default();
+        let drops: Vec<Command> = ended
+            .iter()
+            .filter(|exit| {
+                component_parent(&exit.element)
+                    .is_some_and(|parent| !LayoutComponent::is_within_leaving(&parent))
+            })
+            .map(|exit| Command::Drop {
+                element: exit.name,
+                exit: None,
+            })
+            .collect();
+        !drops.is_empty() && Self::apply_commands(root, &drops).is_ok()
+    }
+
+    /// After a batch's drops: an exit whose box was dropped, by the engine
+    /// or outright, or with a box it was in, goes with it.
+    pub(super) fn forget_dropped_exits(root: &CoreHandle) {
+        root.with_downcast_mut::<Artboard, _>(|artboard| {
+            if let Some(tree) = artboard.command_tree.as_mut() {
+                tree.motions.exits.retain(|exit| exit.element.is_alive());
+            }
+        });
     }
 
     /// How many one-shot motions on the instance `root` reached their end

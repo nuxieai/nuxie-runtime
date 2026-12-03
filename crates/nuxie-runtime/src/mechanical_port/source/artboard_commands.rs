@@ -106,8 +106,17 @@ pub enum Command {
         property: u16,
         value: CommandValue,
     },
-    /// Take a layout box and everything under it out of the instance.
-    Drop { element: ObjectRef },
+    /// Take a layout box and everything under it out of the instance. With
+    /// an `exit`, a one-shot LinearAnimation made by command and the
+    /// targets its keyed objects name by slot (each the box or under it),
+    /// the box leaves instead (`artboard_motions`): it goes out of layout
+    /// at once, is drawn where it stood while the exit plays, and the engine
+    /// drops it when the exit ends. With no exit, a drop of a leaving box
+    /// cuts its exit short.
+    Drop {
+        element: ObjectRef,
+        exit: Option<(ObjectRef, Vec<Option<ObjectRef>>)>,
+    },
     /// Place the layout box `id` (with everything under it) under the
     /// layout box `parent`, right after its child `after`, or first when
     /// `after` is none. The same objects move: their ids, slots and state
@@ -423,6 +432,24 @@ pub enum BatchProblem {
     /// turns at both ends forever (:412-450). A one-shot animation over no
     /// frames holds its pose and is taken.
     LoopHasNoLength,
+    /// The object is leaving, or is under a box that is: a box dropped with
+    /// an exit that has not ended. Nothing names it again, not a `Set`, a
+    /// `Move`, a parent, an `after`, a target nor an id value. One command
+    /// is the exception: a `Drop` with no exit of the leaving box itself,
+    /// the outermost, drops it now.
+    Leaving(ObjectRef),
+    /// An exit is given to a box that is leaving, or under one: only the
+    /// outermost leaving box plays an exit, and what leaves inside it goes
+    /// as part of it.
+    ExitWhileLeaving(ObjectRef),
+    /// The exit's definition loops or ping-pongs: it would never end, and
+    /// the box would never go.
+    ExitLoops,
+    /// The exit's target in slot `slot` is not the dropped box or under it.
+    /// What an exit keys goes with the box.
+    ExitTargetOutside {
+        slot: u32,
+    },
 }
 
 /// What a caller does instead of a move or drop refused as `ShapeAboveBox`.
@@ -458,10 +485,11 @@ pub struct BatchApplied {
     /// it. A move that leaves a box where it was is not listed.
     pub moved: Vec<ObjectRef>,
     /// The instance's tree revision after the batch. A batch that creates,
-    /// drops or moves anything moves it by one; a batch of sets leaves it.
+    /// drops or moves anything, or starts an exit, moves it by one; a batch
+    /// of sets leaves it.
     pub revision: u64,
     /// Whether the derived lists were rebuilt: anything created, dropped,
-    /// moved or set, or a motion played.
+    /// moved or set, or a motion or an exit started.
     pub rebuilt: bool,
     /// The motions the batch started, in batch order.
     pub played: Vec<CommandId>,
@@ -484,10 +512,24 @@ pub(super) struct CommandTree {
     /// to the loaded file. No slot is given twice: a created object takes a
     /// slot past every slot the table has had.
     pub(super) loaded_len: usize,
-    /// Moves by one with each batch that creates, drops or moves anything.
+    /// Moves by one with each batch that creates, drops or moves anything,
+    /// or starts an exit.
     revision: u64,
-    /// The motion definitions made by command and the motions playing.
+    /// The motion definitions made by command, the motions playing and the
+    /// exits.
     motions: artboard_motions::Motions,
+}
+
+impl CommandTree {
+    /// Whether any box of this instance is leaving.
+    pub(super) fn has_exits(&self) -> bool {
+        self.motions.has_exits()
+    }
+
+    /// The leaving boxes: each box an exit plays on, until it is dropped.
+    pub(super) fn leaving_boxes(&self) -> Vec<CoreHandle> {
+        self.motions.leaving_boxes()
+    }
 }
 
 /// The value written to a stored id that names a slot a drop emptied: it
@@ -1184,14 +1226,15 @@ impl Artboard {
     /// returned. Then drops, then moves (a move cannot fail once checked).
     /// Then `Set`s on objects that existed before the batch go through the
     /// setters, with their change callbacks; then the motion definitions it
-    /// made are finished and its motions start and stop
+    /// made are finished, its motions start and stop and its exits start
     /// (`artboard_motions`); then, if the batch created, dropped, moved or
-    /// set anything, or played a motion, the derived lists are rebuilt once. A
-    /// value is written before what is derived from it, as when a file
-    /// loads: a set that decides what a derived list holds (a box's `clip`
-    /// decides its clip proxy in the draw list) is read by the rebuild.
-    /// Last, a batch that created or moved anything fits the focus and
-    /// semantic trees to its final tree, once.
+    /// set anything, or started a motion or an exit, the derived lists are
+    /// rebuilt once. A value is written before what is derived from it, as
+    /// when a file loads: a set that decides what a derived list holds (a
+    /// box's `clip` decides its clip proxy in the draw list) is read by the
+    /// rebuild. Last, a batch that created or moved anything fits the focus
+    /// and semantic trees to its final tree, once, and one that started an
+    /// exit has them read the leaving state again.
     ///
     /// A batch that applies answers its receipt: the ids it created, every
     /// object it removed and the boxes it moved, with the tree revision it
@@ -1224,6 +1267,7 @@ impl Artboard {
         let mut removed = Vec::new();
         if !plan.drops.is_empty() {
             removed = Self::apply_drops(root, &plan);
+            Self::forget_dropped_exits(root);
         }
         let mut deformed = Vec::new();
         if !plan.moves.is_empty() {
@@ -1232,9 +1276,14 @@ impl Artboard {
         for set in &plan.sets {
             Self::set_existing(set);
         }
+        let exits_started = plan.motions.starts_exits();
         let (played, ended) = Self::apply_motions(root, &mut plan.motions, &plan.creates);
-        let tree_changed =
-            !plan.creates.is_empty() || !plan.drops.is_empty() || !plan.moves.is_empty();
+        // A box that starts leaving goes out of layout: its parent's layout
+        // children change, as for a drop.
+        let tree_changed = !plan.creates.is_empty()
+            || !plan.drops.is_empty()
+            || !plan.moves.is_empty()
+            || exits_started;
         // A motion played marks its targets, which the rebuild reads.
         let rebuilt = tree_changed || !plan.sets.is_empty() || !played.is_empty();
         if rebuilt {
@@ -1861,9 +1910,27 @@ impl Artboard {
         }
     }
 
+    /// Our layer (UNIV-7710): `element` starts leaving, in the motion step
+    /// of its batch, before the rebuild. The box laying out its parent's
+    /// children syncs them again, as for a drop, and leaves it out
+    /// (`LayoutComponent::is_leaving`), so its neighbors are laid out
+    /// without it at the next layout. Hits, focus and the semantic tree read
+    /// the same state where they decide (`left_focus_and_semantics`).
+    fn start_leaving(element: &CoreHandle) {
+        element.with_mut(|object| {
+            if let Some(layout) = object.as_layout_component_mut() {
+                layout.set_leaving();
+            }
+        });
+        if let Some(parent) = component_parent(element) {
+            Self::resync_layout_parent(&parent);
+        }
+    }
+
     /// The box laying out `parent`'s children solves its children again on
     /// the next layout: sync its layout children and mark its topology
-    /// dirty. Create, Drop and Move all resync through here.
+    /// dirty. Create, Drop, Move and an exit's start all resync through
+    /// here.
     fn resync_layout_parent(parent: &CoreHandle) {
         if let Some(container) = Self::layout_container_of(parent) {
             LayoutComponent::sync_layout_children_occurrence(&container);
@@ -2031,6 +2098,38 @@ impl Artboard {
         let records = Self::in_final_order(records, &tree_order);
         Self::reconcile_semantics(root, &records, &created);
         Self::reconcile_focus(root, &records, &created, &tree_order);
+        if plan.motions.starts_exits() {
+            Self::left_focus_and_semantics(root);
+        }
+    }
+
+    /// Our layer (UNIV-7710): after a batch that starts an exit. Focus and
+    /// semantics read the leaving state where they decide what counts
+    /// (`component_allows_focus_traversal`,
+    /// `SemanticData::is_excluded_from_semantic_tree`), and keep their nodes
+    /// until the drop; each is told to read it again here, once. Focus held
+    /// in a leaving box moves as it does when its box hides
+    /// (`drop_focus_if_focus_target_hidden`), and the semantic tree takes a
+    /// structure refresh.
+    fn left_focus_and_semantics(root: &CoreHandle) {
+        let (focus, semantics) = root
+            .with_downcast::<Artboard, _>(|artboard| {
+                (
+                    artboard.focus_manager(),
+                    artboard.active_semantic_manager.clone(),
+                )
+            })
+            .expect("a live artboard");
+        if let Some(focus) = focus {
+            focus.with_focus_manager_mut(|manager| {
+                manager.mark_focusable_content_dirty();
+                manager.drop_focus_if_focus_target_hidden();
+            });
+        }
+        if let Some(semantics) = semantics {
+            semantics
+                .with_semantic_manager_mut(|manager| manager.mark_dirty(SemanticDirt::STRUCTURE));
+        }
     }
 
     /// The one order the focus and semantic steps take records in: by the

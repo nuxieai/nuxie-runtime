@@ -1247,9 +1247,11 @@ impl LayoutComponent {
         }
         false
     }
-    /// Our layer (UNIV-7710): whether `child` is a leaving box, which its
-    /// parent's layout leaves out (`layout_providers_children_with_solo`).
-    fn is_leaving_box(child: &CoreHandle) -> bool {
+    /// Our layer (UNIV-7710): whether `child` is out of its parent's layout,
+    /// a leaving box. The one rule both readers of a box's layout children
+    /// ask: its layout (`layout_providers_children_with_solo`) and a scroll
+    /// constraint's items (`ScrollConstraint::add_layout_child`).
+    pub(crate) fn is_out_of_parent_layout(child: &CoreHandle) -> bool {
         child.is_type_of(LayoutComponentBase::TYPE_KEY)
             && child
                 .with(|object| {
@@ -1433,7 +1435,7 @@ impl LayoutComponent {
                 // child in layout, so nothing walks into it here: not the
                 // solve, the bounds commit, the cascade nor a style sync.
                 // It keeps its last frames (docs/CSS_LAYOUT.md, 4.6).
-                if Self::is_leaving_box(child) {
+                if Self::is_out_of_parent_layout(child) {
                     continue;
                 }
                 let joins = !nested

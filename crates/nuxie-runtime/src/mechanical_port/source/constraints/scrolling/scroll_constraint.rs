@@ -141,7 +141,12 @@ pub struct ScrollConstraint {
     row_lines: RefCell<Vec<f32>>,
     contributions_stale: Cell<bool>,
     // Stable shared list across virtualizer callbacks; rebuilt only by dependencies.
+    // The scroll's items: the content children in its layout.
     layout_children: Rc<Vec<CoreHandle>>,
+    // Our layer (UNIV-7710): every content child this constraint registered
+    // on, a leaving box included: it still scrolls with its siblings, but is
+    // no item. `forget_layout_children` unregisters from these.
+    registered_children: Vec<CoreHandle>,
     components_a: TransformComponents,
     components_b: TransformComponents,
     scroll_transform: Mat2D,
@@ -190,6 +195,7 @@ impl Default for ScrollConstraint {
             row_lines: RefCell::new(Vec::new()),
             contributions_stale: Cell::new(false),
             layout_children: Rc::new(Vec::new()),
+            registered_children: Vec::new(),
             components_a: TransformComponents::default(),
             components_b: TransformComponents::default(),
             scroll_transform: Mat2D::default(),
@@ -215,6 +221,7 @@ impl Drop for ScrollConstraint {
         self.virtualizer = None;
         self.virtual_layout = None;
         Rc::make_mut(&mut self.layout_children).clear();
+        self.registered_children.clear();
         if let Some(physics) = self.physics.take() {
             physics.remove_occurrence();
         }
@@ -1292,9 +1299,11 @@ impl ScrollConstraint {
             }
         });
     }
+    /// A provider took this constraint's registration. Which providers are
+    /// items is `build_dependencies`'s.
     pub fn add_layout_child(&mut self, child: CoreHandle) {
-        assert!(!self.layout_children.contains(&child));
-        Rc::make_mut(&mut self.layout_children).push(child);
+        assert!(!self.registered_children.contains(&child));
+        self.registered_children.push(child);
     }
     #[cfg(any(test, feature = "testing"))]
     pub fn child_constraint_applied_count(&self) -> i32 {
@@ -1688,7 +1697,8 @@ impl ScrollConstraint {
         let Some(constraint) = self.handle() else {
             return;
         };
-        let children = std::mem::take(Rc::make_mut(&mut self.layout_children));
+        Rc::make_mut(&mut self.layout_children).clear();
+        let children = std::mem::take(&mut self.registered_children);
         for child in children {
             child.with_mut(|child| {
                 if let Some(provider) = child.as_layout_node_provider_mut() {
@@ -1721,6 +1731,15 @@ impl ScrollConstraint {
                             .add_layout_constraint(self);
                     })
                     .expect("ScrollConstraint content retains live children");
+                // Our layer (UNIV-7710): a leaving box still scrolls with its
+                // siblings (registered above), but is out of the content's
+                // layout and so no item: the extent, snapping and indexes
+                // are those of the content without it.
+                if !LayoutComponent::is_out_of_parent_layout(&child)
+                    && let Some(provider) = self.registered_children.last().cloned()
+                {
+                    Rc::make_mut(&mut self.layout_children).push(provider);
+                }
             }
             if child.is_type_of(ArtboardComponentList::TYPE_KEY) {
                 self.has_list_children = true;
@@ -1969,6 +1988,7 @@ impl ScrollConstraint {
             // virtualizing holds.
             scroll_mode: _,
             layout_children: _,
+            registered_children: _,
             has_list_children: _,
             components_a: _,
             components_b: _,

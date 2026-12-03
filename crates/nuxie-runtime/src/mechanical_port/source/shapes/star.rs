@@ -3,8 +3,10 @@
 use std::{cell::RefCell, rc::Rc};
 
 use crate::mechanical_port::source::{
-    component::ComponentDirt, generated::shapes::star_base::StarBase, math::math_types,
-    shapes::straight_vertex::StraightVertex,
+    component::ComponentDirt,
+    generated::shapes::star_base::StarBase,
+    math::math_types,
+    shapes::{polygon::held_points, straight_vertex::StraightVertex},
 };
 
 pub struct Star {
@@ -43,9 +45,10 @@ impl Star {
     }
 
     pub fn vertex_count(&self) -> usize {
-        // points() returns uint32_t; C++ multiplies in that type before
-        // converting the result to size_t.
-        self.base.points().wrapping_mul(2) as usize
+        // Two vertices per point, the points held at the polygon's limit
+        // (UNIV-7740), so the product never wraps as upstream's uint32_t
+        // one can.
+        held_points(self.base.points()) as usize * 2
     }
 
     pub fn build_polygon(&mut self) {

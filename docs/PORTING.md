@@ -2200,9 +2200,7 @@ with the same value would do. On any object the check refuses:
   rule, a draw target's placement, a leaf's fit, an image sampler's wrap and
   filter, and the layout style's animation style, interpolation, alignment,
   position type and scale types, each of which a reader turns into an enum
-  and panics on any other value; and a polygon's or a star's points past
-  `MAX_POLYGON_POINTS` (4096), since its path makes a vertex per point
-  without bound;
+  and panics on any other value;
 - a number that is not finite (`NotFinite`). No property's default is, and
   what one would do in layout, paths and hit testing over later frames is
   not worked out;
@@ -2222,7 +2220,14 @@ is fixed instead, for file and batch alike, and the batch is not refused:
   (src/shapes/paint/dash_path.cpp:56-96 at the pin) never ends on them;
 - a synchronized trim whose end is so far past its path that taking a
   path's length off it no longer changes it ends there (`TrimPath`, as
-  src/shapes/paint/trim_path.cpp:159 at the pin would loop).
+  src/shapes/paint/trim_path.cpp:159 at the pin would loop);
+- a polygon's or a star's points past `polygon::MAX_POINTS` (4096) are held
+  there (UNIV-7740). Its path makes a vertex per point (two for a star) with
+  no other bound, so a large count runs out of memory before it draws, and
+  the GPU renderer drops a single path whose tessellation passes 2048 x 2048
+  vertices. At 4096 points a polygon strays under 0.005 px from its ellipse
+  at a 16384 px radius, so more points change no pixel. Upstream builds any
+  count (src/shapes/polygon.cpp at the pin).
 
 Lengths that make headway but very little (dashes a ten-millionth long, a trim
 ending ten million paths past the end) still end, after that many steps.

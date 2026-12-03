@@ -833,6 +833,214 @@ pub(super) fn no_change_callback(kind: u16, property: u16) -> bool {
     listed(NO_CHANGE_CALLBACK, kind, property)
 }
 
+/// What a `Set` on an object that existed before the batch reaches, which
+/// decides what the batch does after it (UNIV-7695).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SetClass {
+    /// The object's own value: its setter and change callback bring the
+    /// instance up to date, and the batch does not rebuild.
+    Value,
+    /// What the derived lists hold: the batch rebuilds them, which reads
+    /// the value (`Artboard::rebuild_derived_lists`).
+    Tree,
+}
+
+/// The class of every property a `Set` takes on an object that existed
+/// before the batch, by the definition that declares it: one row per
+/// definition and class, kept one line each. A property no row names is
+/// treated as `Tree`; the table test over the schema
+/// (`every_property_a_set_on_an_existing_object_takes_has_a_class`) fails
+/// for it, and for a row that names no such property.
+///
+/// A `Value` property's setter runs a change callback that marks what reads
+/// it, as for an animation or a driver writing it. A test sets values
+/// later, with no rebuild, and compares the frame with the file loaded with
+/// them, for every value its scenes show
+/// (`a_value_set_later_equals_the_value_created_with`).
+/// The `Tree` rows after the clip are properties whose setters run no
+/// change callback, not yet shown current without the rebuild's dirt
+/// (UNIV-7738); an animation's or a driver's write of one, which never
+/// rebuilds, is as stale as it was.
+#[rustfmt::skip]
+pub(super) const SET_CLASSES: &[(&str, SetClass, &[&str])] = &[
+    ("Artboard", SetClass::Value, &["originX", "originY", "viewModelId"]),
+    ("ArtboardComponentList", SetClass::Value, &["listSource"]),
+    ("ArtboardComponentListOverride", SetClass::Value, &["artboardId", "instanceHeight", "instanceHeightScaleType", "instanceHeightUnitsValue", "instanceWidth", "instanceWidthScaleType", "instanceWidthUnitsValue"]),
+    ("ArtboardListMapRule", SetClass::Value, &["artboardId", "viewModelId"]),
+    ("AudioEvent", SetClass::Value, &["assetId"]),
+    ("Axis", SetClass::Value, &["offset"]),
+    ("BitmapCache", SetClass::Value, &["cacheFlags", "resolution"]),
+    ("Bone", SetClass::Value, &["length"]),
+    ("BoxBorder", SetClass::Value, &["sides", "style"]),
+    ("BoxGradient", SetClass::Value, &["angle", "centerX", "centerXPercent", "centerY", "centerYPercent", "radiusX", "radiusXPercent", "radiusY", "radiusYPercent", "shape", "size", "toCorner"]),
+    ("BoxPaint", SetClass::Value, &["height", "heightPercent", "width", "widthPercent"]),
+    ("BoxShadow", SetClass::Value, &["spread"]),
+    ("ClippingShape", SetClass::Value, &["fillRule", "isVisible"]),
+    ("Component", SetClass::Value, &["name"]),
+    ("ComponentOrigin", SetClass::Value, &["originX", "originY"]),
+    ("Constraint", SetClass::Value, &["strength"]),
+    ("CubicAsymmetricVertex", SetClass::Value, &["inDistance", "outDistance", "rotation"]),
+    ("CubicDetachedVertex", SetClass::Value, &["inDistance", "inRotation", "outDistance", "outRotation"]),
+    ("CubicMirroredVertex", SetClass::Value, &["distance", "rotation"]),
+    ("CustomPropertyBoolean", SetClass::Value, &["propertyValue"]),
+    ("CustomPropertyColor", SetClass::Value, &["propertyValue"]),
+    ("CustomPropertyEnum", SetClass::Value, &["propertyValue"]),
+    ("CustomPropertyNumber", SetClass::Value, &["propertyValue"]),
+    ("CustomPropertyString", SetClass::Value, &["propertyValue"]),
+    ("CustomPropertyTrigger", SetClass::Value, &["propertyValue"]),
+    ("Dash", SetClass::Value, &["length", "lengthIsPercentage"]),
+    ("DashPath", SetClass::Value, &["offset", "offsetIsPercentage"]),
+    ("DistanceConstraint", SetClass::Value, &["distance", "modeValue"]),
+    ("DraggableConstraint", SetClass::Value, &["directionValue"]),
+    ("DrawRules", SetClass::Value, &["drawTargetId"]),
+    ("DrawTarget", SetClass::Value, &["placementValue"]),
+    ("Drawable", SetClass::Value, &["additiveAmount", "blendModeValue"]),
+    ("Feather", SetClass::Value, &["inner", "offsetX", "offsetY", "strength"]),
+    ("Fill", SetClass::Value, &["fillRule"]),
+    ("FocusData", SetClass::Value, &["edgeBehaviorValue", "focusFlags"]),
+    ("FollowPathConstraint", SetClass::Value, &["distance", "orient"]),
+    ("GradientStop", SetClass::Value, &["colorValue", "position"]),
+    ("GridItemPlacement", SetClass::Value, &["gridColumn", "gridColumnSpan", "gridRow", "gridRowSpan"]),
+    ("GridTrack", SetClass::Value, &["collection", "trackMaxType", "trackMaxValue", "trackType", "trackValue"]),
+    ("IKConstraint", SetClass::Value, &["invertDirection"]),
+    ("Image", SetClass::Value, &["fit", "originX", "originY"]),
+    ("Joystick", SetClass::Value, &["height", "originX", "originY", "posX", "posY", "width", "x", "y"]),
+    ("LayerMask", SetClass::Value, &["boundsHeight", "boundsWidth", "boundsX", "boundsY", "maskFlags", "resolution"]),
+    ("LayoutComponent", SetClass::Value, &["fractionalHeight", "fractionalWidth", "height", "width"]),
+    ("LayoutComponentStyle", SetClass::Value, &["aspectRatio", "borderBottom", "borderBottomUnitsValue", "borderLeft", "borderLeftUnitsValue", "borderRight", "borderRightUnitsValue", "borderTop", "borderTopUnitsValue", "cornerRadiusBL", "cornerRadiusBR", "cornerRadiusTL", "cornerRadiusTR", "directionValue", "flexBasis", "flexDirectionValue", "flexWrapValue", "gapHorizontal", "gapHorizontalUnitsValue", "gapVertical", "gapVerticalUnitsValue", "interpolationTime", "intrinsicallySizedValue", "justifyItemsValue", "layoutAlignmentType", "layoutTypeValue", "linkCornerRadius", "marginBottom", "marginBottomUnitsValue", "marginLeft", "marginLeftUnitsValue", "marginRight", "marginRightUnitsValue", "marginTop", "marginTopUnitsValue", "overflowValue", "paddingBottom", "paddingBottomUnitsValue", "paddingLeft", "paddingLeftUnitsValue", "paddingRight", "paddingRightUnitsValue", "paddingTop", "paddingTopUnitsValue", "positionBottom", "positionBottomUnitsValue", "positionLeft", "positionLeftUnitsValue", "positionRight", "positionRightUnitsValue", "positionTop", "positionTopUnitsValue", "positionTypeValue"]),
+    ("LayoutCssStyle", SetClass::Value, &["aboveRank", "alignContent", "alignItems", "alignSelf", "aspectRatio", "borderBottom", "borderLeft", "borderRight", "borderTop", "boxSizing", "columnGap", "columnGapPercent", "direction", "display", "fadeOutside", "flexBasis", "flexBasisKind", "flexBasisPercent", "flexDirection", "flexGrow", "flexShrink", "flexWrap", "gridAutoFlow", "height", "heightKind", "heightPercent", "insetBottom", "insetBottomKind", "insetBottomPercent", "insetLeft", "insetLeftKind", "insetLeftPercent", "insetRight", "insetRightKind", "insetRightPercent", "insetTop", "insetTopKind", "insetTopPercent", "justifyContent", "justifyItems", "justifySelf", "marginBottom", "marginBottomKind", "marginBottomPercent", "marginLeft", "marginLeftKind", "marginLeftPercent", "marginRight", "marginRightKind", "marginRightPercent", "marginTop", "marginTopKind", "marginTopPercent", "maxHeight", "maxHeightKind", "maxHeightPercent", "maxWidth", "maxWidthKind", "maxWidthPercent", "minHeight", "minHeightKind", "minHeightPercent", "minWidth", "minWidthKind", "minWidthPercent", "overflowX", "overflowY", "paddingBottom", "paddingBottomPercent", "paddingLeft", "paddingLeftPercent", "paddingRight", "paddingRightPercent", "paddingTop", "paddingTopPercent", "position", "radiusBottomLeftPercent", "radiusBottomRightPercent", "radiusTopLeftPercent", "radiusTopRightPercent", "rowGap", "rowGapPercent", "width", "widthKind", "widthPercent", "zIndex", "zIndexKind"]),
+    ("LayoutNodeStyle", SetClass::Value, &["fractionalHeight", "fractionalWidth", "height", "width"]),
+    ("LayoutSizingStyle", SetClass::Value, &["displayValue", "heightUnitsValue", "hugUnbounded", "justifySelfValue", "layoutHeightScaleType", "layoutWidthScaleType", "maxHeight", "maxHeightUnitsValue", "maxWidth", "maxWidthUnitsValue", "minHeight", "minHeightUnitsValue", "minWidth", "minWidthUnitsValue", "widthUnitsValue"]),
+    ("LinearGradient", SetClass::Value, &["endX", "endY", "opacity", "startX", "startY", "transformRotation", "transformScaleX", "transformScaleY", "transformX", "transformY"]),
+    ("ListFollowPathConstraint", SetClass::Value, &["distanceEnd", "distanceOffset"]),
+    ("ListPath", SetClass::Value, &["listSource"]),
+    ("LiveFlight", SetClass::Value, &["cornerBottomLeft", "cornerBottomRight", "cornerTopLeft", "cornerTopRight", "fade", "key", "pathX", "pathY", "progress", "shadowAlpha", "shadowBlue", "shadowBlur", "shadowGreen", "shadowOffsetX", "shadowOffsetY", "shadowRed", "sizeMode"]),
+    ("LiveStep", SetClass::Value, &["flightAnimationId", "fromArtboard", "name", "toArtboard"]),
+    ("LiveStepUnit", SetClass::Value, &["incomingFlightKey", "incomingUnitKey", "outgoingFlightKey", "outgoingUnitKey", "transfers", "zoom"]),
+    ("NSlicedNode", SetClass::Value, &["height", "width"]),
+    ("NestedArtboard", SetClass::Value, &["artboardId"]),
+    ("NestedArtboardLayout", SetClass::Value, &["instanceHeight", "instanceHeightScaleType", "instanceHeightUnitsValue", "instanceWidth", "instanceWidthScaleType", "instanceWidthUnitsValue"]),
+    ("NestedArtboardLeaf", SetClass::Value, &["fit", "fitToLayoutParent"]),
+    ("NestedBool", SetClass::Value, &["nestedValue"]),
+    ("NestedNumber", SetClass::Value, &["nestedValue"]),
+    ("NestedRemapAnimation", SetClass::Value, &["time"]),
+    ("Node", SetClass::Value, &["x", "y"]),
+    ("PaintImage", SetClass::Value, &["artboardId"]),
+    ("ParametricPath", SetClass::Value, &["height", "originX", "originY", "width"]),
+    ("Path", SetClass::Value, &["isHole"]),
+    ("Polygon", SetClass::Value, &["cornerRadius", "points"]),
+    // No change callback, and none needed: a driver's write finds its record
+    // and reads these then (page_player/transition.rs, `record_for`,
+    // `Timing::of`); a running transition keeps the numbers it started with.
+    ("PropertyTransition", SetClass::Value, &["delay", "duration", "propertyKey", "reducible"]),
+    ("Rectangle", SetClass::Value, &["cornerRadiusBL", "cornerRadiusBR", "cornerRadiusTL", "cornerRadiusTR", "linkCornerRadius"]),
+    ("RootBone", SetClass::Value, &["x", "y"]),
+    ("ScriptInputArtboard", SetClass::Value, &["artboardId"]),
+    ("ScriptedTransition", SetClass::Value, &["listSource"]),
+    ("ScrollConstraint", SetClass::Value, &["scrollOffsetX", "scrollOffsetY", "virtualizeBuffer"]),
+    ("SemanticData", SetClass::Value, &["headingLevel", "hint", "label", "role", "stateFlags", "traitFlags", "value"]),
+    ("ShapePaint", SetClass::Value, &["additiveAmount", "blendModeValue", "isVisible"]),
+    ("SolidColor", SetClass::Value, &["colorValue"]),
+    ("Solo", SetClass::Value, &["activeComponentId"]),
+    ("Star", SetClass::Value, &["innerRadius"]),
+    ("StraightVertex", SetClass::Value, &["radius"]),
+    ("Stroke", SetClass::Value, &["cap", "join", "position", "thickness"]),
+    ("Text", SetClass::Value, &["alignValue", "fitFontSizeResizesBox", "height", "originValue", "originX", "originY", "overflowValue", "paragraphSpacing", "sizingValue", "verticalAlignValue", "verticalTrimValue", "width", "wordBreakValue"]),
+    ("TextFollowPathModifier", SetClass::Value, &["end", "offset", "orient", "radial", "start", "strength"]),
+    ("TextInput", SetClass::Value, &["alignValue", "multiline", "obscured", "selectAllOnFocus", "selectionRadius", "text", "verticalAlignValue"]),
+    ("TextModifierGroup", SetClass::Value, &["modifierFlags", "opacity", "originX", "originY", "rotation", "scaleX", "scaleY", "x", "y"]),
+    ("TextModifierRange", SetClass::Value, &["clamp", "falloffFrom", "falloffTo", "modeValue", "modifyFrom", "modifyTo", "offset", "strength", "typeValue", "unitsValue"]),
+    ("TextStyle", SetClass::Value, &["fontSize", "letterSpacing", "lineHeight"]),
+    ("TextStyleAxis", SetClass::Value, &["axisValue", "tag"]),
+    ("TextStyleBackground", SetClass::Value, &["cornerRadius"]),
+    ("TextStyleCssText", SetClass::Value, &["textTransform", "whiteSpace"]),
+    ("TextStyleDecoration", SetClass::Value, &["line"]),
+    ("TextStyleFeature", SetClass::Value, &["tag"]),
+    ("TextStyleGlobal", SetClass::Value, &["artboardId"]),
+    ("TextValueRun", SetClass::Value, &["styleId", "text"]),
+    ("TextVariationModifier", SetClass::Value, &["axisValue"]),
+    ("TransformComponent", SetClass::Value, &["rotation", "scaleX", "scaleY"]),
+    ("TransformConstraint", SetClass::Value, &["originX", "originY"]),
+    ("TrimPath", SetClass::Value, &["end", "modeValue", "offset", "start"]),
+    ("Vertex", SetClass::Value, &["x", "y"]),
+    ("Video", SetClass::Value, &["duration", "ended", "loop", "loopEnd", "loopStart", "muted", "paused", "playbackRate", "position", "state", "volume"]),
+    ("ViewModelInstance", SetClass::Value, &["viewModelId"]),
+    ("ViewModelInstanceArtboard", SetClass::Value, &["propertyValue"]),
+    ("ViewModelInstanceAsset", SetClass::Value, &["propertyValue"]),
+    ("ViewModelInstanceBoolean", SetClass::Value, &["propertyValue"]),
+    ("ViewModelInstanceColor", SetClass::Value, &["propertyValue"]),
+    ("ViewModelInstanceEnum", SetClass::Value, &["propertyValue"]),
+    ("ViewModelInstanceList", SetClass::Value, &["listSource"]),
+    ("ViewModelInstanceNumber", SetClass::Value, &["propertyValue"]),
+    ("ViewModelInstanceString", SetClass::Value, &["propertyValue"]),
+    ("ViewModelInstanceSymbolListIndex", SetClass::Value, &["propertyValue"]),
+    ("ViewModelInstanceTrigger", SetClass::Value, &["propertyValue"]),
+    ("ViewModelInstanceViewModel", SetClass::Value, &["propertyValue"]),
+    ("WorldTransformComponent", SetClass::Value, &["opacity"]),
+    // The clip proxy the rebuild puts in the draw list decides whether the
+    // box clips (src/artboard.cpp:707-745 at the pin decides it once).
+    ("LayoutComponent", SetClass::Tree, &["clip"]),
+    // No change callback; not yet shown current without the rebuild
+    // (UNIV-7738).
+    ("Artboard", SetClass::Tree, &["defaultStateMachineId"]),
+    ("Axis", SetClass::Tree, &["normalized"]),
+    ("CubicInterpolatorComponent", SetClass::Tree, &["x1", "x2", "y1", "y2"]),
+    ("CustomProperty", SetClass::Tree, &["nameId"]),
+    ("CustomPropertyEnum", SetClass::Tree, &["enumId"]),
+    ("Drawable", SetClass::Tree, &["drawableFlags"]),
+    ("ElasticScrollPhysics", SetClass::Tree, &["elasticFactor", "friction", "speedMultiplier"]),
+    ("Feather", SetClass::Tree, &["spaceValue"]),
+    ("FollowPathConstraint", SetClass::Tree, &["offset"]),
+    ("Image", SetClass::Tree, &["alignmentX", "alignmentY", "samplerFilter", "samplerWrapX", "samplerWrapY"]),
+    ("Joystick", SetClass::Tree, &["joystickFlags"]),
+    ("LayoutComponentStyle", SetClass::Tree, &["animationStyleType", "aspectRatioAxisValue", "flexBasisUnitsValue", "interpolationType"]),
+    ("MeshVertex", SetClass::Tree, &["u", "v"]),
+    ("NSlicedNode", SetClass::Tree, &["initialHeight", "initialWidth"]),
+    ("NestedAnimation", SetClass::Tree, &["animationId"]),
+    ("NestedArtboard", SetClass::Tree, &["isPaused", "isStateful", "quantize", "speed"]),
+    ("NestedArtboardLeaf", SetClass::Tree, &["alignmentX", "alignmentY"]),
+    ("NestedInput", SetClass::Tree, &["inputId"]),
+    ("NestedLinearAnimation", SetClass::Tree, &["mix"]),
+    ("NestedSimpleAnimation", SetClass::Tree, &["isPlaying", "speed"]),
+    ("OpenUrlEvent", SetClass::Tree, &["targetValue", "url"]),
+    ("PaintImage", SetClass::Tree, &["imageAssetId", "imageOffsetX", "imageOffsetY", "imageRotation", "imageSamplerFilter", "imageSamplerWrapX", "imageSamplerWrapY", "imageScaleX", "imageScaleY", "imageSizeMode"]),
+    ("ScrollBarConstraint", SetClass::Tree, &["autoSize"]),
+    ("ScrollConstraint", SetClass::Tree, &["dragMultiplier", "interactive", "physicsTypeValue", "scrollFlags", "snap", "threshold"]),
+    ("ScrollPhysics", SetClass::Tree, &["constraintId"]),
+    ("Stroke", SetClass::Tree, &["transformAffectsStroke"]),
+    ("Text", SetClass::Tree, &["fitFromBaseline", "textRunListSource", "wrapValue"]),
+    ("TextStyleFeature", SetClass::Tree, &["featureValue"]),
+    ("TextVariationModifier", SetClass::Tree, &["axisTag"]),
+    ("TransformComponentConstraint", SetClass::Tree, &["copyFactor", "doesCopy", "max", "maxValue", "min", "minMaxSpaceValue", "minValue", "offset"]),
+    ("TransformComponentConstraintY", SetClass::Tree, &["copyFactorY", "doesCopyY", "maxValueY", "maxY", "minValueY", "minY"]),
+    ("TransformSpaceConstraint", SetClass::Tree, &["destSpaceValue", "sourceSpaceValue"]),
+    ("ViewModelInstanceValue", SetClass::Tree, &["viewModelPropertyId"]),
+];
+
+/// The class of a `Set` of `property` on an existing object of `kind`, or
+/// None when no row names it.
+pub(super) fn set_class(kind: u16, property: u16) -> Option<SetClass> {
+    let (declaring, property) = nuxie_schema::property_by_key_in_hierarchy(kind, property)?;
+    SET_CLASSES
+        .iter()
+        .find(|(owner, _, names)| *owner == declaring && names.contains(&property.name))
+        .map(|(_, class, _)| *class)
+}
+
+/// Whether a `Set` of `property` on an existing object of `kind` passes
+/// every rule that does not read its value or the object: it is not the
+/// parent, the file carries it, it names no asset, and it is read again
+/// after load and attach, with a change callback that reports it.
+/// `check_commands` applies the same rules, in its own order.
+pub(super) fn settable_on_existing(kind: u16, property: u16) -> bool {
+    property != ComponentBase::PARENT_ID_PROPERTY_KEY
+        && is_file_property(kind, property)
+        && !names_an_asset(kind, property)
+        && !listed(READ_AT_LOAD, kind, property)
+        && !resolved_only_at_attach(kind, property)
+        && !no_change_callback(kind, property)
+}
+
 /// Whether the file format carries `property` of `kind`: a property its
 /// decoder reads. The others are the runtime's own state.
 pub(super) fn is_file_property(kind: u16, property: u16) -> bool {

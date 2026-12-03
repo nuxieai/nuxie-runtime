@@ -9,6 +9,7 @@ use crate::mechanical_port::source::{
         listener_invocation::ListenerInvocation, state_machine_instance::StateMachineInstance,
     },
     component::Component,
+    constraints::draggable_constraint::DraggableProxy,
     core::{Core, CoreHandle},
     drawable::RuntimeDrawableOccurrence,
     gesture_click_phase::GestureClickPhase,
@@ -724,29 +725,54 @@ impl ListenerGroupProvider {
         }
     }
 
-    pub fn listener_groups(&self) -> Vec<ListenerGroupWithTargets> {
-        use crate::mechanical_port::source::constraints::{
-            draggable_constraint::DraggableConstraint,
-            scrolling::{
-                scroll_bar_constraint::ScrollBarConstraint, scroll_constraint::ScrollConstraint,
-            },
+    /// The constraint's draggables, with the constraint; none for a
+    /// scripted provider.
+    fn draggables(&self) -> Option<(&CoreHandle, Vec<Box<dyn DraggableProxy>>)> {
+        use crate::mechanical_port::source::constraints::scrolling::{
+            scroll_bar_constraint::ScrollBarConstraint, scroll_constraint::ScrollConstraint,
         };
-        let (owner, draggables) = match self {
-            Self::ScrollConstraint(owner) => (
+        match self {
+            Self::ScrollConstraint(owner) => Some((
                 owner,
                 owner
                     .with_downcast_mut::<ScrollConstraint, _>(ScrollConstraint::draggables)
                     .expect("a scroll listener provider remains alive"),
-            ),
-            Self::ScrollBarConstraint(owner) => (
+            )),
+            Self::ScrollBarConstraint(owner) => Some((
                 owner,
                 owner
                     .with_downcast_mut::<ScrollBarConstraint, _>(ScrollBarConstraint::draggables)
                     .expect("a scroll-bar listener provider remains alive"),
-            ),
-            Self::ScriptedDrawable(_) => return Vec::new(),
+            )),
+            Self::ScriptedDrawable(_) => None,
+        }
+    }
+
+    pub fn listener_groups(&self) -> Vec<ListenerGroupWithTargets> {
+        use crate::mechanical_port::source::constraints::draggable_constraint::DraggableConstraint;
+        let Some((owner, draggables)) = self.draggables() else {
+            return Vec::new();
         };
         DraggableConstraint::listener_groups(owner.clone(), draggables)
+    }
+
+    /// Our layer (UNIV-7709): what `listener_groups` targets now, each with
+    /// whether it is opaque, without making its groups. A machine that
+    /// follows a batch keeps a provider's groups while these are the ones
+    /// they target; a box moved into or out of a scroll changes them.
+    pub fn targets(&self) -> Vec<(RuntimeDrawableOccurrence, bool)> {
+        self.draggables()
+            .map(|(_, draggables)| {
+                draggables
+                    .iter()
+                    .filter_map(|draggable| {
+                        draggable
+                            .hittable()
+                            .map(|hittable| (hittable, draggable.is_opaque()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     pub fn hit_components(

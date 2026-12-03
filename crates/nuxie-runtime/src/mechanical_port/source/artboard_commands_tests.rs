@@ -483,6 +483,7 @@ pub(super) fn read_riv(bytes: &[u8]) -> Result<Riv, String> {
 // ---- Turning a file into a prelude and commands ----
 
 /// A file that qualifies: the prelude file, and its artboard's records.
+#[derive(Clone)]
 pub(super) struct Translation {
     pub(super) prelude: Vec<u8>,
     /// The artboard's records; index 0 is the artboard.
@@ -898,7 +899,15 @@ fn sources() -> &'static [(String, String, Vec<u8>)] {
 }
 
 /// Every scene the CSS-mode test builders import while their tests run.
+///
+/// Gathering them runs every CSS-mode test, so a test process gathers them
+/// once (`gather_css_scenes`); each caller gets its own copy.
 fn css_scenes() -> Vec<(String, Vec<u8>)> {
+    static SCENES: std::sync::OnceLock<Vec<(String, Vec<u8>)>> = std::sync::OnceLock::new();
+    SCENES.get_or_init(gather_css_scenes).clone()
+}
+
+fn gather_css_scenes() -> Vec<(String, Vec<u8>)> {
     use crate::mechanical_port::source::layout_component::layout_css_mode_tests as css;
     let lists: [(&str, &[(&str, fn())]); 4] = [
         ("", css::EVERY_TEST),
@@ -1117,6 +1126,7 @@ fn capi_fixtures() -> Vec<(String, Vec<u8>)> {
 /// A file's own snapshots: drawn fresh, and drawn after one frame at time
 /// zero (an instance edited after a frame is compared with the file after
 /// the same frame, since some paths keep state from the frame before).
+#[derive(Clone)]
 struct References {
     fresh: [Snapshot; 2],
     after_a_frame: [Snapshot; 2],
@@ -1199,30 +1209,56 @@ fn report(title: &str, tallies: &std::collections::BTreeMap<String, Tally>) -> V
 }
 
 /// The qualifying sources: family, name, translation and the file's own
-/// snapshots.
+/// snapshots; each source tried is tallied.
+///
+/// Every oracle reads the same fixed sources, so a test process qualifies
+/// them once (`qualify`); each caller gets its own copy.
 fn qualifying(
     tallies: &mut std::collections::BTreeMap<String, Tally>,
 ) -> Vec<(String, String, Translation, References)> {
+    static QUALIFIED: std::sync::OnceLock<Vec<Qualified>> = std::sync::OnceLock::new();
     let mut found = Vec::new();
-    for (family, name, bytes) in sources() {
+    for (family, name, qualified) in QUALIFIED.get_or_init(qualify) {
         let tally = tallies.entry(family.clone()).or_default();
         tally.tried += 1;
+        match qualified {
+            Ok((translation, reference)) => {
+                tally.qualified += 1;
+                found.push((
+                    family.clone(),
+                    name.clone(),
+                    translation.clone(),
+                    reference.clone(),
+                ));
+            }
+            Err(reason) => tally.disqualify(reason),
+        }
+    }
+    found
+}
+
+/// A source's family and name, and its translation and the file's own
+/// snapshots, or why it does not qualify.
+type Qualified = (String, String, Result<(Translation, References), String>);
+
+fn qualify() -> Vec<Qualified> {
+    let mut found = Vec::new();
+    for (family, name, bytes) in sources() {
         let translation = match translate(bytes) {
             Ok(translation) => translation,
             Err(reason) => {
-                tally.disqualify(&reason);
+                found.push((family.clone(), name.clone(), Err(reason)));
                 continue;
             }
         };
         let reference = match steady_reference(bytes) {
             Ok(reference) => reference,
             Err(reason) => {
-                tally.disqualify(&format!("file: {reason}"));
+                found.push((family.clone(), name.clone(), Err(format!("file: {reason}"))));
                 continue;
             }
         };
-        tally.qualified += 1;
-        found.push((family.clone(), name.clone(), translation, reference));
+        found.push((family.clone(), name.clone(), Ok((translation, reference))));
     }
     found
 }

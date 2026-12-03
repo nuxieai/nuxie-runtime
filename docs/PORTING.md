@@ -2474,9 +2474,18 @@ with its artboard instance when it is made. When a batch rebuilt
 keeping groups by source: a focus, keyboard, semantic or gamepad group by
 its listener and the data it is on, what a component provides by the
 component while it targets what it did (a scroll whose content box moved to
-another parent drags a new viewport, so its groups are made again), a nested
+another parent drags a new viewport, so its groups are made again) and
+listens to what it did (a scripted drawable's pointer methods, which decide
+whether it has a hit; `ListenerGroupProvider::listening`), a nested
 artboard's or list's hit by its host and a text input's group by the text
-input. The hits are made again. A text link's hit marks its text dirty
+input. The hits are made again. The derive keeps only structure (which
+objects a group targets, the boxes a hit reads its CSS box from, a scroll's
+viewport and thumb) and reads every value it hits by (opacity, display,
+overflow, the drawable flags, scroll offsets) at each hit. A property whose
+value the derive does keep must be one whose `Set` rebuilds, or be named in
+`needs_tree_part_derived`, or a bound machine keeps the old value; the
+`pressable` flag of stage 2's press groups is the first such property. A
+text link's hit marks its text dirty
 through the component graph, not a borrow of the text: a clean text's dirt
 comes back to it through its styles, which panicked for an instance bound
 after a frame. The scroll latch, the CSS

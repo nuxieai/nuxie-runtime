@@ -17,7 +17,7 @@ resolved explicitly.
 - Video: type 60001; properties 60003–60021.
 - TextStyleDecoration: type 60002; property 60022.
 - KeyedRowArtboard: type 60003; property 60025.
-- SpringInterpolator: type 60004; properties 60027–60028.
+- SpringInterpolator: type 60004; properties 60029–60032 (60027–60028, its retired kind and strength, are never reused).
 - StateTransition (upstream type 65, augmented by `state_transition_hold.json`): property 60023.
 - ArtboardComponentList (upstream type 559, augmented by `artboard_component_list_rows.json`): properties 60024 and 60026.
 - LayoutCssStyle: type 61000; properties 61000–61082, 61099–61100 and 61106–61108.
@@ -115,15 +115,27 @@ uint, unset at -1. Readers without the type skip the record and mount rows of
 SpringInterpolator (60004), from `spring_interpolator.json`, is a keyframe
 interpolator beside upstream's cubic and elastic ones: a key's
 `interpolatorId` names it as it names an ElasticInterpolator, and anything
-else that takes an interpolator takes it too. Its `kind` (60027) is 0 for
-`spring` (a critically damped step on smoothstepped time) and 1 for `bouncy`
-(an underdamped step), and its `strength` (60028) is the strength p from 0 to
-1, 0.6 by default. The two curves are written out in the property
-descriptions; both are worked in 64-bit floats and end exactly on the next
-key's value. Upstream has no closed form for either: its elastic ring halves
-every tenth of the segment whatever the strength, and its only other route is
-a ScriptedInterpolator, which needs scripting in the build. Readers without
-the type skip the record, and the key plays linearly.
+else that takes an interpolator takes it too. It holds one of two forms of
+a damped spring. The duration form is its `bounce` (60029), from -1 to 1 with
+0 for no overshoot: it fills its segment and lands on the next key's value at
+the segment's end, the segment being the whole time the spring takes. A
+bounce b gives a damping ratio of 1 − b for b ≥ 0, and 1/(1 + b) below 0.
+The physics form is its `stiffness` (60030), `damping` (60031) and `mass`
+(60032), and a stiffness above 0
+selects it: it plays in real time from its key, and from its rest time holds
+the next key's value until the segment ends. The rest time is
+`nuxie_runtime::spring_interpolator::rest_time`, so the compiler can refuse a
+gap shorter than it by the same number. A key reads its segment's length for
+the physics form; where an interpolator is used without one (a state
+transition, a converter), the physics form takes its rest time as the
+segment. The formulas are in the property descriptions and in
+`crates/nuxie-runtime/src/spring_interpolator.rs`; all are worked in 64-bit
+floats. Upstream has no spring: its elastic ring halves every tenth of the
+segment whatever it is asked, and its only other route is a
+ScriptedInterpolator, which needs scripting in the build. Readers without
+the type skip the record, and the key plays linearly. Its first shape, a
+`kind` (60027) and a `strength` (60028), is retired before release with no
+reader kept, and the two keys are never reused.
 
 The CSS layout, box paint and text records (LayoutCssStyle, BoxBorder,
 BoxGradient, BoxShadow, BoxPaint, TextStyleCssText)

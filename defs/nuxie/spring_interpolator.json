@@ -7,21 +7,37 @@
   "exportsWithContext": true,
   "extends": "animation/keyframe_interpolator.json",
   "properties": {
-    "kind": {
-      "type": "uint",
-      "key": {
-        "int": 60027
-      },
-      "initialValue": "0",
-      "description": "Nuxie spring easings. 0 spring: a critically damped step on smoothstepped time, k = 8p + 3.5, u = t²(3 − 2t), (1 − e^(−ku)(1 + ku)) / (1 − e^(−k)(1 + k)). 1 bouncy: an underdamped step, ω = 8p + 10, ζ = clamp(0.55 − 0.35p, 0.05, 0.9), ω_d = ω√(1 − ζ²), osc(t) = 1 − e^(−ζωt)(cos ω_d t + ζ/√(1 − ζ²) · sin ω_d t), divided by osc(1). Both end exactly on the next key's value. Any other kind eases linearly. Readers without the type skip the record, and the key plays linearly."
-    },
-    "strength": {
+    "bounce": {
       "type": "double",
       "key": {
-        "int": 60028
+        "int": 60029
       },
-      "initialValue": "0.6",
-      "description": "The strength p, clamped to 0 to 1; not a number reads as 0.6."
+      "initialValue": "0",
+      "description": "The duration form's bounce, -1 to 1: 0 has no overshoot, above 0 overshoots and settles, below 0 is overdamped. Its damping ratio is ζ = 1 − bounce from 0 up and 1/(1 + bounce) below 0, held within 0.001 to 1000; not a number reads as 0. The spring fills its segment: at ω₀ = 1 its rest time t_r is stretched over the segment and the value divided by its own at the end, x(f·t_r)/x(t_r) at the share f of the segment gone, so it lands on the next key exactly. Read only while stiffness is not above 0."
+    },
+    "stiffness": {
+      "type": "double",
+      "key": {
+        "int": 60030
+      },
+      "initialValue": "0",
+      "description": "The physics form's stiffness k. Above 0 it makes the record the physics form: the step response of m x'' + c x' + k (x − 1) = 0 from rest at 0, ω₀ = √(k/m), ζ = c/(2√(km)), played in real time from the key. From its rest time (after which the distance left never exceeds 0.001 of the way) it holds the next key's value, and it lands on the next key at the segment's end whatever the gap. At 0 or below, or not a number, the record is the duration form."
+    },
+    "damping": {
+      "type": "double",
+      "key": {
+        "int": 60031
+      },
+      "initialValue": "10",
+      "description": "The physics form's damping c; negative reads as 0, which never rests, and not finite as 10."
+    },
+    "mass": {
+      "type": "double",
+      "key": {
+        "int": 60032
+      },
+      "initialValue": "1",
+      "description": "The physics form's mass m; one that is not a positive finite number reads as 1."
     }
   }
 }

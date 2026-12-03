@@ -622,6 +622,13 @@ pub struct LayoutComponent {
     /// finds what covers it (docs/CSS_LAYOUT.md, 4.4). Bindings never set it:
     /// they are read live.
     transform_keyed: u8,
+    /// Nuxie: when this box was last shown after being hidden, by its
+    /// display or by a row waking, on the players' presentation clock
+    /// (`page_player::transition::presentation`); 0 when never. A driver
+    /// write under a box shown since a player's last presented step lands
+    /// at once: the box was not drawn there, so it has no value to ease
+    /// from (CSS Transitions 1, before-change style).
+    shown_at: u64,
     css_effect_state: (bool, bool),
     scroll_range: Vec2D,
     grid_column_lines: Vec<f32>,
@@ -684,6 +691,7 @@ impl Default for LayoutComponent {
             placed_css_content_box: None,
             css_transform_authored: false,
             transform_keyed: 0,
+            shown_at: 0,
             css_effect_state: (false, false),
             scroll_range: Vec2D::default(),
             grid_column_lines: Vec::new(),
@@ -3778,6 +3786,9 @@ impl LayoutComponent {
                 let layout = object.as_layout_component_mut().expect("layout component");
                 let changed = layout.style_display_hidden() != hidden;
                 layout.set_layout_flag(LayoutComponentFlags::StyleDisplayHidden, hidden);
+                if changed && !hidden {
+                    layout.mark_shown();
+                }
                 changed
             })
             .unwrap_or(false);
@@ -6625,6 +6636,14 @@ impl LayoutComponent {
     pub fn style_display_hidden(&self) -> bool {
         self.has_layout_flag(LayoutComponentFlags::StyleDisplayHidden)
     }
+    /// Nuxie: when this box was last shown after being hidden (`shown_at`).
+    pub(crate) fn shown_at(&self) -> u64 {
+        self.shown_at
+    }
+    /// Nuxie: this box is shown now after being hidden.
+    pub(crate) fn mark_shown(&mut self) {
+        self.shown_at = crate::page_player::transition::presentation();
+    }
     /// Taffy's maximum scroll offsets for this box: its scrollable overflow
     /// less its padding box, as `scrollWidth - clientWidth` in a browser.
     pub fn scroll_range(&self) -> Vec2D {
@@ -7121,6 +7140,9 @@ impl LayoutComponent {
             // that set it ends.
             flight_corners: _,
             flight_shadow: _,
+            // When it was last shown after being hidden: a reset does not
+            // change whether it was drawn (page_player/transition.rs).
+            shown_at: _,
         } = self;
         in_flight
     }

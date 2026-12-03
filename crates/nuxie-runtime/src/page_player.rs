@@ -4,6 +4,9 @@ mod island;
 mod renew;
 mod reset;
 mod text_field;
+pub(crate) mod transition;
+#[cfg(test)]
+mod transition_tests;
 pub use crate::FieldText;
 pub use driver::*;
 #[cfg(feature = "test-support")]
@@ -100,6 +103,9 @@ pub struct PagePlayer {
     /// Reports the last settle of a cut-off step made after its driver's
     /// last round, for the next step's first round.
     undelivered_reports: RefCell<Vec<OwnedPlayerEvent>>,
+    /// The CSS transitions the driver's writes started that are running
+    /// (transition.rs), and whether the host asks for reduced motion.
+    transitions: RefCell<transition::Transitions>,
 }
 #[derive(Debug)]
 pub struct StateChange {
@@ -524,6 +530,7 @@ impl PagePlayer {
         };
         #[cfg(feature = "test-support")]
         live_timer.mark("advance");
+        let mut ticked = transition::Ticked::default();
         let (mut keep_going, mut runtime_dirty, mut runtime_settled) =
             if let Some(operation) = live_operation {
                 let root = artboard.native_handle();
@@ -545,6 +552,12 @@ impl PagePlayer {
                     guard.committed = !boundary.poisoned.get();
                     return failure(status, "live move operation refused");
                 }
+                // A flight that took off carries what it holds: a transition
+                // running there lands, and the flight eases the driver's
+                // writes instead.
+                if let Ok(mut transitions) = self.transitions.try_borrow_mut() {
+                    transitions.land_carried(&root);
+                }
                 (false, true, true)
             } else {
                 // A Screen added, removed or moved between frames is set up
@@ -556,6 +569,15 @@ impl PagePlayer {
                 // when the advance applied it.
                 let root = artboard.native_handle();
                 let flushed = crate::hosted_scene::membership_pending(&root);
+                // The driver's transitions write before the playback, so an
+                // animation keying the same property applies over them and
+                // shows, as CSS orders the two (transition.rs).
+                let Ok(mut transitions) = self.transitions.try_borrow_mut() else {
+                    boundary.poisoned.set(true);
+                    return failure(ErrorKind::ReentrantCall, "player transitions are active");
+                };
+                ticked = transitions.tick(&root, prepared.elapsed_seconds);
+                drop(transitions);
                 if flushed {
                     let flush = crate::live_move::LiveMoves::default().flush_membership(&root);
                     if let Err(error) = flush {
@@ -671,6 +693,7 @@ impl PagePlayer {
                     }
                 }
             };
+        runtime_dirty |= ticked.wrote;
 
         #[cfg(feature = "test-support")]
         live_timer.mark("follow");
@@ -781,6 +804,20 @@ impl PagePlayer {
                     }
                 }
             }
+        }
+        // A running transition is work still to do: the step is not
+        // settled, which is how a step asks for the next frame.
+        // `keep_going` stays the advance's own answer, the pinned C++
+        // `advanceAndApply()` result (docs/player-scheduling-contract.md).
+        if advances {
+            let Ok(mut transitions) = self.transitions.try_borrow_mut() else {
+                boundary.poisoned.set(true);
+                return failure(ErrorKind::ReentrantCall, "player transitions are active");
+            };
+            if transitions.is_running() {
+                runtime_settled = false;
+            }
+            transitions.presented();
         }
         let commands = match script_transaction {
             Some(transaction) => transaction.finish().map_err(|error| Error {
@@ -1231,6 +1268,20 @@ impl PagePlayer {
         Ok(std::mem::replace(&mut *slot, driver))
     }
 
+    /// Say whether the host asks for reduced motion. While it does, a
+    /// driver write that a `PropertyTransition` record marked `reducible`
+    /// eases (one that moves or resizes) lands at once, and a running one
+    /// lands at the next step; opacity and color keep easing. The host's own
+    /// setting is the one source: a host passes it whenever it changes. Off
+    /// for a new player.
+    pub fn set_reduce_motion(&self, on: bool) -> Result<(), Error> {
+        let Ok(mut transitions) = self.transitions.try_borrow_mut() else {
+            return failure(ErrorKind::ReentrantCall, "player transitions are active");
+        };
+        transitions.set_reduce_motion(on);
+        Ok(())
+    }
+
     pub fn has_driver(&self) -> bool {
         self.driver
             .try_borrow()
@@ -1273,7 +1324,7 @@ impl PagePlayer {
                 Playback::StateMachine(machine) => Some(&**machine),
                 _ => None,
             };
-            let mut scene = SceneWriter::new(artboard, machine);
+            let mut scene = SceneWriter::new(artboard, machine, &self.transitions);
             let reports = if drive.rounds == 0 {
                 first_reports.as_slice()
             } else {

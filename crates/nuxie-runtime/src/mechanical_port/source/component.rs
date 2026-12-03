@@ -1248,6 +1248,20 @@ impl Component {
                 .map(ComponentOccurrenceHandle::Authored)
         })
     }
+    /// Nuxie: attach under a parent of any kind without joining its
+    /// children, for a record that only reads the object it sits under (a
+    /// `PropertyTransition`). The parent is what `parent_handle` answers, so
+    /// a walk up the tree and a drop of the parent reach the record. None
+    /// when its id names nothing.
+    pub(crate) fn attach_under_any_parent(
+        &mut self,
+        context: &mut dyn CoreContext,
+    ) -> Option<CoreHandle> {
+        self.artboard = context.resolve_handle(0);
+        let parent = context.resolve(self.base.parent_id());
+        self.parent.set(parent.clone());
+        parent
+    }
     pub(crate) fn on_added_dirty_runtime(&mut self, context: &mut dyn CoreContext) -> StatusCode {
         self.artboard = context.resolve_handle(0);
         self.parent.set(context.resolve(self.base.parent_id()));

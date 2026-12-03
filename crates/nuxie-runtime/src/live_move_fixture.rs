@@ -2176,21 +2176,29 @@ pub const CARRY_COLOR: usize = 9;
 /// component no use places, for a binding to swap in
 /// ([`CARRY_OTHER_COLOR`]).
 pub fn driver_carry_fixture(kind: DriverCarry) -> Vec<u8> {
-    driver_carry(kind, false).0
+    driver_carry(kind, false, false).0
 }
 
 /// `driver_carry_fixture(kind)` with every flight record in Scale mode: each
 /// copy keeps its own size and draws stretched to the blend of its ends'.
 pub fn driver_carry_scaled_fixture(kind: DriverCarry) -> Vec<u8> {
-    driver_carry(kind, true).0
+    driver_carry(kind, true, false).0
+}
+
+/// `driver_carry_fixture(kind)` whose component eases its rectangle's width
+/// ([`CARRY_RECT`]) over a second, linear, when a driver writes it: a
+/// `PropertyTransition` record, the component's last object (local 10), so
+/// every other object keeps its place.
+pub fn driver_carry_transition_fixture(kind: DriverCarry) -> Vec<u8> {
+    driver_carry(kind, false, true).0
 }
 
 /// Where `driver_carry_fixture(kind)`'s objects are.
 pub fn driver_carry_ids(kind: DriverCarry) -> DriverCarryIds {
-    driver_carry(kind, false).1
+    driver_carry(kind, false, false).1
 }
 
-fn driver_carry(kind: DriverCarry, scaled: bool) -> (Vec<u8>, DriverCarryIds) {
+fn driver_carry(kind: DriverCarry, scaled: bool, transition: bool) -> (Vec<u8>, DriverCarryIds) {
     use V::*;
     let mut file = Records(b"RIVE".to_vec(), 0);
     for n in [7, 0, 0, 0] {
@@ -2449,6 +2457,16 @@ fn driver_carry(kind: DriverCarry, scaled: bool) -> (Vec<u8>, DriverCarryIds) {
         "SolidColor",
         &[("parentId", U(8)), ("colorValue", Color(0xffff0000))],
     ); // 9
+    if transition {
+        b.put(
+            "PropertyTransition",
+            &[
+                ("parentId", U(CARRY_RECT as u64)),
+                ("propertyKey", U(20)),
+                ("duration", F(1.0)),
+            ],
+        ); // 10
+    }
     // The walk and the machine that plays it.
     timeline(&mut b.0, "walk", CARRY_KEYED as u64, 13, 0.0, 100.0);
     machine(&mut b.0, true);

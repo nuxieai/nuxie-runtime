@@ -9331,6 +9331,15 @@ impl CoreRegistry {
         value: u32,
         completion: &mut crate::mechanical_port::source::core::PropertySetterCompletion,
     ) {
+        // Nuxie PropertyTransition.propertyKey and interpolatorId.
+        if crate::property_transition::PropertyTransition::set_uint_property(
+            object.as_registry_any_mut(),
+            property_key,
+            value,
+            completion,
+        ) {
+            return;
+        }
         if crate::css_text::is_property(property_key)
             && let Some(record) = object
                 .as_registry_any_mut()
@@ -9780,6 +9789,15 @@ impl CoreRegistry {
         value: bool,
         completion: &mut crate::mechanical_port::source::core::PropertySetterCompletion,
     ) {
+        // Nuxie PropertyTransition.reducible.
+        if crate::property_transition::PropertyTransition::set_bool_property(
+            object.as_registry_any_mut(),
+            property_key,
+            value,
+            completion,
+        ) {
+            return;
+        }
         if crate::video::properties::field_id(property_key) == Some(4) {
             if let Some(video) = object
                 .as_registry_any_mut()
@@ -9892,6 +9910,15 @@ impl CoreRegistry {
         value: f32,
         completion: &mut crate::mechanical_port::source::core::PropertySetterCompletion,
     ) {
+        // Nuxie PropertyTransition.duration and delay.
+        if crate::property_transition::PropertyTransition::set_double_property(
+            object.as_registry_any_mut(),
+            property_key,
+            value,
+            completion,
+        ) {
+            return;
+        }
         // Nuxie SpringInterpolator's bounce, stiffness, damping and mass.
         if crate::spring_interpolator::SpringInterpolator::set_double_property(
             object.as_registry_any_mut(),
@@ -10078,6 +10105,13 @@ impl CoreRegistry {
         object.get_uint(field)
     }
     pub fn get_uint<O: CoreRegistryObject + ?Sized>(object: &mut O, property_key: i32) -> u32 {
+        // Nuxie PropertyTransition.propertyKey and interpolatorId.
+        if let Some(value) = crate::property_transition::PropertyTransition::uint_property(
+            object.as_registry_any(),
+            property_key,
+        ) {
+            return value;
+        }
         if crate::css_text::is_property(property_key)
             && let Some(record) = object
                 .as_registry_any_mut()
@@ -10446,6 +10480,13 @@ impl CoreRegistry {
         object.get_color(field)
     }
     pub fn get_bool<O: CoreRegistryObject + ?Sized>(object: &mut O, property_key: i32) -> bool {
+        // Nuxie PropertyTransition.reducible.
+        if let Some(value) = crate::property_transition::PropertyTransition::bool_property(
+            object.as_registry_any(),
+            property_key,
+        ) {
+            return value;
+        }
         if crate::video::properties::field_id(property_key) == Some(4) {
             return object
                 .as_registry_any()
@@ -10543,6 +10584,13 @@ impl CoreRegistry {
         object.get_bool(field)
     }
     pub fn get_double<O: CoreRegistryObject + ?Sized>(object: &mut O, property_key: i32) -> f32 {
+        // Nuxie PropertyTransition.duration and delay.
+        if let Some(value) = crate::property_transition::PropertyTransition::double_property(
+            object.as_registry_any(),
+            property_key,
+        ) {
+            return value;
+        }
         // Nuxie SpringInterpolator's bounce, stiffness, damping and mass.
         if crate::spring_interpolator::SpringInterpolator::field_id(property_key)
             == Some(crate::mechanical_port::source::core::field_types::core_double_type::CoreDoubleType::ID)
@@ -10997,6 +11045,11 @@ impl CoreRegistry {
         }
         // Nuxie SpringInterpolator's bounce, stiffness, damping and mass are doubles.
         if let Some(field) = crate::spring_interpolator::SpringInterpolator::field_id(property_key)
+        {
+            return field;
+        }
+        // Nuxie PropertyTransition's properties.
+        if let Some(field) = crate::property_transition::PropertyTransition::field_id(property_key)
         {
             return field;
         }
@@ -12376,6 +12429,12 @@ impl CoreRegistry {
             return object
                 .as_registry_any()
                 .is::<crate::spring_interpolator::SpringInterpolator>();
+        }
+        // Nuxie PropertyTransition's properties.
+        if crate::property_transition::PropertyTransition::field_id(property_key as i32).is_some() {
+            return object
+                .as_registry_any()
+                .is::<crate::property_transition::PropertyTransition>();
         }
         // Nuxie TextStyleDecoration.line, so keyed and host writes reach it.
         if property_key == u32::from(crate::text_decoration::LINE_PROPERTY_KEY) {

@@ -2110,7 +2110,8 @@ Our layer (UNIV-7604, `artboard_commands.rs`). `Artboard::apply_commands` (and
 checked whole; a refused batch changes nothing and names the first refused
 command by its position. A checked batch applies creates, then drops, then
 moves, then the `Set`s on objects that existed before the batch, then one
-`rebuild_derived_lists` if it created, dropped, moved or set anything, then
+`rebuild_derived_lists` if it created, dropped or moved anything, or set a
+property of the `Tree` class (under "What a `Set` costs"), then
 marks what the moves need marked through the rebuilt graph, then, if it
 created or moved anything, fits the focus and semantic trees to its final
 tree once (`reconcile_focus_and_semantics`, under "Moving a box"). Loading a
@@ -2148,11 +2149,13 @@ the last one made there so far.
 
 A `Set` on an object created in the batch is written by the object's file
 decoder (`deserialize`) before the object is attached, as a file's value
-would be. A `Set` on an object that existed goes through its setter by key,
-with its change callbacks, before the rebuild: a value is written before what
-is derived from it, as when a file loads, so a value that decides what a
-derived list holds is read by the rebuild (a box's `clip` decides whether its
-clip proxy is in the draw list). `parentId` is given by `Create` only. The value's kind must fit the property's field kind. A property that
+would be. A `Set` on an object that existed goes through the one write every
+host write of an existing object takes (`write_existing`, under "What a `Set`
+costs"), with its change callbacks, before any rebuild: a value is written
+before what is derived from it, as when a file loads, so a value that decides
+what a derived list holds is read by the rebuild (a box's `clip` decides
+whether its clip proxy is in the draw list). `parentId` is given by `Create`
+only. The value's kind must fit the property's field kind. A property that
 names an object of the artboard by table index (`styleId`, `sourceId`,
 `drawTargetId` and the others in `TABLE_ID_PROPERTIES`) takes
 `CommandValue::Id`, which is written as the object's current slot; other
@@ -2450,7 +2453,15 @@ created, in batch order; every object it took out of the table, in table order
 it; the boxes it moved, in batch order, as each `Move` named them; and the
 instance's tree revision. The revision is kept on the instance
 (`tree_revision`) and moves by one with each batch that creates, drops or
-moves anything; a batch of sets leaves it. Only `apply_commands` makes a
+moves anything; a batch of sets leaves it. `rebuilt` says whether the rebuild
+ran: the batch created, dropped or moved anything, set a `Tree` property, or
+played a motion (a `Play` marks its targets, which the rebuild reads; a
+definition part or an `End` alone rebuilds nothing, "Motion by command").
+`written` counts the `Set`s on objects that existed whose value changed; a
+`Set` of the value a property holds is no change. A driver round counts a
+batch as a change when it rebuilt or wrote anything, so the round's settle
+lays the instance out before the frame is drawn, as for any other write.
+Only `apply_commands` makes a
 receipt, from what the batch did: a refused batch, and a batch that fails
 midway, answer an error and move no revision. Indexes of the instance's
 objects kept outside the artboard prune by the receipt. The hosted-scene index
@@ -2868,15 +2879,59 @@ file by slot, returns what the engine holds and keeps every edit, created
 objects included
 (`a_reset_of_an_edited_instance_reads_the_file_by_slot_and_keeps_the_edits`).
 
-What a batch's rebuild costs. Every batch that creates or drops rebuilds the
+What a `Set` costs. Every batch that creates, drops or moves rebuilds the
 whole artboard's derived lists and wires its whole dependency graph again:
 every object's dependents are cleared and every `build_dependencies` runs,
 then the graph is sorted in full, whatever the batch touched. That is linear
-in the artboard's objects per batch. It is a known cost, not optimized here
-(UNIV-7695). A batch of only `Set`s on objects that existed pays it too, since
-sets go before the rebuild and some decide what the derived lists hold;
-most sets (a color, a width) decide nothing there, and a batch of them still
-rebuilds. The tree revision does not move for a batch of sets.
+in the artboard's objects per batch, a known cost. A `Set` on an object that
+existed costs its setter and its change callback, and nothing more, unless
+its property is of the `Tree` class (UNIV-7695). Each property a `Set` takes
+on an existing object has one class in `SET_CLASSES`, by the definition that
+declares it:
+
+- `Value`: the object's own value. Its setter and change callback bring the
+  instance up to date (they mark what an animation or a driver writing the
+  same property marks), and the batch does not rebuild: a color, a width, a
+  blend mode, a constraint's strength.
+- `Tree`: what the derived lists hold, or what is not yet shown current
+  without them. The batch rebuilds them, which reads the value. A box's
+  `clip` is here: the rebuild decides whether its clip proxy is in the draw
+  list. So are the properties whose setters run no change callback and that
+  no test shows current without the rebuild's dirt (UNIV-7738): an
+  animation's or a driver's write of one, which never rebuilds, can leave
+  the instance stale.
+
+A property with no row is treated as `Tree`, and the table test over the
+schema (`every_property_a_set_on_an_existing_object_takes_has_a_class`) fails
+for it, so a property the schema gains is classed when it is first settable.
+A `PropertyTransition` record's numbers are `Value` with no callback, since
+nothing holds them: a driver's write reads them from the record when it
+writes, and a running transition keeps the numbers it started with.
+A property moves to `Value` once a test sets it later with no rebuild and its
+frame equals the file loaded with it
+(`a_value_set_later_equals_the_value_created_with` over the oracle scenes,
+`a_value_no_callback_reported_set_later_draws_as_one_loaded_with_it` over the
+values that had no change callback). Values a constraint reads when it
+constrains (a translation, scale or rotation constraint's copy and limit
+switches, its limit space, its source and destination spaces and its offset)
+mark the constraint dirty through one callback,
+`ConstraintBaseCallbacks::constraint_value_changed`, run after the setter
+lets go of the constraint, since a shape parent gives its constraints path
+dirt; a constraint with no parent yet marks nothing. A stroke's `transformAffectsStroke` gives its shape's composer path dirt,
+so it builds the other path. The check borrows the instance's object table for
+a batch of only `Set`s instead of copying it, so a batch of value sets copies
+nothing the size of the artboard. The tree revision does not move for a batch of
+sets.
+
+One write. A batch's `Set` on an object that existed and a driver's
+`SceneWriter::set_*` land through one function (`write_existing`,
+`artboard_value_write.rs`): a live move that carries the object eases a number
+or a color there; then, for a driver's write only, a `PropertyTransition`
+record over the property eases a number or a color (`Transitions::write`; a
+batch never starts a transition); then a value the property already holds
+changes nothing; then the property's own setter. A text field's text keeps its caret the same number of characters from
+the end, from either route. An object a batch creates never takes this route:
+its values are written before it is attached, so each lands at once.
 
 What is not done by command: copying an edited instance, moving anything
 but a layout box, moving a box under a group or a solo or one that holds a

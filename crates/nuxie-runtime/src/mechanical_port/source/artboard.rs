@@ -2048,6 +2048,8 @@ impl Artboard {
         if !rebuildable {
             return StatusCode::InvalidObject;
         }
+        #[cfg(test)]
+        Self::count_rebuild();
         let context = RuntimeArtboardObjectContext {
             arena,
             root: root.clone(),
@@ -5018,7 +5020,9 @@ impl Artboard {
                 Rc::clone(&artboard.advancing_components)
             })
             .expect("live Artboard advance");
-        let mut did_update = false;
+        // Our layer (UNIV-7604): motions played by command advance and
+        // apply first, as a file's animations apply before the components.
+        let mut did_update = Self::advance_motions_handle(root, elapsed_seconds);
         for component in advancing.iter() {
             did_update |= component.advance(elapsed_seconds, flags);
         }
@@ -10349,6 +10353,7 @@ pub use artboard_commands::{
     BatchApplied, BatchError, BatchProblem, Command, CommandValue, INSTEAD_OF_A_BOX_UNDER_A_SHAPE,
     INSTEAD_OF_A_MOVE_OUTSIDE_LAYOUT, ObjectRef,
 };
+pub(crate) use artboard_commands::MotionTargets;
 
 #[cfg(test)]
 #[path = "artboard_commands_tests.rs"]

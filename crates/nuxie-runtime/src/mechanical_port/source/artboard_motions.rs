@@ -1,0 +1,904 @@
+//! Our layer (UNIV-7604, stage 3b): linear motion by command. A batch makes
+//! a motion's definition with `Create` commands that name no parent (a
+//! LinearAnimation, its keyed objects, keyed properties and key frames, and
+//! the interpolators the key frames use) and `Set`s on them, and starts it
+//! on the instance with `Play`; `End` stops it. The rules are in
+//! docs/PORTING.md ("Motion by command").
+//!
+//! A definition is shared and fixed once made: nothing a `Play` does edits
+//! it. Its keyed objects name their targets by slot, a number into the
+//! target list each `Play` gives, so one definition plays on any objects
+//! that have its keyed properties. The instance owns its playing motions;
+//! they advance inside its one advance (`Artboard::advance_internal_handle`),
+//! before its components.
+use super::*;
+use crate::mechanical_port::source::{
+    animation::{
+        interpolating_keyframe::KeyFrameValueContext,
+        keyed_object::{KeyedObject, KeyedObjectContext, mark_keyed_target},
+        keyed_property::KeyedProperty,
+        keyframe_cells::KeyedObjectCells,
+        linear_animation::{LinearAnimation, LinearAnimationArtboard, LinearAnimationOwner},
+        linear_animation_instance::LinearAnimationInstance,
+    },
+    core_context::CoreContext,
+    importers::{
+        keyed_property_importer::add_key_frame_to,
+        linear_animation_importer::{note_keyed_property, reset_keyed_callbacks},
+    },
+};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    rc::Rc,
+};
+
+/// The part of a motion's definition a kind makes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Part {
+    Animation,
+    KeyedObject,
+    KeyedProperty,
+    KeyFrame,
+    /// Takes a table slot, as at import, and is made with the tree's new
+    /// objects; a key frame names it by that slot.
+    Interpolator,
+}
+
+/// The part `kind` makes, if it makes one: the kinds a `Create` with no
+/// parent makes.
+pub(crate) fn definition_part(kind: u16) -> Option<Part> {
+    let definition = nuxie_schema::definition_by_type_key(kind)?;
+    [
+        ("LinearAnimation", Part::Animation),
+        ("KeyedObject", Part::KeyedObject),
+        ("KeyedProperty", Part::KeyedProperty),
+        ("KeyFrame", Part::KeyFrame),
+        ("KeyFrameInterpolator", Part::Interpolator),
+    ]
+    .into_iter()
+    .find(|(name, _)| definition.is_a(name))
+    .map(|(_, part)| part)
+}
+
+/// The level of the part a part belongs to, as import's stack gives it: an
+/// animation's keyed object, a keyed object's property, a property's key
+/// frame.
+fn owner_level(part: Part) -> Option<usize> {
+    match part {
+        Part::KeyedObject => Some(0),
+        Part::KeyedProperty => Some(1),
+        Part::KeyFrame => Some(2),
+        Part::Animation | Part::Interpolator => None,
+    }
+}
+
+/// Table-id properties of a definition part that must name an object of a
+/// kind: a key frame's interpolator, which its attach resolves and would
+/// otherwise answer missing.
+const ID_KINDS: &[(&str, &str, &str)] = &[(
+    "InterpolatingKeyFrame",
+    "interpolatorId",
+    "KeyFrameInterpolator",
+)];
+
+/// The kind `property` of `kind` must name, if it must name one.
+fn id_kind(kind: u16, property: u16) -> Option<&'static str> {
+    let definition = nuxie_schema::definition_by_type_key(kind)?;
+    let name = schema_property(kind, property)?.name;
+    ID_KINDS
+        .iter()
+        .find(|(owner, read, _)| definition.is_a(owner) && *read == name)
+        .map(|(_, _, wanted)| *wanted)
+}
+
+/// One playing motion: the instance's own, by its id.
+pub(super) struct Motion {
+    id: u32,
+    instance: RefCell<LinearAnimationInstance>,
+}
+
+/// What commands keep for motions on one instance.
+#[derive(Default)]
+pub(super) struct Motions {
+    /// Every definition part made by command, by id, for a later batch to
+    /// play, and to refuse a `Set` on.
+    definitions: HashMap<u32, CoreHandle>,
+    /// The motions playing, in the order they were played.
+    playing: Vec<Rc<Motion>>,
+    /// Every motion id ever played on this instance.
+    played: HashSet<u32>,
+    /// One-shot motions that reached their end, in that order, until the
+    /// player takes them.
+    ended: Vec<u32>,
+}
+
+impl std::fmt::Debug for Motions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Motions")
+            .field("definitions", &self.definitions.len())
+            .field(
+                "playing",
+                &self.playing.iter().map(|motion| motion.id).collect::<Vec<_>>(),
+            )
+            .field("ended", &self.ended)
+            .finish()
+    }
+}
+
+impl Motions {
+    /// Whether `id` names a live definition part or a playing motion.
+    fn names(&self, id: u32) -> bool {
+        self.definitions.contains_key(&id) || self.playing.iter().any(|motion| motion.id == id)
+    }
+
+    fn snapshot(&self) -> Self {
+        Self {
+            definitions: self.definitions.clone(),
+            playing: self.playing.clone(),
+            played: self.played.clone(),
+            ended: Vec::new(),
+        }
+    }
+}
+
+/// The objects a motion's keyed objects name, by slot: the target context
+/// a motion's application and keyed callbacks resolve through, in place of
+/// the artboard's object table. A slot holds an object of the instance's
+/// tree; one whose object was dropped reads as empty, and what keys it is
+/// not applied. It is shared by the motion's instance and its copies, so a
+/// slot written later is read at the next apply.
+#[derive(Debug, Default)]
+pub(crate) struct MotionTargets {
+    slots: RefCell<Vec<Option<CoreHandle>>>,
+}
+
+impl MotionTargets {
+    pub(crate) fn new(slots: Vec<Option<CoreHandle>>) -> Self {
+        Self {
+            slots: RefCell::new(slots),
+        }
+    }
+
+    /// The live object in `slot`, if any.
+    pub(crate) fn resolve(&self, slot: u32) -> Option<CoreHandle> {
+        self.slots
+            .borrow()
+            .get(slot as usize)
+            .cloned()
+            .flatten()
+            .filter(CoreHandle::is_alive)
+    }
+
+    /// Apply `animation` at `time` to these targets, on `artboard`.
+    pub(crate) fn apply(
+        &self,
+        artboard: &RuntimeArtboardInstanceHandle,
+        animation: &LinearAnimationOwner,
+        time: f32,
+        mix: f32,
+        context: Option<&dyn KeyFrameValueContext>,
+    ) {
+        let root = artboard.core_handle();
+        let arena = root
+            .retain_arena()
+            .expect("live Artboard animation retains its object arena");
+        let mut target = TargetContext {
+            arena,
+            root,
+            targets: self,
+        };
+        animation.apply(&mut target, time, mix, context);
+    }
+}
+
+/// A motion's application context: keyed objects resolve their object ids
+/// as slots of the motion's targets; every other id (a key frame's
+/// interpolator) is a table index of the instance, as at import.
+struct TargetContext<'a> {
+    arena: CoreArena,
+    root: CoreHandle,
+    targets: &'a MotionTargets,
+}
+
+impl CoreContext for TargetContext<'_> {
+    fn core_arena(&self) -> &CoreArena {
+        &self.arena
+    }
+
+    fn resolve_handle(&self, id: u32) -> Option<CoreHandle> {
+        self.root
+            .with_artboard(|artboard| artboard.resolve_handle(id))
+            .flatten()
+    }
+}
+
+impl KeyedObjectContext for TargetContext<'_> {
+    fn resolves_object(&self, id: u32) -> bool {
+        self.targets.resolve(id).is_some()
+    }
+
+    fn resolve_object(&mut self, id: u32) -> Option<CoreHandle> {
+        self.targets.resolve(id)
+    }
+
+    fn object_supports_property(&self, id: u32, key: u32) -> bool {
+        self.targets
+            .resolve(id)
+            .and_then(|object| {
+                object.with(|object| CoreRegistry::object_supports_property(object, key))
+            })
+            .unwrap_or(false)
+    }
+
+    fn overrides_keyed_interpolation(&self, object: &CoreHandle, key: u32) -> bool {
+        object
+            .with_mut(|object| {
+                object
+                    .overrides_keyed_interpolation(key as i32)
+                    .unwrap_or(false)
+            })
+            .unwrap_or(false)
+    }
+}
+
+impl LinearAnimationArtboard for TargetContext<'_> {
+    fn apply_keyed_object(
+        &mut self,
+        object: CoreHandle,
+        time: f32,
+        mix: f32,
+        context: Option<&dyn KeyFrameValueContext>,
+    ) {
+        KeyedObject::apply_occurrence(&object, self, time, mix, context);
+    }
+
+    fn apply_keyed_object_borrowed(
+        &mut self,
+        object: &CoreHandle,
+        time: f32,
+        mix: f32,
+        context: Option<&dyn KeyFrameValueContext>,
+    ) {
+        KeyedObject::apply_occurrence(object, self, time, mix, context);
+    }
+
+    fn apply_keyed_object_cells(
+        &mut self,
+        _object: &CoreHandle,
+        cells: &KeyedObjectCells,
+        time: f32,
+        mix: f32,
+        context: Option<&dyn KeyFrameValueContext>,
+    ) {
+        KeyedObject::apply_cells(cells, self, time, mix, context);
+    }
+}
+
+// ---- Check ----
+
+/// A definition part a batch makes, other than an interpolator.
+struct NewPart {
+    command: usize,
+    id: u32,
+    kind: u16,
+    part: Part,
+    /// Made and written at check time; inserted when the batch applies.
+    object: Option<Box<dyn CoreObject>>,
+    handle: Option<CoreHandle>,
+    /// The part it belongs to, by position among the batch's parts.
+    owner: Option<usize>,
+}
+
+/// The animation a `Play` plays.
+enum Definition {
+    New(usize),
+    Existing(CoreHandle),
+}
+
+enum Step {
+    Play {
+        motion: u32,
+        definition: Definition,
+        targets: Vec<Option<Target>>,
+    },
+    End(u32),
+}
+
+/// What a batch does to motions, checked: the definition parts it makes, in
+/// batch order, and its `Play`s and `End`s.
+#[derive(Default)]
+pub(in super::super) struct MotionPlan {
+    parts: Vec<NewPart>,
+    by_id: HashMap<u32, usize>,
+    /// The latest animation, keyed object and keyed property made, by
+    /// position among `parts`.
+    latest: [Option<usize>; 3],
+    steps: Vec<Step>,
+    /// What an earlier batch left, read when the batch is checked.
+    before: Motions,
+}
+
+impl MotionPlan {
+    /// The plan for a batch on `root`, with what earlier batches left.
+    pub(in super::super) fn new(root: &CoreHandle) -> Self {
+        let before = root
+            .with_downcast::<Artboard, _>(|artboard| {
+                artboard
+                    .command_tree
+                    .as_ref()
+                    .map(|tree| tree.motions.snapshot())
+            })
+            .flatten()
+            .unwrap_or_default();
+        Self {
+            before,
+            ..Self::default()
+        }
+    }
+
+    /// Whether `id` is taken by a definition part or a motion: made by an
+    /// earlier batch or earlier in this one, or playing.
+    pub(in super::super) fn names(&self, id: u32) -> bool {
+        self.by_id.contains_key(&id) || self.before.names(id)
+    }
+
+    /// Whether `id` names a definition part an earlier batch made.
+    pub(in super::super) fn is_fixed_definition(&self, id: u32) -> bool {
+        self.before.definitions.contains_key(&id)
+    }
+
+    /// Whether `id` names a part made earlier in this batch.
+    pub(in super::super) fn is_new_part(&self, id: u32) -> bool {
+        self.by_id.contains_key(&id)
+    }
+
+    /// The parts made, as `(command, id)`, for the receipt.
+    pub(super) fn created(&self) -> impl Iterator<Item = (usize, u32)> + '_ {
+        self.parts.iter().map(|part| (part.command, part.id))
+    }
+
+    /// A `Create` with no parent of a part other than an interpolator. It
+    /// belongs to the latest part of the level above made before it in the
+    /// batch, as import's stack gives it.
+    pub(in super::super) fn create(
+        &mut self,
+        command: usize,
+        id: u32,
+        kind: u16,
+        part: Part,
+        object: Box<dyn CoreObject>,
+    ) -> Result<(), BatchProblem> {
+        let owner = match owner_level(part) {
+            Some(level) => Some(self.latest[level].ok_or(BatchProblem::NoOwner { kind })?),
+            None => None,
+        };
+        let index = self.parts.len();
+        match part {
+            Part::Animation => self.latest = [Some(index), None, None],
+            Part::KeyedObject => self.latest = [self.latest[0], Some(index), None],
+            Part::KeyedProperty => self.latest[2] = Some(index),
+            Part::KeyFrame | Part::Interpolator => {}
+        }
+        self.by_id.insert(id, index);
+        self.parts.push(NewPart {
+            command,
+            id,
+            kind,
+            part,
+            object: Some(object),
+            handle: None,
+            owner,
+        });
+        Ok(())
+    }
+
+    /// A `Set` on part `id`, made earlier in this batch. `named` is the
+    /// table slot and kind of the object an id value names.
+    pub(in super::super) fn set(
+        &mut self,
+        id: u32,
+        property: u16,
+        value: &CommandValue,
+        named: Option<(u32, u16)>,
+    ) -> Result<(), BatchProblem> {
+        let part = &mut self.parts[self.by_id[&id]];
+        let kind = part.kind;
+        let object = part.object.as_deref_mut().expect("made at check");
+        if !CoreRegistry::object_supports_property(object, property.into()) {
+            return Err(BatchProblem::PropertyNotOnKind { kind, property });
+        }
+        if let Some(problem) = value_problem(kind, property, value) {
+            return Err(problem);
+        }
+        let slot = match named {
+            Some((slot, named_kind)) => {
+                if let Some(wanted) = id_kind(kind, property)
+                    && !nuxie_schema::definition_by_type_key(named_kind)
+                        .is_some_and(|definition| definition.is_a(wanted))
+                {
+                    return Err(BatchProblem::WrongKind {
+                        property,
+                        kind: named_kind,
+                    });
+                }
+                slot
+            }
+            None => 0,
+        };
+        if !write_field(object, property, value, slot) {
+            return Err(BatchProblem::ValueNotRead { property });
+        }
+        Ok(())
+    }
+
+    /// Every keyed property the batch makes has a key frame: applying one
+    /// with none would read a frame it does not have.
+    pub(in super::super) fn check_frames(&self) -> Option<BatchError> {
+        self.parts
+            .iter()
+            .enumerate()
+            .find(|(index, part)| {
+                part.part == Part::KeyedProperty
+                    && !self
+                        .parts
+                        .iter()
+                        .any(|frame| frame.part == Part::KeyFrame && frame.owner == Some(*index))
+            })
+            .map(|(_, part)| BatchError {
+                command: part.command,
+                problem: BatchProblem::NoKeyFrames,
+            })
+    }
+
+    /// Each keyed object of animation `definition` with the keys of its
+    /// properties: the slot it names and what its target must have.
+    fn shape(&self, definition: &Definition) -> Vec<(u32, Vec<u32>)> {
+        match definition {
+            Definition::New(animation) => self
+                .owned_by(*animation, Part::KeyedObject)
+                .map(|object| {
+                    let slot = self.parts[object]
+                        .object
+                        .as_deref()
+                        .and_then(|boxed| {
+                            boxed
+                                .as_registry_any()
+                                .downcast_ref::<KeyedObject>()
+                                .map(|keyed| keyed.base.object_id())
+                        })
+                        .expect("a keyed object");
+                    let keys = self
+                        .owned_by(object, Part::KeyedProperty)
+                        .map(|property| {
+                            self.parts[property]
+                                .object
+                                .as_deref()
+                                .and_then(|boxed| {
+                                    boxed
+                                        .as_registry_any()
+                                        .downcast_ref::<KeyedProperty>()
+                                        .map(|keyed| keyed.base.property_key())
+                                })
+                                .expect("a keyed property")
+                        })
+                        .collect();
+                    (slot, keys)
+                })
+                .collect(),
+            Definition::Existing(animation) => existing_shape(animation),
+        }
+    }
+
+    /// The parts of `part` kind that belong to part `owner`, in batch order.
+    fn owned_by(&self, owner: usize, part: Part) -> impl Iterator<Item = usize> + '_ {
+        self.parts
+            .iter()
+            .enumerate()
+            .filter(move |(_, candidate)| candidate.part == part && candidate.owner == Some(owner))
+            .map(|(index, _)| index)
+    }
+
+    /// Check each `Play` and `End` of `commands`, the commands before the
+    /// first one refused, in batch order. `taken` answers why a motion id
+    /// cannot be given because of the tree's ids, if it cannot; `target`
+    /// resolves a tree object a command at a position names.
+    pub(in super::super) fn check_steps(
+        &mut self,
+        root: &CoreHandle,
+        commands: &[Command],
+        taken: &dyn Fn(u32) -> Option<BatchProblem>,
+        target: &dyn Fn(ObjectRef, usize) -> Result<Target, BatchProblem>,
+        creates: &[NewObject],
+    ) -> Result<(), BatchError> {
+        let mut playing: Vec<u32> = self.before.playing.iter().map(|motion| motion.id).collect();
+        let mut played: HashSet<u32> = self.before.played.clone();
+        for (position, command) in commands.iter().enumerate() {
+            let refuse = |problem| BatchError {
+                command: position,
+                problem,
+            };
+            match command {
+                Command::Play {
+                    motion,
+                    definition,
+                    targets,
+                } => {
+                    if self.names(*motion) || played.contains(motion) {
+                        return Err(refuse(BatchProblem::IdInUse(*motion)));
+                    }
+                    if let Some(problem) = taken(*motion) {
+                        return Err(refuse(problem));
+                    }
+                    if root.runtime_artboard_instance().is_none() {
+                        return Err(refuse(BatchProblem::NotAnInstance));
+                    }
+                    let found = match definition {
+                        ObjectRef::Id(id) => match self.by_id.get(id) {
+                            Some(&index) => (self.parts[index].part == Part::Animation
+                                && self.parts[index].command < position)
+                                .then_some(Definition::New(index)),
+                            None => self
+                                .before
+                                .definitions
+                                .get(id)
+                                .filter(|handle| handle.is_type_of(LinearAnimationBase::TYPE_KEY))
+                                .map(|handle| Definition::Existing(handle.clone())),
+                        },
+                        ObjectRef::Loaded(_) => None,
+                    };
+                    let Some(found) = found else {
+                        return Err(refuse(BatchProblem::NotAMotionDefinition(*definition)));
+                    };
+                    let resolved = targets
+                        .iter()
+                        .map(|named| named.map(|named| target(named, position)).transpose())
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(refuse)?;
+                    for (slot, keys) in self.shape(&found) {
+                        let Some(slot_target) = resolved.get(slot as usize) else {
+                            return Err(refuse(BatchProblem::SlotOutOfRange { slot }));
+                        };
+                        let Some(slot_target) = slot_target else {
+                            return Err(refuse(BatchProblem::SlotEmpty { slot }));
+                        };
+                        for property in keys {
+                            let supported = match slot_target {
+                                Target::Existing(handle, _) => handle
+                                    .with(|object| {
+                                        CoreRegistry::object_supports_property(object, property)
+                                    })
+                                    .unwrap_or(false),
+                                Target::New(index) => CoreRegistry::object_supports_property(
+                                    creates[*index].object.as_deref().expect("made at check"),
+                                    property,
+                                ),
+                            };
+                            if !supported {
+                                return Err(refuse(BatchProblem::TargetLacksProperty {
+                                    slot,
+                                    property,
+                                }));
+                            }
+                        }
+                    }
+                    played.insert(*motion);
+                    playing.push(*motion);
+                    self.steps.push(Step::Play {
+                        motion: *motion,
+                        definition: found,
+                        targets: resolved,
+                    });
+                }
+                Command::End { motion } => {
+                    if !played.contains(motion) {
+                        return Err(refuse(BatchProblem::NoSuchMotion(*motion)));
+                    }
+                    // A motion that has ended already is left as it is.
+                    if let Some(at) = playing.iter().position(|id| id == motion) {
+                        playing.remove(at);
+                        self.steps.push(Step::End(*motion));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `MotionPlan::shape` of an animation an earlier batch made.
+fn existing_shape(animation: &CoreHandle) -> Vec<(u32, Vec<u32>)> {
+    let objects = animation
+        .with_downcast::<LinearAnimation, _>(|animation| animation.keyed_objects().to_vec())
+        .unwrap_or_default();
+    objects
+        .iter()
+        .filter_map(|object| {
+            object.with_downcast::<KeyedObject, _>(|keyed| {
+                let keys = keyed
+                    .keyed_properties()
+                    .iter()
+                    .filter_map(|property| {
+                        property.with_downcast::<KeyedProperty, _>(|property| {
+                            property.base.property_key()
+                        })
+                    })
+                    .collect();
+                (keyed.base.object_id(), keys)
+            })
+        })
+        .collect()
+}
+
+// ---- Apply ----
+
+impl Artboard {
+    /// The motion step of a batch, after its sets and before its rebuild:
+    /// insert the definition parts it made and finish them as import does,
+    /// then start and stop its motions in batch order. Starting one writes
+    /// on each target what keying it marks; the definition is not touched.
+    /// Answers the motions played and the motions ended.
+    pub(super) fn apply_motions(
+        root: &CoreHandle,
+        plan: &mut MotionPlan,
+        creates: &[NewObject],
+    ) -> (Vec<u32>, Vec<u32>) {
+        if plan.parts.is_empty() && plan.steps.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        let arena = root
+            .with_downcast::<Artboard, _>(|artboard| artboard.core_arena.clone())
+            .expect("a live artboard");
+        for part in &mut plan.parts {
+            let object = part.object.take().expect("made at check");
+            part.handle = Some(arena.insert_boxed(object));
+        }
+        let handle = |index: usize| plan.parts[index].handle.clone().expect("inserted");
+        // Import's steps, in import's order.
+        for (index, part) in plan.parts.iter().enumerate() {
+            let this = handle(index);
+            match part.part {
+                Part::Animation => {
+                    this.with_downcast_mut::<LinearAnimation, _>(reset_keyed_callbacks);
+                }
+                Part::KeyedObject => {
+                    let cells = this
+                        .with_downcast::<KeyedObject, _>(|object| Rc::clone(object.base.cells()))
+                        .expect("a keyed object");
+                    handle(part.owner.expect("checked")).with_downcast_mut::<LinearAnimation, _>(
+                        |animation| animation.add_keyed_object_with_cells(this.clone(), Some(cells)),
+                    );
+                }
+                Part::KeyedProperty => {
+                    let (cells, key) = this
+                        .with_downcast::<KeyedProperty, _>(|property| {
+                            (Rc::clone(property.base.cells()), property.base.property_key())
+                        })
+                        .expect("a keyed property");
+                    let object = part.owner.expect("checked");
+                    handle(object).with_downcast_mut::<KeyedObject, _>(|object| {
+                        object.add_keyed_property_with_cells(this.clone(), cells)
+                    });
+                    let animation = plan.parts[object].owner.expect("checked");
+                    handle(animation).with_downcast_mut::<LinearAnimation, _>(|animation| {
+                        note_keyed_property(animation, key)
+                    });
+                }
+                Part::KeyFrame => {
+                    let property = part.owner.expect("checked");
+                    let object = plan.parts[property].owner.expect("checked");
+                    let animation = plan.parts[object].owner.expect("checked");
+                    let fps = handle(animation)
+                        .with_downcast::<LinearAnimation, _>(|animation| animation.base.fps())
+                        .expect("an animation");
+                    let property = handle(property);
+                    this.with_mut(|frame| {
+                        if let Some(frame) = frame.as_key_frame_mut() {
+                            add_key_frame_to(fps, &property, this.clone(), frame);
+                        }
+                    });
+                }
+                Part::Interpolator => {}
+            }
+        }
+        // Then attach, as the source artboard does for its animations, but
+        // never a keyed object's own attach: it would resolve its slot as a
+        // table index, and prune and mark on what that names.
+        let mut context = RuntimeArtboardObjectContext {
+            arena,
+            root: root.clone(),
+            instance: None,
+        };
+        for (index, part) in plan.parts.iter().enumerate() {
+            if part.part == Part::KeyedProperty {
+                let status = handle(index)
+                    .with_downcast_mut::<KeyedProperty, _>(|property| {
+                        property.on_added_dirty(&mut context)
+                    })
+                    .unwrap_or(StatusCode::MissingObject);
+                debug_assert_eq!(status, StatusCode::Ok, "a checked key frame attaches");
+            }
+        }
+        for (index, part) in plan.parts.iter().enumerate() {
+            if part.part == Part::Animation {
+                let status = handle(index)
+                    .with_downcast_mut::<LinearAnimation, _>(|animation| {
+                        animation.on_added_clean(&mut context)
+                    })
+                    .unwrap_or(StatusCode::MissingObject);
+                debug_assert_eq!(status, StatusCode::Ok, "a checked animation attaches");
+            }
+        }
+
+        let instance = (!plan.steps.is_empty())
+            .then(|| root.runtime_artboard_instance())
+            .flatten();
+        let (mut played, mut ended) = (Vec::new(), Vec::new());
+        let mut started = Vec::new();
+        for step in &plan.steps {
+            match step {
+                Step::Play {
+                    motion,
+                    definition,
+                    targets,
+                } => {
+                    let definition = match definition {
+                        Definition::New(index) => handle(*index),
+                        Definition::Existing(animation) => animation.clone(),
+                    };
+                    let slots: Vec<Option<CoreHandle>> = targets
+                        .iter()
+                        .map(|target| {
+                            target.as_ref().map(|target| match target {
+                                Target::Existing(object, _) => object.clone(),
+                                Target::New(index) => {
+                                    creates[*index].handle.clone().expect("inserted")
+                                }
+                            })
+                        })
+                        .collect();
+                    for (slot, keys) in existing_shape(&definition) {
+                        if let Some(Some(target)) = slots.get(slot as usize) {
+                            for key in keys {
+                                mark_keyed_target(target, key);
+                            }
+                        }
+                    }
+                    let instance = instance.as_ref().expect("checked");
+                    let mut animation =
+                        LinearAnimationInstance::new(definition, instance.downgrade(), 1.0);
+                    animation.set_targets(Rc::new(MotionTargets::new(slots)));
+                    started.push(Rc::new(Motion {
+                        id: *motion,
+                        instance: RefCell::new(animation),
+                    }));
+                    played.push(*motion);
+                }
+                Step::End(motion) => {
+                    if let Some(at) = started.iter().position(|started| started.id == *motion) {
+                        started.remove(at);
+                    }
+                    ended.push(*motion);
+                }
+            }
+        }
+
+        let table_len = root
+            .with_downcast::<Artboard, _>(|artboard| artboard.objects.len())
+            .expect("a live artboard");
+        root.with_downcast_mut::<Artboard, _>(|artboard| {
+            let tree = artboard.command_tree.get_or_insert_with(|| {
+                Box::new(CommandTree {
+                    loaded_len: table_len,
+                    ..CommandTree::default()
+                })
+            });
+            for (index, part) in plan.parts.iter().enumerate() {
+                tree.given.insert(part.id);
+                tree.motions.definitions.insert(part.id, handle(index));
+            }
+            tree.motions
+                .playing
+                .retain(|motion| !ended.contains(&motion.id));
+            tree.motions.playing.extend(started);
+            for motion in &played {
+                tree.given.insert(*motion);
+                tree.motions.played.insert(*motion);
+            }
+        });
+        (played, ended)
+    }
+
+    /// The motions' share of the artboard's one advance: each playing
+    /// motion advances by `elapsed_seconds` (reporting its keyed callbacks)
+    /// and applies, before the components advance. A one-shot motion that
+    /// reaches its end applies that last pose, stops, and is queued for the
+    /// player to report. Runs whatever the flags, so every route that
+    /// advances the artboard advances its motions once. Answers whether a
+    /// motion moved.
+    pub(crate) fn advance_motions_handle(root: &CoreHandle, elapsed_seconds: f32) -> bool {
+        let playing = root
+            .with_downcast::<Artboard, _>(|artboard| {
+                artboard
+                    .command_tree
+                    .as_ref()
+                    .map(|tree| tree.motions.playing.clone())
+            })
+            .flatten()
+            .unwrap_or_default();
+        if playing.is_empty() {
+            return false;
+        }
+        let mut ended = Vec::new();
+        for motion in &playing {
+            let Ok(mut instance) = motion.instance.try_borrow_mut() else {
+                continue;
+            };
+            instance.advance_and_report_to_self(elapsed_seconds);
+            instance.apply(1.0);
+            if !instance.keep_going() {
+                ended.push(motion.id);
+            }
+        }
+        if !ended.is_empty() {
+            root.with_downcast_mut::<Artboard, _>(|artboard| {
+                if let Some(tree) = artboard.command_tree.as_mut() {
+                    tree.motions
+                        .playing
+                        .retain(|motion| !ended.contains(&motion.id));
+                    tree.motions.ended.extend(ended);
+                }
+            });
+        }
+        elapsed_seconds != 0.0
+    }
+
+    /// The one-shot motions that reached their end since the last take, in
+    /// that order.
+    pub(crate) fn take_ended_motions(root: &CoreHandle) -> Vec<u32> {
+        root.with_downcast_mut::<Artboard, _>(|artboard| {
+            artboard
+                .command_tree
+                .as_mut()
+                .map(|tree| std::mem::take(&mut tree.motions.ended))
+        })
+        .flatten()
+        .unwrap_or_default()
+    }
+
+    /// The definition part a command id names.
+    pub fn command_definition(&self, id: u32) -> Option<CoreHandle> {
+        self.command_tree
+            .as_ref()?
+            .motions
+            .definitions
+            .get(&id)
+            .cloned()
+    }
+
+    /// The ids of the motions playing, in the order they were played.
+    pub fn playing_motions(&self) -> Vec<u32> {
+        self.command_tree.as_ref().map_or_else(Vec::new, |tree| {
+            tree.motions.playing.iter().map(|motion| motion.id).collect()
+        })
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static REBUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+impl Artboard {
+    /// Test support: count one rebuild of the derived lists on this thread.
+    pub(crate) fn count_rebuild() {
+        REBUILDS.with(|count| count.set(count.get() + 1));
+    }
+
+    /// Test support: the rebuilds counted on this thread.
+    pub(crate) fn rebuilds() -> u64 {
+        REBUILDS.with(std::cell::Cell::get)
+    }
+}

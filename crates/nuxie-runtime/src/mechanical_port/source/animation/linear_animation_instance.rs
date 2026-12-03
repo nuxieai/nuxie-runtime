@@ -10,7 +10,7 @@ use crate::mechanical_port::source::{
         r#loop::Loop,
         nested_animation::NestedEventNotifier,
     },
-    artboard::{Artboard, RuntimeArtboardInstanceWeakHandle},
+    artboard::{Artboard, MotionTargets, RuntimeArtboardInstanceWeakHandle},
     core::{CoreHandle, field_types::core_callback_type::CallbackContext},
     data_bind::{
         bindable_property_boolean::BindablePropertyBoolean,
@@ -49,6 +49,20 @@ thread_local! {
     static KEYFRAME_HOLDER_RESOLVES: Cell<u64> = const { Cell::new(0) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Each keyed callback a linear animation reported on a resolved target,
+    /// with its key and elapsed seconds, for tests that compare them.
+    static KEYED_CALLBACKS: RefCell<Vec<(CoreHandle, u32, f32)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+/// The keyed callbacks reported on this thread since the last take.
+#[cfg(test)]
+pub(crate) fn take_keyed_callbacks() -> Vec<(CoreHandle, u32, f32)> {
+    KEYED_CALLBACKS.with(|log| std::mem::take(&mut *log.borrow_mut()))
+}
+
 pub struct LinearAnimationInstance {
     blend_accumulator: std::rc::Weak<RefCell<super::blend_accumulator::BlendAccumulator>>,
     animation: LinearAnimationOwner,
@@ -70,6 +84,9 @@ pub struct LinearAnimationInstance {
     // Common instances pay only for a nullable cold-cluster pointer and the
     // borrow flag; copies deliberately start with no allocated cluster.
     binding_extras: RefCell<Option<Box<LAIBindingExtras>>>,
+    // Nuxie: a motion by command names its targets by slot; its keyed
+    // objects and keyed callbacks resolve through these, not the table.
+    targets: Option<Rc<MotionTargets>>,
 }
 impl LinearAnimationInstance {
     pub fn new(
@@ -123,7 +140,14 @@ impl LinearAnimationInstance {
             no_keyframe_binds: Cell::new(false),
             loop_value: -1,
             binding_extras: RefCell::new(None),
+            targets: None,
         }
+    }
+
+    /// Resolve this instance's keyed objects and keyed callbacks through
+    /// `targets`, by slot, in place of the artboard's object table.
+    pub(crate) fn set_targets(&mut self, targets: Rc<MotionTargets>) {
+        self.targets = Some(targets);
     }
 
     pub fn set_nested_artboard(&mut self, artboard: CoreHandle) {
@@ -189,7 +213,17 @@ impl LinearAnimationInstance {
     }
     pub fn apply(&self, mix: f32) {
         if let Some(artboard) = self.scene.artboard_instance_ref().upgrade() {
-            artboard.apply_linear_animation_owner(&self.animation, self.time, mix, Some(self));
+            match &self.targets {
+                Some(targets) => {
+                    targets.apply(&artboard, &self.animation, self.time, mix, Some(self))
+                }
+                None => artboard.apply_linear_animation_owner(
+                    &self.animation,
+                    self.time,
+                    mix,
+                    Some(self),
+                ),
+            }
         }
     }
     pub fn did_loop(&self) -> bool {
@@ -697,12 +731,20 @@ impl KeyFrameValueContext for LinearAnimationInstance {
 }
 impl KeyedCallbackReporter for LinearAnimationInstance {
     fn report_keyed_callback(&mut self, object_id: u32, property_key: u32, elapsed_seconds: f32) {
-        let target = self
-            .scene
-            .artboard_instance_ref()
-            .with_artboard(|artboard| artboard.base.resolve_handle(object_id))
-            .flatten();
+        let target = match &self.targets {
+            Some(targets) => targets.resolve(object_id),
+            None => self
+                .scene
+                .artboard_instance_ref()
+                .with_artboard(|artboard| artboard.base.resolve_handle(object_id))
+                .flatten(),
+        };
         if let Some(target) = target {
+            #[cfg(test)]
+            KEYED_CALLBACKS.with(|log| {
+                log.borrow_mut()
+                    .push((target.clone(), property_key, elapsed_seconds))
+            });
             if crate::mechanical_port::source::event::Event::trigger_builtin_occurrence(
                 &target,
                 property_key,
@@ -740,6 +782,7 @@ impl Clone for LinearAnimationInstance {
             no_keyframe_binds: Cell::new(self.no_keyframe_binds.get()),
             loop_value: self.loop_value,
             binding_extras: RefCell::new(None),
+            targets: self.targets.clone(),
         }
     }
 }

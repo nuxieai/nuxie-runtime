@@ -43,10 +43,11 @@ impl Place {
     }
 }
 
-/// An object the batch creates: its kind and where it is placed.
+/// An object the batch creates: its kind and where it is placed. A key
+/// frame interpolator takes a slot and no place: its parent is None.
 struct Created {
     kind: u16,
-    parent: Place,
+    parent: Option<Place>,
     after: Option<Place>,
 }
 
@@ -132,7 +133,7 @@ impl TreeAfter {
                 Place::New(_) => Vec::new(),
             };
             for (index, created) in self.creates.iter().enumerate() {
-                if &created.parent != parent {
+                if created.parent.as_ref() != Some(parent) {
                     continue;
                 }
                 let at = match parent {
@@ -153,7 +154,7 @@ impl TreeAfter {
         }
         match place {
             Place::Old(handle) => live_parent(handle).map(Place::Old),
-            Place::New(index) => Some(self.creates[*index].parent.clone()),
+            Place::New(index) => self.creates[*index].parent.clone(),
         }
     }
 
@@ -275,8 +276,18 @@ impl TreeAfter {
         }
         self.creates.push(Created {
             kind,
-            parent,
+            parent: Some(parent),
             after,
+        });
+    }
+
+    /// Record the batch's next create, of `kind`, which takes no place (a
+    /// key frame interpolator): it keeps the creates' positions in step.
+    pub(super) fn place_placeless(&mut self, kind: u16) {
+        self.creates.push(Created {
+            kind,
+            parent: None,
+            after: None,
         });
     }
 

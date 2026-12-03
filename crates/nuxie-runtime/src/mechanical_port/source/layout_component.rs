@@ -3783,13 +3783,10 @@ impl LayoutComponent {
     pub(crate) fn css_display_changed_occurrence(owner: &CoreHandle, hidden: bool) {
         let changed = owner
             .with_mut(|object| {
-                let layout = object.as_layout_component_mut().expect("layout component");
-                let changed = layout.style_display_hidden() != hidden;
-                layout.set_layout_flag(LayoutComponentFlags::StyleDisplayHidden, hidden);
-                if changed && !hidden {
-                    layout.mark_shown();
-                }
-                changed
+                object
+                    .as_layout_component_mut()
+                    .expect("layout component")
+                    .set_style_display_hidden(hidden)
             })
             .unwrap_or(false);
         if !changed {
@@ -6658,7 +6655,19 @@ impl LayoutComponent {
             .with_css(|css| css.display_none())
             .or_else(|| self.with_style(|style| style.display() == YGDisplay::None))
             .unwrap_or(false);
+        self.set_style_display_hidden(hidden);
+    }
+    /// Nuxie: the one place the style's display sets whether the box is
+    /// hidden, for its CSS record and its `LayoutComponentStyle` alike. A box
+    /// shown after being hidden is stamped (`mark_shown`). Whether it
+    /// changed.
+    fn set_style_display_hidden(&mut self, hidden: bool) -> bool {
+        let changed = self.style_display_hidden() != hidden;
         self.set_layout_flag(LayoutComponentFlags::StyleDisplayHidden, hidden);
+        if changed && !hidden {
+            self.mark_shown();
+        }
+        changed
     }
     /// Whether this box sets its own direction rather than inheriting it:
     /// its record's in CSS mode, its style's otherwise.
@@ -7680,7 +7689,7 @@ impl LayoutComponent {
                 object
                     .as_layout_component_mut()
                     .expect("layout component")
-                    .set_layout_flag(LayoutComponentFlags::StyleDisplayHidden, display_hidden);
+                    .set_style_display_hidden(display_hidden);
             });
             let collapsed = owner
                 .with(|object| {

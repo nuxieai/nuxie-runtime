@@ -116,6 +116,8 @@ pub(super) struct Snapshot {
     /// Each kept fact that differs from what a walk of the tree as it
     /// stands finds: empty on any instance, loaded or edited.
     stale: Vec<String>,
+    /// Every leaving box (UNIV-7710), by tree place.
+    leaving: Vec<String>,
     stream: String,
 }
 
@@ -431,6 +433,15 @@ impl Snapshot {
             .map(|(_, path)| path.clone())
             .collect();
         let (ancestors, stale) = ancestor_facts(&order, &place);
+        let leaving = order
+            .iter()
+            .filter(|(handle, _)| {
+                handle
+                    .with_downcast::<LayoutComponent, _>(LayoutComponent::is_leaving)
+                    .unwrap_or(false)
+            })
+            .map(|(_, path)| path.clone())
+            .collect();
         Self {
             tree,
             draw_list,
@@ -440,6 +451,7 @@ impl Snapshot {
             collapsed,
             ancestors,
             stale,
+            leaving,
             stream,
         }
     }
@@ -486,6 +498,7 @@ impl Snapshot {
             .or_else(|| lists("dependents", &self.dependents, &other.dependents))
             .or_else(|| lists("layout frames", &self.frames, &other.frames))
             .or_else(|| lists("collapsed", &self.collapsed, &other.collapsed))
+            .or_else(|| lists("leaving", &self.leaving, &other.leaving))
             .or_else(|| {
                 (self.stream != other.stream).then(|| {
                     let at = self
@@ -1982,6 +1995,7 @@ fn a_dropped_element_equals_a_build_without_it() {
                     let live = build_whole(&translation).map_err(Unwritable::Other)?;
                     live.frame(0.0);
                     live.apply(&[Command::Drop {
+                        exit: None,
                         element: translation.reference(element),
                     }])
                     .map_err(|error| Unwritable::Other(format!("drop refused: {error}")))?;
@@ -3135,6 +3149,7 @@ fn move_fan_out(
             let outcome = catch_unwind(AssertUnwindSafe(|| {
                 let mut batch = translation.commands(&late_within, &made)?;
                 batch.push(Command::Drop {
+                    exit: None,
                     element: translation.reference(dropped),
                 });
                 batch.push(the_move);
@@ -3179,6 +3194,7 @@ fn refused_with_a_move(
         let error = live.apply(&[
             the_move.clone(),
             Command::Drop {
+                exit: None,
                 element: ObjectRef::Loaded(0),
             },
         ]);
@@ -5698,6 +5714,7 @@ fn a_dropped_box_leaves_its_row() {
     let b = live.loaded(11);
     let applied = live
         .apply(&[Command::Drop {
+            exit: None,
             element: ObjectRef::Loaded(11),
         }])
         .expect("the drop applies");
@@ -5816,6 +5833,7 @@ fn group_cases(scene: &[Item]) -> Vec<GroupCase> {
     for dropped in &drops {
         let drop = Command::Drop {
             element: loaded(dropped),
+            exit: None,
         };
         case(
             format!("drop {dropped}"),
@@ -5838,6 +5856,7 @@ fn group_cases(scene: &[Item]) -> Vec<GroupCase> {
         for dropped in &drops {
             let drop = Command::Drop {
                 element: loaded(dropped),
+                exit: None,
             };
             let expected = placed(&without(scene, dropped), at, created.clone());
             let then_drop: Vec<Command> = create.iter().cloned().chain([drop.clone()]).collect();
@@ -5885,6 +5904,7 @@ fn group_cases(scene: &[Item]) -> Vec<GroupCase> {
             for dropped in &drops {
                 let drop = Command::Drop {
                     element: loaded(dropped),
+                    exit: None,
                 };
                 let expected = placed(&without(&others, dropped), at, moved.clone());
                 case(
@@ -5923,6 +5943,7 @@ fn group_cases(scene: &[Item]) -> Vec<GroupCase> {
             format!("drop {group}"),
             vec![Command::Drop {
                 element: loaded(group),
+                exit: None,
             }],
             BatchProblem::DropNotLayoutBox(loaded(group)),
         );
@@ -6015,6 +6036,7 @@ fn a_box_dropped_from_a_group_leaves_its_row() {
     assert_eq!(frame_of(&live.object(100)), (40.0, 0.0, 40.0, 40.0));
     live.apply(&[Command::Drop {
         element: ObjectRef::Loaded(7),
+        exit: None,
     }])
     .expect("the drop applies");
     live.frame(0.0);
@@ -6244,6 +6266,7 @@ fn slicer_cases(scene: &[Vec<Sliced>; 3]) -> Vec<SlicerCase> {
             format!("drop {dropped}"),
             vec![vec![Command::Drop {
                 element: loaded(dropped),
+                exit: None,
             }]],
             sliced_without(scene, dropped),
         );
@@ -6299,6 +6322,7 @@ fn slicer_cases(scene: &[Vec<Sliced>; 3]) -> Vec<SlicerCase> {
                             command.clone(),
                             Command::Drop {
                                 element: loaded(other),
+                                exit: None,
                             },
                         ]],
                         sliced_without(&expected, other),
@@ -6593,7 +6617,13 @@ fn a_box_under_a_shape_is_not_dropped_or_moved() {
         // The box above the rectangle, and with two the box above it.
         let mut refused: Vec<(Vec<Command>, BatchProblem)> = Vec::new();
         for element in (0..boxes).map(|n| ObjectRef::Loaded(12 + 3 * n as u32)) {
-            refused.push((vec![Command::Drop { element }], under_shape(element)));
+            refused.push((
+                vec![Command::Drop {
+                    element,
+                    exit: None,
+                }],
+                under_shape(element),
+            ));
             refused.push((vec![to_row(element)], under_shape(element)));
         }
         // A box created in the row, moved into the box under the shape, and
@@ -6627,6 +6657,7 @@ fn a_box_under_a_shape_is_not_dropped_or_moved() {
         }
         live.apply(&[Command::Drop {
             element: ObjectRef::Id(100),
+            exit: None,
         }])
         .expect("the created box drops");
         assert_eq!(live.frame(0.0), written, "{boxes} boxes");
@@ -6741,6 +6772,7 @@ fn a_box_whose_host_the_batch_drops_moves() {
         .apply(&[
             Command::Drop {
                 element: ObjectRef::Loaded(10),
+                exit: None,
             },
             move_to(
                 ObjectRef::Loaded(7),
@@ -6928,6 +6960,7 @@ fn scroll_cases(shape: ScrollShape, columns: &[Vec<Scrolled>; 3]) -> Vec<ScrollC
             format!("drop {name}"),
             vec![vec![Command::Drop {
                 element: loaded(name),
+                exit: None,
             }]],
             (shape, scrolled_without(columns, name)),
         );
@@ -7266,6 +7299,7 @@ fn inside_a_scroll_created_and_dropped_items_equal_the_file() {
     let live = build_whole(&translation).expect("whole build");
     live.frame(0.0);
     live.apply(&[Command::Drop {
+        exit: None,
         element: ObjectRef::Id(15),
     }])
     .expect("the drop applies");
@@ -7427,9 +7461,11 @@ fn a_batch_refused_at_its_last_command_changes_nothing() {
         fixtures::RED,
     );
     commands.push(Command::Drop {
+        exit: None,
         element: ObjectRef::Id(100),
     });
     commands.push(Command::Drop {
+        exit: None,
         element: ObjectRef::Loaded(0),
     });
     let last = commands.len() - 1;
@@ -7518,6 +7554,7 @@ fn slots_and_ids_are_never_given_again() {
     assert_eq!(slots, (loaded_len..loaded_len + 5).collect::<Vec<_>>());
     let old = live.object(100);
     live.apply(&[Command::Drop {
+        exit: None,
         element: ObjectRef::Id(100),
     }])
     .expect("dropped");
@@ -7535,6 +7572,7 @@ fn slots_and_ids_are_never_given_again() {
     assert_eq!(refused.problem, BatchProblem::IdDropped(100));
     // A loaded box goes too: its slots stay empty as well.
     live.apply(&[Command::Drop {
+        exit: None,
         element: ObjectRef::Loaded(11),
     }])
     .expect("dropped");
@@ -7600,6 +7638,7 @@ fn a_stored_id_naming_a_dropped_object_names_nothing() {
         Some(slot as u32)
     );
     live.apply(&[Command::Drop {
+        exit: None,
         element: ObjectRef::Id(100),
     }])
     .expect("dropped");
@@ -7759,6 +7798,7 @@ fn refuses_a_parent_being_dropped() {
         refused(&[
             create(1, LAYOUT_COMPONENT, ObjectRef::Loaded(6)),
             Command::Drop {
+                exit: None,
                 element: ObjectRef::Loaded(6)
             }
         ])
@@ -7794,6 +7834,7 @@ fn refuses_an_after_being_dropped() {
             after: Some(ObjectRef::Loaded(6)),
         },
         Command::Drop {
+            exit: None,
             element: ObjectRef::Loaded(6),
         },
     ]);
@@ -7845,6 +7886,7 @@ fn refuses_a_set_on_an_object_being_dropped() {
                 value: CommandValue::Number(1.0),
             },
             Command::Drop {
+                exit: None,
                 element: ObjectRef::Loaded(6)
             }
         ])
@@ -7939,6 +7981,7 @@ fn refuses_bytes_on_an_existing_object() {
 fn refuses_dropping_the_root() {
     assert_eq!(
         refused(&[Command::Drop {
+            exit: None,
             element: ObjectRef::Loaded(0)
         }])
         .problem,
@@ -7950,6 +7993,7 @@ fn refuses_dropping_the_root() {
 fn refuses_dropping_what_is_not_a_layout_box() {
     assert_eq!(
         refused(&[Command::Drop {
+            exit: None,
             element: ObjectRef::Loaded(9)
         }])
         .problem,
@@ -7961,6 +8005,7 @@ fn refuses_dropping_what_is_not_a_layout_box() {
 fn refuses_dropping_an_object_created_in_the_batch() {
     let mut commands = box_commands(1, ObjectRef::Loaded(3), None, fixtures::RED);
     commands.push(Command::Drop {
+        exit: None,
         element: ObjectRef::Id(1),
     });
     let last = commands.len() - 1;
@@ -7978,9 +8023,11 @@ fn refuses_dropping_an_object_created_in_the_batch() {
 fn refuses_dropping_inside_a_dropped_element() {
     let error = refused(&[
         Command::Drop {
+            exit: None,
             element: ObjectRef::Loaded(6),
         },
         Command::Drop {
+            exit: None,
             element: ObjectRef::Loaded(3),
         },
     ]);
@@ -7999,9 +8046,11 @@ fn refuses_dropping_inside_a_dropped_element() {
 fn refuses_dropping_twice() {
     let error = refused(&[
         Command::Drop {
+            exit: None,
             element: ObjectRef::Loaded(6),
         },
         Command::Drop {
+            exit: None,
             element: ObjectRef::Loaded(6),
         },
     ]);
@@ -8018,6 +8067,7 @@ fn refuses_dropping_twice() {
 fn refuses_dropping_what_is_not_live() {
     assert_eq!(
         refused(&[Command::Drop {
+            exit: None,
             element: ObjectRef::Id(5)
         }])
         .problem,
@@ -8031,6 +8081,7 @@ fn the_first_refused_command_is_named() {
     let error = refused(&[
         create(1, 59999, ObjectRef::Loaded(3)),
         Command::Drop {
+            exit: None,
             element: ObjectRef::Loaded(0),
         },
     ]);
@@ -8133,6 +8184,7 @@ fn a_created_focus_record_joins_the_focus_tree_in_order() {
     // Dropping the focused box's neighbor keeps focus; dropping the focused
     // box clears it.
     live.apply(&[Command::Drop {
+        exit: None,
         element: ObjectRef::Id(300),
     }])
     .expect("dropped");
@@ -8142,6 +8194,7 @@ fn a_created_focus_record_joins_the_focus_tree_in_order() {
     );
     assert!(manager.with_focus_manager(|manager| manager.has_focus(&first)));
     live.apply(&[Command::Drop {
+        exit: None,
         element: ObjectRef::Id(100),
     }])
     .expect("dropped");
@@ -8258,6 +8311,7 @@ fn a_drop_is_refused_for(
     let before = kept(&live, &[100, 105, 200, holder_id]);
     let error = live
         .apply(&[Command::Drop {
+            exit: None,
             element: ObjectRef::Id(100),
         }])
         .expect_err("the drop is refused");
@@ -8273,6 +8327,7 @@ fn a_drop_is_refused_for(
     );
     assert_eq!(kept(&live, &[100, 105, 200, holder_id]), before);
     live.apply(&[Command::Drop {
+        exit: None,
         element: ObjectRef::Id(200),
     }])
     .expect("the holder's own element drops");
@@ -8632,6 +8687,7 @@ fn a_batch_refused_after_a_mask_and_clip_on_existing_objects_changes_nothing() {
     live.frame(0.0);
     let before = kept(&live, MASK_AND_CLIP_IDS);
     let commands = mask_and_clip_on_existing_then(vec![Command::Drop {
+        exit: None,
         element: ObjectRef::Loaded(0),
     }]);
     let error = live
@@ -8801,6 +8857,7 @@ fn a_clip_forgets_a_dropped_shape_of_its_source() {
     let live = Live::load(&fixtures::clipped_by(&[100.0, 140.0])).expect("clipped");
     live.frame(0.0);
     live.apply(&[Command::Drop {
+        exit: None,
         element: ObjectRef::Loaded(14),
     }])
     .expect("dropped");
@@ -8819,6 +8876,7 @@ fn a_clip_forgets_the_last_shape_of_its_source() {
     let live = Live::load(&fixtures::clipped_by(&[100.0])).expect("clipped");
     live.frame(0.0);
     live.apply(&[Command::Drop {
+        exit: None,
         element: ObjectRef::Loaded(9),
     }])
     .expect("dropped");
@@ -10579,6 +10637,7 @@ fn a_dropped_image_leaves_its_asset() {
     };
     assert!(listed(&image), "the loaded image is listed");
     live.apply(&[Command::Drop {
+        exit: None,
         element: ObjectRef::Loaded(6),
     }])
     .expect("dropped");
@@ -10638,6 +10697,7 @@ fn a_dropped_box_leaves_the_dirty_layout_set() {
     let made = live.object(100);
     assert!(dirty(&made), "a created box waits for its first layout");
     live.apply(&[Command::Drop {
+        exit: None,
         element: ObjectRef::Id(100),
     }])
     .expect("dropped");
@@ -10652,6 +10712,7 @@ fn a_dropped_box_leaves_the_dirty_layout_set() {
     .expect("set");
     assert!(dirty(&loaded), "the set marks the box for layout");
     live.apply(&[Command::Drop {
+        exit: None,
         element: ObjectRef::Loaded(11),
     }])
     .expect("dropped");
@@ -10685,6 +10746,7 @@ fn a_dropped_objects_data_bind_goes_with_it() {
         .collect();
     assert_eq!(bound.len(), 1, "the box's bind is listed");
     live.apply(&[Command::Drop {
+        exit: None,
         element: ObjectRef::Loaded(11),
     }])
     .expect("dropped");
@@ -10713,6 +10775,7 @@ fn a_dropped_scripted_object_leaves_the_artboard_list() {
         "the drawable is listed"
     );
     live.apply(&[Command::Drop {
+        exit: None,
         element: ObjectRef::Loaded(11),
     }])
     .expect("dropped");
@@ -10759,6 +10822,7 @@ fn a_created_semantic_record_joins_the_parent_the_tree_was_built_under() {
     assert!(Rc::ptr_eq(&parent, &outside), "under the outside node");
     assert!(!manager.with_semantic_manager(|manager| manager.contains_root(&node)));
     live.apply(&[Command::Drop {
+        exit: None,
         element: ObjectRef::Id(100),
     }])
     .expect("dropped");
@@ -10803,9 +10867,11 @@ fn a_batch_answers_with_what_it_created_and_removed() {
     let applied = live
         .apply(&[
             Command::Drop {
+                exit: None,
                 element: ObjectRef::Id(100),
             },
             Command::Drop {
+                exit: None,
                 element: ObjectRef::Loaded(11),
             },
         ])
@@ -10847,6 +10913,7 @@ fn a_refused_or_failed_batch_moves_no_revision() {
     .expect("created");
     assert_eq!(revision(&live), 1);
     live.apply(&[Command::Drop {
+        exit: None,
         element: ObjectRef::Loaded(0),
     }])
     .expect_err("refused");
@@ -10884,6 +10951,7 @@ fn a_drop_is_refused_while_a_state_machine_instance_is_bound() {
         .state_machine_at(0)
         .expect("a state machine instance");
     let drop_b = [Command::Drop {
+        exit: None,
         element: ObjectRef::Loaded(11),
     }];
     let error = live.apply(&drop_b).expect_err("refused");
@@ -10923,6 +10991,7 @@ fn a_page_index_drops_a_host_a_batch_removed() {
     assert_eq!(before.len(), 2, "the page and the artboard it hosts");
     let membership = membership_revision(&live.root);
     live.apply(&[Command::Drop {
+        exit: None,
         element: ObjectRef::Loaded(11),
     }])
     .expect("the plain box is dropped");
@@ -10930,6 +10999,7 @@ fn a_page_index_drops_a_host_a_batch_removed() {
     assert_eq!(index.active(&live.instance), before);
     let applied = live
         .apply(&[Command::Drop {
+            exit: None,
             element: ObjectRef::Loaded(7),
         }])
         .expect("the holder is dropped");
@@ -11618,6 +11688,7 @@ fn a_box_moved_to_the_front_of_a_box_created_with_it_registers_under_its_nodes()
         drop(created);
         live.apply(&[Command::Drop {
             element: ObjectRef::Id(300),
+            exit: None,
         }])
         .expect("the created box dropped");
         live.frame(0.0);
@@ -12227,6 +12298,7 @@ fn refuses_moving_after_what_is_not_a_child() {
 #[test]
 fn refuses_a_move_that_names_what_is_being_dropped() {
     let drop_b = Command::Drop {
+        exit: None,
         element: ObjectRef::Loaded(11),
     };
     // The box itself.
@@ -12264,6 +12336,7 @@ fn refuses_a_move_that_names_what_is_being_dropped() {
     assert_eq!(
         refused(&[
             Command::Drop {
+                exit: None,
                 element: ObjectRef::Loaded(3),
             },
             move_to(ObjectRef::Loaded(6), ObjectRef::Loaded(0), None),

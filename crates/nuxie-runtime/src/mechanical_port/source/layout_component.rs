@@ -677,6 +677,11 @@ pub struct LayoutComponent {
     /// shadows, from its flight record (docs/live-moves.md). Runtime only, like
     /// `flight_corners`. None at rest.
     flight_shadow: Option<FlightShadow>,
+    /// Our layer (UNIV-7710): this box was dropped with an exit that has
+    /// not ended (docs/PORTING.md, "Exits"). Its parent's layout leaves it
+    /// out, so it keeps its last frames; it stays in the tree until the
+    /// engine drops it. Runtime only, set once, never cleared.
+    leaving: bool,
     /// Our layer (css_layout/group_opacity.rs): the picture a CSS box that
     /// clips both axes fades as. It belongs to one instance, so it's never
     /// copied.
@@ -766,6 +771,7 @@ impl Default for LayoutComponent {
             height_unit_value_override: -1,
             flight_corners: None,
             flight_shadow: None,
+            leaving: false,
             group_picture: Default::default(),
             hosted_css_item: None,
             css_slot_frame: false,
@@ -1203,6 +1209,56 @@ impl LayoutComponent {
             None => BoundsFidelity::None,
         }
     }
+    /// Our layer (UNIV-7710): whether this box is leaving (`leaving`).
+    pub(crate) fn is_leaving(&self) -> bool {
+        self.leaving
+    }
+    /// Our layer (UNIV-7710): this box starts leaving. Only a batch's exit
+    /// sets it (`Artboard::start_leaving`).
+    pub(crate) fn set_leaving(&mut self) {
+        self.leaving = true;
+    }
+    /// Our layer (UNIV-7710): whether `object` is a leaving box or under
+    /// one, up to its artboard, which never leaves. The one query the hit
+    /// walk, the semantic tree and a batch's check read.
+    pub(crate) fn is_within_leaving(object: &CoreHandle) -> bool {
+        let mut current = Some(object.clone());
+        while let Some(node) = current {
+            // The artboard may be borrowed by its caller (its hit walk).
+            if node.is_type_of(
+                crate::mechanical_port::source::generated::artboard_base::ArtboardBase::TYPE_KEY,
+            ) {
+                return false;
+            }
+            let (leaving, parent) = node
+                .with(|object| {
+                    (
+                        object
+                            .as_layout_component()
+                            .is_some_and(LayoutComponent::is_leaving),
+                        object.component_parent_handle(),
+                    )
+                })
+                .unwrap_or((false, None));
+            if leaving {
+                return true;
+            }
+            current = parent;
+        }
+        false
+    }
+    /// Our layer (UNIV-7710): whether `child` is a leaving box, which its
+    /// parent's layout leaves out (`layout_providers_children_with_solo`).
+    fn is_leaving_box(child: &CoreHandle) -> bool {
+        child.is_type_of(LayoutComponentBase::TYPE_KEY)
+            && child
+                .with(|object| {
+                    object
+                        .as_layout_component()
+                        .is_some_and(LayoutComponent::is_leaving)
+                })
+                .unwrap_or(false)
+    }
     pub(crate) fn has_layout_flag(&self, flag: LayoutComponentFlags) -> bool {
         self.layout_flags.get() & flag as u16 != 0
     }
@@ -1373,6 +1429,13 @@ impl LayoutComponent {
             if let Some(provider) =
                 crate::mechanical_port::source::layout::layout_node_provider::from_component(child)
             {
+                // Our layer (UNIV-7710): a leaving box is not its parent's
+                // child in layout, so nothing walks into it here: not the
+                // solve, the bounds commit, the cascade nor a style sync.
+                // It keeps its last frames (docs/CSS_LAYOUT.md, 4.6).
+                if Self::is_leaving_box(child) {
+                    continue;
+                }
                 let joins = !nested
                     || !child.is_type_of(crate::mechanical_port::source::generated::artboard_component_list_base::ArtboardComponentListBase::TYPE_KEY)
                     || child.with(joins_layout_through_container).expect("live component list");
@@ -7258,6 +7321,8 @@ impl LayoutComponent {
             // When it was last shown after being hidden: a reset does not
             // change whether it was drawn (page_player/transition.rs).
             shown_at: _,
+            // Left as it is: an exit, which ends with the box's drop.
+            leaving: _,
         } = self;
         in_flight
     }

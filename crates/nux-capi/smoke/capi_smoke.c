@@ -341,6 +341,7 @@ static int run_smoke(int argc, char** argv)
     CHECK(nux_player_info(animation_player, &animation_info) == NUX_STATUS_OK);
     CHECK(animation_info.kind == NUX_PLAYER_KIND_LINEAR_ANIMATION);
     CHECK(nux_player_trust_pointer_times(animation_player) == NUX_STATUS_NOT_FOUND);
+    CHECK(nux_player_set_reduce_motion(animation_player, 1) == NUX_STATUS_OK);
     CHECK(nux_player_free(animation_player) == NUX_STATUS_OK);
 
     NuxPlayer* player = NULL;
@@ -356,6 +357,10 @@ static int run_smoke(int argc, char** argv)
     CHECK(player_info.name.len == strlen("State Machine 1"));
     CHECK(nux_player_trust_pointer_times(player) == NUX_STATUS_OK);
     CHECK(nux_player_trust_pointer_times(NULL) == NUX_STATUS_NULL_ARGUMENT);
+    CHECK(nux_player_set_reduce_motion(player, 1) == NUX_STATUS_OK);
+    CHECK(nux_player_set_reduce_motion(player, 0) == NUX_STATUS_OK);
+    CHECK(nux_player_set_reduce_motion(player, 2) == NUX_STATUS_INVALID_ARGUMENT);
+    CHECK(nux_player_set_reduce_motion(NULL, 1) == NUX_STATUS_NULL_ARGUMENT);
 
     NuxPlayerInputChange step_inputs[] = {
         {.kind = NUX_PLAYER_INPUT_KIND_BOOL,

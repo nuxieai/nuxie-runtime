@@ -3357,6 +3357,19 @@ NuxStatus nux_player_set_keyed_row_collapsed(struct NuxPlayer *player,
                                              uint8_t collapsed);
 
 /**
+ * Say whether the person asks for reduced motion. While `on`, a write of
+ * the scene writer that a `PropertyTransition` record marked `reducible`
+ * would ease lands at once, and such a transition that is running lands at
+ * its end on the next step; the compiler marks the properties that move or
+ * resize an element, so opacity and colors still ease. Call it whenever
+ * the setting changes; the host's Experience session owns the setting and
+ * this call only passes it on. A player that is never told plays every
+ * transition as written. Any kind of player takes it. `on` is 0 or 1;
+ * another value returns INVALID_ARGUMENT.
+ */
+NuxStatus nux_player_set_reduce_motion(struct NuxPlayer *player, uint8_t on);
+
+/**
  * Collapse or wake one mounted row of a named non-virtual list. collapsed is
  * 0 or 1. Retains playback, view models, video and native field identities.
  * Unknown lists, rows and virtualised lists return INVALID_ARGUMENT.

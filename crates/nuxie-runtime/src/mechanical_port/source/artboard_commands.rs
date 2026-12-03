@@ -1956,7 +1956,7 @@ impl Artboard {
                 .map(|(_, _, handle)| handle.clone())
                 .filter(|handle| is_within(handle, &element))
                 .collect();
-            Self::seat_block(root, &parent, after.as_ref(), &block);
+            Self::seat_block(root, &parent, &element, after.as_ref(), &block);
             if !resync.contains(&parent) {
                 resync.push(parent);
             }
@@ -2163,15 +2163,21 @@ impl Artboard {
         });
     }
 
-    /// Seat a new element's objects in the order list as one block: right
-    /// after `after` and the objects of its subtree that follow it without a
-    /// break, or right after the parent when the element is first. A file
-    /// may write some of a subtree later (the CSS builders write every box's
-    /// style at the end), and those stay where they are: the new element
-    /// goes before what comes after `after`'s own run, as in the file.
+    /// Seat an element's objects (`block`, out of the list) in the order
+    /// list as one block: right after `after` and the objects of its
+    /// subtree that follow it without a break, or right after the parent
+    /// when the element is first; but never past an object listed after the
+    /// parent that follows the element in the tree. A file may write some of
+    /// a subtree later (the CSS builders write every box's style and paints
+    /// at the end), and those stay where they are: the element goes before
+    /// what comes after `after`'s own run, as in the file, and before the
+    /// parent's later children when `after` is one written at the end, so
+    /// that boxes and shapes stay listed in tree order, as a file lists
+    /// them.
     fn seat_block(
         root: &CoreHandle,
         parent: &CoreHandle,
+        element: &CoreHandle,
         after: Option<&CoreHandle>,
         block: &[CoreHandle],
     ) {
@@ -2181,6 +2187,19 @@ impl Artboard {
             .with_downcast::<Artboard, _>(|artboard| artboard.object_order.clone())
             .flatten()
             .expect("seeded");
+        let tree = Self::tree_positions(root);
+        let following = order
+            .iter()
+            .position(|object| object == parent)
+            .zip(tree.get(element))
+            .and_then(|(parent_at, element_at)| {
+                order
+                    .iter()
+                    .enumerate()
+                    .skip(parent_at + 1)
+                    .find(|(_, object)| tree.get(*object).is_some_and(|at| at > element_at))
+                    .map(|(at, _)| at)
+            });
         let at = match after {
             Some(after) => order
                 .iter()
@@ -2198,6 +2217,7 @@ impl Artboard {
                 .map(|at| at + 1),
         }
         .unwrap_or(order.len());
+        let at = following.map_or(at, |following| at.min(following));
         root.with_downcast_mut::<Artboard, _>(|artboard| {
             let order = artboard.object_order.as_mut().expect("seeded");
             order.splice(at..at, block.iter().cloned());
@@ -2359,7 +2379,7 @@ impl Artboard {
                 let order = artboard.object_order.as_mut().expect("seeded");
                 order.retain(|object| !leaving.contains(object));
             });
-            Self::seat_block(root, &parent, after.as_ref(), &block);
+            Self::seat_block(root, &parent, &planned.element, after.as_ref(), &block);
         }
     }
 

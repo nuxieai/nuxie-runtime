@@ -1,0 +1,1408 @@
+//! Our layer (UNIV-7604, stage 3b): linear motion by command
+//! (artboard_motions.rs). The oracle replays real files' animations: each
+//! animation's records become a definition made by command and played on
+//! the objects its keyed objects name, and every frame must equal the file
+//! loaded with that animation alone, advanced by the same elapsed times.
+use super::*;
+use crate::live_move_fixture::{V, obj};
+use crate::mechanical_port::source::{
+    animation::{keyed_object::KeyedObject, linear_animation_instance::take_keyed_callbacks},
+    generated::{
+        animation::{
+            keyed_object_base::KeyedObjectBase, keyed_property_base::KeyedPropertyBase,
+            linear_animation_base::LinearAnimationBase,
+        },
+        world_transform_component_base::WorldTransformComponentBase,
+    },
+    layout_component::LayoutComponentFlags,
+};
+use artboard_commands::artboard_motions::{Part, definition_part};
+
+/// Ids the oracle gives: a definition's parts from here, by record, then
+/// its motion, then the interpolators it makes for itself.
+const PART_IDS: u32 = 1_000_000;
+const MOTION_IDS: u32 = 2_000_000;
+const INTERPOLATOR_IDS: u32 = 3_000_000;
+
+/// At most this many animations of one source are replayed.
+const ANIMATIONS_PER_SOURCE: usize = 3;
+
+/// Draw one frame of `live` into a fresh recording, with no advance.
+fn draw(live: &Live) -> String {
+    live.factory.borrow_mut().clear();
+    let mut renderer = live.factory.borrow().make_renderer();
+    live.instance.draw(&mut renderer);
+    live.factory
+        .borrow()
+        .canonical_recording()
+        .stream()
+        .to_owned()
+}
+
+/// What a keyed property of a target reads, in words.
+fn keyed_value(object: &CoreHandle, key: u32) -> String {
+    let Ok(key) = i32::try_from(key) else {
+        return String::new();
+    };
+    match CoreRegistry::property_field_id(key) {
+        0 => format!("{:?}", CoreRegistry::get_uint_handle(object, key)),
+        1 => format!("{:?}", CoreRegistry::get_string_handle(object, key)),
+        2 => format!("{:?}", CoreRegistry::get_double_handle(object, key)),
+        3 => format!("{:?}", CoreRegistry::get_color_handle(object, key)),
+        4 => format!("{:?}", CoreRegistry::get_bool_handle(object, key)),
+        _ => String::new(),
+    }
+}
+
+/// A target's world transform and opacity, in words.
+fn placed(object: &CoreHandle) -> String {
+    object
+        .with(|object| {
+            object.as_world_transform_component().map(|component| {
+                format!(
+                    "{:?} opacity {:?}",
+                    component.world_transform(),
+                    component.child_opacity()
+                )
+            })
+        })
+        .flatten()
+        .unwrap_or_default()
+}
+
+/// One frame of a motion, compared by value.
+#[derive(Debug, PartialEq)]
+struct MotionFrame {
+    snapshot: Snapshot,
+    /// Each keyed property of each target: slot, key and what it reads.
+    keyed: Vec<String>,
+    /// Each target's world transform and opacity, by slot.
+    placed: Vec<String>,
+    /// The keyed callbacks the frame reported: target place, key, elapsed.
+    callbacks: Vec<String>,
+}
+
+impl MotionFrame {
+    fn of(live: &Live, targets: &[Option<CoreHandle>], keys: &[(u32, u32)]) -> Self {
+        let stream = draw(live);
+        let (_, order) = tree_paths(&live.root);
+        let paths: HashMap<CoreHandle, String> = order.into_iter().collect();
+        let callbacks = take_keyed_callbacks()
+            .into_iter()
+            .map(|(target, key, elapsed)| {
+                format!(
+                    "{} {key} {elapsed:?}",
+                    paths.get(&target).map_or("outside the tree", String::as_str)
+                )
+            })
+            .collect();
+        let target = |slot: u32| targets.get(slot as usize).cloned().flatten();
+        Self {
+            snapshot: Snapshot::of(&live.root, stream),
+            keyed: keys
+                .iter()
+                .map(|(slot, key)| {
+                    format!(
+                        "{slot} {key} {}",
+                        target(*slot).map_or_else(String::new, |object| keyed_value(&object, *key))
+                    )
+                })
+                .collect(),
+            placed: targets
+                .iter()
+                .map(|object| object.as_ref().map_or_else(String::new, placed))
+                .collect(),
+            callbacks,
+        }
+    }
+
+    fn difference(&self, other: &Self) -> Option<String> {
+        self.snapshot
+            .difference(&other.snapshot)
+            .or_else(|| {
+                (self.keyed != other.keyed)
+                    .then(|| format!("keyed values {:?} vs {:?}", self.keyed, other.keyed))
+            })
+            .or_else(|| {
+                (self.placed != other.placed)
+                    .then(|| format!("placement {:?} vs {:?}", self.placed, other.placed))
+            })
+            .or_else(|| {
+                (self.callbacks != other.callbacks).then(|| {
+                    format!(
+                        "keyed callbacks {:?} vs {:?}",
+                        self.callbacks, other.callbacks
+                    )
+                })
+            })
+    }
+}
+
+/// A command value for one decoded field of a definition record, or None
+/// for a field the kind's decoder does not read.
+fn field_value(record: &Record, key: u16, field: &Field) -> Result<Option<CommandValue>, String> {
+    let mut scratch = crate::make_core(record.kind.into()).ok_or("unknown kind")?;
+    let mut bytes = Vec::new();
+    Record {
+        kind: 0,
+        props: vec![(key, field.clone())],
+    }
+    .write(&mut bytes, |_, value| value);
+    let mut reader = BinaryReader::new(&bytes);
+    reader.read_var_uint64();
+    let read_key = reader.read_var_uint64() as u16;
+    if !scratch.deserialize(read_key, &mut reader) {
+        return Ok(None);
+    }
+    Ok(Some(match field {
+        Field::Uint(value) => CommandValue::Unsigned(
+            u32::try_from(*value).map_err(|_| format!("{}: {key} too large", record.name()))?,
+        ),
+        Field::Bytes(bytes) => {
+            let declared = nuxie_schema::property_by_key_in_hierarchy(record.kind, key)
+                .map(|(_, property)| property.declared_type);
+            if declared == Some("Bytes") {
+                CommandValue::Bytes(bytes.clone())
+            } else {
+                CommandValue::Text(
+                    String::from_utf8(bytes.clone())
+                        .map_err(|_| format!("{}: {key} is not text", record.name()))?,
+                )
+            }
+        }
+        Field::Double(value) => CommandValue::Number(*value),
+        Field::Color(value) => CommandValue::Color(*value),
+        Field::Bool(value) => CommandValue::Bool(*value),
+        Field::Raw(_) => return Err(format!("{}: {key} of no field kind", record.name())),
+    }))
+}
+
+/// One animation of a source, replayed.
+struct MotionCase {
+    /// The commands that make the definition and play it, after the tree.
+    commands: Vec<Command>,
+    /// The file loaded with this animation alone.
+    file: Vec<u8>,
+    /// The table index of each slot's target.
+    targets: Vec<usize>,
+    /// Each keyed property: slot and key.
+    keys: Vec<(u32, u32)>,
+    /// The animation's length in seconds.
+    seconds: f32,
+    /// Interpolators the definition makes for itself, rather than naming
+    /// the loaded ones.
+    makes_interpolators: bool,
+    marks: Vec<&'static str>,
+}
+
+/// The commands for animation `index` of `translation`, played as motion
+/// `MOTION_IDS + index`, with its loop replaced by `loop_value` when given,
+/// and with interpolators made by the batch when `make_interpolators`.
+fn motion_case(
+    translation: &Translation,
+    index: usize,
+    loop_value: Option<u32>,
+    make_interpolators: bool,
+) -> Result<MotionCase, String> {
+    let records = &translation.animations[index];
+    let table = &translation.table;
+    let mut targets: Vec<usize> = Vec::new();
+    let mut keys = Vec::new();
+    let mut commands = Vec::new();
+    let mut interpolators: Vec<usize> = Vec::new();
+    let mut parts = Vec::new();
+    let mut slot = 0;
+    let mut marks = Vec::new();
+    for (at, record) in records.iter().enumerate() {
+        let id = PART_IDS + at as u32;
+        parts.push(Command::Create {
+            id,
+            kind: record.kind,
+            parent: None,
+            after: None,
+        });
+        for (key, field) in &record.props {
+            let set = |value| Command::Set {
+                object: ObjectRef::Id(id),
+                property: *key,
+                value,
+            };
+            if record.is_a("KeyedObject") && *key == KeyedObjectBase::OBJECT_ID_PROPERTY_KEY {
+                let Field::Uint(named) = field else {
+                    return Err("objectId of no whole number".to_owned());
+                };
+                let named = *named as usize;
+                if named >= table.len() {
+                    return Err("KeyedObject names no object".to_owned());
+                }
+                slot = match targets.iter().position(|target| *target == named) {
+                    Some(at) => at,
+                    None => {
+                        targets.push(named);
+                        targets.len() - 1
+                    }
+                };
+                parts.push(set(CommandValue::Unsigned(slot as u32)));
+                continue;
+            }
+            if record.is_a("LinearAnimation")
+                && *key == LinearAnimationBase::LOOP_VALUE_PROPERTY_KEY
+                && loop_value.is_some()
+            {
+                continue;
+            }
+            if artboard_commands::is_table_id(record.kind, *key) {
+                let Field::Uint(named) = field else {
+                    return Err("an id of no whole number".to_owned());
+                };
+                let named = *named as usize;
+                if named >= table.len() {
+                    continue;
+                }
+                let reference = if make_interpolators && table[named].is_a("KeyFrameInterpolator")
+                {
+                    if !interpolators.contains(&named) {
+                        interpolators.push(named);
+                    }
+                    ObjectRef::Id(INTERPOLATOR_IDS + named as u32)
+                } else {
+                    translation.reference(named)
+                };
+                parts.push(set(CommandValue::Id(reference)));
+                continue;
+            }
+            if let Some(value) = field_value(record, *key, field)? {
+                parts.push(set(value));
+            }
+        }
+        if record.is_a("KeyedProperty") {
+            let key = record
+                .uint(KeyedPropertyBase::PROPERTY_KEY_PROPERTY_KEY)
+                .unwrap_or(0) as u32;
+            keys.push((slot as u32, key));
+            let target = &table[targets[slot]];
+            if key == u32::from(LayoutComponentBase::CLIP_PROPERTY_KEY) {
+                marks.push("clip");
+            }
+            if crate::css_layout::paint_order::is_transform_property(key)
+                && target.is_a("LayoutComponent")
+            {
+                marks.push("transform");
+            }
+            if crate::css_layout::record::is_layout_key(key) && target.is_a("LayoutCssStyle") {
+                marks.push("layout");
+            }
+        }
+    }
+    if let Some(loop_value) = loop_value {
+        parts.push(Command::Set {
+            object: ObjectRef::Id(PART_IDS),
+            property: LinearAnimationBase::LOOP_VALUE_PROPERTY_KEY,
+            value: CommandValue::Unsigned(loop_value),
+        });
+    }
+    for named in &interpolators {
+        let record = &table[*named];
+        let id = INTERPOLATOR_IDS + *named as u32;
+        commands.push(Command::Create {
+            id,
+            kind: record.kind,
+            parent: None,
+            after: None,
+        });
+        for (key, field) in &record.props {
+            if let Some(value) = field_value(record, *key, field)? {
+                commands.push(Command::Set {
+                    object: ObjectRef::Id(id),
+                    property: *key,
+                    value,
+                });
+            }
+        }
+    }
+    commands.extend(parts);
+    commands.push(Command::Play {
+        motion: MOTION_IDS + index as u32,
+        definition: ObjectRef::Id(PART_IDS),
+        targets: targets
+            .iter()
+            .map(|target| Some(translation.reference(*target)))
+            .collect(),
+    });
+    // The file side: this animation alone, its loop replaced the same way.
+    let mut file = translation.head.clone();
+    for record in table {
+        record.write(&mut file, |_, value| value);
+    }
+    for record in records {
+        let mut record = record.clone();
+        if let Some(loop_value) = loop_value
+            && record.is_a("LinearAnimation")
+        {
+            record
+                .props
+                .retain(|(key, _)| *key != LinearAnimationBase::LOOP_VALUE_PROPERTY_KEY);
+            record.props.push((
+                LinearAnimationBase::LOOP_VALUE_PROPERTY_KEY,
+                Field::Uint(loop_value.into()),
+            ));
+        }
+        record.write(&mut file, |_, value| value);
+    }
+    file.extend_from_slice(&translation.tail);
+    let animation = &records[0];
+    let fps = animation
+        .uint(LinearAnimationBase::FPS_PROPERTY_KEY)
+        .unwrap_or(60)
+        .max(1) as f32;
+    let duration = animation
+        .uint(LinearAnimationBase::DURATION_PROPERTY_KEY)
+        .unwrap_or(60) as f32;
+    marks.sort_unstable();
+    marks.dedup();
+    Ok(MotionCase {
+        commands,
+        file,
+        targets,
+        keys,
+        seconds: duration / fps,
+        makes_interpolators: !interpolators.is_empty(),
+        marks,
+    })
+}
+
+/// The tree commands of `translation`, made whole in one batch.
+fn tree_commands(translation: &Translation) -> Result<Vec<Command>, String> {
+    let none = vec![false; translation.table.len()];
+    translation
+        .commands(&translation.all(), &none)
+        .map_err(|error| format!("{error:?}"))
+}
+
+/// Each slot's target in `live`, the command side: as the commands name it.
+fn command_targets(
+    live: &Live,
+    translation: &Translation,
+    case: &MotionCase,
+) -> Vec<Option<CoreHandle>> {
+    case.targets
+        .iter()
+        .map(|index| match translation.reference(*index) {
+            ObjectRef::Loaded(place) => live.table().get(place as usize).cloned().flatten(),
+            ObjectRef::Id(id) => live.instance.command_object(id),
+        })
+        .collect()
+}
+
+/// Each slot's target in the file loaded whole.
+fn file_targets(live: &Live, case: &MotionCase) -> Vec<Option<CoreHandle>> {
+    let table = live.table();
+    case.targets
+        .iter()
+        .map(|index| table.get(*index).cloned().flatten())
+        .collect()
+}
+
+/// Play `case` over `steps` both ways; `idle` frames of 1/60 s pass first,
+/// and when `late` the motion is played only after them, by a batch of its
+/// own (the file's animation starts then too). The first difference, in
+/// words, or None.
+fn replay(
+    translation: &Translation,
+    case: &MotionCase,
+    steps: &[f32],
+    idle: usize,
+    late: bool,
+    callbacks: &mut usize,
+) -> Result<Option<String>, String> {
+    let tree = tree_commands(translation)?;
+    let commands = Live::load(&translation.prelude).ok_or("the prelude does not load")?;
+    let mut batch = tree;
+    if !late {
+        batch.extend(case.commands.iter().cloned());
+    }
+    commands
+        .apply(&batch)
+        .map_err(|error| format!("batch refused: {error}"))?;
+    let file = Live::load(&case.file).ok_or("the file does not load")?;
+    let mut animation = if late {
+        None
+    } else {
+        Some(file.instance.animation_at(0).ok_or("no animation")?)
+    };
+    for _ in 0..idle {
+        commands.instance.advance_default(1.0 / 60.0);
+        match animation.as_mut() {
+            Some(animation) => {
+                animation.advance_and_apply(1.0 / 60.0);
+            }
+            None => {
+                file.instance.advance_default(1.0 / 60.0);
+            }
+        }
+    }
+    if late {
+        commands
+            .apply(&case.commands)
+            .map_err(|error| format!("late play refused: {error}"))?;
+        animation = Some(file.instance.animation_at(0).ok_or("no animation")?);
+    }
+    let mut animation = animation.expect("started");
+    let command_side = command_targets(&commands, translation, case);
+    let file_side = file_targets(&file, case);
+    take_keyed_callbacks();
+    for (at, elapsed) in steps.iter().enumerate() {
+        commands.instance.advance_default(*elapsed);
+        let ours = MotionFrame::of(&commands, &command_side, &case.keys);
+        animation.advance_and_apply(*elapsed);
+        let theirs = MotionFrame::of(&file, &file_side, &case.keys);
+        if let Some(difference) = ours.difference(&theirs) {
+            return Ok(Some(format!("step {at} ({elapsed} s): {difference}")));
+        }
+        *callbacks += ours.callbacks.len();
+    }
+    Ok(None)
+}
+
+/// The elapsed sequences each animation is replayed over: fixed frames, an
+/// irregular run with zero steps, and steps that cross the animation's
+/// ends, under each loop.
+fn sequences(seconds: f32) -> Vec<(&'static str, Option<u32>, Vec<f32>)> {
+    let across = if seconds > 0.0 { seconds * 0.37 } else { 0.1 };
+    vec![
+        ("fixed 1/60", None, vec![1.0 / 60.0; 40]),
+        (
+            "irregular",
+            None,
+            vec![
+                0.016, 0.0, 0.033, 0.0, 0.0, 0.007, 0.05, 0.0, 0.1, 0.021, 0.0, 0.3,
+            ],
+        ),
+        ("across ends, one shot", Some(0), vec![across; 10]),
+        ("across ends, loop", Some(1), vec![across; 10]),
+        ("across ends, ping-pong", Some(2), vec![across; 10]),
+    ]
+}
+
+#[derive(Default)]
+struct MotionTally {
+    sources: usize,
+    with_animations: usize,
+    motions_tried: usize,
+    runs_matched: usize,
+    late_matched: usize,
+    made_interpolators: usize,
+    callbacks: usize,
+    not_tried: std::collections::BTreeMap<String, usize>,
+    marks: std::collections::BTreeMap<&'static str, usize>,
+    mismatches: Vec<String>,
+}
+
+impl MotionTally {
+    fn not_tried(&mut self, reason: &str) {
+        let key = reason.chars().take(80).collect();
+        *self.not_tried.entry(key).or_default() += 1;
+    }
+
+    /// Replay every animation of the source `bytes` (up to
+    /// `ANIMATIONS_PER_SOURCE`), under every sequence, late, and with its
+    /// interpolators made by the batch.
+    fn replay_source(&mut self, label: &str, bytes: &[u8]) {
+        self.sources += 1;
+        let translation = match translate_in(bytes, true) {
+            Ok(translation) => translation,
+            Err(reason) => {
+                self.not_tried(&format!("source: {reason}"));
+                return;
+            }
+        };
+        if translation.animations.is_empty() {
+            return;
+        }
+        self.with_animations += 1;
+        for index in 0..translation.animations.len().min(ANIMATIONS_PER_SOURCE) {
+            let case = match motion_case(&translation, index, None, false) {
+                Ok(case) => case,
+                Err(reason) => {
+                    self.not_tried(&format!("animation: {reason}"));
+                    continue;
+                }
+            };
+            let label = format!("{label} animation {index}");
+            let mut runs: Vec<(String, MotionCase, Vec<f32>, usize, bool)> = Vec::new();
+            for (sequence, loop_value, steps) in sequences(case.seconds) {
+                match motion_case(&translation, index, loop_value, false) {
+                    Ok(looped) => runs.push((sequence.to_owned(), looped, steps, 0, false)),
+                    Err(reason) => self.not_tried(&format!("animation: {reason}")),
+                }
+            }
+            runs.push(("late".to_owned(), case, vec![1.0 / 60.0; 20], 5, true));
+            if let Ok(made) = motion_case(&translation, index, None, true)
+                && made.makes_interpolators
+            {
+                runs.push((
+                    "interpolators made".to_owned(),
+                    made,
+                    vec![1.0 / 60.0; 40],
+                    0,
+                    false,
+                ));
+            }
+            let mut tried = false;
+            for (sequence, case, steps, idle, late) in runs {
+                let mut callbacks = 0;
+                let outcome = catch_unwind(AssertUnwindSafe(|| {
+                    replay(&translation, &case, &steps, idle, late, &mut callbacks)
+                }));
+                match outcome {
+                    Ok(Ok(None)) => {
+                        tried = true;
+                        self.runs_matched += 1;
+                        self.callbacks += callbacks;
+                        if late {
+                            self.late_matched += 1;
+                        }
+                        if sequence == "interpolators made" {
+                            self.made_interpolators += 1;
+                        }
+                        for mark in &case.marks {
+                            *self.marks.entry(mark).or_default() += 1;
+                        }
+                    }
+                    Ok(Ok(Some(difference))) => {
+                        tried = true;
+                        self.mismatches
+                            .push(format!("{label}, {sequence}: {difference}"));
+                    }
+                    Ok(Err(reason)) => self.not_tried(&reason),
+                    Err(payload) => {
+                        tried = true;
+                        self.mismatches.push(format!(
+                            "{label}, {sequence}: panicked: {}",
+                            panic_message(payload.as_ref())
+                        ));
+                    }
+                }
+            }
+            if tried {
+                self.motions_tried += 1;
+            }
+        }
+    }
+
+    fn print(&self) {
+        eprintln!(
+            "[motions] sources {}, with animations that translate {}, motions tried {}, \
+             runs matched {} (late {}, interpolators made {}), keyed callbacks compared {}, \
+             marks exercised {:?}",
+            self.sources,
+            self.with_animations,
+            self.motions_tried,
+            self.runs_matched,
+            self.late_matched,
+            self.made_interpolators,
+            self.callbacks,
+            self.marks
+        );
+        for (reason, count) in &self.not_tried {
+            eprintln!("[motions]   not tried ({count}): {reason}");
+        }
+        for mismatch in &self.mismatches {
+            eprintln!("[motions]   MISMATCH {mismatch}");
+        }
+    }
+}
+
+/// Every animation of every source the tree oracle replays, kept with its
+/// file (up to `ANIMATIONS_PER_SOURCE` of each), made as a definition by
+/// command and played on the objects its keyed objects name, equals the
+/// file loaded with that animation alone, frame for frame: over fixed
+/// frames, an irregular run with zero steps, and steps across its ends
+/// under each loop; played late, after idle frames; and with its
+/// interpolators made by the batch. Compared each frame: the tree, draw
+/// list, dependency order, dependents, layout frames and recorded frame,
+/// every keyed value, every target's world transform and opacity, and the
+/// keyed callbacks reported.
+#[test]
+#[ignore = "oracle: every animation of every source replayed as a motion by command"]
+fn a_motion_by_command_equals_the_files_animation() {
+    let mut tally = MotionTally::default();
+    for (family, name, bytes) in sources() {
+        tally.replay_source(&format!("{family} {name}"), bytes);
+    }
+    tally.print();
+    assert!(tally.motions_tried > 0, "the oracle replays some motion");
+    assert!(tally.late_matched > 0, "the oracle replays some late play");
+    assert!(tally.mismatches.is_empty(), "{:#?}", tally.mismatches);
+}
+
+/// flex_row with an event (21), a cubic (22) and an elastic (23)
+/// interpolator, and one animation of a second at 60 fps keying box "a"
+/// (6): its opacity through the cubic, its clip, its rotation through the
+/// elastic; its CSS record's width (8); and the event's trigger at frames
+/// 10 and 40.
+fn animated_by_hand() -> Vec<u8> {
+    use V::*;
+    let mut b = fixtures::flex_row();
+    obj(&mut b, "Event", &[("name", S("e")), ("parentId", U(0))]);
+    obj(
+        &mut b,
+        "CubicEaseInterpolator",
+        &[("x1", F(0.42)), ("y1", F(0.0)), ("x2", F(0.58)), ("y2", F(1.0))],
+    );
+    obj(
+        &mut b,
+        "ElasticInterpolator",
+        &[("easingValue", U(1)), ("amplitude", F(1.0)), ("period", F(0.5))],
+    );
+    obj(
+        &mut b,
+        "LinearAnimation",
+        &[("name", S("m")), ("fps", U(60)), ("duration", U(60))],
+    );
+    let double = |b: &mut Vec<u8>, frame: u64, value: f32, interpolator: Option<u64>| {
+        let mut props = vec![("frame", U(frame)), ("value", F(value))];
+        if let Some(interpolator) = interpolator {
+            props.extend([("interpolationType", U(2)), ("interpolatorId", U(interpolator))]);
+        } else {
+            props.push(("interpolationType", U(1)));
+        }
+        obj(b, "KeyFrameDouble", &props);
+    };
+    let keyed = |b: &mut Vec<u8>, key: u16| {
+        obj(b, "KeyedProperty", &[("propertyKey", U(key.into()))]);
+    };
+    obj(&mut b, "KeyedObject", &[("objectId", U(6))]);
+    keyed(&mut b, OPACITY);
+    double(&mut b, 0, 1.0, Some(22));
+    double(&mut b, 60, 0.25, None);
+    keyed(&mut b, key("LayoutComponent", "clip"));
+    obj(&mut b, "KeyFrameBool", &[("frame", U(0)), ("value", B(true))]);
+    obj(&mut b, "KeyFrameBool", &[("frame", U(30)), ("value", B(false))]);
+    keyed(&mut b, key("LayoutComponent", "rotation"));
+    double(&mut b, 0, 0.0, Some(23));
+    double(&mut b, 60, 0.5, None);
+    obj(&mut b, "KeyedObject", &[("objectId", U(8))]);
+    keyed(&mut b, key("LayoutCssStyle", "width"));
+    double(&mut b, 0, 40.0, None);
+    double(&mut b, 60, 80.0, None);
+    obj(&mut b, "KeyedObject", &[("objectId", U(21))]);
+    keyed(&mut b, key("Event", "trigger"));
+    obj(&mut b, "KeyFrameCallback", &[("frame", U(10))]);
+    obj(&mut b, "KeyFrameCallback", &[("frame", U(40))]);
+    b
+}
+
+/// The oracle over one animation made by hand, so each thing no source
+/// animation has is replayed too: the marks for a keyed clip, transform and
+/// layout key, cubic and elastic interpolators (named as loaded, and made
+/// by the batch), and keyed callbacks.
+#[test]
+fn a_motion_made_by_hand_equals_the_files_animation() {
+    let mut tally = MotionTally::default();
+    tally.replay_source("by hand", &animated_by_hand());
+    tally.print();
+    assert!(tally.mismatches.is_empty(), "{:#?}", tally.mismatches);
+    assert_eq!(tally.motions_tried, 1, "{:?}", tally.not_tried);
+    assert_eq!(tally.runs_matched, 7, "{:?}", tally.not_tried);
+    assert_eq!(tally.made_interpolators, 1);
+    assert_eq!(
+        tally.marks.keys().copied().collect::<Vec<_>>(),
+        ["clip", "layout", "transform"]
+    );
+    assert!(tally.callbacks > 0, "keyed callbacks are compared");
+}
+
+// ---- Definitions made by hand ----
+
+const OPACITY: u16 = WorldTransformComponentBase::OPACITY_PROPERTY_KEY;
+
+fn part(id: u32, name: &str) -> Command {
+    Command::Create {
+        id,
+        kind: kind(name),
+        parent: None,
+        after: None,
+    }
+}
+
+fn set(id: u32, owner: &str, name: &str, value: CommandValue) -> Command {
+    Command::Set {
+        object: ObjectRef::Id(id),
+        property: key(owner, name),
+        value,
+    }
+}
+
+/// A definition `id` of one second at 60 fps, with `loop_value`, keying
+/// the opacity of each slot in `slots` from 1 to 0 over the second. Its
+/// parts take the ids after `id`.
+fn fade(id: u32, loop_value: u32, slots: &[u32]) -> Vec<Command> {
+    let mut commands = vec![
+        part(id, "LinearAnimation"),
+        set(id, "LinearAnimation", "fps", CommandValue::Unsigned(60)),
+        set(id, "LinearAnimation", "duration", CommandValue::Unsigned(60)),
+        set(
+            id,
+            "LinearAnimation",
+            "loopValue",
+            CommandValue::Unsigned(loop_value),
+        ),
+    ];
+    let mut next = id + 1;
+    for slot in slots {
+        commands.extend([
+            part(next, "KeyedObject"),
+            set(next, "KeyedObject", "objectId", CommandValue::Unsigned(*slot)),
+            part(next + 1, "KeyedProperty"),
+            set(
+                next + 1,
+                "KeyedProperty",
+                "propertyKey",
+                CommandValue::Unsigned(OPACITY.into()),
+            ),
+        ]);
+        for (frame, value) in [(0, 1.0), (60, 0.0)] {
+            let at = next + 2 + frame / 60;
+            commands.extend([
+                part(at, "KeyFrameDouble"),
+                set(at, "KeyFrameDouble", "frame", CommandValue::Unsigned(frame)),
+                set(
+                    at,
+                    "KeyFrameDouble",
+                    "interpolationType",
+                    CommandValue::Unsigned(1),
+                ),
+                set(at, "KeyFrameDouble", "value", CommandValue::Number(value)),
+            ]);
+        }
+        next += 4;
+    }
+    commands
+}
+
+fn play(motion: u32, definition: u32, targets: &[Option<ObjectRef>]) -> Command {
+    Command::Play {
+        motion,
+        definition: ObjectRef::Id(definition),
+        targets: targets.to_vec(),
+    }
+}
+
+fn opacity(object: &CoreHandle) -> f32 {
+    CoreRegistry::get_double_handle(object, OPACITY.into()).expect("an opacity")
+}
+
+/// flex_row with boxes 100 and 200 made after box "a".
+fn two_boxes() -> Live {
+    let live = Live::load(&fixtures::flex_row()).expect("flex row");
+    let mut commands = box_commands(100, ObjectRef::Loaded(3), Some(ObjectRef::Loaded(6)), 0);
+    commands.extend(box_commands(
+        200,
+        ObjectRef::Loaded(3),
+        Some(ObjectRef::Id(100)),
+        fixtures::RED,
+    ));
+    live.apply(&commands).expect("two boxes");
+    live.frame(0.0);
+    live
+}
+
+/// A one-shot motion plays to its end and stops there, on the frame clock:
+/// it starts at zero when its batch lands, its values follow the definition
+/// frame by frame, and nothing is applied once it ends.
+#[test]
+fn a_motion_plays_from_its_batch_to_its_end() {
+    let live = two_boxes();
+    let mut commands = fade(1000, 0, &[0]);
+    commands.push(play(1, 1000, &[Some(ObjectRef::Id(100))]));
+    let applied = live.apply(&commands).expect("the motion plays");
+    assert_eq!(applied.played, [1]);
+    assert_eq!(applied.created.first(), Some(&1000));
+    let boxed = live.object(100);
+    assert_eq!(opacity(&boxed), 1.0, "nothing applies before the first advance");
+    live.frame(0.25);
+    assert!((opacity(&boxed) - 0.75).abs() < 1e-5);
+    live.frame(0.5);
+    assert!((opacity(&boxed) - 0.25).abs() < 1e-5);
+    live.root.with_downcast::<Artboard, _>(|artboard| {
+        assert_eq!(artboard.playing_motions(), [1]);
+    });
+    live.frame(0.5);
+    assert_eq!(opacity(&boxed), 0.0);
+    assert_eq!(Artboard::take_ended_motions(&live.root), [1]);
+    assert_eq!(Artboard::take_ended_motions(&live.root), Vec::<u32>::new());
+    // Ended: a value set now stays.
+    live.apply(&[Command::Set {
+        object: ObjectRef::Id(100),
+        property: OPACITY,
+        value: CommandValue::Number(0.5),
+    }])
+    .expect("a set");
+    live.frame(0.1);
+    assert_eq!(opacity(&boxed), 0.5);
+    // Ending it again leaves it as it is.
+    let ended = live
+        .apply(&[Command::End { motion: 1 }])
+        .expect("an end of an ended motion");
+    assert!(ended.ended.is_empty() && !ended.rebuilt);
+}
+
+/// `End` stops a playing motion where it is; a definition from an earlier
+/// batch plays again under a new motion id.
+#[test]
+fn end_stops_a_motion_and_a_definition_plays_again() {
+    let live = two_boxes();
+    let mut commands = fade(1000, 1, &[0]);
+    commands.push(play(1, 1000, &[Some(ObjectRef::Id(100))]));
+    live.apply(&commands).expect("the motion plays");
+    live.frame(0.25);
+    let ended = live
+        .apply(&[Command::End { motion: 1 }])
+        .expect("the motion ends");
+    assert_eq!(ended.ended, [1]);
+    let boxed = live.object(100);
+    let at = opacity(&boxed);
+    live.frame(0.25);
+    assert_eq!(opacity(&boxed), at);
+    live.apply(&[play(2, 1000, &[Some(ObjectRef::Id(200))])])
+        .expect("the definition plays again");
+    live.frame(0.5);
+    assert!((opacity(&live.object(200)) - 0.5).abs() < 1e-5);
+    assert_eq!(opacity(&boxed), at);
+}
+
+/// No rebuild of the derived lists while motions play.
+#[test]
+fn motions_play_with_no_rebuild() {
+    let live = two_boxes();
+    let mut commands = fade(1000, 2, &[0, 1]);
+    commands.push(play(
+        1,
+        1000,
+        &[Some(ObjectRef::Id(100)), Some(ObjectRef::Id(200))],
+    ));
+    live.apply(&commands).expect("the motion plays");
+    let before = Artboard::rebuilds();
+    for _ in 0..60 {
+        live.frame(1.0 / 60.0);
+    }
+    assert_eq!(Artboard::rebuilds(), before, "no rebuild while motions play");
+    assert!(opacity(&live.object(200)) < 1.0);
+}
+
+/// A target dropped while its motion plays, on an instance with no machine
+/// bound: nothing panics, and the other targets go on as they do in a run
+/// whose definition never named it.
+#[test]
+fn a_dropped_target_leaves_the_others_as_if_never_named() {
+    let both = two_boxes();
+    let mut commands = fade(1000, 1, &[0, 1]);
+    commands.push(play(
+        1,
+        1000,
+        &[Some(ObjectRef::Id(100)), Some(ObjectRef::Id(200))],
+    ));
+    both.apply(&commands).expect("the motion plays");
+    let one = two_boxes();
+    let mut commands = fade(1000, 1, &[1]);
+    commands.push(play(1, 1000, &[None, Some(ObjectRef::Id(200))]));
+    one.apply(&commands).expect("the motion plays");
+    for _ in 0..10 {
+        both.frame(1.0 / 60.0);
+        one.frame(1.0 / 60.0);
+    }
+    let drop = [Command::Drop {
+        element: ObjectRef::Id(100),
+    }];
+    both.apply(&drop).expect("the target drops");
+    one.apply(&drop).expect("the same box drops");
+    for elapsed in [1.0 / 60.0, 0.0, 0.3, 1.0 / 60.0, 0.7] {
+        let a = Snapshot::of(&both.root, both.frame(elapsed));
+        let b = Snapshot::of(&one.root, one.frame(elapsed));
+        assert_eq!(a.difference(&b), None);
+        assert_eq!(opacity(&both.object(200)), opacity(&one.object(200)));
+    }
+}
+
+/// A target moved while its motion plays, under the same parent and under
+/// another, keeps its motion: its keyed values and the motion's time are
+/// those of a run where it did not move.
+#[test]
+fn a_moved_target_keeps_its_motion() {
+    for parent in [ObjectRef::Loaded(3), ObjectRef::Id(200)] {
+        let still = two_boxes();
+        let moved = two_boxes();
+        for live in [&still, &moved] {
+            let mut commands = fade(1000, 2, &[0, 1]);
+            commands.push(play(
+                1,
+                1000,
+                &[Some(ObjectRef::Id(100)), Some(ObjectRef::Id(200))],
+            ));
+            live.apply(&commands).expect("the motion plays");
+            for _ in 0..10 {
+                live.frame(1.0 / 60.0);
+            }
+        }
+        let after = match parent {
+            ObjectRef::Loaded(_) => Some(ObjectRef::Id(200)),
+            ObjectRef::Id(_) => None,
+        };
+        let applied = moved
+            .apply(&[Command::Move {
+                id: ObjectRef::Id(100),
+                parent,
+                after,
+            }])
+            .expect("the target moves");
+        assert_eq!(applied.moved, [ObjectRef::Id(100)]);
+        for elapsed in [1.0 / 60.0, 0.4, 0.0, 0.9] {
+            still.frame(elapsed);
+            moved.frame(elapsed);
+            for id in [100, 200] {
+                assert_eq!(
+                    opacity(&still.object(id)),
+                    opacity(&moved.object(id)),
+                    "{id}"
+                );
+            }
+        }
+    }
+}
+
+/// `Play` writes on each target what keying it marks (a box's clip key
+/// marks its clip as dynamic; a transform key marks the box's transform
+/// keyed), before the batch's rebuild, and never edits the shared
+/// definition: the same definition played on a target that lacks a keyed
+/// property is refused, not pruned.
+#[test]
+fn play_marks_its_targets_and_leaves_the_definition() {
+    let live = two_boxes();
+    let clip = key("LayoutComponent", "clip");
+    let x = key("LayoutComponent", "x");
+    let mut commands = vec![
+        part(1000, "LinearAnimation"),
+        part(1001, "KeyedObject"),
+        set(1001, "KeyedObject", "objectId", CommandValue::Unsigned(0)),
+        part(1002, "KeyedProperty"),
+        set(
+            1002,
+            "KeyedProperty",
+            "propertyKey",
+            CommandValue::Unsigned(clip.into()),
+        ),
+        part(1003, "KeyFrameBool"),
+        set(1003, "KeyFrameBool", "value", CommandValue::Bool(true)),
+        part(1004, "KeyedProperty"),
+        set(
+            1004,
+            "KeyedProperty",
+            "propertyKey",
+            CommandValue::Unsigned(x.into()),
+        ),
+        part(1005, "KeyFrameDouble"),
+    ];
+    let flags = |live: &Live| {
+        live.object(100)
+            .with_downcast::<LayoutComponent, _>(|layout| {
+                (
+                    layout.has_layout_flag(LayoutComponentFlags::ForceDrawableProxy),
+                    layout.transform_keyed(),
+                )
+            })
+            .expect("a box")
+    };
+    live.apply(&commands).expect("the definition is made");
+    assert_eq!(flags(&live), (false, false), "a definition marks nothing");
+    commands.clear();
+    commands.push(play(1, 1000, &[Some(ObjectRef::Id(100))]));
+    let applied = live.apply(&commands).expect("the motion plays");
+    assert!(applied.rebuilt, "a play rebuilds after its marks");
+    assert_eq!(flags(&live), (true, true));
+    let definition = live.root.with_downcast::<Artboard, _>(|artboard| {
+        artboard.command_definition(1001).expect("the keyed object")
+    });
+    let count = |definition: &Option<CoreHandle>| {
+        definition
+            .as_ref()
+            .and_then(|object| {
+                object.with_downcast::<KeyedObject, _>(KeyedObject::num_keyed_properties)
+            })
+            .unwrap_or(0)
+    };
+    assert_eq!(count(&definition), 2);
+    // A fill has neither key: refused whole, the definition as it was.
+    let error = live
+        .apply(&[play(2, 1000, &[Some(ObjectRef::Id(103))])])
+        .expect_err("a target lacking a key");
+    assert_eq!(
+        error.problem,
+        BatchProblem::TargetLacksProperty {
+            slot: 0,
+            property: clip.into()
+        }
+    );
+    assert_eq!(count(&definition), 2);
+}
+
+/// A batch refused for any motion rule changes nothing: the table, ids,
+/// order, dependents, registrations and frame (`kept`), and the
+/// definitions and motions.
+#[test]
+fn each_motion_refusal_restores_exactly() {
+    let opacity_key = || CommandValue::Unsigned(OPACITY.into());
+    let definition = || fade(1000, 0, &[0]);
+    let with = |extra: Vec<Command>| {
+        let mut commands = definition();
+        commands.extend(extra);
+        commands
+    };
+    let cases: Vec<(Vec<Command>, Vec<Command>, BatchProblem)> = vec![
+        (
+            Vec::new(),
+            vec![Command::Create {
+                id: 1,
+                kind: LAYOUT_COMPONENT,
+                parent: None,
+                after: None,
+            }],
+            BatchProblem::ParentMissing,
+        ),
+        (
+            Vec::new(),
+            vec![create(1, kind("LinearAnimation"), ObjectRef::Loaded(3))],
+            BatchProblem::DefinitionHasParent,
+        ),
+        (
+            Vec::new(),
+            vec![part(1, "KeyedObject")],
+            BatchProblem::NoOwner {
+                kind: kind("KeyedObject"),
+            },
+        ),
+        (
+            Vec::new(),
+            vec![
+                part(1, "LinearAnimation"),
+                part(2, "KeyedObject"),
+                part(3, "KeyedProperty"),
+                set(3, "KeyedProperty", "propertyKey", opacity_key()),
+            ],
+            BatchProblem::NoKeyFrames,
+        ),
+        (
+            Vec::new(),
+            vec![
+                part(1, "LinearAnimation"),
+                part(2, "KeyedObject"),
+                part(3, "KeyedProperty"),
+                part(4, "KeyFrameDouble"),
+                set(
+                    4,
+                    "KeyFrameDouble",
+                    "interpolatorId",
+                    CommandValue::Id(ObjectRef::Loaded(3)),
+                ),
+            ],
+            BatchProblem::WrongKind {
+                property: key("KeyFrameDouble", "interpolatorId"),
+                kind: LAYOUT_COMPONENT,
+            },
+        ),
+        (
+            Vec::new(),
+            vec![
+                part(1, "LinearAnimation"),
+                set(1, "LinearAnimation", "loopValue", CommandValue::Unsigned(3)),
+            ],
+            BatchProblem::ValueOutOfRange {
+                property: LinearAnimationBase::LOOP_VALUE_PROPERTY_KEY,
+            },
+        ),
+        (
+            Vec::new(),
+            vec![
+                part(1, "CubicEaseInterpolator"),
+                create(2, LAYOUT_COMPONENT, ObjectRef::Id(1)),
+            ],
+            BatchProblem::ParentNotInTree(ObjectRef::Id(1)),
+        ),
+        (
+            Vec::new(),
+            with(vec![play(1, 1001, &[Some(ObjectRef::Loaded(6))])]),
+            BatchProblem::NotAMotionDefinition(ObjectRef::Id(1001)),
+        ),
+        (
+            Vec::new(),
+            vec![play(1, 1000, &[Some(ObjectRef::Loaded(6))])],
+            BatchProblem::NotAMotionDefinition(ObjectRef::Id(1000)),
+        ),
+        (
+            Vec::new(),
+            with(vec![play(1, 1000, &[])]),
+            BatchProblem::SlotOutOfRange { slot: 0 },
+        ),
+        (
+            Vec::new(),
+            with(vec![play(1, 1000, &[None])]),
+            BatchProblem::SlotEmpty { slot: 0 },
+        ),
+        (
+            Vec::new(),
+            with(vec![play(1, 1000, &[Some(ObjectRef::Loaded(7))])]),
+            BatchProblem::TargetLacksProperty {
+                slot: 0,
+                property: OPACITY.into(),
+            },
+        ),
+        (
+            Vec::new(),
+            with(vec![play(1, 1000, &[Some(ObjectRef::Id(5))])]),
+            BatchProblem::NoSuchObject(ObjectRef::Id(5)),
+        ),
+        (
+            Vec::new(),
+            with(vec![play(1000, 1000, &[Some(ObjectRef::Loaded(6))])]),
+            BatchProblem::IdInUse(1000),
+        ),
+        (
+            Vec::new(),
+            vec![Command::End { motion: 7 }],
+            BatchProblem::NoSuchMotion(7),
+        ),
+        // Against what an earlier batch made.
+        (
+            with(vec![
+                part(1100, "CubicEaseInterpolator"),
+                play(1, 1000, &[Some(ObjectRef::Loaded(6))]),
+            ]),
+            vec![set(1000, "LinearAnimation", "fps", CommandValue::Unsigned(30))],
+            BatchProblem::DefinitionIsFixed(ObjectRef::Id(1000)),
+        ),
+        (
+            with(vec![part(1100, "CubicEaseInterpolator")]),
+            vec![set(
+                1100,
+                "CubicEaseInterpolator",
+                "x1",
+                CommandValue::Number(0.5),
+            )],
+            BatchProblem::DefinitionIsFixed(ObjectRef::Id(1100)),
+        ),
+        (
+            with(vec![play(1, 1000, &[Some(ObjectRef::Loaded(6))])]),
+            vec![play(1, 1000, &[Some(ObjectRef::Loaded(11))])],
+            BatchProblem::IdInUse(1),
+        ),
+        (
+            with(vec![play(1, 1000, &[Some(ObjectRef::Loaded(6))])]),
+            vec![create(1, LAYOUT_COMPONENT, ObjectRef::Loaded(3))],
+            BatchProblem::IdInUse(1),
+        ),
+    ];
+    for (setup, commands, wanted) in cases {
+        let live = Live::load(&fixtures::flex_row()).expect("flex row");
+        live.frame(0.0);
+        if !setup.is_empty() {
+            live.apply(&setup).expect("the setup applies");
+        }
+        let motions = |live: &Live| {
+            live.root.with_downcast::<Artboard, _>(|artboard| {
+                (
+                    artboard.playing_motions(),
+                    [1, 1000, 1001, 1100].map(|id| artboard.command_definition(id)),
+                )
+            })
+        };
+        let before = (kept(&live, &[1, 1100]), motions(&live));
+        let error = live.apply(&commands).expect_err("refused");
+        assert_eq!(error.problem, wanted, "{commands:?}");
+        assert_eq!(
+            (kept(&live, &[1, 1100]), motions(&live)),
+            before,
+            "a refused batch changes nothing: {wanted:?}"
+        );
+    }
+}
+
+/// Every definition kind a batch makes (every kind of animation, keyed
+/// object, keyed property, key frame and interpolator but the scripted one,
+/// which is refused), with each property its schema gives: a `Set` in the
+/// batch that makes it is refused by name, or its getter reads the value
+/// back. None is accepted and ignored.
+#[test]
+fn a_set_on_a_new_definition_part_is_refused_or_read_back() {
+    let base = |kind: u16, part_of: Part| -> (Vec<Command>, u32) {
+        let made = Command::Create {
+            id: 9,
+            kind,
+            parent: None,
+            after: None,
+        };
+        let frame = || part(4, "KeyFrameDouble");
+        match part_of {
+            Part::Animation | Part::Interpolator => (vec![made], 9),
+            Part::KeyedObject => (vec![part(1, "LinearAnimation"), made], 9),
+            Part::KeyedProperty => (
+                vec![
+                    part(1, "LinearAnimation"),
+                    part(2, "KeyedObject"),
+                    made,
+                    frame(),
+                ],
+                9,
+            ),
+            Part::KeyFrame => (
+                vec![
+                    part(1, "LinearAnimation"),
+                    part(2, "KeyedObject"),
+                    part(3, "KeyedProperty"),
+                    made,
+                ],
+                9,
+            ),
+        }
+    };
+    let mut kinds = Vec::new();
+    let mut refused_kinds = Vec::new();
+    let (mut refused, mut read_back) = (0, 0);
+    let mut ignored = Vec::new();
+    for definition in nuxie_schema::generated::DEFINITIONS {
+        let kind = definition.type_key.int;
+        let Some(part_of) = definition_part(kind) else {
+            continue;
+        };
+        if definition.abstract_ {
+            continue;
+        }
+        if artboard_commands::refused_kind(kind).is_some() {
+            refused_kinds.push(definition.name);
+            continue;
+        }
+        kinds.push(definition.name);
+        let (commands, id) = base(kind, part_of);
+        let probe = made_by(&commands).unwrap_or_else(|| panic!("{} is made", definition.name));
+        let object = |live: &Live| {
+            live.root
+                .with_downcast::<Artboard, _>(|artboard| {
+                    artboard
+                        .command_definition(id)
+                        .or_else(|| artboard.command_object(id))
+                })
+                .flatten()
+                .unwrap_or_else(|| panic!("{} made", definition.name))
+        };
+        for property in properties_of(definition) {
+            let Some((value, wanted)) = changed_value(&object(&probe), kind, property) else {
+                continue;
+            };
+            let mut batch = commands.clone();
+            batch.push(Command::Set {
+                object: ObjectRef::Id(id),
+                property: property.key.int,
+                value: value.clone(),
+            });
+            match try_made(&batch) {
+                Err(reason) if reason.starts_with("panicked") => ignored.push(format!(
+                    "{}.{} = {value:?} {reason}",
+                    definition.name, property.name
+                )),
+                Err(_) => refused += 1,
+                Ok(live) => {
+                    let read = read_value(&object(&live), property);
+                    if read == wanted {
+                        read_back += 1;
+                    } else {
+                        ignored.push(format!(
+                            "{}.{} = {value:?} reads {read}",
+                            definition.name, property.name
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    eprintln!(
+        "definition kinds {}: {kinds:?}; refused kinds {refused_kinds:?}; sets refused \
+         {refused}, read back {read_back}, accepted and ignored {}",
+        kinds.len(),
+        ignored.len()
+    );
+    assert!(refused_kinds.contains(&"ScriptedInterpolator"));
+    assert!(kinds.len() >= 15, "{kinds:?}");
+    assert!(ignored.is_empty(), "{ignored:#?}");
+}
+
+/// A text run's `styleId` is read again when set (TextValueRun::
+/// style_id_changed): set on a run from an earlier batch to a second text
+/// style, it equals the run created with that style.
+#[test]
+fn a_text_runs_style_set_later_equals_the_style_created_with() {
+    let way = kinds_and_ways()
+        .into_iter()
+        .find(|(definition, _)| definition.name == "TextValueRun")
+        .and_then(|(_, way)| way.ok())
+        .expect("a text run is made");
+    let mut scene = way;
+    scene.push(Command::Create {
+        id: 250,
+        kind: kind("TextStylePaint"),
+        parent: Some(ObjectRef::Id(120)),
+        after: Some(ObjectRef::Id(200)),
+    });
+    assert!(made_by(&scene).is_some(), "a second style is made");
+    let property = properties_of(nuxie_schema::definition_by_name("TextValueRun").expect("kind"))
+        .find(|property| property.name == "styleId")
+        .expect("styleId");
+    let outcome = set_equivalence_with(
+        &scene,
+        200,
+        kind("TextValueRun"),
+        property,
+        vec![CommandValue::Id(ObjectRef::Id(250))],
+    );
+    match outcome {
+        Equivalence::Equal => {}
+        Equivalence::Different(difference) => panic!("{difference}"),
+        Equivalence::Refused => panic!("refused"),
+        Equivalence::NotTakenAtCreate => panic!("not taken at create"),
+    }
+}
+
+/// The player reports a one-shot motion that reached its end, once, among
+/// the step's events.
+#[test]
+fn the_player_reports_a_motion_that_ended() {
+    use crate::ArtboardInstance;
+    use crate::page_player::{PagePlayer, Playback, Step};
+    let mut bytes = fixtures::flex_row();
+    obj(&mut bytes, "StateMachine", &[("name", V::S("m"))]);
+    let live = Live::load(&bytes).expect("flex row with a machine");
+    let mut commands = fade(1000, 0, &[0]);
+    commands.push(play(4, 1000, &[Some(ObjectRef::Loaded(6))]));
+    live.apply(&commands).expect("the motion plays");
+    let mut board =
+        ArtboardInstance::from_native_handle(live._file.clone(), 0, live.instance.clone());
+    let machine = board.state_machine_instance(0).expect("the machine");
+    let mut playback = Playback::StateMachine(Box::new(machine));
+    let player = PagePlayer::default();
+    let mut ended = Vec::new();
+    for _ in 0..80 {
+        let output = player
+            .step(
+                &mut board,
+                &mut playback,
+                Step {
+                    elapsed_seconds: 1.0 / 60.0,
+                    ..Step::default()
+                },
+                &[],
+                None,
+            )
+            .expect("the step");
+        ended.extend(output.events.iter().filter_map(|event| event.motion_ended));
+    }
+    assert_eq!(ended, [4]);
+    assert_eq!(opacity(&live.loaded(6)), 0.0);
+}

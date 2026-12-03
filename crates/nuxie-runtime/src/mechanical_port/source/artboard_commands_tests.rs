@@ -1499,6 +1499,21 @@ mod fixtures {
         css: &[(&str, V<'_>)],
         color: Option<u32>,
     ) -> u64 {
+        css_box_styled(b, next, parent, name, own, &[], css, color)
+    }
+
+    /// `css_box_with`, with `style` properties on the box's style.
+    #[allow(clippy::too_many_arguments)]
+    fn css_box_styled(
+        b: &mut Vec<u8>,
+        next: &mut u64,
+        parent: u64,
+        name: &str,
+        own: &[(&str, V<'_>)],
+        style: &[(&str, V<'_>)],
+        css: &[(&str, V<'_>)],
+        color: Option<u32>,
+    ) -> u64 {
         use V::*;
         let id = *next;
         let mut properties = vec![
@@ -1508,7 +1523,9 @@ mod fixtures {
         ];
         properties.extend_from_slice(own);
         obj(b, "LayoutComponent", &properties);
-        obj(b, "LayoutComponentStyle", &[("parentId", U(id))]);
+        let mut style_record = vec![("parentId", U(id))];
+        style_record.extend_from_slice(style);
+        obj(b, "LayoutComponentStyle", &style_record);
         let mut record = vec![("parentId", U(id))];
         record.extend_from_slice(css);
         obj(b, "LayoutCssStyle", &record);
@@ -1567,6 +1584,63 @@ mod fixtures {
         css_box(&mut b, &mut next, row, "a", &sized(40.0, 40.0), Some(RED));
         css_box(&mut b, &mut next, row, "b", &sized(40.0, 40.0), Some(GREEN));
         css_box(&mut b, &mut next, row, "c", &sized(40.0, 40.0), Some(BLUE));
+        b
+    }
+
+    /// `flex_row`, with each of the three boxes animating its layout
+    /// changes linearly over one second.
+    pub(super) fn animated_row() -> Vec<u8> {
+        use V::*;
+        let mut b = header(300.0, 100.0);
+        let mut next = 3;
+        let mut row = sized(300.0, 100.0);
+        row.push(("display", U(1)));
+        let row = css_box(&mut b, &mut next, 0, "row", &row, None);
+        let animated = [
+            ("animationStyleType", U(2)),
+            ("interpolationType", U(1)),
+            ("interpolationTime", F(1.0)),
+        ];
+        for (name, color) in [("a", RED), ("b", GREEN), ("c", BLUE)] {
+            css_box_styled(
+                &mut b,
+                &mut next,
+                row,
+                name,
+                &[],
+                &animated,
+                &sized(40.0, 40.0),
+                Some(color),
+            );
+        }
+        assert_eq!(next, 21);
+        b
+    }
+
+    /// A CSS artboard 300 by 100 holding a flex row "row" (id 3) holding a
+    /// group (id 6) holding a 40 by 40 box "inside" (id 7).
+    pub(super) fn box_in_group() -> Vec<u8> {
+        use V::*;
+        let mut b = header(300.0, 100.0);
+        let mut next = 3;
+        let mut row = sized(300.0, 100.0);
+        row.push(("display", U(1)));
+        let row = css_box(&mut b, &mut next, 0, "row", &row, None);
+        obj(
+            &mut b,
+            "Node",
+            &[("name", S("group")), ("parentId", U(row))],
+        );
+        next += 1;
+        let inside = css_box(
+            &mut b,
+            &mut next,
+            6,
+            "inside",
+            &sized(40.0, 40.0),
+            Some(RED),
+        );
+        assert_eq!(inside, 7);
         b
     }
 
@@ -6038,4 +6112,692 @@ fn a_refused_host_create_leaves_the_page_index() {
     assert_eq!(membership_revision(&live.root), membership);
     assert_eq!(index.active(&live.instance), before);
     assert_eq!(live.instance.tree_revision(), 0);
+}
+
+// ---- Move ----
+
+fn move_to(id: ObjectRef, parent: ObjectRef, after: Option<ObjectRef>) -> Command {
+    Command::Move { id, parent, after }
+}
+
+fn children_of_handle(handle: &CoreHandle) -> Vec<CoreHandle> {
+    handle
+        .with(|object| {
+            object
+                .as_container_component()
+                .map(|container| container.children().to_vec())
+        })
+        .flatten()
+        .unwrap_or_default()
+}
+
+fn world_x(handle: &CoreHandle) -> f32 {
+    handle
+        .with(|object| {
+            object
+                .as_world_transform_component()
+                .map(|world| world.world_transform().tx())
+        })
+        .flatten()
+        .expect("a world transform")
+}
+
+/// The order list, or the table's live objects when there is none.
+fn order_list(live: &Live) -> Vec<CoreHandle> {
+    live.root
+        .with_downcast::<Artboard, _>(Artboard::ordered_objects)
+        .expect("live artboard")
+}
+
+/// A box moved to the end of its row takes its place there, and the boxes
+/// after its old place move back. The batch answers with the box it moved
+/// and a new tree revision; the box's objects sit together after the last
+/// box's in the order list.
+#[test]
+fn a_moved_box_takes_its_new_place() {
+    let live = Live::load(&fixtures::flex_row()).expect("flex row");
+    live.frame(0.0);
+    let a = live.loaded(6);
+    let applied = live
+        .apply(&[move_to(
+            ObjectRef::Loaded(6),
+            ObjectRef::Loaded(3),
+            Some(ObjectRef::Loaded(16)),
+        )])
+        .expect("moved");
+    assert_eq!(
+        applied,
+        BatchApplied {
+            moved: vec![ObjectRef::Loaded(6)],
+            revision: 1,
+            rebuilt: true,
+            ..BatchApplied::default()
+        }
+    );
+    assert_eq!(revision(&live), 1);
+    live.frame(0.0);
+    assert_eq!(live.loaded(6), a, "the same object, in the same slot");
+    assert_eq!(frame_of(&live.loaded(11)).0, 0.0);
+    assert_eq!(frame_of(&live.loaded(16)).0, 40.0);
+    assert_eq!(frame_of(&a), (80.0, 0.0, 40.0, 40.0));
+    assert_eq!(world_x(&a), 80.0);
+    let row = children_of_handle(&live.loaded(3));
+    assert_eq!(row.last(), Some(&a));
+    let order = order_list(&live);
+    let table = live.table();
+    let expected: Vec<CoreHandle> = [0, 1, 2, 3, 4, 5]
+        .into_iter()
+        .chain(11..21)
+        .chain(6..11)
+        .map(|slot| table[slot].clone().expect("live"))
+        .collect();
+    assert_eq!(order, expected, "a's block after c's");
+}
+
+/// A move that leaves a box where it is changes nothing: it is not in the
+/// receipt, the tree revision stays and nothing is rebuilt.
+#[test]
+fn a_move_to_where_a_box_is_changes_nothing() {
+    let live = Live::load(&fixtures::flex_row()).expect("flex row");
+    live.frame(0.0);
+    let before = kept(&live, &[]);
+    let applied = live
+        .apply(&[move_to(
+            ObjectRef::Loaded(16),
+            ObjectRef::Loaded(3),
+            Some(ObjectRef::Loaded(11)),
+        )])
+        .expect("accepted");
+    assert_eq!(applied, BatchApplied::default());
+    assert_eq!(revision(&live), 0);
+    assert_eq!(kept(&live, &[]), before);
+}
+
+/// A box moved away and back equals the file it was loaded from, in its
+/// tree, draw list, dependency order, dependents, layout frames and
+/// recorded frames, and its order list is the table's order again.
+#[test]
+fn a_box_moved_and_moved_back_equals_the_file() {
+    let file = Live::load(&fixtures::flex_row()).expect("flex row");
+    file.frame(0.0);
+    let live = Live::load(&fixtures::flex_row()).expect("flex row");
+    live.frame(0.0);
+    live.apply(&[move_to(ObjectRef::Loaded(6), ObjectRef::Loaded(16), None)])
+        .expect("moved under c");
+    live.frame(0.0);
+    live.apply(&[move_to(
+        ObjectRef::Loaded(6),
+        ObjectRef::Loaded(3),
+        Some(ObjectRef::Loaded(5)),
+    )])
+    .expect("moved back");
+    assert_eq!(revision(&live), 2);
+    live.frame(0.0);
+    assert_eq!(first_difference(&file.snapshots(), &live.snapshots()), None);
+    let table: Vec<CoreHandle> = live.table().into_iter().flatten().collect();
+    assert_eq!(order_list(&live), table);
+    assert_eq!(
+        CoreRegistry::get_uint_handle(
+            &live.loaded(6),
+            ComponentBase::PARENT_ID_PROPERTY_KEY.into()
+        ),
+        Some(3)
+    );
+}
+
+/// A box created in a batch can take a box the same batch moves, and a set
+/// in the batch applies to the moved box at its new place.
+#[test]
+fn a_batch_creates_a_box_and_moves_another_into_it() {
+    let live = Live::load(&fixtures::flex_row()).expect("flex row");
+    live.frame(0.0);
+    let mut commands = box_commands(
+        100,
+        ObjectRef::Loaded(3),
+        Some(ObjectRef::Loaded(16)),
+        fixtures::YELLOW,
+    );
+    commands.push(move_to(
+        ObjectRef::Loaded(6),
+        ObjectRef::Id(100),
+        Some(ObjectRef::Id(103)),
+    ));
+    commands.push(Command::Set {
+        object: ObjectRef::Loaded(8),
+        property: key("LayoutCssStyle", "width"),
+        value: CommandValue::Number(20.0),
+    });
+    let applied = live.apply(&commands).expect("applied");
+    assert_eq!(applied.created, [100, 101, 102, 103, 104]);
+    assert_eq!(applied.moved, [ObjectRef::Loaded(6)]);
+    assert_eq!(applied.revision, 1);
+    live.frame(0.0);
+    let a = live.loaded(6);
+    assert_eq!(
+        a.with(|object| object.component_parent_handle()).flatten(),
+        Some(live.object(100))
+    );
+    assert_eq!(frame_of(&live.loaded(11)).0, 0.0);
+    assert_eq!(frame_of(&live.loaded(16)).0, 40.0);
+    assert_eq!(frame_of(&live.object(100)).0, 80.0);
+    assert_eq!(frame_of(&a), (0.0, 0.0, 20.0, 40.0));
+    assert_eq!(world_x(&a), 80.0);
+    // The created box's objects, then the moved box's, in the order list.
+    let order = order_list(&live);
+    let at = |handle: &CoreHandle| order.iter().position(|object| object == handle);
+    assert!(at(&live.object(104)) < at(&a), "{order:?}");
+    assert!(at(&live.object(100)) < at(&live.object(101)));
+}
+
+/// A box that moves within its parent glides from its old frame to its new
+/// one through the box's own layout transition, as any layout change does,
+/// and so do the boxes it passes. The move adds nothing for it: the
+/// transition starts on the same frame as one a `Set` starts, and runs at
+/// the same pace.
+#[test]
+fn a_box_moved_among_its_siblings_glides() {
+    let settled = || {
+        let live = Live::load(&fixtures::animated_row()).expect("animated row");
+        live.frame(0.0);
+        live.frame(2.0);
+        live
+    };
+    // A set that pushes "b" from 40 to 80.
+    let set = settled();
+    set.apply(&[Command::Set {
+        object: ObjectRef::Loaded(8),
+        property: key("LayoutCssStyle", "width"),
+        value: CommandValue::Number(80.0),
+    }])
+    .expect("set");
+    let b_after_set = set.loaded(11);
+    // A move that takes "a" from 0 to 80 and "b" from 40 to 0.
+    let live = settled();
+    let (a, b) = (live.loaded(6), live.loaded(11));
+    assert_eq!(frame_of(&a).0, 0.0);
+    live.apply(&[move_to(
+        ObjectRef::Loaded(6),
+        ObjectRef::Loaded(3),
+        Some(ObjectRef::Loaded(16)),
+    )])
+    .expect("moved");
+    // Frames of a tenth of a second; each transition moves on from the
+    // second frame after the batch.
+    live.frame(0.0);
+    set.frame(0.0);
+    for (frames, a_x, b_x, b_after_set_x) in [
+        (1, 0.0, 40.0, 40.0),
+        (5, 40.0, 20.0, 60.0),
+        (5, 80.0, 0.0, 80.0),
+    ] {
+        for _ in 0..frames {
+            live.frame(0.1);
+            set.frame(0.1);
+        }
+        assert_eq!(
+            (frame_of(&a).0, frame_of(&b).0, frame_of(&b_after_set).0),
+            (a_x, b_x, b_after_set_x),
+        );
+    }
+}
+
+/// A box that moves to another parent takes its new frame at once (its old
+/// frame was measured in the old parent), while the boxes it left glide.
+#[test]
+fn a_box_moved_to_another_parent_snaps() {
+    let live = Live::load(&fixtures::animated_row()).expect("animated row");
+    live.frame(0.0);
+    live.frame(2.0);
+    let (b, c) = (live.loaded(11), live.loaded(16));
+    assert_eq!(frame_of(&b).0, 40.0);
+    live.apply(&[move_to(ObjectRef::Loaded(11), ObjectRef::Loaded(16), None)])
+        .expect("moved");
+    live.frame(0.0);
+    live.frame(0.1);
+    assert_eq!(frame_of(&b), (0.0, 0.0, 40.0, 40.0), "snapped");
+    assert_eq!(frame_of(&c).0, 80.0, "c starts where it was");
+    for _ in 0..5 {
+        live.frame(0.1);
+    }
+    assert_eq!(frame_of(&b), (0.0, 0.0, 40.0, 40.0));
+    assert_eq!(frame_of(&c).0, 60.0, "and glides");
+    assert_eq!(world_x(&b), 60.0, "b goes with c");
+    for _ in 0..5 {
+        live.frame(0.1);
+    }
+    assert_eq!(frame_of(&c).0, 40.0);
+}
+
+/// A moved focusable box keeps its focus node and its focus: the node is
+/// detached and inserted again in tree order, under the scope above its
+/// new place, and never blurred.
+#[test]
+fn a_moved_box_keeps_its_focus_node_and_focus() {
+    let live = Live::load(&fixtures::focus_row(false)).expect("focus row");
+    let manager = live
+        .root
+        .with_downcast_mut::<Artboard, _>(Artboard::ensure_focus_manager)
+        .expect("live artboard");
+    live.frame(0.0);
+    let node_of = |slot: usize| {
+        live.loaded(slot)
+            .with_downcast::<FocusData, _>(FocusData::existing_focus_node)
+            .flatten()
+            .expect("a focus node")
+    };
+    let (a_node, c_node) = (node_of(11), node_of(17));
+    let roots = || manager.with_focus_manager(|manager| manager.root_nodes().to_vec());
+    assert_eq!(focus_labels(&live, &roots()), ["a", "c"]);
+    manager.with_focus_manager_mut(|manager| manager.set_focus(a_node.clone()));
+    assert!(manager.with_focus_manager(|manager| manager.has_focus(&a_node)));
+    // After c among the row's children.
+    live.apply(&[move_to(
+        ObjectRef::Loaded(6),
+        ObjectRef::Loaded(3),
+        Some(ObjectRef::Loaded(12)),
+    )])
+    .expect("moved after c");
+    assert_eq!(focus_labels(&live, &roots()), ["c", "a"]);
+    assert!(Rc::ptr_eq(&node_of(11), &a_node), "the same node");
+    assert!(manager.with_focus_manager(|manager| manager.has_focus(&a_node)));
+    // Under c, whose focus record makes it a scope.
+    live.apply(&[move_to(ObjectRef::Loaded(6), ObjectRef::Loaded(12), None)])
+        .expect("moved under c");
+    assert_eq!(focus_labels(&live, &roots()), ["c"]);
+    let under_c = c_node.borrow().children().to_vec();
+    assert_eq!(under_c.len(), 1);
+    assert!(Rc::ptr_eq(&under_c[0], &a_node), "under c's node");
+    assert!(manager.with_focus_manager(|manager| manager.has_focus(&a_node)));
+    // And back out.
+    live.apply(&[move_to(
+        ObjectRef::Loaded(6),
+        ObjectRef::Loaded(3),
+        Some(ObjectRef::Loaded(5)),
+    )])
+    .expect("moved back");
+    assert_eq!(focus_labels(&live, &roots()), ["a", "c"]);
+    assert!(c_node.borrow().children().is_empty());
+    assert!(manager.with_focus_manager(|manager| manager.has_focus(&a_node)));
+}
+
+/// A moved box's semantic node keeps its id and goes under the semantic
+/// node above its new place.
+#[test]
+fn a_moved_box_keeps_its_semantic_node() {
+    use crate::mechanical_port::source::semantic::{
+        semantic_manager::{RuntimeSemanticManagerHandle, SemanticManager},
+        semantic_node::SemanticNode,
+    };
+    let live = Live::load(&fixtures::flex_row()).expect("flex row");
+    let semantic = |id: u32, parent: u32| Command::Create {
+        id,
+        kind: kind("SemanticData"),
+        parent: ObjectRef::Id(parent),
+        after: Some(ObjectRef::Id(parent + 3)),
+    };
+    let mut commands = box_commands(100, ObjectRef::Loaded(3), None, fixtures::YELLOW);
+    commands.push(semantic(105, 100));
+    commands.extend(box_commands(
+        200,
+        ObjectRef::Loaded(3),
+        Some(ObjectRef::Id(100)),
+        fixtures::RED,
+    ));
+    commands.push(semantic(205, 200));
+    live.apply(&commands).expect("created");
+    let manager = RuntimeSemanticManagerHandle::new(SemanticManager::new());
+    let outside = SemanticNode::new(0);
+    manager.add_child(None, outside.clone());
+    live.instance
+        .build_semantic_tree(Some(manager.clone()), Some(outside.clone()));
+    let node_of = |id: u32| {
+        live.object(id)
+            .with(|object| {
+                object
+                    .as_semantic_data()
+                    .and_then(|data| data.existing_semantic_node())
+            })
+            .flatten()
+            .expect("a semantic node")
+    };
+    let (moving, target) = (node_of(105), node_of(205));
+    let id = moving.borrow().id();
+    let under = |node: &SemanticNode| node.children().to_vec();
+    assert_eq!(under(&outside.borrow()).len(), 2);
+    live.apply(&[move_to(
+        ObjectRef::Id(100),
+        ObjectRef::Id(200),
+        Some(ObjectRef::Id(205)),
+    )])
+    .expect("moved");
+    assert!(Rc::ptr_eq(&node_of(105), &moving), "the same node");
+    assert_eq!(moving.borrow().id(), id, "the same id");
+    let parent = moving.borrow().parent().expect("a parent");
+    assert!(Rc::ptr_eq(&parent, &target), "under the new parent's node");
+    let top = under(&outside.borrow());
+    assert_eq!(top.len(), 1);
+    assert!(Rc::ptr_eq(&top[0], &target));
+    live.apply(&[move_to(
+        ObjectRef::Id(100),
+        ObjectRef::Loaded(3),
+        Some(ObjectRef::Id(200)),
+    )])
+    .expect("moved out");
+    assert_eq!(moving.borrow().id(), id);
+    let parent = moving.borrow().parent().expect("a parent");
+    assert!(Rc::ptr_eq(&parent, &outside), "back under the outside node");
+    assert!(under(&target.borrow()).is_empty());
+}
+
+/// A refused batch with moves, and a batch with a move that fails to attach
+/// what it creates, leave everything as it was.
+#[test]
+fn a_refused_or_failed_batch_with_moves_changes_nothing() {
+    let error = refused(&[
+        move_to(
+            ObjectRef::Loaded(6),
+            ObjectRef::Loaded(3),
+            Some(ObjectRef::Loaded(16)),
+        ),
+        move_to(ObjectRef::Loaded(11), ObjectRef::Loaded(11), None),
+    ]);
+    assert_eq!(
+        error,
+        BatchError {
+            command: 1,
+            problem: BatchProblem::MoveUnderItself(ObjectRef::Loaded(11)),
+        }
+    );
+    let live = Live::load(&fixtures::flex_row()).expect("flex row");
+    live.frame(0.0);
+    let before = kept(&live, &[100, 105]);
+    let mut commands = vec![move_to(ObjectRef::Loaded(6), ObjectRef::Loaded(16), None)];
+    commands.extend(box_commands(
+        100,
+        ObjectRef::Loaded(3),
+        None,
+        fixtures::YELLOW,
+    ));
+    commands.extend([
+        Command::Create {
+            id: 105,
+            kind: LAYOUT_COMPONENT,
+            parent: ObjectRef::Loaded(3),
+            after: Some(ObjectRef::Id(100)),
+        },
+        Command::Set {
+            object: ObjectRef::Id(105),
+            property: key("LayoutComponent", "styleId"),
+            value: CommandValue::Id(ObjectRef::Id(103)),
+        },
+    ]);
+    let error = live.apply(&commands).expect_err("the attach fails");
+    assert!(
+        matches!(error.problem, BatchProblem::Lifecycle { .. }),
+        "{error}"
+    );
+    assert_eq!(kept(&live, &[100, 105]), before);
+    assert_eq!(revision(&live), 0);
+}
+
+#[test]
+fn refuses_moving_the_root() {
+    assert_eq!(
+        refused(&[move_to(ObjectRef::Loaded(0), ObjectRef::Loaded(3), None)]).problem,
+        BatchProblem::MoveRoot
+    );
+}
+
+#[test]
+fn refuses_moving_what_is_not_a_layout_box() {
+    assert_eq!(
+        refused(&[move_to(ObjectRef::Loaded(4), ObjectRef::Loaded(6), None)]).problem,
+        BatchProblem::MoveNotLayoutBox(ObjectRef::Loaded(4))
+    );
+}
+
+#[test]
+fn refuses_moving_what_is_not_live() {
+    assert_eq!(
+        refused(&[move_to(ObjectRef::Id(5), ObjectRef::Loaded(3), None)]).problem,
+        BatchProblem::NoSuchObject(ObjectRef::Id(5))
+    );
+}
+
+#[test]
+fn refuses_moving_an_object_created_in_the_batch() {
+    let mut commands = box_commands(100, ObjectRef::Loaded(3), None, fixtures::RED);
+    commands.push(move_to(ObjectRef::Id(100), ObjectRef::Loaded(6), None));
+    let last = commands.len() - 1;
+    assert_eq!(
+        refused(&commands),
+        BatchError {
+            command: last,
+            problem: BatchProblem::MoveNewObject(ObjectRef::Id(100))
+        }
+    );
+}
+
+#[test]
+fn refuses_moving_twice() {
+    assert_eq!(
+        refused(&[
+            move_to(
+                ObjectRef::Loaded(6),
+                ObjectRef::Loaded(3),
+                Some(ObjectRef::Loaded(16)),
+            ),
+            move_to(
+                ObjectRef::Loaded(6),
+                ObjectRef::Loaded(3),
+                Some(ObjectRef::Loaded(11)),
+            ),
+        ]),
+        BatchError {
+            command: 1,
+            problem: BatchProblem::MoveTwice(ObjectRef::Loaded(6))
+        }
+    );
+}
+
+#[test]
+fn refuses_moving_under_itself_or_under_what_it_holds() {
+    assert_eq!(
+        refused(&[move_to(ObjectRef::Loaded(6), ObjectRef::Loaded(6), None)]).problem,
+        BatchProblem::MoveUnderItself(ObjectRef::Loaded(6))
+    );
+    assert_eq!(
+        refused(&[move_to(ObjectRef::Loaded(3), ObjectRef::Loaded(11), None)]).problem,
+        BatchProblem::MoveUnderItself(ObjectRef::Loaded(11))
+    );
+    // Under a box that an earlier move of the batch put inside it.
+    assert_eq!(
+        refused(&[
+            move_to(ObjectRef::Loaded(16), ObjectRef::Loaded(6), None),
+            move_to(ObjectRef::Loaded(6), ObjectRef::Loaded(16), None),
+        ]),
+        BatchError {
+            command: 1,
+            problem: BatchProblem::MoveUnderItself(ObjectRef::Loaded(16))
+        }
+    );
+}
+
+#[test]
+fn refuses_moving_under_what_is_not_a_layout_box() {
+    assert_eq!(
+        refused(&[move_to(ObjectRef::Loaded(6), ObjectRef::Loaded(9), None)]).problem,
+        BatchProblem::ParentNotLayoutBox(ObjectRef::Loaded(9))
+    );
+}
+
+#[test]
+fn refuses_moving_after_what_is_not_a_child() {
+    assert_eq!(
+        refused(&[move_to(
+            ObjectRef::Loaded(6),
+            ObjectRef::Loaded(3),
+            Some(ObjectRef::Loaded(12)),
+        )])
+        .problem,
+        BatchProblem::AfterNotChild {
+            after: ObjectRef::Loaded(12),
+            parent: ObjectRef::Loaded(3)
+        }
+    );
+    assert_eq!(
+        refused(&[move_to(
+            ObjectRef::Loaded(6),
+            ObjectRef::Loaded(3),
+            Some(ObjectRef::Loaded(6)),
+        )])
+        .problem,
+        BatchProblem::AfterNotChild {
+            after: ObjectRef::Loaded(6),
+            parent: ObjectRef::Loaded(3)
+        }
+    );
+}
+
+#[test]
+fn refuses_a_move_that_names_what_is_being_dropped() {
+    let drop_b = Command::Drop {
+        element: ObjectRef::Loaded(11),
+    };
+    // The box itself.
+    assert_eq!(
+        refused(&[
+            drop_b.clone(),
+            move_to(ObjectRef::Loaded(11), ObjectRef::Loaded(16), None),
+        ])
+        .problem,
+        BatchProblem::BeingDropped(ObjectRef::Loaded(11))
+    );
+    // Its new parent.
+    assert_eq!(
+        refused(&[
+            drop_b.clone(),
+            move_to(ObjectRef::Loaded(6), ObjectRef::Loaded(11), None),
+        ])
+        .problem,
+        BatchProblem::BeingDropped(ObjectRef::Loaded(11))
+    );
+    // The child it goes after.
+    assert_eq!(
+        refused(&[
+            drop_b,
+            move_to(
+                ObjectRef::Loaded(6),
+                ObjectRef::Loaded(3),
+                Some(ObjectRef::Loaded(11)),
+            ),
+        ])
+        .problem,
+        BatchProblem::BeingDropped(ObjectRef::Loaded(11))
+    );
+    // Out of a box being dropped: drops apply first.
+    assert_eq!(
+        refused(&[
+            Command::Drop {
+                element: ObjectRef::Loaded(3),
+            },
+            move_to(ObjectRef::Loaded(6), ObjectRef::Loaded(0), None),
+        ])
+        .problem,
+        BatchProblem::BeingDropped(ObjectRef::Loaded(6))
+    );
+}
+
+/// A parent created by the batch is named by a `Move` after its `Create`.
+#[test]
+fn refuses_a_move_under_a_box_created_later_in_the_batch() {
+    let mut commands = vec![move_to(ObjectRef::Loaded(6), ObjectRef::Id(100), None)];
+    commands.extend(box_commands(100, ObjectRef::Loaded(3), None, fixtures::RED));
+    assert_eq!(
+        refused(&commands),
+        BatchError {
+            command: 0,
+            problem: BatchProblem::NoSuchObject(ObjectRef::Id(100))
+        }
+    );
+}
+
+/// A box under a group cannot be moved: its layout belongs to the box
+/// above the group.
+#[test]
+fn refuses_moving_a_box_that_sits_under_a_group() {
+    let live = Live::load(&fixtures::box_in_group()).expect("box in group");
+    live.frame(0.0);
+    let before = kept(&live, &[]);
+    let error = live
+        .apply(&[move_to(ObjectRef::Loaded(7), ObjectRef::Loaded(3), None)])
+        .expect_err("refused");
+    assert_eq!(
+        error.problem,
+        BatchProblem::MoveFromNonLayoutBox(ObjectRef::Loaded(7))
+    );
+    assert_eq!(kept(&live, &[]), before);
+}
+
+/// A move is refused while a state machine instance is bound, as a drop
+/// is; once none is bound, it applies.
+#[test]
+fn a_move_is_refused_while_a_state_machine_instance_is_bound() {
+    let live = Live::load(&fixtures::flex_row_with_a_state_machine()).expect("flex row");
+    let machine = live
+        .instance
+        .state_machine_at(0)
+        .expect("a state machine instance");
+    let move_a = [
+        Command::Set {
+            object: ObjectRef::Loaded(10),
+            property: key("SolidColor", "colorValue"),
+            value: CommandValue::Color(fixtures::GREEN),
+        },
+        move_to(
+            ObjectRef::Loaded(6),
+            ObjectRef::Loaded(3),
+            Some(ObjectRef::Loaded(16)),
+        ),
+    ];
+    assert_eq!(
+        live.apply(&move_a).expect_err("refused"),
+        BatchError {
+            command: 1,
+            problem: BatchProblem::MoveWhileStateMachineBound,
+        }
+    );
+    drop(machine);
+    live.apply(&move_a)
+        .expect("the move applies once no instance is bound");
+}
+
+/// A box holding a nested artboard is not moved.
+#[test]
+fn refuses_moving_a_box_that_holds_a_nested_artboard() {
+    let live = Live::load(&fixtures::page_with_hosted_box()).expect("page");
+    live.frame(0.0);
+    let before = kept(&live, &[]);
+    let error = live
+        .apply(&[move_to(
+            ObjectRef::Loaded(7),
+            ObjectRef::Loaded(4),
+            Some(ObjectRef::Loaded(11)),
+        )])
+        .expect_err("refused");
+    assert_eq!(
+        error.problem,
+        BatchProblem::MoveHoldsHost {
+            element: ObjectRef::Loaded(7),
+            host_kind: kind("NestedArtboard"),
+        }
+    );
+    assert_eq!(kept(&live, &[]), before);
+    // The plain box beside it moves.
+    live.apply(&[move_to(
+        ObjectRef::Loaded(11),
+        ObjectRef::Loaded(4),
+        Some(ObjectRef::Loaded(6)),
+    )])
+    .expect("the plain box moves");
 }

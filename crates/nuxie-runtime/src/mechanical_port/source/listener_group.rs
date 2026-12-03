@@ -775,6 +775,24 @@ impl ListenerGroupProvider {
             .unwrap_or_default()
     }
 
+    /// Our layer (UNIV-7709): the pointer methods a scripted provider's
+    /// script implements (`ScriptedObject::pointer_methods`), none for a
+    /// scroll. It makes a hit when there are any; a machine that follows a
+    /// batch keeps what it provides while these are unchanged.
+    pub fn listening(&self) -> u32 {
+        let Self::ScriptedDrawable(owner) = self else {
+            return 0;
+        };
+        owner
+            .with(|owner| {
+                owner
+                    .as_scripted_object()
+                    .map(|scripted| scripted.pointer_methods())
+            })
+            .flatten()
+            .expect("a scripted listener provider retains ScriptedObject")
+    }
+
     pub fn hit_components(
         &self,
     ) -> Vec<Box<dyn crate::mechanical_port::source::animation::state_machine_instance::HitComponent>>
@@ -782,15 +800,7 @@ impl ListenerGroupProvider {
         let Self::ScriptedDrawable(owner) = self else {
             return Vec::new();
         };
-        let listens = owner
-            .with(|owner| {
-                owner
-                    .as_scripted_object()
-                    .map(|scripted| scripted.listens_to_pointer_events())
-            })
-            .flatten()
-            .expect("a scripted listener provider retains ScriptedObject");
-        if listens {
+        if self.listening() != 0 {
             vec![Box::new(crate::mechanical_port::source::scripted::scripted_drawable::HitScriptedDrawable::new(owner.clone()))]
         } else {
             Vec::new()

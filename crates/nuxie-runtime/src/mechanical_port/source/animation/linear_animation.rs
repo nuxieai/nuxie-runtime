@@ -148,20 +148,61 @@ impl LinearAnimationCells {
     pub(crate) fn loop_kind(&self) -> Loop {
         Loop::from(self.loop_value())
     }
-    pub(crate) fn start_seconds(&self) -> f32 {
-        (if self.enable_work_area() {
-            self.work_start() as f32
-        } else {
-            0.0
-        }) / self.fps() as f32
+    /// The frames per second that frames become seconds by. Upstream divides
+    /// by `fps` unchecked (keyframe.cpp:10, linear_animation.cpp:175-182).
+    /// Our layer (UNIV-7604): a rate of 0 reads as 1, so every derived
+    /// second is finite and in frame order; such an animation holds its
+    /// pose (`holds_pose`), so its clock never runs at that rate.
+    #[inline]
+    pub(crate) fn rate(&self) -> f32 {
+        self.fps().max(1) as f32
     }
-    pub(crate) fn end_seconds(&self) -> f32 {
-        (if self.enable_work_area() {
+    /// Whether the animation's clock stands still. Upstream assumes a
+    /// positive rate and, for a loop or a ping-pong, a positive range
+    /// (linear_animation.cpp:203-206); at 0 it takes a time modulo 0
+    /// (linear_animation_instance.cpp:376, :395) or walks a ping-pong
+    /// forever (:412-450). Our layer (UNIV-7604): an animation at rate 0, or
+    /// a loop or ping-pong whose end is not after its start, holds the pose
+    /// at its start: its advance moves nothing and it does not keep going.
+    /// A one-shot over no frames needs no hold: it ends at its first advance.
+    pub(crate) fn holds_pose(&self) -> bool {
+        if self.fps() == 0 {
+            return true;
+        }
+        let looping = self.loop_value() == Loop::Loop.value() as u32
+            || self.loop_value() == Loop::PingPong.value() as u32;
+        looping && self.end_frame() <= self.start_frame()
+    }
+    #[inline]
+    fn start_frame(&self) -> u32 {
+        if self.enable_work_area() {
+            self.work_start()
+        } else {
+            0
+        }
+    }
+    #[inline]
+    fn end_frame(&self) -> u32 {
+        if self.enable_work_area() {
             self.work_end()
         } else {
             self.duration()
-        }) as f32
-            / self.fps() as f32
+        }
+    }
+    /// `time` floored to a frame when the animation quantizes.
+    #[inline]
+    pub(crate) fn quantized(&self, time: f32) -> f32 {
+        if !self.quantize() {
+            return time;
+        }
+        let rate = self.rate();
+        (time * rate).floor() / rate
+    }
+    pub(crate) fn start_seconds(&self) -> f32 {
+        self.start_frame() as f32 / self.rate()
+    }
+    pub(crate) fn end_seconds(&self) -> f32 {
+        self.end_frame() as f32 / self.rate()
     }
     pub(crate) fn start_time(&self) -> f32 {
         if self.speed() >= 0.0 {
@@ -188,6 +229,11 @@ impl LinearAnimationCells {
         (self.end_seconds() - self.start_seconds()).abs()
     }
     pub(crate) fn global_to_local_seconds(&self, seconds: f32) -> f32 {
+        // Our layer (UNIV-7604): a held animation maps every time to its
+        // start (`holds_pose`); a loop over no range would take a modulo 0.
+        if self.holds_pose() {
+            return self.start_time();
+        }
         match self.loop_kind() {
             Loop::OneShot => seconds + self.start_time(),
             Loop::Loop => positive_mod(seconds, self.duration_seconds()) + self.start_time(),
@@ -294,10 +340,7 @@ impl LinearAnimationOwner {
         context: Option<&dyn KeyFrameValueContext>,
     ) {
         let (objects, cells) = self.with(|animation| {
-            if animation.base.quantize() {
-                let fps = animation.base.fps() as f32;
-                time = (time * fps).floor() / fps;
-            }
+            time = animation.base.cells().quantized(time);
             (
                 animation.keyed_objects.snapshot(),
                 animation.keyed_object_cells.snapshot(),
@@ -377,10 +420,9 @@ impl LinearAnimation {
         if self.is_static_pose {
             return true;
         }
-        let fps = self.base.fps() as f32;
-        if self.base.quantize() {
-            seconds = (seconds * fps).floor() / fps;
-        }
+        let cells = self.base.cells();
+        let fps = cells.rate();
+        seconds = cells.quantized(seconds);
         seconds <= self.first_key_frame as f32 / fps
             || (self.last_key_frame != u16::MAX && seconds >= self.last_key_frame as f32 / fps)
     }
@@ -484,10 +526,7 @@ impl LinearAnimation {
         mix: f32,
         context: Option<&dyn KeyFrameValueContext>,
     ) {
-        if self.base.quantize() {
-            let fps = self.base.fps() as f32;
-            time = (time * fps).floor() / fps;
-        }
+        time = self.base.cells().quantized(time);
         for (object, cells) in self
             .keyed_objects
             .iter()

@@ -1787,3 +1787,183 @@ fn settle_passes_report_no_keyed_callback_again() {
     );
     assert_eq!(expected.iter().sum::<usize>(), 3, "each callback once");
 }
+
+// ---- Degenerate timing in a file ----
+
+/// flex_row with a cubic interpolator (21) and one animation with the
+/// timing `timing`, keying box "a" (6): opacity 0.3 at frame 10 (through the
+/// cubic) to 0.9 at 50, rotation 0.7 at 20 to 1.5 at 40; and its CSS
+/// record's (8) width 55 at frame 0 to 80 at 60. Each first key frame's
+/// value differs from what the box loads with.
+fn timed_by_hand(timing: &[(&'static str, V)]) -> Vec<u8> {
+    use V::*;
+    let mut b = fixtures::flex_row();
+    obj(
+        &mut b,
+        "CubicEaseInterpolator",
+        &[
+            ("x1", F(0.42)),
+            ("y1", F(0.0)),
+            ("x2", F(0.58)),
+            ("y2", F(1.0)),
+        ],
+    );
+    let mut animation = vec![("name", S("held"))];
+    animation.extend(timing.iter().cloned());
+    obj(&mut b, "LinearAnimation", &animation);
+    let double = |b: &mut Vec<u8>, frame: u64, value: f32, interpolator: Option<u64>| {
+        let mut props = vec![("frame", U(frame)), ("value", F(value))];
+        if let Some(interpolator) = interpolator {
+            props.extend([
+                ("interpolationType", U(2)),
+                ("interpolatorId", U(interpolator)),
+            ]);
+        } else {
+            props.push(("interpolationType", U(1)));
+        }
+        obj(b, "KeyFrameDouble", &props);
+    };
+    let keyed = |b: &mut Vec<u8>, key: u16| {
+        obj(b, "KeyedProperty", &[("propertyKey", U(key.into()))]);
+    };
+    obj(&mut b, "KeyedObject", &[("objectId", U(6))]);
+    keyed(&mut b, OPACITY);
+    double(&mut b, 10, 0.3, Some(21));
+    double(&mut b, 50, 0.9, None);
+    keyed(&mut b, key("LayoutComponent", "rotation"));
+    double(&mut b, 20, 0.7, None);
+    double(&mut b, 40, 1.5, None);
+    obj(&mut b, "KeyedObject", &[("objectId", U(8))]);
+    keyed(&mut b, key("LayoutCssStyle", "width"));
+    double(&mut b, 0, 55.0, None);
+    double(&mut b, 60, 80.0, None);
+    b
+}
+
+/// A file whose animation has a frame rate of 0, or loops or ping-pongs
+/// over no frames, is read and holds the pose at its start: every keyed
+/// value is finite, each advance returns (even by a million seconds), the
+/// instance does not keep going, and the pose never changes. Its start is
+/// frame 0 unless a work area moves it: there every keyed property shows
+/// its first key frame's value, as any animation does before its first key
+/// frame. A work area whose end is before its start holds at the start.
+#[test]
+fn a_file_with_no_time_holds_its_pose() {
+    use crate::ArtboardInstance;
+    use crate::page_player::{PagePlayer, Playback};
+    use V::*;
+    let rotation = u32::from(key("LayoutComponent", "rotation"));
+    let width = u32::from(key("LayoutCssStyle", "width"));
+    let first = [0.3, 0.7, 55.0];
+    // At frame 50: opacity's last key frame, rotation past its last, width
+    // a linear 50/60 of the way.
+    let at_fifty = [0.9, 1.5, 55.0 + 25.0 * 50.0 / 60.0];
+    let cases: [(&str, Vec<(&'static str, V)>, [f32; 3]); 5] = [
+        (
+            "fps 0, one shot",
+            vec![("fps", U(0)), ("duration", U(60))],
+            first,
+        ),
+        (
+            "fps 0, ping-pong",
+            vec![("fps", U(0)), ("duration", U(60)), ("loopValue", U(2))],
+            first,
+        ),
+        (
+            "ping-pong over duration 0",
+            vec![("fps", U(60)), ("duration", U(0)), ("loopValue", U(2))],
+            first,
+        ),
+        (
+            "loop over duration 0",
+            vec![("fps", U(60)), ("duration", U(0)), ("loopValue", U(1))],
+            first,
+        ),
+        (
+            "loop over a work area 50..20",
+            vec![
+                ("fps", U(60)),
+                ("duration", U(60)),
+                ("loopValue", U(1)),
+                ("enableWorkArea", B(true)),
+                ("workStart", U(50)),
+                ("workEnd", U(20)),
+            ],
+            at_fifty,
+        ),
+    ];
+    for (label, timing, held) in cases {
+        let live = Live::load(&timed_by_hand(&timing)).expect(label);
+        let boxed = live.loaded(6);
+        let css = live.loaded(8);
+        let mut board =
+            ArtboardInstance::from_native_handle(live._file.clone(), 0, live.instance.clone());
+        let mut playback =
+            Playback::LinearAnimation(Box::new(board.linear_animation_instance(0).expect(label)));
+        let player = PagePlayer::default();
+        for (step, elapsed) in [1.0 / 60.0, 0.5, 0.0, 7.0, 1.0e6, 1.0 / 60.0]
+            .into_iter()
+            .enumerate()
+        {
+            let output = player_step(&player, &mut board, &mut playback, elapsed);
+            let read = |object: &CoreHandle, key: u32| {
+                CoreRegistry::get_double_handle(object, key as i32).expect(label)
+            };
+            let pose = [
+                read(&boxed, u32::from(OPACITY)),
+                read(&boxed, rotation),
+                read(&css, width),
+            ];
+            assert!(
+                pose.iter().all(|value| value.is_finite()),
+                "{label}: {pose:?}"
+            );
+            for (value, held) in pose.iter().zip(held) {
+                assert!((value - held).abs() < 1e-4, "{label} step {step}: {pose:?}");
+            }
+            if step > 0 {
+                assert!(!output.keep_going, "{label} step {step} keeps going");
+            }
+        }
+    }
+}
+
+/// How many animations of the corpus a reader would hold: a frame rate of
+/// 0, or a loop or ping-pong over no frames. Reported, for the record that
+/// no file the oracles replay changes.
+#[test]
+fn degenerate_timing_in_the_corpus() {
+    use crate::mechanical_port::source::animation::linear_animation::LinearAnimation;
+    let (mut files, mut animations, mut held) = (0, 0, Vec::new());
+    for (family, name, bytes) in sources() {
+        let Some(live) = Live::load(bytes) else {
+            continue;
+        };
+        files += 1;
+        for artboard in live._file.with_file(File::artboards) {
+            let handles: Vec<CoreHandle> = artboard
+                .with_downcast::<Artboard, _>(|artboard| {
+                    (0..artboard.animation_count())
+                        .filter_map(|index| artboard.animation_handle_at(index))
+                        .collect()
+                })
+                .unwrap_or_default();
+            for handle in handles {
+                animations += 1;
+                let holds = handle
+                    .with_downcast::<LinearAnimation, _>(|animation| {
+                        animation.base.cells().holds_pose()
+                    })
+                    .unwrap_or(false);
+                if holds {
+                    held.push(format!("{family} {name}"));
+                }
+            }
+        }
+    }
+    eprintln!(
+        "[timing] files loaded {files}, linear animations {animations}, held {}: {held:?}",
+        held.len()
+    );
+    assert!(animations > 0, "the corpus has animations");
+}

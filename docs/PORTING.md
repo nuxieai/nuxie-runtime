@@ -2106,12 +2106,14 @@ not part of a rebuild.
 
 Our layer (UNIV-7604, `artboard_commands.rs`). `Artboard::apply_commands` (and
 `RuntimeArtboardInstanceHandle::apply_commands`) takes a batch of `Create`,
-`Set` and `Drop` commands for one live, set-up instance. The batch is checked
-whole; a refused batch changes nothing and names the first refused command by
-its position. A checked batch applies creates, then drops, then the `Set`s on
-objects that existed before the batch, then one `rebuild_derived_lists` if it
-created, dropped or set anything, then adds created focus and semantic records
-to the instance's trees. Loading a file calls none of this, and an instance no
+`Set`, `Drop` and `Move` commands for one live, set-up instance. The batch is
+checked whole; a refused batch changes nothing and names the first refused
+command by its position. A checked batch applies creates, then drops, then
+moves, then the `Set`s on objects that existed before the batch, then one
+`rebuild_derived_lists` if it created, dropped, moved or set anything, then
+marks what the moves need marked through the rebuilt graph and moves their
+focus and semantic nodes, then adds created focus and semantic records to the
+instance's trees. Loading a file calls none of this, and an instance no
 batch touched reads none of what it keeps.
 
 Commands name objects two ways: `ObjectRef::Loaded(index)`, an object the
@@ -2310,8 +2312,13 @@ The rebuild wires the dependency graph again. Load wires each object's
 dependents once, through its kind's `build_dependencies`, in table order. Each
 kind's `build_dependencies` can run again: the edges it adds are added anew,
 and the state it makes once is kept from a second run (a skin's bone
-transforms; a scroll constraint's registration on each content child's layout
-provider; a list follow-path constraint's registration on its list).
+transforms; a list follow-path constraint's registration on its list). A
+scroll constraint's registration on each content child's layout provider is
+the rebuild's: before anything wires again, every scroll constraint takes its
+registration off the providers it registered on, and its
+`build_dependencies` registers on its content children as they are, as the
+first build does. So a box moved out of a scroll's content stops scrolling
+with it.
 `rebuild_derived_lists` first clears every component's dependents, those of
 the helpers shapes and text styles own (path composers, variation helpers),
 and the interaction marks, then adds each IK constraint's chain edges (load
@@ -2326,9 +2333,13 @@ mask's source, or a box created under a scroll's content, is wired by the
 clip's, mask's or scroll's own `build_dependencies`; a scroll constraint lists
 its content children again and works out again whether one of them is a list;
 the boxes a scroll constraint or bar drags are marked again. Every rebuild
-also passes each collapsed box's collapse to its children by load's own
-propagation (only collapsed boxes pass it, since passing "not collapsed" would
-undo a collapse a solo or a display change set after load), and gives every
+also computes collapse from the tree: walking parents first, each container
+passes its children what its own collapse passes them, by that collapse's own
+code (a box its collapse or its display, a solo and a scripted transition by
+their active child, any other container its own collapse), and a child
+already at that value is left as it is. A sleeping row's root and a layout
+participant's host collapse are read where load applies them. So a box moved
+out from under a collapsed box shows again. The rebuild also gives every
 clip path dirt, and the path composer of each shape under a clip's source too:
 a clip created on shapes that existed flags them for a world path, which a
 composer builds only on path dirt. A transparent shape's paths, path composer
@@ -2413,19 +2424,20 @@ object's emptied slot is also set to `u32::MAX`, which names no object. The
 cost is one empty table entry per object ever dropped.
 
 The receipt. A batch that applies answers `BatchApplied`: the command ids it
-created, in batch order; every object it took out of the table, in table
-order (each dropped element with everything under it), each named as a
-command names it; and the instance's tree revision.
-The revision is kept on the instance (`tree_revision`) and moves by one with
-each batch that creates or drops anything; a batch of sets leaves it. Only
-`apply_commands` makes a receipt, from what the batch did: a refused batch,
-and a batch that fails midway, answer an error and move no revision. Indexes
-of the instance's objects kept outside the artboard prune by the receipt.
-The hosted-scene index of a page is one: a receipt that removed a host the
-index lists changes the scene's membership, so the index, the live-move plan
-and the scene's loans and storage drop the host and what it showed on their
-next read. A batch that removed no host leaves them. The receipt is Rust
-only; the C interface gets it in stage 1d.
+created, in batch order; every object it took out of the table, in table order
+(each dropped element with everything under it), each named as a command names
+it; the boxes it moved, in batch order, as each `Move` named them; and the
+instance's tree revision. The revision is kept on the instance
+(`tree_revision`) and moves by one with each batch that creates, drops or
+moves anything; a batch of sets leaves it. Only `apply_commands` makes a
+receipt, from what the batch did: a refused batch, and a batch that fails
+midway, answer an error and move no revision. Indexes of the instance's
+objects kept outside the artboard prune by the receipt. The hosted-scene index
+of a page is one: a receipt that removed a host the index lists changes the
+scene's membership, so the index, the live-move plan and the scene's loans and
+storage drop the host and what it showed on their next read. A batch that
+removed no host leaves them. The receipt is Rust only; the C interface gets it
+in stage 1d.
 
 A state machine instance keeps the objects it was built from: its hit
 components, the targets its listeners act on and hold during a gesture, and
@@ -2462,6 +2474,101 @@ build put the loaded records: the boundary of a hosted artboard, or the node
 the build was given (`semantic_tree_parent`, kept on the instance by every
 build). Reading order for an edited instance comes from the order list.
 
+Moving a box. A `Move` places a layout box other than the artboard, with
+everything under it, under a live layout box, right after its child `after`,
+or first when `after` is none. The same objects move: their ids, table slots,
+values and state (a scroll offset, focus, a running transition) stay. Moves go
+after the drops and before the `Set`s, in batch order. The check refuses:
+
+- the artboard (`MoveRoot`), and anything that is not a layout box
+  (`MoveNotLayoutBox`);
+- a box created in the same batch (`MoveNewObject`): its `Create` places it;
+- a box moved by an earlier command of the batch (`MoveTwice`). The final
+  place can always be named in one move, so nothing is lost;
+- a parent that is the box itself or under it (`MoveUnderItself`), a parent
+  that is not a layout box (`ParentNotLayoutBox`), an `after` that is not a
+  child of the parent (`AfterNotChild`), and a box, parent or `after` being
+  dropped (`BeingDropped`). The parent may be a box created earlier in the
+  batch, and the check reads the tree as the earlier commands leave it;
+- a box that sits under a group or a solo (`MoveFromNonLayoutBox`): its
+  layout belongs to a box further up, which a move would leave out of step,
+  and a solo would keep it as a member;
+- a box holding a nested artboard, a component list or a keyed row host
+  (`MoveHoldsHost`): their focus scope, semantic boundary, rows and page
+  index key on their ancestors (UNIV-7744). Such hosts cannot be created by
+  command either;
+- every move while a state machine instance is bound to the instance
+  (`MoveWhileStateMachineBound`): each hit drawable it built keeps facts
+  about its ancestors from when it was bound. Stage 2 lifts this with the
+  drop refusal (UNIV-7709).
+
+A move to where the box already is (the same parent, after the sibling it
+already follows) is accepted and does nothing: it is not in the receipt,
+does not move the revision and, alone, does not rebuild.
+
+A move runs the parent-changed step (`parent_changed`), made of the pieces
+attach runs, split out so both call them (`resolve_parent`, `cache_parent`,
+`find_scroll_constraint`, the viewport restyle, and the placement among
+siblings and the layout resync a `Create` uses). In order: a scroll constraint
+on the box restyles the viewport it leaves and forgets the scroll mode it
+decided from it; the box leaves its old parent's children and takes its place
+among the new parent's; `parentId` and the cached parent name the new parent;
+the transform parent is read again; the old parent's layout children are
+synced, then the new one's; the box restyles, so it takes its layout context
+and inherited animation from the new parent on the next update; a scroll
+constraint on it restyles its new viewport; and a text input under it finds
+the scroll constraint above it again. Then the box's objects leave the order
+list and are seated again as one block, as a created element is, in tree
+order. Everything else is the rebuild's, by the same code load runs:
+dependency edges, draw order and the draw list, collapse (which a box takes
+from its new ancestors), scroll content registration and the scroll mode,
+which a scroll constraint decides from its viewport. After the rebuild the
+moved box's transform, world transform and opacity are marked dirty through
+the rebuilt graph, and every box in it marks its layout node.
+
+A box moved among its siblings glides: with a layout transition on its
+style, the box goes from its old frame to its new one as it would after a
+`Set` that moved it, frame for frame, with no code of its own. A box moved
+to another parent takes its new frame at once, since a transition from a
+frame measured in another parent would cross the screen from the wrong
+place (`snap_bounds_once`). Focus and semantic nodes move with the box,
+under the scope and semantic node above its new place: the same nodes and
+semantic ids, and a focused node keeps focus. A focus node goes among the
+scope's nodes in tree order, as a created one does.
+
+A batch that moves anything moves the tree revision by one (the receipt,
+below), so an instance with a moved box is not copied.
+
+A loaded file that no batch touches runs none of this: load's attach calls
+the same pieces as before, and only a batch runs the rebuild, whose collapse
+and scroll registration, computed from the tree, equal a loaded file's first
+build (`rebuild_changes_nothing_on_loaded_content`).
+
+The proof is the move oracle, `a_moved_element_equals_a_build_in_its_new_place`.
+For each element of every source the three oracles above qualify (up to 12
+per source), it moves the element under the first and the last other box
+(after its last child), after a sibling, and under the first box and back,
+then compares the instance with one built by command with the element in
+its new place: the tree with every parent, the order list (restricted to
+what reads it: drawables, draw rules, draw targets, semantic records and
+hosts), the draw list, the dependency order and dependents, collapse, every
+box's frame, scroll offsets, world transforms and opacity, the recorded
+frame, and the focus and semantic trees, at time zero and after advancing.
+Frames, world transforms and opacity of a collapsed box are not compared: a
+hidden box is not laid out and keeps whatever it last had. A moved scroll
+keeps its offset, which the build is given before comparing. It also
+probes a refused move per element under a group or a solo, checks once per
+source that a refused batch with a move leaves the instance as it was, and
+applies a batch that creates a box, drops another and moves a third. A batch
+that fails midway is checked by
+`a_refused_or_failed_batch_with_moves_changes_nothing`, and
+`a_moved_element_in_a_scroll_equals_a_build_in_its_new_place` does the same
+on a scrolled scene. Of 5774 moves compared over 477 sources, all are equal;
+8 are equal with the order list in tree order where the build's is not (a
+whole build by command seats a box's later siblings ahead of what the box
+holds, since those are not yet linked to it when seated), and 4 carry a
+scroll offset.
+
 Copies. A copy of an instance (`instance`, `instance_with_factory`) is made
 from its table, in table order, and an instance whose tree a batch changed
 has a table whose order is not its tree's: what a batch created sits at the
@@ -2492,11 +2599,12 @@ sets go before the rebuild and some decide what the derived lists hold;
 most sets (a color, a width) decide nothing there, and a batch of them still
 rebuilds. The tree revision does not move for a batch of sets.
 
-What is not done by command: copying an edited instance, moving an object,
-assets named by name, scroll physics, nested
-artboards and component lists, animations, state machines and listeners,
-drops while a state machine instance is bound, and the pressable and hit
-lists of state machines. Left for later: the receipt reaches the C interface
+What is not done by command: copying an edited instance, moving anything
+but a layout box, moving a box under a group or a solo or one that holds a
+host, assets named by name, scroll physics, nested artboards and component
+lists, animations, state machines and listeners, drops and moves while a
+state machine instance is bound, and the pressable and hit lists of state
+machines. Left for later: the receipt reaches the C interface
 in stage 1d; in stage 2 a bound state machine instance rebuilds its hit lists
 and listener groups by its own setup when the tree revision moved, and checks
 the targets it holds again; in stage 3 animation instances prune by the

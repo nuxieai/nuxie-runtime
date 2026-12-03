@@ -2210,10 +2210,12 @@ impl Artboard {
     /// Our layer (UNIV-7604): clear the dependency graph and wire it again
     /// as load does, in `ordered`: every component's dependents and those of
     /// the helpers it owns go, the interaction marks scroll constraints and
-    /// bars set go, then each IK constraint adds its chain edges (load adds
-    /// them in `on_added_clean`, before any `build_dependencies`), then every
-    /// object runs `build_dependencies`. The draw rules' edges follow in the
-    /// derive.
+    /// bars set go, each scroll constraint takes its registration off the
+    /// content children it registered on, then each IK constraint adds its
+    /// chain edges (load adds them in `on_added_clean`, before any
+    /// `build_dependencies`), then every object runs `build_dependencies`,
+    /// where each scroll constraint registers on its content children as
+    /// they are now. The draw rules' edges follow in the derive.
     fn wire_dependencies_again(ordered: &[CoreHandle]) {
         for object in ordered {
             object.with_mut(|object| {
@@ -2235,6 +2237,9 @@ impl Artboard {
                     helper.with_mut(|helper| helper.component.clear_dependents());
                 }
             });
+            object.with_downcast_mut::<crate::mechanical_port::source::constraints::scrolling::scroll_constraint::ScrollConstraint, _>(
+                |constraint| constraint.forget_layout_children(),
+            );
         }
         for object in ordered {
             object.with_downcast::<crate::mechanical_port::source::constraints::ik_constraint::IKConstraint, _>(

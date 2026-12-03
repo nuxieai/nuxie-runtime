@@ -59,11 +59,25 @@ other test and leaves the ignored ones out, as it always has. `--lib` and a
 whole-package `test` run both targets, and a name filter
 (`--lib -- some_test_name`) reaches a test in either. A run that asks for
 ignored tests itself (`-- --ignored`, `-- --include-ignored`) runs only
-`nuxie-runtime__unit_test`, which then has them all. Mark a new corpus sweep
-the same way. A test that is ignored for another reason, such as an upstream
-hidden sweep run only on request, writes
-`#[cfg_attr(not(nuxie_oracle_tests), ignore = "...")]`, so it runs in neither
-target; `tools/bazel/emit.py` describes the mechanism.
+`nuxie-runtime__unit_test`, which then has them all.
+
+In `crates/nuxie-runtime/src`, an ignored test takes one of two forms:
+
+- An oracle sweep: `#[ignore = "oracle: <what it sweeps>"]`. It runs in
+  `nuxie-runtime__oracle_test`.
+- Any other ignored test, whether disabled until a fix lands or run only on
+  request (such as an upstream hidden sweep):
+  `#[cfg_attr(not(nuxie_oracle_tests), ignore = "<why>")]`. It runs in
+  neither target.
+
+A plain `#[ignore]`, or one with another reason, would run in the oracle
+target, so the unit test
+`ignore_marks_test::every_ignored_unit_test_is_an_oracle_sweep_or_ignored_in_both_targets`
+fails on it and names the form to use. It reads the files compiled into the
+unit tests: `src`, and the files outside it that a `#[path]` there names.
+Integration tests (`crates/nuxie-runtime/tests/*.rs`) are separate targets
+that never run ignored tests, so a plain `#[ignore]` there is fine.
+`tools/bazel/emit.py` describes the mechanism.
 
 Rust builds and tests carry no debug info by default, so test binaries do not
 each write a large `.dSYM` on macOS. Panic messages keep their file and line.

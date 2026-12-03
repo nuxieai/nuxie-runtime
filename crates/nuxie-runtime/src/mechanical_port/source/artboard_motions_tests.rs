@@ -1001,6 +1001,7 @@ fn a_dropped_target_leaves_the_others_as_if_never_named() {
         one.frame(1.0 / 60.0);
     }
     let drop = [Command::Drop {
+        exit: None,
         element: ObjectRef::Id(100),
     }];
     both.apply(&drop).expect("the target drops");
@@ -1696,6 +1697,7 @@ fn an_id_key_frame_naming_a_dropped_object_applies_nothing() {
     live.apply(&[
         Command::Drop {
             element: ObjectRef::Id(200),
+            exit: None,
         },
         Command::Set {
             object: ObjectRef::Id(110),

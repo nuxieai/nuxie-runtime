@@ -226,6 +226,13 @@ fn component_allows_focus_traversal(
             if base.is_collapsed() {
                 return false;
             }
+            // Our layer (UNIV-7710): a leaving element takes no focus.
+            if component
+                .as_layout_component()
+                .is_some_and(|layout| layout.is_leaving())
+            {
+                return false;
+            }
             if component
                 .as_drawable()
                 .is_some_and(|drawable| drawable.is_hidden())

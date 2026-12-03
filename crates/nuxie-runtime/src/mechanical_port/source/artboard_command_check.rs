@@ -12,10 +12,10 @@
 //! private: the check has no way to read the live tree's ancestry but
 //! through the tree the batch leaves.
 use super::artboard_commands::{
-    ExistingSet, IdRead, NewObject, Plan, PlannedMove, READ_AT_LOAD, Target, artboard_motions,
-    asset_named, asset_taken_at_attach, id_read_again, is_file_property, is_layout_kind, listed,
-    names_an_asset, no_change_callback, refused_kind, registers_on_named, resolved_only_at_attach,
-    table_id_keys, value_accepted, value_fits, write_field,
+    CommandTree, ExistingSet, IdRead, NewObject, Plan, PlannedMove, READ_AT_LOAD, Target,
+    artboard_motions, asset_named, asset_taken_at_attach, id_read_again, is_file_property,
+    is_layout_kind, listed, names_an_asset, no_change_callback, refused_kind, registers_on_named,
+    resolved_only_at_attach, table_id_keys, value_accepted, value_fits, write_field,
 };
 use super::*;
 use crate::mechanical_port::source::generated::{
@@ -76,9 +76,25 @@ impl Artboard {
                 *first = Some(error);
             }
         };
+        // Our layer (UNIV-7710): what is leaving before the batch, every
+        // object at or under a box an exit plays on, read through the
+        // tree. A leaving box stays in it where it is, as it stays in the
+        // live tree until it is dropped; nothing the batch does can place
+        // anything under it or move it, as nothing names it.
+        let leaving_boxes = root
+            .with_downcast::<Artboard, _>(|artboard| {
+                artboard
+                    .command_tree
+                    .as_deref()
+                    .map(CommandTree::leaving_boxes)
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default();
+        let left = tree.objects_within(&objects, &leaving_boxes);
         let mut drops: Vec<(usize, ObjectRef, CoreHandle)> = Vec::new();
+        let mut exits: HashMap<usize, artboard_motions::Leaves> = HashMap::new();
         for (position, command) in commands.iter().enumerate() {
-            let Command::Drop { element } = command else {
+            let Command::Drop { element, exit } = command else {
                 continue;
             };
             let refuse = |problem| BatchError {
@@ -112,7 +128,35 @@ impl Artboard {
                 );
             } else if drops.iter().any(|(_, _, other)| other == &handle) {
                 note(refuse(BatchProblem::DropTwice(*element)), &mut first_error);
+            } else if exit.is_some() && left.contains(&handle) {
+                note(
+                    refuse(BatchProblem::ExitWhileLeaving(*element)),
+                    &mut first_error,
+                );
+            } else if tree.parent(&Place::Old(handle.clone())).is_some_and(
+                |parent| matches!(parent, Place::Old(parent) if left.contains(&parent)),
+            ) {
+                // Only the outermost leaving box is named, to drop it now.
+                note(refuse(BatchProblem::Leaving(*element)), &mut first_error);
             } else {
+                if let Some((_, targets)) = exit {
+                    match Self::exit_targets(&tree, targets, &handle, &live) {
+                        Ok(targets) => {
+                            exits.insert(
+                                position,
+                                artboard_motions::Leaves {
+                                    element: handle.clone(),
+                                    name: *element,
+                                    targets,
+                                },
+                            );
+                        }
+                        Err(problem) => {
+                            note(refuse(problem), &mut first_error);
+                            continue;
+                        }
+                    }
+                }
                 drops.push((position, *element, handle));
             }
         }
@@ -129,9 +173,8 @@ impl Artboard {
                 &mut first_error,
             );
         }
-        let mut kept_drops = Vec::new();
         let mut kept_positions = Vec::new();
-        for (position, element, handle) in &drops {
+        for (position, _, handle) in &drops {
             let outer = drops.iter().find(|(_, _, other)| {
                 other != handle
                     && tree
@@ -146,19 +189,44 @@ impl Artboard {
                     },
                     &mut first_error,
                 ),
-                None => {
-                    kept_drops.push(handle.clone());
-                    kept_positions.push((*position, handle.clone()));
-                }
+                None => kept_positions.push((*position, handle.clone())),
+            }
+        }
+        // A box that starts leaving is dropped when its exit ends, so it is
+        // checked as a drop now; until then it stays in the tree, and only
+        // `leaving` keeps it from being named.
+        let (mut kept_drops, mut exit_drops) = (Vec::new(), Vec::new());
+        for (position, handle) in &kept_positions {
+            if exits.contains_key(position) {
+                exit_drops.push(handle.clone());
+            } else {
+                kept_drops.push(handle.clone());
             }
         }
         let dropped = tree.objects_within(&objects, &kept_drops);
+        let leaving_now = tree.objects_within(&objects, &exit_drops);
+        let gone: HashSet<CoreHandle> = dropped.union(&leaving_now).cloned().collect();
         if let Some(error) =
-            Self::check_cut_references(&tree, &objects, loaded_len, &ids, &dropped, &kept_positions)
+            Self::check_cut_references(&tree, &objects, loaded_len, &ids, &gone, &kept_positions)
         {
             note(error, &mut first_error);
         }
         tree.drop_objects(dropped.clone());
+        // Everything leaving once the batch's exits start: what was leaving
+        // and what starts to.
+        let leaving: HashSet<CoreHandle> = left.union(&leaving_now).cloned().collect();
+        // What a command names: live, not dropped by this batch, and not
+        // leaving. The one owner of those rules for every name but a drop's.
+        let named = |reference: ObjectRef| -> Result<(CoreHandle, usize), BatchProblem> {
+            let (handle, slot) = live(reference).ok_or(BatchProblem::NoSuchObject(reference))?;
+            if dropped.contains(&handle) {
+                return Err(BatchProblem::BeingDropped(reference));
+            }
+            if leaving.contains(&handle) {
+                return Err(BatchProblem::Leaving(reference));
+            }
+            Ok((handle, slot))
+        };
 
         // Then every command in order.
         let mut creates: Vec<NewObject> = Vec::new();
@@ -181,12 +249,7 @@ impl Artboard {
                     {
                         return Ok(Target::New(index));
                     }
-                    let Some((handle, slot)) = live(reference) else {
-                        return Err(refuse(BatchProblem::NoSuchObject(reference)));
-                    };
-                    if dropped.contains(&handle) {
-                        return Err(refuse(BatchProblem::BeingDropped(reference)));
-                    }
+                    let (handle, slot) = named(reference).map_err(refuse)?;
                     Ok(Target::Existing(handle, slot))
                 };
                 let slot_of = |target: &Target, creates: &[NewObject]| match target {
@@ -587,26 +650,25 @@ impl Artboard {
                     Err(BatchProblem::NoSuchObject(reference))
                 };
             }
-            let Some((handle, slot)) = live(reference) else {
-                return Err(BatchProblem::NoSuchObject(reference));
-            };
-            if dropped.contains(&handle) {
-                return Err(BatchProblem::BeingDropped(reference));
-            }
+            let (handle, slot) = named(reference)?;
             Ok(Target::Existing(handle, slot))
         };
-        if let Err(error) =
-            motions.check_steps(root, &commands[..reached], &taken, &target_at, &creates)
-        {
+        if let Err(error) = motions.check_steps(
+            root,
+            &commands[..reached],
+            &taken,
+            &target_at,
+            &creates,
+            &exits,
+        ) {
             note(error, &mut first_error);
         }
         let moves = match Self::check_moves(
             root,
             &commands[..reached],
-            &live,
+            &named,
             &ids,
             &created_ids,
-            &dropped,
             &creates,
             &new_by_id,
             &mut tree,
@@ -644,10 +706,9 @@ impl Artboard {
     fn check_moves(
         root: &CoreHandle,
         commands: &[Command],
-        live: &dyn Fn(ObjectRef) -> Option<(CoreHandle, usize)>,
+        named: &dyn Fn(ObjectRef) -> Result<(CoreHandle, usize), BatchProblem>,
         ids: &HashMap<CommandId, (CoreHandle, usize)>,
         created_ids: &HashSet<CommandId>,
-        dropped: &HashSet<CoreHandle>,
         creates: &[NewObject],
         new_by_id: &HashMap<CommandId, usize>,
         tree: &mut TreeAfter,
@@ -671,7 +732,7 @@ impl Artboard {
         // Each move's command, box and new parent, for the layout check.
         let mut new_parents: Vec<(usize, ObjectRef, Place)> = Vec::new();
         let checked = (|| -> Result<(), BatchError> {
-            let mut named: HashSet<CoreHandle> = HashSet::new();
+            let mut moved: HashSet<CoreHandle> = HashSet::new();
             for (position, command) in commands.iter().enumerate() {
                 let Command::Move { id, parent, after } = command else {
                     continue;
@@ -690,12 +751,7 @@ impl Artboard {
                             Err(refuse(BatchProblem::NoSuchObject(reference)))
                         };
                     }
-                    let Some((handle, slot)) = live(reference) else {
-                        return Err(refuse(BatchProblem::NoSuchObject(reference)));
-                    };
-                    if dropped.contains(&handle) {
-                        return Err(refuse(BatchProblem::BeingDropped(reference)));
-                    }
+                    let (handle, slot) = named(reference).map_err(refuse)?;
                     Ok(Target::Existing(handle, slot))
                 };
                 let created_here = matches!(id, ObjectRef::Id(n)
@@ -728,7 +784,7 @@ impl Artboard {
                 {
                     return Err(refuse(BatchProblem::MoveFromNonLayoutBox(*id)));
                 }
-                if !named.insert(element.clone()) {
+                if !moved.insert(element.clone()) {
                     return Err(refuse(BatchProblem::MoveTwice(*id)));
                 }
                 if let Some(host_kind) = tree.host_within(&element_place) {
@@ -792,6 +848,35 @@ impl Artboard {
         }
         checked?;
         Ok(moves)
+    }
+
+    /// Our layer (UNIV-7710): an exit's targets, each a live object that is
+    /// `element` or under it (`ExitTargetOutside`), as the tree stands
+    /// before the batch. An object this batch creates is not one: nothing
+    /// is created under a box that starts leaving.
+    fn exit_targets(
+        tree: &TreeAfter,
+        targets: &[Option<ObjectRef>],
+        element: &CoreHandle,
+        live: &dyn Fn(ObjectRef) -> Option<(CoreHandle, usize)>,
+    ) -> Result<Vec<Option<Target>>, BatchProblem> {
+        let element = Place::Old(element.clone());
+        targets
+            .iter()
+            .enumerate()
+            .map(|(slot, target)| {
+                target
+                    .map(|target| {
+                        let (handle, at) =
+                            live(target).ok_or(BatchProblem::NoSuchObject(target))?;
+                        if !tree.is_within(&Place::Old(handle.clone()), &element) {
+                            return Err(BatchProblem::ExitTargetOutside { slot: slot as u32 });
+                        }
+                        Ok(Target::Existing(handle, at))
+                    })
+                    .transpose()
+            })
+            .collect()
     }
 
     /// A drop must not cut a reference an object resolved when attached

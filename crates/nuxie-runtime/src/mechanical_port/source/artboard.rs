@@ -5026,7 +5026,10 @@ impl Artboard {
         for component in advancing.iter() {
             did_update |= component.advance(elapsed_seconds, flags);
         }
-        did_update | Self::advance_data_binds_handle(root, elapsed_seconds)
+        did_update |= Self::advance_data_binds_handle(root, elapsed_seconds);
+        // Our layer (UNIV-7710): an exit that ended drops its element here,
+        // right after the advance, as one batch of the engine's own.
+        Self::drop_ended_exits(root) | did_update
     }
 
     /// Kept as upstream's public no-op: nothing is consumed at frame end.
@@ -5063,9 +5066,17 @@ impl Artboard {
         {
             last = Some(previous);
         }
+        // Our layer (UNIV-7710): a leaving element takes no presses.
+        let leaving = self
+            .command_tree
+            .as_ref()
+            .is_some_and(|tree| tree.has_exits());
         let mut drawable = last;
         while let Some(current) = drawable {
-            if !current.is_hidden() {
+            let left = leaving
+                && matches!(&current, RuntimeDrawableOccurrence::Authored(handle)
+                    if LayoutComponent::is_within_leaving(handle));
+            if !current.is_hidden() && !left {
                 if let Some(core) = current.hit_test(info, &matrix) {
                     return Some(core);
                 }

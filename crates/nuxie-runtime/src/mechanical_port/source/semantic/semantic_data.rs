@@ -5,6 +5,7 @@ use crate::mechanical_port::source::{
     core::{CoreHandle, CoreObject},
     focus_data::FocusData,
     generated::{focus_data_base::FocusDataBase, semantic::semantic_data_base::SemanticDataBase},
+    layout_component::LayoutComponent,
     semantic::{
         semantic_dirt::SemanticDirt,
         semantic_inference_registry::{resolve_inferred_semantics, supports_inferred_semantics},
@@ -432,13 +433,15 @@ impl SemanticData {
         let Some(parent) = self.component().parent_handle() else {
             return false;
         };
-        parent
+        let hidden = parent
             .with(|parent| {
                 // Upstream does not exclude opacity-zero or clipped content:
                 // authored semantic Hidden is the explicit accessibility gate.
                 parent.component_is_collapsed() || self.owner_hidden
             })
-            .unwrap_or(false)
+            .unwrap_or(false);
+        // Our layer (UNIV-7710): a leaving element is out of the tree.
+        hidden || LayoutComponent::is_within_leaving(&parent)
     }
 
     fn sync_semantic_tree_visibility(&mut self) {

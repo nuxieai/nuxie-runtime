@@ -70,7 +70,7 @@ impl Live {
 
 /// What a rebuild derives, by table id, so two snapshots compare by value.
 #[derive(Debug, PartialEq)]
-struct Lists {
+pub(super) struct Lists {
     draw_list: Vec<String>,
     dependency_order: Vec<String>,
     // Per drawable: its table id and how many clipping shapes, layer masks
@@ -95,10 +95,12 @@ struct Lists {
     // on; per layout box: its table id and the constraints registered on it.
     scroll_registrations: Vec<(u32, Vec<u32>)>,
     box_registrations: Vec<(u32, Vec<u32>)>,
+    // The leaving boxes (UNIV-7710): a rebuild neither makes nor ends one.
+    leaving: Vec<u32>,
 }
 
 impl Lists {
-    fn of(root: &CoreHandle) -> Self {
+    pub(super) fn of(root: &CoreHandle) -> Self {
         root.with_downcast::<Artboard, _>(|artboard| {
             let ids: HashMap<CoreHandle, u32> = artboard
                 .objects
@@ -146,6 +148,7 @@ impl Lists {
             let mut collapsed = Vec::new();
             let mut scroll_registrations = Vec::new();
             let mut box_registrations = Vec::new();
+            let mut leaving = Vec::new();
             if let Some(component) = CoreCapabilities::as_component(artboard) {
                 if component.is_collapsed() {
                     collapsed.push(0);
@@ -186,6 +189,9 @@ impl Lists {
                         if !constraints.is_empty() {
                             box_registrations
                                 .push((index as u32, constraints.iter().map(id).collect()));
+                        }
+                        if layout.is_leaving() {
+                            leaving.push(index as u32);
                         }
                     }
                     if let Some(layout) = object.as_layout_component()
@@ -259,6 +265,7 @@ impl Lists {
                 collapsed,
                 scroll_registrations,
                 box_registrations,
+                leaving,
             }
         })
         .expect("live artboard")

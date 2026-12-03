@@ -430,6 +430,73 @@ fn a_leaving_box_is_not_hit_focused_or_read() {
     assert!(present.instance.command_object(400).is_some());
 }
 
+// ---- In a scroll ----
+
+/// A leaving item of a scroll's content is no scroll item, from the batch
+/// that starts its exit: the item count, extent and index equal those of
+/// the content without it, frame for frame, scrolled or not. It still
+/// scrolls with its siblings, where it stood.
+#[test]
+fn a_leaving_item_is_no_scroll_item() {
+    use crate::mechanical_port::source::constraints::scrolling::scroll_constraint::ScrollConstraint;
+    let offset = key("ScrollConstraint", "scrollOffsetY");
+    let leaving = Live::load(&fixtures::scroller()).expect("scroller");
+    let absent = Live::load(&fixtures::scroller()).expect("scroller");
+    for live in [&leaving, &absent] {
+        live.frame(0.0);
+        live.apply(&fade(1000, 0, &[0])).expect("the definition");
+    }
+    // The green item (15) leaves; the other run never has it.
+    leaving
+        .apply(&[exit(
+            ObjectRef::Loaded(15),
+            1000,
+            &[Some(ObjectRef::Loaded(15))],
+        )])
+        .expect("the item leaves");
+    absent
+        .apply(&[plain_drop(ObjectRef::Loaded(15))])
+        .expect("the item drops");
+    let read = |live: &Live| {
+        let items = live
+            .loaded(9)
+            .with_downcast::<ScrollConstraint, _>(|scroll| {
+                format!(
+                    "items {} max {} min {} offset {} index {}",
+                    scroll.scroll_item_count(),
+                    scroll.max_offset_y(),
+                    scroll.min_offset_y(),
+                    scroll.clamped_offset_y(),
+                    scroll.scroll_index()
+                )
+            })
+            .expect("the scroll");
+        let others: Vec<String> = [10, 20, 25]
+            .map(|index| format!("{:?}", world(&live.loaded(index))))
+            .into();
+        (items, others)
+    };
+    assert_eq!(read(&leaving), read(&absent), "in the same batch");
+    // The leaving item keeps its distance from the red item above it.
+    let gap = |live: &Live| world(&live.loaded(15)).ty() - world(&live.loaded(10)).ty();
+    let kept = gap(&leaving);
+    let red = world(&leaving.loaded(10)).ty();
+    for (elapsed, y) in [(0.0, -10.0), (0.25, -15.0), (0.25, -20.0)] {
+        for live in [&leaving, &absent] {
+            assert!(CoreRegistry::set_double_handle(
+                &live.loaded(9),
+                offset.into(),
+                y
+            ));
+        }
+        leaving.frame(elapsed);
+        absent.frame(elapsed);
+        assert_eq!(read(&leaving), read(&absent), "scrolled to {y}");
+        assert_eq!(gap(&leaving), kept, "it scrolls with its siblings");
+    }
+    assert_ne!(world(&leaving.loaded(10)).ty(), red, "the content scrolled");
+}
+
 // ---- The end ----
 
 /// The exit's end drops the box on the frame it ends, with one rebuild and

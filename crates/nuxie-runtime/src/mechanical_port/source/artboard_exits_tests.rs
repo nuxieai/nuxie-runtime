@@ -738,45 +738,48 @@ fn a_leaving_box_moves_with_its_parent() {
     assert!(live.instance.command_object(200).is_some());
 }
 
-/// A drop with no exit of a leaving box drops it now, as a drop of a box
-/// that was not leaving would; a drop of the box a leaving box is in takes
-/// both, and the exit goes with them.
+/// A leaving box is torn down through a live box it is in: a plain drop
+/// of its parent takes it in that batch, with that batch's one rebuild,
+/// cuts its exit short and forgets it. The instance then equals one whose
+/// child never left, its parent dropped at the same time; the exit's end
+/// never comes. A plain drop of the leaving box itself is refused.
 #[test]
-fn a_drop_mid_exit_drops_at_once() {
-    let leaving = two_boxes();
-    let outright = two_boxes();
-    for live in [&leaving, &outright] {
-        live.apply(&fade(1000, 0, &[0])).expect("the definition");
-    }
+fn a_drop_of_a_leaving_boxs_parent_takes_it_at_once() {
+    let leaving = nested();
+    let outright = nested();
     leaving
-        .apply(&[fade_out(100, 1000)])
-        .expect("the box leaves");
+        .apply(&[fade_out(300, 1000)])
+        .expect("the child leaves");
     leaving.frame(0.25);
     outright.frame(0.25);
-    for live in [&leaving, &outright] {
-        live.apply(&[plain_drop(ObjectRef::Id(100))])
-            .expect("dropped now");
+    let error = leaving
+        .apply(&[plain_drop(ObjectRef::Id(300))])
+        .expect_err("the leaving box is not named");
+    assert_eq!(error.problem, BatchProblem::Leaving(ObjectRef::Id(300)));
+    let start = Artboard::rebuilds();
+    let applied = leaving
+        .apply(&[plain_drop(ObjectRef::Id(100))])
+        .expect("its parent drops");
+    assert!(applied.rebuilt);
+    assert_eq!(
+        Artboard::rebuilds(),
+        start + 1,
+        "one rebuild, in that batch"
+    );
+    outright
+        .apply(&[plain_drop(ObjectRef::Id(100))])
+        .expect("the parent drops");
+    for id in 300..=304 {
+        assert!(leaving.instance.command_object(id).is_none(), "{id}");
     }
-    assert!(!any_leaving(&leaving));
+    assert!(!any_leaving(&leaving), "the exit is forgotten");
     let start = Artboard::rebuilds();
     for elapsed in [0.0, 0.5, 0.5, 0.1] {
         let a = Snapshot::of(&leaving.root, leaving.frame(elapsed));
         let b = Snapshot::of(&outright.root, outright.frame(elapsed));
         assert_eq!(a.difference(&b), None);
     }
-    assert_eq!(Artboard::rebuilds(), start, "the exit's end does not come");
-
-    let live = nested();
-    live.apply(&[fade_out(300, 1000)])
-        .expect("the child leaves");
-    live.frame(0.25);
-    live.apply(&[plain_drop(ObjectRef::Id(100))])
-        .expect("its parent drops");
-    assert!(live.instance.command_object(300).is_none());
-    assert!(!any_leaving(&live));
-    let start = Artboard::rebuilds();
-    live.frame(1.0);
-    assert_eq!(Artboard::rebuilds(), start);
+    assert_eq!(Artboard::rebuilds(), start, "the exit's end never comes");
 }
 
 /// An exit's end whose drop a state machine bound since refuses leaves
@@ -899,6 +902,11 @@ fn each_exit_refusal_restores_exactly() {
             leave(),
             vec![fade_out(300, 1000)],
             BatchProblem::ExitWhileLeaving(ObjectRef::Id(300)),
+        ),
+        (
+            leave(),
+            vec![plain_drop(ObjectRef::Id(100))],
+            BatchProblem::Leaving(ObjectRef::Id(100)),
         ),
         (
             leave(),

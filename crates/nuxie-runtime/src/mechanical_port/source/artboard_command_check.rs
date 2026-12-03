@@ -12,7 +12,7 @@
 //! private: the check has no way to read the live tree's ancestry but
 //! through the tree the batch leaves.
 use super::artboard_commands::{
-    CommandTree, ExistingSet, IdRead, NewObject, Plan, PlannedMove, READ_AT_LOAD, Target,
+    CommandTree, ExistingSet, IdRead, NewObject, Origin, Plan, PlannedMove, READ_AT_LOAD, Target,
     artboard_motions, id_read_again, is_file_property, is_layout_kind, listed, names_an_asset,
     no_change_callback, refused_kind, registers_on_named, resolved_only_at_attach, table_id_keys,
     value_accepted, value_fits, write_field,
@@ -30,6 +30,7 @@ impl Artboard {
     pub(super) fn check_commands(
         root: &CoreHandle,
         commands: &[Command],
+        origin: Origin,
     ) -> Result<Plan, BatchError> {
         let (objects, loaded_len, ids, given) = root
             .with_downcast::<Artboard, _>(|artboard| {
@@ -128,16 +129,18 @@ impl Artboard {
                 );
             } else if drops.iter().any(|(_, _, other)| other == &handle) {
                 note(refuse(BatchProblem::DropTwice(*element)), &mut first_error);
-            } else if exit.is_some() && left.contains(&handle) {
-                note(
-                    refuse(BatchProblem::ExitWhileLeaving(*element)),
-                    &mut first_error,
-                );
-            } else if tree.parent(&Place::Old(handle.clone())).is_some_and(
-                |parent| matches!(parent, Place::Old(parent) if left.contains(&parent)),
-            ) {
-                // Only the outermost leaving box is named, to drop it now.
-                note(refuse(BatchProblem::Leaving(*element)), &mut first_error);
+            } else if left.contains(&handle)
+                && !(origin == Origin::ExitEnds && leaving_boxes.contains(&handle))
+            {
+                // A producer names no leaving box nor anything in it, so a
+                // batch's result never hangs on whether an exit has ended.
+                // Only the engine's own batch drops a box whose exit ended.
+                let problem = if exit.is_some() {
+                    BatchProblem::ExitWhileLeaving(*element)
+                } else {
+                    BatchProblem::Leaving(*element)
+                };
+                note(refuse(problem), &mut first_error);
             } else {
                 if let Some((_, targets)) = exit {
                     match Self::exit_targets(&tree, targets, &handle, &live) {

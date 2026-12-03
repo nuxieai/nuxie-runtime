@@ -2952,7 +2952,13 @@ start, holds (`LinearAnimationCells::holds_pose`): its advance moves nothing
 and crosses no keyed callback, and it does not keep going. The pose held is
 the one at its start: with no work area, frame 0, where each keyed property
 shows its first key frame's value (time 0 is at or before every first key
-frame). For every other animation the arithmetic is the same, bit for bit; no
+frame). A script reads the same rate: an animation's
+`duration` and a time set by frames or percentage divide by
+`LinearAnimationInstance::rate`, so they are finite and equal the reader's.
+A loop value outside 0 to 2, which a file may give (it is read unchecked),
+maps a time as a one-shot in `global_to_local_seconds`, as the advance does
+not wrap it; upstream reaches `RIVE_UNREACHABLE` there
+(linear_animation.cpp:222). For every other animation the arithmetic is the same, bit for bit; no
 corpus file has such an animation (`degenerate_timing_in_the_corpus`). A key
 frame's
 `interpolatorId` must name a key frame interpolator (`WrongKind`), and a keyed

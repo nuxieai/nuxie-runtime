@@ -118,6 +118,18 @@ fn global_to_local_seconds_holds_an_animation_with_no_range() {
     assert_eq!(animation.global_to_local_seconds(2.5), 0.0);
 }
 
+/// A file may give a loop value outside 0 to 2; it is read unchecked.
+/// Upstream reaches RIVE_UNREACHABLE (linear_animation.cpp:222). Our layer
+/// (UNIV-7604): mapped as a one-shot, as the advance does not wrap it.
+#[test]
+fn global_to_local_seconds_maps_an_unnamed_loop_value_as_a_one_shot() {
+    for raw in [3, 7, u32::MAX] {
+        let mut animation = LinearAnimation::default();
+        animation.base.set_loop_value_value(raw);
+        assert_eq!(animation.global_to_local_seconds(1.25), 1.25);
+    }
+}
+
 #[test]
 fn runtime_reporter_can_change_animation_bounds_before_frame_arithmetic() {
     let arena = CoreArena::default();

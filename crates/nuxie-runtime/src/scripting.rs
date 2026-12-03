@@ -2086,9 +2086,12 @@ pub enum ScriptAnimationTime {
     Percentage,
 }
 impl ScriptAnimation {
+    /// Upstream divides by fps (lua_artboards.cpp:856-861). Our layer
+    /// (UNIV-7604): by the rate the reader uses, so fps 0 gives a finite
+    /// duration.
     pub fn duration(&self) -> f32 {
         let instance = self.instance.borrow();
-        instance.duration() as f32 / instance.fps() as f32
+        instance.duration() as f32 / instance.rate()
     }
 }
 

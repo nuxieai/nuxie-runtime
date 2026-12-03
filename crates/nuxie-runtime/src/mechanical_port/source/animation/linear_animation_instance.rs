@@ -259,6 +259,11 @@ impl LinearAnimationInstance {
     pub fn fps(&self) -> u32 {
         self.cells.fps()
     }
+    /// The frames per second its frames become seconds by: `fps`, with 0
+    /// read as 1 (`LinearAnimationCells::rate`).
+    pub fn rate(&self) -> f32 {
+        self.cells.rate()
+    }
     pub fn duration(&self) -> u32 {
         self.cells.duration()
     }

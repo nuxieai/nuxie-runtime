@@ -1928,6 +1928,50 @@ fn a_file_with_no_time_holds_its_pose() {
     }
 }
 
+/// A script reads an animation at fps 0 through the reader's rate: its
+/// duration is finite and equals the reader's, and setting its time by
+/// frames or by percentage holds the pose at the start (each first key
+/// frame's value), with nothing non-finite reaching a property.
+#[test]
+fn a_script_reads_an_animation_with_no_frame_rate_as_the_reader_does() {
+    use crate::{ArtboardInstance, ScriptAnimationTime, ScriptArtboard};
+    use V::*;
+    let live =
+        Live::load(&timed_by_hand(&[("fps", U(0)), ("duration", U(60))])).expect("the fixture");
+    let reader = ArtboardInstance::from_native_handle(live._file.clone(), 0, live.instance.clone())
+        .linear_animation_instance(0)
+        .expect("the animation")
+        .duration_seconds();
+    let mut artboard =
+        crate::native_script_artboard(live._file.clone(), live.instance.clone(), None, None)
+            .expect("a script artboard");
+    let mut animation = artboard
+        .animation("held")
+        .expect("the lookup")
+        .expect("the animation");
+    assert!(animation.duration().is_finite());
+    assert_eq!(animation.duration(), reader);
+    assert_eq!(reader, 60.0, "60 frames at the rate 0 reads as");
+    let boxed = live.loaded(6);
+    let css = live.loaded(8);
+    let width = i32::from(key("LayoutCssStyle", "width"));
+    for (value, mode) in [
+        (30.0, ScriptAnimationTime::Frames),
+        (0.5, ScriptAnimationTime::Percentage),
+        (2.0, ScriptAnimationTime::Seconds),
+    ] {
+        artboard
+            .set_animation_time(&mut animation, value, mode)
+            .expect("the time is set");
+        assert_eq!(opacity(&boxed), 0.3, "{mode:?}");
+        assert_eq!(
+            CoreRegistry::get_double_handle(&css, width),
+            Some(55.0),
+            "{mode:?}"
+        );
+    }
+}
+
 /// How many animations of the corpus a reader would hold: a frame rate of
 /// 0, or a loop or ping-pong over no frames. Reported, for the record that
 /// no file the oracles replay changes.

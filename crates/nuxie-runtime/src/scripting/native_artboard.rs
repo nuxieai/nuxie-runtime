@@ -213,11 +213,14 @@ impl ScriptArtboard for NativeScriptArtboard {
         mode: ScriptAnimationTime,
     ) -> Result<(), ScriptError> {
         let mut instance = self.native_animation(animation)?.borrow_mut();
+        // Upstream divides by fps (lua_artboards.cpp:884, and :889 through
+        // duration()). Our layer
+        // (UNIV-7604): by the rate the reader uses, so fps 0 stays finite.
         let seconds = match mode {
             ScriptAnimationTime::Seconds => value,
-            ScriptAnimationTime::Frames => value / instance.fps() as f32,
+            ScriptAnimationTime::Frames => value / instance.rate(),
             ScriptAnimationTime::Percentage => {
-                value * (instance.duration() as f32 / instance.fps() as f32)
+                value * (instance.duration() as f32 / instance.rate())
             }
         };
         let local = instance.global_to_local_seconds(seconds);

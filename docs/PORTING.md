@@ -3104,11 +3104,12 @@ playing motion, what a file's linear animation pays to advance and apply, plus
 a slot lookup per keyed object instead of a table lookup. A definition's parts
 cost what the same records cost at import.
 
-Not built here: animators, `Bind`, inputs and triggers (3c), exits (3d), the C
-records (3e), and a reset or blend that skips a gone target (stage 2). For 3c,
-an animator makes a `LinearAnimationInstance` and gives it the same
-`MotionTargets` (`set_targets`); the targets are shared by reference and a slot
-is read at each apply, so binding a slot later is a write to it.
+Not built here: animators, `Bind`, inputs and triggers (3c), the C records
+(3e), and a reset or blend that skips a gone target (stage 2). Exits (3d) are
+the next section. For 3c, an animator makes a `LinearAnimationInstance` and
+gives it the same `MotionTargets` (`set_targets`); the targets are shared by
+reference and a slot is read at each apply, so binding a slot later is a write
+to it.
 
 The proof is `artboard_motions_tests.rs`. It replays the animations of the
 same sources as the tree oracle (`translate_in` cuts the artboard's records at
@@ -3198,6 +3199,107 @@ the dropped and moved objects (`NuxSceneCommandObject`), the revision and
 whether it rebuilt. Its views live until the `drive` call returns. A call
 with no outcome or one too small applies nothing, and a call after the turn
 finds no writer (HANDLE_MISMATCH).
+
+### Exits
+
+Our layer (UNIV-7710, stage 3d; `artboard_motions.rs` and
+`artboard_commands.rs`). `Drop { element, exit: Some((definition, targets)) }`
+drops a layout box after an exit plays on it. The exit is a `LinearAnimation`
+made by command, given with its targets by slot as a `Play` gives them, and
+checked by the same rules (`NotAMotionDefinition`, `SlotOutOfRange`,
+`SlotEmpty`, `TargetLacksProperty`). Each target must be the box or under it
+(`ExitTargetOutside`): what the exit keys goes with the box. The drop itself
+is checked as a drop is, at once: a bound state machine refuses it
+(`DropWhileStateMachineBound`, the product route's refusal, unchanged), and so
+do a drop inside another drop of the batch and a stored id outside the box
+that names something in it.
+
+From that batch's rebuild the box is leaving (`LayoutComponent::is_leaving`,
+a flag on the box; it stays until the box is dropped):
+
+- layout: the box is out of its parent's layout children
+  (`layout_providers_children_with_solo` skips it, the one walk solve, bounds
+  commit, cascade and style sync read), so its neighbors reflow on the next
+  layout as if it were gone. Its parent's children are synced again, as for a
+  drop. Its own boxes keep the frames they last had: nothing lays them out
+  again (docs/CSS_LAYOUT.md 4.6);
+- the tree: it stays where it is. It moves with its parent, keeps its place
+  in paint order and draws as its exit plays on it;
+- hits: `Artboard::hit_test` skips every drawable at or under it, read only
+  while some box of the instance is leaving;
+- focus: `component_allows_focus_traversal` refuses it, so it takes no focus
+  and is no traversal stop; focus it held moves as from a box that hides
+  (`drop_focus_if_focus_target_hidden`, run once by the batch);
+- semantics: `SemanticData::is_excluded_from_semantic_tree` leaves out every
+  record at or under it; the batch asks for one structure refresh.
+
+One question answers all four, `LayoutComponent::is_within_leaving`, a walk
+up the parents that stops at the artboard.
+
+Nothing names a leaving box again, nor anything under it: a `Set`, a `Move`
+(the leaving box or something moved beside or under it), a parent, an
+`after`, a target and an id value are refused with `Leaving`, in the batch that
+starts the exit and in every later one. One command is the exception: a
+`Drop` with no exit of the outermost leaving box, which drops it now and cuts
+its exit short. Only the outermost leaving box plays an exit: an exit given
+to a box that is leaving or under one is refused (`ExitWhileLeaving`), and a
+drop of a box under a leaving one is refused (`Leaving`). A box that began to
+leave before its parent did keeps playing its exit; when that exit ends it
+drops nothing, and the box goes with its parent. A looping or ping-pong exit
+is refused (`ExitLoops`): it has no end, so its box would never go, and
+holding it at a chosen end would make the same definition mean one thing
+when played and another as an exit. A one-shot exit over no frames is taken,
+as a played one is: the box leaves with its batch, the exit ends at the first
+advance (one of no time included), and the box is dropped right after it, so
+it is never drawn leaving.
+
+The exit is a motion of the engine's own, owned by the instance's motions
+beside the played ones. It has no motion id, `End` does not name it, and
+nothing reports its end. It advances inside the one advance, after the played
+motions, and applies at full mix. Other motions playing on the box are the
+producer's: they go on until it ends them or the box is dropped.
+
+The end. When the exit reaches its end the engine drops the box at the
+instance's next batch point. With no driver that is right after the advance
+(`Artboard::advance_internal_handle`, `drop_ended_exits`): every exit that
+ended in that advance drops in one batch through `apply_commands`, so the
+rules, the receipt and the indexes that prune by it are the ones a producer's
+drop has. Its id is then refused as dropped, as any dropped id is. If that
+batch is refused (a state machine bound since the exit began), the box stays
+leaving and the next advance tries again. A static page advances by the
+step's elapsed time while a box leaves, as while a motion plays
+(`Artboard::has_playing_motions`), so an exit there ends and the step it ends
+in settles.
+
+What it costs. The batch that starts an exit pays one rebuild and moves the
+tree revision, as a drop does. Each advance pays the exit's advance and apply,
+as a played motion's. Hits pay a walk up the parents of each drawable tested,
+only while a box is leaving. The end costs one rebuild on the frame the exit
+ends: one batch of the engine's own, however many exits end on that frame.
+Once stage 2 lands, a bound state machine derives its tree part again on that
+frame, as after any batch that drops. Until then an exit runs only with no
+machine bound: a bound machine refuses the drop that starts it.
+
+Not built here: animators and the C records, the gone-target rule (stage 2), a
+`Move` of a leaving box (refused by name, `Leaving`), and the machine's hit
+lists while a box leaves (stage 2). The scroll item lists of a
+`ScrollConstraint` still count a leaving child until it is dropped. A width or
+height an exit keys on the box changes no frame: its frames are frozen.
+
+The proof is `artboard_exits_tests.rs`, all with no state machine bound but
+the refusals that need one. The neighbors of a leaving box against the tree
+without it, frame for frame, and the whole instance once it is dropped; the
+leaving box against the same definition played on a box that stays, the whole
+drawing when it is last in its row and its frame, place and opacity in the
+middle; hits, focus traversal, focus and semantics against the tree without
+it, and focus refused; the end with one rebuild, nothing reported and its id
+refused as dropped, several ends in one batch, an exit over no frames, and an
+exit on a static page; a box leaving inside a
+leaving box; a parent moved under a leaving box; a drop outright mid-exit, of
+the box and of its parent; an end held while a machine is bound; every
+refusal restoring exactly; and a rebuild mid-exit changing nothing. The
+leaving boxes are part of the tree oracle's snapshot and of the rebuild
+oracle's lists.
 
 ### Known: measured size arrives one advance late
 

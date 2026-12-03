@@ -225,6 +225,15 @@ impl SemanticManager {
     pub fn node_count(&self) -> usize {
         self.nodes_by_id.len()
     }
+
+    /// Each id the manager indexes, with the node it indexes there.
+    #[cfg(test)]
+    pub(crate) fn indexed_nodes(&self) -> Vec<(u32, SemanticNodeRef)> {
+        self.nodes_by_id
+            .iter()
+            .map(|(id, node)| (*id, node.clone()))
+            .collect()
+    }
     pub fn mark_node_dirty(&mut self, id: u32, dirt: SemanticDirt) {
         if id != 0 {
             if let Some(node) = self.nodes_by_id.get(&id) {

@@ -131,12 +131,12 @@ impl KeyFrameDouble {
     ) -> bool {
         let from = self.effective_value(context);
         let to = next.effective_value(context);
-        let factor = (current_time - self.base.base.base.seconds())
-            / (next.base.base.base.seconds() - self.base.base.base.seconds());
+        let span = next.base.base.base.seconds() - self.base.base.base.seconds();
+        let factor = (current_time - self.base.base.base.seconds()) / span;
         let value = self
             .base
             .base
-            .transform_value(context, from, to, factor)
+            .transform_value(context, from, to, factor, span)
             .unwrap_or_else(|| interpolated_value(from, to, factor));
         if let Some(accumulator) = context.and_then(KeyFrameValueContext::blend_accumulator) {
             accumulator

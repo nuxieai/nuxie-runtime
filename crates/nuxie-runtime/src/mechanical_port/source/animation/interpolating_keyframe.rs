@@ -54,12 +54,16 @@ impl InterpolatingKeyFrame {
         }
         StatusCode::Ok
     }
+    /// The value at `factor` of a segment from `from` to `to` that lasts
+    /// `span` seconds (the gap to the next key). Only a curve that depends
+    /// on the segment's length reads `span` (Nuxie's physics spring).
     pub fn transform_value(
         &self,
         context: Option<&dyn KeyFrameValueContext>,
         from: f32,
         to: f32,
         factor: f32,
+        span: f32,
     ) -> Option<f32> {
         let shared = self.interpolator.as_ref()?;
         // A built-in interpolator answers under the same loan that classified
@@ -70,6 +74,10 @@ impl InterpolatingKeyFrame {
                 .unwrap_or(false)
             {
                 None
+            } else if let Some(share) =
+                interpolator.keyframe_interpolator_transform_over(factor, span)
+            {
+                Some(Some(from + (to - from) * share))
             } else {
                 Some(interpolator.keyframe_interpolator_transform_value(from, to, factor))
             }
@@ -90,10 +98,13 @@ impl InterpolatingKeyFrame {
         )
     }
 
+    /// The share of the way at `factor` of a segment that lasts `span`
+    /// seconds, as [`Self::transform_value`].
     pub fn transform(
         &self,
         context: Option<&dyn KeyFrameValueContext>,
         factor: f32,
+        span: f32,
     ) -> Option<f32> {
         let shared = self.interpolator.as_ref()?;
         let built_in = shared.with_mut(|interpolator| {
@@ -102,6 +113,10 @@ impl InterpolatingKeyFrame {
                 .unwrap_or(false)
             {
                 None
+            } else if let Some(share) =
+                interpolator.keyframe_interpolator_transform_over(factor, span)
+            {
+                Some(Some(share))
             } else {
                 Some(interpolator.keyframe_interpolator_transform(factor))
             }

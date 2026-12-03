@@ -6594,6 +6594,13 @@ pub trait CoreCapabilities: Any {
     fn keyframe_interpolator_transform(&mut self, _factor: f32) -> Option<f32> {
         None
     }
+    /// Nuxie: the share of the way at `factor` of a segment `span` seconds
+    /// long, for an interpolator whose curve depends on that length (the
+    /// physics form of Nuxie's SpringInterpolator). `None` means the curve
+    /// does not, and the caller asks `keyframe_interpolator_transform`.
+    fn keyframe_interpolator_transform_over(&mut self, _factor: f32, _span: f32) -> Option<f32> {
+        None
+    }
     fn keyframe_interpolator_is_scripted(&self) -> Option<bool> {
         None
     }

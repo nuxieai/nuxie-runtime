@@ -13,9 +13,7 @@ pub struct LinearAnimationImporter {
 impl LinearAnimationImporter {
     pub fn new(animation: CoreHandle) -> Self {
         animation
-            .with_downcast_mut::<LinearAnimation, _>(|animation| {
-                animation.set_has_keyed_callbacks(false);
-            })
+            .with_downcast_mut::<LinearAnimation, _>(reset_keyed_callbacks)
             .expect("LinearAnimationImporter retains a LinearAnimation");
         Self { animation }
     }
@@ -43,6 +41,22 @@ impl LinearAnimationImporter {
                 animation.add_keyed_object_with_cells(object, Some(cells))
             })
             .expect("LinearAnimationImporter retains a LinearAnimation");
+    }
+}
+
+/// Import's first step for an animation, shared with a batch that makes one:
+/// it has no keyed callback until a keyed property says so.
+pub(crate) fn reset_keyed_callbacks(animation: &mut LinearAnimation) {
+    animation.set_has_keyed_callbacks(false);
+}
+
+/// Import's step for each keyed property of an animation, shared with a batch
+/// that makes one: a callback property marks the animation as reporting.
+pub(crate) fn note_keyed_property(animation: &mut LinearAnimation, property_key: u32) {
+    if crate::mechanical_port::source::generated::core_registry::CoreRegistry::is_callback(
+        property_key,
+    ) {
+        animation.set_has_keyed_callbacks(true);
     }
 }
 

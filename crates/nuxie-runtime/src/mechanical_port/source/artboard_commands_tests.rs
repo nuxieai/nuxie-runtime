@@ -710,10 +710,27 @@ impl Translation {
         make: &[bool],
         made: &[bool],
     ) -> Result<Vec<Command>, Unwritable> {
+        self.commands_in(&self.arrangement(), make, made)
+    }
+
+    /// `commands`, for the tree `arrangement` describes: records are made
+    /// in its sequence, under its parents, each after the previous record
+    /// in the sequence with the same parent that exists unless the
+    /// arrangement places it.
+    fn commands_in(
+        &self,
+        arrangement: &Arrangement,
+        make: &[bool],
+        made: &[bool],
+    ) -> Result<Vec<Command>, Unwritable> {
         let present = |index: usize| self.in_prelude[index].is_some() || make[index] || made[index];
+        let mut position = vec![0; self.table.len()];
+        for (at, index) in arrangement.sequence.iter().enumerate() {
+            position[*index] = at;
+        }
         let mut commands = Vec::new();
         let mut deferred: HashMap<usize, Vec<Command>> = HashMap::new();
-        for index in 0..self.table.len() {
+        for (at, &index) in arrangement.sequence.iter().enumerate() {
             if !make[index] {
                 // A record that stays names nothing that is made here.
                 if present(index) && index > 0 {
@@ -732,14 +749,22 @@ impl Translation {
                 continue;
             }
             let record = &self.table[index];
-            let parent = self.parents[index];
+            let parent = arrangement.parents[index];
             if !present(parent) {
                 return Err(Unwritable::Crossed);
             }
-            let after = (1..index)
-                .rev()
-                .find(|sibling| self.parents[*sibling] == parent && present(*sibling))
-                .map(|sibling| self.reference(sibling));
+            let after = match arrangement.placed.get(&index) {
+                Some(after) => after.map(|sibling| self.reference(sibling)),
+                None => arrangement.sequence[..at]
+                    .iter()
+                    .rev()
+                    .find(|sibling| {
+                        **sibling != 0
+                            && arrangement.parents[**sibling] == parent
+                            && present(**sibling)
+                    })
+                    .map(|sibling| self.reference(*sibling)),
+            };
             commands.push(Command::Create {
                 id: index as u32,
                 kind: record.kind,
@@ -782,7 +807,7 @@ impl Translation {
                             property: *key,
                             value: CommandValue::Id(self.reference(named)),
                         };
-                        if make[named] && named > index {
+                        if make[named] && position[named] > position[index] {
                             deferred.entry(named).or_default().push(set);
                         } else {
                             commands.push(set);
@@ -831,6 +856,99 @@ impl Translation {
         }
         Ok(commands)
     }
+}
+
+/// A tree a file could hold, as records made in order: each record's
+/// parent, the order the records are made in, and the place of each record
+/// made somewhere other than after the previous record in that order with
+/// the same parent (right after a sibling, or first when none).
+struct Arrangement {
+    parents: Vec<usize>,
+    sequence: Vec<usize>,
+    placed: HashMap<usize, Option<usize>>,
+}
+
+impl Translation {
+    /// The file's own tree.
+    fn arrangement(&self) -> Arrangement {
+        Arrangement {
+            parents: self.parents.clone(),
+            sequence: (0..self.table.len()).collect(),
+            placed: HashMap::new(),
+        }
+    }
+
+    /// The file's tree with `element` (and what it holds) under `parent`,
+    /// right after its child `after`, or first when none. The element's
+    /// records are made as one run, right before the parent's next child
+    /// (or last), or right after the parent when it goes first, as a file
+    /// holding that tree would list them.
+    fn moved(&self, element: usize, parent: usize, after: Option<usize>) -> Arrangement {
+        let within = self.within(element);
+        let mut parents = self.parents.clone();
+        parents[element] = parent;
+        let (block, mut sequence): (Vec<usize>, Vec<usize>) =
+            (0..self.table.len()).partition(|index| within[*index]);
+        let at = match after {
+            Some(after) => {
+                let children: Vec<usize> = sequence
+                    .iter()
+                    .copied()
+                    .filter(|index| *index != 0 && parents[*index] == parent)
+                    .collect();
+                let next = children
+                    .iter()
+                    .position(|child| *child == after)
+                    .and_then(|at| children.get(at + 1));
+                next.and_then(|next| sequence.iter().position(|index| index == next))
+                    .unwrap_or(sequence.len())
+            }
+            None => sequence
+                .iter()
+                .position(|index| *index == parent)
+                .map_or(sequence.len(), |at| at + 1),
+        };
+        sequence.splice(at..at, block);
+        Arrangement {
+            parents,
+            sequence,
+            placed: HashMap::from([(element, after)]),
+        }
+    }
+
+    /// The children of `parent` in the file's tree, in order.
+    fn children(&self, parent: usize) -> Vec<usize> {
+        (1..self.table.len())
+            .filter(|index| self.parents[*index] == parent)
+            .collect()
+    }
+
+    /// Whether the record is a layout box (the artboard is one).
+    fn is_box(&self, index: usize) -> bool {
+        index == 0 || self.table[index].is_a("LayoutComponent")
+    }
+}
+
+/// The prelude with every record made by command in one batch, in the tree
+/// `arrangement` describes, leaving out those in `without`.
+fn build_arranged(
+    translation: &Translation,
+    arrangement: &Arrangement,
+    without: &[bool],
+) -> Result<Live, Unwritable> {
+    let live = Live::load(&translation.prelude)
+        .ok_or_else(|| Unwritable::Other("the prelude does not load".to_owned()))?;
+    let make: Vec<bool> = translation
+        .all()
+        .iter()
+        .zip(without)
+        .map(|(all, without)| *all && !without)
+        .collect();
+    let none = vec![false; translation.table.len()];
+    let commands = translation.commands_in(arrangement, &make, &none)?;
+    live.apply(&commands)
+        .map_err(|error| Unwritable::Other(format!("batch refused: {error}")))?;
+    Ok(live)
 }
 
 /// The prelude with every record made by command in one batch.
@@ -1454,6 +1572,763 @@ fn a_dropped_element_equals_a_build_without_it() {
         &tallies,
     );
     assert!(mismatches.is_empty(), "{} mismatches", mismatches.len());
+}
+
+// ---- The move oracle ----
+
+use crate::mechanical_port::source::semantic::{
+    semantic_manager::{RuntimeSemanticManagerHandle, SemanticManager},
+    semantic_node::{SemanticNode, SemanticNodeRef},
+};
+
+/// Give an instance a focus tree, and, when `semantic`, a semantic tree
+/// built under a node from outside it, which is answered.
+fn with_trees(live: &Live, semantic: bool) -> Option<SemanticNodeRef> {
+    let manager = live
+        .root
+        .with_downcast_mut::<Artboard, _>(Artboard::ensure_focus_manager)
+        .expect("live artboard");
+    Artboard::build_focus_tree_handle(&live.root, Some(manager), None);
+    if !semantic {
+        return None;
+    }
+    let manager = RuntimeSemanticManagerHandle::new(SemanticManager::new());
+    let outside = SemanticNode::new(0);
+    manager.add_child(None, outside.clone());
+    live.instance
+        .build_semantic_tree(Some(manager), Some(outside.clone()));
+    Some(outside)
+}
+
+/// What the move oracle compares beyond a snapshot, by tree place: each
+/// object's parent, the object its `parentId` names, its collapse, its
+/// world transform and opacity, each scroll offset, the focus tree, and the
+/// semantic tree under `semantic_top`.
+fn move_extras(live: &Live, semantic_top: Option<&SemanticNodeRef>) -> Vec<String> {
+    use crate::mechanical_port::source::constraints::scrolling::scroll_constraint::ScrollConstraint;
+    let (_, order) = tree_paths(&live.root);
+    let paths: HashMap<CoreHandle, String> = order.iter().cloned().collect();
+    let place = |handle: &CoreHandle| {
+        paths.get(handle).map_or_else(
+            || format!("{} outside the tree", kind_name(handle)),
+            Clone::clone,
+        )
+    };
+    let table = live.table();
+    let mut lines = Vec::new();
+    for (handle, path) in &order {
+        let line = handle
+            .with(|object| {
+                let mut parts = vec![path.clone()];
+                let mut collapsed = false;
+                if let Some(component) = object.as_component() {
+                    let parent = object.component_parent_handle();
+                    collapsed = component.is_collapsed();
+                    parts.push(format!(
+                        "parent {} collapsed {collapsed}",
+                        parent.as_ref().map_or_else(|| "none".to_owned(), place),
+                    ));
+                }
+                // A collapsed object is not updated, in a file either.
+                if let Some(world) = object.as_world_transform_component().filter(|_| !collapsed) {
+                    parts.push(format!(
+                        "world {:?} opacity {}",
+                        world.world_transform(),
+                        world.cells().render_opacity()
+                    ));
+                }
+                parts.join(" ")
+            })
+            .unwrap_or_else(|| format!("{path} gone"));
+        lines.push(line);
+        if handle != &live.root
+            && let Some(id) =
+                CoreRegistry::get_uint_handle(handle, ComponentBase::PARENT_ID_PROPERTY_KEY.into())
+        {
+            let named = table.get(id as usize).cloned().flatten();
+            lines.push(format!(
+                "{path} parentId {}",
+                named
+                    .as_ref()
+                    .map_or_else(|| format!("names slot {id}, empty"), place)
+            ));
+        }
+        if let Some((x, y)) = handle.with_downcast::<ScrollConstraint, _>(|constraint| {
+            (constraint.offset_x(), constraint.offset_y())
+        }) {
+            lines.push(format!("{path} scroll {x} {y}"));
+        }
+    }
+    // Focus nodes, by the place of the box their record sits under.
+    let mut focus_owner: HashMap<
+        *const std::cell::RefCell<crate::mechanical_port::source::input::focus_node::FocusNode>,
+        String,
+    > = HashMap::new();
+    let mut semantic_owner: HashMap<*const std::cell::RefCell<SemanticNode>, String> =
+        HashMap::new();
+    for object in table.iter().flatten() {
+        if let Some(node) = object
+            .with_downcast::<FocusData, _>(FocusData::existing_focus_node)
+            .flatten()
+        {
+            let parent = object
+                .with(|object| object.component_parent_handle())
+                .flatten();
+            focus_owner.insert(
+                Rc::as_ptr(&node),
+                parent.as_ref().map_or_else(|| "none".to_owned(), place),
+            );
+        }
+        if let Some(node) = object
+            .with(|object| {
+                object
+                    .as_semantic_data()
+                    .and_then(|data| data.existing_semantic_node())
+            })
+            .flatten()
+        {
+            semantic_owner.insert(Rc::as_ptr(&node), place(object));
+        }
+    }
+    let manager = live
+        .root
+        .with_downcast::<Artboard, _>(Artboard::focus_manager)
+        .flatten();
+    if let Some(manager) = manager {
+        let mut stack: Vec<(usize, FocusNodeRef)> = manager
+            .with_focus_manager(|manager| manager.root_nodes().to_vec())
+            .into_iter()
+            .rev()
+            .map(|node| (0, node))
+            .collect();
+        while let Some((depth, node)) = stack.pop() {
+            let label = focus_owner
+                .get(&Rc::as_ptr(&node))
+                .cloned()
+                .unwrap_or_else(|| "?".to_owned());
+            lines.push(format!("focus {depth} {label}"));
+            let children = node.borrow().children().to_vec();
+            stack.extend(children.into_iter().rev().map(|child| (depth + 1, child)));
+        }
+    }
+    // Semantic nodes are kept in the order they joined, so each node's
+    // children are compared as a set.
+    if let Some(top) = semantic_top {
+        let label = |node: &SemanticNodeRef| {
+            semantic_owner
+                .get(&Rc::as_ptr(node))
+                .cloned()
+                .unwrap_or_else(|| "?".to_owned())
+        };
+        let mut edges = Vec::new();
+        let mut stack = vec![(String::from("top"), top.clone())];
+        while let Some((name, node)) = stack.pop() {
+            for child in node.borrow().children().to_vec() {
+                let child_name = label(&child);
+                edges.push(format!("semantic {name} > {child_name}"));
+                stack.push((child_name, child));
+            }
+        }
+        edges.sort();
+        lines.extend(edges);
+    }
+    lines
+}
+
+/// The order list as far as anything reads it (the draw order's ties, draw
+/// rules, and the semantic manager's records), by tree place; and the same
+/// objects in tree order, as a file lists them. Where the list puts other
+/// records (a box's style) depends on how they were made.
+fn order_lists(live: &Live) -> (String, String) {
+    let (_, order) = tree_paths(&live.root);
+    let paths: HashMap<CoreHandle, String> = order.iter().cloned().collect();
+    let place = |handle: &CoreHandle| {
+        paths.get(handle).map_or_else(
+            || format!("{} outside the tree", kind_name(handle)),
+            Clone::clone,
+        )
+    };
+    let read = |object: &CoreHandle| {
+        object.with(|object| object.as_drawable().is_some()) == Some(true)
+            || [
+                kind("DrawRules"),
+                kind("DrawTarget"),
+                kind("SemanticData"),
+                kind("NestedArtboard"),
+                kind("ArtboardComponentList"),
+            ]
+            .into_iter()
+            .any(|key| object.is_type_of(key))
+    };
+    let listed: Vec<String> = order_list(live)
+        .iter()
+        .filter(|object| read(object))
+        .map(place)
+        .collect();
+    // Depth first, each object before what it holds.
+    let mut in_tree = Vec::new();
+    let mut seen = HashSet::new();
+    let mut stack = vec![live.root.clone()];
+    while let Some(object) = stack.pop() {
+        if !seen.insert(object.clone()) {
+            continue;
+        }
+        if read(&object) {
+            in_tree.push(place(&object));
+        }
+        stack.extend(children_of_handle(&object).into_iter().rev());
+    }
+    (listed.join(","), in_tree.join(","))
+}
+
+/// An instance as the move oracle compares it.
+struct Seen {
+    snapshots: [Snapshot; 2],
+    extras: Vec<String>,
+    /// The order list and the same objects in tree order (`order_lists`).
+    order: (String, String),
+}
+
+impl Seen {
+    fn of(live: &Live, semantic_top: Option<&SemanticNodeRef>, before: &dyn Fn(&Live)) -> Self {
+        before(live);
+        let mut snapshots = live.snapshots();
+        let extras = move_extras(live, semantic_top);
+        // A collapsed box is not laid out, so its frame is the last one it
+        // was given: none in a file that loads it hidden, its old frame in an
+        // instance that hid it later (by a move or by a set). Whether it is
+        // collapsed is compared.
+        let collapsed: HashSet<String> = extras
+            .iter()
+            .filter(|line| line.contains(" collapsed true"))
+            .filter_map(|line| line.split(' ').next().map(str::to_owned))
+            .collect();
+        for snapshot in &mut snapshots {
+            for frame in &mut snapshot.frames {
+                let path = frame.split(' ').next().unwrap_or_default().to_owned();
+                if collapsed.contains(&path) {
+                    *frame = format!("{path} collapsed");
+                }
+            }
+        }
+        Self {
+            snapshots,
+            extras,
+            order: order_lists(live),
+        }
+    }
+
+    /// The first difference from `expected`. The order lists must be the
+    /// same, or this one must list in tree order, as a file does: a batch
+    /// that creates a box and the siblings after it seats each sibling
+    /// right after the box, ahead of what the box holds (not yet linked to
+    /// it), where a move seats a box's records as one run.
+    fn difference(&self, expected: &Self) -> Option<String> {
+        first_difference(&expected.snapshots, &self.snapshots)
+            .or_else(|| {
+                (self.extras != expected.extras).then(|| {
+                    let at = self
+                        .extras
+                        .iter()
+                        .zip(&expected.extras)
+                        .position(|(a, b)| a != b)
+                        .unwrap_or(self.extras.len().min(expected.extras.len()));
+                    format!("{:?} vs {:?}", expected.extras.get(at), self.extras.get(at))
+                })
+            })
+            .or_else(|| {
+                (self.order.0 != expected.order.0 && self.order.0 != self.order.1).then(|| {
+                    format!(
+                        "order list {:?} vs {:?}, in tree order {:?}",
+                        expected.order.0, self.order.0, self.order.1
+                    )
+                })
+            })
+    }
+
+    /// Whether the order lists differ, this one listing in tree order.
+    fn listed_as_a_file(&self, expected: &Self) -> bool {
+        self.order.0 != expected.order.0
+    }
+}
+
+/// Give each scroll in `to` the offset of the scroll at the same place in
+/// `from`, where they differ: a moved scroll keeps its offset, a file
+/// loads at its authored one. Answers how many were given.
+fn carry_scroll_offsets(from: &Live, to: &Live) -> usize {
+    use crate::mechanical_port::source::constraints::scrolling::scroll_constraint::ScrollConstraint;
+    let offsets = |live: &Live| -> HashMap<String, (CoreHandle, f32, f32)> {
+        tree_paths(&live.root)
+            .1
+            .into_iter()
+            .filter_map(|(handle, path)| {
+                let (x, y) = handle.with_downcast::<ScrollConstraint, _>(|constraint| {
+                    (constraint.offset_x(), constraint.offset_y())
+                })?;
+                Some((path, (handle, x, y)))
+            })
+            .collect()
+    };
+    let target = offsets(to);
+    let mut carried = 0;
+    for (path, (_, x, y)) in offsets(from) {
+        if let Some((handle, to_x, to_y)) = target.get(&path)
+            && (*to_x != x || *to_y != y)
+        {
+            CoreRegistry::set_double_handle(
+                handle,
+                key("ScrollConstraint", "scrollOffsetX").into(),
+                x,
+            );
+            CoreRegistry::set_double_handle(
+                handle,
+                key("ScrollConstraint", "scrollOffsetY").into(),
+                y,
+            );
+            carried += 1;
+        }
+    }
+    carried
+}
+
+/// How one move compared.
+enum MoveOutcome {
+    Equal(Notes),
+    /// Different on the frames right after the move (a layout transition
+    /// still running), equal once both have settled.
+    EqualAfterSettling(Notes),
+    Refused(BatchProblem),
+    Different(String),
+}
+
+/// What an equal comparison allowed.
+#[derive(Clone, Copy)]
+struct Notes {
+    /// Scrolls given the moved instance's offsets (`carry_scroll_offsets`).
+    scrolls_carried: usize,
+    /// The order list differs, the moved instance's in tree order.
+    listed_as_a_file: bool,
+}
+
+/// Frames that let every layout transition finish.
+fn settle(live: &Live) {
+    for _ in 0..30 {
+        live.frame(0.1);
+    }
+}
+
+/// The whole build, given trees and a frame, then each of `batches`
+/// applied in turn with a frame after each, compared with `reference` built
+/// whole in its own tree, without the records in `without`, given trees and
+/// a frame. `start` builds the instance the batches go to.
+fn compare_batches(
+    translation: &Translation,
+    start: &dyn Fn() -> Result<Live, Unwritable>,
+    batches: &[Vec<Command>],
+    reference: &Arrangement,
+    without: &[bool],
+    before: &dyn Fn(&Live),
+) -> Result<MoveOutcome, Unwritable> {
+    let semantic = translation
+        .table
+        .iter()
+        .any(|record| record.is_a("SemanticData"));
+    let live = start()?;
+    let live_top = with_trees(&live, semantic);
+    live.frame(0.0);
+    for batch in batches {
+        if let Err(error) = live.apply(batch) {
+            return Ok(MoveOutcome::Refused(error.problem));
+        }
+        live.frame(0.0);
+    }
+    let expected = build_arranged(translation, reference, without)?;
+    let expected_top = with_trees(&expected, semantic);
+    expected.frame(0.0);
+    let scrolls_carried = carry_scroll_offsets(&live, &expected);
+    let seen = |live: &Live, top: Option<&SemanticNodeRef>| Seen::of(live, top, before);
+    let (expected_seen, live_seen) = (
+        seen(&expected, expected_top.as_ref()),
+        seen(&live, live_top.as_ref()),
+    );
+    let notes = |live_seen: &Seen, expected_seen: &Seen| Notes {
+        scrolls_carried,
+        listed_as_a_file: live_seen.listed_as_a_file(expected_seen),
+    };
+    let Some(at_once) = live_seen.difference(&expected_seen) else {
+        return Ok(MoveOutcome::Equal(notes(&live_seen, &expected_seen)));
+    };
+    settle(&expected);
+    settle(&live);
+    let (expected_seen, live_seen) = (
+        seen(&expected, expected_top.as_ref()),
+        seen(&live, live_top.as_ref()),
+    );
+    Ok(match live_seen.difference(&expected_seen) {
+        None => MoveOutcome::EqualAfterSettling(notes(&live_seen, &expected_seen)),
+        Some(settled) => MoveOutcome::Different(format!("{at_once}; once settled: {settled}")),
+    })
+}
+
+/// The move oracle's counts.
+#[derive(Default)]
+struct MoveTally {
+    sources: usize,
+    elements: usize,
+    compared: usize,
+    equal: usize,
+    equal_after_settling: usize,
+    refused: std::collections::BTreeMap<String, usize>,
+    unwritable: usize,
+    different: Vec<String>,
+    kept_checked: usize,
+    /// Mixed batches compared (a late create, a drop and a move).
+    mixed: usize,
+    scrolls_carried: usize,
+    listed_as_a_file: usize,
+}
+
+impl MoveTally {
+    fn count(
+        &mut self,
+        label: &str,
+        outcome: std::thread::Result<Result<MoveOutcome, Unwritable>>,
+    ) {
+        match outcome {
+            Ok(Ok(MoveOutcome::Equal(notes))) => {
+                self.compared += 1;
+                self.equal += 1;
+                self.note(notes);
+            }
+            Ok(Ok(MoveOutcome::EqualAfterSettling(notes))) => {
+                self.compared += 1;
+                self.equal_after_settling += 1;
+                self.note(notes);
+            }
+            Ok(Ok(MoveOutcome::Refused(problem))) => {
+                let name = format!("{problem:?}");
+                let name = name.split(['(', ' ']).next().unwrap_or_default().to_owned();
+                *self.refused.entry(name).or_default() += 1;
+            }
+            Ok(Ok(MoveOutcome::Different(difference))) => {
+                self.compared += 1;
+                self.different.push(format!("{label}: {difference}"));
+            }
+            Ok(Err(Unwritable::Crossed)) => self.unwritable += 1,
+            Ok(Err(Unwritable::Other(error))) => {
+                self.different.push(format!("{label}: {error}"));
+            }
+            Err(_) => self.different.push(format!("{label}: panics")),
+        }
+    }
+
+    fn note(&mut self, notes: Notes) {
+        self.scrolls_carried += notes.scrolls_carried;
+        self.listed_as_a_file += usize::from(notes.listed_as_a_file);
+    }
+
+    fn report(&self, title: &str) {
+        eprintln!(
+            "[move] {title}: sources {}, elements {}, moves compared {}, equal {}, equal \
+             once settled {}, different {}, not writable {}, checked kept {}, mixed {}; equal with \
+             the order list in tree order where the build's is not {}, scrolls given the \
+             moved offset {}",
+            self.sources,
+            self.elements,
+            self.compared,
+            self.equal,
+            self.equal_after_settling,
+            self.different.len(),
+            self.unwritable,
+            self.kept_checked,
+            self.mixed,
+            self.listed_as_a_file,
+            self.scrolls_carried,
+        );
+        for (problem, count) in &self.refused {
+            eprintln!("[move]   refused ({count}): {problem}");
+        }
+        for difference in &self.different {
+            eprintln!("[move]   DIFFERENT {difference}");
+        }
+    }
+}
+
+fn move_command(
+    translation: &Translation,
+    element: usize,
+    parent: usize,
+    after: Option<usize>,
+) -> Command {
+    Command::Move {
+        id: translation.reference(element),
+        parent: translation.reference(parent),
+        after: after.map(|after| translation.reference(after)),
+    }
+}
+
+/// Each of the first `limit` elements of a source moved, each in its own
+/// whole build: under the first and the last other box it is not above
+/// (after that box's last child), to another place among its siblings, and
+/// under the first box and back. Each must equal the source built whole in
+/// that tree. With the first element that moves under another box, also a
+/// mixed batch (a late create, a drop and the move) and a refused batch
+/// with the move, which must change nothing. `before` runs on each side
+/// before it is compared.
+fn move_fan_out(
+    name: &str,
+    translation: &Translation,
+    limit: usize,
+    before: &dyn Fn(&Live),
+    tally: &mut MoveTally,
+) {
+    let none = vec![false; translation.table.len()];
+    let whole = || build_whole(translation).map_err(Unwritable::Other);
+    let (mut kept_done, mut mixed_done) = (false, false);
+    for &element in translation.elements.iter().take(limit) {
+        tally.elements += 1;
+        let within = translation.within(element);
+        let parent = translation.parents[element];
+        let label = |what: &str| format!("{name} element {element} {what}");
+        let mut run =
+            |what: &str, batches: Vec<Vec<Command>>, reference: Arrangement, without: &[bool]| {
+                let outcome = catch_unwind(AssertUnwindSafe(|| {
+                    compare_batches(translation, &whole, &batches, &reference, without, before)
+                }));
+                tally.count(&label(what), outcome);
+            };
+        if !translation.is_box(parent) {
+            // Refused: the element sits under a group or a solo.
+            run(
+                "under the artboard",
+                vec![vec![move_command(translation, element, 0, None)]],
+                translation.moved(element, 0, None),
+                &none,
+            );
+            continue;
+        }
+        let siblings = translation.children(parent);
+        let at = siblings
+            .iter()
+            .position(|child| *child == element)
+            .expect("a child");
+        let previous = at.checked_sub(1).map(|at| siblings[at]);
+        let boxes: Vec<usize> = std::iter::once(0)
+            .chain(translation.elements.iter().copied())
+            .filter(|candidate| *candidate != parent && !within[*candidate])
+            .collect();
+        let mut parents: Vec<usize> = boxes
+            .first()
+            .into_iter()
+            .chain(boxes.last())
+            .copied()
+            .collect();
+        parents.dedup();
+        for &new_parent in &parents {
+            let after = translation.children(new_parent).last().copied();
+            run(
+                &format!("under {new_parent}"),
+                vec![vec![move_command(translation, element, new_parent, after)]],
+                translation.moved(element, new_parent, after),
+                &none,
+            );
+        }
+        if let Some(&first) = parents.first() {
+            let after = translation.children(first).last().copied();
+            // Compared with the file's own tree, but for the order list: a
+            // batch that creates a box and the siblings after it seats each
+            // sibling right after the box, ahead of what the box holds (not
+            // yet linked to it), so the whole build does not list a box's
+            // records as one run; the move back seats them as one.
+            run(
+                &format!("under {first} and back"),
+                vec![
+                    vec![move_command(translation, element, first, after)],
+                    vec![move_command(translation, element, parent, previous)],
+                ],
+                translation.arrangement(),
+                &none,
+            );
+        }
+        if let Some(&sibling) = siblings
+            .iter()
+            .find(|child| **child != element && Some(**child) != previous)
+        {
+            run(
+                &format!("after sibling {sibling}"),
+                vec![vec![move_command(
+                    translation,
+                    element,
+                    parent,
+                    Some(sibling),
+                )]],
+                translation.moved(element, parent, Some(sibling)),
+                &none,
+            );
+        }
+        let Some(&new_parent) = parents.first() else {
+            continue;
+        };
+        if mixed_done {
+            continue;
+        }
+        if !kept_done {
+            kept_done = true;
+            refused_with_a_move(translation, element, new_parent, &label, tally);
+        }
+        // A mixed batch: another element created late and a third dropped.
+        // Neither is inside the moved element, holds it, its new parent or
+        // the child it goes after, or holds the other; the dropped one is
+        // not beside the late one, which may be created after it.
+        let apart =
+            |a: usize, b: usize| a != b && !translation.within(a)[b] && !translation.within(b)[a];
+        for &new_parent in &parents {
+            let after = translation.children(new_parent).last().copied();
+            let mut touched = vec![element, new_parent];
+            touched.extend(after);
+            let clear = |other: usize| {
+                let inside = translation.within(other);
+                !within[other]
+                    && touched
+                        .iter()
+                        .all(|&index| index != other && !inside[index])
+            };
+            let Some(&late) = translation.elements.iter().find(|other| clear(**other)) else {
+                continue;
+            };
+            let Some(&dropped) = translation.elements.iter().find(|other| {
+                clear(**other)
+                    && apart(**other, late)
+                    && translation.parents[**other] != translation.parents[late]
+            }) else {
+                continue;
+            };
+            mixed_done = true;
+            let the_move = move_command(translation, element, new_parent, after);
+            let late_within = translation.within(late);
+            let made: Vec<bool> = translation
+                .all()
+                .iter()
+                .zip(&late_within)
+                .map(|(all, within)| *all && !within)
+                .collect();
+            let outcome = catch_unwind(AssertUnwindSafe(|| {
+                let mut batch = translation.commands(&late_within, &made)?;
+                batch.push(Command::Drop {
+                    element: translation.reference(dropped),
+                });
+                batch.push(the_move);
+                compare_batches(
+                    translation,
+                    &|| build_without(translation, late),
+                    &[batch],
+                    &translation.moved(element, new_parent, after),
+                    &translation.within(dropped),
+                    before,
+                )
+            }));
+            tally.mixed += 1;
+            tally.count(
+                &label(&format!(
+                    "mixed: {late} late, {dropped} dropped, under {new_parent}"
+                )),
+                outcome,
+            );
+            break;
+        }
+    }
+}
+
+/// A batch with a move of `element` under `new_parent` and a refused drop
+/// of the artboard is refused and changes nothing.
+fn refused_with_a_move(
+    translation: &Translation,
+    element: usize,
+    new_parent: usize,
+    label: &dyn Fn(&str) -> String,
+    tally: &mut MoveTally,
+) {
+    let after = translation.children(new_parent).last().copied();
+    let the_move = move_command(translation, element, new_parent, after);
+    let refused = catch_unwind(AssertUnwindSafe(|| -> Result<bool, String> {
+        let live = build_whole(translation)?;
+        live.frame(0.0);
+        let kept_before = kept(&live, &[]);
+        let error = live.apply(&[
+            the_move.clone(),
+            Command::Drop {
+                element: ObjectRef::Loaded(0),
+            },
+        ]);
+        Ok(
+            error.is_err_and(|error| error.problem == BatchProblem::DropRoot)
+                && kept(&live, &[]) == kept_before,
+        )
+    }));
+    match refused {
+        Ok(Ok(true)) => tally.kept_checked += 1,
+        Ok(Ok(false)) => tally
+            .different
+            .push(label("refused with a drop of the root: changed something")),
+        Ok(Err(error)) => tally.different.push(label(&error)),
+        Err(_) => tally.different.push(label("refused batch panics")),
+    }
+}
+
+/// Moves per source for the move oracle: the first elements of each.
+const MOVED_PER_SOURCE: usize = 12;
+
+/// Each of the first elements of every qualifying source, moved after a
+/// frame (under other boxes, among its siblings, and away and back), equals
+/// the source built whole in the tree the move leaves; so do a mixed batch
+/// per source, and a refused batch with a move changes nothing.
+#[test]
+fn a_moved_element_equals_a_build_in_its_new_place() {
+    let mut tallies = std::collections::BTreeMap::new();
+    let mut tally = MoveTally::default();
+    for (_, name, translation, _) in qualifying(&mut tallies) {
+        tally.sources += 1;
+        move_fan_out(&name, &translation, MOVED_PER_SOURCE, &|_| {}, &mut tally);
+    }
+    tally.report(&format!(
+        "move (first {MOVED_PER_SOURCE} elements of each source)"
+    ));
+    assert!(
+        tally.different.is_empty(),
+        "{} different",
+        tally.different.len()
+    );
+}
+
+/// Inside a scroll, with the content scrolled: every element of the
+/// scroller moved equals the scroller built in that tree and scrolled the
+/// same, the content box itself (with its scroll constraint) included.
+#[test]
+fn a_moved_element_in_a_scroll_equals_a_build_in_its_new_place() {
+    let translation = translate(&fixtures::scroller()).expect("the scroller qualifies");
+    let offset = key("ScrollConstraint", "scrollOffsetY");
+    let scroll = |live: &Live| {
+        for constraint in live
+            .table()
+            .into_iter()
+            .flatten()
+            .filter(|object| object.is_type_of(ScrollConstraintBase::TYPE_KEY))
+        {
+            CoreRegistry::set_double_handle(&constraint, offset.into(), -30.0);
+        }
+    };
+    let mut tally = MoveTally {
+        sources: 1,
+        ..MoveTally::default()
+    };
+    move_fan_out("scroller", &translation, usize::MAX, &scroll, &mut tally);
+    tally.report("move in a scroll");
+    assert!(tally.compared >= 12, "{} compared", tally.compared);
+    assert!(
+        tally.different.is_empty(),
+        "{} different",
+        tally.different.len()
+    );
 }
 
 /// The lists of tests the CSS scenes are gathered from name every test in

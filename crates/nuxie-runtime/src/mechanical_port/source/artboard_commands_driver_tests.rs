@@ -8,7 +8,7 @@ use super::*;
 use crate::ArtboardInstance;
 use crate::page_player::{
     CommandRefusal, DriverFault, DriverRound, HostDriver, Output, PagePlayer, Playback,
-    SceneObject, SceneWriter, Step,
+    SceneObject, SceneWriteError, SceneWriter, Step,
 };
 use crate::source::generated::animation::{
     any_state_base::AnyStateBase, entry_state_base::EntryStateBase,
@@ -21,10 +21,15 @@ const FRAME: f32 = 1.0 / 60.0;
 /// What a driver round answered for a batch.
 type Answer = Rc<RefCell<Vec<Result<BatchApplied, CommandRefusal>>>>;
 
-/// A batch as a driver hands it to its round: Rust values, or a buffer.
+/// What a driver round answered for a reset.
+type ResetAnswer = Rc<RefCell<Vec<Result<bool, SceneWriteError>>>>;
+
+/// A batch as a driver hands it to its round: Rust values, or a buffer; or
+/// a reset of the object named.
 pub(super) enum Batch {
     Values(Vec<Command>),
     Bytes(Vec<u8>),
+    Reset(SceneObject),
 }
 
 /// A driver that applies each batch it is handed in round 0 of the next
@@ -33,6 +38,7 @@ struct Batches {
     target: SceneObject,
     pending: Rc<RefCell<Vec<Batch>>>,
     answers: Answer,
+    resets: ResetAnswer,
 }
 
 impl HostDriver for Batches {
@@ -47,6 +53,10 @@ impl HostDriver for Batches {
                 let answer = match batch {
                     Batch::Values(commands) => scene.apply_commands(&self.target, &commands),
                     Batch::Bytes(bytes) => scene.apply_command_buffer(&self.target, &bytes),
+                    Batch::Reset(object) => {
+                        self.resets.borrow_mut().push(scene.reset(&object));
+                        continue;
+                    }
                 };
                 self.answers.borrow_mut().push(answer);
             }
@@ -64,6 +74,7 @@ pub(super) struct Page {
     player: PagePlayer,
     pending: Rc<RefCell<Vec<Batch>>>,
     answers: Answer,
+    resets: ResetAnswer,
 }
 
 impl Page {
@@ -79,14 +90,8 @@ impl Page {
         };
         let pending = Rc::new(RefCell::new(Vec::new()));
         let answers = Rc::new(RefCell::new(Vec::new()));
+        let resets = Rc::new(RefCell::new(Vec::new()));
         let player = PagePlayer::default();
-        player
-            .set_driver(Some(Box::new(Batches {
-                target: SceneObject::root(0),
-                pending: pending.clone(),
-                answers: answers.clone(),
-            })))
-            .expect("no step is running");
         let mut page = Self {
             live,
             board,
@@ -94,9 +99,32 @@ impl Page {
             player,
             pending,
             answers,
+            resets,
         };
+        page.drive_target(SceneObject::root(0));
         page.step(0.0);
         page
+    }
+
+    /// Give the page a driver that applies its batches to `target`.
+    fn drive_target(&self, target: SceneObject) {
+        self.player
+            .set_driver(Some(Box::new(Batches {
+                target,
+                pending: self.pending.clone(),
+                answers: self.answers.clone(),
+                resets: self.resets.clone(),
+            })))
+            .expect("no step is running");
+    }
+
+    /// Reset `object` in one step's first round; whether anything was
+    /// reset.
+    pub(super) fn step_with_reset(&mut self, object: SceneObject) -> (Output, bool) {
+        self.pending.borrow_mut().push(Batch::Reset(object));
+        let output = self.step(FRAME);
+        let answer = self.resets.borrow_mut().pop().expect("the driver reset");
+        (output, answer.expect("the object resets"))
     }
 
     pub(super) fn step(&mut self, elapsed_seconds: f32) -> Output {
@@ -356,28 +384,16 @@ fn a_page_on_a_machine_refuses_drops_and_moves_and_a_target_that_is_no_instance(
             problem: BatchProblem::MoveWhileStateMachineBound,
         }))
     );
-    page.player
-        .set_driver(Some(Box::new(Batches {
-            target: SceneObject::nested(
-                vec![crate::RuntimeGeometryHitPathSegment {
-                    artboard_global_id: 0,
-                    local_id: 999,
-                }],
-                0,
-            ),
-            pending: page.pending.clone(),
-            answers: page.answers.clone(),
-        })))
-        .expect("no step is running");
+    page.drive_target(SceneObject::nested(
+        vec![crate::RuntimeGeometryHitPathSegment {
+            artboard_global_id: 0,
+            local_id: 999,
+        }],
+        0,
+    ));
     let (_, lost) = page.step_with(Vec::new());
     assert!(matches!(lost, Err(CommandRefusal::Target(_))), "{lost:?}");
-    page.player
-        .set_driver(Some(Box::new(Batches {
-            target: SceneObject::root(1),
-            pending: page.pending.clone(),
-            answers: page.answers.clone(),
-        })))
-        .expect("no step is running");
+    page.drive_target(SceneObject::root(1));
     let (_, not_an_instance) = page.step_with(Vec::new());
     assert_eq!(
         not_an_instance,
@@ -412,4 +428,91 @@ fn a_static_page_takes_drops_and_moves_in_a_driver_round() {
     assert!(page.live.table()[6].is_none(), "a is gone");
     assert_eq!(frame_of(&page.live.loaded(16)).0, 0.0, "c leads the row");
     assert_eq!(frame_of(&page.live.loaded(11)).0, 40.0, "b follows it");
+}
+
+/// Ruling 5 (stage 1d): a page reset of the root of an instance that
+/// batches created, set, dropped and moved objects in, kept as it is
+/// (docs/PORTING.md "Page resets"). Nothing panics. Each object reads its
+/// start from the file's object at its table slot: the loaded scroll goes
+/// back to the file's offset; the created one, whose slot is past the
+/// file's table, reads no source and goes back to (0, 0). Property values
+/// are left alone, whoever wrote them: the set opacity stays, the moved box
+/// stays where the move put it, the dropped box stays gone and the created
+/// box stays.
+#[test]
+fn a_reset_of_an_edited_instance_reads_the_file_by_slot_and_keeps_the_edits() {
+    use crate::mechanical_port::source::constraints::scrolling::scroll_constraint::ScrollConstraint;
+    let live = Live::load(&fixtures::scroller()).expect("scroller");
+    let mut page = Page::new(live, false);
+    let opacity = key("LayoutComponent", "opacity");
+    let mut batch = box_commands(
+        100,
+        ObjectRef::Loaded(3),
+        Some(ObjectRef::Loaded(6)),
+        fixtures::YELLOW,
+    );
+    batch.extend([
+        Command::Create {
+            id: 105,
+            kind: kind("ScrollConstraint"),
+            parent: ObjectRef::Id(100),
+            after: Some(ObjectRef::Id(103)),
+        },
+        Command::Set {
+            object: ObjectRef::Loaded(10),
+            property: opacity,
+            value: CommandValue::Number(0.5),
+        },
+        Command::Drop {
+            element: ObjectRef::Loaded(15),
+        },
+        Command::Move {
+            id: ObjectRef::Loaded(25),
+            parent: ObjectRef::Loaded(6),
+            after: None,
+        },
+    ]);
+    page.step_with(batch).1.expect("the batch applies");
+
+    // Scrolling writes the offsets, which a batch cannot.
+    let offset = key("ScrollConstraint", "scrollOffsetY");
+    let loaded = page.live.loaded(9);
+    let created = page.live.object(105);
+    for (constraint, y) in [(&loaded, -30.0), (&created, -10.0)] {
+        assert!(CoreRegistry::set_double_handle(constraint, offset.into(), y));
+    }
+    let offset_of = |constraint: &CoreHandle| {
+        constraint
+            .with_downcast::<ScrollConstraint, _>(ScrollConstraint::offset_y)
+            .expect("a scroll constraint")
+    };
+    assert_eq!((offset_of(&loaded), offset_of(&created)), (-30.0, -10.0));
+
+    let (_, changed) = page.step_with_reset(SceneObject::root(0));
+    assert!(changed, "the scrolls were reset");
+    assert_eq!(offset_of(&loaded), 0.0, "the file's offset");
+    assert_eq!(offset_of(&created), 0.0, "no source: (0, 0)");
+    let red = page.live.loaded(10);
+    assert_eq!(
+        CoreRegistry::get_double_handle(&red, opacity.into()),
+        Some(0.5),
+        "the set opacity stays"
+    );
+    assert!(page.live.table()[15].is_none(), "the dropped box stays gone");
+    let content = page.live.loaded(6);
+    let children = content
+        .with(|object| {
+            object
+                .as_container_component()
+                .map(|container| container.children().to_vec())
+        })
+        .flatten()
+        .expect("the content's children");
+    let place = |object: &CoreHandle| children.iter().position(|child| child == object);
+    assert!(
+        place(&page.live.loaded(25)) < place(&red),
+        "the moved box stays first"
+    );
+    assert_eq!(frame_of(&page.live.loaded(25)).1, 0.0, "laid out first");
+    assert!(page.live.object(100).is_alive(), "the created box stays");
 }

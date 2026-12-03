@@ -880,40 +880,203 @@ impl Translation {
 
     /// The file's tree with `element` (and what it holds) under `parent`,
     /// right after its child `after`, or first when none. The element's
-    /// records are made as one run, right before the parent's next child
-    /// (or last), or right after the parent when it goes first, as a file
-    /// holding that tree would list them.
+    /// records are made as one run, right after `after` and the records of
+    /// its subtree that follow it without a break, or right after the
+    /// parent when it goes first, but never past a record made after the
+    /// parent that follows the element in the tree: as a file holding that
+    /// tree would list them, boxes and shapes in tree order. (A file may
+    /// write some of a subtree later, as the CSS builders write every box's
+    /// style and paints at the end; those stay where they are, except that
+    /// what such a file wrote of the parent's children before the element
+    /// is made ahead of the run, since a created parent's children are made
+    /// in order.)
     fn moved(&self, element: usize, parent: usize, after: Option<usize>) -> Arrangement {
-        let within = self.within(element);
-        let mut parents = self.parents.clone();
+        self.moved_in(&self.arrangement(), element, parent, after)
+    }
+
+    /// `moved`, on the tree `from` describes: a later move of a batch. A
+    /// place `from` gave a record stays while it still names the sibling
+    /// before it.
+    fn moved_in(
+        &self,
+        from: &Arrangement,
+        element: usize,
+        parent: usize,
+        after: Option<usize>,
+    ) -> Arrangement {
+        let within: Vec<bool> = (0..self.table.len())
+            .map(|index| {
+                let mut at = index;
+                loop {
+                    if at == element {
+                        break true;
+                    }
+                    if at == 0 {
+                        break false;
+                    }
+                    at = from.parents[at];
+                }
+            })
+            .collect();
+        let mut parents = from.parents.clone();
         parents[element] = parent;
-        let (block, mut sequence): (Vec<usize>, Vec<usize>) =
-            (0..self.table.len()).partition(|index| within[*index]);
-        let at = match after {
+        let (block, mut sequence): (Vec<usize>, Vec<usize>) = from
+            .sequence
+            .iter()
+            .copied()
+            .partition(|index| within[*index]);
+        let after_run = match after {
             Some(after) => {
-                let children: Vec<usize> = sequence
+                let under_after = |mut index: usize| loop {
+                    if index == after {
+                        break true;
+                    }
+                    if index == 0 {
+                        break false;
+                    }
+                    index = parents[index];
+                };
+                sequence
                     .iter()
-                    .copied()
-                    .filter(|index| *index != 0 && parents[*index] == parent)
-                    .collect();
-                let next = children
-                    .iter()
-                    .position(|child| *child == after)
-                    .and_then(|at| children.get(at + 1));
-                next.and_then(|next| sequence.iter().position(|index| index == next))
-                    .unwrap_or(sequence.len())
+                    .position(|index| *index == after)
+                    .map_or(sequence.len(), |start| {
+                        start
+                            + sequence[start..]
+                                .iter()
+                                .take_while(|index| under_after(**index))
+                                .count()
+                    })
             }
             None => sequence
                 .iter()
                 .position(|index| *index == parent)
                 .map_or(sequence.len(), |at| at + 1),
         };
+        // The final tree, with the run where `after` puts it, to find what
+        // follows the element.
+        let mut placed_after = from.placed.clone();
+        placed_after.insert(element, after);
+        let mut at_after_run = sequence.clone();
+        at_after_run.splice(after_run..after_run, block.iter().copied());
+        let final_tree = Arrangement {
+            parents: parents.clone(),
+            sequence: at_after_run,
+            placed: placed_after,
+        };
+        let children = self.children_made(&final_tree);
+        let mut walk = vec![usize::MAX; self.table.len()];
+        let mut stack = vec![0];
+        let mut visited = 0;
+        while let Some(record) = stack.pop() {
+            walk[record] = visited;
+            visited += 1;
+            stack.extend(children[record].iter().rev().copied());
+        }
+        let following = sequence
+            .iter()
+            .position(|index| *index == parent)
+            .and_then(|parent_at| {
+                (parent_at + 1..sequence.len()).find(|at| {
+                    walk[sequence[*at]] != usize::MAX && walk[sequence[*at]] > walk[element]
+                })
+            });
+        let at = match following.filter(|following| *following < after_run) {
+            // The parent's children are made in order, so what the file
+            // wrote of the children before the element after this point
+            // (a style or paint written at the end) comes along, ahead of
+            // the run.
+            Some(at) => {
+                let before: Vec<usize> = children[parent]
+                    .iter()
+                    .copied()
+                    .take_while(|child| *child != element)
+                    .collect();
+                let under_before = |mut index: usize| loop {
+                    if before.contains(&index) {
+                        break true;
+                    }
+                    if index == 0 {
+                        break false;
+                    }
+                    index = parents[index];
+                };
+                let lifted: Vec<usize> = sequence[at..]
+                    .iter()
+                    .copied()
+                    .filter(|index| self.in_prelude[*index].is_none() && under_before(*index))
+                    .collect();
+                sequence.retain(|index| !lifted.contains(index));
+                sequence.splice(at..at, lifted.iter().copied());
+                at + lifted.len()
+            }
+            None => after_run,
+        };
         sequence.splice(at..at, block);
+        let previous = |record: usize| {
+            let at = sequence.iter().position(|index| *index == record)?;
+            sequence[..at]
+                .iter()
+                .rev()
+                .find(|sibling| **sibling != 0 && parents[**sibling] == parents[record])
+                .copied()
+        };
+        let mut placed: HashMap<usize, Option<usize>> = from
+            .placed
+            .iter()
+            .filter(|(record, place)| **record != element && previous(**record) == **place)
+            .map(|(record, place)| (*record, *place))
+            .collect();
+        placed.insert(element, after);
         Arrangement {
             parents,
             sequence,
-            placed: HashMap::from([(element, after)]),
+            placed,
         }
+    }
+
+    /// Each record's children in the tree `arrangement` describes, in the
+    /// order its commands make them: the prelude's as loaded, then each made
+    /// record after the sibling it is placed after.
+    fn children_made(&self, arrangement: &Arrangement) -> Vec<Vec<usize>> {
+        let mut children = vec![Vec::new(); self.table.len()];
+        let mut loaded: Vec<(u32, usize)> = (1..self.table.len())
+            .filter_map(|index| self.in_prelude[index].map(|place| (place, index)))
+            .collect();
+        loaded.sort_unstable();
+        for (_, index) in loaded {
+            children[arrangement.parents[index]].push(index);
+        }
+        for (at, &index) in arrangement.sequence.iter().enumerate() {
+            if index == 0 || self.in_prelude[index].is_some() {
+                continue;
+            }
+            let parent = arrangement.parents[index];
+            let after = match arrangement.placed.get(&index) {
+                Some(after) => *after,
+                None => arrangement.sequence[..at]
+                    .iter()
+                    .rev()
+                    .find(|sibling| **sibling != 0 && arrangement.parents[**sibling] == parent)
+                    .copied(),
+            };
+            let list = &mut children[parent];
+            let slot = after
+                .and_then(|after| list.iter().position(|child| *child == after))
+                .map_or(0, |at| at + 1);
+            list.insert(slot, index);
+        }
+        children
+    }
+
+    /// The children of `parent` in the tree `arrangement` describes, in
+    /// order.
+    fn children_in(arrangement: &Arrangement, parent: usize) -> Vec<usize> {
+        arrangement
+            .sequence
+            .iter()
+            .copied()
+            .filter(|index| *index != 0 && arrangement.parents[*index] == parent)
+            .collect()
     }
 
     /// The children of `parent` in the file's tree, in order.
@@ -1706,10 +1869,26 @@ fn move_extras(live: &Live, semantic_top: Option<&SemanticNodeRef>) -> Vec<Strin
                 .get(&Rc::as_ptr(&node))
                 .cloned()
                 .unwrap_or_else(|| "?".to_owned());
-            lines.push(format!("focus {depth} {label}"));
+            lines.push(format!(
+                "focus {depth} {label} has focus {}",
+                node.borrow().has_focus()
+            ));
             let children = node.borrow().children().to_vec();
             stack.extend(children.into_iter().rev().map(|child| (depth + 1, child)));
         }
+        let focused = manager.with_focus_manager(|manager| manager.primary_focus());
+        lines.push(format!(
+            "focused {}",
+            focused.map_or_else(
+                || "none".to_owned(),
+                |node| {
+                    focus_owner
+                        .get(&Rc::as_ptr(&node))
+                        .cloned()
+                        .unwrap_or_else(|| "?".to_owned())
+                }
+            )
+        ));
     }
     // Semantic nodes are kept in the order they joined, so each node's
     // children are compared as a set.
@@ -1899,6 +2078,9 @@ enum MoveOutcome {
     EqualAfterSettling(Notes),
     Refused(BatchProblem),
     Different(String),
+    /// The focus record to hold focus does not take it (not focusable
+    /// where it is, or hidden).
+    NotFocusable,
 }
 
 /// What an equal comparison allowed.
@@ -1920,7 +2102,12 @@ fn settle(live: &Live) {
 /// The whole build, given trees and a frame, then each of `batches`
 /// applied in turn with a frame after each, compared with `reference` built
 /// whole in its own tree, without the records in `without`, given trees and
-/// a frame. `start` builds the instance the batches go to.
+/// a frame. `start` builds the instance the batches go to. With `hold`, the
+/// node of that focus record holds focus in both, from before the batches
+/// in the one and once built in the other, and clearing focus afterwards
+/// must leave no node with focus in either. Every focus and semantic node
+/// a record had before the batches is the same node after them, with the
+/// same semantic id.
 fn compare_batches(
     translation: &Translation,
     start: &dyn Fn() -> Result<Live, Unwritable>,
@@ -1928,6 +2115,7 @@ fn compare_batches(
     reference: &Arrangement,
     without: &[bool],
     before: &dyn Fn(&Live),
+    hold: Option<usize>,
 ) -> Result<MoveOutcome, Unwritable> {
     let semantic = translation
         .table
@@ -1936,15 +2124,55 @@ fn compare_batches(
     let live = start()?;
     let live_top = with_trees(&live, semantic);
     live.frame(0.0);
+    if let Some(hold) = hold
+        && !take_focus(&live, translation, hold)
+    {
+        return Ok(MoveOutcome::NotFocusable);
+    }
+    let nodes = node_identities(&live);
+    let (listed, in_tree) = order_lists(&live);
+    let in_tree_order = listed == in_tree;
     for batch in batches {
         if let Err(error) = live.apply(batch) {
             return Ok(MoveOutcome::Refused(error.problem));
         }
         live.frame(0.0);
     }
+    if let Some(changed) = identities_changed(&live, &nodes) {
+        return Ok(MoveOutcome::Different(changed));
+    }
+    // What reads the order list stays listed in tree order, as a file lists
+    // it, whatever the build it is compared with does.
+    let (listed, in_tree) = order_lists(&live);
+    if in_tree_order && listed != in_tree {
+        return Ok(MoveOutcome::Different(format!(
+            "the order list leaves tree order: {listed} for {in_tree}"
+        )));
+    }
     let expected = build_arranged(translation, reference, without)?;
     let expected_top = with_trees(&expected, semantic);
     expected.frame(0.0);
+    if let Some(hold) = hold
+        && !take_focus(&expected, translation, hold)
+    {
+        return Ok(MoveOutcome::Different(
+            "the build's focus record does not take focus".to_owned(),
+        ));
+    }
+    let cleared = |outcome: MoveOutcome| -> MoveOutcome {
+        if hold.is_none()
+            || !matches!(
+                outcome,
+                MoveOutcome::Equal(_) | MoveOutcome::EqualAfterSettling(_)
+            )
+        {
+            return outcome;
+        }
+        match focus_left_after_clearing(&live).or_else(|| focus_left_after_clearing(&expected)) {
+            Some(left) => MoveOutcome::Different(left),
+            None => outcome,
+        }
+    };
     let scrolls_carried = carry_scroll_offsets(&live, &expected);
     let seen = |live: &Live, top: Option<&SemanticNodeRef>| Seen::of(live, top, before);
     let (expected_seen, live_seen) = (
@@ -1956,7 +2184,10 @@ fn compare_batches(
         listed_as_a_file: live_seen.listed_as_a_file(expected_seen),
     };
     let Some(at_once) = live_seen.difference(&expected_seen) else {
-        return Ok(MoveOutcome::Equal(notes(&live_seen, &expected_seen)));
+        return Ok(cleared(MoveOutcome::Equal(notes(
+            &live_seen,
+            &expected_seen,
+        ))));
     };
     settle(&expected);
     settle(&live);
@@ -1964,10 +2195,118 @@ fn compare_batches(
         seen(&expected, expected_top.as_ref()),
         seen(&live, live_top.as_ref()),
     );
-    Ok(match live_seen.difference(&expected_seen) {
+    Ok(cleared(match live_seen.difference(&expected_seen) {
         None => MoveOutcome::EqualAfterSettling(notes(&live_seen, &expected_seen)),
         Some(settled) => MoveOutcome::Different(format!("{at_once}; once settled: {settled}")),
-    })
+    }))
+}
+
+/// The object made for record `index` of `translation`.
+fn record_in(live: &Live, translation: &Translation, index: usize) -> Option<CoreHandle> {
+    match translation.reference(index) {
+        ObjectRef::Loaded(place) => live.table().get(place as usize).cloned().flatten(),
+        ObjectRef::Id(id) => live.instance.command_object(id),
+    }
+}
+
+/// Give the node of focus record `index` focus; whether it took it.
+fn take_focus(live: &Live, translation: &Translation, index: usize) -> bool {
+    let Some(node) = record_in(live, translation, index).and_then(|record| {
+        record
+            .with_downcast::<FocusData, _>(FocusData::existing_focus_node)
+            .flatten()
+    }) else {
+        return false;
+    };
+    let Some(manager) = live
+        .root
+        .with_downcast::<Artboard, _>(Artboard::focus_manager)
+        .flatten()
+    else {
+        return false;
+    };
+    manager.with_focus_manager_mut(|manager| manager.set_focus(node.clone()));
+    manager.with_focus_manager(|manager| manager.has_focus(&node))
+}
+
+/// Clear focus; the first focus node that still says it has focus.
+fn focus_left_after_clearing(live: &Live) -> Option<String> {
+    let manager = live
+        .root
+        .with_downcast::<Artboard, _>(Artboard::focus_manager)
+        .flatten()?;
+    manager.with_focus_manager_mut(|manager| manager.clear_focus());
+    let mut stack = manager.with_focus_manager(|manager| manager.root_nodes().to_vec());
+    let mut seen = 0;
+    while let Some(node) = stack.pop() {
+        seen += 1;
+        if seen > 100_000 {
+            return Some("the focus tree runs in a cycle".to_owned());
+        }
+        if node.borrow().has_focus() {
+            return Some("a focus node has focus after focus was cleared".to_owned());
+        }
+        stack.extend(node.borrow().children().to_vec());
+    }
+    None
+}
+
+/// Each record's focus node and semantic node (with its id), as they are.
+type NodeIdentities = Vec<(
+    CoreHandle,
+    Option<FocusNodeRef>,
+    Option<(SemanticNodeRef, u32)>,
+)>;
+
+fn node_identities(live: &Live) -> NodeIdentities {
+    live.table()
+        .into_iter()
+        .flatten()
+        .map(|object| {
+            let focus = object
+                .with_downcast::<FocusData, _>(FocusData::existing_focus_node)
+                .flatten();
+            let semantic = object
+                .with(|object| {
+                    object
+                        .as_semantic_data()
+                        .and_then(|data| data.existing_semantic_node())
+                })
+                .flatten()
+                .map(|node| {
+                    let id = node.borrow().id();
+                    (node, id)
+                });
+            (object, focus, semantic)
+        })
+        .collect()
+}
+
+/// The first record whose focus or semantic node is not the one it had,
+/// or whose semantic node took another id.
+fn identities_changed(live: &Live, before: &NodeIdentities) -> Option<String> {
+    let now = node_identities(live);
+    for (object, focus, semantic) in before {
+        let Some((_, now_focus, now_semantic)) = now.iter().find(|(at, _, _)| at == object) else {
+            continue;
+        };
+        if let Some(focus) = focus
+            && !now_focus.as_ref().is_some_and(|now| Rc::ptr_eq(now, focus))
+        {
+            return Some(format!("{}: another focus node", kind_name(object)));
+        }
+        if let Some((node, id)) = semantic
+            && !now_semantic
+                .as_ref()
+                .is_some_and(|(now, now_id)| Rc::ptr_eq(now, node) && now_id == id)
+        {
+            return Some(format!(
+                "{}: another semantic node or id",
+                kind_name(object)
+            ));
+        }
+    }
+    None
 }
 
 /// The move oracle's counts.
@@ -1984,6 +2323,17 @@ struct MoveTally {
     kept_checked: usize,
     /// Mixed batches compared (a late create, a drop and a move).
     mixed: usize,
+    /// Batches of several moves: two nested boxes reversed, and three.
+    reversed_pairs: usize,
+    reversed_chains: usize,
+    /// Batches that create a box and move another into it, and those of
+    /// them whose created box holds a focus record (a scope).
+    created_into: usize,
+    created_into_scope: usize,
+    /// Batches run with a focus node inside the moved boxes holding focus,
+    /// and those whose node did not take focus.
+    focus_held: usize,
+    not_focusable: usize,
     scrolls_carried: usize,
     listed_as_a_file: usize,
 }
@@ -2014,6 +2364,7 @@ impl MoveTally {
                 self.compared += 1;
                 self.different.push(format!("{label}: {difference}"));
             }
+            Ok(Ok(MoveOutcome::NotFocusable)) => self.not_focusable += 1,
             Ok(Err(Unwritable::Crossed)) => self.unwritable += 1,
             Ok(Err(Unwritable::Other(error))) => {
                 self.different.push(format!("{label}: {error}"));
@@ -2044,6 +2395,17 @@ impl MoveTally {
             self.mixed,
             self.listed_as_a_file,
             self.scrolls_carried,
+        );
+        eprintln!(
+            "[move] {title}: two boxes reversed {}, three reversed {}, created and moved into {} \
+             ({} with a focus scope on the created box), with focus held inside {}, focus not \
+             taken {}",
+            self.reversed_pairs,
+            self.reversed_chains,
+            self.created_into,
+            self.created_into_scope,
+            self.focus_held,
+            self.not_focusable,
         );
         for (problem, count) in &self.refused {
             eprintln!("[move]   refused ({count}): {problem}");
@@ -2093,7 +2455,15 @@ fn move_fan_out(
         let mut run =
             |what: &str, batches: Vec<Vec<Command>>, reference: Arrangement, without: &[bool]| {
                 let outcome = catch_unwind(AssertUnwindSafe(|| {
-                    compare_batches(translation, &whole, &batches, &reference, without, before)
+                    compare_batches(
+                        translation,
+                        &whole,
+                        &batches,
+                        &reference,
+                        without,
+                        before,
+                        None,
+                    )
                 }));
                 tally.count(&label(what), outcome);
             };
@@ -2225,6 +2595,7 @@ fn move_fan_out(
                     &translation.moved(element, new_parent, after),
                     &translation.within(dropped),
                     before,
+                    None,
                 )
             }));
             tally.mixed += 1;
@@ -2273,6 +2644,222 @@ fn refused_with_a_move(
         Ok(Err(error)) => tally.different.push(label(&error)),
         Err(_) => tally.different.push(label("refused batch panics")),
     }
+}
+
+/// Batches of several moves per source, among its first `limit`
+/// elements, each compared whole with the source built in the final tree:
+/// for each nested pair (one within the other), the inner box goes up
+/// beside the outer one and the outer one goes under it; for each nested
+/// three, the innermost goes up and the other two go under it in reverse;
+/// and per element, a batch that creates another element and moves this
+/// one into it, choosing one that holds a focus record when there is one.
+/// Each runs with no focus held, and again with focus held by the first
+/// focus node inside the moved boxes when there is one.
+fn multi_move_fan_out(
+    name: &str,
+    translation: &Translation,
+    limit: usize,
+    pairs_per_source: usize,
+    tally: &mut MoveTally,
+) {
+    let none = vec![false; translation.table.len()];
+    let whole = || build_whole(translation).map_err(Unwritable::Other);
+    let elements: Vec<usize> = translation.elements.iter().take(limit).copied().collect();
+    let movable = |index: usize| translation.is_box(translation.parents[index]);
+    let is_scope = |record: usize| {
+        translation.table[record].is_a("FocusData")
+            && translation
+                .children(translation.parents[record])
+                .into_iter()
+                .find(|child| translation.table[*child].is_a("FocusData"))
+                == Some(record)
+    };
+    let holds = |inside: &[usize]| -> Vec<Option<usize>> {
+        let first = (0..translation.table.len()).find(|record| {
+            is_scope(*record)
+                && inside
+                    .iter()
+                    .any(|element| translation.within(*element)[*record])
+        });
+        std::iter::once(None).chain(first.map(Some)).collect()
+    };
+    let run = |what: String,
+               start: &dyn Fn() -> Result<Live, Unwritable>,
+               batch: Vec<Command>,
+               reference: Arrangement,
+               inside: &[usize],
+               tally: &mut MoveTally| {
+        for hold in holds(inside) {
+            let outcome = catch_unwind(AssertUnwindSafe(|| {
+                compare_batches(
+                    translation,
+                    start,
+                    std::slice::from_ref(&batch),
+                    &reference,
+                    &none,
+                    &|_| {},
+                    hold,
+                )
+            }));
+            tally.focus_held += usize::from(hold.is_some());
+            tally.count(&format!("{name} {what}, holding {hold:?}"), outcome);
+        }
+    };
+    let nested = |outer: usize, inner: usize| {
+        outer != inner && translation.within(outer)[inner] && movable(outer) && movable(inner)
+    };
+    // Two nested boxes reversed.
+    let mut pairs = 0;
+    for &outer in &elements {
+        for &inner in &elements {
+            if !nested(outer, inner) || pairs == pairs_per_source {
+                continue;
+            }
+            pairs += 1;
+            let up = translation.moved(inner, translation.parents[outer], Some(outer));
+            let last = Translation::children_in(&up, inner).last().copied();
+            let reversed = translation.moved_in(&up, outer, inner, last);
+            let batch = vec![
+                move_command(translation, inner, translation.parents[outer], Some(outer)),
+                move_command(translation, outer, inner, last),
+            ];
+            tally.reversed_pairs += 1;
+            run(
+                format!("{inner} up beside {outer}, {outer} under it"),
+                &whole,
+                batch,
+                reversed,
+                &[outer],
+                tally,
+            );
+        }
+    }
+    // Three nested boxes reversed.
+    let mut chains = 0;
+    for &outer in &elements {
+        for &middle in &elements {
+            for &inner in &elements {
+                if !nested(outer, middle) || !nested(middle, inner) || chains == pairs_per_source {
+                    continue;
+                }
+                chains += 1;
+                let first = translation.moved(inner, translation.parents[outer], Some(outer));
+                let inner_last = Translation::children_in(&first, inner).last().copied();
+                let second = translation.moved_in(&first, middle, inner, inner_last);
+                let middle_last = Translation::children_in(&second, middle).last().copied();
+                let third = translation.moved_in(&second, outer, middle, middle_last);
+                let batch = vec![
+                    move_command(translation, inner, translation.parents[outer], Some(outer)),
+                    move_command(translation, middle, inner, inner_last),
+                    move_command(translation, outer, middle, middle_last),
+                ];
+                tally.reversed_chains += 1;
+                run(
+                    format!("{outer} > {middle} > {inner} reversed"),
+                    &whole,
+                    batch,
+                    third,
+                    &[outer],
+                    tally,
+                );
+            }
+        }
+    }
+    // A box created and another moved into it.
+    let holds_scope = |element: usize| {
+        translation
+            .children(element)
+            .into_iter()
+            .any(|child| is_scope(child))
+    };
+    for &element in &elements {
+        if !movable(element) {
+            continue;
+        }
+        let apart = |other: usize| {
+            other != element
+                && !translation.within(other)[element]
+                && !translation.within(element)[other]
+        };
+        let target = elements
+            .iter()
+            .copied()
+            .filter(|other| apart(*other))
+            .find(|other| holds_scope(*other))
+            .or_else(|| elements.iter().copied().find(|other| apart(*other)));
+        let Some(target) = target else {
+            continue;
+        };
+        let target_within = translation.within(target);
+        let made: Vec<bool> = translation
+            .all()
+            .iter()
+            .zip(&target_within)
+            .map(|(all, within)| *all && !within)
+            .collect();
+        let Ok(mut batch) = translation.commands(&target_within, &made) else {
+            tally.unwritable += 1;
+            continue;
+        };
+        let last = translation.children(target).last().copied();
+        batch.push(move_command(translation, element, target, last));
+        tally.created_into += 1;
+        tally.created_into_scope += usize::from(holds_scope(target));
+        run(
+            format!("{element} moved into {target}, created with it"),
+            &|| build_without(translation, target),
+            batch,
+            translation.moved(element, target, last),
+            &[element],
+            tally,
+        );
+    }
+}
+
+/// Nested pairs and threes reversed per source in the several-moves oracle.
+const REVERSED_PER_SOURCE: usize = 8;
+
+/// Batches of several moves, and a box moved into a box created with it,
+/// equal a build in the final tree: the whole snapshot, the focus tree
+/// with each node's focus flag and the focused node, clearing focus, and
+/// the semantic tree, with every node and semantic id kept. On every
+/// qualifying source, and on scenes of three nested boxes and one beside
+/// them in every mix of focus and semantic records.
+#[test]
+fn moves_in_one_batch_equal_a_build_in_the_final_tree() {
+    let mut tallies = std::collections::BTreeMap::new();
+    let mut tally = MoveTally::default();
+    for (_, name, translation, _) in qualifying(&mut tallies) {
+        tally.sources += 1;
+        tally.elements += translation.elements.len().min(MOVED_PER_SOURCE);
+        multi_move_fan_out(
+            &name,
+            &translation,
+            MOVED_PER_SOURCE,
+            REVERSED_PER_SOURCE,
+            &mut tally,
+        );
+    }
+    tally.report("several moves in a batch, sources");
+    let mut scenes = MoveTally::default();
+    for mix in 0..64_u32 {
+        let focus = [mix & 1 != 0, mix & 2 != 0, mix & 4 != 0];
+        let semantic = [mix & 8 != 0, mix & 16 != 0, mix & 32 != 0];
+        let name = format!("nest {focus:?} {semantic:?}");
+        let translation =
+            translate(&fixtures::focus_nest(focus, semantic)).expect("a nest scene qualifies");
+        scenes.sources += 1;
+        scenes.elements += translation.elements.len();
+        move_fan_out(&name, &translation, usize::MAX, &|_| {}, &mut scenes);
+        multi_move_fan_out(&name, &translation, usize::MAX, usize::MAX, &mut scenes);
+    }
+    scenes.report("several moves in a batch, nest scenes");
+    assert!(
+        tally.reversed_pairs > 0 && scenes.focus_held > 0 && scenes.created_into_scope > 0,
+        "every kind of case is reached"
+    );
+    let different: Vec<&String> = tally.different.iter().chain(&scenes.different).collect();
+    assert!(different.is_empty(), "{} different", different.len());
 }
 
 /// Moves per source for the move oracle: the first elements of each.
@@ -3051,6 +3638,80 @@ mod fixtures {
             obj(&mut b, "FocusData", &[("parentId", U(id))]);
             next += 1;
         }
+        b
+    }
+
+    /// A CSS artboard 300 by 300 holding a flex row "row" (id 3), with
+    /// three nested 40 by 40 boxes "a" > "b" > "c" and a box "d" beside
+    /// "a". Box i of a, b, c has a focus record when `focus[i]` and a
+    /// semantic record when `semantic[i]`, each right after its fill;
+    /// "d" has both.
+    pub(super) fn focus_nest(focus: [bool; 3], semantic: [bool; 3]) -> Vec<u8> {
+        use V::*;
+        let mut b = header(300.0, 300.0);
+        let mut next = 3;
+        let mut row = sized(300.0, 300.0);
+        row.push(("display", U(1)));
+        let row = css_box(&mut b, &mut next, 0, "row", &row, None);
+        let records = |b: &mut Vec<u8>, next: &mut u64, id: u64, focus: bool, semantic: bool| {
+            if focus {
+                obj(b, "FocusData", &[("parentId", U(id))]);
+                *next += 1;
+            }
+            if semantic {
+                obj(b, "SemanticData", &[("parentId", U(id))]);
+                *next += 1;
+            }
+        };
+        let mut parent = row;
+        for (index, (name, color)) in [("a", RED), ("b", GREEN), ("c", BLUE)]
+            .into_iter()
+            .enumerate()
+        {
+            let id = css_box(
+                &mut b,
+                &mut next,
+                parent,
+                name,
+                &sized(40.0, 40.0),
+                Some(color),
+            );
+            records(&mut b, &mut next, id, focus[index], semantic[index]);
+            parent = id;
+        }
+        let id = css_box(
+            &mut b,
+            &mut next,
+            row,
+            "d",
+            &sized(40.0, 40.0),
+            Some(YELLOW),
+        );
+        records(&mut b, &mut next, id, true, true);
+        b
+    }
+
+    /// A CSS artboard 300 by 100 holding a flex row "row" (id 3) of three
+    /// 40 by 40 boxes: "a" (id 6), "c" blue (id 9) and "d" green (id 14),
+    /// with "a"'s red fill (id 19) written last, after "d", as the CSS
+    /// builders write paints at the end of a file.
+    pub(super) fn paint_written_last() -> Vec<u8> {
+        use V::*;
+        let mut b = header(300.0, 100.0);
+        let mut next = 3;
+        let mut row = sized(300.0, 100.0);
+        row.push(("display", U(1)));
+        let row = css_box(&mut b, &mut next, 0, "row", &row, None);
+        let a = css_box(&mut b, &mut next, row, "a", &sized(40.0, 40.0), None);
+        css_box(&mut b, &mut next, row, "c", &sized(40.0, 40.0), Some(BLUE));
+        css_box(&mut b, &mut next, row, "d", &sized(40.0, 40.0), Some(GREEN));
+        assert_eq!((a, next), (6, 19));
+        obj(&mut b, "Fill", &[("parentId", U(a))]);
+        obj(
+            &mut b,
+            "SolidColor",
+            &[("parentId", U(next)), ("colorValue", Color(RED))],
+        );
         b
     }
 
@@ -7533,6 +8194,40 @@ fn a_moved_box_keeps_its_semantic_node() {
     let parent = moving.borrow().parent().expect("a parent");
     assert!(Rc::ptr_eq(&parent, &outside), "back under the outside node");
     assert!(under(&target.borrow()).is_empty());
+}
+
+/// A box moved or created after a paint the file writes at its end (the
+/// last child of its new parent) is listed in tree order, as a file lists
+/// it: before its new parent's later siblings, so it draws inside its
+/// parent's place in the draw order, not after them.
+#[test]
+fn a_box_placed_after_a_paint_written_last_stays_in_tree_order() {
+    let in_tree_order = |live: &Live| {
+        let (listed, in_tree) = order_lists(live);
+        assert_eq!(listed, in_tree, "listed as the tree holds it");
+    };
+    let live = Live::load(&fixtures::paint_written_last()).expect("paint written last");
+    live.frame(0.0);
+    in_tree_order(&live);
+    live.apply(&[move_to(
+        ObjectRef::Loaded(9),
+        ObjectRef::Loaded(6),
+        Some(ObjectRef::Loaded(19)),
+    )])
+    .expect("c moved under a, after its fill");
+    live.frame(0.0);
+    in_tree_order(&live);
+    let live = Live::load(&fixtures::paint_written_last()).expect("paint written last");
+    live.frame(0.0);
+    live.apply(&box_commands(
+        100,
+        ObjectRef::Loaded(6),
+        Some(ObjectRef::Loaded(19)),
+        fixtures::YELLOW,
+    ))
+    .expect("a box created under a, after its fill");
+    live.frame(0.0);
+    in_tree_order(&live);
 }
 
 // ---- Focus and semantic trees after a batch with several moves ----

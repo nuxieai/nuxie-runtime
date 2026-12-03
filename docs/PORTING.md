@@ -2553,22 +2553,29 @@ The focus and semantic trees are reconciled once per batch against the final
 tree (`reconcile_focus_and_semantics`), after the rebuild, when every record
 the batch created has its node, never move by move. The records in question
 are those within a moved box or created by the batch: no other record's
-ancestors changed. Each tree goes in three steps that read only the final
-tree, never the order of the batch's commands:
+ancestors changed. Created and moved records go through the same pass, and
+both trees take them in one order (`in_final_order`): by the place of the
+box that owns each record in the final tree, then by the record's own place.
+A box comes before every box under it, so a record comes after the records
+of every box above it, whatever order the object table or the batch's
+commands hold them in. The place of a record alone does not do this: a box's
+records can be written after the boxes it holds, and a box moved to the
+front of a box (`after: None`) puts its records ahead of that box's own. A
+node therefore joins only under a node that has already taken its place, and
+a new node has its id before any node joins under it. In that order:
 
-- every node out of place is detached, without blur, keeping its identity and
-  its semantic id. For focus that is the node of every scope record in
-  question, since a moved one may keep its parent and still change its place
-  among that parent's nodes. For semantics, whose children have no order, it
-  is a new node or one whose parent is not the node the final tree puts above
-  it;
-- those nodes go back in tree order, parents before children, each under the
-  node the final tree puts above it (the scope above the record's box; the
-  record's semantic parent, or the boundary or given node) and, for focus,
-  among that node's children in tree order, a nested host's nodes taking the
-  host's place;
+- semantics, whose children have no order: a new node, or one whose parent is
+  not the node the final tree puts above it (the record's semantic parent, or
+  the boundary or given node), is detached, keeping its identity and its
+  semantic id, and registers again;
+- focus, whose children have an order: the node of every scope record in
+  question is detached first, without blur, since a moved one may keep its
+  parent and still change its place among that parent's nodes; then each goes
+  back, or in when the batch created it (its node is made at its turn), under
+  the scope above the record's box, among that scope's children in tree
+  order, a nested host's nodes taking the host's place;
 - the focus flags on the focused node's ancestor chain are cleared before the
-  first step and set again, from the final tree, after the last.
+  focus step and set again, from the final tree, after it.
 
 No cycle can form, whatever the batch. When a node goes in, every attached
 node hangs under the node the final tree puts above it or under a node still
@@ -2581,14 +2588,35 @@ created in the same batch was moved before the new scope had a node, so the
 scope's flag stayed false and clearing focus stopped early. The semantic tree
 had neither problem (each register finds its parent from the tree as it
 stands and creates the parent's node on demand) and now goes through the
-same three steps. The same nodes and semantic ids stay, and a focused node
-keeps focus.
+same pass. The same nodes and semantic ids stay, and a focused node keeps
+focus.
 
-Two more semantic rules. A record the batch created takes its node before
-any comparison, as a focus scope does: otherwise, in a tree built at the
-top (no node outside it), a top-level node moved under a created record
-compared no parent with no parent and stayed at the top. And a batch that
-moves or creates a semantic record marks the semantic structure dirty. A
+Ordering by the record's own place, as the pass first did, broke twice on
+the semantic side, each time where a record came before the record of a box
+above it. A moved record compared with its created parent's node before that
+node existed, so in a tree built at the top (no node outside it) a top-level
+node moved under a created record compared no parent with no parent and
+stayed at the top. And a box moved to the front of a box created in the same
+batch registered under the created node before it had an id, which the
+semantic manager then indexed under 0 (below). The final order closes both,
+and the earlier rule that created records take their nodes first is gone.
+The focus side gave the right tree in both cases, since adding a node under
+a node not yet attached only links them, but it takes the same order.
+
+The semantic manager never indexes a parent that has no id
+(`SemanticManager::add_child`). It indexed the parent under its id, 0
+included, as upstream does (`src/semantic/semantic_manager.cpp`,
+`addChild`), so a child that joined first left its parent under 0: a
+request for focus by 0 reached that node, and dropping it left the entry
+holding it, since removal takes out only the node's own id. Load registers
+records in table order, as upstream does, so a file that writes a box's
+records after a box it holds reached this on load too
+(`a_file_writing_a_boxs_records_after_a_held_box_indexes_nothing_under_0`).
+The parent is indexed when it joins itself, and ids are assigned as before,
+so such a file changes only in that its index has no entry under 0.
+
+A batch that moves or creates a semantic record marks the semantic
+structure dirty. A
 CSS artboard reads semantic siblings in written order, and a refresh sorts
 again only for a change of structure, never for bounds alone, so a move
 among siblings that kept every parent left a host that had already read
@@ -2672,18 +2700,32 @@ one it has after. It runs on every qualifying source (up to 8 pairs and 8
 chains each) and on 64 scenes of three nested boxes and one beside them, in
 every mix of focus and semantic records. A box is also moved into a created
 box that holds a semantic record, with the moved box's own record at the top
-of the semantic tree and under another. A source with semantic records runs
-each batch, and on the scenes each single move too, a second time with the
-semantic tree built at the top, as a root artboard's is. Sources: 4168
-batches compared, all equal (2197 pairs, 1208 chains, 763 moves into a
-created box), 76 not writable. Scenes: 5948 compared, all equal (448 pairs,
-256 chains, 287 moves into a created box, 255 of them with a focus scope on
-it and 255 with a semantic record on it: the moved box's record at the top
-119 times, under another 40), focus held in 1790, 2974 with the semantic
-tree at the top. Before the two semantic rules above it showed 285
-differences (a top-level node left at the top) and 144 (the order a host
-reads after a move among siblings). The read before the batch turned up
-nothing else. It found the seating bound above: a box placed after a paint its new
+of the semantic tree and under another. Into a created box that holds a
+focus or semantic record the move goes at every place: first, and after each
+of the box's children, its records included, so the moved records often come
+before the created box's own. A source with semantic records runs each batch,
+and on the scenes each single move too, a second time with the semantic tree
+built at the top, as a root artboard's is. It also compares the semantic
+manager's index by the owner of each entry, and fails either side whose
+index holds an entry away from its node's own id or for a node the manager no
+longer holds: the build is a file, and a file can share the fault. A
+semantic node that joins under a node with no id fails a debug assertion in
+the reconcile. Sources: 4168 batches compared, all equal (2197 pairs, 1208
+chains, 763 moves into a created box), 76 not writable; no source has a
+created box with a focus or semantic record. Scenes: 11128 compared, all
+equal (448 pairs, 256 chains, 1722 moves into a created box, 1359 of them
+ahead of the created box's records, 1554 with a focus scope on it and 1554
+with a semantic record on it: the moved box's record at the top 738 times,
+under another 240), focus held in 4100, 5564 with the semantic tree at the
+top. Before the two semantic rules of
+round 2 it showed 285 differences (a top-level node left at the top) and
+144 (the order a host reads after a move among siblings). With the records
+taken by their own place again and the index guard off, 4606 of 8979 scene
+batches differ: 2149 stop on the assertion, 1449 builds index a node under
+0 (the reader fault), and 1008 leave a moved focus scope outside the created
+one (without the old created-first pass, the order breaks focus too). The
+read before the batch turned up nothing else. It found the seating bound
+above: a box placed after a paint its new
 parent's file writes at its end was listed, and drawn, after the parent's
 later siblings (`a_box_placed_after_a_paint_written_last_stays_in_tree_order`).
 

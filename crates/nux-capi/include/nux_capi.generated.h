@@ -4190,13 +4190,13 @@ NuxStatus nux_renderer_resize(struct NuxRenderer *renderer,
  * `out_outcome` is required and receives the receipt or the refusal. OK
  * for a batch that applied; INVALID_ARGUMENT for a malformed buffer, one
  * made against another schema, or a batch the engine refused; NOT_FOUND
- * for a target path that leads nowhere. On a player whose state machine is
- * bound to its artboard (every page with a machine), drops and moves are
- * refused and creates and sets apply. NULL_ARGUMENT for a NULL
+ * for a target that leads nowhere (list rows named with no path included).
+ * These three answers always write `out_outcome`. On a player whose state
+ * machine is bound to its artboard (every page with a machine), drops and
+ * moves are refused and creates and sets apply. NULL_ARGUMENT for a NULL
  * `out_outcome` or a NULL `commands` with a length, INVALID_STRUCT_SIZE
  * for an outcome too small, and HANDLE_MISMATCH for a writer whose turn has
- * ended; none of these applies anything or writes `out_outcome`, and
- * neither does the NOT_FOUND of a target that names list rows with no path.
+ * ended; none of these applies anything or writes `out_outcome`.
  */
 NuxStatus nux_scene_writer_apply_commands(struct NuxSceneWriter *writer,
                                           const struct NuxSceneObject *target,

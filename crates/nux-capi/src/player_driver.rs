@@ -852,13 +852,13 @@ fn command_object(object: &ObjectRef) -> NuxSceneCommandObject {
 /// `out_outcome` is required and receives the receipt or the refusal. OK
 /// for a batch that applied; INVALID_ARGUMENT for a malformed buffer, one
 /// made against another schema, or a batch the engine refused; NOT_FOUND
-/// for a target path that leads nowhere. On a player whose state machine is
-/// bound to its artboard (every page with a machine), drops and moves are
-/// refused and creates and sets apply. NULL_ARGUMENT for a NULL
+/// for a target that leads nowhere (list rows named with no path included).
+/// These three answers always write `out_outcome`. On a player whose state
+/// machine is bound to its artboard (every page with a machine), drops and
+/// moves are refused and creates and sets apply. NULL_ARGUMENT for a NULL
 /// `out_outcome` or a NULL `commands` with a length, INVALID_STRUCT_SIZE
 /// for an outcome too small, and HANDLE_MISMATCH for a writer whose turn has
-/// ended; none of these applies anything or writes `out_outcome`, and
-/// neither does the NOT_FOUND of a target that names list rows with no path.
+/// ended; none of these applies anything or writes `out_outcome`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nux_scene_writer_apply_commands(
     writer: *mut NuxSceneWriter,
@@ -882,7 +882,11 @@ pub unsafe extern "C" fn nux_scene_writer_apply_commands(
             return NuxStatus::InvalidStructSize;
         }
         let target = match unsafe { read_scene_object(target) } {
-            Ok(target) => target,
+            Ok(target) => Some(target),
+            // List rows named with no path lead nowhere, as a path that
+            // leads nowhere does: refused with the outcome written, so the
+            // status alone says whether the outcome was.
+            Err(NuxStatus::NotFound) => None,
             Err(status) => return status,
         };
         let bytes = match unsafe { byte_slice(commands, commands_len) } {
@@ -897,7 +901,10 @@ pub unsafe extern "C" fn nux_scene_writer_apply_commands(
         let Some(scene) = (unsafe { writer.scene.as_mut() }) else {
             return NuxStatus::RuntimeError;
         };
-        let answer = scene.apply_command_buffer(&target, bytes);
+        let answer = match &target {
+            Some(target) => scene.apply_command_buffer(target, bytes),
+            None => Err(CommandRefusal::Target(SceneWriteError::PathNotFound)),
+        };
         let (status, stored) = match &answer {
             Ok(receipt) => (
                 NuxStatus::Ok,

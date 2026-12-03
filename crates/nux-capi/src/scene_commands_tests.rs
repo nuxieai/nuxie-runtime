@@ -32,6 +32,8 @@ enum Call {
     NoOutcome(Vec<u8>),
     /// A buffer with an outcome whose `struct_size` is too small.
     ShortOutcome(Vec<u8>),
+    /// A buffer applied to a list row named with no path through to it.
+    RowsWithNoPath(Vec<u8>),
 }
 
 #[derive(Default)]
@@ -84,18 +86,30 @@ unsafe extern "C" fn drive(
         return NuxStatus::Ok;
     }
     for call in std::mem::take(&mut driver.calls) {
+        let mut rows = Vec::new();
         let (bytes, path, outcome_kind) = match call {
             Call::Apply { bytes, path } => (bytes, path, 0),
             Call::NoOutcome(bytes) => (bytes, Vec::new(), 1),
             Call::ShortOutcome(bytes) => (bytes, Vec::new(), 2),
+            Call::RowsWithNoPath(bytes) => {
+                rows.push(NuxSceneRowKey {
+                    artboard_global_id: 0,
+                    host_local_id: 0,
+                    key: NuxByteView {
+                        data: b"row".as_ptr(),
+                        len: 3,
+                    },
+                });
+                (bytes, Vec::new(), 0)
+            }
         };
         let target = NuxSceneObject {
             struct_size: size_of_u32::<NuxSceneObject>(),
             local_id: 0,
             path: path.as_ptr(),
             path_len: path.len(),
-            row_keys: std::ptr::null(),
-            row_key_count: 0,
+            row_keys: rows.as_ptr(),
+            row_key_count: rows.len(),
         };
         let mut outcome = empty_outcome();
         let out: *mut NuxSceneCommandOutcome = match outcome_kind {
@@ -191,7 +205,8 @@ unsafe fn step(player: *mut NuxPlayer) {
 /// box applies in the round and its receipt reads back; a drop is refused
 /// by the engine (the machine holds the root), a malformed buffer and one
 /// of another schema are refused whole naming where and why, a target path
-/// that leads nowhere is refused; a call with no outcome or a short one
+/// that leads nowhere is refused, and so are list rows named with no path,
+/// each with its outcome written; a call with no outcome or a short one
 /// applies nothing; and a call after the turn finds no writer.
 #[test]
 fn a_batch_applies_in_a_round_and_its_receipt_and_refusals_read_back() {
@@ -259,6 +274,7 @@ fn a_batch_applies_in_a_round_and_its_receipt_and_refusals_read_back() {
                 bytes: a_box(10),
                 path: nowhere,
             },
+            Call::RowsWithNoPath(a_box(10)),
         ],
         ..Driver::default()
     };
@@ -272,8 +288,18 @@ fn a_batch_applies_in_a_round_and_its_receipt_and_refusals_read_back() {
         assert_eq!(nux_player_driver_set(player, &table), NuxStatus::Ok);
         step(player);
     }
-    let [no_outcome, short, applied, dropped, magic, schema, lost] = driver.read.as_slice() else {
-        panic!("seven calls: {:?}", driver.read);
+    let [
+        no_outcome,
+        short,
+        applied,
+        dropped,
+        magic,
+        schema,
+        lost,
+        rows,
+    ] = driver.read.as_slice()
+    else {
+        panic!("eight calls: {:?}", driver.read);
     };
 
     assert_eq!(no_outcome.status, Some(NuxStatus::NullArgument));
@@ -323,6 +349,12 @@ fn a_batch_applies_in_a_round_and_its_receipt_and_refusals_read_back() {
 
     assert_eq!(lost.status, Some(NuxStatus::NotFound));
     assert_eq!(lost.refusal, NUX_SCENE_COMMAND_REFUSAL_TARGET);
+    // List rows named with no path lead nowhere too, and say so the same
+    // way: NOT_FOUND always comes with the outcome written.
+    assert_eq!(rows.status, Some(NuxStatus::NotFound));
+    assert_eq!(rows.refusal, NUX_SCENE_COMMAND_REFUSAL_TARGET);
+    assert_eq!(rows.problem, lost.problem);
+    assert!(rows.created.is_empty());
 
     // The writer ended with its turn.
     let stale = driver.writer.expect("the driver ran") as *mut NuxSceneWriter;

@@ -4532,6 +4532,33 @@ impl LayoutComponent {
         }
     }
 
+    /// Commit the solved layout in a bounds update. A snap (a box moved to
+    /// another parent, a held box, the update a hold ends in:
+    /// `LayoutData::take_snap`) takes it at once and ends any transition at
+    /// it, smoothing included. A CSS box's commit already does that when it
+    /// does not animate; a translated box's keeps upstream's protocol there
+    /// (`updateLayoutBounds` sets only `a.to`), under which a transition in
+    /// flight would resume toward a frame solved before the snap (UNIV-7604).
+    fn commit_solved_layout(&mut self, animate: bool) -> (bool, bool) {
+        let snap = self.layout_data.take_snap();
+        let committed = self.set_css_content_layout(
+            self.layout_data.solved_layout,
+            self.layout_data.solved_content_layout,
+            animate && !snap,
+        );
+        if snap {
+            let frame = self.current_layout_frame();
+            if let Some(animation) = self.animation.as_mut() {
+                let data = BoxLayoutAnimationData::snapped(frame);
+                animation.a = data;
+                animation.b = data;
+                animation.in_flight = false;
+            }
+            self.set_layout_flag(LayoutComponentFlags::IsSmoothingAnimation, false);
+        }
+        committed
+    }
+
     /// Commit a solved item and its box together. This is the only writer of
     /// the committed item: snapping replaces both animation frames, while a
     /// retarget starts from the frame currently being displayed.
@@ -6708,12 +6735,7 @@ impl LayoutComponent {
             Self::update_provider_layout_bounds(&provider, animate);
         }
         self.layout_padding = self.solved_padding;
-        let animate = self.layout_data.bounds_animate(animate);
-        let (changed, resized) = self.set_css_content_layout(
-            self.layout_data.solved_layout,
-            self.layout_data.solved_content_layout,
-            animate,
-        );
+        let (changed, resized) = self.commit_solved_layout(animate);
         if resized {
             CoreCapabilities::component_add_dirt(self, ComponentDirt::PATH, false);
         }
@@ -6791,12 +6813,7 @@ impl LayoutComponent {
             .with_mut(|object| {
                 let layout = object.as_layout_component_mut().unwrap();
                 layout.layout_padding = layout.solved_padding;
-                let animate = layout.layout_data.bounds_animate(animate);
-                layout.set_css_content_layout(
-                    layout.layout_data.solved_layout,
-                    layout.layout_data.solved_content_layout,
-                    animate,
-                )
+                layout.commit_solved_layout(animate)
             })
             .unwrap();
         if resized {

@@ -3374,6 +3374,81 @@ mod fixtures {
         b
     }
 
+    /// The layout of `animated_row` with no CSS record anywhere, so every
+    /// box is translated: a 300 by 100 artboard holding a row "row" (id 2)
+    /// of three 40 by 40 boxes, "a" red (id 4), "b" green (id 8) and "c"
+    /// blue (id 12), each animating its layout changes linearly over one
+    /// second. With `a_in_c`, "a" sits in "c" from the start: "b" is id 4,
+    /// "c" id 8 and "a" id 12.
+    pub(super) fn translated_row(a_in_c: bool) -> Vec<u8> {
+        use V::*;
+        let mut b = paint_header();
+        obj(&mut b, "Backboard", &[]);
+        obj(
+            &mut b,
+            "Artboard",
+            &[
+                ("name", S("translated")),
+                ("width", F(300.0)),
+                ("height", F(100.0)),
+                ("styleId", U(1)),
+            ],
+        ); // 0
+        obj(
+            &mut b,
+            "LayoutComponentStyle",
+            &[("parentId", U(0)), ("flexDirectionValue", U(2))],
+        ); // 1
+        let layout_box = |b: &mut Vec<u8>,
+                          id: u64,
+                          parent: u64,
+                          name: &str,
+                          size: (f32, f32),
+                          color: Option<u32>| {
+            obj(
+                b,
+                "LayoutComponent",
+                &[
+                    ("name", S(name)),
+                    ("parentId", U(parent)),
+                    ("width", F(size.0)),
+                    ("height", F(size.1)),
+                    ("styleId", U(id + 1)),
+                ],
+            );
+            obj(
+                b,
+                "LayoutComponentStyle",
+                &[
+                    ("parentId", U(id)),
+                    ("flexDirectionValue", U(2)),
+                    ("animationStyleType", U(2)),
+                    ("interpolationType", U(1)),
+                    ("interpolationTime", F(1.0)),
+                ],
+            );
+            if let Some(color) = color {
+                obj(b, "Fill", &[("parentId", U(id))]);
+                obj(
+                    b,
+                    "SolidColor",
+                    &[("parentId", U(id + 2)), ("colorValue", Color(color))],
+                );
+            }
+        };
+        layout_box(&mut b, 2, 0, "row", (300.0, 100.0), None); // 2, 3
+        if a_in_c {
+            layout_box(&mut b, 4, 2, "b", (40.0, 40.0), Some(GREEN));
+            layout_box(&mut b, 8, 2, "c", (40.0, 40.0), Some(BLUE));
+            layout_box(&mut b, 12, 8, "a", (40.0, 40.0), Some(RED));
+        } else {
+            layout_box(&mut b, 4, 2, "a", (40.0, 40.0), Some(RED));
+            layout_box(&mut b, 8, 2, "b", (40.0, 40.0), Some(GREEN));
+            layout_box(&mut b, 12, 2, "c", (40.0, 40.0), Some(BLUE));
+        }
+        b
+    }
+
     /// A CSS artboard 300 by 100 holding a flex row "row" (id 3) holding a
     /// group (id 6) holding a 40 by 40 box "inside" (id 7).
     pub(super) fn box_in_group() -> Vec<u8> {
@@ -8328,6 +8403,65 @@ fn a_box_moved_to_another_parent_snaps() {
         live.frame(0.1);
     }
     assert_eq!(frame_of(&c).0, 40.0);
+}
+
+/// A box moved to another parent while its layout transition is
+/// retargeted mid-way takes its new frame at once and keeps it on every
+/// later frame: the snap ends the transition, smoothing included, so no
+/// advance resumes a tween toward a frame measured in the old parent. For a
+/// translated box (no CSS record) and a CSS one; the translated frame is
+/// the one a file with the box there from the start lays out.
+#[test]
+fn a_box_moved_to_another_parent_mid_transition_stays_snapped() {
+    let reference = Live::load(&fixtures::translated_row(true)).expect("translated row");
+    reference.frame(0.0);
+    reference.frame(2.0);
+    let snapped = (0.0, 0.0, 40.0, 40.0);
+    assert_eq!(frame_of(&reference.loaded(12)), snapped, "the file's frame");
+    // The row, a, b and c of each file.
+    let cases = [
+        ("translated", fixtures::translated_row(false), [2, 4, 8, 12]),
+        ("css", fixtures::animated_row(), [3, 6, 11, 16]),
+    ];
+    for (what, bytes, [row, a, b, c]) in cases {
+        let live = Live::load(&bytes).expect("a row");
+        live.frame(0.0);
+        live.frame(2.0);
+        let moved = live.loaded(a);
+        let to = |parent: usize, after: Option<usize>| {
+            move_to(
+                ObjectRef::Loaded(a as u32),
+                ObjectRef::Loaded(parent as u32),
+                after.map(|after| ObjectRef::Loaded(after as u32)),
+            )
+        };
+        live.apply(&[to(row, Some(c))]).expect("a after c");
+        live.frame(0.0);
+        for _ in 0..4 {
+            live.frame(0.1);
+        }
+        let gliding = frame_of(&moved).0;
+        assert!(
+            gliding > 0.0 && gliding < 80.0,
+            "{what}: a glides, at {gliding}"
+        );
+        live.apply(&[to(row, Some(b))]).expect("a after b");
+        live.frame(0.0);
+        for _ in 0..2 {
+            live.frame(0.1);
+        }
+        live.apply(&[to(c, None)]).expect("a into c");
+        live.frame(0.0);
+        live.frame(0.1);
+        for step in 0..15 {
+            assert_eq!(
+                frame_of(&moved),
+                snapped,
+                "{what}: frame {step} after the move"
+            );
+            live.frame(0.1);
+        }
+    }
 }
 
 /// A moved focusable box keeps its focus node and its focus: the node is

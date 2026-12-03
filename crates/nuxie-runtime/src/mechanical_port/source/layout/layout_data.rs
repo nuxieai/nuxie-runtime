@@ -104,8 +104,12 @@ impl LayoutData {
     /// Whether the owner's own box may interpolate to its new layout in this
     /// bounds update: not while held, nor in the update a hold ends in.
     pub(crate) fn bounds_animate(&mut self, animate: bool) -> bool {
-        let snap = std::mem::take(&mut self.snap_bounds) || self.flight_hold.is_some();
-        animate && !snap
+        animate && !self.take_snap()
+    }
+    /// Whether this bounds update takes the layout at once: once after a
+    /// snap was asked (`snap_bounds_once`, `land`), and while held.
+    pub(crate) fn take_snap(&mut self) -> bool {
+        std::mem::take(&mut self.snap_bounds) || self.flight_hold.is_some()
     }
     /// Whether the node changed since its layout tree last solved.
     pub fn is_dirty(&self) -> bool {

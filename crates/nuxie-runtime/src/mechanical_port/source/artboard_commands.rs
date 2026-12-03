@@ -1,6 +1,6 @@
 //! Our layer (UNIV-7604): build and edit a live artboard instance's tree by
-//! command. A batch of `Create`, `Set` and `Drop` commands is checked whole,
-//! then applied whole or not at all, then followed by one
+//! command. A batch of `Create`, `Set`, `Drop` and `Move` commands is
+//! checked whole, then applied whole or not at all, then followed by one
 //! `Artboard::rebuild_derived_lists`. The rules, and why they are as they
 //! are, are in docs/PORTING.md ("Building an instance's tree by command").
 //!
@@ -81,6 +81,15 @@ pub enum Command {
     },
     /// Take a layout box and everything under it out of the instance.
     Drop { element: ObjectRef },
+    /// Place the layout box `id` (with everything under it) under the
+    /// layout box `parent`, right after its child `after`, or first when
+    /// `after` is none. The same objects move: their ids, slots and state
+    /// stay.
+    Move {
+        id: ObjectRef,
+        parent: ObjectRef,
+        after: Option<ObjectRef>,
+    },
 }
 
 /// A batch that was refused, or that failed while attaching what it made.
@@ -249,6 +258,34 @@ pub enum BatchProblem {
         property: u16,
         dropped: ObjectRef,
     },
+    /// Only a layout box other than the artboard can be moved.
+    MoveNotLayoutBox(ObjectRef),
+    MoveRoot,
+    /// The box sits under something other than a layout box (a group or a
+    /// solo). Its layout belongs to a box further up, which a move would
+    /// leave out of step, and a solo would keep it as a member.
+    MoveFromNonLayoutBox(ObjectRef),
+    /// An object created in this batch cannot be moved in it: `Create`
+    /// places it.
+    MoveNewObject(ObjectRef),
+    /// The box is moved by an earlier command of the batch.
+    MoveTwice(ObjectRef),
+    /// The parent is the box itself or under it.
+    MoveUnderItself(ObjectRef),
+    /// Nothing is moved while a state machine instance is bound to this
+    /// instance: each hit drawable it built keeps facts about its ancestors
+    /// from when it was bound, so hover and bubbling would run through the
+    /// old ones. Rebuilding them after a batch comes in stage 2
+    /// (UNIV-7709), as for a drop.
+    MoveWhileStateMachineBound,
+    /// The box holds, at `host`, a nested artboard, a component list or a
+    /// keyed row host: their focus scope, semantic boundary, rows and page
+    /// index key on their ancestors, and are not moved yet (UNIV-7744).
+    /// Such hosts cannot be created by command either.
+    MoveHoldsHost {
+        element: ObjectRef,
+        host_kind: u16,
+    },
     /// Attaching an object this batch created failed: `validate` (answered
     /// as `InvalidObject`), `on_added_dirty` or `on_added_clean` answered
     /// `status`. Everything the batch created was removed again.
@@ -278,11 +315,14 @@ pub struct BatchApplied {
     /// names it: by its loaded table index, or by the id it was created
     /// with.
     pub dropped: Vec<ObjectRef>,
-    /// The instance's tree revision after the batch. A batch that creates
-    /// or drops anything moves it by one; a batch of sets leaves it.
+    /// The boxes the batch moved, in batch order, each as its `Move` named
+    /// it. A move that leaves a box where it was is not listed.
+    pub moved: Vec<ObjectRef>,
+    /// The instance's tree revision after the batch. A batch that creates,
+    /// drops or moves anything moves it by one; a batch of sets leaves it.
     pub revision: u64,
-    /// Whether the derived lists were rebuilt: anything created, dropped or
-    /// set.
+    /// Whether the derived lists were rebuilt: anything created, dropped,
+    /// moved or set.
     pub rebuilt: bool,
     /// The removed objects themselves (each reads as gone), in the order of
     /// `dropped`, for the crate's own indexes of this instance's objects to
@@ -301,7 +341,7 @@ pub(super) struct CommandTree {
     /// to the loaded file. No slot is given twice: a created object takes a
     /// slot past every slot the table has had.
     loaded_len: usize,
-    /// Moves by one with each batch that creates or drops anything.
+    /// Moves by one with each batch that creates, drops or moves anything.
     revision: u64,
 }
 
@@ -820,6 +860,18 @@ enum PathFlagsBefore {
     Path(CoreHandle, PathFlags),
 }
 
+/// A checked `Move` that changes the tree.
+struct PlannedMove {
+    /// The box as the command named it.
+    id: ObjectRef,
+    element: CoreHandle,
+    parent: Target,
+    after: Option<Target>,
+    /// Whether the box leaves its parent (or only its place among the
+    /// parent's children).
+    new_parent: bool,
+}
+
 struct Plan {
     creates: Vec<NewObject>,
     sets: Vec<ExistingSet>,
@@ -827,6 +879,140 @@ struct Plan {
     drops: Vec<CoreHandle>,
     /// Every object inside a dropped element, the elements included.
     dropped: HashSet<CoreHandle>,
+    /// Each move in batch order, no-op moves left out.
+    moves: Vec<PlannedMove>,
+}
+
+/// A place in the tree as the batch will leave it: an object that existed
+/// before the batch, or one it creates (by position among its creates).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Place {
+    Old(CoreHandle),
+    New(usize),
+}
+
+impl Place {
+    fn of(target: &Target) -> Self {
+        match target {
+            Target::Existing(handle, _) => Self::Old(handle.clone()),
+            Target::New(index) => Self::New(*index),
+        }
+    }
+}
+
+/// The tree as the batch will leave it, for checking moves before anything
+/// changes: the live tree with the batch's creates placed and its drops
+/// taken out, then each move applied in batch order. A parent's children
+/// are read from the live tree the first time they are asked for.
+struct TreeAfter<'a> {
+    creates: &'a [NewObject],
+    dropped: &'a HashSet<CoreHandle>,
+    children: HashMap<Place, Vec<Place>>,
+    parents: HashMap<Place, Option<Place>>,
+}
+
+impl<'a> TreeAfter<'a> {
+    fn new(creates: &'a [NewObject], dropped: &'a HashSet<CoreHandle>) -> Self {
+        Self {
+            creates,
+            dropped,
+            children: HashMap::new(),
+            parents: HashMap::new(),
+        }
+    }
+
+    fn is_style(&self, place: &Place) -> bool {
+        match place {
+            Place::Old(handle) => handle.is_type_of(LayoutComponentStyleBase::TYPE_KEY),
+            Place::New(index) => {
+                let kind = self.creates[*index].kind;
+                kind == LayoutComponentStyleBase::TYPE_KEY
+                    || crate::mechanical_port::source::core::Core::has_ancestor(
+                        kind,
+                        LayoutComponentStyleBase::TYPE_KEY,
+                    )
+            }
+        }
+    }
+
+    /// Where `place_element` puts a child: right after `after`, or first
+    /// after a leading style.
+    fn place_index(&self, children: &[Place], after: Option<&Place>) -> usize {
+        match after {
+            Some(after) => children
+                .iter()
+                .rposition(|child| child == after)
+                .map_or(children.len(), |at| at + 1),
+            None => usize::from(children.first().is_some_and(|first| self.is_style(first))),
+        }
+    }
+
+    fn children(&mut self, parent: &Place) -> &mut Vec<Place> {
+        if !self.children.contains_key(parent) {
+            let mut children: Vec<Place> = match parent {
+                Place::Old(handle) => children_of(handle)
+                    .into_iter()
+                    .filter(|child| !self.dropped.contains(child))
+                    .map(Place::Old)
+                    .collect(),
+                Place::New(_) => Vec::new(),
+            };
+            for (index, created) in self.creates.iter().enumerate() {
+                if &Place::of(&created.parent) != parent {
+                    continue;
+                }
+                let at = match parent {
+                    Place::Old(_) => {
+                        let after = created.after.as_ref().map(Place::of);
+                        self.place_index(&children, after.as_ref())
+                    }
+                    Place::New(_) => children.len(),
+                };
+                children.insert(at, Place::New(index));
+            }
+            self.children.insert(parent.clone(), children);
+        }
+        self.children.get_mut(parent).expect("just read")
+    }
+
+    fn parent(&self, place: &Place) -> Option<Place> {
+        if let Some(parent) = self.parents.get(place) {
+            return parent.clone();
+        }
+        match place {
+            Place::Old(handle) => component_parent(handle).map(Place::Old),
+            Place::New(index) => Some(Place::of(&self.creates[*index].parent)),
+        }
+    }
+
+    fn is_within(&self, place: &Place, ancestor: &Place) -> bool {
+        let mut current = Some(place.clone());
+        while let Some(node) = current {
+            if &node == ancestor {
+                return true;
+            }
+            current = self.parent(&node);
+        }
+        false
+    }
+
+    /// Move `element` under `parent` after `after`; answers whether that
+    /// changed the tree.
+    fn apply_move(&mut self, element: &Place, parent: &Place, after: Option<&Place>) -> bool {
+        let old_parent = self.parent(element).expect("a moved box has a parent");
+        let old_children = self.children(&old_parent);
+        let was = old_children
+            .iter()
+            .position(|child| child == element)
+            .expect("a child of its parent");
+        old_children.remove(was);
+        let mut children = std::mem::take(self.children(parent));
+        let at = self.place_index(&children, after);
+        children.insert(at, element.clone());
+        self.children.insert(parent.clone(), children);
+        self.parents.insert(element.clone(), Some(parent.clone()));
+        old_parent != *parent || at != was
+    }
 }
 
 fn component_parent(object: &CoreHandle) -> Option<CoreHandle> {
@@ -860,20 +1046,22 @@ fn is_within(object: &CoreHandle, ancestor: &CoreHandle) -> bool {
 
 impl Artboard {
     /// Our layer (UNIV-7604): apply one batch of commands to this live
-    /// instance. The batch is checked whole first; a refused batch changes
-    /// nothing. Creates are applied before drops, and if attaching a created
-    /// object fails, everything the batch created is removed again and the
-    /// error is returned. After creates and drops, `Set`s on objects that
-    /// existed before the batch go through the setters, with their change
-    /// callbacks; then, if the batch created, dropped or set anything, the
-    /// derived lists are rebuilt once. A value is written before what is
-    /// derived from it, as when a file loads: a set that decides what a
-    /// derived list holds (a box's `clip` decides its clip proxy in the draw
-    /// list) is read by the rebuild.
+    /// instance. The batch is checked whole first, moves against the tree
+    /// as the batch will leave it; a refused batch changes nothing. Creates
+    /// are applied first, and if attaching a created object fails,
+    /// everything the batch created is removed again and the error is
+    /// returned. Then drops, then moves (a move cannot fail once checked).
+    /// Then `Set`s on objects that existed before the batch go through the
+    /// setters, with their change callbacks; then, if the batch created,
+    /// dropped, moved or set anything, the derived lists are rebuilt once. A
+    /// value is written before what is derived from it, as when a file
+    /// loads: a set that decides what a derived list holds (a box's `clip`
+    /// decides its clip proxy in the draw list) is read by the rebuild.
     ///
-    /// A batch that applies answers its receipt: the ids it created and
-    /// every object it removed, with the tree revision it moved to. Indexes
-    /// of this instance's objects kept outside the artboard prune by it.
+    /// A batch that applies answers its receipt: the ids it created, every
+    /// object it removed and the boxes it moved, with the tree revision it
+    /// moved to. Indexes of this instance's objects kept outside the
+    /// artboard prune by it.
     pub fn apply_commands(
         root: &CoreHandle,
         commands: &[Command],
@@ -897,14 +1085,21 @@ impl Artboard {
         if !plan.drops.is_empty() {
             removed = Self::apply_drops(root, &plan);
         }
+        if !plan.moves.is_empty() {
+            Self::apply_moves(root, &plan);
+        }
         for set in &plan.sets {
             Self::set_existing(set);
         }
-        let tree_changed = !plan.creates.is_empty() || !plan.drops.is_empty();
+        let tree_changed =
+            !plan.creates.is_empty() || !plan.drops.is_empty() || !plan.moves.is_empty();
         let rebuilt = tree_changed || !plan.sets.is_empty();
         if rebuilt {
             let status = Self::rebuild_derived_lists(root);
             debug_assert_eq!(status, StatusCode::Ok, "a checked instance rebuilds");
+        }
+        if !plan.moves.is_empty() {
+            Self::moved_after_rebuild(root, &plan);
         }
         if !plan.creates.is_empty() {
             Self::add_created_focus_and_semantics(root, &plan);
@@ -927,6 +1122,7 @@ impl Artboard {
         let receipt = BatchApplied {
             created: plan.creates.iter().map(|created| created.id).collect(),
             dropped: removed.iter().map(|(name, _)| *name).collect(),
+            moved: plan.moves.iter().map(|planned| planned.id).collect(),
             revision,
             rebuilt,
             removed: removed.into_iter().map(|(_, object)| object).collect(),
@@ -937,15 +1133,16 @@ impl Artboard {
 
     /// Our layer (UNIV-7604): whether this artboard can be copied. A copy
     /// is made from the table, in table order, and an instance whose tree
-    /// a batch changed (it created or dropped something) has a table whose
-    /// order is not its tree's: what it created sits at the end, seated in
-    /// its tree by the order list. Copying it is refused.
+    /// a batch changed (it created, dropped or moved something) has a table
+    /// whose order is not its tree's: what it created sits at the end and
+    /// what it moved where it was loaded, seated in its tree by the order
+    /// list. Copying it is refused.
     pub fn is_copyable(&self) -> bool {
         self.tree_revision() == 0
     }
 
-    /// The tree revision of this instance: how many batches created or
-    /// dropped anything in it.
+    /// The tree revision of this instance: how many batches created,
+    /// dropped or moved anything in it.
     pub fn tree_revision(&self) -> u64 {
         self.command_tree.as_ref().map_or(0, |tree| tree.revision)
     }
@@ -1343,14 +1540,37 @@ impl Artboard {
                             }
                         }
                     }
-                    Command::Drop { .. } => {}
+                    Command::Drop { .. } | Command::Move { .. } => {}
                 }
             }
             Ok(())
         })();
+        // Moves are checked against the tree as the creates and drops leave
+        // it, so after every create is known; those after a refused command
+        // are not reached, as the other commands after it are not.
+        let reached = result
+            .as_ref()
+            .err()
+            .map_or(commands.len(), |error| error.command);
         if let Err(error) = result {
             note(error, &mut first_error);
         }
+        let moves = match Self::check_moves(
+            root,
+            &commands[..reached],
+            &live,
+            &ids,
+            &created_ids,
+            &dropped,
+            &creates,
+            &new_by_id,
+        ) {
+            Ok(moves) => moves,
+            Err(error) => {
+                note(error, &mut first_error);
+                Vec::new()
+            }
+        };
         if let Some(error) = first_error {
             return Err(error);
         }
@@ -1359,7 +1579,150 @@ impl Artboard {
             sets,
             drops: kept_drops,
             dropped,
+            moves,
         })
+    }
+
+    /// Check each `Move` in batch order against the tree as the batch will
+    /// leave it (`TreeAfter`): the creates placed, the drops taken out and
+    /// the earlier moves applied. A move that leaves its box where it is
+    /// changes nothing and is left out of the plan. An object this batch
+    /// creates is named only by a command after its `Create`.
+    #[allow(clippy::too_many_arguments)]
+    fn check_moves(
+        root: &CoreHandle,
+        commands: &[Command],
+        live: &dyn Fn(ObjectRef) -> Option<(CoreHandle, usize)>,
+        ids: &HashMap<u32, (CoreHandle, usize)>,
+        created_ids: &HashSet<u32>,
+        dropped: &HashSet<CoreHandle>,
+        creates: &[NewObject],
+        new_by_id: &HashMap<u32, usize>,
+    ) -> Result<Vec<PlannedMove>, BatchError> {
+        let first_move = commands
+            .iter()
+            .position(|command| matches!(command, Command::Move { .. }));
+        let Some(first_move) = first_move else {
+            return Ok(Vec::new());
+        };
+        if root
+            .artboard_dirty_handle()
+            .is_some_and(|row| row.has_bound_state_machine())
+        {
+            return Err(BatchError {
+                command: first_move,
+                problem: BatchProblem::MoveWhileStateMachineBound,
+            });
+        }
+        let mut tree = TreeAfter::new(creates, dropped);
+        let mut named: HashSet<CoreHandle> = HashSet::new();
+        let mut moves = Vec::new();
+        for (position, command) in commands.iter().enumerate() {
+            let Command::Move { id, parent, after } = command else {
+                continue;
+            };
+            let refuse = |problem| BatchError {
+                command: position,
+                problem,
+            };
+            let resolve = |reference: ObjectRef| -> Result<Target, BatchError> {
+                if let ObjectRef::Id(id) = reference
+                    && let Some(&index) = new_by_id.get(&id)
+                {
+                    return if creates[index].command < position {
+                        Ok(Target::New(index))
+                    } else {
+                        Err(refuse(BatchProblem::NoSuchObject(reference)))
+                    };
+                }
+                let Some((handle, slot)) = live(reference) else {
+                    return Err(refuse(BatchProblem::NoSuchObject(reference)));
+                };
+                if dropped.contains(&handle) {
+                    return Err(refuse(BatchProblem::BeingDropped(reference)));
+                }
+                Ok(Target::Existing(handle, slot))
+            };
+            let created_here =
+                matches!(id, ObjectRef::Id(n) if created_ids.contains(n) && !ids.contains_key(n));
+            if created_here {
+                return Err(refuse(BatchProblem::MoveNewObject(*id)));
+            }
+            let Target::Existing(element, _) = resolve(*id)? else {
+                return Err(refuse(BatchProblem::MoveNewObject(*id)));
+            };
+            if &element == root {
+                return Err(refuse(BatchProblem::MoveRoot));
+            }
+            if !element.is_type_of(LayoutComponentBase::TYPE_KEY) {
+                return Err(refuse(BatchProblem::MoveNotLayoutBox(*id)));
+            }
+            if !component_parent(&element)
+                .is_some_and(|parent| parent.is_type_of(LayoutComponentBase::TYPE_KEY))
+            {
+                return Err(refuse(BatchProblem::MoveFromNonLayoutBox(*id)));
+            }
+            if !named.insert(element.clone()) {
+                return Err(refuse(BatchProblem::MoveTwice(*id)));
+            }
+            if let Some(host_kind) = Self::host_within(&element) {
+                return Err(refuse(BatchProblem::MoveHoldsHost {
+                    element: *id,
+                    host_kind,
+                }));
+            }
+            let parent_target = resolve(*parent)?;
+            let parent_is_box = match &parent_target {
+                Target::Existing(handle, _) => handle.is_type_of(LayoutComponentBase::TYPE_KEY),
+                Target::New(index) => is_layout_kind(creates[*index].kind),
+            };
+            if !parent_is_box {
+                return Err(refuse(BatchProblem::ParentNotLayoutBox(*parent)));
+            }
+            let element_place = Place::Old(element.clone());
+            let parent_place = Place::of(&parent_target);
+            if tree.is_within(&parent_place, &element_place) {
+                return Err(refuse(BatchProblem::MoveUnderItself(*parent)));
+            }
+            let after_target = (*after).map(&resolve).transpose()?;
+            let after_place = after_target.as_ref().map(Place::of);
+            if let (Some(after), Some(after_place)) = (after, &after_place)
+                && (after_place == &element_place
+                    || !tree.children(&parent_place).contains(after_place))
+            {
+                return Err(refuse(BatchProblem::AfterNotChild {
+                    after: *after,
+                    parent: *parent,
+                }));
+            }
+            let new_parent = tree.parent(&element_place) != Some(parent_place.clone());
+            if tree.apply_move(&element_place, &parent_place, after_place.as_ref()) {
+                moves.push(PlannedMove {
+                    id: *id,
+                    element,
+                    parent: parent_target,
+                    after: after_target,
+                    new_parent,
+                });
+            }
+        }
+        Ok(moves)
+    }
+
+    /// The kind of the first nested artboard, component list or keyed row
+    /// host at or under `element`, if any.
+    fn host_within(element: &CoreHandle) -> Option<u16> {
+        let mut stack = vec![element.clone()];
+        while let Some(node) = stack.pop() {
+            if node.is_type_of(NestedArtboard::TYPE_KEY)
+                || node.is_type_of(ArtboardComponentList::TYPE_KEY)
+                || node.is_type_of(crate::keyed_row_artboard::KeyedRowArtboard::TYPE_KEY)
+            {
+                return node.core_type();
+            }
+            stack.extend(children_of(&node));
+        }
+        None
     }
 
     /// A drop must not cut a reference an object resolved when attached
@@ -1858,8 +2221,6 @@ impl Artboard {
     ///
     /// Dependency edges, collapse, scroll registration, draw order and the
     /// other derived lists are the rebuild's.
-    // Move (the next commit) calls it; until then only its test does.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn parent_changed(
         root: &CoreHandle,
         element: &CoreHandle,
@@ -1935,6 +2296,241 @@ impl Artboard {
         if is_box {
             LayoutComponent::sync_layout_children_occurrence(parent);
             LayoutComponent::mark_layout_tree_topology_dirty_occurrence(parent);
+        }
+    }
+
+    // ---- Move ----
+
+    /// The handle a checked target names, once the creates are applied.
+    fn handle_of(target: &Target, plan: &Plan) -> CoreHandle {
+        match target {
+            Target::Existing(handle, _) => handle.clone(),
+            Target::New(index) => plan.creates[*index]
+                .handle
+                .clone()
+                .expect("inserted before"),
+        }
+    }
+
+    /// Apply each move in batch order: the parent-changed step, then the
+    /// box's objects leave their places in the order list and are seated
+    /// again as one block, as a created element is. Every check ran before
+    /// the batch changed anything, so nothing here can fail.
+    fn apply_moves(root: &CoreHandle, plan: &Plan) {
+        root.with_downcast_mut::<Artboard, _>(|artboard| {
+            if artboard.object_order.is_none() {
+                artboard.seed_object_order();
+            }
+        });
+        for planned in &plan.moves {
+            let parent = Self::handle_of(&planned.parent, plan);
+            let slot = match &planned.parent {
+                Target::Existing(_, slot) => *slot,
+                Target::New(index) => plan.creates[*index].slot,
+            };
+            let after = planned
+                .after
+                .as_ref()
+                .map(|after| Self::handle_of(after, plan));
+            Self::parent_changed(root, &planned.element, &parent, slot, after.as_ref());
+            // Walking up to a parent reads the artboard, so find the block
+            // before borrowing it to write.
+            let order = root
+                .with_downcast::<Artboard, _>(|artboard| artboard.object_order.clone())
+                .flatten()
+                .expect("seeded");
+            let block: Vec<CoreHandle> = order
+                .iter()
+                .filter(|object| is_within(object, &planned.element))
+                .cloned()
+                .collect();
+            let leaving: HashSet<&CoreHandle> = block.iter().collect();
+            root.with_downcast_mut::<Artboard, _>(|artboard| {
+                let order = artboard.object_order.as_mut().expect("seeded");
+                order.retain(|object| !leaving.contains(object));
+            });
+            Self::seat_block(root, &parent, after.as_ref(), &block);
+        }
+    }
+
+    /// After the rebuild, for each moved box: its transform, world
+    /// transform and opacity are marked dirty through the rebuilt graph, so
+    /// they reach everything under it; each box in it marks its layout node;
+    /// a box that left its parent takes its next layout at once (a
+    /// transition would run from a frame measured in the old parent); and
+    /// its focus and semantic nodes move under the scope and node above
+    /// its new place, keeping their identity.
+    fn moved_after_rebuild(root: &CoreHandle, plan: &Plan) {
+        for planned in &plan.moves {
+            let element = &planned.element;
+            crate::mechanical_port::source::component::ComponentOccurrenceHandle::Authored(
+                element.clone(),
+            )
+            .add_dirt(
+                ComponentDirt::TRANSFORM
+                    | ComponentDirt::WORLD_TRANSFORM
+                    | ComponentDirt::RENDER_OPACITY,
+                true,
+            );
+            let mut stack = vec![element.clone()];
+            while let Some(node) = stack.pop() {
+                if node.is_type_of(LayoutComponentBase::TYPE_KEY) {
+                    LayoutComponent::mark_layout_node_dirty_occurrence(&node, false);
+                }
+                stack.extend(children_of(&node));
+            }
+            if planned.new_parent {
+                element.with_mut(|object| {
+                    if let Some(layout) = object.as_layout_component_mut() {
+                        layout.layout_data.snap_bounds_once();
+                    }
+                });
+            }
+        }
+        Self::move_focus_and_semantics(root, plan);
+    }
+
+    /// Each moved box's focus and semantic nodes that sit under a node from
+    /// outside it are detached and inserted again under the scope or node
+    /// above its new place: no blur, the same nodes, the same semantic ids.
+    /// A focus node goes among that scope's nodes in tree order, as a
+    /// created one does; a semantic node is placed by its own record, as
+    /// when it registered.
+    fn move_focus_and_semantics(root: &CoreHandle, plan: &Plan) {
+        let (focus, deferred, semantics, semantic_parent) = root
+            .with_downcast::<Artboard, _>(|artboard| {
+                (
+                    artboard.focus_manager(),
+                    artboard.focus_tree_deferred,
+                    artboard.active_semantic_manager.clone(),
+                    artboard.semantic_tree_parent.clone(),
+                )
+            })
+            .expect("a live artboard");
+        if let Some(manager) = semantics {
+            for planned in &plan.moves {
+                let records: Vec<CoreHandle> = root
+                    .with_downcast::<Artboard, _>(|artboard| artboard.objects.clone())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .flatten()
+                    .filter(|object| {
+                        object.is_type_of(SemanticDataBase::TYPE_KEY)
+                            && is_within(object, &planned.element)
+                    })
+                    .collect();
+                for record in records {
+                    let above = record
+                        .with(|object| {
+                            object
+                                .as_semantic_data()
+                                .and_then(|data| data.find_parent_semantic_data_handle())
+                        })
+                        .flatten();
+                    if above.is_some_and(|above| is_within(&above, &planned.element)) {
+                        continue;
+                    }
+                    record.with_mut(|object| {
+                        if let Some(data) = object.as_semantic_data_mut()
+                            && data.manager_is(&manager)
+                            && let Some(node) = data.existing_semantic_node()
+                        {
+                            manager.remove_child(&node);
+                            data.register_with_manager(manager.clone(), semantic_parent.clone());
+                        }
+                    });
+                }
+            }
+        }
+        let Some(manager) = focus.filter(|_| !deferred) else {
+            return;
+        };
+        for planned in &plan.moves {
+            let owners = Self::focus_node_owners(root);
+            let tree_order = Self::tree_positions(root);
+            // The nodes the box's objects own whose parent node is owned by
+            // nothing in the box, in tree order.
+            let mut tops: Vec<(usize, FocusNodeRef)> = Vec::new();
+            let objects = root
+                .with_downcast::<Artboard, _>(|artboard| artboard.objects.clone())
+                .unwrap_or_default();
+            for owner in objects
+                .iter()
+                .flatten()
+                .filter(|object| is_within(object, &planned.element))
+            {
+                let mut nodes = Vec::new();
+                Self::focus_nodes_of(owner, &mut nodes);
+                for node in nodes {
+                    let parent_inside = node.borrow().parent().is_some_and(|parent| {
+                        owners
+                            .get(&Rc::as_ptr(&parent))
+                            .is_some_and(|owner| is_within(owner, &planned.element))
+                    });
+                    if !parent_inside {
+                        let at = tree_order.get(owner).copied().unwrap_or(usize::MAX);
+                        tops.push((at, node));
+                    }
+                }
+            }
+            tops.sort_by_key(|(at, _)| *at);
+            let tops: Vec<FocusNodeRef> = tops.into_iter().map(|(_, node)| node).collect();
+            if tops.is_empty() {
+                continue;
+            }
+            let parent = Self::handle_of(&planned.parent, plan);
+            let scope = Self::focus_scope_above(root, &parent);
+            let focused = manager.with_focus_manager(|manager| manager.primary_focus());
+            let holds_focus = |node: &FocusNodeRef| {
+                let mut current = focused.clone();
+                while let Some(at) = current {
+                    if Rc::ptr_eq(&at, node) {
+                        return true;
+                    }
+                    current = at.borrow().parent();
+                }
+                false
+            };
+            let holding = tops.iter().find(|node| holds_focus(node)).cloned();
+            let set_focus_above = |node: &FocusNodeRef, value: bool| {
+                let mut current = node.borrow().parent();
+                while let Some(at) = current {
+                    at.borrow_mut().set_has_focus(value);
+                    current = at.borrow().parent();
+                }
+            };
+            // The focused node keeps its focus; the scopes above it change.
+            if let Some(node) = &holding {
+                set_focus_above(node, false);
+            }
+            for node in &tops {
+                manager.with_focus_manager_mut(|manager| manager.detach_child(node));
+            }
+            let element_at = tree_order
+                .get(&planned.element)
+                .copied()
+                .unwrap_or(usize::MAX);
+            let before: Vec<FocusNodeRef> = match &scope {
+                Some(scope) => scope.borrow().children().to_vec(),
+                None => manager.with_focus_manager(|manager| manager.root_nodes().to_vec()),
+            };
+            let index = before
+                .iter()
+                .position(|node| {
+                    owners
+                        .get(&Rc::as_ptr(node))
+                        .and_then(|owner| tree_order.get(owner))
+                        .is_some_and(|at| *at > element_at)
+                })
+                .unwrap_or(before.len());
+            for (offset, node) in tops.iter().enumerate() {
+                manager.with_focus_manager_mut(|manager| {
+                    manager.add_child(scope.clone(), node.clone(), Some(index + offset))
+                });
+            }
+            if let Some(node) = &holding {
+                set_focus_above(node, true);
+            }
         }
     }
 

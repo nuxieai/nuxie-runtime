@@ -119,7 +119,11 @@ impl std::fmt::Debug for Motions {
             .field("definitions", &self.definitions.len())
             .field(
                 "playing",
-                &self.playing.iter().map(|motion| motion.id).collect::<Vec<_>>(),
+                &self
+                    .playing
+                    .iter()
+                    .map(|motion| motion.id)
+                    .collect::<Vec<_>>(),
             )
             .field("ended", &self.ended)
             .finish()
@@ -667,13 +671,18 @@ impl Artboard {
                         .with_downcast::<KeyedObject, _>(|object| Rc::clone(object.base.cells()))
                         .expect("a keyed object");
                     handle(part.owner.expect("checked")).with_downcast_mut::<LinearAnimation, _>(
-                        |animation| animation.add_keyed_object_with_cells(this.clone(), Some(cells)),
+                        |animation| {
+                            animation.add_keyed_object_with_cells(this.clone(), Some(cells))
+                        },
                     );
                 }
                 Part::KeyedProperty => {
                     let (cells, key) = this
                         .with_downcast::<KeyedProperty, _>(|property| {
-                            (Rc::clone(property.base.cells()), property.base.property_key())
+                            (
+                                Rc::clone(property.base.cells()),
+                                property.base.property_key(),
+                            )
                         })
                         .expect("a keyed property");
                     let object = part.owner.expect("checked");
@@ -880,7 +889,11 @@ impl Artboard {
     /// The ids of the motions playing, in the order they were played.
     pub fn playing_motions(&self) -> Vec<u32> {
         self.command_tree.as_ref().map_or_else(Vec::new, |tree| {
-            tree.motions.playing.iter().map(|motion| motion.id).collect()
+            tree.motions
+                .playing
+                .iter()
+                .map(|motion| motion.id)
+                .collect()
         })
     }
 }

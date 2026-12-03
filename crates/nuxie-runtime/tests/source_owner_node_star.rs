@@ -8,17 +8,22 @@ use nuxie_runtime::source::{
 };
 use std::rc::Rc;
 
+/// Two vertices per point, with the points held at `polygon::MAX_POINTS`
+/// (4096), so no count wraps or grows past it (UNIV-7740; upstream
+/// multiplies in uint32_t and builds whatever it gets).
 #[test]
-fn star_vertex_count_multiplies_as_cpp_uint32_before_widening() {
+fn star_vertex_count_is_two_per_point_held_at_the_most() {
     let mut star = Star::default();
     for (points, expected) in [
         (0, 0),
         (1, 2),
         (5, 10),
-        (0x7fff_ffff, 0xffff_fffe),
-        (0x8000_0000, 0),
-        (0x8000_0001, 2),
-        (u32::MAX, 0xffff_fffe),
+        (4096, 8192),
+        (4097, 8192),
+        (0x7fff_ffff, 8192),
+        (0x8000_0000, 8192),
+        (0x8000_0001, 8192),
+        (u32::MAX, 8192),
     ] {
         CoreRegistry::set_uint(&mut star, PolygonBase::POINTS_PROPERTY_KEY.into(), points);
         assert_eq!(star.vertex_count(), expected, "points={points:#x}");
@@ -26,16 +31,16 @@ fn star_vertex_count_multiplies_as_cpp_uint32_before_widening() {
 }
 
 #[test]
-fn star_update_uses_the_inherited_polygon_storage_and_wrapped_count() {
+fn star_update_uses_the_inherited_polygon_storage_and_held_count() {
     let arena = CoreArena::default();
     let owner = arena.insert(Star::default());
-    for (points, expected) in [(5, 10), (3, 6), (0x8000_0002, 4), (0, 0), (4, 8)] {
+    for (points, expected) in [(5, 10), (3, 6), (0x8000_0002, 8192), (0, 0), (4, 8)] {
         assert!(CoreRegistry::set_uint_handle(
             &owner,
             PolygonBase::POINTS_PROPERTY_KEY.into(),
             points,
         ));
-        // Fail before allocating if the source uint32 wrap regresses.
+        // Fail before allocating if the hold regresses.
         assert_eq!(
             owner.with_downcast::<Star, _>(Star::vertex_count),
             Some(expected),

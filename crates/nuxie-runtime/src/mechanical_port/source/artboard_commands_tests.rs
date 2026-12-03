@@ -1828,6 +1828,43 @@ mod fixtures {
         b
     }
 
+    /// A CSS artboard 300 by 100 holding a flex row "row" (id 3) with a
+    /// box "holder" (id 6) holding a shape (id 9) with a red fill, under
+    /// which are an 80 by 80 polygon (id 10) and an 80 by 80 star (id 11),
+    /// each with `points` points and a corner radius.
+    pub(super) fn polygon_and_star(points: u32) -> Vec<u8> {
+        use V::*;
+        let mut b = header(300.0, 100.0);
+        let mut next = 3;
+        let mut row = sized(300.0, 100.0);
+        row.push(("display", U(1)));
+        let row = css_box(&mut b, &mut next, 0, "row", &row, None);
+        let holder = css_box(&mut b, &mut next, row, "holder", &sized(100.0, 100.0), None);
+        let shape = next;
+        assert_eq!((holder, shape), (6, 9));
+        obj(&mut b, "Shape", &[("parentId", U(holder))]);
+        for kind in ["Polygon", "Star"] {
+            obj(
+                &mut b,
+                kind,
+                &[
+                    ("parentId", U(shape)),
+                    ("width", F(80.0)),
+                    ("height", F(80.0)),
+                    ("points", U(points.into())),
+                    ("cornerRadius", F(2.0)),
+                ],
+            );
+        }
+        obj(&mut b, "Fill", &[("parentId", U(shape))]);
+        obj(
+            &mut b,
+            "SolidColor",
+            &[("parentId", U(shape + 3)), ("colorValue", Color(RED))],
+        );
+        b
+    }
+
     /// `header`, for an artboard of its own name.
     fn named_header(name: &str, width: f32, height: f32) -> Vec<u8> {
         use V::*;
@@ -5113,9 +5150,9 @@ fn edge_values(kind: u16, property: &nuxie_schema::Property, loaded: u32) -> Vec
     }
 }
 
-/// What the check answers for values the engine would panic on, or build
-/// without bound: an enum value past the last, a count past the most, a
-/// number that is not finite, and an id naming the object it is set on.
+/// What the check answers for values the engine would panic on: an enum
+/// value past the last, a number that is not finite, and an id naming the
+/// object it is set on.
 #[test]
 fn a_value_the_engine_cannot_take_is_refused() {
     let live = Live::load(&fixtures::flex_row()).expect("flex row");
@@ -5159,15 +5196,6 @@ fn a_value_the_engine_cannot_take_is_refused() {
         refused(set(110, blend, CommandValue::Unsigned(13))),
         BatchProblem::ValueOutOfRange { property: blend }
     );
-    let points = key("Polygon", "points");
-    assert_eq!(
-        refused(set(
-            113,
-            points,
-            CommandValue::Unsigned(artboard_commands::MAX_POLYGON_POINTS + 1)
-        )),
-        BatchProblem::ValueOutOfRange { property: points }
-    );
     let width = key("Polygon", "width");
     assert_eq!(
         refused(set(113, width, CommandValue::Number(f32::NAN))),
@@ -5178,15 +5206,13 @@ fn a_value_the_engine_cannot_take_is_refused() {
         refused(set(112, target, CommandValue::Id(ObjectRef::Id(112)))),
         BatchProblem::NamesItself { property: target }
     );
-    // The most points, a blend mode the reader takes and a target that is
-    // another object are applied.
+    // Points past the most a polygon is built with (held there, as in a
+    // file), a blend mode the reader takes and a target that is another
+    // object are applied.
+    let points = key("Polygon", "points");
     let mut batch = base.clone();
     batch.extend([
-        set(
-            113,
-            points,
-            CommandValue::Unsigned(artboard_commands::MAX_POLYGON_POINTS),
-        ),
+        set(113, points, CommandValue::Unsigned(u32::MAX)),
         set(110, blend, CommandValue::Unsigned(24)),
         set(112, target, CommandValue::Id(ObjectRef::Id(100))),
     ]);
@@ -5254,6 +5280,69 @@ fn a_trim_ending_far_past_its_path_draws() {
     };
     assert_eq!(loads_and_draws(trim(2.5)), Ok(()));
     assert_eq!(loads_and_draws(trim(1.0e12)), Ok(()));
+}
+
+/// The vertices a polygon (`Polygon`) or a star (`Star`) at `slot` was
+/// built with when last drawn.
+fn polygon_vertices(live: &Live, slot: usize) -> usize {
+    use crate::mechanical_port::source::shapes::{polygon::Polygon, star::Star};
+    let object = live.loaded(slot);
+    object
+        .with_downcast::<Star, _>(|star| star.base.base.polygon.vertices.len())
+        .or_else(|| object.with_downcast::<Polygon, _>(|polygon| polygon.polygon.vertices.len()))
+        .expect("a polygon or a star")
+}
+
+/// A file whose polygon and star have more points than the most a polygon
+/// is built with (`polygon::MAX_POINTS`) loads and draws, each held at the
+/// most: built with that many points, and drawn as a file with that many.
+/// A count past it was built whole, for a file as for a batch (UNIV-7740).
+#[test]
+fn polygon_points_past_the_most_are_held_in_a_file() {
+    use crate::mechanical_port::source::shapes::polygon::MAX_POINTS;
+    let at_most = Live::load(&fixtures::polygon_and_star(MAX_POINTS)).expect("loads");
+    let drawn_at_most = at_most.frame(0.0);
+    for points in [MAX_POINTS + 1, 2 * MAX_POINTS, u32::MAX] {
+        let bytes = fixtures::polygon_and_star(points);
+        assert_eq!(loads_and_draws(bytes.clone()), Ok(()), "points {points}");
+        let live = Live::load(&bytes).expect("loads");
+        let drawn = live.frame(0.0);
+        assert_eq!(
+            (polygon_vertices(&live, 10), polygon_vertices(&live, 11)),
+            (MAX_POINTS as usize, 2 * MAX_POINTS as usize),
+            "points {points}"
+        );
+        assert!(drawn == drawn_at_most, "points {points} draw as the most");
+    }
+}
+
+/// A `Set` of points past the most on a loaded polygon and star is applied
+/// and held at the most, as a file's are: it draws as a file with that
+/// many. It was refused (`ValueOutOfRange`) before (UNIV-7740).
+#[test]
+fn polygon_points_past_the_most_are_held_when_set() {
+    use crate::mechanical_port::source::shapes::polygon::MAX_POINTS;
+    let at_most = Live::load(&fixtures::polygon_and_star(MAX_POINTS)).expect("loads");
+    at_most.frame(0.0);
+    let drawn_at_most = at_most.frame(0.0);
+    let points = key("Polygon", "points");
+    for value in [MAX_POINTS + 1, u32::MAX] {
+        let live = Live::load(&fixtures::polygon_and_star(5)).expect("loads");
+        live.frame(0.0);
+        live.apply(&[10, 11].map(|slot| Command::Set {
+            object: ObjectRef::Loaded(slot),
+            property: points,
+            value: CommandValue::Unsigned(value),
+        }))
+        .expect("applied");
+        let drawn = live.frame(0.0);
+        assert_eq!(
+            (polygon_vertices(&live, 10), polygon_vertices(&live, 11)),
+            (MAX_POINTS as usize, 2 * MAX_POINTS as usize),
+            "points {value}"
+        );
+        assert!(drawn == drawn_at_most, "points {value} draw as the most");
+    }
 }
 
 /// What a panic's payload says.

@@ -27,7 +27,6 @@ use crate::mechanical_port::source::{
                 paint_image_base::PaintImageBase, shape_paint_base::ShapePaintBase,
                 stroke_base::StrokeBase,
             },
-            polygon_base::PolygonBase,
         },
     },
     shapes::{image::Image, path_flags::PathFlags},
@@ -146,10 +145,9 @@ pub enum BatchProblem {
         property: u16,
     },
     /// The whole number is not one the property takes (`ACCEPTED_VALUES`):
-    /// not a value of the enum its reader turns it into, or a count past
-    /// what the engine builds. A file with that value would panic or run
-    /// out of memory where it is read; a batch is the host's input, and is
-    /// refused.
+    /// not a value of the enum its reader turns it into. A file with that
+    /// value would panic where it is read; a batch is the host's input, and
+    /// is refused.
     ValueOutOfRange {
         property: u16,
     },
@@ -457,15 +455,12 @@ const READ_AT_LOAD: &[(&str, &str)] = &[
 /// read: source over, additive, and screen through luminosity.
 const BLEND_MODES: &[RangeInclusive<u32>] = &[3..=3, 12..=12, 14..=28];
 
-/// The most points a polygon or a star is built with. Its path makes one
-/// vertex per point (two for a star) when it is next built, whatever the
-/// count; past this a `Set` is refused rather than allocate without bound.
-pub const MAX_POLYGON_POINTS: u32 = 4096;
-
 /// Whole-number properties whose readers take only some values, by
 /// property key, with the values each takes. Each is turned into an enum
-/// by a reader that panics on any other value, or used as a count. A value
-/// outside these is refused (`ValueOutOfRange`) on any object.
+/// by a reader that panics on any other value. A value outside these is
+/// refused (`ValueOutOfRange`) on any object. A count a reader can hold
+/// for a file and a batch alike is held there instead (a polygon's points,
+/// `polygon::MAX_POINTS`).
 const ACCEPTED_VALUES: &[(u16, &[RangeInclusive<u32>])] = &[
     // Drawable::blend_mode.
     (DrawableBase::BLEND_MODE_VALUE_PROPERTY_KEY, BLEND_MODES),
@@ -513,8 +508,6 @@ const ACCEPTED_VALUES: &[(u16, &[RangeInclusive<u32>])] = &[
         LayoutSizingStyleBase::LAYOUT_HEIGHT_SCALE_TYPE_PROPERTY_KEY,
         &[0..=2],
     ),
-    // Polygon and Star vertex counts.
-    (PolygonBase::POINTS_PROPERTY_KEY, &[0..=MAX_POLYGON_POINTS]),
 ];
 
 /// Whether a whole-number `value` is one `property` takes.

@@ -10293,6 +10293,10 @@ pub use artboard_commands::{
 mod artboard_commands_tests;
 
 #[cfg(test)]
+#[path = "artboard_commands_rig_tests.rs"]
+mod artboard_commands_rig_tests;
+
+#[cfg(test)]
 #[path = "artboard_draw_contract_tests.rs"]
 mod artboard_draw_contract_tests;
 

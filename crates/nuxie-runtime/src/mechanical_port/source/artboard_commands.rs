@@ -2563,7 +2563,13 @@ impl Artboard {
             }
             record.with_mut(|object| {
                 if let Some(data) = object.as_semantic_data_mut() {
-                    data.register_with_manager(manager.clone(), fallback.clone());
+                    let node = data.register_with_manager(manager.clone(), fallback.clone());
+                    debug_assert!(
+                        node.borrow()
+                            .parent()
+                            .is_none_or(|parent| parent.borrow().id() != 0),
+                        "a semantic node joins under a node that has taken its place"
+                    );
                 }
             });
         }

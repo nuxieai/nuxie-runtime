@@ -2798,6 +2798,33 @@ clip records depends on the frame before. Each run prints, per family, how
 many sources were tried, qualified and matched, and the first kind that
 disqualified each other source.
 
+A box in a group cannot be built by command (a box is created only under a
+box), so no source holding one qualifies, and the drop oracle never dropped
+a box whose parent is a group. Such a drop resynced only the group, which
+lays out nothing: the row above kept the dropped box's layout node, and the
+boxes after the group stayed where they were. The box to resync is now the
+nearest layout box above the changed parent through groups and solos, the
+containers a box's layout children are collected through
+(`is_transparent_layout_container`), and create, drop and move all find it
+through one function (`layout_container_of`). Create and move refuse a
+group parent, so only drop reached the fault; a loaded file never batched is
+unchanged. The group scenes cover what the command-built oracles cannot:
+rows written as files that hold a group alone, before, between and after
+boxes, a group in a group and a group of two boxes
+(`boxes_around_and_in_groups_equal_the_file_in_the_final_tree`). On each,
+every box in a group is dropped; a box is created at every place in the row,
+alone, in one batch with each such drop in either order, and in a batch
+before and after it; every box in the row is moved to every place, alone, in
+one batch with each such drop in either order, and in the batch before it.
+A frame is drawn between two batches. Each must equal the file written in its
+final tree. Creating a box in a group, moving a box out of or into a group,
+and dropping or moving a group are checked refused by name. 267 cases (116
+create, 35 drop, 78 move, 38 refused) all equal; before the fix, in a run
+with no frame between batches, 32 differed, all in layout frames and all
+with a drop. `a_box_dropped_from_a_group_leaves_its_row` is the case as
+found: a box created after the group, a frame, then the group's box
+dropped.
+
 ### Known: measured size arrives one advance late
 
 A box that measures shape content lays out before the update that computes

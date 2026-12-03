@@ -5229,6 +5229,91 @@ mod fixtures {
         b
     }
 
+    /// A CSS artboard 300 by 100 whose file has named assets: an image
+    /// "photo" (index 0), fonts "other" (1) and "face" (2), an image also
+    /// named "face" (3), and two fonts named "twin" (4, 5). It holds a flex
+    /// row "row" (id 3); with `content`, the row holds a 40 by 40 red box
+    /// "picture" (id 6) showing "photo" (the image is id 11), then a 40 by
+    /// 40 blue box "words" (id 12) whose text (17) reads "Hi" in a style
+    /// (18) of the font "face" (index 2), filled 0xff336699.
+    pub(super) fn named_assets(content: bool) -> Vec<u8> {
+        use V::*;
+        let font: &[u8] = include_bytes!("../../../../../fixtures/fonts/roboto-input.ttf");
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        png.extend_from_slice(&40u32.to_be_bytes());
+        png.extend_from_slice(&40u32.to_be_bytes());
+        let mut b = paint_header();
+        obj(&mut b, "Backboard", &[]);
+        for (index, (kind, name)) in [
+            ("ImageAsset", "photo"),
+            ("FontAsset", "other"),
+            ("FontAsset", "face"),
+            ("ImageAsset", "face"),
+            ("FontAsset", "twin"),
+            ("FontAsset", "twin"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut properties = vec![("name", S(name)), ("assetId", U(index as u64))];
+            let contents = if kind == "ImageAsset" {
+                properties.extend([("width", F(40.0)), ("height", F(40.0))]);
+                png.as_slice()
+            } else {
+                font
+            };
+            obj(&mut b, kind, &properties);
+            obj(&mut b, "FileAssetContents", &[("bytes", Bytes(contents))]);
+        }
+        obj(
+            &mut b,
+            "Artboard",
+            &[
+                ("name", S("commands")),
+                ("width", F(300.0)),
+                ("height", F(100.0)),
+                ("styleId", U(2)),
+            ],
+        );
+        obj(&mut b, "LayoutCssStyle", &[("parentId", U(0))]);
+        obj(&mut b, "LayoutComponentStyle", &[("parentId", U(0))]);
+        let mut next = 3;
+        let mut row = sized(300.0, 100.0);
+        row.push(("display", U(1)));
+        let row = css_box(&mut b, &mut next, 0, "row", &row, None);
+        if !content {
+            return b;
+        }
+        let picture = css_box(&mut b, &mut next, row, "picture", &sized(40.0, 40.0), Some(RED));
+        assert_eq!(picture, 6);
+        obj(&mut b, "Image", &[("parentId", U(picture)), ("assetId", U(0))]);
+        next += 1;
+        let words = css_box(&mut b, &mut next, row, "words", &sized(40.0, 40.0), Some(BLUE));
+        assert_eq!((words, next), (12, 17));
+        obj(&mut b, "Text", &[("parentId", U(words))]);
+        obj(
+            &mut b,
+            "TextStylePaint",
+            &[
+                ("parentId", U(17)),
+                ("fontAssetId", U(2)),
+                ("fontSize", F(16.0)),
+            ],
+        );
+        obj(&mut b, "Fill", &[("parentId", U(18))]);
+        obj(
+            &mut b,
+            "SolidColor",
+            &[("parentId", U(19)), ("colorValue", Color(0xff33_6699))],
+        );
+        obj(
+            &mut b,
+            "TextValueRun",
+            &[("parentId", U(17)), ("styleId", U(18)), ("text", S("Hi"))],
+        );
+        b
+    }
+
     /// A CSS artboard 300 by 100 with a view model "m" of one number "n":
     /// a flex row "row" (id 3) of 40 by 40 boxes "a" red (id 6) and "b"
     /// green (id 11), whose opacity is bound to "n" by a data bind (which
@@ -7728,7 +7813,6 @@ fn refuses_kinds_tied_at_import() {
         "Video",
         "PaintImage",
         "TextStyleGlobal",
-        "Image",
     ] {
         let error = refused(&[create(1, kind(name), ObjectRef::Loaded(3))]);
         assert!(
@@ -10610,7 +10694,7 @@ fn a_dropped_image_leaves_its_asset() {
 }
 
 /// A text style's font names a file asset by index, which only import
-/// resolves: setting it by command is refused.
+/// resolves: setting it by index is refused (a batch names it by name).
 #[test]
 fn refuses_a_font_asset_on_a_text_style() {
     let font = key("TextStyle", "fontAssetId");
@@ -10637,6 +10721,253 @@ fn refuses_a_font_asset_on_a_text_style() {
     let error = refused(&commands);
     assert_eq!(error.command, commands.len() - 1);
     assert_eq!(error.problem, BatchProblem::NamesAnAsset { property: font });
+}
+
+// ---- File assets by name ----
+
+/// The commands for `named_assets`' "picture" box at `id` (`id + 5` its
+/// image), after `after` in the row, showing the image named `image`.
+fn picture_commands(id: u32, after: Option<ObjectRef>, image: &str) -> Vec<Command> {
+    let mut commands = box_commands(id, ObjectRef::Loaded(3), after, fixtures::RED);
+    commands.extend([
+        Command::Create {
+            id: id + 5,
+            kind: kind("Image"),
+            parent: ObjectRef::Id(id),
+            after: Some(ObjectRef::Id(id + 3)),
+        },
+        Command::Set {
+            object: ObjectRef::Id(id + 5),
+            property: key("Image", "assetId"),
+            value: CommandValue::Asset(image.to_owned()),
+        },
+    ]);
+    commands
+}
+
+/// The commands for `named_assets`' "words" box at `id`, after `after` in
+/// the row: its text `id + 5` reads "Hi" in the style `id + 6` of the font
+/// named `font`.
+fn words_commands(id: u32, after: Option<ObjectRef>, font: &str) -> Vec<Command> {
+    let mut commands = box_commands(id, ObjectRef::Loaded(3), after, fixtures::BLUE);
+    let (text, style, fill, color, run) = (id + 5, id + 6, id + 7, id + 8, id + 9);
+    let create = |id: u32, name: &str, parent: u32, after: Option<u32>| Command::Create {
+        id,
+        kind: kind(name),
+        parent: ObjectRef::Id(parent),
+        after: after.map(ObjectRef::Id),
+    };
+    let set = |object: u32, owner: &str, property: &str, value: CommandValue| Command::Set {
+        object: ObjectRef::Id(object),
+        property: key(owner, property),
+        value,
+    };
+    commands.extend([
+        create(text, "Text", id, Some(id + 3)),
+        create(style, "TextStylePaint", text, None),
+        set(
+            style,
+            "TextStylePaint",
+            "fontAssetId",
+            CommandValue::Asset(font.to_owned()),
+        ),
+        set(style, "TextStylePaint", "fontSize", CommandValue::Number(16.0)),
+        create(fill, "Fill", style, None),
+        create(color, "SolidColor", fill, None),
+        set(
+            color,
+            "SolidColor",
+            "colorValue",
+            CommandValue::Color(0xff33_6699),
+        ),
+        create(run, "TextValueRun", text, Some(style)),
+        set(
+            run,
+            "TextValueRun",
+            "styleId",
+            CommandValue::Id(ObjectRef::Id(style)),
+        ),
+        set(run, "TextValueRun", "text", CommandValue::Text("Hi".into())),
+    ]);
+    commands
+}
+
+/// `commands` up to and including the `Set` of a style's font.
+fn until_font(mut commands: Vec<Command>) -> Vec<Command> {
+    let font = key("TextStylePaint", "fontAssetId");
+    let at = commands
+        .iter()
+        .position(|command| matches!(command, Command::Set { property, .. } if *property == font))
+        .expect("the commands set a font");
+    commands.truncate(at + 1);
+    commands
+}
+
+/// The file asset an image or a text style holds.
+fn held_asset(object: &CoreHandle) -> Option<CoreHandle> {
+    use crate::mechanical_port::source::shapes::image::Image;
+    object
+        .with(|object| object.as_text_style().map(|style| style.asset()))
+        .flatten()
+        .flatten()
+        .or_else(|| {
+            object
+                .with_downcast::<Image, _>(|image| image.file_asset_referencer.asset())
+                .flatten()
+        })
+}
+
+/// The objects `asset` lists as its referencers.
+fn referencers(asset: &CoreHandle) -> Vec<CoreHandle> {
+    use crate::mechanical_port::source::generated::core_registry::FileAssetCapability;
+    asset
+        .with(|asset| {
+            asset
+                .as_file_asset()
+                .map(|asset| asset.file_asset_base().file_asset_referencers().to_vec())
+        })
+        .flatten()
+        .unwrap_or_default()
+}
+
+/// The file's asset at `index`.
+fn file_asset(live: &Live, index: usize) -> CoreHandle {
+    live._file
+        .with_file(|file| file.asset(index))
+        .expect("the file has the asset")
+}
+
+/// Ruling 3 (stage 1d): an image and a text style created by command name
+/// the file's assets by name, and the instance equals the file that had
+/// them from the start: its tree, draw list, dependencies, frames and the
+/// recorded frames, where the image draws its picture and the text its
+/// glyphs. Each name resolves among the assets of the kind its property
+/// takes: "face" is a font for the style (index 2), not the image of that
+/// name (index 3).
+#[test]
+fn a_created_image_and_text_style_naming_assets_equal_the_file() {
+    let file = Live::load(&fixtures::named_assets(true)).expect("the file with content");
+    let live = Live::load(&fixtures::named_assets(false)).expect("the file without");
+    live.frame(0.0);
+    // After the row's CSS record (5), as the file orders the row's children.
+    let mut commands = picture_commands(100, Some(ObjectRef::Loaded(5)), "photo");
+    commands.extend(words_commands(200, Some(ObjectRef::Id(100)), "face"));
+    live.apply(&commands).expect("the batch applies");
+    assert_eq!(held_asset(&live.object(105)), Some(file_asset(&live, 0)));
+    assert_eq!(held_asset(&live.object(206)), Some(file_asset(&live, 2)));
+    assert_eq!(held_asset(&file.loaded(11)), Some(file_asset(&file, 0)));
+    assert_eq!(held_asset(&file.loaded(18)), Some(file_asset(&file, 2)));
+    assert_eq!(
+        first_difference(&file.snapshots(), &live.snapshots()),
+        None
+    );
+}
+
+/// Two text styles naming one font share the asset: both are its
+/// referencers. Dropping both boxes (on an instance with no machine bound)
+/// takes both off it, leaving it as it was.
+#[test]
+fn two_styles_naming_one_face_share_it_and_dropping_both_releases_it() {
+    let live = Live::load(&fixtures::named_assets(false)).expect("the file without");
+    live.frame(0.0);
+    let face = file_asset(&live, 2);
+    let before = referencers(&face);
+    let mut commands = words_commands(100, None, "face");
+    commands.extend(words_commands(200, Some(ObjectRef::Id(100)), "face"));
+    live.apply(&commands).expect("the batch applies");
+    let (first, second) = (live.object(106), live.object(206));
+    assert_eq!(held_asset(&first), Some(face.clone()));
+    assert_eq!(held_asset(&second), Some(face.clone()));
+    let listed = referencers(&face);
+    assert!(listed.contains(&first) && listed.contains(&second), "both listed");
+    live.frame(0.1);
+    live.apply(&[
+        Command::Drop {
+            element: ObjectRef::Id(100),
+        },
+        Command::Drop {
+            element: ObjectRef::Id(200),
+        },
+    ])
+    .expect("both drop");
+    assert_eq!(referencers(&face), before, "both released");
+}
+
+/// A name the file does not list for the kind the property takes is
+/// refused, naming the property and the name; a name two assets of that
+/// kind share is refused as ambiguous; a number is refused as before. A
+/// loaded image keeps the asset import gave it (`ResolvedOnlyAtAttach`),
+/// and a loaded text style takes another font by name.
+#[test]
+fn an_asset_name_is_resolved_by_kind_or_refused_with_its_name() {
+    let font = key("TextStylePaint", "fontAssetId");
+    let image = key("Image", "assetId");
+    let refusal = |commands: &[Command]| {
+        let live = Live::load(&fixtures::named_assets(true)).expect("the file");
+        live.frame(0.0);
+        let before = kept(&live, &[]);
+        let error = live.apply(commands).expect_err("refused");
+        assert_eq!(kept(&live, &[]), before, "a refused batch changes nothing");
+        assert_eq!(error.command, commands.len() - 1);
+        error.problem
+    };
+    assert_eq!(
+        refusal(&until_font(words_commands(100, None, "missing"))),
+        BatchProblem::UnknownAsset {
+            property: font,
+            name: "missing".into(),
+        }
+    );
+    // "other" is a font: no image has that name.
+    assert_eq!(
+        refusal(&picture_commands(100, None, "other")),
+        BatchProblem::UnknownAsset {
+            property: image,
+            name: "other".into(),
+        }
+    );
+    assert_eq!(
+        refusal(&until_font(words_commands(100, None, "twin"))),
+        BatchProblem::AmbiguousAsset {
+            property: font,
+            name: "twin".into(),
+        }
+    );
+    let mut by_index = picture_commands(100, None, "photo");
+    by_index.pop();
+    by_index.push(Command::Set {
+        object: ObjectRef::Id(105),
+        property: image,
+        value: CommandValue::Unsigned(0),
+    });
+    assert_eq!(
+        refusal(&by_index),
+        BatchProblem::NamesAnAsset { property: image }
+    );
+    assert_eq!(
+        refusal(&[Command::Set {
+            object: ObjectRef::Loaded(11),
+            property: image,
+            value: CommandValue::Asset("face".into()),
+        }]),
+        BatchProblem::ResolvedOnlyAtAttach {
+            kind: kind("Image"),
+            property: image,
+        }
+    );
+
+    let live = Live::load(&fixtures::named_assets(true)).expect("the file");
+    live.frame(0.0);
+    let style = live.loaded(18);
+    live.apply(&[Command::Set {
+        object: ObjectRef::Loaded(18),
+        property: font,
+        value: CommandValue::Asset("other".into()),
+    }])
+    .expect("a loaded style takes another font");
+    assert_eq!(held_asset(&style), Some(file_asset(&live, 1)));
+    assert!(!referencers(&file_asset(&live, 2)).contains(&style));
+    assert!(referencers(&file_asset(&live, 1)).contains(&style));
 }
 
 // ---- The artboard's own sets and data binds ----

@@ -13,13 +13,13 @@
 //! through the tree the batch leaves.
 use super::artboard_commands::{
     ExistingSet, IdRead, NewObject, Plan, PlannedMove, READ_AT_LOAD, Target, artboard_motions,
-    id_read_again, is_file_property, is_layout_kind, listed, names_an_asset, no_change_callback,
-    refused_kind, registers_on_named, resolved_only_at_attach, table_id_keys, value_accepted,
-    value_fits, write_field,
+    asset_named, id_read_again, is_file_property, is_layout_kind, listed, names_an_asset,
+    no_change_callback, refused_kind, registers_on_named, resolved_only_at_attach, table_id_keys,
+    value_accepted, value_fits, write_field,
 };
 use super::*;
 use crate::mechanical_port::source::generated::{
-    component_base::ComponentBase, solo_base::SoloBase,
+    component_base::ComponentBase, shapes::image_base::ImageBase, solo_base::SoloBase,
 };
 
 #[path = "artboard_command_tree.rs"]
@@ -321,6 +321,15 @@ impl Artboard {
                         );
                         debug_assert!(written, "every component reads parentId");
                         Self::read_current_format_version(object.as_mut());
+                        // A text style reads its font by index in its file,
+                        // which import gives it; a created one is given the
+                        // instance's.
+                        if let Some(style) = object.as_text_style_mut() {
+                            style.set_file(
+                                root.with_downcast::<Artboard, _>(Artboard::file)
+                                    .unwrap_or_default(),
+                            );
+                        }
                         // A new object takes a slot past every slot the table
                         // has had: a slot a drop emptied is never given again,
                         // so a slot held from before names nothing new.
@@ -345,6 +354,7 @@ impl Artboard {
                             slot,
                             parent: Some(parent_target),
                             after: after_target,
+                            asset: None,
                         });
                     }
                     Command::Set {
@@ -430,11 +440,17 @@ impl Artboard {
                                 property: *property,
                             }));
                         }
-                        if names_an_asset(kind, *property) {
-                            return Err(refuse(BatchProblem::NamesAnAsset {
-                                property: *property,
-                            }));
-                        }
+                        let asset = match value {
+                            CommandValue::Asset(name) => {
+                                Some(asset_named(root, kind, *property, name).map_err(refuse)?)
+                            }
+                            _ if names_an_asset(kind, *property) => {
+                                return Err(refuse(BatchProblem::NamesAnAsset {
+                                    property: *property,
+                                }));
+                            }
+                            _ => None,
+                        };
                         if listed(READ_AT_LOAD, kind, *property) {
                             return Err(refuse(BatchProblem::ReadOnlyAtLoad {
                                 property: *property,
@@ -460,8 +476,20 @@ impl Artboard {
                                 named_place = Some(Place::of(&named));
                                 slot_of(&named, &creates) as u32
                             }
-                            _ => 0,
+                            _ => asset.as_ref().map_or(0, |(index, _)| *index),
                         };
+                        // An image takes its asset when import resolves it,
+                        // and its `assetId` change does nothing after: the
+                        // image would keep showing what it took.
+                        if matches!(target, Target::Existing(..))
+                            && asset.is_some()
+                            && kind == ImageBase::TYPE_KEY
+                        {
+                            return Err(refuse(BatchProblem::ResolvedOnlyAtAttach {
+                                kind,
+                                property: *property,
+                            }));
+                        }
                         // Checked after the value so a value that does not fit, or names
                         // nothing, is reported as that first.
                         if matches!(target, Target::Existing(..))
@@ -495,6 +523,9 @@ impl Artboard {
                                     return Err(refuse(BatchProblem::ValueNotRead {
                                         property: *property,
                                     }));
+                                }
+                                if let Some((_, asset)) = asset {
+                                    creates[index].asset = Some(asset);
                                 }
                             }
                             Target::Existing(handle, _) => {

@@ -825,3 +825,45 @@ fn a_write_of_the_running_end_keeps_its_timing() {
     p.step(0.25);
     close(p.number(CSS, WIDTH), 90.0, "on the timing it started with");
 }
+
+/// CSS Transitions 1, 3, rules 1 and 2: a transition that ran to its end
+/// is remembered, so a write of that end again starts no transition, even
+/// though an animation holding the property shows another value there.
+/// The opacity eased to 0 under an ended animation that holds 0.25 lands;
+/// written 0 again, nothing runs, and the animation's value still shows.
+#[test]
+fn a_completed_transition_is_not_started_again_under_a_holding_animation() {
+    let mut p = Played::new(Anim::Holds);
+    p.written(FRAME, vec![number(CARD, OPACITY, 0.0)]);
+    p.step(0.5);
+    p.step(0.6);
+    assert!(!p.player.transitions.borrow().is_running(), "it landed");
+    close(p.number(CARD, OPACITY), 0.25, "the animation holds it");
+    for _ in 0..2 {
+        p.written(FRAME, vec![number(CARD, OPACITY, 0.0)]);
+        assert!(
+            !p.player.transitions.borrow().is_running(),
+            "the end it reached starts nothing"
+        );
+        p.step(FRAME);
+        close(p.number(CARD, OPACITY), 0.25, "the animation still shows");
+    }
+}
+
+/// A write of a running transition's own end keeps it running only while
+/// the object still has a before-change style: once its box is hidden
+/// (`display: none`), the write lands at once, as any write there does.
+#[test]
+fn a_write_of_the_running_end_on_a_hidden_box_lands() {
+    let mut p = Played::new(Anim::None);
+    p.written(FRAME, vec![number(CSS, WIDTH, 140.0)]);
+    p.step(0.25);
+    close(p.number(CSS, WIDTH), 65.0, "running");
+    let display = property("LayoutCssStyle", "display");
+    let hide: Write =
+        Box::new(move |scene| scene.set_unsigned(&SceneObject::root(CSS), display, 3));
+    assert_eq!(p.written(0.0, vec![hide]), [Ok(true)]);
+    p.written(0.0, vec![number(CSS, WIDTH, 140.0)]);
+    assert_eq!(p.number(CSS, WIDTH), 140.0, "landed");
+    assert!(!p.player.transitions.borrow().is_running());
+}

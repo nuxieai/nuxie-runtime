@@ -6580,6 +6580,29 @@ fn constrained_writes() -> Vec<ConstrainedWrite> {
             before: vec![(4, "scaleX", F(2.0)), (8, "offsetX", F(10.0))],
             value: U(1),
         },
+        // The values a Rive file can bind, which the pin gives no change
+        // callback (UNIV-7695; reverted alone with their callbacks).
+        constraint("copyFactor", vec![], F(0.5)),
+        constraint("minValue", vec![("min", B(true))], F(200.0)),
+        constraint(
+            "maxValue",
+            vec![("max", B(true)), ("maxValue", F(500.0))],
+            F(10.0),
+        ),
+        constraint("copyFactorY", vec![], F(0.5)),
+        constraint("minValueY", vec![("minY", B(true))], F(200.0)),
+        constraint(
+            "maxValueY",
+            vec![("maxY", B(true)), ("maxValueY", F(500.0))],
+            F(10.0),
+        ),
+        ConstrainedWrite {
+            object: 16,
+            owner: "FollowPathConstraint",
+            name: "offset",
+            before: vec![],
+            value: B(true),
+        },
     ]
 }
 

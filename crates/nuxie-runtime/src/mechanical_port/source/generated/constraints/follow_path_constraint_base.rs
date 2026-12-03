@@ -8,7 +8,11 @@ pub trait FollowPathConstraintBaseCallbacks: crate::mechanical_port::source::gen
     fn notify_property_changed(&mut self, property_key: u16);
     fn distance_changed(&mut self) {}
     fn orient_changed(&mut self) {}
-    fn offset_changed(&mut self) {}
+    /// The pin's `offsetChanged` does nothing; here an offset written after
+    /// load reaches the constraint (UNIV-7695).
+    fn offset_changed(&mut self) {
+        self.constraint_value_changed();
+    }
 }
 
 pub struct FollowPathConstraintBase {

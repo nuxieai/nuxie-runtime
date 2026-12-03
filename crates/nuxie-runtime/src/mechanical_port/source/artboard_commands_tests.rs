@@ -6055,6 +6055,87 @@ mod fixtures {
         }
         b
     }
+
+    /// A CSS artboard 300 by 200 holding a node "holder" (3) at 20, 10
+    /// with a shape (4) at 5, 5: its 20 by 20 rectangle (5) and a fill (6)
+    /// with a red color (7) and a feather (8) of strength 4; a node
+    /// "anchor" (9) at 30, 40 holding a target node (10) at 50, 60; a
+    /// translation constraint (11) on the shape aimed at the target; and a
+    /// shape (12) at 150, 100 scaled 2 wide, its 30 by 20 rectangle (13)
+    /// and a blue stroke (14, color 15) 4 thick, which a follow-path
+    /// constraint (16) puts on the first shape's path. `props` adds
+    /// properties to objects, by id.
+    pub(super) fn constrained(props: &[(u64, &'static str, V<'static>)]) -> Vec<u8> {
+        use V::*;
+        let with = |id: u64, mut properties: Vec<(&'static str, V<'static>)>| {
+            properties.extend(
+                props
+                    .iter()
+                    .filter(|(object, _, _)| *object == id)
+                    .map(|(_, name, value)| (*name, *value)),
+            );
+            properties
+        };
+        let mut b = header(300.0, 200.0);
+        let records: [(&str, Vec<(&'static str, V<'static>)>); 14] = [
+            (
+                "Node",
+                vec![("parentId", U(0)), ("x", F(20.0)), ("y", F(10.0))],
+            ),
+            (
+                "Shape",
+                vec![("parentId", U(3)), ("x", F(5.0)), ("y", F(5.0))],
+            ),
+            (
+                "Rectangle",
+                vec![("parentId", U(4)), ("width", F(20.0)), ("height", F(20.0))],
+            ),
+            ("Fill", vec![("parentId", U(4))]),
+            (
+                "SolidColor",
+                vec![("parentId", U(6)), ("colorValue", Color(RED))],
+            ),
+            ("Feather", vec![("parentId", U(6)), ("strength", F(4.0))]),
+            (
+                "Node",
+                vec![("parentId", U(0)), ("x", F(30.0)), ("y", F(40.0))],
+            ),
+            (
+                "Node",
+                vec![("parentId", U(9)), ("x", F(50.0)), ("y", F(60.0))],
+            ),
+            (
+                "TranslationConstraint",
+                vec![("parentId", U(4)), ("targetId", U(10))],
+            ),
+            (
+                "Shape",
+                vec![
+                    ("parentId", U(0)),
+                    ("x", F(150.0)),
+                    ("y", F(100.0)),
+                    ("scaleX", F(2.0)),
+                ],
+            ),
+            (
+                "Rectangle",
+                vec![("parentId", U(12)), ("width", F(30.0)), ("height", F(20.0))],
+            ),
+            ("Stroke", vec![("parentId", U(12)), ("thickness", F(4.0))]),
+            (
+                "SolidColor",
+                vec![("parentId", U(14)), ("colorValue", Color(BLUE))],
+            ),
+            (
+                "FollowPathConstraint",
+                vec![("parentId", U(12)), ("targetId", U(4))],
+            ),
+        ];
+        for (id, (kind, properties)) in (3..).zip(records) {
+            obj(&mut b, kind, &with(id, properties));
+        }
+        b
+    }
 }
 
 // ---- Engine behavior ----
@@ -6395,6 +6476,154 @@ fn a_blend_an_animation_keys_draws_as_one_created_with_it() {
         }
     }
     assert!(different.is_empty(), "{different:#?}");
+}
+
+// ---- Values whose setters reported no change ----
+
+/// One value written to an object of `fixtures::constrained`.
+struct ConstrainedWrite {
+    object: u64,
+    /// The kind the property is named on, and the property.
+    owner: &'static str,
+    name: &'static str,
+    /// What the file sets beside the defaults before the write, so the
+    /// write shows in the frame.
+    before: Vec<(u64, &'static str, crate::live_move_fixture::V<'static>)>,
+    value: crate::live_move_fixture::V<'static>,
+}
+
+impl ConstrainedWrite {
+    fn label(&self) -> String {
+        format!("{}.{} on {}", self.owner, self.name, self.object)
+    }
+
+    /// The file with the value from the start.
+    fn after(&self) -> Vec<(u64, &'static str, crate::live_move_fixture::V<'static>)> {
+        let mut after: Vec<_> = self
+            .before
+            .iter()
+            .copied()
+            .filter(|(object, name, _)| (*object, *name) != (self.object, self.name))
+            .collect();
+        after.push((self.object, self.name, self.value));
+        after
+    }
+
+    fn command(&self) -> Command {
+        use crate::live_move_fixture::V;
+        let value = match self.value {
+            V::U(value) => CommandValue::Unsigned(value as u32),
+            V::F(value) => CommandValue::Number(value),
+            V::B(value) => CommandValue::Bool(value),
+            _ => unreachable!("the writes are numbers, whole numbers and bools"),
+        };
+        Command::Set {
+            object: ObjectRef::Loaded(self.object as u32),
+            property: key(self.owner, self.name),
+            value,
+        }
+    }
+}
+
+/// The values of `fixtures::constrained` whose setters ran no change
+/// callback, or one that did nothing (UNIV-7695): a translation
+/// constraint's flags, limit space, spaces and offset, a stroke's
+/// `transformAffectsStroke`, a drawable's flags and a feather's space.
+/// Each comes with what the file needs beside it to show.
+fn constrained_writes() -> Vec<ConstrainedWrite> {
+    use crate::live_move_fixture::V::{B, F, U};
+    let constraint = |name, before: Vec<(&'static str, _)>, value| ConstrainedWrite {
+        object: 11,
+        owner: "TranslationConstraint",
+        name,
+        before: before
+            .into_iter()
+            .map(|(name, value)| (11, name, value))
+            .collect(),
+        value,
+    };
+    vec![
+        constraint("doesCopy", vec![], B(false)),
+        constraint("min", vec![("minValue", F(200.0))], B(true)),
+        constraint("max", vec![("maxValue", F(10.0))], B(true)),
+        constraint(
+            "minMaxSpaceValue",
+            vec![("max", B(true)), ("maxValue", F(50.0))],
+            U(1),
+        ),
+        constraint("offset", vec![], B(true)),
+        constraint("doesCopyY", vec![], B(false)),
+        constraint("minY", vec![("minValueY", F(200.0))], B(true)),
+        constraint("maxY", vec![("maxValueY", F(10.0))], B(true)),
+        constraint("sourceSpaceValue", vec![], U(1)),
+        constraint("destSpaceValue", vec![], U(1)),
+        ConstrainedWrite {
+            object: 14,
+            owner: "Stroke",
+            name: "transformAffectsStroke",
+            before: vec![],
+            value: B(false),
+        },
+        ConstrainedWrite {
+            object: 12,
+            owner: "Shape",
+            name: "drawableFlags",
+            before: vec![],
+            value: U(1),
+        },
+        ConstrainedWrite {
+            object: 8,
+            owner: "Feather",
+            name: "spaceValue",
+            // The space decides where the offset lies: along the shape's
+            // stretched x, or the artboard's.
+            before: vec![(4, "scaleX", F(2.0)), (8, "offsetX", F(10.0))],
+            value: U(1),
+        },
+    ]
+}
+
+/// The two frames of `fixtures::constrained` with `props`, drawn once
+/// first.
+fn constrained_snapshots(
+    props: &[(u64, &'static str, crate::live_move_fixture::V<'static>)],
+) -> [Snapshot; 2] {
+    let live = Live::load(&fixtures::constrained(props)).expect("the constrained scene");
+    live.frame(0.0);
+    live.snapshots()
+}
+
+/// A value whose setter reported no change, set by a batch on an object
+/// that existed, draws as the same object loaded with it, with no rebuild
+/// to dirty it (UNIV-7695). Each write shows in the frame: the file with
+/// the value differs from the file without it.
+#[test]
+fn a_value_no_callback_reported_set_later_draws_as_one_loaded_with_it() {
+    let mut unseen = Vec::new();
+    let mut rebuilt = Vec::new();
+    let mut different = Vec::new();
+    for write in constrained_writes() {
+        let expected = constrained_snapshots(&write.after());
+        if first_difference(&constrained_snapshots(&write.before), &expected).is_none() {
+            unseen.push(write.label());
+            continue;
+        }
+        let live = Live::load(&fixtures::constrained(&write.before)).expect("constrained");
+        live.frame(0.0);
+        let applied = live
+            .apply(&[write.command()])
+            .unwrap_or_else(|error| panic!("{}: {error}", write.label()));
+        if applied.rebuilt {
+            rebuilt.push(write.label());
+        }
+        if let Some(difference) = first_difference(&expected, &live.snapshots()) {
+            different.push(format!("{}: {difference}", write.label()));
+        }
+    }
+    assert!(
+        unseen.is_empty() && rebuilt.is_empty() && different.is_empty(),
+        "not shown: {unseen:#?}\nrebuilt: {rebuilt:#?}\ndifferent: {different:#?}"
+    );
 }
 
 /// A dropped box leaves its row, and the boxes after it move back.

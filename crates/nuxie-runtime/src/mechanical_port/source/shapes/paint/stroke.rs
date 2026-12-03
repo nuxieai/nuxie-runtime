@@ -3,6 +3,7 @@ pub use crate::mechanical_port::source::generated::shapes::paint::stroke_base::S
 use crate::mechanical_port::source::{
     component::{ComponentDirt, has_dirt},
     core::CoreHandle,
+    generated::shapes::shape_base::ShapeBase,
     shapes::{
         paint::{
             effects_container::{EffectsContainer, EffectsContainerState},
@@ -15,6 +16,7 @@ use crate::mechanical_port::source::{
             stroke_join::StrokeJoin,
         },
         path_flags::PathFlags,
+        shape::Shape,
     },
 };
 use nuxie_render_api::{RenderPaint, RenderPaintStyle, StrokePosition};
@@ -104,6 +106,25 @@ impl Stroke {
 
     pub fn position_changed(&mut self) {
         self.base.add_dirt(ComponentDirt::PAINT, false);
+    }
+
+    /// Our layer (UNIV-7695): the stroke now draws the other of its shape's
+    /// paths (`pickPath`, src/shapes/paint/stroke.cpp:89), which the shape's
+    /// composer builds only on path dirt, and a gradient on it maps through
+    /// the other space. The setter already refreshed the paint's flags.
+    pub fn transform_affects_stroke_changed(&mut self) {
+        self.base.add_dirt(ComponentDirt::PAINT, false);
+        // A layout component (an artboard too) builds its local and world
+        // paths together; only a shape's composer builds just the paths its
+        // flags ask for. The type test borrows nothing, so a borrowed
+        // artboard parent is never read.
+        if let Some(parent) = self
+            .base
+            .parent_handle()
+            .filter(|parent| parent.is_type_of(ShapeBase::TYPE_KEY))
+        {
+            Shape::compose_paths_again_occurrence(&parent);
+        }
     }
 
     pub fn stroke_position(&self) -> StrokePosition {

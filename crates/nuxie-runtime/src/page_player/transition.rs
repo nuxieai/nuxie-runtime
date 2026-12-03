@@ -25,7 +25,9 @@
 //! `display` or a row waking in the same step). It also lands at once under
 //! reduced motion for a record marked `reducible`, and when the record's
 //! combined length is not above zero. A reset under the object and a live
-//! move's flight carrying its instance land a running transition at its end.
+//! move's flight carrying its instance land a running transition at its end,
+//! and so does the next tick once its object is hidden or no record names
+//! its property any more (CSS's cancel, rule 3).
 //! A transition that ran to its end is remembered until a write of another
 //! value, so a write of that end again starts none (rules 1 and 2).
 use crate::live_move::{Driven, blend_color, effectively_hidden};
@@ -543,9 +545,11 @@ impl Transitions {
 
     /// One step's tick, `elapsed` seconds on, before its playback advance:
     /// each running transition writes its value through the property's
-    /// setter, and those that land, whose object has gone, that a flight
-    /// carries (`root` is the player's artboard), or that reduced motion now
-    /// lands, write their end and stop.
+    /// setter. Those whose object has gone stop. Those that land write
+    /// their end and stop: those run to their end, those cancelled because
+    /// their object is hidden or no record names their property any more
+    /// (CSS Transitions 1, 3, rule 3), those a flight carries (`root` is the
+    /// player's artboard), and those reduced motion now lands.
     pub(crate) fn tick(&mut self, root: &RuntimeArtboardInstanceHandle, elapsed: f32) -> Ticked {
         let mut ticked = Ticked::default();
         if self.running.is_empty() {
@@ -557,7 +561,13 @@ impl Transitions {
             if !running.target.is_alive() {
                 return false;
             }
-            let lands = (reduce_motion && running.reducible)
+            let cancelled = running
+                .target
+                .with(|object| effectively_hidden(object, None))
+                .unwrap_or(true)
+                || record_for(&running.target, running.key).is_none();
+            let lands = cancelled
+                || (reduce_motion && running.reducible)
                 || crate::live_move::carries(root, &running.target);
             running.elapsed += elapsed;
             let done = running.done_at(running.elapsed);

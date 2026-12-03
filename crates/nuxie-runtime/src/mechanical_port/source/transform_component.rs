@@ -244,6 +244,14 @@ impl TransformComponent {
     }
 
     pub fn on_added_clean(&mut self, _context: &mut dyn CoreContext) -> StatusCode {
+        self.cache_parent();
+        StatusCode::Ok
+    }
+
+    /// The parent this component composes its world transform with, read
+    /// from its cached parent. Attach reads it, and so does a move to
+    /// another parent (UNIV-7604).
+    pub(crate) fn cache_parent(&mut self) {
         let parent = self.base.base.base.base.base.parent_handle();
         let (parent_cells, parent_is_transform) = parent
             .as_ref()
@@ -259,7 +267,6 @@ impl TransformComponent {
         self.parent_transform_component = parent.filter(|_| parent_cells.is_some());
         self.parent_cells = parent_cells;
         self.parent_is_transform = parent_is_transform;
-        StatusCode::Ok
     }
 
     pub fn collapse(&mut self, value: bool) -> bool {

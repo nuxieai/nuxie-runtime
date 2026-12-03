@@ -1770,8 +1770,9 @@ impl ScrollConstraint {
 
     /// The viewport's translated overflow and the content box's translated
     /// minimum both read this constraint's direction (docs/CSS_LAYOUT.md,
-    /// section 2), so both restyle when it changes.
-    fn mark_viewport_layout_style_dirty(&self) {
+    /// section 2), so both restyle when it changes, and when the content box
+    /// moves to another viewport (UNIV-7604).
+    pub(crate) fn mark_viewport_layout_style_dirty(&self) {
         for owner in [self.viewport_handle(), self.content_handle()]
             .into_iter()
             .flatten()

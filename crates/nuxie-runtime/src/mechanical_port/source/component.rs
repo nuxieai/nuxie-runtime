@@ -1460,11 +1460,7 @@ impl Component {
         if self.artboard.as_ref() == Some(&this) {
             return StatusCode::Ok;
         }
-        self.parent.set(
-            context
-                .resolve(self.base.parent_id())
-                .filter(|object| object.is_type_of(ContainerComponentBase::TYPE_KEY)),
-        );
+        self.resolve_parent(context);
         if self.has_picture_layout_mode() {
             crate::source::layout::picture_layout_mode::attached(this.clone());
         }
@@ -1481,6 +1477,17 @@ impl Component {
                 }
             })
             .unwrap_or(StatusCode::MissingObject)
+    }
+
+    /// Cache the parent `parentId` names: the object at that id when it is a
+    /// container. Attach resolves it, and so does a move to another parent
+    /// (UNIV-7604).
+    pub(crate) fn resolve_parent(&mut self, context: &mut dyn CoreContext) {
+        self.parent.set(
+            context
+                .resolve(self.base.parent_id())
+                .filter(|object| object.is_type_of(ContainerComponentBase::TYPE_KEY)),
+        );
     }
 
     pub(crate) fn add_child_to_parent(parent: &CoreHandle, child: CoreHandle) -> bool {

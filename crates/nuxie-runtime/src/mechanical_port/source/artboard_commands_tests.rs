@@ -2392,6 +2392,52 @@ fn a_dropped_box_leaves_its_row() {
     }
 }
 
+/// The parent-changed step, run on a loaded box with the rebuild after it,
+/// moves every link to the parent: the box sits among its new parent's
+/// children and in its layout, out of the old parent's, its `parentId`
+/// names the new parent, and its world transform composes with the new
+/// parent's.
+#[test]
+fn the_parent_changed_step_moves_every_parent_link() {
+    let live = Live::load(&fixtures::flex_row()).expect("flex row");
+    live.frame(0.0);
+    let (row, a, c) = (live.loaded(3), live.loaded(6), live.loaded(16));
+    let children = |handle: &CoreHandle| {
+        handle
+            .with(|object| {
+                object
+                    .as_container_component()
+                    .map(|container| container.children().to_vec())
+            })
+            .flatten()
+            .unwrap_or_default()
+    };
+    Artboard::parent_changed(&live.root, &a, &c, 16, None);
+    assert_eq!(Artboard::rebuild_derived_lists(&live.root), StatusCode::Ok);
+    live.frame(0.0);
+    assert_eq!(
+        a.with(|object| object.component_parent_handle()).flatten(),
+        Some(c.clone())
+    );
+    assert_eq!(
+        CoreRegistry::get_uint_handle(&a, ComponentBase::PARENT_ID_PROPERTY_KEY.into()),
+        Some(16)
+    );
+    assert!(!children(&row).contains(&a));
+    assert!(children(&c).contains(&a));
+    assert_eq!(frame_of(&live.loaded(11)).0, 0.0);
+    assert_eq!(frame_of(&c).0, 40.0);
+    assert_eq!(frame_of(&a), (0.0, 0.0, 40.0, 40.0));
+    let world_x = a
+        .with(|object| {
+            object
+                .as_world_transform_component()
+                .map(|world| world.world_transform().tx())
+        })
+        .flatten();
+    assert_eq!(world_x, Some(40.0));
+}
+
 /// Inside a scroll: an item created late and an item dropped give the same
 /// instance as the file with those changes, including where the content
 /// sits once the scroll is moved.

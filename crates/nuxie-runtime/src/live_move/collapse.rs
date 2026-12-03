@@ -262,6 +262,26 @@ pub(crate) fn apply_row_collapse(row: &crate::RuntimeArtboardInstanceHandle, hid
         });
     }
 }
+/// Our layer (UNIV-7604): for the root of a row whose list puts its rows to
+/// sleep, the row and whether it sleeps, as `reconcile_row_collapse_occurrence`
+/// reads it; `apply_row_collapse` passes that to the root's children. None for
+/// any other root, whose children take its own collapse.
+pub(crate) fn sleeping_row_of(
+    board: &crate::source::artboard::Artboard,
+) -> Option<(crate::RuntimeArtboardInstanceHandle, bool)> {
+    let host = board.host()?;
+    let row = board.runtime_weak_handle().upgrade()?;
+    host.with(|o| {
+        let list = o
+            .as_registry_any()
+            .downcast_ref::<ArtboardComponentList>()
+            .filter(|list| list.live_move_collapse_enabled())?;
+        let index = list.index_of_artboard_instance(&row);
+        Some(effectively_hidden(o, Some(index)))
+    })
+    .flatten()
+    .map(|hidden| (row, hidden))
+}
 /// The only feature visibility rule. `row` selects an item of `object` when it
 /// is a list. At every artboard boundary, continue through its host and, for
 /// a list host, that artboard's row identity. Root artboards stay uncollapsed.

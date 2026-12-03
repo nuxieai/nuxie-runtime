@@ -2084,23 +2084,7 @@ impl Artboard {
         let ordered = root
             .with_downcast::<Artboard, _>(Artboard::ordered_objects)
             .unwrap_or_default();
-        // A box passes its collapse to its children when it attaches (its
-        // on_added_clean). Only a collapsed box passes it again: passing
-        // "not collapsed" would undo a collapse a solo or a display change
-        // set after load.
-        for object in &ordered {
-            let collapsed = object
-                .with(|object| {
-                    object
-                        .as_layout_component()
-                        .map(LayoutComponent::is_collapsed)
-                })
-                .flatten()
-                .unwrap_or(false);
-            if collapsed {
-                LayoutComponent::propagate_collapse_occurrence(object, true);
-            }
-        }
+        Self::collapse_from_tree(root);
         Self::wire_dependencies_again(&ordered);
         Self::derive_draw_and_dependency_lists(root, &component_draw_rules, DependencySort::InFull);
         // A path, a path composer or a paint's effects may have put off
@@ -2169,6 +2153,58 @@ impl Artboard {
             artboard.dirty_state.mark_css_draw_order_dirty();
         });
         StatusCode::Ok
+    }
+
+    /// Our layer (UNIV-7604): set every component's collapse from the tree
+    /// as it stands. Walking parents first, each container passes its
+    /// children what its own collapse passes them, by that collapse's own
+    /// code (`ComponentOccurrenceHandle::pass_collapse_down`): a child
+    /// already at that value is left as it is, and one that changes passes
+    /// the change on down. So a box under a parent that is no longer
+    /// collapsed shows again, and one under a collapsed parent hides, while
+    /// a tree whose collapse already follows from it is left as it is.
+    ///
+    /// Two sources of collapse beside the parent are read where load's code
+    /// applies them: the root of a row whose list puts rows to sleep passes
+    /// its children whether the row sleeps (`apply_row_collapse`), and a
+    /// layout participant asks its host's collapse after the host's parent
+    /// has passed it one (its display, or a solo member that is not active).
+    fn collapse_from_tree(root: &CoreHandle) {
+        let children = |node: &CoreHandle| {
+            node.with(|object| {
+                object
+                    .as_container_component()
+                    .map(|container| container.children().to_vec())
+            })
+            .flatten()
+            .unwrap_or_default()
+        };
+        let sleeping = root
+            .with_downcast::<Artboard, _>(crate::live_move::sleeping_row_of)
+            .flatten();
+        match sleeping {
+            Some((row, hidden)) => crate::live_move::apply_row_collapse(&row, hidden),
+            None => crate::mechanical_port::source::component::ComponentOccurrenceHandle::pass_collapse_down(root),
+        }
+        let mut seen = HashSet::from([root.clone()]);
+        let mut stack: Vec<CoreHandle> = children(root).into_iter().rev().collect();
+        while let Some(node) = stack.pop() {
+            if !seen.insert(node.clone()) {
+                continue;
+            }
+            let below = children(&node);
+            for child in &below {
+                if child.is_type_of(
+                    crate::mechanical_port::source::layout::layout_participant::LayoutParticipant::TYPE_KEY,
+                ) && let Some((host, collapsed)) =
+                    crate::mechanical_port::source::layout::layout_participant::LayoutParticipant::host_collapse_occurrence(child)
+                {
+                    crate::mechanical_port::source::component::ComponentOccurrenceHandle::Authored(host).collapse(collapsed);
+                }
+            }
+            crate::mechanical_port::source::component::ComponentOccurrenceHandle::pass_collapse_down(&node);
+            stack.extend(below.into_iter().rev());
+        }
     }
 
     /// Our layer (UNIV-7604): clear the dependency graph and wire it again

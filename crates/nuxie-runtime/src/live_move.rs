@@ -14,6 +14,7 @@ mod values;
 mod wide;
 pub(crate) use collapse::{
     apply_row_collapse, effectively_hidden, reconcile_row_hosts, reconcile_slot_collapse,
+    sleeping_row_of,
 };
 pub use collapse::{set_keyed_row_collapsed, set_row_collapsed};
 pub use drawn::When;

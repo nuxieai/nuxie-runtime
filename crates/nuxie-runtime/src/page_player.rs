@@ -675,7 +675,20 @@ impl PagePlayer {
                     }
                     Playback::StaticArtboard => {
                         pointer_results.resize(prepared.pointers.len(), RuntimeHitResult::None);
-                        let dirty = match artboard.advance(0.0) {
+                        // A static scene has no clock and advances by zero
+                        // (upstream static_scene.cpp:22-28 ignores the
+                        // seconds, as the scene is not animated). A motion
+                        // played by command animates it: while one plays,
+                        // the page advances by the step's elapsed time and
+                        // keeps going (docs/PORTING.md "Motion by command").
+                        let root = artboard.native_handle().core_handle();
+                        let animated = crate::Artboard::has_playing_motions(&root);
+                        let elapsed = if animated {
+                            prepared.elapsed_seconds
+                        } else {
+                            0.0
+                        };
+                        let dirty = match artboard.advance(elapsed) {
                             Ok(dirty) => dirty,
                             Err(error) => {
                                 boundary.poisoned.set(true);
@@ -687,9 +700,11 @@ impl PagePlayer {
                         };
                         // StaticScene's C++ keepGoing can report true for the initial
                         // zero-time settlement, but it does not represent continuing
-                        // scheduled work for the host presentation loop.
+                        // scheduled work for the host presentation loop. A motion
+                        // still playing after the advance is such work.
+                        let playing = animated && crate::Artboard::has_playing_motions(&root);
                         let dirty = dirty || flushed;
-                        (dirty, dirty, true)
+                        (dirty || playing, dirty, !playing)
                     }
                 }
             };
@@ -1708,7 +1723,7 @@ pub struct OwnedPlayerEvent {
     /// A one-shot motion played by command that reached its end, by its
     /// motion id. Such a report names no event: its index is `usize::MAX`
     /// and its core type 0.
-    pub motion_ended: Option<u32>,
+    pub motion_ended: Option<crate::source::artboard::CommandId>,
 }
 
 type BudgetFailure = (ErrorKind, &'static str);

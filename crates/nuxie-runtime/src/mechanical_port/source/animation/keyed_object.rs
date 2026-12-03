@@ -86,6 +86,13 @@ pub trait KeyedObjectContext: CoreContext {
     fn resolve_object(&mut self, id: u32) -> Option<CoreHandle>;
     fn object_supports_property(&self, id: u32, key: u32) -> bool;
     fn overrides_keyed_interpolation(&self, object: &CoreHandle, key: u32) -> bool;
+    /// Our layer (UNIV-7604): whether key frame `frame` applies nothing in
+    /// this context. A motion by command's id key frame whose value names
+    /// an object that was dropped does, as a gone target does
+    /// (`artboard_motions`); a file's animation applies every frame.
+    fn skips_key_frame(&self, _frame: &CoreHandle) -> bool {
+        false
+    }
 }
 
 #[derive(Default)]

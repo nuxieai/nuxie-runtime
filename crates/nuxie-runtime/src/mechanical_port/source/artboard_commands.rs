@@ -41,6 +41,12 @@ use std::ops::RangeInclusive;
 pub(super) mod artboard_motions;
 pub(crate) use artboard_motions::MotionTargets;
 
+/// The id a `Create` gives an object, a `Play` gives a motion, and a motion
+/// report carries. Ids are never given twice in an instance's life, so they
+/// are to be 64 bits wide end to end; the command buffer widens this one
+/// type, and everything that holds an id names it.
+pub type CommandId = u32;
+
 /// An object a command names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ObjectRef {
@@ -106,13 +112,13 @@ pub enum Command {
     /// `targets`, the objects its keyed objects name by slot. It advances
     /// with the instance from the next advance, from its start.
     Play {
-        motion: u32,
+        motion: CommandId,
         definition: ObjectRef,
         targets: Vec<Option<ObjectRef>>,
     },
     /// Stop motion `motion` where it is. A motion that ended already is
     /// left as it is.
-    End { motion: u32 },
+    End { motion: CommandId },
 }
 
 /// A batch that was refused, or that failed while attaching what it made.
@@ -381,7 +387,15 @@ pub enum BatchProblem {
         property: u32,
     },
     /// `End` names a motion never played on this instance.
-    NoSuchMotion(u32),
+    NoSuchMotion(CommandId),
+    /// An animation that loops or ping-pongs over no frames: its end (its
+    /// work area's end when that is on, else its duration) is not after
+    /// its start. Advancing it divides by its length (a loop's remainder,
+    /// upstream linear_animation_instance.cpp:376 and :395, a length
+    /// linear_animation.cpp:203-206 asserts is positive) or, ping-ponging,
+    /// turns at both ends forever (:412-450). A one-shot animation over no
+    /// frames holds its pose and is taken.
+    LoopHasNoLength,
 }
 
 /// What a caller does instead of a move or drop refused as `ShapeAboveBox`.
@@ -423,9 +437,9 @@ pub struct BatchApplied {
     /// moved or set, or a motion played.
     pub rebuilt: bool,
     /// The motions the batch started, in batch order.
-    pub played: Vec<u32>,
+    pub played: Vec<CommandId>,
     /// The motions the batch stopped with `End`, in batch order.
-    pub ended: Vec<u32>,
+    pub ended: Vec<CommandId>,
     /// The removed objects themselves (each reads as gone), in the order of
     /// `dropped`, for the crate's own indexes of this instance's objects to
     /// prune by.
@@ -668,6 +682,11 @@ const ACCEPTED_VALUES: &[(u16, &[RangeInclusive<u32>])] = &[
     // Loop: one shot, loop, ping-pong; the timing reads reach unreachable
     // on any other.
     (LinearAnimationBase::LOOP_VALUE_PROPERTY_KEY, &[0..=2]),
+    // Frames per second: the reader divides by it unchecked (a key frame's
+    // seconds, upstream keyframe.cpp:10; the start and end seconds,
+    // linear_animation.cpp:175-182), so a file at 0 plays NaN times. No
+    // other rate keeps a definition's key times, so 0 is refused.
+    (LinearAnimationBase::FPS_PROPERTY_KEY, &[1..=u32::MAX]),
 ];
 
 /// Whether a whole-number `value` is one `property` takes.

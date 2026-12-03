@@ -530,7 +530,10 @@ impl Artboard {
         if let Some(error) = motions.check_frames() {
             note(error, &mut first_error);
         }
-        let taken = |motion: u32| {
+        if let Some(error) = motions.check_timing() {
+            note(error, &mut first_error);
+        }
+        let taken = |motion: CommandId| {
             if ids.contains_key(&motion) || created_ids.contains(&motion) {
                 Some(BatchProblem::IdInUse(motion))
             } else if given.contains(&motion) {

@@ -285,6 +285,9 @@ impl KeyedProperty {
                 );
             }
             (None, None) => {
+                if artboard.skips_key_frame(&frame.handle) {
+                    return;
+                }
                 frame.handle.with(|keyframe| {
                     keyframe.keyframe_apply(object.clone(), property_key, mix, context)
                 });
@@ -304,6 +307,9 @@ impl KeyedProperty {
                 );
             }
             (Some(next), _) => {
+                if artboard.skips_key_frame(&frame.handle) {
+                    return;
+                }
                 let next = next.handle.clone();
                 frame.handle.with(|keyframe| {
                     keyframe.keyframe_interpolate(

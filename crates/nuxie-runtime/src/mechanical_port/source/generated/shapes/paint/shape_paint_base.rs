@@ -7,6 +7,12 @@ pub trait ShapePaintBaseCallbacks:
 {
     fn notify_property_changed(&mut self, property_key: u16);
     fn is_visible_changed(&mut self) {}
+    /// Our layer (UNIV-7695): the pin's setter has no change callback for
+    /// blendModeValue (include/rive/generated/shapes/paint/
+    /// shape_paint_base.hpp:45-53), since nothing there writes it after
+    /// load. A batch, a driver and an animation do here, so the paint's
+    /// render paint takes it as it takes `additiveAmount`.
+    fn blend_mode_value_changed(&mut self) {}
     fn additive_amount_changed(&mut self) {}
 }
 
@@ -85,6 +91,7 @@ impl ShapePaintBase {
         if !self.set_blend_mode_value_value(value) {
             return;
         }
+        callbacks.blend_mode_value_changed();
         ShapePaintBaseCallbacks::notify_property_changed(
             callbacks,
             Self::BLEND_MODE_VALUE_PROPERTY_KEY,

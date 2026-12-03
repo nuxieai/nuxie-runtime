@@ -438,6 +438,15 @@ A CSS box or CSS artboard whose own paints include a visible one is host geometr
 
 Translated boxes keep today's catalogue, which counts painted shapes, text and text fields.
 
+### 4.6 A leaving element
+
+A box dropped with an exit (docs/PORTING.md, "Exits") leaves before it goes. From the batch that starts the exit:
+
+- layout: it is out of its parent's layout children, as a dropped box is, so its siblings reflow on the next layout and the parent sizes without it. Nothing lays it or its boxes out again: each keeps the frame it last had, so a width or height its exit keys changes no frame;
+- paint: it stays in the tree, where it was. It keeps the place in paint order (4.4) a box that stays would have, and draws at its kept frames under its parent's transform, so it moves when its parent moves. What the exit keys (opacity, transform) draws as it plays, and an opacity below 1 makes it a stacking context as for any box;
+- input: it is not hit (4.5), takes no focus, and is not in the semantic tree, as a box that is not there;
+- the end: when the exit ends, the box is dropped.
+
 ## 5. Leaf measurement
 
 A box with layout children lays them out. Its non-layout children do not take part in its layout; they draw where they are authored. A box without layout children measures its content. In CSS mode the compiler makes each `<img>`, `<svg>` or text run that must sit in flow among siblings its own box or participant. A picture participant whose host is an Image or Video is a CSS replaced element: an auto width in block flow keeps its natural width, even past its container, and absolute placement does not stretch an auto size between opposing insets. Flex items still stretch on the cross axis under the default alignment, with the other axis following their ratio. Authored sizes, minimums and maximums still apply. Text and Shape participants are not replaced; inline SVG is outside this rule. Translated participants keep their existing behavior.

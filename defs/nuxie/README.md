@@ -147,7 +147,8 @@ interpolator of the artboard as a key names one; unset or anything else is
 linear) and `reducible` (60037). A host driver's `set_number` or `set_color`
 of that property then starts a CSS transition (CSS Transitions 1, section
 3) in place of writing at once; `docs/page-player.md`, Host driver, has the
-rules. `reducible` makes the write land at once while the host asks for
+rules. A SpringInterpolator in its physics form runs for its own rest time,
+not the `duration`. `reducible` makes the write land at once while the host asks for
 reduced motion (`nux_player_set_reduce_motion`); the compiler sets it for
 properties that move or resize an element. The record attaches to its
 parent without joining its children, so a parent that is not a container

@@ -731,6 +731,7 @@ impl PagePlayer {
         .map_err(budget_error)?;
         let mut events = own_dispatched_events(reported_events, &mut budget, &field_text)
             .map_err(budget_error)?;
+        events.extend(own_motion_reports(artboard, &mut budget).map_err(budget_error)?);
         // The driver's rounds run here, after the advance and before the
         // step's result is assembled. What each output does with them:
         // - events: each round's reports are appended (`drive`).
@@ -1370,6 +1371,7 @@ impl PagePlayer {
             round_start = events.len();
             events
                 .extend(own_dispatched_events(reported, budget, field_text).map_err(budget_error)?);
+            events.extend(own_motion_reports(artboard, budget).map_err(budget_error)?);
             if drive.rounds == MAX_DRIVER_ROUNDS {
                 drive.cut_off = true;
                 if let Ok(mut undelivered) = self.undelivered_reports.try_borrow_mut() {
@@ -1703,6 +1705,10 @@ pub struct OwnedPlayerEvent {
     /// The text in the field the reporting listener is on, as it stood when
     /// the event was reported.
     pub field_text: Option<FieldText>,
+    /// A one-shot motion played by command that reached its end, by its
+    /// motion id. Such a report names no event: its index is `usize::MAX`
+    /// and its core type 0.
+    pub motion_ended: Option<u32>,
 }
 
 type BudgetFailure = (ErrorKind, &'static str);
@@ -2011,8 +2017,39 @@ pub fn own_reported_events(
             properties,
             listener_target_local_id: event.listener_target_local_id(),
             field_text: event.field_text().cloned(),
+            motion_ended: None,
         });
     }
+    Ok(events)
+}
+
+/// Own the reports of the one-shot motions played by command on `artboard`
+/// that reached their end since the last take, charged to the step's
+/// `budget` first.
+fn own_motion_reports(
+    artboard: &ArtboardInstance,
+    budget: &mut StepEventBudget,
+) -> Result<Vec<OwnedPlayerEvent>, BudgetFailure> {
+    let ended = crate::Artboard::take_ended_motions(&artboard.native_handle().core_handle());
+    let events: Vec<OwnedPlayerEvent> = ended
+        .into_iter()
+        .map(|motion| OwnedPlayerEvent {
+            context: None,
+            source_artboard_global_id: None,
+            event_local_index: usize::MAX,
+            event_core_type: 0,
+            name: None,
+            url: None,
+            target: None,
+            seconds_delay: 0.0,
+            properties: Vec::new(),
+            view_model_instance_id: None,
+            listener_target_local_id: None,
+            field_text: None,
+            motion_ended: Some(motion),
+        })
+        .collect();
+    budget.admit_owned(&events)?;
     Ok(events)
 }
 
@@ -2059,6 +2096,7 @@ mod budget_tests {
             properties: Vec::new(),
             listener_target_local_id: None,
             field_text: Some(FieldText::new(field_text)),
+            motion_ended: None,
         }
     }
 

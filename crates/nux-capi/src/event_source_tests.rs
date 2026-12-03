@@ -89,6 +89,7 @@ fn unscoped_events_do_not_invent_a_source_or_overwrite_output() {
         view_model_instance_id: None,
         listener_target_local_id: None,
         field_text: None,
+        motion_ended: None,
     });
     let mut result = std::ptr::null_mut();
     publish_player_step_result(&mut result, owned);
@@ -263,6 +264,7 @@ fn event_context_storage_counts_toward_owned_result_budget() {
         view_model_instance_id: None,
         listener_target_local_id: None,
         field_text: None,
+        motion_ended: None,
     }];
     let before =
         player_step_owned_result_bytes(&[], &[], &[], &[], &events, &[], &[], &[]).unwrap();

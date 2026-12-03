@@ -891,6 +891,7 @@ mod tests {
             view_model_instance_id: None,
             listener_target_local_id: Some(9),
             field_text: Some(FieldText::new("ada")),
+            motion_ended: None,
         };
         let unheard = OwnedPlayerEvent {
             context: None,

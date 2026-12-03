@@ -2487,6 +2487,16 @@ impl Artboard {
         let boundary = root
             .with_downcast::<Artboard, _>(Artboard::semantic_boundary_node)
             .flatten();
+        // Created records take their nodes first, as focus scopes do, so a
+        // moved record whose semantic parent was created in this batch finds
+        // that parent's node to compare with.
+        for record in records.iter().filter(|record| created.contains(*record)) {
+            record.with_mut(|object| {
+                if let Some(data) = object.as_semantic_data_mut() {
+                    data.semantic_node();
+                }
+            });
+        }
         let out_of_place: Vec<CoreHandle> = records
             .iter()
             .filter(|record| record.is_type_of(SemanticDataBase::TYPE_KEY))

@@ -903,12 +903,15 @@ impl LayoutParticipant {
             .flatten()
     }
 
-    /// The collapse the host takes: its parent's, with an inactive solo
-    /// member and this participant's own display on top. A layout box's
-    /// collapse includes its own `display: none`
+    /// The collapse the host takes: what its parent passes its children,
+    /// with an inactive solo member and this participant's own display on
+    /// top. A layout box's collapse includes its own `display: none`
     /// (`LayoutComponent::is_collapsed`, which upstream's virtual
     /// `isCollapsed` reaches in `src/layout/layout_participant.cpp`), so a
-    /// host under a hidden box stays hidden.
+    /// host under a hidden box stays hidden. The root of a sleeping row
+    /// stays awake and passes its children the row's sleep
+    /// (`live_move::apply_row_collapse`), so a host directly under it reads
+    /// that sleep, at load, in a style sync and in a rebuild alike.
     fn host_collapse_request(&self) -> Option<(CoreHandle, bool)> {
         let owner = self.owner_handle();
         let mut parent_hides_host = owner
@@ -916,9 +919,16 @@ impl LayoutParticipant {
             .and_then(|owner| owner.with(|owner| owner.component_parent_handle()))
             .flatten()
             .and_then(|parent| {
-                parent.with(|parent| match parent.as_layout_component() {
-                    Some(layout) => Some(layout.is_collapsed()),
-                    None => parent.as_component().map(|p| p.is_collapsed()),
+                parent.with(|parent| {
+                    let row_sleeps = parent
+                        .as_artboard()
+                        .and_then(crate::live_move::sleeping_row_of)
+                        .is_some_and(|(_, hidden)| hidden);
+                    let collapsed = match parent.as_layout_component() {
+                        Some(layout) => Some(layout.is_collapsed()),
+                        None => parent.as_component().map(|p| p.is_collapsed()),
+                    };
+                    collapsed.map(|collapsed| collapsed || row_sleeps)
                 })
             })
             .flatten()

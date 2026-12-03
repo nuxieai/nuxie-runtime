@@ -2168,7 +2168,9 @@ impl Artboard {
     /// applies them: the root of a row whose list puts rows to sleep passes
     /// its children whether the row sleeps (`apply_row_collapse`), and a
     /// layout participant asks its host's collapse after the host's parent
-    /// has passed it one (its display, or a solo member that is not active).
+    /// has passed it one (its display, a solo member that is not active, or
+    /// for a host directly under a row's root, the row's sleep, read by the
+    /// same `sleeping_row_of`).
     fn collapse_from_tree(root: &CoreHandle) {
         let children = |node: &CoreHandle| {
             node.with(|object| {

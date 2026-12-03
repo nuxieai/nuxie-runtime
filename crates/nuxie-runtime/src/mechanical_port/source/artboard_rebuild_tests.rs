@@ -707,3 +707,96 @@ fn a_rebuild_keeps_pending_measured_content() {
     live.rebuild();
     assert_eq!(pending(&live), [shape], "the new graph still checks it");
 }
+
+/// The rebuild oracle on sleeping rows. Every row of each page is put to
+/// sleep and the page advanced; then each row's lists are rebuilt, and every
+/// list, every object's collapse included, must be as it was once the row
+/// itself has advanced by nothing, as it had before. Among the rows
+/// are ones whose root directly holds a text, an image or a video hosting a
+/// layout participant: a row's root stays awake while its children sleep, so
+/// what the participant asks of its host must read the row's sleep.
+#[cfg(feature = "test-support")]
+#[test]
+fn a_rebuild_keeps_a_sleeping_rows_collapse() {
+    use crate::live_move::{screens, set_row_collapsed};
+    use crate::live_move_fixture::{InPlaceFixture, KeyedKind, fixture, in_place_fixture};
+    use crate::mechanical_port::source::artboard_component_list::ArtboardComponentList;
+    let pages = [
+        ("rows", fixture(3)),
+        ("plain", in_place_fixture(InPlaceFixture::Plain)),
+        (
+            "text",
+            in_place_fixture(InPlaceFixture::Keyed(KeyedKind::Text)),
+        ),
+        (
+            "image",
+            in_place_fixture(InPlaceFixture::Keyed(KeyedKind::Image)),
+        ),
+        (
+            "video",
+            in_place_fixture(InPlaceFixture::Keyed(KeyedKind::Video)),
+        ),
+        ("field", in_place_fixture(InPlaceFixture::Field)),
+    ];
+    let (mut rows_checked, mut differing) = (0, Vec::new());
+    for (name, bytes) in pages {
+        let mut factory = PersistentFactory::new(RecordingFactory::new());
+        let file = File::import(
+            &bytes,
+            RuntimeFactoryHandle::from_factory(&mut factory).expect("a factory"),
+            None,
+            None,
+            None,
+        )
+        .expect("the page loads");
+        let root = file
+            .with_file(|f| f.artboard_named("Page"))
+            .expect("a page");
+        let model = file
+            .with_file(|f| f.create_default_view_model_instance_for_artboard(root.core_handle()))
+            .expect("a view model");
+        let machine = root.default_state_machine_handle().expect("a machine");
+        machine.with_instance_mut(|m| m.bind_view_model_instance(model));
+        machine.advance_and_apply(0.0);
+        let list = root
+            .with_artboard(|b| b.find_handle::<ArtboardComponentList>("screens"))
+            .expect("the screens list");
+        let rows = screens(&root).expect("rows");
+        for row in rows.values() {
+            let index = list
+                .with_downcast::<ArtboardComponentList, _>(|l| l.index_of_artboard_instance(row))
+                .expect("a list");
+            set_row_collapsed(&list, index, true).expect("the row sleeps");
+        }
+        machine.advance_and_apply(0.016);
+        for (row_name, row) in &rows {
+            let handle = row.core_handle();
+            // The row itself advanced by nothing on each side: a rebuild
+            // leaves the draw order to be sorted on the next advance, which
+            // the page does not give a sleeping row.
+            row.advance_default(0.0);
+            let before = Lists::of(&handle);
+            assert!(
+                !before.collapsed.is_empty(),
+                "{name} {row_name}: nothing sleeps"
+            );
+            assert_eq!(Artboard::rebuild_derived_lists(&handle), StatusCode::Ok);
+            row.advance_default(0.0);
+            let after = Lists::of(&handle);
+            if after != before {
+                differing.push(format!(
+                    "{name} {row_name}:\n  before {before:?}\n  after  {after:?}"
+                ));
+            }
+            rows_checked += 1;
+        }
+    }
+    eprintln!(
+        "[rebuild] sleeping rows: {rows_checked} rebuilt, {} differ",
+        differing.len()
+    );
+    for line in &differing {
+        eprintln!("[rebuild] differs: {line}");
+    }
+    assert!(differing.is_empty(), "{} rows differ", differing.len());
+}

@@ -18,8 +18,10 @@ use crate::mechanical_port::source::{
         keyed_object::{KeyedObject, KeyedObjectContext, mark_keyed_target},
         keyed_property::KeyedProperty,
         keyframe_cells::KeyedObjectCells,
+        keyframe_id::KeyFrameId,
         linear_animation::{LinearAnimation, LinearAnimationArtboard, LinearAnimationOwner},
         linear_animation_instance::LinearAnimationInstance,
+        r#loop::Loop,
     },
     core_context::CoreContext,
     importers::{
@@ -94,7 +96,7 @@ fn id_kind(kind: u16, property: u16) -> Option<&'static str> {
 
 /// One playing motion: the instance's own, by its id.
 pub(super) struct Motion {
-    id: u32,
+    id: CommandId,
     instance: RefCell<LinearAnimationInstance>,
 }
 
@@ -103,14 +105,14 @@ pub(super) struct Motion {
 pub(super) struct Motions {
     /// Every definition part made by command, by id, for a later batch to
     /// play, and to refuse a `Set` on.
-    definitions: HashMap<u32, CoreHandle>,
+    definitions: HashMap<CommandId, CoreHandle>,
     /// The motions playing, in the order they were played.
     playing: Vec<Rc<Motion>>,
     /// Every motion id ever played on this instance.
-    played: HashSet<u32>,
+    played: HashSet<CommandId>,
     /// One-shot motions that reached their end, in that order, until the
     /// player takes them.
-    ended: Vec<u32>,
+    ended: Vec<CommandId>,
 }
 
 impl std::fmt::Debug for Motions {
@@ -132,7 +134,7 @@ impl std::fmt::Debug for Motions {
 
 impl Motions {
     /// Whether `id` names a live definition part or a playing motion.
-    fn names(&self, id: u32) -> bool {
+    fn names(&self, id: CommandId) -> bool {
         self.definitions.contains_key(&id) || self.playing.iter().any(|motion| motion.id == id)
     }
 
@@ -244,6 +246,23 @@ impl KeyedObjectContext for TargetContext<'_> {
             })
             .unwrap_or(false)
     }
+
+    /// An id key frame whose value names a slot of the instance's table
+    /// whose object was dropped applies nothing, as a gone target does. A
+    /// value past the table is written as a file's would be.
+    fn skips_key_frame(&self, frame: &CoreHandle) -> bool {
+        let Some(named) = frame.with_downcast::<KeyFrameId, _>(|frame| frame.base.value()) else {
+            return false;
+        };
+        self.root
+            .with_downcast::<Artboard, _>(|artboard| {
+                artboard
+                    .objects
+                    .get(named as usize)
+                    .is_some_and(|slot| slot.as_ref().is_none_or(|object| !object.is_alive()))
+            })
+            .unwrap_or(false)
+    }
 }
 
 impl LinearAnimationArtboard for TargetContext<'_> {
@@ -284,7 +303,7 @@ impl LinearAnimationArtboard for TargetContext<'_> {
 /// A definition part a batch makes, other than an interpolator.
 struct NewPart {
     command: usize,
-    id: u32,
+    id: CommandId,
     kind: u16,
     part: Part,
     /// Made and written at check time; inserted when the batch applies.
@@ -302,11 +321,11 @@ enum Definition {
 
 enum Step {
     Play {
-        motion: u32,
+        motion: CommandId,
         definition: Definition,
         targets: Vec<Option<Target>>,
     },
-    End(u32),
+    End(CommandId),
 }
 
 /// What a batch does to motions, checked: the definition parts it makes, in
@@ -314,7 +333,7 @@ enum Step {
 #[derive(Default)]
 pub(in super::super) struct MotionPlan {
     parts: Vec<NewPart>,
-    by_id: HashMap<u32, usize>,
+    by_id: HashMap<CommandId, usize>,
     /// The latest animation, keyed object and keyed property made, by
     /// position among `parts`.
     latest: [Option<usize>; 3],
@@ -343,22 +362,22 @@ impl MotionPlan {
 
     /// Whether `id` is taken by a definition part or a motion: made by an
     /// earlier batch or earlier in this one, or playing.
-    pub(in super::super) fn names(&self, id: u32) -> bool {
+    pub(in super::super) fn names(&self, id: CommandId) -> bool {
         self.by_id.contains_key(&id) || self.before.names(id)
     }
 
     /// Whether `id` names a definition part an earlier batch made.
-    pub(in super::super) fn is_fixed_definition(&self, id: u32) -> bool {
+    pub(in super::super) fn is_fixed_definition(&self, id: CommandId) -> bool {
         self.before.definitions.contains_key(&id)
     }
 
     /// Whether `id` names a part made earlier in this batch.
-    pub(in super::super) fn is_new_part(&self, id: u32) -> bool {
+    pub(in super::super) fn is_new_part(&self, id: CommandId) -> bool {
         self.by_id.contains_key(&id)
     }
 
     /// The parts made, as `(command, id)`, for the receipt.
-    pub(super) fn created(&self) -> impl Iterator<Item = (usize, u32)> + '_ {
+    pub(super) fn created(&self) -> impl Iterator<Item = (usize, CommandId)> + '_ {
         self.parts.iter().map(|part| (part.command, part.id))
     }
 
@@ -368,7 +387,7 @@ impl MotionPlan {
     pub(in super::super) fn create(
         &mut self,
         command: usize,
-        id: u32,
+        id: CommandId,
         kind: u16,
         part: Part,
         object: Box<dyn CoreObject>,
@@ -401,7 +420,7 @@ impl MotionPlan {
     /// table slot and kind of the object an id value names.
     pub(in super::super) fn set(
         &mut self,
-        id: u32,
+        id: CommandId,
         property: u16,
         value: &CommandValue,
         named: Option<(u32, u16)>,
@@ -452,6 +471,33 @@ impl MotionPlan {
             .map(|(_, part)| BatchError {
                 command: part.command,
                 problem: BatchProblem::NoKeyFrames,
+            })
+    }
+
+    /// Every animation the batch makes that loops or ping-pongs has a
+    /// length (`BatchProblem::LoopHasNoLength`). Read after the batch's
+    /// sets, as an animation's timing is several properties.
+    pub(in super::super) fn check_timing(&self) -> Option<BatchError> {
+        self.parts
+            .iter()
+            .filter(|part| part.part == Part::Animation)
+            .find(|part| {
+                part.object
+                    .as_deref()
+                    .and_then(|boxed| boxed.as_registry_any().downcast_ref::<LinearAnimation>())
+                    .is_some_and(|animation| {
+                        let timing = &animation.base;
+                        let (start, end) = if timing.enable_work_area() {
+                            (timing.work_start(), timing.work_end())
+                        } else {
+                            (0, timing.duration())
+                        };
+                        timing.loop_value() != Loop::OneShot.value() && end <= start
+                    })
+            })
+            .map(|part| BatchError {
+                command: part.command,
+                problem: BatchProblem::LoopHasNoLength,
             })
     }
 
@@ -511,12 +557,13 @@ impl MotionPlan {
         &mut self,
         root: &CoreHandle,
         commands: &[Command],
-        taken: &dyn Fn(u32) -> Option<BatchProblem>,
+        taken: &dyn Fn(CommandId) -> Option<BatchProblem>,
         target: &dyn Fn(ObjectRef, usize) -> Result<Target, BatchProblem>,
         creates: &[NewObject],
     ) -> Result<(), BatchError> {
-        let mut playing: Vec<u32> = self.before.playing.iter().map(|motion| motion.id).collect();
-        let mut played: HashSet<u32> = self.before.played.clone();
+        let mut playing: Vec<CommandId> =
+            self.before.playing.iter().map(|motion| motion.id).collect();
+        let mut played: HashSet<CommandId> = self.before.played.clone();
         for (position, command) in commands.iter().enumerate() {
             let refuse = |problem| BatchError {
                 command: position,
@@ -647,7 +694,7 @@ impl Artboard {
         root: &CoreHandle,
         plan: &mut MotionPlan,
         creates: &[NewObject],
-    ) -> (Vec<u32>, Vec<u32>) {
+    ) -> (Vec<CommandId>, Vec<CommandId>) {
         if plan.parts.is_empty() && plan.steps.is_empty() {
             return (Vec::new(), Vec::new());
         }
@@ -863,9 +910,22 @@ impl Artboard {
         elapsed_seconds != 0.0
     }
 
+    /// Whether a motion plays on the instance `root`: a page with no clock
+    /// of its own (a static page) takes the step's elapsed time while one
+    /// does.
+    pub(crate) fn has_playing_motions(root: &CoreHandle) -> bool {
+        root.with_downcast::<Artboard, _>(|artboard| {
+            artboard
+                .command_tree
+                .as_ref()
+                .is_some_and(|tree| !tree.motions.playing.is_empty())
+        })
+        .unwrap_or(false)
+    }
+
     /// The one-shot motions that reached their end since the last take, in
     /// that order.
-    pub(crate) fn take_ended_motions(root: &CoreHandle) -> Vec<u32> {
+    pub(crate) fn take_ended_motions(root: &CoreHandle) -> Vec<CommandId> {
         root.with_downcast_mut::<Artboard, _>(|artboard| {
             artboard
                 .command_tree
@@ -877,7 +937,7 @@ impl Artboard {
     }
 
     /// The definition part a command id names.
-    pub fn command_definition(&self, id: u32) -> Option<CoreHandle> {
+    pub fn command_definition(&self, id: CommandId) -> Option<CoreHandle> {
         self.command_tree
             .as_ref()?
             .motions
@@ -887,7 +947,7 @@ impl Artboard {
     }
 
     /// The ids of the motions playing, in the order they were played.
-    pub fn playing_motions(&self) -> Vec<u32> {
+    pub fn playing_motions(&self) -> Vec<CommandId> {
         self.command_tree.as_ref().map_or_else(Vec::new, |tree| {
             tree.motions
                 .playing

@@ -20,9 +20,9 @@ use artboard_commands::artboard_motions::{Part, definition_part};
 
 /// Ids the oracle gives: a definition's parts from here, by record, then
 /// its motion, then the interpolators it makes for itself.
-const PART_IDS: u32 = 1_000_000;
-const MOTION_IDS: u32 = 2_000_000;
-const INTERPOLATOR_IDS: u32 = 3_000_000;
+const PART_IDS: CommandId = 1_000_000;
+const MOTION_IDS: CommandId = 2_000_000;
+const INTERPOLATOR_IDS: CommandId = 3_000_000;
 
 /// At most this many animations of one source are replayed.
 const ANIMATIONS_PER_SOURCE: usize = 3;
@@ -216,7 +216,7 @@ fn motion_case(
     let mut slot = 0;
     let mut marks = Vec::new();
     for (at, record) in records.iter().enumerate() {
-        let id = PART_IDS + at as u32;
+        let id = PART_IDS + at as CommandId;
         parts.push(Command::Create {
             id,
             kind: record.kind,
@@ -265,7 +265,7 @@ fn motion_case(
                     if !interpolators.contains(&named) {
                         interpolators.push(named);
                     }
-                    ObjectRef::Id(INTERPOLATOR_IDS + named as u32)
+                    ObjectRef::Id(INTERPOLATOR_IDS + named as CommandId)
                 } else {
                     translation.reference(named)
                 };
@@ -304,7 +304,7 @@ fn motion_case(
     }
     for named in &interpolators {
         let record = &table[*named];
-        let id = INTERPOLATOR_IDS + *named as u32;
+        let id = INTERPOLATOR_IDS + *named as CommandId;
         commands.push(Command::Create {
             id,
             kind: record.kind,
@@ -323,7 +323,7 @@ fn motion_case(
     }
     commands.extend(parts);
     commands.push(Command::Play {
-        motion: MOTION_IDS + index as u32,
+        motion: MOTION_IDS + index as CommandId,
         definition: ObjectRef::Id(PART_IDS),
         targets: targets
             .iter()
@@ -641,7 +641,7 @@ fn a_motion_by_command_equals_the_files_animation() {
 /// interpolator, and one animation of a second at 60 fps keying box "a"
 /// (6): its opacity through the cubic, its clip, its rotation through the
 /// elastic; its CSS record's width (8); and the event's trigger at frames
-/// 10 and 40.
+/// 0, 10 and 40.
 fn animated_by_hand() -> Vec<u8> {
     use V::*;
     let mut b = fixtures::flex_row();
@@ -709,6 +709,7 @@ fn animated_by_hand() -> Vec<u8> {
     double(&mut b, 60, 80.0, None);
     obj(&mut b, "KeyedObject", &[("objectId", U(21))]);
     keyed(&mut b, key("Event", "trigger"));
+    obj(&mut b, "KeyFrameCallback", &[("frame", U(0))]);
     obj(&mut b, "KeyFrameCallback", &[("frame", U(10))]);
     obj(&mut b, "KeyFrameCallback", &[("frame", U(40))]);
     b
@@ -738,7 +739,7 @@ fn a_motion_made_by_hand_equals_the_files_animation() {
 
 const OPACITY: u16 = WorldTransformComponentBase::OPACITY_PROPERTY_KEY;
 
-fn part(id: u32, name: &str) -> Command {
+fn part(id: CommandId, name: &str) -> Command {
     Command::Create {
         id,
         kind: kind(name),
@@ -747,7 +748,7 @@ fn part(id: u32, name: &str) -> Command {
     }
 }
 
-fn set(id: u32, owner: &str, name: &str, value: CommandValue) -> Command {
+fn set(id: CommandId, owner: &str, name: &str, value: CommandValue) -> Command {
     Command::Set {
         object: ObjectRef::Id(id),
         property: key(owner, name),
@@ -758,7 +759,7 @@ fn set(id: u32, owner: &str, name: &str, value: CommandValue) -> Command {
 /// A definition `id` of one second at 60 fps, with `loop_value`, keying
 /// the opacity of each slot in `slots` from 1 to 0 over the second. Its
 /// parts take the ids after `id`.
-fn fade(id: u32, loop_value: u32, slots: &[u32]) -> Vec<Command> {
+fn fade(id: CommandId, loop_value: u32, slots: &[u32]) -> Vec<Command> {
     let mut commands = vec![
         part(id, "LinearAnimation"),
         set(id, "LinearAnimation", "fps", CommandValue::Unsigned(60)),
@@ -794,7 +795,7 @@ fn fade(id: u32, loop_value: u32, slots: &[u32]) -> Vec<Command> {
             ),
         ]);
         for (frame, value) in [(0, 1.0), (60, 0.0)] {
-            let at = next + 2 + frame / 60;
+            let at = next + 2 + CommandId::from(frame / 60);
             commands.extend([
                 part(at, "KeyFrameDouble"),
                 set(at, "KeyFrameDouble", "frame", CommandValue::Unsigned(frame)),
@@ -812,7 +813,7 @@ fn fade(id: u32, loop_value: u32, slots: &[u32]) -> Vec<Command> {
     commands
 }
 
-fn play(motion: u32, definition: u32, targets: &[Option<ObjectRef>]) -> Command {
+fn play(motion: CommandId, definition: CommandId, targets: &[Option<ObjectRef>]) -> Command {
     Command::Play {
         motion,
         definition: ObjectRef::Id(definition),
@@ -866,7 +867,10 @@ fn a_motion_plays_from_its_batch_to_its_end() {
     live.frame(0.5);
     assert_eq!(opacity(&boxed), 0.0);
     assert_eq!(Artboard::take_ended_motions(&live.root), [1]);
-    assert_eq!(Artboard::take_ended_motions(&live.root), Vec::<u32>::new());
+    assert_eq!(
+        Artboard::take_ended_motions(&live.root),
+        Vec::<CommandId>::new()
+    );
     // Ended: a value set now stays.
     live.apply(&[Command::Set {
         object: ObjectRef::Id(100),
@@ -1162,6 +1166,48 @@ fn each_motion_refusal_restores_exactly() {
         (
             Vec::new(),
             vec![
+                part(1, "LinearAnimation"),
+                set(1, "LinearAnimation", "fps", CommandValue::Unsigned(0)),
+            ],
+            BatchProblem::ValueOutOfRange {
+                property: LinearAnimationBase::FPS_PROPERTY_KEY,
+            },
+        ),
+        // A loop and a ping-pong over no frames: a duration of 0, and a
+        // work area that ends where it starts.
+        (
+            Vec::new(),
+            vec![
+                part(1, "LinearAnimation"),
+                set(1, "LinearAnimation", "duration", CommandValue::Unsigned(0)),
+                set(1, "LinearAnimation", "loopValue", CommandValue::Unsigned(1)),
+            ],
+            BatchProblem::LoopHasNoLength,
+        ),
+        (
+            Vec::new(),
+            with(vec![
+                part(1, "LinearAnimation"),
+                set(1, "LinearAnimation", "loopValue", CommandValue::Unsigned(2)),
+                set(
+                    1,
+                    "LinearAnimation",
+                    "enableWorkArea",
+                    CommandValue::Bool(true),
+                ),
+                set(
+                    1,
+                    "LinearAnimation",
+                    "workStart",
+                    CommandValue::Unsigned(30),
+                ),
+                set(1, "LinearAnimation", "workEnd", CommandValue::Unsigned(30)),
+            ]),
+            BatchProblem::LoopHasNoLength,
+        ),
+        (
+            Vec::new(),
+            vec![
                 part(1, "CubicEaseInterpolator"),
                 create(2, LAYOUT_COMPONENT, ObjectRef::Id(1)),
             ],
@@ -1449,4 +1495,295 @@ fn the_player_reports_a_motion_that_ended() {
     }
     assert_eq!(ended, [4]);
     assert_eq!(opacity(&live.loaded(6)), 0.0);
+}
+
+/// A one-shot motion over no frames (a duration of 0, and a work area that
+/// ends before it starts) is taken: it applies its pose, a finite one, and
+/// ends at its first advance.
+#[test]
+fn a_one_shot_over_no_frames_holds_its_pose() {
+    let work_area = vec![
+        set(
+            1000,
+            "LinearAnimation",
+            "enableWorkArea",
+            CommandValue::Bool(true),
+        ),
+        set(
+            1000,
+            "LinearAnimation",
+            "workStart",
+            CommandValue::Unsigned(40),
+        ),
+        set(
+            1000,
+            "LinearAnimation",
+            "workEnd",
+            CommandValue::Unsigned(20),
+        ),
+    ];
+    let duration = vec![set(
+        1000,
+        "LinearAnimation",
+        "duration",
+        CommandValue::Unsigned(0),
+    )];
+    for timing in [duration, work_area] {
+        let live = two_boxes();
+        let mut commands = fade(1000, 0, &[0]);
+        // After the fade's own timing sets, before its keyed objects.
+        commands.splice(4..4, timing);
+        commands.push(play(1, 1000, &[Some(ObjectRef::Id(100))]));
+        live.apply(&commands).expect("the motion plays");
+        for elapsed in [0.0, 1.0 / 60.0, 0.5] {
+            live.frame(elapsed);
+            assert!(opacity(&live.object(100)).is_finite());
+        }
+        assert_eq!(Artboard::take_ended_motions(&live.root), [1]);
+    }
+}
+
+/// An id key frame whose value names an object dropped after the motion
+/// was played applies nothing, as a gone target does: a Solo keyed to box
+/// 200 keeps the active child a later `Set` gives it once box 200 is gone.
+#[test]
+fn an_id_key_frame_naming_a_dropped_object_applies_nothing() {
+    use crate::mechanical_port::source::solo::Solo;
+    let live = two_boxes();
+    let active_key = key("Solo", "activeComponentId");
+    let mut commands = box_commands(300, ObjectRef::Loaded(3), Some(ObjectRef::Id(200)), 0);
+    commands.extend([
+        Command::Create {
+            id: 110,
+            kind: kind("Solo"),
+            parent: Some(ObjectRef::Id(300)),
+            after: Some(ObjectRef::Id(303)),
+        },
+        Command::Create {
+            id: 111,
+            kind: kind("Node"),
+            parent: Some(ObjectRef::Id(110)),
+            after: None,
+        },
+        Command::Create {
+            id: 112,
+            kind: kind("Node"),
+            parent: Some(ObjectRef::Id(110)),
+            after: Some(ObjectRef::Id(111)),
+        },
+    ]);
+    live.apply(&commands).expect("a box holding a solo");
+    live.apply(&[
+        part(1000, "LinearAnimation"),
+        part(1001, "KeyedObject"),
+        part(1002, "KeyedProperty"),
+        set(
+            1002,
+            "KeyedProperty",
+            "propertyKey",
+            CommandValue::Unsigned(active_key.into()),
+        ),
+        part(1003, "KeyFrameId"),
+        set(
+            1003,
+            "KeyFrameId",
+            "value",
+            CommandValue::Id(ObjectRef::Id(200)),
+        ),
+        play(1, 1000, &[Some(ObjectRef::Id(110))]),
+    ])
+    .expect("the motion plays");
+    let solo = live.object(110);
+    let slot = |id: CommandId| {
+        live.root
+            .with_downcast::<Artboard, _>(|artboard| artboard.command_slot(id))
+            .flatten()
+            .and_then(|slot| u32::try_from(slot).ok())
+    };
+    let stored = || CoreRegistry::get_uint_handle(&solo, active_key.into());
+    let active = |solo: &CoreHandle| {
+        solo.with_downcast::<Solo, _>(|solo| solo.active_component())
+            .flatten()
+    };
+    let box_200 = slot(200);
+    live.frame(1.0 / 60.0);
+    assert_eq!(stored(), box_200, "the key frame applies");
+    live.apply(&[
+        Command::Drop {
+            element: ObjectRef::Id(200),
+        },
+        Command::Set {
+            object: ObjectRef::Id(110),
+            property: active_key,
+            value: CommandValue::Id(ObjectRef::Id(112)),
+        },
+    ])
+    .expect("box 200 drops");
+    let node_112 = slot(112);
+    for elapsed in [1.0 / 60.0, 0.0, 0.25] {
+        live.frame(elapsed);
+        assert_eq!(stored(), node_112);
+        assert_eq!(active(&solo), Some(live.object(112)));
+    }
+    live.root.with_downcast::<Artboard, _>(|artboard| {
+        assert_eq!(artboard.playing_motions(), [1], "the motion goes on");
+    });
+}
+
+/// A page player's step on `board` of `elapsed` seconds.
+fn player_step(
+    player: &crate::page_player::PagePlayer,
+    board: &mut crate::ArtboardInstance,
+    playback: &mut crate::page_player::Playback,
+    elapsed: f32,
+) -> crate::page_player::Output {
+    player
+        .step(
+            board,
+            playback,
+            crate::page_player::Step {
+                elapsed_seconds: elapsed,
+                ..crate::page_player::Step::default()
+            },
+            &[],
+            None,
+        )
+        .expect("the step")
+}
+
+/// A motion plays on a static page: while it plays, the page advances by
+/// the step's elapsed time, keeps going and is not settled; the step that
+/// ends it reports it; after that, as on a static page with no motion, no
+/// time passes and nothing keeps going.
+#[test]
+fn a_motion_plays_on_a_static_page() {
+    use crate::ArtboardInstance;
+    use crate::page_player::{PagePlayer, Playback};
+    let live = Live::load(&fixtures::flex_row()).expect("flex row");
+    let mut board =
+        ArtboardInstance::from_native_handle(live._file.clone(), 0, live.instance.clone());
+    let mut playback = Playback::StaticArtboard;
+    let player = PagePlayer::default();
+    for _ in 0..2 {
+        player_step(&player, &mut board, &mut playback, 0.25);
+    }
+    let quiet = player_step(&player, &mut board, &mut playback, 0.25);
+    assert!(!quiet.keep_going && !quiet.dirty && quiet.settled);
+
+    let mut commands = fade(1000, 0, &[0]);
+    commands.push(play(1, 1000, &[Some(ObjectRef::Loaded(6))]));
+    live.apply(&commands).expect("the motion plays");
+    let boxed = live.loaded(6);
+    for expected in [0.75, 0.5, 0.25] {
+        let output = player_step(&player, &mut board, &mut playback, 0.25);
+        assert!((opacity(&boxed) - expected).abs() < 1e-5);
+        assert!(output.keep_going && output.dirty && !output.settled);
+        assert!(
+            output
+                .events
+                .iter()
+                .all(|event| event.motion_ended.is_none())
+        );
+    }
+    let last = player_step(&player, &mut board, &mut playback, 0.25);
+    assert_eq!(opacity(&boxed), 0.0);
+    assert!(last.settled);
+    let ended: Vec<_> = last.events.iter().filter_map(|e| e.motion_ended).collect();
+    assert_eq!(ended, [1]);
+    let after = player_step(&player, &mut board, &mut playback, 0.25);
+    assert!(!after.keep_going && !after.dirty && after.settled);
+}
+
+/// A keyed callback at a motion's very start, and each later one, is
+/// reported once: the settle passes after a driver's rounds advance the
+/// instance by zero, and an advance by zero reports nothing. On that route
+/// (a page player whose driver writes in three rounds of every step, each
+/// followed by a settle) a motion on a static page reports, step for step,
+/// the keyed callbacks the file's own animation reports on a linear page.
+#[test]
+fn settle_passes_report_no_keyed_callback_again() {
+    use crate::ArtboardInstance;
+    use crate::page_player::{
+        DriverFault, DriverRound, HostDriver, PagePlayer, Playback, SceneObject, SceneWriter,
+    };
+    /// Writes the artboard's opacity in a step's first three rounds (the
+    /// artboard is the one object both sides loaded).
+    struct Rounds(u32);
+    impl HostDriver for Rounds {
+        fn drive(
+            &mut self,
+            round: DriverRound<'_>,
+            scene: &mut SceneWriter<'_>,
+        ) -> Result<(), DriverFault> {
+            if round.index < 3 {
+                self.0 += 1;
+                let value = 0.5 + (self.0 % 10) as f32 / 20.0;
+                scene
+                    .set_number(&SceneObject::root(0), OPACITY, value)
+                    .map_err(|error| DriverFault(format!("{error:?}")))?;
+            }
+            Ok(())
+        }
+    }
+    let bytes = animated_by_hand();
+    let translation = translate_in(&bytes, true).expect("the fixture translates");
+    let case = motion_case(&translation, 0, None, false).expect("its animation");
+    let live = Live::load(&translation.prelude).expect("the prelude loads");
+    let mut batch = tree_commands(&translation).expect("its tree");
+    batch.extend(case.commands.iter().cloned());
+    live.apply(&batch).expect("the motion plays");
+    let file = Live::load(&bytes).expect("the file loads");
+
+    let mut ours =
+        ArtboardInstance::from_native_handle(live._file.clone(), 0, live.instance.clone());
+    let mut ours_playback = Playback::StaticArtboard;
+    let ours_player = PagePlayer::default();
+    ours_player
+        .set_driver(Some(Box::new(Rounds(0))))
+        .expect("a driver");
+    let mut theirs =
+        ArtboardInstance::from_native_handle(file._file.clone(), 0, file.instance.clone());
+    let mut theirs_playback = Playback::LinearAnimation(Box::new(
+        theirs.linear_animation_instance(0).expect("the animation"),
+    ));
+    let theirs_player = PagePlayer::default();
+    theirs_player
+        .set_driver(Some(Box::new(Rounds(0))))
+        .expect("a driver");
+
+    take_keyed_callbacks();
+    let (mut reported, mut expected) = (Vec::new(), Vec::new());
+    let steps = [
+        1.0 / 60.0,
+        0.0,
+        1.0 / 60.0,
+        0.1,
+        0.0,
+        0.05,
+        1.0 / 60.0,
+        0.3,
+        0.2,
+        0.4,
+    ];
+    for elapsed in steps {
+        player_step(&ours_player, &mut ours, &mut ours_playback, elapsed);
+        reported.push(take_keyed_callbacks().len());
+        let output = player_step(&theirs_player, &mut theirs, &mut theirs_playback, elapsed);
+        // The file's side logs its callbacks too; they are counted from its
+        // events.
+        take_keyed_callbacks();
+        expected.push(
+            output
+                .events
+                .iter()
+                .filter(|event| event.name.as_deref() == Some(b"e".as_slice()))
+                .count(),
+        );
+    }
+    assert_eq!(reported, expected, "keyed callbacks per step");
+    assert!(
+        expected[0] > 0,
+        "the frame 0 callback is reported in the first step"
+    );
+    assert_eq!(expected.iter().sum::<usize>(), 3, "each callback once");
 }

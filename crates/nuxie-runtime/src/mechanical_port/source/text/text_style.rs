@@ -405,6 +405,11 @@ impl TextStyle {
             .and_then(|importer| importer.file());
         self.base.import(stack)
     }
+    /// Our layer (UNIV-7604): the file a style created by command reads its
+    /// font index in, which import gives a loaded style.
+    pub(crate) fn set_file(&mut self, file: crate::source::file::RuntimeFileWeakHandle) {
+        self.file = Some(file);
+    }
     fn keyed_font_asset(&self) -> Option<CoreHandle> {
         self.file
             .as_ref()?

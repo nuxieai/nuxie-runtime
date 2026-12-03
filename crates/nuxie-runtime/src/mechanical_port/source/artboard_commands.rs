@@ -13,6 +13,7 @@ use crate::mechanical_port::source::{
     core::{CoreObject, field_types::core_int_type::CoreIntType},
     generated::{
         animation::linear_animation_base::LinearAnimationBase,
+        assets::asset_base::AssetBase,
         component_base::ComponentBase,
         draw_target_base::DrawTargetBase,
         drawable_base::DrawableBase,
@@ -74,6 +75,13 @@ pub enum CommandValue {
     /// source, a draw target and the like). It is written as the object's
     /// current table index.
     Id(ObjectRef),
+    /// A file asset, by its name, for a property that names one (an
+    /// image's `assetId`, a text style's `fontAssetId`). The name is looked
+    /// up among the assets of the file the instance was made from, of the
+    /// kind the property takes; the property is written as that asset's
+    /// index in the file, as a file writes it, and the object takes the
+    /// asset as import gives it one.
+    Asset(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -240,12 +248,24 @@ pub enum BatchProblem {
     ReadOnlyAtLoad {
         property: u16,
     },
-    /// A `Set` would name a file asset (an image's or a text style's font):
-    /// a file names its assets by index, and only import resolves that index
-    /// into the asset, so a value written by command would never be read.
-    /// Assets named by name come in stage 1d.
+    /// A `Set` names a file asset (an image's or a text style's font) by
+    /// index: a file names its assets by index, and only import resolves
+    /// that index into the asset, so a number written by command would never
+    /// be read. A batch names an asset by name (`CommandValue::Asset`).
     NamesAnAsset {
         property: u16,
+    },
+    /// No asset of the kind `property` takes has this name in the file the
+    /// instance was made from (or that file is gone).
+    UnknownAsset {
+        property: u16,
+        name: String,
+    },
+    /// More than one asset of the kind `property` takes has this name in
+    /// the file, so the name does not say which one.
+    AmbiguousAsset {
+        property: u16,
+        name: String,
     },
     /// Only a layout box other than the artboard can be dropped.
     DropNotLayoutBox(ObjectRef),
@@ -737,21 +757,63 @@ pub(super) fn is_file_property(kind: u16, property: u16) -> bool {
     schema_property(kind, property).is_none_or(|property| property.deserializes)
 }
 
-/// Properties that name a file asset by its index in the file. Only import
-/// resolves that index into the asset (`NamesAnAsset`).
-const ASSET_ID_PROPERTIES: &[(&str, &str)] = &[("TextStyle", "fontAssetId"), ("Image", "assetId")];
+/// Properties that name a file asset by its index in the file, each with
+/// the kind of asset it takes. Only import resolves that index into the
+/// asset, so a batch names the asset by name (`CommandValue::Asset`) and a
+/// number is refused (`NamesAnAsset`).
+const ASSET_ID_PROPERTIES: &[(&str, &str, &str)] = &[
+    ("TextStyle", "fontAssetId", "FontAsset"),
+    ("Image", "assetId", "ImageAsset"),
+];
+
+/// The type key of the asset kind `property` of `kind` names, when it
+/// names a file asset.
+fn asset_kind_named(kind: u16, property: u16) -> Option<u16> {
+    let definition = nuxie_schema::definition_by_type_key(kind)?;
+    let property = schema_property(kind, property)?;
+    let (_, _, asset) = ASSET_ID_PROPERTIES
+        .iter()
+        .find(|(owner, name, _)| definition.is_a(owner) && *name == property.name)?;
+    nuxie_schema::definition_by_name(asset).map(|asset| asset.type_key.int)
+}
 
 /// Whether `property` of `kind` names a file asset.
 pub(super) fn names_an_asset(kind: u16, property: u16) -> bool {
-    let (Some(definition), Some(property)) = (
-        nuxie_schema::definition_by_type_key(kind),
-        schema_property(kind, property),
-    ) else {
-        return false;
+    asset_kind_named(kind, property).is_some()
+}
+
+/// The asset of the kind `property` of `kind` takes that is named `name` in
+/// the file `root` was made from, with its index in the file's assets: the
+/// index a file writes for it.
+pub(super) fn asset_named(
+    root: &CoreHandle,
+    kind: u16,
+    property: u16,
+    name: &str,
+) -> Result<(u32, CoreHandle), BatchProblem> {
+    let unknown = || BatchProblem::UnknownAsset {
+        property,
+        name: name.to_owned(),
     };
-    ASSET_ID_PROPERTIES
-        .iter()
-        .any(|(owner, name)| definition.is_a(owner) && *name == property.name)
+    let asset_kind = asset_kind_named(kind, property).ok_or_else(unknown)?;
+    let assets = root
+        .with_downcast::<Artboard, _>(Artboard::file)
+        .and_then(|file| file.with_file(|file| file.assets().to_vec()))
+        .ok_or_else(unknown)?;
+    let mut named = assets.into_iter().enumerate().filter(|(_, asset)| {
+        asset.is_type_of(asset_kind)
+            && CoreRegistry::get_string_handle(asset, i32::from(AssetBase::NAME_PROPERTY_KEY))
+                .is_some_and(|asset_name| asset_name == name)
+    });
+    let (index, asset) = named.next().ok_or_else(unknown)?;
+    if named.next().is_some() {
+        return Err(BatchProblem::AmbiguousAsset {
+            property,
+            name: name.to_owned(),
+        });
+    }
+    let index = u32::try_from(index).map_err(|_| unknown())?;
+    Ok((index, asset))
 }
 
 /// Whether `kind` registers itself on the object its `property` names.
@@ -827,11 +889,6 @@ const REFUSED_KINDS: &[(&str, &str)] = &[
         "belongs to the backboard; a scroll constraint takes it at import",
     ),
     ("AudioEvent", "plays an audio asset, tied at import"),
-    (
-        "Image",
-        "shows an image asset, which a file names by index and only import \
-         resolves; assets by name come in stage 1d",
-    ),
     ("Video", "plays a media asset, tied at import"),
     (
         "PaintImage",
@@ -929,7 +986,9 @@ fn encode(value: &CommandValue, id_slot: u32) -> Vec<u8> {
     match value {
         CommandValue::Number(value) => out.extend_from_slice(&value.to_le_bytes()),
         CommandValue::Unsigned(value) => var_uint((*value).into(), &mut out),
-        CommandValue::Id(_) => var_uint(id_slot.into(), &mut out),
+        // An asset is written as its index in the file's assets, which the
+        // check resolved from its name and passes as `id_slot`.
+        CommandValue::Id(_) | CommandValue::Asset(_) => var_uint(id_slot.into(), &mut out),
         CommandValue::Bool(value) => out.push(u8::from(*value)),
         CommandValue::Color(value) => out.extend_from_slice(&value.to_le_bytes()),
         CommandValue::Text(text) => {
@@ -967,6 +1026,7 @@ pub(super) fn value_fits(kind: u16, property: u16, value: &CommandValue) -> bool
     match value {
         CommandValue::Unsigned(_) => field == 0 && !table_id,
         CommandValue::Id(_) => field == 0 && table_id,
+        CommandValue::Asset(_) => field == 0 && names_an_asset(kind, property),
         CommandValue::Text(_) => field == 1 && declared != Some("Bytes"),
         CommandValue::Bytes(_) => field == 1 && declared == Some("Bytes"),
         CommandValue::Number(_) => field == 2,
@@ -1016,6 +1076,9 @@ pub(super) struct NewObject {
     /// None for a key frame interpolator, which takes a slot and no place.
     pub(super) parent: Option<Target>,
     pub(super) after: Option<Target>,
+    /// The file asset a `Set` named for it, which it takes before it is
+    /// attached, as import gives it one.
+    pub(super) asset: Option<CoreHandle>,
 }
 
 pub(super) struct ExistingSet {
@@ -1267,6 +1330,20 @@ impl Artboard {
                 artboard.objects[slot] = Some(handle.clone());
             });
             created.handle = Some(handle);
+        }
+        // Each object a `Set` named an asset for takes it now, before it is
+        // attached: an instance's objects hold their assets when they are
+        // attached, which their copies of the file's carry. The asset lists
+        // it among its referencers, which a drop takes back.
+        for created in &plan.creates {
+            if let (Some(asset), Some(handle)) = (&created.asset, &created.handle) {
+                let taken =
+                    crate::mechanical_port::source::generated::core_registry::file_asset_referencer_set_asset_handle(
+                        handle,
+                        asset.clone(),
+                    );
+                debug_assert!(taken, "a kind that names an asset takes one");
+            }
         }
         let handles: Vec<(usize, u16, CoreHandle)> = plan
             .creates
@@ -2441,7 +2518,11 @@ impl Artboard {
                 CoreRegistry::set_int_handle(object, key, CoreIntType::zigzag_decode(*value))
             }
             CommandValue::Unsigned(value) => CoreRegistry::set_uint_handle(object, key, *value),
-            CommandValue::Id(_) => CoreRegistry::set_uint_handle(object, key, set.id_slot),
+            // A text style's font by its index in the file: its change
+            // callback takes the asset at that index of the style's file.
+            CommandValue::Id(_) | CommandValue::Asset(_) => {
+                CoreRegistry::set_uint_handle(object, key, set.id_slot)
+            }
             CommandValue::Bool(value) => CoreRegistry::set_bool_handle(object, key, *value),
             CommandValue::Color(value) => {
                 CoreRegistry::set_color_handle(object, key, *value as i32)

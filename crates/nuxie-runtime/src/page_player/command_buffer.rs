@@ -31,7 +31,8 @@
 //!   pattern, a whole number (2) as `u32`, a bool (3) as a `u32` that is 0
 //!   or 1, a color (4) as `u32` (0xAARRGGBB); text (5) and bytes (6) as a
 //!   `u32` length, the bytes, and zero bytes up to the next multiple of
-//!   four; an object (7) as a reference.
+//!   four; an object (7) as a reference; a file asset by its name (8) as
+//!   text is.
 //! - `Drop` (tag 3, 16 bytes): the element's reference.
 //! - `Move` (tag 4, 32 bytes): the box's, the parent's and the after
 //!   references (0 for first).
@@ -82,6 +83,7 @@ const VALUE_COLOR: u8 = 4;
 const VALUE_TEXT: u8 = 5;
 const VALUE_BYTES: u8 = 6;
 const VALUE_ID: u8 = 7;
+const VALUE_ASSET: u8 = 8;
 
 /// A digest of the schema the runtime reads commands by: every definition's
 /// type key and name, and each of its properties' key, name, declared type
@@ -198,6 +200,7 @@ pub fn encode_commands(commands: &[Command]) -> Result<Vec<u8>, TooLong> {
                     CommandValue::Text(_) => VALUE_TEXT,
                     CommandValue::Bytes(_) => VALUE_BYTES,
                     CommandValue::Id(_) => VALUE_ID,
+                    CommandValue::Asset(_) => VALUE_ASSET,
                 };
                 out.extend_from_slice(&[kind, 0]);
                 match value {
@@ -210,7 +213,9 @@ pub fn encode_commands(commands: &[Command]) -> Result<Vec<u8>, TooLong> {
                     CommandValue::Bool(value) => {
                         out.extend_from_slice(&u32::from(*value).to_le_bytes())
                     }
-                    CommandValue::Text(text) => put_bytes(&mut out, text.as_bytes(), too_long)?,
+                    CommandValue::Text(text) | CommandValue::Asset(text) => {
+                        put_bytes(&mut out, text.as_bytes(), too_long)?
+                    }
                     CommandValue::Bytes(bytes) => put_bytes(&mut out, bytes, too_long)?,
                     CommandValue::Id(object) => put_reference(&mut out, Some(*object)),
                 }
@@ -553,7 +558,7 @@ pub fn decode_commands(bytes: &[u8]) -> Result<Vec<Command>, DecodeError> {
                         expect(&reader, SET_PREFIX_LEN + REFERENCE_LEN)?;
                         CommandValue::Id(record.object()?)
                     }
-                    VALUE_TEXT | VALUE_BYTES => {
+                    VALUE_TEXT | VALUE_BYTES | VALUE_ASSET => {
                         let count = record.u32()?;
                         let expected = (SET_PREFIX_LEN as u64 + 4)
                             + u64::from(count)
@@ -578,16 +583,20 @@ pub fn decode_commands(bytes: &[u8]) -> Result<Vec<Command>, DecodeError> {
                             );
                         }
                         record.at = start + size;
-                        if kind == VALUE_TEXT {
+                        if kind == VALUE_BYTES {
+                            CommandValue::Bytes(content.to_vec())
+                        } else {
                             let text = std::str::from_utf8(content).map_err(|error| {
                                 record.fail(
                                     content_at + error.valid_up_to(),
                                     DecodeProblem::NotUtf8,
                                 )
                             })?;
-                            CommandValue::Text(text.to_owned())
-                        } else {
-                            CommandValue::Bytes(content.to_vec())
+                            if kind == VALUE_TEXT {
+                                CommandValue::Text(text.to_owned())
+                            } else {
+                                CommandValue::Asset(text.to_owned())
+                            }
                         }
                     }
                     kind => {
@@ -747,6 +756,8 @@ pub fn batch_problem_code(problem: &BatchProblem) -> u32 {
         BatchProblem::MoveWhileStateMachineBound => 40,
         BatchProblem::MoveHoldsHost { .. } => 41,
         BatchProblem::Lifecycle { .. } => 42,
+        BatchProblem::UnknownAsset { .. } => 43,
+        BatchProblem::AmbiguousAsset { .. } => 44,
     }
 }
 

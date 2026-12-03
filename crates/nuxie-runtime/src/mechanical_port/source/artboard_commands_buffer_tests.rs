@@ -53,6 +53,8 @@ fn every_kind() -> Vec<Command> {
         set(CommandValue::Bytes(vec![0, 255, 0, 255, 0])),
         set(CommandValue::Id(ObjectRef::Loaded(0))),
         set(CommandValue::Id(ObjectRef::Id(0))),
+        set(CommandValue::Asset(String::new())),
+        set(CommandValue::Asset("face".to_owned())),
         Command::Drop {
             element: ObjectRef::Loaded(6),
         },
@@ -118,8 +120,8 @@ fn every_command_and_value_kind_round_trips() {
     assert_eq!(
         lengths,
         [
-            32, 32, 24, 24, 24, 24, 24, 24, 24, 24, 24, 28, 28, 28, 36, 24, 28, 32, 28, 28, 16,
-            16, 32, 32
+            32, 32, 24, 24, 24, 24, 24, 24, 24, 24, 24, 28, 28, 28, 36, 24, 28, 32, 28, 28, 24,
+            28, 16, 16, 32, 32
         ]
     );
     let empty = encode_commands(&[]).expect("encodes");

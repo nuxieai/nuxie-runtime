@@ -107,6 +107,9 @@ pub(super) struct Snapshot {
     /// composer's, by tree place.
     dependents: Vec<String>,
     frames: Vec<String>,
+    /// Every object whose collapse is set (participants and their hosts
+    /// among them), by tree place.
+    collapsed: Vec<String>,
     stream: String,
 }
 
@@ -248,12 +251,27 @@ impl Snapshot {
                 })
             })
             .collect();
+        let collapsed = order
+            .iter()
+            .filter(|(handle, _)| {
+                handle
+                    .with(|object| {
+                        object
+                            .as_component()
+                            .map(|component| component.is_collapsed())
+                    })
+                    .flatten()
+                    .unwrap_or(false)
+            })
+            .map(|(_, path)| path.clone())
+            .collect();
         Self {
             tree,
             draw_list,
             dependency_order,
             dependents,
             frames,
+            collapsed,
             stream,
         }
     }
@@ -288,6 +306,7 @@ impl Snapshot {
             })
             .or_else(|| lists("dependents", &self.dependents, &other.dependents))
             .or_else(|| lists("layout frames", &self.frames, &other.frames))
+            .or_else(|| lists("collapsed", &self.collapsed, &other.collapsed))
             .or_else(|| {
                 (self.stream != other.stream).then(|| {
                     let at = self
@@ -1183,7 +1202,7 @@ fn sources() -> &'static [(String, String, Vec<u8>)] {
 ///
 /// Gathering them runs every CSS-mode test, so a test process gathers them
 /// once (`gather_css_scenes`); each caller gets its own copy.
-fn css_scenes() -> Vec<(String, Vec<u8>)> {
+pub(super) fn css_scenes() -> Vec<(String, Vec<u8>)> {
     static SCENES: std::sync::OnceLock<Vec<(String, Vec<u8>)>> = std::sync::OnceLock::new();
     SCENES.get_or_init(gather_css_scenes).clone()
 }

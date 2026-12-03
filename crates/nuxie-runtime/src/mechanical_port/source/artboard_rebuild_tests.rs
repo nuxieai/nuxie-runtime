@@ -410,16 +410,30 @@ fn check_file(bytes: &[u8]) -> Outcome {
 
 /// A rebuild of loaded content nobody edited leaves the draw list, the
 /// dependency order, every registration (scroll content's too), every
-/// collapse and the frame as they were, both in table order and with a
-/// seeded order list.
+/// object's collapse and the frame as they were, both in table order and
+/// with a seeded order list.
 #[test]
 #[ignore = "oracle: runs in nuxie-runtime__oracle_test"]
 fn rebuild_changes_nothing_on_loaded_content() {
-    let files = corpus();
+    let files: Vec<(String, Vec<u8>)> = corpus()
+        .into_iter()
+        .map(|(path, bytes)| (name_of(&path), bytes))
+        .collect();
+    rebuild_oracle("distinct files", &files);
+}
+
+/// As `rebuild_changes_nothing_on_loaded_content`, on every CSS scene the
+/// command oracles replay. The corpus holds no CSS box: no `display: none`
+/// box over layout participants, for one.
+#[test]
+fn rebuild_changes_nothing_on_css_scenes() {
+    rebuild_oracle("css scenes", &super::artboard_commands_tests::css_scenes());
+}
+
+fn rebuild_oracle(what: &str, files: &[(String, Vec<u8>)]) {
     let (mut same, mut not_loaded, mut panics, mut unsteady) = (0, 0, Vec::new(), Vec::new());
     let mut differing = Vec::new();
-    for (path, bytes) in &files {
-        let name = name_of(path);
+    for (name, bytes) in files {
         match check_file(bytes) {
             Outcome::Same => same += 1,
             Outcome::NotLoaded => not_loaded += 1,
@@ -429,7 +443,7 @@ fn rebuild_changes_nothing_on_loaded_content() {
         }
     }
     eprintln!(
-        "[rebuild] {} distinct files: {same} the same after two rebuilds, {} differ, {not_loaded} not loaded, {} panic without a rebuild {panics:?}, {} skipped as unsteady without a rebuild {unsteady:?}",
+        "[rebuild] {} {what}: {same} the same after two rebuilds, {} differ, {not_loaded} not loaded, {} panic without a rebuild {panics:?}, {} skipped as unsteady without a rebuild {unsteady:?}",
         files.len(),
         differing.len(),
         panics.len(),

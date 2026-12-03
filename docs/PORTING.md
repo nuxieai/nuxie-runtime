@@ -2577,13 +2577,34 @@ stands and creates the parent's node on demand) and now goes through the
 same three steps. The same nodes and semantic ids stay, and a focused node
 keeps focus.
 
+Two more semantic rules. A record the batch created takes its node before
+any comparison, as a focus scope does: otherwise, in a tree built at the
+top (no node outside it), a top-level node moved under a created record
+compared no parent with no parent and stayed at the top. And a batch that
+moves or creates a semantic record marks the semantic structure dirty. A
+CSS artboard reads semantic siblings in written order, and a refresh sorts
+again only for a change of structure, never for bounds alone, so a move
+among siblings that kept every parent left a host that had already read
+the tree reading the old order.
+
 A batch that moves anything moves the tree revision by one (the receipt,
 below), so an instance with a moved box is not copied.
 
 A loaded file that no batch touches runs none of this: load's attach calls
 the same pieces as before, and only a batch runs the rebuild, whose collapse
 and scroll registration, computed from the tree, equal a loaded file's first
-build (`rebuild_changes_nothing_on_loaded_content`).
+build (`rebuild_changes_nothing_on_loaded_content`, and
+`rebuild_changes_nothing_on_css_scenes` over every CSS scene).
+
+One collapse rule changed for loaded files too. A participant's host (a
+shape, image or text hosting a LayoutParticipant) takes its parent's
+collapse with its own display on top, and the parent's collapse is now read
+with a layout box's own `display: none` (`LayoutComponent::is_collapsed`),
+as upstream's virtual `isCollapsed` reads it
+(`src/layout/layout_participant.cpp`). It was read as the base flag, so a
+host under a hidden box was shown, at load and after a rebuild alike
+(`css_display_none_box_hides_its_participants`). No oracle compared with
+our own load could see it, since load had the same rule.
 
 The proof is the move oracle, `a_moved_element_equals_a_build_in_its_new_place`.
 For each element of every source the three oracles above qualify (up to 12
@@ -2592,9 +2613,16 @@ per source), it moves the element under the first and the last other box
 then compares the instance with one built by command with the element in
 its new place: the tree with every parent, the order list (restricted to
 what reads it: drawables, draw rules, draw targets, semantic records and
-hosts), the draw list, the dependency order and dependents, collapse, every
-box's frame, scroll offsets, world transforms and opacity, the recorded
-frame, and the focus and semantic trees, at time zero and after advancing.
+hosts), the draw list, the dependency order and dependents, the collapse of
+every object (participants and their hosts included), every box's frame,
+scroll offsets, world transforms and opacity, the recorded frame, and the
+focus and semantic trees, at time zero and after advancing. The trees are
+compared as a host reads them as well: the focus traversal order and whether
+there is focusable content, each semantic node's parent by the place of its
+record, and the semantic nodes in the order a refresh emits them, with their
+parents and places. The instance the batch goes to is read once before it,
+as a host reads it (an advance and a draw, a semantic refresh, a focus
+traversal), so whatever it keeps from that read must follow the batch.
 Frames, world transforms and opacity of a collapsed box are not compared: a
 hidden box is not laid out and keeps whatever it last had. A moved scroll
 keeps its offset, which the build is given before comparing. It also
@@ -2604,7 +2632,7 @@ applies a batch that creates a box, drops another and moves a third. A batch
 that fails midway is checked by
 `a_refused_or_failed_batch_with_moves_changes_nothing`, and
 `a_moved_element_in_a_scroll_equals_a_build_in_its_new_place` does the same
-on a scrolled scene. Of 5774 moves compared over 477 sources, all are equal;
+on a scrolled scene. Of 5783 moves compared over 478 sources, all are equal;
 7 are equal with the order list in tree order where the build's is not (a
 whole build by command seats a box's later siblings ahead of what the box
 holds, since those are not yet linked to it when seated), and 4 carry a
@@ -2624,11 +2652,20 @@ clearing focus leaves no node with focus on either side, and that every focus
 and semantic node and semantic id the instance had before the batch is the
 one it has after. It runs on every qualifying source (up to 8 pairs and 8
 chains each) and on 64 scenes of three nested boxes and one beside them, in
-every mix of focus and semantic records. Sources: 4164 batches compared, all
-equal (2195 pairs, 1208 chains, 761 moves into a created box), 76 not
-writable. Scenes: 2912 compared, all equal (448 pairs, 256 chains, 256 moves
-into a created box, 248 of them with a focus scope on it), focus held in
-864. It found the seating bound above: a box placed after a paint its new
+every mix of focus and semantic records. A box is also moved into a created
+box that holds a semantic record, with the moved box's own record at the top
+of the semantic tree and under another. A source with semantic records runs
+each batch, and on the scenes each single move too, a second time with the
+semantic tree built at the top, as a root artboard's is. Sources: 4168
+batches compared, all equal (2197 pairs, 1208 chains, 763 moves into a
+created box), 76 not writable. Scenes: 5948 compared, all equal (448 pairs,
+256 chains, 287 moves into a created box, 255 of them with a focus scope on
+it and 255 with a semantic record on it: the moved box's record at the top
+119 times, under another 40), focus held in 1790, 2974 with the semantic
+tree at the top. Before the two semantic rules above it showed 285
+differences (a top-level node left at the top) and 144 (the order a host
+reads after a move among siblings). The read before the batch turned up
+nothing else. It found the seating bound above: a box placed after a paint its new
 parent's file writes at its end was listed, and drawn, after the parent's
 later siblings (`a_box_placed_after_a_paint_written_last_stays_in_tree_order`).
 
@@ -2685,13 +2722,16 @@ scene the CSS-mode test builders import, the live move and group opacity
 fixtures, the C API crate's `.nux` fixtures and the stage 1a corpus. It turns
 each file's records into commands applied to an instance of a prelude file,
 and compares tree, draw list, dependency order, the dependents of every object
-and every path composer, every layout box's frame and the recorded frame with
-the file loaded whole, at time zero and 0.1 s later. The prelude is the
+and every path composer, every layout box's frame, every collapsed object and
+the recorded frame with the file loaded whole, at time zero and 0.1 s later. The prelude is the
 backboard, the artboard, its style and the artboard's children that are not
 content, followed unchanged by everything after the artboard's records (other
 artboards, animations); a source with any asset is not qualified. It does the
 same for each of the first 12 elements of a source created late, after a
 frame, and for each dropped after a frame against a file that never had it.
+A late create also gives both sides focus and semantic trees (the semantic
+tree built at the top), reads the late instance once before its batch as a
+host would, and compares the trees as a host reads them with a whole build's.
 Those two compare with the file after one frame too, since the artboard draws
 its clip through the same render path as its background, so the fill rule its
 clip records depends on the frame before. Each run prints, per family, how

@@ -29,6 +29,7 @@ use crate::mechanical_port::source::{
             },
         },
     },
+    layout_component::is_transparent_layout_container,
     semantic::semantic_dirt::SemanticDirt,
     shapes::{image::Image, path_flags::PathFlags},
 };
@@ -2318,15 +2319,35 @@ impl Artboard {
         }
     }
 
-    /// A box whose children changed solves its children again on the next
-    /// layout: sync its layout children and mark its topology dirty.
+    /// The layout box whose layout children a change among `parent`'s
+    /// children changes: `parent` when it is a box, else the nearest box
+    /// above it through groups and solos, the containers a box's layout
+    /// children are collected through (`is_transparent_layout_container`).
+    /// Anything else (a shape, a text) stops the walk: no box lays out what
+    /// is under it.
+    fn layout_container_of(parent: &CoreHandle) -> Option<CoreHandle> {
+        let mut current = parent.clone();
+        loop {
+            let is_box = current
+                .with(|object| object.as_layout_component().is_some())
+                .unwrap_or(false);
+            if is_box {
+                return Some(current);
+            }
+            if !is_transparent_layout_container(&current) {
+                return None;
+            }
+            current = component_parent(&current)?;
+        }
+    }
+
+    /// The box laying out `parent`'s children solves its children again on
+    /// the next layout: sync its layout children and mark its topology
+    /// dirty. Create, Drop and Move all resync through here.
     fn resync_layout_parent(parent: &CoreHandle) {
-        let is_box = parent
-            .with(|object| object.as_layout_component().is_some())
-            .unwrap_or(false);
-        if is_box {
-            LayoutComponent::sync_layout_children_occurrence(parent);
-            LayoutComponent::mark_layout_tree_topology_dirty_occurrence(parent);
+        if let Some(container) = Self::layout_container_of(parent) {
+            LayoutComponent::sync_layout_children_occurrence(&container);
+            LayoutComponent::mark_layout_tree_topology_dirty_occurrence(&container);
         }
     }
 

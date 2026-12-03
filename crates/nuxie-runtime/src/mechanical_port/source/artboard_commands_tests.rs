@@ -107,6 +107,9 @@ pub(super) struct Snapshot {
     /// composer's, by tree place.
     dependents: Vec<String>,
     frames: Vec<String>,
+    /// Every object whose collapse is set (participants and their hosts
+    /// among them), by tree place.
+    collapsed: Vec<String>,
     stream: String,
 }
 
@@ -248,12 +251,27 @@ impl Snapshot {
                 })
             })
             .collect();
+        let collapsed = order
+            .iter()
+            .filter(|(handle, _)| {
+                handle
+                    .with(|object| {
+                        object
+                            .as_component()
+                            .map(|component| component.is_collapsed())
+                    })
+                    .flatten()
+                    .unwrap_or(false)
+            })
+            .map(|(_, path)| path.clone())
+            .collect();
         Self {
             tree,
             draw_list,
             dependency_order,
             dependents,
             frames,
+            collapsed,
             stream,
         }
     }
@@ -288,6 +306,7 @@ impl Snapshot {
             })
             .or_else(|| lists("dependents", &self.dependents, &other.dependents))
             .or_else(|| lists("layout frames", &self.frames, &other.frames))
+            .or_else(|| lists("collapsed", &self.collapsed, &other.collapsed))
             .or_else(|| {
                 (self.stream != other.stream).then(|| {
                     let at = self
@@ -1179,7 +1198,7 @@ fn sources() -> &'static [(String, String, Vec<u8>)] {
 }
 
 /// Every scene the CSS-mode test builders import while their tests run.
-fn css_scenes() -> Vec<(String, Vec<u8>)> {
+pub(super) fn css_scenes() -> Vec<(String, Vec<u8>)> {
     use crate::mechanical_port::source::layout_component::layout_css_mode_tests as css;
     let lists: [(&str, &[(&str, fn())]); 4] = [
         ("", css::EVERY_TEST),

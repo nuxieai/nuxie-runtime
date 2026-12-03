@@ -903,6 +903,12 @@ impl LayoutParticipant {
             .flatten()
     }
 
+    /// The collapse the host takes: its parent's, with an inactive solo
+    /// member and this participant's own display on top. A layout box's
+    /// collapse includes its own `display: none`
+    /// (`LayoutComponent::is_collapsed`, which upstream's virtual
+    /// `isCollapsed` reaches in `src/layout/layout_participant.cpp`), so a
+    /// host under a hidden box stays hidden.
     fn host_collapse_request(&self) -> Option<(CoreHandle, bool)> {
         let owner = self.owner_handle();
         let mut parent_hides_host = owner
@@ -910,7 +916,10 @@ impl LayoutParticipant {
             .and_then(|owner| owner.with(|owner| owner.component_parent_handle()))
             .flatten()
             .and_then(|parent| {
-                parent.with(|parent| parent.as_component().map(|p| p.is_collapsed()))
+                parent.with(|parent| match parent.as_layout_component() {
+                    Some(layout) => Some(layout.is_collapsed()),
+                    None => parent.as_component().map(|p| p.is_collapsed()),
+                })
             })
             .flatten()
             .unwrap_or(false);

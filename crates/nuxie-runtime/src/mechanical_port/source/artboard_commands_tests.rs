@@ -3431,6 +3431,65 @@ mod fixtures {
         b
     }
 
+    /// What a group scene holds in its row, in order: 40 by 40 boxes with a
+    /// fill, and groups (plain nodes) holding more of either.
+    #[derive(Clone, Debug)]
+    pub(super) enum Item {
+        Box(&'static str, u32),
+        Group(&'static str, Vec<Item>),
+    }
+
+    impl Item {
+        pub(super) fn name(&self) -> &'static str {
+            match self {
+                Item::Box(name, _) | Item::Group(name, _) => name,
+            }
+        }
+    }
+
+    /// `flex_row`'s artboard and row (id 3), holding `items`. Answers the
+    /// file and each item's id by name.
+    pub(super) fn group_scene(
+        items: &[Item],
+    ) -> (Vec<u8>, std::collections::HashMap<&'static str, u32>) {
+        fn write(
+            b: &mut Vec<u8>,
+            next: &mut u64,
+            parent: u64,
+            items: &[Item],
+            ids: &mut std::collections::HashMap<&'static str, u32>,
+        ) {
+            for item in items {
+                match *item {
+                    Item::Box(name, color) => {
+                        let id = css_box(b, next, parent, name, &sized(40.0, 40.0), Some(color));
+                        ids.insert(name, id as u32);
+                    }
+                    Item::Group(name, ref children) => {
+                        let id = *next;
+                        obj(
+                            b,
+                            "Node",
+                            &[("name", V::S(name)), ("parentId", V::U(parent))],
+                        );
+                        *next += 1;
+                        ids.insert(name, id as u32);
+                        write(b, next, id, children, ids);
+                    }
+                }
+            }
+        }
+        let mut b = header(300.0, 100.0);
+        let mut next = 3;
+        let mut row = sized(300.0, 100.0);
+        row.push(("display", V::U(1)));
+        let row = css_box(&mut b, &mut next, 0, "row", &row, None);
+        assert_eq!(row, 3);
+        let mut ids = std::collections::HashMap::new();
+        write(&mut b, &mut next, row, items, &mut ids);
+        (b, ids)
+    }
+
     /// `flex_row`, with each of the three boxes animating its layout
     /// changes linearly over one second.
     pub(super) fn animated_row() -> Vec<u8> {
@@ -4475,6 +4534,361 @@ fn a_dropped_box_leaves_its_row() {
     for _ in 0..5 {
         live.frame(1.0 / 60.0);
     }
+}
+
+// ---- Boxes in groups ----
+
+use fixtures::Item;
+
+/// `items` with the item named `name` taken out, at any depth.
+fn without(items: &[Item], name: &str) -> Vec<Item> {
+    items
+        .iter()
+        .filter(|item| item.name() != name)
+        .map(|item| match item {
+            Item::Group(group, children) => Item::Group(*group, without(children, name)),
+            other => other.clone(),
+        })
+        .collect()
+}
+
+/// `items` with `item` placed in the row at `at`.
+fn placed(items: &[Item], at: usize, item: Item) -> Vec<Item> {
+    let mut items = items.to_vec();
+    items.insert(at, item);
+    items
+}
+
+/// The boxes in `items` that sit in a group, at any depth.
+fn boxes_in_groups(items: &[Item], in_group: bool) -> Vec<&'static str> {
+    items
+        .iter()
+        .flat_map(|item| match item {
+            Item::Box(name, _) => in_group.then_some(*name).into_iter().collect(),
+            Item::Group(_, children) => boxes_in_groups(children, true),
+        })
+        .collect()
+}
+
+/// The groups in `items`, at any depth.
+fn groups_in(items: &[Item]) -> Vec<&'static str> {
+    items
+        .iter()
+        .flat_map(|item| match item {
+            Item::Box(..) => Vec::new(),
+            Item::Group(name, children) => {
+                std::iter::once(*name).chain(groups_in(children)).collect()
+            }
+        })
+        .collect()
+}
+
+/// Rows holding boxes in groups: a group alone, between, before and after
+/// boxes, a group in a group, and a group of two.
+fn group_scenes() -> Vec<Vec<Item>> {
+    use Item::{Box as B, Group as G};
+    let a = || B("a", fixtures::RED);
+    let b = || B("b", fixtures::GREEN);
+    let c = || B("c", fixtures::BLUE);
+    let d = || B("d", 0xff00_ffff);
+    vec![
+        vec![G("g", vec![b()])],
+        vec![a(), G("g", vec![b()]), c()],
+        vec![G("g", vec![b()]), a()],
+        vec![a(), G("g", vec![b()])],
+        vec![a(), G("g", vec![G("h", vec![b()])]), c()],
+        vec![a(), G("g", vec![b(), d()]), c()],
+    ]
+}
+
+/// One case on a group scene: batches applied in turn, with a frame drawn
+/// between two, the last refused with `refusal` when one is given, and the
+/// tree a file is written in to compare with.
+struct GroupCase {
+    name: String,
+    batches: Vec<Vec<Command>>,
+    refusal: Option<BatchProblem>,
+    expected: Vec<Item>,
+}
+
+/// Every case on `scene`: each box in a group dropped; a box created at
+/// every place in the row, alone, in one batch with each such drop (before
+/// and after it), and in a batch before and after it; each box in the row
+/// moved to every place, alone, in one batch with each such drop (before
+/// and after it), and in the batch before it. And what is refused: a box
+/// created in a group, a box in a group moved, a box moved into a group, and
+/// a group dropped or moved.
+fn group_cases(scene: &[Item]) -> Vec<GroupCase> {
+    let (_, ids) = fixtures::group_scene(scene);
+    let loaded = |name: &str| ObjectRef::Loaded(ids[name]);
+    let row = ObjectRef::Loaded(3);
+    // The first place in the row, as a file writes it: after the row's style
+    // (4) and CSS record (5).
+    let after = |before: Option<&str>| Some(before.map_or(ObjectRef::Loaded(5), loaded));
+    let top: Vec<&'static str> = scene.iter().map(Item::name).collect();
+    let drops = boxes_in_groups(scene, false);
+    let groups = groups_in(scene);
+    let created = Item::Box("x", fixtures::YELLOW);
+    let mut cases = Vec::new();
+    let mut case = |name: String, batches: Vec<Vec<Command>>, expected: Vec<Item>| {
+        cases.push(GroupCase {
+            name,
+            batches,
+            refusal: None,
+            expected,
+        });
+    };
+    for dropped in &drops {
+        let drop = Command::Drop {
+            element: loaded(dropped),
+        };
+        case(
+            format!("drop {dropped}"),
+            vec![vec![drop]],
+            without(scene, dropped),
+        );
+    }
+    for at in 0..=top.len() {
+        let create = box_commands(
+            100,
+            row,
+            after(at.checked_sub(1).map(|before| top[before])),
+            fixtures::YELLOW,
+        );
+        case(
+            format!("create at {at}"),
+            vec![create.clone()],
+            placed(scene, at, created.clone()),
+        );
+        for dropped in &drops {
+            let drop = Command::Drop {
+                element: loaded(dropped),
+            };
+            let expected = placed(&without(scene, dropped), at, created.clone());
+            let then_drop: Vec<Command> = create.iter().cloned().chain([drop.clone()]).collect();
+            let drop_then: Vec<Command> =
+                [drop.clone()].into_iter().chain(create.clone()).collect();
+            case(
+                format!("create at {at}, drop {dropped}"),
+                vec![then_drop],
+                expected.clone(),
+            );
+            case(
+                format!("drop {dropped}, create at {at}"),
+                vec![drop_then],
+                expected.clone(),
+            );
+            case(
+                format!("drop {dropped}; create at {at}"),
+                vec![vec![drop.clone()], create.clone()],
+                expected.clone(),
+            );
+            case(
+                format!("create at {at}; drop {dropped}"),
+                vec![create.clone(), vec![drop]],
+                expected,
+            );
+        }
+    }
+    for (index, moved) in scene.iter().enumerate() {
+        let Item::Box(name, _) = moved else {
+            continue;
+        };
+        let mut others = scene.to_vec();
+        others.remove(index);
+        for at in 0..=others.len() {
+            let command = Command::Move {
+                id: loaded(name),
+                parent: row,
+                after: after(at.checked_sub(1).map(|before| others[before].name())),
+            };
+            case(
+                format!("move {name} to {at}"),
+                vec![vec![command.clone()]],
+                placed(&others, at, moved.clone()),
+            );
+            for dropped in &drops {
+                let drop = Command::Drop {
+                    element: loaded(dropped),
+                };
+                let expected = placed(&without(&others, dropped), at, moved.clone());
+                case(
+                    format!("move {name} to {at}, drop {dropped}"),
+                    vec![vec![command.clone(), drop.clone()]],
+                    expected.clone(),
+                );
+                case(
+                    format!("drop {dropped}, move {name} to {at}"),
+                    vec![vec![drop.clone(), command.clone()]],
+                    expected.clone(),
+                );
+                case(
+                    format!("move {name} to {at}; drop {dropped}"),
+                    vec![vec![command.clone()], vec![drop]],
+                    expected,
+                );
+            }
+        }
+    }
+    let mut refused = |name: String, command: Vec<Command>, refusal: BatchProblem| {
+        cases.push(GroupCase {
+            name,
+            batches: vec![command],
+            refusal: Some(refusal),
+            expected: scene.to_vec(),
+        });
+    };
+    for group in &groups {
+        refused(
+            format!("create in {group}"),
+            box_commands(100, loaded(group), None, fixtures::YELLOW),
+            BatchProblem::ParentNotLayoutBox(loaded(group)),
+        );
+        refused(
+            format!("drop {group}"),
+            vec![Command::Drop {
+                element: loaded(group),
+            }],
+            BatchProblem::DropNotLayoutBox(loaded(group)),
+        );
+        refused(
+            format!("move {group}"),
+            vec![Command::Move {
+                id: loaded(group),
+                parent: row,
+                after: None,
+            }],
+            BatchProblem::MoveNotLayoutBox(loaded(group)),
+        );
+        for moved in top.iter().filter(|name| !groups.contains(*name)) {
+            refused(
+                format!("move {moved} into {group}"),
+                vec![Command::Move {
+                    id: loaded(moved),
+                    parent: loaded(group),
+                    after: None,
+                }],
+                BatchProblem::ParentNotLayoutBox(loaded(group)),
+            );
+        }
+    }
+    for moved in &drops {
+        refused(
+            format!("move {moved} out of its group"),
+            vec![Command::Move {
+                id: loaded(moved),
+                parent: row,
+                after: None,
+            }],
+            BatchProblem::MoveFromNonLayoutBox(loaded(moved)),
+        );
+    }
+    cases
+}
+
+/// How `case` on `scene` differs from the file written in its final tree.
+fn group_case_difference(scene: &[Item], case: &GroupCase) -> Option<String> {
+    let (expected, _) = fixtures::group_scene(&case.expected);
+    let file = Live::load(&expected).expect("the final tree loads");
+    file.frame(0.0);
+    let (bytes, _) = fixtures::group_scene(scene);
+    let live = Live::load(&bytes).expect("the scene loads");
+    live.frame(0.0);
+    let (last, earlier) = case.batches.split_last().expect("a batch");
+    for batch in earlier {
+        if let Err(error) = live.apply(batch) {
+            return Some(format!("an earlier batch is refused: {error:?}"));
+        }
+        // A host draws between batches, so each batch meets a laid out
+        // instance.
+        live.frame(0.0);
+    }
+    match (live.apply(last), &case.refusal) {
+        (Ok(_), None) => {}
+        (Err(error), Some(refusal)) if error.problem == *refusal => {}
+        (outcome, refusal) => {
+            return Some(format!("expected refusal {refusal:?}, got {outcome:?}"));
+        }
+    }
+    let difference = first_difference(&file.snapshots(), &live.snapshots());
+    for _ in 0..4 {
+        live.frame(1.0 / 60.0);
+    }
+    difference
+}
+
+/// A box created in the row after a group, then, in the next batch, the box
+/// in that group dropped. The row lays out the created box first, as in a
+/// file whose group is empty: the drop resyncs the row, the layout box
+/// above the group, not only the group.
+#[test]
+fn a_box_dropped_from_a_group_leaves_its_row() {
+    use Item::{Box as B, Group as G};
+    let scene = vec![G("group", vec![B("inside", fixtures::GREEN)])];
+    let (bytes, ids) = fixtures::group_scene(&scene);
+    assert_eq!((ids["group"], ids["inside"]), (6, 7));
+    let live = Live::load(&bytes).expect("a box in a group");
+    live.frame(0.0);
+    live.apply(&box_commands(
+        100,
+        ObjectRef::Loaded(3),
+        Some(ObjectRef::Loaded(6)),
+        fixtures::YELLOW,
+    ))
+    .expect("the create applies");
+    live.frame(0.0);
+    assert_eq!(frame_of(&live.object(100)), (40.0, 0.0, 40.0, 40.0));
+    live.apply(&[Command::Drop {
+        element: ObjectRef::Loaded(7),
+    }])
+    .expect("the drop applies");
+    live.frame(0.0);
+    assert_eq!(frame_of(&live.object(100)), (0.0, 0.0, 40.0, 40.0));
+    let (expected, _) = fixtures::group_scene(&[G("group", vec![]), B("x", fixtures::YELLOW)]);
+    let file = Live::load(&expected).expect("the final tree loads");
+    file.frame(0.0);
+    assert_eq!(first_difference(&file.snapshots(), &live.snapshots()), None);
+}
+
+/// The command-built oracles cannot hold a box in a group (a box is made
+/// only under a box), so these scenes are written as files: every case of
+/// `group_cases` on every scene of `group_scenes` must equal the file
+/// written in its final tree.
+#[test]
+fn boxes_around_and_in_groups_equal_the_file_in_the_final_tree() {
+    let mut tally: std::collections::BTreeMap<String, usize> = Default::default();
+    let mut mismatches = Vec::new();
+    for (index, scene) in group_scenes().iter().enumerate() {
+        for case in group_cases(scene) {
+            let kind = if case.refusal.is_some() {
+                "refused"
+            } else if case.name.starts_with("move") {
+                "move"
+            } else if case.name.contains("create") {
+                "create"
+            } else {
+                "drop"
+            };
+            *tally.entry(kind.to_owned()).or_default() += 1;
+            let outcome = catch_unwind(AssertUnwindSafe(|| group_case_difference(scene, &case)));
+            match outcome {
+                Ok(None) => {}
+                Ok(Some(difference)) => {
+                    mismatches.push(format!("scene {index}, {}: {difference}", case.name));
+                }
+                Err(_) => mismatches.push(format!("scene {index}, {}: panics", case.name)),
+            }
+        }
+    }
+    eprintln!(
+        "[commands] group scenes: {} scenes, cases {tally:?}, {} differ",
+        group_scenes().len(),
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(20) {
+        eprintln!("[commands] {mismatch}");
+    }
+    assert!(mismatches.is_empty(), "{} mismatches", mismatches.len());
 }
 
 /// The parent-changed step, run on a loaded box with the rebuild after it,

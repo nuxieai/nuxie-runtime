@@ -205,3 +205,62 @@ fn a_texts_cover_anchor_rests_only_where_a_boxs_would() {
         }
     }
 }
+
+/// A sleeping row keeps a text or an image it holds directly asleep, though
+/// the element hosts a shown layout participant. The row's root stays awake
+/// while its children sleep, so the participant's request of its host must
+/// read the row's sleep: after a style sync on the row, after a rebuild of
+/// the row's lists, and across an advance of the page.
+#[test]
+fn a_sleeping_rows_participant_host_stays_asleep() {
+    use crate::css_layout::record;
+    use crate::live_move_fixture::{InPlaceFixture, KeyedKind, in_place_fixture};
+    use crate::source::artboard::Artboard;
+    use crate::source::artboard_component_list::ArtboardComponentList;
+    use crate::source::component::Component;
+    use crate::source::generated::core_registry::CoreRegistry;
+    let mut woken = Vec::new();
+    for kind in [KeyedKind::Text, KeyedKind::Image] {
+        for step in ["a style sync", "a rebuild", "an advance"] {
+            let page = page_of::<Component>(&in_place_fixture(InPlaceFixture::Keyed(kind)), "card");
+            let list = page
+                ._root
+                .with_artboard(|b| b.find_handle::<ArtboardComponentList>("screens"))
+                .unwrap();
+            let index = list
+                .with_downcast::<ArtboardComponentList, _>(|l| {
+                    l.index_of_artboard_instance(&page.screen)
+                })
+                .unwrap();
+            crate::live_move::set_row_collapsed(&list, index, true).unwrap();
+            let asleep = || {
+                page.placement
+                    .with(|o| o.as_component().unwrap().is_collapsed())
+                    .unwrap()
+            };
+            assert!(asleep(), "{kind:?}: the row's sleep hides the card");
+            match step {
+                "a style sync" => {
+                    let children = page
+                        .placement
+                        .with(|o| o.as_container_component().map(|c| c.children().to_vec()))
+                        .flatten()
+                        .unwrap();
+                    let style = record::find_in(&children).unwrap();
+                    assert!(CoreRegistry::set_double_handle(&style, 61022, 90.0));
+                    page.screen.sync_style_changes();
+                }
+                "a rebuild" => {
+                    Artboard::rebuild_derived_lists(&page.screen.core_handle());
+                }
+                _ => {
+                    page.machine.advance_and_apply(0.016);
+                }
+            }
+            if !asleep() {
+                woken.push(format!("{kind:?} after {step}"));
+            }
+        }
+    }
+    assert!(woken.is_empty(), "woken: {woken:?}");
+}

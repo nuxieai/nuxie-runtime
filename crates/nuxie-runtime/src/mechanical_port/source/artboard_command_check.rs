@@ -55,7 +55,7 @@ impl Artboard {
                 ObjectRef::Id(id) => ids.get(&id).cloned(),
             }
         };
-        let created_ids: HashSet<u32> = commands
+        let created_ids: HashSet<CommandId> = commands
             .iter()
             .filter_map(|command| match command {
                 Command::Create { id, .. } => Some(*id),
@@ -162,7 +162,7 @@ impl Artboard {
 
         // Then every command in order.
         let mut creates: Vec<NewObject> = Vec::new();
-        let mut new_by_id: HashMap<u32, usize> = HashMap::new();
+        let mut new_by_id: HashMap<CommandId, usize> = HashMap::new();
         let mut last_child: HashMap<usize, usize> = HashMap::new();
         let mut sets = Vec::new();
         let mut next_slot = objects.len();
@@ -174,7 +174,7 @@ impl Artboard {
                     problem,
                 };
                 let resolve = |reference: ObjectRef,
-                               new_by_id: &HashMap<u32, usize>|
+                               new_by_id: &HashMap<CommandId, usize>|
                  -> Result<Target, BatchError> {
                     if let ObjectRef::Id(id) = reference
                         && let Some(&index) = new_by_id.get(&id)
@@ -644,11 +644,11 @@ impl Artboard {
         root: &CoreHandle,
         commands: &[Command],
         live: &dyn Fn(ObjectRef) -> Option<(CoreHandle, usize)>,
-        ids: &HashMap<u32, (CoreHandle, usize)>,
-        created_ids: &HashSet<u32>,
+        ids: &HashMap<CommandId, (CoreHandle, usize)>,
+        created_ids: &HashSet<CommandId>,
         dropped: &HashSet<CoreHandle>,
         creates: &[NewObject],
-        new_by_id: &HashMap<u32, usize>,
+        new_by_id: &HashMap<CommandId, usize>,
         tree: &mut TreeAfter,
     ) -> Result<Vec<PlannedMove>, BatchError> {
         let first_move = commands
@@ -802,7 +802,7 @@ impl Artboard {
         tree: &TreeAfter,
         objects: &[Option<CoreHandle>],
         loaded_len: usize,
-        ids: &HashMap<u32, (CoreHandle, usize)>,
+        ids: &HashMap<CommandId, (CoreHandle, usize)>,
         dropped: &HashSet<CoreHandle>,
         drops: &[(usize, CoreHandle)],
     ) -> Option<BatchError> {

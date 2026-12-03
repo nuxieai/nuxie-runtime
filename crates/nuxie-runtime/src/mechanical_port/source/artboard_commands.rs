@@ -44,15 +44,17 @@ pub(crate) use artboard_motions::MotionTargets;
 
 /// The id a `Create` gives an object, a `Play` gives a motion, and a motion
 /// report carries. Ids are never given twice in an instance's life, so they
-/// are to be 64 bits wide end to end; the command buffer widens this one
-/// type, and everything that holds an id names it.
-pub type CommandId = u32;
+/// are 64 bits wide end to end (the producer's counter, the command buffer,
+/// the receipt and here): a 32-bit counter at a sustained thousand creates a
+/// second runs out in about 49 days. Everything that holds an id names this
+/// one type.
+pub type CommandId = u64;
 
 /// An object a command names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ObjectRef {
     /// An object created by command, by the id its `Create` gave it.
-    Id(u32),
+    Id(CommandId),
     /// An object the instance was loaded with, by its index in the file's
     /// object table (the artboard itself is 0).
     Loaded(u32),
@@ -92,7 +94,7 @@ pub enum Command {
     /// LinearAnimation, a KeyedObject, a KeyedProperty, a key frame, or a
     /// key frame interpolator.
     Create {
-        id: u32,
+        id: CommandId,
         kind: u16,
         parent: Option<ObjectRef>,
         after: Option<ObjectRef>,
@@ -143,10 +145,10 @@ pub enum BatchProblem {
     /// Only an instance made from a file and set up can take commands.
     NotAnInstance,
     /// The id names an object that is live.
-    IdInUse(u32),
+    IdInUse(CommandId),
     /// The id was given before and that object was dropped. Ids are never
     /// given twice.
-    IdDropped(u32),
+    IdDropped(CommandId),
     /// No object of this type key can be made.
     UnknownKind(u16),
     /// The kind is not a component, so it has no place in the tree (every
@@ -446,7 +448,7 @@ impl std::error::Error for BatchError {}
 pub struct BatchApplied {
     /// The command ids of the objects created, in batch order, the parts of
     /// motion definitions among them.
-    pub created: Vec<u32>,
+    pub created: Vec<CommandId>,
     /// Every object the batch took out of the table, in table order: each
     /// dropped element with everything under it. Each is named as a command
     /// names it: by its loaded table index, or by the id it was created
@@ -475,9 +477,9 @@ pub struct BatchApplied {
 #[derive(Debug, Default)]
 pub(super) struct CommandTree {
     /// Each live object created by command: its handle and table slot.
-    pub(super) ids: HashMap<u32, (CoreHandle, usize)>,
+    pub(super) ids: HashMap<CommandId, (CoreHandle, usize)>,
     /// Every id ever given, live or dropped.
-    pub(super) given: HashSet<u32>,
+    pub(super) given: HashSet<CommandId>,
     /// The table's length when the first batch came. Slots below it belong
     /// to the loaded file. No slot is given twice: a created object takes a
     /// slot past every slot the table has had.
@@ -1067,7 +1069,7 @@ pub(super) enum Target {
 
 pub(super) struct NewObject {
     pub(super) command: usize,
-    pub(super) id: u32,
+    pub(super) id: CommandId,
     pub(super) kind: u16,
     /// Made and written at check time; inserted at apply.
     pub(super) object: Option<Box<dyn CoreObject>>,
@@ -1278,13 +1280,13 @@ impl Artboard {
     }
 
     /// The object a command id names, while it is live.
-    pub fn command_object(&self, id: u32) -> Option<CoreHandle> {
+    pub fn command_object(&self, id: CommandId) -> Option<CoreHandle> {
         let tree = self.command_tree.as_ref()?;
         tree.ids.get(&id).map(|(handle, _)| handle.clone())
     }
 
     /// The table slot of the object a command id names, while it is live.
-    pub fn command_slot(&self, id: u32) -> Option<usize> {
+    pub fn command_slot(&self, id: CommandId) -> Option<usize> {
         let tree = self.command_tree.as_ref()?;
         tree.ids.get(&id).map(|(_, slot)| *slot)
     }
@@ -2240,7 +2242,7 @@ impl Artboard {
                             tree.ids
                                 .iter()
                                 .map(|(id, (_, slot))| (*slot, *id))
-                                .collect::<HashMap<usize, u32>>()
+                                .collect::<HashMap<usize, CommandId>>()
                         })
                         .unwrap_or_default(),
                 )
@@ -2641,15 +2643,12 @@ impl RuntimeArtboardInstanceHandle {
     /// see `Artboard::apply_commands`. For the crate's tests: outside them a
     /// batch arrives through a driver round.
     #[cfg(test)]
-    pub(crate) fn apply_commands(
-        &self,
-        commands: &[Command],
-    ) -> Result<BatchApplied, BatchError> {
+    pub(crate) fn apply_commands(&self, commands: &[Command]) -> Result<BatchApplied, BatchError> {
         Artboard::apply_commands(&self.core_handle(), commands)
     }
 
     /// The object a command id names, while it is live.
-    pub fn command_object(&self, id: u32) -> Option<CoreHandle> {
+    pub fn command_object(&self, id: CommandId) -> Option<CoreHandle> {
         self.with_artboard(|artboard| artboard.command_object(id))
     }
 

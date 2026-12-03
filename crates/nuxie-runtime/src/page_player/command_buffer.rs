@@ -20,11 +20,15 @@
 //!   (`u32`, the header included), which is a multiple of four, so every
 //!   record starts four-aligned; and that length is exactly what its
 //!   contents take.
-//! - An object reference is 8 bytes: its kind (`u32`: 1 an object the
+//! - An object reference is 12 bytes: its kind (`u32`: 1 an object the
 //!   instance was loaded with, by table index; 2 an object created by
 //!   command, by its id; 0 none, only where the command takes none) and its
-//!   value (`u32`, zero with kind 0).
-//! - `Create` (tag 1, 32 bytes): id (`u32`), kind (`u16`, a type key), two
+//!   value (`u64`, zero with kind 0). A command id is 64 bits wide
+//!   ([`CommandId`]: ids are never given twice, and a 32-bit counter at a
+//!   sustained thousand creates a second runs out in about 49 days); a
+//!   table index keeps the table's 32 bits, so a loaded reference whose
+//!   value does not fit them is malformed.
+//! - `Create` (tag 1, 44 bytes): id (`u64`), kind (`u16`, a type key), two
 //!   reserved bytes, parent reference, after reference (0 for first).
 //! - `Set` (tag 2): object reference, property key (`u16`), value kind
 //!   (`u8`), a reserved byte, then the value: a number (1) as its `f32` bit
@@ -33,8 +37,8 @@
 //!   `u32` length, the bytes, and zero bytes up to the next multiple of
 //!   four; an object (7) as a reference; a file asset by its name (8) as
 //!   text is.
-//! - `Drop` (tag 3, 16 bytes): the element's reference.
-//! - `Move` (tag 4, 32 bytes): the box's, the parent's and the after
+//! - `Drop` (tag 3, 20 bytes): the element's reference.
+//! - `Move` (tag 4, 44 bytes): the box's, the parent's and the after
 //!   references (0 for first).
 //!
 //! A buffer is a compiler's output, not an author's file, so a malformed
@@ -42,7 +46,8 @@
 //! it was in: a short or over-long buffer, another magic, revision or
 //! schema digest, a reserved or padding byte that is not zero, an unknown
 //! tag, reference kind or value kind, a bool other than 0 or 1, text that
-//! is not UTF-8, a record cut short or longer than its contents. Nothing
+//! is not UTF-8, a record cut short or longer than its contents, a loaded
+//! reference past the table index's 32 bits. Nothing
 //! in a well-formed buffer is held to a bound of the format's own: a text
 //! or bytes value is bounded by its record's `u32` length, which is all a
 //! record can hold, and whatever the engine does with a value it does on
@@ -50,7 +55,7 @@
 //! a value past a limit the engine keeps is held there, never refused).
 use super::{CommandRefusal, SceneObject, SceneWriteError, SceneWriter};
 use crate::mechanical_port::source::artboard::{
-    BatchApplied, BatchProblem, Command, CommandValue, ObjectRef,
+    BatchApplied, BatchProblem, Command, CommandId, CommandValue, ObjectRef,
 };
 
 /// The first four bytes of every buffer.
@@ -61,29 +66,33 @@ pub const REVISION: u16 = 1;
 pub const HEADER_LEN: usize = 24;
 /// A record header's length in bytes: tag, reserved, length.
 const RECORD_HEADER_LEN: usize = 8;
-/// A reference's length in bytes: kind and value.
-const REFERENCE_LEN: usize = 8;
+/// A reference's length in bytes: kind (`u32`) and value (`u64`).
+const REFERENCE_LEN: usize = 12;
 /// What a `Set` record holds before its value: header, object reference,
 /// property key, value kind, reserved byte.
 const SET_PREFIX_LEN: usize = RECORD_HEADER_LEN + REFERENCE_LEN + 4;
 
-const TAG_CREATE: u16 = 1;
-const TAG_SET: u16 = 2;
-const TAG_DROP: u16 = 3;
-const TAG_MOVE: u16 = 4;
+/// Record tags.
+pub const TAG_CREATE: u16 = 1;
+pub const TAG_SET: u16 = 2;
+pub const TAG_DROP: u16 = 3;
+pub const TAG_MOVE: u16 = 4;
 
-const REFERENCE_NONE: u32 = 0;
-const REFERENCE_LOADED: u32 = 1;
-const REFERENCE_ID: u32 = 2;
+/// Reference kinds: none (only where a command takes none), an object the
+/// instance was loaded with by table index, an object created by its id.
+pub const REFERENCE_NONE: u32 = 0;
+pub const REFERENCE_LOADED: u32 = 1;
+pub const REFERENCE_ID: u32 = 2;
 
-const VALUE_NUMBER: u8 = 1;
-const VALUE_UNSIGNED: u8 = 2;
-const VALUE_BOOL: u8 = 3;
-const VALUE_COLOR: u8 = 4;
-const VALUE_TEXT: u8 = 5;
-const VALUE_BYTES: u8 = 6;
-const VALUE_ID: u8 = 7;
-const VALUE_ASSET: u8 = 8;
+/// Value kinds of a `Set` record.
+pub const VALUE_NUMBER: u8 = 1;
+pub const VALUE_UNSIGNED: u8 = 2;
+pub const VALUE_BOOL: u8 = 3;
+pub const VALUE_COLOR: u8 = 4;
+pub const VALUE_TEXT: u8 = 5;
+pub const VALUE_BYTES: u8 = 6;
+pub const VALUE_ID: u8 = 7;
+pub const VALUE_ASSET: u8 = 8;
 
 /// A digest of the schema the runtime reads commands by: every definition's
 /// type key and name, and each of its properties' key, name, declared type
@@ -153,7 +162,7 @@ impl std::error::Error for TooLong {}
 
 /// The buffer for `commands`, with this runtime's schema digest.
 pub fn encode_commands(commands: &[Command]) -> Result<Vec<u8>, TooLong> {
-    let mut out = Vec::with_capacity(HEADER_LEN + 32 * commands.len());
+    let mut out = Vec::with_capacity(HEADER_LEN + 44 * commands.len());
     out.extend_from_slice(&MAGIC);
     out.extend_from_slice(&REVISION.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes());
@@ -236,9 +245,9 @@ pub fn encode_commands(commands: &[Command]) -> Result<Vec<u8>, TooLong> {
 }
 
 fn put_reference(out: &mut Vec<u8>, object: Option<ObjectRef>) {
-    let (kind, value) = match object {
+    let (kind, value): (u32, u64) = match object {
         None => (REFERENCE_NONE, 0),
-        Some(ObjectRef::Loaded(index)) => (REFERENCE_LOADED, index),
+        Some(ObjectRef::Loaded(index)) => (REFERENCE_LOADED, u64::from(index)),
         Some(ObjectRef::Id(id)) => (REFERENCE_ID, id),
     };
     out.extend_from_slice(&kind.to_le_bytes());
@@ -272,15 +281,23 @@ pub struct DecodeError {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DecodeProblem {
     /// Shorter than a header.
-    TooShort { length: usize },
+    TooShort {
+        length: usize,
+    },
     /// The first four bytes are not `NXCB`.
     BadMagic,
     /// A format revision this runtime does not read.
     UnknownRevision(u16),
     /// The header's length is not the buffer's.
-    LengthMismatch { declared: u64, actual: u64 },
+    LengthMismatch {
+        declared: u64,
+        actual: u64,
+    },
     /// The producer was built against another schema ([`SCHEMA_DIGEST`]).
-    SchemaMismatch { buffer: u64, runtime: u64 },
+    SchemaMismatch {
+        buffer: u64,
+        runtime: u64,
+    },
     /// A reserved byte is not zero.
     ReservedNotZero,
     /// Fewer bytes are left than a record header, or than the record's
@@ -291,7 +308,10 @@ pub enum DecodeProblem {
     BadRecordLength(u32),
     UnknownTag(u16),
     /// The record's length is not what its contents take.
-    RecordLength { declared: u32, expected: u64 },
+    RecordLength {
+        declared: u32,
+        expected: u64,
+    },
     UnknownReferenceKind(u32),
     /// A reference the command needs names no object (kind 0).
     MissingReference,
@@ -302,6 +322,8 @@ pub enum DecodeProblem {
     NotUtf8,
     /// A byte after text or bytes, up to the record's end, is not zero.
     PaddingNotZero,
+    /// A loaded reference whose value does not fit a table index (`u32`).
+    LoadedIndexTooWide(u64),
 }
 
 impl DecodeProblem {
@@ -325,6 +347,7 @@ impl DecodeProblem {
             Self::BoolNotCanonical(_) => 14,
             Self::NotUtf8 => 15,
             Self::PaddingNotZero => 16,
+            Self::LoadedIndexTooWide(_) => 17,
         }
     }
 }
@@ -413,14 +436,16 @@ impl<'a> Reader<'a> {
         let at = self.at;
         let kind = self.u32()?;
         let value_at = self.at;
-        let value = self.u32()?;
+        let value = self.u64()?;
         match kind {
             REFERENCE_NONE if !optional => Err(self.fail(at, DecodeProblem::MissingReference)),
             REFERENCE_NONE if value != 0 => {
                 Err(self.fail(value_at, DecodeProblem::ReservedNotZero))
             }
             REFERENCE_NONE => Ok(None),
-            REFERENCE_LOADED => Ok(Some(ObjectRef::Loaded(value))),
+            REFERENCE_LOADED => u32::try_from(value)
+                .map(|index| Some(ObjectRef::Loaded(index)))
+                .map_err(|_| self.fail(value_at, DecodeProblem::LoadedIndexTooWide(value))),
             REFERENCE_ID => Ok(Some(ObjectRef::Id(value))),
             kind => Err(self.fail(at, DecodeProblem::UnknownReferenceKind(kind))),
         }
@@ -512,8 +537,8 @@ pub fn decode_commands(bytes: &[u8]) -> Result<Vec<Command>, DecodeError> {
         };
         let command = match tag {
             TAG_CREATE => {
-                expect(&reader, RECORD_HEADER_LEN + 8 + 2 * REFERENCE_LEN)?;
-                let id = record.u32()?;
+                expect(&reader, RECORD_HEADER_LEN + 12 + 2 * REFERENCE_LEN)?;
+                let id: CommandId = record.u64()?;
                 let kind = record.u16()?;
                 record.reserved_u16()?;
                 let parent = record.object()?;
@@ -547,9 +572,8 @@ pub fn decode_commands(bytes: &[u8]) -> Result<Vec<Command>, DecodeError> {
                                 0 => CommandValue::Bool(false),
                                 1 => CommandValue::Bool(true),
                                 bits => {
-                                    return Err(
-                                        record.fail(value_at, DecodeProblem::BoolNotCanonical(bits))
-                                    );
+                                    return Err(record
+                                        .fail(value_at, DecodeProblem::BoolNotCanonical(bits)));
                                 }
                             },
                         }
@@ -575,8 +599,9 @@ pub fn decode_commands(bytes: &[u8]) -> Result<Vec<Command>, DecodeError> {
                         let content_at = record.at;
                         let content = &bytes[content_at..content_at + count as usize];
                         let pad_at = content_at + count as usize;
-                        if let Some(nonzero) =
-                            bytes[pad_at..start + size].iter().position(|byte| *byte != 0)
+                        if let Some(nonzero) = bytes[pad_at..start + size]
+                            .iter()
+                            .position(|byte| *byte != 0)
                         {
                             return Err(
                                 record.fail(pad_at + nonzero, DecodeProblem::PaddingNotZero)
@@ -587,10 +612,8 @@ pub fn decode_commands(bytes: &[u8]) -> Result<Vec<Command>, DecodeError> {
                             CommandValue::Bytes(content.to_vec())
                         } else {
                             let text = std::str::from_utf8(content).map_err(|error| {
-                                record.fail(
-                                    content_at + error.valid_up_to(),
-                                    DecodeProblem::NotUtf8,
-                                )
+                                record
+                                    .fail(content_at + error.valid_up_to(), DecodeProblem::NotUtf8)
                             })?;
                             if kind == VALUE_TEXT {
                                 CommandValue::Text(text.to_owned())

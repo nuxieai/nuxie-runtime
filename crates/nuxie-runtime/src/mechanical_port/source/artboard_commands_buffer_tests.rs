@@ -30,9 +30,9 @@ fn every_kind() -> Vec<Command> {
             after: None,
         },
         Command::Create {
-            id: u32::MAX,
+            id: CommandId::MAX,
             kind: u16::MAX,
-            parent: ObjectRef::Id(7),
+            parent: ObjectRef::Id(1 << 32),
             after: Some(ObjectRef::Loaded(u32::MAX)),
         },
         set(CommandValue::Number(-0.0)),
@@ -59,7 +59,7 @@ fn every_kind() -> Vec<Command> {
             element: ObjectRef::Loaded(6),
         },
         Command::Drop {
-            element: ObjectRef::Id(9),
+            element: ObjectRef::Id(u64::from(u32::MAX) + 9),
         },
         Command::Move {
             id: ObjectRef::Loaded(16),
@@ -120,13 +120,58 @@ fn every_command_and_value_kind_round_trips() {
     assert_eq!(
         lengths,
         [
-            32, 32, 24, 24, 24, 24, 24, 24, 24, 24, 24, 28, 28, 28, 36, 24, 28, 32, 28, 28, 24,
-            28, 16, 16, 32, 32
+            44, 44, 28, 28, 28, 28, 28, 28, 28, 28, 28, 32, 32, 32, 40, 28, 32, 36, 36, 36, 28, 32,
+            20, 20, 44, 44
         ]
     );
     let empty = encode_commands(&[]).expect("encodes");
     assert_eq!(empty.len(), HEADER_LEN);
     assert_eq!(decode_commands(&empty), Ok(Vec::new()));
+}
+
+/// A command id past 32 bits goes through bytes and the engine whole: an
+/// element created with ids above `u32::MAX` is named by them in a later
+/// `Set`, `Move` and `Drop`, and the receipts give them back unchanged.
+#[test]
+fn an_id_past_32_bits_round_trips_through_bytes_and_the_engine() {
+    let id: CommandId = u64::from(u32::MAX) + 1_000;
+    let commands = box_commands(id, ObjectRef::Loaded(3), Some(ObjectRef::Loaded(6)), 0);
+    let bytes = encode_commands(&commands).expect("encodes");
+    assert_eq!(decode_commands(&bytes), Ok(commands.clone()));
+    let live = Live::load(&fixtures::flex_row()).expect("flex row");
+    let created = live.apply(&commands).expect("created");
+    assert_eq!(created.created, (id..id + 5).collect::<Vec<_>>());
+    assert!(live.object(id).is_alive());
+    let moved = live
+        .apply(&[
+            Command::Set {
+                object: ObjectRef::Id(id + 4),
+                property: key("SolidColor", "colorValue"),
+                value: CommandValue::Color(fixtures::GREEN),
+            },
+            Command::Move {
+                id: ObjectRef::Id(id),
+                parent: ObjectRef::Loaded(3),
+                after: Some(ObjectRef::Loaded(16)),
+            },
+        ])
+        .expect("set and moved");
+    assert_eq!(moved.moved, [ObjectRef::Id(id)]);
+    let dropped = live
+        .apply(&[Command::Drop {
+            element: ObjectRef::Id(id),
+        }])
+        .expect("dropped");
+    assert_eq!(
+        dropped.dropped,
+        (id..id + 5).map(ObjectRef::Id).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        live.apply(&commands[..1])
+            .map(|_| ())
+            .map_err(|error| error.problem),
+        Err(BatchProblem::IdDropped(id))
+    );
 }
 
 /// The layout, byte for byte, of a small batch: what a producer in another
@@ -153,13 +198,15 @@ fn a_buffer_is_laid_out_as_documented() {
     let mut expected = Vec::new();
     expected.extend_from_slice(b"NXCB");
     expected.extend_from_slice(&[1, 0, 0, 0]);
-    expected.extend_from_slice(&(24u64 + 16 + 28 + 24).to_le_bytes());
+    expected.extend_from_slice(&(24u64 + 20 + 32 + 28).to_le_bytes());
     expected.extend_from_slice(&SCHEMA_DIGEST.to_le_bytes());
-    expected.extend_from_slice(&[3, 0, 0, 0, 16, 0, 0, 0, 1, 0, 0, 0, 6, 0, 0, 0]);
-    expected.extend_from_slice(&[2, 0, 0, 0, 28, 0, 0, 0, 2, 0, 0, 0, 100, 0, 0, 0]);
+    expected.extend_from_slice(&[3, 0, 0, 0, 20, 0, 0, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0]);
+    expected.extend_from_slice(&[
+        2, 0, 0, 0, 32, 0, 0, 0, 2, 0, 0, 0, 100, 0, 0, 0, 0, 0, 0, 0,
+    ]);
     expected.extend_from_slice(&width.to_le_bytes());
     expected.extend_from_slice(&[5, 0, 2, 0, 0, 0, b'a', b'b', 0, 0]);
-    expected.extend_from_slice(&[2, 0, 0, 0, 24, 0, 0, 0, 1, 0, 0, 0, 8, 0, 0, 0]);
+    expected.extend_from_slice(&[2, 0, 0, 0, 28, 0, 0, 0, 1, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0]);
     expected.extend_from_slice(&width.to_le_bytes());
     expected.extend_from_slice(&[1, 0]);
     expected.extend_from_slice(&60.0f32.to_bits().to_le_bytes());
@@ -169,8 +216,8 @@ fn a_buffer_is_laid_out_as_documented() {
 }
 
 /// The batch the refusal table mutates, on `fixtures::flex_row`: a create
-/// (bytes 24 to 56), a text set (56 to 84), a number set (84 to 108), a
-/// drop (108 to 124) and a move (124 to 156).
+/// (bytes 24 to 68), a text set (68 to 100), a number set (100 to 128), a
+/// drop (128 to 148) and a move (148 to 192).
 fn table_base() -> Vec<u8> {
     let bytes = encode_commands(&[
         Command::Create {
@@ -199,7 +246,7 @@ fn table_base() -> Vec<u8> {
         },
     ])
     .expect("encodes");
-    assert_eq!(bytes.len(), 156);
+    assert_eq!(bytes.len(), 192);
     bytes
 }
 
@@ -265,8 +312,8 @@ fn malformations() -> Vec<(&'static str, Mutation, usize, Option<usize>, DecodeP
             8,
             None,
             DecodeProblem::LengthMismatch {
-                declared: 160,
-                actual: 156,
+                declared: 196,
+                actual: 192,
             },
         ),
         (
@@ -275,8 +322,8 @@ fn malformations() -> Vec<(&'static str, Mutation, usize, Option<usize>, DecodeP
             8,
             None,
             DecodeProblem::LengthMismatch {
-                declared: 156,
-                actual: 160,
+                declared: 192,
+                actual: 196,
             },
         ),
         (
@@ -295,7 +342,7 @@ fn malformations() -> Vec<(&'static str, Mutation, usize, Option<usize>, DecodeP
                 bytes.extend_from_slice(&[2, 0, 0, 0]);
                 fix_length(bytes);
             },
-            156,
+            192,
             Some(5),
             DecodeProblem::Truncated,
         ),
@@ -329,111 +376,118 @@ fn malformations() -> Vec<(&'static str, Mutation, usize, Option<usize>, DecodeP
         ),
         (
             "a record past the end",
-            |bytes| put_u32(bytes, 128, 36),
-            128,
+            |bytes| put_u32(bytes, 152, 48),
+            152,
             Some(4),
             DecodeProblem::Truncated,
         ),
         (
             "a record longer than its contents",
-            |bytes| put_u32(bytes, 112, 48),
-            112,
+            |bytes| put_u32(bytes, 132, 48),
+            132,
             Some(3),
             DecodeProblem::RecordLength {
                 declared: 48,
-                expected: 16,
+                expected: 20,
             },
         ),
         (
             "a set shorter than its smallest value",
-            |bytes| put_u32(bytes, 60, 20),
-            60,
+            |bytes| put_u32(bytes, 72, 20),
+            72,
             Some(1),
             DecodeProblem::RecordLength {
                 declared: 20,
-                expected: 24,
+                expected: 28,
             },
         ),
         (
             "a text longer than its record",
-            |bytes| put_u32(bytes, 76, 7),
-            60,
+            |bytes| put_u32(bytes, 92, 7),
+            72,
             Some(1),
             DecodeProblem::RecordLength {
-                declared: 28,
-                expected: 32,
+                declared: 32,
+                expected: 36,
             },
         ),
         (
             "a create's reserved bytes",
-            |bytes| bytes[38] = 1,
-            38,
+            |bytes| bytes[42] = 1,
+            42,
             Some(0),
             DecodeProblem::ReservedNotZero,
         ),
         (
             "a create with no parent",
-            |bytes| put_u32(bytes, 40, 0),
-            40,
+            |bytes| put_u32(bytes, 44, 0),
+            44,
             Some(0),
             DecodeProblem::MissingReference,
         ),
         (
             "an unknown reference kind",
-            |bytes| put_u32(bytes, 40, 3),
-            40,
+            |bytes| put_u32(bytes, 44, 3),
+            44,
             Some(0),
             DecodeProblem::UnknownReferenceKind(3),
         ),
         (
             "no after with a value",
             |bytes| {
-                put_u32(bytes, 48, 0);
-                put_u32(bytes, 52, 5);
+                put_u32(bytes, 56, 0);
+                put_u32(bytes, 60, 5);
             },
-            52,
+            60,
             Some(0),
             DecodeProblem::ReservedNotZero,
         ),
         (
+            "a loaded index past a table index's 32 bits",
+            |bytes| bytes[116] = 1,
+            112,
+            Some(2),
+            DecodeProblem::LoadedIndexTooWide((1 << 32) + 8),
+        ),
+        (
             "an unknown value kind",
-            |bytes| bytes[102] = 9,
-            102,
+            |bytes| bytes[122] = 9,
+            122,
             Some(2),
             DecodeProblem::UnknownValueKind(9),
         ),
         (
             "a set's reserved byte",
-            |bytes| bytes[103] = 1,
-            103,
+            |bytes| bytes[123] = 1,
+            123,
             Some(2),
             DecodeProblem::ReservedNotZero,
         ),
         (
             "a bool other than 0 or 1",
-            |bytes| bytes[102] = 3,
-            104,
+            |bytes| bytes[122] = 3,
+            124,
             Some(2),
             DecodeProblem::BoolNotCanonical(60.0f32.to_bits()),
         ),
         (
             "padding that is not zero",
-            |bytes| bytes[83] = 1,
-            83,
+            |bytes| bytes[99] = 1,
+            99,
             Some(1),
             DecodeProblem::PaddingNotZero,
         ),
         (
             "text that is not UTF-8",
-            |bytes| bytes[81] = 0xff,
-            81,
+            |bytes| bytes[97] = 0xff,
+            97,
             Some(1),
             DecodeProblem::NotUtf8,
         ),
         (
             "a move with no parent",
-            |bytes| put_u32(bytes, 140, 0),
-            140,
+            |bytes| put_u32(bytes, 168, 0),
+            168,
             Some(4),
             DecodeProblem::MissingReference,
         ),
@@ -479,8 +533,11 @@ fn a_malformed_buffer_is_refused_whole_with_its_byte_and_record() {
             "{name}: nothing changed"
         );
     }
-    assert_eq!(codes.len(), 16, "every decode problem is in the table");
-    assert_eq!(decode_commands(&table_base()).map(|batch| batch.len()), Ok(5));
+    assert_eq!(codes.len(), 17, "every decode problem is in the table");
+    assert_eq!(
+        decode_commands(&table_base()).map(|batch| batch.len()),
+        Ok(5)
+    );
 }
 
 /// A schema mismatch names both digests.
@@ -675,7 +732,7 @@ fn a_mutated_buffer_is_refused_whole_or_applied_whole() {
 
 /// What a receipt says, without the removed handles, which belong to one
 /// instance.
-fn said(receipt: &BatchApplied) -> (Vec<u32>, Vec<ObjectRef>, Vec<ObjectRef>, u64, bool) {
+fn said(receipt: &BatchApplied) -> (Vec<CommandId>, Vec<ObjectRef>, Vec<ObjectRef>, u64, bool) {
     (
         receipt.created.clone(),
         receipt.dropped.clone(),

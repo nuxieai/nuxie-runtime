@@ -4357,6 +4357,18 @@ struct ProvidedSource {
     hits: Vec<Rc<dyn HitComponent>>,
 }
 
+impl ProvidedSource {
+    /// What its groups target, each with whether it is opaque, in the
+    /// shape `ListenerGroupProvider::targets` answers.
+    fn targets(&self) -> Vec<(RuntimeDrawableOccurrence, bool)> {
+        self.groups
+            .iter()
+            .flat_map(|(_, targets)| targets)
+            .map(|target| (target.component.clone(), target.opaque))
+            .collect()
+    }
+}
+
 #[derive(Clone)]
 struct ProvidedTarget {
     component: RuntimeDrawableOccurrence,
@@ -5341,17 +5353,13 @@ impl StateMachineInstance {
         previous: &mut PreviousTreePart,
     ) {
         for object in objects {
-            let source = match take_kept(&mut previous.provided, |source| {
-                source.provider == *object
-            }) {
-                Some(source) => source,
-                None => {
-                    let Some(provider) = ListenerGroupProvider::from(object) else {
-                        continue;
-                    };
-                    Self::provided_by(object, &provider)
-                }
+            let Some(provider) = ListenerGroupProvider::from(object) else {
+                continue;
             };
+            let kept = take_kept(&mut previous.provided, |source| {
+                source.provider == *object && source.targets() == provider.targets()
+            });
+            let source = kept.unwrap_or_else(|| Self::provided_by(object, &provider));
             for (group, targets) in &source.groups {
                 for target in targets {
                     self.add_to_hit_lookup(

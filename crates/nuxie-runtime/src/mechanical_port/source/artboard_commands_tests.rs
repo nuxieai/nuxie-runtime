@@ -4109,6 +4109,45 @@ mod fixtures {
         b
     }
 
+    /// A CSS artboard 100 by 100 holding a node "dot" (id 3), a spring curve
+    /// (id 4) written with `curve`'s properties by their schema names, and an
+    /// animation that keys the node's y from 0 to 100 over a second through
+    /// the curve.
+    pub(super) fn spring_curve(curve: &[(&str, f32)]) -> Vec<u8> {
+        use V::*;
+        let mut b = header(100.0, 100.0);
+        obj(&mut b, "Node", &[("name", S("dot")), ("parentId", U(0))]);
+        let properties: Vec<(&str, V<'_>)> = curve
+            .iter()
+            .map(|(name, value)| (*name, F(*value)))
+            .collect();
+        obj(&mut b, "SpringInterpolator", &properties);
+        obj(
+            &mut b,
+            "LinearAnimation",
+            &[("name", S("drop")), ("fps", U(60)), ("duration", U(60))],
+        );
+        obj(&mut b, "KeyedObject", &[("objectId", U(3))]);
+        obj(
+            &mut b,
+            "KeyedProperty",
+            &[("propertyKey", U(super::key("Node", "y").into()))],
+        );
+        for (frame, value) in [(0, 0.0), (60, 100.0)] {
+            obj(
+                &mut b,
+                "KeyFrameDouble",
+                &[
+                    ("frame", U(frame)),
+                    ("value", F(value)),
+                    ("interpolationType", U(2)),
+                    ("interpolatorId", U(4)),
+                ],
+            );
+        }
+        b
+    }
+
     /// A CSS artboard 300 by 300 holding a flex row "row" (id 3) with a 40
     /// by 40 box "a" red holding a box "b" blue, b's semantic record, and
     /// then a's focus and semantic records, written after the box a holds.
@@ -8978,6 +9017,87 @@ fn a_file_writing_a_boxs_records_after_a_held_box_indexes_nothing_under_0() {
         wrong.push("the outer node not indexed at its id");
     }
     assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+/// The spring curve's four properties (bounce 60029, stiffness 60030,
+/// damping 60031, mass 60032), each set on a loaded curve: the batch applies,
+/// the registry reads the new value back, and the curve shapes a key as a
+/// file written with that value does, which differs from how it shaped it
+/// before. A value that is not finite is refused by name. The curve is not a
+/// component, so the schema-driven sweeps, which make each kind by command,
+/// do not reach it; a batch cannot create one (`NotAComponent`).
+#[test]
+fn a_spring_curves_properties_set_on_a_loaded_curve_are_read_back() {
+    use crate::spring_interpolator::SpringInterpolator;
+    let curve_of = |live: &Live| {
+        live.table()
+            .into_iter()
+            .flatten()
+            .find(|object| object.is_type_of(SpringInterpolator::TYPE_KEY))
+            .expect("a curve")
+    };
+    let shape = |live: &Live| -> Vec<u32> {
+        (0..=40)
+            .map(|step| {
+                curve_of(live)
+                    .with_downcast::<SpringInterpolator, _>(|curve| {
+                        curve.transform_over(step as f32 / 40.0, 1.0).to_bits()
+                    })
+                    .expect("a spring curve")
+            })
+            .collect()
+    };
+    let physics: &[(&str, f32)] = &[("stiffness", 120.0)];
+    let cases: [(&str, f32, &[(&str, f32)]); 4] = [
+        ("bounce", 0.4, &[]),
+        ("stiffness", 120.0, &[]),
+        ("damping", 4.0, physics),
+        ("mass", 3.0, physics),
+    ];
+    for (name, value, written) in cases {
+        let property = key("SpringInterpolator", name);
+        let live = Live::load(&fixtures::spring_curve(written)).expect("a curve file");
+        live.frame(0.0);
+        let before = shape(&live);
+        let curve = curve_of(&live);
+        let slot = live
+            .table()
+            .iter()
+            .position(|object| object.as_ref() == Some(&curve))
+            .expect("in the table") as u32;
+        let set = |value: f32| Command::Set {
+            object: ObjectRef::Loaded(slot),
+            property,
+            value: CommandValue::Number(value),
+        };
+        let Err(error) = live.apply(&[set(f32::NAN)]) else {
+            panic!("{name}: a value that is not finite is applied");
+        };
+        assert_eq!(
+            error.problem,
+            BatchProblem::NotFinite { property },
+            "{name}"
+        );
+        live.apply(&[set(value)])
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        live.frame(0.0);
+        assert_eq!(
+            CoreRegistry::get_double_handle(&curve, property.into()),
+            Some(value),
+            "{name} reads back"
+        );
+        let mut with_value = written.to_vec();
+        with_value.push((name, value));
+        let file = Live::load(&fixtures::spring_curve(&with_value)).expect("a curve file");
+        file.frame(0.0);
+        let after = shape(&live);
+        assert_eq!(
+            after,
+            shape(&file),
+            "{name}: shaped as the file with the value"
+        );
+        assert_ne!(after, before, "{name}: the set changes the curve");
+    }
 }
 
 /// A CSS artboard reads semantic siblings in written order. After a host

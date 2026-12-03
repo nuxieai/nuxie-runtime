@@ -52,6 +52,35 @@ fn mark_layout_keyed(object: &CoreHandle, property_key: u32) {
     }
 }
 
+/// What keying `property_key` marks on the object it targets: a keyed clip
+/// may change, a keyed transform is authored and read at rest, and a keyed
+/// layout key marks its CSS record. Attach runs it for each property it
+/// keeps; a motion by command runs it for each target as it starts, and
+/// never prunes the definition it shares.
+pub(crate) fn mark_keyed_target(object: &CoreHandle, property_key: u32) {
+    if property_key
+        == u32::from(
+            crate::source::generated::layout_component_base::LayoutComponentBase::CLIP_PROPERTY_KEY,
+        )
+    {
+        object.with_mut(|object| {
+            if let Some(layout) = object.as_layout_component_mut() {
+                layout.mark_clip_may_be_dynamic();
+            }
+        });
+    }
+    if crate::css_layout::paint_order::is_transform_property(property_key) {
+        object.with_mut(|object| {
+            if let Some(layout) = object.as_layout_component_mut() {
+                layout.mark_css_transform_authored();
+                // Nuxie: keyed, so a flight reads it at rest.
+                layout.mark_transform_keyed(property_key);
+            }
+        });
+    }
+    mark_layout_keyed(object, property_key);
+}
+
 pub trait KeyedObjectContext: CoreContext {
     fn resolves_object(&self, id: u32) -> bool;
     fn resolve_object(&mut self, id: u32) -> Option<CoreHandle>;
@@ -110,28 +139,8 @@ impl KeyedObject {
                 self.base.cells().remove_property(index);
                 continue;
             }
-            if property_key == u32::from(crate::source::generated::layout_component_base::LayoutComponentBase::CLIP_PROPERTY_KEY) {
-                if let Some(object) = &core_object {
-                    object.with_mut(|object| {
-                        if let Some(layout) = object.as_layout_component_mut() {
-                            layout.mark_clip_may_be_dynamic();
-                        }
-                    });
-                }
-            }
-            if crate::css_layout::paint_order::is_transform_property(property_key) {
-                if let Some(object) = &core_object {
-                    object.with_mut(|object| {
-                        if let Some(layout) = object.as_layout_component_mut() {
-                            layout.mark_css_transform_authored();
-                            // Nuxie: keyed, so a flight reads it at rest.
-                            layout.mark_transform_keyed(property_key);
-                        }
-                    });
-                }
-            }
             if let Some(object) = &core_object {
-                mark_layout_keyed(object, property_key);
+                mark_keyed_target(object, property_key);
             }
             let code = self.keyed_properties.view()[index]
                 .with_downcast_mut::<KeyedProperty, _>(|property| property.on_added_dirty(context))

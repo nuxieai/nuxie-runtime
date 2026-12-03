@@ -2924,7 +2924,21 @@ with none is refused (`NoOwner`). A tree object with no parent is refused
 (`ParentMissing`), and a part with a parent or an `after` is refused
 (`DefinitionHasParent`). `Set`s on a part made in the batch are written by its
 decoder, with the same value rules as any object (`value_problem`, one owner
-for both); an animation's `loopValue` takes 0 to 2 only. A key frame's
+for both); an animation's `loopValue` takes 0 to 2 only.
+
+Timing that makes the engine produce NaN is refused, so file and batch agree
+on every value a batch may give. An `fps` of 0 is refused
+(`ValueOutOfRange`): import divides by it for every key frame's seconds
+(`keyframe.cpp:10`) and for the work area's ends (`linear_animation.cpp:175-182`),
+unchecked, and no other rate keeps the frames' times, so there is no nearest
+value that works. A loop or ping-pong over no frames (a duration of 0, or a
+work area whose end is not after its start) is refused at the animation
+(`LoopHasNoLength`): upstream asserts a positive range
+(`linear_animation.cpp:203-206`), takes the time modulo the range
+(`linear_animation_instance.cpp:376`, `:395`) and walks a ping-pong in a loop
+that never ends on a range of 0 (`:412-450`). A one-shot over no frames is
+accepted: it holds its pose, applies finite values and ends at its first
+advance. A file's animations are read as before. A key frame's
 `interpolatorId` must name a key frame interpolator (`WrongKind`), and a keyed
 property needs a key frame (`NoKeyFrames`). When the batch applies, the parts
 go through import's own steps, now shared functions: an animation's
@@ -2939,7 +2953,14 @@ A definition is fixed once made and shared by every motion that plays it: a
 `Set` on a part from an earlier batch is refused (`DefinitionIsFixed`), and so
 is a `Set` on an interpolator from an earlier batch. Definition parts live in
 the arena, outside the object table and the tree; the parts by id are kept on
-the instance's command record. Definitions are never dropped yet.
+the instance's command record. A definition lives as long as the instance,
+as the spec gives it (specs/engine-command-built-tree.md: the machine creates
+a definition's objects "the first time the instance needs that definition,
+and keeps the definition's id"; "the instance holds them, as an artboard
+holds its animations today"); `Drop` takes elements only and `End` forgets a
+motion, not its definition. So definitions are bounded by the distinct
+definitions a plan has, and nothing drops them. What grows per `Play` is the
+record of motion ids given, as for every id an instance gives.
 
 Interpolators take a table slot, as at import, because a key frame names its
 interpolator by table index and its attach resolves it there. An interpolator
@@ -2955,7 +2976,12 @@ target context (`MotionTargets`, threaded into `LinearAnimationInstance`):
 keyed objects and keyed callbacks resolve their slot there; every other id (a
 key frame's interpolator) still reads the table. A slot whose object was
 dropped reads as empty, and what keys it is not applied; nothing else changes.
-One definition plays on any objects that have its keyed properties.
+One definition plays on any objects that have its keyed properties. An id key
+frame whose value names an object dropped since applies nothing: the keyed
+property keeps what it holds (`KeyedObjectContext::skips_key_frame`, answered
+by the motion's context; a file's animations never skip). A drop does not cut
+the reference, since definitions are never dropped and would hold every
+element they name.
 
 `Play { motion, definition, targets }` starts motion `motion`, an id of the
 same space as the batch's other ids, on the instance. The definition is a
@@ -2988,7 +3014,23 @@ of its driver, and reports each as an event with `motion_ended` set
 (docs/page-player.md). A loop or ping-pong motion plays until ended. Nothing
 runs per frame on the command side, and no rebuild happens while motions
 play: a motion writes keyed values through the setters, as a file's animation
-does.
+does. A settle pass advances by 0, and an advance by 0 neither moves a motion
+nor reports its keyed callbacks again; on the linear page the callbacks per
+step equal those of the same animation loaded from a file. A static page
+advances by the step's elapsed time while a motion plays, and by nothing
+otherwise (docs/page-player.md).
+
+Ids. A motion id, the ids in `played` and `ended`, and `motion_ended` are a
+`CommandId`, the one id type of the batch; widening the batch's ids widens
+them.
+
+Reports reach the player from its own artboard only. Today no route plays a
+motion on a nested or row instance from a player (a batch applies to the
+player's own artboard); once one does, the player must take the ended motions
+of each instance it played on and report them with that instance's path and
+row keys. A motion's Event key frames report to the instance's nested event
+notifier, as a nested animation's do, and do not reach the player's events
+yet.
 
 What it costs. A `Play` pays one rebuild (the marks). Each advance pays, per
 playing motion, what a file's linear animation pays to advance and apply, plus
@@ -3014,7 +3056,10 @@ steps across the ends under one shot, loop and ping-pong, a late play after
 idle frames, and the interpolators made by the batch. Beside it: a dropped
 target with no machine bound, a moved target, the marks, every refusal
 restoring exactly, the rebuild counter flat while motions play, every
-definition kind's `Set`s read back or refused, and the player's report.
+definition kind's `Set`s read back or refused, and the player's report; a
+one-shot over no frames, an id key frame naming a dropped object, a motion on
+a static page, and the keyed callbacks of a linear page with settle passes
+against the file's animation.
 
 ### Known: measured size arrives one advance late
 

@@ -26,8 +26,13 @@
 //! reduced motion for a record marked `reducible`, and when the record's
 //! combined length is not above zero. A reset under the object and a live
 //! move's flight carrying its instance land a running transition at its end.
+//! A transition that ran to its end is remembered until a write of another
+//! value, so a write of that end again starts none (rules 1 and 2).
 use crate::live_move::{Driven, blend_color, effectively_hidden};
-use crate::mechanical_port::source::animation::keyframe_interpolator::transform_occurrence;
+use crate::mechanical_port::source::animation::keyframe_interpolator::{
+    transform_occurrence, transform_value_occurrence,
+};
+use crate::mechanical_port::source::generated::animation::cubic_value_interpolator_base::CubicValueInterpolatorBase;
 use crate::property_transition::PropertyTransition;
 use crate::spring_interpolator::{
     Spring, SpringInterpolator, physics_progress_from, rest_time_from,
@@ -276,7 +281,7 @@ impl Running {
             .curve
             .as_ref()
             .filter(|curve| curve.is_alive())
-            .and_then(|curve| transform_occurrence(curve, f))
+            .and_then(|curve| self.curve_share(curve, f))
             .unwrap_or(f);
         if self.start_speed == 0.0 || f >= 1.0 {
             return eased;
@@ -287,6 +292,23 @@ impl Running {
         // with zero slope, at the end. The spring's own curve starts with
         // zero slope, so the run starts at exactly the kept speed.
         eased + self.start_speed * self.duration * f * (1.0 - f) * (1.0 - f)
+    }
+
+    /// `curve`'s share of the way at input progress `f`. A value curve
+    /// (`CubicValueInterpolator`, 138) eases a number between its two ends,
+    /// as it does a number's key, and its share is where that lands; it has
+    /// no share of its own, so a color under it eases linearly, as a color's
+    /// key under it does in a release build of upstream.
+    fn curve_share(&self, curve: &CoreHandle, f: f32) -> Option<f32> {
+        if !curve.is_type_of(CubicValueInterpolatorBase::TYPE_KEY) {
+            return transform_occurrence(curve, f);
+        }
+        match (self.start, self.end) {
+            (Driven::Number(a), Driven::Number(b)) if b != a => {
+                transform_value_occurrence(curve, a, b, f).map(|value| (value - a) / (b - a))
+            }
+            _ => None,
+        }
     }
 
     /// The value shown at `elapsed`.
@@ -364,11 +386,25 @@ pub(crate) struct Ticked {
     pub(crate) running: bool,
 }
 
+/// A transition that ran to its end (CSS's completed transition): the
+/// property and the end it reached.
+struct Completed {
+    target: CoreHandle,
+    key: u16,
+    end: Driven,
+}
+
 /// The player's running transitions, and what decides whether a write
 /// eases.
 #[derive(Default)]
 pub(crate) struct Transitions {
     running: Vec<Running>,
+    /// The transitions that ran to their end, until a write of another
+    /// value to the property, a reset under it or a flight carrying it
+    /// (CSS Transitions 1, 3, rules 1 and 2). A write of the end one
+    /// reached starts no transition, however the value shown differs: an
+    /// animation keying the property over it holds another value there.
+    completed: Vec<Completed>,
     /// The host asks for reduced motion.
     reduce_motion: bool,
     /// The presentation clock's value at the player's last presented step;
@@ -418,15 +454,33 @@ impl Transitions {
     /// before this returns, so the property may have changed with Some.
     pub(crate) fn write(&mut self, target: &CoreHandle, key: u16, value: Driven) -> Option<bool> {
         let at = self.position(target, key);
+        // Rules 1 and 2: a completed transition to this value starts no
+        // other; one to another value is forgotten.
+        self.completed
+            .retain(|completed| completed.target.is_alive());
+        if let Some(done) = self
+            .completed
+            .iter()
+            .position(|completed| completed.key == key && completed.target == *target)
+        {
+            if self.completed[done].end == value && at.is_none() {
+                return None;
+            }
+            self.completed.swap_remove(done);
+        }
         let record = record_for(target, key);
         let timing = record.as_ref().and_then(Timing::of);
         // Rule 4 applies only to a new end: a write of a running
         // transition's own end leaves it running on the timing it started
         // with, while a record still names the property, whatever its
-        // numbers say now. Reduced motion still lands a reducible one.
+        // numbers say now, and the object still has a before-change style.
+        // Reduced motion still lands a reducible one.
         if let (Some(at), Some(_)) = (at, &timing) {
             let running = &self.running[at];
-            if running.end == value && !(self.reduce_motion && running.reducible) {
+            if running.end == value
+                && !(self.reduce_motion && running.reducible)
+                && has_before_change_style(target, self.presented)
+            {
                 return Some(false);
             }
         }
@@ -484,10 +538,7 @@ impl Transitions {
         timing.duration + timing.delay <= 0.0
             || (self.reduce_motion && timing.reducible)
             || attached_at >= self.presented
-            || target
-                .with(|object| effectively_hidden(object, None))
-                .unwrap_or(true)
-            || shown_since(target, self.presented)
+            || !has_before_change_style(target, self.presented)
     }
 
     /// One step's tick, `elapsed` seconds on, before its playback advance:
@@ -501,6 +552,7 @@ impl Transitions {
             return ticked;
         }
         let reduce_motion = self.reduce_motion;
+        let completed = &mut self.completed;
         self.running.retain_mut(|running| {
             if !running.target.is_alive() {
                 return false;
@@ -508,9 +560,17 @@ impl Transitions {
             let lands = (reduce_motion && running.reducible)
                 || crate::live_move::carries(root, &running.target);
             running.elapsed += elapsed;
-            if lands || running.done_at(running.elapsed) {
+            let done = running.done_at(running.elapsed);
+            if lands || done {
                 running.end.write(&running.target, running.key);
                 ticked.wrote = true;
+                if done && !lands {
+                    completed.push(Completed {
+                        target: running.target.clone(),
+                        key: running.key,
+                        end: running.end,
+                    });
+                }
                 return false;
             }
             // During the delay the start shows: written each step, so an
@@ -527,6 +587,11 @@ impl Transitions {
     /// its artboard or an occurrence it hosts, lands at its end. Whether
     /// one landed.
     pub(crate) fn land_under(&mut self, root: &CoreHandle) -> bool {
+        // The reset puts the property back: what a transition completed no
+        // longer shows.
+        self.completed.retain(|completed| {
+            completed.target.is_alive() && !ancestry(&completed.target).any(|node| node == *root)
+        });
         let mut landed = false;
         self.running.retain(|running| {
             if !running.target.is_alive() {
@@ -546,6 +611,9 @@ impl Transitions {
     /// instance it carries lands at its end, and the flight eases what the
     /// driver writes there.
     pub(crate) fn land_carried(&mut self, root: &RuntimeArtboardInstanceHandle) {
+        self.completed.retain(|completed| {
+            completed.target.is_alive() && !crate::live_move::carries(root, &completed.target)
+        });
         if self.running.is_empty() {
             return;
         }
@@ -572,6 +640,16 @@ fn ancestry(object: &CoreHandle) -> impl Iterator<Item = CoreHandle> {
         })
         .flatten()
     })
+}
+
+/// Whether `target` has a before-change style (CSS Transitions 1, 3): it
+/// is not hidden now, and no box at or above it was shown since
+/// `presented`.
+fn has_before_change_style(target: &CoreHandle, presented: u64) -> bool {
+    !target
+        .with(|object| effectively_hidden(object, None))
+        .unwrap_or(true)
+        && !shown_since(target, presented)
 }
 
 /// Whether a box at or above `target` was shown since `presented`.
@@ -671,6 +749,45 @@ mod tests {
 
     fn timing(curve: Option<CoreHandle>) -> Timing {
         Timing::new(1.0, 0.0, curve, false)
+    }
+
+    /// A value curve (`CubicValueInterpolator`) eases a number between its
+    /// ends as it eases a number's key, and a color linearly, never asking
+    /// it for the share it has not got. Oracle: with x1 = 1/3 and x2 = 2/3
+    /// its time is the input progress, and its value the Bezier through 10,
+    /// 110, 110 and 110: at a half, 10/8 + 3·110/8 + 3·110/8 + 110/8 = 97.5.
+    #[test]
+    fn a_value_curve_eases_a_number_by_value_and_a_color_linearly() {
+        use crate::mechanical_port::source::animation::cubic_value_interpolator::CubicValueInterpolator;
+        use crate::mechanical_port::source::generated::animation::cubic_interpolator_base::CubicInterpolatorBase;
+        use crate::source::generated::core_registry::CoreRegistry;
+        let curve = ARENA.with(|arena| arena.insert(CubicValueInterpolator::default()));
+        for (key, value) in [
+            (CubicInterpolatorBase::X1_PROPERTY_KEY, 1.0 / 3.0),
+            (CubicInterpolatorBase::Y1_PROPERTY_KEY, 110.0),
+            (CubicInterpolatorBase::X2_PROPERTY_KEY, 2.0 / 3.0),
+            (CubicInterpolatorBase::Y2_PROPERTY_KEY, 110.0),
+        ] {
+            CoreRegistry::set_double_handle(&curve, i32::from(key), value);
+        }
+        curve.with_downcast_mut::<CubicValueInterpolator, _>(|c| c.base.base.initialize());
+
+        let mut number_run = running(10.0, 110.0, 1.0, 0.0);
+        number_run.curve = Some(curve.clone());
+        let half = number(number_run.value_at(0.5));
+        assert!((half - 97.5).abs() < 1e-3, "by value: {half}");
+        assert_eq!(number_run.value_at(1.0), Driven::Number(110.0));
+
+        let (red, blue) = (0xffff0000_u32, 0xff0000ff_u32);
+        let mut color_run = running(0.0, 0.0, 1.0, 0.0);
+        color_run.start = Driven::Color(red as i32);
+        color_run.end = Driven::Color(blue as i32);
+        color_run.curve = Some(curve);
+        assert_eq!(
+            color_run.value_at(0.25),
+            Driven::Color(blend_color(red, blue, 0.25) as i32),
+            "linear"
+        );
     }
 
     /// A start speed shapes the way out and nothing else: the ends hold,

@@ -118,12 +118,12 @@ impl KeyFrameUint {
             .expect("uint keyframe interpolation requires a KeyFrameUint next frame");
         let from_value = self.base.value() as f32;
         let to_value = next_value as f32;
-        let f = (current_time - self.base.base.base.seconds())
-            / (next_frame.seconds() - self.base.base.base.seconds());
+        let span = next_frame.seconds() - self.base.base.base.seconds();
+        let f = (current_time - self.base.base.base.seconds()) / span;
         let frame_value = self
             .base
             .base
-            .transform_value(context, from_value, to_value, f)
+            .transform_value(context, from_value, to_value, f, span)
             .unwrap_or_else(|| from_value + (to_value - from_value) * f);
 
         apply_uint_with_completion(

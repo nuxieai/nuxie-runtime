@@ -59,9 +59,13 @@ impl KeyFrameColor {
     ) {
         let from_value = self.effective_value(context) as u32;
         let to_value = next.effective_value(context) as u32;
-        let factor = (current_time - self.base.base.base.seconds())
-            / (next.base.base.base.seconds() - self.base.base.base.seconds());
-        let factor = self.base.base.transform(context, factor).unwrap_or(factor);
+        let span = next.base.base.base.seconds() - self.base.base.base.seconds();
+        let factor = (current_time - self.base.base.base.seconds()) / span;
+        let factor = self
+            .base
+            .base
+            .transform(context, factor, span)
+            .unwrap_or(factor);
         let value = color_lerp(from_value, to_value, factor) as i32;
         if let Some(accumulator) = context.and_then(KeyFrameValueContext::blend_accumulator) {
             accumulator

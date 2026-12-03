@@ -210,6 +210,40 @@ pub fn scene_object_handle(
     .ok_or(SceneWriteError::NotFound)
 }
 
+/// Mark `object`, when it is a layout box, created in the running driver
+/// round, or clear the mark (`LayoutData::set_created_in_round`). Whether it
+/// is a layout box.
+fn mark_created_in_round(object: &CoreHandle, created: bool) -> bool {
+    object
+        .with_mut(|object| {
+            object
+                .as_layout_component_mut()
+                .map(|layout| layout.layout_data.set_created_in_round(created))
+                .is_some()
+        })
+        .unwrap_or(false)
+}
+
+/// The layout boxes a step's batches created (UNIV-7661): each keeps its
+/// mark until this is dropped, when the step's drive has run its last
+/// settle, or has failed.
+#[derive(Default)]
+pub(crate) struct CreatedInRound(Vec<CoreHandle>);
+
+impl CreatedInRound {
+    pub(crate) fn extend(&mut self, boxes: Vec<CoreHandle>) {
+        self.0.extend(boxes);
+    }
+}
+
+impl Drop for CreatedInRound {
+    fn drop(&mut self) {
+        for object in &self.0 {
+            mark_created_in_round(object, false);
+        }
+    }
+}
+
 /// Writes into the player's artboard and the nested artboard occurrences
 /// under it, valid for one driver round.
 ///
@@ -232,6 +266,9 @@ pub struct SceneWriter<'a> {
     changes: usize,
     /// The keyed lists this round's row operations changed.
     row_lists: Vec<CoreHandle>,
+    /// The layout boxes this round's batches created, each marked created
+    /// in the round (UNIV-7661) until the step's drive ends.
+    created_boxes: Vec<CoreHandle>,
 }
 
 impl<'a> SceneWriter<'a> {
@@ -246,7 +283,14 @@ impl<'a> SceneWriter<'a> {
             transitions,
             changes: 0,
             row_lists: Vec::new(),
+            created_boxes: Vec::new(),
         }
+    }
+
+    /// The layout boxes this round's batches created, for the drive to
+    /// clear their mark once its last settle has laid them out.
+    pub(crate) fn take_created_boxes(&mut self) -> Vec<CoreHandle> {
+        std::mem::take(&mut self.created_boxes)
     }
 
     /// End the round: each keyed list a row operation changed takes its new
@@ -545,7 +589,11 @@ impl<'a> SceneWriter<'a> {
     /// round: a batch that applied (it created, dropped, moved or set
     /// anything) counts as a change, so the round's settle lays the instance
     /// out before the frame is drawn, as for any other write. A created box
-    /// takes its measured size within the step that created it.
+    /// takes its measured size within the step that created it, at once: a
+    /// box the batch creates takes its layout without its transition in
+    /// every bounds update until the step's last settle (UNIV-7661), since
+    /// an early one can measure it before its content's transforms are
+    /// known, and appearing is not a move or a resize.
     ///
     /// While a state machine instance is bound to the target, as every page
     /// player's machine binds its artboard and every keyed list's machine
@@ -560,6 +608,20 @@ impl<'a> SceneWriter<'a> {
         let receipt = Artboard::apply_commands(&root, commands).map_err(CommandRefusal::Batch)?;
         if receipt.rebuilt {
             self.changes += 1;
+        }
+        let created = root
+            .with_downcast::<Artboard, _>(|artboard| {
+                receipt
+                    .created
+                    .iter()
+                    .filter_map(|id| artboard.command_object(*id))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        for object in created {
+            if mark_created_in_round(&object, true) {
+                self.created_boxes.push(object);
+            }
         }
         Ok(receipt)
     }

@@ -1425,6 +1425,8 @@ impl PagePlayer {
             cut_off: false,
         };
         let mut round_start = events.len();
+        // Dropped when the drive returns, after its last settle.
+        let mut created = driver::CreatedInRound::default();
         loop {
             let machine = match playback {
                 Playback::StateMachine(machine) => Some(&**machine),
@@ -1446,6 +1448,7 @@ impl PagePlayer {
             // The keyed lists the round changed take their rows once, even
             // when the driver failed after changing them.
             scene.finish_round();
+            created.extend(scene.take_created_boxes());
             driven.map_err(|fault| Error {
                 kind: ErrorKind::RuntimeError,
                 message: format!("player driver failed: {}", fault.0),

@@ -21,7 +21,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 /// A file's default artboard, instanced as a player would, drawn into a
 /// recording.
-struct Live {
+pub(super) struct Live {
     factory: PersistentFactory<RecordingFactory>,
     _file: RuntimeFileHandle,
     instance: RuntimeArtboardInstanceHandle,
@@ -29,7 +29,7 @@ struct Live {
 }
 
 impl Live {
-    fn load(bytes: &[u8]) -> Option<Self> {
+    pub(super) fn load(bytes: &[u8]) -> Option<Self> {
         let mut factory = PersistentFactory::new(RecordingFactory::new());
         let file = File::import(
             bytes,
@@ -49,7 +49,7 @@ impl Live {
     }
 
     /// Advance by `seconds`, then draw one frame into a fresh recording.
-    fn frame(&self, seconds: f32) -> String {
+    pub(super) fn frame(&self, seconds: f32) -> String {
         self.instance.advance_default(seconds);
         self.factory.borrow_mut().clear();
         let mut renderer = self.factory.borrow().make_renderer();
@@ -61,17 +61,17 @@ impl Live {
             .to_owned()
     }
 
-    fn apply(&self, commands: &[Command]) -> Result<BatchApplied, BatchError> {
+    pub(super) fn apply(&self, commands: &[Command]) -> Result<BatchApplied, BatchError> {
         self.instance.apply_commands(commands)
     }
 
-    fn object(&self, id: u32) -> CoreHandle {
+    pub(super) fn object(&self, id: u32) -> CoreHandle {
         self.instance
             .command_object(id)
             .unwrap_or_else(|| panic!("command object {id}"))
     }
 
-    fn loaded(&self, index: usize) -> CoreHandle {
+    pub(super) fn loaded(&self, index: usize) -> CoreHandle {
         self.root
             .with_downcast::<Artboard, _>(|artboard| artboard.objects[index].clone())
             .flatten()
@@ -86,7 +86,7 @@ impl Live {
 
     /// Two frames, at time zero and 0.1 s later, each described after it
     /// is drawn.
-    fn snapshots(&self) -> [Snapshot; 2] {
+    pub(super) fn snapshots(&self) -> [Snapshot; 2] {
         let first = self.frame(0.0);
         let at_zero = Snapshot::of(&self.root, first);
         let second = self.frame(0.1);
@@ -99,7 +99,7 @@ impl Live {
 /// An instance described by kind and tree position, so two instances whose
 /// handles and table slots differ compare by value.
 #[derive(Clone, Debug, PartialEq)]
-struct Snapshot {
+pub(super) struct Snapshot {
     tree: Vec<String>,
     draw_list: Vec<String>,
     dependency_order: Vec<String>,
@@ -307,7 +307,7 @@ impl Snapshot {
     }
 }
 
-fn first_difference(a: &[Snapshot; 2], b: &[Snapshot; 2]) -> Option<String> {
+pub(super) fn first_difference(a: &[Snapshot; 2], b: &[Snapshot; 2]) -> Option<String> {
     a[0].difference(&b[0])
         .map(|difference| format!("at time zero: {difference}"))
         .or_else(|| {
@@ -319,7 +319,7 @@ fn first_difference(a: &[Snapshot; 2], b: &[Snapshot; 2]) -> Option<String> {
 // ---- Reading a file's records ----
 
 #[derive(Clone, Debug)]
-enum Field {
+pub(super) enum Field {
     Uint(u64),
     Bytes(Vec<u8>),
     Double(f32),
@@ -331,9 +331,9 @@ enum Field {
 }
 
 #[derive(Clone, Debug)]
-struct Record {
-    kind: u16,
-    props: Vec<(u16, Field)>,
+pub(super) struct Record {
+    pub(super) kind: u16,
+    pub(super) props: Vec<(u16, Field)>,
 }
 
 fn var_uint(mut value: u64, out: &mut Vec<u8>) {
@@ -349,33 +349,33 @@ fn var_uint(mut value: u64, out: &mut Vec<u8>) {
 }
 
 impl Record {
-    fn uint(&self, key: u16) -> Option<u64> {
+    pub(super) fn uint(&self, key: u16) -> Option<u64> {
         self.props.iter().find_map(|(property, field)| match field {
             Field::Uint(value) if *property == key => Some(*value),
             _ => None,
         })
     }
 
-    fn parent(&self) -> u64 {
+    pub(super) fn parent(&self) -> u64 {
         self.uint(ComponentBase::PARENT_ID_PROPERTY_KEY)
             .unwrap_or(0)
     }
 
-    fn name(&self) -> String {
+    pub(super) fn name(&self) -> String {
         nuxie_schema::definition_by_type_key(self.kind).map_or_else(
             || format!("kind {}", self.kind),
             |definition| definition.name.to_owned(),
         )
     }
 
-    fn is_a(&self, name: &str) -> bool {
+    pub(super) fn is_a(&self, name: &str) -> bool {
         nuxie_schema::definition_by_type_key(self.kind)
             .is_some_and(|definition| definition.is_a(name))
     }
 
     /// Write the record, with each object-naming value passed through
     /// `remap`.
-    fn write(&self, out: &mut Vec<u8>, remap: impl Fn(u16, u64) -> u64) {
+    pub(super) fn write(&self, out: &mut Vec<u8>, remap: impl Fn(u16, u64) -> u64) {
         var_uint(self.kind.into(), out);
         for (key, field) in &self.props {
             var_uint((*key).into(), out);
@@ -395,15 +395,15 @@ impl Record {
     }
 }
 
-struct Riv {
-    header: Vec<u8>,
+pub(super) struct Riv {
+    pub(super) header: Vec<u8>,
     minor: i32,
     major: i32,
-    records: Vec<Record>,
+    pub(super) records: Vec<Record>,
 }
 
 /// The records of a file, read as the importer reads them.
-fn read_riv(bytes: &[u8]) -> Result<Riv, String> {
+pub(super) fn read_riv(bytes: &[u8]) -> Result<Riv, String> {
     let mut reader = BinaryReader::new(bytes);
     let mut header = RuntimeHeader::default();
     if !RuntimeHeader::read(&mut reader, &mut header) {
@@ -483,20 +483,20 @@ fn read_riv(bytes: &[u8]) -> Result<Riv, String> {
 // ---- Turning a file into a prelude and commands ----
 
 /// A file that qualifies: the prelude file, and its artboard's records.
-struct Translation {
-    prelude: Vec<u8>,
+pub(super) struct Translation {
+    pub(super) prelude: Vec<u8>,
     /// The artboard's records; index 0 is the artboard.
-    table: Vec<Record>,
+    pub(super) table: Vec<Record>,
     /// Each record's place in the prelude, for records in it.
-    in_prelude: Vec<Option<u32>>,
-    parents: Vec<usize>,
+    pub(super) in_prelude: Vec<Option<u32>>,
+    pub(super) parents: Vec<usize>,
     /// Layout boxes made by command, in file order.
-    elements: Vec<usize>,
+    pub(super) elements: Vec<usize>,
 }
 
 /// Why commands for a set of records cannot be written.
 #[derive(Debug)]
-enum Unwritable {
+pub(super) enum Unwritable {
     /// A record outside the set names one inside it, or the other way
     /// round: the set is not a whole element.
     Crossed,
@@ -682,7 +682,7 @@ impl Translation {
     }
 
     /// Every record within element `element`.
-    fn within(&self, element: usize) -> Vec<bool> {
+    pub(super) fn within(&self, element: usize) -> Vec<bool> {
         (0..self.table.len())
             .map(|index| {
                 let mut at = index;
@@ -704,7 +704,11 @@ impl Translation {
     /// after the previous record with the same parent that exists; a
     /// property naming a record created later is set right after that
     /// record's `Create`.
-    fn commands(&self, make: &[bool], made: &[bool]) -> Result<Vec<Command>, Unwritable> {
+    pub(super) fn commands(
+        &self,
+        make: &[bool],
+        made: &[bool],
+    ) -> Result<Vec<Command>, Unwritable> {
         let present = |index: usize| self.in_prelude[index].is_some() || make[index] || made[index];
         let mut commands = Vec::new();
         let mut deferred: HashMap<usize, Vec<Command>> = HashMap::new();
@@ -2119,14 +2123,14 @@ mod fixtures {
 
 const LAYOUT_COMPONENT: u16 = LayoutComponentBase::TYPE_KEY;
 
-fn kind(name: &str) -> u16 {
+pub(super) fn kind(name: &str) -> u16 {
     nuxie_schema::definition_by_name(name)
         .unwrap_or_else(|| panic!("type {name}"))
         .type_key
         .int
 }
 
-fn key(kind_name: &str, property: &str) -> u16 {
+pub(super) fn key(kind_name: &str, property: &str) -> u16 {
     let definition = nuxie_schema::definition_by_name(kind_name).expect("kind");
     std::iter::once(definition.name)
         .chain(definition.ancestors.iter().copied())

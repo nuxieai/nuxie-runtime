@@ -3238,14 +3238,26 @@ up the parents that stops at the artboard.
 
 Nothing names a leaving box again, nor anything under it: a `Set`, a `Move`
 (the leaving box or something moved beside or under it), a parent, an
-`after`, a target and an id value are refused with `Leaving`, in the batch that
-starts the exit and in every later one. One command is the exception: a
-`Drop` with no exit of the outermost leaving box, which drops it now and cuts
-its exit short. Only the outermost leaving box plays an exit: an exit given
-to a box that is leaving or under one is refused (`ExitWhileLeaving`), and a
-drop of a box under a leaving one is refused (`Leaving`). A box that began to
-leave before its parent did keeps playing its exit; when that exit ends it
-drops nothing, and the box goes with its parent. A looping or ping-pong exit
+`after`, a target, an id value and a `Drop` are refused with `Leaving`, in the
+batch that starts the exit and in every later one; a `Drop` with an exit is
+refused with `ExitWhileLeaving`. A `Drop` is refused too because otherwise the
+same command would succeed or be refused depending on whether the exit had
+ended, and a batch's result would depend on animation timing. Only the
+engine's own end batch names a leaving box (`apply_exit_ends`).
+
+A producer takes a leaving box away early through a live box it is in: a
+`Drop` with no exit of that box drops it and everything under it in that
+batch, with one rebuild, and the inner exit is forgotten. A `Drop` with an
+exit of that box starts its exit; the inner exit plays on as part of it.
+When the inner exit ends first it drops nothing (its box is within a leaving
+one) and its box holds the last pose its exit gave it; when the outer exit
+ends, one engine batch drops the outer box and the inner goes with it. When
+the outer exit ends first, that same batch takes the inner box, its exit cut
+short and forgotten. A leaving box with no live box above it that can be
+dropped goes only when its exit ends: one directly under the artboard (a drop
+of the artboard is refused, `DropRoot`), one whose parents up to the artboard
+are groups that are not boxes (`DropNotLayoutBox`), and any while a state
+machine is bound (`DropWhileStateMachineBound`). A looping or ping-pong exit
 is refused (`ExitLoops`): it has no end, so its box would never go, and
 holding it at a chosen end would make the same definition mean one thing
 when played and another as an exit. A one-shot exit over no frames is taken,
@@ -3266,10 +3278,12 @@ ended in that advance drops in one batch through `apply_commands`, so the
 rules, the receipt and the indexes that prune by it are the ones a producer's
 drop has. Its id is then refused as dropped, as any dropped id is. If that
 batch is refused (a state machine bound since the exit began), the box stays
-leaving and the next advance tries again. A static page advances by the
-step's elapsed time while a box leaves, as while a motion plays
-(`Artboard::has_playing_motions`), so an exit there ends and the step it ends
-in settles.
+leaving, drawn at its exit's last pose, and every later advance tries again
+(one check, no rebuild); it is dropped at the first advance after the machine
+is unbound. A static page advances by the step's elapsed time while a box
+leaves, as while a motion plays (`Artboard::has_playing_motions`, which
+counts exits), so an exit there ends and the step it is dropped in settles.
+While the drop is refused the page keeps advancing and does not settle.
 
 What it costs. The batch that starts an exit pays one rebuild and moves the
 tree revision, as a drop does. Each advance pays the exit's advance and apply,
@@ -3282,9 +3296,20 @@ machine bound: a bound machine refuses the drop that starts it.
 
 Not built here: animators and the C records, the gone-target rule (stage 2), a
 `Move` of a leaving box (refused by name, `Leaving`), and the machine's hit
-lists while a box leaves (stage 2). The scroll item lists of a
-`ScrollConstraint` still count a leaving child until it is dropped. A width or
-height an exit keys on the box changes no frame: its frames are frozen.
+lists while a box leaves (stage 2).
+
+Scrolling. A leaving child of a `ScrollConstraint` is no scroll item: the
+items (`layout_children`, which give the scroll extent and the snap points)
+leave it out, so they equal the tree without it, while it stays registered
+(`registered_children`) and so still scrolls with its siblings until it is
+dropped. Both lists are built by `build_dependencies` in the rebuild, which
+the batch that starts the exit runs after the box is marked leaving, so they
+are right in that batch. `LayoutComponent::is_out_of_parent_layout` is the
+one rule both layout and the item list read.
+
+Left for later: spec 5.5's sized exit. Today an exit that keys width or
+height (or any layout key) on the leaving box changes nothing it draws: the
+box and its boxes keep their last frames until it is dropped.
 
 The proof is `artboard_exits_tests.rs`, all with no state machine bound but
 the refusals that need one. The neighbors of a leaving box against the tree
@@ -3292,12 +3317,14 @@ without it, frame for frame, and the whole instance once it is dropped; the
 leaving box against the same definition played on a box that stays, the whole
 drawing when it is last in its row and its frame, place and opacity in the
 middle; hits, focus traversal, focus and semantics against the tree without
-it, and focus refused; the end with one rebuild, nothing reported and its id
-refused as dropped, several ends in one batch, an exit over no frames, and an
-exit on a static page; a box leaving inside a
-leaving box; a parent moved under a leaving box; a drop outright mid-exit, of
-the box and of its parent; an end held while a machine is bound; every
-refusal restoring exactly; and a rebuild mid-exit changing nothing. The
+it, and focus refused; the scroll items without it; the end with one
+rebuild, nothing reported and its id refused as dropped, several ends in one
+batch, an exit over no frames, and an exit on a static page; a box leaving
+inside a leaving box, with the inner exit ending first and with the outer
+ending first; a parent moved under a leaving box; a drop of its parent
+mid-exit taking it at once; an end held while a machine is bound; every
+refusal restoring exactly, a `Drop` of the leaving box among them; and a
+rebuild mid-exit changing nothing. The
 leaving boxes are part of the tree oracle's snapshot and of the rebuild
 oracle's lists.
 

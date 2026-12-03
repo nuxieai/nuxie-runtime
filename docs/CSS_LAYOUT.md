@@ -442,7 +442,7 @@ Translated boxes keep today's catalogue, which counts painted shapes, text and t
 
 A box dropped with an exit (docs/PORTING.md, "Exits") leaves before it goes. From the batch that starts the exit:
 
-- layout: it is out of its parent's layout children, as a dropped box is, so its siblings reflow on the next layout and the parent sizes without it. Nothing lays it or its boxes out again: each keeps the frame it last had, so a width or height its exit keys changes no frame;
+- layout: it is out of its parent's layout children, as a dropped box is, so its siblings reflow on the next layout and the parent sizes without it. Nothing lays it or its boxes out again: each keeps the frame it last had, so a width or height its exit keys changes no frame (the sized exit is left for later). Under a scroll it is no scroll item, so the scroll extent and snap points are the tree's without it, but it still scrolls with its siblings;
 - paint: it stays in the tree, where it was. It keeps the place in paint order (4.4) a box that stays would have, and draws at its kept frames under its parent's transform, so it moves when its parent moves. What the exit keys (opacity, transform) draws as it plays, and an opacity below 1 makes it a stacking context as for any box;
 - input: it is not hit (4.5), takes no focus, and is not in the semantic tree, as a box that is not there;
 - the end: when the exit ends, the box is dropped.

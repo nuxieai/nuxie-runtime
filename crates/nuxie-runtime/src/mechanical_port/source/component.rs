@@ -805,6 +805,58 @@ impl ComponentOccurrenceHandle {
         }
         true
     }
+
+    /// Our layer (UNIV-7604): pass `owner`'s collapse to its children again,
+    /// by the code its own collapse passes it with (the children half of
+    /// `collapse_with_layout` above): a box passes whether it is collapsed or
+    /// hidden by its display; a scripted transition and a solo pass it by
+    /// their active child; any other container passes its own collapse to
+    /// its component children. A child already at the value it is passed is
+    /// left as it is; one that changes passes the change on down.
+    pub(crate) fn pass_collapse_down(owner: &CoreHandle) {
+        if owner.is_type_of(crate::css_layout::keys::LAYOUT_CSS_STYLE) {
+            return;
+        }
+        let Some(collapsed) = owner
+            .with(|object| object.as_component().map(Component::is_collapsed))
+            .flatten()
+        else {
+            return;
+        };
+        if owner.is_type_of(
+            crate::mechanical_port::source::generated::layout_component_base::LayoutComponentBase::TYPE_KEY,
+        ) {
+            crate::mechanical_port::source::layout_component::LayoutComponent::propagate_collapse_occurrence(owner, collapsed);
+        } else if owner.is_type_of(
+            crate::mechanical_port::source::generated::scripted::scripted_transition_base::ScriptedTransitionBase::TYPE_KEY,
+        ) {
+            crate::mechanical_port::source::scripted::scripted_transition::ScriptedTransition::collapse_after_component_occurrence(owner, collapsed);
+        } else if owner.is_type_of(
+            crate::mechanical_port::source::generated::solo_base::SoloBase::TYPE_KEY,
+        ) {
+            let children = owner
+                .with_downcast::<crate::mechanical_port::source::solo::Solo, _>(|solo| {
+                    solo.collapse_children(collapsed)
+                })
+                .unwrap_or_default();
+            for (child, value) in children {
+                Self::Authored(child).collapse(value);
+            }
+        } else {
+            let children = owner
+                .with(|object| {
+                    object
+                        .as_container_component()
+                        .map(|container| container.component_children().to_vec())
+                })
+                .flatten()
+                .unwrap_or_default();
+            for child in children {
+                child.collapse(collapsed);
+            }
+        }
+    }
+
     /// Artboard::updateComponents' per-occurrence preparation. Read under a
     /// shared borrow so clean/collapsed entries need no exclusive access; clear
     /// dirt only for an actual update and release preparation before callbacks.

@@ -4355,6 +4355,9 @@ struct ProvidedSource {
     provider: CoreHandle,
     groups: Vec<(RuntimeListenerGroupHandle, Vec<ProvidedTarget>)>,
     hits: Vec<Rc<dyn HitComponent>>,
+    /// What the provider listened to when these were made
+    /// (`ListenerGroupProvider::listening`).
+    listening: u32,
 }
 
 impl ProvidedSource {
@@ -5357,7 +5360,9 @@ impl StateMachineInstance {
                 continue;
             };
             let kept = take_kept(&mut previous.provided, |source| {
-                source.provider == *object && source.targets() == provider.targets()
+                source.provider == *object
+                    && source.targets() == provider.targets()
+                    && source.listening == provider.listening()
             });
             let source = kept.unwrap_or_else(|| Self::provided_by(object, &provider));
             for (group, targets) in &source.groups {
@@ -5416,6 +5421,7 @@ impl StateMachineInstance {
                 .into_iter()
                 .map(Rc::from)
                 .collect(),
+            listening: provider.listening(),
         }
     }
 

@@ -1,0 +1,52 @@
+{
+  "name": "PropertyTransition",
+  "key": {
+    "int": 60005,
+    "string": "propertytransition"
+  },
+  "extends": "component.json",
+  "properties": {
+    "propertyKey": {
+      "type": "uint",
+      "key": {
+        "int": 60033
+      },
+      "initialValue": "0",
+      "description": "Nuxie transitions. The key of the parent's number or color property a host driver's write eases (CSS Transitions 1). The parent is the object whose property it is, any kind of component. A key the parent does not have, or one that is not a number or a color, eases nothing."
+    },
+    "duration": {
+      "type": "double",
+      "key": {
+        "int": 60034
+      },
+      "initialValue": "0",
+      "description": "The transition's length in seconds. With the delay, a combined length of 0 or less lands every write at once."
+    },
+    "delay": {
+      "type": "double",
+      "key": {
+        "int": 60035
+      },
+      "initialValue": "0",
+      "description": "Seconds from a write to the start of its easing, during which the start value shows. A negative delay starts the easing that far in."
+    },
+    "interpolatorId": {
+      "type": "Id",
+      "typeRuntime": "uint",
+      "initialValue": "Core.missingId",
+      "initialValueRuntime": "-1",
+      "key": {
+        "int": 60036
+      },
+      "description": "The curve: a keyframe interpolator of the artboard (cubic, elastic, spring), named as a key names one. Unset, or naming anything else, eases linearly."
+    },
+    "reducible": {
+      "type": "bool",
+      "key": {
+        "int": 60037
+      },
+      "initialValue": "false",
+      "description": "Lands at once while the player's host asks for reduced motion (nux_player_set_reduce_motion). The compiler sets it for properties that move or resize an element."
+    }
+  }
+}

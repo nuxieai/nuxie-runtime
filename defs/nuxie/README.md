@@ -18,6 +18,7 @@ resolved explicitly.
 - TextStyleDecoration: type 60002; property 60022.
 - KeyedRowArtboard: type 60003; property 60025.
 - SpringInterpolator: type 60004; properties 60029–60032 (60027–60028, its retired kind and strength, are never reused).
+- PropertyTransition: type 60005; properties 60033–60037.
 - StateTransition (upstream type 65, augmented by `state_transition_hold.json`): property 60023.
 - ArtboardComponentList (upstream type 559, augmented by `artboard_component_list_rows.json`): properties 60024 and 60026.
 - LayoutCssStyle: type 61000; properties 61000–61082, 61099–61100 and 61106–61108.
@@ -136,6 +137,22 @@ ScriptedInterpolator, which needs scripting in the build. Readers without
 the type skip the record, and the key plays linearly. Its first shape, a
 `kind` (60027) and a `strength` (60028), is retired before release with no
 reader kept, and the two keys are never reused.
+
+PropertyTransition (60005), from `property_transition.json`, is a component
+under the object whose property it eases (any component: a layout box, its
+CSS record, a solid color). It names the parent's number or color property
+by `propertyKey` (60033), and gives a `duration` (60034) and a `delay`
+(60035) in seconds, a curve by `interpolatorId` (60036, a keyframe
+interpolator of the artboard as a key names one; unset or anything else is
+linear) and `reducible` (60037). A host driver's `set_number` or `set_color`
+of that property then starts a CSS transition (CSS Transitions 1, section
+3) in place of writing at once; `docs/page-player.md`, Host driver, has the
+rules. `reducible` makes the write land at once while the host asks for
+reduced motion (`nux_player_set_reduce_motion`); the compiler sets it for
+properties that move or resize an element. The record attaches to its
+parent without joining its children, so a parent that is not a container
+takes it. Readers without the type skip the record, and every write lands at
+once.
 
 The CSS layout, box paint and text records (LayoutCssStyle, BoxBorder,
 BoxGradient, BoxShadow, BoxPaint, TextStyleCssText)

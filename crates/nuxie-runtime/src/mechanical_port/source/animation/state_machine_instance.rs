@@ -4907,7 +4907,9 @@ impl StateMachineInstance {
                 let group =
                     RuntimeListenerGroupHandle::new(Box::new(ListenerGroup::new(listener.clone())));
                 if capture {
-                    self.ensure_input_extras().capture_groups.push(group.clone());
+                    self.ensure_input_extras()
+                        .capture_groups
+                        .push(group.clone());
                 }
                 self.tree_sources.pointer_listeners.push(PointerListener {
                     listener,
@@ -5082,7 +5084,11 @@ impl StateMachineInstance {
     fn fit_held_pointers(&mut self, claims: &[PointerClaim]) {
         if let Some(latch) = self.scroll_latch.take() {
             let component = latch.component();
-            self.scroll_latch = if self.hit_components.iter().any(|hit| Rc::ptr_eq(hit, &latch)) {
+            self.scroll_latch = if self
+                .hit_components
+                .iter()
+                .any(|hit| Rc::ptr_eq(hit, &latch))
+            {
                 Some(latch)
             } else {
                 self.hit_components
@@ -5187,15 +5193,14 @@ impl StateMachineInstance {
             {
                 let target = self.resolve_artboard_object(Self::listener_target_id(&listener));
                 if let Some(focus_data) = target.as_ref().and_then(Self::focus_data_child) {
-                    let group =
-                        Self::kept_keyboard_group(previous, Some(&listener), &focus_data)
-                            .unwrap_or_else(|| {
-                                RuntimeKeyboardListenerGroupHandle::new(
-                                    focus_data,
-                                    Some(listener.clone()),
-                                    machine.clone(),
-                                )
-                            });
+                    let group = Self::kept_keyboard_group(previous, Some(&listener), &focus_data)
+                        .unwrap_or_else(|| {
+                            RuntimeKeyboardListenerGroupHandle::new(
+                                focus_data,
+                                Some(listener.clone()),
+                                machine.clone(),
+                            )
+                        });
                     self.ensure_input_extras()
                         .keyboard_listener_groups
                         .push(group);
@@ -5230,11 +5235,13 @@ impl StateMachineInstance {
                                 && group.focus_data() == focus_data
                         })
                     });
-                    let group = kept.unwrap_or_else(|| RuntimeGamepadListenerGroupHandle::new(
-                        focus_data,
-                        Some(listener.clone()),
-                        machine.clone(),
-                    ));
+                    let group = kept.unwrap_or_else(|| {
+                        RuntimeGamepadListenerGroupHandle::new(
+                            focus_data,
+                            Some(listener.clone()),
+                            machine.clone(),
+                        )
+                    });
                     self.ensure_input_extras()
                         .gamepad_listener_groups
                         .push(group);
@@ -5309,7 +5316,13 @@ impl StateMachineInstance {
                             });
                         }
                     } else {
-                        self.add_to_hit_lookup(hit_target, is_layout, hit_lookup, group.clone(), false);
+                        self.add_to_hit_lookup(
+                            hit_target,
+                            is_layout,
+                            hit_lookup,
+                            group.clone(),
+                            false,
+                        );
                     }
                 }
             }
@@ -5468,9 +5481,7 @@ impl StateMachineInstance {
     }
 
     pub fn serve_text_style_weak(&mut self, text: &CoreHandle, style: &TextStyleReferenceWeak) {
-        self.tree_sources
-            .served
-            .push((text.clone(), style.clone()));
+        self.tree_sources.served.push((text.clone(), style.clone()));
         self.push_served_hit(text, style);
         self.host_space_pointers = true;
     }
@@ -6528,8 +6539,10 @@ impl StateMachineInstance {
                 .with(|drawable| drawable.next.as_ref().and_then(|next| next.upgrade()))
                 .flatten();
         }
-        let mut hits: Vec<Option<Rc<dyn HitComponent>>> =
-            std::mem::take(&mut self.hit_components).into_iter().map(Some).collect();
+        let mut hits: Vec<Option<Rc<dyn HitComponent>>> = std::mem::take(&mut self.hit_components)
+            .into_iter()
+            .map(Some)
+            .collect();
         self.hit_components = hit_at
             .into_iter()
             .map(|hit| hits[hit].take().expect("each hit sits in one place"))

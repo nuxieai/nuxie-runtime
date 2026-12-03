@@ -10688,6 +10688,88 @@ fn a_value_set_later_equals_the_value_created_with() {
     assert!(different.is_empty(), "{different:#?}");
 }
 
+/// The class table over the schema (UNIV-7695). For every component kind,
+/// every property of it and its ancestors that a `Set` on an object of the
+/// kind that existed before the batch can take (the kind has it, a value
+/// other than bytes carries it, and no rule refuses it whatever the value)
+/// has exactly one class, found by the definition that declares it. Every
+/// row of the table names such a property. Each missing row is printed as
+/// it would be written, `Tree` until its change callbacks are shown to
+/// bring the instance up to date.
+#[test]
+fn every_property_a_set_on_an_existing_object_takes_has_a_class() {
+    use nuxie_schema::FieldKind;
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut settable: BTreeMap<&'static str, BTreeSet<&'static str>> = BTreeMap::new();
+    for definition in nuxie_schema::generated::DEFINITIONS {
+        let kind = definition.type_key.int;
+        let Some(object) = crate::make_core(kind.into()) else {
+            continue;
+        };
+        if definition.abstract_ || object.as_component().is_none() {
+            continue;
+        }
+        for property in properties_of(definition) {
+            let key = property.key.int;
+            if matches!(
+                property.runtime_type,
+                FieldKind::Bytes | FieldKind::Callback
+            ) || !CoreRegistry::object_supports_property(object.as_ref(), key.into())
+                || !artboard_commands::settable_on_existing(kind, key)
+            {
+                continue;
+            }
+            let (declaring, _) =
+                nuxie_schema::property_by_key_in_hierarchy(kind, key).expect("in the schema");
+            settable.entry(declaring).or_default().insert(property.name);
+        }
+    }
+    let mut twice = Vec::new();
+    let mut missing: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (declaring, names) in &settable {
+        for name in names {
+            let rows = artboard_commands::SET_CLASSES
+                .iter()
+                .filter(|(owner, _, row)| owner == declaring && row.contains(name))
+                .count();
+            match rows {
+                0 => missing.entry(declaring).or_default().push(name),
+                1 => {}
+                _ => twice.push(format!("{declaring}.{name}")),
+            }
+        }
+    }
+    let stale: Vec<String> = artboard_commands::SET_CLASSES
+        .iter()
+        .flat_map(|(owner, _, names)| names.iter().map(move |name| (*owner, *name)))
+        .filter(|(owner, name)| {
+            !settable
+                .get(owner)
+                .is_some_and(|names| names.contains(name))
+        })
+        .map(|(owner, name)| format!("{owner}.{name}"))
+        .collect();
+    let rows: Vec<String> = missing
+        .iter()
+        .map(|(owner, names)| {
+            let names: Vec<String> = names.iter().map(|name| format!("{name:?}")).collect();
+            format!("    ({owner:?}, SetClass::Tree, &[{}]),", names.join(", "))
+        })
+        .collect();
+    let count: usize = settable.values().map(BTreeSet::len).sum();
+    eprintln!(
+        "set classes: {count} properties settable on an existing object, in {} definitions; \
+         missing {}",
+        settable.len(),
+        missing.values().map(Vec::len).sum::<usize>()
+    );
+    assert!(
+        missing.is_empty() && twice.is_empty() && stale.is_empty(),
+        "missing rows:\n{}\nclassed twice: {twice:?}\nrows naming no settable property: {stale:?}",
+        rows.join("\n")
+    );
+}
+
 /// Values a host might send for `property` of `kind` that are outside
 /// what it accepts or at its edges: for a number, not a number, the
 /// infinities and negatives; for an unsigned or signed int, the largest

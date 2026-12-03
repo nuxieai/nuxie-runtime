@@ -2121,7 +2121,10 @@ Commands name objects two ways: `ObjectRef::Loaded(index)`, an object the
 instance was loaded with, by its index in the file's object table, and
 `ObjectRef::Id(id)`, an object created by command, by the id its `Create`
 gave. An id is given once: an id in use and an id whose object was dropped are
-both refused.
+both refused. Since ids are never given twice, a command id is 64 bits wide
+(`CommandId`) everywhere it goes, the byte form and the C receipt included: a
+32-bit counter at a sustained thousand creates a second would run out in
+about 49 days. A loaded index keeps the object table's 32 bits.
 
 What a `Create` may make. The kind must be one `make_core` makes and must be a
 component; animations, state machines, listeners, assets, data binds and the
@@ -2131,7 +2134,7 @@ and its kin, the `NestedAnimation` and `NestedInput` kinds,
 `ArtboardComponentList` with its overrides and map rules, `KeyedRowArtboard`,
 the live move kinds (`LiveStep`, `LiveStepUnit`, `LiveFlight`), the scripted
 kinds and every `ScriptInput*`, scroll physics, `AudioEvent`, `Video`,
-`Image`, `PaintImage`, `TextStyleGlobal`, and every `ViewModel*` kind. The
+`PaintImage`, `TextStyleGlobal`, and every `ViewModel*` kind. The
 list with reasons is `REFUSED_KINDS` and `REFUSED_FAMILIES`.
 
 The parent rule. A layout box may go under any live layout box; any other
@@ -2154,8 +2157,9 @@ names an object of the artboard by table index (`styleId`, `sourceId`,
 `drawTargetId` and the others in `TABLE_ID_PROPERTIES`) takes
 `CommandValue::Id`, which is written as the object's current slot; other
 properties the schema declares as ids (artboards, view models, animations,
-inputs) take a plain number; a text style's `fontAssetId` is refused (file
-assets, below). A whole number is given as the file writes it: a signed
+inputs) take a plain number; a property that names a file asset (an image's
+`assetId`, a text style's `fontAssetId`) takes `CommandValue::Asset`, the
+asset's name (file assets, below). A whole number is given as the file writes it: a signed
 property (a grid placement's `gridColumn` and `gridRow`) takes it zigzag
 encoded, and on an existing object it goes through the int setter, as the
 schema types it. Bytes reach only a new object, since there is no setter by
@@ -2245,9 +2249,16 @@ largest whole number and every one from 0 to 12, which passes one past the
 last value of any enum of up to a dozen; each object of the table and the
 object itself for a table id; empty and stray bytes), on an object the batch
 creates and on one that existed, then advanced and drawn once, the batch is
-refused or nothing panics. Kinds a batch may not create (an image, a paint
-image, a nested artboard leaf) are not made by these tests; their entries in
-`ACCEPTED_VALUES` come from reading their readers.
+refused or nothing panics. Kinds a batch may not create (a paint image, a
+nested artboard leaf) are not made by these tests; their entries in
+`ACCEPTED_VALUES` come from reading their readers. Making images exposed one
+more reader that panicked: an inner feather with a negative strength padded
+its path's bounds past each other and tripped the bounds' assertion
+(`Feather::rebuild_inner_path`). A file with the same value would panic too
+(strength is animatable and bindable); upstream's assertion is compiled out
+of its release build, which draws the flipped rect. So the reader now builds
+that same rect without the check, and a file draws what upstream release
+draws.
 
 And by `a_value_set_later_equals_the_value_created_with`, the set-equivalence
 oracle: for every property of every kind these tests make, and of every
@@ -2446,8 +2457,8 @@ objects kept outside the artboard prune by the receipt. The hosted-scene index
 of a page is one: a receipt that removed a host the index lists changes the
 scene's membership, so the index, the live-move plan and the scene's loans and
 storage drop the host and what it showed on their next read. A batch that
-removed no host leaves them. The receipt is Rust only; the C interface gets it
-in stage 1d.
+removed no host leaves them. A C host reads the receipt in
+`NuxSceneCommandOutcome` (below, "A batch through a driver round").
 
 A state machine instance keeps the objects it was built from: its hit
 components, the targets its listeners act on and hold during a gesture, and
@@ -2464,11 +2475,27 @@ across frames: its keyed objects resolve their table id at each apply, and an
 empty slot reads as nothing.
 
 File assets. A file names its assets by index, and only import resolves the
-index into the asset and lists the referencing object on it. So `Image` is
-refused, and so is a `Set` of a text style's `fontAssetId`
-(`NamesAnAsset`): a value written by command would never be resolved. Assets
-named by name come in stage 1d. A loaded image or text style that a drop
-takes leaves its asset's referencer list.
+index into the asset and lists the referencing object on it. A batch names an
+asset by its name instead (`CommandValue::Asset`), for a property that names
+one (`ASSET_ID_PROPERTIES`: an image's `assetId`, an `ImageAsset`; a text
+style's `fontAssetId`, a `FontAsset`). The name is looked up among the assets
+of the file the instance was made from, of the kind the property takes. A
+name no asset of that kind has is refused (`UnknownAsset`, naming the
+property and the name), and so is a name two assets of that kind share
+(`AmbiguousAsset`); an asset of another kind with the name does not count. A
+plain number on such a property is refused (`NamesAnAsset`), since nothing
+would resolve it. The property is written as the asset's index, as a file
+writes it, and the object takes the asset as import gives it one: a created
+image or text style is listed on its asset before it is attached
+(`file_asset_referencer_set_asset_handle`), and a created text style gets the
+instance's file, which its font lookup reads. A later `Set` on an existing
+text style goes through its setter, whose change callback takes the new
+font. An existing image's `assetId` is refused (`ResolvedOnlyAtAttach`): an
+image takes its asset when it is attached. Two styles naming one font share
+it, and a drop of both leaves the asset with no referencer. A loaded image or
+text style that a drop takes leaves its asset's referencer list. A Rive file
+value stays refused (UNIV-7763): it needs a nested artboard host, which a
+batch cannot create, and a second file import at run time.
 
 Focus and semantic trees. When the instance's focus tree is built, a created
 focus record gets its node under the nearest focus scope above its element,
@@ -2834,9 +2861,12 @@ past every slot of the file's table, so it reads no source: nothing panics and
 nothing reads the wrong object. Only a scroll constraint reads its source, for
 the offsets it goes back to and the physics it copies. A scroll constraint a
 batch created goes back to offsets (0, 0), not the offsets the batch gave it;
-one that existed goes back to the file's offsets, not those a batch set. No
-product path applies a batch to a page player's instance before stage 1d,
-which decides where a reset reads an edited object's start from.
+one that existed goes back to the file's offsets, not those a batch set.
+Stage 1d keeps this as it is: a batch reaches a page player's instance
+through a driver round (below), and a reset of an edited instance reads the
+file by slot, returns what the engine holds and keeps every edit, created
+objects included
+(`a_reset_of_an_edited_instance_reads_the_file_by_slot_and_keeps_the_edits`).
 
 What a batch's rebuild costs. Every batch that creates or drops rebuilds the
 whole artboard's derived lists and wires its whole dependency graph again:
@@ -2850,12 +2880,12 @@ rebuilds. The tree revision does not move for a batch of sets.
 
 What is not done by command: copying an edited instance, moving anything
 but a layout box, moving a box under a group or a solo or one that holds a
-host, assets named by name, scroll physics, nested artboards and component
-lists, animators, blends and state machines and listeners (linear motions are
-made and played by command, below), drops and moves while a
-state machine instance is bound, and the pressable and hit lists of state
-machines. Left for later: the receipt reaches the C interface
-in stage 1d; in stage 2 a bound state machine instance rebuilds its hit lists
+host, a new asset for an existing image, Rive file values, scroll physics,
+nested artboards and component lists, animators, blends and state machines
+and listeners (linear motions are made and played by command, below), drops
+and moves while a state machine instance is bound, and the pressable and hit
+lists of state machines. Left for later: in stage 2 a bound state machine
+instance rebuilds its hit lists
 and listener groups by its own setup when the tree revision moved, and checks
 the targets it holds again; in stage 3 animation instances prune by the
 receipt's dropped objects.
@@ -3097,6 +3127,72 @@ definition kind's `Set`s read back or refused, and the player's report; a
 one-shot over no frames, an id key frame naming a dropped object, a motion on
 a static page, and the keyed callbacks of a linear page with settle passes
 against the file's animation.
+
+### A batch through a driver round
+
+Stage 1d (UNIV-7604). Outside the crate, `Artboard::apply_commands` is
+crate-only; the one route a batch takes into a live instance is a host
+driver's round: `SceneWriter::apply_commands` (values) or
+`SceneWriter::apply_command_buffer` (bytes), and in C
+`nux_scene_writer_apply_commands`. The target is a `SceneObject` naming an
+artboard instance: the player's own (local id 0, no path), or a nested
+occurrence's or keyed row's (local id 0 at the end of its path). Loaded
+indexes are that instance's table slots, the local ids its other writes take.
+A batch that applied counts as a change, so the round's settle lays the
+instance out before the frame is drawn, as for any other write; a refused
+batch is no change.
+
+Through a page, a batch creates and sets only: every page player's machine
+binds the page's root artboard, and every keyed list's machine binds its row,
+so `Drop` and `Move` are refused there (`DropWhileStateMachineBound`) until
+stage 2. A player with no machine (a static page) takes all four commands.
+
+A box created in a round takes its measured size in that step (UNIV-7661).
+The round's first settle can lay a new box out before its content's
+transforms are known (a shape's path transform, which a box's measure reads,
+comes one update later; "Known: measured size arrives one advance late",
+below), and its second settle then measures it right. A layout transition on
+its style would glide from the first, stale size. So a box a batch creates is
+marked (`LayoutData::set_created_in_round`) and takes its layout without
+transition in every bounds update until the step's last settle; the mark ends
+with the step's drive (`CreatedInRound`). Appearing is not a move or a
+resize. The test without the mark saw widths 80, 80, 88, 96 over four steps;
+with it, 160 each time. After its step a created box glides as any box does.
+
+The byte form (`page_player/command_buffer.rs`, `encode_commands`,
+`decode_commands`). A buffer is a 24-byte header (the magic `NXCB`, the
+revision, the exact length, the schema digest) and then one self-sized,
+four-aligned record per command; the module documents every byte, and
+`a_buffer_is_laid_out_as_documented` pins one. A buffer decodes into the same
+`Command` values, so the two routes have one check and one apply, and
+answer the same: `a_batch_as_bytes_equals_the_batch_as_values` compares
+every qualifying oracle source's whole build, late create and drop on both
+routes (receipt or refusal, and the whole snapshot), and every test that
+applies through the tests' `Live::apply` goes through bytes. A buffer is a
+compiler's output, so a malformed one is refused whole, before any command
+is read, naming its byte and record: each malformation has a stable code
+(`DecodeProblem::code`, the refusal table in
+`a_malformed_buffer_is_refused_whole_with_its_byte_and_record`). The schema
+digest is a hash of the schema the runtime reads commands by (every type key
+and name, and each property's key, name, declared type and field kind); a
+buffer made against another is refused whole, naming both digests, since its
+keys may mean something else here. The format holds no bound of its own past
+what its fields can hold: a text's or bytes' length is the record's `u32`.
+What the engine does with a value it does on both routes alike: a value
+past a limit the engine keeps is held there, never refused. Mutated buffers
+(fixed seeds) are refused whole by the decoder or the engine, leaving the
+instance as an untouched twin, or applied whole; nothing panics.
+
+The answer (`CommandRefusal`): the target names nothing (`Target`, C
+NOT_FOUND), the engine refused a command (`Batch`, with its index), or the
+buffer is malformed or of another schema (`Buffer`, with its byte offset). In
+C `NuxSceneCommandOutcome` carries the kind (`NUX_SCENE_COMMAND_REFUSAL_*`),
+the problem's stable code, the command index and byte offset when known, the
+reason in words, and for a batch that applied the receipt: the created ids,
+the dropped and moved objects (`NuxSceneCommandObject`), the revision and
+whether it rebuilt. Its views live until the `drive` call returns. A call
+with no outcome or one too small applies nothing, and a call after the turn
+finds no writer (HANDLE_MISMATCH).
 
 ### Known: measured size arrives one advance late
 

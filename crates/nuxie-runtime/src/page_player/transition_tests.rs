@@ -142,6 +142,27 @@ fn page(anim: Anim) -> Vec<u8> {
             ("y2", F(1.0)),
         ],
     ); // 12
+    // A box with no CSS record, hidden by its LayoutComponentStyle's
+    // display, whose opacity a record eases.
+    obj(
+        &mut b,
+        "LayoutComponent",
+        &[("name", S("plain")), ("parentId", U(0)), ("styleId", U(14))],
+    ); // 13
+    obj(
+        &mut b,
+        "LayoutComponentStyle",
+        &[("parentId", U(13)), ("displayValue", U(1))],
+    ); // 14
+    obj(
+        &mut b,
+        "PropertyTransition",
+        &[
+            ("parentId", U(13)),
+            ("propertyKey", U(OPACITY.into())),
+            ("duration", F(1.0)),
+        ],
+    ); // 15
     if anim != Anim::None {
         obj(
             &mut b,
@@ -890,6 +911,27 @@ fn a_transition_on_a_box_hidden_while_it_runs_lands() {
     p.written(0.0, vec![show]);
     p.step(0.25);
     assert_eq!(p.number(CSS, WIDTH), 140.0, "shown at its end");
+}
+
+/// A box with no CSS record shown by its `LayoutComponentStyle`'s display
+/// has no before-change style in that step: an opacity written in the same
+/// round lands at once, as for a CSS record's `display`.
+#[test]
+fn a_box_its_layout_style_shows_lands_a_write_in_that_round() {
+    let mut p = Played::new(Anim::None);
+    let style = p.handle(14);
+    let display = property("LayoutComponentStyle", "displayValue");
+    let show: Write = Box::new(move |_| {
+        CoreRegistry::set_uint_handle(&style, i32::from(display), 0);
+        Ok(true)
+    });
+    p.written(FRAME, vec![show, number(13, OPACITY, 0.0)]);
+    assert_eq!(p.number(13, OPACITY), 0.0, "landed");
+    assert!(!p.player.transitions.borrow().is_running());
+    // Shown and drawn, the box's next write eases.
+    p.step(FRAME);
+    assert_eq!(p.written(FRAME, vec![number(13, OPACITY, 1.0)]), [Ok(true)]);
+    assert!(p.player.transitions.borrow().is_running(), "it eases now");
 }
 
 /// Rule 3: a running width whose record stops naming the property (its

@@ -79,6 +79,9 @@ fn rig(name: &'static str, file: &'static [u8]) -> Rig {
         in_prelude: Vec::new(),
         parents,
         elements: Vec::new(),
+        animations: Vec::new(),
+        head: Vec::new(),
+        tail: Vec::new(),
     };
     let bones: Vec<usize> = (1..translation.table.len())
         .filter(|at| translation.table[*at].is_a("Bone"))

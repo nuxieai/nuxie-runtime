@@ -702,13 +702,13 @@ fn a_record_a_batch_adds_is_found_and_its_first_write_lands() {
         Command::Create {
             id: 1,
             kind: kind_key("LayoutComponent"),
-            parent: ObjectRef::Loaded(0),
+            parent: Some(ObjectRef::Loaded(0)),
             after: None,
         },
         Command::Create {
             id: 2,
             kind: kind_key("LayoutComponentStyle"),
-            parent: ObjectRef::Id(1),
+            parent: Some(ObjectRef::Id(1)),
             after: None,
         },
         Command::Set {
@@ -719,7 +719,7 @@ fn a_record_a_batch_adds_is_found_and_its_first_write_lands() {
         Command::Create {
             id: 3,
             kind: kind_key("LayoutCssStyle"),
-            parent: ObjectRef::Id(1),
+            parent: Some(ObjectRef::Id(1)),
             after: Some(ObjectRef::Id(2)),
         },
         Command::Set {
@@ -735,7 +735,7 @@ fn a_record_a_batch_adds_is_found_and_its_first_write_lands() {
         Command::Create {
             id: 4,
             kind: kind_key("PropertyTransition"),
-            parent: ObjectRef::Id(3),
+            parent: Some(ObjectRef::Id(3)),
             after: None,
         },
         Command::Set {

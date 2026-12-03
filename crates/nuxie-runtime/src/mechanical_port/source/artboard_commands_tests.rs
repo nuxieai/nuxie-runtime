@@ -691,6 +691,14 @@ pub(super) struct Translation {
     pub(super) parents: Vec<usize>,
     /// Layout boxes made by command, in file order.
     pub(super) elements: Vec<usize>,
+    /// With animations kept (`translate_in`): each linear animation of the
+    /// artboard, its own record first and then its keyed objects, keyed
+    /// properties and key frames, in file order.
+    pub(super) animations: Vec<Vec<Record>>,
+    /// The file's header and backboard, as written.
+    pub(super) head: Vec<u8>,
+    /// The records after the artboard (the other artboards), as written.
+    pub(super) tail: Vec<u8>,
 }
 
 /// Why commands for a set of records cannot be written.
@@ -703,6 +711,14 @@ pub(super) enum Unwritable {
 }
 
 fn translate(bytes: &[u8]) -> Result<Translation, String> {
+    translate_in(bytes, false)
+}
+
+/// `translate`; with `keep_animations`, the artboard's records are cut at
+/// its first animation, the key frame interpolators among them go into the
+/// prelude, and its linear animations are kept apart for motions by
+/// command. Its state machines are left out.
+fn translate_in(bytes: &[u8], keep_animations: bool) -> Result<Translation, String> {
     let riv = read_riv(bytes)?;
     let Some(backboard) = riv.records.first() else {
         return Err("empty".to_owned());
@@ -731,7 +747,34 @@ fn translate(bytes: &[u8]) -> Result<Translation, String> {
     if let Some(asset) = rest.iter().find(|record| record.is_a("FileAsset")) {
         return Err(asset.name());
     }
-    let table: Vec<Record> = riv.records[first_artboard..end].to_vec();
+    let mut table_end = end;
+    let mut animations: Vec<Vec<Record>> = Vec::new();
+    if keep_animations
+        && let Some(cut) = riv.records[first_artboard..end]
+            .iter()
+            .position(|record| record.is_a("Animation"))
+    {
+        table_end = first_artboard + cut;
+        for record in &riv.records[table_end..end] {
+            if record.is_a("StateMachine") {
+                break;
+            }
+            if record.is_a("LinearAnimation") {
+                animations.push(vec![record.clone()]);
+            } else if ["KeyedObject", "KeyedProperty", "KeyFrame"]
+                .iter()
+                .any(|name| record.is_a(name))
+            {
+                animations
+                    .last_mut()
+                    .ok_or_else(|| format!("{} before any animation", record.name()))?
+                    .push(record.clone());
+            } else {
+                return Err(record.name());
+            }
+        }
+    }
+    let table: Vec<Record> = riv.records[first_artboard..table_end].to_vec();
     for record in &table[1..] {
         if let Some((key, _)) = record
             .props
@@ -743,7 +786,8 @@ fn translate(bytes: &[u8]) -> Result<Translation, String> {
         let Some(object) = crate::make_core(record.kind.into()) else {
             return Err(format!("unknown kind {}", record.kind));
         };
-        if object.as_component().is_none()
+        let placeless = keep_animations && record.is_a("KeyFrameInterpolator");
+        if (object.as_component().is_none() && !placeless)
             || super::artboard_commands::refused_kind(record.kind).is_some()
         {
             return Err(record.name());
@@ -821,8 +865,13 @@ fn translate(bytes: &[u8]) -> Result<Translation, String> {
             elements.push(index);
         }
     }
-    let mut prelude = riv.header.clone();
-    riv.records[0].write(&mut prelude, |_, value| value);
+    let mut head = riv.header.clone();
+    riv.records[0].write(&mut head, |_, value| value);
+    let mut tail = Vec::new();
+    for record in rest {
+        record.write(&mut tail, |_, value| value);
+    }
+    let mut prelude = head.clone();
     for (index, record) in table.iter().enumerate() {
         if in_prelude[index].is_none() {
             continue;
@@ -855,15 +904,16 @@ fn translate(bytes: &[u8]) -> Result<Translation, String> {
             }
         });
     }
-    for record in rest {
-        record.write(&mut prelude, |_, value| value);
-    }
+    prelude.extend_from_slice(&tail);
     Ok(Translation {
         prelude,
         table,
         in_prelude,
         parents,
         elements,
+        animations,
+        head,
+        tail,
     })
 }
 
@@ -966,7 +1016,7 @@ impl Translation {
             commands.push(Command::Create {
                 id: index as u32,
                 kind: record.kind,
-                parent: self.reference(parent),
+                parent: Some(self.reference(parent)),
                 after,
             });
             let mut scratch = crate::make_core(record.kind.into()).expect("checked kind");
@@ -5494,13 +5544,13 @@ fn box_commands(id: u32, parent: ObjectRef, after: Option<ObjectRef>, color: u32
         Command::Create {
             id,
             kind: LAYOUT_COMPONENT,
-            parent,
+            parent: Some(parent),
             after,
         },
         Command::Create {
             id: id + 1,
             kind: kind("LayoutComponentStyle"),
-            parent: ObjectRef::Id(id),
+            parent: Some(ObjectRef::Id(id)),
             after: None,
         },
         Command::Set {
@@ -5511,7 +5561,7 @@ fn box_commands(id: u32, parent: ObjectRef, after: Option<ObjectRef>, color: u32
         Command::Create {
             id: id + 2,
             kind: kind("LayoutCssStyle"),
-            parent: ObjectRef::Id(id),
+            parent: Some(ObjectRef::Id(id)),
             after: Some(ObjectRef::Id(id + 1)),
         },
         Command::Set {
@@ -5537,13 +5587,13 @@ fn box_commands(id: u32, parent: ObjectRef, after: Option<ObjectRef>, color: u32
         Command::Create {
             id: id + 3,
             kind: kind("Fill"),
-            parent: ObjectRef::Id(id),
+            parent: Some(ObjectRef::Id(id)),
             after: Some(ObjectRef::Id(id + 2)),
         },
         Command::Create {
             id: id + 4,
             kind: kind("SolidColor"),
-            parent: ObjectRef::Id(id + 3),
+            parent: Some(ObjectRef::Id(id + 3)),
             after: None,
         },
         Command::Set {
@@ -6095,7 +6145,7 @@ fn solid_box_commands(id: u32, parent: ObjectRef, after: Option<ObjectRef>) -> V
         Command::Create {
             id: id + 3,
             kind: kind("Shape"),
-            parent: new(id),
+            parent: Some(new(id)),
             after: Some(new(id + 2)),
         },
         set(id + 3, "Shape", "x", CommandValue::Number(20.0)),
@@ -6103,7 +6153,7 @@ fn solid_box_commands(id: u32, parent: ObjectRef, after: Option<ObjectRef>) -> V
         Command::Create {
             id: id + 4,
             kind: kind("Rectangle"),
-            parent: new(id + 3),
+            parent: Some(new(id + 3)),
             after: None,
         },
         set(id + 4, "Rectangle", "width", CommandValue::Number(30.0)),
@@ -6111,13 +6161,13 @@ fn solid_box_commands(id: u32, parent: ObjectRef, after: Option<ObjectRef>) -> V
         Command::Create {
             id: id + 5,
             kind: kind("Fill"),
-            parent: new(id + 3),
+            parent: Some(new(id + 3)),
             after: Some(new(id + 4)),
         },
         Command::Create {
             id: id + 6,
             kind: kind("SolidColor"),
-            parent: new(id + 5),
+            parent: Some(new(id + 5)),
             after: None,
         },
         set(
@@ -7409,7 +7459,7 @@ fn a_batch_that_fails_to_attach_leaves_nothing() {
         Command::Create {
             id: 105,
             kind: LAYOUT_COMPONENT,
-            parent: ObjectRef::Loaded(3),
+            parent: Some(ObjectRef::Loaded(3)),
             after: Some(ObjectRef::Id(100)),
         },
         Command::Set {
@@ -7528,7 +7578,7 @@ fn a_stored_id_naming_a_dropped_object_names_nothing() {
         Command::Create {
             id: 300,
             kind: kind("Solo"),
-            parent: ObjectRef::Id(200),
+            parent: Some(ObjectRef::Id(200)),
             after: Some(ObjectRef::Id(203)),
         },
         Command::Set {
@@ -7570,7 +7620,7 @@ fn a_text_and_its_styles_come_in_one_batch() {
     commands.push(Command::Create {
         id: 110,
         kind: kind("Text"),
-        parent: ObjectRef::Id(100),
+        parent: Some(ObjectRef::Id(100)),
         after: Some(ObjectRef::Id(103)),
     });
     live.apply(&commands).expect("created");
@@ -7578,7 +7628,7 @@ fn a_text_and_its_styles_come_in_one_batch() {
         .apply(&[Command::Create {
             id: 111,
             kind: kind("TextStylePaint"),
-            parent: ObjectRef::Id(110),
+            parent: Some(ObjectRef::Id(110)),
             after: None,
         }])
         .expect_err("nothing goes under a text from an earlier batch");
@@ -7603,7 +7653,7 @@ fn create(id: u32, kind: u16, parent: ObjectRef) -> Command {
     Command::Create {
         id,
         kind,
-        parent,
+        parent: Some(parent),
         after: None,
     }
 }
@@ -7626,7 +7676,6 @@ fn refuses_an_unknown_kind() {
 #[test]
 fn refuses_a_kind_that_is_not_a_component() {
     for name in [
-        "LinearAnimation",
         "StateMachine",
         "ImageAsset",
         "Backboard",
@@ -7728,7 +7777,7 @@ fn refuses_an_after_that_is_not_a_child() {
     let error = refused(&[Command::Create {
         id: 1,
         kind: LAYOUT_COMPONENT,
-        parent: ObjectRef::Loaded(3),
+        parent: Some(ObjectRef::Loaded(3)),
         after: Some(ObjectRef::Loaded(0)),
     }]);
     assert_eq!(
@@ -7746,7 +7795,7 @@ fn refuses_an_after_being_dropped() {
         Command::Create {
             id: 1,
             kind: LAYOUT_COMPONENT,
-            parent: ObjectRef::Loaded(3),
+            parent: Some(ObjectRef::Loaded(3)),
             after: Some(ObjectRef::Loaded(6)),
         },
         Command::Drop {
@@ -7765,7 +7814,7 @@ fn refuses_an_after_out_of_batch_order_under_a_new_parent() {
     commands.push(Command::Create {
         id: 20,
         kind: kind("Fill"),
-        parent: ObjectRef::Id(1),
+        parent: Some(ObjectRef::Id(1)),
         after: Some(ObjectRef::Id(2)),
     });
     assert_eq!(
@@ -8025,7 +8074,7 @@ fn a_created_focus_record_joins_the_focus_tree_in_order() {
     commands.push(Command::Create {
         id: 105,
         kind: kind("FocusData"),
-        parent: ObjectRef::Id(100),
+        parent: Some(ObjectRef::Id(100)),
         after: Some(ObjectRef::Id(103)),
     });
     commands.extend(box_commands(
@@ -8037,7 +8086,7 @@ fn a_created_focus_record_joins_the_focus_tree_in_order() {
     commands.push(Command::Create {
         id: 205,
         kind: kind("FocusData"),
-        parent: ObjectRef::Id(200),
+        parent: Some(ObjectRef::Id(200)),
         after: Some(ObjectRef::Id(203)),
     });
     let _ = focus;
@@ -8071,7 +8120,7 @@ fn a_created_focus_record_joins_the_focus_tree_in_order() {
     late.push(Command::Create {
         id: 305,
         kind: kind("FocusData"),
-        parent: ObjectRef::Id(300),
+        parent: Some(ObjectRef::Id(300)),
         after: Some(ObjectRef::Id(303)),
     });
     live.apply(&late).expect("created late");
@@ -8166,13 +8215,13 @@ fn target_and_holder() -> Vec<Command> {
         Command::Create {
             id: 105,
             kind: kind("Shape"),
-            parent: ObjectRef::Id(100),
+            parent: Some(ObjectRef::Id(100)),
             after: Some(ObjectRef::Id(103)),
         },
         Command::Create {
             id: 106,
             kind: kind("Rectangle"),
-            parent: ObjectRef::Id(105),
+            parent: Some(ObjectRef::Id(105)),
             after: None,
         },
         Command::Set {
@@ -8247,13 +8296,13 @@ fn a_drop_is_refused_when_a_constraint_outside_targets_inside() {
             Command::Create {
                 id: 210,
                 kind: kind("Node"),
-                parent: ObjectRef::Id(200),
+                parent: Some(ObjectRef::Id(200)),
                 after: Some(ObjectRef::Id(203)),
             },
             Command::Create {
                 id: 211,
                 kind: kind("FollowPathConstraint"),
-                parent: ObjectRef::Id(210),
+                parent: Some(ObjectRef::Id(210)),
                 after: None,
             },
             Command::Set {
@@ -8278,7 +8327,7 @@ fn a_drop_is_refused_when_a_clip_outside_has_its_source_inside() {
             Command::Create {
                 id: 212,
                 kind: kind("ClippingShape"),
-                parent: ObjectRef::Id(200),
+                parent: Some(ObjectRef::Id(200)),
                 after: Some(ObjectRef::Id(203)),
             },
             Command::Set {
@@ -8303,7 +8352,7 @@ fn a_drop_is_refused_when_a_mask_outside_has_its_source_inside() {
             Command::Create {
                 id: 213,
                 kind: kind("LayerMask"),
-                parent: ObjectRef::Id(200),
+                parent: Some(ObjectRef::Id(200)),
                 after: Some(ObjectRef::Id(203)),
             },
             Command::Set {
@@ -8372,7 +8421,7 @@ fn refuses_setting_a_source_id_on_an_existing_clip_or_mask() {
         Command::Create {
             id: 212,
             kind: kind("ClippingShape"),
-            parent: ObjectRef::Id(200),
+            parent: Some(ObjectRef::Id(200)),
             after: Some(ObjectRef::Id(203)),
         },
         Command::Set {
@@ -8383,7 +8432,7 @@ fn refuses_setting_a_source_id_on_an_existing_clip_or_mask() {
         Command::Create {
             id: 213,
             kind: kind("LayerMask"),
-            parent: ObjectRef::Id(200),
+            parent: Some(ObjectRef::Id(200)),
             after: Some(ObjectRef::Id(212)),
         },
         Command::Set {
@@ -8417,13 +8466,13 @@ fn refuses_setting_a_target_id_on_an_existing_constraint() {
         Command::Create {
             id: 210,
             kind: kind("Node"),
-            parent: ObjectRef::Id(200),
+            parent: Some(ObjectRef::Id(200)),
             after: Some(ObjectRef::Id(203)),
         },
         Command::Create {
             id: 211,
             kind: kind("FollowPathConstraint"),
-            parent: ObjectRef::Id(210),
+            parent: Some(ObjectRef::Id(210)),
             after: None,
         },
         Command::Set {
@@ -8444,7 +8493,7 @@ fn refuses_setting_a_target_id_on_an_existing_constraint() {
 /// Every table-id property is refused on an existing object except the
 /// ones its kind reads again: the list of what is resolved only at attach.
 #[test]
-fn the_ids_resolved_only_at_attach_are_every_table_id_but_two() {
+fn the_ids_resolved_only_at_attach_are_every_table_id_but_three() {
     let mut read_again = std::collections::BTreeSet::new();
     let mut at_attach = std::collections::BTreeSet::new();
     for definition in nuxie_schema::generated::DEFINITIONS {
@@ -8468,7 +8517,11 @@ fn the_ids_resolved_only_at_attach_are_every_table_id_but_two() {
     }
     assert_eq!(
         read_again.into_iter().collect::<Vec<_>>(),
-        ["DrawRules.drawTargetId", "Solo.activeComponentId"]
+        [
+            "DrawRules.drawTargetId",
+            "Solo.activeComponentId",
+            "TextValueRun.styleId"
+        ]
     );
     assert_eq!(
         at_attach.into_iter().collect::<Vec<_>>(),
@@ -8485,6 +8538,7 @@ fn the_ids_resolved_only_at_attach_are_every_table_id_but_two() {
             "sourceId",
             "styleId",
             "targetId",
+            "value",
         ]
     );
 }
@@ -8499,19 +8553,19 @@ fn a_set_of_an_id_read_at_each_use_applies_on_an_existing_object() {
         Command::Create {
             id: 110,
             kind: kind("Solo"),
-            parent: ObjectRef::Id(100),
+            parent: Some(ObjectRef::Id(100)),
             after: Some(ObjectRef::Id(103)),
         },
         Command::Create {
             id: 111,
             kind: kind("Node"),
-            parent: ObjectRef::Id(110),
+            parent: Some(ObjectRef::Id(110)),
             after: None,
         },
         Command::Create {
             id: 112,
             kind: kind("Node"),
-            parent: ObjectRef::Id(110),
+            parent: Some(ObjectRef::Id(110)),
             after: Some(ObjectRef::Id(111)),
         },
     ]);
@@ -8548,7 +8602,7 @@ fn mask_and_clip_on_existing_then(last: Vec<Command>) -> Vec<Command> {
         Command::Create {
             id: 310,
             kind: kind("LayerMask"),
-            parent: ObjectRef::Id(300),
+            parent: Some(ObjectRef::Id(300)),
             after: Some(ObjectRef::Id(303)),
         },
         Command::Set {
@@ -8559,7 +8613,7 @@ fn mask_and_clip_on_existing_then(last: Vec<Command>) -> Vec<Command> {
         Command::Create {
             id: 311,
             kind: kind("ClippingShape"),
-            parent: ObjectRef::Id(300),
+            parent: Some(ObjectRef::Id(300)),
             after: Some(ObjectRef::Id(310)),
         },
         Command::Set {
@@ -8615,7 +8669,7 @@ fn a_failed_batch_takes_back_its_masks_and_clips_on_existing_objects() {
         Command::Create {
             id: 312,
             kind: kind("TrimPath"),
-            parent: ObjectRef::Id(300),
+            parent: Some(ObjectRef::Id(300)),
             after: Some(ObjectRef::Id(311)),
         },
         Command::Set {
@@ -8642,7 +8696,7 @@ fn refuses_a_target_effect_naming_an_existing_object() {
         Command::Create {
             id: 110,
             kind: kind("TargetEffect"),
-            parent: ObjectRef::Id(100),
+            parent: Some(ObjectRef::Id(100)),
             after: Some(ObjectRef::Id(103)),
         },
         Command::Set {
@@ -8679,13 +8733,13 @@ fn shape_box_commands(
         Command::Create {
             id: id + 3,
             kind: kind("Shape"),
-            parent: ObjectRef::Id(id),
+            parent: Some(ObjectRef::Id(id)),
             after: Some(ObjectRef::Id(id + 2)),
         },
         Command::Create {
             id: id + 4,
             kind: kind("Rectangle"),
-            parent: ObjectRef::Id(id + 3),
+            parent: Some(ObjectRef::Id(id + 3)),
             after: None,
         },
         Command::Set {
@@ -8799,7 +8853,7 @@ fn a_clip_created_on_existing_shapes_equals_the_file() {
         Command::Create {
             id: 505,
             kind: kind("ClippingShape"),
-            parent: ObjectRef::Id(500),
+            parent: Some(ObjectRef::Id(500)),
             after: Some(ObjectRef::Id(503)),
         },
         Command::Set {
@@ -8851,7 +8905,7 @@ fn a_clip_created_on_transparent_shapes_equals_the_file() {
         Command::Create {
             id: 505,
             kind: kind("ClippingShape"),
-            parent: ObjectRef::Id(500),
+            parent: Some(ObjectRef::Id(500)),
             after: Some(ObjectRef::Id(503)),
         },
         Command::Set {
@@ -8883,7 +8937,7 @@ fn a_follow_path_created_on_a_transparent_shape_equals_the_file() {
     let create = |id, name: &str, parent, after: Option<u32>| Command::Create {
         id,
         kind: kind(name),
-        parent: ObjectRef::Id(parent),
+        parent: Some(ObjectRef::Id(parent)),
         after: after.map(ObjectRef::Id),
     };
     let set = |id, owner: &str, name: &str, value| Command::Set {
@@ -8934,7 +8988,7 @@ fn an_index_read_when_attached_is_set_only_on_a_new_object() {
     commands.push(Command::Create {
         id: 105,
         kind: kind("Joystick"),
-        parent: ObjectRef::Id(100),
+        parent: Some(ObjectRef::Id(100)),
         after: Some(ObjectRef::Id(103)),
     });
     for name in ["xId", "yId"] {
@@ -8988,7 +9042,7 @@ fn a_created_scroll_constraint_refuses_physics() {
     commands.push(Command::Create {
         id: 105,
         kind: kind("ScrollConstraint"),
-        parent: ObjectRef::Id(100),
+        parent: Some(ObjectRef::Id(100)),
         after: Some(ObjectRef::Id(103)),
     });
     let set = Command::Set {
@@ -9061,7 +9115,7 @@ fn trial_parents() -> Vec<(Vec<Command>, ObjectRef, Option<ObjectRef>)> {
     let make = |id: u32, name: &str, parent: u32, after: Option<u32>| Command::Create {
         id,
         kind: kind(name),
-        parent: ObjectRef::Id(parent),
+        parent: Some(ObjectRef::Id(parent)),
         after: after.map(ObjectRef::Id),
     };
     let boxed = || box_commands(100, ObjectRef::Loaded(3), Some(ObjectRef::Loaded(6)), 0);
@@ -9232,7 +9286,7 @@ fn ways_to_make(made: u16) -> Vec<Vec<Command>> {
         base.push(Command::Create {
             id: 200,
             kind: made,
-            parent,
+            parent: Some(parent),
             after,
         });
         ways.push(base.clone());
@@ -9241,7 +9295,7 @@ fn ways_to_make(made: u16) -> Vec<Vec<Command>> {
             Command::Create {
                 id: 201,
                 kind: kind("LayoutComponentStyle"),
-                parent: ObjectRef::Id(200),
+                parent: Some(ObjectRef::Id(200)),
                 after: None,
             },
             Command::Set {
@@ -9562,6 +9616,17 @@ fn set_equivalence(
     let probe = made_by(scene).expect("the scene is made");
     let values = equivalence_values(&probe.object(id), kind, property);
     drop(probe);
+    set_equivalence_with(scene, id, kind, property, values)
+}
+
+/// `set_equivalence` over the given `values`, the first that A takes.
+fn set_equivalence_with(
+    scene: &[Command],
+    id: u32,
+    kind: u16,
+    property: &nuxie_schema::Property,
+    values: Vec<CommandValue>,
+) -> Equivalence {
     for value in values {
         let set = Command::Set {
             object: ObjectRef::Id(id),
@@ -9612,7 +9677,7 @@ fn skinned_scene() -> Vec<Command> {
     let make = |id: u32, name: &str, parent: u32, after: Option<u32>| Command::Create {
         id,
         kind: kind(name),
-        parent: ObjectRef::Id(parent),
+        parent: Some(ObjectRef::Id(parent)),
         after: after.map(ObjectRef::Id),
     };
     let set = |id: u32, owner: &str, name: &str, value: CommandValue| Command::Set {
@@ -9942,7 +10007,7 @@ fn a_value_the_engine_cannot_take_is_refused() {
     let make = |id: u32, name: &str| Command::Create {
         id,
         kind: kind(name),
-        parent: ObjectRef::Id(110),
+        parent: Some(ObjectRef::Id(110)),
         after: (id > 111).then_some(ObjectRef::Id(id - 1)),
     };
     let set = |id: u32, property: u16, value: CommandValue| Command::Set {
@@ -9955,7 +10020,7 @@ fn a_value_the_engine_cannot_take_is_refused() {
         Command::Create {
             id: 110,
             kind: kind("Shape"),
-            parent: ObjectRef::Id(100),
+            parent: Some(ObjectRef::Id(100)),
             after: Some(ObjectRef::Id(103)),
         },
         make(111, "Stroke"),
@@ -10409,7 +10474,7 @@ fn new_focus_box(after: ObjectRef) -> Vec<Command> {
         Command::Create {
             id: 405,
             kind: kind("FocusData"),
-            parent: ObjectRef::Id(400),
+            parent: Some(ObjectRef::Id(400)),
             after: Some(ObjectRef::Id(403)),
         },
     ]);
@@ -10535,13 +10600,13 @@ fn refuses_a_font_asset_on_a_text_style() {
         Command::Create {
             id: 110,
             kind: kind("Text"),
-            parent: ObjectRef::Id(100),
+            parent: Some(ObjectRef::Id(100)),
             after: Some(ObjectRef::Id(103)),
         },
         Command::Create {
             id: 111,
             kind: kind("TextStylePaint"),
-            parent: ObjectRef::Id(110),
+            parent: Some(ObjectRef::Id(110)),
             after: None,
         },
         Command::Set {
@@ -10682,7 +10747,7 @@ fn a_created_semantic_record_joins_the_parent_the_tree_was_built_under() {
     commands.push(Command::Create {
         id: 105,
         kind: kind("SemanticData"),
-        parent: ObjectRef::Id(100),
+        parent: Some(ObjectRef::Id(100)),
         after: Some(ObjectRef::Id(103)),
     });
     live.apply(&commands).expect("created");
@@ -10796,7 +10861,7 @@ fn a_refused_or_failed_batch_moves_no_revision() {
         Command::Create {
             id: 205,
             kind: LAYOUT_COMPONENT,
-            parent: ObjectRef::Loaded(3),
+            parent: Some(ObjectRef::Loaded(3)),
             after: Some(ObjectRef::Id(200)),
         },
         Command::Set {
@@ -10893,7 +10958,7 @@ fn a_refused_host_create_leaves_the_page_index() {
     commands.push(Command::Create {
         id: 105,
         kind: kind("NestedArtboard"),
-        parent: ObjectRef::Id(100),
+        parent: Some(ObjectRef::Id(100)),
         after: Some(ObjectRef::Id(103)),
     });
     let error = live.apply(&commands).expect_err("refused");
@@ -11283,7 +11348,7 @@ fn a_moved_box_keeps_its_semantic_node() {
     let semantic = |id: u32, parent: u32| Command::Create {
         id,
         kind: kind("SemanticData"),
-        parent: ObjectRef::Id(parent),
+        parent: Some(ObjectRef::Id(parent)),
         after: Some(ObjectRef::Id(parent + 3)),
     };
     let mut commands = box_commands(100, ObjectRef::Loaded(3), None, fixtures::YELLOW);
@@ -11412,14 +11477,14 @@ fn focusable_box(
     commands.push(Command::Create {
         id: id + 5,
         kind: kind("FocusData"),
-        parent: ObjectRef::Id(id),
+        parent: Some(ObjectRef::Id(id)),
         after: Some(ObjectRef::Id(id + 3)),
     });
     if semantic {
         commands.push(Command::Create {
             id: id + 6,
             kind: kind("SemanticData"),
-            parent: ObjectRef::Id(id),
+            parent: Some(ObjectRef::Id(id)),
             after: Some(ObjectRef::Id(id + 5)),
         });
     }
@@ -12025,7 +12090,7 @@ fn a_refused_or_failed_batch_with_moves_changes_nothing() {
         Command::Create {
             id: 105,
             kind: LAYOUT_COMPONENT,
-            parent: ObjectRef::Loaded(3),
+            parent: Some(ObjectRef::Loaded(3)),
             after: Some(ObjectRef::Id(100)),
         },
         Command::Set {
@@ -12304,3 +12369,7 @@ fn refuses_moving_a_box_that_holds_a_nested_artboard() {
     )])
     .expect("the plain box moves");
 }
+
+// Stage 3b: linear motion by command.
+#[path = "artboard_motions_tests.rs"]
+mod motions;

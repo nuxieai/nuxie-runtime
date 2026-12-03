@@ -818,20 +818,11 @@ impl Artboard {
         new_by_id: &HashMap<CommandId, usize>,
         tree: &mut TreeAfter,
     ) -> Result<Vec<PlannedMove>, BatchError> {
-        let first_move = commands
+        if !commands
             .iter()
-            .position(|command| matches!(command, Command::Move { .. }));
-        let Some(first_move) = first_move else {
-            return Ok(Vec::new());
-        };
-        if root
-            .artboard_dirty_handle()
-            .is_some_and(|row| row.has_bound_state_machine())
+            .any(|command| matches!(command, Command::Move { .. }))
         {
-            return Err(BatchError {
-                command: first_move,
-                problem: BatchProblem::MoveWhileStateMachineBound,
-            });
+            return Ok(Vec::new());
         }
         let mut moves = Vec::new();
         // Each move's command, box and new parent, for the layout check.

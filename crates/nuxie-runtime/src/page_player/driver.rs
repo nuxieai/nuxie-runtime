@@ -21,7 +21,13 @@ use crate::mechanical_port::source::animation::{
 use crate::mechanical_port::source::artboard_component_list::{
     ArtboardComponentList, KeyedRowRefusal,
 };
+/// The commands a round's batch carries, its receipt and the engine's
+/// refusals (`SceneWriter::apply_commands`).
+pub use crate::mechanical_port::source::artboard::{
+    BatchApplied, BatchError, BatchProblem, Command, CommandValue, ObjectRef,
+};
 use crate::mechanical_port::source::{
+    artboard::Artboard,
     core::field_types::{
         core_bool_type::CoreBoolType, core_color_type::CoreColorType,
         core_double_type::CoreDoubleType, core_string_type::CoreStringType,
@@ -133,6 +139,31 @@ pub enum SceneWriteError {
     /// that name and of that kind, or a row whose artboard has no machine.
     UnknownInput,
 }
+
+/// Why a round's batch of commands was refused. A refused batch changes
+/// nothing.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CommandRefusal {
+    /// The target names no artboard instance this round can reach: its
+    /// path or rows lead nowhere, or the artboard has no object with its
+    /// local id. A local id that names an object other than the artboard
+    /// is refused by the engine as `BatchProblem::NotAnInstance`.
+    Target(SceneWriteError),
+    /// The engine refused a command of the batch, or attaching what it
+    /// created failed (`BatchError` names the command).
+    Batch(BatchError),
+}
+
+impl std::fmt::Display for CommandRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Target(error) => write!(f, "target: {error:?}"),
+            Self::Batch(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for CommandRefusal {}
 
 impl From<KeyedRowRefusal> for SceneWriteError {
     fn from(refusal: KeyedRowRefusal) -> Self {
@@ -499,6 +530,38 @@ impl<'a> SceneWriter<'a> {
             self.changes += 1;
         }
         Ok(changed)
+    }
+
+    /// Apply one batch of commands to the artboard instance `target` names:
+    /// the player's own artboard (local id 0 with no path), or the artboard
+    /// of the nested occurrence or keyed list row its path and rows lead to
+    /// (local id 0 there). `ObjectRef::Loaded` indexes are that instance's
+    /// table slots, the local ids its other writes take.
+    ///
+    /// The batch is checked whole and applied whole or not at all
+    /// (`Artboard::apply_commands`, docs/PORTING.md "Building an instance's
+    /// tree by command"). This is the one route a batch takes into a live
+    /// instance from outside the crate, and it runs only inside a driver
+    /// round: a batch that applied (it created, dropped, moved or set
+    /// anything) counts as a change, so the round's settle lays the instance
+    /// out before the frame is drawn, as for any other write. A created box
+    /// takes its measured size within the step that created it.
+    ///
+    /// While a state machine instance is bound to the target, as every page
+    /// player's machine binds its artboard and every keyed list's machine
+    /// its row, `Drop` and `Move` are refused (until stage 2); `Create` and
+    /// `Set` apply.
+    pub fn apply_commands(
+        &mut self,
+        target: &SceneObject,
+        commands: &[Command],
+    ) -> Result<BatchApplied, CommandRefusal> {
+        let root = scene_object_handle(self.artboard, target).map_err(CommandRefusal::Target)?;
+        let receipt = Artboard::apply_commands(&root, commands).map_err(CommandRefusal::Batch)?;
+        if receipt.rebuilt {
+            self.changes += 1;
+        }
+        Ok(receipt)
     }
 
     /// Replace the instance the nested artboard host `host` holds with a

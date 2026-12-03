@@ -360,7 +360,8 @@ pub fn membership_revision(root: &CoreHandle) -> u64 {
 /// and the scene's membership moves, so the index, the live-move plan and
 /// the scene's loans and storage drop the host and what it showed on their
 /// next read. A batch that removed no listed host leaves them. No batch
-/// adds a host: nested artboards and lists are refused until stage 1d.
+/// adds a host: nested artboards and lists are refused kinds (creating a
+/// host by command is UNIV-7763).
 pub(crate) fn batch_applied(root: &CoreHandle, receipt: &crate::source::artboard::BatchApplied) {
     if receipt.removed.is_empty() {
         return;

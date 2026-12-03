@@ -17,6 +17,10 @@ use crate::{File, RuntimeFactoryHandle, RuntimeFileHandle};
 use nuxie_render_api::{PersistentFactory, RecordingFactory};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
+// The driver route: a batch applied by a page player's scene writer.
+#[path = "artboard_commands_driver_tests.rs"]
+mod driver_tests;
+
 // ---- A live instance ----
 
 /// A file's default artboard, instanced as a player would, drawn into a

@@ -1112,7 +1112,12 @@ impl Artboard {
     /// object it removed and the boxes it moved, with the tree revision it
     /// moved to. Indexes of this instance's objects kept outside the
     /// artboard prune by it.
-    pub fn apply_commands(
+    ///
+    /// Crate-only: outside the crate a batch reaches an instance through a
+    /// page player's scene writer, inside a driver round, where the round's
+    /// settle lays it out before the frame is drawn
+    /// (`page_player::SceneWriter::apply_commands`).
+    pub(crate) fn apply_commands(
         root: &CoreHandle,
         commands: &[Command],
     ) -> Result<BatchApplied, BatchError> {
@@ -2552,8 +2557,13 @@ impl Artboard {
 
 impl RuntimeArtboardInstanceHandle {
     /// Our layer (UNIV-7604): apply one batch of commands to this instance;
-    /// see `Artboard::apply_commands`.
-    pub fn apply_commands(&self, commands: &[Command]) -> Result<BatchApplied, BatchError> {
+    /// see `Artboard::apply_commands`. For the crate's tests: outside them a
+    /// batch arrives through a driver round.
+    #[cfg(test)]
+    pub(crate) fn apply_commands(
+        &self,
+        commands: &[Command],
+    ) -> Result<BatchApplied, BatchError> {
         Artboard::apply_commands(&self.core_handle(), commands)
     }
 

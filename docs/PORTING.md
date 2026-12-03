@@ -2525,3 +2525,5 @@ command and a late create show it on the frame the shape is new
 first-frame behavior and is not fixed here; the late-create oracle lets a
 source whose loaded file is not steady on its first frame differ on the
 creation frame only, and compares it strictly from one frame later.
+
+Rigs (UNIV-7400): `artboard_commands_rig_tests.rs` builds by command the rigs of `fixtures/rig/` (held parts under bone chain copies, a skin with solved weights, the six constraints other than IK) and compares each with the HTML compiler's file, loaded whole and after `Set`s of rotation, against setters with no batch, so none rests on a batch's rebuild.

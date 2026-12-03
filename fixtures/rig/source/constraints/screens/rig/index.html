@@ -1,0 +1,46 @@
+<!doctype html>
+<html>
+<head><link rel="stylesheet" href="style.css">
+<template data-motion>
+  <nux-bone name="base" target="#board" from="10 210" to="210 210" holds="#base-part">
+    <nux-bone name="distance" from="26 180" to="26 120" holds="#p-distance">
+      <nux-distance target="#t-distance" distance="40" mode="exact"/>
+    </nux-bone>
+    <nux-bone name="rotation" from="66 180" to="66 120" holds="#p-rotation">
+      <nux-rotation target="#t-rotation" copy="1" offset="true" min="-60" max="60"/>
+    </nux-bone>
+    <nux-bone name="translation" from="106 180" to="106 120" holds="#p-translation">
+      <nux-translation target="#t-translation" copy="1 0.5"/>
+    </nux-bone>
+    <nux-bone name="scale" from="146 180" to="146 120" holds="#p-scale">
+      <nux-scale target="#t-scale" copy="1 1" min-x="0.5" max-x="2"/>
+    </nux-bone>
+    <nux-bone name="transform" from="186 180" to="186 120" holds="#p-transform">
+      <nux-transform target="#t-transform" space="local"/>
+    </nux-bone>
+    <nux-bone name="follow" from="100 94" to="120 94" holds="#p-follow">
+      <nux-follow-path target="#t-path" distance="0.25"/>
+    </nux-bone>
+  </nux-bone>
+</template>
+</head>
+<body>
+<main>
+<svg id="board" viewBox="0 0 220 240" width="220" height="240">
+  <rect id="base-part" x="10" y="200" width="200" height="20" fill="#444444"/>
+  <rect id="t-distance" x="20" y="20" width="12" height="12" fill="#c2324a"/>
+  <rect id="t-rotation" x="60" y="20" width="12" height="12" fill="#c2324a"/>
+  <rect id="t-translation" x="100" y="20" width="12" height="12" fill="#c2324a"/>
+  <rect id="t-scale" x="140" y="20" width="12" height="12" fill="#c2324a"/>
+  <rect id="t-transform" x="180" y="20" width="12" height="12" fill="#c2324a"/>
+  <path id="t-path" d="M20 60 Q110 20 200 60" fill="none" stroke="#2a6fc2" stroke-width="2"/>
+  <rect id="p-distance" x="22" y="120" width="8" height="60" fill="#6f523c"/>
+  <rect id="p-rotation" x="62" y="120" width="8" height="60" fill="#6f523c"/>
+  <rect id="p-translation" x="102" y="120" width="8" height="60" fill="#6f523c"/>
+  <rect id="p-scale" x="142" y="120" width="8" height="60" fill="#6f523c"/>
+  <rect id="p-transform" x="182" y="120" width="8" height="60" fill="#6f523c"/>
+  <rect id="p-follow" x="100" y="90" width="20" height="8" fill="#e0a43a"/>
+</svg>
+</main>
+</body>
+</html>

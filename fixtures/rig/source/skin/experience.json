@@ -1,0 +1,7 @@
+{
+  "$schema": "https://nuxie.ai/schema/experience/1.json",
+  "platforms": ["ios:apple_app_store"],
+  "entry": {
+    "steps": [{ "type": "navigate", "screen": "screens/rig" }]
+  }
+}

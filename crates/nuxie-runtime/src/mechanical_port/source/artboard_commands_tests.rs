@@ -7535,6 +7535,316 @@ fn a_moved_box_keeps_its_semantic_node() {
     assert!(under(&target.borrow()).is_empty());
 }
 
+// ---- Focus and semantic trees after a batch with several moves ----
+
+/// Runs `check` on a thread of its own and answers what it answered, what
+/// it panicked with, or that it did not finish within a minute: a focus
+/// tree with a cycle makes focus changes loop forever.
+fn finishes_within_a_minute(
+    check: impl FnOnce() -> Result<(), String> + Send + 'static,
+) -> Result<(), String> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    // A stack as large as the test threads have.
+    let spawned = std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(move || {
+            let outcome = catch_unwind(AssertUnwindSafe(check)).unwrap_or_else(|payload| {
+                Err(format!("panicked: {}", panic_message(payload.as_ref())))
+            });
+            let _ = sender.send(outcome);
+        });
+    if let Err(error) = spawned {
+        return Err(format!("no thread: {error}"));
+    }
+    receiver
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .unwrap_or_else(|_| Err("did not finish within a minute".to_owned()))
+}
+
+/// A focusable box made by command: the box `id`, its focus record
+/// `id + 5` and, when `semantic`, its semantic record `id + 6`.
+fn focusable_box(
+    id: u32,
+    parent: ObjectRef,
+    after: Option<ObjectRef>,
+    semantic: bool,
+) -> Vec<Command> {
+    let mut commands = box_commands(id, parent, after, fixtures::YELLOW);
+    commands.push(Command::Create {
+        id: id + 5,
+        kind: kind("FocusData"),
+        parent: ObjectRef::Id(id),
+        after: Some(ObjectRef::Id(id + 3)),
+    });
+    if semantic {
+        commands.push(Command::Create {
+            id: id + 6,
+            kind: kind("SemanticData"),
+            parent: ObjectRef::Id(id),
+            after: Some(ObjectRef::Id(id + 5)),
+        });
+    }
+    commands
+}
+
+/// The last child of a box `focusable_box` made.
+fn last_of_focusable(id: u32, semantic: bool) -> ObjectRef {
+    ObjectRef::Id(id + if semantic { 6 } else { 5 })
+}
+
+/// The focus node of the focus record `id`.
+fn focus_node_of(live: &Live, id: u32) -> FocusNodeRef {
+    live.object(id)
+        .with_downcast::<FocusData, _>(FocusData::existing_focus_node)
+        .flatten()
+        .expect("a focus node")
+}
+
+/// The semantic node of the semantic record `id`.
+fn semantic_node_of(live: &Live, id: u32) -> SemanticNodeRef {
+    live.object(id)
+        .with(|object| {
+            object
+                .as_semantic_data()
+                .and_then(|data| data.existing_semantic_node())
+        })
+        .flatten()
+        .expect("a semantic node")
+}
+
+/// Every focus node of `records` reaches a root node of the instance's
+/// focus manager within a few steps (no cycle, nothing left detached);
+/// exactly the focused node and those above it say they have focus; and
+/// clearing focus leaves none that says so.
+fn focus_tree_is_sound(live: &Live, records: &[u32]) -> Result<(), String> {
+    let manager = live
+        .root
+        .with_downcast::<Artboard, _>(Artboard::focus_manager)
+        .flatten()
+        .ok_or("no focus manager")?;
+    let roots = manager.with_focus_manager(|manager| manager.root_nodes().to_vec());
+    let focused = manager.with_focus_manager(|manager| manager.primary_focus());
+    let mut on_chain: Vec<FocusNodeRef> = Vec::new();
+    let mut current = focused.clone();
+    while let Some(node) = current {
+        if on_chain.len() > 64 {
+            return Err("the focused node's parents run in a cycle".to_owned());
+        }
+        current = node.borrow().parent();
+        on_chain.push(node);
+    }
+    for &id in records {
+        let node = focus_node_of(live, id);
+        let mut top = node.clone();
+        for step in 0.. {
+            if step > 64 {
+                return Err(format!("focus node {id}: its parents run in a cycle"));
+            }
+            let Some(parent) = top.borrow().parent() else {
+                break;
+            };
+            top = parent;
+        }
+        if !roots.iter().any(|root| Rc::ptr_eq(root, &top)) {
+            return Err(format!("focus node {id} is not under a root node"));
+        }
+        let expected = on_chain.iter().any(|at| Rc::ptr_eq(at, &node));
+        if node.borrow().has_focus() != expected {
+            return Err(format!(
+                "focus node {id} has focus {}, expected {expected}",
+                node.borrow().has_focus()
+            ));
+        }
+    }
+    manager.with_focus_manager_mut(|manager| manager.clear_focus());
+    for &id in records {
+        if focus_node_of(live, id).borrow().has_focus() {
+            return Err(format!("focus node {id} has focus after focus was cleared"));
+        }
+    }
+    Ok(())
+}
+
+/// What a check expects of one case: each focus record's node under the
+/// node of the record given (None: a root node), and each semantic record's
+/// node under the node of the record given (None: the outside node).
+type Expected = (Vec<(u32, Option<u32>)>, Vec<(u32, Option<u32>)>);
+
+/// Applies `batch` to an instance made by `setup` (given focus and semantic
+/// trees and a frame, with `hold` focused when given), then checks the
+/// trees against `expected`, that every node kept its identity and every
+/// semantic node its id, and `focus_tree_is_sound`.
+fn check_trees_after(
+    setup: Vec<Command>,
+    batch: Vec<Command>,
+    hold: Option<u32>,
+    semantic: bool,
+    expected: Expected,
+) -> Result<(), String> {
+    let live = Live::load(&fixtures::flex_row()).expect("flex row");
+    live.apply(&setup)
+        .map_err(|error| format!("setup: {error}"))?;
+    let outside = with_trees(&live, semantic);
+    live.frame(0.0);
+    let manager = live
+        .root
+        .with_downcast::<Artboard, _>(Artboard::focus_manager)
+        .flatten()
+        .ok_or("no focus manager")?;
+    if let Some(hold) = hold {
+        let node = focus_node_of(&live, hold);
+        manager.with_focus_manager_mut(|manager| manager.set_focus(node.clone()));
+        if !manager.with_focus_manager(|manager| manager.has_focus(&node)) {
+            return Err(format!("{hold} does not take focus"));
+        }
+    }
+    let (focus, semantics) = expected;
+    let kept_focus: Vec<(u32, FocusNodeRef)> = focus
+        .iter()
+        .filter(|(id, _)| live.instance.command_object(*id).is_some())
+        .map(|(id, _)| (*id, focus_node_of(&live, *id)))
+        .collect();
+    let kept_semantic: Vec<(u32, SemanticNodeRef, u32)> = semantics
+        .iter()
+        .filter(|(id, _)| semantic && live.instance.command_object(*id).is_some())
+        .map(|(id, _)| {
+            let node = semantic_node_of(&live, *id);
+            let node_id = node.borrow().id();
+            (*id, node, node_id)
+        })
+        .collect();
+    live.apply(&batch)
+        .map_err(|error| format!("batch: {error}"))?;
+    live.frame(0.0);
+    for (id, node) in &kept_focus {
+        if !Rc::ptr_eq(node, &focus_node_of(&live, *id)) {
+            return Err(format!("focus node {id} was replaced"));
+        }
+    }
+    for (id, parent) in &focus {
+        let node = focus_node_of(&live, *id);
+        let at = node.borrow().parent();
+        let fits = match parent {
+            None => at.is_none(),
+            Some(parent) => at.is_some_and(|at| Rc::ptr_eq(&at, &focus_node_of(&live, *parent))),
+        };
+        if !fits {
+            return Err(format!("focus node {id} is not under {parent:?}"));
+        }
+    }
+    if let Some(outside) = &outside {
+        for (id, node, node_id) in &kept_semantic {
+            let now = semantic_node_of(&live, *id);
+            if !Rc::ptr_eq(node, &now) || now.borrow().id() != *node_id {
+                return Err(format!("semantic node {id} was replaced or took a new id"));
+            }
+        }
+        for (id, parent) in &semantics {
+            let node = semantic_node_of(&live, *id);
+            let at = node
+                .borrow()
+                .parent()
+                .ok_or(format!("semantic node {id} has no parent"))?;
+            let expected = match parent {
+                None => outside.clone(),
+                Some(parent) => semantic_node_of(&live, *parent),
+            };
+            if !Rc::ptr_eq(&at, &expected) {
+                return Err(format!("semantic node {id} is not under {parent:?}"));
+            }
+        }
+    }
+    let records: Vec<u32> = focus.iter().map(|(id, _)| *id).collect();
+    focus_tree_is_sound(&live, &records)
+}
+
+/// Focusable boxes A > B under the row, reversed by one batch: B goes up
+/// beside A, then A goes under B. The focus tree ends B > A with the same
+/// nodes and no cycle, whichever node holds focus, and the focus flags
+/// follow the focused node; the semantic tree ends B > A with the same ids.
+#[test]
+fn a_batch_that_reverses_two_focusable_boxes_leaves_sound_trees() {
+    let mut failures = Vec::new();
+    for semantic in [false, true] {
+        for hold in [None, Some(105), Some(205)] {
+            let mut setup = focusable_box(
+                100,
+                ObjectRef::Loaded(3),
+                Some(ObjectRef::Loaded(16)),
+                semantic,
+            );
+            setup.extend(focusable_box(
+                200,
+                ObjectRef::Id(100),
+                Some(last_of_focusable(100, semantic)),
+                semantic,
+            ));
+            let batch = vec![
+                move_to(
+                    ObjectRef::Id(200),
+                    ObjectRef::Loaded(3),
+                    Some(ObjectRef::Id(100)),
+                ),
+                move_to(
+                    ObjectRef::Id(100),
+                    ObjectRef::Id(200),
+                    Some(last_of_focusable(200, semantic)),
+                ),
+            ];
+            let expected = (
+                vec![(205, None), (105, Some(205))],
+                vec![(206, None), (106, Some(206))],
+            );
+            if let Err(error) = finishes_within_a_minute(move || {
+                check_trees_after(setup, batch, hold, semantic, expected)
+            }) {
+                failures.push(format!("semantic {semantic}, holding {hold:?}: {error}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// A batch that creates a focusable box and moves a focused box into it:
+/// the moved node goes under the new box's scope node, which then has
+/// focus, and clearing focus clears every scope; the moved semantic node
+/// goes under the new box's semantic node with its id.
+#[test]
+fn a_focused_box_moved_into_a_box_created_with_it_leaves_sound_trees() {
+    let mut failures = Vec::new();
+    for semantic in [false, true] {
+        for hold in [None, Some(105)] {
+            let setup = focusable_box(
+                100,
+                ObjectRef::Loaded(3),
+                Some(ObjectRef::Loaded(16)),
+                semantic,
+            );
+            let mut batch = focusable_box(
+                300,
+                ObjectRef::Loaded(3),
+                Some(ObjectRef::Id(100)),
+                semantic,
+            );
+            batch.push(move_to(
+                ObjectRef::Id(100),
+                ObjectRef::Id(300),
+                Some(last_of_focusable(300, semantic)),
+            ));
+            let expected = (
+                vec![(305, None), (105, Some(305))],
+                vec![(306, None), (106, Some(306))],
+            );
+            if let Err(error) = finishes_within_a_minute(move || {
+                check_trees_after(setup, batch, hold, semantic, expected)
+            }) {
+                failures.push(format!("semantic {semantic}, holding {hold:?}: {error}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
 /// A refused batch with moves, and a batch with a move that fails to attach
 /// what it creates, leave everything as it was.
 #[test]

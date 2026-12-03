@@ -15071,10 +15071,10 @@ fn refuses_moving_a_box_that_sits_under_a_group() {
     assert_eq!(kept(&live, &[]), before);
 }
 
-/// A move is refused while a state machine instance is bound, as a drop
-/// is; once none is bound, it applies.
+/// A move applies while a state machine instance is bound: the instance
+/// derives its tree part again (UNIV-7709), and goes on advancing.
 #[test]
-fn a_move_is_refused_while_a_state_machine_instance_is_bound() {
+fn a_move_applies_while_a_state_machine_instance_is_bound() {
     let live = Live::load(&fixtures::flex_row_with_a_state_machine()).expect("flex row");
     let machine = live
         .instance
@@ -15092,16 +15092,12 @@ fn a_move_is_refused_while_a_state_machine_instance_is_bound() {
             Some(ObjectRef::Loaded(16)),
         ),
     ];
-    assert_eq!(
-        live.apply(&move_a).expect_err("refused"),
-        BatchError {
-            command: 1,
-            problem: BatchProblem::MoveWhileStateMachineBound,
-        }
-    );
-    drop(machine);
-    live.apply(&move_a)
-        .expect("the move applies once no instance is bound");
+    let applied = live
+        .apply(&move_a)
+        .expect("the move applies while an instance is bound");
+    assert_eq!(applied.moved, [ObjectRef::Loaded(6)]);
+    machine.with_instance_mut(|machine| machine.advance_seconds(0.0));
+    live.frame(0.0);
 }
 
 /// A box holding a nested artboard is not moved.

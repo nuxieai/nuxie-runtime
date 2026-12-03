@@ -342,12 +342,6 @@ pub enum BatchProblem {
     MoveTwice(ObjectRef),
     /// The parent is the box itself or under it.
     MoveUnderItself(ObjectRef),
-    /// Nothing is moved while a state machine instance is bound to this
-    /// instance: each hit drawable it built keeps facts about its ancestors
-    /// from when it was bound, so hover and bubbling would run through the
-    /// old ones. Rebuilding them after a batch comes in stage 2
-    /// (UNIV-7709), as for a drop.
-    MoveWhileStateMachineBound,
     /// The box holds, at `host`, a nested artboard, a component list or a
     /// keyed row host: their focus scope, semantic boundary, rows and page
     /// index key on their ancestors, and are not moved yet (UNIV-7744).
@@ -1760,7 +1754,18 @@ impl Artboard {
             removed: removed.into_iter().map(|(_, object)| object).collect(),
         };
         crate::hosted_scene::batch_applied(root, &receipt);
+        if Self::needs_tree_part_derived(&receipt) {
+            crate::mechanical_port::source::animation::state_machine_instance::StateMachineInstance::follow_batch(root);
+        }
         Ok(receipt)
+    }
+
+    /// Our layer (UNIV-7709): whether a batch needs the state machine
+    /// instances bound to the instance to derive their tree part again. A
+    /// machine derives it from the lists a rebuild makes again, so every
+    /// batch that rebuilt does.
+    fn needs_tree_part_derived(receipt: &BatchApplied) -> bool {
+        receipt.rebuilt
     }
 
     /// Our layer (UNIV-7604): whether this artboard can be copied. A copy

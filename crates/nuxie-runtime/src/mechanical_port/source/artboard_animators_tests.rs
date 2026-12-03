@@ -1326,3 +1326,90 @@ fn a_machine_bound_before_an_animator_batch_equals_one_bound_after_it() {
         }
     }
 }
+
+/// What a file's key frame on `StateTransition.isHold` (60023) does, now
+/// that `object_supports_property` answers yes for a transition so a batch
+/// can make a hold. A key frame's object is named by its index in the
+/// artboard's object table, and a transition takes no place there, so no
+/// file can key one: the key, here on box "a", is dropped at import, and
+/// the animation keeps its keyed object with no keyed property. Nothing
+/// plays, and no hold changes at the keyed time.
+#[test]
+fn a_files_key_on_is_hold_is_dropped_at_import() {
+    use crate::mechanical_port::source::{
+        animation::{
+            keyed_object::KeyedObject, linear_animation::LinearAnimation,
+            state_transition::StateTransition,
+        },
+        generated::animation::state_transition_base::StateTransitionBase,
+    };
+    use V::*;
+    let mut animator = two_states();
+    // Animation 2, after the two the machine plays: half a second in, set
+    // isHold.
+    let at = animator
+        .records
+        .iter()
+        .position(|(kind, _)| *kind == "StateMachine")
+        .expect("a machine");
+    animator.records.splice(
+        at..at,
+        [
+            animation("hold key", 60, 60, 0),
+            keyed_object(BOX_A),
+            keyed_property(StateTransition::IS_HOLD_PROPERTY_KEY),
+            record(
+                "KeyFrameBool",
+                &[
+                    ("frame", U(30)),
+                    ("value", B(true)),
+                    ("interpolationType", U(0)),
+                ],
+            ),
+        ],
+    );
+    let live = Live::load(&animator.bytes()).expect("the fixture loads");
+
+    // No object of the table is a transition, so no key frame can name one.
+    let table = live.table();
+    assert!(
+        table
+            .iter()
+            .flatten()
+            .all(|object| !object.is_type_of(StateTransitionBase::TYPE_KEY)),
+        "a transition took a place in the object table"
+    );
+    // The batch's acceptance is the transition's own; box "a" has no isHold.
+    let key = u32::from(StateTransition::IS_HOLD_PROPERTY_KEY);
+    assert!(CoreRegistry::object_supports_property(
+        &StateTransition::default(),
+        key
+    ));
+    assert!(
+        !live
+            .loaded(BOX_A as usize)
+            .with(|object| CoreRegistry::object_supports_property(object, key))
+            .expect("box a")
+    );
+
+    // The key is dropped at import: its keyed object stays, with nothing.
+    let animation = live
+        .root
+        .with_downcast::<Artboard, _>(|artboard| artboard.animation_named("hold key"))
+        .flatten()
+        .expect("the keyed animation");
+    let kept: Vec<usize> = animation
+        .with_downcast::<LinearAnimation, _>(|animation| {
+            animation
+                .keyed_objects()
+                .iter()
+                .map(|keyed| {
+                    keyed
+                        .with_downcast::<KeyedObject, _>(KeyedObject::num_keyed_properties)
+                        .expect("a keyed object")
+                })
+                .collect()
+        })
+        .expect("a linear animation");
+    assert_eq!(kept, vec![0], "the isHold key is dropped at import");
+}

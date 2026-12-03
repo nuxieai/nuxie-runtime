@@ -5279,7 +5279,14 @@ impl StateMachineInstance {
                         .with(|target| target.as_text_value_run()?.text_component())
                         .flatten()
                         .expect("a text run hit target retains its Text");
-                    text.with_mut(|text| text.component_add_dirt(ComponentDirt::PATH, true));
+                    // Upstream `state_machine_instance.cpp:4209`. Not through a
+                    // borrow of the Text: a clean Text's dirt reaches its
+                    // styles, whose dirt marks the Text's shape again, which
+                    // panicked for a machine bound after a frame (UNIV-7709).
+                    crate::mechanical_port::source::component::ComponentOccurrenceHandle::Authored(
+                        text,
+                    )
+                    .add_dirt(ComponentDirt::PATH, true);
                     let text = authored_target
                         .with(|target| target.as_text_value_run()?.text_component())
                         .flatten()

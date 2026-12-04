@@ -10339,6 +10339,10 @@ mod artboard_init_contract_tests;
 #[path = "artboard_rebuild_tests.rs"]
 mod artboard_rebuild_tests;
 
+// The check is a sibling of the module that applies a batch, so the apply
+// side's live tree helpers are out of its reach (artboard_command_check.rs).
+#[path = "artboard_command_check.rs"]
+mod artboard_command_check;
 #[path = "artboard_commands.rs"]
 mod artboard_commands;
 pub use artboard_commands::{

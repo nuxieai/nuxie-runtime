@@ -2526,10 +2526,32 @@ after the drops and before the `Set`s, in batch order. The check refuses:
   is never laid out, so a file leaves it with no frame, but a box moved
   there kept the frame it had. `layout_reaches` decides it with the pass's
   own child walk (`is_transparent_layout_container`, a solo's active child)
-  run upward from the nearest box that was live before the batch. A move out
-  of such a place applies, and a box created there starts never laid out,
-  as a file's does. The refusal says: drop the box and create it again in
-  its new place (UNIV-7833).
+  run upward from the new parent, over the tree the whole batch leaves:
+  every move applied, and each solo showing the child the batch's `Set`s
+  leave it showing, because the layout pass runs once, after the batch. So a
+  box may be moved into a box the same batch moves out of a sliced node,
+  whichever comes first, and a move into a solo child a `Set` of the same
+  batch hides is refused, whichever comes first. A move out of such a place
+  applies, and a box created there starts never laid out, as a file's does.
+  The refusal says: drop the box and create it again in its new place
+  (UNIV-7833).
+
+Every check that asks about ancestry, for a `Drop`, a `Create`, a `Set` or
+a `Move` (a parent, a child, what sits above or under a box, whether a
+layout reaches it), asks the tree as the batch will leave it (`TreeAfter`),
+recorded in the order the batch applies: the drops, the creates, the `Set`s
+of a solo's active component, then the moves. The drops read it as found,
+since they apply first. This is enforced by where the code lives, not by
+care: the check is its own module (`artboard_command_check`), a sibling of
+the one that applies a batch, so the apply side's live tree helpers are out
+of its reach, and only the planned tree's child module reads the live
+tree's ancestry. A test also holds the check module to naming none of the
+live tree's accessors. `layout_reaches` is one walk, generic over where a
+parent comes from (`LayoutAncestry`): the planned tree for the check, and
+the live tree in a test that ties the walk to the pass's downward
+collection (`layout_providers_occurrence`). When a batch is refused, the
+earliest refused command is reported; a new parent no layout reaches is
+read from the moves checked up to that command.
 
 A move to where the box already is (the same parent, after the sibling it
 already follows) is accepted and does nothing: it is not in the receipt,

@@ -6,7 +6,7 @@
 //! Oracle: CSS arithmetic for where boxes land, and the same scene changed
 //! through the property setters directly and played over ordinary frames
 //! for where text puts them and what a draw shows.
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use super::*;
@@ -1239,6 +1239,303 @@ fn reports_carried_past_a_cut_off_count_toward_the_next_step() {
         vec![size; MAX_DRIVER_ROUNDS],
         "the carried report, then seven rounds' reports; the ninth never reaches the driver"
     );
+}
+
+/// A report a driver's first round was handed: a named event, by its
+/// name's length, or a motion played by command that ended.
+#[derive(Debug, PartialEq)]
+enum Seen {
+    Event(usize),
+    Ended(crate::source::artboard::CommandId),
+}
+
+/// A driver on `played` that, while its switch is on, writes in every
+/// round of a step, so it is cut off at the bound: the artboard's opacity
+/// in each round but the last, and a reset of "Nested" in the last, whose
+/// settle reports the nested event. The cut-off carries that one report
+/// into the next step. Logs what each step's first round was handed.
+fn cutting(played: &Played) -> (Rc<Cell<bool>>, Rc<RefCell<Vec<Seen>>>) {
+    use crate::source::generated::world_transform_component_base::WorldTransformComponentBase;
+    let nested = played.object("Nested");
+    let on = Rc::new(Cell::new(false));
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let (switch, log) = (on.clone(), seen.clone());
+    played.drive(move |round, scene| {
+        if round.index == 0 {
+            log.borrow_mut().extend(
+                round
+                    .reports
+                    .iter()
+                    .map(|report| match report.motion_ended {
+                        Some(motion) => Seen::Ended(motion),
+                        None => Seen::Event(report.name.as_deref().map_or(0, <[u8]>::len)),
+                    }),
+            );
+        }
+        if !switch.get() {
+            return;
+        }
+        if round.index + 1 < MAX_DRIVER_ROUNDS {
+            let value = 0.5 + round.index as f32 / 40.0;
+            let opacity = WorldTransformComponentBase::OPACITY_PROPERTY_KEY;
+            assert_eq!(
+                scene.set_number(&SceneObject::root(0), opacity, value),
+                Ok(true)
+            );
+        } else {
+            assert_eq!(scene.reset(&nested), Ok(true));
+        }
+    });
+    (on, seen)
+}
+
+/// One-shot motions `motions` on `played`'s artboard, played by command,
+/// each a second long, fading the opacity of the host "Nested".
+fn play_one_shots(played: &Played, motions: &[crate::source::artboard::CommandId]) {
+    use crate::source::artboard::{Command, CommandValue, ObjectRef};
+    use crate::source::generated::{
+        animation::{
+            interpolating_keyframe_base::InterpolatingKeyFrameBase,
+            keyed_object_base::KeyedObjectBase, keyed_property_base::KeyedPropertyBase,
+            keyframe_base::KeyFrameBase, keyframe_double_base::KeyFrameDoubleBase,
+            linear_animation_base::LinearAnimationBase,
+        },
+        world_transform_component_base::WorldTransformComponentBase,
+    };
+    let part = |id, kind| Command::Create {
+        id,
+        kind,
+        parent: None,
+        after: None,
+    };
+    let set = |id, property, value| Command::Set {
+        object: ObjectRef::Id(id),
+        property,
+        value,
+    };
+    let mut commands = vec![
+        part(1000, LinearAnimationBase::TYPE_KEY),
+        set(
+            1000,
+            LinearAnimationBase::FPS_PROPERTY_KEY,
+            CommandValue::Unsigned(60),
+        ),
+        set(
+            1000,
+            LinearAnimationBase::DURATION_PROPERTY_KEY,
+            CommandValue::Unsigned(60),
+        ),
+        part(1001, KeyedObjectBase::TYPE_KEY),
+        set(
+            1001,
+            KeyedObjectBase::OBJECT_ID_PROPERTY_KEY,
+            CommandValue::Unsigned(0),
+        ),
+        part(1002, KeyedPropertyBase::TYPE_KEY),
+        set(
+            1002,
+            KeyedPropertyBase::PROPERTY_KEY_PROPERTY_KEY,
+            CommandValue::Unsigned(WorldTransformComponentBase::OPACITY_PROPERTY_KEY.into()),
+        ),
+    ];
+    for (id, frame, value) in [(1003, 0, 1.0), (1004, 60, 0.0)] {
+        commands.extend([
+            part(id, KeyFrameDoubleBase::TYPE_KEY),
+            set(
+                id,
+                KeyFrameBase::FRAME_PROPERTY_KEY,
+                CommandValue::Unsigned(frame),
+            ),
+            set(
+                id,
+                InterpolatingKeyFrameBase::INTERPOLATION_TYPE_PROPERTY_KEY,
+                CommandValue::Unsigned(1),
+            ),
+            set(
+                id,
+                KeyFrameDoubleBase::VALUE_PROPERTY_KEY,
+                CommandValue::Number(value),
+            ),
+        ]);
+    }
+    commands.extend(motions.iter().map(|motion| Command::Play {
+        motion: *motion,
+        definition: ObjectRef::Id(1000),
+        targets: vec![Some(ObjectRef::Loaded(1))],
+    }));
+    played
+        .f
+        .artboard
+        .apply_commands(&commands)
+        .expect("the motions play");
+}
+
+/// The motions a step's result reports ended, in its order.
+fn ended(output: &Output) -> Vec<crate::source::artboard::CommandId> {
+    output
+        .events
+        .iter()
+        .filter_map(|event| event.motion_ended)
+        .collect()
+}
+
+/// A report carried past a cut-off is older than the motion completions
+/// that wait beside it, so it comes first. In the step where a backlog of
+/// completions would fill the step's reports, the driver's first round is
+/// handed the carried report first and the step does not fail; the
+/// completions follow, in the order the motions ended, over the steps
+/// after, each once, to the host and to the driver alike.
+#[test]
+fn a_carried_report_comes_before_waiting_motion_completions() {
+    let size = 64;
+    let mut played = Played::new(reporting_nested(&"c".repeat(size)));
+    played.step(FRAME, vec![]);
+    let (cut, seen) = cutting(&played);
+    let motions: Vec<_> = (10_001..=10_000 + 4096 + 4).collect();
+    play_one_shots(&played, &motions);
+    cut.set(true);
+    // The motions are a second long; this step is not.
+    let first = played.step(FRAME, vec![]);
+    assert_eq!(first.driver_rounds, MAX_DRIVER_ROUNDS);
+    assert!(ended(&first).is_empty());
+    cut.set(false);
+    seen.borrow_mut().clear();
+    // This step ends them all: more than one step's reports may hold.
+    let mut reported = Vec::new();
+    for elapsed in [2.0, FRAME, FRAME, FRAME] {
+        let output = played
+            .try_step(elapsed, vec![])
+            .expect("waiting reports fail no step");
+        reported.extend(ended(&output));
+    }
+    assert_eq!(reported, motions, "to the host: each once, in order");
+    let mut expected = vec![Seen::Event(size)];
+    expected.extend(motions.iter().copied().map(Seen::Ended));
+    assert_eq!(
+        *seen.borrow(),
+        expected,
+        "to the driver: the carried report, then the completions in order"
+    );
+}
+
+/// Reports carried for the driver and motion completions waiting beside
+/// them, together over a step's bound in each of several steps: each step
+/// takes, oldest first, what fits, and leaves the rest queued in order. Over
+/// the steps nothing is lost and nothing repeated, the driver hears every
+/// report the host did, in the host's order, a step later, and no step
+/// fails or settles while anything waits.
+#[test]
+fn carried_reports_and_completions_over_the_bound_keep_their_order_across_steps() {
+    let size = 64;
+    let mut played = Played::new(reporting_nested(&"o".repeat(size)));
+    played.step(FRAME, vec![]);
+    let (cut, seen) = cutting(&played);
+    let motions: Vec<_> = (10_001..=10_000 + 2 * 4096 + 4).collect();
+    play_one_shots(&played, &motions);
+    // Cut off in the step that ends them all, so the carried report and
+    // the completions the driver has not heard start out together.
+    cut.set(true);
+    let first = played.step(2.0, vec![]);
+    cut.set(false);
+    seen.borrow_mut().clear();
+    let heard = |output: &Output| -> Vec<Seen> {
+        output
+            .events
+            .iter()
+            .map(|report| match report.motion_ended {
+                Some(motion) => Seen::Ended(motion),
+                None => Seen::Event(report.name.as_deref().map_or(0, <[u8]>::len)),
+            })
+            .collect()
+    };
+    let mut host = heard(&first);
+    let mut steps = 0;
+    loop {
+        // Quarter seconds, so the nested animation the reset restarted
+        // (half a second) has ended before the reports stop waiting.
+        let output = played
+            .try_step(0.25, vec![])
+            .expect("waiting reports fail no step");
+        steps += 1;
+        host.extend(heard(&output));
+        let owed = seen.borrow().len() < host.len()
+            || host
+                .iter()
+                .filter(|seen| matches!(seen, Seen::Ended(_)))
+                .count()
+                < motions.len();
+        assert_eq!(output.settled, !owed, "step {steps}");
+        if output.settled {
+            break;
+        }
+        assert!(steps < 10, "the waiting reports drain");
+    }
+    assert!(steps > 3, "the bound held them over several steps: {steps}");
+    let mut expected = vec![Seen::Event(size)];
+    expected.extend(motions.iter().copied().map(Seen::Ended));
+    assert_eq!(host, expected, "to the host: each once, in order");
+    assert_eq!(
+        *seen.borrow(),
+        expected,
+        "to the driver: the same, in order"
+    );
+}
+
+/// A report carried past a cut-off that the next step has no room for
+/// waits, whole, for a step that has room, and the page is not settled
+/// while it waits: the page owes its driver that report, however quiet the
+/// step was otherwise. The steps it waits through do not fail, and the
+/// driver is handed it once, in the first round of the step with room.
+#[test]
+fn a_page_whose_driver_is_owed_a_carried_report_is_not_settled() {
+    // One report that fits a step alone and not beside 16 KiB of pointer
+    // results.
+    let size = STEP_RESULT_BYTES - 8 * 1024;
+    let mut played = Played::new(reporting_nested(&"w".repeat(size)));
+    played.step(FRAME, vec![]);
+    let (cut, seen) = cutting(&played);
+    cut.set(true);
+    let first = played.step(FRAME, vec![]);
+    assert_eq!(first.driver_rounds, MAX_DRIVER_ROUNDS);
+    assert_eq!(
+        names(&first.events)
+            .iter()
+            .map(String::len)
+            .collect::<Vec<_>>(),
+        [size],
+        "the host has the report in the step that made it"
+    );
+    cut.set(false);
+    seen.borrow_mut().clear();
+    let crowded = || {
+        (0..4096)
+            .map(|_| Pointer {
+                kind: PointerKind::Move,
+                x: -50.0,
+                y: -50.0,
+                pointer_id: 0,
+                timestamp_seconds: 0.0,
+            })
+            .collect::<Vec<_>>()
+    };
+    // The reset restarted the nested half-second animation; it ends here.
+    played
+        .try_step(1.0, crowded())
+        .expect("a carried report with no room fails no step");
+    for _ in 0..2 {
+        let waiting = played
+            .try_step(FRAME, crowded())
+            .expect("a carried report with no room fails no step");
+        assert!(!waiting.settled, "the carried report still waits");
+        assert!(waiting.events.is_empty());
+    }
+    assert!(seen.borrow().is_empty(), "no round was handed it yet");
+    let delivered = played.step(FRAME, vec![]);
+    assert_eq!(*seen.borrow(), [Seen::Event(size)]);
+    assert!(delivered.events.is_empty(), "not to the host a second time");
+    assert!(delivered.settled);
+    let quiet = played.step(FRAME, crowded());
+    assert!(quiet.settled, "the pointers alone leave the page settled");
 }
 
 /// A still player whose driver resets a nested machine, restarting its
@@ -2772,6 +3069,18 @@ pub(crate) const EVERY_TEST: &[(&str, fn())] = &[
     (
         "reports_carried_past_a_cut_off_count_toward_the_next_step",
         reports_carried_past_a_cut_off_count_toward_the_next_step,
+    ),
+    (
+        "a_carried_report_comes_before_waiting_motion_completions",
+        a_carried_report_comes_before_waiting_motion_completions,
+    ),
+    (
+        "carried_reports_and_completions_over_the_bound_keep_their_order_across_steps",
+        carried_reports_and_completions_over_the_bound_keep_their_order_across_steps,
+    ),
+    (
+        "a_page_whose_driver_is_owed_a_carried_report_is_not_settled",
+        a_page_whose_driver_is_owed_a_carried_report_is_not_settled,
     ),
     (
         "a_reset_that_restarts_a_timed_animation_leaves_the_step_unsettled",

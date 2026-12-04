@@ -135,8 +135,9 @@ fn shown_or_hidden(node: &CoreHandle) {
     use crate::source::{
         generated::layout_component_base::LayoutComponentBase, layout_component::LayoutComponent,
     };
-    // A hidden box skips its render path's update, so it builds it again
-    // once shown.
+    // A box builds its paint paths again when it is shown or hidden. Its
+    // render path keeps updating while it is hidden, since its clip still
+    // cuts what it holds (`LayoutComponent::keeps_scope_hidden`).
     if node.is_type_of(LayoutComponentBase::TYPE_KEY) {
         LayoutComponent::css_paint_changed_occurrence(node);
     }

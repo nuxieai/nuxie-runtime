@@ -1934,7 +1934,8 @@ fn one_hosted_component(list: &DrawList) -> Option<Term> {
 /// One root CSS box: the list begins with its proxy, which paints it and opens
 /// its clip, and ends with the box, which closes it. It clips both axes, or
 /// nothing sits between the two. Draw rules can move a box past its proxy, and
-/// a hidden box installs no clip.
+/// a hidden box installs no clip. A box at `visibility: hidden` keeps its clip
+/// and paints nothing of its own (`LayoutComponent::keeps_scope_hidden`).
 fn one_root_box(list: &DrawList, has_rules: bool) -> Option<Term> {
     if has_rules {
         return None;
@@ -1950,13 +1951,24 @@ fn one_root_box(list: &DrawList, has_rules: bool) -> Option<Term> {
     let holds_nothing = list.count == 2;
     root.with_mut(|object| {
         let layout = object.as_layout_component_mut()?;
-        if !layout.is_css_mode() || layout.is_hidden() {
+        if !layout.is_css_mode() || layout.is_hidden_except_in_place() {
             return None;
         }
+        let paints_hidden = layout.keeps_scope_hidden();
         if holds_nothing {
-            return Some(box_paints(layout));
+            return Some(if paints_hidden {
+                Term::Empty
+            } else {
+                box_paints(layout)
+            });
         }
-        (layout.clipped_axes() == (true, true)).then(|| clipped_box(layout))
+        (layout.clipped_axes() == (true, true)).then(|| {
+            if paints_hidden {
+                box_clip(layout)
+            } else {
+                clipped_box(layout)
+            }
+        })
     })
     .flatten()
 }
@@ -1971,12 +1983,16 @@ fn box_paints(layout: &mut LayoutComponent) -> Term {
 /// What a CSS box that clips both axes can reach, in its artboard's space:
 /// its overflow clip, and its own paints, which sit outside that clip.
 fn clipped_box(layout: &mut LayoutComponent) -> Term {
-    let own = box_paints(layout);
+    box_paints(layout).joined(box_clip(layout))
+}
+
+/// A CSS box's overflow clip, in its artboard's space.
+fn box_clip(layout: &LayoutComponent) -> Term {
     let Some(paths) = layout.render_paths_handle() else {
         return Term::Unknown;
     };
     let clip = paths.borrow().clip.raw_path().bounds();
-    own.joined(Term::of(clip))
+    Term::of(clip)
 }
 
 #[cfg(test)]

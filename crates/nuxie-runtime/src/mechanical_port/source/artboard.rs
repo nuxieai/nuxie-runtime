@@ -5584,7 +5584,7 @@ impl Artboard {
             let paint = Self::with_root(root, receiver, |artboard| {
                 // Our layer: `display: none` and `visibility: hidden` hide a
                 // CSS artboard's own paints, as they hide a box's
-                // (docs/CSS_LAYOUT.md, 4 and 4.6).
+                // (docs/CSS_LAYOUT.md, 4 and 4.7).
                 let layout = &artboard.base.base;
                 if layout.is_css_mode() && layout.css_own_paints_hidden() {
                     return None;
@@ -6182,7 +6182,11 @@ impl Artboard {
             return false;
         };
         let dirt = dirt.get();
-        let hidden = layout.drawable.is_hidden(dirt) || layout.flags.style_display_hidden();
+        // Our layer: a box at `visibility: hidden` still restores the clip
+        // its proxy saved for what it holds
+        // (`LayoutComponent::keeps_scope_hidden`); its draw only restores.
+        let hidden =
+            layout.drawable.is_hidden_except_in_place(dirt) || layout.flags.style_display_hidden();
         if hidden || state.empty_clips > 0 {
             return true;
         }

@@ -811,10 +811,16 @@ fn walk_rendered_clips(
                 })
             } else if skip_own
                 || lifted_past
-                || (object.as_drawable().is_some() && object.drawable_is_hidden())
+                || (object.as_drawable().is_some()
+                    && object.drawable_is_hidden()
+                    && !object.as_layout_component().is_some_and(
+                        crate::mechanical_port::source::layout_component::LayoutComponent::keeps_scope_hidden,
+                    ))
             {
                 // A hidden box's clip is not drawn: its proxy, which saves
                 // the clip, is hidden with it (`LayoutProxy::is_proxy_hidden`).
+                // A box at `visibility: hidden` keeps it for what it holds
+                // (`LayoutComponent::keeps_scope_hidden`).
                 None
             } else {
                 // A CSS box clips by its computed overflow, at its padding

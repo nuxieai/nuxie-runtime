@@ -16533,6 +16533,271 @@ fn css_clip_box_keeps_its_per_paint_fade_when_a_draw_rule_moves_it_before_its_pr
     );
 }
 
+/// `LayoutCssStyle.visibility` (docs/CSS_LAYOUT.md, 4.7).
+const VISIBILITY: u16 = 61109;
+const SCOPE_CARD: u32 = 0xff22_2222;
+const SCOPE_INSIDE: u32 = 0xff33_3333;
+const SCOPE_AFTER: u32 = 0xff44_4444;
+
+/// A row holding "Card", a box 100 by 100 that clips both axes at opacity
+/// 0.5, painted `SCOPE_CARD`, at `visibility: hidden` when `hidden`, holding
+/// "Inside" (150 by 20, wider than the card, its record visible); then
+/// "After". The card holds its fade (css_layout/group_opacity.rs).
+fn scope_scene(hidden: bool, card_width: f32) -> Scene {
+    scene(
+        (400.0, 300.0),
+        css(
+            "Root",
+            [[U(DISPLAY, 1)].as_slice(), &sized_to(300.0, 100.0)].concat(),
+            vec![
+                B {
+                    paints: vec![Paint::Fill(SCOPE_CARD)],
+                    component: vec![F(BOX_OPACITY, 0.5)],
+                    ..css(
+                        "Card",
+                        [
+                            sized_to(card_width, 100.0),
+                            vec![
+                                U(OVERFLOW_X, 2),
+                                U(OVERFLOW_Y, 2),
+                                U(VISIBILITY, u64::from(hidden)),
+                            ],
+                        ]
+                        .concat(),
+                        vec![painted(
+                            "Inside",
+                            SCOPE_INSIDE,
+                            [sized_to(150.0, 20.0), vec![U(VISIBILITY, 0)]].concat(),
+                        )],
+                    )
+                },
+                painted("After", SCOPE_AFTER, sized_to(50.0, 50.0)),
+            ],
+        ),
+    )
+}
+
+/// The clips in force at `color`'s draw, as `clips_active_at`, without their
+/// render paths' ids, which count the paths each draw made.
+fn clip_shapes_at(lines: &[String], color: u32) -> Vec<String> {
+    clips_active_at(lines, color)
+        .into_iter()
+        .map(|clip| match clip.split_once("fillRule=") {
+            Some((_, rest)) => rest.to_owned(),
+            None => clip,
+        })
+        .collect()
+}
+
+fn draws_color(lines: &[String], color: u32) -> bool {
+    let wanted = format!("color=0x{color:08x}");
+    lines
+        .iter()
+        .any(|line| line.starts_with("drawPath") && line.contains(&wanted))
+}
+
+fn saves_balance(lines: &[String]) -> bool {
+    let mut depth = 0_i32;
+    for line in lines {
+        if line == "save" {
+            depth += 1;
+        } else if line == "restore" {
+            depth -= 1;
+            if depth < 0 {
+                return false;
+            }
+        }
+    }
+    depth == 0
+}
+
+/// A box at `visibility: hidden` keeps its scope for a visible child: the
+/// child is cut by the box's clip and faded by the opacity the box holds,
+/// as when the box shows, and the box draws none of its own paints. What
+/// follows the box draws outside its scope.
+#[test]
+fn a_hidden_box_keeps_its_clip_and_held_fade_for_a_visible_child() {
+    let shown = scope_scene(false, 100.0).draw_lines();
+    let hidden = scope_scene(true, 100.0).draw_lines();
+    assert!(draws_color(&shown, SCOPE_CARD), "{}", shown.join("\n"));
+    assert!(
+        !draws_color(&hidden, SCOPE_CARD),
+        "the hidden card draws none of its paints:\n{}",
+        hidden.join("\n")
+    );
+    let shown_clips = clip_shapes_at(&shown, SCOPE_INSIDE);
+    assert!(!shown_clips.is_empty(), "{}", shown.join("\n"));
+    assert_eq!(
+        clip_shapes_at(&hidden, SCOPE_INSIDE),
+        shown_clips,
+        "Inside is cut by the hidden card's clip:\n{}",
+        hidden.join("\n")
+    );
+    let rounded = |fade: f32| (fade * 100.0).round() / 100.0;
+    assert_eq!(rounded(fade_at(&shown, SCOPE_INSIDE).1), 0.5);
+    assert_eq!(
+        rounded(fade_at(&hidden, SCOPE_INSIDE).1),
+        0.5,
+        "Inside is faded by the hidden card:\n{}",
+        hidden.join("\n")
+    );
+    assert_eq!(
+        clip_shapes_at(&hidden, SCOPE_AFTER),
+        clip_shapes_at(&shown, SCOPE_AFTER),
+        "After is outside the card's scope, under the artboard's clip alone:\n{}",
+        hidden.join("\n")
+    );
+    assert_eq!(clip_shapes_at(&hidden, SCOPE_AFTER).len(), 1);
+    assert_eq!(rounded(fade_at(&hidden, SCOPE_AFTER).1), 1.0);
+    assert!(saves_balance(&shown) && saves_balance(&hidden));
+}
+
+/// The scope follows the box while it is hidden: its paths keep updating,
+/// so a hidden card made wider cuts its child where a shown card that wide
+/// would, and shown again it paints there.
+#[test]
+fn a_hidden_boxs_clip_follows_it_and_it_shows_again() {
+    let f = scope_scene(true, 100.0);
+    let before = clip_shapes_at(&f.draw_lines(), SCOPE_INSIDE);
+    assert!(CoreRegistry::set_double_handle(
+        &f.record("Card"),
+        WIDTH.into(),
+        120.0
+    ));
+    f.advance(2);
+    let lines = f.draw_lines();
+    let wider = clip_shapes_at(&lines, SCOPE_INSIDE);
+    assert_ne!(wider, before, "{}", lines.join("\n"));
+    assert_eq!(
+        wider,
+        clip_shapes_at(&scope_scene(false, 120.0).draw_lines(), SCOPE_INSIDE)
+    );
+    assert!(saves_balance(&lines));
+    assert!(CoreRegistry::set_uint_handle(
+        &f.record("Card"),
+        VISIBILITY.into(),
+        0
+    ));
+    f.advance(2);
+    let lines = f.draw_lines();
+    assert!(draws_color(&lines, SCOPE_CARD), "{}", lines.join("\n"));
+    assert!(saves_balance(&lines));
+}
+
+/// The host's geometry counts a hidden box's clip as its draw does: the
+/// visible child's visible bounds stop at the card's clip, and a point on
+/// the child past the clip does not hit it, as when the card shows. The
+/// hidden card itself is no geometry.
+#[test]
+fn a_hidden_boxs_clip_cuts_its_visible_childs_geometry() {
+    let read = |hidden: bool| {
+        let f = scope_scene(hidden, 100.0);
+        let mut host = f.host();
+        let visible = host.visible_geometry_with_bounds();
+        let names = f.geometry_names(&visible);
+        let inside = visible
+            .iter()
+            .zip(&names)
+            .find(|(_, name)| name.as_str() == "Inside")
+            .map(|(hit, _)| (hit.bounds.min_x, hit.bounds.max_x));
+        let past = f.geometry_names(
+            &host.hit_test_segments_with_bounds(nuxie_render_api::Vec2D::new(120.0, 10.0)),
+        );
+        let within = f.geometry_names(
+            &host.hit_test_segments_with_bounds(nuxie_render_api::Vec2D::new(50.0, 10.0)),
+        );
+        (names.contains(&"Card".to_owned()), inside, past, within)
+    };
+    let (card_shown, inside_shown, past_shown, within_shown) = read(false);
+    let (card_hidden, inside_hidden, past_hidden, within_hidden) = read(true);
+    assert!(card_shown && !card_hidden);
+    assert_eq!(inside_shown, Some((0.0, 100.0)));
+    assert_eq!(inside_hidden, inside_shown);
+    assert!(
+        !past_hidden.contains(&"Inside".to_owned()),
+        "{past_hidden:?}"
+    );
+    assert_eq!(
+        past_hidden.contains(&"Inside".to_owned()),
+        past_shown.contains(&"Inside".to_owned())
+    );
+    assert!(
+        within_hidden.contains(&"Inside".to_owned()),
+        "{within_hidden:?}"
+    );
+    assert!(within_shown.contains(&"Inside".to_owned()));
+}
+
+/// The picture a fading card draws its run into starts with its proxy's
+/// step (`draw_proxy_with` at 1): hidden, that step saves the clip and
+/// draws none of its paints.
+#[test]
+fn a_hidden_boxs_picture_step_saves_its_clip_without_its_paints() {
+    for hidden in [false, true] {
+        let f = scope_scene(hidden, 100.0);
+        let before = f.factory.borrow().stream().lines().count();
+        let mut renderer = f.factory.borrow().make_renderer();
+        f.named("Card")
+            .with_downcast_mut::<LayoutComponent, _>(|layout| {
+                layout.draw_proxy_with(&mut renderer, 1.0);
+                layout.draw(&mut renderer);
+            })
+            .expect("the card");
+        drop(renderer);
+        let stream = f.factory.borrow().stream();
+        let lines: Vec<String> = stream.lines().skip(before).map(str::to_owned).collect();
+        assert!(
+            lines.iter().any(|line| line.starts_with("clipPath")),
+            "{}",
+            lines.join("\n")
+        );
+        assert_eq!(
+            draws_color(&lines, SCOPE_CARD),
+            !hidden,
+            "{}",
+            lines.join("\n")
+        );
+        assert!(saves_balance(&lines));
+    }
+}
+
+/// A CSS artboard at `visibility: hidden` draws none of its own paints and
+/// still clips its content to its frame.
+#[test]
+fn a_hidden_css_artboard_keeps_its_frame_clip() {
+    const FRAME_PAINT: u32 = 0xff55_5555;
+    let draw = |hidden: bool| {
+        try_scene_painted(
+            (100.0, 100.0),
+            Some(vec![U(VISIBILITY, u64::from(hidden))]),
+            &[Paint::Fill(FRAME_PAINT)],
+            css(
+                "Root",
+                [sized_to(100.0, 100.0), vec![U(VISIBILITY, 0)]].concat(),
+                vec![painted(
+                    "Inside",
+                    SCOPE_INSIDE,
+                    [sized_to(150.0, 150.0), vec![U(VISIBILITY, 0)]].concat(),
+                )],
+            ),
+        )
+        .expect("the scene imports")
+        .draw_lines()
+    };
+    let shown = draw(false);
+    let hidden = draw(true);
+    assert!(draws_color(&shown, FRAME_PAINT), "{}", shown.join("\n"));
+    assert!(!draws_color(&hidden, FRAME_PAINT), "{}", hidden.join("\n"));
+    let clips = clip_shapes_at(&shown, SCOPE_INSIDE);
+    assert!(!clips.is_empty(), "{}", shown.join("\n"));
+    assert_eq!(
+        clip_shapes_at(&hidden, SCOPE_INSIDE),
+        clips,
+        "{}",
+        hidden.join("\n")
+    );
+}
+
 /// One flex container and its items in a plain Taffy tree, and each item's
 /// frame as `[x, y, width, height]`.
 fn taffy_flex_frames(container: taffy::Style, items: Vec<taffy::Style>) -> Vec<[f32; 4]> {

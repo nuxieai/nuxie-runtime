@@ -43,6 +43,14 @@ impl DrawableCells {
             || dirt.contains(ComponentDirt::COLLAPSED)
     }
 
+    /// `Drawable::is_hidden_except_in_place` from the cells: the hidden flag
+    /// or the collapsed dirt, without `visibility: hidden`.
+    #[inline]
+    pub(crate) fn is_hidden_except_in_place(&self, dirt: ComponentDirt) -> bool {
+        self.flags.get() & DrawableFlag::HIDDEN.0 == DrawableFlag::HIDDEN.0
+            || dirt.contains(ComponentDirt::COLLAPSED)
+    }
+
     #[inline]
     pub(crate) fn needs_save_operation(&self) -> bool {
         self.runtime_flags.get() & 1 != 0
@@ -553,6 +561,11 @@ pub trait ProxyDrawing {
     }
     fn draw_proxy(&mut self, renderer: &mut Renderer, needs_save_operation: bool);
     fn is_proxy_hidden(&self) -> bool;
+    /// Our layer: hidden, this proxy still draws, for the scope its owner
+    /// keeps for what it holds (`LayoutComponent::keeps_scope_hidden`).
+    fn keeps_scope(&self) -> bool {
+        false
+    }
     fn owner_handle(&self) -> CoreHandle;
     fn hittable_component(&self) -> Option<CoreHandle> {
         Some(self.owner_handle())
@@ -636,9 +649,17 @@ impl RuntimeDrawableOccurrence {
         has_pending_clips: bool,
     ) -> DrawRangePrelude {
         match self {
+            // Our layer: a box at `visibility: hidden` keeps its two scope
+            // entries, its proxy (the clip's save, its held fade) and its
+            // own (the restore), and draws none of its own paints
+            // (`LayoutComponent::keeps_scope_hidden`).
             Self::Authored(handle) => handle
                 .with(|object| {
-                    if !object.drawable_will_draw() || suppressed_by_empty_clip {
+                    let skipped = !object.drawable_will_draw()
+                        && !object
+                            .as_layout_component()
+                            .is_some_and(LayoutComponent::keeps_scope_hidden);
+                    if skipped || suppressed_by_empty_clip {
                         DrawRangePrelude::Skip
                     } else if object.drawable_is_clip_start() {
                         DrawRangePrelude::ClipStart
@@ -651,8 +672,9 @@ impl RuntimeDrawableOccurrence {
                 .unwrap_or(DrawRangePrelude::Skip),
             // ProxyDrawing is an open host boundary. Preserve its individual
             // virtual getter borrows rather than widening the proxy's loan.
-            Self::RuntimeProxy(_) => {
-                if !self.will_draw() || suppressed_by_empty_clip {
+            Self::RuntimeProxy(proxy) => {
+                let skipped = !self.will_draw() && !proxy.borrow().proxy_drawing.keeps_scope();
+                if skipped || suppressed_by_empty_clip {
                     DrawRangePrelude::Skip
                 } else if self.is_clip_start() {
                     DrawRangePrelude::ClipStart

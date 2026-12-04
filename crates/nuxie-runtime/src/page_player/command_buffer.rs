@@ -880,7 +880,7 @@ pub fn scene_write_error_code(error: SceneWriteError) -> u32 {
 /// An engine refusal's stable code. A new problem takes the next code; a
 /// code is never given to another problem. Retired with the problem they
 /// named: 2 (an id in use) and 3 (a dropped id), which one id mark replaced
-/// (60).
+/// (65).
 pub fn batch_problem_code(problem: &BatchProblem) -> u32 {
     match problem {
         BatchProblem::NotAnInstance => 1,
@@ -946,6 +946,7 @@ pub fn batch_problem_code(problem: &BatchProblem) -> u32 {
         BatchProblem::ExitTargetOutside { .. } => 63,
         BatchProblem::ExitSplitsReference { .. } => 64,
         BatchProblem::IdNotAboveMark { .. } => 65,
+        BatchProblem::NoSuchPhysics { .. } => 66,
     }
 }
 

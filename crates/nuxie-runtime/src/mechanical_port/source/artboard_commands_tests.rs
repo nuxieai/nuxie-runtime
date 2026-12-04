@@ -10340,7 +10340,9 @@ fn an_index_read_when_attached_is_set_only_on_a_new_object() {
 /// (a fling), a pull down past the top let go (an overscroll that springs
 /// back), then a turn of the wheel. The scroll's vertical offset after each
 /// pointer move and release and after each frame, with the part of the
-/// script it was read in.
+/// script it was read in. A drag's speed is measured on the script's own
+/// clock (the host pointer clock), one frame between moves, so it does not
+/// depend on how long the test takes.
 fn scroll_script(live: &Live, scroll: &CoreHandle) -> Vec<(&'static str, f32)> {
     use crate::mechanical_port::source::{
         constraints::scrolling::scroll_constraint::ScrollConstraint,
@@ -10353,6 +10355,7 @@ fn scroll_script(live: &Live, scroll: &CoreHandle) -> Vec<(&'static str, f32)> {
         .instance
         .state_machine_instance_handle(0)
         .expect("the machine");
+    machine.with_instance_mut(|machine| machine.set_pointer_scroll_clock(true));
     machine.advance_and_apply(0.0);
     let offset = || {
         scroll
@@ -10372,7 +10375,7 @@ fn scroll_script(live: &Live, scroll: &CoreHandle) -> Vec<(&'static str, f32)> {
         machine.with_instance_mut(|machine| {
             let start = Vec2D::new(50.0, from);
             machine.pointer_move(start, time, 0);
-            machine.pointer_down(start, 0, PointerButton::Primary);
+            machine.pointer_down_at(start, time, 0, PointerButton::Primary);
         });
         for step in 1..=6 {
             let at = Vec2D::new(50.0, from + (to - from) * step as f32 / 6.0);
@@ -10380,7 +10383,7 @@ fn scroll_script(live: &Live, scroll: &CoreHandle) -> Vec<(&'static str, f32)> {
             frames(&mut seen, &mut time, part, 1);
         }
         machine.with_instance_mut(|machine| {
-            machine.pointer_up(Vec2D::new(50.0, to), 0, PointerButton::Primary)
+            machine.pointer_up_at(Vec2D::new(50.0, to), time, 0, PointerButton::Primary)
         });
         seen.push((part, offset()));
         frames(&mut seen, &mut time, part, 90);
@@ -10560,11 +10563,72 @@ fn a_created_scroll_with_physics_scrolls_as_the_file_s() {
         without.iter().all(|(_, y)| (-60.0..=0.0).contains(y)),
         "with no physics a drag stops at the ends: {without:?}"
     );
-    assert!(
-        part(&without, "overscroll").iter().all(|y| *y == 0.0),
-        "with no physics a pull past the top holds at it"
+    let pulled = part(&without, "overscroll");
+    assert_eq!(
+        pulled.iter().copied().reduce(f32::max),
+        Some(0.0),
+        "with no physics a pull past the top holds at it: {pulled:?}"
     );
     assert_ne!(without, file_s);
+}
+
+/// A `physicsId` past the file's scroll physics is refused by its index,
+/// on a created scroll constraint and an existing one alike, and nothing
+/// changes; the next id above the mark is still given.
+#[test]
+fn a_physics_index_the_file_lacks_is_refused() {
+    let live = Live::load(&fixtures::scroller_with_physics(true)).expect("scroller");
+    live.frame(0.0);
+    let property = key("ScrollConstraint", "physicsId");
+    let set = |object| Command::Set {
+        object,
+        property,
+        value: CommandValue::Unsigned(1),
+    };
+    let mut created = box_commands(
+        100,
+        ObjectRef::Loaded(3),
+        Some(ObjectRef::Loaded(6)),
+        fixtures::YELLOW,
+    );
+    created.extend([
+        Command::Create {
+            id: 105,
+            kind: kind("ScrollConstraint"),
+            parent: Some(ObjectRef::Id(100)),
+            after: Some(ObjectRef::Id(103)),
+        },
+        set(ObjectRef::Id(105)),
+    ]);
+    let physics_of_loaded = || {
+        live.loaded(9)
+            .with_downcast::<crate::mechanical_port::source::constraints::scrolling::scroll_constraint::ScrollConstraint, _>(
+                |scroll| scroll.physics(),
+            )
+            .flatten()
+    };
+    let before = (kept(&live, &[100, 105]), physics_of_loaded());
+    assert!(
+        before.1.is_some(),
+        "the loaded scroll has the file's physics"
+    );
+    for (commands, at) in [
+        (created.clone(), created.len() - 1),
+        (vec![set(ObjectRef::Loaded(9))], 0),
+    ] {
+        let error = live.apply(&commands).expect_err("no physics at 1");
+        assert_eq!(
+            (error.command, error.problem),
+            (at, BatchProblem::NoSuchPhysics { index: 1 })
+        );
+        assert_eq!(
+            (kept(&live, &[100, 105]), physics_of_loaded()),
+            before,
+            "a refused batch changes nothing"
+        );
+    }
+    live.apply(&created[..created.len() - 1])
+        .expect("the same scroll, with no physics named");
 }
 
 /// A scroll constraint that existed before the batch took its physics when

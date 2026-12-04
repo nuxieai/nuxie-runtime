@@ -13,10 +13,10 @@
 //! through the tree the batch leaves.
 use super::artboard_commands::{
     CommandTree, ExistingSet, IdMark, IdRead, NewObject, Origin, Plan, PlannedMove, READ_AT_LOAD,
-    SetClass,
-    Target, artboard_motions, asset_named, asset_taken_at_attach, id_read_again, is_file_property,
-    is_layout_kind, listed, names_an_asset, no_change_callback, refused_kind, registers_on_named,
-    resolved_only_at_attach, set_class, table_id_keys, value_accepted, value_fits, write_field,
+    SetClass, Target, artboard_motions, asset_named, asset_taken_at_attach, id_read_again,
+    is_file_property, is_layout_kind, listed, names_an_asset, no_change_callback, physics_named,
+    refused_kind, registers_on_named, resolved_only_at_attach, set_class, table_id_keys,
+    value_accepted, value_fits, write_field,
 };
 use super::*;
 use crate::mechanical_port::source::generated::{
@@ -397,6 +397,7 @@ impl Artboard {
                                     parent: None,
                                     after: None,
                                     asset: None,
+                                    physics: None,
                                 });
                             } else {
                                 motions
@@ -508,6 +509,7 @@ impl Artboard {
                             parent: Some(parent_target),
                             after: after_target,
                             asset: None,
+                            physics: None,
                         });
                     }
                     Command::Set {
@@ -604,6 +606,11 @@ impl Artboard {
                             }
                             _ => None,
                         };
+                        // A scroll constraint's physics, named by its index
+                        // in the file: None when this is not `physicsId`.
+                        let physics = physics_named(root, *property, value)
+                            .transpose()
+                            .map_err(refuse)?;
                         if listed(READ_AT_LOAD, kind, *property) {
                             return Err(refuse(BatchProblem::ReadOnlyAtLoad {
                                 property: *property,
@@ -679,6 +686,9 @@ impl Artboard {
                                 }
                                 if let Some((_, asset)) = asset {
                                     creates[index].asset = Some(asset);
+                                }
+                                if let Some(physics) = physics {
+                                    creates[index].physics = physics;
                                 }
                             }
                             Target::Existing(handle, _) => {

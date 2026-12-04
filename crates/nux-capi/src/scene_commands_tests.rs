@@ -25,13 +25,30 @@ struct Read {
     moved: Vec<NuxSceneCommandObject>,
     played: Vec<u64>,
     ended: Vec<u64>,
-    /// For an outcome that ends at `moved_count`: whether the fields past
-    /// it are as the caller left them.
+    /// For an outcome that ends at `moved_count`: whether the guard bytes
+    /// past it are as the caller left them.
     played_untouched: bool,
+    /// The outcome's `struct_size` after the call.
+    struct_size: u32,
 }
 
-/// What a caller leaves past `moved_count` in an outcome that ends there.
-const UNTOUCHED: usize = usize::MAX;
+/// What a caller built against the header before `played` and `ended` has
+/// past its outcome: other memory, here guard bytes.
+const GUARD: u8 = 0xa5;
+
+/// Whether the bytes past `moved_count` in `outcome` are all guard bytes.
+fn guard_intact(outcome: *const NuxSceneCommandOutcome) -> bool {
+    let tail = std::mem::size_of::<NuxSceneCommandOutcome>() - NUX_SCENE_COMMAND_OUTCOME_MIN_SIZE;
+    // SAFETY: `outcome` points at a whole outcome, and the tail is inside it.
+    unsafe {
+        std::slice::from_raw_parts(
+            outcome.cast::<u8>().add(NUX_SCENE_COMMAND_OUTCOME_MIN_SIZE),
+            tail,
+        )
+    }
+    .iter()
+    .all(|byte| *byte == GUARD)
+}
 
 /// One call the driver makes in its first round.
 enum Call {
@@ -46,9 +63,11 @@ enum Call {
     ShortOutcome(Vec<u8>),
     /// A buffer applied to a list row named with no path through to it.
     RowsWithNoPath(Vec<u8>),
-    /// A buffer with an outcome that ends at `moved_count`, as a host built
-    /// before `played` and `ended` were added hands one.
-    OldOutcome(Vec<u8>),
+    /// Buffers applied one after another with one outcome that ends at
+    /// `moved_count`, followed by guard bytes, as a host built before
+    /// `played` and `ended` were added hands one, its `struct_size` set
+    /// once and never again.
+    OldOutcome(Vec<Vec<u8>>),
 }
 
 #[derive(Default)]
@@ -106,10 +125,10 @@ unsafe extern "C" fn drive(
     }
     for call in std::mem::take(&mut driver.calls) {
         let mut rows = Vec::new();
-        let (bytes, path, outcome_kind) = match call {
-            Call::Apply { bytes, path } => (bytes, path, 0),
-            Call::NoOutcome(bytes) => (bytes, Vec::new(), 1),
-            Call::ShortOutcome(bytes) => (bytes, Vec::new(), 2),
+        let (buffers, path, outcome_kind) = match call {
+            Call::Apply { bytes, path } => (vec![bytes], path, 0),
+            Call::NoOutcome(bytes) => (vec![bytes], Vec::new(), 1),
+            Call::ShortOutcome(bytes) => (vec![bytes], Vec::new(), 2),
             Call::RowsWithNoPath(bytes) => {
                 rows.push(NuxSceneRowKey {
                     artboard_global_id: 0,
@@ -119,9 +138,9 @@ unsafe extern "C" fn drive(
                         len: 3,
                     },
                 });
-                (bytes, Vec::new(), 0)
+                (vec![bytes], Vec::new(), 0)
             }
-            Call::OldOutcome(bytes) => (bytes, Vec::new(), 3),
+            Call::OldOutcome(buffers) => (buffers, Vec::new(), 3),
         };
         let target = NuxSceneObject {
             struct_size: size_of_u32::<NuxSceneObject>(),
@@ -141,43 +160,53 @@ unsafe extern "C" fn drive(
             }
             _ => {
                 outcome.struct_size = u32::try_from(NUX_SCENE_COMMAND_OUTCOME_MIN_SIZE).unwrap();
-                outcome.played_count = UNTOUCHED;
-                outcome.ended_count = UNTOUCHED;
-                &raw mut outcome
+                let out = &raw mut outcome;
+                // SAFETY: the tail is inside the outcome.
+                unsafe {
+                    std::ptr::write_bytes(
+                        out.cast::<u8>().add(NUX_SCENE_COMMAND_OUTCOME_MIN_SIZE),
+                        GUARD,
+                        std::mem::size_of::<NuxSceneCommandOutcome>()
+                            - NUX_SCENE_COMMAND_OUTCOME_MIN_SIZE,
+                    );
+                }
+                out
             }
         };
-        let status = unsafe {
-            nux_scene_writer_apply_commands(writer, &target, bytes.as_ptr(), bytes.len(), out)
-        };
-        let reason = unsafe { view(outcome.reason.data.cast::<u8>(), outcome.reason.len) };
-        let played_untouched =
-            outcome.played_count == UNTOUCHED && outcome.ended_count == UNTOUCHED;
-        let (played, ended) = if played_untouched {
-            (Vec::new(), Vec::new())
-        } else {
-            unsafe {
-                (
-                    view(outcome.played, outcome.played_count),
-                    view(outcome.ended, outcome.ended_count),
-                )
-            }
-        };
-        driver.read.push(Read {
-            status: Some(status),
-            refusal: outcome.refusal,
-            problem: outcome.problem,
-            command_index: outcome.has_command_index.then_some(outcome.command_index),
-            byte_offset: outcome.has_byte_offset.then_some(outcome.byte_offset),
-            reason: String::from_utf8(reason).unwrap(),
-            revision: outcome.revision,
-            rebuilt: outcome.rebuilt,
-            created: unsafe { view(outcome.created, outcome.created_count) },
-            dropped: unsafe { view(outcome.dropped, outcome.dropped_count) },
-            moved: unsafe { view(outcome.moved, outcome.moved_count) },
-            played,
-            ended,
-            played_untouched,
-        });
+        for bytes in buffers {
+            let status = unsafe {
+                nux_scene_writer_apply_commands(writer, &target, bytes.as_ptr(), bytes.len(), out)
+            };
+            let reason = unsafe { view(outcome.reason.data.cast::<u8>(), outcome.reason.len) };
+            let played_untouched = outcome_kind == 3 && guard_intact(&raw const outcome);
+            let (played, ended) = if outcome_kind == 3 {
+                (Vec::new(), Vec::new())
+            } else {
+                unsafe {
+                    (
+                        view(outcome.played, outcome.played_count),
+                        view(outcome.ended, outcome.ended_count),
+                    )
+                }
+            };
+            driver.read.push(Read {
+                status: Some(status),
+                refusal: outcome.refusal,
+                problem: outcome.problem,
+                command_index: outcome.has_command_index.then_some(outcome.command_index),
+                byte_offset: outcome.has_byte_offset.then_some(outcome.byte_offset),
+                reason: String::from_utf8(reason).unwrap(),
+                revision: outcome.revision,
+                rebuilt: outcome.rebuilt,
+                created: unsafe { view(outcome.created, outcome.created_count) },
+                dropped: unsafe { view(outcome.dropped, outcome.dropped_count) },
+                moved: unsafe { view(outcome.moved, outcome.moved_count) },
+                played,
+                ended,
+                played_untouched,
+                struct_size: outcome.struct_size,
+            });
+        }
     }
     NuxStatus::Ok
 }
@@ -871,9 +900,11 @@ fn a_motion_batch_through_the_c_function_equals_the_batch_as_values() {
 }
 
 /// A host built against the header before stage 3e hands an outcome that
-/// ends at `moved_count`: the call takes it and writes it whole, and writes
-/// nothing past it, so the motions played and ended are left for a newer
-/// host to read.
+/// ends at `moved_count`, with other memory after it, and sets its
+/// `struct_size` once: each call takes it and writes it whole, leaves its
+/// `struct_size` as the host set it and writes nothing past it, so a second
+/// call with the same outcome writes nothing past it either. The motions
+/// played and ended are left for a newer host to read.
 #[test]
 fn an_outcome_that_ends_at_moved_count_is_written_and_nothing_past_it() {
     use nuxie_runtime::occurrence_fixture::page;
@@ -883,7 +914,10 @@ fn an_outcome_that_ends_at_moved_count_is_written_and_nothing_past_it() {
     commands.push(play(1, 1000, &[below]));
     let mut driver = Driver {
         calls: vec![
-            Call::OldOutcome(encode_commands(&commands).expect("encodes")),
+            Call::OldOutcome(vec![
+                encode_commands(&commands).expect("encodes"),
+                encode_commands(&[play(3, 1000, &[below])]).expect("encodes"),
+            ]),
             Call::Apply {
                 bytes: encode_commands(&[play(2, 1000, &[below])]).expect("encodes"),
                 path: Vec::new(),
@@ -901,15 +935,83 @@ fn an_outcome_that_ends_at_moved_count_is_written_and_nothing_past_it() {
         assert_eq!(nux_player_driver_set(twin.player, &table), NuxStatus::Ok);
     }
     twin.step(1.0 / 60.0);
-    let [old, new] = driver.read.as_slice() else {
-        panic!("two calls: {:?}", driver.read);
+    let [old, again, new] = driver.read.as_slice() else {
+        panic!("three calls: {:?}", driver.read);
     };
     assert_eq!(old.status, Some(NuxStatus::Ok), "{old:?}");
     assert_eq!(old.created, (1000..1005).collect::<Vec<_>>());
-    assert!(old.played_untouched, "nothing is written past moved_count");
+    assert_eq!(again.status, Some(NuxStatus::Ok), "{again:?}");
+    assert_eq!(again.refusal, NUX_SCENE_COMMAND_REFUSAL_NONE, "{again:?}");
+    for read in [old, again] {
+        assert_eq!(
+            read.struct_size as usize, NUX_SCENE_COMMAND_OUTCOME_MIN_SIZE,
+            "the host's struct_size is left as it set it"
+        );
+        assert!(read.played_untouched, "nothing is written past moved_count");
+    }
     assert_eq!(new.played, [2]);
+    assert_eq!(new.struct_size, size_of_u32::<NuxSceneCommandOutcome>());
     assert_eq!(
         NUX_SCENE_COMMAND_OUTCOME_MIN_SIZE,
         std::mem::offset_of!(NuxSceneCommandOutcome, played)
     );
+}
+
+/// Every caller-sized output goes through one helper, so the rule holds for
+/// each struct, here `NuxPlayerStepInfo`, which grew past its V3 prefix
+/// before stage 3e: a caller that states the prefix keeps that
+/// `struct_size`, and the guard bytes past it are untouched however often
+/// the struct is reused; a caller that states more than this runtime knows
+/// is told what was written.
+#[test]
+fn a_caller_struct_keeps_the_size_its_caller_stated() {
+    use crate::{NUX_PLAYER_STEP_INFO_V3_MIN_SIZE, NuxPlayerStepInfo};
+    let prefix = NUX_PLAYER_STEP_INFO_V3_MIN_SIZE;
+    let whole = std::mem::size_of::<NuxPlayerStepInfo>();
+    assert!(prefix < whole, "the struct grew past its V3 prefix");
+    let value = NuxPlayerStepInfo {
+        keep_going: true,
+        pointer_result_count: 7,
+        ..NuxPlayerStepInfo::default()
+    };
+    // A prefix-sized caller, then guard bytes, in memory as long as the
+    // whole struct.
+    let mut caller = std::mem::MaybeUninit::<NuxPlayerStepInfo>::uninit();
+    let out = caller.as_mut_ptr();
+    unsafe {
+        std::ptr::write_bytes(out.cast::<u8>(), GUARD, whole);
+        out.cast::<u32>().write(u32::try_from(prefix).unwrap());
+    }
+    for _ in 0..2 {
+        assert_eq!(unsafe { write_caller_struct(out, &value, prefix) }, Ok(()));
+        let bytes = unsafe { std::slice::from_raw_parts(out.cast::<u8>(), whole) };
+        assert_eq!(
+            u32::from_ne_bytes(bytes[..4].try_into().unwrap()) as usize,
+            prefix
+        );
+        assert!(bytes[prefix..].iter().all(|byte| *byte == GUARD));
+    }
+    // A caller from a later header, larger than this runtime's struct.
+    #[repr(C)]
+    struct Later {
+        info: std::mem::MaybeUninit<NuxPlayerStepInfo>,
+        appended: [u8; 16],
+    }
+    let mut later = Later {
+        info: std::mem::MaybeUninit::uninit(),
+        appended: [GUARD; 16],
+    };
+    let out = later.info.as_mut_ptr();
+    unsafe {
+        std::ptr::write_bytes(out.cast::<u8>(), GUARD, whole);
+        out.cast::<u32>()
+            .write(u32::try_from(std::mem::size_of::<Later>()).unwrap());
+    }
+    assert_eq!(unsafe { write_caller_struct(out, &value, prefix) }, Ok(()));
+    let stated = unsafe { (*out).struct_size };
+    assert_eq!(
+        stated as usize, whole,
+        "a later caller is told what was written"
+    );
+    assert!(later.appended.iter().all(|byte| *byte == GUARD));
 }

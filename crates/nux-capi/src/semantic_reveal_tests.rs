@@ -777,7 +777,8 @@ fn refusals() {
 
 /// The region view's layout, and an older caller: a view of the size
 /// before the position fields reads the rest, leaves its bytes past them
-/// alone, and learns the runtime's size.
+/// alone, and keeps the size it stated, so reading again with the same view
+/// still writes nothing past it.
 #[test]
 fn region_view_layout_and_older_callers() {
     use std::mem::{offset_of, size_of};
@@ -803,13 +804,15 @@ fn region_view_layout_and_older_callers() {
         range_y: 7.0,
         ..Default::default()
     };
-    assert_eq!(
-        unsafe { nux_semantic_snapshot_scroll_region(capture.0, 0, &mut old) },
-        NuxStatus::Ok
-    );
-    assert_eq!(old.struct_size, 48, "the runtime's size");
-    assert_eq!(region_box(&old), [0.0, 0.0, 200.0, 100.0]);
-    assert_eq!(position(&old), [7.0; 4], "past the caller's size");
+    for _ in 0..2 {
+        assert_eq!(
+            unsafe { nux_semantic_snapshot_scroll_region(capture.0, 0, &mut old) },
+            NuxStatus::Ok
+        );
+        assert_eq!(old.struct_size, 32, "the size the caller stated");
+        assert_eq!(region_box(&old), [0.0, 0.0, 200.0, 100.0]);
+        assert_eq!(position(&old), [7.0; 4], "past the caller's size");
+    }
 }
 
 /// Upstream's reveal arithmetic, kept: a reveal works out each move from

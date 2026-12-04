@@ -367,7 +367,7 @@ const MACHINE_ELEMENTS_PER_SOURCE: usize = 2;
 /// Whether the machine oracle edits the source `name`: every source but a
 /// CSS test's later scenes. A CSS test can import many scenes, one for each
 /// case it checks (`name #index`); its first keeps every test in this
-/// oracle and the oracle within the unit test target's time. The 1b and 1c
+/// oracle and the oracle within the oracle target's time. The 1b and 1c
 /// oracles still take every scene.
 fn first_scene_of_its_test(name: &str) -> bool {
     name.rsplit_once(" #").is_none_or(|(_, index)| index == "0")
@@ -408,6 +408,7 @@ impl MachineOracle {
 /// listeners, since a translated source holds no machine: what follows is
 /// the hits the tree provides, a scroll's drag among them.
 #[test]
+#[ignore = "oracle: a machine bound before a batch against one bound after it, over the qualifying sources"]
 fn a_machine_bound_before_a_batch_equals_one_bound_after_it() {
     let mut oracle = MachineOracle::default();
     let MachineOracle {
@@ -494,6 +495,7 @@ fn a_machine_bound_before_a_batch_equals_one_bound_after_it() {
 /// holds a state machine (of a CSS test, its first scene), bound to that
 /// machine. The batches name loaded boxes by their table slots.
 #[test]
+#[ignore = "oracle: a machine bound before a batch against one bound after it, over the CSS scenes with a machine"]
 fn a_scene_machine_bound_before_a_batch_equals_one_bound_after_it() {
     let mut oracle = MachineOracle::default();
     let MachineOracle {

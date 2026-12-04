@@ -58,6 +58,9 @@ pub struct Block {
     pub radius: Option<f32>,
     /// `display: none` in its record.
     pub display_none: bool,
+    /// Its record's `visibility`: hidden for true, visible for false, and
+    /// nothing written, so it inherits, for None.
+    pub visibility_hidden: Option<bool>,
     pub shadow: Option<BoxShadow>,
     pub items: Vec<Item>,
     /// Its `fadeOutside`, which a Screen's `MARKS` animation keys on its
@@ -585,6 +588,9 @@ impl Board<'_> {
                 record.extend(overflow(block.overflow));
                 if block.display_none {
                     record.push(("display", U(3)));
+                }
+                if let Some(hidden) = block.visibility_hidden {
+                    record.push(("visibility", U(u64::from(hidden))));
                 }
                 let record = self.add("LayoutCssStyle", &record);
                 if let Some(mark) = block.mark {

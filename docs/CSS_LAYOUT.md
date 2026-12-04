@@ -458,7 +458,7 @@ It inherits, as CSS's does. An element's value is its own record's, and an eleme
 
 A key on `visibility` always holds: `KeyFrameUint` interpolates only the keys upstream lists, so an animation keying 0, 1, 0 shows, hides and shows the element at those frames, never in between.
 
-A box at `visibility: hidden` does not save its clip, as a hidden box's clip proxy is hidden with it, so a visible descendant under a hidden clipping box is not cut by that box ([UNIV-7882](https://universe.basis.dev/issue/UNIV-7882)), and the island's and semantic provider's ancestor walk still counts a hidden ancestor box as hiding a visible child ([UNIV-7298](https://universe.basis.dev/issue/UNIV-7298)). Translated (Rive-made) layout boxes have no such field; keeping their place while hidden is parked as [UNIV-7881](https://universe.basis.dev/issue/UNIV-7881).
+A box at `visibility: hidden` does not run its scope, as a hidden box's proxy is hidden with it, so a visible descendant under it is neither cut by its clip nor faded by the opacity it holds ([UNIV-7882](https://universe.basis.dev/issue/UNIV-7882)), and the island's and semantic provider's ancestor walk still counts a hidden ancestor box as hiding a visible child ([UNIV-7298](https://universe.basis.dev/issue/UNIV-7298)). Translated (Rive-made) layout boxes have no such field; keeping their place while hidden is parked as [UNIV-7881](https://universe.basis.dev/issue/UNIV-7881).
 
 ## 5. Leaf measurement
 

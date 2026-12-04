@@ -39,23 +39,107 @@ enum Removal {
     Leaving(usize),
 }
 
+/// What a batch is checked against (UNIV-7695): the artboard's object
+/// table, how many of its slots were loaded, its command ids and those a
+/// producer gave, and the roots of the boxes leaving, borrowed from the
+/// artboard or from a copy of it.
+struct CheckTables<'a> {
+    objects: &'a [Option<CoreHandle>],
+    loaded_len: usize,
+    ids: &'a HashMap<CommandId, (CoreHandle, usize)>,
+    given: &'a HashSet<CommandId>,
+    leaving_roots: &'a [CoreHandle],
+}
+
 impl Artboard {
+    /// Check a batch against the artboard's object table and command ids.
+    /// A batch of `Set`s only reads them, so it borrows them for the check
+    /// (UNIV-7695); any other batch checks against a copy, since a create,
+    /// a drop or a move may run code that reaches the artboard mutably.
     pub(super) fn check_commands(
         root: &CoreHandle,
         commands: &[Command],
         origin: Origin,
     ) -> Result<Plan, BatchError> {
-        let (objects, loaded_len, ids, given) = root
+        type Tables<'a> = (
+            usize,
+            Option<&'a HashMap<CommandId, (CoreHandle, usize)>>,
+            Option<&'a HashSet<CommandId>>,
+            Vec<CoreHandle>,
+        );
+        // The leaving roots are read here, with the tables, so the check
+        // reads the artboard once, whether it borrows or copies.
+        fn tables(artboard: &Artboard) -> Tables<'_> {
+            let tree = artboard.command_tree.as_deref();
+            (
+                tree.map_or(artboard.objects.len(), |tree| tree.loaded_len),
+                tree.map(|tree| &tree.ids),
+                tree.map(|tree| &tree.given),
+                tree.map(CommandTree::leaving_roots).unwrap_or_default(),
+            )
+        }
+        if commands
+            .iter()
+            .all(|command| matches!(command, Command::Set { .. }))
+        {
+            return root
+                .with_downcast::<Artboard, _>(|artboard| {
+                    let (loaded_len, ids, given, leaving_roots) = tables(artboard);
+                    let (no_ids, no_given) = (HashMap::new(), HashSet::new());
+                    Self::check_against(
+                        root,
+                        commands,
+                        origin,
+                        CheckTables {
+                            objects: &artboard.objects,
+                            loaded_len,
+                            ids: ids.unwrap_or(&no_ids),
+                            given: given.unwrap_or(&no_given),
+                            leaving_roots: &leaving_roots,
+                        },
+                    )
+                })
+                .expect("a live artboard");
+        }
+        let (objects, loaded_len, ids, given, leaving_roots) = root
             .with_downcast::<Artboard, _>(|artboard| {
-                let tree = artboard.command_tree.as_deref();
+                let (loaded_len, ids, given, leaving_roots) = tables(artboard);
                 (
                     artboard.objects.clone(),
-                    tree.map_or(artboard.objects.len(), |tree| tree.loaded_len),
-                    tree.map(|tree| tree.ids.clone()).unwrap_or_default(),
-                    tree.map(|tree| tree.given.clone()).unwrap_or_default(),
+                    loaded_len,
+                    ids.cloned().unwrap_or_default(),
+                    given.cloned().unwrap_or_default(),
+                    leaving_roots,
                 )
             })
             .expect("a live artboard");
+        Self::check_against(
+            root,
+            commands,
+            origin,
+            CheckTables {
+                objects: &objects,
+                loaded_len,
+                ids: &ids,
+                given: &given,
+                leaving_roots: &leaving_roots,
+            },
+        )
+    }
+
+    fn check_against(
+        root: &CoreHandle,
+        commands: &[Command],
+        origin: Origin,
+        tables: CheckTables<'_>,
+    ) -> Result<Plan, BatchError> {
+        let CheckTables {
+            objects,
+            loaded_len,
+            ids,
+            given,
+            leaving_roots,
+        } = tables;
         let live = |reference: ObjectRef| -> Option<(CoreHandle, usize)> {
             match reference {
                 ObjectRef::Loaded(index) => {
@@ -96,16 +180,7 @@ impl Artboard {
         // box stays in it where it is, as it stays in the
         // live tree until it is dropped; nothing the batch does can place
         // anything under it or move it, as nothing names it.
-        let leaving_roots = root
-            .with_downcast::<Artboard, _>(|artboard| {
-                artboard
-                    .command_tree
-                    .as_deref()
-                    .map(CommandTree::leaving_roots)
-                    .unwrap_or_default()
-            })
-            .unwrap_or_default();
-        let left = tree.objects_within(&objects, &leaving_roots);
+        let left = tree.objects_within(objects, leaving_roots);
         // What a name resolves to as the tree stands before the batch: live
         // and not leaving. `named` adds what the batch's own drops take; an
         // exit's targets are read here, since its drop starts them leaving.

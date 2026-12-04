@@ -6263,13 +6263,14 @@ fn sliced_into(rows: &[Vec<Sliced>; 3], inner: &str, outer: &str) -> [Vec<Sliced
 /// The commands for a box like a slicer scene's `Solid` box: the box `id`,
 /// its style `id + 1` and CSS record `id + 2`, its shape `id + 3` with the
 /// rectangle `id + 4`, the fill `id + 5` and its color `id + 6`.
-fn solid_box_commands(id: u32, parent: ObjectRef, after: Option<ObjectRef>) -> Vec<Command> {
+fn solid_box_commands(id: CommandId, parent: ObjectRef, after: Option<ObjectRef>) -> Vec<Command> {
     let new = ObjectRef::Id;
-    let set = |object: u32, kind_name: &str, property: &str, value: CommandValue| Command::Set {
-        object: new(object),
-        property: key(kind_name, property),
-        value,
-    };
+    let set =
+        |object: CommandId, kind_name: &str, property: &str, value: CommandValue| Command::Set {
+            object: new(object),
+            property: key(kind_name, property),
+            value,
+        };
     let mut commands = box_commands(id, parent, after, fixtures::RED);
     // The box, its style and its CSS record with their sets; no fill.
     commands.truncate(8);

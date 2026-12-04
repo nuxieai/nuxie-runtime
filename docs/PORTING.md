@@ -3346,6 +3346,19 @@ nothing reports its end. It advances inside the one advance, after the played
 motions, and applies at full mix. Other motions playing on the box are the
 producer's: they go on until it ends them or the box is dropped.
 
+An exit holds its last pose until its box is dropped. Ordinary motions are
+the roster's and exits are the exit owner's, and one place decides the order
+between them, `Artboard::advance_motions_handle`: exits apply after the played
+motions, in the order their boxes started leaving, for the box's whole
+leaving life. An exit that ended is no longer advanced, but it applies its
+end pose on every advance, so an ordinary motion keying the same property
+never shows through. That covers both boxes retained after their exit ended:
+a box in a leaving box whose own exit ended first, which goes with the box
+it is in, and an outermost box whose drop a bound state machine refuses.
+Neither a `Set` nor any other command changes what the exit holds: a later
+batch naming the box or anything in it is refused (`Leaving`, below), read
+from the same owner.
+
 The end. When the exit reaches its end the engine drops the box at the
 instance's next batch point. With no driver that is right after the advance
 (`Artboard::advance_internal_handle`, `drop_ended_exits`): every exit that
@@ -3368,7 +3381,10 @@ or ends (`note_owed_time`), and `Artboard::has_playing_motions` reads it
 (`RuntimeArtboardDirtyHandle::owes_time`) for the page's continuation, its
 settle and a static page's clock, as above. It answers for the instance the
 batch reached, the page's own artboard; what an instance it mounts owes is
-not counted.
+not counted. An exit owes time while it plays, and once it ended while its
+drop waits (the next advance drops it, or retries a refused drop). One that
+ended in a leaving box owes none of its own: it only holds its pose, and the
+exit above it owes the time until both go (`Exit::owes_time`).
 
 Left for later, UNIV-7888 (time owed by a mounted instance): a batch applied
 to a nested artboard's or a list row's instance through the Rust API gets

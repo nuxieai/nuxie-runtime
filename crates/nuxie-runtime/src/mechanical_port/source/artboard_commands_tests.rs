@@ -10833,7 +10833,8 @@ fn within_composer_judgment(
             stream,
             ..frame.clone()
         };
-        if let Some(difference) = masked(a_frame, a_skeleton).difference(&masked(b_frame, b_skeleton))
+        if let Some(difference) =
+            masked(a_frame, a_skeleton).difference(&masked(b_frame, b_skeleton))
         {
             return Err(format!("beyond point lists: {difference}"));
         }
@@ -11022,9 +11023,11 @@ fn clipped_scene() -> Vec<Command> {
 /// A fill rule set later on the fill of the shape a clip takes its path
 /// from, and on a fill nothing clips by, draws as the same object created
 /// with it (UNIV-7695): even-odd, which the fill gives its path at each
-/// draw. A clip's fill rule and a fill set to clockwise stay as they first
-/// drew, as at the pin; their fixes are held for a decision
-/// (`KNOWN_STALE`).
+/// draw, and clockwise. A fill set to clockwise where its shape's composer
+/// built no clockwise path stays as it first drew, by a `Set` and its
+/// rebuild as on main and at the pin, its fix held for a decision: each
+/// such case is listed (`known_stale`), printed, and must still differ. A
+/// clip's fill rule is known stale the same way (`KNOWN_STALE`).
 #[test]
 fn a_fill_rule_set_later_draws_as_one_created_with_it() {
     let scene = clipped_scene();
@@ -11035,23 +11038,33 @@ fn a_fill_rule_set_later_draws_as_one_created_with_it() {
             .expect("a fill rule");
         (definition.type_key.int, property)
     };
+    let known_stale = ["Fill 116 = 2"];
     let mut different = Vec::new();
+    let mut stale = Vec::new();
     for (id, owner) in [(112, "Fill"), (116, "Fill")] {
-        for value in [1] {
+        for value in [1, 2] {
             let (kind, property) = fill_rule(owner);
             let values = vec![CommandValue::Unsigned(value)];
+            let label = format!("{owner} {id} = {value}");
             match set_equivalence_with(&scene, id, kind, property, values) {
                 Equivalence::Equal => {}
+                Equivalence::Different(_) if known_stale.contains(&label.as_str()) => {
+                    stale.push(label)
+                }
                 Equivalence::Different(difference)
-                | Equivalence::WithinComposerJudgment(difference) => different.push(difference),
-                Equivalence::Refused => different.push(format!("{owner} {id} = {value}: refused")),
+                | Equivalence::WithinComposerJudgment(difference) => {
+                    different.push(format!("{label}: {difference}"))
+                }
+                Equivalence::Refused => different.push(format!("{label}: refused")),
                 Equivalence::NotTakenAtCreate => {
-                    different.push(format!("{owner} {id} = {value}: not taken at create"))
+                    different.push(format!("{label}: not taken at create"))
                 }
             }
         }
     }
+    println!("known stale, fix held: {stale:#?}");
     assert!(different.is_empty(), "{different:#?}");
+    assert_eq!(stale, known_stale, "a known stale case drew as created");
 }
 
 /// A rotation set later on a drawn shape whose path a clip takes leaves its
@@ -11295,7 +11308,7 @@ fn a_value_set_later_equals_the_value_created_with() {
                 outcome,
                 Equivalence::Equal | Equivalence::WithinComposerJudgment(_)
             ) && let Some((declaring, _)) =
-                    nuxie_schema::property_by_key_in_hierarchy(kind, property.key.int)
+                nuxie_schema::property_by_key_in_hierarchy(kind, property.key.int)
             {
                 shown_equal.insert((declaring, property.name));
             }

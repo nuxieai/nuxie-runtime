@@ -1089,8 +1089,9 @@ impl Artboard {
         if !plan.drops.is_empty() {
             removed = Self::apply_drops(root, &plan);
         }
+        let mut deformed = Vec::new();
         if !plan.moves.is_empty() {
-            Self::apply_moves(root, &plan);
+            deformed = Self::apply_moves(root, &plan);
         }
         for set in &plan.sets {
             Self::set_existing(set);
@@ -1103,7 +1104,7 @@ impl Artboard {
             debug_assert_eq!(status, StatusCode::Ok, "a checked instance rebuilds");
         }
         if !plan.moves.is_empty() {
-            Self::moved_after_rebuild(root, &plan);
+            Self::moved_after_rebuild(root, &plan, &deformed);
         }
         if tree_changed {
             Self::reconcile_focus_and_semantics(root, &plan);
@@ -2235,25 +2236,24 @@ impl Artboard {
     /// In order: a scroll constraint on `element` restyles the viewport it
     /// leaves; `element` leaves the old parent's children; `parentId` and
     /// the cached parent name the new one, which takes `element` among its
-    /// children where `after` asks; the transform parent is read again; the
-    /// old parent's layout children are synced, then the new parent's (the
-    /// old first, so a node leaves one tree before it joins another);
+    /// children where `after` asks; everything in `element` reads what it
+    /// keeps about its ancestors again (`derive_from_ancestors_within`);
+    /// the old parent's layout children are synced, then the new parent's
+    /// (the old first, so a node leaves one tree before it joins another);
     /// `element` restyles, which takes its layout context and inherited
-    /// animation from the new parent on the next update; a scroll
-    /// constraint on `element` restyles its new viewport; and a text input
-    /// under `element` finds the scroll constraint above it again. A scroll
-    /// constraint on `element` also forgets its scroll mode, which it
-    /// decided from the viewport it leaves.
+    /// animation from the new parent on the next update; and a scroll
+    /// constraint on `element` restyles its new viewport. Answers the
+    /// shapes whose sliced node changed.
     ///
-    /// Dependency edges, collapse, scroll registration, the scroll mode,
-    /// draw order and the other derived lists are the rebuild's.
+    /// Dependency edges, collapse, scroll registration, draw order and the
+    /// other derived lists are the rebuild's.
     pub(super) fn parent_changed(
         root: &CoreHandle,
         element: &CoreHandle,
         parent: &CoreHandle,
         parent_slot: usize,
         after: Option<&CoreHandle>,
-    ) {
+    ) -> Vec<CoreHandle> {
         let below = children_of(element);
         let restyle_viewports = || {
             for child in &below {
@@ -2264,12 +2264,6 @@ impl Artboard {
             }
         };
         restyle_viewports();
-        for child in &below {
-            child.with_downcast_mut::<
-                crate::mechanical_port::source::constraints::scrolling::scroll_constraint::ScrollConstraint,
-                _,
-            >(|scroll| scroll.forget_scroll_mode());
-        }
         let old = component_parent(element);
         if let Some(old) = &old {
             old.with_mut(|object| {
@@ -2300,11 +2294,7 @@ impl Artboard {
         });
         Component::add_child_to_parent(parent, element.clone());
         Self::place_element(parent, element, after);
-        element.with_mut(|object| {
-            if let Some(transform) = object.as_transform_component_mut() {
-                transform.derive_from_ancestors();
-            }
-        });
+        let deformed = Self::derive_from_ancestors_within(element);
         if let Some(old) = &old {
             Self::resync_layout_parent(old);
         }
@@ -2312,11 +2302,47 @@ impl Artboard {
         LayoutComponent::mark_layout_style_dirty_occurrence(element);
         LayoutComponent::mark_layout_node_dirty_occurrence(element, false);
         restyle_viewports();
-        for child in &below {
-            child.with_downcast_mut::<crate::mechanical_port::source::text::text_input::TextInput, _>(
-                |input| input.derive_from_ancestors(),
-            );
+        deformed
+    }
+
+    /// Our layer (UNIV-7604): every fact an object in `element` keeps about
+    /// its ancestors, read again from the tree as it stands, by the method
+    /// its kind's attach hook reads it with (`derive_from_ancestors`): a
+    /// transform component's transform parent, a shape's sliced node, a
+    /// text input's scroll constraint and a scroll constraint's scroll mode.
+    /// In tree order, `element` first. A move runs it once the box has its
+    /// new parent, since every object in the box may read past that parent.
+    /// What else an object keeps from attach it keeps about its own parent,
+    /// which a move changes only for the box itself, or it registers once on
+    /// an object a move does not change. Answers the shapes whose sliced
+    /// node changed.
+    fn derive_from_ancestors_within(element: &CoreHandle) -> Vec<CoreHandle> {
+        use crate::mechanical_port::source::{
+            constraints::scrolling::scroll_constraint::ScrollConstraint,
+            text::text_input::TextInput,
+        };
+        let mut deformed = Vec::new();
+        let mut stack = vec![element.clone()];
+        while let Some(node) = stack.pop() {
+            node.with_mut(|object| {
+                if let Some(transform) = object.as_transform_component_mut() {
+                    transform.derive_from_ancestors();
+                }
+            });
+            let changed = node
+                .with(|object| object.as_shape().map(|shape| shape.derive_from_ancestors()))
+                .flatten()
+                .unwrap_or(false);
+            if changed {
+                deformed.push(node.clone());
+            }
+            node.with_downcast_mut::<TextInput, _>(TextInput::derive_from_ancestors);
+            node.with_downcast_mut::<ScrollConstraint, _>(ScrollConstraint::derive_from_ancestors);
+            let mut children = children_of(&node);
+            children.reverse();
+            stack.extend(children);
         }
+        deformed
     }
 
     /// The layout box whose layout children a change among `parent`'s
@@ -2367,13 +2393,15 @@ impl Artboard {
     /// Apply each move in batch order: the parent-changed step, then the
     /// box's objects leave their places in the order list and are seated
     /// again as one block, as a created element is. Every check ran before
-    /// the batch changed anything, so nothing here can fail.
-    fn apply_moves(root: &CoreHandle, plan: &Plan) {
+    /// the batch changed anything, so nothing here can fail. Answers the
+    /// shapes whose sliced node changed.
+    fn apply_moves(root: &CoreHandle, plan: &Plan) -> Vec<CoreHandle> {
         root.with_downcast_mut::<Artboard, _>(|artboard| {
             if artboard.object_order.is_none() {
                 artboard.seed_object_order();
             }
         });
+        let mut deformed = Vec::new();
         for planned in &plan.moves {
             let parent = Self::handle_of(&planned.parent, plan);
             let slot = match &planned.parent {
@@ -2384,7 +2412,13 @@ impl Artboard {
                 .after
                 .as_ref()
                 .map(|after| Self::handle_of(after, plan));
-            Self::parent_changed(root, &planned.element, &parent, slot, after.as_ref());
+            deformed.extend(Self::parent_changed(
+                root,
+                &planned.element,
+                &parent,
+                slot,
+                after.as_ref(),
+            ));
             // Walking up to a parent reads the artboard, so find the block
             // before borrowing it to write.
             let order = root
@@ -2403,6 +2437,7 @@ impl Artboard {
             });
             Self::seat_block(root, &parent, &planned.element, after.as_ref(), &block);
         }
+        deformed
     }
 
     /// After the rebuild, for each moved box: its transform, world
@@ -2410,8 +2445,13 @@ impl Artboard {
     /// they reach everything under it; each box in it marks its layout node;
     /// and a box that left its parent takes its next layout at once (a
     /// transition would run from a frame measured in the old parent). Its
-    /// focus and semantic nodes are `reconcile_focus_and_semantics`'s.
-    fn moved_after_rebuild(root: &CoreHandle, plan: &Plan) {
+    /// focus and semantic nodes are `reconcile_focus_and_semantics`'s. Last,
+    /// each shape in `deformed` (its sliced node changed) is marked as its
+    /// sliced node marks it, so its paths, its gradients and what measures
+    /// it read the new one: a world transform change alone builds the paths
+    /// again only under a sliced node, so a shape moved out of one would
+    /// keep its deformed paths.
+    fn moved_after_rebuild(root: &CoreHandle, plan: &Plan, deformed: &[CoreHandle]) {
         for planned in &plan.moves {
             let element = &planned.element;
             crate::mechanical_port::source::component::ComponentOccurrenceHandle::Authored(
@@ -2437,6 +2477,12 @@ impl Artboard {
                     }
                 });
             }
+        }
+        for shape in deformed {
+            crate::mechanical_port::source::component::ComponentOccurrenceHandle::Authored(
+                shape.clone(),
+            )
+            .add_dirt(ComponentDirt::N_SLICER, true);
         }
     }
 

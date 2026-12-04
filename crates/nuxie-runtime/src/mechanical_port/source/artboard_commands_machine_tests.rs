@@ -6,8 +6,9 @@
 //! The oracle: a machine bound before a batch equals a machine bound right
 //! after it, on the same tree. The two are compared by their hits as tree
 //! places in order; by what a grid of points hits, listens to, is covered by
-//! and scrolls; and by what a script of pointers does: the events it reports,
-//! the presses a scroll took, the scroll offsets and the focus.
+//! and scrolls; by what each listener group learned of the tree (its mark of
+//! CSS content); and by what a script of pointers does: the events it
+//! reports, the presses a scroll took, the scroll offsets and the focus.
 use super::*;
 use crate::live_move_fixture::{V, obj};
 use crate::mechanical_port::source::{
@@ -227,9 +228,22 @@ fn script(live: &Live, machine: &RuntimeStateMachineInstanceHandle) -> Vec<Strin
     lines
 }
 
+/// Each listener group's mark of CSS content, in order: what a group
+/// learned of the tree it is on.
+fn groups(machine: &RuntimeStateMachineInstanceHandle) -> Vec<String> {
+    machine.with_instance(|machine| {
+        machine
+            .listener_groups_in_css()
+            .into_iter()
+            .map(|in_css| format!("in css {in_css}"))
+            .collect()
+    })
+}
+
 #[derive(Debug, PartialEq)]
 pub(super) struct View {
     hits: Vec<String>,
+    groups: Vec<String>,
     grid: Vec<String>,
     script: Vec<String>,
 }
@@ -238,6 +252,7 @@ impl View {
     pub(super) fn of(live: &Live, machine: &RuntimeStateMachineInstanceHandle) -> Self {
         Self {
             hits: hits(live, machine),
+            groups: groups(machine),
             grid: grid(live, machine),
             script: script(live, machine),
         }
@@ -260,6 +275,7 @@ impl View {
             })
         };
         first("hits", &self.hits, &expected.hits)
+            .or_else(|| first("groups", &self.groups, &expected.groups))
             .or_else(|| first("grid", &self.grid, &expected.grid))
             .or_else(|| first("script", &self.script, &expected.script))
     }
@@ -1016,4 +1032,175 @@ fn a_scroll_dragged_from_a_new_viewport_after_a_move() {
         ["drawable proxy of /1", "drawable proxy of "]
     );
     assert_eq!(View::of(&early, &bound), View::of(&late, &fresh));
+}
+
+// ---- What a kept group learned of the tree ----
+
+/// The scene of `translated_boxes_in_a_css_box` with its box `name` moved
+/// first into the translated root, out of CSS: the instance with a machine
+/// bound before the move, then one with a machine bound after it.
+fn moved_out_of_css(
+    name: &str,
+) -> (
+    Live,
+    RuntimeStateMachineInstanceHandle,
+    Live,
+    RuntimeStateMachineInstanceHandle,
+) {
+    use crate::mechanical_port::source::layout_component::layout_css_mode_tests as css;
+    let bytes = css::translated_boxes_in_a_css_box();
+    let early = Live::load(&bytes).expect("the scene loads");
+    let named = |object: &Option<CoreHandle>| {
+        object.as_ref().is_some_and(|object| {
+            object
+                .with(|object| {
+                    object
+                        .as_component()
+                        .is_some_and(|component| component.base.name() == name)
+                })
+                .unwrap_or(false)
+        })
+    };
+    let slot = early.table().iter().position(named).expect("the box") as u32;
+    let batch = [move_to(ObjectRef::Loaded(slot), ObjectRef::Loaded(0), None)];
+    early.frame(0.0);
+    let bound = bind(&early);
+    run_frames(&early, &bound);
+    let before = groups(&bound);
+    assert!(
+        !before.is_empty() && before.iter().all(|group| group == "in css true"),
+        "every group is on CSS content before the move: {before:?}"
+    );
+    early.apply(&batch).expect("the move applies");
+    let late = Live::load(&bytes).expect("the scene loads");
+    late.frame(0.0);
+    late.apply(&batch).expect("the move applies");
+    let fresh = bind(&late);
+    run_frames(&early, &bound);
+    run_frames(&late, &fresh);
+    (early, bound, late, fresh)
+}
+
+/// The bound machine equals the one bound after the move, and the moved
+/// box's group is off CSS content in it.
+fn assert_follows(
+    early: &Live,
+    bound: &RuntimeStateMachineInstanceHandle,
+    late: &Live,
+    fresh: &RuntimeStateMachineInstanceHandle,
+) {
+    assert!(
+        groups(fresh).iter().any(|group| group == "in css false"),
+        "the moved box's group is translated content"
+    );
+    let expected = View::of(late, fresh);
+    assert_eq!(View::of(early, bound).difference(&expected), None);
+}
+
+/// A field moved out of its last CSS box is translated content: a press on
+/// it while it is unfocused focuses it at once, where in CSS the release
+/// would. The bound machine's kept group forgets that it was in CSS.
+#[test]
+fn a_field_moved_out_of_css_focuses_on_press() {
+    let (early, bound, late, fresh) = moved_out_of_css("Input box");
+    let focused_at_press = |live: &Live, machine: &RuntimeStateMachineInstanceHandle| {
+        press(machine, 90.0, 20.0, 1);
+        let at_press = focused(live);
+        lift(machine, 90.0, 20.0, 1);
+        machine.with_instance_mut(|machine| machine.clear_focus());
+        at_press
+    };
+    let expected = focused_at_press(&late, &fresh);
+    assert_eq!(expected.len(), 1, "the press focuses the field");
+    assert_eq!(focused_at_press(&early, &bound), expected);
+    assert_follows(&early, &bound, &late, &fresh);
+}
+
+/// A box with a click listener moved out of its last CSS box: its pointer
+/// group, made once and kept, no longer marks CSS content.
+#[test]
+fn a_listener_moved_out_of_css_is_translated_content() {
+    let (early, bound, late, fresh) = moved_out_of_css("Button");
+    assert_follows(&early, &bound, &late, &fresh);
+}
+
+/// A scroll whose viewport moved out of its last CSS box: its kept drag
+/// group no longer marks CSS content, so its drag claims no CSS drag and
+/// takes no press from a tap.
+#[test]
+fn a_scroll_moved_out_of_css_drags_as_translated_content() {
+    let (early, bound, late, fresh) = moved_out_of_css("Viewport");
+    assert_follows(&early, &bound, &late, &fresh);
+}
+
+/// `fixtures::flex_row_with_a_scripted_drawable` with a FocusData in the
+/// scripted drawable (id 21).
+fn scripted_drawable_with_focus_data() -> Vec<u8> {
+    let mut b = fixtures::flex_row_with_a_scripted_drawable();
+    obj(&mut b, "FocusData", &[("parentId", V::U(21))]);
+    b
+}
+
+/// The scripted drawable's script also implements `methods`, as when it is
+/// initialized again with them.
+fn script_wants(live: &Live, methods: u32) {
+    live.loaded(21)
+        .with_mut(|object| {
+            let scripted = object.as_scripted_object_mut().expect("a scripted object");
+            let methods = scripted.implemented_methods() | methods;
+            scripted.set_implemented_methods(methods);
+        })
+        .expect("a live drawable");
+}
+
+/// How many keyboard groups the one FocusData holds for keys, for keys in
+/// the capture phase, and for text.
+fn keyboard_registrations(live: &Live) -> (usize, usize, usize) {
+    use crate::mechanical_port::source::focus_data::FocusData;
+    live.table()
+        .into_iter()
+        .flatten()
+        .find_map(|object| object.with_downcast(FocusData::keyboard_registrations))
+        .expect("a FocusData")
+}
+
+/// A scripted drawable whose script came to want text input as well as keys
+/// before a batch: the bound machine's keyboard group registers for its
+/// text, as one bound after the batch does. A kept keyboard group's
+/// registration is the one a group made for the edited tree would have.
+#[test]
+fn a_scripted_drawable_that_came_to_want_text_takes_it_at_a_batch() {
+    use crate::mechanical_port::source::scripted::scripted_object::{
+        WANTS_KEYBOARD_INPUT_BIT, WANTS_TEXT_INPUT_BIT,
+    };
+    let bytes = scripted_drawable_with_focus_data();
+    let batch = box_commands(
+        100,
+        ObjectRef::Loaded(3),
+        Some(ObjectRef::Loaded(16)),
+        fixtures::YELLOW,
+    );
+    let early = Live::load(&bytes).expect("the row loads");
+    script_wants(&early, WANTS_KEYBOARD_INPUT_BIT);
+    early.frame(0.0);
+    let bound = bind(&early);
+    run_frames(&early, &bound);
+    assert_eq!(
+        keyboard_registrations(&early),
+        (1, 0, 0),
+        "the bound machine takes keys on the drawable's FocusData"
+    );
+    script_wants(&early, WANTS_TEXT_INPUT_BIT);
+    assert!(early.apply(&batch).expect("the batch applies").rebuilt);
+    run_frames(&early, &bound);
+
+    let late = Live::load(&bytes).expect("the row loads");
+    script_wants(&late, WANTS_KEYBOARD_INPUT_BIT | WANTS_TEXT_INPUT_BIT);
+    late.frame(0.0);
+    late.apply(&batch).expect("the batch applies");
+    let fresh = bind(&late);
+    run_frames(&late, &fresh);
+    let expected = keyboard_registrations(&late);
+    assert_eq!(expected, (1, 0, 1), "a fresh machine takes keys and text");
+    assert_eq!(keyboard_registrations(&early), expected);
 }

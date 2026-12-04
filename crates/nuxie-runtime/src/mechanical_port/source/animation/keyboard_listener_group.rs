@@ -28,50 +28,27 @@ impl RuntimeKeyboardListenerGroupHandle {
         listener: Option<CoreHandle>,
         machine: RuntimeStateMachineInstanceWeakHandle,
     ) -> Self {
-        let (register_keyboard, register_text) = listener.as_ref().map_or_else(
-            || scripted_registration(&focus_data),
-            |listener| {
-                (
-                    listener_has(listener, ListenerType::Keyboard),
-                    listener_has(listener, ListenerType::TextInput),
-                )
-            },
-        );
-        // Retain registration phase even when the editor later changes it.
-        let captures_keys = listener
-            .as_ref()
-            .and_then(|listener| {
-                listener
-                    .with(|listener| {
-                        listener
-                            .as_state_machine_listener()
-                            .map(StateMachineListener::is_capture)
-                    })
-                    .flatten()
-            })
-            .unwrap_or(false);
+        let registration = KeyboardRegistration::of(listener.as_ref(), &focus_data);
         let handle = Self(Rc::new(RefCell::new(KeyboardListenerGroup {
             occurrence: RuntimeKeyboardListenerGroupWeakHandle::default(),
             focus_data,
             listener,
             machine,
-            captures_keys,
-            registered_keyboard: register_keyboard,
-            registered_text: register_text,
+            registration,
         })));
         let occurrence = handle.downgrade();
         handle.0.borrow_mut().occurrence = occurrence.clone();
         let focus_data = handle.0.borrow().focus_data.clone();
         focus_data.with_downcast_mut::<FocusData, _>(|focus_data| {
-            if register_keyboard {
-                let registration = RuntimeKeyboardListenerHandle::new(occurrence.clone());
-                if captures_keys {
-                    focus_data.add_capture_keyboard_listener(registration);
+            if registration.keyboard {
+                let listener = RuntimeKeyboardListenerHandle::new(occurrence.clone());
+                if registration.capture {
+                    focus_data.add_capture_keyboard_listener(listener);
                 } else {
-                    focus_data.add_keyboard_listener(registration);
+                    focus_data.add_keyboard_listener(listener);
                 }
             }
-            if register_text {
+            if registration.text {
                 focus_data.add_text_input_listener(RuntimeKeyboardListenerHandle::new(occurrence));
             }
         });
@@ -110,20 +87,58 @@ fn focus_parent(focus_data: &CoreHandle) -> Option<CoreHandle> {
         .flatten()
 }
 
-fn scripted_registration(focus_data: &CoreHandle) -> (bool, bool) {
-    focus_parent(focus_data)
-        .and_then(|parent| {
-            parent.with(|parent| {
-                parent.as_scripted_drawable().map(|scripted| {
-                    (
-                        scripted.scripted.wants_keyboard_input(),
-                        scripted.scripted.wants_text_input(),
-                    )
+/// What a keyboard group registers for with its FocusData: keys (in the
+/// capture phase when `capture`) and text. A group keeps the registration
+/// it made, which its drop takes back, even when the editor later changes
+/// the listener.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeyboardRegistration {
+    keyboard: bool,
+    text: bool,
+    capture: bool,
+}
+
+impl KeyboardRegistration {
+    /// The registration of a group of `listener` on `focus_data` now: from
+    /// the listener's input types and phase, or with no listener from what
+    /// the scripted drawable `focus_data` is in wants. Our layer (UNIV-7709):
+    /// the one answer, for a group made (`new`) and for a group a machine
+    /// following a batch would keep, which it keeps only while this answer
+    /// is the registration it made (a script can come to want other input).
+    pub fn of(listener: Option<&CoreHandle>, focus_data: &CoreHandle) -> Self {
+        let Some(listener) = listener else {
+            let (keyboard, text) = focus_parent(focus_data)
+                .and_then(|parent| {
+                    parent.with(|parent| {
+                        parent.as_scripted_drawable().map(|scripted| {
+                            (
+                                scripted.scripted.wants_keyboard_input(),
+                                scripted.scripted.wants_text_input(),
+                            )
+                        })
+                    })
                 })
-            })
-        })
-        .flatten()
-        .unwrap_or((false, false))
+                .flatten()
+                .unwrap_or((false, false));
+            return Self {
+                keyboard,
+                text,
+                capture: false,
+            };
+        };
+        Self {
+            keyboard: listener_has(listener, ListenerType::Keyboard),
+            text: listener_has(listener, ListenerType::TextInput),
+            capture: listener
+                .with(|listener| {
+                    listener
+                        .as_state_machine_listener()
+                        .map(StateMachineListener::is_capture)
+                })
+                .flatten()
+                .unwrap_or(false),
+        }
+    }
 }
 
 pub struct KeyboardListenerGroup {
@@ -131,14 +146,17 @@ pub struct KeyboardListenerGroup {
     focus_data: CoreHandle,
     listener: Option<CoreHandle>,
     machine: RuntimeStateMachineInstanceWeakHandle,
-    captures_keys: bool,
-    registered_keyboard: bool,
-    registered_text: bool,
+    registration: KeyboardRegistration,
 }
 
 impl KeyboardListenerGroup {
     pub fn listener(&self) -> Option<CoreHandle> {
         self.listener.clone()
+    }
+
+    /// What the group registered for when it was made.
+    pub fn registration(&self) -> KeyboardRegistration {
+        self.registration
     }
 
     pub fn focus_data(&self) -> CoreHandle {
@@ -223,7 +241,7 @@ impl KeyboardListenerGroup {
         pressed: bool,
         repeat: bool,
     ) -> bool {
-        if !self.captures_keys {
+        if !self.registration.capture {
             return false;
         }
         let Some(listener) = self.listener.as_ref() else {
@@ -282,16 +300,16 @@ impl Drop for KeyboardListenerGroup {
     fn drop(&mut self) {
         self.focus_data
             .with_downcast_mut::<FocusData, _>(|focus_data| {
-                let registration = RuntimeKeyboardListenerHandle::new(self.occurrence.clone());
-                if self.registered_keyboard {
-                    if self.captures_keys {
-                        focus_data.remove_capture_keyboard_listener(registration.clone());
+                let listener = RuntimeKeyboardListenerHandle::new(self.occurrence.clone());
+                if self.registration.keyboard {
+                    if self.registration.capture {
+                        focus_data.remove_capture_keyboard_listener(listener.clone());
                     } else {
-                        focus_data.remove_keyboard_listener(registration.clone());
+                        focus_data.remove_keyboard_listener(listener.clone());
                     }
                 }
-                if self.registered_text {
-                    focus_data.remove_text_input_listener(registration);
+                if self.registration.text {
+                    focus_data.remove_text_input_listener(listener);
                 }
             });
     }

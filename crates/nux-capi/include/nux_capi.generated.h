@@ -2271,8 +2271,10 @@ typedef struct NuxSceneCommandOutcome {
    */
   uint64_t revision;
   /**
-   * Whether the batch changed anything the instance derives (anything
-   * created, dropped, moved or set, or a motion or an exit started).
+   * Whether the batch rebuilt what the instance derives: it created,
+   * dropped or moved anything, set a property of the `Tree` class (a
+   * box's `clip`), or started a motion or an exit. A batch of other sets
+   * does not rebuild.
    */
   bool rebuilt;
   /**

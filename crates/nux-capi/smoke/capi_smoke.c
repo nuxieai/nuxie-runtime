@@ -118,6 +118,8 @@ typedef struct SmokeDriver
 } SmokeDriver;
 
 #define SMOKE_WIDTH_PROPERTY_KEY 7
+/* LayoutComponentBase::clipPropertyKey. */
+#define SMOKE_CLIP_PROPERTY_KEY 196
 
 static void smoke_put(uint8_t* at, uint64_t value, size_t size)
 {
@@ -127,9 +129,13 @@ static void smoke_put(uint8_t* at, uint64_t value, size_t size)
     }
 }
 
-/* A command buffer of one Set: the artboard's (loaded object 0) width to
- * 321, little-endian as the format writes it. */
-static size_t smoke_width_batch(uint8_t* out)
+/* A command buffer of one Set of the artboard (loaded object 0): `key` to
+ * the 4-byte value `bits` of `kind`, little-endian as the format writes
+ * it. */
+static size_t smoke_set_batch(uint8_t* out,
+                              uint16_t key,
+                              uint8_t kind,
+                              uint32_t bits)
 {
     /* A record header (8), an object reference (kind 4, value 8), the
      * property key (2), the value kind and a reserved byte (2), the value
@@ -146,18 +152,25 @@ static size_t smoke_width_batch(uint8_t* out)
     smoke_put(record + 4, record_length, 4);
     smoke_put(record + 8, NUX_SCENE_COMMAND_OBJECT_LOADED, 4);
     smoke_put(record + 12, 0, 8);
-    smoke_put(record + 20, SMOKE_WIDTH_PROPERTY_KEY, 2);
-    record[22] = NUX_SCENE_COMMAND_VALUE_NUMBER;
-    float width = 321.0f;
-    uint32_t bits;
-    memcpy(&bits, &width, sizeof bits);
+    smoke_put(record + 20, key, 2);
+    record[22] = kind;
     smoke_put(record + 24, bits, 4);
     return length;
 }
 
+/* A batch of one Set: the artboard's width to 321. */
+static size_t smoke_width_batch(uint8_t* out)
+{
+    float width = 321.0f;
+    uint32_t bits;
+    memcpy(&bits, &width, sizeof bits);
+    return smoke_set_batch(out, SMOKE_WIDTH_PROPERTY_KEY,
+                           NUX_SCENE_COMMAND_VALUE_NUMBER, bits);
+}
+
 /* A batch of commands in a round: a valid one applies and its receipt reads
- * back; a malformed one is refused whole, naming its byte; a call with no
- * outcome applies nothing. */
+ * back, rebuilding only for a set of a `Tree` property; a malformed one is
+ * refused whole, naming its byte; a call with no outcome applies nothing. */
 static void smoke_apply_commands(NuxSceneWriter* writer,
                                  const NuxSceneObject* artboard)
 {
@@ -170,10 +183,25 @@ static void smoke_apply_commands(NuxSceneWriter* writer,
     CHECK(nux_scene_writer_apply_commands(writer, artboard, batch, length,
                                           &outcome) == NUX_STATUS_OK);
     CHECK(outcome.refusal == NUX_SCENE_COMMAND_REFUSAL_NONE);
-    CHECK(outcome.rebuilt);
+    /* A width is a `Value` property: its setter brings the instance up to
+     * date, and the batch rebuilds nothing. */
+    CHECK(!outcome.rebuilt);
     CHECK(outcome.created_count == 0);
     CHECK(outcome.dropped_count == 0);
     CHECK(outcome.moved_count == 0);
+
+    /* A box's clip is a `Tree` property: the batch rebuilds. */
+    uint8_t clip_batch[64];
+    size_t clip_length = smoke_set_batch(clip_batch, SMOKE_CLIP_PROPERTY_KEY,
+                                         NUX_SCENE_COMMAND_VALUE_BOOL, 0);
+    outcome = (NuxSceneCommandOutcome){.struct_size =
+                                           sizeof(NuxSceneCommandOutcome)};
+    CHECK(nux_scene_writer_apply_commands(writer, artboard, clip_batch,
+                                          clip_length, &outcome) ==
+          NUX_STATUS_OK);
+    CHECK(outcome.refusal == NUX_SCENE_COMMAND_REFUSAL_NONE);
+    CHECK(outcome.rebuilt);
+    CHECK(outcome.created_count == 0);
 
     batch[0] = 'X';
     outcome = (NuxSceneCommandOutcome){.struct_size =

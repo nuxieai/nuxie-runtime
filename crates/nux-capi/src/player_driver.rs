@@ -808,8 +808,10 @@ pub struct NuxSceneCommandOutcome {
     /// The instance's tree revision after the batch: a batch that creates,
     /// drops or moves anything, or starts a box leaving, moves it by one.
     pub revision: u64,
-    /// Whether the batch changed anything the instance derives (anything
-    /// created, dropped, moved or set, or a motion or an exit started).
+    /// Whether the batch rebuilt what the instance derives: it created,
+    /// dropped or moved anything, set a property of the `Tree` class (a
+    /// box's `clip`), or started a motion or an exit. A batch of other sets
+    /// does not rebuild.
     pub rebuilt: bool,
     /// The ids of the objects created, in batch order (64 bits, as in a
     /// buffer).

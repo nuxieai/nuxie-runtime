@@ -3285,16 +3285,18 @@ producer's: they go on until it ends them or the box is dropped.
 The end. When the exit reaches its end the engine drops the box at the
 instance's next batch point. With no driver that is right after the advance
 (`Artboard::advance_internal_handle`, `drop_ended_exits`): every exit that
-ended in that advance drops in one batch through `apply_commands`, so the
-rules, the receipt and the indexes that prune by it are the ones a producer's
-drop has. Its id is then refused as dropped, as any dropped id is. If that
-batch is refused (a state machine bound since the exit began), the box stays
-leaving, drawn at its exit's last pose, and every later advance tries again
-(one check, no rebuild); it is dropped at the first advance after the machine
-is unbound. A static page advances by the step's elapsed time while a box
-leaves, as while a motion plays (`Artboard::has_playing_motions`, which
-counts exits), so an exit there ends and the step it is dropped in settles.
-While the drop is refused the page keeps advancing and does not settle.
+ended in that advance drops in one batch of the engine's own
+(`apply_exit_ends`), so the rules, the receipt and the indexes that prune by
+it are the ones a producer's drop has. Its id is then refused as dropped, as
+any dropped id is. If that batch is refused (a state machine bound since the
+exit began), the box stays leaving, drawn at its exit's last pose, and every
+later advance tries again (one check, no rebuild); it is dropped at the
+first advance after the machine is unbound. A leaving box counts as a motion
+playing (`Artboard::has_playing_motions`, which counts exits): on every page
+a step after which a box still leaves keeps going and is not settled, a step
+of zero time included, and a static page advances by the step's elapsed
+time, so an exit there ends. The step the box is dropped in settles. While
+the drop is refused the page keeps advancing and does not settle.
 
 What it costs. The batch that starts an exit pays one rebuild and moves the
 tree revision, as a drop does. Each advance pays the exit's advance and apply,

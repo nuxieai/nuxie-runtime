@@ -1274,7 +1274,8 @@ fn the_read_keeps_its_contract() {
     );
     assert_eq!(out, [sentinel]);
 
-    // Both arrays step by their struct's size, so a record of another size
+    // A record is as long as the scene objects it holds make it, so a
+    // record of another size is refused; a look below the first size it had
     // is refused.
     let short = NuxTextFieldObjects {
         struct_size: sized::<NuxTextFieldObjects>() - 8,
@@ -1290,17 +1291,12 @@ fn the_read_keeps_its_contract() {
             NuxStatus::InvalidStructSize
         );
     }
-    for size in [
-        sized::<NuxTextFieldLook>() - 8,
-        sized::<NuxTextFieldLook>() + 8,
-    ] {
-        let mut odd = [NuxTextFieldLook {
-            struct_size: size,
-            ..sentinel
-        }];
-        assert_eq!(read(&step, &[good], &mut odd), NuxStatus::InvalidStructSize);
-        assert_eq!(odd[0].font_size, 7.0);
-    }
+    let mut odd = [NuxTextFieldLook {
+        struct_size: 8,
+        ..sentinel
+    }];
+    assert_eq!(read(&step, &[good], &mut odd), NuxStatus::InvalidStructSize);
+    assert_eq!(odd[0].font_size, 7.0);
     assert_eq!(out, [sentinel]);
 
     let mut out = [sentinel; 3];
@@ -1318,6 +1314,285 @@ fn the_read_keeps_its_contract() {
     let mut out = [sentinel];
     assert_eq!(read(&step, &[good], &mut out), NuxStatus::HandleMismatch);
     assert_eq!(out, [sentinel]);
+}
+
+/// `NuxSceneObject` as a host built before it could name a created object
+/// lays it out: it ends after `row_key_count`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RowsSceneObject {
+    struct_size: u32,
+    local_id: usize,
+    path: *const NuxScenePathSegment,
+    path_len: usize,
+    row_keys: *const NuxSceneRowKey,
+    row_key_count: usize,
+}
+
+/// `NuxTextFieldObjects` as the same host lays it out, around the
+/// `NuxSceneObject` it knew.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RowsTextFieldObjects {
+    struct_size: u32,
+    field: RowsSceneObject,
+    has_placeholder: u32,
+    placeholder: RowsSceneObject,
+}
+
+impl From<NuxTextFieldObjects> for RowsTextFieldObjects {
+    fn from(record: NuxTextFieldObjects) -> Self {
+        let older = |object: NuxSceneObject| RowsSceneObject {
+            struct_size: sized::<RowsSceneObject>(),
+            local_id: object.local_id,
+            path: object.path,
+            path_len: object.path_len,
+            row_keys: object.row_keys,
+            row_key_count: object.row_key_count,
+        };
+        Self {
+            struct_size: sized::<Self>(),
+            field: older(record.field),
+            has_placeholder: record.has_placeholder,
+            placeholder: older(record.placeholder),
+        }
+    }
+}
+
+/// A host built before `NuxSceneObject` could name a created object hands
+/// its fields as an array of the record it knew, around the scene object
+/// it knew, which steps by that record's size. The read steps by it too,
+/// finds each object where that record holds it, and reads the same looks
+/// as from the current record. Every record must carry the first record's
+/// size.
+#[test]
+fn a_host_built_before_created_ids_reads_fields_by_its_own_size() {
+    let scene = Played::new(&[page(AT_REST)]);
+    let step = scene.settle();
+    let (field, hint) = (scene.object("Input"), scene.object("Hint"));
+    let current = [record(&field, Some(&hint)), record(&field, None)];
+    let older = current.map(RowsTextFieldObjects::from);
+    let read = |fields: *const NuxTextFieldObjects, count: usize| {
+        let mut out = vec![
+            NuxTextFieldLook {
+                struct_size: sized::<NuxTextFieldLook>(),
+                ..Default::default()
+            };
+            count
+        ];
+        let status = unsafe {
+            nux_player_text_fields(scene.player, step.0, fields, count, out.as_mut_ptr())
+        };
+        (status, out)
+    };
+
+    let (status, looks) = read(older.as_ptr().cast(), older.len());
+    assert_eq!(status, NuxStatus::Ok);
+    assert_eq!(
+        (status, looks.clone()),
+        read(current.as_ptr(), current.len())
+    );
+    assert_eq!(looks[0].has_placeholder, 1, "the placeholder is read");
+    assert_eq!(looks[1].has_placeholder, 0);
+
+    let mut mixed = older;
+    mixed[1].struct_size = sized::<NuxTextFieldObjects>();
+    assert_eq!(
+        read(mixed.as_ptr().cast(), mixed.len()).0,
+        NuxStatus::InvalidStructSize
+    );
+    let mut short = older;
+    for record in &mut short {
+        record.struct_size = 8;
+    }
+    assert_eq!(
+        read(short.as_ptr().cast(), short.len()).0,
+        NuxStatus::InvalidStructSize,
+        "below the first size a record had"
+    );
+
+    // A host built after a field is appended to `NuxSceneObject` holds the
+    // longer struct in its record, which moves every part after it: the
+    // read finds them by the size the field gives. Its longer look is
+    // written up to this runtime's, the tail left as the host's.
+    let later = current.map(|record| LaterTextFieldObjects {
+        struct_size: sized::<LaterTextFieldObjects>(),
+        field: LaterSceneObject::from(record.field),
+        has_placeholder: record.has_placeholder,
+        placeholder: LaterSceneObject::from(record.placeholder),
+    });
+    let mut out = [LaterLook {
+        look: NuxTextFieldLook {
+            struct_size: sized::<LaterLook>(),
+            ..Default::default()
+        },
+        appended: u64::MAX,
+    }; 2];
+    let status = unsafe {
+        nux_player_text_fields(
+            scene.player,
+            step.0,
+            later.as_ptr().cast(),
+            later.len(),
+            out.as_mut_ptr().cast(),
+        )
+    };
+    assert_eq!(status, NuxStatus::Ok);
+    for (later, look) in out.iter().zip(&looks) {
+        assert_eq!(
+            NuxTextFieldLook {
+                struct_size: look.struct_size,
+                ..later.look
+            },
+            *look
+        );
+        assert_eq!(later.appended, u64::MAX, "the tail is the host's");
+    }
+    // The read wrote this runtime's size into each look.
+    out[0].look.struct_size = sized::<LaterLook>();
+    out[1].look.struct_size = sized::<NuxTextFieldLook>();
+    let status = unsafe {
+        nux_player_text_fields(
+            scene.player,
+            step.0,
+            later.as_ptr().cast(),
+            later.len(),
+            out.as_mut_ptr().cast(),
+        )
+    };
+    assert_eq!(status, NuxStatus::InvalidStructSize, "mixed look sizes");
+}
+
+/// A record whose field gives a size that does not lay it out is refused
+/// before anything in it is read: a size below the first one a scene
+/// object had, one past the record, one that lays the record out longer
+/// or shorter than it says, and a placeholder of another size than its
+/// field.
+#[test]
+fn a_record_whose_field_lies_about_its_size_is_refused() {
+    let scene = Played::new(&[page(AT_REST)]);
+    let step = scene.settle();
+    let good = record(&scene.object("Input"), Some(&scene.object("Hint")));
+    let read = |record: NuxTextFieldObjects| {
+        let mut out = [NuxTextFieldLook {
+            struct_size: sized::<NuxTextFieldLook>(),
+            font_size: 7.0,
+            ..Default::default()
+        }];
+        let status =
+            unsafe { nux_player_text_fields(scene.player, step.0, &record, 1, out.as_mut_ptr()) };
+        if status != NuxStatus::Ok {
+            assert_eq!(out[0].font_size, 7.0, "nothing is written");
+        }
+        status
+    };
+    let rows = sized::<RowsSceneObject>();
+    let current = sized::<NuxSceneObject>();
+    for size in [0, 8, rows, current - 4, current + 8, 4096, u32::MAX] {
+        let mut lying = good;
+        lying.field.struct_size = size;
+        assert_eq!(read(lying), NuxStatus::InvalidStructSize, "field {size}");
+    }
+    for size in [0, rows, current + 8, u32::MAX] {
+        let mut lying = good;
+        lying.placeholder.struct_size = size;
+        assert_eq!(
+            read(lying),
+            NuxStatus::InvalidStructSize,
+            "placeholder {size}"
+        );
+    }
+    let mut unread = good;
+    unread.has_placeholder = 0;
+    unread.placeholder.struct_size = 0;
+    assert_eq!(
+        read(unread),
+        NuxStatus::Ok,
+        "a placeholder not named is not read"
+    );
+}
+
+/// The table of `NuxSceneObject`'s fields makes the whole struct, so a field
+/// appended without a place in it fails here. The record layout the read
+/// finds from a scene object's size puts each part where C puts it: around
+/// the struct a host built before created ids knew, today's, and one with a
+/// field appended.
+#[test]
+fn a_record_is_laid_out_as_c_lays_it_out() {
+    use crate::player_driver::NUX_SCENE_OBJECT_FIELDS;
+    use crate::text_fields::RecordLayout;
+    use std::mem::{align_of, offset_of, size_of};
+    let mut end: usize = 0;
+    for field in NUX_SCENE_OBJECT_FIELDS {
+        assert_eq!(field.offset, end.next_multiple_of(field.align), "{field:?}");
+        end = field.offset + field.size;
+    }
+    let align = NUX_SCENE_OBJECT_FIELDS
+        .iter()
+        .map(|field| field.align)
+        .max()
+        .expect("fields");
+    assert_eq!(align, align_of::<NuxSceneObject>());
+    assert_eq!(end.next_multiple_of(align), size_of::<NuxSceneObject>());
+
+    macro_rules! layout_of {
+        ($record:ty, $object:ty) => {
+            (
+                RecordLayout::of(size_of::<$object>()),
+                Some(RecordLayout {
+                    field: offset_of!($record, field),
+                    has_placeholder: offset_of!($record, has_placeholder),
+                    placeholder: offset_of!($record, placeholder),
+                    size: size_of::<$record>(),
+                }),
+            )
+        };
+    }
+    for (derived, c) in [
+        layout_of!(RowsTextFieldObjects, RowsSceneObject),
+        layout_of!(NuxTextFieldObjects, NuxSceneObject),
+        layout_of!(LaterTextFieldObjects, LaterSceneObject),
+    ] {
+        assert_eq!(derived, c);
+    }
+}
+
+/// `LaterSceneObject` in a record laid out as the same host lays it out.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct LaterTextFieldObjects {
+    struct_size: u32,
+    field: LaterSceneObject,
+    has_placeholder: u32,
+    placeholder: LaterSceneObject,
+}
+
+/// `NuxSceneObject` as a host built after a field is appended lays it out.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct LaterSceneObject {
+    object: NuxSceneObject,
+    appended: u64,
+}
+
+impl From<NuxSceneObject> for LaterSceneObject {
+    fn from(object: NuxSceneObject) -> Self {
+        Self {
+            object: NuxSceneObject {
+                struct_size: sized::<Self>(),
+                ..object
+            },
+            appended: u64::MAX,
+        }
+    }
+}
+
+/// `NuxTextFieldLook` as a host built after a field is appended lays it out.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct LaterLook {
+    look: NuxTextFieldLook,
+    appended: u64,
 }
 
 // Objects a batch of commands created, named by the id the batch gave them

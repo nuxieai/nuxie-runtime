@@ -9,7 +9,8 @@
 //! (`Drawable::is_hidden_in_place`), which `Drawable::is_hidden`, the one
 //! answer to whether a drawable is shown, reads. This module resolves that
 //! bit for a subtree: when a record loads hidden, when a record's value is
-//! written, and when a batch rebuilds the tree.
+//! written, when a batch writes a drawable's own hidden flag, and when a
+//! batch rebuilds the tree.
 //!
 //! Unlike `display: none`, which collapses, nothing here adds dirt that
 //! stops update, layout or advance: a hidden element goes on moving, so it
@@ -128,6 +129,18 @@ pub(crate) fn is_hidden_in_place(node: &CoreHandle) -> bool {
 pub(crate) fn resolve_tree(root: &CoreHandle) {
     let hidden = own_value(&children_of(root)).unwrap_or(false);
     resolve(root, hidden);
+}
+
+/// A drawable's own hidden flag (`drawableFlags`) was written by a batch's
+/// set (UNIV-7695, `Artboard::value_set_reaches`): what reads whether it is
+/// shown and keeps what it found hears of it, as for its bit: a box builds
+/// again the paths it skipped while hidden, a nested artboard or a list
+/// tells what it holds, and each semantic record under it takes its
+/// owner's answer again (`SemanticData::owner_visibility_resolved`), as
+/// the rebuild's `resolve_tree` gave it.
+pub(crate) fn hidden_flag_written(node: &CoreHandle) {
+    shown_or_hidden(node);
+    resolve(node, is_hidden_in_place(node));
 }
 
 /// A drawable's bit changed: what it drew is rebuilt or re-read.

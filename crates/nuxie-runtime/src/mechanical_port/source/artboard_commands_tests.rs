@@ -10685,8 +10685,9 @@ enum Equivalence {
 /// creates in flex_row. A: `scene` with the `Set` of the value at its end,
 /// so the object is created with it. B: `scene`, drawn, then the `Set` in
 /// a batch of its own. Each is drawn once after its last batch, then both
-/// are compared at time zero and 0.1 s later. The value is the first of
-/// `equivalence_values` that A takes.
+/// are compared at time zero and 0.1 s later, and by their focus and
+/// semantic trees (`focus_and_semantic_trees`), which each builds once drawn, B before
+/// the `Set`. The value is the first of `equivalence_values` that A takes.
 fn set_equivalence(
     scene: &[Command],
     id: CommandId,
@@ -10697,6 +10698,25 @@ fn set_equivalence(
     let values = equivalence_values(&probe.object(id), kind, property);
     drop(probe);
     set_equivalence_with(scene, id, kind, property, values)
+}
+
+/// The lines of `move_extras` that say what a host reads of the focus tree
+/// and the semantic tree: the focus nodes, the focused node and the
+/// traversal, each semantic node's parent, the nodes a refresh emits and
+/// the manager's index. What is drawn the snapshots compare.
+fn focus_and_semantic_trees(live: &Live, trees: &Trees) -> Vec<String> {
+    const TREE_LINES: [&str; 6] = [
+        "focus ",
+        "focused ",
+        "focusable content ",
+        "semantic parent of ",
+        "emitted ",
+        "indexed ",
+    ];
+    move_extras(live, trees)
+        .into_iter()
+        .filter(|line| TREE_LINES.iter().any(|start| line.starts_with(start)))
+        .collect()
 }
 
 /// `set_equivalence` over the given `values`, the first that A takes.
@@ -10722,7 +10742,13 @@ fn set_equivalence_with(
             continue;
         }
         created_with.frame(0.0);
+        // Each has a focus tree and a semantic tree, built once it is drawn,
+        // as a host builds them: B's before the `Set`.
+        let a_trees = with_trees(&created_with, SemanticTree::Root);
+        created_with.frame(0.0);
         let set_later = made_by(scene).expect("the scene is made");
+        let b_trees = with_trees(&set_later, SemanticTree::Root);
+        set_later.frame(0.0);
         let name = format!(
             "{}.{} = {value:?}",
             nuxie_schema::definition_by_type_key(kind).map_or("?", |definition| definition.name),
@@ -10741,6 +10767,25 @@ fn set_equivalence_with(
                 let a = created_with.snapshots();
                 let (b, drawn, drawn_at) = set_later.snapshots_and_first();
                 let kept_stale = drawn_at == held_at && drawn != held;
+                // What a host reads of the two trees: the focus tree and its
+                // traversal, the semantic tree and the nodes a refresh emits.
+                let (a_trees, b_trees) = (
+                    focus_and_semantic_trees(&created_with, &a_trees),
+                    focus_and_semantic_trees(&set_later, &b_trees),
+                );
+                if let Some(at) = a_trees.iter().zip(&b_trees).position(|(a, b)| a != b) {
+                    return Equivalence::Different(format!(
+                        "{name}: focus and semantic trees: {:?} vs {:?}",
+                        a_trees[at], b_trees[at]
+                    ));
+                }
+                if a_trees.len() != b_trees.len() {
+                    return Equivalence::Different(format!(
+                        "{name}: focus and semantic trees: {} lines vs {}",
+                        a_trees.len(),
+                        b_trees.len()
+                    ));
+                }
                 match first_difference(&a, &b) {
                     None if kept_stale => Equivalence::HeldImageStale(format!(
                         "{name}: content revision {held_at} did not move: {}",
@@ -11117,6 +11162,94 @@ fn clipped_scene() -> Vec<Command> {
             "sourceId",
             CommandValue::Id(ObjectRef::Id(110)),
         ),
+    ]);
+    scene
+}
+
+/// A scene in which what a host reads of the focus and semantic trees
+/// follows each drawable's own values (UNIV-7695, review round 1 on #1554).
+/// A box (100, fill 103) has a semantic record (105, a button labelled
+/// "box") and a focus record (106), and holds a red shape (110) with a 20 by
+/// 20 rectangle (111), a fill (112, color 113) and a semantic record (114,
+/// an image labelled "shape"), and a green shape loaded hidden (130, 20
+/// right, a 10 by 10 rectangle 131, fill 132, color 133, semantic record
+/// 134). A box after it (120, fill 123), loaded hidden, has a semantic
+/// record (125, labelled "hidden") and a focus record (126).
+fn semantic_scene() -> Vec<Command> {
+    let make =
+        |id: CommandId, name: &str, parent: CommandId, after: Option<CommandId>| Command::Create {
+            id,
+            kind: kind(name),
+            parent: Some(ObjectRef::Id(parent)),
+            after: after.map(ObjectRef::Id),
+        };
+    let set = |id: CommandId, owner: &str, name: &str, value: CommandValue| Command::Set {
+        object: ObjectRef::Id(id),
+        property: key(owner, name),
+        value,
+    };
+    let label = |id: CommandId, text: &str| {
+        set(
+            id,
+            "SemanticData",
+            "label",
+            CommandValue::Text(text.to_owned()),
+        )
+    };
+    let mut scene = box_commands(
+        100,
+        ObjectRef::Loaded(3),
+        Some(ObjectRef::Loaded(6)),
+        fixtures::BLUE,
+    );
+    scene.extend([
+        make(105, "SemanticData", 100, Some(103)),
+        set(105, "SemanticData", "role", CommandValue::Unsigned(1)),
+        label(105, "box"),
+        make(106, "FocusData", 100, Some(105)),
+        make(110, "Shape", 100, Some(106)),
+        make(111, "Rectangle", 110, None),
+        set(111, "Rectangle", "width", CommandValue::Number(20.0)),
+        set(111, "Rectangle", "height", CommandValue::Number(20.0)),
+        make(112, "Fill", 110, Some(111)),
+        make(113, "SolidColor", 112, None),
+        set(
+            113,
+            "SolidColor",
+            "colorValue",
+            CommandValue::Color(fixtures::RED),
+        ),
+        make(114, "SemanticData", 110, Some(112)),
+        set(114, "SemanticData", "role", CommandValue::Unsigned(2)),
+        label(114, "shape"),
+        make(130, "Shape", 100, Some(110)),
+        set(130, "Drawable", "drawableFlags", CommandValue::Unsigned(1)),
+        set(130, "Shape", "x", CommandValue::Number(20.0)),
+        make(131, "Rectangle", 130, None),
+        set(131, "Rectangle", "width", CommandValue::Number(10.0)),
+        set(131, "Rectangle", "height", CommandValue::Number(10.0)),
+        make(132, "Fill", 130, Some(131)),
+        make(133, "SolidColor", 132, None),
+        set(
+            133,
+            "SolidColor",
+            "colorValue",
+            CommandValue::Color(fixtures::GREEN),
+        ),
+        make(134, "SemanticData", 130, Some(132)),
+        label(134, "hidden shape"),
+    ]);
+    scene.extend(box_commands(
+        120,
+        ObjectRef::Loaded(3),
+        Some(ObjectRef::Id(100)),
+        fixtures::GREEN,
+    ));
+    scene.extend([
+        set(120, "Drawable", "drawableFlags", CommandValue::Unsigned(1)),
+        make(125, "SemanticData", 120, Some(123)),
+        label(125, "hidden"),
+        make(126, "FocusData", 120, Some(125)),
     ]);
     scene
 }
@@ -11610,9 +11743,9 @@ impl PartTally for SetTally {
 }
 
 /// The set-equivalence objects: each kind the harness makes, as object 200
-/// in its first way, and each object of `skinned_scene` and
-/// `clipped_scene`, by where it is made, the batch that makes it and its
-/// id.
+/// in its first way, and each object of `skinned_scene`, `clipped_scene`
+/// and `semantic_scene`, by where it is made, the batch that makes it and
+/// its id.
 fn set_equivalence_cases() -> Vec<(
     &'static str,
     Vec<Command>,
@@ -11631,6 +11764,7 @@ fn set_equivalence_cases() -> Vec<(
     for (name, scene) in [
         ("skinned scene", skinned_scene()),
         ("clipped scene", clipped_scene()),
+        ("semantic scene", semantic_scene()),
     ] {
         assert!(made_by(&scene).is_some(), "the {name} is made");
         cases.extend(scene.iter().filter_map(|command| match command {

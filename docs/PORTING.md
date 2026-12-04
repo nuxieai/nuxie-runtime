@@ -3258,7 +3258,12 @@ Every write, reset, row call, instance replacement and read (island frames,
 text field looks, text copy, semantic node lookup) resolves an object through
 one function (`object_in`, page_player/driver.rs): a loaded object by its
 slot, a created one by its id while it lives. A dropped id, or one never
-given, is `NotFound` (C `NOT_FOUND`).
+given, is `NotFound` (C `NOT_FOUND`). A created box that is leaving, or an
+object within one, is still live until its exit ends, and answers as a
+loaded one leaving does: its island frame is the frame it is drawn at, held
+where it stood when it began to leave, with its exit's opacity; it has no
+semantic node (`NOT_FOUND`), as a leaving box is out of the semantic tree; a
+text field within it keeps its look and its text.
 
 Through a page, a batch neither drops nor moves: every page player's machine
 binds the page's root artboard, and every keyed list's machine binds its row,

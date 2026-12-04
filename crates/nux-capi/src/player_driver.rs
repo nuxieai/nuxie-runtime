@@ -1036,6 +1036,22 @@ pub unsafe extern "C" fn nux_scene_writer_apply_commands(
 #[path = "scene_commands_tests.rs"]
 mod scene_commands_tests;
 
+/// Test support for what a buffer cannot carry yet: a `Drop` with an exit has
+/// no buffer record until stage 3e, so a test hands `commands` as values to
+/// the instance `target` names, through the same writer a buffer's batch
+/// goes through in `nux_scene_writer_apply_commands`.
+#[cfg(test)]
+pub(crate) fn apply_commands_as_values(
+    writer: *mut NuxSceneWriter,
+    target: &NuxSceneObject,
+    commands: &[nuxie::page_player::Command],
+) -> Result<(), CommandRefusal> {
+    let target = unsafe { read_scene_object(target) }.expect("a scene object");
+    let writer = unsafe { writer.as_mut() }.expect("a writer");
+    let scene = unsafe { writer.scene.as_mut() }.expect("a scene");
+    scene.apply_commands(&target, commands).map(|_| ())
+}
+
 /// Replace the instance the nested artboard host `host` holds with a fresh
 /// instance of the same artboard, made from the file: its objects hold the
 /// file's values, its scripts run their setup, and nothing the old instance

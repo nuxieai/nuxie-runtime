@@ -1,6 +1,6 @@
 //! Where a host places a platform view over a box, read from a step.
 
-use super::player_driver::read_scene_object;
+use super::player_driver::{NUX_SCENE_OBJECT_MIN_SIZE, read_scene_object};
 use super::*;
 use nuxie::page_player::{ClipLayer, IslandReadError, island_frame};
 use nuxie::runtime::semantic::semantic_provider::SemanticGeometryError;
@@ -122,6 +122,14 @@ impl NuxIslandFrame {
     }
 }
 
+/// The first size `NuxIslandClip` had, which a host's clips are at least.
+const NUX_ISLAND_CLIP_MIN_SIZE: usize =
+    std::mem::offset_of!(NuxIslandClip, radii) + std::mem::size_of::<[f32; 8]>();
+
+/// The first size `NuxIslandFrame` had, which a host's frames are at least.
+const NUX_ISLAND_FRAME_MIN_SIZE: usize =
+    std::mem::offset_of!(NuxIslandFrame, placeable) + std::mem::size_of::<u32>();
+
 /// The status a failed island read gives.
 fn read_status(error: IslandReadError) -> NuxStatus {
     match error {
@@ -148,11 +156,14 @@ fn step_is_current(player: &NuxPlayer, step: &NuxPlayerStepResult) -> bool {
 /// order, into `out`, and the clips each draws under into `clips`, as
 /// `nux_player_text_run_geometry` reads a text run: the step must be this
 /// player's and name its current render revision, or HANDLE_MISMATCH. Each
-/// box is a scene object, as a driver writes one. `boxes` and `out` are
-/// fixed-stride: each `boxes[i].struct_size` and `out[i].struct_size` must
-/// equal the size of its struct, or INVALID_STRUCT_SIZE. NOT_FOUND when a
-/// box names nothing, INVALID_ARGUMENT when it names something that is not
-/// a box.
+/// box is a scene object, as a driver writes one. Each array steps by the
+/// `struct_size` its first element carries, the `sizeof` of the header the
+/// host was built against: every element must carry that size, and it must
+/// be at least the struct's first size, or INVALID_STRUCT_SIZE. As for a
+/// single struct, a box's fields past its size read as their defaults (an
+/// older box names a loaded object), and a frame or clip is written up to
+/// the smaller of its size and this runtime's. NOT_FOUND when a box names
+/// nothing, INVALID_ARGUMENT when it names something that is not a box.
 ///
 /// `clips` takes every box's clips, box after box, each box's outermost
 /// first; it holds `clip_capacity` of them. `*out_clip_total` is how many
@@ -162,8 +173,8 @@ fn step_is_current(player: &NuxPlayer, step: &NuxPlayerStepResult) -> bool {
 /// frames are still written and the call returns OK, but nothing is
 /// written to `clips`: that comparison is how a host knows. Each frame's
 /// `clip_first` and `clip_count` hold their true values either way, so a
-/// host can size the buffer from the total and read again. Each `clips[i]`
-/// that would be written must carry its struct's size, or
+/// host can size the buffer from the total and read again. The `clips`
+/// that would be written step by their first one's size, as above, or
 /// INVALID_STRUCT_SIZE. No frame or clip is written unless every box reads
 /// and every element is the right size. Changes nothing in the scene.
 #[unsafe(no_mangle)]
@@ -215,20 +226,22 @@ pub unsafe extern "C" fn nux_player_island_frames(
         if boxes.is_null() || out.is_null() {
             return NuxStatus::NullArgument;
         }
-        // Each array steps by its struct's size, so every element must be
-        // exactly that size: a shorter or longer one would move the next.
-        let exact = |size: u32, of: usize| usize::try_from(size).ok() == Some(of);
-        for index in 0..count {
-            let box_size = unsafe { boxes.add(index).cast::<u32>().read() };
-            let out_size = unsafe { out.add(index).cast::<u32>().read() };
-            if !exact(box_size, std::mem::size_of::<NuxSceneObject>())
-                || !exact(out_size, std::mem::size_of::<NuxIslandFrame>())
+        // Each array steps by the size its first element carries.
+        let box_stride =
+            match unsafe { sized_array_stride(boxes, count, NUX_SCENE_OBJECT_MIN_SIZE) } {
+                Ok(stride) => stride,
+                Err(status) => return status,
+            };
+        let out_stride =
+            match unsafe { sized_array_stride(out.cast_const(), count, NUX_ISLAND_FRAME_MIN_SIZE) }
             {
-                return NuxStatus::InvalidStructSize;
-            }
-        }
+                Ok(stride) => stride,
+                Err(status) => return status,
+            };
         let objects = match (0..count)
-            .map(|index| unsafe { read_scene_object(boxes.add(index)) })
+            .map(|index| unsafe {
+                read_scene_object(sized_array_element(boxes, box_stride, index))
+            })
             .collect::<Result<Vec<_>, _>>()
         {
             Ok(objects) => objects,
@@ -285,20 +298,33 @@ pub unsafe extern "C" fn nux_player_island_frames(
             *out_clip_total = layers.len();
         }
         let fits = layers.len() <= clip_capacity;
-        if fits {
-            for index in 0..layers.len() {
-                let size = unsafe { clips.add(index).cast::<u32>().read() };
-                if !exact(size, std::mem::size_of::<NuxIslandClip>()) {
-                    return NuxStatus::InvalidStructSize;
-                }
+        let clip_stride = if fits && !layers.is_empty() {
+            match unsafe {
+                sized_array_stride(clips.cast_const(), layers.len(), NUX_ISLAND_CLIP_MIN_SIZE)
+            } {
+                Ok(stride) => stride,
+                Err(status) => return status,
             }
-        }
+        } else {
+            0
+        };
+        // Every element's size was checked above, so no write is refused.
         for (index, frame) in frames.iter().enumerate() {
-            unsafe { out.add(index).write(*frame) };
+            let at = unsafe { sized_array_element(out.cast_const(), out_stride, index) };
+            if let Err(status) =
+                unsafe { write_caller_struct(at.cast_mut(), frame, NUX_ISLAND_FRAME_MIN_SIZE) }
+            {
+                return status;
+            }
         }
         if fits {
             for (index, clip) in layers.iter().enumerate() {
-                unsafe { clips.add(index).write(*clip) };
+                let at = unsafe { sized_array_element(clips.cast_const(), clip_stride, index) };
+                if let Err(status) =
+                    unsafe { write_caller_struct(at.cast_mut(), clip, NUX_ISLAND_CLIP_MIN_SIZE) }
+                {
+                    return status;
+                }
             }
         }
         NuxStatus::Ok

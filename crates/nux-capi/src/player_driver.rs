@@ -81,6 +81,50 @@ pub const NUX_SCENE_OBJECT_ROWS_SIZE: usize =
 pub const NUX_SCENE_OBJECT_ID_SIZE: usize =
     std::mem::offset_of!(NuxSceneObject, object_kind) + std::mem::size_of::<u32>();
 
+/// Where one field of `NuxSceneObject` sits: its offset, size and alignment.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SceneObjectFieldPlace {
+    pub(crate) offset: usize,
+    pub(crate) size: usize,
+    pub(crate) align: usize,
+}
+
+macro_rules! scene_object_field {
+    ($field:ident: $type:ty) => {
+        SceneObjectFieldPlace {
+            offset: std::mem::offset_of!(NuxSceneObject, $field),
+            size: std::mem::size_of::<$type>(),
+            align: std::mem::align_of::<$type>(),
+        }
+    };
+}
+
+/// Every field of `NuxSceneObject`, in order. A host's struct of a given
+/// size holds the fields that start within it, and aligns as they do
+/// (`scene_object_align`). A test lays these end to end and checks they make
+/// the whole struct, so a field appended without a place here fails it.
+pub(crate) const NUX_SCENE_OBJECT_FIELDS: [SceneObjectFieldPlace; 8] = [
+    scene_object_field!(struct_size: u32),
+    scene_object_field!(local_id: usize),
+    scene_object_field!(path: *const NuxScenePathSegment),
+    scene_object_field!(path_len: usize),
+    scene_object_field!(row_keys: *const NuxSceneRowKey),
+    scene_object_field!(row_key_count: usize),
+    scene_object_field!(created_id: u64),
+    scene_object_field!(object_kind: u32),
+];
+
+/// The alignment of a host's `NuxSceneObject` that is `size` bytes long:
+/// the largest of the fields that start within it.
+pub(crate) fn scene_object_align(size: usize) -> usize {
+    NUX_SCENE_OBJECT_FIELDS
+        .iter()
+        .filter(|field| field.offset < size)
+        .map(|field| field.align)
+        .max()
+        .unwrap_or(std::mem::align_of::<u32>())
+}
+
 /// One keyed list row on the way from the player's artboard to an
 /// occurrence: the list's host, by its local id in the artboard with
 /// `artboard_global_id`, and the bytes of the key the row was mounted by.

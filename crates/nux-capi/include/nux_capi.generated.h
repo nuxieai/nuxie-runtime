@@ -1810,6 +1810,19 @@ typedef struct NuxPlayerStateChangeView {
 /**
  * One field to read: an engine text input and, when `has_placeholder`
  * is 1, the text that shows its placeholder.
+ *
+ * The record holds two `NuxSceneObject`s by value, so it is not
+ * append-only: a field appended to `NuxSceneObject` moves
+ * `has_placeholder` and `placeholder`. The record is read as C lays it out
+ * from the header the host was built against, found from
+ * `field.struct_size`, which is `sizeof(NuxSceneObject)` there: `field`
+ * follows `struct_size` at the scene object's alignment, `has_placeholder`
+ * follows `field`, `placeholder` follows it at that alignment, and the
+ * record ends at a whole number of it. `struct_size` must be the size that
+ * layout gives, `field.struct_size` at least the first size a scene object
+ * had and a whole number of its alignment, and, when `has_placeholder` is
+ * 1, `placeholder.struct_size` the same as `field.struct_size`, or
+ * INVALID_STRUCT_SIZE. Initialize every `struct_size` to its `sizeof`.
  */
 typedef struct NuxTextFieldObjects {
   uint32_t struct_size;
@@ -3300,11 +3313,14 @@ NuxStatus nux_player_info(const struct NuxPlayer *player, struct NuxPlayerInfo *
  * order, into `out`, and the clips each draws under into `clips`, as
  * `nux_player_text_run_geometry` reads a text run: the step must be this
  * player's and name its current render revision, or HANDLE_MISMATCH. Each
- * box is a scene object, as a driver writes one. `boxes` and `out` are
- * fixed-stride: each `boxes[i].struct_size` and `out[i].struct_size` must
- * equal the size of its struct, or INVALID_STRUCT_SIZE. NOT_FOUND when a
- * box names nothing, INVALID_ARGUMENT when it names something that is not
- * a box.
+ * box is a scene object, as a driver writes one. Each array steps by the
+ * `struct_size` its first element carries, the `sizeof` of the header the
+ * host was built against: every element must carry that size, and it must
+ * be at least the struct's first size, or INVALID_STRUCT_SIZE. As for a
+ * single struct, a box's fields past its size read as their defaults (an
+ * older box names a loaded object), and a frame or clip is written up to
+ * the smaller of its size and this runtime's. NOT_FOUND when a box names
+ * nothing, INVALID_ARGUMENT when it names something that is not a box.
  *
  * `clips` takes every box's clips, box after box, each box's outermost
  * first; it holds `clip_capacity` of them. `*out_clip_total` is how many
@@ -3314,8 +3330,8 @@ NuxStatus nux_player_info(const struct NuxPlayer *player, struct NuxPlayerInfo *
  * frames are still written and the call returns OK, but nothing is
  * written to `clips`: that comparison is how a host knows. Each frame's
  * `clip_first` and `clip_count` hold their true values either way, so a
- * host can size the buffer from the total and read again. Each `clips[i]`
- * that would be written must carry its struct's size, or
+ * host can size the buffer from the total and read again. The `clips`
+ * that would be written step by their first one's size, as above, or
  * INVALID_STRUCT_SIZE. No frame or clip is written unless every box reads
  * and every element is the right size. Changes nothing in the scene.
  */
@@ -3794,9 +3810,12 @@ NuxStatus nux_player_step_result_view_model_change_list_item(const struct NuxPla
  * be this player's and name its current render revision, or
  * HANDLE_MISMATCH. NOT_FOUND when an object names nothing,
  * INVALID_ARGUMENT when a field is not a text input or a placeholder
- * is not a text, INVALID_STRUCT_SIZE when a record's `struct_size` is
- * not its struct's size. `out` is written only when every field reads.
- * Changes nothing in the scene.
+ * is not a text. Both arrays step by the `struct_size` their first element
+ * carries, as `nux_player_island_frames`'s do: every element must carry
+ * it, a record must be laid out as its doc says and a look be at least its
+ * struct's first size, or INVALID_STRUCT_SIZE; a look is written up to
+ * the smaller of its size and this runtime's. `out` is written only when
+ * every field reads. Changes nothing in the scene.
  */
 NuxStatus nux_player_text_fields(const struct NuxPlayer *player,
                                  const struct NuxPlayerStepResult *step,

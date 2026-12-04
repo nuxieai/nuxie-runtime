@@ -850,6 +850,56 @@ unsafe fn write_caller_struct<T>(
     Ok(())
 }
 
+/// The stride of a host's array of `count` sized structs at `items`, each led
+/// by its `struct_size`: the first element's size, which every element must
+/// carry and which must be at least `minimum_size`, the first size the struct
+/// had. The host steps by the size its header gives, so the array is read as
+/// one stride of that size, and each element is read or written by its
+/// struct's own prefix reader or by `write_caller_struct`, as a single struct
+/// is: fields past the stride read as their defaults, and a stride past this
+/// runtime's struct is taken with its tail left alone (`struct_size_supports`).
+/// Every C entry point that takes a host's array of sized structs steps
+/// through it with this stride. A stride that would misalign the next
+/// element's size is refused.
+pub(crate) unsafe fn sized_array_stride<T>(
+    items: *const T,
+    count: usize,
+    minimum_size: usize,
+) -> Result<usize, NuxStatus> {
+    let items = items.cast::<u8>();
+    let size_at = |offset: usize| unsafe { items.add(offset).cast::<u32>().read() };
+    let first = size_at(0);
+    let stride = usize::try_from(first).map_err(|_| NuxStatus::InvalidStructSize)?;
+    if !struct_size_supports(first, minimum_size)
+        || !stride.is_multiple_of(std::mem::align_of::<u32>())
+    {
+        return Err(NuxStatus::InvalidStructSize);
+    }
+    let same = (1..count).all(|index| {
+        index
+            .checked_mul(stride)
+            .is_some_and(|offset| size_at(offset) == first)
+    });
+    if same {
+        Ok(stride)
+    } else {
+        Err(NuxStatus::InvalidStructSize)
+    }
+}
+
+/// Element `index` of a host's array at `items` that steps by `stride`
+/// (`sized_array_stride`).
+///
+/// # Safety
+/// `stride` is the array's checked stride and `index` is within its count.
+pub(crate) unsafe fn sized_array_element<T>(
+    items: *const T,
+    stride: usize,
+    index: usize,
+) -> *const T {
+    unsafe { items.cast::<u8>().add(index * stride).cast::<T>() }
+}
+
 /// Read a versioned callback-table prefix without first forming a reference to
 /// the runtime's possibly larger current struct.
 unsafe fn read_render_callbacks(

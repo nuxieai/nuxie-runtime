@@ -1,9 +1,11 @@
 //! What a host needs to draw an engine text field as the platform's own,
 //! read from a step: its look and its text.
 
-use super::player_driver::read_scene_object;
+use super::player_driver::{
+    NUX_SCENE_OBJECT_FIELDS, NUX_SCENE_OBJECT_MIN_SIZE, read_scene_object, scene_object_align,
+};
 use super::*;
-use nuxie::page_player::{TextFieldReadError, scene_text, text_field_look};
+use nuxie::page_player::{SceneObject, TextFieldReadError, scene_text, text_field_look};
 
 /// The most fields one read takes.
 const NUX_PLAYER_TEXT_FIELDS_MAX: usize = 4096;
@@ -13,6 +15,19 @@ const NUX_PLAYER_SCENE_TEXT_MAX: usize = 1024 * 1024;
 
 /// One field to read: an engine text input and, when `has_placeholder`
 /// is 1, the text that shows its placeholder.
+///
+/// The record holds two `NuxSceneObject`s by value, so it is not
+/// append-only: a field appended to `NuxSceneObject` moves
+/// `has_placeholder` and `placeholder`. The record is read as C lays it out
+/// from the header the host was built against, found from
+/// `field.struct_size`, which is `sizeof(NuxSceneObject)` there: `field`
+/// follows `struct_size` at the scene object's alignment, `has_placeholder`
+/// follows `field`, `placeholder` follows it at that alignment, and the
+/// record ends at a whole number of it. `struct_size` must be the size that
+/// layout gives, `field.struct_size` at least the first size a scene object
+/// had and a whole number of its alignment, and, when `has_placeholder` is
+/// 1, `placeholder.struct_size` the same as `field.struct_size`, or
+/// INVALID_STRUCT_SIZE. Initialize every `struct_size` to its `sizeof`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct NuxTextFieldObjects {
@@ -21,6 +36,100 @@ pub struct NuxTextFieldObjects {
     pub has_placeholder: u32,
     pub placeholder: NuxSceneObject,
 }
+
+/// Where a host's `NuxTextFieldObjects` holds its parts, as C lays the
+/// record out around scene objects `object_size` bytes long (the record's
+/// doc).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RecordLayout {
+    pub(crate) field: usize,
+    pub(crate) has_placeholder: usize,
+    pub(crate) placeholder: usize,
+    pub(crate) size: usize,
+}
+
+impl RecordLayout {
+    /// The layout around scene objects `object_size` bytes long: none when
+    /// that is below the first size a scene object had or not a whole
+    /// number of its alignment, or the layout would not fit in memory.
+    pub(crate) fn of(object_size: usize) -> Option<Self> {
+        let align = scene_object_align(object_size);
+        if object_size < NUX_SCENE_OBJECT_MIN_SIZE || !object_size.is_multiple_of(align) {
+            return None;
+        }
+        let flag = std::mem::size_of::<u32>();
+        let field = flag.checked_next_multiple_of(align)?;
+        let has_placeholder = field.checked_add(object_size)?;
+        let placeholder = has_placeholder
+            .checked_add(flag)?
+            .checked_next_multiple_of(align)?;
+        let size = placeholder
+            .checked_add(object_size)?
+            .checked_next_multiple_of(align.max(std::mem::align_of::<u32>()))?;
+        Some(Self {
+            field,
+            has_placeholder,
+            placeholder,
+            size,
+        })
+    }
+}
+
+/// The objects the host's record at `record`, `size` bytes long, names:
+/// its field, and its placeholder when `has_placeholder` is 1. The record
+/// is laid out from its field's size (`RecordLayout`), which sits where the
+/// layout its own alignment gives puts it: each alignment a scene object
+/// can have is tried, and exactly one must give a layout of `size` bytes
+/// with the field where it was read. Nothing past that check is read.
+///
+/// # Safety
+/// `record` points to `size` readable bytes, aligned for a `u32`.
+unsafe fn read_record(
+    record: *const u8,
+    size: usize,
+) -> Result<(SceneObject, Option<SceneObject>), NuxStatus> {
+    let u32_at = |offset: usize| unsafe { record.add(offset).cast::<u32>().read() };
+    let mut aligns: Vec<usize> = NUX_SCENE_OBJECT_FIELDS
+        .iter()
+        .map(|field| field.align)
+        .collect();
+    aligns.sort_unstable();
+    aligns.dedup();
+    let mut found = aligns.into_iter().filter_map(|align| {
+        let field = std::mem::size_of::<u32>().checked_next_multiple_of(align)?;
+        if field.checked_add(std::mem::size_of::<u32>())? > size {
+            return None;
+        }
+        let object_size = usize::try_from(u32_at(field)).ok()?;
+        RecordLayout::of(object_size)
+            .filter(|layout| layout.field == field && layout.size == size)
+            .map(|layout| (layout, object_size))
+    });
+    let (layout, object_size) = match (found.next(), found.next()) {
+        (Some(first), None) => first,
+        // Two alignments put the field in two places, each giving a layout
+        // of this size, or none does.
+        (Some(_), Some(_)) | (None, _) => return Err(NuxStatus::InvalidStructSize),
+    };
+    let object_at = |offset: usize| unsafe { record.add(offset).cast::<NuxSceneObject>() };
+    let field = unsafe { read_scene_object(object_at(layout.field)) }?;
+    let placeholder = match u32_at(layout.has_placeholder) {
+        0 => None,
+        1 => {
+            if usize::try_from(u32_at(layout.placeholder)).ok() != Some(object_size) {
+                return Err(NuxStatus::InvalidStructSize);
+            }
+            Some(unsafe { read_scene_object(object_at(layout.placeholder)) }?)
+        }
+        _ => return Err(NuxStatus::InvalidArgument),
+    };
+    Ok((field, placeholder))
+}
+
+/// The first size `NuxTextFieldLook` had, which a host's looks are at
+/// least.
+const NUX_TEXT_FIELD_LOOK_MIN_SIZE: usize =
+    std::mem::offset_of!(NuxTextFieldLook, placeholder_length) + std::mem::size_of::<usize>();
 
 /// A text field's look, copied out of a step. Colors are ARGB.
 /// `font_asset` is the index, in the file's assets, of the font it draws
@@ -60,9 +169,12 @@ pub struct NuxTextFieldLook {
 /// be this player's and name its current render revision, or
 /// HANDLE_MISMATCH. NOT_FOUND when an object names nothing,
 /// INVALID_ARGUMENT when a field is not a text input or a placeholder
-/// is not a text, INVALID_STRUCT_SIZE when a record's `struct_size` is
-/// not its struct's size. `out` is written only when every field reads.
-/// Changes nothing in the scene.
+/// is not a text. Both arrays step by the `struct_size` their first element
+/// carries, as `nux_player_island_frames`'s do: every element must carry
+/// it, a record must be laid out as its doc says and a look be at least its
+/// struct's first size, or INVALID_STRUCT_SIZE; a look is written up to
+/// the smaller of its size and this runtime's. `out` is written only when
+/// every field reads. Changes nothing in the scene.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nux_player_text_fields(
     player: *const NuxPlayer,
@@ -107,34 +219,26 @@ pub unsafe extern "C" fn nux_player_text_fields(
         if fields.is_null() || out.is_null() {
             return NuxStatus::NullArgument;
         }
-        // Each array steps by its struct's size, so every element must be
-        // exactly that size: a shorter or longer one would move the next.
-        let exact = |size: u32, of: usize| usize::try_from(size).ok() == Some(of);
-        for index in 0..count {
-            let field_size = unsafe { fields.add(index).cast::<u32>().read() };
-            let out_size = unsafe { out.add(index).cast::<u32>().read() };
-            if !exact(field_size, std::mem::size_of::<NuxTextFieldObjects>())
-                || !exact(out_size, std::mem::size_of::<NuxTextFieldLook>())
-            {
-                return NuxStatus::InvalidStructSize;
-            }
-        }
+        // Each array steps by the size its first element carries.
+        let minimum =
+            RecordLayout::of(NUX_SCENE_OBJECT_MIN_SIZE).map_or(usize::MAX, |layout| layout.size);
+        let field_stride = match unsafe { sized_array_stride(fields, count, minimum) } {
+            Ok(stride) => stride,
+            Err(status) => return status,
+        };
+        let out_stride = match unsafe {
+            sized_array_stride(out.cast_const(), count, NUX_TEXT_FIELD_LOOK_MIN_SIZE)
+        } {
+            Ok(stride) => stride,
+            Err(status) => return status,
+        };
         let mut objects = Vec::with_capacity(count);
         for index in 0..count {
-            let record = unsafe { fields.add(index).read() };
-            let field = match unsafe { read_scene_object(&raw const record.field) } {
-                Ok(object) => object,
+            let record = unsafe { sized_array_element(fields, field_stride, index) };
+            match unsafe { read_record(record.cast(), field_stride) } {
+                Ok(read) => objects.push(read),
                 Err(status) => return status,
-            };
-            let placeholder = match record.has_placeholder {
-                0 => None,
-                1 => match unsafe { read_scene_object(&raw const record.placeholder) } {
-                    Ok(object) => Some(object),
-                    Err(status) => return status,
-                },
-                _ => return NuxStatus::InvalidArgument,
-            };
-            objects.push((field, placeholder));
+            }
         }
         let artboard = player.artboard.instance.borrow();
         let mut looks = Vec::with_capacity(count);
@@ -178,8 +282,14 @@ pub unsafe extern "C" fn nux_player_text_fields(
                 placeholder_length: look.placeholder_len,
             });
         }
+        // Every element's size was checked above, so no write is refused.
         for (index, look) in looks.iter().enumerate() {
-            unsafe { out.add(index).write(*look) };
+            let at = unsafe { sized_array_element(out.cast_const(), out_stride, index) };
+            if let Err(status) =
+                unsafe { write_caller_struct(at.cast_mut(), look, NUX_TEXT_FIELD_LOOK_MIN_SIZE) }
+            {
+                return status;
+            }
         }
         NuxStatus::Ok
     })

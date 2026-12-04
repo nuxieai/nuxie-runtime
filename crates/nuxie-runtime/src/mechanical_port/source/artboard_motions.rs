@@ -298,8 +298,26 @@ pub(super) struct Exit {
     /// The box as its `Drop` named it, for the engine's own drop.
     name: ObjectRef,
     instance: RefCell<LinearAnimationInstance>,
-    /// Reached its end: the box is dropped at the next batch point.
+    /// Reached its end: the box is dropped at the next batch point, or with
+    /// the leaving box it is in. Until then the exit holds its last pose.
     ended: Cell<bool>,
+}
+
+impl Exit {
+    /// Whether this exit's end drops its box: the box is the outermost
+    /// leaving one. A box in a leaving box goes with that box.
+    fn drops_its_box(&self) -> bool {
+        component_parent(&self.element)
+            .is_some_and(|parent| !LayoutComponent::is_within_leaving_in_artboard(&parent))
+    }
+
+    /// Whether this exit owes its instance time of its own: while it plays,
+    /// and once it ended while its drop waits (the next advance drops it,
+    /// or retries a refused drop). One that ended in a leaving box only
+    /// holds its pose: the exit above it owes the time until both go.
+    fn owes_time(&self) -> bool {
+        !self.ended.get() || self.drops_its_box()
+    }
 }
 
 /// A box a batch's `Drop` starts leaving, checked with the drops: the box,
@@ -1308,15 +1326,30 @@ impl Artboard {
             });
             Self::note_owed_time(root);
         }
-        for exit in exits.iter().filter(|exit| !exit.ended.get()) {
+        // Our layer (UNIV-7710): the one place the order between played
+        // motions and exits is decided. Exits apply after the played
+        // motions, in the order their boxes started leaving, for the whole
+        // leaving life: an exit holds its last pose until its box is
+        // dropped. One that ended is not advanced, but applies that pose on
+        // every advance, so an ordinary motion on the same property never
+        // shows through: a box retained in a leaving box after its own exit
+        // ended, or one whose drop a bound state machine refuses.
+        let mut exit_ended = false;
+        for exit in &exits {
             let Ok(mut instance) = exit.instance.try_borrow_mut() else {
                 continue;
             };
-            instance.advance(elapsed_seconds, None);
-            instance.apply(1.0);
-            if !instance.keep_going() {
-                exit.ended.set(true);
+            if !exit.ended.get() {
+                instance.advance(elapsed_seconds, None);
+                if !instance.keep_going() {
+                    exit.ended.set(true);
+                    exit_ended = true;
+                }
             }
+            instance.apply(1.0);
+        }
+        if exit_ended {
+            Self::note_owed_time(root);
         }
         elapsed_seconds != 0.0
     }
@@ -1338,15 +1371,22 @@ impl Artboard {
     /// writer of that state; the mutations of the motions and exits each
     /// end here.
     fn note_owed_time(root: &CoreHandle) {
-        let Some((owes, state)) = root.with_downcast::<Artboard, _>(|artboard| {
-            let owes = artboard.command_tree.as_ref().is_some_and(|tree| {
-                !tree.motions.roster.playing().is_empty() || !tree.motions.exits.is_empty()
-            });
-            (owes, artboard.dirty_state.clone())
+        let Some((playing, exits, state)) = root.with_downcast::<Artboard, _>(|artboard| {
+            let (playing, exits) = artboard
+                .command_tree
+                .as_ref()
+                .map(|tree| {
+                    (
+                        !tree.motions.roster.playing().is_empty(),
+                        tree.motions.exits.clone(),
+                    )
+                })
+                .unwrap_or_default();
+            (playing, exits, artboard.dirty_state.clone())
         }) else {
             return;
         };
-        state.set_owes_time(owes);
+        state.set_owes_time(playing || exits.iter().any(|exit| exit.owes_time()));
     }
 
     /// An exit that ended drops its box: at the instance's next batch
@@ -1375,10 +1415,7 @@ impl Artboard {
             .unwrap_or_default();
         let drops: Vec<Command> = ended
             .iter()
-            .filter(|exit| {
-                component_parent(&exit.element)
-                    .is_some_and(|parent| !LayoutComponent::is_within_leaving_in_artboard(&parent))
-            })
+            .filter(|exit| exit.drops_its_box())
             .map(|exit| Command::Drop {
                 element: exit.name,
                 exit: None,

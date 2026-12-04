@@ -1743,7 +1743,11 @@ impl LayoutComponent {
                 std::mem::take(&mut layout.layout_children)
             })
             .expect("live Layout owner");
-        Self::clear_detached_layout_ownership(Some(owner), &detached);
+        Self::clear_detached_layout_ownership(
+            Some(owner),
+            &detached,
+            Self::is_within_leaving(owner),
+        );
         let mut nodes = Vec::new();
         for (_, provider) in Self::layout_providers_nested_with_solo(owner, false, active_solo) {
             let active = active_participant
@@ -4543,7 +4547,17 @@ impl LayoutComponent {
         #[cfg(feature = "tools")]
         self.layout_data.clear_children();
         let owner = self.base.base.base.base.base.handle();
-        Self::clear_detached_layout_ownership(owner.as_ref(), &detached);
+        // This box is borrowed: ask from its parent up.
+        let in_leaving = self.is_leaving()
+            || self
+                .base
+                .base
+                .base
+                .base
+                .base
+                .parent_handle()
+                .is_some_and(|parent| Self::is_within_leaving(&parent));
+        Self::clear_detached_layout_ownership(owner.as_ref(), &detached, in_leaving);
     }
     fn mark_layout_tree_topology_dirty(&mut self) {
         self.layout_tree_topology_dirty = true;
@@ -4570,7 +4584,15 @@ impl LayoutComponent {
                 .flatten();
         }
     }
-    fn clear_detached_layout_ownership(owner: Option<&CoreHandle>, nodes: &[LayoutNodeKey]) {
+    /// `nodes`, which `owner` held as its layout children, are no longer
+    /// in its layout: each is owned by no node, and forgets of its solve
+    /// what `forget_solve_out_of_layout` says. `in_leaving`: `owner` is in
+    /// a leaving box.
+    fn clear_detached_layout_ownership(
+        owner: Option<&CoreHandle>,
+        nodes: &[LayoutNodeKey],
+        in_leaving: bool,
+    ) {
         let owns_children = owner.is_some_and(|owner| {
             nodes.first().is_some_and(|first| {
                 first
@@ -4588,22 +4610,43 @@ impl LayoutComponent {
             let Some(node_owner) = layout_node_owner_for(node) else {
                 continue;
             };
-            node_owner.with_mut(|object| {
-                if let Some(layout) = object.as_layout_component_mut() {
-                    // YGNodeRemoveAllChildren replaces the cached YGLayout with
-                    // a default layout while deliberately retaining hasNewLayout.
-                    layout.layout_data.solved_layout =
-                        Layout::new(0.0, 0.0, f32::NAN, f32::NAN);
-                    layout.solved_padding = LayoutPadding::default();
-                } else if let Some(participant) = object
-                    .as_any_mut()
-                    .downcast_mut::<crate::mechanical_port::source::layout::layout_participant::LayoutParticipant>()
-                {
-                    if let Some(data) = participant.native_layout_data_mut() {
-                        data.solved_layout = Layout::new(0.0, 0.0, f32::NAN, f32::NAN);
-                    }
-                }
-            });
+            node_owner.with_mut(|object| Self::forget_solve_out_of_layout(object, in_leaving));
+        }
+    }
+    /// What a node taken out of its parent's layout forgets of its last
+    /// solve: YGNodeRemoveAllChildren replaces each removed child's cached
+    /// YGLayout with a default layout while deliberately retaining
+    /// hasNewLayout. A node added back is solved again.
+    ///
+    /// Our layer (UNIV-7710): what leaving keeps. A leaving box, and all
+    /// that is in it across mounts (`in_leaving`, the parent is in one),
+    /// forgets nothing: it keeps every solved layout output it had when it
+    /// began to leave until it is dropped. Nothing lays it out again, and
+    /// its content is drawn from them: a fitted leaf's content box and an
+    /// island's (`css_content_box`), its content's offset
+    /// (`css_content_offset`), a flight's resting box. Its committed layout
+    /// and padding, its border, its content's item and the solves of what
+    /// is in it are never forgotten here.
+    fn forget_solve_out_of_layout(
+        object: &mut dyn crate::mechanical_port::source::core::CoreObject,
+        in_leaving: bool,
+    ) {
+        if let Some(layout) = object.as_layout_component_mut() {
+            if in_leaving || layout.is_leaving() {
+                return;
+            }
+            layout.layout_data.solved_layout = Layout::new(0.0, 0.0, f32::NAN, f32::NAN);
+            layout.solved_padding = LayoutPadding::default();
+        } else if let Some(participant) = object
+            .as_any_mut()
+            .downcast_mut::<crate::mechanical_port::source::layout::layout_participant::LayoutParticipant>()
+        {
+            if in_leaving {
+                return;
+            }
+            if let Some(data) = participant.native_layout_data_mut() {
+                data.solved_layout = Layout::new(0.0, 0.0, f32::NAN, f32::NAN);
+            }
         }
     }
     /// Whether the real collection walk reaches this child and takes its node.

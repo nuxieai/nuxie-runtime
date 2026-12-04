@@ -1967,7 +1967,10 @@ impl Artboard {
     /// the artboards it mounts included, for as long as it leaves: where a
     /// layout is solved, committed or moved on, a box in a leaving box is
     /// passed over (`LayoutComponent::is_within_leaving`), so nothing is
-    /// done here. What it mounts plays on: only its layout holds.
+    /// done here. Leaving its parent's layout children, it keeps every
+    /// solved output it had (`LayoutComponent::forget_solve_out_of_layout`
+    /// says what leaving keeps), since its content is drawn from them.
+    /// What it mounts plays on: only its layout holds.
     fn start_leaving(element: &CoreHandle) {
         element.with_mut(|object| {
             if let Some(layout) = object.as_layout_component_mut() {

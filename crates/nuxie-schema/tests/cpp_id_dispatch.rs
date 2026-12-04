@@ -74,14 +74,18 @@ fn id_dispatch_matches_current_cpp_and_remains_uint_on_the_wire() {
     let actual: BTreeSet<_> = (0..=u16::MAX)
         .filter(|key| nuxie_schema::is_id_property_key(*key))
         .collect();
+    // Nuxie-owned keys (60000 and up, defs/nuxie/README.md) are not in the
+    // C++ headers, such as PropertyTransition's interpolatorId (60036); they
+    // still go over the wire as a uint, checked below.
+    let upstream: BTreeSet<_> = actual.iter().copied().filter(|key| *key < 60000).collect();
     assert_eq!(
-        actual, setters,
+        upstream, setters,
         "Id dispatch must follow current headers, not the historical seed alone"
     );
     let uint_setters = keys(&source, "static void setUint(", &property_keys);
     let uint_getters = keys(&source, "static uint32_t getUint(", &property_keys);
-    assert!(actual.is_subset(&uint_setters));
-    assert!(actual.is_subset(&uint_getters));
+    assert!(upstream.is_subset(&uint_setters));
+    assert!(upstream.is_subset(&uint_getters));
     for key in actual {
         assert_eq!(
             nuxie_schema::core_registry_field_kind_by_property_key(key),

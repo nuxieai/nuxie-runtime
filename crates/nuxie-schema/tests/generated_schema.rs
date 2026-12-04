@@ -18,8 +18,9 @@ fn generated_schema_exposes_current_runtime_definition_set() {
     // (61000 to 61005, including TextStyleCssText, docs/CSS_LAYOUT.md).
     // Live-move records add LiveStep, LiveStepUnit and LiveFlight
     // (62001–62003). Keyed lists add KeyedRowArtboard (60003), and spring
-    // easings SpringInterpolator (60004).
-    assert_eq!(DEFINITIONS.len(), 377);
+    // easings SpringInterpolator (60004), and transitions PropertyTransition
+    // (60005).
+    assert_eq!(DEFINITIONS.len(), 378);
     assert!(definition_by_name("Folder").is_none());
     assert!(definition_by_type_key(102).is_none());
     assert_eq!(
@@ -61,8 +62,9 @@ fn generated_schema_exposes_current_runtime_definition_set() {
     // StateTransition's isHold (60023) and ArtboardComponentList's
     // rowArtboardId (60024) and isPageRows (60026) are Nuxie augmentations,
     // and KeyedRowArtboard adds its artboardId (60025). SpringInterpolator
-    // adds its bounce, stiffness, damping and mass (60029 to 60032).
-    assert_eq!(runtime_property_count, 842);
+    // adds its bounce, stiffness, damping and mass (60029 to 60032), and
+    // PropertyTransition its five (60033 to 60037).
+    assert_eq!(runtime_property_count, 847);
 
     let animatable_property_count = DEFINITIONS
         .iter()
@@ -108,8 +110,9 @@ fn generated_schema_exposes_current_runtime_definition_set() {
     // transfers (62029), LiveFlight's key and sizeMode (62031, 62032), and
     // upstream 515eb61d's aspectRatioAxisValue (546), KeyedRowArtboard's
     // artboardId (60025) and ArtboardComponentList's isPageRows (60026), and
-    // SpringInterpolator's bounce, stiffness, damping and mass (60029 to 60032).
-    assert_eq!(described_property_count, 598);
+    // SpringInterpolator's bounce, stiffness, damping and mass (60029 to 60032),
+    // and PropertyTransition's five (60033 to 60037).
+    assert_eq!(described_property_count, 603);
 }
 
 #[test]

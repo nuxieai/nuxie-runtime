@@ -248,6 +248,7 @@ fn nuxie_definitions_stay_out_of_the_cpp_registry() {
             ("TextStyleDecoration", 60002),
             ("KeyedRowArtboard", 60003),
             ("SpringInterpolator", 60004),
+            ("PropertyTransition", 60005),
             ("LayoutCssStyle", 61000),
             ("BoxBorder", 61001),
             ("BoxGradient", 61002),

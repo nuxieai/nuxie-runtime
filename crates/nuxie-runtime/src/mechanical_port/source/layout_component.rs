@@ -51,6 +51,54 @@ pub fn is_transparent_layout_container(component: &CoreHandle) -> bool {
             .is_type_of(crate::mechanical_port::source::generated::solo_base::SoloBase::TYPE_KEY)
 }
 
+/// Our layer (UNIV-7604): whether the artboard's layout reaches the layout
+/// box `owner`, so that the layout pass lays out what is placed under it.
+/// It is the walk the pass collects a box's layout children with
+/// (`layout_providers_children_with_solo`), run upward: from `owner`, each
+/// step up passes only containers the pass looks through
+/// (`is_transparent_layout_container`; of a solo, only its active
+/// component) to the next layout box, until the artboard. Anything else
+/// above, such as a sliced node or a shape, ends the walk: no layout reaches
+/// what is under it.
+pub fn layout_reaches(owner: &CoreHandle) -> bool {
+    let parent_of = |node: &CoreHandle| {
+        node.with(|object| object.component_parent_handle())
+            .flatten()
+    };
+    let mut child = owner.clone();
+    let Some(mut current) = parent_of(owner) else {
+        // The artboard.
+        return true;
+    };
+    loop {
+        if current.is_type_of(LayoutComponentBase::TYPE_KEY) {
+            child = current.clone();
+            match parent_of(&current) {
+                Some(parent) => current = parent,
+                None => return true,
+            }
+            continue;
+        }
+        if !is_transparent_layout_container(&current) {
+            return false;
+        }
+        let active = current
+            .with_downcast::<crate::mechanical_port::source::solo::Solo, _>(|solo| {
+                solo.active_component()
+            });
+        if let Some(active) = active
+            && active.as_ref() != Some(&child)
+        {
+            return false;
+        }
+        let Some(parent) = parent_of(&current) else {
+            return false;
+        };
+        child = current;
+        current = parent;
+    }
+}
+
 /// Lists reached through containers join only when explicitly flagged.
 pub fn joins_layout_through_container(
     component: &dyn crate::mechanical_port::source::core::CoreObject,

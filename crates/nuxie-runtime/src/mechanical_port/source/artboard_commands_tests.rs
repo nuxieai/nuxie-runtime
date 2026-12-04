@@ -5416,9 +5416,11 @@ fn laid_out(row: usize) -> bool {
 /// batch with each other box dropped after it, in one batch with each
 /// other box moved first into row "out", and moved back to where it was
 /// in a second batch; and a box with a shape created first in each row,
-/// alone and moved to row "out" in a second batch. Moves into a row no
-/// layout reaches are left out: the box would keep the frame it had there
-/// (UNIV-7833).
+/// alone and moved to row "out" in a second batch. A move into a row no
+/// layout reaches is refused as `MoveOutsideLayout` and changes nothing
+/// (UNIV-7833): each box moved to every place of rows "in" and "across";
+/// a box of those rows moved to row "out" and back in a second batch; and
+/// a box created in row "out" moved to each of them in a second batch.
 fn slicer_cases(scene: &[Vec<Sliced>; 3]) -> Vec<SlicerCase> {
     let (_, ids) = fixtures::slicer_scene(scene);
     let loaded = |name: &str| ObjectRef::Loaded(ids[name]);
@@ -5440,6 +5442,13 @@ fn slicer_cases(scene: &[Vec<Sliced>; 3]) -> Vec<SlicerCase> {
             refusal: None,
             expected,
         });
+    };
+    let mut refused = Vec::new();
+    let outside_layout = |element: ObjectRef| {
+        Some(BatchProblem::MoveOutsideLayout {
+            element,
+            instead: INSTEAD_OF_A_MOVE_OUTSIDE_LAYOUT,
+        })
     };
     for dropped in &names {
         case(
@@ -5530,6 +5539,35 @@ fn slicer_cases(scene: &[Vec<Sliced>; 3]) -> Vec<SlicerCase> {
                 }
             }
         }
+        for row in (0..3).filter(|row| !laid_out(*row)) {
+            for at in 0..=others[row].len() {
+                refused.push(SlicerCase {
+                    name: format!("refused move {name} to {}:{at}", SLICER_ROWS[row]),
+                    batches: vec![vec![Command::Move {
+                        id: loaded(name),
+                        parent: row_of(row),
+                        after: after(&others, row, at),
+                    }]],
+                    refusal: outside_layout(loaded(name)),
+                    expected: scene.clone(),
+                });
+            }
+        }
+        if !laid_out(home_row) {
+            refused.push(SlicerCase {
+                name: format!("refused move {name} to out:0; back"),
+                batches: vec![
+                    vec![Command::Move {
+                        id: loaded(name),
+                        parent: row_of(2),
+                        after: after(&others, 2, 0),
+                    }],
+                    vec![back.clone()],
+                ],
+                refusal: outside_layout(loaded(name)),
+                expected: sliced_moved(scene, name, 2, 0),
+            });
+        }
     }
     let created = Sliced::Solid("x");
     for row in 0..3 {
@@ -5560,7 +5598,28 @@ fn slicer_cases(scene: &[Vec<Sliced>; 3]) -> Vec<SlicerCase> {
                 moved,
             );
         }
+        if laid_out(row) {
+            for to in (0..3).filter(|to| !laid_out(*to)) {
+                refused.push(SlicerCase {
+                    name: format!(
+                        "refused create x at {}:0; move x to {}:0",
+                        SLICER_ROWS[row], SLICER_ROWS[to]
+                    ),
+                    batches: vec![
+                        create.clone(),
+                        vec![Command::Move {
+                            id: ObjectRef::Id(100),
+                            parent: row_of(to),
+                            after: after(scene, to, 0),
+                        }],
+                    ],
+                    refusal: outside_layout(ObjectRef::Id(100)),
+                    expected: expected.clone(),
+                });
+            }
+        }
     }
+    cases.extend(refused);
     cases
 }
 
@@ -5663,6 +5722,124 @@ fn a_gradient_moved_out_of_a_slicer_loses_its_deformation() {
     }
     assert_eq!(written, drawn);
     assert_eq!(first_difference(&file.snapshots(), &live.snapshots()), None);
+}
+
+/// A box with a shape above it is neither dropped nor moved, and is not a
+/// place to move a box to (`ShapeAboveBox`, UNIV-7831): its paths are the
+/// shape's, which nothing takes back. Each refusal names the alternative,
+/// and the instance draws and reads as the file it was loaded from.
+#[test]
+fn a_box_under_a_shape_is_not_dropped_or_moved() {
+    let under_shape = |element: ObjectRef| BatchProblem::ShapeAboveBox {
+        element,
+        instead: INSTEAD_OF_A_BOX_UNDER_A_SHAPE,
+    };
+    for boxes in [1, 2] {
+        let bytes = fixtures::box_in_a_shape(boxes);
+        let file = Live::load(&bytes).expect("a box in a shape");
+        let written = file.frame(0.0);
+        let live = Live::load(&bytes).expect("a box in a shape");
+        live.frame(0.0);
+        let to_row = |id: ObjectRef| Command::Move {
+            id,
+            parent: ObjectRef::Loaded(3),
+            after: Some(ObjectRef::Loaded(6)),
+        };
+        // The box above the rectangle, and with two the box above it.
+        let mut refused: Vec<(Vec<Command>, BatchProblem)> = Vec::new();
+        for element in (0..boxes).map(|n| ObjectRef::Loaded(12 + 3 * n as u32)) {
+            refused.push((vec![Command::Drop { element }], under_shape(element)));
+            refused.push((vec![to_row(element)], under_shape(element)));
+        }
+        // A box created in the row, moved into the box under the shape, and
+        // under a box the batch creates there.
+        let mut create = solid_box_commands(100, ObjectRef::Loaded(3), Some(ObjectRef::Loaded(6)));
+        live.apply(&create).expect("a box created in the row");
+        live.frame(0.0);
+        refused.push((
+            vec![Command::Move {
+                id: ObjectRef::Id(100),
+                parent: ObjectRef::Loaded(12),
+                after: None,
+            }],
+            under_shape(ObjectRef::Id(100)),
+        ));
+        create = box_commands(200, ObjectRef::Loaded(12), None, fixtures::RED);
+        create.push(Command::Move {
+            id: ObjectRef::Id(100),
+            parent: ObjectRef::Id(200),
+            after: None,
+        });
+        refused.push((create, under_shape(ObjectRef::Id(100))));
+        for (batch, problem) in refused {
+            let error = live.apply(&batch).expect_err("refused");
+            assert_eq!(error.problem, problem, "{boxes} boxes: {batch:?}");
+            let text = error.to_string();
+            assert!(
+                text.contains("drop the nearest box above the shape") && text.contains("UNIV-7831"),
+                "{text}"
+            );
+        }
+        live.apply(&[Command::Drop {
+            element: ObjectRef::Id(100),
+        }])
+        .expect("the created box drops");
+        assert_eq!(live.frame(0.0), written, "{boxes} boxes");
+        assert_eq!(
+            first_difference(&file.snapshots(), &live.snapshots()),
+            None,
+            "{boxes} boxes"
+        );
+    }
+}
+
+/// A box is not moved into a place no layout reaches (`MoveOutsideLayout`,
+/// UNIV-7833), whether the new parent is loaded there or created there in
+/// the same batch; the refusal names the alternative. A box created there
+/// is placed, and a box moved out of there applies.
+#[test]
+fn a_box_is_not_moved_where_no_layout_reaches() {
+    use Sliced::Solid;
+    let scene = [vec![Solid("a")], vec![], vec![Solid("b")]];
+    let (bytes, ids) = fixtures::slicer_scene(&scene);
+    let live = Live::load(&bytes).expect("a slicer scene");
+    live.frame(0.0);
+    let into_in = |id: ObjectRef, parent: ObjectRef| Command::Move {
+        id,
+        parent,
+        after: None,
+    };
+    let b = ObjectRef::Loaded(ids["b"]);
+    let outside = BatchProblem::MoveOutsideLayout {
+        element: b,
+        instead: INSTEAD_OF_A_MOVE_OUTSIDE_LAYOUT,
+    };
+    let error = live
+        .apply(&[into_in(b, ObjectRef::Loaded(ids["in"]))])
+        .expect_err("refused");
+    assert_eq!(error.problem, outside);
+    let text = error.to_string();
+    assert!(
+        text.contains("drop the box and create it again in its new place")
+            && text.contains("UNIV-7833"),
+        "{text}"
+    );
+    let mut batch = box_commands(100, ObjectRef::Loaded(ids["in"]), None, fixtures::RED);
+    batch.push(into_in(b, ObjectRef::Id(100)));
+    assert_eq!(live.apply(&batch).expect_err("refused").problem, outside);
+    live.apply(&box_commands(
+        100,
+        ObjectRef::Loaded(ids["in"]),
+        None,
+        fixtures::RED,
+    ))
+    .expect("a box created where no layout reaches");
+    live.frame(0.0);
+    live.apply(&[into_in(
+        ObjectRef::Loaded(ids["a"]),
+        ObjectRef::Loaded(ids["out"]),
+    )])
+    .expect("a box moved out of a sliced node");
 }
 
 /// The parent-changed step, run on a loaded box with the rebuild after it,

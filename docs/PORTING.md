@@ -3349,59 +3349,29 @@ any dropped id is. If that batch is refused (a state machine bound since the
 exit began), the box stays leaving, drawn at its exit's last pose, and every
 later advance tries again (one check, no rebuild); it is dropped at the
 first advance after the machine is unbound. A leaving box counts as a motion
-playing (`Artboard::has_playing_motions`, which counts exits, the instance's
-own and those of every instance it mounts): on every page a step after which
-a box still leaves keeps going and is not settled, a step of zero time
-included, and a static page advances by the step's elapsed time, so an exit
-there ends. The step the box is dropped in settles. While the drop is refused
+playing (`Artboard::has_playing_motions`, which counts exits): on every
+page a step after which a box still leaves keeps going and is not settled,
+a step of zero time included, and a static page advances by the step's
+elapsed time, so an exit there ends. The step the box is dropped in settles. While the drop is refused
 the page keeps advancing and does not settle.
 
-Owed time. An exit, as a played motion, is work its instance owes, and
-whatever decides whether that instance gets time knows it. Each instance
-keeps a flag of its own, written by one writer when a motion or exit starts
-or ends (`note_owed_time`), and a count of the instances mounted directly in
-its hosts that owe, themselves or below. An instance that owes and is
-attached holds one count in the instance it is mounted under (`OwingEdge`),
-so one read answers "this instance or anything it mounts has a motion
-playing or an exit pending" (`Artboard::owes_time`: the flag, or a count
-above zero) with no walk. A change moves the count up one edge at a time,
-only as far as an answer changes. The attachment has one writer
-(`RuntimeArtboardDirtyHandle::set_attachment`): a mount (`set_host_state`)
-takes the count to the new host's instance, and every way an instance stops
-being mounted lets go of it there (`unmount`): a nested artboard swapping its
-instance, binding it to null, or dropped; a list discarding a row, cleared,
-unbound or dropped; a live move or a renewal taking the instance out. An
-instance dropped while attached gives its count back as it goes. An instance
-someone else still holds after its host lets go of it is no longer the
-page's: the page owes nothing for it, and no host gives it time. Every place
-that can skip an advance reads the answer:
+Owed time. An exit, as a played motion, is work its instance owes. The
+instance keeps one flag, written by one writer when a motion or exit starts
+or ends (`note_owed_time`), and `Artboard::has_playing_motions` reads it
+(`RuntimeArtboardDirtyHandle::owes_time`) for the page's continuation, its
+settle and a static page's clock, as above. It answers for the instance the
+batch reached, the page's own artboard; what an instance it mounts owes is
+not counted.
 
-- a page: `has_playing_motions` is that answer, so a page whose only motion
-  or exit plays on a mounted instance keeps going, is unsettled and, if
-  static, advances;
-- a list row never sleeps while it owes (`Artboard::row_quiet_state`), and a
-  sleeping row whose answer turns to owing wakes;
-- a host that does not advance what it mounts hands the owed time down the
-  chain the normal advance takes, one host at a time
-  (`Artboard::hand_down_owed_time`, `Artboard::advance_owed_time`): each
-  mounted instance that owes gets the time at the host's clock rate, its own
-  motions and exits advance and drop their boxes and nothing else of it
-  runs, and each of its hosts hands the time on. A nested artboard's rate is
-  its speed, a negative speed counting as 1 (`NestedArtboard::clock_rate`,
-  the rule its advance asks too); a list has no clock of its own. So a speed
-  of zero holds owed work under it as it holds the rest of the instance, and
-  an exit under a host at half speed takes as long whether or not a host
-  above it is paused. The hosts that skip: a nested artboard collapsed
-  (hidden, or a solo's inactive child) or paused, a list collapsed or with
-  no rows, and rows a live move puts to sleep. A hidden or paused host never
-  holds a leaving box forever. A quantized host's quantum is not applied to
-  the owed time it hands down;
-- a row that owes is never pooled, whether its item is taken out or
-  scrolled out of a virtualized list: it is discarded (`row_owes_time`, the
-  one rule), so a pooled row owes nothing.
-
-A row that is not realized has no instance and owes nothing. The report of a
-motion ending on a mounted instance is left for later; its time is not.
+Left for later, UNIV-7888 (time owed by a mounted instance): a batch applied
+to a nested artboard's or a list row's instance through the Rust API gets
+its exit and motion time only while its host advances it. Under a paused,
+hidden or sleeping host (a collapsed nested artboard, a collapsed list, a
+row asleep or put to sleep by a live move) it gets none, and the page does
+not count it: a static page passes it no time and a page may settle while
+it is owed. Nothing refuses such a batch. No product route reaches a mounted
+instance until the path-addressed writer. The report of a motion ending on a
+mounted instance waits for the same issue.
 
 What it costs. The batch that starts an exit pays one rebuild and moves the
 tree revision, as a drop does. Each advance pays the exit's advance and apply,
@@ -3445,13 +3415,9 @@ refusal restoring exactly, a `Drop` of the leaving box among them; a
 rebuild mid-exit changing nothing; boxes mid-transition, the boxes of a
 mounted artboard included, holding their frames, and a nested artboard in
 a leaving box holding its frames while its own motion changes a layout
-style; and owed time across mounts: a nested artboard's exit and a list
-row's motion on an otherwise static page, a row that owes never sleeping,
-a paused host's exit ending, an instance let go of while it owes leaving
-the page settled and getting no time, and an exit under a host at half
-speed or at zero taking the same time whether or not a host above it is
-paused. The leaving boxes are part of the tree oracle's snapshot and of the rebuild
-oracle's lists.
+style; an exit target that is a definition part refused; and a pooled row
+reused for a new item carrying no leaving state. The leaving boxes are part
+of the tree oracle's snapshot and of the rebuild oracle's lists.
 
 ### Known: measured size arrives one advance late
 

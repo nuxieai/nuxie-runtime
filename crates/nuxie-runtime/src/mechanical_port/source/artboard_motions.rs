@@ -1321,13 +1321,13 @@ impl Artboard {
         elapsed_seconds != 0.0
     }
 
-    /// Whether a motion plays on the instance `root` or on any instance
-    /// mounted in it, or a box of one is leaving (UNIV-7710: its exit plays,
-    /// or has ended and drops at the next advance): a page with no clock of
-    /// its own (a static page) takes the step's elapsed time while one does,
-    /// and every page stays unsettled. Read from the instances' own state
-    /// (`RuntimeArtboardDirtyHandle::owes_time`), with no walk of what is
-    /// mounted.
+    /// Whether a motion plays on the instance `root`, or a box of it is
+    /// leaving (UNIV-7710: its exit plays, or has ended and drops at the
+    /// next advance): a page with no clock of its own (a static page) takes
+    /// the step's elapsed time while one does, and every page stays
+    /// unsettled. Read from the instance's own state
+    /// (`RuntimeArtboardDirtyHandle::owes_time`). What an instance it
+    /// mounts owes is not counted (UNIV-7888).
     pub(crate) fn has_playing_motions(root: &CoreHandle) -> bool {
         root.with_downcast::<Artboard, _>(|artboard| artboard.dirty_state.owes_time())
             .unwrap_or(false)
@@ -1347,73 +1347,6 @@ impl Artboard {
             return;
         };
         state.set_owes_time(owes);
-    }
-
-    /// Our layer (UNIV-7710): the time a host gives an instance it mounts
-    /// but does not advance (a hidden or paused nested artboard, a hidden
-    /// list's rows, a row asleep), already at that host's clock. The
-    /// instance's own motions and exits advance by `elapsed_seconds`, and
-    /// the exits that end drop their boxes, as they do in an advance;
-    /// nothing else of it runs. Then each of its hosts hands the time down
-    /// to what it mounts (`hand_down_owed_time`), as the normal advance
-    /// would. So no host's skip strands a motion or a leaving box.
-    pub(crate) fn advance_owed_time(instance: &CoreHandle, elapsed_seconds: f32) {
-        let Some(state) = instance.artboard_dirty_handle() else {
-            return;
-        };
-        if state.owes_own_time() {
-            Self::advance_motions_handle(instance, elapsed_seconds);
-            Self::drop_ended_exits(instance);
-        }
-        if !state.has_owing_mounts() {
-            return;
-        }
-        let hosts = instance
-            .with_downcast::<Artboard, _>(|artboard| artboard.artboard_hosts.clone())
-            .unwrap_or_default();
-        for host in hosts.iter() {
-            Self::hand_down_owed_time(host, elapsed_seconds, &[]);
-        }
-    }
-
-    /// Our layer (UNIV-7710): `host` hands owed time to each instance it
-    /// mounts that owes time and that it did not advance this time
-    /// (`advanced`), one host down the chain the normal advance takes: at
-    /// the host's own clock rate (`NestedArtboard::clock_rate`; a list has
-    /// none of its own). Nothing to do unless an instance mounted in the
-    /// host's artboard owes.
-    pub(crate) fn hand_down_owed_time(
-        host: &CoreHandle,
-        elapsed_seconds: f32,
-        advanced: &[CoreHandle],
-    ) {
-        let Some((rate, owing)) = host
-            .with(|object| {
-                let host = object.as_artboard_host()?;
-                if !host
-                    .parent_artboard()?
-                    .artboard_dirty_handle()?
-                    .has_owing_mounts()
-                {
-                    return None;
-                }
-                let rate = object
-                    .as_nested_artboard()
-                    .map_or(1.0, NestedArtboard::clock_rate);
-                let owing: Vec<CoreHandle> = (0..host.artboard_count())
-                    .filter_map(|index| host.artboard_instance(index as i32))
-                    .filter(|instance| instance.with_artboard(|artboard| artboard.owes_time()))
-                    .map(|instance| instance.core_handle())
-                    .collect();
-                Some((rate, owing))
-            })
-            .flatten()
-        else {
-            return;
-        };
-        for instance in owing.iter().filter(|owing| !advanced.contains(owing)) {
-            Self::advance_owed_time(instance, elapsed_seconds * rate);
-        }
     }
 
     /// An exit that ended drops its box: at the instance's next batch

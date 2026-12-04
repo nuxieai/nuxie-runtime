@@ -666,6 +666,35 @@ fn the_scene_writer_refuses_a_blend_no_reader_takes() {
     assert_eq!(answers, [Err(SceneWriteError::InvalidValue); 4]);
 }
 
+/// A reset rebuilds a scroll's physics as the scroll first took it. A scroll
+/// constraint a batch created reads no source, so it copies the file's
+/// physics at its own `physicsId` again, as its create copied it
+/// (`physics_named`): after a reset it drags, flings, overscrolls and
+/// springs back as it did before, on a fresh copy.
+#[test]
+fn a_reset_gives_a_created_scroll_the_file_s_physics_again() {
+    use crate::mechanical_port::source::constraints::scrolling::scroll_constraint::ScrollConstraint;
+    let live = Live::load(&fixtures::scroller_with_physics(false)).expect("the view");
+    let mut page = Page::new(live, false);
+    page.step_with(created_scroll(Some(0)))
+        .1
+        .expect("the scroll is created");
+    let scroll = page.live.object(103);
+    let physics_of = || {
+        scroll
+            .with_downcast::<ScrollConstraint, _>(ScrollConstraint::physics)
+            .flatten()
+    };
+    let first = scroll_script(&page.live, &scroll);
+    let ran = physics_of().expect("the created scroll runs the file's physics");
+
+    let (_, reset) = page.step_with_reset(SceneObject::created(Vec::new(), Vec::new(), 103));
+    assert_eq!(reset, Ok(true), "the scroll had moved");
+    let rebuilt = physics_of().expect("a reset keeps the created scroll's physics");
+    assert!(rebuilt != ran, "a fresh copy");
+    assert_eq!(scroll_script(&page.live, &scroll), first);
+}
+
 /// A driver names an object a batch created by the id the batch gave it
 /// (`SceneObject::created`), an id above `u32::MAX` included: a write
 /// reaches that object, as a write by local id reaches a loaded one. Once a

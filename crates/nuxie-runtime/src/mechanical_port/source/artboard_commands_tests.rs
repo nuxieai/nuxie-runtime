@@ -10816,6 +10816,101 @@ fn skinned_scene() -> Vec<Command> {
     scene
 }
 
+/// A scene in which a clip, the shape it takes its path from and that
+/// shape's fill each show in the drawn frame (UNIV-7695). A box (100, fill
+/// 103) holds a red shape (110) with a 30 by 30 rectangle (111) and a fill
+/// (112, color 113), and a green shape (114) with a 20 by 20 rectangle
+/// (115) and a fill (116, color 117) that nothing clips by. A box (120,
+/// fill 123) after it is clipped (130) by the red shape.
+fn clipped_scene() -> Vec<Command> {
+    let make =
+        |id: CommandId, name: &str, parent: CommandId, after: Option<CommandId>| Command::Create {
+            id,
+            kind: kind(name),
+            parent: Some(ObjectRef::Id(parent)),
+            after: after.map(ObjectRef::Id),
+        };
+    let set = |id: CommandId, owner: &str, name: &str, value: CommandValue| Command::Set {
+        object: ObjectRef::Id(id),
+        property: key(owner, name),
+        value,
+    };
+    let number = CommandValue::Number;
+    let mut scene = box_commands(
+        100,
+        ObjectRef::Loaded(3),
+        Some(ObjectRef::Loaded(6)),
+        fixtures::BLUE,
+    );
+    for (shape, size, color, after) in [
+        (110, 30.0, fixtures::RED, 103),
+        (114, 20.0, fixtures::GREEN, 110),
+    ] {
+        scene.extend([
+            make(shape, "Shape", 100, Some(after)),
+            make(shape + 1, "Rectangle", shape, None),
+            set(shape + 1, "Rectangle", "width", number(size)),
+            set(shape + 1, "Rectangle", "height", number(size)),
+            make(shape + 2, "Fill", shape, Some(shape + 1)),
+            make(shape + 3, "SolidColor", shape + 2, None),
+            set(
+                shape + 3,
+                "SolidColor",
+                "colorValue",
+                CommandValue::Color(color),
+            ),
+        ]);
+    }
+    scene.extend(box_commands(
+        120,
+        ObjectRef::Loaded(3),
+        Some(ObjectRef::Id(100)),
+        fixtures::BLUE,
+    ));
+    scene.extend([
+        make(130, "ClippingShape", 120, Some(123)),
+        set(
+            130,
+            "ClippingShape",
+            "sourceId",
+            CommandValue::Id(ObjectRef::Id(110)),
+        ),
+    ]);
+    scene
+}
+
+/// A fill rule set later on a clip, on the fill of the shape a clip takes
+/// its path from, and on a fill nothing clips by, draws as the same object
+/// created with it (UNIV-7695): even-odd, and clockwise, which asks the
+/// shape for a path its composer had not built.
+#[test]
+fn a_fill_rule_set_later_draws_as_one_created_with_it() {
+    let scene = clipped_scene();
+    let fill_rule = |owner: &str| {
+        let definition = nuxie_schema::definition_by_name(owner).expect("a kind");
+        let property = properties_of(definition)
+            .find(|property| property.name == "fillRule")
+            .expect("a fill rule");
+        (definition.type_key.int, property)
+    };
+    let mut different = Vec::new();
+    for (id, owner) in [(130, "ClippingShape"), (112, "Fill"), (116, "Fill")] {
+        for value in [1, 2] {
+            let (kind, property) = fill_rule(owner);
+            let values = vec![CommandValue::Unsigned(value)];
+            match set_equivalence_with(&scene, id, kind, property, values) {
+                Equivalence::Equal => {}
+                Equivalence::Different(difference) => different.push(difference),
+                Equivalence::Refused => different.push(format!("{owner} {id} = {value}: refused")),
+                Equivalence::NotTakenAtCreate => {
+                    different.push(format!("{owner} {id} = {value}: not taken at create"))
+                }
+            }
+        }
+    }
+    assert!(different.is_empty(), "{different:#?}");
+}
+
 /// For each `(id, kind, property, value)` of `skinned_scene`: a batch that
 /// creates the scene takes the value, and a later `Set` of it on the object
 /// is refused as `wanted(kind, property)`.
@@ -10952,16 +11047,20 @@ fn a_value_set_later_equals_the_value_created_with() {
             .into_iter()
             .filter_map(|(definition, way)| way.ok().map(|way| (way, 200, definition)))
             .collect();
-    let scene = skinned_scene();
-    assert!(made_by(&scene).is_some(), "the skinned scene is made");
-    cases.extend(scene.iter().filter_map(|command| match command {
-        Command::Create { id, kind, .. } => Some((
-            scene.clone(),
-            *id,
-            nuxie_schema::definition_by_type_key(*kind).expect("a kind"),
-        )),
-        _ => None,
-    }));
+    for scene in [skinned_scene(), clipped_scene()] {
+        assert!(made_by(&scene).is_some(), "the scene is made");
+        cases.extend(scene.iter().filter_map(|command| match command {
+            Command::Create { id, kind, .. } => Some((
+                scene.clone(),
+                *id,
+                nuxie_schema::definition_by_type_key(*kind).expect("a kind"),
+            )),
+            _ => None,
+        }));
+    }
+    // The properties, by the definition that declares them, that some case
+    // set later and found equal.
+    let mut shown_equal = HashSet::new();
     for (way, id, definition) in &cases {
         for property in properties_of(definition) {
             if property.key.int == ComponentBase::PARENT_ID_PROPERTY_KEY {
@@ -10969,6 +11068,12 @@ fn a_value_set_later_equals_the_value_created_with() {
             }
             let kind = definition.type_key.int;
             let outcome = set_equivalence(way, *id, kind, property);
+            if matches!(outcome, Equivalence::Equal)
+                && let Some((declaring, _)) =
+                    nuxie_schema::property_by_key_in_hierarchy(kind, property.key.int)
+            {
+                shown_equal.insert((declaring, property.name));
+            }
             let name = format!("{}.{}", definition.name, property.name);
             if FIXED_AFTER_LOAD
                 .iter()
@@ -11015,6 +11120,21 @@ fn a_value_set_later_equals_the_value_created_with() {
         cases.len(),
         different.len(),
         not_taken.len()
+    );
+    let value_keys: Vec<(&str, &str)> = artboard_commands::SET_CLASSES
+        .iter()
+        .filter(|(_, class, _)| *class == artboard_commands::SetClass::Value)
+        .flat_map(|(owner, _, names)| names.iter().map(move |name| (*owner, *name)))
+        .collect();
+    let unshown: Vec<String> = value_keys
+        .iter()
+        .filter(|key| !shown_equal.contains(*key))
+        .map(|(owner, name)| format!("{owner}.{name}"))
+        .collect();
+    eprintln!(
+        "value keys set later on a drawn instance and found equal: {} of {}; not shown: {unshown:?}",
+        value_keys.len() - unshown.len(),
+        value_keys.len()
     );
     assert!(different.is_empty(), "{different:#?}");
 }

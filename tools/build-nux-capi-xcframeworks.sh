@@ -11,23 +11,58 @@ targets=(
     x86_64-apple-darwin
 )
 
-if [[ "${1:-}" == "--plan" ]]; then
+# --simulator-only builds the arm64 iOS simulator slice alone, for local
+# simulator runs on Apple-silicon Macs. Its artifact set names one
+# `simulator-only` artifact, which the release contract refuses, so it can
+# never stand in for the full-apple and ios-only release artifacts.
+usage() {
+    echo "usage: $0 [--simulator-only] [output-directory] | --plan [--simulator-only]" >&2
+    exit 2
+}
+plan=0
+simulator_only=0
+requested_output_root=""
+output_given=0
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --plan) plan=1 ;;
+        --simulator-only) simulator_only=1 ;;
+        -*) usage ;;
+        *)
+            [[ "${output_given}" -eq 0 ]] || usage
+            requested_output_root="$1"
+            output_given=1
+            ;;
+    esac
+    shift
+done
+if [[ "${plan}" -eq 1 && "${output_given}" -eq 1 ]]; then
+    usage
+fi
+if [[ "${simulator_only}" -eq 1 ]]; then
+    targets=(aarch64-apple-ios-sim)
+fi
+
+if [[ "${plan}" -eq 1 ]]; then
     printf '%s\n' \
         'build-system: Bazel 9.3.0 / rules_rust 0.74.0' \
         'bazel-target: //crates/nux-apple-product-extension:nux-apple-product-extension__apple__staticlib' \
         'root-package: nux-apple-product-extension' \
         'feature-set: apple-runtime' \
-        "thin-builds: ${targets[*]}" \
-        'artifact full-apple: all five thin builds' \
-        'artifact ios-only: first three thin builds'
+        "thin-builds: ${targets[*]}"
+    if [[ "${simulator_only}" -eq 1 ]]; then
+        printf '%s\n' 'artifact simulator-only: the one thin build, not a release artifact'
+    else
+        printf '%s\n' \
+            'artifact full-apple: all five thin builds' \
+            'artifact ios-only: first three thin builds'
+    fi
     exit 0
 fi
-if [[ $# -gt 1 ]]; then
-    echo "usage: $0 [output-directory] | --plan" >&2
-    exit 2
-fi
 
-requested_output_root="${1:-${repo_root}/target/nux-capi-apple}"
+if [[ "${output_given}" -eq 0 ]]; then
+    requested_output_root="${repo_root}/target/nux-capi-apple"
+fi
 if [[ -z "${requested_output_root}" ]]; then
     echo "refusing an empty output path" >&2
     exit 2
@@ -84,26 +119,40 @@ full_framework="${output_root}/full/NuxieRuntime.xcframework"
 ios_framework="${output_root}/ios/NuxieRuntime.xcframework"
 full_archive="${output_root}/NuxieRuntime.xcframework.zip"
 ios_archive="${output_root}/NuxieRuntime-iOS.xcframework.zip"
+simulator_framework="${output_root}/simulator/NuxieRuntime.xcframework"
+simulator_archive="${output_root}/NuxieRuntime-simulator.xcframework.zip"
 metadata_path="${output_root}/artifact-set.json"
 size_report_path="${output_root}/SIZE_REPORT.json"
 build_inputs_path="${build_root}/BUILD_INPUTS.json"
 
+# Either kind of build clears the other's products, so one output directory
+# never holds a simulator-only artifact beside a full one.
 rm -rf \
     "${stripped_root}" \
     "${headers_dir}" \
     "${universal_root}" \
     "${output_root}/full" \
     "${output_root}/ios" \
+    "${output_root}/simulator" \
     "${full_archive}" \
     "${ios_archive}" \
+    "${simulator_archive}" \
     "${metadata_path}" \
     "${size_report_path}"
-mkdir -p \
-    "${stripped_root}" \
-    "${headers_dir}" \
-    "${universal_root}" \
-    "$(dirname "${full_framework}")" \
-    "$(dirname "${ios_framework}")"
+if [[ "${simulator_only}" -eq 1 ]]; then
+    mkdir -p \
+        "${stripped_root}" \
+        "${headers_dir}" \
+        "${universal_root}" \
+        "$(dirname "${simulator_framework}")"
+else
+    mkdir -p \
+        "${stripped_root}" \
+        "${headers_dir}" \
+        "${universal_root}" \
+        "$(dirname "${full_framework}")" \
+        "$(dirname "${ios_framework}")"
+fi
 
 contract_fingerprint="$({
     shasum -a 256 \
@@ -169,6 +218,100 @@ for target in "${targets[@]}"; do
     "${strip_path}" -S -x "${stripped_root}/${target}/libnux_apple_product_extension.a"
 done
 
+cp "${repo_root}/crates/nux-capi/include/nux_capi.h" "${headers_dir}/"
+cp "${repo_root}/crates/nux-capi/include/nux_capi.generated.h" "${headers_dir}/"
+cp "${repo_root}/crates/nux-capi/include/nux_capi_apple.h" "${headers_dir}/"
+cp "${repo_root}/crates/nux-apple-product-extension/include/nux_product_extension.h" "${headers_dir}/"
+cp "${repo_root}/crates/nux-apple-product-extension/include/module.modulemap" "${headers_dir}/"
+
+if [[ "${simulator_only}" -eq 1 ]]; then
+    # The slice is the thin build a full run puts in the simulator slice's
+    # universal library: same Bazel action, flags, provenance and input
+    # digest (which covers all five targets either way). It keeps that
+    # library's file name; xcodebuild names the slice ios-arm64-simulator.
+    simulator_library="${universal_root}/libnux_apple_product_extension-simulator.a"
+    cp "${stripped_root}/aarch64-apple-ios-sim/libnux_apple_product_extension.a" "${simulator_library}"
+    xcodebuild -create-xcframework \
+        -library "${simulator_library}" -headers "${headers_dir}" \
+        -output "${simulator_framework}"
+    cp "${repo_root}/LICENSE" "${simulator_framework}/LICENSE"
+    cp "${repo_root}/THIRD_PARTY_NOTICES.md" "${simulator_framework}/THIRD_PARTY_NOTICES.md"
+    cp "${build_inputs_path}" "${simulator_framework}/BUILD_INPUTS.json"
+    ditto -c -k --sequesterRsrc --keepParent "${simulator_framework}" "${simulator_archive}"
+    simulator_checksum="$(swift package compute-checksum "${simulator_archive}")"
+
+    python3 - "${metadata_path}" "${runtime_version}" "${source_revision}" \
+        "${contract_fingerprint}" "${build_inputs_hash}" "${simulator_checksum}" <<'PY'
+import json
+import pathlib
+import sys
+
+path, version, revision, fingerprint, inputs, checksum = sys.argv[1:]
+document = {
+    "schemaVersion": 6,
+    "runtimeVersion": version,
+    "buildSourceRevision": revision,
+    "releaseRevision": revision,
+    "runtimeIdentity": f"{version}@{revision}",
+    "contractFingerprint": fingerprint,
+    "buildInputsHash": inputs,
+    "artifacts": [
+        {
+            "kind": "simulator-only",
+            "archiveName": "NuxieRuntime-simulator.xcframework.zip",
+            "bundleName": "NuxieRuntime.xcframework",
+            "swiftPackageChecksum": checksum,
+            "targets": ["aarch64-apple-ios-sim"],
+        },
+    ],
+}
+pathlib.Path(path).write_text(json.dumps(document, indent=2) + "\n")
+PY
+
+    # What the release verifier proves of each thin slice, for this one:
+    # the metadata, archive, layout, architecture, symbol partitions,
+    # headers, build inputs and embedded provenance. Size budgets and the
+    # consumer links cover the release artifacts and stay with them.
+    python3 "${script_dir}/apple_runtime_contract.py" simulator-only "${metadata_path}"
+    test "${simulator_checksum}" = "$(swift package compute-checksum "${simulator_archive}")"
+    verification_root="$(mktemp -d "${TMPDIR:-/tmp}/nux-capi-simulator.XXXXXX")"
+    trap 'rm -rf "${verification_root}"' EXIT
+    ditto -x -k "${simulator_archive}" "${verification_root}"
+    diff -rq "${simulator_framework}" "${verification_root}/NuxieRuntime.xcframework" >/dev/null
+    plutil -lint "${simulator_framework}/Info.plist" >/dev/null
+    test "$(find "${simulator_framework}" -mindepth 1 -maxdepth 1 -exec basename {} \; | LC_ALL=C sort | paste -sd ' ' -)" \
+        = "BUILD_INPUTS.json Info.plist LICENSE THIRD_PARTY_NOTICES.md ios-arm64-simulator"
+    packaged_library="${simulator_framework}/ios-arm64-simulator/libnux_apple_product_extension-simulator.a"
+    test "$(lipo -archs "${packaged_library}")" = "arm64"
+    for header in module.modulemap nux_capi.generated.h nux_capi.h nux_capi_apple.h nux_product_extension.h; do
+        cmp "${headers_dir}/${header}" "${simulator_framework}/ios-arm64-simulator/Headers/${header}"
+    done
+    test "$(find "${simulator_framework}/ios-arm64-simulator/Headers" -mindepth 1 | wc -l | tr -d '[:space:]')" = 5
+    rust_compiler="$(rustup which --toolchain "${rust_toolchain}" rustc)"
+    rust_host="$("${rust_compiler}" -vV | sed -n 's/^host: //p')"
+    rust_bin="$("${rust_compiler}" --print sysroot)/lib/rustlib/${rust_host}/bin"
+    sections="$("${rust_bin}/llvm-readobj" --sections "${packaged_library}")"
+    if grep -q 'Segment: __LLVM' <<< "${sections}"; then
+        echo "embedded LLVM bitcode remains in ${packaged_library}" >&2
+        exit 1
+    fi
+    "${rust_bin}/llvm-nm" -gjU "${packaged_library}" > "${verification_root}/symbols"
+    python3 "${script_dir}/apple_runtime_contract.py" symbol-partitions \
+        "${verification_root}/symbols" \
+        "portable=${repo_root}/crates/nux-capi/exports-v4-portable.txt" \
+        "appleExtension=${repo_root}/crates/nux-capi/exports-v4-apple-metal-extension.txt" \
+        "productExtension=${repo_root}/crates/nux-apple-product-extension/exports-v1-product-extension.txt"
+    python3 "${script_dir}/apple_runtime_contract.py" inputs \
+        "${simulator_framework}/BUILD_INPUTS.json" "${build_inputs_hash}"
+    strings "${packaged_library}" > "${verification_root}/provenance-strings"
+    python3 "${script_dir}/apple_runtime_contract.py" slice-provenance \
+        "${verification_root}/provenance-strings" "${metadata_path}" \
+        "${simulator_framework}/BUILD_INPUTS.json" aarch64-apple-ios-sim
+
+    printf 'Simulator only: %s\nMetadata: %s\n' "${simulator_archive}" "${metadata_path}"
+    exit 0
+fi
+
 device_library="${stripped_root}/aarch64-apple-ios/libnux_apple_product_extension.a"
 arm_simulator_library="${stripped_root}/aarch64-apple-ios-sim/libnux_apple_product_extension.a"
 intel_simulator_library="${stripped_root}/x86_64-apple-ios/libnux_apple_product_extension.a"
@@ -178,12 +321,6 @@ simulator_library="${universal_root}/libnux_apple_product_extension-simulator.a"
 macos_library="${universal_root}/libnux_apple_product_extension-macos.a"
 lipo -create "${arm_simulator_library}" "${intel_simulator_library}" -output "${simulator_library}"
 lipo -create "${arm_macos_library}" "${intel_macos_library}" -output "${macos_library}"
-
-cp "${repo_root}/crates/nux-capi/include/nux_capi.h" "${headers_dir}/"
-cp "${repo_root}/crates/nux-capi/include/nux_capi.generated.h" "${headers_dir}/"
-cp "${repo_root}/crates/nux-capi/include/nux_capi_apple.h" "${headers_dir}/"
-cp "${repo_root}/crates/nux-apple-product-extension/include/nux_product_extension.h" "${headers_dir}/"
-cp "${repo_root}/crates/nux-apple-product-extension/include/module.modulemap" "${headers_dir}/"
 
 xcodebuild -create-xcframework \
     -library "${device_library}" -headers "${headers_dir}" \

@@ -10,6 +10,7 @@ from tools.apple_runtime_contract import validate_build_inputs
 from tools.apple_runtime_contract import validate_distribution_metadata
 from tools.apple_runtime_contract import validate_header_symbol_partitions
 from tools.apple_runtime_contract import validate_layout_oracle
+from tools.apple_runtime_contract import validate_simulator_only_metadata
 from tools.apple_runtime_contract import validate_size_report
 from tools.apple_runtime_contract import validate_slice_provenance
 from tools.apple_runtime_contract import validate_symbol_partitions
@@ -123,6 +124,20 @@ def valid_distribution_metadata() -> dict[str, object]:
             },
         ],
     }
+
+
+def valid_simulator_only_metadata() -> dict[str, object]:
+    metadata = valid_distribution_metadata()
+    metadata["artifacts"] = [
+        {
+            "kind": "simulator-only",
+            "archiveName": "NuxieRuntime-simulator.xcframework.zip",
+            "bundleName": "NuxieRuntime.xcframework",
+            "swiftPackageChecksum": "f" * 64,
+            "targets": ["aarch64-apple-ios-sim"],
+        }
+    ]
+    return metadata
 
 
 def delta_metrics(after: dict[str, object], before: dict[str, object]) -> dict[str, object]:
@@ -318,6 +333,66 @@ class DistributionContractTests(unittest.TestCase):
             path.write_text(json.dumps(metadata))
             qualify_release_metadata(path, "f" * 40)
             self.assertEqual(json.loads(path.read_text())["releaseRevision"], "f" * 40)
+
+    def test_simulator_only_metadata_is_never_a_release_distribution(self) -> None:
+        simulator = valid_simulator_only_metadata()
+        validate_simulator_only_metadata(simulator)
+        with self.assertRaisesRegex(ContractError, "exactly two artifacts"):
+            validate_distribution_metadata(simulator)
+        with self.assertRaisesRegex(ContractError, "exactly one simulator-only"):
+            validate_simulator_only_metadata(valid_distribution_metadata())
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "artifact-set.json"
+            path.write_text(json.dumps(simulator))
+            with self.assertRaises(ContractError):
+                qualify_release_metadata(path, "f" * 40)
+        for field, value, message in (
+            ("targets", ["aarch64-apple-ios", "aarch64-apple-ios-sim"], "exact target set"),
+            ("targets", ["x86_64-apple-ios"], "exact target set"),
+            ("archiveName", "NuxieRuntime.xcframework.zip", "noncanonical archive name"),
+            ("swiftPackageChecksum", "not-a-checksum", "malformed SwiftPM checksum"),
+        ):
+            with self.subTest(field=field, value=value):
+                mutated = valid_simulator_only_metadata()
+                mutated["artifacts"][0][field] = value
+                with self.assertRaisesRegex(ContractError, message):
+                    validate_simulator_only_metadata(mutated)
+        extra = valid_simulator_only_metadata()
+        extra["artifacts"].append(valid_distribution_metadata()["artifacts"][0])
+        with self.assertRaisesRegex(ContractError, "exactly one simulator-only"):
+            validate_simulator_only_metadata(extra)
+
+    def test_slice_provenance_accepts_the_simulator_only_build(self) -> None:
+        target = "aarch64-apple-ios-sim"
+        build_inputs = {
+            "configuration": {"buildProfile": "release-apple", "rustc": "rustc 1.94.1 (abc) host: aarch64-apple-darwin"},
+            "packages": [
+                {
+                    "name": "nux-apple-product-extension",
+                    "targets": {target: ["apple-runtime"]},
+                }
+            ],
+        }
+        provenance = json.dumps(
+            {
+                "schemaVersion": 6,
+                "rootPackage": "nux-apple-product-extension",
+                "runtimeVersion": "0.6.0",
+                "buildSourceRevision": "a" * 40,
+                "target": target,
+                "profile": "release-apple",
+                "features": "apple-runtime",
+                "rustc": "rustc 1.94.1 (abc) host: aarch64-apple-darwin",
+                "buildInputsHash": "c" * 64,
+                "contractFingerprint": "b" * 64,
+            },
+            separators=(",", ":"),
+        )
+        validate_slice_provenance(provenance, valid_simulator_only_metadata(), build_inputs, target)
+        malformed = valid_simulator_only_metadata()
+        malformed["artifacts"][0]["targets"] = APPLE_TARGETS
+        with self.assertRaisesRegex(ContractError, "exact target set"):
+            validate_slice_provenance(provenance, malformed, build_inputs, target)
 
     def test_layout_oracle_is_sorted_and_lp64(self) -> None:
         validate_layout_oracle(

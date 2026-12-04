@@ -114,6 +114,41 @@ class DistributionToolTests(unittest.TestCase):
         self.assertEqual(fields["artifact full-apple"], "all five thin builds")
         self.assertEqual(fields["artifact ios-only"], "first three thin builds")
 
+    def test_simulator_only_plan_selects_one_slice_and_no_release_artifact(self) -> None:
+        builder = str(REPO_ROOT / "tools/build-nux-capi-xcframeworks.sh")
+        for arguments in (["--plan", "--simulator-only"], ["--simulator-only", "--plan"]):
+            with self.subTest(arguments=arguments):
+                plan = subprocess.check_output([builder, *arguments], text=True)
+                fields = dict(line.split(": ", 1) for line in plan.splitlines())
+                self.assertEqual(fields["thin-builds"].split(), ["aarch64-apple-ios-sim"])
+                self.assertEqual(fields["root-package"], "nux-apple-product-extension")
+                self.assertEqual(fields["feature-set"], "apple-runtime")
+                self.assertNotIn("artifact full-apple", fields)
+                self.assertNotIn("artifact ios-only", fields)
+                self.assertIn("not a release artifact", fields["artifact simulator-only"])
+        for arguments in (["--plan", "output"], ["--targets"], ["one", "two"]):
+            with self.subTest(arguments=arguments):
+                refused = subprocess.run(
+                    [builder, *arguments], text=True, capture_output=True, check=False
+                )
+                self.assertEqual(refused.returncode, 2)
+                self.assertIn("usage:", refused.stderr)
+
+    def test_simulator_only_build_is_recorded_apart_from_the_release_artifacts(self) -> None:
+        self.assertIn('"kind": "simulator-only"', self.builder)
+        self.assertIn('NuxieRuntime-simulator.xcframework.zip', self.builder)
+        self.assertIn('apple_runtime_contract.py" simulator-only', self.builder)
+        # Both kinds clear each other's products from the output directory.
+        cleanup = self.builder[self.builder.index('rm -rf \\'):]
+        cleanup = cleanup[:cleanup.index('\nif ')]
+        for product in ('"${output_root}/full"', '"${output_root}/ios"', '"${output_root}/simulator"',
+                        '"${full_archive}"', '"${ios_archive}"', '"${simulator_archive}"', '"${metadata_path}"'):
+            self.assertIn(product, cleanup)
+        # The simulator-only branch ends before the release packaging begins.
+        branch = self.builder.index('if [[ "${simulator_only}" -eq 1 ]]; then\n    # The slice')
+        release = self.builder.index('xcodebuild -create-xcframework \\\n    -library "${device_library}"')
+        self.assertLess(self.builder.index('    exit 0\nfi', branch), release)
+
     def test_build_strips_bitcode_and_uses_the_three_symbol_manifests(self) -> None:
         self.assertIn('--remove-section=__LLVM,__bitcode', self.builder)
         self.assertIn('--remove-section=__LLVM,__cmdline', self.builder)

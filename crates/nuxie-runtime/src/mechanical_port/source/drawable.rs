@@ -514,18 +514,10 @@ impl Drawable {
         // C++ casts to the unsigned-char enum before checking its supported
         // cases. Validate that byte before constructing a Rust enum, so a
         // malformed drawable follows InvalidObject instead of panicking.
-        if self.has_blend_mode() {
-            StatusCode::Ok
-        } else {
-            StatusCode::InvalidObject
+        match self.base.blend_mode_value() as u8 {
+            3 | 12 | 14..=28 => StatusCode::Ok,
+            _ => StatusCode::InvalidObject,
         }
-    }
-
-    /// Whether the blend mode value names a blend mode (`blend_mode` reads
-    /// it without panicking). A drawable that loaded holds one; one being
-    /// built may not yet.
-    pub fn has_blend_mode(&self) -> bool {
-        matches!(self.base.blend_mode_value() as u8, 3 | 12 | 14..=28)
     }
 
     pub fn hittable_component(&self) -> Option<CoreHandle> {

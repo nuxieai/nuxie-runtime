@@ -6427,9 +6427,9 @@ fn each_blend_the_blend_tests_write_shows_in_the_frame() {
 }
 
 /// A blend a batch writes to an object that existed draws as the same
-/// object loaded with that blend: the drawable's blend reaches its paints
-/// and a paint's own blend reaches its render paint when written, as when
-/// built (UNIV-7695).
+/// object loaded with that blend: the batch rebuilds, a blend being `Tree`,
+/// and the rebuild pushes the drawable's blend into its paints and a
+/// paint's own blend into its render paint, as when built (UNIV-7695).
 #[test]
 fn a_blend_set_by_a_batch_draws_as_one_created_with_it() {
     let mut different = Vec::new();
@@ -6442,33 +6442,6 @@ fn a_blend_set_by_a_batch_draws_as_one_created_with_it() {
             value: CommandValue::Unsigned(write.value),
         }])
         .unwrap_or_else(|error| panic!("{}: {error}", write.name));
-        if let Some(difference) =
-            first_difference(&blended_snapshots(&write.after), &live.snapshots())
-        {
-            different.push(format!("{}: {difference}", write.name));
-        }
-    }
-    assert!(different.is_empty(), "{different:#?}");
-}
-
-/// A blend an animation keys on an object draws as the same object loaded
-/// with that blend (UNIV-7695).
-#[test]
-fn a_blend_an_animation_keys_draws_as_one_created_with_it() {
-    let mut different = Vec::new();
-    for write in blend_writes() {
-        let keyed = [(u64::from(write.object), write.key, u64::from(write.value))];
-        let live = Live::load(&fixtures::blended(&write.before, &keyed)).expect("blended");
-        live.frame(0.0);
-        let board = crate::ArtboardInstance::from_native_handle(
-            live._file.clone(),
-            0,
-            live.instance.clone(),
-        );
-        board
-            .linear_animation_instance(0)
-            .expect("the blend animation")
-            .advance_and_apply(0.0);
         if let Some(difference) =
             first_difference(&blended_snapshots(&write.after), &live.snapshots())
         {

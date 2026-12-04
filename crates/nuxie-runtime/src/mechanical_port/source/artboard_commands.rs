@@ -902,7 +902,7 @@ pub(super) const SET_CLASSES: &[(&str, SetClass, &[&str])] = &[
     ("DraggableConstraint", SetClass::Value, &["directionValue"]),
     ("DrawRules", SetClass::Value, &["drawTargetId"]),
     ("DrawTarget", SetClass::Value, &["placementValue"]),
-    ("Drawable", SetClass::Value, &["additiveAmount", "blendModeValue", "drawableFlags"]),
+    ("Drawable", SetClass::Value, &["additiveAmount", "drawableFlags"]),
     ("Feather", SetClass::Value, &["inner", "offsetX", "offsetY", "spaceValue", "strength"]),
     ("FocusData", SetClass::Value, &["edgeBehaviorValue", "focusFlags"]),
     ("FollowPathConstraint", SetClass::Value, &["distance", "orient"]),
@@ -933,7 +933,7 @@ pub(super) const SET_CLASSES: &[(&str, SetClass, &[&str])] = &[
     ("RootBone", SetClass::Value, &["x", "y"]),
     ("ScrollConstraint", SetClass::Value, &["scrollOffsetX", "scrollOffsetY", "virtualizeBuffer"]),
     ("SemanticData", SetClass::Value, &["headingLevel", "hint", "label", "role", "stateFlags", "traitFlags", "value"]),
-    ("ShapePaint", SetClass::Value, &["additiveAmount", "blendModeValue", "isVisible"]),
+    ("ShapePaint", SetClass::Value, &["additiveAmount", "isVisible"]),
     ("SolidColor", SetClass::Value, &["colorValue"]),
     ("Solo", SetClass::Value, &["activeComponentId"]),
     ("Star", SetClass::Value, &["innerRadius"]),
@@ -967,6 +967,14 @@ pub(super) const SET_CLASSES: &[(&str, SetClass, &[&str])] = &[
     // (src/shapes/paint/fill.cpp:26-33). The rebuild leaves both as on main.
     ("ClippingShape", SetClass::Tree, &["fillRule"]),
     ("Fill", SetClass::Tree, &["fillRule"]),
+    // No change callback at the pin, and the rebuild brings the instance up
+    // to date: a shape or a box pushes its blend into its paints when it
+    // builds its dependencies (`a_blend_set_by_a_batch_draws_as_one_created_with_it`).
+    // A callback that would make them `Value` is held for a decision
+    // (UNIV-7695): an animation's or a driver's write of one, which never
+    // rebuilds, is as stale as on main and at the pin.
+    ("Drawable", SetClass::Tree, &["blendModeValue"]),
+    ("ShapePaint", SetClass::Tree, &["blendModeValue"]),
     // Known stale, by a `Set`, an animation or a driver alike, as on main and
     // at the pin, with their callbacks held for a decision (UNIV-7695): no
     // change callback at the pin, and the rebuild rewires the graph without

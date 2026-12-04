@@ -818,7 +818,9 @@ fn struct_size_supports(caller_size: u32, minimum_size: usize) -> bool {
 
 /// Copy only the prefix that both this runtime and the caller provide. This is
 /// what lets ABI-v3 append fields without an older caller being overwritten by
-/// a newer runtime.
+/// a newer runtime. On return the caller's `struct_size` is the size of that
+/// prefix, the smaller of the size it stated and this runtime's: it never
+/// grows, so a caller that reuses the struct is never written past its end.
 unsafe fn write_caller_struct<T>(
     out: *mut T,
     value: &T,
@@ -834,12 +836,16 @@ unsafe fn write_caller_struct<T>(
     let write_len = usize::try_from(caller_size)
         .unwrap_or(usize::MAX)
         .min(std::mem::size_of::<T>());
+    // The value states this runtime's whole size; what the caller keeps is
+    // what was written, never more than it stated.
+    let written = u32::try_from(write_len).unwrap_or(caller_size);
     unsafe {
         ptr::copy_nonoverlapping(
             (value as *const T).cast::<u8>(),
             out.cast::<u8>(),
             write_len,
         );
+        out.cast::<u32>().write(written);
     }
     Ok(())
 }

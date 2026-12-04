@@ -57,7 +57,10 @@
  * 7. Every caller-sized ABI-v4 struct must set struct_size. The unchanged value
  *    layouts retain their established NUX_*_V3_MIN_SIZE prefix names; a size
  *    below that prefix is rejected, while additive tail bytes from a larger
- *    caller are ignored and preserved.
+ *    caller are ignored and preserved. On return an output struct's
+ *    struct_size is the size the runtime wrote, the smaller of the caller's
+ *    and its own, so it never grows and a reused struct is never written past
+ *    its end.
  * 8. NuxCapiResult owns its bounded diagnostic bytes. Diagnostic views borrow
  *    that result and expire when nux_capi_result_free succeeds.
  * 9. NuxPlayerStep input/pointer arrays and their input-name bytes are borrowed

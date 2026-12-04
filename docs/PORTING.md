@@ -3257,10 +3257,9 @@ a flag on the box; it stays until the box is dropped):
   transition in flight, smoothing included, stops where it is drawn and
   nothing moves or resizes it. The page's own solve never reaches the box,
   which is out of its parent's layout children. The boxes of an artboard it
-  mounts, a nested artboard's or a list row's, are among its boxes, while
-  the mounted artboard's own animations and state machines play on: a
-  working choice decided by the coordinator, pending Levi, as spec 5.5 is
-  silent on mounted content;
+  mounts, a nested artboard's or a list row's, are among its boxes: their
+  frames are held with it, while the mounted artboard's own animations and
+  state machines play on (spec 5.5, point 2);
 - the tree: it stays where it is. It moves with its parent, keeps its place
   in paint order and draws as its exit plays on it;
 - hits: `Artboard::hit_test` skips every drawable at or under it, read only

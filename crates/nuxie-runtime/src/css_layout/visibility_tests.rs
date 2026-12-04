@@ -1,4 +1,4 @@
-//! `visibility: hidden` (docs/CSS_LAYOUT.md, 4.6): an element keeps its
+//! `visibility: hidden` (docs/CSS_LAYOUT.md, 4.7): an element keeps its
 //! place but is not drawn, not tapped and not read; it inherits, and a child
 //! whose record says visible shows under a hidden parent; a key on it holds.
 //!

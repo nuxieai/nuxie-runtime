@@ -2920,9 +2920,7 @@ declares it:
   those whose callback is empty while a reader keeps what it read (a mask's
   bounds, an image's fit), and those no scene of the set-later test reaches
   on a drawn instance yet. An animation's or a driver's write of one, which
-  never rebuilds, can leave the instance stale. One is stale even through
-  the rebuild, as at the pin, with its fix held for a decision: a drawn
-  clip keeps the fill rule its render path was made with.
+  never rebuilds, can leave the instance stale.
 
 A `Value` property is shown one of two ways: the set-later test sets it on an
 instance advanced and drawn before the `Set`, in a scene where its readers

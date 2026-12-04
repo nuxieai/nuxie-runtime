@@ -71,7 +71,17 @@ impl ShapePaintPath {
         self.raw_path.rewind();
         self.render_path_dirty = true;
     }
+    /// Our layer (UNIV-7695): a render path already made takes a new fill
+    /// rule here. At the pin it keeps the rule it was made with
+    /// (src/shapes/paint/shape_paint_path.cpp:63-80; rewind,
+    /// include/rive/shapes/shape_paint_path.hpp:25-30), so a drawn clip
+    /// whose fill rule was set later kept drawing with its first one.
     pub fn rewind_as(&mut self, is_local: bool, fill_rule: FillRule) {
+        if self.fill_rule != fill_rule
+            && let Some(path) = self.render_path.as_mut()
+        {
+            path.fill_rule(fill_rule);
+        }
         self.is_local = is_local;
         self.fill_rule = fill_rule;
         self.rewind();
@@ -239,6 +249,24 @@ mod deferred_factory_tests {
         assert!(path.has_render_path());
         path.render_path_with_deferred_factory(|| panic!("updated resource needs no factory"));
         assert_eq!(&*calls.borrow(), &["rewind", "add_raw_path"]);
+    }
+
+    /// A rewind to another fill rule hands the rule to the render path
+    /// already made; a rewind to the same rule leaves it alone (UNIV-7695).
+    #[test]
+    fn a_rewind_to_another_fill_rule_reaches_the_render_path_already_made() {
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let mut path = ShapePaintPath::with_fill_rule(false, FillRule::NonZero);
+        path.render_path = Some(Box::new(TracePath(
+            calls.clone(),
+            Rc::new(Cell::new(false)),
+        )));
+        path.render_path_dirty = false;
+        path.rewind_as(false, FillRule::NonZero);
+        assert!(calls.borrow().is_empty());
+        path.rewind_as(false, FillRule::EvenOdd);
+        assert_eq!(&*calls.borrow(), &["fill_rule"]);
+        assert_eq!(path.fill_rule(), FillRule::EvenOdd);
     }
 
     struct TraceFactory {

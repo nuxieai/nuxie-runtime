@@ -85613,7 +85613,7 @@ impl crate::mechanical_port::source::generated::component_base::ComponentBaseCal
     }
 }
 impl crate::mechanical_port::source::generated::shapes::clipping_shape_base::ClippingShapeBaseCallbacks for crate::mechanical_port::source::shapes::clipping_shape::ClippingShape {
-    forward_callback_methods!(crate::mechanical_port::source::shapes::clipping_shape::ClippingShape; is_visible_changed);
+    forward_callback_methods!(crate::mechanical_port::source::shapes::clipping_shape::ClippingShape; fill_rule_changed, is_visible_changed);
     fn notify_property_changed(&mut self, property_key: u16) {
         <crate::mechanical_port::source::component::Component as crate::mechanical_port::source::generated::component_base::ComponentBaseCallbacks>::notify_property_changed(&mut self.base.base, property_key)
     }

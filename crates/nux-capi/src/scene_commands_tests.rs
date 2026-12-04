@@ -168,13 +168,13 @@ fn a_box(id: u64) -> Vec<u8> {
         Command::Create {
             id,
             kind: kind("LayoutComponent"),
-            parent: ObjectRef::Loaded(0),
+            parent: Some(ObjectRef::Loaded(0)),
             after: None,
         },
         Command::Create {
             id: id + 1,
             kind: kind("LayoutComponentStyle"),
-            parent: ObjectRef::Id(id),
+            parent: Some(ObjectRef::Id(id)),
             after: None,
         },
         Command::Set {

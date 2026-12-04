@@ -244,6 +244,7 @@ impl Artboard {
                                     slot,
                                     parent: None,
                                     after: None,
+                                    asset: None,
                                 });
                             } else {
                                 motions

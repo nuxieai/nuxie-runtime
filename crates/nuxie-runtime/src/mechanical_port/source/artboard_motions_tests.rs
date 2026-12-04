@@ -1408,7 +1408,7 @@ fn each_motion_refusal_restores_exactly() {
 /// back. None is accepted and ignored.
 #[test]
 fn a_set_on_a_new_definition_part_is_refused_or_read_back() {
-    let base = |kind: u16, part_of: Part| -> (Vec<Command>, u32) {
+    let base = |kind: u16, part_of: Part| -> (Vec<Command>, CommandId) {
         let made = Command::Create {
             id: 9,
             kind,
@@ -1841,7 +1841,8 @@ fn a_page_is_not_settled_while_ended_motions_wait_to_be_reported() {
     use crate::ArtboardInstance;
     use crate::page_player::PagePlayer;
     const STEP_EVENTS: u32 = 4096;
-    let motions: Vec<CommandId> = (10_001..=10_000 + 2 * STEP_EVENTS + 4).collect();
+    let motions: Vec<CommandId> =
+        (10_001..=10_000 + 2 * CommandId::from(STEP_EVENTS) + 4).collect();
     for (label, bytes) in idle_pages() {
         let live = Live::load(&bytes).expect(label);
         let mut board =

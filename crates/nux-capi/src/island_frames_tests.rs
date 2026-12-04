@@ -2174,6 +2174,180 @@ fn each_occurrence_of_a_box_reads_its_own_frame() {
     assert_eq!(total, 0);
 }
 
+/// `NuxSceneObject` as a host built before it could name a created object
+/// lays it out: it ends after `row_key_count`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RowsSceneObject {
+    struct_size: u32,
+    local_id: usize,
+    path: *const NuxScenePathSegment,
+    path_len: usize,
+    row_keys: *const NuxSceneRowKey,
+    row_key_count: usize,
+}
+
+/// A host built before `NuxSceneObject` could name a created object hands
+/// its boxes as an array of the struct it knew, which steps by that
+/// struct's size. The read steps by it too and reads the same frames as
+/// from the current struct, a path and row keys included. Every box must
+/// carry the first box's size.
+#[test]
+fn a_host_built_before_created_ids_reads_boxes_by_its_own_size() {
+    let scene = addressed();
+    let step = scene.settle();
+    let field = scene.id(1, FIELD);
+    let used = [NuxScenePathSegment {
+        artboard_global_id: PAGE_GLOBAL_ID,
+        local_id: scene.id(0, "Used"),
+    }];
+    let list = [NuxScenePathSegment {
+        artboard_global_id: PAGE_GLOBAL_ID,
+        local_id: scene.id(0, "Cards"),
+    }];
+    let row = [NuxSceneRowKey {
+        artboard_global_id: PAGE_GLOBAL_ID,
+        host_local_id: scene.id(0, "Cards"),
+        key: bytes("b"),
+    }];
+    let inside = |path: &[NuxScenePathSegment], rows: &[NuxSceneRowKey]| RowsSceneObject {
+        struct_size: sized::<RowsSceneObject>(),
+        local_id: field,
+        path: path.as_ptr(),
+        path_len: path.len(),
+        row_keys: rows.as_ptr(),
+        row_key_count: rows.len(),
+    };
+    let older = [inside(&used, &[]), inside(&list, &row)];
+    let current = older.map(|object| NuxSceneObject {
+        struct_size: sized::<NuxSceneObject>(),
+        local_id: object.local_id,
+        path: object.path,
+        path_len: object.path_len,
+        row_keys: object.row_keys,
+        row_key_count: object.row_key_count,
+        object_kind: NUX_SCENE_COMMAND_OBJECT_LOADED,
+        created_id: 0,
+    });
+    let read_older = |boxes: &[RowsSceneObject]| {
+        let mut out = vec![
+            NuxIslandFrame {
+                struct_size: sized::<NuxIslandFrame>(),
+                ..Default::default()
+            };
+            boxes.len()
+        ];
+        let mut total = usize::MAX;
+        let status = unsafe {
+            nux_player_island_frames(
+                scene.player,
+                step.0,
+                boxes.as_ptr().cast(),
+                boxes.len(),
+                out.as_mut_ptr(),
+                ptr::null_mut(),
+                0,
+                &mut total,
+            )
+        };
+        (status, out)
+    };
+
+    let (status, frames) = read_older(&older);
+    assert_eq!(status, NuxStatus::Ok);
+    assert_eq!(
+        frames,
+        scene.read(&step, &current).expect("the current struct")
+    );
+    assert_eq!(translation(&frames[1]), (16.0, 128.0), "row b");
+
+    let mut mixed = older;
+    mixed[1].struct_size = sized::<NuxSceneObject>();
+    assert_eq!(read_older(&mixed).0, NuxStatus::InvalidStructSize);
+    let mut short = older;
+    for object in &mut short {
+        object.struct_size = 8;
+    }
+    assert_eq!(
+        read_older(&short).0,
+        NuxStatus::InvalidStructSize,
+        "below the first size a scene object had"
+    );
+
+    // A host built after a field is appended steps by its longer struct:
+    // the read steps by it too and ignores the tail, in and out alike.
+    let later = current.map(|object| LaterSceneObject {
+        object: NuxSceneObject {
+            struct_size: sized::<LaterSceneObject>(),
+            ..object
+        },
+        appended: u64::MAX,
+    });
+    let mut out = [LaterFrame {
+        frame: NuxIslandFrame {
+            struct_size: sized::<LaterFrame>(),
+            ..Default::default()
+        },
+        appended: u64::MAX,
+    }; 2];
+    let mut total = usize::MAX;
+    let status = unsafe {
+        nux_player_island_frames(
+            scene.player,
+            step.0,
+            later.as_ptr().cast(),
+            later.len(),
+            out.as_mut_ptr().cast(),
+            ptr::null_mut(),
+            0,
+            &mut total,
+        )
+    };
+    assert_eq!(status, NuxStatus::Ok);
+    for (later, frame) in out.iter().zip(&frames) {
+        assert_eq!(
+            NuxIslandFrame {
+                struct_size: frame.struct_size,
+                ..later.frame
+            },
+            *frame
+        );
+        assert_eq!(later.appended, u64::MAX, "the tail is the host's");
+    }
+    // The read wrote this runtime's size into each frame.
+    out[0].frame.struct_size = sized::<LaterFrame>();
+    out[1].frame.struct_size = sized::<NuxIslandFrame>();
+    let status = unsafe {
+        nux_player_island_frames(
+            scene.player,
+            step.0,
+            later.as_ptr().cast(),
+            later.len(),
+            out.as_mut_ptr().cast(),
+            ptr::null_mut(),
+            0,
+            &mut total,
+        )
+    };
+    assert_eq!(status, NuxStatus::InvalidStructSize, "mixed out sizes");
+}
+
+/// `NuxSceneObject` as a host built after a field is appended lays it out.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct LaterSceneObject {
+    object: NuxSceneObject,
+    appended: u64,
+}
+
+/// `NuxIslandFrame` as a host built after a field is appended lays it out.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct LaterFrame {
+    frame: NuxIslandFrame,
+    appended: u64,
+}
+
 #[test]
 fn the_read_keeps_its_contract() {
     let scene = Played::new(&[page(vec![
@@ -2270,8 +2444,9 @@ fn the_read_keeps_its_contract() {
     assert_eq!(read(&step, &[missing], &mut out), NuxStatus::NotFound);
     assert_eq!(out, [sentinel]);
 
+    // Shorter than the frame's first size, which ends with `placeable`.
     let mut short = [NuxIslandFrame {
-        struct_size: sized::<NuxIslandFrame>() - 4,
+        struct_size: sized::<NuxIslandFrame>() - 8,
         ..sentinel
     }];
     assert_eq!(
@@ -2280,8 +2455,8 @@ fn the_read_keeps_its_contract() {
     );
     assert_eq!(short[0].opacity, 7.0);
 
-    // Both arrays step by their struct's size, so a box record of an
-    // older, shorter size, or an out record of a longer one, is refused.
+    // Each array steps by its first element's size, so boxes of two sizes
+    // in one array are refused.
     let mut out = [sentinel; 2];
     let older = NuxSceneObject {
         struct_size: 16,
@@ -2291,16 +2466,7 @@ fn the_read_keeps_its_contract() {
         read(&step, &[older, field], &mut out),
         NuxStatus::InvalidStructSize
     );
-    let mut long = [NuxIslandFrame {
-        struct_size: sized::<NuxIslandFrame>() + 8,
-        ..sentinel
-    }];
-    assert_eq!(
-        read(&step, &[field], &mut long),
-        NuxStatus::InvalidStructSize
-    );
     assert_eq!(out, [sentinel; 2]);
-    assert_eq!(long[0].opacity, 7.0);
 
     let mut out = [sentinel; 3];
     assert_eq!(

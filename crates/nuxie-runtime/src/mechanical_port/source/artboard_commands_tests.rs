@@ -2857,7 +2857,12 @@ impl MoveTally {
     }
 
     fn report(&self, title: &str) {
-        eprintln!(
+        eprintln!("{}", self.summary(title));
+    }
+
+    /// The report's lines: the counts, each refusal and each difference.
+    fn summary(&self, title: &str) -> String {
+        let mut lines = vec![format!(
             "[move] {title}: sources {}, elements {}, moves compared {}, equal {}, equal \
              once settled {}, different {}, not writable {}, checked kept {}, mixed {}; equal with \
              the order list in tree order where the build's is not {}, scrolls given the \
@@ -2873,8 +2878,8 @@ impl MoveTally {
             self.mixed,
             self.listed_as_a_file,
             self.scrolls_carried,
-        );
-        eprintln!(
+        )];
+        lines.push(format!(
             "[move] {title}: two boxes reversed {}, three reversed {}, created and moved into {} \
              ({} ahead of the created box's records, {} with a focus scope on the created box, \
              {} with a semantic record on it: the moved box's semantic record at the top {}, \
@@ -2891,13 +2896,14 @@ impl MoveTally {
             self.focus_held,
             self.not_focusable,
             self.at_root,
-        );
+        ));
         for (problem, count) in &self.refused {
-            eprintln!("[move]   refused ({count}): {problem}");
+            lines.push(format!("[move]   refused ({count}): {problem}"));
         }
         for difference in &self.different {
-            eprintln!("[move]   DIFFERENT {difference}");
+            lines.push(format!("[move]   DIFFERENT {difference}"));
         }
+        lines.join("\n")
     }
 }
 
@@ -3453,9 +3459,18 @@ fn finish_part(
         })
     };
     if let Some((ran, sum)) = sum {
-        sum.report(&format!("{title} (sum of {parts} parts)"));
+        let title = format!("{title} (sum of {parts} parts)");
+        sum.report(&title);
         assert_eq!(ran, (0..parts).collect::<Vec<_>>(), "each part ran once");
         assert_eq!(sum.sources, count, "the parts ran every one of {count}");
+        // A part with a difference may finish before this one: the last
+        // part fails too, with the whole oracle's counts in its message.
+        assert!(
+            sum.different.is_empty(),
+            "{} different over all {parts} parts\n{}",
+            sum.different.len(),
+            sum.summary(&title)
+        );
         assert!(reached(&sum), "every kind of case is reached");
     }
     assert!(different == 0, "{different} different");
@@ -3687,6 +3702,52 @@ fn every_part_of_a_split_oracle_has_its_test() {
         }
         let named = file.matches(&format!("fn {prefix}")).count();
         assert_eq!(named, parts, "{prefix}*: {named} tests for {parts} parts");
+    }
+}
+
+/// When a part with a difference finishes before a clean last part, the
+/// last part fails too, and its message holds the summed counts and the
+/// difference, whichever part finished last.
+#[test]
+fn the_last_part_fails_on_a_difference_in_an_earlier_part() {
+    let finished: FinishedParts = std::sync::Mutex::new(Vec::new());
+    let message = |outcome: std::thread::Result<()>| -> Option<String> {
+        let payload = outcome.err()?;
+        payload.downcast_ref::<String>().cloned().or_else(|| {
+            payload
+                .downcast_ref::<&str>()
+                .map(|text| (*text).to_owned())
+        })
+    };
+    let differing = MoveTally {
+        sources: 1,
+        elements: 3,
+        compared: 3,
+        equal: 2,
+        different: vec!["made-up source element 4 under 0: frame of 4 differs".to_owned()],
+        ..MoveTally::default()
+    };
+    let clean = MoveTally {
+        sources: 1,
+        elements: 4,
+        compared: 4,
+        equal: 4,
+        ..MoveTally::default()
+    };
+    let first = message(catch_unwind(AssertUnwindSafe(|| {
+        finish_part(&finished, "made up", 0, 2, 0..1, 2, differing, |_| true);
+    })));
+    assert_eq!(first.as_deref(), Some("1 different"));
+    let last = message(catch_unwind(AssertUnwindSafe(|| {
+        finish_part(&finished, "made up", 1, 2, 1..2, 2, clean, |_| true);
+    })))
+    .expect("the last part fails on the earlier part's difference");
+    for expected in [
+        "made up (sum of 2 parts): sources 2, elements 7, moves compared 7, equal 6",
+        "different 1,",
+        "DIFFERENT made-up source element 4 under 0: frame of 4 differs",
+    ] {
+        assert!(last.contains(expected), "{expected:?} not in {last:?}");
     }
 }
 

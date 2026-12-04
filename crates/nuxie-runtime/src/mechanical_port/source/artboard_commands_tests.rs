@@ -110,7 +110,155 @@ pub(super) struct Snapshot {
     /// Every object whose collapse is set (participants and their hosts
     /// among them), by tree place.
     collapsed: Vec<String>,
+    /// What each object keeps about its ancestors, by tree place
+    /// (`ancestor_facts`).
+    ancestors: Vec<String>,
+    /// Each kept fact that differs from what a walk of the tree as it
+    /// stands finds: empty on any instance, loaded or edited.
+    stale: Vec<String>,
     stream: String,
+}
+
+/// What each object of `order` keeps about its ancestors (UNIV-7604), by
+/// tree place: a transform component's transform parent, a shape's sliced
+/// node, a gradient's painted node and sliced node, a path's shape, a text
+/// input's scroll constraint and a scroll constraint's scroll mode. And
+/// each kept value that differs from what a walk of the tree finds now.
+fn ancestor_facts(
+    order: &[(CoreHandle, String)],
+    place: &dyn Fn(&CoreHandle) -> String,
+) -> (Vec<String>, Vec<String>) {
+    use crate::mechanical_port::source::{
+        constraints::scrolling::scroll_constraint::ScrollConstraint,
+        generated::{
+            layout::n_sliced_node_base::NSlicedNodeBase, shapes::shape_base::ShapeBase,
+        },
+        shapes::paint::{
+            angular_gradient::AngularGradient, linear_gradient::LinearGradient,
+            radial_gradient::RadialGradient,
+        },
+        text::text_input::TextInput,
+    };
+    let name = |handle: &Option<CoreHandle>| handle.as_ref().map_or_else(|| "none".to_owned(), place);
+    let parent_of = |handle: &CoreHandle| {
+        handle
+            .with(|object| object.component_parent_handle())
+            .flatten()
+    };
+    let at_or_above = |from: Option<CoreHandle>, is: &dyn Fn(&CoreHandle) -> bool| {
+        let mut current = from;
+        while let Some(node) = current {
+            if is(&node) {
+                return Some(node);
+            }
+            current = parent_of(&node);
+        }
+        None
+    };
+    let sliced_node_above =
+        |node: &CoreHandle| at_or_above(parent_of(node), &|node| node.is_type_of(NSlicedNodeBase::TYPE_KEY));
+    let mut facts = Vec::new();
+    let mut stale = Vec::new();
+    let mut fact = |path: &str, what: &str, kept: String, found: String| {
+        if kept != found {
+            stale.push(format!("{path} {what}: kept {kept}, the tree gives {found}"));
+        }
+        facts.push(format!("{path} {what} {kept}"));
+    };
+    for (handle, path) in order {
+        let transform_parent = handle
+            .with(|object| {
+                object
+                    .as_transform_component()
+                    .map(|transform| transform.parent_transform_component())
+            })
+            .flatten();
+        if let Some(kept) = transform_parent {
+            let found = parent_of(handle).filter(|parent| {
+                parent
+                    .with(|object| object.as_world_transform_component().is_some())
+                    .unwrap_or(false)
+            });
+            fact(path, "transform parent", name(&kept), name(&found));
+        }
+        if let Some(kept) = handle
+            .with(|object| object.as_shape().map(|shape| shape.deformer()))
+            .flatten()
+        {
+            fact(path, "sliced node", name(&kept), name(&sliced_node_above(handle)));
+        }
+        let gradient = handle
+            .with_downcast::<LinearGradient, _>(LinearGradient::kept_ancestors)
+            .or_else(|| {
+                handle.with_downcast::<RadialGradient, _>(|gradient| gradient.base.base.kept_ancestors())
+            })
+            .or_else(|| {
+                handle.with_downcast::<AngularGradient, _>(|gradient| gradient.base.base.kept_ancestors())
+            });
+        if let Some((container, kept)) = gradient {
+            let grandparent = parent_of(handle).and_then(|parent| parent_of(&parent));
+            let found = at_or_above(grandparent, &|node| {
+                node.with(|object| object.as_node().is_some()).unwrap_or(false)
+            });
+            fact(path, "gradient paints", name(&container), name(&found));
+            let found = found
+                .filter(|node| node.is_type_of(ShapeBase::TYPE_KEY))
+                .and_then(|shape| sliced_node_above(&shape));
+            fact(path, "gradient sliced node", name(&kept), name(&found));
+        }
+        if let Some(kept) = handle
+            .with(|object| object.as_path().map(|path| path.cells().shape_handle()))
+            .flatten()
+        {
+            let found = at_or_above(parent_of(handle), &|node| node.is_type_of(ShapeBase::TYPE_KEY));
+            fact(path, "path of", name(&kept), name(&found));
+        }
+        if let Some(kept) = handle.with_downcast::<TextInput, _>(TextInput::kept_scroll_constraint) {
+            let found = parent_of(handle)
+                .and_then(|parent| parent_of(&parent))
+                .and_then(|grandparent| {
+                    grandparent
+                        .with(|object| {
+                            object.as_transform_component().and_then(|transform| {
+                                transform
+                                    .constraints()
+                                    .iter()
+                                    .find(|constraint| {
+                                        constraint.is_type_of(ScrollConstraintBase::TYPE_KEY)
+                                    })
+                                    .cloned()
+                            })
+                        })
+                        .flatten()
+                });
+            fact(path, "scrolls by", name(&kept), name(&found));
+        }
+        if let Some((kept, native)) = handle.with_downcast::<ScrollConstraint, _>(|scroll| {
+            (
+                scroll.kept_scroll_mode(),
+                scroll.base.virtualize() || scroll.base.infinite(),
+            )
+        }) {
+            let viewport = parent_of(handle).and_then(|content| parent_of(&content));
+            let found = viewport
+                .and_then(|viewport| {
+                    viewport
+                        .with(|object| {
+                            object.as_layout_component().map(|layout| {
+                                crate::css_layout::record::find_in(layout.children()).is_some()
+                            })
+                        })
+                        .flatten()
+                })
+                .map_or("undecided", |css| match (css, native) {
+                    (false, _) => "translated",
+                    (true, true) => "css native",
+                    (true, false) => "css",
+                });
+            fact(path, "scroll mode", kept.to_owned(), found.to_owned());
+        }
+    }
+    (facts, stale)
 }
 
 fn kind_name(object: &CoreHandle) -> String {
@@ -265,6 +413,7 @@ impl Snapshot {
             })
             .map(|(_, path)| path.clone())
             .collect();
+        let (ancestors, stale) = ancestor_facts(&order, &place);
         Self {
             tree,
             draw_list,
@@ -272,6 +421,8 @@ impl Snapshot {
             dependents,
             frames,
             collapsed,
+            ancestors,
+            stale,
             stream,
         }
     }
@@ -295,7 +446,18 @@ impl Snapshot {
                 b.get(at)
             ))
         }
-        lists("tree", &self.tree, &other.tree)
+        let stale = |side: &str, list: &[String]| {
+            list.first().map(|first| {
+                format!(
+                    "{side}: {} kept ancestor facts differ from the tree, first {first}",
+                    list.len()
+                )
+            })
+        };
+        stale("first side", &self.stale)
+            .or_else(|| stale("second side", &other.stale))
+            .or_else(|| lists("tree", &self.tree, &other.tree))
+            .or_else(|| lists("ancestor facts", &self.ancestors, &other.ancestors))
             .or_else(|| lists("draw list", &self.draw_list, &other.draw_list))
             .or_else(|| {
                 lists(
@@ -3490,6 +3652,219 @@ mod fixtures {
         (b, ids)
     }
 
+    /// What a box in a slicer scene holds. Each is a 40 by 40 box with no
+    /// paint of its own, holding a shape at (20, 20) with a 30 by 30
+    /// rectangle: filled red (`Solid`), or with a linear gradient from red
+    /// to blue across it (`Gradient`); or a group holding a gradient shape
+    /// (`Grouped`); or a 40 by 40 box holding a solid shape (`Nested`).
+    #[derive(Clone, Copy, Debug)]
+    pub(super) enum Sliced {
+        Solid(&'static str),
+        Gradient(&'static str),
+        Grouped(&'static str),
+        Nested(&'static str),
+    }
+
+    impl Sliced {
+        pub(super) fn name(&self) -> &'static str {
+            match *self {
+                Sliced::Solid(name)
+                | Sliced::Gradient(name)
+                | Sliced::Grouped(name)
+                | Sliced::Nested(name) => name,
+            }
+        }
+    }
+
+    /// A shape at (20, 20) under `parent` with a 30 by 30 rectangle, filled
+    /// red or with a red to blue linear gradient.
+    fn sliced_shape(b: &mut Vec<u8>, next: &mut u64, parent: u64, gradient: bool) {
+        use V::*;
+        let shape = *next;
+        obj(
+            b,
+            "Shape",
+            &[("parentId", U(parent)), ("x", F(20.0)), ("y", F(20.0))],
+        );
+        obj(
+            b,
+            "Rectangle",
+            &[
+                ("parentId", U(shape)),
+                ("width", F(30.0)),
+                ("height", F(30.0)),
+            ],
+        );
+        obj(b, "Fill", &[("parentId", U(shape))]);
+        let fill = shape + 2;
+        *next += 3;
+        if !gradient {
+            obj(
+                b,
+                "SolidColor",
+                &[("parentId", U(fill)), ("colorValue", Color(RED))],
+            );
+            *next += 1;
+            return;
+        }
+        let paint = *next;
+        obj(
+            b,
+            "LinearGradient",
+            &[
+                ("parentId", U(fill)),
+                ("startX", F(-15.0)),
+                ("startY", F(0.0)),
+                ("endX", F(15.0)),
+                ("endY", F(0.0)),
+            ],
+        );
+        obj(
+            b,
+            "GradientStop",
+            &[
+                ("parentId", U(paint)),
+                ("colorValue", Color(RED)),
+                ("position", F(0.0)),
+            ],
+        );
+        obj(
+            b,
+            "GradientStop",
+            &[
+                ("parentId", U(paint)),
+                ("colorValue", Color(BLUE)),
+                ("position", F(1.0)),
+            ],
+        );
+        *next += 3;
+    }
+
+    /// A slicer scene: a CSS artboard 300 by 200 holding, in order, a box
+    /// "f1" 200 by 40 holding a sliced node "s1" with a flex row "in" under
+    /// it, a box "f2" 250 by 40 holding a sliced node "s2" with a flex row
+    /// "across" under it, and a flex row "out", each row 300 by 40 holding
+    /// the boxes of `rows` in order. Each sliced node is 300 wide as
+    /// authored, with one x axis at 0, and its box gives it its size, so it
+    /// scales everything under it across: "s1" to 200 wide, "s2" to 250.
+    /// No layout reaches the rows under the sliced nodes (a sliced node is
+    /// not a box, group or solo), so their boxes are never laid out.
+    /// Answers the file and the id of each sliced node, row and box by name.
+    pub(super) fn slicer_scene(
+        rows: &[Vec<Sliced>; 3],
+    ) -> (Vec<u8>, std::collections::HashMap<&'static str, u32>) {
+        use V::*;
+        let mut b = header(300.0, 200.0);
+        let mut next = 3;
+        let mut ids = std::collections::HashMap::new();
+        let mut row_css = sized(300.0, 40.0);
+        row_css.push(("display", U(1)));
+        let places: [(Option<(&'static str, &'static str, f32)>, &'static str); 3] = [
+            (Some(("f1", "s1", 200.0)), "in"),
+            (Some(("f2", "s2", 250.0)), "across"),
+            (None, "out"),
+        ];
+        for ((slicer, row_name), boxes) in places.iter().zip(rows) {
+            let mut parent = 0;
+            if let Some((frame, name, width)) = *slicer {
+                let frame = css_box(&mut b, &mut next, 0, frame, &sized(width, 40.0), None);
+                parent = next;
+                obj(
+                    &mut b,
+                    "NSlicedNode",
+                    &[
+                        ("name", S(name)),
+                        ("parentId", U(frame)),
+                        ("initialWidth", F(300.0)),
+                        ("initialHeight", F(40.0)),
+                        ("width", F(300.0)),
+                        ("height", F(40.0)),
+                    ],
+                );
+                obj(
+                    &mut b,
+                    "AxisX",
+                    &[("parentId", U(parent)), ("offset", F(0.0))],
+                );
+                next += 2;
+                ids.insert(name, parent as u32);
+            }
+            let row = css_box(&mut b, &mut next, parent, row_name, &row_css, None);
+            ids.insert(*row_name, row as u32);
+            for item in boxes {
+                let id = css_box(&mut b, &mut next, row, item.name(), &sized(40.0, 40.0), None);
+                ids.insert(item.name(), id as u32);
+                match *item {
+                    Sliced::Solid(_) => sliced_shape(&mut b, &mut next, id, false),
+                    Sliced::Gradient(_) => sliced_shape(&mut b, &mut next, id, true),
+                    Sliced::Grouped(_) => {
+                        obj(
+                            &mut b,
+                            "Node",
+                            &[("name", S("group")), ("parentId", U(id))],
+                        );
+                        let group = next;
+                        next += 1;
+                        sliced_shape(&mut b, &mut next, group, true);
+                    }
+                    Sliced::Nested(_) => {
+                        let inner =
+                            css_box(&mut b, &mut next, id, "inner", &sized(40.0, 40.0), None);
+                        sliced_shape(&mut b, &mut next, inner, false);
+                    }
+                }
+            }
+        }
+        (b, ids)
+    }
+
+    /// A CSS artboard 300 by 100 holding a flex row "row" (id 3) with a box
+    /// "holder" (id 6) holding a red shape (id 9; fill 10, color 11) whose
+    /// rectangle sits in `boxes` boxes under the shape: with 2, box "outer"
+    /// (12) holds box "inner" (15) holding the 30 by 30 rectangle (18);
+    /// with 1, box "inner" (12) holds it (15); with 0 the shape has no
+    /// rectangle.
+    pub(super) fn box_in_a_shape(boxes: usize) -> Vec<u8> {
+        use V::*;
+        let mut b = header(300.0, 100.0);
+        let mut next = 3;
+        let mut row = sized(300.0, 100.0);
+        row.push(("display", U(1)));
+        let row = css_box(&mut b, &mut next, 0, "row", &row, None);
+        let holder = css_box(&mut b, &mut next, row, "holder", &sized(40.0, 40.0), None);
+        assert_eq!(holder, 6);
+        obj(
+            &mut b,
+            "Shape",
+            &[("parentId", U(holder)), ("x", F(20.0)), ("y", F(20.0))],
+        );
+        obj(&mut b, "Fill", &[("parentId", U(9))]);
+        obj(
+            &mut b,
+            "SolidColor",
+            &[("parentId", U(10)), ("colorValue", Color(RED))],
+        );
+        next += 3;
+        let mut parent = 9;
+        if boxes == 0 {
+            return b;
+        }
+        if boxes == 2 {
+            parent = css_box(&mut b, &mut next, parent, "outer", &sized(40.0, 40.0), None);
+        }
+        let inner = css_box(&mut b, &mut next, parent, "inner", &sized(40.0, 40.0), None);
+        obj(
+            &mut b,
+            "Rectangle",
+            &[
+                ("parentId", U(inner)),
+                ("width", F(30.0)),
+                ("height", F(30.0)),
+            ],
+        );
+        b
+    }
+
     /// `flex_row`, with each of the three boxes animating its layout
     /// changes linearly over one second.
     pub(super) fn animated_row() -> Vec<u8> {
@@ -4889,6 +5264,366 @@ fn boxes_around_and_in_groups_equal_the_file_in_the_final_tree() {
         eprintln!("[commands] {mismatch}");
     }
     assert!(mismatches.is_empty(), "{} mismatches", mismatches.len());
+}
+
+// ---- Shapes under sliced nodes ----
+
+use fixtures::Sliced;
+
+/// A slicer scene's rows, in order (see `fixtures::slicer_scene`).
+const SLICER_ROWS: [&str; 3] = ["in", "across", "out"];
+
+/// `rows` with the box named `name` taken out.
+fn sliced_without(rows: &[Vec<Sliced>; 3], name: &str) -> [Vec<Sliced>; 3] {
+    rows.clone()
+        .map(|row| row.into_iter().filter(|item| item.name() != name).collect())
+}
+
+/// `rows` with the box named `name` taken out and placed in row `row` at
+/// `at`, counted among the other boxes.
+fn sliced_moved(rows: &[Vec<Sliced>; 3], name: &str, row: usize, at: usize) -> [Vec<Sliced>; 3] {
+    let item = *rows
+        .iter()
+        .flatten()
+        .find(|item| item.name() == name)
+        .expect("a box of the scene");
+    let mut moved = sliced_without(rows, name);
+    moved[row].insert(at, item);
+    moved
+}
+
+fn slicer_scenes() -> Vec<[Vec<Sliced>; 3]> {
+    use Sliced::*;
+    vec![
+        [
+            vec![Gradient("a"), Solid("b")],
+            vec![Grouped("c")],
+            vec![Nested("d"), Gradient("e")],
+        ],
+        [vec![Nested("a"), Grouped("b")], vec![], vec![Solid("c")]],
+    ]
+}
+
+/// The commands for a box like a slicer scene's `Solid` box: the box `id`,
+/// its style `id + 1` and CSS record `id + 2`, its shape `id + 3` with the
+/// rectangle `id + 4`, the fill `id + 5` and its color `id + 6`.
+fn solid_box_commands(id: u32, parent: ObjectRef, after: Option<ObjectRef>) -> Vec<Command> {
+    let new = ObjectRef::Id;
+    let set = |object: u32, kind_name: &str, property: &str, value: CommandValue| Command::Set {
+        object: new(object),
+        property: key(kind_name, property),
+        value,
+    };
+    let mut commands = box_commands(id, parent, after, fixtures::RED);
+    // The box, its style and its CSS record with their sets; no fill.
+    commands.truncate(8);
+    commands.extend([
+        Command::Create {
+            id: id + 3,
+            kind: kind("Shape"),
+            parent: new(id),
+            after: Some(new(id + 2)),
+        },
+        set(id + 3, "Shape", "x", CommandValue::Number(20.0)),
+        set(id + 3, "Shape", "y", CommandValue::Number(20.0)),
+        Command::Create {
+            id: id + 4,
+            kind: kind("Rectangle"),
+            parent: new(id + 3),
+            after: None,
+        },
+        set(id + 4, "Rectangle", "width", CommandValue::Number(30.0)),
+        set(id + 4, "Rectangle", "height", CommandValue::Number(30.0)),
+        Command::Create {
+            id: id + 5,
+            kind: kind("Fill"),
+            parent: new(id + 3),
+            after: Some(new(id + 4)),
+        },
+        Command::Create {
+            id: id + 6,
+            kind: kind("SolidColor"),
+            parent: new(id + 5),
+            after: None,
+        },
+        set(
+            id + 6,
+            "SolidColor",
+            "colorValue",
+            CommandValue::Color(fixtures::RED),
+        ),
+    ]);
+    commands
+}
+
+/// One case on a slicer scene: batches applied in turn, with a frame
+/// drawn between two, the last refused with `refusal` when one is given,
+/// and the rows a file is written in to compare with.
+struct SlicerCase {
+    name: String,
+    batches: Vec<Vec<Command>>,
+    refusal: Option<BatchProblem>,
+    expected: [Vec<Sliced>; 3],
+}
+
+/// Whether a layout reaches the boxes of a slicer scene's row: only row
+/// "out", under the artboard.
+fn laid_out(row: usize) -> bool {
+    SLICER_ROWS[row] == "out"
+}
+
+/// Every case on `scene`: each box dropped; each box moved to every place
+/// in row "out" (out of a sliced node, or within the row), alone, in one
+/// batch with each other box dropped after it, in one batch with each
+/// other box moved first into row "out", and moved back to where it was
+/// in a second batch; and a box with a shape created first in each row,
+/// alone and moved to row "out" in a second batch. Moves into a row no
+/// layout reaches are left out: the box would keep the frame it had there
+/// (UNIV-7833).
+fn slicer_cases(scene: &[Vec<Sliced>; 3]) -> Vec<SlicerCase> {
+    let (_, ids) = fixtures::slicer_scene(scene);
+    let loaded = |name: &str| ObjectRef::Loaded(ids[name]);
+    let row_of = |row: usize| ObjectRef::Loaded(ids[SLICER_ROWS[row]]);
+    // A place in a row of `rows`, as a file writes it: after the box before
+    // it, or first, after the row's style and CSS record.
+    let after = |rows: &[Vec<Sliced>; 3], row: usize, at: usize| {
+        Some(at.checked_sub(1).map_or_else(
+            || ObjectRef::Loaded(ids[SLICER_ROWS[row]] + 2),
+            |before| loaded(rows[row][before].name()),
+        ))
+    };
+    let names: Vec<&'static str> = scene.iter().flatten().map(Sliced::name).collect();
+    let mut cases = Vec::new();
+    let mut case = |name: String, batches: Vec<Vec<Command>>, expected: [Vec<Sliced>; 3]| {
+        cases.push(SlicerCase {
+            name,
+            batches,
+            refusal: None,
+            expected,
+        });
+    };
+    for dropped in &names {
+        case(
+            format!("drop {dropped}"),
+            vec![vec![Command::Drop {
+                element: loaded(dropped),
+            }]],
+            sliced_without(scene, dropped),
+        );
+    }
+    for name in &names {
+        let others = sliced_without(scene, name);
+        let (home_row, home_at) = scene
+            .iter()
+            .enumerate()
+            .find_map(|(row, items)| {
+                items
+                    .iter()
+                    .position(|item| item.name() == *name)
+                    .map(|at| (row, at))
+            })
+            .expect("a box of the scene");
+        let back = Command::Move {
+            id: loaded(name),
+            parent: row_of(home_row),
+            after: after(&others, home_row, home_at),
+        };
+        for row in (0..3).filter(|row| laid_out(*row)) {
+            for at in 0..=others[row].len() {
+                let place = format!("{}:{at}", SLICER_ROWS[row]);
+                let command = Command::Move {
+                    id: loaded(name),
+                    parent: row_of(row),
+                    after: after(&others, row, at),
+                };
+                let expected = sliced_moved(scene, name, row, at);
+                case(
+                    format!("move {name} to {place}"),
+                    vec![vec![command.clone()]],
+                    expected.clone(),
+                );
+                if laid_out(home_row) {
+                    case(
+                        format!("move {name} to {place}; back"),
+                        vec![vec![command.clone()], vec![back.clone()]],
+                        scene.clone(),
+                    );
+                }
+                // Not with the box the move places it after, which a drop
+                // would take and a move would take elsewhere.
+                let before = at.checked_sub(1).map(|before| others[row][before].name());
+                for other in names
+                    .iter()
+                    .filter(|other| *other != name && Some(**other) != before)
+                {
+                    case(
+                        format!("move {name} to {place}, drop {other}"),
+                        vec![vec![
+                            command.clone(),
+                            Command::Drop {
+                                element: loaded(other),
+                            },
+                        ]],
+                        sliced_without(&expected, other),
+                    );
+                    // The other box goes first in row "out"; this one then
+                    // goes after the same box (or first) as before.
+                    let first = sliced_moved(scene, other, 2, 0);
+                    let at_then = before.map_or(0, |before| {
+                        sliced_without(&first, name)[row]
+                            .iter()
+                            .position(|item| item.name() == before)
+                            .expect("the box before stays in the row")
+                            + 1
+                    });
+                    case(
+                        format!("move {other} to out:0, move {name} to {place}"),
+                        vec![vec![
+                            Command::Move {
+                                id: loaded(other),
+                                parent: row_of(2),
+                                after: Some(ObjectRef::Loaded(ids["out"] + 2)),
+                            },
+                            command.clone(),
+                        ]],
+                        sliced_moved(&first, name, row, at_then),
+                    );
+                }
+            }
+        }
+    }
+    let created = Sliced::Solid("x");
+    for row in 0..3 {
+        let create = solid_box_commands(100, row_of(row), after(scene, row, 0));
+        let mut expected = scene.clone();
+        expected[row].insert(0, created);
+        case(
+            format!("create x at {}:0", SLICER_ROWS[row]),
+            vec![create.clone()],
+            expected.clone(),
+        );
+        for to in (0..3).filter(|to| *to != row && laid_out(*to)) {
+            let mut moved = scene.clone();
+            moved[to].insert(0, created);
+            case(
+                format!(
+                    "create x at {}:0; move x to {}:0",
+                    SLICER_ROWS[row], SLICER_ROWS[to]
+                ),
+                vec![
+                    create.clone(),
+                    vec![Command::Move {
+                        id: ObjectRef::Id(100),
+                        parent: row_of(to),
+                        after: after(scene, to, 0),
+                    }],
+                ],
+                moved,
+            );
+        }
+    }
+    cases
+}
+
+/// How `case` on `scene` differs from the file written in its final tree.
+fn slicer_case_difference(scene: &[Vec<Sliced>; 3], case: &SlicerCase) -> Option<String> {
+    let (expected, _) = fixtures::slicer_scene(&case.expected);
+    let file = Live::load(&expected).expect("the final tree loads");
+    file.frame(0.0);
+    let (bytes, _) = fixtures::slicer_scene(scene);
+    let live = Live::load(&bytes).expect("the scene loads");
+    live.frame(0.0);
+    let (last, earlier) = case.batches.split_last().expect("a batch");
+    for batch in earlier {
+        if let Err(error) = live.apply(batch) {
+            return Some(format!("an earlier batch is refused: {error:?}"));
+        }
+        // A host draws between batches.
+        live.frame(0.0);
+    }
+    match (live.apply(last), &case.refusal) {
+        (Ok(_), None) => {}
+        (Err(error), Some(refusal)) if error.problem == *refusal => {}
+        (outcome, refusal) => {
+            return Some(format!("expected refusal {refusal:?}, got {outcome:?}"));
+        }
+    }
+    let difference = first_difference(&file.snapshots(), &live.snapshots());
+    for _ in 0..4 {
+        live.frame(1.0 / 60.0);
+    }
+    difference
+}
+
+/// Shapes under a sliced node take its deformation from the nearest one
+/// above them, found when they attach. No command-built oracle holds a
+/// sliced node above a box, so these scenes are written as files: every
+/// case of `slicer_cases` on every scene of `slicer_scenes` must equal the
+/// file written in its final tree.
+#[test]
+fn shapes_under_sliced_nodes_equal_the_file_in_the_final_tree() {
+    let mut tally: std::collections::BTreeMap<String, usize> = Default::default();
+    let mut mismatches = Vec::new();
+    for (index, scene) in slicer_scenes().iter().enumerate() {
+        for case in slicer_cases(scene) {
+            let kind = case
+                .name
+                .split_whitespace()
+                .next()
+                .unwrap_or_default()
+                .to_owned();
+            *tally.entry(kind).or_default() += 1;
+            let outcome = catch_unwind(AssertUnwindSafe(|| slicer_case_difference(scene, &case)));
+            match outcome {
+                Ok(None) => {}
+                Ok(Some(difference)) => {
+                    mismatches.push(format!("scene {index}, {}: {difference}", case.name));
+                }
+                Err(_) => mismatches.push(format!("scene {index}, {}: panics", case.name)),
+            }
+        }
+    }
+    eprintln!(
+        "[commands] slicer scenes: {} scenes, cases {tally:?}, {} differ",
+        slicer_scenes().len(),
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(20) {
+        eprintln!("[commands] {mismatch}");
+    }
+    assert!(mismatches.is_empty(), "{} mismatches", mismatches.len());
+}
+
+/// A box whose shape is filled with a linear gradient, moved out of a
+/// sliced node: the gradient loses the deformation in what is drawn, as in
+/// a file that writes the box outside it.
+#[test]
+fn a_gradient_moved_out_of_a_slicer_loses_its_deformation() {
+    use Sliced::Gradient;
+    let scene = [vec![Gradient("a")], vec![], vec![]];
+    let (bytes, ids) = fixtures::slicer_scene(&scene);
+    let live = Live::load(&bytes).expect("a gradient under a slicer");
+    live.frame(0.0);
+    live.apply(&[Command::Move {
+        id: ObjectRef::Loaded(ids["a"]),
+        parent: ObjectRef::Loaded(ids["out"]),
+        after: Some(ObjectRef::Loaded(ids["out"] + 2)),
+    }])
+    .expect("the move applies");
+    let (expected, _) = fixtures::slicer_scene(&[vec![], vec![], vec![Gradient("a")]]);
+    let file = Live::load(&expected).expect("the final tree loads");
+    // What is drawn first, the gradient's start and end among it.
+    let (written, drawn) = (file.frame(0.0), live.frame(0.0));
+    if let Some(at) = written.bytes().zip(drawn.bytes()).position(|(a, b)| a != b) {
+        let from = at.saturating_sub(120);
+        panic!(
+            "the moved box draws otherwise than the file: {:?} vs {:?}",
+            &written[from..(at + 120).min(written.len())],
+            &drawn[from..(at + 120).min(drawn.len())]
+        );
+    }
+    assert_eq!(written, drawn);
+    assert_eq!(first_difference(&file.snapshots(), &live.snapshots()), None);
 }
 
 /// The parent-changed step, run on a loaded box with the rebuild after it,

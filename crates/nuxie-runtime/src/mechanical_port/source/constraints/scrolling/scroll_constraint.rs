@@ -461,13 +461,6 @@ impl ScrollConstraint {
         self.scroll_mode == Some(ScrollMode::Css)
     }
 
-    /// Our layer (UNIV-7604): the scroll mode is decided from the viewport
-    /// (the content's parent); when the content moves to another parent,
-    /// the next rebuild decides it again from the new one.
-    pub(crate) fn forget_scroll_mode(&mut self) {
-        self.scroll_mode = None;
-    }
-
     fn decide_scroll_mode(&mut self) {
         if self.scroll_mode.is_some() {
             return;
@@ -1769,6 +1762,18 @@ impl ScrollConstraint {
             self.derive_from_ancestors();
         }
         result
+    }
+
+    /// The scroll mode as this constraint keeps it, by name, for the
+    /// command oracles (UNIV-7604).
+    #[cfg(test)]
+    pub(crate) fn kept_scroll_mode(&self) -> &'static str {
+        match self.scroll_mode {
+            None => "undecided",
+            Some(ScrollMode::Translated) => "translated",
+            Some(ScrollMode::Css) => "css",
+            Some(ScrollMode::CssNative) => "css native",
+        }
     }
 
     /// Our layer (UNIV-7604): what a scroll constraint keeps about its

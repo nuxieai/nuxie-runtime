@@ -127,6 +127,11 @@ pub enum Item {
     Video {
         at: (f32, f32),
     },
+    /// A Rive node, with no CSS of its own, at `opacity`, holding `items`.
+    Group {
+        opacity: f32,
+        items: Vec<Item>,
+    },
 }
 
 /// An artboard: the root, or a unit a host names.
@@ -206,6 +211,7 @@ impl Scene {
         fn within(items: &[Item], wanted: fn(&Item) -> bool) -> bool {
             items.iter().any(|item| match item {
                 Item::Block(block) => within(&block.items, wanted),
+                Item::Group { items, .. } => within(items, wanted),
                 item => wanted(item),
             })
         }
@@ -712,6 +718,12 @@ impl Board<'_> {
                     "Shape",
                     &[("parentId", U(parent)), ("x", F(at.0)), ("y", F(at.1))],
                 );
+            }
+            Item::Group { opacity, items } => {
+                let id = self.add("Node", &[("parentId", U(parent)), ("opacity", F(*opacity))]);
+                for child in items {
+                    self.item(id, false, child);
+                }
             }
             Item::Video { at } => {
                 let (asset, poster) = (self.assets.video, self.assets.photo);

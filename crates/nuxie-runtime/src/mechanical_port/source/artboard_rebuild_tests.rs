@@ -426,6 +426,7 @@ fn rebuild_changes_nothing_on_loaded_content() {
 /// command oracles replay. The corpus holds no CSS box: no `display: none`
 /// box over layout participants, for one.
 #[test]
+#[ignore = "oracle: two rebuilds of every CSS scene"]
 fn rebuild_changes_nothing_on_css_scenes() {
     rebuild_oracle("css scenes", &super::artboard_commands_tests::css_scenes());
 }

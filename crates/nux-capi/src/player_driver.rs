@@ -700,11 +700,17 @@ pub const NUX_SCENE_COMMAND_BUFFER_HEADER_SIZE: usize = 24;
 /// The schema digest this runtime reads command buffers by. A buffer that
 /// carries another is refused whole.
 pub const NUX_SCENE_COMMAND_SCHEMA_DIGEST: u64 = 0x1491ee80c1e503ae;
-/// Command record tags.
+/// Command record tags. A `Create` whose parent is
+/// `NUX_SCENE_COMMAND_OBJECT_NONE` makes a part of a motion's definition; a
+/// `Drop` record longer than its element carries an exit, as a `Play`
+/// record carries its motion. A runtime older than a record refuses a
+/// buffer holding it whole (`NUX_SCENE_COMMAND_REFUSAL_BUFFER`).
 pub const NUX_SCENE_COMMAND_TAG_CREATE: u16 = 1;
 pub const NUX_SCENE_COMMAND_TAG_SET: u16 = 2;
 pub const NUX_SCENE_COMMAND_TAG_DROP: u16 = 3;
 pub const NUX_SCENE_COMMAND_TAG_MOVE: u16 = 4;
+pub const NUX_SCENE_COMMAND_TAG_PLAY: u16 = 5;
+pub const NUX_SCENE_COMMAND_TAG_END: u16 = 6;
 /// Object reference kinds, in a buffer and in `NuxSceneCommandObject`: none
 /// (where a command takes none), an object the instance was loaded with by
 /// its table index, an object created by command by its id.
@@ -738,6 +744,8 @@ const _: () = {
     assert!(NUX_SCENE_COMMAND_TAG_SET == buffer::TAG_SET);
     assert!(NUX_SCENE_COMMAND_TAG_DROP == buffer::TAG_DROP);
     assert!(NUX_SCENE_COMMAND_TAG_MOVE == buffer::TAG_MOVE);
+    assert!(NUX_SCENE_COMMAND_TAG_PLAY == buffer::TAG_PLAY);
+    assert!(NUX_SCENE_COMMAND_TAG_END == buffer::TAG_END);
     assert!(NUX_SCENE_COMMAND_OBJECT_NONE == buffer::REFERENCE_NONE);
     assert!(NUX_SCENE_COMMAND_OBJECT_LOADED == buffer::REFERENCE_LOADED);
     assert!(NUX_SCENE_COMMAND_OBJECT_ID == buffer::REFERENCE_ID);
@@ -772,12 +780,14 @@ pub struct NuxSceneCommandObject {
 /// and then the receipt fields hold what it did; otherwise it is the kind of
 /// refusal, `problem` its stable code within that kind, and nothing changed.
 /// `reason` describes a refusal in words, for logs. The views (`reason`,
-/// `created`, `dropped`, `moved`) point into memory the writer owns. Each
-/// call's views stay valid and unchanged, later calls in the same turn
-/// included, until the `drive` call that received the writer returns; the
-/// writer and every view it gave are then freed. Copy what is needed before
-/// `drive` returns, and never free or write through a view. A view with a
-/// count of zero may hold any pointer and is not read.
+/// `created`, `dropped`, `moved`, `played`, `ended`) point into memory the
+/// writer owns. An outcome whose `struct_size` ends at `moved_count`, as
+/// one did before `played` and `ended` were added, is written up to there
+/// and not past it. Each call's views stay valid and unchanged, later calls
+/// in the same turn included, until the `drive` call that received the
+/// writer returns; the writer and every view it gave are then freed. Copy
+/// what is needed before `drive` returns, and never free or write through a
+/// view. A view with a count of zero may hold any pointer and is not read.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct NuxSceneCommandOutcome {
@@ -796,10 +806,10 @@ pub struct NuxSceneCommandOutcome {
     pub byte_offset: usize,
     pub reason: NuxStringView,
     /// The instance's tree revision after the batch: a batch that creates,
-    /// drops or moves anything moves it by one.
+    /// drops or moves anything, or starts a box leaving, moves it by one.
     pub revision: u64,
     /// Whether the batch changed anything the instance derives (anything
-    /// created, dropped, moved or set).
+    /// created, dropped, moved or set, or a motion or an exit started).
     pub rebuilt: bool,
     /// The ids of the objects created, in batch order (64 bits, as in a
     /// buffer).
@@ -812,9 +822,20 @@ pub struct NuxSceneCommandOutcome {
     /// The boxes moved, in batch order, each as its move named it.
     pub moved: *const NuxSceneCommandObject,
     pub moved_count: usize,
+    /// The motions the batch started with `Play`, in batch order, by
+    /// motion id (64 bits, as in a buffer).
+    pub played: *const u64,
+    pub played_count: usize,
+    /// The motions the batch named in `End`, in batch order, one that had
+    /// ended already included.
+    pub ended: *const u64,
+    pub ended_count: usize,
 }
 
-pub const NUX_SCENE_COMMAND_OUTCOME_MIN_SIZE: usize = std::mem::size_of::<NuxSceneCommandOutcome>();
+/// The smallest outcome a caller may hand: one that ends at `moved_count`,
+/// as the outcome did before `played` and `ended` were appended.
+pub const NUX_SCENE_COMMAND_OUTCOME_MIN_SIZE: usize =
+    std::mem::offset_of!(NuxSceneCommandOutcome, moved_count) + std::mem::size_of::<usize>();
 
 /// The storage an outcome's views borrow.
 struct CommandOutcome {
@@ -822,6 +843,8 @@ struct CommandOutcome {
     created: Vec<u64>,
     dropped: Vec<NuxSceneCommandObject>,
     moved: Vec<NuxSceneCommandObject>,
+    played: Vec<u64>,
+    ended: Vec<u64>,
 }
 
 fn command_object(object: &ObjectRef) -> NuxSceneCommandObject {
@@ -913,6 +936,8 @@ pub unsafe extern "C" fn nux_scene_writer_apply_commands(
                     created: receipt.created.clone(),
                     dropped: receipt.dropped.iter().map(command_object).collect(),
                     moved: receipt.moved.iter().map(command_object).collect(),
+                    played: receipt.played.clone(),
+                    ended: receipt.ended.clone(),
                 },
             ),
             Err(refusal) => (
@@ -927,6 +952,8 @@ pub unsafe extern "C" fn nux_scene_writer_apply_commands(
                     created: Vec::new(),
                     dropped: Vec::new(),
                     moved: Vec::new(),
+                    played: Vec::new(),
+                    ended: Vec::new(),
                 },
             ),
         };
@@ -962,6 +989,10 @@ pub unsafe extern "C" fn nux_scene_writer_apply_commands(
             dropped_count: stored.dropped.len(),
             moved: stored.moved.as_ptr(),
             moved_count: stored.moved.len(),
+            played: stored.played.as_ptr(),
+            played_count: stored.played.len(),
+            ended: stored.ended.as_ptr(),
+            ended_count: stored.ended.len(),
         };
         match unsafe {
             write_caller_struct(out_outcome, &outcome, NUX_SCENE_COMMAND_OUTCOME_MIN_SIZE)

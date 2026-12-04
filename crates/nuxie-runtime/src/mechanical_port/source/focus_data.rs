@@ -226,13 +226,6 @@ fn component_allows_focus_traversal(
             if base.is_collapsed() {
                 return false;
             }
-            // Our layer (UNIV-7710): a leaving element takes no focus.
-            if component
-                .as_layout_component()
-                .is_some_and(|layout| layout.is_leaving())
-            {
-                return false;
-            }
             if component
                 .as_drawable()
                 .is_some_and(|drawable| drawable.is_hidden())
@@ -259,6 +252,15 @@ impl FocusData {
 
     pub fn is_eligible_for_focus_traversal(&self) -> bool {
         if self.component().is_collapsed() {
+            return false;
+        }
+        // Our layer (UNIV-7710): a leaving element takes no focus, nor
+        // anything mounted in it.
+        if self
+            .component()
+            .parent_handle()
+            .is_some_and(|parent| LayoutComponent::is_within_leaving(&parent))
+        {
             return false;
         }
         let mut traversal = ParentTraversal::from_component(self.component());

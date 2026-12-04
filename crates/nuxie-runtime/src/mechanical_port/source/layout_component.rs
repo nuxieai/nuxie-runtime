@@ -1218,17 +1218,56 @@ impl LayoutComponent {
     pub(crate) fn set_leaving(&mut self) {
         self.leaving = true;
     }
-    /// Our layer (UNIV-7710): whether `object` is a leaving box or under
-    /// one, up to its artboard, which never leaves. The one query the hit
-    /// walk, the semantic tree and a batch's check read.
+    /// Our layer (UNIV-7710): whether `object` is a leaving box or in one,
+    /// across the artboards it is mounted in: up its artboard, which never
+    /// leaves, then from the component that artboard is mounted in (a
+    /// nested artboard or a list) up the artboard holding that, and on.
+    /// The one owner of what is in a leaving element; focus and the
+    /// semantic tree's mounted boundaries read it. Each artboard's part is
+    /// `is_within_leaving_in_artboard`.
     pub(crate) fn is_within_leaving(object: &CoreHandle) -> bool {
+        let mut from = object.clone();
+        loop {
+            match Self::leaving_in_artboard(&from) {
+                std::ops::ControlFlow::Break(leaving) => return leaving,
+                std::ops::ControlFlow::Continue(artboard) => {
+                    // Read from the artboard's dirty state, which its
+                    // callers never hold.
+                    let Some(host) = artboard
+                        .artboard_dirty_handle()
+                        .and_then(|state| state.host())
+                    else {
+                        return false;
+                    };
+                    from = host;
+                }
+            }
+        }
+    }
+    /// Our layer (UNIV-7710): `is_within_leaving` up `object`'s own
+    /// artboard only. For a reader that walks one artboard's content and
+    /// reaches what is mounted in it only through its host: the hit walk,
+    /// which skips a host in a leaving box and so never enters what it
+    /// mounts; a semantic record, whose artboard's boundary node answers
+    /// for what holds that artboard; and which exits of an instance end
+    /// with a leaving box of its own.
+    pub(crate) fn is_within_leaving_in_artboard(object: &CoreHandle) -> bool {
+        matches!(
+            Self::leaving_in_artboard(object),
+            std::ops::ControlFlow::Break(true)
+        )
+    }
+    /// Up `object`'s artboard: `Break(true)` at a leaving box,
+    /// `Continue(artboard)` at the artboard, `Break(false)` off any
+    /// artboard.
+    fn leaving_in_artboard(object: &CoreHandle) -> std::ops::ControlFlow<bool, CoreHandle> {
         let mut current = Some(object.clone());
         while let Some(node) = current {
             // The artboard may be borrowed by its caller (its hit walk).
             if node.is_type_of(
                 crate::mechanical_port::source::generated::artboard_base::ArtboardBase::TYPE_KEY,
             ) {
-                return false;
+                return std::ops::ControlFlow::Continue(node);
             }
             let (leaving, parent) = node
                 .with(|object| {
@@ -1241,11 +1280,11 @@ impl LayoutComponent {
                 })
                 .unwrap_or((false, None));
             if leaving {
-                return true;
+                return std::ops::ControlFlow::Break(true);
             }
             current = parent;
         }
-        false
+        std::ops::ControlFlow::Break(false)
     }
     /// Our layer (UNIV-7710): whether `child` is out of its parent's layout:
     /// it is a leaving box. The one rule both readers of a box's layout

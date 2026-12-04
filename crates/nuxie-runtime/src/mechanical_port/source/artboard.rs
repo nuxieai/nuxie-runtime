@@ -176,6 +176,15 @@ impl RuntimeArtboardDirtyHandle {
             .iter()
             .any(|machine| machine.strong_count() > 0)
     }
+    /// The component this artboard instance is mounted in (a nested
+    /// artboard or a list), read without borrowing the artboard.
+    pub(crate) fn host(&self) -> Option<CoreHandle> {
+        self.0
+            .host
+            .borrow()
+            .as_ref()
+            .map(|attachment| attachment.host.clone())
+    }
     pub fn collapse_changed(&self) {
         self.0.collapsed_runs_dirty.set(true);
     }
@@ -4082,12 +4091,7 @@ impl Artboard {
     }
 
     pub fn host(&self) -> Option<CoreHandle> {
-        self.dirty_state
-            .0
-            .host
-            .borrow()
-            .as_ref()
-            .map(|attachment| attachment.host.clone())
+        self.dirty_state.host()
     }
 
     /// Our layer: whether this artboard is a row of the page's `screens`, a
@@ -5066,7 +5070,9 @@ impl Artboard {
         {
             last = Some(previous);
         }
-        // Our layer (UNIV-7710): a leaving element takes no presses.
+        // Our layer (UNIV-7710): a leaving element takes no presses, nor
+        // anything it mounts: the walk skips a host in it, so it never
+        // enters that host's artboard.
         let leaving = self
             .command_tree
             .as_ref()
@@ -5075,7 +5081,7 @@ impl Artboard {
         while let Some(current) = drawable {
             let left = leaving
                 && matches!(&current, RuntimeDrawableOccurrence::Authored(handle)
-                    if LayoutComponent::is_within_leaving(handle));
+                    if LayoutComponent::is_within_leaving_in_artboard(handle));
             if !current.is_hidden() && !left {
                 if let Some(core) = current.hit_test(info, &matrix) {
                     return Some(core);

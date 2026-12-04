@@ -190,6 +190,11 @@ impl Drop for NestedArtboard {
 
         // C++ destroys m_boundNestedStateMachine before m_Instance.
         self.retire_bound_nested_state_machine();
+        // Our layer (UNIV-7710): a host that goes lets go of its instance,
+        // whoever else still holds it.
+        if let Some(instance) = &self.instance {
+            Artboard::unmount(instance);
+        }
     }
 }
 
@@ -424,7 +429,11 @@ impl NestedArtboard {
             let volume = instance.volume();
             instance.set_volume(volume);
         });
-        self.instance = None;
+        // Our layer (UNIV-7710): the outgoing instance is let go of, so a
+        // holder that keeps it keeps nothing of this host.
+        if let Some(previous) = self.instance.take() {
+            Artboard::unmount(&previous);
+        }
         self.reset_mesh_raster();
         self.instance = Some(instance.clone());
         let inactive_change_sequence = self.inactive_change_sequence.clone();
@@ -476,6 +485,11 @@ impl NestedArtboard {
                     .take()
             })
             .expect("live NestedArtboard");
+        // Our layer (UNIV-7710): let go of first, so a holder that keeps it
+        // keeps nothing of this host.
+        if let Some(previous) = &previous {
+            Artboard::unmount(previous);
+        }
         drop(previous);
         let parent = owner
             .with_mut(|owner| {
@@ -878,7 +892,10 @@ impl NestedArtboard {
                 }
             }
             self.artboard_referencer.set_referenced_artboard(None);
-            self.instance = None;
+            // Our layer (UNIV-7710): the instance is let go of.
+            if let Some(previous) = self.instance.take() {
+                Artboard::unmount(&previous);
+            }
             self.mounted_bindable = None;
             self.reset_mesh_raster();
             self.set_active_view_model_instance(None, false);
@@ -2059,13 +2076,20 @@ impl NestedArtboard {
         self.set_nested_state_machine_context(parent);
     }
 
+    /// The rate the mounted instance's clock runs at against this host's:
+    /// its speed, a negative speed counting as 1. The one rule, asked by the
+    /// advance (`calculate_local_elapsed_seconds`) and by the owed time a
+    /// skipped host hands down (UNIV-7710, `Artboard::hand_down_owed_time`).
+    pub(crate) fn clock_rate(&self) -> f32 {
+        if self.base.speed() >= 0.0 {
+            self.base.speed()
+        } else {
+            1.0
+        }
+    }
+
     pub fn calculate_local_elapsed_seconds(&mut self, elapsed_seconds: f32) -> f32 {
-        let mut local_elapsed_seconds = elapsed_seconds
-            * if self.base.speed() >= 0.0 {
-                self.base.speed()
-            } else {
-                1.0
-            };
+        let mut local_elapsed_seconds = elapsed_seconds * self.clock_rate();
         if self.base.quantize() >= 0.0 {
             self.cumulated_seconds += local_elapsed_seconds;
             let quantized_seconds = 1.0 / self.base.quantize();
@@ -2094,21 +2118,13 @@ impl NestedArtboard {
                     .as_nested_artboard_mut()
                     .expect("NestedArtboard owner");
                 if owner.artboard_referencer.referenced_artboard().is_none() {
-                    return Err(None);
+                    return Err(false);
                 }
                 if owner.is_collapsed() || owner.base.is_paused() {
                     owner.inactive_change_sequence.mark_latest();
-                    // Our layer (UNIV-7710): what it mounts still owes the
-                    // motions and exits on it their time, at its speed.
-                    let speed = if owner.base.speed() >= 0.0 {
-                        owner.base.speed()
-                    } else {
-                        1.0
-                    };
-                    return Err(owner
-                        .instance
-                        .as_ref()
-                        .map(|instance| (instance.core_handle(), elapsed_seconds * speed)));
+                    // Our layer (UNIV-7710): what it mounts is still owed
+                    // the time of the motions and exits on it.
+                    return Err(true);
                 }
                 Ok(owner
                     .has_host_flag(NestedArtboardHostFlags::PENDING_STATEFUL_BINDING)
@@ -2119,8 +2135,8 @@ impl NestedArtboard {
         let stateful = match stateful {
             Ok(stateful) => stateful,
             Err(skipped) => {
-                if let Some((instance, elapsed)) = skipped {
-                    Artboard::advance_owed_time(&instance, elapsed);
+                if skipped {
+                    Artboard::hand_down_owed_time(owner, elapsed_seconds, &[]);
                 }
                 return false;
             }

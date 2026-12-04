@@ -10651,6 +10651,11 @@ fn equivalence_values(
 enum Equivalence {
     /// Set later, it equals the object created with the value.
     Equal,
+    /// Set later, it equals the object created with the value except in
+    /// the points of local paths that a shape's composer kept, judging its
+    /// inputs unchanged within its own tolerance, after the `Set` moved the
+    /// shape (`within_composer_judgment`): which value, and which paths.
+    WithinComposerJudgment(String),
     /// A `Set` of the value on the object once it exists is refused.
     Refused,
     /// No value tried was taken when the object was created.
@@ -10714,14 +10719,202 @@ fn set_equivalence_with(
                 panic_message(payload.as_ref())
             )),
             Ok(Ok(_)) => {
-                match first_difference(&created_with.snapshots(), &set_later.snapshots()) {
+                let (a, b) = (created_with.snapshots(), set_later.snapshots());
+                match first_difference(&a, &b) {
                     None => Equivalence::Equal,
-                    Some(difference) => Equivalence::Different(format!("{name}: {difference}")),
+                    Some(difference) => {
+                        match within_composer_judgment(&created_with, &set_later, &a, &b) {
+                            Ok(paths) => Equivalence::WithinComposerJudgment(format!(
+                                "{name}: {}",
+                                paths.join(", ")
+                            )),
+                            Err(why) => {
+                                Equivalence::Different(format!("{name}: {difference} ({why})"))
+                            }
+                        }
+                    }
                 }
             }
         };
     }
     Equivalence::NotTakenAtCreate
+}
+
+/// Each shape's composer, by tree place and kind: what its local paths were
+/// built from, what they would be built from now, and their points.
+fn local_builds(
+    root: &CoreHandle,
+) -> Vec<(
+    String,
+    String,
+    crate::mechanical_port::source::shapes::path_composer::LocalBuild,
+)> {
+    let (_, order) = tree_paths(root);
+    order
+        .iter()
+        .filter_map(|(handle, place)| {
+            let builder = handle
+                .with(|object| object.as_shape().map(|shape| shape.path_builder()))
+                .flatten()?;
+            let ComponentOccurrenceHandle::PathComposer(composer) = builder else {
+                return None;
+            };
+            let build = composer.upgrade()?.borrow().local_build();
+            Some((place.clone(), kind_name(handle), build))
+        })
+        .collect()
+}
+
+/// A recorded frame with every `points=[...]` list emptied, and the lists.
+fn point_lists(stream: &str) -> (String, Vec<&str>) {
+    const OPEN: &str = "points=[";
+    let mut skeleton = String::with_capacity(stream.len());
+    let mut lists = Vec::new();
+    let mut rest = stream;
+    while let Some(at) = rest.find(OPEN) {
+        let start = at + OPEN.len();
+        let end = start + rest[start..].find(']').expect("a closed point list");
+        skeleton.push_str(&rest[..start]);
+        lists.push(&rest[start..end]);
+        rest = &rest[end..];
+    }
+    skeleton.push_str(rest);
+    (skeleton, lists)
+}
+
+/// A recorded point list read back to the bits of its floats: the recorder
+/// writes nine significant digits, which read back to the same `f32`.
+fn recorded_points(list: &str) -> Vec<(u32, u32)> {
+    if list.is_empty() {
+        return Vec::new();
+    }
+    list.trim_start_matches('(')
+        .trim_end_matches(')')
+        .split("),(")
+        .map(|point| {
+            let (x, y) = point.split_once(',').expect("x,y");
+            let read = |value: &str| value.parse::<f32>().expect("a recorded float").to_bits();
+            (read(x), read(y))
+        })
+        .collect()
+}
+
+/// Whether `a` (created with a value) and `b` (given it by a later `Set`)
+/// differ only in local path points that `b`'s composer kept (UNIV-7695).
+/// Everything but the recorded point lists must be equal to the bit. Each
+/// point list that differs must be the points of a shape's local or
+/// clockwise path in each instance, where: the `Set` moved the shape after
+/// `b` built its local paths (the inputs it built from and the inputs now
+/// differ in their bits); the composer's own judgment
+/// (`local_inputs_unchanged`, the one `PathComposer::local_inputs_changed`
+/// asks) calls those inputs unchanged, so it kept them; and `a` built from
+/// exactly the inputs `b` has now. The answer names each kept path drawn
+/// differently, or says why the difference is something else.
+fn within_composer_judgment(
+    a: &Live,
+    b: &Live,
+    a_frames: &[Snapshot; 2],
+    b_frames: &[Snapshot; 2],
+) -> Result<Vec<String>, String> {
+    use crate::mechanical_port::source::{
+        math::vec2d::Vec2D,
+        shapes::path_composer::{LocalPathInput, local_inputs_unchanged},
+    };
+    use std::collections::BTreeSet;
+    type Points = Vec<(u32, u32)>;
+    let bits = |points: &[Vec2D]| -> Points {
+        points
+            .iter()
+            .map(|point| (point.x.to_bits(), point.y.to_bits()))
+            .collect()
+    };
+    let transforms = |inputs: &[LocalPathInput]| -> Vec<([u32; 6], bool)> {
+        inputs
+            .iter()
+            .map(|input| {
+                (
+                    std::array::from_fn(|i| input.transform[i].to_bits()),
+                    input.skipped,
+                )
+            })
+            .collect()
+    };
+    let (a_builds, b_builds) = (local_builds(&a.root), local_builds(&b.root));
+    if a_builds.len() != b_builds.len() {
+        return Err("the instances have different shapes".to_owned());
+    }
+    let mut kept: Vec<(String, Points, Points)> = Vec::new();
+    for ((place, kind, a_build), (_, _, b_build)) in a_builds.iter().zip(&b_builds) {
+        let paths = [
+            ("local path", &a_build.local, &b_build.local),
+            ("clockwise path", &a_build.clockwise, &b_build.clockwise),
+        ];
+        if paths.iter().all(|(_, a, b)| bits(a) == bits(b)) {
+            continue;
+        }
+        let shape = format!("{kind} {place}");
+        let Some(built) = &b_build.built else {
+            return Err(format!("{shape}: local paths differ, never built"));
+        };
+        if !local_inputs_unchanged(built, &b_build.now) {
+            return Err(format!(
+                "{shape}: local paths differ, the composer judges its inputs changed"
+            ));
+        }
+        if transforms(built) == transforms(&b_build.now) {
+            return Err(format!(
+                "{shape}: local paths differ, nothing moved the shape since they were built"
+            ));
+        }
+        if a_build.built.as_deref().map(transforms) != Some(transforms(&b_build.now)) {
+            return Err(format!(
+                "{shape}: local paths differ, the instance created with the value built them \
+                 from other inputs"
+            ));
+        }
+        for (which, a, b) in paths {
+            if bits(a) != bits(b) {
+                kept.push((format!("{shape} {which}"), bits(a), bits(b)));
+            }
+        }
+    }
+    let mut drawn = BTreeSet::new();
+    for (a_frame, b_frame) in a_frames.iter().zip(b_frames) {
+        let (a_skeleton, a_lists) = point_lists(&a_frame.stream);
+        let (b_skeleton, b_lists) = point_lists(&b_frame.stream);
+        let masked = |frame: &Snapshot, stream: String| Snapshot {
+            stream,
+            ..frame.clone()
+        };
+        if let Some(difference) = masked(a_frame, a_skeleton).difference(&masked(b_frame, b_skeleton))
+        {
+            return Err(format!("beyond point lists: {difference}"));
+        }
+        for (a_list, b_list) in a_lists.iter().zip(&b_lists) {
+            if a_list == b_list {
+                continue;
+            }
+            let (a_points, b_points) = (recorded_points(a_list), recorded_points(b_list));
+            match kept
+                .iter()
+                .find(|(_, a, b)| *a == a_points && *b == b_points)
+            {
+                Some((path, _, _)) => {
+                    drawn.insert(path.clone());
+                }
+                None => {
+                    return Err(format!(
+                        "a drawn point list differs that is no kept local path: [{a_list}] vs \
+                         [{b_list}]"
+                    ));
+                }
+            }
+        }
+    }
+    if drawn.is_empty() {
+        return Err("no drawn point list differs".to_owned());
+    }
+    Ok(drawn.into_iter().collect())
 }
 
 /// A scene in which bones, a skin, its tendon, weights and an IK chain each
@@ -10900,7 +11093,8 @@ fn a_fill_rule_set_later_draws_as_one_created_with_it() {
             let values = vec![CommandValue::Unsigned(value)];
             match set_equivalence_with(&scene, id, kind, property, values) {
                 Equivalence::Equal => {}
-                Equivalence::Different(difference) => different.push(difference),
+                Equivalence::Different(difference)
+                | Equivalence::WithinComposerJudgment(difference) => different.push(difference),
                 Equivalence::Refused => different.push(format!("{owner} {id} = {value}: refused")),
                 Equivalence::NotTakenAtCreate => {
                     different.push(format!("{owner} {id} = {value}: not taken at create"))
@@ -10909,6 +11103,61 @@ fn a_fill_rule_set_later_draws_as_one_created_with_it() {
         }
     }
     assert!(different.is_empty(), "{different:#?}");
+}
+
+/// A rotation set later on a drawn shape whose path a clip takes leaves its
+/// local path as it was built, by the composer's own unchanged-inputs
+/// judgment, whether the batch rebuilds or not (UNIV-7695). A `Set` that
+/// goes through the rebuild draws as the same `Set` without it, to the bit,
+/// and both differ from the shape created rotated only in that kept path:
+/// the rebuild route would not take the difference away.
+#[test]
+fn a_rotation_set_later_keeps_the_same_local_path_with_or_without_a_rebuild() {
+    let scene = clipped_scene();
+    let rotation = Command::Set {
+        object: ObjectRef::Id(110),
+        property: key("Shape", "rotation"),
+        value: CommandValue::Number(1.0),
+    };
+    let created_with = Live::load(&fixtures::flex_row()).expect("flex row");
+    created_with.frame(0.0);
+    let mut batch = scene.clone();
+    batch.push(rotation.clone());
+    created_with
+        .apply(&batch)
+        .expect("the scene is made with the shape rotated");
+    created_with.frame(0.0);
+    let set_later = made_by(&scene).expect("the clipped scene is made");
+    let applied = set_later
+        .apply(std::slice::from_ref(&rotation))
+        .expect("the rotation is set");
+    assert!(!applied.rebuilt, "a rotation is a value set");
+    let rebuilt = made_by(&scene).expect("the clipped scene is made");
+    rebuilt
+        .apply(std::slice::from_ref(&rotation))
+        .expect("the rotation is set");
+    assert_eq!(
+        Artboard::rebuild_derived_lists(&rebuilt.root),
+        StatusCode::Ok,
+        "the batch's rebuild, as a tree set would bring it"
+    );
+    let (a, b, c) = (
+        created_with.snapshots(),
+        set_later.snapshots(),
+        rebuilt.snapshots(),
+    );
+    assert_eq!(
+        first_difference(&b, &c),
+        None,
+        "the rebuild route draws as the value route"
+    );
+    assert!(
+        first_difference(&a, &c).is_some(),
+        "the kept local path draws apart from the shape created rotated"
+    );
+    let kept = within_composer_judgment(&created_with, &rebuilt, &a, &c)
+        .unwrap_or_else(|why| panic!("through the rebuild: {why}"));
+    eprintln!("kept through the rebuild: {kept:?}");
 }
 
 /// For each `(id, kind, property, value)` of `skinned_scene`: a batch that
@@ -11028,29 +11277,43 @@ const FIXED_AFTER_LOAD: &[(&str, &str)] = &[
 /// one whose object was created with the default, drawn, and then given the
 /// value by a later batch. They are compared by tree, draw list, dependency
 /// order, dependents, layout frames and the recorded frame. A `Set` on the
-/// existing object is refused, or the two are equal.
+/// existing object is refused, or the two are equal: to the bit, or but for
+/// local path points a shape's composer kept after the `Set` moved it, by its
+/// own unchanged-inputs judgment (`within_composer_judgment`), a bucket
+/// counted apart and asked to hold something in the clipped scene.
 #[test]
 fn a_value_set_later_equals_the_value_created_with() {
     let (mut equal, mut refused) = (0, 0);
     let mut not_taken = Vec::new();
     let mut different = Vec::new();
+    // Equal but for local path points a composer kept, by scene.
+    let mut kept = Vec::new();
     // What each property upstream fixes after load came to.
     let mut fixed = Vec::new();
-    let mut tally = |outcome: Equivalence, name: String| match outcome {
+    let mut tally = |outcome: Equivalence, scene: &str, name: String| match outcome {
         Equivalence::Equal => equal += 1,
+        Equivalence::WithinComposerJudgment(paths) => kept.push(format!("{scene}: {paths}")),
         Equivalence::Refused => refused += 1,
         Equivalence::NotTakenAtCreate => not_taken.push(name),
         Equivalence::Different(difference) => different.push(difference),
     };
-    let mut cases: Vec<(Vec<Command>, CommandId, &'static nuxie_schema::Definition)> =
-        kinds_and_ways()
-            .into_iter()
-            .filter_map(|(definition, way)| way.ok().map(|way| (way, 200, definition)))
-            .collect();
-    for scene in [skinned_scene(), clipped_scene()] {
-        assert!(made_by(&scene).is_some(), "the scene is made");
+    let mut cases: Vec<(
+        &'static str,
+        Vec<Command>,
+        CommandId,
+        &'static nuxie_schema::Definition,
+    )> = kinds_and_ways()
+        .into_iter()
+        .filter_map(|(definition, way)| way.ok().map(|way| ("made alone", way, 200, definition)))
+        .collect();
+    for (name, scene) in [
+        ("skinned scene", skinned_scene()),
+        ("clipped scene", clipped_scene()),
+    ] {
+        assert!(made_by(&scene).is_some(), "the {name} is made");
         cases.extend(scene.iter().filter_map(|command| match command {
             Command::Create { id, kind, .. } => Some((
+                name,
                 scene.clone(),
                 *id,
                 nuxie_schema::definition_by_type_key(*kind).expect("a kind"),
@@ -11061,15 +11324,17 @@ fn a_value_set_later_equals_the_value_created_with() {
     // The properties, by the definition that declares them, that some case
     // set later and found equal.
     let mut shown_equal = HashSet::new();
-    for (way, id, definition) in &cases {
+    for (scene, way, id, definition) in &cases {
         for property in properties_of(definition) {
             if property.key.int == ComponentBase::PARENT_ID_PROPERTY_KEY {
                 continue;
             }
             let kind = definition.type_key.int;
             let outcome = set_equivalence(way, *id, kind, property);
-            if matches!(outcome, Equivalence::Equal)
-                && let Some((declaring, _)) =
+            if matches!(
+                outcome,
+                Equivalence::Equal | Equivalence::WithinComposerJudgment(_)
+            ) && let Some((declaring, _)) =
                     nuxie_schema::property_by_key_in_hierarchy(kind, property.key.int)
             {
                 shown_equal.insert((declaring, property.name));
@@ -11087,11 +11352,13 @@ fn a_value_set_later_equals_the_value_created_with() {
                     Equivalence::Refused => "refused",
                     Equivalence::NotTakenAtCreate if refused_by_rule => "refused (not compared)",
                     Equivalence::NotTakenAtCreate => "not compared",
-                    Equivalence::Different(_) => "different",
+                    Equivalence::Different(_) | Equivalence::WithinComposerJudgment(_) => {
+                        "different"
+                    }
                 };
                 fixed.push(format!("{name}: {came_to}"));
             }
-            tally(outcome, name);
+            tally(outcome, scene, name);
         }
     }
     fixed.dedup();
@@ -11101,7 +11368,7 @@ fn a_value_set_later_equals_the_value_created_with() {
             fixed.iter().any(|line| {
                 let (name, _) = line.split_once(": ").expect("name: outcome");
                 name.ends_with(&format!(".{read}"))
-                    && cases.iter().any(|(_, _, definition)| {
+                    && cases.iter().any(|(_, _, _, definition)| {
                         definition.is_a(owner) && name.starts_with(&format!("{}.", definition.name))
                     })
             }),
@@ -11115,11 +11382,20 @@ fn a_value_set_later_equals_the_value_created_with() {
         "{fixed:#?}"
     );
     eprintln!(
-        "set equivalence: objects {}, equal {equal}, refused on an existing object {refused}, \
-         accepted and different {}, no value taken at create {}: {not_taken:?}",
+        "set equivalence: objects {}, equal to the bit {equal}, equal within the composer's \
+         own unchanged-inputs judgment {}, refused on an existing object {refused}, accepted \
+         and different {}, no value taken at create {}: {not_taken:?}",
         cases.len(),
+        kept.len(),
         different.len(),
         not_taken.len()
+    );
+    eprintln!("equal within the composer's own unchanged-inputs judgment: {kept:#?}");
+    // The bucket is asked for where it is known to fill, so a change that
+    // empties it (or stops reaching it) is seen.
+    assert!(
+        kept.iter().any(|case| case.starts_with("clipped scene: ")),
+        "a rotation set later in the clipped scene keeps a local path: {kept:#?}"
     );
     let value_keys: Vec<(&str, &str)> = artboard_commands::SET_CLASSES
         .iter()

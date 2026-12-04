@@ -1588,7 +1588,9 @@ fn a_text_runs_style_set_later_equals_the_style_created_with() {
     );
     match outcome {
         Equivalence::Equal => {}
-        Equivalence::Different(difference) => panic!("{difference}"),
+        Equivalence::Different(difference) | Equivalence::WithinComposerJudgment(difference) => {
+            panic!("{difference}")
+        }
         Equivalence::Refused => panic!("refused"),
         Equivalence::NotTakenAtCreate => panic!("not taken at create"),
     }

@@ -1,4 +1,4 @@
-//! CSS `visibility: hidden` (docs/CSS_LAYOUT.md, 4.6): `LayoutCssStyle`'s
+//! CSS `visibility: hidden` (docs/CSS_LAYOUT.md, 4.7): `LayoutCssStyle`'s
 //! `visibility` (keys::VISIBILITY). A hidden element keeps its place in
 //! layout, which never reads the key, but it is not drawn, not hit and not
 //! read.

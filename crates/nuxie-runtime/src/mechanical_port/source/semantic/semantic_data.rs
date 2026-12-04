@@ -453,6 +453,11 @@ impl SemanticData {
         let Some(parent) = self.component().parent_handle() else {
             return false;
         };
+        // A leaving element is out of the tree with all it holds (UNIV-7710),
+        // so nothing under it is passed through.
+        if LayoutComponent::is_within_leaving_in_artboard(&parent) {
+            return false;
+        }
         parent
             .with(|parent| {
                 if parent.component_is_collapsed() {

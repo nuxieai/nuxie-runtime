@@ -3239,8 +3239,23 @@ every reference touching it was read when it or its other side began to go,
 and the end makes no new unit, it only drops one, alone or with the others
 ending in the same frame, which joins units and never splits one.
 
-From that batch's rebuild the box is leaving (`LayoutComponent::is_leaving`,
-a flag on the box; it stays until the box is dropped):
+One fact says a box is leaving: a flag on the box
+(`LayoutComponent::is_leaving`), set when its exit starts and gone with the
+box. One owner keeps it, the exit owner (`mod exits` in
+`artboard_motions.rs`), which also holds each leaving box's exit (its pose,
+whether it ended, how its drop names the box); the list of exits is the index
+of the leaving roots, every box that is itself leaving, outermost or not. The
+owner's two operations change the flag and the entry together: an exit's
+start (`Exits::start`, in the batch's motion step; a batch is checked whole
+before any of it applies, so a refused batch reaches neither) and the drop
+(`Exits::dropped`, after a batch's drops). Each ends by asserting that the
+flagged boxes and the listed ones are the same set. Nothing else sets the
+flag (`LayoutComponent::set_leaving` takes an `ExitOwner`, which only the
+owner makes), and nothing outside the owner asks the list whether a box is
+leaving: that is the flag, or the owner's leaving roots
+(`CommandTree::leaving_roots`); the list answers only exit state.
+
+From that batch's rebuild the box is leaving:
 
 - layout: the box is out of its parent's layout children
   (`layout_providers_children_with_solo` skips it, the one walk solve, bounds
@@ -3297,8 +3312,8 @@ scroll read only whether a child is itself leaving (`is_out_of_parent_layout`).
 
 The batch check asks the same question of the tree as the batch will leave
 it, as it asks every question about ancestry (`artboard_command_check.rs`).
-The leaving boxes are the boxes the instance's exits play on
-(`CommandTree::leaving_boxes`); what is leaving is every object at or under
+The leaving roots come from the exit owner
+(`CommandTree::leaving_roots`); what is leaving is every object at or under
 one of them, and what starts leaving every object at or under a box a `Drop`
 with an exit names, both read through the planned tree
 (`TreeAfter::objects_within`), as what a batch drops is. A leaving box stays
@@ -3340,8 +3355,8 @@ as a played one is: the box leaves with its batch, the exit ends at the first
 advance (one of no time included), and the box is dropped right after it, so
 it is never drawn leaving.
 
-The exit is a motion of the engine's own, owned by the instance's motions
-beside the played ones. It has no motion id, `End` does not name it, and
+The exit is a motion of the engine's own, owned by the exit owner beside the
+roster of played ones, never in it. It has no motion id, `End` does not name it, and
 nothing reports its end. It advances inside the one advance, after the played
 motions, and applies at full mix. Other motions playing on the box are the
 producer's: they go on until it ends them or the box is dropped.
@@ -3356,8 +3371,8 @@ never shows through. That covers both boxes retained after their exit ended:
 a box in a leaving box whose own exit ended first, which goes with the box
 it is in, and an outermost box whose drop a bound state machine refuses.
 Neither a `Set` nor any other command changes what the exit holds: a later
-batch naming the box or anything in it is refused (`Leaving`, below), read
-from the same owner.
+batch naming the box or anything in it is refused (`Leaving`, above), read
+from the same owner's leaving roots.
 
 The end. When the exit reaches its end the engine drops the box at the
 instance's next batch point. With no driver that is right after the advance

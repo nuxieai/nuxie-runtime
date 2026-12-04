@@ -290,35 +290,185 @@ mod roster {
 
 use roster::{Change, Roster};
 
-/// One leaving box and its exit. The exit is a motion of the engine's own:
-/// it has no id, nothing ends it but the box's drop, and its end is never
-/// reported.
-pub(super) struct Exit {
-    element: CoreHandle,
-    /// The box as its `Drop` named it, for the engine's own drop.
-    name: ObjectRef,
-    instance: RefCell<LinearAnimationInstance>,
-    /// Reached its end: the box is dropped at the next batch point, or with
-    /// the leaving box it is in. Until then the exit holds its last pose.
-    ended: Cell<bool>,
-}
+/// The leaving boxes of one instance and their exits, kept by one owner, the
+/// way `roster` keeps the playing motions. That a box is leaving is one
+/// fact, the flag on the box (`LayoutComponent::is_leaving`), which every
+/// reader that decides something about a leaving box reads. Its exit (the
+/// pose instance, whether it ended, how its drop names it) is its entry
+/// here, and the list of entries is also the index of the boxes that are
+/// themselves leaving, the leaving roots, outermost or not. `Exits::start`
+/// and `Exits::dropped` are the only ways either changes, each changes both
+/// together, and each ends by asserting that the flagged boxes and the
+/// listed ones are the same set. Nothing outside names an entry's fields or
+/// sets the flag: `LayoutComponent::set_leaving` takes an `ExitOwner`, which
+/// only this module makes. Outside, the list answers exit state (advance,
+/// hold, owed time, the drop an end asks for) and the leaving roots; it is
+/// never asked whether a box is leaving.
+mod exits {
+    use super::*;
+    use std::collections::HashSet;
 
-impl Exit {
-    /// Whether this exit's end drops its box: the box is the outermost
-    /// leaving one. A box in a leaving box goes with that box.
-    fn drops_its_box(&self) -> bool {
-        component_parent(&self.element)
-            .is_some_and(|parent| !LayoutComponent::is_within_leaving_in_artboard(&parent))
+    /// Proof that the exit owner is setting a box's leaving flag: only this
+    /// module makes one.
+    pub(crate) struct ExitOwner(());
+
+    /// One leaving box and its exit. The exit is a motion of the engine's
+    /// own: it has no id, nothing ends it but the box's drop, and its end is
+    /// never reported.
+    pub(in super::super) struct Exit {
+        element: CoreHandle,
+        /// The box as its `Drop` named it, for the engine's own drop.
+        name: ObjectRef,
+        instance: RefCell<LinearAnimationInstance>,
+        /// Reached its end: the box is dropped at the next batch point, or
+        /// with the leaving box it is in. Until then the exit holds its
+        /// last pose.
+        ended: Cell<bool>,
     }
 
-    /// Whether this exit owes its instance time of its own: while it plays,
-    /// and once it ended while its drop waits (the next advance drops it,
-    /// or retries a refused drop). One that ended in a leaving box only
-    /// holds its pose: the exit above it owes the time until both go.
-    fn owes_time(&self) -> bool {
-        !self.ended.get() || self.drops_its_box()
+    impl Exit {
+        /// The exit's share of an advance: one that has not ended advances
+        /// by `elapsed_seconds`; then it applies its pose, so one that
+        /// ended holds its last pose on every advance until its box is
+        /// dropped. Answers whether it reached its end in this advance.
+        pub(in super::super) fn advance_and_apply(&self, elapsed_seconds: f32) -> bool {
+            let Ok(mut instance) = self.instance.try_borrow_mut() else {
+                return false;
+            };
+            let mut reached_end = false;
+            if !self.ended.get() {
+                instance.advance(elapsed_seconds, None);
+                if !instance.keep_going() {
+                    self.ended.set(true);
+                    reached_end = true;
+                }
+            }
+            instance.apply(1.0);
+            reached_end
+        }
+
+        /// Whether this exit's end drops its box: the box is the outermost
+        /// leaving one (read from the flags above it). A box in a leaving
+        /// box goes with that box.
+        fn drops_its_box(&self) -> bool {
+            component_parent(&self.element)
+                .is_some_and(|parent| !LayoutComponent::is_within_leaving_in_artboard(&parent))
+        }
+
+        /// Whether this exit owes its instance time of its own: while it
+        /// plays, and once it ended while its drop waits (the next advance
+        /// drops it, or retries a refused drop). One that ended in a leaving
+        /// box only holds its pose: the exit above it owes the time until
+        /// both go.
+        pub(in super::super) fn owes_time(&self) -> bool {
+            !self.ended.get() || self.drops_its_box()
+        }
+
+        /// The drop this exit's end asks for: once it ended, if its box is
+        /// the outermost leaving one, as its `Drop` named it.
+        pub(in super::super) fn drop_at_end(&self) -> Option<Command> {
+            (self.ended.get() && self.drops_its_box()).then_some(Command::Drop {
+                element: self.name,
+                exit: None,
+            })
+        }
+    }
+
+    /// The exits of one instance, in the order their boxes started leaving.
+    #[derive(Default)]
+    pub(in super::super) struct Exits {
+        list: Vec<Rc<Exit>>,
+    }
+
+    impl Exits {
+        /// `element` starts leaving with its exit `instance`: its flag and
+        /// its entry, together. `objects` is the instance's table, for the
+        /// assertion. A batch is checked whole before any of it applies, so
+        /// a refused batch reaches neither, and there is nothing to undo.
+        pub(in super::super) fn start(
+            &mut self,
+            objects: &[Option<CoreHandle>],
+            element: CoreHandle,
+            name: ObjectRef,
+            instance: RefCell<LinearAnimationInstance>,
+        ) {
+            element.with_mut(|object| {
+                if let Some(layout) = object.as_layout_component_mut() {
+                    layout.set_leaving(ExitOwner(()));
+                }
+            });
+            self.list.push(Rc::new(Exit {
+                element,
+                name,
+                instance,
+                ended: Cell::new(false),
+            }));
+            debug_assert!(
+                self.agrees(objects),
+                "the flagged boxes and the exits disagree"
+            );
+        }
+
+        /// After a batch's drops: an exit whose box was dropped, by the
+        /// engine or outright, or with a box it was in, goes with it, as the
+        /// flag went with the box. `objects` is the instance's table, for
+        /// the assertion.
+        pub(in super::super) fn dropped(&mut self, objects: &[Option<CoreHandle>]) {
+            self.list.retain(|exit| exit.element.is_alive());
+            debug_assert!(
+                self.agrees(objects),
+                "the flagged boxes and the exits disagree"
+            );
+        }
+
+        /// Whether the index is not empty: some box of the instance is
+        /// leaving. A gate for readers that then read the flags.
+        pub(in super::super) fn any(&self) -> bool {
+            !self.list.is_empty()
+        }
+
+        /// The leaving roots: each box that is itself leaving, outermost or
+        /// not, in the order they started. What is in one is found from
+        /// them.
+        pub(in super::super) fn roots(&self) -> Vec<CoreHandle> {
+            self.list.iter().map(|exit| exit.element.clone()).collect()
+        }
+
+        /// The exits, in the order their boxes started leaving, to advance,
+        /// count owed time from, or drop by, outside the instance's borrow.
+        pub(in super::super) fn exits(&self) -> Vec<Rc<Exit>> {
+            self.list.clone()
+        }
+
+        /// How the exits name their boxes, for a debug print.
+        pub(in super::super) fn names(&self) -> Vec<ObjectRef> {
+            self.list.iter().map(|exit| exit.name).collect()
+        }
+
+        /// Whether the live boxes of `objects` flagged leaving are exactly
+        /// the listed boxes, each live and listed once. The instance's
+        /// artboard, which never leaves, is passed over. Walks the table;
+        /// for assertions.
+        pub(in super::super) fn agrees(&self, objects: &[Option<CoreHandle>]) -> bool {
+            let mut listed = HashSet::with_capacity(self.list.len());
+            let listed_once = self
+                .list
+                .iter()
+                .all(|exit| exit.element.is_alive() && listed.insert(exit.element.clone()));
+            let flagged: HashSet<CoreHandle> = objects
+                .iter()
+                .flatten()
+                .filter(|object| !object.is_type_of(ArtboardBase::TYPE_KEY))
+                .filter(|object| LayoutComponent::is_leaving_box(object))
+                .cloned()
+                .collect();
+            listed_once && flagged == listed
+        }
     }
 }
+
+pub(crate) use exits::ExitOwner;
+use exits::{Exit, Exits};
 
 /// A box a batch's `Drop` starts leaving, checked with the drops: the box,
 /// as the command named it, and its exit's targets as the tree before the
@@ -340,9 +490,9 @@ pub(super) struct Motions {
     /// One-shot motions that reached their end, in that order, until the
     /// player takes them from the front.
     ended: VecDeque<CommandId>,
-    /// The leaving boxes, in the order they started leaving, until each is
-    /// dropped.
-    exits: Vec<Rc<Exit>>,
+    /// The leaving boxes and their exits, kept together with the boxes'
+    /// flags.
+    exits: Exits,
 }
 
 impl std::fmt::Debug for Motions {
@@ -359,10 +509,7 @@ impl std::fmt::Debug for Motions {
                     .collect::<Vec<_>>(),
             )
             .field("ended", &self.ended)
-            .field(
-                "exits",
-                &self.exits.iter().map(|exit| exit.name).collect::<Vec<_>>(),
-            )
+            .field("exits", &self.exits.names())
             .finish()
     }
 }
@@ -373,23 +520,26 @@ impl Motions {
         self.definitions.contains_key(&id) || self.roster.is_playing(id)
     }
 
-    /// Whether any box is leaving.
+    /// Whether the index of leaving roots is not empty: some box is leaving.
     pub(super) fn has_exits(&self) -> bool {
-        !self.exits.is_empty()
+        self.exits.any()
     }
 
-    /// The leaving boxes, outermost or not: each box an exit plays on,
-    /// until it is dropped. A box is leaving exactly while it has one.
-    pub(super) fn leaving_boxes(&self) -> Vec<CoreHandle> {
-        self.exits.iter().map(|exit| exit.element.clone()).collect()
+    /// The leaving roots, from the exit owner: each box that is itself
+    /// leaving, outermost or not, until it is dropped.
+    pub(super) fn leaving_roots(&self) -> Vec<CoreHandle> {
+        self.exits.roots()
     }
 
+    /// What a batch's check reads of what earlier batches left: the
+    /// definitions and the roster. The leaving roots it reads from the tree
+    /// (`CommandTree::leaving_roots`).
     fn snapshot(&self) -> Self {
         Self {
             definitions: self.definitions.clone(),
             roster: self.roster.clone(),
             ended: VecDeque::new(),
-            exits: self.exits.clone(),
+            exits: Exits::default(),
         }
     }
 }
@@ -1075,8 +1225,9 @@ impl Artboard {
     /// insert the definition parts it made and finish them as import does,
     /// then start and stop its motions and start its exits, in batch order.
     /// Starting one writes on each target what keying it marks; the
-    /// definition is not touched. An exit's box starts leaving
-    /// (`Artboard::start_leaving`). Answers the motions played and the
+    /// definition is not touched. An exit's box starts leaving through the
+    /// exit owner (`Exits::start`), then leaves its parent's layout
+    /// (`Artboard::leave_parent_layout`). Answers the motions played and the
     /// motions ended.
     pub(super) fn apply_motions(
         root: &CoreHandle,
@@ -1231,14 +1382,7 @@ impl Artboard {
                     definition,
                     targets,
                 } => {
-                    let instance = start(definition, targets);
-                    Artboard::start_leaving(element);
-                    leaving.push(Rc::new(Exit {
-                        element: element.clone(),
-                        name: *name,
-                        instance,
-                        ended: Cell::new(false),
-                    }));
+                    leaving.push((element.clone(), *name, start(definition, targets)));
                 }
             }
         }
@@ -1246,6 +1390,10 @@ impl Artboard {
         let table_len = root
             .with_downcast::<Artboard, _>(|artboard| artboard.objects.len())
             .expect("a live artboard");
+        let left: Vec<CoreHandle> = leaving
+            .iter()
+            .map(|(element, _, _)| element.clone())
+            .collect();
         root.with_downcast_mut::<Artboard, _>(|artboard| {
             let tree = artboard.command_tree.get_or_insert_with(|| {
                 Box::new(CommandTree {
@@ -1257,7 +1405,11 @@ impl Artboard {
                 tree.given.insert(part.id);
                 tree.motions.definitions.insert(part.id, handle(index));
             }
-            tree.motions.exits.extend(leaving);
+            for (element, name, instance) in leaving {
+                tree.motions
+                    .exits
+                    .start(&artboard.objects, element, name, instance);
+            }
             for motion in &played {
                 tree.given.insert(*motion);
             }
@@ -1266,6 +1418,9 @@ impl Artboard {
                 ended: &ended,
             });
         });
+        for element in &left {
+            Self::leave_parent_layout(element);
+        }
         Self::note_owed_time(root);
         (played, ended)
     }
@@ -1277,7 +1432,8 @@ impl Artboard {
     /// player to report. Then each exit that has not ended advances and
     /// applies the same way, after the motions, reporting nothing; one that
     /// reaches its end applies that pose and is marked for the drop
-    /// (`drop_ended_exits`). Runs whatever the flags, so every route that
+    /// (`drop_ended_exits`), and one that ended holds that pose. Runs
+    /// whatever the flags, so every route that
     /// advances the artboard advances its motions once. Answers whether a
     /// motion moved.
     pub(crate) fn advance_motions_handle(root: &CoreHandle, elapsed_seconds: f32) -> bool {
@@ -1286,7 +1442,7 @@ impl Artboard {
                 artboard.command_tree.as_ref().map(|tree| {
                     (
                         tree.motions.roster.playing().to_vec(),
-                        tree.motions.exits.clone(),
+                        tree.motions.exits.exits(),
                     )
                 })
             })
@@ -1333,20 +1489,11 @@ impl Artboard {
         // dropped. One that ended is not advanced, but applies that pose on
         // every advance, so an ordinary motion on the same property never
         // shows through: a box retained in a leaving box after its own exit
-        // ended, or one whose drop a bound state machine refuses.
+        // ended, or one whose drop a bound state machine refuses
+        // (`Exit::advance_and_apply`).
         let mut exit_ended = false;
         for exit in &exits {
-            let Ok(mut instance) = exit.instance.try_borrow_mut() else {
-                continue;
-            };
-            if !exit.ended.get() {
-                instance.advance(elapsed_seconds, None);
-                if !instance.keep_going() {
-                    exit.ended.set(true);
-                    exit_ended = true;
-                }
-            }
-            instance.apply(1.0);
+            exit_ended |= exit.advance_and_apply(elapsed_seconds);
         }
         if exit_ended {
             Self::note_owed_time(root);
@@ -1378,7 +1525,7 @@ impl Artboard {
                 .map(|tree| {
                     (
                         !tree.motions.roster.playing().is_empty(),
-                        tree.motions.exits.clone(),
+                        tree.motions.exits.exits(),
                     )
                 })
                 .unwrap_or_default();
@@ -1400,36 +1547,25 @@ impl Artboard {
     /// bound since the exit began) leaves them leaving, and the next advance
     /// tries again. Answers whether anything was dropped.
     pub(crate) fn drop_ended_exits(root: &CoreHandle) -> bool {
-        let ended: Vec<Rc<Exit>> = root
+        let exits: Vec<Rc<Exit>> = root
             .with_downcast::<Artboard, _>(|artboard| {
-                artboard.command_tree.as_ref().map(|tree| {
-                    tree.motions
-                        .exits
-                        .iter()
-                        .filter(|exit| exit.ended.get())
-                        .cloned()
-                        .collect()
-                })
+                artboard
+                    .command_tree
+                    .as_ref()
+                    .map(|tree| tree.motions.exits.exits())
             })
             .flatten()
             .unwrap_or_default();
-        let drops: Vec<Command> = ended
-            .iter()
-            .filter(|exit| exit.drops_its_box())
-            .map(|exit| Command::Drop {
-                element: exit.name,
-                exit: None,
-            })
-            .collect();
+        let drops: Vec<Command> = exits.iter().filter_map(|exit| exit.drop_at_end()).collect();
         !drops.is_empty() && Self::apply_exit_ends(root, &drops).is_ok()
     }
 
     /// After a batch's drops: an exit whose box was dropped, by the engine
-    /// or outright, or with a box it was in, goes with it.
+    /// or outright, or with a box it was in, goes with it (`Exits::dropped`).
     pub(super) fn forget_dropped_exits(root: &CoreHandle) {
         root.with_downcast_mut::<Artboard, _>(|artboard| {
             if let Some(tree) = artboard.command_tree.as_mut() {
-                tree.motions.exits.retain(|exit| exit.element.is_alive());
+                tree.motions.exits.dropped(&artboard.objects);
             }
         });
         Self::note_owed_time(root);

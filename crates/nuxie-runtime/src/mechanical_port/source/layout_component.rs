@@ -1,7 +1,7 @@
 use crate::mechanical_port::source::{
     advance_flags::AdvanceFlags,
     advancing_component::AdvancingComponent,
-    artboard::Artboard,
+    artboard::{Artboard, ExitOwner},
     component::{Component, ComponentOccurrenceHandle},
     component_dirt::ComponentDirt,
     core::CoreHandle,
@@ -1213,9 +1213,10 @@ impl LayoutComponent {
     pub(crate) fn is_leaving(&self) -> bool {
         self.leaving
     }
-    /// Our layer (UNIV-7710): this box starts leaving. Only a batch's exit
-    /// sets it (`Artboard::start_leaving`).
-    pub(crate) fn set_leaving(&mut self) {
+    /// Our layer (UNIV-7710): this box starts leaving. Only the exit owner
+    /// sets it, with the box's exit (`Exits::start`): it alone makes the
+    /// `ExitOwner` this takes. Nothing clears it; it goes with the box.
+    pub(crate) fn set_leaving(&mut self, _owner: ExitOwner) {
         self.leaving = true;
     }
     /// Our layer (UNIV-7710): whether `object` is a leaving box or in one,

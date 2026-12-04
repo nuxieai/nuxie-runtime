@@ -10389,12 +10389,12 @@ mod artboard_rebuild_tests;
 mod artboard_command_check;
 #[path = "artboard_commands.rs"]
 mod artboard_commands;
-pub(crate) use artboard_commands::MotionTargets;
 pub use artboard_commands::{
     BatchApplied, BatchError, BatchProblem, Command, CommandId, CommandValue,
     INSTEAD_OF_A_BOX_UNDER_A_SHAPE, INSTEAD_OF_A_MOVE_OUTSIDE_LAYOUT,
     INSTEAD_OF_AN_EXIT_SPLITTING_A_REFERENCE, ObjectRef,
 };
+pub(crate) use artboard_commands::{ExitOwner, MotionTargets};
 
 #[cfg(test)]
 #[path = "artboard_commands_tests.rs"]

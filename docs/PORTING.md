@@ -2911,7 +2911,7 @@ declares it:
 - `Value`: the object's own value. Its setter and change callback bring the
   instance up to date (they mark what an animation or a driver writing the
   same property marks), and the batch does not rebuild: a color, a width, a
-  stroke's thickness, a constraint's strength.
+  blend mode, a constraint's strength.
 - `Tree`: what the derived lists hold, or what is not yet shown current
   without them. The batch rebuilds them, which reads the value. A box's
   `clip` is here: the rebuild decides whether its clip proxy is in the draw
@@ -2965,11 +2965,8 @@ and known stale, by a `Set` as on main: the rebuild rewires the graph
 without marking the constraint, so it keeps what it last constrained to.
 So is a stroke's `transformAffectsStroke`, which picks the other of its
 shape's paths: the rebuild gives the shape's composer no path dirt, so the
-other path is not built. A drawable's or a paint's `blendModeValue` is
-`Tree` too, and the rebuild brings it current, since a shape pushes its
-blend into its paints when it builds its dependencies. A callback for each
-of these is held for a decision. The check borrows the instance's object
-table for
+other path is not built. A callback for each is held for a decision. The
+check borrows the instance's object table for
 a batch of only `Set`s instead of copying it, so a batch of value sets copies
 nothing the size of the artboard. The tree revision does not move for a batch of
 sets.

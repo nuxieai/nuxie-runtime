@@ -1535,6 +1535,7 @@ impl CoreRegistryObject
                     .base
                     .set_blend_mode_value_value(value as u8)
                 {
+                    <Self as crate::mechanical_port::source::generated::drawable_base::DrawableBaseCallbacks>::blend_mode_value_changed(self);
                     completion.record(crate::mechanical_port::source::core::CoreObject::core(self), crate::mechanical_port::source::generated::drawable_base::DrawableBase::BLEND_MODE_VALUE_PROPERTY_KEY);
                 }
             }
@@ -2512,6 +2513,13 @@ impl crate::mechanical_port::source::generated::scripted::scripted_drawable_base
 impl crate::mechanical_port::source::generated::drawable_base::DrawableBaseCallbacks
     for crate::mechanical_port::source::scripted::scripted_transition::ScriptedTransition
 {
+    fn blend_mode_value_changed(&mut self) {
+        if let Some(shape) = CoreCapabilities::as_shape_mut(self) {
+            shape.blend_mode_value_changed();
+        } else if let Some(layout) = CoreCapabilities::as_layout_component_mut(self) {
+            layout.blend_mode_value_changed();
+        }
+    }
     fn additive_amount_changed(&mut self) {
         if let Some(shape) = CoreCapabilities::as_shape_mut(self) {
             shape.additive_amount_changed();
@@ -7329,6 +7337,7 @@ impl CoreRegistryObject for crate::mechanical_port::source::shapes::shape::Shape
             }
             CoreField::DrawableBlendModeValue => {
                 if self.base.base.base.set_blend_mode_value_value(value as u8) {
+                    <Self as crate::mechanical_port::source::generated::drawable_base::DrawableBaseCallbacks>::blend_mode_value_changed(self);
                     completion.record(crate::mechanical_port::source::core::CoreObject::core(self), crate::mechanical_port::source::generated::drawable_base::DrawableBase::BLEND_MODE_VALUE_PROPERTY_KEY);
                 }
             }
@@ -7780,6 +7789,7 @@ impl CoreRegistryObject for crate::mechanical_port::source::text::text::Text {
             }
             CoreField::DrawableBlendModeValue => {
                 if self.base.base.base.set_blend_mode_value_value(value as u8) {
+                    <Self as crate::mechanical_port::source::generated::drawable_base::DrawableBaseCallbacks>::blend_mode_value_changed(self);
                     completion.record(crate::mechanical_port::source::core::CoreObject::core(self), crate::mechanical_port::source::generated::drawable_base::DrawableBase::BLEND_MODE_VALUE_PROPERTY_KEY);
                 }
             }
@@ -21266,6 +21276,7 @@ impl CoreRegistryObject
             }
             CoreField::DrawableBlendModeValue => {
                 if self.base.base.base.set_blend_mode_value_value(value as u8) {
+                    <Self as crate::mechanical_port::source::generated::drawable_base::DrawableBaseCallbacks>::blend_mode_value_changed(self);
                     completion.record(crate::mechanical_port::source::core::CoreObject::core(self), crate::mechanical_port::source::generated::drawable_base::DrawableBase::BLEND_MODE_VALUE_PROPERTY_KEY);
                 }
             }
@@ -21708,6 +21719,7 @@ impl CoreRegistryObject for crate::mechanical_port::source::nested_artboard::Nes
             }
             CoreField::DrawableBlendModeValue => {
                 if self.base.base.base.set_blend_mode_value_value(value as u8) {
+                    <Self as crate::mechanical_port::source::generated::drawable_base::DrawableBaseCallbacks>::blend_mode_value_changed(self);
                     completion.record(crate::mechanical_port::source::core::CoreObject::core(self), crate::mechanical_port::source::generated::drawable_base::DrawableBase::BLEND_MODE_VALUE_PROPERTY_KEY);
                 }
             }
@@ -22182,6 +22194,7 @@ impl CoreRegistryObject
             }
             CoreField::DrawableBlendModeValue => {
                 if self.base.base.base.set_blend_mode_value_value(value as u8) {
+                    <Self as crate::mechanical_port::source::generated::drawable_base::DrawableBaseCallbacks>::blend_mode_value_changed(self);
                     completion.record(crate::mechanical_port::source::core::CoreObject::core(self), crate::mechanical_port::source::generated::drawable_base::DrawableBase::BLEND_MODE_VALUE_PROPERTY_KEY);
                 }
             }
@@ -23173,6 +23186,7 @@ impl CoreRegistryObject
             }
             CoreField::DrawableBlendModeValue => {
                 if self.base.base.base.set_blend_mode_value_value(value as u8) {
+                    <Self as crate::mechanical_port::source::generated::drawable_base::DrawableBaseCallbacks>::blend_mode_value_changed(self);
                     completion.record(crate::mechanical_port::source::core::CoreObject::core(self), crate::mechanical_port::source::generated::drawable_base::DrawableBase::BLEND_MODE_VALUE_PROPERTY_KEY);
                 }
             }
@@ -23910,6 +23924,7 @@ impl CoreRegistryObject
                     .base
                     .set_blend_mode_value_value(value as u8)
                 {
+                    <Self as crate::mechanical_port::source::generated::drawable_base::DrawableBaseCallbacks>::blend_mode_value_changed(self);
                     completion.record(crate::mechanical_port::source::core::CoreObject::core(self), crate::mechanical_port::source::generated::drawable_base::DrawableBase::BLEND_MODE_VALUE_PROPERTY_KEY);
                 }
             }
@@ -24748,6 +24763,7 @@ impl CoreRegistryObject
                     .base
                     .set_blend_mode_value_value(value as u8)
                 {
+                    <Self as crate::mechanical_port::source::generated::drawable_base::DrawableBaseCallbacks>::blend_mode_value_changed(self);
                     completion.record(crate::mechanical_port::source::core::CoreObject::core(self), crate::mechanical_port::source::generated::drawable_base::DrawableBase::BLEND_MODE_VALUE_PROPERTY_KEY);
                 }
             }
@@ -39615,6 +39631,7 @@ impl CoreRegistryObject for crate::mechanical_port::source::shapes::paint::strok
             }
             CoreField::ShapePaintBlendModeValue => {
                 if self.base.base.base.set_blend_mode_value_value(value as u8) {
+                    <Self as crate::mechanical_port::source::generated::shapes::paint::shape_paint_base::ShapePaintBaseCallbacks>::blend_mode_value_changed(self);
                     completion.record(crate::mechanical_port::source::core::CoreObject::core(self), crate::mechanical_port::source::generated::shapes::paint::shape_paint_base::ShapePaintBase::BLEND_MODE_VALUE_PROPERTY_KEY);
                 }
             }
@@ -40530,6 +40547,7 @@ impl CoreRegistryObject for crate::mechanical_port::source::shapes::paint::fill:
             }
             CoreField::ShapePaintBlendModeValue => {
                 if self.base.base.base.set_blend_mode_value_value(value as u8) {
+                    <Self as crate::mechanical_port::source::generated::shapes::paint::shape_paint_base::ShapePaintBaseCallbacks>::blend_mode_value_changed(self);
                     completion.record(crate::mechanical_port::source::core::CoreObject::core(self), crate::mechanical_port::source::generated::shapes::paint::shape_paint_base::ShapePaintBase::BLEND_MODE_VALUE_PROPERTY_KEY);
                 }
             }
@@ -45797,6 +45815,7 @@ impl CoreRegistryObject for crate::mechanical_port::source::shapes::image::Image
             }
             CoreField::DrawableBlendModeValue => {
                 if self.base.base.base.set_blend_mode_value_value(value as u8) {
+                    <Self as crate::mechanical_port::source::generated::drawable_base::DrawableBaseCallbacks>::blend_mode_value_changed(self);
                     completion.record(crate::mechanical_port::source::core::CoreObject::core(self), crate::mechanical_port::source::generated::drawable_base::DrawableBase::BLEND_MODE_VALUE_PROPERTY_KEY);
                 }
             }
@@ -47772,6 +47791,7 @@ impl CoreRegistryObject for crate::mechanical_port::source::layout_component::La
             }
             CoreField::DrawableBlendModeValue => {
                 if self.base.base.base.set_blend_mode_value_value(value as u8) {
+                    <Self as crate::mechanical_port::source::generated::drawable_base::DrawableBaseCallbacks>::blend_mode_value_changed(self);
                     completion.record(crate::mechanical_port::source::core::CoreObject::core(self), crate::mechanical_port::source::generated::drawable_base::DrawableBase::BLEND_MODE_VALUE_PROPERTY_KEY);
                 }
             }
@@ -48284,6 +48304,7 @@ impl CoreRegistryObject for crate::mechanical_port::source::artboard::Artboard {
                     .base
                     .set_blend_mode_value_value(value as u8)
                 {
+                    <Self as crate::mechanical_port::source::generated::drawable_base::DrawableBaseCallbacks>::blend_mode_value_changed(self);
                     completion.record(crate::mechanical_port::source::core::CoreObject::core(self), crate::mechanical_port::source::generated::drawable_base::DrawableBase::BLEND_MODE_VALUE_PROPERTY_KEY);
                 }
             }
@@ -54233,6 +54254,7 @@ impl CoreRegistryObject
                     .base
                     .set_blend_mode_value_value(value as u8)
                 {
+                    <Self as crate::mechanical_port::source::generated::drawable_base::DrawableBaseCallbacks>::blend_mode_value_changed(self);
                     completion.record(crate::mechanical_port::source::core::CoreObject::core(self), crate::mechanical_port::source::generated::drawable_base::DrawableBase::BLEND_MODE_VALUE_PROPERTY_KEY);
                 }
             }
@@ -56584,6 +56606,7 @@ impl CoreRegistryObject
                     .base
                     .set_blend_mode_value_value(value as u8)
                 {
+                    <Self as crate::mechanical_port::source::generated::drawable_base::DrawableBaseCallbacks>::blend_mode_value_changed(self);
                     completion.record(crate::mechanical_port::source::core::CoreObject::core(self), crate::mechanical_port::source::generated::drawable_base::DrawableBase::BLEND_MODE_VALUE_PROPERTY_KEY);
                 }
             }
@@ -57084,6 +57107,7 @@ impl CoreRegistryObject for crate::mechanical_port::source::text::text_input_tex
                     .base
                     .set_blend_mode_value_value(value as u8)
                 {
+                    <Self as crate::mechanical_port::source::generated::drawable_base::DrawableBaseCallbacks>::blend_mode_value_changed(self);
                     completion.record(crate::mechanical_port::source::core::CoreObject::core(self), crate::mechanical_port::source::generated::drawable_base::DrawableBase::BLEND_MODE_VALUE_PROPERTY_KEY);
                 }
             }
@@ -58566,6 +58590,7 @@ impl CoreRegistryObject
                     .base
                     .set_blend_mode_value_value(value as u8)
                 {
+                    <Self as crate::mechanical_port::source::generated::drawable_base::DrawableBaseCallbacks>::blend_mode_value_changed(self);
                     completion.record(crate::mechanical_port::source::core::CoreObject::core(self), crate::mechanical_port::source::generated::drawable_base::DrawableBase::BLEND_MODE_VALUE_PROPERTY_KEY);
                 }
             }
@@ -59095,6 +59120,7 @@ impl CoreRegistryObject for crate::mechanical_port::source::text::text_input::Te
             }
             CoreField::DrawableBlendModeValue => {
                 if self.base.base.base.set_blend_mode_value_value(value as u8) {
+                    <Self as crate::mechanical_port::source::generated::drawable_base::DrawableBaseCallbacks>::blend_mode_value_changed(self);
                     completion.record(crate::mechanical_port::source::core::CoreObject::core(self), crate::mechanical_port::source::generated::drawable_base::DrawableBase::BLEND_MODE_VALUE_PROPERTY_KEY);
                 }
             }
@@ -59768,6 +59794,7 @@ impl CoreRegistryObject
                     .base
                     .set_blend_mode_value_value(value as u8)
                 {
+                    <Self as crate::mechanical_port::source::generated::drawable_base::DrawableBaseCallbacks>::blend_mode_value_changed(self);
                     completion.record(crate::mechanical_port::source::core::CoreObject::core(self), crate::mechanical_port::source::generated::drawable_base::DrawableBase::BLEND_MODE_VALUE_PROPERTY_KEY);
                 }
             }
@@ -81994,6 +82021,13 @@ impl crate::mechanical_port::source::generated::component_base::ComponentBaseCal
 impl crate::mechanical_port::source::generated::drawable_base::DrawableBaseCallbacks
     for crate::mechanical_port::source::foreground_layout_drawable::ForegroundLayoutDrawable
 {
+    fn blend_mode_value_changed(&mut self) {
+        if let Some(shape) = CoreCapabilities::as_shape_mut(self) {
+            shape.blend_mode_value_changed();
+        } else if let Some(layout) = CoreCapabilities::as_layout_component_mut(self) {
+            layout.blend_mode_value_changed();
+        }
+    }
     fn additive_amount_changed(&mut self) {
         if let Some(shape) = CoreCapabilities::as_shape_mut(self) {
             shape.additive_amount_changed();
@@ -82137,6 +82171,13 @@ impl crate::mechanical_port::source::generated::component_base::ComponentBaseCal
 impl crate::mechanical_port::source::generated::drawable_base::DrawableBaseCallbacks
     for crate::mechanical_port::source::nested_artboard::NestedArtboard
 {
+    fn blend_mode_value_changed(&mut self) {
+        if let Some(shape) = CoreCapabilities::as_shape_mut(self) {
+            shape.blend_mode_value_changed();
+        } else if let Some(layout) = CoreCapabilities::as_layout_component_mut(self) {
+            layout.blend_mode_value_changed();
+        }
+    }
     fn additive_amount_changed(&mut self) {
         if let Some(shape) = CoreCapabilities::as_shape_mut(self) {
             shape.additive_amount_changed();
@@ -82280,6 +82321,13 @@ impl crate::mechanical_port::source::generated::component_base::ComponentBaseCal
 impl crate::mechanical_port::source::generated::drawable_base::DrawableBaseCallbacks
     for crate::mechanical_port::source::artboard_component_list::ArtboardComponentList
 {
+    fn blend_mode_value_changed(&mut self) {
+        if let Some(shape) = CoreCapabilities::as_shape_mut(self) {
+            shape.blend_mode_value_changed();
+        } else if let Some(layout) = CoreCapabilities::as_layout_component_mut(self) {
+            layout.blend_mode_value_changed();
+        }
+    }
     fn additive_amount_changed(&mut self) {
         if let Some(shape) = CoreCapabilities::as_shape_mut(self) {
             shape.additive_amount_changed();
@@ -82531,6 +82579,13 @@ impl crate::mechanical_port::source::generated::scripted::scripted_drawable_base
 impl crate::mechanical_port::source::generated::drawable_base::DrawableBaseCallbacks
     for crate::mechanical_port::source::scripted::scripted_drawable::ScriptedDrawable
 {
+    fn blend_mode_value_changed(&mut self) {
+        if let Some(shape) = CoreCapabilities::as_shape_mut(self) {
+            shape.blend_mode_value_changed();
+        } else if let Some(layout) = CoreCapabilities::as_layout_component_mut(self) {
+            layout.blend_mode_value_changed();
+        }
+    }
     fn additive_amount_changed(&mut self) {
         if let Some(shape) = CoreCapabilities::as_shape_mut(self) {
             shape.additive_amount_changed();
@@ -82694,6 +82749,13 @@ impl crate::mechanical_port::source::generated::scripted::scripted_drawable_base
 impl crate::mechanical_port::source::generated::drawable_base::DrawableBaseCallbacks
     for crate::mechanical_port::source::scripted::scripted_layout::ScriptedLayout
 {
+    fn blend_mode_value_changed(&mut self) {
+        if let Some(shape) = CoreCapabilities::as_shape_mut(self) {
+            shape.blend_mode_value_changed();
+        } else if let Some(layout) = CoreCapabilities::as_layout_component_mut(self) {
+            layout.blend_mode_value_changed();
+        }
+    }
     fn additive_amount_changed(&mut self) {
         if let Some(shape) = CoreCapabilities::as_shape_mut(self) {
             shape.additive_amount_changed();
@@ -82902,6 +82964,13 @@ impl crate::mechanical_port::source::generated::nested_artboard_base::NestedArtb
 impl crate::mechanical_port::source::generated::drawable_base::DrawableBaseCallbacks
     for crate::mechanical_port::source::nested_artboard_layout::NestedArtboardLayout
 {
+    fn blend_mode_value_changed(&mut self) {
+        if let Some(shape) = CoreCapabilities::as_shape_mut(self) {
+            shape.blend_mode_value_changed();
+        } else if let Some(layout) = CoreCapabilities::as_layout_component_mut(self) {
+            layout.blend_mode_value_changed();
+        }
+    }
     fn additive_amount_changed(&mut self) {
         if let Some(shape) = CoreCapabilities::as_shape_mut(self) {
             shape.additive_amount_changed();
@@ -84231,6 +84300,7 @@ impl crate::mechanical_port::source::generated::shapes::paint::stroke_base::Stro
     }
 }
 impl crate::mechanical_port::source::generated::shapes::paint::shape_paint_base::ShapePaintBaseCallbacks for crate::mechanical_port::source::shapes::paint::stroke::Stroke {
+    fn blend_mode_value_changed(&mut self) { CoreCapabilities::as_shape_paint_mut(self).expect("ShapePaint").blend_mode_value_changed(); }
     fn additive_amount_changed(&mut self) { CoreCapabilities::as_shape_paint_mut(self).expect("ShapePaint").additive_amount_changed(); }
     fn notify_property_changed(&mut self, property_key: u16) {
         <crate::mechanical_port::source::component::Component as crate::mechanical_port::source::generated::component_base::ComponentBaseCallbacks>::notify_property_changed(&mut self.base.base.base.base.base.base, property_key)
@@ -84322,6 +84392,7 @@ impl crate::mechanical_port::source::generated::shapes::paint::fill_base::FillBa
     }
 }
 impl crate::mechanical_port::source::generated::shapes::paint::shape_paint_base::ShapePaintBaseCallbacks for crate::mechanical_port::source::shapes::paint::fill::Fill {
+    fn blend_mode_value_changed(&mut self) { CoreCapabilities::as_shape_paint_mut(self).expect("ShapePaint").blend_mode_value_changed(); }
     fn additive_amount_changed(&mut self) { CoreCapabilities::as_shape_paint_mut(self).expect("ShapePaint").additive_amount_changed(); }
     fn notify_property_changed(&mut self, property_key: u16) {
         <crate::mechanical_port::source::component::Component as crate::mechanical_port::source::generated::component_base::ComponentBaseCallbacks>::notify_property_changed(&mut self.base.base.base.base.base.base, property_key)
@@ -84380,6 +84451,13 @@ impl crate::mechanical_port::source::generated::shapes::shape_base::ShapeBaseCal
 impl crate::mechanical_port::source::generated::drawable_base::DrawableBaseCallbacks
     for crate::mechanical_port::source::shapes::shape::Shape
 {
+    fn blend_mode_value_changed(&mut self) {
+        if let Some(shape) = CoreCapabilities::as_shape_mut(self) {
+            shape.blend_mode_value_changed();
+        } else if let Some(layout) = CoreCapabilities::as_layout_component_mut(self) {
+            layout.blend_mode_value_changed();
+        }
+    }
     fn additive_amount_changed(&mut self) {
         if let Some(shape) = CoreCapabilities::as_shape_mut(self) {
             shape.additive_amount_changed();
@@ -85872,6 +85950,13 @@ impl crate::mechanical_port::source::generated::shapes::image_base::ImageBaseCal
 impl crate::mechanical_port::source::generated::drawable_base::DrawableBaseCallbacks
     for crate::mechanical_port::source::shapes::image::Image
 {
+    fn blend_mode_value_changed(&mut self) {
+        if let Some(shape) = CoreCapabilities::as_shape_mut(self) {
+            shape.blend_mode_value_changed();
+        } else if let Some(layout) = CoreCapabilities::as_layout_component_mut(self) {
+            layout.blend_mode_value_changed();
+        }
+    }
     fn additive_amount_changed(&mut self) {
         if let Some(shape) = CoreCapabilities::as_shape_mut(self) {
             shape.additive_amount_changed();
@@ -86104,6 +86189,13 @@ impl crate::mechanical_port::source::generated::component_base::ComponentBaseCal
 impl crate::mechanical_port::source::generated::drawable_base::DrawableBaseCallbacks
     for crate::mechanical_port::source::layout_component::LayoutComponent
 {
+    fn blend_mode_value_changed(&mut self) {
+        if let Some(shape) = CoreCapabilities::as_shape_mut(self) {
+            shape.blend_mode_value_changed();
+        } else if let Some(layout) = CoreCapabilities::as_layout_component_mut(self) {
+            layout.blend_mode_value_changed();
+        }
+    }
     fn additive_amount_changed(&mut self) {
         if let Some(shape) = CoreCapabilities::as_shape_mut(self) {
             shape.additive_amount_changed();
@@ -86255,6 +86347,13 @@ impl crate::mechanical_port::source::generated::layout_component_base::LayoutCom
 impl crate::mechanical_port::source::generated::drawable_base::DrawableBaseCallbacks
     for crate::mechanical_port::source::artboard::Artboard
 {
+    fn blend_mode_value_changed(&mut self) {
+        if let Some(shape) = CoreCapabilities::as_shape_mut(self) {
+            shape.blend_mode_value_changed();
+        } else if let Some(layout) = CoreCapabilities::as_layout_component_mut(self) {
+            layout.blend_mode_value_changed();
+        }
+    }
     fn additive_amount_changed(&mut self) {
         if let Some(shape) = CoreCapabilities::as_shape_mut(self) {
             shape.additive_amount_changed();
@@ -86696,6 +86795,13 @@ impl crate::mechanical_port::source::generated::nested_artboard_base::NestedArtb
 impl crate::mechanical_port::source::generated::drawable_base::DrawableBaseCallbacks
     for crate::mechanical_port::source::nested_artboard_leaf::NestedArtboardLeaf
 {
+    fn blend_mode_value_changed(&mut self) {
+        if let Some(shape) = CoreCapabilities::as_shape_mut(self) {
+            shape.blend_mode_value_changed();
+        } else if let Some(layout) = CoreCapabilities::as_layout_component_mut(self) {
+            layout.blend_mode_value_changed();
+        }
+    }
     fn additive_amount_changed(&mut self) {
         if let Some(shape) = CoreCapabilities::as_shape_mut(self) {
             shape.additive_amount_changed();
@@ -87038,6 +87144,13 @@ impl crate::mechanical_port::source::generated::component_base::ComponentBaseCal
 impl crate::mechanical_port::source::generated::drawable_base::DrawableBaseCallbacks
     for crate::mechanical_port::source::text::text_input_cursor::TextInputCursor
 {
+    fn blend_mode_value_changed(&mut self) {
+        if let Some(shape) = CoreCapabilities::as_shape_mut(self) {
+            shape.blend_mode_value_changed();
+        } else if let Some(layout) = CoreCapabilities::as_layout_component_mut(self) {
+            layout.blend_mode_value_changed();
+        }
+    }
     fn additive_amount_changed(&mut self) {
         if let Some(shape) = CoreCapabilities::as_shape_mut(self) {
             shape.additive_amount_changed();
@@ -87199,6 +87312,13 @@ impl crate::mechanical_port::source::generated::component_base::ComponentBaseCal
 impl crate::mechanical_port::source::generated::drawable_base::DrawableBaseCallbacks
     for crate::mechanical_port::source::text::text_input_text::TextInputText
 {
+    fn blend_mode_value_changed(&mut self) {
+        if let Some(shape) = CoreCapabilities::as_shape_mut(self) {
+            shape.blend_mode_value_changed();
+        } else if let Some(layout) = CoreCapabilities::as_layout_component_mut(self) {
+            layout.blend_mode_value_changed();
+        }
+    }
     fn additive_amount_changed(&mut self) {
         if let Some(shape) = CoreCapabilities::as_shape_mut(self) {
             shape.additive_amount_changed();
@@ -87443,6 +87563,13 @@ impl crate::mechanical_port::source::generated::component_base::ComponentBaseCal
 impl crate::mechanical_port::source::generated::drawable_base::DrawableBaseCallbacks
     for crate::mechanical_port::source::text::text_input_selected_text::TextInputSelectedText
 {
+    fn blend_mode_value_changed(&mut self) {
+        if let Some(shape) = CoreCapabilities::as_shape_mut(self) {
+            shape.blend_mode_value_changed();
+        } else if let Some(layout) = CoreCapabilities::as_layout_component_mut(self) {
+            layout.blend_mode_value_changed();
+        }
+    }
     fn additive_amount_changed(&mut self) {
         if let Some(shape) = CoreCapabilities::as_shape_mut(self) {
             shape.additive_amount_changed();
@@ -87612,6 +87739,13 @@ impl crate::mechanical_port::source::generated::text::text_input_base::TextInput
 impl crate::mechanical_port::source::generated::drawable_base::DrawableBaseCallbacks
     for crate::mechanical_port::source::text::text_input::TextInput
 {
+    fn blend_mode_value_changed(&mut self) {
+        if let Some(shape) = CoreCapabilities::as_shape_mut(self) {
+            shape.blend_mode_value_changed();
+        } else if let Some(layout) = CoreCapabilities::as_layout_component_mut(self) {
+            layout.blend_mode_value_changed();
+        }
+    }
     fn additive_amount_changed(&mut self) {
         if let Some(shape) = CoreCapabilities::as_shape_mut(self) {
             shape.additive_amount_changed();
@@ -87771,6 +87905,13 @@ impl crate::mechanical_port::source::generated::component_base::ComponentBaseCal
 impl crate::mechanical_port::source::generated::drawable_base::DrawableBaseCallbacks
     for crate::mechanical_port::source::text::text_input_selection::TextInputSelection
 {
+    fn blend_mode_value_changed(&mut self) {
+        if let Some(shape) = CoreCapabilities::as_shape_mut(self) {
+            shape.blend_mode_value_changed();
+        } else if let Some(layout) = CoreCapabilities::as_layout_component_mut(self) {
+            layout.blend_mode_value_changed();
+        }
+    }
     fn additive_amount_changed(&mut self) {
         if let Some(shape) = CoreCapabilities::as_shape_mut(self) {
             shape.additive_amount_changed();
@@ -87940,6 +88081,13 @@ impl crate::mechanical_port::source::generated::text::text_base::TextBaseCallbac
 impl crate::mechanical_port::source::generated::drawable_base::DrawableBaseCallbacks
     for crate::mechanical_port::source::text::text::Text
 {
+    fn blend_mode_value_changed(&mut self) {
+        if let Some(shape) = CoreCapabilities::as_shape_mut(self) {
+            shape.blend_mode_value_changed();
+        } else if let Some(layout) = CoreCapabilities::as_layout_component_mut(self) {
+            layout.blend_mode_value_changed();
+        }
+    }
     fn additive_amount_changed(&mut self) {
         if let Some(shape) = CoreCapabilities::as_shape_mut(self) {
             shape.additive_amount_changed();

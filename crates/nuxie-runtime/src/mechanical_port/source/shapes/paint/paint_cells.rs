@@ -73,6 +73,13 @@ pub(crate) struct PaintCells {
 pub(crate) struct PaintBlendCells {
     mode_value: Cell<u8>,
     additive_amount: Cell<u8>,
+    /// Our layer (UNIV-7695): the blend and additive amount the paint's
+    /// parent last passed down (`PaintCells::apply_blend_mode`), a drawable's
+    /// own defaults until it does. A change of the paint's own
+    /// blendModeValue applies with them, since the paint cannot borrow its
+    /// parent there: an artboard parent is borrowed while a batch or an
+    /// animation writes its paints.
+    inherited: Cell<(nuxie_render_api::BlendMode, u8)>,
 }
 
 impl Default for PaintBlendCells {
@@ -80,6 +87,7 @@ impl Default for PaintBlendCells {
         Self {
             mode_value: Cell::new(127),
             additive_amount: Cell::new(255),
+            inherited: Cell::new((nuxie_render_api::BlendMode::SrcOver, 255)),
         }
     }
 }
@@ -405,6 +413,9 @@ impl PaintCells {
         parent_value: nuxie_render_api::BlendMode,
         parent_additive_amount: u8,
     ) {
+        self.blend
+            .inherited
+            .set((parent_value, parent_additive_amount));
         let inherits = self.blend.mode_value() == 127;
         let mode = if inherits {
             parent_value
@@ -420,6 +431,19 @@ impl PaintCells {
         let mut render_paint = render_paint.borrow_mut();
         render_paint.blend_mode(mode);
         render_paint.additiveness(super::blend_mode::additiveness_for(mode, amount));
+    }
+
+    /// Our layer (UNIV-7695): the paint's blend applied again after its own
+    /// blendModeValue changed, with what its parent last passed down. A
+    /// paint with no render paint yet takes it when its parent first syncs,
+    /// and a value that names no blend mode is not applied.
+    pub(crate) fn reapply_blend_mode(&self) {
+        let value = self.blend.mode_value();
+        if self.render_paint().is_none() || !matches!(value, 3 | 12 | 14..=28 | 127) {
+            return;
+        }
+        let (parent_value, parent_additive_amount) = self.blend.inherited.get();
+        self.apply_blend_mode(parent_value, parent_additive_amount);
     }
 
     /// ShapePaintMutator::isVisible from the flags the mutator shared, while a

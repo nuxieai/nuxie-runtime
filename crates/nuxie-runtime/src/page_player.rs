@@ -497,18 +497,9 @@ impl PagePlayer {
         let mut reported_events = Vec::new();
         // One bound covers the field text the step's reports copy, as one
         // budget covers the step's result: its input, its advance and its
-        // driver's rounds, with the reports carried in from the last step
-        // counted first.
-        let carried_field_text = self.undelivered_reports.try_borrow().map_or(0, |reports| {
-            reports
-                .iter()
-                .filter_map(|event| event.field_text.as_ref())
-                .fold(0usize, |total, text| {
-                    total.saturating_add(text.as_bytes().len())
-                })
-        });
-        let field_text =
-            FieldTextWindow::open(MAX_PLAYER_STEP_RESULT_BYTES.saturating_sub(carried_field_text));
+        // driver's rounds. The reports carried in for the driver are not
+        // part of the result; the driver's own budget charges their text.
+        let field_text = FieldTextWindow::open(MAX_PLAYER_STEP_RESULT_BYTES);
         let script_transaction = effects.map(Effects::begin);
         if let (Some(policy), Some(capture)) = (policy, change_capture.as_ref()) {
             policy.prepare_capture(capture);
@@ -740,15 +731,16 @@ impl PagePlayer {
             state_changes.len(),
         )
         .map_err(budget_error)?;
-        // The step spends its budget in one order (`StepEventBudget`): the
-        // reports carried in for the driver first, oldest first, as many as
-        // fit; then the runtime's own reports, which fit or fail the step;
-        // then, after the driver's rounds, the motions that ended. Carried
-        // reports go only to the driver's first round: the host had them in
-        // the step that made them.
+        // Two budgets (`StepEventBudget`). The step's result holds the
+        // runtime's own reports, which fit or fail the step, then, after the
+        // driver's rounds, the motions that ended, which take what is left.
+        // The reports carried in for the driver are charged to a budget of
+        // the driver's own, oldest first, as many as fit: they go only to
+        // the driver's first round, since the host had them in the step
+        // that made them.
         let has_driver = self.has_driver();
         let carried = if advances && has_driver {
-            match self.admit_carried(&mut budget) {
+            match self.admit_carried() {
                 Ok(carried) => carried,
                 Err(error) => {
                     boundary.poisoned.set(true);
@@ -836,12 +828,12 @@ impl PagePlayer {
                 }
             }
         }
-        // The motions that ended spend the step's budget last, after the
-        // driver's rounds, so in this step they never crowd out a report
-        // that cannot wait (`StepEventBudget`). A driver is handed them in
-        // the first round of its next step, behind any report still carried
-        // for it; there they are carried reports, which that step admits
-        // first.
+        // The motions that ended spend the step result's budget last, after
+        // the driver's rounds, so they never crowd out a report that cannot
+        // wait (`StepEventBudget`). A driver is handed them in the first
+        // round of its next step, behind any report still carried for it,
+        // charged to the driver's own budget there, so they take no room
+        // from that step's result either.
         let completions = own_motion_reports(artboard, &mut budget);
         if has_driver && !completions.is_empty() {
             let Ok(mut undelivered) = self.undelivered_reports.try_borrow_mut() else {
@@ -1368,10 +1360,15 @@ impl PagePlayer {
     }
 
     /// Admit, oldest first, the reports carried in for the driver that fit
-    /// the step's `budget`, the first it spends (`StepEventBudget`), and take
-    /// them from the queue. The rest stay queued, in order, ahead of any the
-    /// step adds, so the page owes another step (`Owed`).
-    fn admit_carried(&self, budget: &mut StepEventBudget) -> Result<Vec<OwnedPlayerEvent>, Error> {
+    /// the driver's own budget for the step, and take them from the queue.
+    /// That budget has the step result's bounds, from the same constants,
+    /// and charges nothing else (`StepEventBudget`): a carried report never
+    /// reaches the host a second time, so it takes no room from the step's
+    /// result. What does not fit is held, never refused: it stays queued, in
+    /// order, ahead of any the step adds, and the page owes another step
+    /// (`Owed`).
+    fn admit_carried(&self) -> Result<Vec<OwnedPlayerEvent>, Error> {
+        let mut budget = StepEventBudget::new(0, 0, 0).map_err(budget_error)?;
         let mut queue = self
             .undelivered_reports
             .try_borrow_mut()
@@ -1403,9 +1400,10 @@ impl PagePlayer {
     /// The driver's rounds of one step, after its advance. `carried` are the
     /// reports carried in for it that the step admitted (`admit_carried`);
     /// the first round is handed them, then the step's own `events`. Each
-    /// settle's reports are appended to `events`. `budget` is the step's,
-    /// with the carried reports and the advance's charged already; each
-    /// settle's reports are charged to it before the driver sees them.
+    /// settle's reports are appended to `events`. `budget` is the step
+    /// result's, with the advance's reports charged already (the carried
+    /// ones are charged to the driver's own); each settle's reports are
+    /// charged to it before the driver sees them.
     /// `field_text` is the step's field text bound.
     fn drive(
         &self,
@@ -1819,26 +1817,29 @@ pub struct OwnedPlayerEvent {
 type BudgetFailure = (ErrorKind, &'static str);
 
 /// What one step's reports may hold: their count, their properties and their
-/// owned bytes, beside the structural bytes of the step's pointer, focus and
-/// state results. One budget covers a whole step: the advance's reports,
-/// every driver round's reports, and the reports a driver cut off at the
-/// bound carries into the next step's first round. A batch is charged before
-/// it is copied, kept or handed to a driver, so no batch starts a count of
-/// its own.
+/// owned bytes. A step has two such budgets, with the same bounds from the
+/// same constants, charged apart. A batch is charged before it is copied,
+/// kept or handed to a driver, so no batch starts a count of its own.
 ///
-/// A step spends it in one order:
-/// 1. the reports carried in for the driver (`PagePlayer::admit_carried`),
-///    oldest first: they can wait;
-/// 2. the runtime's own reports, from the step's input, its advance and
+/// The step's result budget also holds the structural bytes of the step's
+/// pointer, focus and state results, and covers what the host is given, in
+/// one order:
+/// 1. the runtime's own reports, from the step's input, its advance and
 ///    each settle of a driver round (`own_dispatched_events`): they cannot
-///    wait, so they fit or fail the step;
-/// 3. the one-shot motions that ended (`own_motion_reports`), in the order
+///    wait, so they fit or fail the step (UNIV-7865);
+/// 2. the one-shot motions that ended (`own_motion_reports`), in the order
 ///    they ended, after the driver's rounds: they can wait, and take only
 ///    what is left.
 ///
+/// The driver's budget (`PagePlayer::admit_carried`) covers the reports
+/// carried in for the driver from earlier steps, oldest first: a round cut
+/// off at the bound, and the motions that ended. They go to the driver's
+/// first round only, never to the host again, so they take no room from the
+/// step's result. They can wait.
+///
 /// The reports that can wait are admitted at one point (`admit_waiting`)
-/// and nowhere else charged or made: what does not fit stays queued, in
-/// order, for a later step, and never fails this one.
+/// and nowhere else charged or made: what does not fit is held, never
+/// refused, queued in order for a later step, and never fails this one.
 #[derive(Clone)]
 pub struct StepEventBudget {
     events: usize,
@@ -2071,14 +2072,14 @@ fn optional_owned_bytes(value: Option<&str>) -> Option<Box<[u8]>> {
 /// Own a batch of the step's own reports. A report that came past the step's
 /// field text bound ends the step as one past its budget does.
 ///
-/// These reports cannot wait for a later step, so they fit the step's budget
-/// or fail the step, as before reports could wait (`StepEventBudget`):
+/// These reports cannot wait for a later step, so they fit the step's result
+/// budget or fail the step, as before reports could wait (`StepEventBudget`):
 /// - the machine's list of them lives one frame: each frame starts it empty
 ///   (host_state_machine.rs:639-641, `begin_native_frame`), so a report left
 ///   on it is gone by the next step;
 /// - a report's field text is copied, and charged to the step's field text
 ///   window, when the runtime makes it (state_machine_instance.rs:271-290,
-///   `FieldTextWindow::copy`, opened per step at page_player.rs:510-511), not
+///   `FieldTextWindow::copy`, opened per step at page_player.rs:502), not
 ///   when the step admits it.
 ///
 /// Whether they should wait too rather than fail the step is UNIV-7865.
@@ -2293,5 +2294,36 @@ mod budget_tests {
         );
         let mut budget = StepEventBudget::new(0, 0, 0).unwrap();
         assert_eq!(budget.admit_owned(&[carried("ada")]), Ok(()));
+    }
+
+    /// Carried reports past the driver's bound for one step are held, never
+    /// refused: the step hands over as many as fit, oldest first, and the
+    /// rest stay carried, in order, for the next. (A queue that long builds
+    /// up only across steps whose driver does not run, a live move's.)
+    #[test]
+    fn carried_reports_past_the_drivers_bound_stay_carried_in_order() {
+        let player = PagePlayer::default();
+        let count = MAX_PLAYER_STEP_EVENTS + 4;
+        player
+            .undelivered_reports
+            .borrow_mut()
+            .extend((0..count).map(|motion| OwnedPlayerEvent {
+                field_text: None,
+                motion_ended: Some(motion as crate::source::artboard::CommandId),
+                ..carried("")
+            }));
+        let ids = |reports: Vec<OwnedPlayerEvent>| -> Vec<usize> {
+            reports
+                .iter()
+                .filter_map(|report| report.motion_ended)
+                .map(|motion| motion as usize)
+                .collect()
+        };
+        let first = ids(player.admit_carried().unwrap());
+        assert_eq!(first, (0..MAX_PLAYER_STEP_EVENTS).collect::<Vec<_>>());
+        assert_eq!(player.undelivered_reports.borrow().len(), 4);
+        let second = ids(player.admit_carried().unwrap());
+        assert_eq!(second, (MAX_PLAYER_STEP_EVENTS..count).collect::<Vec<_>>());
+        assert!(player.undelivered_reports.borrow().is_empty());
     }
 }

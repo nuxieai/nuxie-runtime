@@ -21,7 +21,8 @@ use super::*;
 use nuxie_render_api::RawPath;
 use nuxie_render_stream::{frame_draws, Canvas, FrameDraw, StreamOp};
 use nuxie_runtime::group_opacity_fixture::{
-    bind_page, screen_row, set_row_opacity, Block, Host, Item, Overflow, Page, Scene, Unit,
+    bind_page, screen_row, set_row_opacity, Block, BoxShadow, Host, Item, Overflow, Page, Scene,
+    Unit,
 };
 use nuxie_runtime::live_move::{records::LiveFlight, LiveMoves};
 use nuxie_runtime::mechanical_port::source::{
@@ -637,10 +638,15 @@ fn clipping_box(opacity: f32) -> Item {
 
 /// A CSS root holding `item`.
 fn root_holding(item: Item) -> Vec<u8> {
+    root_holding_sized(item, 300.0)
+}
+
+/// A square CSS root of `side` holding `item`.
+fn root_holding_sized(item: Item, side: f32) -> Vec<u8> {
     Scene {
         root: Unit {
             items: vec![item],
-            ..Unit::css(300.0, 300.0)
+            ..Unit::css(side, side)
         },
         units: Vec::new(),
         photo: None,
@@ -656,6 +662,134 @@ fn a_clipping_box_at_half_takes_one_canvas() {
     let frame = stage.frame(IDENTITY);
     assert_eq!(canvas_sizes(&frame).len(), 1, "{:?}", canvas_sizes(&frame));
     assert_eq!(composites(&frame), [0.5]);
+}
+
+/// A clipping box at 0.5 with a wide shadow, holding a box whose record says
+/// visible, at `visibility` `hidden` when `hidden` is true.
+fn shadowed_clipping_box(hidden: bool, shadow: bool) -> Item {
+    Item::Block(Block {
+        at: (60.0, 60.0),
+        size: (160.0, 160.0),
+        color: Some(0xffff_ffff),
+        opacity: Some(0.5),
+        overflow: Overflow::Hidden,
+        visibility_hidden: Some(hidden),
+        shadow: shadow.then_some(BoxShadow {
+            color: 0xff00_0000,
+            blur: 0.0,
+            spread: 50.0,
+        }),
+        items: vec![Item::Block(Block {
+            at: (20.0, 20.0),
+            size: (90.0, 90.0),
+            color: Some(0xff00_00ff),
+            visibility_hidden: Some(false),
+            ..Block::default()
+        })],
+        ..Block::default()
+    })
+}
+
+/// UNIV-7882: a box at `visibility: hidden` that clips both axes at 0.5 still
+/// fades what it holds as one picture, sized to its clip alone. Its own
+/// paints are not drawn, so its shadow does not grow the picture: the canvas
+/// is the size a hidden box with no shadow takes, while a shown box's shadow
+/// grows it.
+#[test]
+fn a_hidden_clipping_box_sizes_its_picture_to_its_clip() {
+    let sizes = |hidden: bool, shadow: bool| {
+        let mut stage = Stage::new(
+            &root_holding_sized(shadowed_clipping_box(hidden, shadow), 400.0),
+            BIG_LIMIT,
+        );
+        let frame = stage.frame(IDENTITY);
+        assert_eq!(
+            composites(&frame),
+            [0.5],
+            "hidden {hidden}, shadow {shadow}"
+        );
+        canvas_sizes(&frame)
+    };
+    let hidden_plain = sizes(true, false);
+    assert_eq!(hidden_plain.len(), 1, "{hidden_plain:?}");
+    assert_eq!(sizes(true, true), hidden_plain);
+    let shown_shadowed = sizes(false, true);
+    assert_eq!(shown_shadowed.len(), 1, "{shown_shadowed:?}");
+    assert!(
+        shown_shadowed[0].0 > hidden_plain[0].0 && shown_shadowed[0].1 > hidden_plain[0].1,
+        "{shown_shadowed:?} against {hidden_plain:?}"
+    );
+}
+
+/// UNIV-7882: a hidden box at 0.5 that clips both axes, whose own shadow is
+/// too large for any canvas, holds two overlapping visible boxes. Its paints
+/// are not drawn, so the shadow does not refuse the picture: the two still
+/// composite as one group at the box's 0.5, not each at 0.5 on the other.
+#[test]
+fn a_hidden_clipping_box_with_an_oversized_paint_fades_its_children_as_one() {
+    let child = |at: (f32, f32), color: u32| {
+        Item::Block(Block {
+            at,
+            size: (90.0, 90.0),
+            color: Some(color),
+            visibility_hidden: Some(false),
+            ..Block::default()
+        })
+    };
+    let item = Item::Block(Block {
+        at: (60.0, 60.0),
+        size: (160.0, 160.0),
+        color: Some(0xffff_ffff),
+        opacity: Some(0.5),
+        overflow: Overflow::Hidden,
+        visibility_hidden: Some(true),
+        shadow: Some(BoxShadow {
+            color: 0xff00_0000,
+            blur: 0.0,
+            spread: 5000.0,
+        }),
+        items: vec![
+            child((10.0, 10.0), 0xff00_00ff),
+            child((50.0, 50.0), 0xffff_0000),
+        ],
+        ..Block::default()
+    });
+    let mut stage = Stage::new(&root_holding_sized(item, 400.0), BIG_LIMIT);
+    let frame = stage.frame(IDENTITY);
+    assert_eq!(canvas_sizes(&frame).len(), 1, "{:?}", canvas_sizes(&frame));
+    assert_eq!(composites(&frame), [0.5]);
+}
+
+/// UNIV-7882: a hidden box whose clip is empty, with its own fill and shadow,
+/// holding a visible box, allocates no picture: nothing it holds can show,
+/// and its own paints are not drawn.
+#[test]
+fn an_empty_hidden_clipping_box_allocates_no_picture() {
+    let item = Item::Block(Block {
+        at: (60.0, 60.0),
+        size: (0.0, 0.0),
+        color: Some(0xffff_ffff),
+        opacity: Some(0.5),
+        overflow: Overflow::Hidden,
+        visibility_hidden: Some(true),
+        shadow: Some(BoxShadow {
+            color: 0xff00_0000,
+            blur: 0.0,
+            spread: 40.0,
+        }),
+        items: vec![Item::Block(Block {
+            at: (0.0, 0.0),
+            size: (90.0, 90.0),
+            color: Some(0xff00_00ff),
+            visibility_hidden: Some(false),
+            ..Block::default()
+        })],
+        ..Block::default()
+    });
+    let mut stage = Stage::new(&root_holding_sized(item, 400.0), BIG_LIMIT);
+    let frame = stage.frame(IDENTITY);
+    assert_eq!(canvas_sizes(&frame), []);
+    assert!(composites(&frame).is_empty());
 }
 
 /// Design T16, a guard: at an effective fade of 1 a box takes no picture, at

@@ -1962,13 +1962,7 @@ fn one_root_box(list: &DrawList, has_rules: bool) -> Option<Term> {
                 box_paints(layout)
             });
         }
-        (layout.clipped_axes() == (true, true)).then(|| {
-            if paints_hidden {
-                box_clip(layout)
-            } else {
-                clipped_box(layout)
-            }
-        })
+        (layout.clipped_axes() == (true, true)).then(|| clipped_box(layout))
     })
     .flatten()
 }
@@ -1981,8 +1975,14 @@ fn box_paints(layout: &mut LayoutComponent) -> Term {
 }
 
 /// What a CSS box that clips both axes can reach, in its artboard's space:
-/// its overflow clip, and its own paints, which sit outside that clip.
+/// its overflow clip, and its own paints, which sit outside that clip. A box
+/// at `visibility: hidden` draws none of its own paints, so only its clip
+/// (docs/CSS_LAYOUT.md, 4.7). Both a lift picture's bounds and the box's own
+/// picture read this, so the two can't disagree.
 fn clipped_box(layout: &mut LayoutComponent) -> Term {
+    if layout.keeps_scope_hidden() {
+        return box_clip(layout);
+    }
     box_paints(layout).joined(box_clip(layout))
 }
 

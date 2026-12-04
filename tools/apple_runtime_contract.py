@@ -36,6 +36,7 @@ IOS_TARGETS = {
     "aarch64-apple-ios-sim",
     "x86_64-apple-ios",
 }
+SIMULATOR_ONLY_TARGETS = {"aarch64-apple-ios-sim"}
 SHIPPING_ROOT_PACKAGE = "nux-apple-product-extension"
 SHIPPING_FEATURES = ["apple-runtime"]
 RETIRED_PACKAGES = {
@@ -150,8 +151,8 @@ def validate_slice_provenance(
     build_inputs: object,
     target: str,
 ) -> None:
-    """Bind one thin archive's embedded schema-6 identity to release evidence."""
-    validate_distribution_metadata(metadata)
+    """Bind one thin archive's embedded schema-6 identity to its build evidence."""
+    validate_artifact_set(metadata)
     if not isinstance(build_inputs, dict):
         raise ContractError("build inputs must be an object")
     occurrences = re.findall(
@@ -208,7 +209,7 @@ def validate_slice_provenance(
         raise ContractError(f"{target} provenance differs from release evidence: {differing}")
 
 
-def validate_distribution_metadata(document: object) -> None:
+def _validate_artifact_set_identity(document: object) -> None:
     if not isinstance(document, dict):
         raise ContractError("distribution metadata must be a top-level object")
     expected_keys = {
@@ -240,6 +241,32 @@ def validate_distribution_metadata(document: object) -> None:
         if not isinstance(document[key], str) or SHA256.fullmatch(document[key]) is None:
             raise ContractError(f"{key} must be a lowercase SHA-256")
 
+
+def _validate_artifact_record(artifact: object, archive_name: str, targets: set[str]) -> None:
+    if not isinstance(artifact, dict) or set(artifact) != {
+        "kind",
+        "archiveName",
+        "bundleName",
+        "swiftPackageChecksum",
+        "targets",
+    }:
+        raise ContractError("distribution artifact has a malformed schema")
+    kind = artifact["kind"]
+    if artifact["archiveName"] != archive_name:
+        raise ContractError(f"{kind} has a noncanonical archive name")
+    if artifact["bundleName"] != "NuxieRuntime.xcframework":
+        raise ContractError(f"{kind} has a noncanonical bundle name")
+    checksum = artifact["swiftPackageChecksum"]
+    if not isinstance(checksum, str) or SHA256.fullmatch(checksum) is None:
+        raise ContractError(f"{kind} has a malformed SwiftPM checksum")
+    artifact_targets = artifact["targets"]
+    if not isinstance(artifact_targets, list) or artifact_targets != sorted(targets):
+        raise ContractError(f"{kind} does not contain its exact target set")
+
+
+def validate_distribution_metadata(document: object) -> None:
+    _validate_artifact_set_identity(document)
+    assert isinstance(document, dict)
     artifacts = document["artifacts"]
     if not isinstance(artifacts, list) or len(artifacts) != 2:
         raise ContractError("distribution must describe exactly two artifacts")
@@ -260,31 +287,47 @@ def validate_distribution_metadata(document: object) -> None:
         raise ContractError("distribution artifacts must be ordered full-apple then ios-only")
     checksums: set[str] = set()
     for artifact in artifacts:
-        if not isinstance(artifact, dict) or set(artifact) != {
-            "kind",
-            "archiveName",
-            "bundleName",
-            "swiftPackageChecksum",
-            "targets",
-        }:
+        if not isinstance(artifact, dict):
             raise ContractError("distribution artifact has a malformed schema")
-        kind = artifact["kind"]
+        kind = artifact.get("kind")
         if kind not in expected:
             raise ContractError(f"unknown distribution artifact kind: {kind}")
         archive_name, targets = expected[kind]
-        if artifact["archiveName"] != archive_name:
-            raise ContractError(f"{kind} has a noncanonical archive name")
-        if artifact["bundleName"] != "NuxieRuntime.xcframework":
-            raise ContractError(f"{kind} has a noncanonical bundle name")
-        checksum = artifact["swiftPackageChecksum"]
-        if not isinstance(checksum, str) or SHA256.fullmatch(checksum) is None:
-            raise ContractError(f"{kind} has a malformed SwiftPM checksum")
-        checksums.add(checksum)
-        artifact_targets = artifact["targets"]
-        if not isinstance(artifact_targets, list) or artifact_targets != sorted(targets):
-            raise ContractError(f"{kind} does not contain its exact target set")
+        _validate_artifact_record(artifact, archive_name, targets)
+        checksums.add(artifact["swiftPackageChecksum"])
     if len(checksums) != 2:
         raise ContractError("distribution artifacts must have distinct archive checksums")
+
+
+def validate_simulator_only_metadata(document: object) -> None:
+    """A local build of the arm64 simulator slice alone; never a release."""
+    _validate_artifact_set_identity(document)
+    assert isinstance(document, dict)
+    artifacts = document["artifacts"]
+    if (
+        not isinstance(artifacts, list)
+        or len(artifacts) != 1
+        or not isinstance(artifacts[0], dict)
+        or artifacts[0].get("kind") != "simulator-only"
+    ):
+        raise ContractError("a simulator-only build describes exactly one simulator-only artifact")
+    _validate_artifact_record(
+        artifacts[0], "NuxieRuntime-simulator.xcframework.zip", SIMULATOR_ONLY_TARGETS
+    )
+
+
+def validate_artifact_set(document: object) -> None:
+    """Accept the release distribution or a simulator-only local build."""
+    artifacts = document.get("artifacts") if isinstance(document, dict) else None
+    if (
+        isinstance(artifacts, list)
+        and len(artifacts) == 1
+        and isinstance(artifacts[0], dict)
+        and artifacts[0].get("kind") == "simulator-only"
+    ):
+        validate_simulator_only_metadata(document)
+    else:
+        validate_distribution_metadata(document)
 
 
 def validate_layout_oracle(document: object) -> None:
@@ -732,12 +775,15 @@ def main(arguments: list[str]) -> int:
             inputs = json.loads(inputs_encoded)
         except (OSError, UnicodeError, json.JSONDecodeError) as error:
             raise ContractError(f"cannot read slice provenance inputs: {error}") from error
-        validate_distribution_metadata(metadata)
+        validate_artifact_set(metadata)
         validate_build_inputs(inputs, inputs_encoded, metadata.get("buildInputsHash", ""))
         validate_slice_provenance(strings_output, metadata, inputs, arguments[4])
         return 0
     if len(arguments) == 2 and arguments[0] == "distribution":
         validate_distribution_metadata(_load_json(pathlib.Path(arguments[1])))
+        return 0
+    if len(arguments) == 2 and arguments[0] == "simulator-only":
+        validate_simulator_only_metadata(_load_json(pathlib.Path(arguments[1])))
         return 0
     if len(arguments) == 2 and arguments[0] == "layout":
         validate_layout_oracle(_load_json(pathlib.Path(arguments[1])))
@@ -767,7 +813,8 @@ def main(arguments: list[str]) -> int:
         "symbol-partitions <nm-output> NAME=<manifest>... | "
         "header-symbols <header> NAME=<manifest>... | "
         "slice-provenance <strings> <artifact-set.json> <BUILD_INPUTS.json> <target> | "
-        "distribution <artifact-set.json> | layout <layout.json> | "
+        "distribution <artifact-set.json> | simulator-only <artifact-set.json> | "
+        "layout <layout.json> | "
         "sizes <report.json> <budgets.json> [--release]"
     )
 

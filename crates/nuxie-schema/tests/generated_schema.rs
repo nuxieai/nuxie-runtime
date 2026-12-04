@@ -48,8 +48,8 @@ fn generated_schema_exposes_current_runtime_definition_set() {
     // (487) from upstream's artboard paint sources; LinearGradient's
     // transform (1103 to 1107) from upstream's angular gradients; Video's
     // paused, position, duration, ended, state and drawnByScript (60016 to
-    // 60021); and TextStyleDecoration's line (60022). CSS layout and text add 109
-    // (61000 to 61108): LayoutCssStyle's 88, BoxGradient's 12, BoxPaint's 4,
+    // 60021); and TextStyleDecoration's line (60022). CSS layout and text add 110
+    // (61000 to 61109): LayoutCssStyle's 89, BoxGradient's 12, BoxPaint's 4,
     // BoxBorder's 2, BoxShadow's 1 and TextStyleCssText's 2.
     // LiveStep adds 4, LiveStepUnit 6 and LiveFlight 17 (62006 to 62012, 62026
     // and 62029 to 62047).
@@ -62,7 +62,7 @@ fn generated_schema_exposes_current_runtime_definition_set() {
     // rowArtboardId (60024) and isPageRows (60026) are Nuxie augmentations,
     // and KeyedRowArtboard adds its artboardId (60025). SpringInterpolator
     // adds its bounce, stiffness, damping and mass (60029 to 60032).
-    assert_eq!(runtime_property_count, 841);
+    assert_eq!(runtime_property_count, 842);
 
     let animatable_property_count = DEFINITIONS
         .iter()
@@ -71,11 +71,12 @@ fn generated_schema_exposes_current_runtime_definition_set() {
         .count();
     // Video's loop, muted, volume, playbackRate, loopStart, loopEnd, paused
     // and position animate since its native property migration. Of CSS
-    // layout's, 70 animate: LayoutCssStyle's 56 (its numbers), BoxGradient's
-    // 9, BoxPaint's 4 and BoxShadow's spread.
+    // layout's, 71 animate: LayoutCssStyle's 57 (its numbers and its
+    // visibility, which holds), BoxGradient's 9, BoxPaint's 4 and BoxShadow's
+    // spread.
     // LiveFlight's progress, pathX, pathY, fade, four corners and seven shadow
     // controls add 15; text limits do not animate.
-    assert_eq!(animatable_property_count, 327);
+    assert_eq!(animatable_property_count, 328);
 
     let grouped_property_count = DEFINITIONS
         .iter()
@@ -101,14 +102,14 @@ fn generated_schema_exposes_current_runtime_definition_set() {
         .count();
     // Video's paused, position, duration, ended, state and drawnByScript and
     // TextStyleDecoration's line are described, and so is each of CSS
-    // layout's 107 and CSS text's 2.
+    // layout's 108 and CSS text's 2.
     // StateTransition's isHold (60023) and ArtboardComponentList's
     // rowArtboardId (60024), Nuxie augmentations, are described, and so are LiveStep's flightAnimationId (62030) and LiveStepUnit's
     // transfers (62029), LiveFlight's key and sizeMode (62031, 62032), and
     // upstream 515eb61d's aspectRatioAxisValue (546), KeyedRowArtboard's
     // artboardId (60025) and ArtboardComponentList's isPageRows (60026), and
     // SpringInterpolator's bounce, stiffness, damping and mass (60029 to 60032).
-    assert_eq!(described_property_count, 597);
+    assert_eq!(described_property_count, 598);
 }
 
 #[test]

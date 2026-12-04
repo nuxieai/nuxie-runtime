@@ -373,6 +373,21 @@ impl Drawable {
         self.runtime_flags.get() & HIDDEN_IN_PLACE != 0
     }
 
+    /// Our layer: upstream's isHidden, the hidden flag or the collapsed
+    /// dirt, without `visibility: hidden`. Only the reading order asks it,
+    /// to tell a node it leaves out with what it holds from one whose
+    /// content may still be read (`SemanticData::is_hidden_in_place_only`).
+    pub(crate) fn is_hidden_except_in_place(&self) -> bool {
+        self.base.drawable_flags() as u16 & DrawableFlag::HIDDEN.0 == DrawableFlag::HIDDEN.0
+            || self
+                .base
+                .base
+                .base
+                .base
+                .base
+                .has_dirt(ComponentDirt::COLLAPSED)
+    }
+
     /// Our layer: sets the `visibility: hidden` bit. Answers whether it
     /// changed.
     pub(crate) fn set_hidden_in_place(&mut self, hidden: bool) -> bool {

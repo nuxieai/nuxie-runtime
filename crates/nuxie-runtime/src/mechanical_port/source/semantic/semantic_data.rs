@@ -439,6 +439,39 @@ impl SemanticData {
         })
     }
 
+    /// Our layer: this node is left out of the reading order only because
+    /// its owner is at `visibility: hidden`. The node is not read, but a
+    /// node under it whose owner sets itself visible still is, as CSS reads
+    /// a visible child of a hidden element (css_layout/visibility.rs).
+    pub(crate) fn is_hidden_in_place_only(&self) -> bool {
+        if !self.owner_hidden
+            || self.is_collapsed()
+            || self.base.state_flags() & SemanticState::HIDDEN.0 != 0
+        {
+            return false;
+        }
+        let Some(parent) = self.component().parent_handle() else {
+            return false;
+        };
+        parent
+            .with(|parent| {
+                if parent.component_is_collapsed() {
+                    return false;
+                }
+                match parent.as_drawable() {
+                    Some(drawable) => {
+                        drawable.is_hidden_in_place()
+                            && !drawable.is_hidden_except_in_place()
+                            && !parent
+                                .as_layout_component()
+                                .is_some_and(|layout| layout.is_collapsed())
+                    }
+                    None => self.owner_hidden_in_place,
+                }
+            })
+            .unwrap_or(false)
+    }
+
     /// Our layer: the owner's `visibility` was resolved
     /// (css_layout/visibility.rs). `owner_in_place` is a group owner's
     /// value; a drawable owner's is its own bit. The reading order hears of

@@ -6909,6 +6909,14 @@ impl LayoutComponent {
     pub fn style_display_hidden(&self) -> bool {
         self.has_layout_flag(LayoutComponentFlags::StyleDisplayHidden)
     }
+    /// Our layer: a CSS artboard's own paints are hidden, by `display: none`
+    /// or by `visibility: hidden` (docs/CSS_LAYOUT.md, 4 and 4.6). An
+    /// artboard is drawn by its host or the page, not by its own draw list
+    /// entry, so its paints ask this, the parts of `is_hidden` its own
+    /// record decides, while its host's draw asks the rest.
+    pub(crate) fn css_own_paints_hidden(&self) -> bool {
+        self.style_display_hidden() || self.base.base.is_hidden_in_place()
+    }
     /// Nuxie: when this box was last shown after being hidden (`shown_at`).
     pub(crate) fn shown_at(&self) -> u64 {
         self.shown_at

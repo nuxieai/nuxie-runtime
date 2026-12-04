@@ -77,6 +77,7 @@ Doubles are bindable and animate. Enums are bindable and do not animate.
 | `overflow-x` | 61003 `overflowX` | uint8 | 0 visible, 1 clip, 2 hidden, 3 scroll, 4 auto | visible |
 | `overflow-y` | 61004 `overflowY` | uint8 | as overflow-x | visible |
 | `direction` | 61005 `direction` | uint8 | 0 inherit, 1 ltr, 2 rtl | inherited (ltr at the root) |
+| `visibility` | 61109 `visibility` | uint8 | 0 visible, 1 hidden; it animates, every key holding its value (4.6) | inherited (visible at the root) |
 | `flex-direction` | 61006 `flexDirection` | uint8 | 0 row, 1 row-reverse, 2 column, 3 column-reverse | row |
 | `flex-wrap` | 61007 `flexWrap` | uint8 | 0 nowrap, 1 wrap, 2 wrap-reverse | nowrap |
 | `flex-grow` | 61008 `flexGrow` | double | number | 0 |
@@ -446,6 +447,18 @@ A box dropped with an exit (docs/PORTING.md, "Exits") leaves before it goes. Fro
 - paint: it stays in the tree, where it was. It keeps the place in paint order (4.4) a box that stays would have, and draws at its kept frames under its parent's transform, so it moves when its parent moves. What the exit keys (opacity, transform) draws as it plays, and an opacity below 1 makes it a stacking context as for any box;
 - input: it is not hit (4.5), takes no focus, and is not in the semantic tree, as a box that is not there;
 - the end: when the exit ends, the box is dropped.
+
+### 4.7 `visibility: hidden`
+
+`visibility` (61109) is CSS's: an element at `visibility: hidden` keeps its place in layout, since layout never reads the key, but it is not drawn, not hit and not read. A box draws none of its own paints, a shape or a text draws nothing, interaction hit testing and the host's visible geometry pass it, and its semantics leave the reading order, with focus. Retained geometry still counts it, as it counts a box under `display: none`. Unlike `display: none`, the element keeps updating, laying out and advancing while hidden, so it shows again where it would be.
+
+It inherits, as CSS's does. An element's value is its own record's, and an element with no record (a shape, a plain group, a text without a participant record) takes its parent's; the root is visible. So a child whose record says visible shows under a hidden parent. The compiler writes every element's computed value on its record, as CSS computes it.
+
+`Drawable::is_hidden` is the one answer to whether a drawable is shown now: the draw list, hit testing, the host's geometry, the island's draw check and the reading order all ask it. The record resolves its value and its parent's into a propagated bit on each drawable under its element when it loads, when it is written (a setter, a binding, or a key), and when a batch of commands rebuilds the tree; the draw reads that bit without borrowing anything. A nested artboard or a list under a hidden element is hidden as a drawable, so its content is not drawn, hit or read.
+
+A key on `visibility` always holds: `KeyFrameUint` interpolates only the keys upstream lists, so an animation keying 0, 1, 0 shows, hides and shows the element at those frames, never in between.
+
+A box at `visibility: hidden` does not save its clip, as a hidden box's clip proxy is hidden with it, so a visible descendant under a hidden clipping box is not cut by that box (Left for later, see the runtime PR). Translated (Rive-made) layout boxes have no such field; hiding in place there is parked separately.
 
 ## 5. Leaf measurement
 

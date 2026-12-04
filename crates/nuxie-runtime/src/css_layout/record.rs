@@ -89,8 +89,12 @@ impl<const TYPE: u16> CssRecord<TYPE> {
     fn slot(&self, key: u16) -> Option<usize> {
         let (first, count) = keys::range(TYPE)?;
         let index = usize::from(key.checked_sub(first)?);
-        // A slot inside the span that another type owns is not this one's.
-        (index < count && keys::owner(key).is_some_and(|(owner, _)| owner == TYPE)).then_some(index)
+        // A slot inside the span that another type owns is not this one's,
+        // and the flight key, kept apart, has none (`keys::field`).
+        (index < count
+            && keys::owner(key).is_some_and(|(owner, _)| owner == TYPE)
+            && keys::field(key).is_some())
+        .then_some(index)
     }
     pub fn number(&self, key: u16) -> Option<f32> {
         self.slot(key).map(|slot| self.values[slot])
@@ -147,6 +151,11 @@ impl<const TYPE: u16> CssRecord<TYPE> {
             // with them.
             keys::LAYOUT_CSS_STYLE if key == keys::FADE_OUTSIDE || key == keys::ABOVE_RANK => {
                 mark_drawn_changed(&parent)
+            }
+            // `visibility: hidden` is drawn, hit and read, never laid out: the
+            // element and what inherits it resolve again (visibility.rs).
+            keys::LAYOUT_CSS_STYLE if key == keys::VISIBILITY => {
+                super::visibility::resolve(&parent, self.values().visibility_hidden());
             }
             keys::LAYOUT_CSS_STYLE => {
                 if parent.is_type_of(LayoutComponentBase::TYPE_KEY) {
@@ -291,6 +300,12 @@ impl<const TYPE: u16> CssRecord<TYPE> {
                 provider.add_layout_style_applier(this.clone())
             });
         }
+        // Everything starts visible, so only a hidden record has anything
+        // to resolve (visibility.rs). A record inside it that says visible
+        // is read by this walk, whichever loads first.
+        if self.values().visibility_hidden() {
+            super::visibility::resolve(&parent, true);
+        }
         mark_owner_dirty(&parent);
         StatusCode::Ok
     }
@@ -349,7 +364,7 @@ pub(crate) fn mark_draw_order_dirty(owner: &CoreHandle) {
 /// What `owner`'s artboard draws changed, with nothing to lay out, sort or
 /// update: a raster kept of it, a bitmap cache's, draws again, and its host
 /// hears of the change, as a bitmap cache's own invalidation tells it.
-fn mark_drawn_changed(owner: &CoreHandle) {
+pub(crate) fn mark_drawn_changed(owner: &CoreHandle) {
     let Some(artboard) = owner_artboard(owner) else {
         return;
     };

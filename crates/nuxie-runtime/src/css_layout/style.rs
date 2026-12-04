@@ -239,6 +239,10 @@ impl CssValues<'_> {
     pub fn display_none(&self) -> bool {
         self.choice(keys::DISPLAY) == 3
     }
+    /// `visibility: hidden` (css_layout/visibility.rs).
+    pub fn visibility_hidden(&self) -> bool {
+        self.choice(keys::VISIBILITY) == 1
+    }
     /// Computed overflow: when one axis is a scroll container (hidden,
     /// scroll or auto), `visible` on the other computes to `auto` and
     /// `clip` to `hidden`, as CSS Overflow 3 says. `auto` is a scroll

@@ -884,6 +884,16 @@
       },
       "initialValue": "0",
       "description": "The element's flight key: 0 for none, otherwise the number a step unit names to fly this element in place (docs/live-moves.md, Flying in place). Nonzero keys are unique on one Screen. Not keyable or bindable; layout doesn't read it."
+    },
+    "visibility": {
+      "type": "uint8",
+      "key": {
+        "int": 61109
+      },
+      "initialValue": "0",
+      "description": "CSS visibility: 0 visible, 1 hidden. A hidden element keeps its place in layout but is not drawn, hit or read. It inherits: an element with no record takes its parent's, and an element's own record may set it visible under a hidden parent. Keys hold their value; layout doesn't read it.",
+      "bindable": true,
+      "animates": true
     }
   }
 }

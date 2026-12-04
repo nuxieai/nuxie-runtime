@@ -12,6 +12,9 @@ pub(crate) mod pointer;
 pub mod record;
 pub(crate) mod replaced;
 pub mod style;
+pub(crate) mod visibility;
+#[cfg(test)]
+mod visibility_tests;
 
 pub use record::{BoxBorder, BoxGradient, BoxPaint, BoxShadow, CssRecord, LayoutCssStyle};
 pub use style::{CssRole, CssValues};

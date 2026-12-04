@@ -2114,6 +2114,9 @@ impl Artboard {
             .with_downcast::<Artboard, _>(Artboard::ordered_objects)
             .unwrap_or_default();
         Self::collapse_from_tree(root);
+        // Our layer: `visibility: hidden` inherits through the tree as the
+        // batch left it (css_layout/visibility.rs).
+        crate::css_layout::visibility::resolve_tree(root);
         Self::wire_dependencies_again(&ordered);
         Self::derive_draw_and_dependency_lists(root, &component_draw_rules, DependencySort::InFull);
         // A path, a path composer or a paint's effects may have put off
@@ -5579,10 +5582,11 @@ impl Artboard {
                 break;
             }
             let paint = Self::with_root(root, receiver, |artboard| {
-                // Our layer: `display: none` hides a CSS artboard's own
-                // paints, as it hides a box's (docs/CSS_LAYOUT.md, 4).
+                // Our layer: `display: none` and `visibility: hidden` hide a
+                // CSS artboard's own paints, as they hide a box's
+                // (docs/CSS_LAYOUT.md, 4 and 4.6).
                 let layout = &artboard.base.base;
-                if layout.is_css_mode() && layout.style_display_hidden() {
+                if layout.is_css_mode() && layout.css_own_paints_hidden() {
                     return None;
                 }
                 layout
@@ -6093,9 +6097,7 @@ impl Artboard {
         // A generated Drawable's prelude: Shape is neither a clip start nor a
         // clip end, and no clip operation is pending. Shape::willDraw is
         // !isHidden() && renderOpacity() != 0.
-        let hidden = shape.drawable.is_flagged_hidden()
-            || dirt
-                .contains(crate::mechanical_port::source::component_dirt::ComponentDirt::COLLAPSED);
+        let hidden = shape.drawable.is_hidden(dirt);
         if hidden || shape.cells.render_opacity() == 0.0 || state.empty_clips > 0 {
             return true;
         }
@@ -6143,9 +6145,7 @@ impl Artboard {
             return false;
         };
         let dirt = dirt.get();
-        let hidden = text.drawable.is_flagged_hidden()
-            || dirt
-                .contains(crate::mechanical_port::source::component_dirt::ComponentDirt::COLLAPSED);
+        let hidden = text.drawable.is_hidden(dirt);
         if hidden || state.empty_clips > 0 {
             return true;
         }
@@ -6182,10 +6182,7 @@ impl Artboard {
             return false;
         };
         let dirt = dirt.get();
-        let hidden = layout.drawable.is_flagged_hidden()
-            || dirt
-                .contains(crate::mechanical_port::source::component_dirt::ComponentDirt::COLLAPSED)
-            || layout.flags.style_display_hidden();
+        let hidden = layout.drawable.is_hidden(dirt) || layout.flags.style_display_hidden();
         if hidden || state.empty_clips > 0 {
             return true;
         }
@@ -7840,6 +7837,20 @@ impl Artboard {
         self.host().is_some_and(|host| {
             host.with(|host| host.component_is_collapsed())
                 .unwrap_or(false)
+        })
+    }
+
+    /// Our layer: this artboard's host is at `visibility: hidden`
+    /// (css_layout/visibility.rs), so what it holds is not read. Upstream's
+    /// hidden flag on a host leaves its content read, so only this half of
+    /// the host's `is_hidden` counts here.
+    pub(crate) fn is_host_hidden_in_place(&self) -> bool {
+        self.host().is_some_and(|host| {
+            host.with(|host| {
+                host.as_drawable()
+                    .is_some_and(|drawable| drawable.is_hidden_in_place())
+            })
+            .unwrap_or(false)
         })
     }
 

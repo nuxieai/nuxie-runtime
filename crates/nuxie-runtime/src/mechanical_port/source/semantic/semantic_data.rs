@@ -88,6 +88,9 @@ pub struct SemanticData {
     // empty bounds are retried; `None` when no retry is pending.
     bounds_retry_until: Option<u64>,
     owner_hidden: bool,
+    // Our layer: the owner is not a drawable and is at `visibility: hidden`
+    // (css_layout/visibility.rs), which a drawable owner answers for itself.
+    owner_hidden_in_place: bool,
 }
 
 impl Default for SemanticData {
@@ -98,6 +101,7 @@ impl Default for SemanticData {
             semantic_listeners: Vec::new(),
             bounds_retry_until: None,
             owner_hidden: false,
+            owner_hidden_in_place: false,
         }
     }
 }
@@ -418,12 +422,32 @@ impl SemanticData {
         });
     }
 
+    /// Whether the owner is hidden: a drawable's own answer
+    /// (`Drawable::is_hidden`, through `drawable_is_hidden`), or, our layer,
+    /// a group owner at `visibility: hidden`.
     fn is_drawable_hidden(&self) -> bool {
         self.component().parent_handle().is_some_and(|parent| {
             parent
-                .with(|parent| parent.as_drawable().is_some() && parent.drawable_is_hidden())
+                .with(|parent| {
+                    if parent.as_drawable().is_some() {
+                        parent.drawable_is_hidden()
+                    } else {
+                        self.owner_hidden_in_place
+                    }
+                })
                 .unwrap_or(false)
         })
+    }
+
+    /// Our layer: the owner's `visibility` was resolved
+    /// (css_layout/visibility.rs). `owner_in_place` is a group owner's
+    /// value; a drawable owner's is its own bit. The reading order hears of
+    /// the node when that shows or hides its owner.
+    pub(crate) fn owner_visibility_resolved(&mut self, owner_in_place: bool) {
+        self.owner_hidden_in_place = owner_in_place;
+        if self.is_drawable_hidden() != self.owner_hidden {
+            self.sync_semantic_tree_visibility();
+        }
     }
 
     pub fn is_excluded_from_semantic_tree(&self) -> bool {

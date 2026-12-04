@@ -988,6 +988,13 @@ enum Definition {
     Existing(CoreHandle),
 }
 
+impl Definition {
+    /// Made by this batch, so read after the batch's sets.
+    fn is_new(&self) -> bool {
+        matches!(self, Definition::New(_))
+    }
+}
+
 /// A value an `Input` gives.
 enum InputValue {
     Bool(bool),
@@ -1217,22 +1224,19 @@ impl MotionPlan {
     /// Every keyed property the batch makes has a key frame: applying one
     /// with none would read a frame it does not have.
     pub(in super::super) fn check_frames(&self) -> Option<BatchError> {
-        // A keyed property's frames follow it, before the next part of its
-        // level or above (`level`), so one pass in batch order answers it.
-        let mut open: Option<&NewPart> = None;
-        for part in &self.parts {
-            match part.part {
-                Part::KeyFrame => open = None,
-                Part::Interpolator => {}
-                _ if open.is_some() => break,
-                Part::KeyedProperty => open = Some(part),
-                _ => {}
-            }
-        }
-        open.map(|part| BatchError {
-            command: part.command,
-            problem: BatchProblem::NoKeyFrames,
-        })
+        // A key frame's keyed property is the owner `create` gave it, asked
+        // through `owned_by` as every other check asks: a part of the
+        // machine stack made between the two ends nothing in the
+        // animation's. The first such keyed property in batch order.
+        self.parts
+            .iter()
+            .enumerate()
+            .filter(|(_, part)| part.part == Part::KeyedProperty)
+            .find(|(index, _)| self.owned_by(*index, Part::KeyFrame).next().is_none())
+            .map(|(_, part)| BatchError {
+                command: part.command,
+                problem: BatchProblem::NoKeyFrames,
+            })
     }
 
     /// Every animation the batch makes has time: none that the reader would
@@ -1627,7 +1631,11 @@ impl MotionPlan {
     /// tree's ids, if it cannot; `target` resolves a tree object a command at
     /// a position names. `exits` holds the boxes the batch's drops start
     /// leaving, by command, with their targets, checked with the drops; a
-    /// drop refused there is not here.
+    /// drop refused there is not here. What a step reads of a definition
+    /// the batch makes (its keys, whether it loops, its inputs) is read
+    /// after the batch's sets, so it is checked only when every command was
+    /// read (`whole`): a set after a refused command could change it.
+    #[allow(clippy::too_many_arguments)]
     pub(in super::super) fn check_steps(
         &mut self,
         root: &CoreHandle,
@@ -1636,6 +1644,7 @@ impl MotionPlan {
         target: &dyn Fn(ObjectRef, usize) -> Result<Target, BatchProblem>,
         creates: &[NewObject],
         exits: &HashMap<usize, Leaves>,
+        whole: bool,
     ) -> Result<(), BatchError> {
         let mut forecast = self.before.roster.forecast();
         // What a `Bind`, `Input` or `Fire` checks a playing motion against,
@@ -1647,6 +1656,10 @@ impl MotionPlan {
             .iter()
             .map(|motion| (motion.id, motion.facts()))
             .collect();
+        // The motions a `Play` of this batch plays from a definition this
+        // batch makes: what a later step reads of one is not judged unless
+        // `whole`.
+        let mut played_new = std::collections::HashSet::new();
         // The motion a `Bind`, `Input` or `Fire` names, playing.
         let live = |motion: CommandId,
                     forecast: &roster::Forecast<'_>,
@@ -1719,7 +1732,12 @@ impl MotionPlan {
                         .map_err(refuse)?;
                     // An empty slot is filled by a later `Bind`.
                     let shape = self.shape(&found);
-                    Self::check_targets(&shape, &resolved, creates, true).map_err(refuse)?;
+                    if whole || !found.is_new() {
+                        Self::check_targets(&shape, &resolved, creates, true).map_err(refuse)?;
+                    }
+                    if found.is_new() {
+                        played_new.insert(*motion);
+                    }
                     let animator = self.is_machine(&found);
                     forecast.play(*motion);
                     facts.insert(
@@ -1780,11 +1798,13 @@ impl MotionPlan {
                     // A looping exit is refused rather than held at an end:
                     // it has none, and the same definition would mean one
                     // thing played and another as an exit.
-                    if !self.is_one_shot(&found) {
-                        return Err(refuse(BatchProblem::ExitLoops));
+                    if whole || !found.is_new() {
+                        if !self.is_one_shot(&found) {
+                            return Err(refuse(BatchProblem::ExitLoops));
+                        }
+                        Self::check_targets(&self.shape(&found), &targets, creates, false)
+                            .map_err(refuse)?;
                     }
-                    Self::check_targets(&self.shape(&found), &targets, creates, false)
-                        .map_err(refuse)?;
                     self.steps.push(Step::Exit {
                         element: leaves.element.clone(),
                         name: leaves.name,
@@ -1809,7 +1829,12 @@ impl MotionPlan {
                         return Err(refuse(BatchProblem::DefinitionIsFixed(*object)));
                     }
                     let bound = found.map_err(refuse)?;
-                    for (_, keys) in playable.shape.iter().filter(|(each, _)| each == slot) {
+                    let judged = whole || !played_new.contains(motion);
+                    let keyed = playable
+                        .shape
+                        .iter()
+                        .filter(|(each, _)| judged && each == slot);
+                    for (_, keys) in keyed {
                         if let Some(property) = lacked_key(&bound, keys, creates) {
                             return Err(refuse(BatchProblem::TargetLacksProperty {
                                 slot: *slot,
@@ -1829,6 +1854,9 @@ impl MotionPlan {
                     value,
                 } => {
                     let playable = live(*motion, &forecast, &facts).map_err(refuse)?;
+                    if !whole && played_new.contains(motion) {
+                        continue;
+                    }
                     let (index, kind) =
                         input_at(self, *motion, &playable, *input).map_err(refuse)?;
                     let value = match (kind, value) {
@@ -1851,6 +1879,9 @@ impl MotionPlan {
                 }
                 Command::Fire { motion, input } => {
                     let playable = live(*motion, &forecast, &facts).map_err(refuse)?;
+                    if !whole && played_new.contains(motion) {
+                        continue;
+                    }
                     let (index, kind) =
                         input_at(self, *motion, &playable, *input).map_err(refuse)?;
                     if kind != StateMachineTriggerBase::TYPE_KEY {
@@ -2259,7 +2290,7 @@ impl Artboard {
                     }
                     motion.targets.bind(*slot, object);
                     if let Playing::Animator(machine) = &motion.playing {
-                        machine.targets_changed();
+                        machine.targets_changed(*slot);
                     }
                     bound = true;
                 }

@@ -7186,6 +7186,35 @@ fn a_move_reads_the_solo_child_the_batch_shows() {
     }
 }
 
+/// Where a layout reaches is read from the tree the whole batch leaves, so
+/// it is not read from a batch the reader stopped at a refused command: a
+/// set after that command could show the child a move before it goes into.
+/// The batch is refused at the command the reader stopped at.
+#[test]
+fn a_move_is_not_judged_on_a_batch_cut_short() {
+    let active = key("Solo", "activeComponentId");
+    let show = Command::Set {
+        object: ObjectRef::Loaded(6),
+        property: active,
+        value: CommandValue::Id(ObjectRef::Loaded(10)),
+    };
+    let into = Command::Move {
+        id: ObjectRef::Loaded(13),
+        parent: ObjectRef::Loaded(10),
+        after: Some(ObjectRef::Loaded(12)),
+    };
+    let refused = Command::Set {
+        object: ObjectRef::Loaded(9_999),
+        property: active,
+        value: CommandValue::Id(ObjectRef::Loaded(10)),
+    };
+    let live = Live::load(&fixtures::solo_row(false, false)).expect("solo row");
+    live.frame(0.0);
+    let alone = live.apply(&[refused.clone()]).expect_err("refused alone");
+    let error = live.apply(&[into, refused, show]).expect_err("refused");
+    assert_eq!((error.command, error.problem), (1, alone.problem));
+}
+
 /// A box whose nested artboard the same batch drops is moved: the check
 /// reads what the box holds in the tree the batch leaves.
 #[test]

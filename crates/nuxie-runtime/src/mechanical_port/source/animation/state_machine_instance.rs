@@ -478,13 +478,14 @@ impl StateMachineLayerInstance {
         state: CoreHandle,
         machine: &StateMachineInstance,
     ) -> RuntimeStateInstanceHandle {
-        let mut behavior = state
-            .with(|state| state.layer_state_make_instance(machine.artboard_instance.clone()))
+        let artboard = machine.artboard_instance.clone();
+        let behavior = state
+            .with(|state| match &machine.targets {
+                Some(targets) => state.layer_state_make_animator_instance(artboard, targets),
+                None => state.layer_state_make_instance(artboard),
+            })
             .flatten()
             .expect("an imported LayerState must provide makeInstance");
-        if let Some(targets) = &machine.targets {
-            behavior.play_on(targets);
-        }
         RuntimeStateInstanceHandle::new(state, behavior)
     }
 
@@ -1305,8 +1306,10 @@ impl StateMachineLayerInstance {
         }
     }
 
-    fn build_animation_reset_for_transition(&mut self, machine: &StateMachineInstance) {
-        let animations = [self.state_from.as_ref(), self.current_state.as_ref()]
+    /// The animations a transition's reset covers: the state it leaves's,
+    /// then the state it enters's.
+    fn transition_animations(&self) -> Vec<CoreHandle> {
+        [self.state_from.as_ref(), self.current_state.as_ref()]
             .into_iter()
             .flatten()
             .filter_map(|state| {
@@ -1315,7 +1318,38 @@ impl StateMachineLayerInstance {
                     .with_downcast::<AnimationState, _>(AnimationState::animation)
                     .flatten()
             })
-            .collect::<Vec<_>>();
+            .collect()
+    }
+
+    /// Nuxie (`RuntimeStateMachineInstanceHandle::targets_changed`): slot
+    /// `slot` of `targets` was bound. The transition's reset, written at
+    /// its start from what each slot held, is written again with `slot`
+    /// read now (`AnimationResetFactory::rebound`), and each state this
+    /// layer holds is told.
+    fn targets_changed(&mut self, targets: &MotionTargets, slot: u32) {
+        if let Some(old) = self.animation_reset.take() {
+            self.animation_reset = Some(AnimationResetFactory::rebound(
+                old,
+                &self.transition_animations(),
+                targets,
+                false,
+                slot,
+            ));
+        }
+        for state in [
+            &self.any_state_instance,
+            &self.state_from,
+            &self.current_state,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            state.with_state_mut(|state| state.targets_changed(slot));
+        }
+    }
+
+    fn build_animation_reset_for_transition(&mut self, machine: &StateMachineInstance) {
+        let animations = self.transition_animations();
         self.animation_reset = Some(match &machine.targets {
             Some(targets) => {
                 AnimationResetFactory::from_animation_handles(&animations, &**targets, false)
@@ -4151,10 +4185,23 @@ impl RuntimeStateMachineInstanceHandle {
     /// many as `advance_and_apply_view_models` takes.
     const ANIMATOR_STATE_CHANGES: usize = 5;
 
-    /// Nuxie: an animator's targets changed (a `Bind`): a settled layer
-    /// applies again.
-    pub(crate) fn targets_changed(&self) {
-        self.with_instance(|machine| machine.settling.unsettle());
+    /// Nuxie: slot `slot` of an animator's targets was bound (a `Bind`).
+    /// Upstream has no bind, so there is no hook of its to match. The one
+    /// place that rebuilds what an animator built from its targets: a reset
+    /// reads each slot's value when written and skips a slot with no
+    /// object, so each layer's transition reset and each state's own (a
+    /// one-dimensional blend's) is written again with `slot` read now; its
+    /// animations resolve their targets at each apply and keep nothing.
+    /// Then a settled layer applies again.
+    pub(crate) fn targets_changed(&self, slot: u32) {
+        self.with_instance(|machine| {
+            if let Some(targets) = &machine.targets {
+                for layer in &machine.layers {
+                    layer.with_layer_mut(|layer| layer.targets_changed(targets, slot));
+                }
+            }
+            machine.settling.unsettle();
+        });
     }
 
     /// Each layer's current state and the state it transitions from, by

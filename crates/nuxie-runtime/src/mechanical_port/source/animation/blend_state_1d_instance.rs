@@ -37,20 +37,23 @@ where
         }
     }
 
-    /// Its animations play on `targets`, and its reset, made again, reads
-    /// and seeds through them.
-    fn play_on(&mut self, targets: &Rc<MotionTargets>) {
-        self.base.play_on(targets);
-        if let Some(reset) = self.animation_reset.take() {
-            AnimationResetFactory::release(reset);
-            let blend_animations = self.base.with_blend_state(|state| state.animations());
-            self.animation_reset = Some(AnimationResetFactory::from_animation_handles(
-                &Self::reset_animations(&blend_animations),
-                &**targets,
-                true,
-            ));
-        }
-        self.targets = Some(Rc::clone(targets));
+    /// Its reset, written from its targets when made (`new_on`), is
+    /// written again with `slot` read now (`AnimationResetFactory::rebound`).
+    fn targets_changed(&mut self, slot: u32) {
+        let Some(targets) = self.targets.clone() else {
+            return;
+        };
+        let Some(old) = self.animation_reset.take() else {
+            return;
+        };
+        let blend_animations = self.base.with_blend_state(|state| state.animations());
+        self.animation_reset = Some(AnimationResetFactory::rebound(
+            old,
+            &Self::reset_animations(&blend_animations),
+            &*targets,
+            true,
+            slot,
+        ));
     }
 
     fn keep_going(&self) -> bool {
@@ -102,7 +105,7 @@ where
 {
     pub fn new<R>(
         state: CoreHandle,
-        instance: &mut R,
+        instance: &R,
         artboard: RuntimeArtboardInstanceWeakHandle,
     ) -> Self
     where
@@ -114,7 +117,7 @@ where
         let animation_reset = (flags & LayerStateFlags::RESET.0 != 0).then(|| {
             AnimationResetFactory::from_animation_handles(
                 &Self::reset_animations(&blend_animations),
-                &*instance,
+                instance,
                 true,
             )
         });
@@ -126,6 +129,21 @@ where
             animation_reset,
             targets: None,
         }
+    }
+
+    /// Nuxie: the state made for an animator, on its `targets` by slot
+    /// (`artboard_motions`): its reset reads them, never the artboard's
+    /// table, where a slot names some other object; its animations play on
+    /// them; and its reset seeds through them.
+    pub(crate) fn new_on(
+        state: CoreHandle,
+        targets: &Rc<MotionTargets>,
+        artboard: RuntimeArtboardInstanceWeakHandle,
+    ) -> Self {
+        let mut instance = Self::new(state, &**targets, artboard);
+        instance.base.play_on(targets);
+        instance.targets = Some(Rc::clone(targets));
+        instance
     }
 
     /// The animations a reset of this state covers: each blended one's.

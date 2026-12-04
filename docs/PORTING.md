@@ -2108,8 +2108,13 @@ Our layer (UNIV-7604, `artboard_commands.rs`). `Artboard::apply_commands` (and
 `RuntimeArtboardInstanceHandle::apply_commands`) takes a batch of `Create`,
 `Set`, `Drop` and `Move` commands for one live, set-up instance. The batch is
 checked whole; a refused batch changes nothing and names the first refused
-command by its position. A checked batch applies creates, then drops, then
-moves, then the `Set`s on objects that existed before the batch, then one
+command by its position. The reader stops at the first command it refuses. A
+check that reads what the whole batch leaves (a definition's parts and sets,
+or where a layout reaches) runs only when every command was read: over a
+batch cut short it would judge by what the refused command kept the reader
+from reading, and could name an earlier command. A command's checks against
+the commands before it run either way. A checked batch applies creates, then
+drops, then moves, then the `Set`s on objects that existed before the batch, then one
 `rebuild_derived_lists` if it created, dropped, moved or set anything, then
 marks what the moves need marked through the rebuilt graph, then, if it
 created or moved anything, fits the focus and semantic trees to its final
@@ -2618,8 +2623,9 @@ live tree's accessors. `layout_reaches` is one walk, generic over where a
 parent comes from (`LayoutAncestry`): the planned tree for the check, and
 the live tree in a test that ties the walk to the pass's downward
 collection (`layout_providers_occurrence`). When a batch is refused, the
-earliest refused command is reported; a new parent no layout reaches is
-read from the moves checked up to that command.
+earliest refused command is reported. A new parent no layout reaches is read
+only when every command was read and no move was refused, as a later set or
+move could change what a layout reaches.
 
 A move applies while a state machine instance is bound to the instance: the
 instance derives its tree part again (above), and each hit it makes reads
@@ -3193,7 +3199,10 @@ host's machine bound to the instance follows a batch's animator parts, `Play`,
 bound after the batch. Its states apply
 through the motion's targets (`StateInstanceBehavior::play_on`): their
 animation instances, a transition's reset, a blend's reset and a hold resolve
-slots, not the table. In the one advance an animator advances as a host's
+slots, not the table. A state that writes a reset when made, a
+one-dimensional blend's, is made on the targets
+(`CoreCapabilities::layer_state_make_animator_instance`), so it never reads
+the table, where a slot names some other object. In the one advance an animator advances as a host's
 machine does each frame: by the elapsed time on a new frame, or on any advance
 that carries time, then up to five state changes the advance settles into
 (`try_change_state`, then an advance of 0, as
@@ -3205,7 +3214,14 @@ quiet animator settles, and an input or a bind wakes it.
 or animator, with `object`, in place of what it held. It writes the marks of
 what the definition keys on that slot, as `Play` does, and so asks for the
 rebuild; the motion does not restart, and its next advance applies to the
-object the sample at the motion's own time. Refused: a slot out of the list
+object the sample at the motion's own time. A reset reads each slot's value
+when written and skips a slot with no object, so an animator's transition
+reset and blend reset are written again on a bind, keeping what they read of
+the other slots and reading the bound one then
+(`RuntimeStateMachineInstanceHandle::targets_changed`, the one place that
+rebuilds what an animator built from its targets): from the bind on, the
+animator equals one played with the slot filled. Upstream has no bind, so
+there is no hook of its to match. Refused: a slot out of the list
 (`SlotOutOfRange`), an object lacking a property keyed on the slot
 (`TargetLacksProperty`), a motion never played (`NoSuchMotion`) or not playing
 (`NotPlaying`).

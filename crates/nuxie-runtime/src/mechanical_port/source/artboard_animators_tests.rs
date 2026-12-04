@@ -1413,3 +1413,307 @@ fn a_files_key_on_is_hold_is_dropped_at_import() {
         .expect("a linear animation");
     assert_eq!(kept, vec![0], "the isHold key is dropped at import");
 }
+
+// ---- A batch cut short, a part's owner, a bind mid-play ----
+
+/// A batch the reader stopped at a refused command is refused at that
+/// command. No check that reads the whole batch judges it by what the
+/// refused command kept the reader from reading, which could name an
+/// earlier command: that each layer has an entry state, each transition a
+/// state to go to, each condition an input, each keyed property its
+/// frames, each animation its time, and each target of a `Play` the keys
+/// of what it plays. Each batch without its refused command is accepted.
+#[test]
+fn a_batch_cut_short_is_refused_where_it_was_cut() {
+    let bytes = Animator {
+        records: Vec::new(),
+    }
+    .bytes();
+    const D: CommandId = 9000;
+    let refused = || Command::Set {
+        object: ObjectRef::Loaded(9_999),
+        property: OPACITY,
+        value: CommandValue::Number(1.0),
+    };
+    let no_such = Live::load(&bytes)
+        .expect("the fixture loads")
+        .apply(&[refused()])
+        .expect_err("refused alone")
+        .problem;
+    let to = |id: CommandId, state: u32| {
+        set(
+            id,
+            "StateTransition",
+            "stateToId",
+            CommandValue::Unsigned(state),
+        )
+    };
+    let mut played = keying(D, 0, &[0], key("LayoutCssStyle", "width"));
+    played.push(play(7, D, &[Some(ObjectRef::Loaded(BOX_A as u32))]));
+    let cut_at = played.len();
+    played.push(refused());
+    played.push(set(
+        D + 2,
+        "KeyedProperty",
+        "propertyKey",
+        CommandValue::Unsigned(OPACITY.into()),
+    ));
+    let cases: Vec<(&str, Vec<Command>, usize, BatchProblem)> = vec![
+        (
+            "a transition's state set after a refused set",
+            vec![
+                part(D, "StateMachine"),
+                part(D + 1, "StateMachineLayer"),
+                part(D + 2, "EntryState"),
+                part(D + 3, "StateTransition"),
+                Command::Set {
+                    object: ObjectRef::Id(D + 3),
+                    property: key("StateTransition", "interpolatorId"),
+                    value: CommandValue::Id(ObjectRef::Loaded(BOX_A as u32)),
+                },
+                to(D + 3, 0),
+            ],
+            4,
+            BatchProblem::WrongKind {
+                property: key("StateTransition", "interpolatorId"),
+                kind: kind("LayoutComponent"),
+            },
+        ),
+        (
+            "a layer's entry made after a refused command",
+            vec![
+                part(D, "StateMachine"),
+                part(D + 1, "StateMachineLayer"),
+                refused(),
+                part(D + 2, "EntryState"),
+            ],
+            2,
+            no_such.clone(),
+        ),
+        (
+            "a condition's input set after a refused command",
+            vec![
+                part(D, "StateMachine"),
+                part(D + 1, "StateMachineBool"),
+                part(D + 2, "StateMachineLayer"),
+                part(D + 3, "EntryState"),
+                part(D + 4, "StateTransition"),
+                to(D + 4, 0),
+                part(D + 5, "TransitionBoolCondition"),
+                refused(),
+                set(
+                    D + 5,
+                    "TransitionInputCondition",
+                    "inputId",
+                    CommandValue::Unsigned(0),
+                ),
+            ],
+            7,
+            no_such.clone(),
+        ),
+        (
+            "a keyed property's frame made after a refused command",
+            vec![
+                part(D, "LinearAnimation"),
+                part(D + 1, "KeyedObject"),
+                part(D + 2, "KeyedProperty"),
+                set(
+                    D + 2,
+                    "KeyedProperty",
+                    "propertyKey",
+                    CommandValue::Unsigned(OPACITY.into()),
+                ),
+                refused(),
+                part(D + 3, "KeyFrameDouble"),
+            ],
+            4,
+            no_such.clone(),
+        ),
+        (
+            "a loop's length set after a refused command",
+            vec![
+                part(D, "LinearAnimation"),
+                set(D, "LinearAnimation", "duration", CommandValue::Unsigned(0)),
+                set(D, "LinearAnimation", "loopValue", CommandValue::Unsigned(1)),
+                refused(),
+                set(D, "LinearAnimation", "duration", CommandValue::Unsigned(60)),
+            ],
+            3,
+            no_such.clone(),
+        ),
+        (
+            "a played key set after a refused command",
+            played,
+            cut_at,
+            no_such.clone(),
+        ),
+    ];
+    for (label, batch, at, wanted) in cases {
+        let live = Live::load(&bytes).expect("the fixture loads");
+        let error = live.apply(&batch).expect_err("refused");
+        assert_eq!((error.command, error.problem), (at, wanted), "{label}");
+        let mut whole = batch;
+        whole.remove(at);
+        Live::load(&bytes)
+            .expect("the fixture loads")
+            .apply(&whole)
+            .unwrap_or_else(|error| panic!("{label}, without the refused command: {error:?}"));
+    }
+}
+
+/// A key frame belongs to the keyed property `create` gives it: the latest
+/// made before it in the animation's stack. A machine made between the two
+/// is of the other stack and ends nothing there, so the keyed property has
+/// its frames.
+#[test]
+fn a_machine_between_a_keyed_property_and_its_frames_ends_nothing() {
+    let live = Live::load(
+        &Animator {
+            records: Vec::new(),
+        }
+        .bytes(),
+    )
+    .expect("the fixture loads");
+    let frame = kind("KeyFrameDouble");
+    let mut batch = fade(9000, 0, &[0]);
+    let first = batch
+        .iter()
+        .position(|command| matches!(command, Command::Create { kind, .. } if *kind == frame))
+        .expect("a key frame");
+    batch.insert(first, part(9100, "StateMachine"));
+    batch.push(play(7, 9000, &[Some(ObjectRef::Loaded(BOX_A as u32))]));
+    live.apply(&batch)
+        .expect("the frames belong to their keyed property");
+}
+
+/// A one-dimensional blend on `mix`, from a reset: at 0 it plays "turn",
+/// box "b"'s rotation from 0 to 1 over a second (slot 1); at 1, "fade",
+/// box "a"'s opacity (slot 0). The reset returns what "turn" keys to its
+/// first frame.
+fn reset_blend() -> Animator {
+    use V::*;
+    Animator {
+        records: vec![
+            animation("fade", 60, 30, 1),
+            keyed_object(BOX_A),
+            keyed_property(OPACITY),
+            frame_at(0, 0.5),
+            frame_at(30, 0.9),
+            animation("turn", 60, 60, 0),
+            keyed_object(BOX_B),
+            keyed_property(key("LayoutComponent", "rotation")),
+            frame_at(0, 0.0),
+            frame_at(60, 1.0),
+            record("StateMachine", &[("name", S("m"))]),
+            record("StateMachineNumber", &[("name", S("mix"))]),
+            record("StateMachineLayer", &[("name", S("main"))]),
+            record("EntryState", &[]),
+            record("StateTransition", &[("stateToId", U(1))]),
+            record("BlendState1DInput", &[("inputId", U(0)), ("flags", U(2))]),
+            record(
+                "BlendAnimation1D",
+                &[("animationId", U(1)), ("value", F(0.0))],
+            ),
+            record(
+                "BlendAnimation1D",
+                &[("animationId", U(0)), ("value", F(1.0))],
+            ),
+        ],
+    }
+}
+
+/// Play `animator` on two instances of its file: on one with every slot
+/// filled at `Play`, on the other with `slot` left empty and filled by a
+/// `Bind` before step `bind_at`; each step's `acts` are set before it. The
+/// first difference from the bind on, in words, or None.
+fn bound_late_differs(
+    animator: &Animator,
+    slot: u32,
+    bind_at: usize,
+    acts: &[Vec<Act>],
+) -> Option<String> {
+    let bytes = animator.bytes();
+    let early = Live::load(&bytes).expect("the fixture loads");
+    early
+        .apply(&animator.made_and_played())
+        .expect("the animator plays");
+    let late = Live::load(&bytes).expect("the fixture loads");
+    let mut commands = animator.definition();
+    commands.push(animator.play(ANIMATOR, &[slot]));
+    late.apply(&commands).expect("the animator plays");
+    let keys = animator.keys();
+    let target = animator.targets()[slot as usize];
+    for (step, acts) in acts.iter().enumerate() {
+        if step == bind_at {
+            late.apply(&[Command::Bind {
+                motion: ANIMATOR,
+                slot,
+                object: ObjectRef::Loaded(target as u32),
+            }])
+            .expect("the slot binds");
+        }
+        for live in [&early, &late] {
+            act(live, animator, ANIMATOR, acts);
+            live.instance.advance_default(1.0 / 60.0);
+        }
+        if step < bind_at {
+            continue;
+        }
+        let expected = MotionFrame::of(&early, &animator.handles(&early), &keys);
+        let frame = MotionFrame::of(&late, &animator.handles(&late), &keys);
+        if let Some(difference) = frame.difference(&expected) {
+            return Some(format!("step {step}: {difference}"));
+        }
+        let states = (
+            animator_states(&late, ANIMATOR),
+            animator_states(&early, ANIMATOR),
+        );
+        if states.0 != states.1 {
+            return Some(format!(
+                "step {step}: states {:?} vs {:?}",
+                states.0, states.1
+            ));
+        }
+    }
+    None
+}
+
+/// An animator whose slot is bound mid-play equals one played with the
+/// slot filled from the start, from the bind on: in a blend state from a
+/// reset, whose reset was written before the slot had an object; mid
+/// transition, whose reset was written at its start, for a slot only the
+/// state it goes to keys; and in a plain state, which writes nothing from
+/// its targets.
+#[test]
+fn a_bind_mid_play_equals_a_slot_filled_at_play() {
+    let at = |step: usize, acts: Vec<Act>| -> Vec<Vec<Act>> {
+        (0..60)
+            .map(|each| {
+                if each == step {
+                    acts.clone()
+                } else {
+                    Vec::new()
+                }
+            })
+            .collect()
+    };
+    // In the blend by step 1, at `mix` 0; at `mix` 1 from step 31, which
+    // returns box "b"'s rotation to its first frame.
+    assert_eq!(
+        bound_late_differs(&reset_blend(), 1, 1, &at(31, vec![Act::Number(0, 1.0)])),
+        None,
+        "a blend state from a reset"
+    );
+    // `go` on at step 10 starts the 200 ms transition to animation 1, the
+    // only one keying box "c" (slot 2), bound four steps in.
+    assert_eq!(
+        bound_late_differs(&two_states(), 2, 14, &at(10, vec![Act::Bool(0, true)])),
+        None,
+        "mid transition"
+    );
+    assert_eq!(
+        bound_late_differs(&two_states(), 1, 5, &at(30, vec![Act::Bool(0, true)])),
+        None,
+        "a plain state"
+    );
+}

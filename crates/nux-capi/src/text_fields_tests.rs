@@ -1557,6 +1557,207 @@ fn a_record_is_laid_out_as_c_lays_it_out() {
     }
 }
 
+/// A record's layout comes from its size alone, before any byte of it is
+/// read. For every record size up to four times the largest a target's
+/// header gives, at most one place for its field gives a layout of that
+/// size, on this target and on each kind of target a host builds for:
+/// 64-bit, 32-bit with a u64 aligned to 8, and 32-bit with a u64 aligned to
+/// 4. Each size a scene object has had in a header (its first size, with a
+/// path, with row keys, and with a created id) gives a record whose size
+/// finds that scene object, and every scene object size the layout takes is
+/// found again from its record's size. No size has two layouts.
+#[test]
+fn a_record_s_layout_is_known_from_its_size_alone() {
+    use crate::player_driver::{
+        NUX_SCENE_OBJECT_FIELDS, NUX_SCENE_OBJECT_MIN_SIZE, SceneObjectFieldPlace,
+    };
+    use crate::text_fields::RecordLayout;
+    use std::mem::size_of;
+
+    // `NuxSceneObject`'s fields, each (size, align), laid out as C does.
+    let lay_out = |shape: [(usize, usize); 8]| {
+        let mut end: usize = 0;
+        shape.map(|(size, align)| {
+            let offset = end.next_multiple_of(align);
+            end = offset + size;
+            SceneObjectFieldPlace {
+                offset,
+                size,
+                align,
+            }
+        })
+    };
+    let targets = [
+        ("this target", NUX_SCENE_OBJECT_FIELDS),
+        (
+            "64-bit",
+            lay_out([
+                (4, 4),
+                (8, 8),
+                (8, 8),
+                (8, 8),
+                (8, 8),
+                (8, 8),
+                (8, 8),
+                (4, 4),
+            ]),
+        ),
+        (
+            "32-bit, u64 aligned to 8",
+            lay_out([
+                (4, 4),
+                (4, 4),
+                (4, 4),
+                (4, 4),
+                (4, 4),
+                (4, 4),
+                (8, 8),
+                (4, 4),
+            ]),
+        ),
+        (
+            "32-bit, u64 aligned to 4",
+            lay_out([
+                (4, 4),
+                (4, 4),
+                (4, 4),
+                (4, 4),
+                (4, 4),
+                (4, 4),
+                (8, 4),
+                (4, 4),
+            ]),
+        ),
+    ];
+    let mut two_layouts = Vec::new();
+    for (target, fields) in targets {
+        let first_size = fields[1].offset + fields[1].size;
+        if target == "this target" {
+            assert_eq!(first_size, NUX_SCENE_OBJECT_MIN_SIZE);
+        }
+        let layouts = |size: usize| {
+            RecordLayout::candidates_in(&fields, first_size, size).collect::<Vec<_>>()
+        };
+        // A header's scene object ends after its last field, at a whole
+        // number of the largest alignment among its fields.
+        let header_sizes = [1, 3, 5, 7].map(|last| {
+            let align = fields[..=last].iter().map(|field| field.align).max();
+            (fields[last].offset + fields[last].size).next_multiple_of(align.unwrap_or(1))
+        });
+        let mut largest = 0;
+        for object_size in header_sizes {
+            let layout = RecordLayout::of_in(&fields, first_size, object_size)
+                .unwrap_or_else(|| panic!("{target}: a {object_size}-byte scene object"));
+            assert_eq!(
+                layouts(layout.size),
+                [(layout, object_size)],
+                "{target}: the record around a {object_size}-byte scene object"
+            );
+            largest = largest.max(layout.size);
+        }
+        for size in 0..=4 * largest {
+            let found = layouts(size);
+            if found.len() > 1 {
+                two_layouts.push((target, size, found));
+            }
+        }
+        for object_size in 0..=4 * largest {
+            if let Some(layout) = RecordLayout::of_in(&fields, first_size, object_size) {
+                assert!(
+                    layouts(layout.size).contains(&(layout, object_size)),
+                    "{target}: a {object_size}-byte scene object is found from its record"
+                );
+            }
+        }
+    }
+    assert!(
+        two_layouts.is_empty(),
+        "sizes with two layouts: {two_layouts:?}"
+    );
+    let current = size_of::<NuxTextFieldObjects>();
+    assert_eq!(
+        RecordLayout::of_record(current),
+        Some((
+            RecordLayout::of(size_of::<NuxSceneObject>()).expect("layout"),
+            size_of::<NuxSceneObject>()
+        ))
+    );
+}
+
+/// A host that fills its record field by field leaves the padding between
+/// the fields as it found it. The read reads only fields, so whatever the
+/// padding holds, the record reads the same.
+#[test]
+fn a_record_reads_the_same_whatever_its_padding_holds() {
+    use crate::player_driver::NUX_SCENE_OBJECT_FIELDS;
+    use std::mem::{offset_of, size_of};
+    let scene = Played::new(&[page(AT_REST)]);
+    let step = scene.settle();
+    let good = record(&scene.object("Input"), Some(&scene.object("Hint")));
+    let size = size_of::<NuxTextFieldObjects>();
+    let mut in_a_field = vec![false; size];
+    let mut cover = |start: usize, len: usize| in_a_field[start..start + len].fill(true);
+    cover(0, size_of::<u32>());
+    cover(
+        offset_of!(NuxTextFieldObjects, has_placeholder),
+        size_of::<u32>(),
+    );
+    for object in [
+        offset_of!(NuxTextFieldObjects, field),
+        offset_of!(NuxTextFieldObjects, placeholder),
+    ] {
+        for place in NUX_SCENE_OBJECT_FIELDS {
+            cover(object + place.offset, place.size);
+        }
+    }
+    let padding: Vec<usize> = (0..size).filter(|&at| !in_a_field[at]).collect();
+    assert!(!padding.is_empty(), "the record has padding on this target");
+
+    // Each padding byte takes its byte of `fill`, by its place in a u32, so
+    // a u32 read from padding reads `fill` itself.
+    let read = |fill: u32| {
+        let mut buffer = vec![0_u64; size.div_ceil(size_of::<u64>())];
+        let bytes = buffer.as_mut_ptr().cast::<u8>();
+        unsafe { bytes.cast::<NuxTextFieldObjects>().write(good) };
+        for &at in &padding {
+            unsafe {
+                bytes
+                    .add(at)
+                    .write(fill.to_le_bytes()[at % size_of::<u32>()])
+            };
+        }
+        let mut out = [NuxTextFieldLook {
+            struct_size: sized::<NuxTextFieldLook>(),
+            ..Default::default()
+        }];
+        let status = unsafe {
+            nux_player_text_fields(
+                scene.player,
+                step.0,
+                buffer.as_ptr().cast(),
+                1,
+                out.as_mut_ptr(),
+            )
+        };
+        (status, out[0])
+    };
+    let clean = read(0);
+    assert_eq!(clean.0, NuxStatus::Ok);
+    assert_eq!(clean.1.has_placeholder, 1, "the placeholder is read");
+    for fill in [
+        u32::MAX,
+        sized::<NuxSceneObject>(),
+        sized::<RowsSceneObject>(),
+        sized::<LaterSceneObject>(),
+        sized::<NuxTextFieldObjects>(),
+        8,
+        1,
+        0x8000_0000,
+    ] {
+        assert_eq!(read(fill), clean, "padding filled with {fill:#x}");
+    }
+}
+
 /// `LaterSceneObject` in a record laid out as the same host lays it out.
 #[repr(C)]
 #[derive(Clone, Copy)]

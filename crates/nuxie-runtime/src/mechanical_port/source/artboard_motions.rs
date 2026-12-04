@@ -113,13 +113,177 @@ pub(super) struct Motion {
     instance: RefCell<LinearAnimationInstance>,
 }
 
-/// Where a motion played on an instance is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Phase {
-    Playing,
-    /// Reached its end, or ended by command.
-    Ended,
+/// The motions playing on one instance and the record of every id played on
+/// it, kept by one owner: `Roster::change` is the only way either changes,
+/// and it changes both together, so the record and the list cannot
+/// disagree. The record is the only thing asked whether an id plays.
+mod roster {
+    use super::{CommandId, Motion};
+    use std::{collections::HashMap, rc::Rc};
+
+    /// Where a motion played on an instance is.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Phase {
+        Playing,
+        /// Reached its end, or ended by command.
+        Ended,
+    }
+
+    #[derive(Clone, Default)]
+    pub(in super::super) struct Roster {
+        /// The motions playing, in the order they were played.
+        playing: Vec<Rc<Motion>>,
+        /// Every motion id ever played on this instance, and whether it
+        /// still plays. An id is `Playing` here exactly while its motion is
+        /// in `playing`. Never pruned, as ids are never reused; a long-lived
+        /// instance keeps one entry per id it played (UNIV-7868).
+        played: HashMap<CommandId, Phase>,
+    }
+
+    /// One change to the roster, made by `Roster::change`.
+    pub(in super::super) enum Change<'a> {
+        /// A batch's `Play`s, in batch order, then its `End`s: each id
+        /// ended plays, either from before the batch or from `started`.
+        Batch {
+            started: Vec<Rc<Motion>>,
+            ended: &'a [CommandId],
+        },
+        /// An advance walked `walked`, the playing list as it was, and
+        /// found `ended` reached their end; `still` is the rest, in the
+        /// order they were played.
+        Advanced {
+            walked: &'a [Rc<Motion>],
+            still: Vec<Rc<Motion>>,
+            ended: &'a [CommandId],
+        },
+    }
+
+    impl Roster {
+        /// The motions playing, in the order they were played.
+        pub(in super::super) fn playing(&self) -> &[Rc<Motion>] {
+            &self.playing
+        }
+
+        /// Whether the motion `id` plays.
+        pub(in super::super) fn is_playing(&self, id: CommandId) -> bool {
+            self.played.get(&id) == Some(&Phase::Playing)
+        }
+
+        /// What a batch's checks see as they read its `Play`s and `End`s in
+        /// order: the record, with the batch's own changes laid over it.
+        pub(in super::super) fn forecast(&self) -> Forecast<'_> {
+            Forecast {
+                roster: self,
+                batch: HashMap::new(),
+            }
+        }
+
+        /// The one change of the playing list and the record, together.
+        /// Costs what it changes, and one pass of the list when a batch ends
+        /// a motion.
+        pub(in super::super) fn change(&mut self, change: Change<'_>) {
+            match change {
+                Change::Batch { started, ended } => {
+                    for motion in &started {
+                        let before = self.played.insert(motion.id, Phase::Playing);
+                        debug_assert!(before.is_none(), "a motion id is played once");
+                    }
+                    self.playing.extend(started);
+                    self.end(ended);
+                    if !ended.is_empty() {
+                        let played = &self.played;
+                        self.playing
+                            .retain(|motion| played.get(&motion.id) == Some(&Phase::Playing));
+                    }
+                }
+                Change::Advanced {
+                    walked,
+                    still,
+                    ended,
+                } => {
+                    // Nothing plays or ends a motion while motions advance:
+                    // a batch is the host's call, between frames.
+                    debug_assert!(
+                        self.playing.len() == walked.len()
+                            && self
+                                .playing
+                                .iter()
+                                .zip(walked)
+                                .all(|(now, walked)| Rc::ptr_eq(now, walked)),
+                        "the playing list changed while it advanced"
+                    );
+                    self.playing = still;
+                    self.end(ended);
+                }
+            }
+            debug_assert!(self.agrees(), "the record and the playing list disagree");
+        }
+
+        fn end(&mut self, ended: &[CommandId]) {
+            for motion in ended {
+                let before = self.played.insert(*motion, Phase::Ended);
+                debug_assert_eq!(before, Some(Phase::Playing), "only a playing motion ends");
+            }
+        }
+
+        /// Whether the record and the playing list agree: each motion in
+        /// the list once, each `Playing` in the record, and no other id
+        /// `Playing`. Walks both; for assertions.
+        pub(in super::super) fn agrees(&self) -> bool {
+            let mut listed = std::collections::HashSet::with_capacity(self.playing.len());
+            self.playing
+                .iter()
+                .all(|motion| listed.insert(motion.id) && self.is_playing(motion.id))
+                && self
+                    .played
+                    .values()
+                    .filter(|phase| **phase == Phase::Playing)
+                    .count()
+                    == self.playing.len()
+        }
+    }
+
+    /// A batch's view of the record while it is checked, from
+    /// `Roster::forecast`. Holds only the batch's own changes.
+    pub(in super::super) struct Forecast<'a> {
+        roster: &'a Roster,
+        batch: HashMap<CommandId, Phase>,
+    }
+
+    impl Forecast<'_> {
+        fn phase(&self, id: CommandId) -> Option<Phase> {
+            self.batch
+                .get(&id)
+                .or_else(|| self.roster.played.get(&id))
+                .copied()
+        }
+
+        /// Whether `id` was ever played, before the batch or in it.
+        pub(in super::super) fn was_played(&self, id: CommandId) -> bool {
+            self.phase(id).is_some()
+        }
+
+        /// The batch plays `id`, which was never played.
+        pub(in super::super) fn play(&mut self, id: CommandId) {
+            debug_assert!(!self.was_played(id), "a motion id is played once");
+            self.batch.insert(id, Phase::Playing);
+        }
+
+        /// The batch ends `id`: `None` if it was never played, else whether
+        /// this ends it (`false` when it had ended already).
+        pub(in super::super) fn end(&mut self, id: CommandId) -> Option<bool> {
+            match self.phase(id)? {
+                Phase::Playing => {
+                    self.batch.insert(id, Phase::Ended);
+                    Some(true)
+                }
+                Phase::Ended => Some(false),
+            }
+        }
+    }
 }
+
+use roster::{Change, Roster};
 
 /// What commands keep for motions on one instance.
 #[derive(Default)]
@@ -127,13 +291,8 @@ pub(super) struct Motions {
     /// Every definition part made by command, by id, for a later batch to
     /// play, and to refuse a `Set` on.
     definitions: HashMap<CommandId, CoreHandle>,
-    /// The motions playing, in the order they were played.
-    playing: Vec<Rc<Motion>>,
-    /// Every motion id ever played on this instance, and whether it still
-    /// plays: what a batch's checks ask of an id, answered without a walk
-    /// of `playing`. A motion is `Playing` here exactly while it is in
-    /// `playing`.
-    played: HashMap<CommandId, Phase>,
+    /// The motions playing and every id played, kept together.
+    roster: Roster,
     /// One-shot motions that reached their end, in that order, until the
     /// player takes them from the front.
     ended: VecDeque<CommandId>,
@@ -146,7 +305,8 @@ impl std::fmt::Debug for Motions {
             .field(
                 "playing",
                 &self
-                    .playing
+                    .roster
+                    .playing()
                     .iter()
                     .map(|motion| motion.id)
                     .collect::<Vec<_>>(),
@@ -159,14 +319,13 @@ impl std::fmt::Debug for Motions {
 impl Motions {
     /// Whether `id` names a live definition part or a playing motion.
     fn names(&self, id: CommandId) -> bool {
-        self.definitions.contains_key(&id) || self.played.get(&id) == Some(&Phase::Playing)
+        self.definitions.contains_key(&id) || self.roster.is_playing(id)
     }
 
     fn snapshot(&self) -> Self {
         Self {
             definitions: self.definitions.clone(),
-            playing: self.playing.clone(),
-            played: self.played.clone(),
+            roster: self.roster.clone(),
             ended: VecDeque::new(),
         }
     }
@@ -594,7 +753,7 @@ impl MotionPlan {
         target: &dyn Fn(ObjectRef, usize) -> Result<Target, BatchProblem>,
         creates: &[NewObject],
     ) -> Result<(), BatchError> {
-        let mut played = self.before.played.clone();
+        let mut forecast = self.before.roster.forecast();
         for (position, command) in commands.iter().enumerate() {
             let refuse = |problem| BatchError {
                 command: position,
@@ -606,7 +765,7 @@ impl MotionPlan {
                     definition,
                     targets,
                 } => {
-                    if self.names(*motion) || played.contains_key(motion) {
+                    if self.names(*motion) || forecast.was_played(*motion) {
                         return Err(refuse(BatchProblem::IdInUse(*motion)));
                     }
                     if let Some(problem) = taken(*motion) {
@@ -664,7 +823,7 @@ impl MotionPlan {
                             }
                         }
                     }
-                    played.insert(*motion, Phase::Playing);
+                    forecast.play(*motion);
                     self.steps.push(Step::Play {
                         motion: *motion,
                         definition: found,
@@ -672,12 +831,11 @@ impl MotionPlan {
                     });
                 }
                 Command::End { motion } => {
-                    let Some(phase) = played.get_mut(motion) else {
+                    let Some(ends) = forecast.end(*motion) else {
                         return Err(refuse(BatchProblem::NoSuchMotion(*motion)));
                     };
                     // A motion that has ended already is left as it is.
-                    if *phase == Phase::Playing {
-                        *phase = Phase::Ended;
+                    if ends {
                         self.steps.push(Step::End(*motion));
                     }
                 }
@@ -881,25 +1039,13 @@ impl Artboard {
                 tree.given.insert(part.id);
                 tree.motions.definitions.insert(part.id, handle(index));
             }
-            // In batch order a motion is played before it is ended, so its
-            // last phase is the one the ends leave it in. One pass over the
-            // playing list, the batch's motions appended, keeps those still
-            // playing in the order they were played.
             for motion in &played {
                 tree.given.insert(*motion);
-                tree.motions.played.insert(*motion, Phase::Playing);
             }
-            for motion in &ended {
-                tree.motions.played.insert(*motion, Phase::Ended);
-            }
-            let motions = &mut tree.motions;
-            motions.playing.extend(started);
-            if !ended.is_empty() {
-                let played = &motions.played;
-                motions
-                    .playing
-                    .retain(|motion| played.get(&motion.id) == Some(&Phase::Playing));
-            }
+            tree.motions.roster.change(Change::Batch {
+                started,
+                ended: &ended,
+            });
         });
         (played, ended)
     }
@@ -917,7 +1063,7 @@ impl Artboard {
                 artboard
                     .command_tree
                     .as_ref()
-                    .map(|tree| tree.motions.playing.clone())
+                    .map(|tree| tree.motions.roster.playing().to_vec())
             })
             .flatten()
             .unwrap_or_default();
@@ -945,22 +1091,11 @@ impl Artboard {
         if !ended.is_empty() {
             root.with_downcast_mut::<Artboard, _>(|artboard| {
                 if let Some(tree) = artboard.command_tree.as_mut() {
-                    // Nothing plays or ends a motion while motions advance:
-                    // a batch is the host's call, between frames.
-                    debug_assert!(
-                        tree.motions.playing.len() == playing.len()
-                            && tree
-                                .motions
-                                .playing
-                                .iter()
-                                .zip(&playing)
-                                .all(|(now, walked)| Rc::ptr_eq(now, walked)),
-                        "the playing list changed while it advanced"
-                    );
-                    tree.motions.playing = still;
-                    for motion in &ended {
-                        tree.motions.played.insert(*motion, Phase::Ended);
-                    }
+                    tree.motions.roster.change(Change::Advanced {
+                        walked: &playing,
+                        still,
+                        ended: &ended,
+                    });
                     tree.motions.ended.extend(ended);
                 }
             });
@@ -976,7 +1111,7 @@ impl Artboard {
             artboard
                 .command_tree
                 .as_ref()
-                .is_some_and(|tree| !tree.motions.playing.is_empty())
+                .is_some_and(|tree| !tree.motions.roster.playing().is_empty())
         })
         .unwrap_or(false)
     }
@@ -1022,7 +1157,8 @@ impl Artboard {
     pub fn playing_motions(&self) -> Vec<CommandId> {
         self.command_tree.as_ref().map_or_else(Vec::new, |tree| {
             tree.motions
-                .playing
+                .roster
+                .playing()
                 .iter()
                 .map(|motion| motion.id)
                 .collect()
@@ -1045,5 +1181,13 @@ impl Artboard {
     /// Test support: the rebuilds counted on this thread.
     pub(crate) fn rebuilds() -> u64 {
         REBUILDS.with(std::cell::Cell::get)
+    }
+
+    /// Test support: whether the record of motions played and the playing
+    /// list agree.
+    pub(crate) fn motions_agree(&self) -> bool {
+        self.command_tree
+            .as_ref()
+            .is_none_or(|tree| tree.motions.roster.agrees())
     }
 }

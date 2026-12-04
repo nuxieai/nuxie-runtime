@@ -1866,6 +1866,95 @@ fn a_mixed_burst_keeps_playing_order_and_queues_in_end_order() {
     assert!(playing().is_empty());
 }
 
+/// The record of motions played and the playing list never disagree: after
+/// each batch and each advance, through plays, ends by reaching the end, ends
+/// by command (in the batch that plays the motion and in a later one), and
+/// replays of every kind of played id, each refused and changing nothing.
+#[test]
+fn the_record_of_motions_played_agrees_with_the_playing_list() {
+    let live = two_boxes();
+    let target = [Some(ObjectRef::Id(100))];
+    let state = || {
+        live.root
+            .with_downcast::<Artboard, _>(|artboard| {
+                (artboard.motions_agree(), artboard.playing_motions())
+            })
+            .expect("a live artboard")
+    };
+    let after = |step: &str, wanted: &[CommandId]| {
+        let (agree, playing) = state();
+        assert!(agree, "the record and the list disagree after {step}");
+        assert_eq!(playing, wanted, "playing after {step}");
+    };
+    let refused = |commands: &[Command], wanted: BatchProblem, playing: &[CommandId]| {
+        let error = live.apply(commands).expect_err("refused");
+        assert_eq!(error.problem, wanted, "{commands:?}");
+        after(&format!("the refused {commands:?}"), playing);
+    };
+    after("nothing", &[]);
+
+    // A one-shot (1) and two loops (2, 3); 3 ends in the batch that plays it.
+    let mut commands = fade(1000, 0, &[0]);
+    commands.extend(fade(2000, 1, &[0]));
+    commands.extend([
+        play(1, 1000, &target),
+        play(2, 2000, &target),
+        play(3, 2000, &target),
+        Command::End { motion: 3 },
+    ]);
+    live.apply(&commands).expect("the first batch");
+    after("the first batch", &[1, 2]);
+    live.frame(0.5);
+    after("the first advance", &[1, 2]);
+
+    // Replays of a playing id and of one ended in the batch that played it.
+    refused(&[play(1, 1000, &target)], BatchProblem::IdInUse(1), &[1, 2]);
+    refused(&[play(3, 2000, &target)], BatchProblem::IdInUse(3), &[1, 2]);
+    // Ended by command in a later batch, with a new one played after it.
+    live.apply(&[Command::End { motion: 2 }, play(4, 1000, &target)])
+        .expect("the second batch");
+    after("the second batch", &[1, 4]);
+    // 1 reaches its end; 4 is half way.
+    live.frame(0.6);
+    after("the second advance", &[4]);
+    assert_eq!(Artboard::take_ended_motions(&live.root, usize::MAX), [1]);
+
+    // Replays of an id that reached its end and of one ended by command.
+    refused(&[play(1, 1000, &target)], BatchProblem::IdInUse(1), &[4]);
+    refused(&[play(2, 2000, &target)], BatchProblem::IdInUse(2), &[4]);
+    refused(
+        &[play(5, 2000, &target), play(5, 1000, &target)],
+        BatchProblem::IdInUse(5),
+        &[4],
+    );
+    refused(
+        &[Command::End { motion: 9 }],
+        BatchProblem::NoSuchMotion(9),
+        &[4],
+    );
+    // Ends of ended motions change nothing; a loop plays.
+    let applied = live
+        .apply(&[
+            Command::End { motion: 1 },
+            Command::End { motion: 2 },
+            play(5, 2000, &target),
+        ])
+        .expect("the third batch");
+    assert!(applied.ended.is_empty());
+    after("the third batch", &[4, 5]);
+    live.frame(1.0);
+    after("the third advance", &[5]);
+    assert_eq!(Artboard::take_ended_motions(&live.root, usize::MAX), [4]);
+
+    // The last one ends by command, then a replay of it is refused.
+    live.apply(&[Command::End { motion: 5 }])
+        .expect("the fourth batch");
+    after("the fourth batch", &[]);
+    live.frame(1.0);
+    after("the fourth advance", &[]);
+    refused(&[play(5, 2000, &target)], BatchProblem::IdInUse(5), &[]);
+}
+
 /// A page that owes its driver a report, and nothing else, is not settled.
 /// On a static page, whose own playback is always settled, a motion ends
 /// with a driver that writes nothing: the host has its report in the step

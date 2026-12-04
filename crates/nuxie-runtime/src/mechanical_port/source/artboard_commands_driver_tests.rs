@@ -202,11 +202,11 @@ fn with_machine(bytes: &[u8]) -> Translation {
 /// its path (`a_box_measures_a_new_shape_one_advance_late`), with a machine.
 pub(super) fn measuring_scene() -> (Translation, usize) {
     let name = "css_shape_content_is_measured_with_its_path_transform #0";
-    let (_, _, bytes) = sources()
-        .iter()
-        .find(|(_, source, _)| source == name)
-        .expect("the CSS shape scene is a source");
-    let translation = with_machine(bytes);
+    let (_, bytes) = css_scenes()
+        .into_iter()
+        .find(|(scene, _)| scene == name)
+        .expect("the CSS shape scene is a CSS scene");
+    let translation = with_machine(&bytes);
     let element = 3;
     assert!(translation.elements.contains(&element));
     (translation, element)

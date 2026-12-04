@@ -999,6 +999,12 @@ fn each_exit_refusal_restores_exactly() {
             ],
             BatchProblem::Leaving(ObjectRef::Id(200)),
         ),
+        // An exit's target an earlier batch started leaving.
+        (
+            vec![fade_out(300, 1000)],
+            vec![exit(ObjectRef::Id(100), 2000, &[Some(ObjectRef::Id(300))])],
+            BatchProblem::Leaving(ObjectRef::Id(300)),
+        ),
     ];
     for (setup, commands, wanted) in cases {
         let live = nested();
@@ -1024,6 +1030,11 @@ fn each_exit_refusal_restores_exactly() {
             "a refused batch changes nothing: {wanted:?}"
         );
     }
+    // A target that starts leaving with the same drop is taken.
+    let live = nested();
+    live.apply(&[exit(ObjectRef::Id(100), 2000, &[Some(ObjectRef::Id(300))])])
+        .expect("an exit played on a box it takes");
+    assert!(is_leaving(&live, 100));
     // A bound machine refuses the drop an exit begins with.
     let live = Live::load(&fixtures::flex_row_with_a_state_machine()).expect("flex row");
     let _machine = live

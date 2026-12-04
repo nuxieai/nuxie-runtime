@@ -3539,28 +3539,59 @@ fn part_range(count: usize, part: usize, parts: usize) -> std::ops::Range<usize>
 
 /// The parts of one split oracle that have finished in this process, with
 /// their counts.
-type FinishedParts = std::sync::Mutex<Vec<(usize, MoveTally)>>;
+type FinishedParts<T = MoveTally> = std::sync::Mutex<Vec<(usize, T)>>;
+
+/// What a split oracle counts in one part, and sums over its parts.
+trait PartTally: Default {
+    /// The sources or scenes the part ran.
+    fn sources(&self) -> usize;
+    /// The cases that differ.
+    fn different(&self) -> usize;
+    /// Adds another part's counts and differences to these.
+    fn add(&mut self, other: &Self);
+    /// The report's lines: the counts and each difference.
+    fn summary(&self, title: &str) -> String;
+}
+
+impl PartTally for MoveTally {
+    fn sources(&self) -> usize {
+        self.sources
+    }
+    fn different(&self) -> usize {
+        self.different.len()
+    }
+    fn add(&mut self, other: &Self) {
+        MoveTally::add(self, other)
+    }
+    fn summary(&self, title: &str) -> String {
+        MoveTally::summary(self, title)
+    }
+}
 
 /// Reports a finished part (`range` of the oracle's `count` sources or
 /// scenes) and adds it to `finished`. Once all `parts` parts have
 /// finished in this process, reports their sum and fails unless the parts
 /// together ran `count` sources or scenes and `reached` holds of the sum.
-/// Then fails on any difference in this part.
+/// Then fails on any difference in this part. Answers the sum, to the part
+/// that finished last.
 #[allow(clippy::too_many_arguments)]
-fn finish_part(
-    finished: &FinishedParts,
+fn finish_part<T: PartTally>(
+    finished: &FinishedParts<T>,
     title: &str,
     part: usize,
     parts: usize,
     range: std::ops::Range<usize>,
     count: usize,
-    tally: MoveTally,
-    reached: fn(&MoveTally) -> bool,
-) {
-    tally.report(&format!(
-        "{title} {range:?} of {count} (part {part} of {parts})"
-    ));
-    let different = tally.different.len();
+    tally: T,
+    reached: fn(&T) -> bool,
+) -> Option<T> {
+    eprintln!(
+        "{}",
+        tally.summary(&format!(
+            "{title} {range:?} of {count} (part {part} of {parts})"
+        ))
+    );
+    let different = tally.different();
     let sum = {
         let mut finished = finished
             .lock()
@@ -3569,29 +3600,31 @@ fn finish_part(
         (finished.len() == parts).then(|| {
             let mut ran: Vec<usize> = finished.iter().map(|(part, _)| *part).collect();
             ran.sort_unstable();
-            let mut sum = MoveTally::default();
+            let mut sum = T::default();
             for (_, tally) in finished.iter() {
                 sum.add(tally);
             }
             (ran, sum)
         })
     };
-    if let Some((ran, sum)) = sum {
+    let sum = sum.map(|(ran, sum)| {
         let title = format!("{title} (sum of {parts} parts)");
-        sum.report(&title);
+        eprintln!("{}", sum.summary(&title));
         assert_eq!(ran, (0..parts).collect::<Vec<_>>(), "each part ran once");
-        assert_eq!(sum.sources, count, "the parts ran every one of {count}");
+        assert_eq!(sum.sources(), count, "the parts ran every one of {count}");
         // A part with a difference may finish before this one: the last
         // part fails too, with the whole oracle's counts in its message.
         assert!(
-            sum.different.is_empty(),
+            sum.different() == 0,
             "{} different over all {parts} parts\n{}",
-            sum.different.len(),
+            sum.different(),
             sum.summary(&title)
         );
         assert!(reached(&sum), "every kind of case is reached");
-    }
+        sum
+    });
     assert!(different == 0, "{different} different");
+    sum
 }
 
 /// Parts of the qualifying sources in the several-moves oracle, one test
@@ -3811,6 +3844,11 @@ fn every_part_of_a_split_oracle_has_its_test() {
             "a_moved_element_equals_a_build_in_its_new_place_",
             "moved_alone_over_sources",
             MOVE_SOURCE_PARTS,
+        ),
+        (
+            "a_value_set_later_equals_the_value_created_with_",
+            "a_value_set_later_equals_the_value_created_with",
+            SET_EQUIVALENCE_PARTS,
         ),
     ];
     for (prefix, runner, parts) in split {
@@ -11318,59 +11356,17 @@ const KNOWN_STALE: &[(&str, &str)] = &[("ClippingShape", "fillRule")];
 /// counted apart and asked to hold something in the clipped scene. And an
 /// image of the artboard kept by its content revision (a bitmap cache, a
 /// nested artboard's mesh host) is not reused after a `Set` that changed
-/// what is drawn: the revision moved, or the frame did not change.
-#[test]
-fn a_value_set_later_equals_the_value_created_with() {
-    let (mut equal, mut refused) = (0, 0);
-    let mut not_taken = Vec::new();
-    let mut different = Vec::new();
-    // Equal but for local path points a composer kept, by scene.
-    let mut kept = Vec::new();
-    // What each known stale property came to where it differs.
-    let mut stale = Vec::new();
-    // What each property upstream fixes after load came to.
-    let mut fixed = Vec::new();
-    // Drawn as created with the value, but an image kept by the artboard's
-    // content revision still shows the frame before the `Set`.
-    let mut held_stale = Vec::new();
-    let mut tally = |outcome: Equivalence, scene: &str, name: String| match outcome {
-        Equivalence::Equal => equal += 1,
-        Equivalence::WithinComposerJudgment(paths) => kept.push(format!("{scene}: {paths}")),
-        Equivalence::Refused => refused += 1,
-        Equivalence::NotTakenAtCreate => not_taken.push(name),
-        Equivalence::Different(difference) => different.push(difference),
-        Equivalence::HeldImageStale(difference) => {
-            held_stale.push(format!("{scene}: {difference}"))
-        }
-    };
-    let mut cases: Vec<(
-        &'static str,
-        Vec<Command>,
-        CommandId,
-        &'static nuxie_schema::Definition,
-    )> = kinds_and_ways()
-        .into_iter()
-        .filter_map(|(definition, way)| way.ok().map(|way| ("made alone", way, 200, definition)))
-        .collect();
-    for (name, scene) in [
-        ("skinned scene", skinned_scene()),
-        ("clipped scene", clipped_scene()),
-    ] {
-        assert!(made_by(&scene).is_some(), "the {name} is made");
-        cases.extend(scene.iter().filter_map(|command| match command {
-            Command::Create { id, kind, .. } => Some((
-                name,
-                scene.clone(),
-                *id,
-                nuxie_schema::definition_by_type_key(*kind).expect("a kind"),
-            )),
-            _ => None,
-        }));
-    }
-    // The properties, by the definition that declares them, that some case
-    // set later and found equal.
-    let mut shown_equal = HashSet::new();
-    for (scene, way, id, definition) in &cases {
+/// what is drawn: the revision moved, or the frame did not change. Over
+/// one part of the objects (the tests
+/// `a_value_set_later_equals_the_value_created_with_*`); the part that
+/// finishes last checks what holds of all of them.
+fn a_value_set_later_equals_the_value_created_with(part: usize) {
+    static FINISHED: FinishedParts<SetTally> = std::sync::Mutex::new(Vec::new());
+    let cases = set_equivalence_cases();
+    let range = part_range(cases.len(), part, SET_EQUIVALENCE_PARTS);
+    let mut tally = SetTally::default();
+    for (scene, way, id, definition) in &cases[range.clone()] {
+        tally.objects += 1;
         for property in properties_of(definition) {
             if property.key.int == ComponentBase::PARENT_ID_PROPERTY_KEY {
                 continue;
@@ -11383,14 +11379,14 @@ fn a_value_set_later_equals_the_value_created_with() {
             ) && let Some((declaring, _)) =
                 nuxie_schema::property_by_key_in_hierarchy(kind, property.key.int)
             {
-                shown_equal.insert((declaring, property.name));
+                tally.shown_equal.insert((declaring, property.name));
             }
             if KNOWN_STALE
                 .iter()
                 .any(|(owner, read)| definition.is_a(owner) && *read == property.name)
                 && let Equivalence::Different(difference) = &outcome
             {
-                stale.push(format!("{scene}: {difference}"));
+                tally.stale.push(format!("{scene}: {difference}"));
                 continue;
             }
             let name = format!("{}.{}", definition.name, property.name);
@@ -11411,12 +11407,32 @@ fn a_value_set_later_equals_the_value_created_with() {
                     }
                     Equivalence::HeldImageStale(_) => "held image stale",
                 };
-                fixed.push(format!("{name}: {came_to}"));
+                tally.fixed.push(format!("{name}: {came_to}"));
             }
-            tally(outcome, scene, name);
+            tally.count(outcome, scene, name);
         }
     }
-    fixed.dedup();
+    let Some(mut sum) = finish_part(
+        &FINISHED,
+        "set equivalence",
+        part,
+        SET_EQUIVALENCE_PARTS,
+        range,
+        cases.len(),
+        tally,
+        |_| true,
+    ) else {
+        return;
+    };
+    sum.fixed.sort();
+    sum.fixed.dedup();
+    let SetTally {
+        fixed,
+        stale,
+        kept,
+        shown_equal,
+        ..
+    } = &sum;
     eprintln!("fixed after load upstream: {fixed:#?}");
     for (owner, read) in FIXED_AFTER_LOAD {
         assert!(
@@ -11435,22 +11451,6 @@ fn a_value_set_later_equals_the_value_created_with() {
             || line.ends_with(": refused")
             || line.ends_with(": refused (not compared)")),
         "{fixed:#?}"
-    );
-    eprintln!(
-        "set equivalence: objects {}, equal to the bit {equal}, equal within the composer's \
-         own unchanged-inputs judgment {}, refused on an existing object {refused}, accepted \
-         and different {}, no value taken at create {}: {not_taken:?}",
-        cases.len(),
-        kept.len(),
-        different.len(),
-        not_taken.len()
-    );
-    eprintln!(
-        "an image kept by content revision, after the Set: equal {}, different {}, stale {}: \
-         {held_stale:#?}",
-        equal + kept.len(),
-        different.len(),
-        held_stale.len()
     );
     eprintln!("equal within the composer's own unchanged-inputs judgment: {kept:#?}");
     eprintln!("known stale, fix held: {KNOWN_STALE:?}, found different: {stale:#?}");
@@ -11485,8 +11485,165 @@ fn a_value_set_later_equals_the_value_created_with() {
         value_keys.len() - unshown.len(),
         value_keys.len()
     );
-    assert!(different.is_empty(), "{different:#?}");
-    assert!(held_stale.is_empty(), "{held_stale:#?}");
+}
+
+/// Parts of the set-equivalence objects, one test each.
+const SET_EQUIVALENCE_PARTS: usize = 4;
+
+/// Part 0 of `a_value_set_later_equals_the_value_created_with`.
+#[test]
+fn a_value_set_later_equals_the_value_created_with_0() {
+    a_value_set_later_equals_the_value_created_with(0);
+}
+
+/// Part 1 of `a_value_set_later_equals_the_value_created_with`.
+#[test]
+fn a_value_set_later_equals_the_value_created_with_1() {
+    a_value_set_later_equals_the_value_created_with(1);
+}
+
+/// Part 2 of `a_value_set_later_equals_the_value_created_with`.
+#[test]
+fn a_value_set_later_equals_the_value_created_with_2() {
+    a_value_set_later_equals_the_value_created_with(2);
+}
+
+/// Part 3 of `a_value_set_later_equals_the_value_created_with`.
+#[test]
+fn a_value_set_later_equals_the_value_created_with_3() {
+    a_value_set_later_equals_the_value_created_with(3);
+}
+
+/// What the set-equivalence oracle counts over a part of its objects.
+#[derive(Default)]
+struct SetTally {
+    /// The objects whose properties were set later.
+    objects: usize,
+    equal: usize,
+    refused: usize,
+    not_taken: Vec<String>,
+    different: Vec<String>,
+    /// Equal but for local path points a composer kept, by scene.
+    kept: Vec<String>,
+    /// What each known stale property came to where it differs.
+    stale: Vec<String>,
+    /// What each property upstream fixes after load came to.
+    fixed: Vec<String>,
+    /// Drawn as created with the value, but an image kept by the artboard's
+    /// content revision still shows the frame before the `Set`.
+    held_stale: Vec<String>,
+    /// The properties, by the definition that declares them, that some case
+    /// set later and found equal.
+    shown_equal: HashSet<(&'static str, &'static str)>,
+}
+
+impl SetTally {
+    fn count(&mut self, outcome: Equivalence, scene: &str, name: String) {
+        match outcome {
+            Equivalence::Equal => self.equal += 1,
+            Equivalence::WithinComposerJudgment(paths) => {
+                self.kept.push(format!("{scene}: {paths}"))
+            }
+            Equivalence::Refused => self.refused += 1,
+            Equivalence::NotTakenAtCreate => self.not_taken.push(name),
+            Equivalence::Different(difference) => self.different.push(difference),
+            Equivalence::HeldImageStale(difference) => {
+                self.held_stale.push(format!("{scene}: {difference}"))
+            }
+        }
+    }
+}
+
+impl PartTally for SetTally {
+    fn sources(&self) -> usize {
+        self.objects
+    }
+    /// An accepted `Set` that draws otherwise, or whose kept image is stale.
+    fn different(&self) -> usize {
+        self.different.len() + self.held_stale.len()
+    }
+    fn add(&mut self, other: &Self) {
+        let SetTally {
+            objects,
+            equal,
+            refused,
+            not_taken,
+            different,
+            kept,
+            stale,
+            fixed,
+            held_stale,
+            shown_equal,
+        } = other;
+        self.objects += objects;
+        self.equal += equal;
+        self.refused += refused;
+        self.not_taken.extend(not_taken.iter().cloned());
+        self.different.extend(different.iter().cloned());
+        self.kept.extend(kept.iter().cloned());
+        self.stale.extend(stale.iter().cloned());
+        self.fixed.extend(fixed.iter().cloned());
+        self.held_stale.extend(held_stale.iter().cloned());
+        self.shown_equal.extend(shown_equal.iter().copied());
+    }
+    fn summary(&self, title: &str) -> String {
+        format!(
+            "[set] {title}: objects {}, equal to the bit {}, equal within the composer's own \
+             unchanged-inputs judgment {}, refused on an existing object {}, accepted and \
+             different {}, no value taken at create {}: {:?}\n[set] {title}: an image kept by \
+             content revision, after the Set: equal {}, different {}, stale {}\ndifferent: \
+             {:#?}\nkept image stale: {:#?}",
+            self.objects,
+            self.equal,
+            self.kept.len(),
+            self.refused,
+            self.different.len(),
+            self.not_taken.len(),
+            self.not_taken,
+            self.equal + self.kept.len(),
+            self.different.len(),
+            self.held_stale.len(),
+            self.different,
+            self.held_stale,
+        )
+    }
+}
+
+/// The set-equivalence objects: each kind the harness makes, as object 200
+/// in its first way, and each object of `skinned_scene` and
+/// `clipped_scene`, by where it is made, the batch that makes it and its
+/// id.
+fn set_equivalence_cases() -> Vec<(
+    &'static str,
+    Vec<Command>,
+    CommandId,
+    &'static nuxie_schema::Definition,
+)> {
+    let mut cases: Vec<(
+        &'static str,
+        Vec<Command>,
+        CommandId,
+        &'static nuxie_schema::Definition,
+    )> = kinds_and_ways()
+        .into_iter()
+        .filter_map(|(definition, way)| way.ok().map(|way| ("made alone", way, 200, definition)))
+        .collect();
+    for (name, scene) in [
+        ("skinned scene", skinned_scene()),
+        ("clipped scene", clipped_scene()),
+    ] {
+        assert!(made_by(&scene).is_some(), "the {name} is made");
+        cases.extend(scene.iter().filter_map(|command| match command {
+            Command::Create { id, kind, .. } => Some((
+                name,
+                scene.clone(),
+                *id,
+                nuxie_schema::definition_by_type_key(*kind).expect("a kind"),
+            )),
+            _ => None,
+        }));
+    }
+    cases
 }
 
 /// The class table over the schema (UNIV-7695). For every component kind,

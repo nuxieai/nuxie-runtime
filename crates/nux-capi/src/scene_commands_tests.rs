@@ -325,11 +325,7 @@ fn a_batch_applies_in_a_round_and_its_receipt_and_refusals_read_back() {
     );
     assert_eq!(dropped.command_index, Some(0));
     assert_eq!(dropped.byte_offset, None);
-    assert!(
-        dropped.reason.contains("DropRoot"),
-        "{}",
-        dropped.reason
-    );
+    assert!(dropped.reason.contains("DropRoot"), "{}", dropped.reason);
     assert!(dropped.created.is_empty());
 
     assert_eq!(magic.status, Some(NuxStatus::InvalidArgument));

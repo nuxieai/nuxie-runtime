@@ -465,6 +465,18 @@ pub trait ListenerGroupBehavior {
     }
     /// The group listens on CSS content (docs/CSS_LAYOUT.md, 4.5).
     fn mark_in_css(&self) {}
+    /// Our layer (UNIV-7709): forget what the group learned of the tree it
+    /// is on (its mark of CSS content), as a group is made knowing nothing
+    /// of it. A machine that follows a batch calls it on each group it
+    /// keeps before it derives its tree part again, which teaches the group
+    /// again in the one place a new group learns it
+    /// (`HitDrawable::add_listener`). The gesture it holds stays.
+    fn forget_tree_facts(&self) {}
+    /// Whether the group was marked as listening on CSS content (tests).
+    #[cfg(test)]
+    fn in_css(&self) -> bool {
+        false
+    }
     /// Whether the group handles a pointer's drag: a scroll's or a scroll
     /// bar's, an authored drag listener, or a field's selection. In CSS
     /// content the innermost drag handler under the pointer takes the drag
@@ -553,6 +565,13 @@ impl ListenerGroupBehavior for ListenerGroup {
     fn mark_in_css(&self) {
         self.in_css.set(true);
     }
+    fn forget_tree_facts(&self) {
+        self.in_css.set(false);
+    }
+    #[cfg(test)]
+    fn in_css(&self) -> bool {
+        self.in_css.get()
+    }
     fn takes_drag(&self) -> bool {
         self.has_listener(ListenerType::Drag)
     }
@@ -623,6 +642,13 @@ impl ListenerGroupBehavior
     fn scroll_proxy(&self) -> Option<Rc<RefCell<Box<dyn crate::mechanical_port::source::constraints::draggable_constraint::DraggableProxy>>>> { Self::scroll_proxy(self) }
     fn mark_in_css(&self) {
         Self::mark_in_css(self);
+    }
+    fn forget_tree_facts(&self) {
+        Self::forget_tree_facts(self);
+    }
+    #[cfg(test)]
+    fn in_css(&self) -> bool {
+        Self::in_css(self)
     }
     fn takes_drag(&self) -> bool {
         Self::takes_drag(self)

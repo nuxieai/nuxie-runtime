@@ -936,6 +936,32 @@ fn a_motion_plays_from_its_batch_to_its_end() {
     assert!(ended.ended.is_empty() && !ended.rebuilt);
 }
 
+/// A motion id is given from the same mark as an object's: a `Play` whose
+/// id is at or below an id given before it (here the last part of the
+/// definition it plays, made earlier in its batch) is refused, and the
+/// batch with it.
+#[test]
+fn a_motion_id_at_or_below_the_mark_is_refused() {
+    let live = two_boxes();
+    let mut commands = fade(1000, 0, &[0]);
+    commands.push(play(150, 1000, &[Some(ObjectRef::Id(100))]));
+    let error = live.apply(&commands).expect_err("refused");
+    assert_eq!(
+        (error.command, error.problem),
+        (
+            commands.len() - 1,
+            BatchProblem::IdNotAboveMark {
+                id: 150,
+                mark: 1004
+            }
+        )
+    );
+    live.root.with_downcast::<Artboard, _>(|artboard| {
+        assert!(artboard.playing_motions().is_empty());
+        assert!(artboard.command_definition(1000).is_none());
+    });
+}
+
 /// `End` stops a playing motion where it is; a definition from an earlier
 /// batch plays again under a new motion id.
 #[test]

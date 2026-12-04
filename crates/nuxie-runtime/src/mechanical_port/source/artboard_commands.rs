@@ -158,6 +158,11 @@ pub enum BatchProblem {
     /// The id was given before and that object was dropped. Ids are never
     /// given twice.
     IdDropped(CommandId),
+    /// The id is at or below `mark`, the highest id given on this instance
+    /// before it, by an earlier batch or earlier in this one. Ids given on
+    /// an instance increase, so every id live or dropped is at or below the
+    /// mark, and no id is given twice.
+    IdNotAboveMark { id: CommandId, mark: CommandId },
     /// No object of this type key can be made.
     UnknownKind(u16),
     /// The kind is not a component, so it has no place in the tree (every

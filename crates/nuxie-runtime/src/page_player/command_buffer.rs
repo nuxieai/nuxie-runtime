@@ -945,6 +945,7 @@ pub fn batch_problem_code(problem: &BatchProblem) -> u32 {
         BatchProblem::ExitLoops => 62,
         BatchProblem::ExitTargetOutside { .. } => 63,
         BatchProblem::ExitSplitsReference { .. } => 64,
+        BatchProblem::IdNotAboveMark { .. } => 65,
     }
 }
 

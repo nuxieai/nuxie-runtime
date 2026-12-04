@@ -540,6 +540,41 @@ fn a_malformed_buffer_is_refused_whole_with_its_byte_and_record() {
     );
 }
 
+/// The two refusals that name what a caller does instead (UNIV-7831,
+/// UNIV-7833) have their own stable codes, which a C outcome carries as its
+/// `problem`, and the refusal's words carry the alternative.
+#[test]
+fn a_refusal_that_names_an_alternative_carries_its_code_and_the_alternative() {
+    use crate::page_player::command_buffer::batch_problem_code;
+    for (problem, code, instead) in [
+        (
+            BatchProblem::ShapeAboveBox {
+                element: ObjectRef::Loaded(3),
+                instead: INSTEAD_OF_A_BOX_UNDER_A_SHAPE,
+            },
+            45,
+            INSTEAD_OF_A_BOX_UNDER_A_SHAPE,
+        ),
+        (
+            BatchProblem::MoveOutsideLayout {
+                element: ObjectRef::Loaded(3),
+                instead: INSTEAD_OF_A_MOVE_OUTSIDE_LAYOUT,
+            },
+            46,
+            INSTEAD_OF_A_MOVE_OUTSIDE_LAYOUT,
+        ),
+    ] {
+        assert_eq!(batch_problem_code(&problem), code);
+        let refusal = CommandRefusal::Batch(BatchError {
+            command: 0,
+            problem,
+        });
+        assert_eq!(refusal.kind(), refusal::COMMAND);
+        assert_eq!(refusal.problem_code(), code);
+        assert!(refusal.to_string().contains(instead), "{refusal}");
+    }
+}
+
 /// A schema mismatch names both digests.
 #[test]
 fn a_schema_mismatch_names_both_digests() {

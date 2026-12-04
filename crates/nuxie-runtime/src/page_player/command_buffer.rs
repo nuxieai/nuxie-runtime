@@ -781,6 +781,8 @@ pub fn batch_problem_code(problem: &BatchProblem) -> u32 {
         BatchProblem::Lifecycle { .. } => 42,
         BatchProblem::UnknownAsset { .. } => 43,
         BatchProblem::AmbiguousAsset { .. } => 44,
+        BatchProblem::ShapeAboveBox { .. } => 45,
+        BatchProblem::MoveOutsideLayout { .. } => 46,
     }
 }
 

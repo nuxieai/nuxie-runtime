@@ -303,11 +303,12 @@ pub(super) struct Exit {
 }
 
 /// A box a batch's `Drop` starts leaving, checked with the drops: the box,
-/// as the command named it, and its exit's targets.
+/// as the command named it, and its exit's targets as the tree before the
+/// batch resolves them, judged with the motion steps.
 pub(in super::super) struct Leaves {
     pub(in super::super) element: CoreHandle,
     pub(in super::super) name: ObjectRef,
-    pub(in super::super) targets: Vec<Option<Target>>,
+    pub(in super::super) targets: Vec<Option<Result<Target, BatchProblem>>>,
 }
 
 /// What commands keep for motions on one instance.
@@ -611,11 +612,11 @@ impl MotionPlan {
     /// The one predicate every writer in a batch asks before it writes an
     /// object, or under it, outside that object's own making: a `Set` on an
     /// object that existed before the batch (`DefinitionIsFixed`), each
-    /// target of a `Play`, which its motion writes at every advance
-    /// (`DefinitionIsFixed`), and the parent of a `Create`
+    /// target of a `Play` and of an exit, which its motion writes at every
+    /// advance (`DefinitionIsFixed`), and the parent of a `Create`
     /// (`ParentNotInTree`). A `Set` on an object the batch makes is its
-    /// making, and asks nothing. A writer added later (a motion's exit
-    /// targets, a bind's or an animator's targets) asks it too. A file's own
+    /// making, and asks nothing. A writer added later (a bind's or an
+    /// animator's targets) asks it too. A file's own
     /// objects are never parts here: an interpolator the file loaded takes
     /// a `Set`, and a file's own animation keys what it keys.
     pub(in super::super) fn is_definition_part(
@@ -974,12 +975,29 @@ impl MotionPlan {
                     }
                 }
                 Command::Drop {
-                    exit: Some((definition, _)),
+                    exit: Some((definition, named)),
                     ..
                 } => {
                     let Some(leaves) = exits.get(&position) else {
                         continue;
                     };
+                    // Each target asks what a `Play`'s does: a definition
+                    // part is fixed, whatever else it is.
+                    let targets = named
+                        .iter()
+                        .zip(&leaves.targets)
+                        .map(|(named, resolved)| match (named, resolved) {
+                            (Some(named), Some(resolved)) => {
+                                if self.is_definition_part(*named, resolved.as_ref().ok(), creates)
+                                {
+                                    return Err(BatchProblem::DefinitionIsFixed(*named));
+                                }
+                                resolved.clone().map(Some)
+                            }
+                            _ => Ok(None),
+                        })
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(refuse)?;
                     if root.runtime_artboard_instance().is_none() {
                         return Err(refuse(BatchProblem::NotAnInstance));
                     }
@@ -992,13 +1010,13 @@ impl MotionPlan {
                     if !self.is_one_shot(&found) {
                         return Err(refuse(BatchProblem::ExitLoops));
                     }
-                    self.check_targets(&found, &leaves.targets, creates)
+                    self.check_targets(&found, &targets, creates)
                         .map_err(refuse)?;
                     self.steps.push(Step::Exit {
                         element: leaves.element.clone(),
                         name: leaves.name,
                         definition: found,
-                        targets: leaves.targets.clone(),
+                        targets,
                     });
                 }
                 _ => {}
@@ -1247,15 +1265,12 @@ impl Artboard {
     pub(crate) fn advance_motions_handle(root: &CoreHandle, elapsed_seconds: f32) -> bool {
         let (playing, exits) = root
             .with_downcast::<Artboard, _>(|artboard| {
-                artboard
-                    .command_tree
-                    .as_ref()
-                    .map(|tree| {
-                        (
-                            tree.motions.roster.playing().to_vec(),
-                            tree.motions.exits.clone(),
-                        )
-                    })
+                artboard.command_tree.as_ref().map(|tree| {
+                    (
+                        tree.motions.roster.playing().to_vec(),
+                        tree.motions.exits.clone(),
+                    )
+                })
             })
             .flatten()
             .unwrap_or_default();

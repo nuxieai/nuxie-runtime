@@ -2984,9 +2984,9 @@ earlier one, is refused (`DefinitionIsFixed`), since its motion would write
 it at every advance for every definition sharing it. One predicate decides
 all of these (`MotionPlan::is_definition_part`), and every writer in a batch
 asks it before writing an object outside that object's making: a `Set` on an
-object that existed before the batch, a `Play`'s targets, a `Create`'s parent
-(`ParentNotInTree`). A writer added later (a motion's exit targets, a bind's
-or an animator's targets) asks it too. The limit is on batches only: a
+object that existed before the batch, a `Play`'s targets, an exit's targets,
+a `Create`'s parent (`ParentNotInTree`). A writer added later (a bind's or an
+animator's targets) asks it too. The limit is on batches only: a
 file's own animations key what upstream lets them, an interpolator's
 properties among them, and an interpolator the file loaded takes a `Set`. Definition parts live in
 the arena, outside the object table and the tree; the parts by id are kept on
@@ -3106,7 +3106,8 @@ Our layer (UNIV-7710, stage 3d; `artboard_motions.rs` and
 drops a layout box after an exit plays on it. The exit is a `LinearAnimation`
 made by command, given with its targets by slot as a `Play` gives them, and
 checked by the same rules (`NotAMotionDefinition`, `SlotOutOfRange`,
-`SlotEmpty`, `TargetLacksProperty`). Each target must be the box or under it
+`SlotEmpty`, `TargetLacksProperty`), a definition part among them refused first
+(`DefinitionIsFixed`), as for a `Play`. Each target must be the box or under it
 (`ExitTargetOutside`): what the exit keys goes with the box. The drop itself
 is checked as a drop is, at once: a bound state machine refuses it
 (`DropWhileStateMachineBound`, the product route's refusal, unchanged), and so

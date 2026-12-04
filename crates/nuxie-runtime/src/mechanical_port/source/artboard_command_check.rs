@@ -166,22 +166,14 @@ impl Artboard {
                 note(refuse(problem), &mut first_error);
             } else {
                 if let Some((_, targets)) = exit {
-                    match Self::exit_targets(&tree, targets, &handle, &standing) {
-                        Ok(targets) => {
-                            exits.insert(
-                                position,
-                                artboard_motions::Leaves {
-                                    element: handle.clone(),
-                                    name: *element,
-                                    targets,
-                                },
-                            );
-                        }
-                        Err(problem) => {
-                            note(refuse(problem), &mut first_error);
-                            continue;
-                        }
-                    }
+                    exits.insert(
+                        position,
+                        artboard_motions::Leaves {
+                            element: handle.clone(),
+                            name: *element,
+                            targets: Self::exit_targets(&tree, targets, &handle, &standing),
+                        },
+                    );
                 }
                 drops.push((position, *element, handle));
             }
@@ -844,32 +836,31 @@ impl Artboard {
         Ok(moves)
     }
 
-    /// Our layer (UNIV-7710): an exit's targets, each `standing` (live and
-    /// not already leaving) and `element` or under it
-    /// (`ExitTargetOutside`), as the tree stands before the batch: what
-    /// the exit's own drop starts leaving is taken. An object this batch
-    /// creates is not one: nothing is created under a box that starts
-    /// leaving.
+    /// Our layer (UNIV-7710): an exit's targets, each resolved as the tree
+    /// stands before the batch: `standing` (live and not already leaving)
+    /// and `element` or under it (`ExitTargetOutside`); what the exit's own
+    /// drop starts leaving is taken. An object this batch creates is not
+    /// one: nothing is created under a box that starts leaving. Each is
+    /// judged with the motion steps, which first ask whether it names a
+    /// definition part (`MotionPlan::check_steps`).
     fn exit_targets(
         tree: &TreeAfter,
         targets: &[Option<ObjectRef>],
         element: &CoreHandle,
         standing: &dyn Fn(ObjectRef) -> Result<(CoreHandle, usize), BatchProblem>,
-    ) -> Result<Vec<Option<Target>>, BatchProblem> {
+    ) -> Vec<Option<Result<Target, BatchProblem>>> {
         let element = Place::Old(element.clone());
         targets
             .iter()
             .enumerate()
             .map(|(slot, target)| {
-                target
-                    .map(|target| {
-                        let (handle, at) = standing(target)?;
-                        if !tree.is_within(&Place::Old(handle.clone()), &element) {
-                            return Err(BatchProblem::ExitTargetOutside { slot: slot as u32 });
-                        }
-                        Ok(Target::Existing(handle, at))
-                    })
-                    .transpose()
+                target.map(|target| {
+                    let (handle, at) = standing(target)?;
+                    if !tree.is_within(&Place::Old(handle.clone()), &element) {
+                        return Err(BatchProblem::ExitTargetOutside { slot: slot as u32 });
+                    }
+                    Ok(Target::Existing(handle, at))
+                })
             })
             .collect()
     }

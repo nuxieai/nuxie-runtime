@@ -2920,12 +2920,10 @@ declares it:
   those whose callback is empty while a reader keeps what it read (a mask's
   bounds, an image's fit), and those no scene of the set-later test reaches
   on a drawn instance yet. An animation's or a driver's write of one, which
-  never rebuilds, can leave the instance stale. Some are stale even through
-  the rebuild, as on main and at the pin, with their fixes held for a
-  decision: a drawn clip keeps the fill rule its render path was made with,
-  a fill set to clockwise asks for a clockwise path its shape's composer did
-  not build, and the values a constraint reads with no callback at the pin
-  wait for something else to mark the constraint.
+  never rebuilds, can leave the instance stale. Two are stale even through
+  the rebuild, as at the pin, with their fixes held for a decision: a drawn
+  clip keeps the fill rule its render path was made with, and a fill set to
+  clockwise asks for a clockwise path its shape's composer did not build.
 
 A `Value` property is shown one of two ways: the set-later test sets it on an
 instance advanced and drawn before the `Set`, in a scene where its readers
@@ -2949,25 +2947,22 @@ A property moves to `Value` once a test sets it later with no rebuild and its
 frame equals the file loaded with it
 (`a_value_set_later_equals_the_value_created_with` over the oracle scenes,
 `a_value_no_callback_reported_set_later_draws_as_one_loaded_with_it` over the
-values that had no change callback). The seven values a constraint reads
-when it constrains that a Rive file can bind (a transform constraint's copy
-factors and limit values, a follow-path constraint's offset), which the pin
-leaves without a callback, mark the constraint dirty through one callback,
-`ConstraintBaseCallbacks::constraint_value_changed`, run after the setter
-lets go of the constraint, since a shape parent gives its constraints path
-dirt; a constraint with no parent yet marks nothing. A bound value shows on
-the next frame, where the pin shows it when something else next moves the
-constraint. The other values a constraint reads with no callback at the pin
-(a translation, scale or rotation constraint's copy and limit switches, its
-limit space, its source and destination spaces and its offset) are `Tree`
-and known stale, by a `Set` as on main: the rebuild rewires the graph
-without marking the constraint, so it keeps what it last constrained to.
-A callback for them is held for a decision. A stroke's
-`transformAffectsStroke` gives its shape's composer path dirt once the
-stroke is released, so the composer builds the other path. The check
-borrows the instance's object table for a batch of only `Set`s instead of
-copying it, so a batch of value sets copies nothing the size of the
-artboard. The tree revision does not move for a batch of sets.
+values that had no change callback). The values a constraint reads when it
+constrains that the pin leaves without a callback mark the constraint dirty
+through one callback, `ConstraintBaseCallbacks::constraint_value_changed`,
+run after the setter lets go of the constraint, since a shape parent gives
+its constraints path dirt; a constraint with no parent yet marks nothing.
+They are the seven a Rive file can bind (a transform constraint's copy
+factors and limit values, a follow-path constraint's offset), where a bound
+value shows on the next frame while the pin shows it when something else
+next moves the constraint, and a translation, scale or rotation constraint's
+copy and limit switches, its limit space, its source and destination spaces
+and its offset. A stroke's `transformAffectsStroke` gives its shape's
+composer path dirt once the stroke is released, so the composer builds the
+other path. The check borrows the instance's object table for a batch of
+only `Set`s instead of copying it, so a batch of value sets copies nothing
+the size of the artboard. The tree revision does not move for a batch of
+sets.
 
 One write. A batch's `Set` on an object that existed and a driver's
 `SceneWriter::set_*` land through one function (`write_existing`,

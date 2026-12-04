@@ -6805,38 +6805,17 @@ fn constrained_snapshots(
     live.snapshots()
 }
 
-/// The values of `constrained_writes` known stale after a batch's `Set`,
-/// its rebuild included, as on main and at the pin, with the callbacks
-/// that bring them up to date held for a decision (UNIV-7695): (owner,
-/// name). The rebuild rewires the graph without marking what they feed.
-const KNOWN_STALE_WRITES: &[(&str, &str)] = &[
-    ("TranslationConstraint", "doesCopy"),
-    ("TranslationConstraint", "min"),
-    ("TranslationConstraint", "max"),
-    ("TranslationConstraint", "minMaxSpaceValue"),
-    ("TranslationConstraint", "offset"),
-    ("TranslationConstraint", "doesCopyY"),
-    ("TranslationConstraint", "minY"),
-    ("TranslationConstraint", "maxY"),
-    ("TranslationConstraint", "sourceSpaceValue"),
-    ("TranslationConstraint", "destSpaceValue"),
-];
-
 /// A value whose setter reported no change, set by a batch on an object
 /// that existed, draws as the same object loaded with it (UNIV-7695): a
 /// `Value` one with no rebuild to dirty it, a `Tree` one through the
 /// batch's rebuild. Each write shows in the frame: the file with the value
-/// differs from the file without it. A value of `KNOWN_STALE_WRITES` must
-/// still differ, so the list shrinks when one is fixed; they are printed.
+/// differs from the file without it.
 #[test]
 fn a_value_no_callback_reported_set_later_draws_as_one_loaded_with_it() {
     let mut unseen = Vec::new();
     let mut rebuilt = Vec::new();
     let mut different = Vec::new();
-    let mut stale = Vec::new();
-    let mut fixed = Vec::new();
     for write in constrained_writes() {
-        let known_stale = KNOWN_STALE_WRITES.contains(&(write.owner, write.name));
         let expected = constrained_snapshots(&write.after());
         if first_difference(&constrained_snapshots(&write.before), &expected).is_none() {
             unseen.push(write.label());
@@ -6852,20 +6831,14 @@ fn a_value_no_callback_reported_set_later_draws_as_one_loaded_with_it() {
         if applied.rebuilt != tree {
             rebuilt.push(format!("{}: rebuilt {}", write.label(), applied.rebuilt));
         }
-        match (first_difference(&expected, &live.snapshots()), known_stale) {
-            (Some(_), true) => stale.push(write.label()),
-            (Some(difference), false) => different.push(format!("{}: {difference}", write.label())),
-            (None, true) => fixed.push(write.label()),
-            (None, false) => {}
+        if let Some(difference) = first_difference(&expected, &live.snapshots()) {
+            different.push(format!("{}: {difference}", write.label()));
         }
     }
-    println!("known stale, fix held: {stale:#?}");
     assert!(
-        unseen.is_empty() && rebuilt.is_empty() && different.is_empty() && fixed.is_empty(),
-        "not shown: {unseen:#?}\nrebuilt: {rebuilt:#?}\ndifferent: {different:#?}\n\
-         known stale yet drawn as loaded: {fixed:#?}"
+        unseen.is_empty() && rebuilt.is_empty() && different.is_empty(),
+        "not shown: {unseen:#?}\nrebuilt: {rebuilt:#?}\ndifferent: {different:#?}"
     );
-    assert_eq!(stale.len(), KNOWN_STALE_WRITES.len(), "{stale:#?}");
 }
 
 /// A stroke's `transformAffectsStroke` set on a shape drawn transparent,

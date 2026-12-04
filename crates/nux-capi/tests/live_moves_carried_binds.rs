@@ -436,6 +436,7 @@ impl Page {
                 focus_input_result_count: 0,
                 rule_report_count: 0,
                 taken_pointer_count: 0,
+                press_count: 0,
             };
             assert_eq!(
                 nux_player_step_result_info(result, &mut info),

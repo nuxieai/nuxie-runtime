@@ -824,7 +824,7 @@ struct CommandOutcome {
     moved: Vec<NuxSceneCommandObject>,
 }
 
-fn command_object(object: &ObjectRef) -> NuxSceneCommandObject {
+pub(crate) fn command_object(object: &ObjectRef) -> NuxSceneCommandObject {
     match *object {
         ObjectRef::Loaded(index) => NuxSceneCommandObject {
             kind: NUX_SCENE_COMMAND_OBJECT_LOADED,

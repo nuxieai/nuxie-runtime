@@ -1213,10 +1213,14 @@ fn rounds_each_under_the_byte_bound_and_together_over_it_fail_the_step() {
 }
 
 /// The reports a driver cut off at the bound carries into the next step
-/// are charged to that step's budget before its first round, beside the
-/// reports that step's own rounds make.
+/// are charged to a budget of the driver's own, not to that step's result:
+/// the host had them in the step that made them, and a carried report never
+/// reaches the host a second time. So a carried report and eight more that
+/// one budget could not hold together both fit: the driver is handed the
+/// carried report, then seven rounds' reports, and the step's result holds
+/// its own eight.
 #[test]
-fn reports_carried_past_a_cut_off_count_toward_the_next_step() {
+fn reports_carried_past_a_cut_off_are_charged_to_the_drivers_budget() {
     // Eight fit in one step, nine do not.
     let size = STEP_RESULT_BYTES * 2 / 17;
     let mut played = Played::new(reporting_nested(&"c".repeat(size)));
@@ -1228,16 +1232,18 @@ fn reports_carried_past_a_cut_off_count_toward_the_next_step() {
     assert_eq!(cut.events.len(), MAX_DRIVER_ROUNDS);
     assert_eq!(seen.borrow().len(), MAX_DRIVER_ROUNDS - 1);
     seen.borrow_mut().clear();
-    let error = played
+    let next = played
         .try_step(FRAME, vec![])
-        .err()
-        .expect("the carried report and eight more exceed the bound");
-    assert_eq!(error.kind, ErrorKind::LimitExceeded);
-    let seen = seen.borrow();
+        .expect("the carried report is charged to the driver's budget, not the step's");
     assert_eq!(
-        *seen,
+        next.events.len(),
+        MAX_DRIVER_ROUNDS,
+        "the step's result holds its own reports only"
+    );
+    assert_eq!(
+        *seen.borrow(),
         vec![size; MAX_DRIVER_ROUNDS],
-        "the carried report, then seven rounds' reports; the ninth never reaches the driver"
+        "the carried report, then seven rounds' reports; the eighth is carried again"
     );
 }
 
@@ -1419,11 +1425,12 @@ fn a_carried_report_comes_before_waiting_motion_completions() {
 }
 
 /// Reports carried for the driver and motion completions waiting beside
-/// them, together over a step's bound in each of several steps: each step
-/// takes, oldest first, what fits, and leaves the rest queued in order. Over
-/// the steps nothing is lost and nothing repeated, the driver hears every
-/// report the host did, in the host's order, a step later, and no step
-/// fails or settles while anything waits.
+/// them, together over one step's bound in each of several steps: each step
+/// takes, oldest first, what fits the driver's budget and what fits the
+/// step's result, and leaves the rest queued in order. Over the steps
+/// nothing is lost and nothing repeated, the driver hears every report the
+/// host did, in the host's order, a step later, and no step fails or
+/// settles while anything waits.
 #[test]
 fn carried_reports_and_completions_over_the_bound_keep_their_order_across_steps() {
     let size = 64;
@@ -1470,7 +1477,10 @@ fn carried_reports_and_completions_over_the_bound_keep_their_order_across_steps(
         }
         assert!(steps < 10, "the waiting reports drain");
     }
-    assert!(steps > 3, "the bound held them over several steps: {steps}");
+    assert!(
+        steps >= 3,
+        "the bounds held them over several steps: {steps}"
+    );
     let mut expected = vec![Seen::Event(size)];
     expected.extend(motions.iter().copied().map(Seen::Ended));
     assert_eq!(host, expected, "to the host: each once, in order");
@@ -1481,13 +1491,71 @@ fn carried_reports_and_completions_over_the_bound_keep_their_order_across_steps(
     );
 }
 
-/// A report carried past a cut-off that the next step has no room for
-/// waits, whole, for a step that has room, and the page is not settled
-/// while it waits: the page owes its driver that report, however quiet the
-/// step was otherwise. The steps it waits through do not fail, and the
-/// driver is handed it once, in the first round of the step with room.
+/// A burst of completions fails no later step on a page with a driver: 4096
+/// motions end in one step, a step's whole bound of reports, and in each
+/// step after it the driver resets "Nested", whose machine then reports an
+/// event. The completions are carried for the driver into the next step,
+/// and what is handed to the driver is charged to a budget of its own, so
+/// they leave the step's result its whole bound for the machine's report.
+/// Every completion reaches the host once and the driver once, in the order
+/// the motions ended.
 #[test]
-fn a_page_whose_driver_is_owed_a_carried_report_is_not_settled() {
+fn a_burst_of_completions_fails_no_later_step_on_a_page_with_a_driver() {
+    let size = 64;
+    let mut played = Played::new(reporting_nested(&"b".repeat(size)));
+    played.step(FRAME, vec![]);
+    let nested = played.object("Nested");
+    let on = Rc::new(Cell::new(false));
+    let heard = Rc::new(RefCell::new(Vec::new()));
+    let (switch, log) = (on.clone(), heard.clone());
+    played.drive(move |round, scene| {
+        log.borrow_mut().extend(
+            round
+                .reports
+                .iter()
+                .filter_map(|report| report.motion_ended),
+        );
+        if switch.get() && round.index == 0 {
+            assert_eq!(scene.reset(&nested), Ok(true));
+        }
+    });
+    let motions: Vec<_> = (10_001..=10_000 + 4096).collect();
+    play_one_shots(&played, &motions);
+    let burst = played.step(2.0, vec![]);
+    let mut host = ended(&burst);
+    assert_eq!(
+        host.len(),
+        motions.len(),
+        "the burst fills the step's bound"
+    );
+    on.set(true);
+    for step in 0..3 {
+        let output = played
+            .try_step(FRAME, vec![])
+            .unwrap_or_else(|error| panic!("step {step} after the burst: {error:?}"));
+        let events = output
+            .events
+            .iter()
+            .filter(|event| event.motion_ended.is_none())
+            .count();
+        assert_eq!(events, 1, "step {step}: the machine's event");
+        host.extend(ended(&output));
+    }
+    assert_eq!(host, motions, "to the host: each once, in order");
+    assert_eq!(
+        *heard.borrow(),
+        motions,
+        "to the driver: each once, in order"
+    );
+}
+
+/// What is handed to the driver is charged to a budget of its own, apart
+/// from the step's result: a carried report that the step's result could
+/// not hold beside 16 KiB of pointer results is handed to the driver's
+/// first round all the same, and the step does not fail. It is not in the
+/// step's result: the host had it in the step that made it.
+#[test]
+fn a_carried_report_is_charged_apart_from_the_steps_own_results() {
     // One report that fits a step alone and not beside 16 KiB of pointer
     // results.
     let size = STEP_RESULT_BYTES - 8 * 1024;
@@ -1518,24 +1586,18 @@ fn a_page_whose_driver_is_owed_a_carried_report_is_not_settled() {
             })
             .collect::<Vec<_>>()
     };
-    // The reset restarted the nested half-second animation; it ends here.
-    played
-        .try_step(1.0, crowded())
-        .expect("a carried report with no room fails no step");
-    for _ in 0..2 {
-        let waiting = played
-            .try_step(FRAME, crowded())
-            .expect("a carried report with no room fails no step");
-        assert!(!waiting.settled, "the carried report still waits");
-        assert!(waiting.events.is_empty());
-    }
-    assert!(seen.borrow().is_empty(), "no round was handed it yet");
-    let delivered = played.step(FRAME, vec![]);
-    assert_eq!(*seen.borrow(), [Seen::Event(size)]);
-    assert!(delivered.events.is_empty(), "not to the host a second time");
-    assert!(delivered.settled);
-    let quiet = played.step(FRAME, crowded());
-    assert!(quiet.settled, "the pointers alone leave the page settled");
+    let crowded_step = played
+        .try_step(FRAME, crowded())
+        .expect("the step's own results leave the carried report alone");
+    assert_eq!(
+        *seen.borrow(),
+        [Seen::Event(size)],
+        "handed to the driver in the crowded step"
+    );
+    assert!(
+        crowded_step.events.is_empty(),
+        "not to the host a second time"
+    );
 }
 
 /// A still player whose driver resets a nested machine, restarting its
@@ -3067,8 +3129,8 @@ pub(crate) const EVERY_TEST: &[(&str, fn())] = &[
         rounds_each_under_the_byte_bound_and_together_over_it_fail_the_step,
     ),
     (
-        "reports_carried_past_a_cut_off_count_toward_the_next_step",
-        reports_carried_past_a_cut_off_count_toward_the_next_step,
+        "reports_carried_past_a_cut_off_are_charged_to_the_drivers_budget",
+        reports_carried_past_a_cut_off_are_charged_to_the_drivers_budget,
     ),
     (
         "a_carried_report_comes_before_waiting_motion_completions",
@@ -3079,8 +3141,12 @@ pub(crate) const EVERY_TEST: &[(&str, fn())] = &[
         carried_reports_and_completions_over_the_bound_keep_their_order_across_steps,
     ),
     (
-        "a_page_whose_driver_is_owed_a_carried_report_is_not_settled",
-        a_page_whose_driver_is_owed_a_carried_report_is_not_settled,
+        "a_burst_of_completions_fails_no_later_step_on_a_page_with_a_driver",
+        a_burst_of_completions_fails_no_later_step_on_a_page_with_a_driver,
+    ),
+    (
+        "a_carried_report_is_charged_apart_from_the_steps_own_results",
+        a_carried_report_is_charged_apart_from_the_steps_own_results,
     ),
     (
         "a_reset_that_restarts_a_timed_animation_leaves_the_step_unsettled",

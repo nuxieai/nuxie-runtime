@@ -2509,31 +2509,79 @@ after the drops and before the `Set`s, in batch order. The check refuses:
 - every move while a state machine instance is bound to the instance
   (`MoveWhileStateMachineBound`): each hit drawable it built keeps facts
   about its ancestors from when it was bound. Stage 2 lifts this with the
-  drop refusal (UNIV-7709).
+  drop refusal (UNIV-7709);
+- a box with a shape above it, where it is or where it would go
+  (`ShapeAboveBox`, also for a `Drop`): a path finds its shape when it
+  attaches, walking up past any box, and the shape lists it among its
+  paths, which nothing takes back, so a dropped box's paths stayed drawn and
+  a moved box's stayed with the shape they left. Our compiler never writes a
+  box under a shape; a file made elsewhere may, and it loads and draws as
+  before (UNIV-7831). The refusal says what to do instead: drop the nearest
+  box above the shape, which takes the shape with it, and create the
+  content again in its new place. It is checked before the parent's kind,
+  so a box right under a shape gets this refusal, not
+  `MoveFromNonLayoutBox`;
+- a new parent that no layout reaches (`MoveOutsideLayout`): a box under
+  something the layout pass does not look through, such as a sliced node,
+  is never laid out, so a file leaves it with no frame, but a box moved
+  there kept the frame it had. `layout_reaches` decides it with the pass's
+  own child walk (`is_transparent_layout_container`, a solo's active child)
+  run upward from the nearest box that was live before the batch. A move out
+  of such a place applies, and a box created there starts never laid out,
+  as a file's does. The refusal says: drop the box and create it again in
+  its new place (UNIV-7833).
 
 A move to where the box already is (the same parent, after the sibling it
 already follows) is accepted and does nothing: it is not in the receipt,
 does not move the revision and, alone, does not rebuild.
 
 A move runs the parent-changed step (`parent_changed`), made of the pieces
-attach runs, split out so both call them (`resolve_parent`, `cache_parent`,
-`find_scroll_constraint`, the viewport restyle, and the placement among
-siblings and the layout resync a `Create` uses). In order: a scroll constraint
-on the box restyles the viewport it leaves and forgets the scroll mode it
-decided from it; the box leaves its old parent's children and takes its place
-among the new parent's; `parentId` and the cached parent name the new parent;
-the transform parent is read again; the old parent's layout children are
-synced, then the new one's; the box restyles, so it takes its layout context
-and inherited animation from the new parent on the next update; a scroll
-constraint on it restyles its new viewport; and a text input under it finds
-the scroll constraint above it again. Then the box's objects leave the order
+attach runs, split out so both call them (`resolve_parent`, the viewport
+restyle, and the placement among siblings and the layout resync a `Create`
+uses). In order: a scroll constraint on the box restyles the viewport it
+leaves; the box leaves its old parent's children and takes its place among
+the new parent's; `parentId` and the cached parent name the new parent; the
+old parent's layout children are synced, then the new one's; the box
+restyles, so it takes its layout context and inherited animation from the
+new parent on the next update; and a scroll constraint on it restyles its
+new viewport. Then every object in the box reads what it keeps about its
+ancestors again (`derive_from_ancestors_within`), the box first, in tree
+order, through each kind's `derive_from_ancestors`, the same function its
+attach hook calls on load and for a `Create`:
+
+- a transform component, its transform parent;
+- a shape, its deformer (the nearest sliced node above it);
+- a text input, the scroll constraint on its grandparent;
+- a scroll constraint, its scroll mode, decided from its viewport. It is
+  decided at the move, not in the rebuild, so a `Set` of a CSS scroll flag
+  in the same batch is ignored, as it is on a loaded instance.
+
+The attach hooks themselves cannot run again: most register on the parent
+once, and a second run would add a second path, paint or constraint, or
+reset typed text and scroll offsets. Then the box's objects leave the order
 list and are seated again as one block, as a created element is, in tree
 order. Everything else is the rebuild's, by the same code load runs:
 dependency edges, draw order and the draw list, collapse (which a box takes
-from its new ancestors), scroll content registration and the scroll mode,
-which a scroll constraint decides from its viewport. After the rebuild the
-moved box's transform, world transform and opacity are marked dirty through
-the rebuilt graph, and every box in it marks its layout node.
+from its new ancestors), scroll content registration, and a linear
+gradient's deformer, read from its shape's (none when the shape has none).
+After the rebuild the moved box's transform, world transform and opacity are
+marked dirty through the rebuilt graph, every box in it marks its layout
+node, and a shape whose deformer changed is marked so its paths are built
+again (a world transform change alone builds them again only under a sliced
+node). Since the two refusals above, a move can change a deformer only to
+none: a place a layout reaches has no sliced node above it.
+
+The command oracles' snapshot lists what each object keeps about its
+ancestors, on both sides, and checks each against what a walk of the tree
+as it stands finds, so a fault load shares is caught too. Scenes written as
+files prove what the command-built oracles cannot build: shapes, gradients,
+groups and nested boxes under sliced nodes, moved out, across and within
+rows, with drops, creates and refused moves
+(`shapes_under_sliced_nodes_equal_the_file_in_the_final_tree`, and the drawn
+gradient in `a_gradient_moved_out_of_a_slicer_loses_its_deformation`); and
+boxes holding text inputs moved between scroll columns and out of them, and
+scroll content moved between views, in CSS, mixed and translated scenes
+(`moves_between_scrolls_equal_the_file_in_the_final_tree`).
 
 A box moved among its siblings glides: with a layout transition on its
 style, the box goes from its old frame to its new one as it would after a

@@ -27,10 +27,9 @@ use crate::mechanical_port::source::{
                 paint_image_base::PaintImageBase, shape_paint_base::ShapePaintBase,
                 stroke_base::StrokeBase,
             },
-            shape_base::ShapeBase,
         },
     },
-    layout_component::{is_transparent_layout_container, layout_reaches},
+    layout_component::is_transparent_layout_container,
     semantic::semantic_dirt::SemanticDirt,
     shapes::{image::Image, path_flags::PathFlags},
 };
@@ -367,13 +366,13 @@ pub struct BatchApplied {
 #[derive(Debug, Default)]
 pub(super) struct CommandTree {
     /// Each live object created by command: its handle and table slot.
-    ids: HashMap<u32, (CoreHandle, usize)>,
+    pub(super) ids: HashMap<u32, (CoreHandle, usize)>,
     /// Every id ever given, live or dropped.
-    given: HashSet<u32>,
+    pub(super) given: HashSet<u32>,
     /// The table's length when the first batch came. Slots below it belong
     /// to the loaded file. No slot is given twice: a created object takes a
     /// slot past every slot the table has had.
-    loaded_len: usize,
+    pub(super) loaded_len: usize,
     /// Moves by one with each batch that creates, drops or moves anything.
     revision: u64,
 }
@@ -404,7 +403,7 @@ const TABLE_ID_PROPERTIES: &[&str] = &[
 
 /// How a kind reads a table-id property once its object is attached.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum IdRead {
+pub(super) enum IdRead {
     /// Resolved from the stored id at each use: an emptied slot reads as no
     /// object, and a new value is read at the next use.
     AtEachUse,
@@ -442,7 +441,7 @@ const REGISTERS_ON_NAMED: &[(&str, &str)] = &[
 
 /// How `kind` reads table-id `property` after attach, when it reads it
 /// again at all.
-fn id_read_again(kind: u16, property: u16) -> Option<IdRead> {
+pub(super) fn id_read_again(kind: u16, property: u16) -> Option<IdRead> {
     let definition = nuxie_schema::definition_by_type_key(kind)?;
     let name = schema_property(kind, property)?.name;
     IDS_READ_AGAIN
@@ -517,7 +516,7 @@ const NO_CHANGE_CALLBACK: &[(&str, &str)] = &[
 /// a created object never runs, or by a pass over the loaded file. A value
 /// written by command, on a created object or an existing one, is never
 /// read.
-const READ_AT_LOAD: &[(&str, &str)] = &[
+pub(super) const READ_AT_LOAD: &[(&str, &str)] = &[
     // The live move plan reads each box's flight key when the file loads.
     ("LayoutCssStyle", "flightKey"),
     // ScrollConstraint::import clones the backboard's physics it names.
@@ -584,7 +583,7 @@ const ACCEPTED_VALUES: &[(u16, &[RangeInclusive<u32>])] = &[
 ];
 
 /// Whether a whole-number `value` is one `property` takes.
-fn value_accepted(property: u16, value: &CommandValue) -> bool {
+pub(super) fn value_accepted(property: u16, value: &CommandValue) -> bool {
     let CommandValue::Unsigned(value) = value else {
         return true;
     };
@@ -595,7 +594,7 @@ fn value_accepted(property: u16, value: &CommandValue) -> bool {
 }
 
 /// Whether `property` of `kind` is listed in `list`.
-fn listed(list: &[(&str, &str)], kind: u16, property: u16) -> bool {
+pub(super) fn listed(list: &[(&str, &str)], kind: u16, property: u16) -> bool {
     let (Some(definition), Some(property)) = (
         nuxie_schema::definition_by_type_key(kind),
         schema_property(kind, property),
@@ -622,7 +621,7 @@ pub(super) fn no_change_callback(kind: u16, property: u16) -> bool {
 
 /// Whether the file format carries `property` of `kind`: a property its
 /// decoder reads. The others are the runtime's own state.
-fn is_file_property(kind: u16, property: u16) -> bool {
+pub(super) fn is_file_property(kind: u16, property: u16) -> bool {
     schema_property(kind, property).is_none_or(|property| property.deserializes)
 }
 
@@ -631,7 +630,7 @@ fn is_file_property(kind: u16, property: u16) -> bool {
 const ASSET_ID_PROPERTIES: &[(&str, &str)] = &[("TextStyle", "fontAssetId"), ("Image", "assetId")];
 
 /// Whether `property` of `kind` names a file asset.
-fn names_an_asset(kind: u16, property: u16) -> bool {
+pub(super) fn names_an_asset(kind: u16, property: u16) -> bool {
     let (Some(definition), Some(property)) = (
         nuxie_schema::definition_by_type_key(kind),
         schema_property(kind, property),
@@ -644,7 +643,7 @@ fn names_an_asset(kind: u16, property: u16) -> bool {
 }
 
 /// Whether `kind` registers itself on the object its `property` names.
-fn registers_on_named(kind: u16, property: u16) -> bool {
+pub(super) fn registers_on_named(kind: u16, property: u16) -> bool {
     let (Some(definition), Some(property)) = (
         nuxie_schema::definition_by_type_key(kind),
         schema_property(kind, property),
@@ -754,7 +753,7 @@ pub(super) fn refused_kind(kind: u16) -> Option<&'static str> {
         .map(|(_, reason)| *reason)
 }
 
-fn is_layout_kind(kind: u16) -> bool {
+pub(super) fn is_layout_kind(kind: u16) -> bool {
     kind == LayoutComponentBase::TYPE_KEY
         || crate::mechanical_port::source::core::Core::has_ancestor(
             kind,
@@ -775,7 +774,7 @@ pub(super) fn is_table_id(kind: u16, property: u16) -> bool {
 
 /// Every property of `kind` (with its ancestors) that names an object by
 /// table index, other than `parentId`.
-fn table_id_keys(kind: u16) -> Vec<u16> {
+pub(super) fn table_id_keys(kind: u16) -> Vec<u16> {
     let Some(definition) = nuxie_schema::definition_by_type_key(kind) else {
         return Vec::new();
     };
@@ -830,7 +829,7 @@ fn encode(value: &CommandValue, id_slot: u32) -> Vec<u8> {
 
 /// Write `value` into `object` as the importer would, with no change
 /// callback. Answers whether the object's decoder took it.
-fn write_field(
+pub(super) fn write_field(
     object: &mut dyn CoreObject,
     property: u16,
     value: &CommandValue,
@@ -842,7 +841,7 @@ fn write_field(
 }
 
 /// Whether `value` fits property `property` of `kind`.
-fn value_fits(kind: u16, property: u16, value: &CommandValue) -> bool {
+pub(super) fn value_fits(kind: u16, property: u16, value: &CommandValue) -> bool {
     let field = CoreRegistry::property_field_id(property.into());
     let declared = schema_property(kind, property).map(|property| property.declared_type);
     let table_id = is_table_id(kind, property);
@@ -861,30 +860,30 @@ fn value_fits(kind: u16, property: u16, value: &CommandValue) -> bool {
 
 /// A command's object, resolved at check time.
 #[derive(Clone, Debug, PartialEq)]
-enum Target {
+pub(super) enum Target {
     /// Live before the batch, with its table slot.
     Existing(CoreHandle, usize),
     /// Created earlier in this batch, by position among the batch's creates.
     New(usize),
 }
 
-struct NewObject {
-    command: usize,
-    id: u32,
-    kind: u16,
+pub(super) struct NewObject {
+    pub(super) command: usize,
+    pub(super) id: u32,
+    pub(super) kind: u16,
     /// Made and written at check time; inserted at apply.
-    object: Option<Box<dyn CoreObject>>,
-    handle: Option<CoreHandle>,
-    slot: usize,
-    parent: Target,
-    after: Option<Target>,
+    pub(super) object: Option<Box<dyn CoreObject>>,
+    pub(super) handle: Option<CoreHandle>,
+    pub(super) slot: usize,
+    pub(super) parent: Target,
+    pub(super) after: Option<Target>,
 }
 
-struct ExistingSet {
-    object: CoreHandle,
-    property: u16,
-    value: CommandValue,
-    id_slot: u32,
+pub(super) struct ExistingSet {
+    pub(super) object: CoreHandle,
+    pub(super) property: u16,
+    pub(super) value: CommandValue,
+    pub(super) id_slot: u32,
 }
 
 /// A shape's or a path's own path flags, read before a batch attaches.
@@ -894,159 +893,31 @@ enum PathFlagsBefore {
 }
 
 /// A checked `Move` that changes the tree.
-struct PlannedMove {
+pub(super) struct PlannedMove {
     /// The box as the command named it.
-    id: ObjectRef,
-    element: CoreHandle,
-    parent: Target,
-    after: Option<Target>,
+    pub(super) id: ObjectRef,
+    pub(super) element: CoreHandle,
+    pub(super) parent: Target,
+    pub(super) after: Option<Target>,
     /// Whether the box leaves its parent (or only its place among the
     /// parent's children).
-    new_parent: bool,
+    pub(super) new_parent: bool,
 }
 
-struct Plan {
-    creates: Vec<NewObject>,
-    sets: Vec<ExistingSet>,
+pub(super) struct Plan {
+    pub(super) creates: Vec<NewObject>,
+    pub(super) sets: Vec<ExistingSet>,
     /// Each dropped element in batch order.
-    drops: Vec<CoreHandle>,
+    pub(super) drops: Vec<CoreHandle>,
     /// Every object inside a dropped element, the elements included.
-    dropped: HashSet<CoreHandle>,
+    pub(super) dropped: HashSet<CoreHandle>,
     /// Each move in batch order, no-op moves left out.
-    moves: Vec<PlannedMove>,
+    pub(super) moves: Vec<PlannedMove>,
 }
 
-/// A place in the tree as the batch will leave it: an object that existed
-/// before the batch, or one it creates (by position among its creates).
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-enum Place {
-    Old(CoreHandle),
-    New(usize),
-}
-
-impl Place {
-    fn of(target: &Target) -> Self {
-        match target {
-            Target::Existing(handle, _) => Self::Old(handle.clone()),
-            Target::New(index) => Self::New(*index),
-        }
-    }
-}
-
-/// The tree as the batch will leave it, for checking moves before anything
-/// changes: the live tree with the batch's creates placed and its drops
-/// taken out, then each move applied in batch order. A parent's children
-/// are read from the live tree the first time they are asked for.
-struct TreeAfter<'a> {
-    creates: &'a [NewObject],
-    dropped: &'a HashSet<CoreHandle>,
-    children: HashMap<Place, Vec<Place>>,
-    parents: HashMap<Place, Option<Place>>,
-}
-
-impl<'a> TreeAfter<'a> {
-    fn new(creates: &'a [NewObject], dropped: &'a HashSet<CoreHandle>) -> Self {
-        Self {
-            creates,
-            dropped,
-            children: HashMap::new(),
-            parents: HashMap::new(),
-        }
-    }
-
-    fn is_style(&self, place: &Place) -> bool {
-        match place {
-            Place::Old(handle) => handle.is_type_of(LayoutComponentStyleBase::TYPE_KEY),
-            Place::New(index) => {
-                let kind = self.creates[*index].kind;
-                kind == LayoutComponentStyleBase::TYPE_KEY
-                    || crate::mechanical_port::source::core::Core::has_ancestor(
-                        kind,
-                        LayoutComponentStyleBase::TYPE_KEY,
-                    )
-            }
-        }
-    }
-
-    /// Where `place_element` puts a child: right after `after`, or first
-    /// after a leading style.
-    fn place_index(&self, children: &[Place], after: Option<&Place>) -> usize {
-        match after {
-            Some(after) => children
-                .iter()
-                .rposition(|child| child == after)
-                .map_or(children.len(), |at| at + 1),
-            None => usize::from(children.first().is_some_and(|first| self.is_style(first))),
-        }
-    }
-
-    fn children(&mut self, parent: &Place) -> &mut Vec<Place> {
-        if !self.children.contains_key(parent) {
-            let mut children: Vec<Place> = match parent {
-                Place::Old(handle) => children_of(handle)
-                    .into_iter()
-                    .filter(|child| !self.dropped.contains(child))
-                    .map(Place::Old)
-                    .collect(),
-                Place::New(_) => Vec::new(),
-            };
-            for (index, created) in self.creates.iter().enumerate() {
-                if &Place::of(&created.parent) != parent {
-                    continue;
-                }
-                let at = match parent {
-                    Place::Old(_) => {
-                        let after = created.after.as_ref().map(Place::of);
-                        self.place_index(&children, after.as_ref())
-                    }
-                    Place::New(_) => children.len(),
-                };
-                children.insert(at, Place::New(index));
-            }
-            self.children.insert(parent.clone(), children);
-        }
-        self.children.get_mut(parent).expect("just read")
-    }
-
-    fn parent(&self, place: &Place) -> Option<Place> {
-        if let Some(parent) = self.parents.get(place) {
-            return parent.clone();
-        }
-        match place {
-            Place::Old(handle) => component_parent(handle).map(Place::Old),
-            Place::New(index) => Some(Place::of(&self.creates[*index].parent)),
-        }
-    }
-
-    fn is_within(&self, place: &Place, ancestor: &Place) -> bool {
-        let mut current = Some(place.clone());
-        while let Some(node) = current {
-            if &node == ancestor {
-                return true;
-            }
-            current = self.parent(&node);
-        }
-        false
-    }
-
-    /// Move `element` under `parent` after `after`; answers whether that
-    /// changed the tree.
-    fn apply_move(&mut self, element: &Place, parent: &Place, after: Option<&Place>) -> bool {
-        let old_parent = self.parent(element).expect("a moved box has a parent");
-        let old_children = self.children(&old_parent);
-        let was = old_children
-            .iter()
-            .position(|child| child == element)
-            .expect("a child of its parent");
-        old_children.remove(was);
-        let mut children = std::mem::take(self.children(parent));
-        let at = self.place_index(&children, after);
-        children.insert(at, element.clone());
-        self.children.insert(parent.clone(), children);
-        self.parents.insert(element.clone(), Some(parent.clone()));
-        old_parent != *parent || at != was
-    }
-}
+// The live tree helpers below are private to the side that applies a batch:
+// the check (`artboard_command_check`) is a sibling module and reads
+// ancestry only through the tree the batch will leave.
 
 fn component_parent(object: &CoreHandle) -> Option<CoreHandle> {
     object
@@ -1079,8 +950,9 @@ fn is_within(object: &CoreHandle, ancestor: &CoreHandle) -> bool {
 
 impl Artboard {
     /// Our layer (UNIV-7604): apply one batch of commands to this live
-    /// instance. The batch is checked whole first, moves against the tree
-    /// as the batch will leave it; a refused batch changes nothing. Creates
+    /// instance. The batch is checked whole first, every question about
+    /// ancestry against the tree as the batch will leave it
+    /// (`artboard_command_check`); a refused batch changes nothing. Creates
     /// are applied first, and if attaching a created object fails,
     /// everything the batch created is removed again and the error is
     /// returned. Then drops, then moves (a move cannot fail once checked).
@@ -1196,739 +1068,10 @@ impl Artboard {
     }
 
     // ---- Check ----
-
-    fn check_commands(root: &CoreHandle, commands: &[Command]) -> Result<Plan, BatchError> {
-        let (objects, loaded_len, ids, given) = root
-            .with_downcast::<Artboard, _>(|artboard| {
-                let tree = artboard.command_tree.as_deref();
-                (
-                    artboard.objects.clone(),
-                    tree.map_or(artboard.objects.len(), |tree| tree.loaded_len),
-                    tree.map(|tree| tree.ids.clone()).unwrap_or_default(),
-                    tree.map(|tree| tree.given.clone()).unwrap_or_default(),
-                )
-            })
-            .expect("a live artboard");
-        let live = |reference: ObjectRef| -> Option<(CoreHandle, usize)> {
-            match reference {
-                ObjectRef::Loaded(index) => {
-                    let index = index as usize;
-                    (index < loaded_len)
-                        .then(|| objects.get(index).cloned().flatten())
-                        .flatten()
-                        .filter(CoreHandle::is_alive)
-                        .map(|handle| (handle, index))
-                }
-                ObjectRef::Id(id) => ids.get(&id).cloned(),
-            }
-        };
-        let created_ids: HashSet<u32> = commands
-            .iter()
-            .filter_map(|command| match command {
-                Command::Create { id, .. } => Some(*id),
-                _ => None,
-            })
-            .collect();
-
-        // Drops first: every other check needs to know what is dropped.
-        let mut first_error: Option<BatchError> = None;
-        let note = |error: BatchError, first: &mut Option<BatchError>| {
-            if first
-                .as_ref()
-                .is_none_or(|first| error.command < first.command)
-            {
-                *first = Some(error);
-            }
-        };
-        let mut drops: Vec<(usize, ObjectRef, CoreHandle)> = Vec::new();
-        for (position, command) in commands.iter().enumerate() {
-            let Command::Drop { element } = command else {
-                continue;
-            };
-            let refuse = |problem| BatchError {
-                command: position,
-                problem,
-            };
-            let Some((handle, _)) = live(*element) else {
-                let problem = match element {
-                    ObjectRef::Id(id) if created_ids.contains(id) && !ids.contains_key(id) => {
-                        BatchProblem::DropNewObject(*element)
-                    }
-                    _ => BatchProblem::NoSuchObject(*element),
-                };
-                note(refuse(problem), &mut first_error);
-                continue;
-            };
-            if &handle == root {
-                note(refuse(BatchProblem::DropRoot), &mut first_error);
-            } else if !handle.is_type_of(LayoutComponentBase::TYPE_KEY) {
-                note(
-                    refuse(BatchProblem::DropNotLayoutBox(*element)),
-                    &mut first_error,
-                );
-            } else if Self::shape_above(&handle) {
-                note(
-                    refuse(BatchProblem::ShapeAboveBox {
-                        element: *element,
-                        instead: INSTEAD_OF_A_BOX_UNDER_A_SHAPE,
-                    }),
-                    &mut first_error,
-                );
-            } else if drops.iter().any(|(_, _, other)| other == &handle) {
-                note(refuse(BatchProblem::DropTwice(*element)), &mut first_error);
-            } else {
-                drops.push((position, *element, handle));
-            }
-        }
-        if let Some((position, ..)) = drops.first()
-            && root
-                .artboard_dirty_handle()
-                .is_some_and(|row| row.has_bound_state_machine())
-        {
-            note(
-                BatchError {
-                    command: *position,
-                    problem: BatchProblem::DropWhileStateMachineBound,
-                },
-                &mut first_error,
-            );
-        }
-        let mut kept_drops = Vec::new();
-        let mut kept_positions = Vec::new();
-        for (position, element, handle) in &drops {
-            let outer = drops.iter().find(|(_, _, other)| {
-                other != handle && component_parent(handle).is_some_and(|p| is_within(&p, other))
-            });
-            match outer {
-                Some((_, outer, _)) => note(
-                    BatchError {
-                        command: *position,
-                        problem: BatchProblem::DropInsideDrop { outer: *outer },
-                    },
-                    &mut first_error,
-                ),
-                None => {
-                    kept_drops.push(handle.clone());
-                    kept_positions.push((*position, handle.clone()));
-                }
-            }
-        }
-        let dropped = Self::objects_within(&objects, &kept_drops);
-        if let Some(error) =
-            Self::check_cut_references(&objects, loaded_len, &ids, &dropped, &kept_positions)
-        {
-            note(error, &mut first_error);
-        }
-
-        // Then every command in order.
-        let mut creates: Vec<NewObject> = Vec::new();
-        let mut new_by_id: HashMap<u32, usize> = HashMap::new();
-        let mut last_child: HashMap<usize, usize> = HashMap::new();
-        let mut sets = Vec::new();
-        let mut next_slot = objects.len();
-        let result: Result<(), BatchError> = (|| {
-            for (position, command) in commands.iter().enumerate() {
-                let refuse = |problem| BatchError {
-                    command: position,
-                    problem,
-                };
-                let resolve = |reference: ObjectRef,
-                               new_by_id: &HashMap<u32, usize>|
-                 -> Result<Target, BatchError> {
-                    if let ObjectRef::Id(id) = reference
-                        && let Some(&index) = new_by_id.get(&id)
-                    {
-                        return Ok(Target::New(index));
-                    }
-                    let Some((handle, slot)) = live(reference) else {
-                        return Err(refuse(BatchProblem::NoSuchObject(reference)));
-                    };
-                    if dropped.contains(&handle) {
-                        return Err(refuse(BatchProblem::BeingDropped(reference)));
-                    }
-                    Ok(Target::Existing(handle, slot))
-                };
-                let slot_of = |target: &Target, creates: &[NewObject]| match target {
-                    Target::Existing(_, slot) => *slot,
-                    Target::New(index) => creates[*index].slot,
-                };
-                match command {
-                    Command::Create {
-                        id,
-                        kind,
-                        parent,
-                        after,
-                    } => {
-                        if ids.contains_key(id) || new_by_id.contains_key(id) {
-                            return Err(refuse(BatchProblem::IdInUse(*id)));
-                        }
-                        if given.contains(id) {
-                            return Err(refuse(BatchProblem::IdDropped(*id)));
-                        }
-                        let Some(mut object) = crate::make_core((*kind).into()) else {
-                            return Err(refuse(BatchProblem::UnknownKind(*kind)));
-                        };
-                        if object.as_component().is_none() {
-                            return Err(refuse(BatchProblem::NotAComponent(*kind)));
-                        }
-                        if let Some(reason) = refused_kind(*kind) {
-                            return Err(refuse(BatchProblem::RefusedKind {
-                                kind: *kind,
-                                reason,
-                            }));
-                        }
-                        let parent_target = resolve(*parent, &new_by_id)?;
-                        if is_layout_kind(*kind) {
-                            let parent_is_box = match &parent_target {
-                                Target::Existing(handle, _) => {
-                                    handle.is_type_of(LayoutComponentBase::TYPE_KEY)
-                                }
-                                Target::New(index) => is_layout_kind(creates[*index].kind),
-                            };
-                            if !parent_is_box {
-                                return Err(refuse(BatchProblem::ParentNotLayoutBox(*parent)));
-                            }
-                        } else if matches!(parent_target, Target::Existing(..)) {
-                            return Err(refuse(BatchProblem::ParentNotNew(*parent)));
-                        }
-                        let after_target = match (&parent_target, after) {
-                            (_, None) => None,
-                            (_, Some(after)) => Some(resolve(*after, &new_by_id)?),
-                        };
-                        match &parent_target {
-                            Target::Existing(parent_handle, _) => {
-                                if let Some(after_target) = &after_target {
-                                    let is_child = match after_target {
-                                        Target::Existing(handle, _) => {
-                                            children_of(parent_handle).contains(handle)
-                                        }
-                                        Target::New(index) => {
-                                            creates[*index].parent == parent_target
-                                        }
-                                    };
-                                    if !is_child {
-                                        return Err(refuse(BatchProblem::AfterNotChild {
-                                            after: after.expect("after is given"),
-                                            parent: *parent,
-                                        }));
-                                    }
-                                }
-                            }
-                            Target::New(parent_index) => {
-                                let last = last_child.get(parent_index).copied();
-                                let fits = match (&after_target, last) {
-                                    (None, None) => true,
-                                    (Some(Target::New(index)), Some(last)) => *index == last,
-                                    _ => false,
-                                };
-                                if !fits {
-                                    return Err(refuse(BatchProblem::AfterNotLast {
-                                        after: *after,
-                                        parent: *parent,
-                                    }));
-                                }
-                            }
-                        }
-                        let parent_slot = slot_of(&parent_target, &creates) as u32;
-                        let written = write_field(
-                            object.as_mut(),
-                            ComponentBase::PARENT_ID_PROPERTY_KEY,
-                            &CommandValue::Unsigned(parent_slot),
-                            0,
-                        );
-                        debug_assert!(written, "every component reads parentId");
-                        Self::read_current_format_version(object.as_mut());
-                        // A new object takes a slot past every slot the table
-                        // has had: a slot a drop emptied is never given again,
-                        // so a slot held from before names nothing new.
-                        let slot = next_slot;
-                        next_slot += 1;
-                        let index = creates.len();
-                        if let Target::New(parent_index) = parent_target {
-                            last_child.insert(parent_index, index);
-                        }
-                        new_by_id.insert(*id, index);
-                        creates.push(NewObject {
-                            command: position,
-                            id: *id,
-                            kind: *kind,
-                            object: Some(object),
-                            handle: None,
-                            slot,
-                            parent: parent_target,
-                            after: after_target,
-                        });
-                    }
-                    Command::Set {
-                        object,
-                        property,
-                        value,
-                    } => {
-                        let target = resolve(*object, &new_by_id)?;
-                        if *property == ComponentBase::PARENT_ID_PROPERTY_KEY {
-                            return Err(refuse(BatchProblem::ParentIdNotSettable));
-                        }
-                        let kind = match &target {
-                            Target::Existing(handle, _) => handle.core_type().unwrap_or_default(),
-                            Target::New(index) => creates[*index].kind,
-                        };
-                        let supported = match &target {
-                            Target::Existing(handle, _) => handle
-                                .with(|object| {
-                                    CoreRegistry::object_supports_property(
-                                        object,
-                                        (*property).into(),
-                                    )
-                                })
-                                .unwrap_or(false),
-                            Target::New(index) => CoreRegistry::object_supports_property(
-                                creates[*index].object.as_deref().expect("made at check"),
-                                (*property).into(),
-                            ),
-                        };
-                        if !supported {
-                            return Err(refuse(BatchProblem::PropertyNotOnKind {
-                                kind,
-                                property: *property,
-                            }));
-                        }
-                        if !value_fits(kind, *property, value) {
-                            return Err(refuse(BatchProblem::ValueDoesNotFit {
-                                property: *property,
-                            }));
-                        }
-                        if matches!(value, CommandValue::Number(number) if !number.is_finite()) {
-                            return Err(refuse(BatchProblem::NotFinite {
-                                property: *property,
-                            }));
-                        }
-                        if !value_accepted(*property, value) {
-                            return Err(refuse(BatchProblem::ValueOutOfRange {
-                                property: *property,
-                            }));
-                        }
-                        if !is_file_property(kind, *property) {
-                            return Err(refuse(BatchProblem::NotAFileProperty {
-                                property: *property,
-                            }));
-                        }
-                        if names_an_asset(kind, *property) {
-                            return Err(refuse(BatchProblem::NamesAnAsset {
-                                property: *property,
-                            }));
-                        }
-                        if listed(READ_AT_LOAD, kind, *property) {
-                            return Err(refuse(BatchProblem::ReadOnlyAtLoad {
-                                property: *property,
-                            }));
-                        }
-                        let id_slot = match value {
-                            CommandValue::Id(reference) => {
-                                let named = resolve(*reference, &new_by_id)?;
-                                if named == target {
-                                    return Err(refuse(BatchProblem::NamesItself {
-                                        property: *property,
-                                    }));
-                                }
-                                if matches!(target, Target::New(_))
-                                    && matches!(named, Target::Existing(..))
-                                    && registers_on_named(kind, *property)
-                                {
-                                    return Err(refuse(BatchProblem::RegistersOnExisting {
-                                        property: *property,
-                                    }));
-                                }
-                                slot_of(&named, &creates) as u32
-                            }
-                            _ => 0,
-                        };
-                        // Checked after the value so a value that does not fit, or names
-                        // nothing, is reported as that first.
-                        if matches!(target, Target::Existing(..))
-                            && resolved_only_at_attach(kind, *property)
-                        {
-                            return Err(refuse(BatchProblem::ResolvedOnlyAtAttach {
-                                kind,
-                                property: *property,
-                            }));
-                        }
-                        if matches!(target, Target::Existing(..))
-                            && no_change_callback(kind, *property)
-                        {
-                            return Err(refuse(BatchProblem::NoChangeCallback {
-                                kind,
-                                property: *property,
-                            }));
-                        }
-                        match target {
-                            Target::New(index) => {
-                                let object = creates[index].object.as_deref_mut().expect("made");
-                                if !write_field(object, *property, value, id_slot) {
-                                    return Err(refuse(BatchProblem::ValueNotRead {
-                                        property: *property,
-                                    }));
-                                }
-                            }
-                            Target::Existing(handle, _) => {
-                                if matches!(value, CommandValue::Bytes(_)) {
-                                    return Err(refuse(BatchProblem::BytesOnExistingObject {
-                                        property: *property,
-                                    }));
-                                }
-                                sets.push(ExistingSet {
-                                    object: handle,
-                                    property: *property,
-                                    value: value.clone(),
-                                    id_slot,
-                                });
-                            }
-                        }
-                    }
-                    Command::Drop { .. } | Command::Move { .. } => {}
-                }
-            }
-            Ok(())
-        })();
-        // Moves are checked against the tree as the creates and drops leave
-        // it, so after every create is known; those after a refused command
-        // are not reached, as the other commands after it are not.
-        let reached = result
-            .as_ref()
-            .err()
-            .map_or(commands.len(), |error| error.command);
-        if let Err(error) = result {
-            note(error, &mut first_error);
-        }
-        let moves = match Self::check_moves(
-            root,
-            &commands[..reached],
-            &live,
-            &ids,
-            &created_ids,
-            &dropped,
-            &creates,
-            &new_by_id,
-        ) {
-            Ok(moves) => moves,
-            Err(error) => {
-                note(error, &mut first_error);
-                Vec::new()
-            }
-        };
-        if let Some(error) = first_error {
-            return Err(error);
-        }
-        Ok(Plan {
-            creates,
-            sets,
-            drops: kept_drops,
-            dropped,
-            moves,
-        })
-    }
-
-    /// Check each `Move` in batch order against the tree as the batch will
-    /// leave it (`TreeAfter`): the creates placed, the drops taken out and
-    /// the earlier moves applied. A move that leaves its box where it is
-    /// changes nothing and is left out of the plan. An object this batch
-    /// creates is named only by a command after its `Create`.
-    #[allow(clippy::too_many_arguments)]
-    fn check_moves(
-        root: &CoreHandle,
-        commands: &[Command],
-        live: &dyn Fn(ObjectRef) -> Option<(CoreHandle, usize)>,
-        ids: &HashMap<u32, (CoreHandle, usize)>,
-        created_ids: &HashSet<u32>,
-        dropped: &HashSet<CoreHandle>,
-        creates: &[NewObject],
-        new_by_id: &HashMap<u32, usize>,
-    ) -> Result<Vec<PlannedMove>, BatchError> {
-        let first_move = commands
-            .iter()
-            .position(|command| matches!(command, Command::Move { .. }));
-        let Some(first_move) = first_move else {
-            return Ok(Vec::new());
-        };
-        if root
-            .artboard_dirty_handle()
-            .is_some_and(|row| row.has_bound_state_machine())
-        {
-            return Err(BatchError {
-                command: first_move,
-                problem: BatchProblem::MoveWhileStateMachineBound,
-            });
-        }
-        let mut tree = TreeAfter::new(creates, dropped);
-        let mut named: HashSet<CoreHandle> = HashSet::new();
-        let mut moves = Vec::new();
-        for (position, command) in commands.iter().enumerate() {
-            let Command::Move { id, parent, after } = command else {
-                continue;
-            };
-            let refuse = |problem| BatchError {
-                command: position,
-                problem,
-            };
-            let resolve = |reference: ObjectRef| -> Result<Target, BatchError> {
-                if let ObjectRef::Id(id) = reference
-                    && let Some(&index) = new_by_id.get(&id)
-                {
-                    return if creates[index].command < position {
-                        Ok(Target::New(index))
-                    } else {
-                        Err(refuse(BatchProblem::NoSuchObject(reference)))
-                    };
-                }
-                let Some((handle, slot)) = live(reference) else {
-                    return Err(refuse(BatchProblem::NoSuchObject(reference)));
-                };
-                if dropped.contains(&handle) {
-                    return Err(refuse(BatchProblem::BeingDropped(reference)));
-                }
-                Ok(Target::Existing(handle, slot))
-            };
-            let created_here =
-                matches!(id, ObjectRef::Id(n) if created_ids.contains(n) && !ids.contains_key(n));
-            if created_here {
-                return Err(refuse(BatchProblem::MoveNewObject(*id)));
-            }
-            let Target::Existing(element, _) = resolve(*id)? else {
-                return Err(refuse(BatchProblem::MoveNewObject(*id)));
-            };
-            if &element == root {
-                return Err(refuse(BatchProblem::MoveRoot));
-            }
-            if !element.is_type_of(LayoutComponentBase::TYPE_KEY) {
-                return Err(refuse(BatchProblem::MoveNotLayoutBox(*id)));
-            }
-            // Before the parent's kind: a box right under a shape is
-            // refused with what to do instead.
-            let under_shape = || BatchProblem::ShapeAboveBox {
-                element: *id,
-                instead: INSTEAD_OF_A_BOX_UNDER_A_SHAPE,
-            };
-            if Self::shape_above(&element) {
-                return Err(refuse(under_shape()));
-            }
-            if !component_parent(&element)
-                .is_some_and(|parent| parent.is_type_of(LayoutComponentBase::TYPE_KEY))
-            {
-                return Err(refuse(BatchProblem::MoveFromNonLayoutBox(*id)));
-            }
-            if !named.insert(element.clone()) {
-                return Err(refuse(BatchProblem::MoveTwice(*id)));
-            }
-            if let Some(host_kind) = Self::host_within(&element) {
-                return Err(refuse(BatchProblem::MoveHoldsHost {
-                    element: *id,
-                    host_kind,
-                }));
-            }
-            let parent_target = resolve(*parent)?;
-            let parent_is_box = match &parent_target {
-                Target::Existing(handle, _) => handle.is_type_of(LayoutComponentBase::TYPE_KEY),
-                Target::New(index) => is_layout_kind(creates[*index].kind),
-            };
-            if !parent_is_box {
-                return Err(refuse(BatchProblem::ParentNotLayoutBox(*parent)));
-            }
-            // A new box sits under the boxes the batch creates above it, and
-            // they under a box that was live before it: that box answers
-            // for all of them.
-            let mut above = parent_target.clone();
-            let live_box = loop {
-                match above {
-                    Target::Existing(handle, _) => break handle,
-                    Target::New(index) => above = creates[index].parent.clone(),
-                }
-            };
-            if Self::shape_above(&live_box) {
-                return Err(refuse(under_shape()));
-            }
-            if !layout_reaches(&live_box) {
-                return Err(refuse(BatchProblem::MoveOutsideLayout {
-                    element: *id,
-                    instead: INSTEAD_OF_A_MOVE_OUTSIDE_LAYOUT,
-                }));
-            }
-            let element_place = Place::Old(element.clone());
-            let parent_place = Place::of(&parent_target);
-            if tree.is_within(&parent_place, &element_place) {
-                return Err(refuse(BatchProblem::MoveUnderItself(*parent)));
-            }
-            let after_target = (*after).map(&resolve).transpose()?;
-            let after_place = after_target.as_ref().map(Place::of);
-            if let (Some(after), Some(after_place)) = (after, &after_place)
-                && (after_place == &element_place
-                    || !tree.children(&parent_place).contains(after_place))
-            {
-                return Err(refuse(BatchProblem::AfterNotChild {
-                    after: *after,
-                    parent: *parent,
-                }));
-            }
-            let new_parent = tree.parent(&element_place) != Some(parent_place.clone());
-            if tree.apply_move(&element_place, &parent_place, after_place.as_ref()) {
-                moves.push(PlannedMove {
-                    id: *id,
-                    element,
-                    parent: parent_target,
-                    after: after_target,
-                    new_parent,
-                });
-            }
-        }
-        Ok(moves)
-    }
-
-    /// Whether a shape sits above `object` (`ShapeAboveBox`).
-    fn shape_above(object: &CoreHandle) -> bool {
-        let mut current = component_parent(object);
-        while let Some(node) = current {
-            if node.is_type_of(ShapeBase::TYPE_KEY) {
-                return true;
-            }
-            current = component_parent(&node);
-        }
-        false
-    }
-
-    /// The kind of the first nested artboard, component list or keyed row
-    /// host at or under `element`, if any.
-    fn host_within(element: &CoreHandle) -> Option<u16> {
-        let mut stack = vec![element.clone()];
-        while let Some(node) = stack.pop() {
-            if node.is_type_of(NestedArtboard::TYPE_KEY)
-                || node.is_type_of(ArtboardComponentList::TYPE_KEY)
-                || node.is_type_of(crate::keyed_row_artboard::KeyedRowArtboard::TYPE_KEY)
-            {
-                return node.core_type();
-            }
-            stack.extend(children_of(&node));
-        }
-        None
-    }
-
-    /// A drop must not cut a reference an object resolved when attached
-    /// (`DropCutsReference`): a survivor whose table-id property names a
-    /// dropped object, unless its kind reads that id at each use, or a
-    /// dropped object that registered itself on a survivor it names. The
-    /// error is for the drop that takes the dropped side.
-    fn check_cut_references(
-        objects: &[Option<CoreHandle>],
-        loaded_len: usize,
-        ids: &HashMap<u32, (CoreHandle, usize)>,
-        dropped: &HashSet<CoreHandle>,
-        drops: &[(usize, CoreHandle)],
-    ) -> Option<BatchError> {
-        if dropped.is_empty() {
-            return None;
-        }
-        let name = |slot: usize| {
-            if slot < loaded_len {
-                return ObjectRef::Loaded(slot as u32);
-            }
-            ids.iter()
-                .find(|(_, (_, at))| *at == slot)
-                .map_or(ObjectRef::Loaded(slot as u32), |(id, _)| ObjectRef::Id(*id))
-        };
-        let position_of = |object: &CoreHandle| {
-            drops
-                .iter()
-                .find(|(_, element)| is_within(object, element))
-                .map_or(0, |(position, _)| *position)
-        };
-        let mut keys_by_kind: HashMap<u16, Vec<u16>> = HashMap::new();
-        let mut first: Option<BatchError> = None;
-        for (slot, holder) in objects.iter().enumerate() {
-            let Some(holder) = holder.as_ref().filter(|holder| holder.is_alive()) else {
-                continue;
-            };
-            let Some(kind) = holder.core_type() else {
-                continue;
-            };
-            let holder_dropped = dropped.contains(holder);
-            let keys = keys_by_kind
-                .entry(kind)
-                .or_insert_with(|| table_id_keys(kind));
-            for &key in keys.iter() {
-                let Some(value) = CoreRegistry::get_uint_handle(holder, key.into()) else {
-                    continue;
-                };
-                let Some(Some(named)) = objects.get(value as usize) else {
-                    continue;
-                };
-                let named_dropped = dropped.contains(named);
-                let cut = if holder_dropped {
-                    !named_dropped && registers_on_named(kind, key)
-                } else {
-                    named_dropped && id_read_again(kind, key) != Some(IdRead::AtEachUse)
-                };
-                if !cut {
-                    continue;
-                }
-                let (survivor, survivor_slot, dropped, dropped_slot) = if holder_dropped {
-                    (named, value as usize, holder, slot)
-                } else {
-                    (holder, slot, named, value as usize)
-                };
-                let error = BatchError {
-                    command: position_of(dropped),
-                    problem: BatchProblem::DropCutsReference {
-                        survivor: name(survivor_slot),
-                        survivor_kind: survivor.core_type().unwrap_or_default(),
-                        property: key,
-                        dropped: name(dropped_slot),
-                    },
-                };
-                if first
-                    .as_ref()
-                    .is_none_or(|first| error.command < first.command)
-                {
-                    first = Some(error);
-                }
-            }
-        }
-        first
-    }
-
-    /// Every live table object inside one of `elements`, the elements too.
-    fn objects_within(
-        objects: &[Option<CoreHandle>],
-        elements: &[CoreHandle],
-    ) -> HashSet<CoreHandle> {
-        if elements.is_empty() {
-            return HashSet::new();
-        }
-        let mut inside: HashMap<CoreHandle, bool> = elements
-            .iter()
-            .map(|element| (element.clone(), true))
-            .collect();
-        for object in objects.iter().flatten() {
-            let mut chain = Vec::new();
-            let mut current = Some(object.clone());
-            let answer = loop {
-                let Some(node) = current else {
-                    break false;
-                };
-                if let Some(&known) = inside.get(&node) {
-                    break known;
-                }
-                current = component_parent(&node);
-                chain.push(node);
-            };
-            for node in chain {
-                inside.insert(node, answer);
-            }
-        }
-        inside
-            .into_iter()
-            .filter_map(|(object, inside)| inside.then_some(object))
-            .collect()
-    }
+    // `check_commands` is in the sibling module `artboard_command_check`.
 
     /// What import reads from a file's header, for the current version.
-    fn read_current_format_version(object: &mut dyn CoreObject) {
+    pub(super) fn read_current_format_version(object: &mut dyn CoreObject) {
         let (major, minor) = (
             crate::mechanical_port::source::file::File::MAJOR_VERSION,
             crate::mechanical_port::source::file::File::MINOR_VERSION,

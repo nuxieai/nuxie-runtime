@@ -3714,13 +3714,16 @@ mod fixtures {
     /// paint of its own, holding a shape at (20, 20) with a 30 by 30
     /// rectangle: filled red (`Solid`), or with a linear gradient from red
     /// to blue across it (`Gradient`); or a group holding a gradient shape
-    /// (`Grouped`); or a 40 by 40 box holding a solid shape (`Nested`).
+    /// (`Grouped`); or a 40 by 40 box holding a solid shape (`Nested`); or
+    /// nothing (`Empty`); or another box of a slicer scene (`Around`).
     #[derive(Clone, Copy, Debug)]
     pub(super) enum Sliced {
         Solid(&'static str),
         Gradient(&'static str),
         Grouped(&'static str),
         Nested(&'static str),
+        Empty(&'static str),
+        Around(&'static str, &'static Sliced),
     }
 
     impl Sliced {
@@ -3729,8 +3732,39 @@ mod fixtures {
                 Sliced::Solid(name)
                 | Sliced::Gradient(name)
                 | Sliced::Grouped(name)
-                | Sliced::Nested(name) => name,
+                | Sliced::Nested(name)
+                | Sliced::Empty(name)
+                | Sliced::Around(name, _) => name,
             }
+        }
+    }
+
+    /// The box `item` of a slicer scene under `parent`, and what it holds.
+    fn sliced_box(
+        b: &mut Vec<u8>,
+        next: &mut u64,
+        ids: &mut std::collections::HashMap<&'static str, u32>,
+        parent: u64,
+        item: Sliced,
+    ) {
+        use V::*;
+        let id = css_box(b, next, parent, item.name(), &sized(40.0, 40.0), None);
+        ids.insert(item.name(), id as u32);
+        match item {
+            Sliced::Solid(_) => sliced_shape(b, next, id, false),
+            Sliced::Gradient(_) => sliced_shape(b, next, id, true),
+            Sliced::Grouped(_) => {
+                obj(b, "Node", &[("name", S("group")), ("parentId", U(id))]);
+                let group = *next;
+                *next += 1;
+                sliced_shape(b, next, group, true);
+            }
+            Sliced::Nested(_) => {
+                let inner = css_box(b, next, id, "inner", &sized(40.0, 40.0), None);
+                sliced_shape(b, next, inner, false);
+            }
+            Sliced::Empty(_) => {}
+            Sliced::Around(_, inner) => sliced_box(b, next, ids, id, *inner),
         }
     }
 
@@ -3850,30 +3884,7 @@ mod fixtures {
             let row = css_box(&mut b, &mut next, parent, row_name, &row_css, None);
             ids.insert(*row_name, row as u32);
             for item in boxes {
-                let id = css_box(
-                    &mut b,
-                    &mut next,
-                    row,
-                    item.name(),
-                    &sized(40.0, 40.0),
-                    None,
-                );
-                ids.insert(item.name(), id as u32);
-                match *item {
-                    Sliced::Solid(_) => sliced_shape(&mut b, &mut next, id, false),
-                    Sliced::Gradient(_) => sliced_shape(&mut b, &mut next, id, true),
-                    Sliced::Grouped(_) => {
-                        obj(&mut b, "Node", &[("name", S("group")), ("parentId", U(id))]);
-                        let group = next;
-                        next += 1;
-                        sliced_shape(&mut b, &mut next, group, true);
-                    }
-                    Sliced::Nested(_) => {
-                        let inner =
-                            css_box(&mut b, &mut next, id, "inner", &sized(40.0, 40.0), None);
-                        sliced_shape(&mut b, &mut next, inner, false);
-                    }
-                }
+                sliced_box(&mut b, &mut next, &mut ids, row, *item);
             }
         }
         (b, ids)
@@ -4676,6 +4687,94 @@ mod fixtures {
                 ("height", F(40.0)),
             ],
         );
+        b
+    }
+
+    /// `page_with_hosted_box` with the hosting box one box down: the row
+    /// (id 4) holds a 40 by 40 box "outer" (id 7) holding the box "holder"
+    /// (id 10) with the nested artboard "host" (id 13), then the red box
+    /// "plain" (id 14).
+    pub(super) fn page_with_hosted_box_in_a_box() -> Vec<u8> {
+        use V::*;
+        let mut b = named_header("$nuxie.page", 300.0, 100.0);
+        obj(
+            &mut b,
+            "ArtboardComponentList",
+            &[("name", S("screens")), ("parentId", U(0))],
+        );
+        let mut next = 4;
+        let mut row = sized(300.0, 100.0);
+        row.push(("display", U(1)));
+        let row = css_box(&mut b, &mut next, 0, "row", &row, None);
+        let outer = css_box(&mut b, &mut next, row, "outer", &sized(40.0, 40.0), None);
+        let holder = css_box(&mut b, &mut next, outer, "holder", &sized(40.0, 40.0), None);
+        assert_eq!(holder, 10);
+        obj(
+            &mut b,
+            "NestedArtboard",
+            &[
+                ("name", S("host")),
+                ("parentId", U(holder)),
+                ("artboardId", U(1)),
+            ],
+        );
+        next += 1;
+        let plain = css_box(
+            &mut b,
+            &mut next,
+            row,
+            "plain",
+            &sized(40.0, 40.0),
+            Some(RED),
+        );
+        assert_eq!(plain, 14);
+        obj(
+            &mut b,
+            "Artboard",
+            &[
+                ("name", S("inner")),
+                ("width", F(40.0)),
+                ("height", F(40.0)),
+            ],
+        );
+        b
+    }
+
+    /// A CSS artboard 300 by 100 holding a flex row "row" (id 3) with a
+    /// solo "solo" (id 6) of two 40 by 40 boxes, "x" (id 7) and "y" (id
+    /// 10), `y_active` choosing which one shows, and a red 40 by 40 box "b"
+    /// (id 13), in the row or, with `b_in_y`, in "y".
+    pub(super) fn solo_row(y_active: bool, b_in_y: bool) -> Vec<u8> {
+        use V::*;
+        let mut b = header(300.0, 100.0);
+        let mut next = 3;
+        let mut row = sized(300.0, 100.0);
+        row.push(("display", U(1)));
+        let row = css_box(&mut b, &mut next, 0, "row", &row, None);
+        obj(
+            &mut b,
+            "Solo",
+            &[
+                ("name", S("solo")),
+                ("parentId", U(row)),
+                ("activeComponentId", U(if y_active { 10 } else { 7 })),
+            ],
+        );
+        let solo = next;
+        next += 1;
+        css_box(&mut b, &mut next, solo, "x", &sized(40.0, 40.0), None);
+        let y = css_box(&mut b, &mut next, solo, "y", &sized(40.0, 40.0), None);
+        assert_eq!(y, 10);
+        let parent = if b_in_y { y } else { row };
+        let b_box = css_box(
+            &mut b,
+            &mut next,
+            parent,
+            "b",
+            &sized(40.0, 40.0),
+            Some(RED),
+        );
+        assert_eq!(b_box, 13);
         b
     }
 
@@ -5615,12 +5714,35 @@ fn slicer_scenes() -> Vec<[Vec<Sliced>; 3]> {
     use Sliced::*;
     vec![
         [
-            vec![Gradient("a"), Solid("b")],
+            vec![Gradient("a"), Solid("b"), Empty("f")],
             vec![Grouped("c")],
-            vec![Nested("d"), Gradient("e")],
+            vec![Nested("d"), Gradient("e"), Empty("g")],
         ],
-        [vec![Nested("a"), Grouped("b")], vec![], vec![Solid("c")]],
+        [
+            vec![Nested("a"), Grouped("b")],
+            vec![Empty("f")],
+            vec![Solid("c")],
+        ],
     ]
+}
+
+/// `rows` with the box named `inner` taken out and placed in the box
+/// named `outer`, which must be empty.
+fn sliced_into(rows: &[Vec<Sliced>; 3], inner: &str, outer: &str) -> [Vec<Sliced>; 3] {
+    let item = *rows
+        .iter()
+        .flatten()
+        .find(|item| item.name() == inner)
+        .expect("a box of the scene");
+    let held: &'static Sliced = Box::leak(Box::new(item));
+    sliced_without(rows, inner).map(|row| {
+        row.into_iter()
+            .map(|other| match other {
+                Sliced::Empty(name) if name == outer => Sliced::Around(name, held),
+                other => other,
+            })
+            .collect()
+    })
 }
 
 /// The commands for a box like a slicer scene's `Solid` box: the box `id`,
@@ -5701,6 +5823,10 @@ fn laid_out(row: usize) -> bool {
 /// (UNIV-7833): each box moved to every place of rows "in" and "across";
 /// a box of those rows moved to row "out" and back in a second batch; and
 /// a box created in row "out" moved to each of them in a second batch.
+/// What a layout reaches is read from the tree the whole batch leaves: each
+/// box moved into an empty box of row "out", alone and (refused) with the
+/// empty box then moved to row "in"; and each box moved into an empty box
+/// of a sliced row, with the empty box moved to row "out" before or after.
 fn slicer_cases(scene: &[Vec<Sliced>; 3]) -> Vec<SlicerCase> {
     let (_, ids) = fixtures::slicer_scene(scene);
     let loaded = |name: &str| ObjectRef::Loaded(ids[name]);
@@ -5897,6 +6023,61 @@ fn slicer_cases(scene: &[Vec<Sliced>; 3]) -> Vec<SlicerCase> {
                     expected: expected.clone(),
                 });
             }
+        }
+    }
+    // A move into an empty box, with the empty box moved in the same batch,
+    // before or after: what a layout reaches is read from the tree the
+    // whole batch leaves, where the layout pass lays it out.
+    let empties = scene
+        .iter()
+        .enumerate()
+        .flat_map(|(row, items)| items.iter().map(move |item| (row, *item)))
+        .filter_map(|(row, item)| matches!(item, Sliced::Empty(_)).then_some((row, item.name())));
+    for (row, empty) in empties {
+        let first_in = |row: usize| Some(ObjectRef::Loaded(ids[SLICER_ROWS[row]] + 2));
+        for name in names.iter().filter(|name| **name != empty) {
+            let into = Command::Move {
+                id: loaded(name),
+                parent: loaded(empty),
+                after: Some(ObjectRef::Loaded(ids[empty] + 2)),
+            };
+            if laid_out(row) {
+                case(
+                    format!("move {name} into {empty}"),
+                    vec![vec![into.clone()]],
+                    sliced_into(scene, name, empty),
+                );
+                refused.push(SlicerCase {
+                    name: format!("refused move {name} into {empty}, move {empty} to in:0"),
+                    batches: vec![vec![
+                        into,
+                        Command::Move {
+                            id: loaded(empty),
+                            parent: row_of(0),
+                            after: first_in(0),
+                        },
+                    ]],
+                    refusal: outside_layout(loaded(name)),
+                    expected: scene.clone(),
+                });
+                continue;
+            }
+            let to_out = Command::Move {
+                id: loaded(empty),
+                parent: row_of(2),
+                after: first_in(2),
+            };
+            let expected = sliced_into(&sliced_moved(scene, empty, 2, 0), name, empty);
+            case(
+                format!("move {empty} to out:0, move {name} into {empty}"),
+                vec![vec![to_out.clone(), into.clone()]],
+                expected.clone(),
+            );
+            case(
+                format!("move {name} into {empty}, move {empty} to out:0"),
+                vec![vec![into, to_out]],
+                expected,
+            );
         }
     }
     cases.extend(refused);
@@ -6121,6 +6302,160 @@ fn a_box_is_not_moved_where_no_layout_reaches() {
         ObjectRef::Loaded(ids["out"]),
     )])
     .expect("a box moved out of a sliced node");
+}
+
+/// What a layout reaches is read from the tree the batch leaves, a solo's
+/// active child as the batch's sets leave it: a box moved into the solo
+/// child a set in the same batch shows is laid out there, and is accepted;
+/// a box moved into the child a set hides would keep its old frame, and is
+/// refused (`MoveOutsideLayout`), whichever comes first in the batch.
+#[test]
+fn a_move_reads_the_solo_child_the_batch_shows() {
+    let active = key("Solo", "activeComponentId");
+    let show = |child: u32| Command::Set {
+        object: ObjectRef::Loaded(6),
+        property: active,
+        value: CommandValue::Id(ObjectRef::Loaded(child)),
+    };
+    let into = |parent: u32| Command::Move {
+        id: ObjectRef::Loaded(13),
+        parent: ObjectRef::Loaded(parent),
+        after: Some(ObjectRef::Loaded(parent + 2)),
+    };
+    let file = Live::load(&fixtures::solo_row(true, true)).expect("b in the shown y");
+    file.frame(0.0);
+    for batch in [[show(10), into(10)], [into(10), show(10)]] {
+        let live = Live::load(&fixtures::solo_row(false, false)).expect("solo row");
+        live.frame(0.0);
+        live.apply(&batch)
+            .unwrap_or_else(|error| panic!("{batch:?}: {error:?}"));
+        live.frame(0.0);
+        assert_eq!(
+            frame_of(&live.loaded(13)),
+            frame_of(&file.loaded(13)),
+            "{batch:?}"
+        );
+    }
+    let hidden = BatchProblem::MoveOutsideLayout {
+        element: ObjectRef::Loaded(13),
+        instead: INSTEAD_OF_A_MOVE_OUTSIDE_LAYOUT,
+    };
+    for batch in [[show(10), into(7)], [into(7), show(10)]] {
+        let live = Live::load(&fixtures::solo_row(false, false)).expect("solo row");
+        live.frame(0.0);
+        let error = live.apply(&batch).expect_err("refused");
+        assert_eq!(error.problem, hidden, "{batch:?}");
+    }
+}
+
+/// A box whose nested artboard the same batch drops is moved: the check
+/// reads what the box holds in the tree the batch leaves.
+#[test]
+fn a_box_whose_host_the_batch_drops_moves() {
+    let live = Live::load(&fixtures::page_with_hosted_box_in_a_box()).expect("page");
+    live.frame(0.0);
+    let applied = live
+        .apply(&[
+            Command::Drop {
+                element: ObjectRef::Loaded(10),
+            },
+            move_to(
+                ObjectRef::Loaded(7),
+                ObjectRef::Loaded(4),
+                Some(ObjectRef::Loaded(14)),
+            ),
+        ])
+        .expect("the box moves once its host is dropped");
+    assert_eq!(applied.moved, vec![ObjectRef::Loaded(7)]);
+    // Without the drop it is refused.
+    let live = Live::load(&fixtures::page_with_hosted_box_in_a_box()).expect("page");
+    live.frame(0.0);
+    let error = live
+        .apply(&[move_to(
+            ObjectRef::Loaded(7),
+            ObjectRef::Loaded(4),
+            Some(ObjectRef::Loaded(14)),
+        )])
+        .expect_err("refused");
+    assert!(
+        matches!(error.problem, BatchProblem::MoveHoldsHost { .. }),
+        "{error:?}"
+    );
+}
+
+/// `layout_reaches` is the layout pass's own walk run upward: over the live
+/// tree, it reaches exactly the boxes the pass collects going down from the
+/// artboard (`layout_providers_occurrence`), on every slicer scene and on a
+/// solo row whichever child it shows. The check runs the same walk over the
+/// tree a batch leaves.
+#[test]
+fn layout_reaches_is_the_pass_walk_run_upward() {
+    use crate::mechanical_port::source::layout_component::{
+        LayoutComponent, LiveTree, layout_reaches,
+    };
+    let mut files: Vec<Vec<u8>> = slicer_scenes()
+        .iter()
+        .map(|scene| fixtures::slicer_scene(scene).0)
+        .collect();
+    for (y_active, b_in_y) in [(false, false), (true, true), (true, false), (false, true)] {
+        files.push(fixtures::solo_row(y_active, b_in_y));
+    }
+    let (mut reached_boxes, mut unreached_boxes) = (0, 0);
+    for (index, bytes) in files.iter().enumerate() {
+        let live = Live::load(bytes).expect("a scene");
+        live.frame(0.0);
+        let mut collected = HashSet::new();
+        let mut owners = vec![live.root.clone()];
+        while let Some(owner) = owners.pop() {
+            for (child, _) in LayoutComponent::layout_providers_occurrence(&owner) {
+                if child.is_type_of(LayoutComponentBase::TYPE_KEY)
+                    && collected.insert(child.clone())
+                {
+                    owners.push(child);
+                }
+            }
+        }
+        for object in live.table().into_iter().flatten() {
+            if object == live.root || !object.is_type_of(LayoutComponentBase::TYPE_KEY) {
+                continue;
+            }
+            let reaches = layout_reaches(&LiveTree, &object);
+            assert_eq!(
+                reaches,
+                collected.contains(&object),
+                "file {index}, {:?}",
+                object.core_type()
+            );
+            if reaches {
+                reached_boxes += 1;
+            } else {
+                unreached_boxes += 1;
+            }
+        }
+    }
+    assert!(
+        reached_boxes > 0 && unreached_boxes > 0,
+        "{reached_boxes} reached, {unreached_boxes} not"
+    );
+}
+
+/// The batch check reads ancestry only through the tree the batch leaves:
+/// the check module names none of the live tree's accessors (the planned
+/// tree's own module is the one place that reads them), and none of the
+/// apply side's helpers is in its reach.
+#[test]
+fn the_batch_check_reads_no_live_ancestry() {
+    let check = include_str!("artboard_command_check.rs");
+    for live in [
+        "component_parent",
+        "children_of",
+        "as_container_component",
+        ".children()",
+        "active_component",
+        "LiveTree",
+    ] {
+        assert!(!check.contains(live), "the check reads `{live}`");
+    }
 }
 
 use fixtures::{ScrollShape, Scrolled};

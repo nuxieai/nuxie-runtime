@@ -51,51 +51,92 @@ pub fn is_transparent_layout_container(component: &CoreHandle) -> bool {
             .is_type_of(crate::mechanical_port::source::generated::solo_base::SoloBase::TYPE_KEY)
 }
 
+/// Our layer (UNIV-7604): where `layout_reaches` reads a tree from. The
+/// walk is one function over either tree: the live one, as the layout pass
+/// reads it now (`LiveTree`), or the one a batch of commands will leave,
+/// which a batch check plans before anything changes.
+pub(crate) trait LayoutAncestry {
+    type Node: Clone + PartialEq;
+    /// The node's parent, None at the artboard.
+    fn parent(&self, node: &Self::Node) -> Option<Self::Node>;
+    /// Whether the node is a layout box (the artboard is one).
+    fn is_layout_box(&self, node: &Self::Node) -> bool;
+    /// Whether the pass looks through the node
+    /// (`is_transparent_layout_container`).
+    fn is_transparent(&self, node: &Self::Node) -> bool;
+    /// Of a solo, its active component (None when it shows none); None when
+    /// the node is not a solo.
+    fn solo_active(&self, node: &Self::Node) -> Option<Option<Self::Node>>;
+}
+
 /// Our layer (UNIV-7604): whether the artboard's layout reaches the layout
-/// box `owner`, so that the layout pass lays out what is placed under it.
-/// It is the walk the pass collects a box's layout children with
+/// box `owner` in `tree`, so that the layout pass lays out what is placed
+/// under it. It is the walk the pass collects a box's layout children with
 /// (`layout_providers_children_with_solo`), run upward: from `owner`, each
 /// step up passes only containers the pass looks through
 /// (`is_transparent_layout_container`; of a solo, only its active
 /// component) to the next layout box, until the artboard. Anything else
 /// above, such as a sliced node or a shape, ends the walk: no layout reaches
 /// what is under it.
-pub fn layout_reaches(owner: &CoreHandle) -> bool {
-    let parent_of = |node: &CoreHandle| {
-        node.with(|object| object.component_parent_handle())
-            .flatten()
-    };
+pub(crate) fn layout_reaches<T: LayoutAncestry>(tree: &T, owner: &T::Node) -> bool {
     let mut child = owner.clone();
-    let Some(mut current) = parent_of(owner) else {
+    let Some(mut current) = tree.parent(owner) else {
         // The artboard.
         return true;
     };
     loop {
-        if current.is_type_of(LayoutComponentBase::TYPE_KEY) {
+        if tree.is_layout_box(&current) {
             child = current.clone();
-            match parent_of(&current) {
+            match tree.parent(&current) {
                 Some(parent) => current = parent,
                 None => return true,
             }
             continue;
         }
-        if !is_transparent_layout_container(&current) {
+        if !tree.is_transparent(&current) {
             return false;
         }
-        let active =
-            current.with_downcast::<crate::mechanical_port::source::solo::Solo, _>(|solo| {
-                solo.active_component()
-            });
-        if let Some(active) = active
+        if let Some(active) = tree.solo_active(&current)
             && active.as_ref() != Some(&child)
         {
             return false;
         }
-        let Some(parent) = parent_of(&current) else {
+        let Some(parent) = tree.parent(&current) else {
             return false;
         };
         child = current;
         current = parent;
+    }
+}
+
+/// The live tree, as the layout pass reads it now. Only tests read it, to
+/// tie `layout_reaches` to the pass's own downward walk: a batch check asks
+/// about ancestry only through the tree the batch will leave, and a build
+/// without tests has no live instance of the walk to call.
+#[cfg(test)]
+pub(crate) struct LiveTree;
+
+#[cfg(test)]
+impl LayoutAncestry for LiveTree {
+    type Node = CoreHandle;
+
+    fn parent(&self, node: &CoreHandle) -> Option<CoreHandle> {
+        node.with(|object| object.component_parent_handle())
+            .flatten()
+    }
+
+    fn is_layout_box(&self, node: &CoreHandle) -> bool {
+        node.is_type_of(LayoutComponentBase::TYPE_KEY)
+    }
+
+    fn is_transparent(&self, node: &CoreHandle) -> bool {
+        is_transparent_layout_container(node)
+    }
+
+    fn solo_active(&self, node: &CoreHandle) -> Option<Option<CoreHandle>> {
+        node.with_downcast::<crate::mechanical_port::source::solo::Solo, _>(|solo| {
+            solo.active_component()
+        })
     }
 }
 

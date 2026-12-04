@@ -1,0 +1,730 @@
+//! Our layer (UNIV-7604): check a batch of commands whole before anything
+//! changes (`Artboard::apply_commands`). Every check that asks about
+//! ancestry (a parent, a child, what sits above or under a box, whether a
+//! layout reaches it) asks the tree as the batch will leave it
+//! (`TreeAfter`, in the child module `tree`), recorded in the order the
+//! batch applies: drops, creates, the sets that change a solo's active
+//! component, moves.
+//!
+//! It is a sibling of the module that applies a batch
+//! (`artboard_commands`), not a child of it, so the apply side's live tree
+//! helpers are out of its reach, and `TreeAfter` keeps its own live reads
+//! private: the check has no way to read the live tree's ancestry but
+//! through the tree the batch leaves.
+use super::artboard_commands::{
+    ExistingSet, IdRead, NewObject, Plan, PlannedMove, READ_AT_LOAD, Target, id_read_again,
+    is_file_property, is_layout_kind, listed, names_an_asset, no_change_callback, refused_kind,
+    registers_on_named, resolved_only_at_attach, table_id_keys, value_accepted, value_fits,
+    write_field,
+};
+use super::*;
+use crate::mechanical_port::source::generated::{
+    component_base::ComponentBase, solo_base::SoloBase,
+};
+
+#[path = "artboard_command_tree.rs"]
+mod tree;
+use tree::{Place, TreeAfter};
+
+impl Artboard {
+    pub(super) fn check_commands(
+        root: &CoreHandle,
+        commands: &[Command],
+    ) -> Result<Plan, BatchError> {
+        let (objects, loaded_len, ids, given) = root
+            .with_downcast::<Artboard, _>(|artboard| {
+                let tree = artboard.command_tree.as_deref();
+                (
+                    artboard.objects.clone(),
+                    tree.map_or(artboard.objects.len(), |tree| tree.loaded_len),
+                    tree.map(|tree| tree.ids.clone()).unwrap_or_default(),
+                    tree.map(|tree| tree.given.clone()).unwrap_or_default(),
+                )
+            })
+            .expect("a live artboard");
+        let live = |reference: ObjectRef| -> Option<(CoreHandle, usize)> {
+            match reference {
+                ObjectRef::Loaded(index) => {
+                    let index = index as usize;
+                    (index < loaded_len)
+                        .then(|| objects.get(index).cloned().flatten())
+                        .flatten()
+                        .filter(CoreHandle::is_alive)
+                        .map(|handle| (handle, index))
+                }
+                ObjectRef::Id(id) => ids.get(&id).cloned(),
+            }
+        };
+        let created_ids: HashSet<u32> = commands
+            .iter()
+            .filter_map(|command| match command {
+                Command::Create { id, .. } => Some(*id),
+                _ => None,
+            })
+            .collect();
+        let mut tree = TreeAfter::new();
+
+        // Drops first: every other check needs to know what is dropped. They
+        // apply first too (after the creates, which nothing dropped holds),
+        // so they read the tree as found.
+        let mut first_error: Option<BatchError> = None;
+        let note = |error: BatchError, first: &mut Option<BatchError>| {
+            if first
+                .as_ref()
+                .is_none_or(|first| error.command < first.command)
+            {
+                *first = Some(error);
+            }
+        };
+        let mut drops: Vec<(usize, ObjectRef, CoreHandle)> = Vec::new();
+        for (position, command) in commands.iter().enumerate() {
+            let Command::Drop { element } = command else {
+                continue;
+            };
+            let refuse = |problem| BatchError {
+                command: position,
+                problem,
+            };
+            let Some((handle, _)) = live(*element) else {
+                let problem = match element {
+                    ObjectRef::Id(id) if created_ids.contains(id) && !ids.contains_key(id) => {
+                        BatchProblem::DropNewObject(*element)
+                    }
+                    _ => BatchProblem::NoSuchObject(*element),
+                };
+                note(refuse(problem), &mut first_error);
+                continue;
+            };
+            if &handle == root {
+                note(refuse(BatchProblem::DropRoot), &mut first_error);
+            } else if !handle.is_type_of(LayoutComponentBase::TYPE_KEY) {
+                note(
+                    refuse(BatchProblem::DropNotLayoutBox(*element)),
+                    &mut first_error,
+                );
+            } else if tree.shape_above(&Place::Old(handle.clone())) {
+                note(
+                    refuse(BatchProblem::ShapeAboveBox {
+                        element: *element,
+                        instead: INSTEAD_OF_A_BOX_UNDER_A_SHAPE,
+                    }),
+                    &mut first_error,
+                );
+            } else if drops.iter().any(|(_, _, other)| other == &handle) {
+                note(refuse(BatchProblem::DropTwice(*element)), &mut first_error);
+            } else {
+                drops.push((position, *element, handle));
+            }
+        }
+        if let Some((position, ..)) = drops.first()
+            && root
+                .artboard_dirty_handle()
+                .is_some_and(|row| row.has_bound_state_machine())
+        {
+            note(
+                BatchError {
+                    command: *position,
+                    problem: BatchProblem::DropWhileStateMachineBound,
+                },
+                &mut first_error,
+            );
+        }
+        let mut kept_drops = Vec::new();
+        let mut kept_positions = Vec::new();
+        for (position, element, handle) in &drops {
+            let outer = drops.iter().find(|(_, _, other)| {
+                other != handle
+                    && tree
+                        .parent(&Place::Old(handle.clone()))
+                        .is_some_and(|parent| tree.is_within(&parent, &Place::Old(other.clone())))
+            });
+            match outer {
+                Some((_, outer, _)) => note(
+                    BatchError {
+                        command: *position,
+                        problem: BatchProblem::DropInsideDrop { outer: *outer },
+                    },
+                    &mut first_error,
+                ),
+                None => {
+                    kept_drops.push(handle.clone());
+                    kept_positions.push((*position, handle.clone()));
+                }
+            }
+        }
+        let dropped = tree.objects_within(&objects, &kept_drops);
+        if let Some(error) =
+            Self::check_cut_references(&tree, &objects, loaded_len, &ids, &dropped, &kept_positions)
+        {
+            note(error, &mut first_error);
+        }
+        tree.drop_objects(dropped.clone());
+
+        // Then every command in order.
+        let mut creates: Vec<NewObject> = Vec::new();
+        let mut new_by_id: HashMap<u32, usize> = HashMap::new();
+        let mut last_child: HashMap<usize, usize> = HashMap::new();
+        let mut sets = Vec::new();
+        let mut next_slot = objects.len();
+        let result: Result<(), BatchError> = (|| {
+            for (position, command) in commands.iter().enumerate() {
+                let refuse = |problem| BatchError {
+                    command: position,
+                    problem,
+                };
+                let resolve = |reference: ObjectRef,
+                               new_by_id: &HashMap<u32, usize>|
+                 -> Result<Target, BatchError> {
+                    if let ObjectRef::Id(id) = reference
+                        && let Some(&index) = new_by_id.get(&id)
+                    {
+                        return Ok(Target::New(index));
+                    }
+                    let Some((handle, slot)) = live(reference) else {
+                        return Err(refuse(BatchProblem::NoSuchObject(reference)));
+                    };
+                    if dropped.contains(&handle) {
+                        return Err(refuse(BatchProblem::BeingDropped(reference)));
+                    }
+                    Ok(Target::Existing(handle, slot))
+                };
+                let slot_of = |target: &Target, creates: &[NewObject]| match target {
+                    Target::Existing(_, slot) => *slot,
+                    Target::New(index) => creates[*index].slot,
+                };
+                match command {
+                    Command::Create {
+                        id,
+                        kind,
+                        parent,
+                        after,
+                    } => {
+                        if ids.contains_key(id) || new_by_id.contains_key(id) {
+                            return Err(refuse(BatchProblem::IdInUse(*id)));
+                        }
+                        if given.contains(id) {
+                            return Err(refuse(BatchProblem::IdDropped(*id)));
+                        }
+                        let Some(mut object) = crate::make_core((*kind).into()) else {
+                            return Err(refuse(BatchProblem::UnknownKind(*kind)));
+                        };
+                        if object.as_component().is_none() {
+                            return Err(refuse(BatchProblem::NotAComponent(*kind)));
+                        }
+                        if let Some(reason) = refused_kind(*kind) {
+                            return Err(refuse(BatchProblem::RefusedKind {
+                                kind: *kind,
+                                reason,
+                            }));
+                        }
+                        let parent_target = resolve(*parent, &new_by_id)?;
+                        if is_layout_kind(*kind) {
+                            let parent_is_box = match &parent_target {
+                                Target::Existing(handle, _) => {
+                                    handle.is_type_of(LayoutComponentBase::TYPE_KEY)
+                                }
+                                Target::New(index) => is_layout_kind(creates[*index].kind),
+                            };
+                            if !parent_is_box {
+                                return Err(refuse(BatchProblem::ParentNotLayoutBox(*parent)));
+                            }
+                        } else if matches!(parent_target, Target::Existing(..)) {
+                            return Err(refuse(BatchProblem::ParentNotNew(*parent)));
+                        }
+                        let after_target = match (&parent_target, after) {
+                            (_, None) => None,
+                            (_, Some(after)) => Some(resolve(*after, &new_by_id)?),
+                        };
+                        match &parent_target {
+                            Target::Existing(..) => {
+                                if let Some(after_target) = &after_target
+                                    && !tree.is_child(
+                                        &Place::of(&parent_target),
+                                        &Place::of(after_target),
+                                    )
+                                {
+                                    return Err(refuse(BatchProblem::AfterNotChild {
+                                        after: after.expect("after is given"),
+                                        parent: *parent,
+                                    }));
+                                }
+                            }
+                            Target::New(parent_index) => {
+                                let last = last_child.get(parent_index).copied();
+                                let fits = match (&after_target, last) {
+                                    (None, None) => true,
+                                    (Some(Target::New(index)), Some(last)) => *index == last,
+                                    _ => false,
+                                };
+                                if !fits {
+                                    return Err(refuse(BatchProblem::AfterNotLast {
+                                        after: *after,
+                                        parent: *parent,
+                                    }));
+                                }
+                            }
+                        }
+                        let parent_slot = slot_of(&parent_target, &creates) as u32;
+                        let written = write_field(
+                            object.as_mut(),
+                            ComponentBase::PARENT_ID_PROPERTY_KEY,
+                            &CommandValue::Unsigned(parent_slot),
+                            0,
+                        );
+                        debug_assert!(written, "every component reads parentId");
+                        Self::read_current_format_version(object.as_mut());
+                        // A new object takes a slot past every slot the table
+                        // has had: a slot a drop emptied is never given again,
+                        // so a slot held from before names nothing new.
+                        let slot = next_slot;
+                        next_slot += 1;
+                        let index = creates.len();
+                        if let Target::New(parent_index) = parent_target {
+                            last_child.insert(parent_index, index);
+                        }
+                        new_by_id.insert(*id, index);
+                        tree.place_create(
+                            *kind,
+                            Place::of(&parent_target),
+                            after_target.as_ref().map(Place::of),
+                        );
+                        creates.push(NewObject {
+                            command: position,
+                            id: *id,
+                            kind: *kind,
+                            object: Some(object),
+                            handle: None,
+                            slot,
+                            parent: parent_target,
+                            after: after_target,
+                        });
+                    }
+                    Command::Set {
+                        object,
+                        property,
+                        value,
+                    } => {
+                        let target = resolve(*object, &new_by_id)?;
+                        if *property == ComponentBase::PARENT_ID_PROPERTY_KEY {
+                            return Err(refuse(BatchProblem::ParentIdNotSettable));
+                        }
+                        let kind = match &target {
+                            Target::Existing(handle, _) => handle.core_type().unwrap_or_default(),
+                            Target::New(index) => creates[*index].kind,
+                        };
+                        let supported = match &target {
+                            Target::Existing(handle, _) => handle
+                                .with(|object| {
+                                    CoreRegistry::object_supports_property(
+                                        object,
+                                        (*property).into(),
+                                    )
+                                })
+                                .unwrap_or(false),
+                            Target::New(index) => CoreRegistry::object_supports_property(
+                                creates[*index].object.as_deref().expect("made at check"),
+                                (*property).into(),
+                            ),
+                        };
+                        if !supported {
+                            return Err(refuse(BatchProblem::PropertyNotOnKind {
+                                kind,
+                                property: *property,
+                            }));
+                        }
+                        if !value_fits(kind, *property, value) {
+                            return Err(refuse(BatchProblem::ValueDoesNotFit {
+                                property: *property,
+                            }));
+                        }
+                        if matches!(value, CommandValue::Number(number) if !number.is_finite()) {
+                            return Err(refuse(BatchProblem::NotFinite {
+                                property: *property,
+                            }));
+                        }
+                        if !value_accepted(*property, value) {
+                            return Err(refuse(BatchProblem::ValueOutOfRange {
+                                property: *property,
+                            }));
+                        }
+                        if !is_file_property(kind, *property) {
+                            return Err(refuse(BatchProblem::NotAFileProperty {
+                                property: *property,
+                            }));
+                        }
+                        if names_an_asset(kind, *property) {
+                            return Err(refuse(BatchProblem::NamesAnAsset {
+                                property: *property,
+                            }));
+                        }
+                        if listed(READ_AT_LOAD, kind, *property) {
+                            return Err(refuse(BatchProblem::ReadOnlyAtLoad {
+                                property: *property,
+                            }));
+                        }
+                        let mut named_place = None;
+                        let id_slot = match value {
+                            CommandValue::Id(reference) => {
+                                let named = resolve(*reference, &new_by_id)?;
+                                if named == target {
+                                    return Err(refuse(BatchProblem::NamesItself {
+                                        property: *property,
+                                    }));
+                                }
+                                if matches!(target, Target::New(_))
+                                    && matches!(named, Target::Existing(..))
+                                    && registers_on_named(kind, *property)
+                                {
+                                    return Err(refuse(BatchProblem::RegistersOnExisting {
+                                        property: *property,
+                                    }));
+                                }
+                                named_place = Some(Place::of(&named));
+                                slot_of(&named, &creates) as u32
+                            }
+                            _ => 0,
+                        };
+                        // Checked after the value so a value that does not fit, or names
+                        // nothing, is reported as that first.
+                        if matches!(target, Target::Existing(..))
+                            && resolved_only_at_attach(kind, *property)
+                        {
+                            return Err(refuse(BatchProblem::ResolvedOnlyAtAttach {
+                                kind,
+                                property: *property,
+                            }));
+                        }
+                        if matches!(target, Target::Existing(..))
+                            && no_change_callback(kind, *property)
+                        {
+                            return Err(refuse(BatchProblem::NoChangeCallback {
+                                kind,
+                                property: *property,
+                            }));
+                        }
+                        // A solo shows the component a set names: the layout
+                        // reaches what is under it, and no longer what is under
+                        // the one it showed.
+                        if *property == SoloBase::ACTIVE_COMPONENT_ID_PROPERTY_KEY
+                            && let Some(named) = named_place
+                        {
+                            tree.show(Place::of(&target), named);
+                        }
+                        match target {
+                            Target::New(index) => {
+                                let object = creates[index].object.as_deref_mut().expect("made");
+                                if !write_field(object, *property, value, id_slot) {
+                                    return Err(refuse(BatchProblem::ValueNotRead {
+                                        property: *property,
+                                    }));
+                                }
+                            }
+                            Target::Existing(handle, _) => {
+                                if matches!(value, CommandValue::Bytes(_)) {
+                                    return Err(refuse(BatchProblem::BytesOnExistingObject {
+                                        property: *property,
+                                    }));
+                                }
+                                sets.push(ExistingSet {
+                                    object: handle,
+                                    property: *property,
+                                    value: value.clone(),
+                                    id_slot,
+                                });
+                            }
+                        }
+                    }
+                    Command::Drop { .. } | Command::Move { .. } => {}
+                }
+            }
+            Ok(())
+        })();
+        // Moves are checked against the tree as the creates and drops leave
+        // it, so after every create is known; those after a refused command
+        // are not reached, as the other commands after it are not.
+        let reached = result
+            .as_ref()
+            .err()
+            .map_or(commands.len(), |error| error.command);
+        if let Err(error) = result {
+            note(error, &mut first_error);
+        }
+        let moves = match Self::check_moves(
+            root,
+            &commands[..reached],
+            &live,
+            &ids,
+            &created_ids,
+            &dropped,
+            &creates,
+            &new_by_id,
+            &mut tree,
+        ) {
+            Ok(moves) => moves,
+            Err(error) => {
+                note(error, &mut first_error);
+                Vec::new()
+            }
+        };
+        if let Some(error) = first_error {
+            return Err(error);
+        }
+        Ok(Plan {
+            creates,
+            sets,
+            drops: kept_drops,
+            dropped,
+            moves,
+        })
+    }
+
+    /// Check each `Move` in batch order against the tree as the batch will
+    /// leave it (`TreeAfter`): the creates placed, the drops taken out and
+    /// the earlier moves applied. A move that leaves its box where it is
+    /// changes nothing and is left out of the plan. An object this batch
+    /// creates is named only by a command after its `Create`. Whether a
+    /// layout reaches a move's new parent is read last, from the tree the
+    /// whole batch leaves (every move applied, every solo showing what the
+    /// batch's sets show), as the layout pass, which runs once after the
+    /// batch, lays it out; a batch refused for anything else reports the
+    /// earliest refused command.
+    #[allow(clippy::too_many_arguments)]
+    fn check_moves(
+        root: &CoreHandle,
+        commands: &[Command],
+        live: &dyn Fn(ObjectRef) -> Option<(CoreHandle, usize)>,
+        ids: &HashMap<u32, (CoreHandle, usize)>,
+        created_ids: &HashSet<u32>,
+        dropped: &HashSet<CoreHandle>,
+        creates: &[NewObject],
+        new_by_id: &HashMap<u32, usize>,
+        tree: &mut TreeAfter,
+    ) -> Result<Vec<PlannedMove>, BatchError> {
+        let first_move = commands
+            .iter()
+            .position(|command| matches!(command, Command::Move { .. }));
+        let Some(first_move) = first_move else {
+            return Ok(Vec::new());
+        };
+        if root
+            .artboard_dirty_handle()
+            .is_some_and(|row| row.has_bound_state_machine())
+        {
+            return Err(BatchError {
+                command: first_move,
+                problem: BatchProblem::MoveWhileStateMachineBound,
+            });
+        }
+        let mut moves = Vec::new();
+        // Each move's command, box and new parent, for the layout check.
+        let mut new_parents: Vec<(usize, ObjectRef, Place)> = Vec::new();
+        let checked = (|| -> Result<(), BatchError> {
+            let mut named: HashSet<CoreHandle> = HashSet::new();
+            for (position, command) in commands.iter().enumerate() {
+                let Command::Move { id, parent, after } = command else {
+                    continue;
+                };
+                let refuse = |problem| BatchError {
+                    command: position,
+                    problem,
+                };
+                let resolve = |reference: ObjectRef| -> Result<Target, BatchError> {
+                    if let ObjectRef::Id(id) = reference
+                        && let Some(&index) = new_by_id.get(&id)
+                    {
+                        return if creates[index].command < position {
+                            Ok(Target::New(index))
+                        } else {
+                            Err(refuse(BatchProblem::NoSuchObject(reference)))
+                        };
+                    }
+                    let Some((handle, slot)) = live(reference) else {
+                        return Err(refuse(BatchProblem::NoSuchObject(reference)));
+                    };
+                    if dropped.contains(&handle) {
+                        return Err(refuse(BatchProblem::BeingDropped(reference)));
+                    }
+                    Ok(Target::Existing(handle, slot))
+                };
+                let created_here = matches!(id, ObjectRef::Id(n)
+                    if created_ids.contains(n) && !ids.contains_key(n));
+                if created_here {
+                    return Err(refuse(BatchProblem::MoveNewObject(*id)));
+                }
+                let Target::Existing(element, _) = resolve(*id)? else {
+                    return Err(refuse(BatchProblem::MoveNewObject(*id)));
+                };
+                if &element == root {
+                    return Err(refuse(BatchProblem::MoveRoot));
+                }
+                if !element.is_type_of(LayoutComponentBase::TYPE_KEY) {
+                    return Err(refuse(BatchProblem::MoveNotLayoutBox(*id)));
+                }
+                let element_place = Place::Old(element.clone());
+                // Before the parent's kind: a box right under a shape is
+                // refused with what to do instead.
+                let under_shape = || BatchProblem::ShapeAboveBox {
+                    element: *id,
+                    instead: INSTEAD_OF_A_BOX_UNDER_A_SHAPE,
+                };
+                if tree.shape_above(&element_place) {
+                    return Err(refuse(under_shape()));
+                }
+                if !tree
+                    .parent(&element_place)
+                    .is_some_and(|parent| tree.is_box(&parent))
+                {
+                    return Err(refuse(BatchProblem::MoveFromNonLayoutBox(*id)));
+                }
+                if !named.insert(element.clone()) {
+                    return Err(refuse(BatchProblem::MoveTwice(*id)));
+                }
+                if let Some(host_kind) = tree.host_within(&element_place) {
+                    return Err(refuse(BatchProblem::MoveHoldsHost {
+                        element: *id,
+                        host_kind,
+                    }));
+                }
+                let parent_target = resolve(*parent)?;
+                let parent_is_box = match &parent_target {
+                    Target::Existing(handle, _) => handle.is_type_of(LayoutComponentBase::TYPE_KEY),
+                    Target::New(index) => is_layout_kind(creates[*index].kind),
+                };
+                if !parent_is_box {
+                    return Err(refuse(BatchProblem::ParentNotLayoutBox(*parent)));
+                }
+                let parent_place = Place::of(&parent_target);
+                if tree.shape_above(&parent_place) {
+                    return Err(refuse(under_shape()));
+                }
+                new_parents.push((position, *id, parent_place.clone()));
+                if tree.is_within(&parent_place, &element_place) {
+                    return Err(refuse(BatchProblem::MoveUnderItself(*parent)));
+                }
+                let after_target = (*after).map(&resolve).transpose()?;
+                let after_place = after_target.as_ref().map(Place::of);
+                if let (Some(after), Some(after_place)) = (after, &after_place)
+                    && (after_place == &element_place || !tree.is_child(&parent_place, after_place))
+                {
+                    return Err(refuse(BatchProblem::AfterNotChild {
+                        after: *after,
+                        parent: *parent,
+                    }));
+                }
+                let new_parent = tree.parent(&element_place) != Some(parent_place.clone());
+                if tree.apply_move(&element_place, &parent_place, after_place.as_ref()) {
+                    moves.push(PlannedMove {
+                        id: *id,
+                        element,
+                        parent: parent_target,
+                        after: after_target,
+                        new_parent,
+                    });
+                }
+            }
+            Ok(())
+        })();
+        // Every move whose new parent no layout reaches is refused, a move
+        // that changes nothing too; those before a refused command first.
+        if let Some((position, id, _)) = new_parents
+            .iter()
+            .find(|(_, _, parent)| !tree.layout_reaches(parent))
+        {
+            return Err(BatchError {
+                command: *position,
+                problem: BatchProblem::MoveOutsideLayout {
+                    element: *id,
+                    instead: INSTEAD_OF_A_MOVE_OUTSIDE_LAYOUT,
+                },
+            });
+        }
+        checked?;
+        Ok(moves)
+    }
+
+    /// A drop must not cut a reference an object resolved when attached
+    /// (`DropCutsReference`): a survivor whose table-id property names a
+    /// dropped object, unless its kind reads that id at each use, or a
+    /// dropped object that registered itself on a survivor it names. The
+    /// error is for the drop that takes the dropped side.
+    fn check_cut_references(
+        tree: &TreeAfter,
+        objects: &[Option<CoreHandle>],
+        loaded_len: usize,
+        ids: &HashMap<u32, (CoreHandle, usize)>,
+        dropped: &HashSet<CoreHandle>,
+        drops: &[(usize, CoreHandle)],
+    ) -> Option<BatchError> {
+        if dropped.is_empty() {
+            return None;
+        }
+        let name = |slot: usize| {
+            if slot < loaded_len {
+                return ObjectRef::Loaded(slot as u32);
+            }
+            ids.iter()
+                .find(|(_, (_, at))| *at == slot)
+                .map_or(ObjectRef::Loaded(slot as u32), |(id, _)| ObjectRef::Id(*id))
+        };
+        let position_of = |object: &CoreHandle| {
+            drops
+                .iter()
+                .find(|(_, element)| {
+                    tree.is_within(&Place::Old(object.clone()), &Place::Old(element.clone()))
+                })
+                .map_or(0, |(position, _)| *position)
+        };
+        let mut keys_by_kind: HashMap<u16, Vec<u16>> = HashMap::new();
+        let mut first: Option<BatchError> = None;
+        for (slot, holder) in objects.iter().enumerate() {
+            let Some(holder) = holder.as_ref().filter(|holder| holder.is_alive()) else {
+                continue;
+            };
+            let Some(kind) = holder.core_type() else {
+                continue;
+            };
+            let holder_dropped = dropped.contains(holder);
+            let keys = keys_by_kind
+                .entry(kind)
+                .or_insert_with(|| table_id_keys(kind));
+            for &key in keys.iter() {
+                let Some(value) = CoreRegistry::get_uint_handle(holder, key.into()) else {
+                    continue;
+                };
+                let Some(Some(named)) = objects.get(value as usize) else {
+                    continue;
+                };
+                let named_dropped = dropped.contains(named);
+                let cut = if holder_dropped {
+                    !named_dropped && registers_on_named(kind, key)
+                } else {
+                    named_dropped && id_read_again(kind, key) != Some(IdRead::AtEachUse)
+                };
+                if !cut {
+                    continue;
+                }
+                let (survivor, survivor_slot, dropped, dropped_slot) = if holder_dropped {
+                    (named, value as usize, holder, slot)
+                } else {
+                    (holder, slot, named, value as usize)
+                };
+                let error = BatchError {
+                    command: position_of(dropped),
+                    problem: BatchProblem::DropCutsReference {
+                        survivor: name(survivor_slot),
+                        survivor_kind: survivor.core_type().unwrap_or_default(),
+                        property: key,
+                        dropped: name(dropped_slot),
+                    },
+                };
+                if first
+                    .as_ref()
+                    .is_none_or(|first| error.command < first.command)
+                {
+                    first = Some(error);
+                }
+            }
+        }
+        first
+    }
+}

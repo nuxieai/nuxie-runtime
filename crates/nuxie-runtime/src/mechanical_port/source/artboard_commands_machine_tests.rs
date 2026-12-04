@@ -1170,6 +1170,157 @@ fn a_scroll_moved_out_of_css_drags_as_translated_content() {
     assert_follows(&early, &bound, &late, &fresh);
 }
 
+// ---- What a derive leaves owed ----
+
+/// The artboard's draw order counter.
+fn draw_order_counter(live: &Live) -> u8 {
+    live.root
+        .artboard_dirty_handle()
+        .expect("an artboard's row")
+        .draw_order_change_counter()
+}
+
+/// Sorts the draw order again, a frame each time, until its counter is `at`.
+fn draw_order_counter_to(live: &Live, at: u8) {
+    for _ in 0..=usize::from(u8::MAX) + 1 {
+        if draw_order_counter(live) == at {
+            return;
+        }
+        live.root
+            .artboard_dirty_handle()
+            .expect("an artboard's row")
+            .mark_css_draw_order_dirty();
+        live.frame(0.0);
+    }
+    panic!("the draw order counter reaches {at}");
+}
+
+/// A move of box "b" after "c" while the artboard's draw order counter is
+/// at its last value. The batch leaves the draw order to sort at the next
+/// update, which wraps the counter to 0, the value the counter of hits
+/// derived before then would hold. The bound machine's hits sort against
+/// the sorted draw order all the same, as a machine bound after the batch
+/// has them: a derive leaves its hits owed a sort, whatever the counter.
+#[test]
+fn hits_derived_at_the_last_draw_order_count_sort_at_the_next_update() {
+    let batch = [move_to(
+        ObjectRef::Loaded(11),
+        ObjectRef::Loaded(3),
+        Some(ObjectRef::Loaded(16)),
+    )];
+    let early = Live::load(&tapped_row()).expect("the tapped row");
+    early.frame(0.0);
+    let bound = bind(&early);
+    run_frames(&early, &bound);
+    draw_order_counter_to(&early, u8::MAX);
+    run_frames(&early, &bound);
+    early.apply(&batch).expect("the move applies");
+    early.frame(0.0);
+    assert_eq!(
+        draw_order_counter(&early),
+        0,
+        "the update sorted the draw order and wrapped the counter"
+    );
+    run_frames(&early, &bound);
+
+    let late = Live::load(&tapped_row()).expect("the tapped row");
+    late.frame(0.0);
+    late.apply(&batch).expect("the move applies");
+    late.frame(0.0);
+    let fresh = bind(&late);
+    run_frames(&late, &fresh);
+    let expected = View::of(&late, &fresh);
+    assert_eq!(View::of(&early, &bound).difference(&expected), None);
+}
+
+/// `fixtures::box_in_a_box_over_another` with a machine: a capture Down
+/// listener on "s" (id 11), which claims the press, a click listener on
+/// "b" (id 14) firing "b", and a drag listener on "d" (id 6) firing "d".
+fn claimed_box_over_a_drag() -> Vec<u8> {
+    use V::*;
+    let mut b = fixtures::box_in_a_box_over_another();
+    for name in ["b", "d", "s"] {
+        obj(&mut b, "Event", &[("name", S(name)), ("parentId", U(0))]);
+    }
+    obj(&mut b, "StateMachine", &[("name", S("claims"))]);
+    for (target, kind, event, phase) in [
+        (11, ListenerType::Down, 21, 1),
+        (14, ListenerType::Click, 19, 0),
+        (6, ListenerType::Drag, 20, 0),
+    ] {
+        obj(
+            &mut b,
+            "StateMachineListener",
+            &[("targetId", U(target)), ("phaseValue", U(phase))],
+        );
+        obj(
+            &mut b,
+            "ListenerInputType",
+            &[("listenerTypeValue", U(kind as u64))],
+        );
+        obj(&mut b, "ListenerFireEvent", &[("eventId", U(event))]);
+    }
+    obj(&mut b, "StateMachineLayer", &[]);
+    for state in ["EntryState", "AnyState", "ExitState"] {
+        obj(&mut b, state, &[]);
+    }
+    b
+}
+
+/// A press on "b" that "s" claims, which also starts a drag on "d" under
+/// it. One batch drops "d", ending its drag, and moves "b" out of "s" to
+/// the row. The claim is of the old tree until it is fitted to the new
+/// one, so ending the drag does not turn the pointer off in "b" again:
+/// after the lift, the same pointer taps "b", as on a machine bound after
+/// the batch.
+#[test]
+fn a_box_moved_out_of_a_claim_hears_the_pointer_after_its_lift() {
+    let bytes = claimed_box_over_a_drag();
+    let batch = [
+        Command::Drop {
+            element: ObjectRef::Loaded(6),
+            exit: None,
+        },
+        move_to(
+            ObjectRef::Loaded(14),
+            ObjectRef::Loaded(3),
+            Some(ObjectRef::Loaded(11)),
+        ),
+    ];
+    let early = Live::load(&bytes).expect("the scene loads");
+    early.frame(0.0);
+    let bound = bind(&early);
+    run_frames(&early, &bound);
+    let before = reported(&bound);
+    press(&bound, 20.0, 20.0, 1);
+    bound.with_instance_mut(|machine| {
+        machine.pointer_move(Vec2D::new(25.0, 20.0), 0.0, 1);
+        machine.pointer_move(Vec2D::new(30.0, 20.0), 0.0, 1);
+    });
+    assert!(
+        fired_since(&bound, before).contains(&"d".to_owned()),
+        "d drags"
+    );
+    early.apply(&batch).expect("the batch applies");
+    run_frames(&early, &bound);
+    lift(&bound, 30.0, 20.0, 1);
+    run_frames(&early, &bound);
+    let tapped = |machine: &RuntimeStateMachineInstanceHandle| {
+        press(machine, 60.0, 20.0, 1);
+        lift(machine, 60.0, 20.0, 1)
+    };
+    let after = tapped(&bound);
+
+    let late = Live::load(&bytes).expect("the scene loads");
+    late.frame(0.0);
+    late.apply(&batch).expect("the batch applies");
+    let fresh = bind(&late);
+    run_frames(&late, &fresh);
+    let expected = tapped(&fresh);
+    assert_eq!(expected, ["b"], "b, out of s, hears the tap");
+    assert_eq!(after, expected);
+}
+
 // ---- A hidden box ----
 
 /// The visibility page with its box "B" (id 9) at `visibility: hidden`: a

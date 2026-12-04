@@ -2504,7 +2504,13 @@ comes back to it through its styles, which panicked for an instance bound
 after a frame. The scroll latch, the CSS
 drag owners, the pointer claims and the pointers turned off are fitted to the
 part derived again, and focus and semantic events queued for a group that
-went are dropped. A group whose targets a batch dropped cancels the pointers
+went are dropped. The claims are of the old tree: they leave the machine for
+the whole derive and come back only fitted, in one place
+(`fit_held_pointers`), so ending a gone target's drag does not apply them to
+groups a move took out of their scope. The derive sorts the hits to a draw
+order the batch has not sorted yet, so it leaves them owed a sort
+(`hits_sorted_at` is none) and the next advance sorts them whatever the
+artboard's draw order count, which can wrap to the value they last saw. A group whose targets a batch dropped cancels the pointers
 it tracks, as collapsed content does: its press reports nothing. A target
 that moved keeps its gesture and is judged in its new place. An animation
 reset skips a target that has gone, in its writes and in the seeds of a blend

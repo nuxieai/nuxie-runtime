@@ -10411,6 +10411,10 @@ pub use artboard_commands::{
 };
 pub(crate) use artboard_commands::{ExitOwner, MotionTargets, whole_number_accepted};
 
+#[path = "artboard_value_write.rs"]
+mod artboard_value_write;
+pub(crate) use artboard_value_write::{ExistingValue, WriteRoute, write_existing};
+
 #[cfg(test)]
 #[path = "artboard_commands_tests.rs"]
 mod artboard_commands_tests;

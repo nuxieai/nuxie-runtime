@@ -13,7 +13,6 @@ pub use crate::RuntimeGeometryHitPathSegment;
 /// One keyed list row of a [`SceneObject`]'s path, the type a reported
 /// event's row keys are made of.
 pub use crate::RuntimeListRowKey;
-use crate::live_move::Driven;
 use crate::mechanical_port::source::animation::{
     nested_state_machine::NestedStateMachine,
     state_machine_instance::RuntimeStateMachineInstanceHandle,
@@ -27,14 +26,13 @@ use crate::mechanical_port::source::artboard_component_list::{
     ArtboardComponentList, KeyedRowRefusal,
 };
 use crate::mechanical_port::source::{
-    artboard::{Artboard, whole_number_accepted},
+    artboard::{Artboard, ExistingValue, WriteRoute, whole_number_accepted, write_existing},
     core::field_types::{
         core_bool_type::CoreBoolType, core_color_type::CoreColorType,
         core_double_type::CoreDoubleType, core_string_type::CoreStringType,
         core_uint_type::CoreUintType,
     },
-    generated::{core_registry::CoreRegistry, text::text_input_base::TextInputBase},
-    text::text_input::TextInput,
+    generated::core_registry::CoreRegistry,
 };
 use crate::{ArtboardInstance, CoreHandle, RuntimeNestedArtboardOccurrence, StateMachineInstance};
 use std::cell::RefCell;
@@ -328,51 +326,31 @@ impl<'a> SceneWriter<'a> {
         Ok(handle)
     }
 
-    fn written<T: PartialEq>(
+    /// Write `value` to property `key` of `handle` the one way a value
+    /// reaches an object that exists (`write_existing`), as a batch's `Set`
+    /// does, by the page's live moves and the player's transitions. Whether
+    /// its value changed; for a value a live move carries or a transition
+    /// eases, whether where it eases to moved. A transition that starts
+    /// usually changes nothing on screen yet, so it is not counted as a
+    /// change and the step goes on while it runs; one that starts part of
+    /// the way in (a negative delay) shows its value at once, and that
+    /// counts, so the round lays it out.
+    fn write(
         &mut self,
         handle: &CoreHandle,
-        value: T,
-        get: impl Fn(&CoreHandle) -> Option<T>,
-        set: impl FnOnce(&CoreHandle, T) -> bool,
+        key: u16,
+        value: ExistingValue,
     ) -> Result<bool, SceneWriteError> {
-        let before = get(handle).ok_or(SceneWriteError::NotFound)?;
-        if before == value {
-            return Ok(false);
-        }
-        set(handle, value);
-        let changed = get(handle).is_some_and(|after| after != before);
-        if changed {
+        let page = self.artboard.native_handle();
+        let route = WriteRoute {
+            page: Some(&page),
+            transitions: Some(self.transitions),
+        };
+        let written = write_existing(route, handle, key, value).ok_or(SceneWriteError::NotFound)?;
+        if written.changed {
             self.changes += 1;
         }
-        Ok(changed)
-    }
-
-    /// A number or a color written into an instance a live move carries
-    /// while it flies: it eases there over the flight, and whether where it
-    /// eases to moved counts as the change. None when no flight carries it.
-    fn carried(&mut self, handle: &CoreHandle, key: u16, value: Driven) -> Option<bool> {
-        let changed =
-            crate::live_move::drive_carried(&self.artboard.native_handle(), handle, key, value)?;
-        if changed {
-            self.changes += 1;
-        }
-        Some(changed)
-    }
-
-    /// A number or a color a `PropertyTransition` record eases: it starts
-    /// or retargets a CSS transition, and whether where it eases to moved
-    /// is the answer. None when the write lands at once (transition.rs).
-    /// Starting usually changes nothing on screen yet, so it is not counted
-    /// as a change and the step goes on while the transition runs; one that
-    /// starts part of the way in (a negative delay) shows its value at once,
-    /// and that counts, so the round lays it out.
-    fn eased(&mut self, handle: &CoreHandle, key: u16, value: Driven) -> Option<bool> {
-        let before = value.read(handle, key);
-        let eased = self.transitions.borrow_mut().write(handle, key, value)?;
-        if value.read(handle, key) != before {
-            self.changes += 1;
-        }
-        Some(eased)
+        Ok(written.moved)
     }
 
     /// Set a number property. Whether its value changed.
@@ -396,19 +374,7 @@ impl<'a> SceneWriter<'a> {
             return Err(SceneWriteError::InvalidValue);
         }
         let handle = self.property(object, key, CoreDoubleType::ID)?;
-        if let Some(changed) = self.carried(&handle, key, Driven::Number(value)) {
-            return Ok(changed);
-        }
-        if let Some(moved) = self.eased(&handle, key, Driven::Number(value)) {
-            return Ok(moved);
-        }
-        let key = i32::from(key);
-        self.written(
-            &handle,
-            value,
-            |h| CoreRegistry::get_double_handle(h, key),
-            |h, v| CoreRegistry::set_double_handle(h, key, v),
-        )
+        self.write(&handle, key, ExistingValue::Number(value))
     }
 
     /// Set an unsigned property: a count, an id or an enum such as a layout
@@ -427,13 +393,7 @@ impl<'a> SceneWriter<'a> {
             return Err(SceneWriteError::InvalidValue);
         }
         let handle = self.property(object, key, CoreUintType::ID)?;
-        let key = i32::from(key);
-        self.written(
-            &handle,
-            value,
-            |h| CoreRegistry::get_uint_handle(h, key),
-            |h, v| CoreRegistry::set_uint_handle(h, key, v),
-        )
+        self.write(&handle, key, ExistingValue::Unsigned(value))
     }
 
     /// Set a boolean property. Whether its value changed.
@@ -444,13 +404,7 @@ impl<'a> SceneWriter<'a> {
         value: bool,
     ) -> Result<bool, SceneWriteError> {
         let handle = self.property(object, key, CoreBoolType::ID)?;
-        let key = i32::from(key);
-        self.written(
-            &handle,
-            value,
-            |h| CoreRegistry::get_bool_handle(h, key),
-            |h, v| CoreRegistry::set_bool_handle(h, key, v),
-        )
+        self.write(&handle, key, ExistingValue::Bool(value))
     }
 
     /// Set a color property, as 0xAARRGGBB. Whether its value changed.
@@ -466,19 +420,7 @@ impl<'a> SceneWriter<'a> {
         value: u32,
     ) -> Result<bool, SceneWriteError> {
         let handle = self.property(object, key, CoreColorType::ID)?;
-        if let Some(changed) = self.carried(&handle, key, Driven::Color(value as i32)) {
-            return Ok(changed);
-        }
-        if let Some(moved) = self.eased(&handle, key, Driven::Color(value as i32)) {
-            return Ok(moved);
-        }
-        let key = i32::from(key);
-        self.written(
-            &handle,
-            value as i32,
-            |h| CoreRegistry::get_color_handle(h, key),
-            |h, v| CoreRegistry::set_color_handle(h, key, v),
-        )
+        self.write(&handle, key, ExistingValue::Color(value as i32))
     }
 
     /// Set a text property, such as a text run's text. Whether its value
@@ -494,20 +436,7 @@ impl<'a> SceneWriter<'a> {
         value: &str,
     ) -> Result<bool, SceneWriteError> {
         let handle = self.property(object, key, CoreStringType::ID)?;
-        let caret = (key == TextInputBase::TEXT_PROPERTY_KEY)
-            .then(|| handle.with_downcast::<TextInput, _>(TextInput::caret_from_end))
-            .flatten();
-        let key = i32::from(key);
-        let changed = self.written(
-            &handle,
-            value.to_owned(),
-            |h| CoreRegistry::get_string_handle(h, key),
-            |h, v| CoreRegistry::set_string_handle(h, key, v),
-        )?;
-        if let Some(caret) = caret.filter(|_| changed) {
-            handle.with_downcast_mut::<TextInput, _>(|input| input.restore_caret_from_end(caret));
-        }
-        Ok(changed)
+        self.write(&handle, key, ExistingValue::Text(value.to_owned()))
     }
 
     /// Reset what the engine holds under `object`, the object included.
@@ -617,7 +546,15 @@ impl<'a> SceneWriter<'a> {
         commands: &[Command],
     ) -> Result<BatchApplied, CommandRefusal> {
         let root = scene_object_handle(self.artboard, target).map_err(CommandRefusal::Target)?;
-        let receipt = Artboard::apply_commands(&root, commands).map_err(CommandRefusal::Batch)?;
+        let page = self.artboard.native_handle();
+        // A batch's sets land by the page's live moves, and never start a
+        // transition: only the driver's own value writes do (transition.rs).
+        let route = WriteRoute {
+            page: Some(&page),
+            transitions: None,
+        };
+        let receipt =
+            Artboard::apply_commands(&root, commands, route).map_err(CommandRefusal::Batch)?;
         if receipt.rebuilt || receipt.written > 0 {
             self.changes += 1;
         }

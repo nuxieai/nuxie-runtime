@@ -8787,7 +8787,8 @@ fn refuses_a_source_artboard() {
         ._file
         .with_file(File::artboard)
         .expect("a source artboard");
-    let error = Artboard::apply_commands(&source, &[]).expect_err("not an instance");
+    let error =
+        Artboard::apply_commands(&source, &[], WriteRoute::default()).expect_err("not an instance");
     assert_eq!(error.problem, BatchProblem::NotAnInstance);
 }
 

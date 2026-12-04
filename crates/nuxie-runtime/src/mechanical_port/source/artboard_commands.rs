@@ -514,7 +514,10 @@ pub struct BatchApplied {
     /// `clip`), or started a motion or an exit. A batch of other sets does
     /// not rebuild.
     pub rebuilt: bool,
-    /// How many `Set`s the batch wrote to objects that existed before it.
+    /// How many `Set`s on objects that existed before the batch changed a
+    /// value: a `Set` of the value a property already holds changes
+    /// nothing; inside an instance a live move carries, a number or a color
+    /// counts when where it eases to moved.
     pub written: usize,
     /// The motions the batch started, in batch order.
     pub played: Vec<CommandId>,
@@ -1484,7 +1487,8 @@ impl Artboard {
     /// everything the batch created is removed again and the error is
     /// returned. Then drops, then moves (a move cannot fail once checked).
     /// Then `Set`s on objects that existed before the batch go through the
-    /// setters, with their change callbacks; then the motion definitions it
+    /// setters, with their change callbacks, the way a driver's write does
+    /// (`write_existing`, by `route`); then the motion definitions it
     /// made are finished, its motions start and stop and its exits start
     /// (`artboard_motions`); then, if the batch created, dropped or moved
     /// anything, set a property of the `Tree` class (`SET_CLASSES`), or
@@ -1509,8 +1513,9 @@ impl Artboard {
     pub(crate) fn apply_commands(
         root: &CoreHandle,
         commands: &[Command],
+        route: WriteRoute<'_>,
     ) -> Result<BatchApplied, BatchError> {
-        Self::apply_batch(root, commands, Origin::Producer)
+        Self::apply_batch(root, commands, Origin::Producer, route)
     }
 
     /// Our layer (UNIV-7710): the engine's own batch that drops the boxes
@@ -1520,13 +1525,14 @@ impl Artboard {
         root: &CoreHandle,
         drops: &[Command],
     ) -> Result<BatchApplied, BatchError> {
-        Self::apply_batch(root, drops, Origin::ExitEnds)
+        Self::apply_batch(root, drops, Origin::ExitEnds, WriteRoute::default())
     }
 
     fn apply_batch(
         root: &CoreHandle,
         commands: &[Command],
         origin: Origin,
+        route: WriteRoute<'_>,
     ) -> Result<BatchApplied, BatchError> {
         let ready = root
             .with_downcast::<Artboard, _>(|artboard| {
@@ -1552,10 +1558,12 @@ impl Artboard {
         if !plan.moves.is_empty() {
             deformed = Self::apply_moves(root, &plan);
         }
+        let mut written = 0;
         for set in &plan.sets {
-            Self::set_existing(set);
+            if Self::set_existing(set, route) {
+                written += 1;
+            }
         }
-        let written = plan.sets.len();
         let exits_started = plan.motions.starts_exits();
         let (played, ended) = Self::apply_motions(root, &mut plan.motions, &plan.creates);
         // A box that starts leaving goes out of layout: its parent's layout
@@ -2915,32 +2923,31 @@ impl Artboard {
         })
     }
 
-    fn set_existing(set: &ExistingSet) {
-        let key = i32::from(set.property);
+    /// Write a checked `Set` the one way a value reaches an object that
+    /// exists (`write_existing`). Whether its value changed.
+    fn set_existing(set: &ExistingSet, route: WriteRoute<'_>) -> bool {
         let object = &set.object;
-        let applied = match &set.value {
-            CommandValue::Number(value) => CoreRegistry::set_double_handle(object, key, *value),
+        let value = match &set.value {
+            CommandValue::Number(value) => ExistingValue::Number(*value),
             // A signed property takes its value by the int setter, decoded
             // as its decoder decodes the file's.
             CommandValue::Unsigned(value) if Self::is_signed(object, set.property) => {
-                CoreRegistry::set_int_handle(object, key, CoreIntType::zigzag_decode(*value))
+                ExistingValue::Signed(CoreIntType::zigzag_decode(*value))
             }
-            CommandValue::Unsigned(value) => CoreRegistry::set_uint_handle(object, key, *value),
+            CommandValue::Unsigned(value) => ExistingValue::Unsigned(*value),
             // A text style's font by its index in the file: its change
             // callback takes the asset at that index of the style's file.
-            CommandValue::Id(_) | CommandValue::Asset(_) => {
-                CoreRegistry::set_uint_handle(object, key, set.id_slot)
+            CommandValue::Id(_) | CommandValue::Asset(_) => ExistingValue::Unsigned(set.id_slot),
+            CommandValue::Bool(value) => ExistingValue::Bool(*value),
+            CommandValue::Color(value) => ExistingValue::Color(*value as i32),
+            CommandValue::Text(value) => ExistingValue::Text(value.clone()),
+            CommandValue::Bytes(_) => {
+                unreachable!("a set of bytes on an object that existed is refused")
             }
-            CommandValue::Bool(value) => CoreRegistry::set_bool_handle(object, key, *value),
-            CommandValue::Color(value) => {
-                CoreRegistry::set_color_handle(object, key, *value as i32)
-            }
-            CommandValue::Text(value) => {
-                CoreRegistry::set_string_handle(object, key, value.clone())
-            }
-            CommandValue::Bytes(_) => false,
         };
-        debug_assert!(applied, "a checked set has a setter");
+        let written = write_existing(route, object, set.property, value);
+        debug_assert!(written.is_some(), "a checked set reads its property");
+        written.is_some_and(|written| written.changed)
     }
 
     /// The node of the nearest focus scope at or above `parent`: a container
@@ -3050,7 +3057,7 @@ impl RuntimeArtboardInstanceHandle {
     /// batch arrives through a driver round.
     #[cfg(test)]
     pub(crate) fn apply_commands(&self, commands: &[Command]) -> Result<BatchApplied, BatchError> {
-        Artboard::apply_commands(&self.core_handle(), commands)
+        Artboard::apply_commands(&self.core_handle(), commands, WriteRoute::default())
     }
 
     /// The object a command id names, while it is live.

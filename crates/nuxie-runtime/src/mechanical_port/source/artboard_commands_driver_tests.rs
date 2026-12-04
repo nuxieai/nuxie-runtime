@@ -539,6 +539,46 @@ fn a_reset_of_an_edited_instance_reads_the_file_by_slot_and_keeps_the_edits() {
     assert!(page.live.object(100).is_alive(), "the created box stays");
 }
 
+/// UNIV-7695: a batch of value sets on the driver route rebuilds nothing
+/// and still counts as a change, so the round's settle lays the new width
+/// out in the frame of that step; the same batch again changes nothing and
+/// adds no round.
+#[test]
+fn a_batch_of_value_sets_settles_in_its_driver_round() {
+    let live = Live::load(&fixtures::flex_row()).expect("flex row");
+    let mut page = Page::new(live, false);
+    let width_set = || {
+        vec![Command::Set {
+            object: ObjectRef::Loaded(8),
+            property: key("LayoutCssStyle", "width"),
+            value: CommandValue::Number(60.0),
+        }]
+    };
+    let rebuilds = Artboard::rebuilds();
+    let (output, answer) = page.step_with(width_set());
+    let receipt = answer.expect("a set applies");
+    assert_eq!((receipt.written, receipt.rebuilt), (1, false));
+    assert_eq!(
+        Artboard::rebuilds(),
+        rebuilds,
+        "a value set runs no rebuild"
+    );
+    assert_eq!(
+        output.driver_rounds, 2,
+        "the set is a change: a second round"
+    );
+    assert_eq!(
+        frame_of(&page.live.loaded(6)).2,
+        60.0,
+        "laid out in its step"
+    );
+    assert_eq!(frame_of(&page.live.loaded(11)).0, 60.0);
+
+    let (output, answer) = page.step_with(width_set());
+    assert_eq!(answer.expect("applies").written, 0, "the value is held");
+    assert_eq!(output.driver_rounds, 1, "an equal set is no change");
+}
+
 // ---- A blend the scene writer writes ----
 
 /// What a driver round answered for each unsigned write.

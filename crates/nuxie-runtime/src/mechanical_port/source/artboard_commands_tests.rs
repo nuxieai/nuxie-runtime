@@ -4082,6 +4082,62 @@ mod fixtures {
         b
     }
 
+    /// Our layer (UNIV-7709): `flex_row` with no listener anywhere, its box
+    /// "b" (id 11, record 13) pressable and holding a SemanticData (id 21).
+    /// With `nested`, "b" lays out its content in a flex row and holds a 20
+    /// by 20 pressable box "inner" (id 22, record 24), yellow.
+    pub(super) fn pressable_row(nested: bool) -> Vec<u8> {
+        use V::*;
+        let mut b = header(300.0, 100.0);
+        let mut next = 3;
+        let mut row = sized(300.0, 100.0);
+        row.push(("display", U(1)));
+        let row = css_box(&mut b, &mut next, 0, "row", &row, None);
+        css_box(&mut b, &mut next, row, "a", &sized(40.0, 40.0), Some(RED));
+        let mut pressable = sized(40.0, 40.0);
+        pressable.push(("pressable", U(1)));
+        if nested {
+            pressable.push(("display", U(1)));
+        }
+        let b_box = css_box(&mut b, &mut next, row, "b", &pressable, Some(GREEN));
+        css_box(&mut b, &mut next, row, "c", &sized(40.0, 40.0), Some(BLUE));
+        obj(
+            &mut b,
+            "SemanticData",
+            &[("parentId", U(b_box)), ("role", U(1))],
+        );
+        next += 1;
+        assert_eq!((b_box, next), (11, 22));
+        if nested {
+            let mut inner = sized(20.0, 20.0);
+            inner.push(("pressable", U(1)));
+            css_box(&mut b, &mut next, b_box, "inner", &inner, Some(YELLOW));
+        }
+        b
+    }
+
+    /// Our layer (UNIV-7709): a CSS artboard 1000 by 1000 holding a
+    /// wrapping flex row "row" (id 3) of `boxes` 10 by 10 boxes, each with a
+    /// fill: five objects a box, box `n` at id `6 + 5 n` with its record at
+    /// `8 + 5 n`. With `every`, each box whose index it divides is
+    /// pressable.
+    pub(super) fn box_grid(boxes: usize, every: Option<usize>) -> Vec<u8> {
+        use V::*;
+        let mut b = header(1000.0, 1000.0);
+        let mut next = 3;
+        let mut row = sized(1000.0, 1000.0);
+        row.extend([("display", U(1)), ("flexWrap", U(1))]);
+        let row = css_box(&mut b, &mut next, 0, "row", &row, None);
+        for index in 0..boxes {
+            let mut css = sized(10.0, 10.0);
+            if every.is_some_and(|every| index % every == 0) {
+                css.push(("pressable", U(1)));
+            }
+            css_box(&mut b, &mut next, row, "box", &css, Some(RED));
+        }
+        b
+    }
+
     /// What a group scene holds in its row, in order: 40 by 40 boxes with a
     /// fill, and groups (plain nodes) holding more of either.
     #[derive(Clone, Debug)]

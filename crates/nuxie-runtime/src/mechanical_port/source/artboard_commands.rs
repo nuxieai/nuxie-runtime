@@ -550,6 +550,22 @@ impl CommandTree {
     }
 }
 
+/// The name a command gives the object at table `slot`: its index while the
+/// slot is the loaded file's (below `loaded_len`), otherwise the id its
+/// `Create` gave it (`id`). The one rule a drop's receipt and a press report
+/// name an object by.
+fn command_name(
+    slot: usize,
+    loaded_len: usize,
+    id: impl FnOnce() -> Option<CommandId>,
+) -> Option<ObjectRef> {
+    if slot < loaded_len {
+        Some(ObjectRef::Loaded(slot as u32))
+    } else {
+        id().map(ObjectRef::Id)
+    }
+}
+
 /// The value written to a stored id that names a slot a drop emptied: it
 /// names no object, as the empty slot did.
 const MISSING_ID: u32 = u32::MAX;
@@ -1414,6 +1430,25 @@ impl Artboard {
     pub fn command_slot(&self, id: CommandId) -> Option<usize> {
         let tree = self.command_tree.as_ref()?;
         tree.ids.get(&id).map(|(_, slot)| *slot)
+    }
+
+    /// Our layer (UNIV-7709): the name a command gives `object`, while it is
+    /// in this instance's table: what a press report names it by
+    /// (`command_name`). With no batch yet, every object is the file's.
+    pub(crate) fn command_name_of(&self, object: &CoreHandle) -> Option<ObjectRef> {
+        let slot = self
+            .objects
+            .iter()
+            .position(|held| held.as_ref() == Some(object))?;
+        match self.command_tree.as_deref() {
+            Some(tree) => command_name(slot, tree.loaded_len, || {
+                tree.ids
+                    .iter()
+                    .find(|(_, (_, held))| *held == slot)
+                    .map(|(id, _)| *id)
+            }),
+            None => command_name(slot, self.objects.len(), || None),
+        }
     }
 
     // ---- Check ----
@@ -2452,11 +2487,7 @@ impl Artboard {
             .iter()
             .filter_map(|slot| {
                 let object = before.get(*slot).cloned().flatten()?;
-                let name = if *slot < loaded_len {
-                    ObjectRef::Loaded(*slot as u32)
-                } else {
-                    ObjectRef::Id(*names.get(slot)?)
-                };
+                let name = command_name(*slot, loaded_len, || names.get(slot).copied())?;
                 Some((name, object))
             })
             .collect();

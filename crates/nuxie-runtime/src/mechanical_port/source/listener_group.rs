@@ -453,6 +453,11 @@ pub trait ListenerGroupBehavior {
     fn listener_handle(&self) -> Option<CoreHandle> {
         None
     }
+    /// Our layer (UNIV-7709): the pressable element a press group takes
+    /// presses for, which has no listener object (animation/press_group.rs).
+    fn press_element(&self) -> Option<CoreHandle> {
+        None
+    }
     fn pointer_button(&self, _id: i32) -> PointerButton {
         PointerButton::Primary
     }

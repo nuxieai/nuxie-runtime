@@ -2,6 +2,7 @@ use crate::mechanical_port::source::{
     animation::{
         listener_invocation::ListenerInvocation,
         listener_types::listener_input_type_keyboard::ListenerInputTypeKeyboard,
+        press_group::{PressKind, is_pressable_field},
         state_machine_instance::RuntimeStateMachineInstanceWeakHandle,
         state_machine_listener::StateMachineListener,
     },
@@ -29,12 +30,18 @@ impl RuntimeKeyboardListenerGroupHandle {
         machine: RuntimeStateMachineInstanceWeakHandle,
     ) -> Self {
         let registration = KeyboardRegistration::of(listener.as_ref(), &focus_data);
+        let field_text_seen = listener
+            .is_none()
+            .then(|| focus_parent(&focus_data))
+            .flatten()
+            .and_then(|field| field_text(&field));
         let handle = Self(Rc::new(RefCell::new(KeyboardListenerGroup {
             occurrence: RuntimeKeyboardListenerGroupWeakHandle::default(),
             focus_data,
             listener,
             machine,
             registration,
+            field_text_seen,
         })));
         let occurrence = handle.downgrade();
         handle.0.borrow_mut().occurrence = occurrence.clone();
@@ -87,6 +94,17 @@ fn focus_parent(focus_data: &CoreHandle) -> Option<CoreHandle> {
         .flatten()
 }
 
+/// A text input's text, as it stands now.
+fn field_text(field: &CoreHandle) -> Option<String> {
+    field
+        .with(|field| {
+            field
+                .as_text_input()
+                .map(|field| field.base.text().to_owned())
+        })
+        .flatten()
+}
+
 /// What a keyboard group registers for with its FocusData: keys (in the
 /// capture phase when `capture`) and text. A group keeps the registration
 /// it made, which its drop takes back, even when the editor later changes
@@ -101,13 +119,16 @@ pub struct KeyboardRegistration {
 impl KeyboardRegistration {
     /// The registration of a group of `listener` on `focus_data` now: from
     /// the listener's input types and phase, or with no listener from what
-    /// the scripted drawable `focus_data` is in wants. Our layer (UNIV-7709):
+    /// the scripted drawable `focus_data` is in wants, or keys and text for
+    /// a pressable text input (press_group.rs). Our layer (UNIV-7709):
     /// the one answer, for a group made (`new`) and for a group a machine
     /// following a batch would keep, which it keeps only while this answer
     /// is the registration it made (a script can come to want other input).
     pub fn of(listener: Option<&CoreHandle>, focus_data: &CoreHandle) -> Self {
         let Some(listener) = listener else {
-            let (keyboard, text) = focus_parent(focus_data)
+            let parent = focus_parent(focus_data);
+            let (keyboard, text) = parent
+                .as_ref()
                 .and_then(|parent| {
                     parent.with(|parent| {
                         parent.as_scripted_drawable().map(|scripted| {
@@ -119,6 +140,12 @@ impl KeyboardRegistration {
                     })
                 })
                 .flatten()
+                .or_else(|| {
+                    parent
+                        .as_ref()
+                        .is_some_and(is_pressable_field)
+                        .then_some((true, true))
+                })
                 .unwrap_or((false, false));
             return Self {
                 keyboard,
@@ -147,6 +174,11 @@ pub struct KeyboardListenerGroup {
     listener: Option<CoreHandle>,
     machine: RuntimeStateMachineInstanceWeakHandle,
     registration: KeyboardRegistration,
+    /// Our layer (UNIV-7709): a pressable text input's group (no listener,
+    /// on a field) holds the field's text as it last reported it, or as it
+    /// stood when the group was made: an edit is a key or text that leaves
+    /// the text otherwise. Session state, kept with the group.
+    field_text_seen: Option<String>,
 }
 
 impl KeyboardListenerGroup {
@@ -179,6 +211,9 @@ impl KeyboardListenerGroup {
                 return ScriptedDrawable::key_input_occurrence(
                     &parent, key, modifiers, pressed, repeat,
                 );
+            }
+            if self.listener.is_none() && self.field_text_seen.is_some() {
+                return self.field_key(&parent, key, modifiers, pressed);
             }
         }
         let Some(listener) = self.listener.as_ref() else {
@@ -218,6 +253,44 @@ impl KeyboardListenerGroup {
             return true;
         }
         false
+    }
+
+    /// A pressable field's key, after the field took it: Return pressed
+    /// with no modifier in a single-line field is a submit, which this
+    /// group claims; any key that edited the text is a change.
+    fn field_key(
+        &mut self,
+        field: &CoreHandle,
+        key: Key,
+        modifiers: KeyModifiers,
+        pressed: bool,
+    ) -> bool {
+        let single_line = field
+            .with(|field| field.as_text_input().map(|field| !field.base.multiline()))
+            .flatten()
+            .unwrap_or(false);
+        if pressed && key == Key::ENTER && modifiers.bits() == 0 && single_line {
+            self.field_text_seen = field_text(field);
+            self.report_field(field, PressKind::Submit);
+            return true;
+        }
+        self.field_edited(field);
+        false
+    }
+
+    /// A pressable field reports a change when its text is no longer the
+    /// text it last saw.
+    fn field_edited(&mut self, field: &CoreHandle) {
+        let text = field_text(field);
+        if text != self.field_text_seen {
+            self.field_text_seen = text;
+            self.report_field(field, PressKind::Change);
+        }
+    }
+
+    fn report_field(&self, field: &CoreHandle, kind: PressKind) {
+        self.machine
+            .with_instance_mut(|machine| machine.report_field_press(field, kind));
     }
 
     fn owns_key(listener: &CoreHandle, key: Key, modifiers: KeyModifiers) -> bool {
@@ -283,6 +356,13 @@ impl KeyboardListenerGroup {
                 .unwrap_or(false)
         {
             return ScriptedDrawable::text_input_occurrence(&parent, text);
+        }
+        if self.listener.is_none()
+            && self.field_text_seen.is_some()
+            && let Some(field) = focus_parent(&self.focus_data)
+        {
+            self.field_edited(&field);
+            return false;
         }
         if let Some(listener) = self.listener.as_ref() {
             self.machine.with_instance_mut(|machine| {

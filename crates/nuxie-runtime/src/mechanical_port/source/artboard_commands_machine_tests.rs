@@ -8,7 +8,9 @@
 //! places in order; by what a grid of points hits, listens to, is covered by
 //! and scrolls; by what each listener group learned of the tree (its mark of
 //! CSS content); and by what a script of pointers does: the events it
-//! reports, the presses a scroll took, the scroll offsets and the focus.
+//! reports, the presses a scroll took, the scroll offsets and the focus;
+//! and by what a tap at each point of a grid has its pressable elements
+//! report (UNIV-7709, presses without listeners).
 use super::*;
 use crate::live_move_fixture::{V, obj};
 use crate::mechanical_port::source::{
@@ -228,6 +230,38 @@ fn script(live: &Live, machine: &RuntimeStateMachineInstanceHandle) -> Vec<Strin
     lines
 }
 
+/// What the pressable elements took since the last read, each as its name,
+/// its kind and its text.
+pub(super) fn presses(machine: &RuntimeStateMachineInstanceHandle) -> Vec<String> {
+    machine
+        .with_instance_mut(|machine| machine.take_presses())
+        .into_iter()
+        .map(|press| {
+            let text = press
+                .text
+                .map(|text| String::from_utf8_lossy(text.as_bytes()).into_owned());
+            format!("{:?} {:?} {text:?}", press.object, press.kind)
+        })
+        .collect()
+}
+
+/// What the pressable elements took before the taps (in the script), then
+/// a tap at each point of a three by three grid, each with its own pointer,
+/// and what the pressable elements took at each.
+fn taps(live: &Live, machine: &RuntimeStateMachineInstanceHandle) -> Vec<String> {
+    let mut lines = vec![format!("before the taps: {:?}", presses(machine))];
+    for (index, point) in points(live, 3).into_iter().enumerate() {
+        let id = 20 + index as i32;
+        machine.with_instance_mut(|machine| {
+            machine.pointer_down(point, id, PointerButton::Primary);
+            machine.pointer_up(point, id, PointerButton::Primary);
+        });
+        step(live, machine);
+        lines.push(format!("tap {index}: {:?}", presses(machine)));
+    }
+    lines
+}
+
 /// Each listener group's mark of CSS content, in order: what a group
 /// learned of the tree it is on.
 fn groups(machine: &RuntimeStateMachineInstanceHandle) -> Vec<String> {
@@ -246,6 +280,7 @@ pub(super) struct View {
     groups: Vec<String>,
     grid: Vec<String>,
     script: Vec<String>,
+    taps: Vec<String>,
 }
 
 impl View {
@@ -255,6 +290,7 @@ impl View {
             groups: groups(machine),
             grid: grid(live, machine),
             script: script(live, machine),
+            taps: taps(live, machine),
         }
     }
 
@@ -278,6 +314,7 @@ impl View {
             .or_else(|| first("groups", &self.groups, &expected.groups))
             .or_else(|| first("grid", &self.grid, &expected.grid))
             .or_else(|| first("script", &self.script, &expected.script))
+            .or_else(|| first("taps", &self.taps, &expected.taps))
     }
 }
 
@@ -1272,3 +1309,6 @@ fn a_scripted_drawable_that_came_to_want_text_takes_it_at_a_batch() {
     assert_eq!(expected, (1, 0, 1), "a fresh machine takes keys and text");
     assert_eq!(keyboard_registrations(&early), expected);
 }
+
+#[path = "artboard_commands_press_tests.rs"]
+mod press_tests;

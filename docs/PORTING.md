@@ -2467,8 +2467,10 @@ model watchers, a listener group for each pointer listener (which tracks
 each pointer's gesture), nested event links and script instances. Its tree
 part is derived from the tree in one place (`derive_tree_part`): the hit
 components, the focus, keyboard, semantic and gamepad groups, the groups a
-scroll provides, a scripted drawable's hit, the text inputs' groups and the
-capture hits, sorted to draw order. Each instance registers a weak handle
+scroll provides, a scripted drawable's hit, the text inputs' groups, the
+pressable elements' press groups (with each one's registration on its
+semantic data and a pressable field's keyboard group; docs/CSS_LAYOUT.md,
+4.8) and the capture hits, sorted to draw order. Each instance registers a weak handle
 with its artboard instance when it is made. When a batch rebuilt
 (`needs_tree_part_derived`), each live one derives its tree part again,
 keeping groups by source: a focus, keyboard, semantic or gamepad group by
@@ -2480,8 +2482,8 @@ component while it targets what it did (a scroll whose content box moved to
 another parent drags a new viewport, so its groups are made again) and
 listens to what it did (a scripted drawable's pointer methods, which decide
 whether it has a hit; `ListenerGroupProvider::listening`), a nested
-artboard's or list's hit by its host and a text input's group by the text
-input. A kept group holds its gesture, and nothing it learned of the old
+artboard's or list's hit by its host, a text input's group by the text
+input and a press group by its element. A kept group holds its gesture, and nothing it learned of the old
 tree: before the derive, each listener group it may keep forgets its mark
 of CSS content (`ListenerGroupBehavior::forget_tree_facts`), which the
 derive gives it again where it gives a new group one
@@ -2491,8 +2493,11 @@ objects a group targets, the boxes a hit reads its CSS box from, a scroll's
 viewport and thumb) and reads every value it hits by (opacity, display,
 overflow, the drawable flags, scroll offsets) at each hit. A property whose
 value the derive does keep must be one whose `Set` rebuilds, or be named in
-`needs_tree_part_derived`, or a bound machine keeps the old value; the
-`pressable` flag of stage 2's press groups is the first such property. A
+`needs_tree_part_derived`, or a bound machine keeps the old value. The
+derive keeps whether an element is pressable (`pressable`, 61110), so it is
+such a property: every batch `Set` rebuilds, a driver's direct write of it is
+refused (`UnknownProperty`), and it is neither keyable nor bindable, so
+nothing else writes it. A
 text link's hit marks its text dirty
 through the component graph, not a borrow of the text: a clean text's dirt
 comes back to it through its styles, which panicked for an instance bound

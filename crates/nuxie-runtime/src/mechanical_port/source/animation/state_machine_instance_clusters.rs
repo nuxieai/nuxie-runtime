@@ -156,6 +156,12 @@ pub(super) struct SMIInputExtras {
     pub external_semantic_manager: Option<RuntimeSemanticManagerHandle>,
     pub queued_focus_events: Vec<QueuedFocusEvent>,
     pub queued_semantic_events: Vec<QueuedSemanticEvent>,
+    /// Our layer (UNIV-7709): the pressable elements' registrations on
+    /// their semantic data, made with the tree part.
+    pub press_semantics: Vec<super::press_group::PressSemantic>,
+    /// The pressable elements a screen reader tapped, reported when the
+    /// machine's presses are next read (`take_presses`).
+    pub queued_semantic_presses: Vec<CoreHandle>,
 }
 
 #[derive(Default)]

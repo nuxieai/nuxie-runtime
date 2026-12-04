@@ -32,6 +32,15 @@ fn positive_mod(value: f32, range: f32) -> f32 {
     crate::mechanical_port::source::math::math_types::positive_mod(value, range)
 }
 
+/// Why an animation's clock stands still (`LinearAnimationCells::hold`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Hold {
+    /// A frame rate of 0.
+    NoRate,
+    /// A loop or ping-pong whose end is not after its start.
+    NoRange,
+}
+
 /// A LinearAnimation's authored timing properties (the storage its generated
 /// setters write) and whether it may report keyed callbacks, shared with its
 /// instances so they read these without borrowing the animation.
@@ -157,21 +166,37 @@ impl LinearAnimationCells {
     pub(crate) fn rate(&self) -> f32 {
         self.fps().max(1) as f32
     }
-    /// Whether the animation's clock stands still. Upstream assumes a
-    /// positive rate and, for a loop or a ping-pong, a positive range
-    /// (linear_animation.cpp:203-206); at 0 it takes a time modulo 0
-    /// (linear_animation_instance.cpp:376, :395) or walks a ping-pong
-    /// forever (:412-450). Our layer (UNIV-7604): an animation at rate 0, or
-    /// a loop or ping-pong whose end is not after its start, holds the pose
-    /// at its start: its advance moves nothing and it does not keep going.
-    /// A one-shot over no frames needs no hold: it ends at its first advance.
+    /// Whether the animation's clock stands still (`hold`).
     pub(crate) fn holds_pose(&self) -> bool {
+        self.hold().is_some()
+    }
+    /// Why the animation's clock stands still, if it does: the one judge of
+    /// timing with no time, asked by playback (`holds_pose`) and by a
+    /// batch's check (`MotionPlan::check_timing`), which refuses what it
+    /// answers. Upstream assumes a positive rate and, for a loop or a
+    /// ping-pong, a positive range (linear_animation.cpp:203-206); at 0 it
+    /// takes a time modulo 0 (linear_animation_instance.cpp:376, :395) or
+    /// walks a ping-pong forever (:412-450). Our layer (UNIV-7604): an
+    /// animation at rate 0, or a loop or ping-pong whose end is not after
+    /// its start, holds the pose at its start: its advance moves nothing and
+    /// it does not keep going. A one-shot over no frames needs no hold: it
+    /// ends at its first advance.
+    ///
+    /// The range is judged in the `f32` seconds playback reads
+    /// (`start_seconds`, `end_seconds`), not in whole frames: frames past
+    /// 2^24 that differ as integers can be one `f32` (16777216 and 16777217
+    /// are), a range of 0 to the advance. A range with time here has time
+    /// to every reader: when the end's seconds are after the start's, so
+    /// are its `f32` frames (seconds are frames over one positive rate), so
+    /// the advance's frame range and the clock's `duration_seconds` are
+    /// both positive.
+    pub(crate) fn hold(&self) -> Option<Hold> {
         if self.fps() == 0 {
-            return true;
+            return Some(Hold::NoRate);
         }
         let looping = self.loop_value() == Loop::Loop.value() as u32
             || self.loop_value() == Loop::PingPong.value() as u32;
-        looping && self.end_frame() <= self.start_frame()
+        (looping && self.end_seconds() <= self.start_seconds()).then_some(Hold::NoRange)
     }
     #[inline]
     fn start_frame(&self) -> u32 {

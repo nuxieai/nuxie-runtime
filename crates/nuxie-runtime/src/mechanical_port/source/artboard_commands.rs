@@ -684,13 +684,9 @@ const ACCEPTED_VALUES: &[(u16, &[RangeInclusive<u32>])] = &[
     // Loop: one shot, loop, ping-pong; the timing reads reach unreachable
     // on any other.
     (LinearAnimationBase::LOOP_VALUE_PROPERTY_KEY, &[0..=2]),
-    // Frames per second: the reader divides by it unchecked (a key frame's
-    // seconds, upstream keyframe.cpp:10; the start and end seconds,
-    // linear_animation.cpp:175-182), so a file at 0 plays NaN times. No
-    // other rate keeps a definition's key times, so 0 is refused. Every
-    // other rate, up to u32::MAX, times the key frames and the clock alike
-    // (`LinearAnimationCells::rate`, `KeyFrame::compute_seconds_at`).
-    (LinearAnimationBase::FPS_PROPERTY_KEY, &[1..=u32::MAX]),
+    // A frame rate of 0 is not listed here: it is refused by the judge the
+    // reader holds on (`LinearAnimationCells::hold`), which the batch asks
+    // of the animation once its sets are read (`MotionPlan::check_timing`).
 ];
 
 /// Whether a whole-number `value` is one `property` takes.

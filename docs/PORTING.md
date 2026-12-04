@@ -2938,7 +2938,12 @@ work area whose end is not after its start) is refused at the animation
 (`linear_animation_instance.cpp:376`, `:395`) and walks a ping-pong in a loop
 that never ends on a range of 0 (`:412-450`). A one-shot over no frames is
 accepted: it holds its pose, applies finite values and ends at its first
-advance.
+advance. Both refusals ask the reader's one judge of timing with no time,
+`LinearAnimationCells::hold`, the function playback holds on, once the
+batch's sets are read; the batch compares no timing value itself. That judge
+reads the range in the `f32` seconds playback reads, not in whole frames: a
+work area from frame 2^24 to 2^24 + 1 is one frame as integers and none as
+`f32`, so a batch with it is refused and a file with it holds.
 
 A file with the same values is read, never refused, and holds its pose; the
 fix is in the reader, so an animation from a file and one made by a batch go

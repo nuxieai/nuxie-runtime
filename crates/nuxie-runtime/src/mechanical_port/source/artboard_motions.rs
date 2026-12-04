@@ -19,9 +19,8 @@ use crate::mechanical_port::source::{
         keyed_property::KeyedProperty,
         keyframe_cells::KeyedObjectCells,
         keyframe_id::KeyFrameId,
-        linear_animation::{LinearAnimation, LinearAnimationArtboard, LinearAnimationOwner},
+        linear_animation::{Hold, LinearAnimation, LinearAnimationArtboard, LinearAnimationOwner},
         linear_animation_instance::LinearAnimationInstance,
-        r#loop::Loop,
     },
     core_context::CoreContext,
     importers::{
@@ -659,30 +658,30 @@ impl MotionPlan {
         })
     }
 
-    /// Every animation the batch makes that loops or ping-pongs has a
-    /// length (`BatchProblem::LoopHasNoLength`). Read after the batch's
-    /// sets, as an animation's timing is several properties.
+    /// Every animation the batch makes has time: none that the reader would
+    /// hold (`LinearAnimationCells::hold`, the one judge, which playback
+    /// asks too) is made. A rate of 0 is refused as out of range, a loop or
+    /// ping-pong over no time as `BatchProblem::LoopHasNoLength`. Read after
+    /// the batch's sets, as an animation's timing is several properties.
     pub(in super::super) fn check_timing(&self) -> Option<BatchError> {
         self.parts
             .iter()
             .filter(|part| part.part == Part::Animation)
-            .find(|part| {
-                part.object
+            .find_map(|part| {
+                let hold = part
+                    .object
                     .as_deref()
                     .and_then(|boxed| boxed.as_registry_any().downcast_ref::<LinearAnimation>())
-                    .is_some_and(|animation| {
-                        let timing = &animation.base;
-                        let (start, end) = if timing.enable_work_area() {
-                            (timing.work_start(), timing.work_end())
-                        } else {
-                            (0, timing.duration())
-                        };
-                        timing.loop_value() != Loop::OneShot.value() && end <= start
-                    })
-            })
-            .map(|part| BatchError {
-                command: part.command,
-                problem: BatchProblem::LoopHasNoLength,
+                    .and_then(|animation| animation.base.cells().hold())?;
+                Some(BatchError {
+                    command: part.command,
+                    problem: match hold {
+                        Hold::NoRate => BatchProblem::ValueOutOfRange {
+                            property: LinearAnimationBase::FPS_PROPERTY_KEY,
+                        },
+                        Hold::NoRange => BatchProblem::LoopHasNoLength,
+                    },
+                })
             })
     }
 

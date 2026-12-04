@@ -684,8 +684,10 @@ const ACCEPTED_VALUES: &[(u16, &[RangeInclusive<u32>])] = &[
         LayoutSizingStyleBase::LAYOUT_HEIGHT_SCALE_TYPE_PROPERTY_KEY,
         &[0..=2],
     ),
-    // Loop: one shot, loop, ping-pong; the timing reads reach unreachable
-    // on any other.
+    // Loop: one shot, loop, ping-pong. A batch gives only these three. A
+    // file may give any other value, and the reader plays it as a one-shot
+    // (`LinearAnimationCells::global_to_local_seconds`; upstream reaches
+    // unreachable there, linear_animation.cpp:222).
     (LinearAnimationBase::LOOP_VALUE_PROPERTY_KEY, &[0..=2]),
     // A frame rate of 0 is not listed here: it is refused by the judge the
     // reader holds on (`LinearAnimationCells::hold`), which the batch asks

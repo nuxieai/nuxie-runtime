@@ -3244,15 +3244,22 @@ a flag on the box; it stays until the box is dropped):
   (`layout_providers_children_with_solo` skips it, the one walk solve, bounds
   commit, cascade and style sync read), so its neighbors reflow on the next
   layout as if it were gone. Its parent's children are synced again, as for a
-  drop. Its own boxes keep the frames they last had: nothing lays them out
-  again (docs/CSS_LAYOUT.md 4.6). A layout transition in flight on it or on
-  any box in it, smoothing included, ends where it is drawn at that batch
-  (`LayoutComponent::rest_where_drawn`, the ending a snap takes), so no
-  advance moves or resizes it. The boxes of an artboard it mounts, a nested
-  artboard's or a list row's, are among its boxes: their transitions end
-  there too, while the mounted artboard's own animations and state machines
-  play on. One walk finds them all, `subtree_across_mounts`, everything
-  under the box across mounted boundaries;
+  drop. It and every box in it keep the frames they are drawn at for as
+  long as it leaves (docs/CSS_LAYOUT.md 4.6). Holding is a state read where
+  layout happens, not a step taken once: the one solve and commit of an
+  artboard (`Artboard::sync_style_changes_with_update_handle`, which every
+  update pass, a nested artboard's own included, goes through) solves
+  nothing for an artboard mounted in a leaving box; a box's and a
+  participant's transition step (`advance_component_occurrence`), the jump
+  to the target on new dirt (`interrupt_animation_occurrence`) and a host's
+  reset (`reset_in_place_occurrence`) pass over a box in one; so a
+  transition in flight, smoothing included, stops where it is drawn and
+  nothing moves or resizes it. The page's own solve never reaches the box,
+  which is out of its parent's layout children. The boxes of an artboard it
+  mounts, a nested artboard's or a list row's, are among its boxes, while
+  the mounted artboard's own animations and state machines play on: a
+  working choice decided by the coordinator, pending Levi, as spec 5.5 is
+  silent on mounted content;
 - the tree: it stays where it is. It moves with its parent, keeps its place
   in paint order and draws as its exit plays on it;
 - hits: `Artboard::hit_test` skips every drawable at or under it, read only
@@ -3416,9 +3423,13 @@ batch, an exit over no frames, and an exit on a static page; a box leaving
 inside a leaving box, with the inner exit ending first and with the outer
 ending first; a parent moved under a leaving box; a drop of its parent
 mid-exit taking it at once; an end held while a machine is bound; every
-refusal restoring exactly, a `Drop` of the leaving box among them; and a
-rebuild mid-exit changing nothing. The
-leaving boxes are part of the tree oracle's snapshot and of the rebuild
+refusal restoring exactly, a `Drop` of the leaving box among them; a
+rebuild mid-exit changing nothing; boxes mid-transition, the boxes of a
+mounted artboard included, holding their frames, and a nested artboard in
+a leaving box holding its frames while its own motion changes a layout
+style; and owed time across mounts: a nested artboard's exit and a list
+row's motion on an otherwise static page, a row that owes never sleeping,
+and a paused host's exit ending. The leaving boxes are part of the tree oracle's snapshot and of the rebuild
 oracle's lists.
 
 ### Known: measured size arrives one advance late

@@ -1108,6 +1108,27 @@ fn a_mounted_box_mid_transition_holds_its_frame(what: &str, holder: u32, host: u
     holds(&live, &[p, q], what);
 }
 
+/// A box in what a leaving box mounts holds its frame for as long as the
+/// box leaves, not only at the batch: a nested artboard that lays itself
+/// out solves nothing while it is in a leaving box, though its own motion
+/// narrowing p goes on playing.
+#[test]
+fn a_nested_artboard_in_a_leaving_box_holds_its_frames_while_its_motion_plays() {
+    let live = gliding();
+    let nested = mounted(&live, 9);
+    let [p, q] = boxes_of(&nested);
+    let mut commands = narrow(2000);
+    commands.push(play(1, 2000, &[Some(ObjectRef::Loaded(2))]));
+    nested.apply_commands(&commands).expect("p narrows");
+    let holder = ObjectRef::Loaded(6);
+    live.apply(&[exit(holder, 1000, &[Some(holder)])])
+        .expect("the host's box leaves");
+    let width = || CoreRegistry::get_double_handle(&p, key("LayoutComponent", "width").into());
+    let before = width();
+    holds(&live, &[p.clone(), q], "a nested artboard");
+    assert_ne!(width(), before, "p's own motion plays on");
+}
+
 /// `gliding_hosts` with a fade at 1000 and one row in its list, settled.
 fn gliding() -> Live {
     use crate::mechanical_port::source::artboard_component_list::ArtboardComponentList;
@@ -1140,6 +1161,44 @@ fn boxes_of(instance: &RuntimeArtboardInstanceHandle) -> [CoreHandle; 2] {
             .with_artboard(|artboard| artboard.find_handle::<LayoutComponent>(name))
             .expect("a box of the mounted artboard")
     })
+}
+
+/// A definition `id` of one second at 60 fps keying the width of slot 0
+/// from 40 to 10. Its parts take the ids after `id`.
+fn narrow(id: CommandId) -> Vec<Command> {
+    let mut commands = vec![
+        part(id, "LinearAnimation"),
+        set(id, "LinearAnimation", "fps", CommandValue::Unsigned(60)),
+        set(
+            id,
+            "LinearAnimation",
+            "duration",
+            CommandValue::Unsigned(60),
+        ),
+        part(id + 1, "KeyedObject"),
+        set(id + 1, "KeyedObject", "objectId", CommandValue::Unsigned(0)),
+        part(id + 2, "KeyedProperty"),
+        set(
+            id + 2,
+            "KeyedProperty",
+            "propertyKey",
+            CommandValue::Unsigned(key("LayoutComponent", "width").into()),
+        ),
+    ];
+    for (at, frame, value) in [(id + 3, 0, 40.0), (id + 4, 60, 10.0)] {
+        commands.extend([
+            part(at, "KeyFrameDouble"),
+            set(at, "KeyFrameDouble", "frame", CommandValue::Unsigned(frame)),
+            set(
+                at,
+                "KeyFrameDouble",
+                "interpolationType",
+                CommandValue::Unsigned(1),
+            ),
+            set(at, "KeyFrameDouble", "value", CommandValue::Number(value)),
+        ]);
+    }
+    commands
 }
 
 // ---- Owed time across mounts ----

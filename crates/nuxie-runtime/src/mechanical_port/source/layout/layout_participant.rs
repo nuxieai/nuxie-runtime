@@ -1202,6 +1202,17 @@ impl LayoutParticipant {
         if !flags.contains(AdvanceFlags::NEW_FRAME) {
             return false;
         }
+        // Our layer (UNIV-7710): a participant in a leaving box, across
+        // mounts, is held where it is drawn; its interpolation never
+        // advances again.
+        let busy = owner
+            .with_downcast::<Self, _>(|participant| {
+                participant.quiet_state() == crate::source::advancing_component::QuietState::Busy
+            })
+            .unwrap_or(false);
+        if busy && LayoutComponent::is_within_leaving(owner) {
+            return false;
+        }
         let (changed, increment_elapsed, needs_advance) = owner
             .with_downcast_mut::<Self, _>(|participant| {
                 participant.apply_interpolation_state(
@@ -1227,8 +1238,12 @@ impl LayoutParticipant {
     /// `SceneWriter::reset`), as to a layout
     /// (`LayoutComponent::reset_in_place_occurrence`): the participant is
     /// returned in place, and an interpolation in flight ends where it was
-    /// going. Whether one was in flight.
+    /// going. Whether one was in flight. One in a leaving box is held, as a
+    /// layout is (UNIV-7710).
     pub(crate) fn reset_in_place_occurrence(owner: &CoreHandle) -> bool {
+        if LayoutComponent::is_within_leaving(owner) {
+            return false;
+        }
         let ended = owner
             .with_downcast_mut::<Self, _>(Self::reset_in_place)
             .unwrap_or(false);

@@ -1225,33 +1225,6 @@ fn children_of(object: &CoreHandle) -> Vec<CoreHandle> {
         .unwrap_or_default()
 }
 
-/// Our layer (UNIV-7710): `element` and every object under it, across
-/// mounted boundaries: under a nested artboard or a list, the root of each
-/// artboard it mounts and everything under that, artboard by artboard. The
-/// one walk of everything in a leaving subtree; the question whether one
-/// object is in one asks upward (`LayoutComponent::is_within_leaving`).
-fn subtree_across_mounts(element: &CoreHandle) -> Vec<CoreHandle> {
-    let mut found = Vec::new();
-    let mut under = vec![element.clone()];
-    while let Some(object) = under.pop() {
-        under.extend(children_of(&object));
-        let mounted = object
-            .with(|object| {
-                let host = object.as_artboard_host()?;
-                Some(
-                    (0..host.artboard_count() as i32)
-                        .filter_map(|index| host.artboard_instance(index))
-                        .collect::<Vec<_>>(),
-                )
-            })
-            .flatten()
-            .unwrap_or_default();
-        under.extend(mounted.iter().map(|instance| instance.core_handle()));
-        found.push(object);
-    }
-    found
-}
-
 /// Who made a batch: a producer, or the engine dropping the boxes whose
 /// exits ended (UNIV-7710).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1990,23 +1963,17 @@ impl Artboard {
     /// (`LayoutComponent::is_leaving`), so its neighbors are laid out
     /// without it at the next layout. Hits, focus and the semantic tree read
     /// the same state where they decide (`left_focus_and_semantics`). It is
-    /// drawn where it last stood: it and every box in it, the boxes of the
-    /// artboards it mounts included, hold the frame drawn now, any layout
-    /// transition ending there (`LayoutComponent::rest_where_drawn`). What
-    /// it mounts plays on: only its layout rests.
+    /// drawn where it last stood, and so is every box in it, the boxes of
+    /// the artboards it mounts included, for as long as it leaves: where a
+    /// layout is solved, committed or moved on, a box in a leaving box is
+    /// passed over (`LayoutComponent::is_within_leaving`), so nothing is
+    /// done here. What it mounts plays on: only its layout holds.
     fn start_leaving(element: &CoreHandle) {
         element.with_mut(|object| {
             if let Some(layout) = object.as_layout_component_mut() {
                 layout.set_leaving();
             }
         });
-        for object in subtree_across_mounts(element) {
-            object.with_mut(|object| {
-                if let Some(layout) = object.as_layout_component_mut() {
-                    layout.rest_where_drawn();
-                }
-            });
-        }
         if let Some(parent) = component_parent(element) {
             Self::resync_layout_parent(&parent);
         }

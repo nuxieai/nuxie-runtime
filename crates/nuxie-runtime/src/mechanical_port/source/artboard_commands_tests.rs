@@ -4082,6 +4082,32 @@ mod fixtures {
         b
     }
 
+    /// A CSS artboard 300 by 100 holding a flex row "row" (id 3): a 40 by 40
+    /// box "d" (id 6, red) placed absolutely at the row's start; then, in
+    /// flow over it, a 40 by 40 box "s" (id 11, no paint) holding a 40 by 40
+    /// box "b" (id 14, green). No box is opaque, so a press at the row's
+    /// start reaches b, s and d.
+    pub(super) fn box_in_a_box_over_another() -> Vec<u8> {
+        let mut b = header(300.0, 100.0);
+        let mut next = 3;
+        let mut row = sized(300.0, 100.0);
+        row.extend([("display", V::U(1)), ("position", V::U(1))]);
+        let row = css_box(&mut b, &mut next, 0, "row", &row, None);
+        let mut placed = sized(40.0, 40.0);
+        placed.extend([
+            ("position", V::U(2)),
+            ("insetLeftKind", V::U(1)),
+            ("insetLeft", V::F(0.0)),
+            ("insetTopKind", V::U(1)),
+            ("insetTop", V::F(0.0)),
+        ]);
+        let d = css_box(&mut b, &mut next, row, "d", &placed, Some(RED));
+        let s = css_box(&mut b, &mut next, row, "s", &sized(40.0, 40.0), None);
+        let inner = css_box(&mut b, &mut next, s, "b", &sized(40.0, 40.0), Some(GREEN));
+        assert_eq!((row, d, s, inner, next), (3, 6, 11, 14, 19));
+        b
+    }
+
     /// What a group scene holds in its row, in order: 40 by 40 boxes with a
     /// fill, and groups (plain nodes) holding more of either.
     #[derive(Clone, Debug)]

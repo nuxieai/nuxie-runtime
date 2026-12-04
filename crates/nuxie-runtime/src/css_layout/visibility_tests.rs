@@ -42,7 +42,7 @@ const E_COLOR: u32 = 0xff00_aaaa;
 
 /// What the page's "B" record says.
 #[derive(Clone, Copy)]
-enum Hide {
+pub(crate) enum Hide {
     /// Nothing: B is visible.
     Never,
     /// `visibility: hidden` written on the record.
@@ -115,8 +115,9 @@ fn var(b: &mut Vec<u8>, mut n: u64) {
 /// 80) holding a Rive shape "Dot" with no record, which inherits B's value,
 /// and a box "C" (40 by 20) whose record says visible; then "E" (100 by
 /// 40). Each box is painted its own color and read by its name. A click on
-/// B reports "B tapped".
-fn page(hide: Hide) -> Vec<u8> {
+/// B reports "B tapped". The page is also a source of the oracle of a
+/// state machine that follows a batch (UNIV-7709).
+pub(crate) fn page(hide: Hide) -> Vec<u8> {
     use V::*;
     let mut b = b"RIVE".to_vec();
     for n in [7, 0, 0, 0] {

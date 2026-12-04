@@ -972,6 +972,56 @@ fn a_box_that_does_not_clip_at_own_one_takes_no_picture_and_no_scope() {
     assert!(scopes(&frame).is_empty(), "own 1: {:?}", scopes(&frame));
 }
 
+/// A box at (0, 0), 160 points square, that doesn't clip, at 0.5, holding a
+/// white box of its size and a title on it.
+fn box_holding_text() -> Item {
+    Item::Block(Block {
+        size: (160.0, 160.0),
+        opacity: Some(0.5),
+        items: vec![
+            block((0.0, 0.0), (160.0, 160.0), 0xffff_ffff),
+            Item::Title {
+                at: (10.0, 60.0),
+                size: (140.0, 40.0),
+                text: "Title",
+                color: 0xff00_0000,
+            },
+        ],
+        ..Block::default()
+    })
+}
+
+/// UNIV-7958: a box that doesn't clip and holds text takes the clip in force
+/// where it draws, since a text's bound is its line boxes, not its ink. Inside
+/// a box at (20, 20), 100 points square, that clips both axes, its canvas is
+/// that clip, 18 to 122 in device pixels with the guard, rounded up to 64: 128
+/// by 128, never larger than what can show. Main takes no canvas for it.
+#[test]
+fn a_box_holding_text_takes_no_more_than_the_clip_in_force() {
+    let clipping = Item::Block(Block {
+        at: (20.0, 20.0),
+        size: (100.0, 100.0),
+        overflow: Overflow::Hidden,
+        items: vec![box_holding_text()],
+        ..Block::default()
+    });
+    let mut stage = Stage::new(&root_holding(clipping), BIG_LIMIT);
+    let frame = stage.frame(IDENTITY);
+    assert_eq!(canvas_sizes(&frame), [(128, 128)], "the clip in force");
+    assert_eq!(composites(&frame), [0.5]);
+}
+
+/// UNIV-7958, the case left for later: with no clip above it up to the
+/// surface, whose size a recording doesn't know, a box holding text has no
+/// area for a picture and fades through a scope, one draw at a time.
+#[test]
+fn a_box_holding_text_with_no_clip_above_fades_through_a_scope() {
+    let mut stage = Stage::new(&root_holding(box_holding_text()), BIG_LIMIT);
+    let frame = stage.frame(IDENTITY);
+    assert_eq!(canvas_sizes(&frame), [], "no clip in force");
+    assert_eq!(scopes(&frame), [0.5, 0.5], "its own paints, its content");
+}
+
 /// A Screen's backing, which the null device doesn't read.
 const BACKING: u32 = 0xff3c_3c3c;
 

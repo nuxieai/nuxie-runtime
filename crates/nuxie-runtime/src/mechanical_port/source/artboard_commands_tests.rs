@@ -72,17 +72,12 @@ impl Live {
 
     /// Apply `commands` as a host's buffer brings them (stage 1d): encoded,
     /// decoded to the same commands bit for bit, then applied. Every oracle
-    /// and test that applies through here takes the bytes route, except a
-    /// batch with a command the buffer has no record for yet (a definition
-    /// part, `Play`, `End`, a `Drop` with an exit; stage 3e), which goes as
-    /// values.
+    /// and test that applies through here takes the bytes route: every
+    /// command has a record, motions and exits included.
     pub(super) fn apply(&self, commands: &[Command]) -> Result<BatchApplied, BatchError> {
-        use crate::page_player::command_buffer::{EncodeError, decode_commands, encode_commands};
-        let bytes = match encode_commands(commands) {
-            Ok(bytes) => bytes,
-            Err(EncodeError::NotInRevision { .. }) => return self.apply_values(commands),
-            Err(error) => panic!("the batch encodes: {error}"),
-        };
+        use crate::page_player::command_buffer::{decode_commands, encode_commands};
+        let bytes =
+            encode_commands(commands).unwrap_or_else(|error| panic!("the batch encodes: {error}"));
         let decoded = decode_commands(&bytes).expect("the buffer decodes");
         assert_eq!(
             encode_commands(&decoded).expect("encodes again"),

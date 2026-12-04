@@ -29,7 +29,10 @@
 //!   table index keeps the table's 32 bits, so a loaded reference whose
 //!   value does not fit them is malformed.
 //! - `Create` (tag 1, 44 bytes): id (`u64`), kind (`u16`, a type key), two
-//!   reserved bytes, parent reference, after reference (0 for first).
+//!   reserved bytes, parent reference, after reference (0 for first). A
+//!   part of a motion's definition (`artboard_motions`: an animation, keyed
+//!   object, keyed property, key frame or interpolator) is a `Create` whose
+//!   parent is 0, none.
 //! - `Set` (tag 2): object reference, property key (`u16`), value kind
 //!   (`u8`), a reserved byte, then the value: a number (1) as its `f32` bit
 //!   pattern, a whole number (2) as `u32`, a bool (3) as a `u32` that is 0
@@ -37,30 +40,48 @@
 //!   `u32` length, the bytes, and zero bytes up to the next multiple of
 //!   four; an object (7) as a reference; a file asset by its name (8) as
 //!   text is.
-//! - `Drop` (tag 3, 20 bytes): the element's reference. A drop with no
-//!   exit: it decodes with none.
+//! - `Drop` (tag 3): the element's reference, and that is all (20 bytes)
+//!   for a drop with no exit. A drop with an exit goes on with the exit's
+//!   motion, as a `Play` gives one: 36 bytes, and 12 more for each target.
 //! - `Move` (tag 4, 44 bytes): the box's, the parent's and the after
 //!   references (0 for first).
+//! - `Play` (tag 5): the motion id (`u64`), then its motion: the
+//!   definition's reference, the target count (`u32`) and one reference
+//!   for each target slot, 0 for a slot left empty. 32 bytes, and 12 more
+//!   for each target.
+//! - `End` (tag 6, 16 bytes): the motion id (`u64`).
 //!
-//! Revision 1 carries these four and nothing else: a `Create` with no
-//! parent (a part of a motion's definition), `Play`, `End` and a `Drop`
-//! with an exit have no record yet (stage 3e), so a batch with one is not
-//! encoded
-//! ([`EncodeError::NotInRevision`]) and travels as values. What the decoder
-//! reads is exactly what the encoder writes.
+//! Every command the engine takes has a record, and the encoder is one
+//! match over `Command` with no other arm, so a command added to `Command`
+//! does not compile until it has one. What the decoder reads is exactly
+//! what the encoder writes.
+//!
+//! How the format grows. A command gains a record under a new tag, or a
+//! new length of a record it already has, as `Drop` gained its exit; the
+//! bytes of a record already written never change meaning, so the revision
+//! stays and a buffer written for an older reader reads as it did. Only a
+//! buffer that was refused can come to mean something: a `Create` whose
+//! parent is none, refused as a missing reference before stage 3e, is now a
+//! definition part (and a tree kind made with none is the engine's
+//! refusal, `ParentMissing`). A reader older than a record refuses a buffer
+//! holding it whole, as an unknown tag or a record longer than its
+//! contents, naming the byte and the record. The revision moves only if a
+//! record's existing bytes come to read differently.
 //!
 //! A buffer is a compiler's output, not an author's file, so a malformed
 //! one is refused whole, naming the byte where it went wrong and the record
 //! it was in: a short or over-long buffer, another magic, revision or
 //! schema digest, a reserved or padding byte that is not zero, an unknown
 //! tag, reference kind or value kind, a bool other than 0 or 1, text that
-//! is not UTF-8, a record cut short or longer than its contents, a loaded
-//! reference past the table index's 32 bits. Nothing
-//! in a well-formed buffer is held to a bound of the format's own: a text
-//! or bytes value is bounded by its record's `u32` length, which is all a
-//! record can hold, and whatever the engine does with a value it does on
-//! both routes alike (a number that is not finite is the engine's refusal;
-//! a value past a limit the engine keeps is held there, never refused).
+//! is not UTF-8, a record cut short or longer than its contents (a target
+//! count included, checked against the record's length before anything is
+//! kept for it), a loaded reference past the table index's 32 bits.
+//! Nothing in a well-formed buffer is held to a bound of the format's own:
+//! a text, bytes or target list is bounded by its record's `u32` length,
+//! which is all a record can hold, and whatever the engine does with a
+//! value it does on both routes alike (a number that is not finite is the
+//! engine's refusal; a value past a limit the engine keeps is held there,
+//! never refused).
 use super::{CommandRefusal, SceneObject, SceneWriteError, SceneWriter};
 use crate::mechanical_port::source::artboard::{
     BatchApplied, BatchProblem, Command, CommandId, CommandValue, ObjectRef,
@@ -79,12 +100,22 @@ const REFERENCE_LEN: usize = 12;
 /// What a `Set` record holds before its value: header, object reference,
 /// property key, value kind, reserved byte.
 const SET_PREFIX_LEN: usize = RECORD_HEADER_LEN + REFERENCE_LEN + 4;
+/// A `Drop` record with no exit: header and element.
+const DROP_LEN: usize = RECORD_HEADER_LEN + REFERENCE_LEN;
+/// A `Play` record before its motion: header and motion id.
+const PLAY_PREFIX_LEN: usize = RECORD_HEADER_LEN + 8;
+/// A motion with no target: the definition and the target count.
+const MOTION_LEN: usize = REFERENCE_LEN + 4;
+/// An `End` record: header and motion id.
+const END_LEN: usize = RECORD_HEADER_LEN + 8;
 
 /// Record tags.
 pub const TAG_CREATE: u16 = 1;
 pub const TAG_SET: u16 = 2;
 pub const TAG_DROP: u16 = 3;
 pub const TAG_MOVE: u16 = 4;
+pub const TAG_PLAY: u16 = 5;
+pub const TAG_END: u16 = 6;
 
 /// Reference kinds: none (only where a command takes none), an object the
 /// instance was loaded with by table index, an object created by its id.
@@ -150,16 +181,13 @@ const fn schema_digest(definitions: &[nuxie_schema::Definition]) -> u64 {
     hash
 }
 
-/// A batch the buffer cannot carry, naming the command by its index.
+/// A batch the buffer cannot carry, naming the command by its index. Every
+/// command has a record; only its size can be past what one holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EncodeError {
-    /// The command's value is too long for a record, whose length is a
-    /// `u32`.
+    /// The command's value or targets are too long for a record, whose
+    /// length is a `u32`.
     TooLong { command: usize },
-    /// The command has no record in this revision: a `Create` with no
-    /// parent (a definition part), a `Play`, an `End` or a `Drop` with an
-    /// exit (stage 3e).
-    NotInRevision { command: usize },
 }
 
 impl std::fmt::Display for EncodeError {
@@ -168,11 +196,6 @@ impl std::fmt::Display for EncodeError {
             Self::TooLong { command } => write!(
                 f,
                 "command {command} does not fit a record of 4 GiB less one byte"
-            ),
-            Self::NotInRevision { command } => write!(
-                f,
-                "command {command} has no record in revision {REVISION}: a buffer carries a \
-                 Create with a parent, a Set, a Drop with no exit and a Move"
             ),
         }
     }
@@ -192,18 +215,20 @@ pub fn encode_commands(commands: &[Command]) -> Result<Vec<u8>, EncodeError> {
     for (index, command) in commands.iter().enumerate() {
         let too_long = EncodeError::TooLong { command: index };
         let start = out.len();
+        // One arm for each command, and no other: a command added to
+        // `Command` has no buffer until it has a record here.
         match command {
             Command::Create {
                 id,
                 kind,
-                parent: Some(parent),
+                parent,
                 after,
             } => {
                 put_record_header(&mut out, TAG_CREATE);
                 out.extend_from_slice(&id.to_le_bytes());
                 out.extend_from_slice(&kind.to_le_bytes());
                 out.extend_from_slice(&0u16.to_le_bytes());
-                put_reference(&mut out, Some(*parent));
+                put_reference(&mut out, *parent);
                 put_reference(&mut out, *after);
             }
             Command::Set {
@@ -242,12 +267,12 @@ pub fn encode_commands(commands: &[Command]) -> Result<Vec<u8>, EncodeError> {
                     CommandValue::Id(object) => put_reference(&mut out, Some(*object)),
                 }
             }
-            Command::Drop {
-                element,
-                exit: None,
-            } => {
+            Command::Drop { element, exit } => {
                 put_record_header(&mut out, TAG_DROP);
                 put_reference(&mut out, Some(*element));
+                if let Some((definition, targets)) = exit {
+                    put_motion(&mut out, *definition, targets, too_long)?;
+                }
             }
             Command::Move { id, parent, after } => {
                 put_record_header(&mut out, TAG_MOVE);
@@ -255,11 +280,18 @@ pub fn encode_commands(commands: &[Command]) -> Result<Vec<u8>, EncodeError> {
                 put_reference(&mut out, Some(*parent));
                 put_reference(&mut out, *after);
             }
-            Command::Create { parent: None, .. }
-            | Command::Play { .. }
-            | Command::End { .. }
-            | Command::Drop { exit: Some(_), .. } => {
-                return Err(EncodeError::NotInRevision { command: index });
+            Command::Play {
+                motion,
+                definition,
+                targets,
+            } => {
+                put_record_header(&mut out, TAG_PLAY);
+                out.extend_from_slice(&motion.to_le_bytes());
+                put_motion(&mut out, *definition, targets, too_long)?;
+            }
+            Command::End { motion } => {
+                put_record_header(&mut out, TAG_END);
+                out.extend_from_slice(&motion.to_le_bytes());
             }
         }
         let length = u32::try_from(out.len() - start).map_err(|_| too_long)?;
@@ -286,6 +318,23 @@ fn put_reference(out: &mut Vec<u8>, object: Option<ObjectRef>) {
     };
     out.extend_from_slice(&kind.to_le_bytes());
     out.extend_from_slice(&value.to_le_bytes());
+}
+
+/// A motion as `Play` and an exit give one: the definition, the target
+/// count and a reference for each slot, none for an empty one.
+fn put_motion(
+    out: &mut Vec<u8>,
+    definition: ObjectRef,
+    targets: &[Option<ObjectRef>],
+    too_long: EncodeError,
+) -> Result<(), EncodeError> {
+    put_reference(out, Some(definition));
+    let count = u32::try_from(targets.len()).map_err(|_| too_long)?;
+    out.extend_from_slice(&count.to_le_bytes());
+    for target in targets {
+        put_reference(out, *target);
+    }
+    Ok(())
 }
 
 fn put_bytes(out: &mut Vec<u8>, bytes: &[u8], too_long: EncodeError) -> Result<(), EncodeError> {
@@ -488,6 +537,34 @@ impl<'a> Reader<'a> {
     fn object(&mut self) -> Result<ObjectRef, DecodeError> {
         Ok(self.reference(false)?.expect("a required reference"))
     }
+
+    /// A motion, as `Play` and an exit give one, read to the end of the
+    /// record that starts at `start` and declares `declared` bytes at
+    /// `length_at`: its definition, its target count and its targets. The
+    /// count is held to what the record's length holds before anything is
+    /// kept for the targets, so nothing past the buffer's own size is ever
+    /// allocated.
+    fn motion(
+        &mut self,
+        start: usize,
+        length_at: usize,
+        declared: u32,
+    ) -> Result<(ObjectRef, Vec<Option<ObjectRef>>), DecodeError> {
+        let definition = self.object()?;
+        let count = self.u32()?;
+        let expected = (self.at - start) as u64 + REFERENCE_LEN as u64 * u64::from(count);
+        if u64::from(declared) != expected {
+            return Err(self.fail(
+                length_at,
+                DecodeProblem::RecordLength { declared, expected },
+            ));
+        }
+        let mut targets = Vec::with_capacity(count as usize);
+        for _ in 0..count {
+            targets.push(self.reference(true)?);
+        }
+        Ok((definition, targets))
+    }
 }
 
 /// The commands `bytes` holds, or why the buffer is refused whole.
@@ -575,12 +652,13 @@ pub fn decode_commands(bytes: &[u8]) -> Result<Vec<Command>, DecodeError> {
                 let id: CommandId = record.u64()?;
                 let kind = record.u16()?;
                 record.reserved_u16()?;
-                let parent = record.object()?;
+                // None: a part of a motion's definition.
+                let parent = record.reference(true)?;
                 let after = record.reference(true)?;
                 Command::Create {
                     id,
                     kind,
-                    parent: Some(parent),
+                    parent,
                     after,
                 }
             }
@@ -667,12 +745,24 @@ pub fn decode_commands(bytes: &[u8]) -> Result<Vec<Command>, DecodeError> {
                 }
             }
             TAG_DROP => {
-                expect(&reader, RECORD_HEADER_LEN + REFERENCE_LEN)?;
-                // Revision 1 has no exit (stage 3e).
-                Command::Drop {
-                    element: record.object()?,
-                    exit: None,
+                // No exit, or an exit's motion after the element.
+                if size != DROP_LEN && size < DROP_LEN + MOTION_LEN {
+                    return Err(wrong_length(
+                        &reader,
+                        if size < DROP_LEN {
+                            DROP_LEN
+                        } else {
+                            DROP_LEN + MOTION_LEN
+                        },
+                    ));
                 }
+                let element = record.object()?;
+                let exit = if size == DROP_LEN {
+                    None
+                } else {
+                    Some(record.motion(start, length_at, length)?)
+                };
+                Command::Drop { element, exit }
             }
             TAG_MOVE => {
                 expect(&reader, RECORD_HEADER_LEN + 3 * REFERENCE_LEN)?;
@@ -680,6 +770,24 @@ pub fn decode_commands(bytes: &[u8]) -> Result<Vec<Command>, DecodeError> {
                 let parent = record.object()?;
                 let after = record.reference(true)?;
                 Command::Move { id, parent, after }
+            }
+            TAG_PLAY => {
+                if size < PLAY_PREFIX_LEN + MOTION_LEN {
+                    return Err(wrong_length(&reader, PLAY_PREFIX_LEN + MOTION_LEN));
+                }
+                let motion: CommandId = record.u64()?;
+                let (definition, targets) = record.motion(start, length_at, length)?;
+                Command::Play {
+                    motion,
+                    definition,
+                    targets,
+                }
+            }
+            TAG_END => {
+                expect(&reader, END_LEN)?;
+                Command::End {
+                    motion: record.u64()?,
+                }
             }
             tag => return Err(reader.fail(start, DecodeProblem::UnknownTag(tag))),
         };

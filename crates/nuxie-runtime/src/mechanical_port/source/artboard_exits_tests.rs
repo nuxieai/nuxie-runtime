@@ -1654,6 +1654,20 @@ fn split(holder: CommandId, target: CommandId) -> BatchProblem {
     }
 }
 
+/// The instance `exit_split_cases` starts from: box 200 follows box 100.
+pub(in super::super) fn exit_split_start() -> Live {
+    linked(&[(200, 100)])
+}
+
+/// An exit that splits a reference, on `exit_split_start`.
+pub(in super::super) fn exit_split_cases() -> Vec<super::RefusalCase> {
+    vec![(
+        Vec::new(),
+        vec![plain_drop(ObjectRef::Id(100)), fade_out(200, 1000)],
+        split(200, 100),
+    )]
+}
+
 /// The batch `commands` on `linked(follows)` is refused at its second
 /// command with `problem`, and changes nothing.
 fn refused_between_removals(
@@ -1780,14 +1794,55 @@ fn an_exit_end_is_never_refused_for_a_reference() {
 
 // ---- Refusals and rebuilds ----
 
+/// The instance every case of `exit_refusal_cases` starts from: `nested`,
+/// with a looping fade at 1100.
+pub(in super::super) fn exit_refusal_start() -> Live {
+    let live = nested();
+    live.apply(&fade(1100, 1, &[0])).expect("a looping fade");
+    live
+}
+
 /// A batch refused for any exit rule changes nothing: the table, ids,
 /// order, dependents, registrations and frame (`kept`), the leaving state
 /// and the motions.
 #[test]
 fn each_exit_refusal_restores_exactly() {
+    for (setup, commands, wanted) in exit_refusal_cases() {
+        let live = exit_refusal_start();
+        if !setup.is_empty() {
+            live.apply(&setup).expect("the setup applies");
+        }
+        let state = |live: &Live| {
+            (
+                [100, 200, 300].map(|id| is_leaving(live, id)),
+                any_leaving(live),
+                live.root
+                    .with_downcast::<Artboard, _>(Artboard::playing_motions)
+                    .expect("live artboard"),
+            )
+        };
+        let before = (kept(&live, &[1, 100, 200, 300]), state(&live));
+        let error = live.apply(&commands).expect_err("refused");
+        assert_eq!(error.problem, wanted, "{commands:?}");
+        assert_eq!(
+            (kept(&live, &[1, 100, 200, 300]), state(&live)),
+            before,
+            "a refused batch changes nothing: {wanted:?}"
+        );
+    }
+    // A target that starts leaving with the same drop is taken.
+    let live = nested();
+    live.apply(&[exit(ObjectRef::Id(100), 2000, &[Some(ObjectRef::Id(300))])])
+        .expect("an exit played on a box it takes");
+    assert!(is_leaving(&live, 100));
+    exit_refusal_under_a_bound_machine();
+}
+
+/// Each exit rule's refusal, on `exit_refusal_start`.
+pub(in super::super) fn exit_refusal_cases() -> Vec<super::RefusalCase> {
     let leave = || vec![fade_out(100, 1000)];
     let opacity_number = || CommandValue::Number(0.5);
-    let cases: Vec<(Vec<Command>, Vec<Command>, BatchProblem)> = vec![
+    vec![
         (
             Vec::new(),
             vec![fade_out(100, 1100)],
@@ -1932,37 +1987,11 @@ fn each_exit_refusal_restores_exactly() {
             vec![exit(ObjectRef::Id(100), 2000, &[Some(ObjectRef::Id(300))])],
             BatchProblem::Leaving(ObjectRef::Id(300)),
         ),
-    ];
-    for (setup, commands, wanted) in cases {
-        let live = nested();
-        live.apply(&fade(1100, 1, &[0])).expect("a looping fade");
-        if !setup.is_empty() {
-            live.apply(&setup).expect("the setup applies");
-        }
-        let state = |live: &Live| {
-            (
-                [100, 200, 300].map(|id| is_leaving(live, id)),
-                any_leaving(live),
-                live.root
-                    .with_downcast::<Artboard, _>(Artboard::playing_motions)
-                    .expect("live artboard"),
-            )
-        };
-        let before = (kept(&live, &[1, 100, 200, 300]), state(&live));
-        let error = live.apply(&commands).expect_err("refused");
-        assert_eq!(error.problem, wanted, "{commands:?}");
-        assert_eq!(
-            (kept(&live, &[1, 100, 200, 300]), state(&live)),
-            before,
-            "a refused batch changes nothing: {wanted:?}"
-        );
-    }
-    // A target that starts leaving with the same drop is taken.
-    let live = nested();
-    live.apply(&[exit(ObjectRef::Id(100), 2000, &[Some(ObjectRef::Id(300))])])
-        .expect("an exit played on a box it takes");
-    assert!(is_leaving(&live, 100));
-    // A bound machine refuses the drop an exit begins with.
+    ]
+}
+
+/// A bound machine refuses the drop an exit begins with.
+fn exit_refusal_under_a_bound_machine() {
     let live = Live::load(&fixtures::flex_row_with_a_state_machine()).expect("flex row");
     let _machine = live
         .instance

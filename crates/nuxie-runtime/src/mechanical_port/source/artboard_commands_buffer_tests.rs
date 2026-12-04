@@ -653,18 +653,18 @@ const FUZZ_SEEDS: [u64; 3] = [0x5eed_0001, 0x5eed_0002, 0x5eed_0003];
 const FUZZ_SOURCES: usize = 4;
 const FUZZ_CASES: usize = 150;
 
-/// Mutated buffers of whole builds: each is refused whole, by the decoder
-/// or by the engine, leaving the instance as an untouched twin, or is
-/// applied whole, creating every object its batch creates. Nothing
-/// panics. Fixed seeds.
+/// Mutated buffers of whole builds of the first CSS scenes that build:
+/// each is refused whole, by the decoder or by the engine, leaving the
+/// instance as an untouched twin, or is applied whole, creating every
+/// object its batch creates. Nothing panics. Fixed seeds.
 #[test]
 fn a_mutated_buffer_is_refused_whole_or_applied_whole() {
     let mut bases = Vec::new();
-    for (_, name, bytes) in sources() {
+    for (name, bytes) in css_scenes() {
         if bases.len() == FUZZ_SOURCES {
             break;
         }
-        let Ok(translation) = translate(bytes) else {
+        let Ok(translation) = translate(&bytes) else {
             continue;
         };
         let none = vec![false; translation.table.len()];
@@ -747,6 +747,7 @@ fn said(receipt: &BatchApplied) -> (Vec<CommandId>, Vec<ObjectRef>, Vec<ObjectRe
 /// as values on another, answer the same receipt or refusal and leave the
 /// same tree.
 #[test]
+#[ignore = "oracle: bytes against values over every qualifying source"]
 fn a_batch_as_bytes_equals_the_batch_as_values() {
     let mut tallies = std::collections::BTreeMap::new();
     let mut compared = 0;

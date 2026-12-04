@@ -1769,3 +1769,171 @@ fn a_created_field_reads_by_its_id_as_the_loaded_one_by_its_local_id() {
         ]
     );
 }
+
+/// The commands that make a one-second fade `id` at 60 fps, keying the
+/// opacity of its slot 0 from 1 to 0: its keyed object `id + 1`, keyed
+/// property `id + 2` and key frames `id + 3` and `id + 4`.
+fn fade_commands(id: u64) -> Vec<Command> {
+    use CommandValue::{Number, Unsigned};
+    let part = |made: u64, kind: &str| Command::Create {
+        id: made,
+        kind: type_key(kind),
+        parent: None,
+        after: None,
+    };
+    let set = |object: u64, kind: &str, name: &str, value: CommandValue| Command::Set {
+        object: ObjectRef::Id(object),
+        property: key(kind, name),
+        value,
+    };
+    let mut commands = vec![
+        part(id, "LinearAnimation"),
+        set(id, "LinearAnimation", "fps", Unsigned(60)),
+        set(id, "LinearAnimation", "duration", Unsigned(60)),
+        part(id + 1, "KeyedObject"),
+        set(id + 1, "KeyedObject", "objectId", Unsigned(0)),
+        part(id + 2, "KeyedProperty"),
+        set(
+            id + 2,
+            "KeyedProperty",
+            "propertyKey",
+            Unsigned(key("WorldTransformComponent", "opacity").into()),
+        ),
+    ];
+    for (at, frame, value) in [(id + 3, 0, 1.0), (id + 4, 60, 0.0)] {
+        commands.extend([
+            part(at, "KeyFrameDouble"),
+            set(at, "KeyFrameDouble", "frame", Unsigned(frame)),
+            set(at, "KeyFrameDouble", "interpolationType", Unsigned(1)),
+            set(at, "KeyFrameDouble", "value", Number(value)),
+        ]);
+    }
+    commands
+}
+
+/// A fade made in the instance `target` names and played as the exit of a
+/// `Drop` of `element`, handed as values (`apply_commands_as_values`): a
+/// buffer carries no exit until stage 3e.
+fn fade_out(target: Object, fade: u64, element: ObjectRef) -> Write {
+    let mut commands = fade_commands(fade);
+    commands.push(Command::Drop {
+        element,
+        exit: Some((ObjectRef::Id(fade), vec![Some(element)])),
+    });
+    Box::new(move |writer: *mut NuxSceneWriter| {
+        crate::player_driver::apply_commands_as_values(writer, &target.raw(), &commands)
+            .expect("the box starts to leave");
+        NuxStatus::Ok
+    })
+}
+
+/// What a host reads of a field while its box leaves: its box's island
+/// frame and semantic node, its input's look and its text.
+#[derive(Debug, PartialEq)]
+struct LeavingReads {
+    frame: Result<NuxIslandFrame, NuxStatus>,
+    node: Result<u32, NuxStatus>,
+    look: Result<NuxTextFieldLook, NuxStatus>,
+    text: Result<String, NuxStatus>,
+}
+
+impl Played {
+    /// The reads of the field whose box is `field` and whose input is
+    /// `input`, with the revisions a player counts for itself left out.
+    fn leaving_reads(&self, step: &Step, field: &Object, input: &Object) -> LeavingReads {
+        LeavingReads {
+            frame: self.island_frame(step, field).map(|frame| NuxIslandFrame {
+                render_revision: 0,
+                ..frame
+            }),
+            node: self.node(&field.raw()).map(|node| node.role),
+            look: self
+                .read(step, &[record(input, None)])
+                .map(|looks| NuxTextFieldLook {
+                    render_revision: 0,
+                    ..looks[0]
+                }),
+            text: self.copy(step, input),
+        }
+    }
+}
+
+/// A created box that leaves, and a field within it, answer a host as the
+/// same loaded box leaving does, named by id as that one is by local id:
+/// the box's island frame is the frame it is drawn at, held where it stood
+/// when it began to leave, with its exit's opacity; the box has no semantic
+/// node (NOT_FOUND), since a leaving box is out of the semantic tree; the
+/// field within it keeps its look and its text, as it is still drawn.
+#[test]
+fn a_created_field_in_a_leaving_box_reads_as_a_loaded_one_leaving() {
+    let loaded = used_and_rows(Holds::Field(PLAIN));
+    let created = used_and_rows(Holds::Nothing);
+    let used = created.id(0, "Used");
+    let wide: u64 = (1 << 32) + 100;
+    let answers = Answers::default();
+    created.write(apply(
+        Object::nested(used, 0),
+        &field_commands(wide),
+        &answers,
+    ));
+    let made = created.presented();
+    assert_eq!(*answers.borrow(), [(NuxStatus::Ok, 0)]);
+    let step = loaded.presented();
+    let (field, input) = (loaded.id(1, "Field"), loaded.id(1, "Input"));
+    let (file_field, file_input) = (Object::nested(used, field), Object::nested(used, input));
+    let (made_field, made_input) = (
+        Object::nested(used, 0).created(wide),
+        Object::nested(used, 0).created(wide + 7),
+    );
+    let at_rest = loaded.leaving_reads(&step, &file_field, &file_input);
+    assert_eq!(
+        created.leaving_reads(&made, &made_field, &made_input),
+        at_rest
+    );
+    drop((step, made));
+
+    loaded.write(fade_out(
+        Object::nested(used, 0),
+        1000,
+        ObjectRef::Loaded(u32::try_from(field).unwrap()),
+    ));
+    created.write(fade_out(
+        Object::nested(used, 0),
+        wide + 1000,
+        ObjectRef::Id(wide),
+    ));
+    let (step, made) = (loaded.presented(), created.presented());
+    let leaving = loaded.leaving_reads(&step, &file_field, &file_input);
+    assert_eq!(
+        created.leaving_reads(&made, &made_field, &made_input),
+        leaving
+    );
+    let (frame, before) = (
+        leaving.frame.expect("a leaving box has a frame"),
+        at_rest.frame.expect("a box at rest has a frame"),
+    );
+    assert_eq!(
+        (
+            frame.frame_min_x,
+            frame.frame_min_y,
+            frame.frame_max_x,
+            frame.frame_max_y
+        ),
+        (
+            before.frame_min_x,
+            before.frame_min_y,
+            before.frame_max_x,
+            before.frame_max_y
+        ),
+        "held where it stood"
+    );
+    assert!(
+        frame.opacity < before.opacity,
+        "faded: {} from {}",
+        frame.opacity,
+        before.opacity
+    );
+    assert_eq!(leaving.node, Err(NuxStatus::NotFound), "out of the tree");
+    assert_eq!(leaving.look, at_rest.look, "the field keeps its look");
+    assert_eq!(leaving.text, Ok("Ada".to_owned()));
+}

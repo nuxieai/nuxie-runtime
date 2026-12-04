@@ -2722,13 +2722,16 @@ runs the rebuild oracle on every row of six pages put to sleep (13 rows),
 rows whose root holds a text, an image or a video with a participant among
 them.
 
-The proof is the move oracle, `a_moved_element_equals_a_build_in_its_new_place`.
-For each element of every source the three oracles above qualify (up to 12
-per source), it moves the element under the first and the last other box
-(after its last child), after a sibling, and under the first box and back,
-then compares the instance with one built by command with the element in
-its new place: the tree with every parent, the order list (restricted to
-what reads it: drawables, draw rules, draw targets, semantic records and
+The proof is the move oracle, `a_moved_element_equals_a_build_in_its_new_place`,
+run as two tests over halves of the sources
+(`a_moved_element_equals_a_build_in_its_new_place_0` and `_1`); the last to
+finish reports the sum. For each element of every source the three oracles
+above qualify (up to 12 per source), it moves the element under the first
+and the last other box (after its last child), after a sibling, and under
+the first box and back, then compares the instance with one built by
+command with the element in its new place: the tree with every parent, the
+order list (restricted to what reads it: drawables, draw rules, draw
+targets, semantic records and
 hosts), the draw list, the dependency order and dependents, the collapse of
 every object (participants and their hosts included), every box's frame,
 scroll offsets, world transforms and opacity, the recorded frame, and the
@@ -2757,11 +2760,17 @@ that was in tree order out of it, whatever the build does: the build places
 a moved run as the instance does, so it cannot catch a wrong placement alone.
 
 Several moves in a batch. `moves_in_one_batch_equal_a_build_in_the_final_tree`
-compares batches of several moves with a build in the final tree, by the same
-whole snapshot: every pair of nested boxes reversed in one batch (the inner
-one up beside the outer, then the outer under it), chains of three reversed,
-and a box moved into a box created in the same batch, one with a focus scope
-where the source has one. Each runs with no focus and with focus held by the
+runs as six tests, so the harness runs them in parallel:
+`moves_in_one_batch_equal_a_build_in_the_final_tree_sources_0` and `_1` over
+halves of the sources, and `..._nest_scenes_0` to `_3` over quarters of the
+scenes. Each reports and checks its own part; the last part of each to finish
+reports the sum and checks that the parts ran every source or scene and
+reached every kind of case. It compares batches of several moves with a
+build in the final tree, by the same whole snapshot: every pair of nested
+boxes reversed in one batch (the inner one up beside the outer, then the
+outer under it), chains of three reversed, and a box moved into a box
+created in the same batch, one with a focus scope where the source has one.
+Each runs with no focus and with focus held by the
 first focus scope inside the moved boxes, given the same focus in the build.
 It also compares each focus node's flag and the focused node, checks that
 clearing focus leaves no node with focus on either side, and that every focus

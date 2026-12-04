@@ -9806,7 +9806,7 @@ fn set_equivalence(
 /// `set_equivalence` over the given `values`, the first that A takes.
 fn set_equivalence_with(
     scene: &[Command],
-    id: u32,
+    id: CommandId,
     kind: u16,
     property: &nuxie_schema::Property,
     values: Vec<CommandValue>,
@@ -10816,7 +10816,7 @@ fn picture_commands(id: CommandId, after: Option<ObjectRef>, image: &str) -> Vec
         Command::Create {
             id: id + 5,
             kind: kind("Image"),
-            parent: ObjectRef::Id(id),
+            parent: Some(ObjectRef::Id(id)),
             after: Some(ObjectRef::Id(id + 3)),
         },
         Command::Set {
@@ -10838,7 +10838,7 @@ fn words_commands(id: CommandId, after: Option<ObjectRef>, font: &str) -> Vec<Co
         |id: CommandId, name: &str, parent: CommandId, after: Option<CommandId>| Command::Create {
             id,
             kind: kind(name),
-            parent: ObjectRef::Id(parent),
+            parent: Some(ObjectRef::Id(parent)),
             after: after.map(ObjectRef::Id),
         };
     let set = |object: CommandId, owner: &str, property: &str, value: CommandValue| Command::Set {

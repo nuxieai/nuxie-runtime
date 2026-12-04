@@ -465,7 +465,7 @@ fn a_reset_of_an_edited_instance_reads_the_file_by_slot_and_keeps_the_edits() {
         Command::Create {
             id: 105,
             kind: kind("ScrollConstraint"),
-            parent: ObjectRef::Id(100),
+            parent: Some(ObjectRef::Id(100)),
             after: Some(ObjectRef::Id(103)),
         },
         Command::Set {

@@ -1262,7 +1262,7 @@ impl Artboard {
                 tree.revision
             })
             .expect("a live artboard");
-        let mut created: Vec<(usize, u32)> = plan
+        let mut created: Vec<(usize, CommandId)> = plan
             .creates
             .iter()
             .map(|created| (created.command, created.id))

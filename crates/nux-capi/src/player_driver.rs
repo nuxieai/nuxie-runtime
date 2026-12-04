@@ -114,10 +114,11 @@ pub(crate) const NUX_SCENE_OBJECT_FIELDS: [SceneObjectFieldPlace; 8] = [
     scene_object_field!(object_kind: u32),
 ];
 
-/// The alignment of a host's `NuxSceneObject` that is `size` bytes long:
-/// the largest of the fields that start within it.
-pub(crate) fn scene_object_align(size: usize) -> usize {
-    NUX_SCENE_OBJECT_FIELDS
+/// The alignment of a host's `NuxSceneObject` that is `size` bytes long,
+/// laid out as `fields` (`NUX_SCENE_OBJECT_FIELDS` on this target): the
+/// largest of the fields that start within it.
+pub(crate) fn scene_object_align(fields: &[SceneObjectFieldPlace], size: usize) -> usize {
+    fields
         .iter()
         .filter(|field| field.offset < size)
         .map(|field| field.align)

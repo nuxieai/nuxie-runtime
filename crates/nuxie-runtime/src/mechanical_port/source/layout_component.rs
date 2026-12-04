@@ -4705,16 +4705,26 @@ impl LayoutComponent {
             animate && !snap,
         );
         if snap {
-            let frame = self.current_layout_frame();
-            if let Some(animation) = self.animation.as_mut() {
-                let data = BoxLayoutAnimationData::snapped(frame);
-                animation.a = data;
-                animation.b = data;
-                animation.in_flight = false;
-            }
-            self.set_layout_flag(LayoutComponentFlags::IsSmoothingAnimation, false);
+            self.rest_where_drawn();
         }
         committed
+    }
+
+    /// End any layout transition at the frame drawn now, box and item:
+    /// both animation frames rest there, nothing is in flight and nothing
+    /// smooths, so no advance moves the box on. A snap ends one so, and
+    /// so does a box that starts leaving, with every box in it: it is drawn
+    /// where it last stood (`Artboard::start_leaving`).
+    pub(crate) fn rest_where_drawn(&mut self) {
+        let frame = self.current_layout_frame();
+        self.css_content_layout = frame.content;
+        if let Some(animation) = self.animation.as_mut() {
+            let data = BoxLayoutAnimationData::snapped(frame);
+            animation.a = data;
+            animation.b = data;
+            animation.in_flight = false;
+        }
+        self.set_layout_flag(LayoutComponentFlags::IsSmoothingAnimation, false);
     }
 
     /// Commit a solved item and its box together. This is the only writer of

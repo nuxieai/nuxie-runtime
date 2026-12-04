@@ -723,9 +723,11 @@ fn hosted_machines(
 pub struct DriverRound<'a> {
     /// 0 for the step's first round.
     pub index: usize,
-    /// The events reported since the previous round: in the first round, the
-    /// step's own reports and any the previous step's last settle made after
-    /// its driver was cut off.
+    /// The events reported since the previous round. In the first round, the
+    /// reports carried for the driver from earlier steps come first, oldest
+    /// first (what a settle made after a round cut off at the bound, and the
+    /// one-shot motions that ended), then the step's own reports. A carried
+    /// report the step has no room for waits for a later step's first round.
     pub reports: &'a [OwnedPlayerEvent],
 }
 

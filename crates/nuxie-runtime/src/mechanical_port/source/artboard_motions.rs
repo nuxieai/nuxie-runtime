@@ -925,6 +925,18 @@ impl Artboard {
         .unwrap_or(false)
     }
 
+    /// How many one-shot motions on the instance `root` reached their end
+    /// and wait to be taken.
+    pub(crate) fn ended_motion_count(root: &CoreHandle) -> usize {
+        root.with_downcast::<Artboard, _>(|artboard| {
+            artboard
+                .command_tree
+                .as_ref()
+                .map_or(0, |tree| tree.motions.ended.len())
+        })
+        .unwrap_or(0)
+    }
+
     /// The first `at_most` of the one-shot motions that reached their end
     /// since the last take, in that order. The rest stay queued, ahead of
     /// any that end later, for the next take.

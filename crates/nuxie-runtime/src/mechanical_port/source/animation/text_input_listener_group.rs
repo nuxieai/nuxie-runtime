@@ -156,6 +156,13 @@ impl ListenerGroupBehavior for TextInputListenerGroup {
     fn mark_in_css(&self) {
         self.in_css.set(true);
     }
+    fn forget_tree_facts(&self) {
+        self.in_css.set(false);
+    }
+    #[cfg(test)]
+    fn in_css(&self) -> bool {
+        self.in_css.get()
+    }
     fn takes_drag(&self) -> bool {
         !self.in_css.get() || self.is_focused()
     }

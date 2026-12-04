@@ -10,7 +10,7 @@ use crate::mechanical_port::source::{
         blend_state_instance::BlendAnimationDefinition,
         focus_listener_group::RuntimeFocusListenerGroupHandle,
         gamepad_listener_group::RuntimeGamepadListenerGroupHandle,
-        keyboard_listener_group::RuntimeKeyboardListenerGroupHandle,
+        keyboard_listener_group::{KeyboardRegistration, RuntimeKeyboardListenerGroupHandle},
         layer_state::LayerState,
         linear_animation::LinearAnimation,
         linear_animation_instance::LinearAnimationInstance,
@@ -4946,10 +4946,12 @@ impl StateMachineInstance {
     ///
     /// A part derived again keeps from `previous` what holds state, by its
     /// source: a focus, keyboard, semantic or gamepad group by its listener
-    /// (or scripted component) and the data it is on, what a component
+    /// (or scripted component) and the data it is on (a keyboard group also
+    /// while it registered for what one made now would), what a component
     /// provided by the component, a hosted hit by its host and a text
     /// input's group by the text input. Everything else is made again, as
-    /// `new` makes it.
+    /// `new` makes it. A kept group holds its gesture and nothing it learned
+    /// of the old tree (`rederive_tree_part`).
     fn derive_tree_part(&mut self, previous: &mut PreviousTreePart) {
         let objects: Vec<CoreHandle> = self
             .artboard_instance
@@ -5027,6 +5029,25 @@ impl StateMachineInstance {
         } else {
             Vec::new()
         };
+        // Every listener group the part may keep (each pointer listener's,
+        // what a component provided, each text input's) forgets what it
+        // learned of the old tree; deriving the part teaches it again, as it
+        // teaches a group made for the edited tree.
+        let kept_groups = self
+            .tree_sources
+            .pointer_listeners
+            .iter()
+            .map(|pointer| &pointer.group)
+            .chain(
+                previous
+                    .provided
+                    .iter()
+                    .flat_map(|source| source.groups.iter().map(|(group, _)| group)),
+            )
+            .chain(previous.text_inputs.iter().map(|(_, group)| group));
+        for group in kept_groups {
+            group.with_group(|group| group.forget_tree_facts());
+        }
         self.derive_tree_part(&mut previous);
         // As a machine is made: it sorted its hits to the draw order it was
         // made in.
@@ -5266,15 +5287,21 @@ impl StateMachineInstance {
     }
 
     /// The keyboard group of `listener` (none: of a scripted component) on
-    /// `focus_data` that the previous tree part made.
+    /// `focus_data` that the previous tree part made, while it registered
+    /// for what a group made now would (`KeyboardRegistration::of`). A
+    /// group holds no gesture, so one that registered for other input is
+    /// made again; the old one takes its registration back as it drops.
     fn kept_keyboard_group(
         previous: &mut PreviousTreePart,
         listener: Option<&CoreHandle>,
         focus_data: &CoreHandle,
     ) -> Option<RuntimeKeyboardListenerGroupHandle> {
+        let registration = KeyboardRegistration::of(listener, focus_data);
         take_kept(&mut previous.keyboard, |group| {
             group.with_group_mut(|group| {
-                group.listener().as_ref() == listener && group.focus_data() == *focus_data
+                group.listener().as_ref() == listener
+                    && group.focus_data() == *focus_data
+                    && group.registration() == registration
             })
         })
     }
@@ -9040,6 +9067,15 @@ impl StateMachineInstance {
 
     pub fn hit_components_count(&self) -> usize {
         self.hit_components.len()
+    }
+
+    /// Each listener group's mark of CSS content, in order (tests).
+    #[cfg(test)]
+    pub(crate) fn listener_groups_in_css(&self) -> Vec<bool> {
+        self.listener_groups
+            .iter()
+            .map(|group| group.with_group(|group| group.in_css()))
+            .collect()
     }
 
     #[cfg(any(test, feature = "tools"))]

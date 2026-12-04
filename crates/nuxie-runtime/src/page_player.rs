@@ -19,7 +19,7 @@ use crate::source::input::focusable::{Key, KeyModifiers};
 use crate::*;
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashSet, VecDeque},
     rc::Rc,
 };
 const MAX_PLAYER_STEP_STATE_CHANGES: usize = 4096;
@@ -100,9 +100,11 @@ impl Drop for Guard {
 pub struct PagePlayer {
     pending_commands: Rc<RefCell<Vec<HostCommand>>>,
     driver: RefCell<Option<Box<dyn HostDriver>>>,
-    /// Reports the last settle of a cut-off step made after its driver's
-    /// last round, for the next step's first round.
-    undelivered_reports: RefCell<Vec<OwnedPlayerEvent>>,
+    /// Reports carried for the driver's first round of a later step, oldest
+    /// first: what the last settle of a cut-off step made after its
+    /// driver's last round, and the motions that ended. Taken from the
+    /// front.
+    undelivered_reports: RefCell<VecDeque<OwnedPlayerEvent>>,
     /// The CSS transitions the driver's writes started that are running
     /// (transition.rs), and whether the host asks for reduced motion.
     transitions: RefCell<transition::Transitions>,

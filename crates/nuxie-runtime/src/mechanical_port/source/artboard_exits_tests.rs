@@ -651,8 +651,9 @@ fn an_exit_that_ends_drops_its_box_with_one_rebuild() {
     }
     assert!(!any_leaving(&live));
     assert_eq!(
-        Artboard::take_ended_motions(&live.root),
-        Vec::<CommandId>::new()
+        Artboard::ended_motion_count(&live.root),
+        0,
+        "nothing reported"
     );
     for _ in 0..5 {
         live.frame(1.0 / 60.0);
@@ -1387,6 +1388,26 @@ fn owed_time_runs_at_each_hosts_clock_whether_or_not_an_outer_host_is_paused() {
             }
         }
     }
+}
+
+/// An exit's targets ask what every writer in a batch asks
+/// (`MotionPlan::is_definition_part`): a part of a definition made by
+/// command, in the same batch or an earlier one, is no target.
+#[test]
+fn an_exit_naming_a_definition_part_as_a_target_is_refused() {
+    let live = Live::load(&fixtures::flex_row()).expect("flex row");
+    let part = ObjectRef::Id(1001);
+    let mut commands = fade(1000, 0, &[0]);
+    commands.push(exit(ObjectRef::Loaded(6), 1000, &[Some(part)]));
+    let error = live.apply(&commands).expect_err("a part made in the batch");
+    assert_eq!(error.problem, BatchProblem::DefinitionIsFixed(part));
+    assert_eq!(error.command, commands.len() - 1);
+    live.apply(&fade(1000, 0, &[0])).expect("the fade");
+    let error = live
+        .apply(&[exit(ObjectRef::Loaded(6), 1000, &[Some(part)])])
+        .expect_err("a part made by an earlier batch");
+    assert_eq!(error.problem, BatchProblem::DefinitionIsFixed(part));
+    assert!(!any_leaving(&live), "nothing leaves");
 }
 
 /// A bound list's row a new item reuses from the pool carries nothing of

@@ -896,6 +896,82 @@ fn a_clipping_box_at_effective_zero_makes_no_canvas() {
     assert!(composites(&frame).is_empty(), "own 1 under a scope at 0");
 }
 
+/// A box at (20, 20), 160 points square, at `opacity`, painting white, with a
+/// blue box at (80, 80), 140 square, that runs 60 points past its right and
+/// bottom, and a red box at (-10, 20) whose shadow, spread 10, reaches past
+/// its left.
+fn overflowing_box(opacity: f32, overflow: Overflow) -> Item {
+    Item::Block(Block {
+        at: (20.0, 20.0),
+        size: (160.0, 160.0),
+        color: Some(0xffff_ffff),
+        opacity: Some(opacity),
+        overflow,
+        items: vec![
+            block((80.0, 80.0), (140.0, 140.0), 0xff00_00ff),
+            Item::Block(Block {
+                at: (-10.0, 20.0),
+                size: (40.0, 40.0),
+                color: Some(0xffff_0000),
+                shadow: Some(nuxie_runtime::group_opacity_fixture::BoxShadow {
+                    color: 0xff00_0000,
+                    blur: 0.0,
+                    spread: 10.0,
+                }),
+                ..Block::default()
+            }),
+        ],
+        ..Block::default()
+    })
+}
+
+/// UNIV-7958: a box that doesn't clip, at 0.5, takes one canvas sized to what
+/// it draws, composited once at its fade: its paint and its children, the
+/// overflow and the shadow past its edges included, from x 0 to 240 and y 20
+/// to 240 in device pixels, with two guard pixels around, rounded up to 64:
+/// 256 by 256. The same box clipping both axes takes 192 by 192, its 160
+/// points and the guard. Main makes no canvas for the box that doesn't clip.
+#[test]
+fn a_box_that_does_not_clip_takes_one_canvas_of_what_it_draws() {
+    let mut stage = Stage::new(
+        &root_holding(overflowing_box(0.5, Overflow::Visible)),
+        BIG_LIMIT,
+    );
+    let frame = stage.frame(IDENTITY);
+    assert_eq!(
+        canvas_sizes(&frame),
+        [(256, 256)],
+        "a box that doesn't clip"
+    );
+    assert_eq!(composites(&frame), [0.5], "a box that doesn't clip");
+
+    let mut stage = Stage::new(
+        &root_holding(overflowing_box(0.5, Overflow::Hidden)),
+        BIG_LIMIT,
+    );
+    let frame = stage.frame(IDENTITY);
+    assert_eq!(
+        canvas_sizes(&frame),
+        [(192, 192)],
+        "the box clipping both axes"
+    );
+    assert_eq!(composites(&frame), [0.5], "the box clipping both axes");
+}
+
+/// UNIV-7958, a guard: a box that doesn't clip at own 1 pays nothing new. It
+/// makes no canvas, composites nothing and opens no opacity scope.
+#[test]
+fn a_box_that_does_not_clip_at_own_one_takes_no_picture_and_no_scope() {
+    let mut stage = Stage::new(
+        &root_holding(overflowing_box(1.0, Overflow::Visible)),
+        BIG_LIMIT,
+    );
+    let frame = stage.frame(IDENTITY);
+    assert_eq!(canvas_sizes(&frame), [], "own 1");
+    assert!(composites(&frame).is_empty(), "own 1");
+    assert!(scopes(&frame).is_empty(), "own 1: {:?}", scopes(&frame));
+}
+
 /// A Screen's backing, which the null device doesn't read.
 const BACKING: u32 = 0xff3c_3c3c;
 

@@ -269,9 +269,11 @@ impl Scene {
 /// names, which play only when a test applies one to a row. A Screen with a
 /// marked box carries `MARKS` too.
 ///
-/// With `fade` the list sits in "Fade", a CSS box of the page's size at
-/// (0, 0) that clips both axes at that opacity, so it holds its fade and
-/// draws the Screens as one picture. With `virtualized` too, Fade carries a
+/// With `fade` the list sits in "Fade", a CSS box at (0, 0) at that opacity,
+/// of `fade_size`, the page's size unless a test says otherwise, with
+/// `fade_overflow` its overflow, hidden on both axes unless a test says
+/// otherwise, so it holds its fade and draws the Screens as one picture. With
+/// `fade_color` too, Fade paints that background under the list. With `virtualized` too, Fade carries a
 /// `ScrollConstraint` that virtualizes, so the list draws only the rows in
 /// its window.
 #[derive(Clone, Debug)]
@@ -281,6 +283,9 @@ pub struct Page {
     pub bound: bool,
     pub keyed: bool,
     pub fade: Option<f32>,
+    pub fade_overflow: Overflow,
+    pub fade_size: (f32, f32),
+    pub fade_color: Option<u32>,
     pub virtualized: bool,
     pub screens: Vec<(&'static str, Unit)>,
 }
@@ -304,6 +309,9 @@ impl Page {
             bound: true,
             keyed: false,
             fade: None,
+            fade_overflow: Overflow::Hidden,
+            fade_size: size,
+            fade_color: None,
             virtualized: false,
             screens: vec![("Screen", screen)],
         }
@@ -365,14 +373,23 @@ impl Page {
             );
             obj(&mut b, "LayoutComponentStyle", &[("parentId", U(1))]);
             let mut record = vec![("parentId", U(1))];
-            record.extend(css_at(0.0, 0.0, self.size.0, self.size.1));
-            record.extend(overflow(Overflow::Hidden));
+            record.extend(css_at(0.0, 0.0, self.fade_size.0, self.fade_size.1));
+            record.extend(overflow(self.fade_overflow));
             obj(&mut b, "LayoutCssStyle", &record);
             if self.virtualized {
                 obj(
                     &mut b,
                     "ScrollConstraint",
                     &[("parentId", U(1)), ("virtualize", B(true))],
+                );
+            }
+            if let Some(color) = self.fade_color {
+                let fill = 4 + u64::from(self.virtualized);
+                obj(&mut b, "Fill", &[("parentId", U(1))]);
+                obj(
+                    &mut b,
+                    "SolidColor",
+                    &[("parentId", U(fill)), ("colorValue", Color(color))],
                 );
             }
             list_parent = 1;

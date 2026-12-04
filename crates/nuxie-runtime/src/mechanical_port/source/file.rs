@@ -2274,6 +2274,14 @@ impl File {
         &self.file_assets
     }
 
+    /// The scroll physics the file holds at `index`, in the order the file
+    /// writes them: the index a scroll constraint's `physicsId` names, as
+    /// import reads it from the backboard importer's list, which this one
+    /// feeds.
+    pub fn scroll_physics_at(&self, index: usize) -> Option<CoreHandle> {
+        self.scroll_physics.get(index).cloned()
+    }
+
     pub fn enums(&self) -> &[CoreHandle] {
         &self.enums
     }

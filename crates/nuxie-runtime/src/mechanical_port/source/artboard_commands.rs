@@ -281,6 +281,13 @@ pub enum BatchProblem {
         property: u16,
         name: String,
     },
+    /// A scroll constraint's `physicsId` names a scroll physics by its
+    /// index in the file the instance was made from, and the file has none
+    /// at this index (or that file is gone). `u32::MAX` names none and is
+    /// taken.
+    NoSuchPhysics {
+        index: u32,
+    },
     /// Only a layout box other than the artboard can be dropped.
     DropNotLayoutBox(ObjectRef),
     /// Nothing is dropped while a state machine instance is bound to this
@@ -720,6 +727,11 @@ const READ_WHEN_ATTACHED: &[(&str, &str)] = &[
     ("Tendon", "yy"),
     ("Tendon", "tx"),
     ("Tendon", "ty"),
+    // A created ScrollConstraint takes a clone of the physics `physicsId`
+    // names before it is attached (`physics_named`), as import clones it;
+    // a loaded one runs the clone it took, and a fresh one would drop the
+    // state that holds (a velocity, a spring in flight).
+    ("ScrollConstraint", "physicsId"),
 ];
 
 /// Properties read at each use whose change nothing reports: the kind has
@@ -751,8 +763,6 @@ const NO_CHANGE_CALLBACK: &[(&str, &str)] = &[
 pub(super) const READ_AT_LOAD: &[(&str, &str)] = &[
     // The live move plan reads each box's flight key when the file loads.
     ("LayoutCssStyle", "flightKey"),
-    // ScrollConstraint::import clones the backboard's physics it names.
-    ("ScrollConstraint", "physicsId"),
 ];
 
 /// The blend modes `Drawable::blend_mode` and a shape paint's blend mode
@@ -1201,6 +1211,39 @@ pub(super) fn asset_named(
     Ok((index, asset))
 }
 
+/// What a `Set` of `property` to `value` names among the scroll physics of
+/// the file `root` was made from, when `property` is a scroll constraint's
+/// `physicsId`: the physics at that index, which a created constraint
+/// clones before it is attached, as import clones the one it names
+/// (`ScrollConstraint::import`; upstream
+/// src/constraints/scrolling/scroll_constraint.cpp:958-979), or none for
+/// `u32::MAX`, the property's default. None for any other property.
+pub(super) fn physics_named(
+    root: &CoreHandle,
+    property: u16,
+    value: &CommandValue,
+) -> Option<Result<Option<CoreHandle>, BatchProblem>> {
+    use crate::mechanical_port::source::generated::constraints::scrolling::scroll_constraint_base::ScrollConstraintBase;
+    if property != ScrollConstraintBase::PHYSICS_ID_PROPERTY_KEY {
+        return None;
+    }
+    let CommandValue::Unsigned(index) = *value else {
+        return None;
+    };
+    if index == u32::MAX {
+        return Some(Ok(None));
+    }
+    let physics = root
+        .with_downcast::<Artboard, _>(Artboard::file)
+        .and_then(|file| file.with_file(|file| file.scroll_physics_at(index as usize)))
+        .flatten();
+    Some(
+        physics
+            .map(Some)
+            .ok_or(BatchProblem::NoSuchPhysics { index }),
+    )
+}
+
 /// Whether `kind` registers itself on the object its `property` names.
 pub(super) fn registers_on_named(kind: u16, property: u16) -> bool {
     let (Some(definition), Some(property)) = (
@@ -1464,6 +1507,10 @@ pub(super) struct NewObject {
     /// The file asset a `Set` named for it, which it takes before it is
     /// attached, as import gives it one.
     pub(super) asset: Option<CoreHandle>,
+    /// The file's scroll physics a `Set` of a scroll constraint's
+    /// `physicsId` named for it (`physics_named`), of which it takes a
+    /// clone before it is attached, as import gives it one.
+    pub(super) physics: Option<CoreHandle>,
 }
 
 pub(super) struct ExistingSet {
@@ -1805,6 +1852,22 @@ impl Artboard {
                         asset.clone(),
                     );
                 debug_assert!(taken, "a kind that names an asset takes one");
+            }
+        }
+        // Each scroll constraint a `Set` named physics for takes its own
+        // clone of the file's, before it is attached, as import clones the
+        // one it names. A drop of the constraint, the take-back below among
+        // them, removes the clone with it.
+        for created in &plan.creates {
+            if let (Some(physics), Some(handle)) = (&created.physics, &created.handle) {
+                let clone = physics
+                    .clone_occurrence()
+                    .expect("the file's scroll physics is cloneable");
+                let set = handle.with_downcast_mut::<
+                    crate::mechanical_port::source::constraints::scrolling::scroll_constraint::ScrollConstraint,
+                    _,
+                >(|scroll| scroll.set_physics(clone));
+                debug_assert!(set.is_some(), "only a scroll constraint names physics");
             }
         }
         let handles: Vec<(usize, u16, CoreHandle)> = plan

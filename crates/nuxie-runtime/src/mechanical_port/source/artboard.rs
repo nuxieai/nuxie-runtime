@@ -10342,7 +10342,8 @@ mod artboard_rebuild_tests;
 #[path = "artboard_commands.rs"]
 mod artboard_commands;
 pub use artboard_commands::{
-    BatchApplied, BatchError, BatchProblem, Command, CommandValue, ObjectRef,
+    BatchApplied, BatchError, BatchProblem, Command, CommandValue, INSTEAD_OF_A_BOX_UNDER_A_SHAPE,
+    INSTEAD_OF_A_MOVE_OUTSIDE_LAYOUT, ObjectRef,
 };
 
 #[cfg(test)]

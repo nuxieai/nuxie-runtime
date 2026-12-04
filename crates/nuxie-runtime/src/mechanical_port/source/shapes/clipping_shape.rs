@@ -415,6 +415,15 @@ impl ClippingShape {
         }
     }
 
+    /// Our layer (UNIV-7695): the next update rebuilds the clip path with
+    /// the new fill rule, and `ShapePaintPath::rewind_as` hands the rule to
+    /// the render path it already made. The pin runs no callback for it
+    /// (`fillRuleChanged` is editor-only, include/rive/shapes/
+    /// clipping_shape.hpp:117-128), and a drawn clip keeps its first rule.
+    pub fn fill_rule_changed(&mut self) {
+        self.base.add_dirt(ComponentDirt::PATH, false);
+    }
+
     pub fn is_visible_changed(&mut self) {
         self.base.with_artboard_mut(|artboard| {
             artboard.add_dirt(ComponentDirt::CLIPPING, false);

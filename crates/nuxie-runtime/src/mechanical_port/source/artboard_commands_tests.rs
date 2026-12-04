@@ -11847,13 +11847,13 @@ fn semantic_scene() -> Vec<Command> {
     scene
 }
 
-/// A fill rule set later on the fill of the shape a clip takes its path
-/// from, and on a fill nothing clips by, draws as the same object created
-/// with it (UNIV-7695): even-odd, which the fill gives its path at each
-/// draw, and clockwise, which needs a clockwise path its shape's composer
-/// had not built: the fill's callback gives the composer path dirt. A case
-/// known stale is listed (`known_stale`), printed, and must still differ. A
-/// clip's fill rule is known stale the same way (`KNOWN_STALE`).
+/// A fill rule set later on a drawn clip, on the fill of the shape the clip
+/// takes its path from, and on a fill nothing clips by, draws as the same
+/// object created with it (UNIV-7695): even-odd, which a fill gives its path
+/// at each draw, and clockwise, which needs a clockwise path its shape's
+/// composer had not built: the fill's callback gives the composer path
+/// dirt. The clip's callback gives the clip path dirt, and its path takes
+/// the new rule onto the render path it already made.
 #[test]
 fn a_fill_rule_set_later_draws_as_one_created_with_it() {
     let scene = clipped_scene();
@@ -11864,19 +11864,14 @@ fn a_fill_rule_set_later_draws_as_one_created_with_it() {
             .expect("a fill rule");
         (definition.type_key.int, property)
     };
-    let known_stale: [&str; 0] = [];
     let mut different = Vec::new();
-    let mut stale = Vec::new();
-    for (id, owner) in [(112, "Fill"), (116, "Fill")] {
+    for (id, owner) in [(130, "ClippingShape"), (112, "Fill"), (116, "Fill")] {
         for value in [1, 2] {
             let (kind, property) = fill_rule(owner);
             let values = vec![CommandValue::Unsigned(value)];
             let label = format!("{owner} {id} = {value}");
             match set_equivalence_with(&scene, id, kind, property, values) {
                 Equivalence::Equal => {}
-                Equivalence::Different(_) if known_stale.contains(&label.as_str()) => {
-                    stale.push(label)
-                }
                 Equivalence::Different(difference)
                 | Equivalence::WithinComposerJudgment(difference)
                 | Equivalence::HeldImageStale(difference) => {
@@ -11889,9 +11884,7 @@ fn a_fill_rule_set_later_draws_as_one_created_with_it() {
             }
         }
     }
-    println!("known stale, fix held: {stale:#?}");
     assert!(different.is_empty(), "{different:#?}");
-    assert_eq!(stale, known_stale, "a known stale case drew as created");
 }
 
 /// A rotation set later on a drawn shape whose path a clip takes leaves its
@@ -12059,15 +12052,6 @@ const FIXED_AFTER_LOAD: &[(&str, &str)] = &[
     ("LayerMask", "sourceId"),
 ];
 
-/// Properties known to keep what an instance first drew with, by a `Set`,
-/// the rebuild, an animation or a bind alike, as at the pin, whose fixes
-/// are held for a decision (UNIV-7695): a drawn clip keeps the fill rule
-/// its render path was made with (src/shapes/paint/shape_paint_path.cpp:
-/// 63-80). Classed `Tree`, so a `Set` of one rebuilds as on main. The
-/// set-later test counts where each differs apart, and fails when one no
-/// longer differs anywhere, so a fix takes it off the list.
-const KNOWN_STALE: &[(&str, &str)] = &[("ClippingShape", "fillRule")];
-
 /// Set equivalence. For every property of every kind the harness makes (as
 /// object 200 in its first way), and of every object of `skinned_scene`,
 /// with a value other than its default that a batch takes when it creates
@@ -12105,14 +12089,6 @@ fn a_value_set_later_equals_the_value_created_with(part: usize) {
                 nuxie_schema::property_by_key_in_hierarchy(kind, property.key.int)
             {
                 tally.shown_equal.insert((declaring, property.name));
-            }
-            if KNOWN_STALE
-                .iter()
-                .any(|(owner, read)| definition.is_a(owner) && *read == property.name)
-                && let Equivalence::Different(difference) = &outcome
-            {
-                tally.stale.push(format!("{scene}: {difference}"));
-                continue;
             }
             let name = format!("{}.{}", definition.name, property.name);
             if FIXED_AFTER_LOAD
@@ -12153,7 +12129,6 @@ fn a_value_set_later_equals_the_value_created_with(part: usize) {
     sum.fixed.dedup();
     let SetTally {
         fixed,
-        stale,
         kept,
         shown_equal,
         ..
@@ -12178,17 +12153,6 @@ fn a_value_set_later_equals_the_value_created_with(part: usize) {
         "{fixed:#?}"
     );
     eprintln!("equal within the composer's own unchanged-inputs judgment: {kept:#?}");
-    eprintln!("known stale, fix held: {KNOWN_STALE:?}, found different: {stale:#?}");
-    // A known stale property still differs somewhere, so a fix that lands
-    // takes it off the list.
-    for (owner, read) in KNOWN_STALE {
-        assert!(
-            stale
-                .iter()
-                .any(|line| line.contains(&format!(": {owner}.{read} = "))),
-            "{owner}.{read} is listed as known stale but draws as created with it: {stale:#?}"
-        );
-    }
     // The bucket is asked for where it is known to fill, so a change that
     // empties it (or stops reaching it) is seen.
     assert!(
@@ -12250,8 +12214,6 @@ struct SetTally {
     different: Vec<String>,
     /// Equal but for local path points a composer kept, by scene.
     kept: Vec<String>,
-    /// What each known stale property came to where it differs.
-    stale: Vec<String>,
     /// What each property upstream fixes after load came to.
     fixed: Vec<String>,
     /// Drawn as created with the value, but an image kept by the artboard's
@@ -12295,7 +12257,6 @@ impl PartTally for SetTally {
             not_taken,
             different,
             kept,
-            stale,
             fixed,
             held_stale,
             shown_equal,
@@ -12306,7 +12267,6 @@ impl PartTally for SetTally {
         self.not_taken.extend(not_taken.iter().cloned());
         self.different.extend(different.iter().cloned());
         self.kept.extend(kept.iter().cloned());
-        self.stale.extend(stale.iter().cloned());
         self.fixed.extend(fixed.iter().cloned());
         self.held_stale.extend(held_stale.iter().cloned());
         self.shown_equal.extend(shown_equal.iter().copied());

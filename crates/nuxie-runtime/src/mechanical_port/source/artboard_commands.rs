@@ -927,7 +927,7 @@ pub(super) const SET_CLASSES: &[(&str, SetClass, &[&str])] = &[
     ("BoxGradient", SetClass::Value, &["angle", "centerXPercent", "centerYPercent", "radiusX", "radiusXPercent", "radiusY", "radiusYPercent", "shape", "size", "toCorner"]),
     ("BoxPaint", SetClass::Value, &["height", "heightPercent", "width", "widthPercent"]),
     ("BoxShadow", SetClass::Value, &["spread"]),
-    ("ClippingShape", SetClass::Value, &["isVisible"]),
+    ("ClippingShape", SetClass::Value, &["fillRule", "isVisible"]),
     ("Component", SetClass::Value, &["name"]),
     ("ComponentOrigin", SetClass::Value, &["originX", "originY"]),
     ("Constraint", SetClass::Value, &["strength"]),
@@ -1007,12 +1007,6 @@ pub(super) const SET_CLASSES: &[(&str, SetClass, &[&str])] = &[
     // The clip proxy the rebuild puts in the draw list decides whether the
     // box clips (src/artboard.cpp:707-745 at the pin decides it once).
     ("LayoutComponent", SetClass::Tree, &["clip"]),
-    // Known stale, by a `Set`, the rebuild, an animation or a bind alike, as
-    // at the pin, with its fix held for a decision (UNIV-7695): a drawn clip
-    // keeps the fill rule its render path was made with
-    // (src/shapes/paint/shape_paint_path.cpp:63-80). The rebuild leaves it
-    // as on main.
-    ("ClippingShape", SetClass::Tree, &["fillRule"]),
     // Not yet shown current without the rebuild (UNIV-7738): no change
     // callback; or an empty one with a reader that keeps what it read
     // (Artboard.viewModelId, ArtboardListMapRule, Image.fit, LayerMask,

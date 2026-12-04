@@ -18,11 +18,12 @@ use crate::mechanical_port::source::{
 };
 use artboard_commands::artboard_motions::{Part, definition_part};
 
-/// Ids the oracle gives: a definition's parts from here, by record, then
-/// its motion, then the interpolators it makes for itself.
-const PART_IDS: CommandId = 1_000_000;
-const MOTION_IDS: CommandId = 2_000_000;
-const INTERPOLATOR_IDS: CommandId = 3_000_000;
+/// Ids the oracle gives, above the tree's and rising in the order its batch
+/// gives them: the interpolators a definition makes for itself, in the order
+/// it first names them, then its parts, by record, then its motion.
+const INTERPOLATOR_IDS: CommandId = 1_000_000;
+const PART_IDS: CommandId = 2_000_000;
+const MOTION_IDS: CommandId = 3_000_000;
 
 /// At most this many animations of one source are replayed.
 const ANIMATIONS_PER_SOURCE: usize = 3;
@@ -208,6 +209,8 @@ fn motion_case(
 ) -> Result<MotionCase, String> {
     let records = &translation.animations[index];
     let table = &translation.table;
+    // The tree is made whole first (`tree_commands`).
+    let ids = translation.ids_after(&translation.all());
     let mut targets: Vec<usize> = Vec::new();
     let mut keys = Vec::new();
     let mut commands = Vec::new();
@@ -262,12 +265,16 @@ fn motion_case(
                     continue;
                 }
                 let reference = if make_interpolators && table[named].is_a("KeyFrameInterpolator") {
-                    if !interpolators.contains(&named) {
-                        interpolators.push(named);
-                    }
-                    ObjectRef::Id(INTERPOLATOR_IDS + named as CommandId)
+                    let at = interpolators
+                        .iter()
+                        .position(|made| *made == named)
+                        .unwrap_or_else(|| {
+                            interpolators.push(named);
+                            interpolators.len() - 1
+                        });
+                    ObjectRef::Id(INTERPOLATOR_IDS + at as CommandId)
                 } else {
-                    translation.reference(named)
+                    translation.reference(&ids, named)
                 };
                 parts.push(set(CommandValue::Id(reference)));
                 continue;
@@ -302,9 +309,9 @@ fn motion_case(
             value: CommandValue::Unsigned(loop_value),
         });
     }
-    for named in &interpolators {
+    for (at, named) in interpolators.iter().enumerate() {
         let record = &table[*named];
-        let id = INTERPOLATOR_IDS + *named as CommandId;
+        let id = INTERPOLATOR_IDS + at as CommandId;
         commands.push(Command::Create {
             id,
             kind: record.kind,
@@ -327,7 +334,7 @@ fn motion_case(
         definition: ObjectRef::Id(PART_IDS),
         targets: targets
             .iter()
-            .map(|target| Some(translation.reference(*target)))
+            .map(|target| Some(translation.reference(&ids, *target)))
             .collect(),
     });
     // The file side: this animation alone, its loop replaced the same way.
@@ -376,7 +383,7 @@ fn motion_case(
 fn tree_commands(translation: &Translation) -> Result<Vec<Command>, String> {
     let none = vec![false; translation.table.len()];
     translation
-        .commands(&translation.all(), &none)
+        .commands(&mut Ids::default(), &translation.all(), &none)
         .map_err(|error| format!("{error:?}"))
 }
 
@@ -386,9 +393,10 @@ fn command_targets(
     translation: &Translation,
     case: &MotionCase,
 ) -> Vec<Option<CoreHandle>> {
+    let ids = translation.ids_after(&translation.all());
     case.targets
         .iter()
-        .map(|index| match translation.reference(*index) {
+        .map(|index| match translation.reference(&ids, *index) {
             ObjectRef::Loaded(place) => live.table().get(place as usize).cloned().flatten(),
             ObjectRef::Id(id) => live.instance.command_object(id),
         })
@@ -896,9 +904,9 @@ fn two_boxes() -> Live {
 fn a_motion_plays_from_its_batch_to_its_end() {
     let live = two_boxes();
     let mut commands = fade(1000, 0, &[0]);
-    commands.push(play(1, 1000, &[Some(ObjectRef::Id(100))]));
+    commands.push(play(5001, 1000, &[Some(ObjectRef::Id(100))]));
     let applied = live.apply(&commands).expect("the motion plays");
-    assert_eq!(applied.played, [1]);
+    assert_eq!(applied.played, [5001]);
     assert_eq!(applied.created.first(), Some(&1000));
     let boxed = live.object(100);
     assert_eq!(
@@ -911,11 +919,11 @@ fn a_motion_plays_from_its_batch_to_its_end() {
     live.frame(0.5);
     assert!((opacity(&boxed) - 0.25).abs() < 1e-5);
     live.root.with_downcast::<Artboard, _>(|artboard| {
-        assert_eq!(artboard.playing_motions(), [1]);
+        assert_eq!(artboard.playing_motions(), [5001]);
     });
     live.frame(0.5);
     assert_eq!(opacity(&boxed), 0.0);
-    assert_eq!(Artboard::take_ended_motions(&live.root, usize::MAX), [1]);
+    assert_eq!(Artboard::take_ended_motions(&live.root, usize::MAX), [5001]);
     assert_eq!(
         Artboard::take_ended_motions(&live.root, usize::MAX),
         Vec::<CommandId>::new()
@@ -931,7 +939,7 @@ fn a_motion_plays_from_its_batch_to_its_end() {
     assert_eq!(opacity(&boxed), 0.5);
     // Ending it again leaves it as it is.
     let ended = live
-        .apply(&[Command::End { motion: 1 }])
+        .apply(&[Command::End { motion: 5001 }])
         .expect("an end of an ended motion");
     assert!(ended.ended.is_empty() && !ended.rebuilt);
 }
@@ -968,18 +976,18 @@ fn a_motion_id_at_or_below_the_mark_is_refused() {
 fn end_stops_a_motion_and_a_definition_plays_again() {
     let live = two_boxes();
     let mut commands = fade(1000, 1, &[0]);
-    commands.push(play(1, 1000, &[Some(ObjectRef::Id(100))]));
+    commands.push(play(5001, 1000, &[Some(ObjectRef::Id(100))]));
     live.apply(&commands).expect("the motion plays");
     live.frame(0.25);
     let ended = live
-        .apply(&[Command::End { motion: 1 }])
+        .apply(&[Command::End { motion: 5001 }])
         .expect("the motion ends");
-    assert_eq!(ended.ended, [1]);
+    assert_eq!(ended.ended, [5001]);
     let boxed = live.object(100);
     let at = opacity(&boxed);
     live.frame(0.25);
     assert_eq!(opacity(&boxed), at);
-    live.apply(&[play(2, 1000, &[Some(ObjectRef::Id(200))])])
+    live.apply(&[play(5002, 1000, &[Some(ObjectRef::Id(200))])])
         .expect("the definition plays again");
     live.frame(0.5);
     assert!((opacity(&live.object(200)) - 0.5).abs() < 1e-5);
@@ -992,7 +1000,7 @@ fn motions_play_with_no_rebuild() {
     let live = two_boxes();
     let mut commands = fade(1000, 2, &[0, 1]);
     commands.push(play(
-        1,
+        5001,
         1000,
         &[Some(ObjectRef::Id(100)), Some(ObjectRef::Id(200))],
     ));
@@ -1046,14 +1054,14 @@ fn a_dropped_target_leaves_the_others_as_if_never_named() {
     let both = two_boxes();
     let mut commands = fade(1000, 1, &[0, 1]);
     commands.push(play(
-        1,
+        5001,
         1000,
         &[Some(ObjectRef::Id(100)), Some(ObjectRef::Id(200))],
     ));
     both.apply(&commands).expect("the motion plays");
     let one = two_boxes();
     let mut commands = fade(1000, 1, &[1]);
-    commands.push(play(1, 1000, &[None, Some(ObjectRef::Id(200))]));
+    commands.push(play(5001, 1000, &[None, Some(ObjectRef::Id(200))]));
     one.apply(&commands).expect("the motion plays");
     for _ in 0..10 {
         both.frame(1.0 / 60.0);
@@ -1084,7 +1092,7 @@ fn a_moved_target_keeps_its_motion() {
         for live in [&still, &moved] {
             let mut commands = fade(1000, 2, &[0, 1]);
             commands.push(play(
-                1,
+                5001,
                 1000,
                 &[Some(ObjectRef::Id(100)), Some(ObjectRef::Id(200))],
             ));
@@ -1164,7 +1172,7 @@ fn play_marks_its_targets_and_leaves_the_definition() {
     live.apply(&commands).expect("the definition is made");
     assert_eq!(flags(&live), (false, false), "a definition marks nothing");
     commands.clear();
-    commands.push(play(1, 1000, &[Some(ObjectRef::Id(100))]));
+    commands.push(play(5001, 1000, &[Some(ObjectRef::Id(100))]));
     let applied = live.apply(&commands).expect("the motion plays");
     assert!(applied.rebuilt, "a play rebuilds after its marks");
     assert_eq!(flags(&live), (true, true));
@@ -1182,7 +1190,7 @@ fn play_marks_its_targets_and_leaves_the_definition() {
     assert_eq!(count(&definition), 2);
     // A fill has neither key: refused whole, the definition as it was.
     let error = live
-        .apply(&[play(2, 1000, &[Some(ObjectRef::Id(103))])])
+        .apply(&[play(5002, 1000, &[Some(ObjectRef::Id(103))])])
         .expect_err("a target lacking a key");
     assert_eq!(
         error.problem,
@@ -1330,21 +1338,31 @@ pub(super) fn motion_refusal_cases() -> Vec<RefusalCase> {
         (
             Vec::new(),
             with(vec![
-                part(1, "LinearAnimation"),
-                set(1, "LinearAnimation", "loopValue", CommandValue::Unsigned(2)),
+                part(1100, "LinearAnimation"),
                 set(
-                    1,
+                    1100,
+                    "LinearAnimation",
+                    "loopValue",
+                    CommandValue::Unsigned(2),
+                ),
+                set(
+                    1100,
                     "LinearAnimation",
                     "enableWorkArea",
                     CommandValue::Bool(true),
                 ),
                 set(
-                    1,
+                    1100,
                     "LinearAnimation",
                     "workStart",
                     CommandValue::Unsigned(30),
                 ),
-                set(1, "LinearAnimation", "workEnd", CommandValue::Unsigned(30)),
+                set(
+                    1100,
+                    "LinearAnimation",
+                    "workEnd",
+                    CommandValue::Unsigned(30),
+                ),
             ]),
             BatchProblem::LoopHasNoLength,
         ),
@@ -1365,12 +1383,12 @@ pub(super) fn motion_refusal_cases() -> Vec<RefusalCase> {
         (
             Vec::new(),
             {
-                let mut commands = vec![part(1100, "CubicEaseInterpolator")];
+                let mut commands = vec![part(900, "CubicEaseInterpolator")];
                 commands.extend(keying(1000, 0, &[0], y1()));
-                commands.push(play(1, 1000, &[Some(ObjectRef::Id(1100))]));
+                commands.push(play(5001, 1000, &[Some(ObjectRef::Id(900))]));
                 commands
             },
-            BatchProblem::DefinitionIsFixed(ObjectRef::Id(1100)),
+            BatchProblem::DefinitionIsFixed(ObjectRef::Id(900)),
         ),
         (
             Vec::new(),
@@ -1382,27 +1400,27 @@ pub(super) fn motion_refusal_cases() -> Vec<RefusalCase> {
         ),
         (
             Vec::new(),
-            with(vec![play(1, 1001, &[Some(ObjectRef::Loaded(6))])]),
+            with(vec![play(5001, 1001, &[Some(ObjectRef::Loaded(6))])]),
             BatchProblem::NotAMotionDefinition(ObjectRef::Id(1001)),
         ),
         (
             Vec::new(),
-            vec![play(1, 1000, &[Some(ObjectRef::Loaded(6))])],
+            vec![play(5001, 1000, &[Some(ObjectRef::Loaded(6))])],
             BatchProblem::NotAMotionDefinition(ObjectRef::Id(1000)),
         ),
         (
             Vec::new(),
-            with(vec![play(1, 1000, &[])]),
+            with(vec![play(5001, 1000, &[])]),
             BatchProblem::SlotOutOfRange { slot: 0 },
         ),
         (
             Vec::new(),
-            with(vec![play(1, 1000, &[None])]),
+            with(vec![play(5001, 1000, &[None])]),
             BatchProblem::SlotEmpty { slot: 0 },
         ),
         (
             Vec::new(),
-            with(vec![play(1, 1000, &[Some(ObjectRef::Loaded(7))])]),
+            with(vec![play(5001, 1000, &[Some(ObjectRef::Loaded(7))])]),
             BatchProblem::TargetLacksProperty {
                 slot: 0,
                 property: OPACITY.into(),
@@ -1410,13 +1428,16 @@ pub(super) fn motion_refusal_cases() -> Vec<RefusalCase> {
         ),
         (
             Vec::new(),
-            with(vec![play(1, 1000, &[Some(ObjectRef::Id(5))])]),
+            with(vec![play(5001, 1000, &[Some(ObjectRef::Id(5))])]),
             BatchProblem::NoSuchObject(ObjectRef::Id(5)),
         ),
         (
             Vec::new(),
             with(vec![play(1000, 1000, &[Some(ObjectRef::Loaded(6))])]),
-            BatchProblem::IdInUse(1000),
+            BatchProblem::IdNotAboveMark {
+                id: 1000,
+                mark: 1004,
+            },
         ),
         (
             Vec::new(),
@@ -1427,7 +1448,7 @@ pub(super) fn motion_refusal_cases() -> Vec<RefusalCase> {
         (
             with(vec![
                 part(1100, "CubicEaseInterpolator"),
-                play(1, 1000, &[Some(ObjectRef::Loaded(6))]),
+                play(5001, 1000, &[Some(ObjectRef::Loaded(6))]),
             ]),
             vec![set(
                 1000,
@@ -1450,28 +1471,35 @@ pub(super) fn motion_refusal_cases() -> Vec<RefusalCase> {
         // An interpolator an earlier batch made, as a later batch's target.
         (
             {
-                let mut commands = vec![part(1100, "CubicEaseInterpolator")];
+                let mut commands = vec![part(900, "CubicEaseInterpolator")];
                 commands.extend(keying(1000, 0, &[0], y1()));
                 commands
             },
-            vec![play(1, 1000, &[Some(ObjectRef::Id(1100))])],
-            BatchProblem::DefinitionIsFixed(ObjectRef::Id(1100)),
+            vec![play(5001, 1000, &[Some(ObjectRef::Id(900))])],
+            BatchProblem::DefinitionIsFixed(ObjectRef::Id(900)),
         ),
         // Nothing is made under one either, asked by the same predicate.
         (
             with(vec![part(1100, "CubicEaseInterpolator")]),
-            vec![create(2, LAYOUT_COMPONENT, ObjectRef::Id(1100))],
+            vec![create(1200, LAYOUT_COMPONENT, ObjectRef::Id(1100))],
             BatchProblem::ParentNotInTree(ObjectRef::Id(1100)),
         ),
+        // A motion's id and an object's are given from one mark.
         (
-            with(vec![play(1, 1000, &[Some(ObjectRef::Loaded(6))])]),
-            vec![play(1, 1000, &[Some(ObjectRef::Loaded(11))])],
-            BatchProblem::IdInUse(1),
+            with(vec![play(5001, 1000, &[Some(ObjectRef::Loaded(6))])]),
+            vec![play(5001, 1000, &[Some(ObjectRef::Loaded(11))])],
+            BatchProblem::IdNotAboveMark {
+                id: 5001,
+                mark: 5001,
+            },
         ),
         (
-            with(vec![play(1, 1000, &[Some(ObjectRef::Loaded(6))])]),
-            vec![create(1, LAYOUT_COMPONENT, ObjectRef::Loaded(3))],
-            BatchProblem::IdInUse(1),
+            with(vec![play(5001, 1000, &[Some(ObjectRef::Loaded(6))])]),
+            vec![create(5001, LAYOUT_COMPONENT, ObjectRef::Loaded(3))],
+            BatchProblem::IdNotAboveMark {
+                id: 5001,
+                mark: 5001,
+            },
         ),
     ]
 }
@@ -1490,7 +1518,7 @@ fn a_set_on_a_new_definition_part_is_refused_or_read_back() {
             parent: None,
             after: None,
         };
-        let frame = || part(4, "KeyFrameDouble");
+        let frame = || part(10, "KeyFrameDouble");
         match part_of {
             Part::Animation | Part::Interpolator => (vec![made], 9),
             Part::KeyedObject => (vec![part(1, "LinearAnimation"), made], 9),
@@ -1632,7 +1660,7 @@ fn the_player_reports_a_motion_that_ended() {
     obj(&mut bytes, "StateMachine", &[("name", V::S("m"))]);
     let live = Live::load(&bytes).expect("flex row with a machine");
     let mut commands = fade(1000, 0, &[0]);
-    commands.push(play(4, 1000, &[Some(ObjectRef::Loaded(6))]));
+    commands.push(play(5004, 1000, &[Some(ObjectRef::Loaded(6))]));
     live.apply(&commands).expect("the motion plays");
     let mut board =
         ArtboardInstance::from_native_handle(live._file.clone(), 0, live.instance.clone());
@@ -1655,7 +1683,7 @@ fn the_player_reports_a_motion_that_ended() {
             .expect("the step");
         ended.extend(output.events.iter().filter_map(|event| event.motion_ended));
     }
-    assert_eq!(ended, [4]);
+    assert_eq!(ended, [5004]);
     assert_eq!(opacity(&live.loaded(6)), 0.0);
 }
 
@@ -1695,13 +1723,13 @@ fn a_one_shot_over_no_frames_holds_its_pose() {
         let mut commands = fade(1000, 0, &[0]);
         // After the fade's own timing sets, before its keyed objects.
         commands.splice(4..4, timing);
-        commands.push(play(1, 1000, &[Some(ObjectRef::Id(100))]));
+        commands.push(play(5001, 1000, &[Some(ObjectRef::Id(100))]));
         live.apply(&commands).expect("the motion plays");
         for elapsed in [0.0, 1.0 / 60.0, 0.5] {
             live.frame(elapsed);
             assert!(opacity(&live.object(100)).is_finite());
         }
-        assert_eq!(Artboard::take_ended_motions(&live.root, usize::MAX), [1]);
+        assert_eq!(Artboard::take_ended_motions(&live.root, usize::MAX), [5001]);
     }
 }
 
@@ -1716,22 +1744,22 @@ fn an_id_key_frame_naming_a_dropped_object_applies_nothing() {
     let mut commands = box_commands(300, ObjectRef::Loaded(3), Some(ObjectRef::Id(200)), 0);
     commands.extend([
         Command::Create {
-            id: 110,
+            id: 310,
             kind: kind("Solo"),
             parent: Some(ObjectRef::Id(300)),
             after: Some(ObjectRef::Id(303)),
         },
         Command::Create {
-            id: 111,
+            id: 311,
             kind: kind("Node"),
-            parent: Some(ObjectRef::Id(110)),
+            parent: Some(ObjectRef::Id(310)),
             after: None,
         },
         Command::Create {
-            id: 112,
+            id: 312,
             kind: kind("Node"),
-            parent: Some(ObjectRef::Id(110)),
-            after: Some(ObjectRef::Id(111)),
+            parent: Some(ObjectRef::Id(310)),
+            after: Some(ObjectRef::Id(311)),
         },
     ]);
     live.apply(&commands).expect("a box holding a solo");
@@ -1752,10 +1780,10 @@ fn an_id_key_frame_naming_a_dropped_object_applies_nothing() {
             "value",
             CommandValue::Id(ObjectRef::Id(200)),
         ),
-        play(1, 1000, &[Some(ObjectRef::Id(110))]),
+        play(5001, 1000, &[Some(ObjectRef::Id(310))]),
     ])
     .expect("the motion plays");
-    let solo = live.object(110);
+    let solo = live.object(310);
     let slot = |id: CommandId| {
         live.root
             .with_downcast::<Artboard, _>(|artboard| artboard.command_slot(id))
@@ -1776,20 +1804,20 @@ fn an_id_key_frame_naming_a_dropped_object_applies_nothing() {
             exit: None,
         },
         Command::Set {
-            object: ObjectRef::Id(110),
+            object: ObjectRef::Id(310),
             property: active_key,
-            value: CommandValue::Id(ObjectRef::Id(112)),
+            value: CommandValue::Id(ObjectRef::Id(312)),
         },
     ])
     .expect("box 200 drops");
-    let node_112 = slot(112);
+    let node_312 = slot(312);
     for elapsed in [1.0 / 60.0, 0.0, 0.25] {
         live.frame(elapsed);
-        assert_eq!(stored(), node_112);
-        assert_eq!(active(&solo), Some(live.object(112)));
+        assert_eq!(stored(), node_312);
+        assert_eq!(active(&solo), Some(live.object(312)));
     }
     live.root.with_downcast::<Artboard, _>(|artboard| {
-        assert_eq!(artboard.playing_motions(), [1], "the motion goes on");
+        assert_eq!(artboard.playing_motions(), [5001], "the motion goes on");
     });
 }
 
@@ -1834,7 +1862,7 @@ fn a_motion_plays_on_a_static_page() {
     assert!(!quiet.keep_going && !quiet.dirty && quiet.settled);
 
     let mut commands = fade(1000, 0, &[0]);
-    commands.push(play(1, 1000, &[Some(ObjectRef::Loaded(6))]));
+    commands.push(play(5001, 1000, &[Some(ObjectRef::Loaded(6))]));
     live.apply(&commands).expect("the motion plays");
     let boxed = live.loaded(6);
     for expected in [0.75, 0.5, 0.25] {
@@ -1852,7 +1880,7 @@ fn a_motion_plays_on_a_static_page() {
     assert_eq!(opacity(&boxed), 0.0);
     assert!(last.settled);
     let ended: Vec<_> = last.events.iter().filter_map(|e| e.motion_ended).collect();
-    assert_eq!(ended, [1]);
+    assert_eq!(ended, [5001]);
     let after = player_step(&player, &mut board, &mut playback, 0.25);
     assert!(!after.keep_going && !after.dirty && after.settled);
 }
@@ -2057,66 +2085,105 @@ fn the_record_of_motions_played_agrees_with_the_playing_list() {
     };
     after("nothing", &[]);
 
-    // A one-shot (1) and two loops (2, 3); 3 ends in the batch that plays it.
+    // A one-shot (5001) and two loops (5002, 5003); 5003 ends in the batch
+    // that plays it. Each replay below is at or below the mark.
     let mut commands = fade(1000, 0, &[0]);
     commands.extend(fade(2000, 1, &[0]));
     commands.extend([
-        play(1, 1000, &target),
-        play(2, 2000, &target),
-        play(3, 2000, &target),
-        Command::End { motion: 3 },
+        play(5001, 1000, &target),
+        play(5002, 2000, &target),
+        play(5003, 2000, &target),
+        Command::End { motion: 5003 },
     ]);
     live.apply(&commands).expect("the first batch");
-    after("the first batch", &[1, 2]);
+    after("the first batch", &[5001, 5002]);
     live.frame(0.5);
-    after("the first advance", &[1, 2]);
+    after("the first advance", &[5001, 5002]);
 
     // Replays of a playing id and of one ended in the batch that played it.
-    refused(&[play(1, 1000, &target)], BatchProblem::IdInUse(1), &[1, 2]);
-    refused(&[play(3, 2000, &target)], BatchProblem::IdInUse(3), &[1, 2]);
+    refused(
+        &[play(5001, 1000, &target)],
+        BatchProblem::IdNotAboveMark {
+            id: 5001,
+            mark: 5003,
+        },
+        &[5001, 5002],
+    );
+    refused(
+        &[play(5003, 2000, &target)],
+        BatchProblem::IdNotAboveMark {
+            id: 5003,
+            mark: 5003,
+        },
+        &[5001, 5002],
+    );
     // Ended by command in a later batch, with a new one played after it.
-    live.apply(&[Command::End { motion: 2 }, play(4, 1000, &target)])
+    live.apply(&[Command::End { motion: 5002 }, play(5004, 1000, &target)])
         .expect("the second batch");
-    after("the second batch", &[1, 4]);
-    // 1 reaches its end; 4 is half way.
+    after("the second batch", &[5001, 5004]);
+    // 5001 reaches its end; 5004 is half way.
     live.frame(0.6);
-    after("the second advance", &[4]);
-    assert_eq!(Artboard::take_ended_motions(&live.root, usize::MAX), [1]);
+    after("the second advance", &[5004]);
+    assert_eq!(Artboard::take_ended_motions(&live.root, usize::MAX), [5001]);
 
     // Replays of an id that reached its end and of one ended by command.
-    refused(&[play(1, 1000, &target)], BatchProblem::IdInUse(1), &[4]);
-    refused(&[play(2, 2000, &target)], BatchProblem::IdInUse(2), &[4]);
     refused(
-        &[play(5, 2000, &target), play(5, 1000, &target)],
-        BatchProblem::IdInUse(5),
-        &[4],
+        &[play(5001, 1000, &target)],
+        BatchProblem::IdNotAboveMark {
+            id: 5001,
+            mark: 5004,
+        },
+        &[5004],
+    );
+    refused(
+        &[play(5002, 2000, &target)],
+        BatchProblem::IdNotAboveMark {
+            id: 5002,
+            mark: 5004,
+        },
+        &[5004],
+    );
+    refused(
+        &[play(5005, 2000, &target), play(5005, 1000, &target)],
+        BatchProblem::IdNotAboveMark {
+            id: 5005,
+            mark: 5005,
+        },
+        &[5004],
     );
     refused(
         &[Command::End { motion: 9 }],
         BatchProblem::NoSuchMotion(9),
-        &[4],
+        &[5004],
     );
     // Ends of ended motions change nothing; a loop plays.
     let applied = live
         .apply(&[
-            Command::End { motion: 1 },
-            Command::End { motion: 2 },
-            play(5, 2000, &target),
+            Command::End { motion: 5001 },
+            Command::End { motion: 5002 },
+            play(5005, 2000, &target),
         ])
         .expect("the third batch");
     assert!(applied.ended.is_empty());
-    after("the third batch", &[4, 5]);
+    after("the third batch", &[5004, 5005]);
     live.frame(1.0);
-    after("the third advance", &[5]);
-    assert_eq!(Artboard::take_ended_motions(&live.root, usize::MAX), [4]);
+    after("the third advance", &[5005]);
+    assert_eq!(Artboard::take_ended_motions(&live.root, usize::MAX), [5004]);
 
     // The last one ends by command, then a replay of it is refused.
-    live.apply(&[Command::End { motion: 5 }])
+    live.apply(&[Command::End { motion: 5005 }])
         .expect("the fourth batch");
     after("the fourth batch", &[]);
     live.frame(1.0);
     after("the fourth advance", &[]);
-    refused(&[play(5, 2000, &target)], BatchProblem::IdInUse(5), &[]);
+    refused(
+        &[play(5005, 2000, &target)],
+        BatchProblem::IdNotAboveMark {
+            id: 5005,
+            mark: 5005,
+        },
+        &[],
+    );
 }
 
 /// A page that owes its driver a report, and nothing else, is not settled.
@@ -2160,7 +2227,7 @@ fn a_page_whose_driver_is_owed_a_report_is_not_settled() {
         .expect("a driver");
     assert!(player_step(&player, &mut board, &mut playback, 0.25).settled);
     let mut commands = fade(1000, 0, &[0]);
-    commands.push(play(1, 1000, &[Some(ObjectRef::Loaded(6))]));
+    commands.push(play(5001, 1000, &[Some(ObjectRef::Loaded(6))]));
     live.apply(&commands).expect("the motion plays");
     let ending = player_step(&player, &mut board, &mut playback, 2.0);
     let ended: Vec<_> = ending
@@ -2168,11 +2235,11 @@ fn a_page_whose_driver_is_owed_a_report_is_not_settled() {
         .iter()
         .filter_map(|e| e.motion_ended)
         .collect();
-    assert_eq!(ended, [1], "the host has it in the step it ends");
+    assert_eq!(ended, [5001], "the host has it in the step it ends");
     assert!(heard.borrow().is_empty(), "the driver has not heard it");
     assert!(!ending.settled, "the page owes its driver the report");
     let handed = player_step(&player, &mut board, &mut playback, 0.25);
-    assert_eq!(*heard.borrow(), [1], "the driver hears it once");
+    assert_eq!(*heard.borrow(), [5001], "the driver hears it once");
     assert!(handed.events.is_empty(), "not to the host a second time");
     assert!(handed.settled);
 }
@@ -2217,7 +2284,7 @@ fn a_motion_in_flight_leaves_every_page_unsettled_at_a_zero_time_step() {
         player_step(&player, &mut board, &mut playback, 0.25);
 
         let mut commands = fade(1000, 0, &[0]);
-        commands.push(play(1, 1000, &[Some(ObjectRef::Loaded(6))]));
+        commands.push(play(5001, 1000, &[Some(ObjectRef::Loaded(6))]));
         live.apply(&commands).expect(label);
         let moving = player_step(&player, &mut board, &mut playback, 0.25);
         assert!(!moving.settled, "{label}: settled while the motion moves");
@@ -2702,7 +2769,7 @@ fn a_huge_frame_rate_times_keys_and_clock_alike_in_file_and_batch() {
             set(at, "KeyFrameDouble", "value", CommandValue::Number(value)),
         ]);
     }
-    commands.push(play(1, 1000, &[Some(ObjectRef::Loaded(6))]));
+    commands.push(play(5001, 1000, &[Some(ObjectRef::Loaded(6))]));
     batch.apply(&commands).expect("the motion plays");
     let mut batch_board =
         ArtboardInstance::from_native_handle(batch._file.clone(), 0, batch.instance.clone());

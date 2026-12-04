@@ -878,12 +878,12 @@ pub fn scene_write_error_code(error: SceneWriteError) -> u32 {
 }
 
 /// An engine refusal's stable code. A new problem takes the next code; a
-/// code is never given to another problem.
+/// code is never given to another problem. Retired with the problem they
+/// named: 2 (an id in use) and 3 (a dropped id), which one id mark replaced
+/// (60).
 pub fn batch_problem_code(problem: &BatchProblem) -> u32 {
     match problem {
         BatchProblem::NotAnInstance => 1,
-        BatchProblem::IdInUse(_) => 2,
-        BatchProblem::IdDropped(_) => 3,
         BatchProblem::UnknownKind(_) => 4,
         BatchProblem::NotAComponent(_) => 5,
         BatchProblem::RefusedKind { .. } => 6,

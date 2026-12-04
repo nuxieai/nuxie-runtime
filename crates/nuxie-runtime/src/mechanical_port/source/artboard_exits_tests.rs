@@ -77,11 +77,11 @@ fn placed_boxes(live: &Live, ids: &[CommandId]) -> Vec<String> {
         .collect()
 }
 
-/// flex_row with a fade at 1000, and the boxes `boxes` made in order, each
-/// after the object given with it.
+/// flex_row with the boxes `boxes` made in order, each after the object
+/// given with it, and a fade at 1000, made after them since ids rise.
 fn row_with(boxes: &[(CommandId, ObjectRef)]) -> Live {
     let live = Live::load(&fixtures::flex_row()).expect("flex row");
-    let mut commands = fade(1000, 0, &[0]);
+    let mut commands = Vec::new();
     for (id, after) in boxes {
         commands.extend(box_commands(
             *id,
@@ -90,6 +90,7 @@ fn row_with(boxes: &[(CommandId, ObjectRef)]) -> Live {
             fixtures::RED,
         ));
     }
+    commands.extend(fade(1000, 0, &[0]));
     live.apply(&commands).expect("the boxes");
     live.frame(0.0);
     live
@@ -175,7 +176,7 @@ fn a_leaving_box_is_drawn_as_its_exit_played_on_a_box_that_stays() {
             .apply(&[fade_out(400, 1000)])
             .expect("the box leaves");
         staying
-            .apply(&[play(1, 1000, &[Some(ObjectRef::Id(400))])])
+            .apply(&[play(5001, 1000, &[Some(ObjectRef::Id(400))])])
             .expect("the same fade plays");
         let mut elapsed_total = 0.0;
         for elapsed in TO_THE_END {
@@ -230,7 +231,7 @@ fn a_nested_artboard_fitted_in_a_leaving_padded_box_keeps_its_fit() {
         .apply(&[exit(padded, 1000, &[Some(padded)])])
         .expect("the box slides out");
     staying
-        .apply(&[play(1, 1000, &[Some(padded)])])
+        .apply(&[play(5001, 1000, &[Some(padded)])])
         .expect("the same slide plays");
     let mut slid = false;
     let mut elapsed_total = 0.0;
@@ -416,15 +417,16 @@ impl Reads {
     }
 }
 
-/// flex_row with a fade at 1000 and the hit boxes `boxes` made in order,
-/// each after the object given with it, with a focus tree and a root
-/// semantic tree.
+/// flex_row with the hit boxes `boxes` made in order, each after the object
+/// given with it, and a fade at 1000 made after them since ids rise, with a
+/// focus tree and a root semantic tree.
 fn input_row(boxes: &[(CommandId, ObjectRef)]) -> (Live, RuntimeSemanticManagerHandle) {
     let live = Live::load(&fixtures::flex_row()).expect("flex row");
-    let mut commands = fade(1000, 0, &[0]);
+    let mut commands = Vec::new();
     for (id, after) in boxes {
         commands.extend(hit_box(*id, *after));
     }
+    commands.extend(fade(1000, 0, &[0]));
     live.apply(&commands).expect("the boxes");
     let manager = live
         .root
@@ -439,36 +441,36 @@ fn input_row(boxes: &[(CommandId, ObjectRef)]) -> (Live, RuntimeSemanticManagerH
 }
 
 /// A leaving box is not hit, takes no focus (focus it held moves as from a
-/// hidden box) and is not in the semantic tree: an instance whose box 400
-/// is leaving reads as one that never had it, while 400 is still drawn
+/// hidden box) and is not in the semantic tree: an instance whose box 500
+/// is leaving reads as one that never had it, while 500 is still drawn
 /// where it stood.
 #[test]
 fn a_leaving_box_is_not_hit_focused_or_read() {
     let boxes = [400, 500];
     let (present, present_semantics) =
-        input_row(&[(500, ObjectRef::Loaded(6)), (400, ObjectRef::Loaded(16))]);
-    let (absent, absent_semantics) = input_row(&[(500, ObjectRef::Loaded(6))]);
+        input_row(&[(400, ObjectRef::Loaded(6)), (500, ObjectRef::Loaded(16))]);
+    let (absent, absent_semantics) = input_row(&[(400, ObjectRef::Loaded(6))]);
     let before = Reads::of(&present, &present_semantics, &boxes);
     assert!(
-        before.hits.iter().any(|hit| hit.ends_with(" 400")),
-        "400 is hit before it leaves: {:?}",
+        before.hits.iter().any(|hit| hit.ends_with(" 500")),
+        "500 is hit before it leaves: {:?}",
         before.hits
     );
-    assert!(before.traversal.contains(&"400".to_owned()));
-    assert!(before.semantics.iter().any(|node| node.starts_with("400 ")));
+    assert!(before.traversal.contains(&"500".to_owned()));
+    assert!(before.semantics.iter().any(|node| node.starts_with("500 ")));
     let focus = present
         .root
         .with_downcast::<Artboard, _>(Artboard::focus_manager)
         .flatten()
         .expect("a focus manager");
-    let node = focus_node_of(&present, 405);
+    let node = focus_node_of(&present, 505);
     focus.with_focus_manager_mut(|manager| manager.set_focus(node.clone()));
     assert_eq!(
         Reads::of(&present, &present_semantics, &boxes).focused,
-        Some("400".to_owned())
+        Some("500".to_owned())
     );
     present
-        .apply(&[fade_out(400, 1000)])
+        .apply(&[fade_out(500, 1000)])
         .expect("the box leaves");
     for elapsed in [0.0, 0.25, 0.25] {
         present.frame(elapsed);
@@ -485,7 +487,7 @@ fn a_leaving_box_is_not_hit_focused_or_read() {
             "focus is refused"
         );
     }
-    assert!(present.instance.command_object(400).is_some());
+    assert!(present.instance.command_object(500).is_some());
 }
 
 /// `hosts_in_boxes` with a fade at 1000 and one row in its list, with a
@@ -725,7 +727,14 @@ fn an_exit_that_ends_drops_its_box_with_one_rebuild() {
             fixtures::RED,
         ))
         .expect_err("the id is dropped");
-    assert_eq!(error.problem, BatchProblem::IdDropped(100));
+    assert!(
+        matches!(
+            error.problem,
+            BatchProblem::IdNotAboveMark { id: 100, mark } if mark >= 104
+        ),
+        "{:?}",
+        error.problem
+    );
     let error = live
         .apply(&[plain_drop(ObjectRef::Id(100))])
         .expect_err("gone");
@@ -1039,8 +1048,8 @@ fn an_ended_exit_waits_for_a_bound_machine() {
 // ---- An exit holds its last pose until its box is dropped ----
 
 /// `nested` with a half-second fade at 3000 and a looping fade at 4000,
-/// played as motion 5 on the child box 300 when `looping`, then a frame of
-/// no time.
+/// played as motion 5001 on the child box 300 when `looping`, then a frame
+/// of no time.
 fn nested_with_a_loop(looping: bool) -> Live {
     let live = nested();
     let mut commands = fade(3000, 0, &[0]);
@@ -1056,7 +1065,7 @@ fn nested_with_a_loop(looping: bool) -> Live {
     commands.extend(fade(4000, 1, &[0]));
     live.apply(&commands).expect("the fades");
     if looping {
-        live.apply(&[play(5, 4000, &[Some(ObjectRef::Id(300))])])
+        live.apply(&[play(5001, 4000, &[Some(ObjectRef::Id(300))])])
             .expect("the loop plays on the child");
     }
     live.frame(0.0);
@@ -1143,7 +1152,7 @@ fn an_exit_whose_drop_is_refused_holds_its_pose_under_a_looping_motion() {
         commands.extend(fade(2000, 1, &[0]));
         live.apply(&commands).expect("the fades");
         if looping {
-            live.apply(&[play(5, 2000, &[Some(ObjectRef::Loaded(11))])])
+            live.apply(&[play(5001, 2000, &[Some(ObjectRef::Loaded(11))])])
                 .expect("the loop");
         }
         live.frame(0.0);
@@ -1377,7 +1386,7 @@ fn a_nested_artboard_in_a_leaving_box_holds_its_frames_while_its_motion_plays() 
     let nested = mounted(&live, 9);
     let [p, q] = boxes_of(&nested);
     let mut commands = narrow(2000);
-    commands.push(play(1, 2000, &[Some(ObjectRef::Loaded(2))]));
+    commands.push(play(5001, 2000, &[Some(ObjectRef::Loaded(2))]));
     nested.apply_commands(&commands).expect("p narrows");
     let holder = ObjectRef::Loaded(6);
     live.apply(&[exit(holder, 1000, &[Some(holder)])])
@@ -1534,7 +1543,7 @@ fn a_pooled_row_reused_for_a_new_item_carries_no_leaving_state() {
     assert_eq!(error.problem, BatchProblem::DropWhileStateMachineBound);
     let mut other = box_commands(100, ObjectRef::Loaded(0), None, fixtures::BLUE);
     other.extend(fade(1000, 0, &[0]));
-    other.push(play(1, 1000, &[p_slot]));
+    other.push(play(5001, 1000, &[p_slot]));
     row.apply_commands(&other).expect("a box and a motion");
     for elapsed in TO_THE_END {
         live.frame(elapsed);
@@ -1572,8 +1581,9 @@ fn a_pooled_row_reused_for_a_new_item_carries_no_leaving_state() {
 /// flex_row with boxes 100, 200 and 300, each holding a 20 by 20 square
 /// (its shape `id + 20`, rectangle `id + 21`), a one-second fade at 1000 and
 /// a half-second one at 3000. With each `(holder, target)` of `follows`, box
-/// `holder` holds a node `holder + 22` with a follow-path constraint
-/// `holder + 23` on the square of box `target`.
+/// `holder` holds a node `holder + 400` with a follow-path constraint
+/// `holder + 401` on the square of box `target`, made after the boxes, in
+/// the order of `follows`, since ids rise.
 fn linked(follows: &[(CommandId, CommandId)]) -> Live {
     let live = Live::load(&fixtures::flex_row()).expect("flex row");
     let mut commands = Vec::new();
@@ -1606,19 +1616,19 @@ fn linked(follows: &[(CommandId, CommandId)]) -> Live {
     for &(holder, target) in follows {
         commands.extend([
             Command::Create {
-                id: holder + 22,
+                id: holder + 400,
                 kind: kind("Node"),
                 parent: Some(ObjectRef::Id(holder)),
                 after: Some(ObjectRef::Id(holder + 20)),
             },
             Command::Create {
-                id: holder + 23,
+                id: holder + 401,
                 kind: kind("FollowPathConstraint"),
-                parent: Some(ObjectRef::Id(holder + 22)),
+                parent: Some(ObjectRef::Id(holder + 400)),
                 after: None,
             },
             set(
-                holder + 23,
+                holder + 401,
                 "FollowPathConstraint",
                 "targetId",
                 CommandValue::Id(ObjectRef::Id(target + 20)),
@@ -1646,7 +1656,7 @@ fn linked(follows: &[(CommandId, CommandId)]) -> Live {
 /// and the square of box `target` it follows at different times.
 fn split(holder: CommandId, target: CommandId) -> BatchProblem {
     BatchProblem::ExitSplitsReference {
-        holder: ObjectRef::Id(holder + 23),
+        holder: ObjectRef::Id(holder + 401),
         holder_kind: kind("FollowPathConstraint"),
         property: key("FollowPathConstraint", "targetId"),
         named: ObjectRef::Id(target + 20),
@@ -1795,10 +1805,10 @@ fn an_exit_end_is_never_refused_for_a_reference() {
 // ---- Refusals and rebuilds ----
 
 /// The instance every case of `exit_refusal_cases` starts from: `nested`,
-/// with a looping fade at 1100.
+/// with a looping fade at 2100, above the ids its cases give.
 pub(in super::super) fn exit_refusal_start() -> Live {
     let live = nested();
-    live.apply(&fade(1100, 1, &[0])).expect("a looping fade");
+    live.apply(&fade(2100, 1, &[0])).expect("a looping fade");
     live
 }
 
@@ -1821,11 +1831,11 @@ fn each_exit_refusal_restores_exactly() {
                     .expect("live artboard"),
             )
         };
-        let before = (kept(&live, &[1, 100, 200, 300]), state(&live));
+        let before = (kept(&live, &[6001, 100, 200, 300]), state(&live));
         let error = live.apply(&commands).expect_err("refused");
         assert_eq!(error.problem, wanted, "{commands:?}");
         assert_eq!(
-            (kept(&live, &[1, 100, 200, 300]), state(&live)),
+            (kept(&live, &[6001, 100, 200, 300]), state(&live)),
             before,
             "a refused batch changes nothing: {wanted:?}"
         );
@@ -1845,7 +1855,7 @@ pub(in super::super) fn exit_refusal_cases() -> Vec<super::RefusalCase> {
     vec![
         (
             Vec::new(),
-            vec![fade_out(100, 1100)],
+            vec![fade_out(100, 2100)],
             BatchProblem::ExitLoops,
         ),
         (
@@ -1909,7 +1919,7 @@ pub(in super::super) fn exit_refusal_cases() -> Vec<super::RefusalCase> {
             Vec::new(),
             vec![
                 fade_out(100, 1000),
-                play(1, 1000, &[Some(ObjectRef::Id(300))]),
+                play(5001, 1000, &[Some(ObjectRef::Id(300))]),
             ],
             BatchProblem::Leaving(ObjectRef::Id(300)),
         ),
@@ -1965,19 +1975,19 @@ pub(in super::super) fn exit_refusal_cases() -> Vec<super::RefusalCase> {
         ),
         (
             leave(),
-            vec![create(1, LAYOUT_COMPONENT, ObjectRef::Id(100))],
+            vec![create(6001, LAYOUT_COMPONENT, ObjectRef::Id(100))],
             BatchProblem::Leaving(ObjectRef::Id(100)),
         ),
         (
             leave(),
-            vec![play(1, 1000, &[Some(ObjectRef::Id(100))])],
+            vec![play(5001, 1000, &[Some(ObjectRef::Id(100))])],
             BatchProblem::Leaving(ObjectRef::Id(100)),
         ),
         (
             leave(),
             vec![
                 fade_out(200, 1000),
-                play(1, 1000, &[Some(ObjectRef::Id(200))]),
+                play(5001, 1000, &[Some(ObjectRef::Id(200))]),
             ],
             BatchProblem::Leaving(ObjectRef::Id(200)),
         ),

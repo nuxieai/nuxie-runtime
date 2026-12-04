@@ -515,11 +515,6 @@ impl std::fmt::Debug for Motions {
 }
 
 impl Motions {
-    /// Whether `id` names a live definition part or a playing motion.
-    fn names(&self, id: CommandId) -> bool {
-        self.definitions.contains_key(&id) || self.roster.is_playing(id)
-    }
-
     /// Whether the index of leaving roots is not empty: some box is leaving.
     pub(super) fn has_exits(&self) -> bool {
         self.exits.any()
@@ -762,12 +757,6 @@ impl MotionPlan {
             loaded_len,
             ..Self::default()
         }
-    }
-
-    /// Whether `id` is taken by a definition part or a motion: made by an
-    /// earlier batch or earlier in this one, or playing.
-    pub(in super::super) fn names(&self, id: CommandId) -> bool {
-        self.by_id.contains_key(&id) || self.before.names(id)
     }
 
     /// Whether `object`, as a batch's command names it and resolves it
@@ -1070,16 +1059,16 @@ impl MotionPlan {
     }
 
     /// Check each `Play`, `End` and exit of `commands`, the commands before
-    /// the first one refused, in batch order. `taken` answers why a motion
-    /// id cannot be given because of the tree's ids, if it cannot; `target`
-    /// resolves a tree object a command at a position names. `exits` holds
-    /// the boxes the batch's drops start leaving, by command, with their
-    /// targets, checked with the drops; a drop refused there is not here.
+    /// the first one refused, in batch order. A `Play`'s id was given before
+    /// this, from the instance's one mark (`IdMark`), so it is above every
+    /// id given before it, motions' and objects' alike. `target` resolves a
+    /// tree object a command at a position names. `exits` holds the boxes
+    /// the batch's drops start leaving, by command, with their targets,
+    /// checked with the drops; a drop refused there is not here.
     pub(in super::super) fn check_steps(
         &mut self,
         root: &CoreHandle,
         commands: &[Command],
-        taken: &dyn Fn(CommandId) -> Option<BatchProblem>,
         target: &dyn Fn(ObjectRef, usize) -> Result<Target, BatchProblem>,
         creates: &[NewObject],
         exits: &HashMap<usize, Leaves>,
@@ -1096,12 +1085,6 @@ impl MotionPlan {
                     definition,
                     targets,
                 } => {
-                    if self.names(*motion) || forecast.was_played(*motion) {
-                        return Err(refuse(BatchProblem::IdInUse(*motion)));
-                    }
-                    if let Some(problem) = taken(*motion) {
-                        return Err(refuse(problem));
-                    }
                     if root.runtime_artboard_instance().is_none() {
                         return Err(refuse(BatchProblem::NotAnInstance));
                     }
@@ -1402,16 +1385,12 @@ impl Artboard {
                 })
             });
             for (index, part) in plan.parts.iter().enumerate() {
-                tree.given.insert(part.id);
                 tree.motions.definitions.insert(part.id, handle(index));
             }
             for (element, name, instance) in leaving {
                 tree.motions
                     .exits
                     .start(&artboard.objects, element, name, instance);
-            }
-            for motion in &played {
-                tree.given.insert(*motion);
             }
             tree.motions.roster.change(Change::Batch {
                 started,

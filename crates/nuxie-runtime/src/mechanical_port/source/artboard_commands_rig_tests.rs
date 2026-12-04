@@ -165,19 +165,17 @@ fn rigs() -> Vec<Rig> {
 }
 
 impl Rig {
-    /// The batch that creates the drawing on the prelude.
-    fn commands(&self) -> Vec<Command> {
-        let none = vec![false; self.translation.table.len()];
-        self.translation
-            .commands(&self.within, &none)
-            .unwrap_or_else(|error| panic!("{}: {error:?}", self.name))
-    }
-
-    /// The prelude with the drawing created by one batch.
+    /// The prelude with the drawing created by one batch, in the file's
+    /// order: each record takes its table index as its id.
     fn built(&self) -> Live {
         let live = Live::load(&self.translation.prelude)
             .unwrap_or_else(|| panic!("{}: the prelude does not load", self.name));
-        live.apply(&self.commands())
+        let none = vec![false; self.translation.table.len()];
+        let commands = self
+            .translation
+            .commands(&mut live.ids(), &self.within, &none)
+            .unwrap_or_else(|error| panic!("{}: {error:?}", self.name));
+        live.apply(&commands)
             .unwrap_or_else(|error| panic!("{}: batch refused: {error}", self.name));
         live
     }

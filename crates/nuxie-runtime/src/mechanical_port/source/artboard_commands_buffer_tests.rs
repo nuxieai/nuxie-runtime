@@ -254,7 +254,14 @@ fn an_id_past_32_bits_round_trips_through_bytes_and_the_engine() {
         live.apply(&commands[..1])
             .map(|_| ())
             .map_err(|error| error.problem),
-        Err(BatchProblem::IdDropped(id))
+        Err(BatchProblem::IdNotAboveMark { id, mark: id + 4 })
+    );
+    assert_eq!(
+        live.root
+            .with_downcast::<Artboard, _>(Artboard::command_id_mark)
+            .flatten(),
+        Some(id + 4),
+        "the mark holds an id past 32 bits"
     );
 }
 
@@ -1167,7 +1174,8 @@ fn a_mutated_buffer_is_refused_whole_or_applied_whole() {
             continue;
         };
         let none = vec![false; translation.table.len()];
-        let Ok(commands) = translation.commands(&translation.all(), &none) else {
+        let Ok(commands) = translation.commands(&mut Ids::default(), &translation.all(), &none)
+        else {
             continue;
         };
         if build_whole(&translation).is_err() {
@@ -1280,7 +1288,10 @@ fn a_batch_as_bytes_equals_the_batch_as_values() {
     let mut compared = 0;
     for (_, name, translation, _) in qualifying(&mut tallies) {
         let none = vec![false; translation.table.len()];
-        let Ok(whole) = translation.commands(&translation.all(), &none) else {
+        // Each pair of instances is one history: the whole build then the
+        // drop, or the build without the first element then its late create.
+        let mut whole_ids = Ids::default();
+        let Ok(whole) = translation.commands(&mut whole_ids, &translation.all(), &none) else {
             continue;
         };
         let element = translation.elements.first().copied();
@@ -1292,9 +1303,10 @@ fn a_batch_as_bytes_equals_the_batch_as_values() {
                 .zip(&within)
                 .map(|(all, within)| *all && !within)
                 .collect();
+            let mut ids = Ids::default();
             Some((
-                translation.commands(&made, &none).ok()?,
-                translation.commands(&within, &made).ok()?,
+                translation.commands(&mut ids, &made, &none).ok()?,
+                translation.commands(&mut ids, &within, &made).ok()?,
             ))
         });
         let outcome = catch_unwind(AssertUnwindSafe(|| -> Result<(), String> {
@@ -1330,7 +1342,7 @@ fn a_batch_as_bytes_equals_the_batch_as_values() {
                     &values,
                     &bytes,
                     &[Command::Drop {
-                        element: translation.reference(element),
+                        element: translation.reference(&whole_ids, element),
                         exit: None,
                     }],
                 )?;
@@ -1360,7 +1372,7 @@ fn a_buffer_in_a_driver_round_equals_the_batch_as_values() {
     let (translation, _) = super::driver_tests::measuring_scene();
     let none = vec![false; translation.table.len()];
     let whole = translation
-        .commands(&translation.all(), &none)
+        .commands(&mut Ids::default(), &translation.all(), &none)
         .expect("the scene is commands");
     for machine in [true, false] {
         let mut by_values = Page::new(Live::load(&translation.prelude).expect("loads"), machine);

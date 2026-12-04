@@ -12,7 +12,8 @@
 //! private: the check has no way to read the live tree's ancestry but
 //! through the tree the batch leaves.
 use super::artboard_commands::{
-    CommandTree, ExistingSet, IdRead, NewObject, Origin, Plan, PlannedMove, READ_AT_LOAD, SetClass,
+    CommandTree, ExistingSet, IdMark, IdRead, NewObject, Origin, Plan, PlannedMove, READ_AT_LOAD,
+    SetClass,
     Target, artboard_motions, asset_named, asset_taken_at_attach, id_read_again, is_file_property,
     is_layout_kind, listed, names_an_asset, no_change_callback, refused_kind, registers_on_named,
     resolved_only_at_attach, set_class, table_id_keys, value_accepted, value_fits, write_field,
@@ -40,14 +41,14 @@ enum Removal {
 }
 
 /// What a batch is checked against (UNIV-7695): the artboard's object
-/// table, how many of its slots were loaded, its command ids and those a
-/// producer gave, and the roots of the boxes leaving, borrowed from the
+/// table, how many of its slots were loaded, its command ids, its id
+/// mark, and the roots of the boxes leaving, borrowed from the
 /// artboard or from a copy of it.
 struct CheckTables<'a> {
     objects: &'a [Option<CoreHandle>],
     loaded_len: usize,
     ids: &'a HashMap<CommandId, (CoreHandle, usize)>,
-    given: &'a HashSet<CommandId>,
+    mark: IdMark,
     leaving_roots: &'a [CoreHandle],
 }
 
@@ -64,7 +65,7 @@ impl Artboard {
         type Tables<'a> = (
             usize,
             Option<&'a HashMap<CommandId, (CoreHandle, usize)>>,
-            Option<&'a HashSet<CommandId>>,
+            IdMark,
             Vec<CoreHandle>,
         );
         // The leaving roots are read here, with the tables, so the check
@@ -74,7 +75,7 @@ impl Artboard {
             (
                 tree.map_or(artboard.objects.len(), |tree| tree.loaded_len),
                 tree.map(|tree| &tree.ids),
-                tree.map(|tree| &tree.given),
+                tree.map(|tree| tree.mark).unwrap_or_default(),
                 tree.map(CommandTree::leaving_roots).unwrap_or_default(),
             )
         }
@@ -84,8 +85,8 @@ impl Artboard {
         {
             return root
                 .with_downcast::<Artboard, _>(|artboard| {
-                    let (loaded_len, ids, given, leaving_roots) = tables(artboard);
-                    let (no_ids, no_given) = (HashMap::new(), HashSet::new());
+                    let (loaded_len, ids, mark, leaving_roots) = tables(artboard);
+                    let no_ids = HashMap::new();
                     Self::check_against(
                         root,
                         commands,
@@ -94,21 +95,21 @@ impl Artboard {
                             objects: &artboard.objects,
                             loaded_len,
                             ids: ids.unwrap_or(&no_ids),
-                            given: given.unwrap_or(&no_given),
+                            mark,
                             leaving_roots: &leaving_roots,
                         },
                     )
                 })
                 .expect("a live artboard");
         }
-        let (objects, loaded_len, ids, given, leaving_roots) = root
+        let (objects, loaded_len, ids, mark, leaving_roots) = root
             .with_downcast::<Artboard, _>(|artboard| {
-                let (loaded_len, ids, given, leaving_roots) = tables(artboard);
+                let (loaded_len, ids, mark, leaving_roots) = tables(artboard);
                 (
                     artboard.objects.clone(),
                     loaded_len,
                     ids.cloned().unwrap_or_default(),
-                    given.cloned().unwrap_or_default(),
+                    mark,
                     leaving_roots,
                 )
             })
@@ -121,7 +122,7 @@ impl Artboard {
                 objects: &objects,
                 loaded_len,
                 ids: &ids,
-                given: &given,
+                mark,
                 leaving_roots: &leaving_roots,
             },
         )
@@ -137,7 +138,7 @@ impl Artboard {
             objects,
             loaded_len,
             ids,
-            given,
+            mut mark,
             leaving_roots,
         } = tables;
         let live = |reference: ObjectRef| -> Option<(CoreHandle, usize)> {
@@ -357,13 +358,7 @@ impl Artboard {
                         parent,
                         after,
                     } => {
-                        if ids.contains_key(id) || new_by_id.contains_key(id) || motions.names(*id)
-                        {
-                            return Err(refuse(BatchProblem::IdInUse(*id)));
-                        }
-                        if given.contains(id) {
-                            return Err(refuse(BatchProblem::IdDropped(*id)));
-                        }
+                        mark.give(*id).map_err(refuse)?;
                         let Some(mut object) = crate::make_core((*kind).into()) else {
                             return Err(refuse(BatchProblem::UnknownKind(*kind)));
                         };
@@ -702,10 +697,11 @@ impl Artboard {
                             }
                         }
                     }
-                    Command::Drop { .. }
-                    | Command::Move { .. }
-                    | Command::Play { .. }
-                    | Command::End { .. } => {}
+                    // A motion's id is given from the same mark, in command
+                    // order with the creates; the rest of a `Play` is checked
+                    // with the other steps (`check_steps`).
+                    Command::Play { motion, .. } => mark.give(*motion).map_err(refuse)?,
+                    Command::Drop { .. } | Command::Move { .. } | Command::End { .. } => {}
                 }
             }
             Ok(())
@@ -726,15 +722,6 @@ impl Artboard {
         if let Some(error) = motions.check_timing() {
             note(error, &mut first_error);
         }
-        let taken = |motion: CommandId| {
-            if ids.contains_key(&motion) || created_ids.contains(&motion) {
-                Some(BatchProblem::IdInUse(motion))
-            } else if given.contains(&motion) {
-                Some(BatchProblem::IdDropped(motion))
-            } else {
-                None
-            }
-        };
         let target_at = |reference: ObjectRef, position: usize| -> Result<Target, BatchProblem> {
             if let ObjectRef::Id(id) = reference
                 && let Some(&index) = new_by_id.get(&id)
@@ -748,14 +735,9 @@ impl Artboard {
             let (handle, slot) = named(reference)?;
             Ok(Target::Existing(handle, slot))
         };
-        if let Err(error) = motions.check_steps(
-            root,
-            &commands[..reached],
-            &taken,
-            &target_at,
-            &creates,
-            &exits,
-        ) {
+        if let Err(error) =
+            motions.check_steps(root, &commands[..reached], &target_at, &creates, &exits)
+        {
             note(error, &mut first_error);
         }
         let moves = match Self::check_moves(
@@ -784,6 +766,7 @@ impl Artboard {
             dropped,
             moves,
             motions,
+            mark,
         })
     }
 

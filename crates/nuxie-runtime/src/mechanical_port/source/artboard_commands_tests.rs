@@ -35,6 +35,39 @@ pub(super) struct Live {
     _file: RuntimeFileHandle,
     instance: RuntimeArtboardInstanceHandle,
     root: CoreHandle,
+    /// The ids this instance's batches gave a translation's records.
+    ids: std::cell::RefCell<Ids>,
+}
+
+/// The ids one instance's batches give a translation's records
+/// (`Translation::commands`). A record made takes its own index when that is
+/// above every id given before it, else the next id above them: ids rise in
+/// the order records are made, as the instance's mark asks, and a file's
+/// whole build in its own order keeps each record's index as its id.
+#[derive(Debug, Default)]
+pub(super) struct Ids {
+    of: HashMap<usize, CommandId>,
+    next: CommandId,
+}
+
+impl Ids {
+    fn give(&mut self, index: usize) -> CommandId {
+        let id = (index as CommandId).max(self.next);
+        self.next = id + 1;
+        self.of.insert(index, id);
+        id
+    }
+
+    /// The id record `index` was made with, if it was made.
+    pub(super) fn get(&self, index: usize) -> Option<CommandId> {
+        self.of.get(&index).copied()
+    }
+
+    /// The id record `index` was made with.
+    pub(super) fn of(&self, index: usize) -> CommandId {
+        self.get(index)
+            .unwrap_or_else(|| panic!("record {index} was made by command"))
+    }
 }
 
 impl Live {
@@ -54,7 +87,13 @@ impl Live {
             _file: file,
             instance,
             root,
+            ids: std::cell::RefCell::default(),
         })
+    }
+
+    /// The ids this instance's batches gave a translation's records.
+    pub(super) fn ids(&self) -> std::cell::RefMut<'_, Ids> {
+        self.ids.borrow_mut()
     }
 
     /// Advance by `seconds`, then draw one frame into a fresh recording.
@@ -983,16 +1022,29 @@ fn translate_in(bytes: &[u8], keep_animations: bool) -> Result<Translation, Stri
 }
 
 impl Translation {
-    fn reference(&self, index: usize) -> ObjectRef {
+    /// Record `index` as a command names it: by its place in the prelude,
+    /// or by the id `ids` gave it.
+    fn reference(&self, ids: &Ids, index: usize) -> ObjectRef {
         match self.in_prelude[index] {
             Some(place) => ObjectRef::Loaded(place),
-            None => ObjectRef::Id(index as CommandId),
+            None => ObjectRef::Id(ids.of(index)),
         }
     }
 
     /// Every record made by command.
     fn all(&self) -> Vec<bool> {
         self.in_prelude.iter().map(Option::is_none).collect()
+    }
+
+    /// The ids a first batch making the records in `made` in the file's
+    /// order gives them (`commands`), for commands written before the
+    /// instance they go to is built.
+    fn ids_after(&self, made: &[bool]) -> Ids {
+        let mut ids = Ids::default();
+        for index in (0..self.table.len()).filter(|index| made[*index]) {
+            ids.give(index);
+        }
+        ids
     }
 
     /// Every record within element `element`.
@@ -1014,16 +1066,18 @@ impl Translation {
     }
 
     /// Commands that create the records in `make`, given that the records
-    /// in `made` were created by an earlier batch. Each record is created
-    /// after the previous record with the same parent that exists; a
-    /// property naming a record created later is set right after that
-    /// record's `Create`.
+    /// in `made` were created by an earlier batch with the ids `ids` gave
+    /// them. Each record is created after the previous record with the same
+    /// parent that exists; a property naming a record created later is set
+    /// right after that record's `Create`. Each record made takes its id
+    /// from `ids`, in the order it is made.
     pub(super) fn commands(
         &self,
+        ids: &mut Ids,
         make: &[bool],
         made: &[bool],
     ) -> Result<Vec<Command>, Unwritable> {
-        self.commands_in(&self.arrangement(), make, made)
+        self.commands_in(ids, &self.arrangement(), make, made)
     }
 
     /// `commands`, for the tree `arrangement` describes: records are made
@@ -1032,10 +1086,17 @@ impl Translation {
     /// arrangement places it.
     fn commands_in(
         &self,
+        ids: &mut Ids,
         arrangement: &Arrangement,
         make: &[bool],
         made: &[bool],
     ) -> Result<Vec<Command>, Unwritable> {
+        for &index in &arrangement.sequence {
+            if make[index] {
+                ids.give(index);
+            }
+        }
+        let ids = &*ids;
         let present = |index: usize| self.in_prelude[index].is_some() || make[index] || made[index];
         let mut position = vec![0; self.table.len()];
         for (at, index) in arrangement.sequence.iter().enumerate() {
@@ -1067,7 +1128,7 @@ impl Translation {
                 return Err(Unwritable::Crossed);
             }
             let after = match arrangement.placed.get(&index) {
-                Some(after) => after.map(|sibling| self.reference(sibling)),
+                Some(after) => after.map(|sibling| self.reference(ids, sibling)),
                 None => arrangement.sequence[..at]
                     .iter()
                     .rev()
@@ -1076,12 +1137,12 @@ impl Translation {
                             && arrangement.parents[**sibling] == parent
                             && present(**sibling)
                     })
-                    .map(|sibling| self.reference(*sibling)),
+                    .map(|sibling| self.reference(ids, *sibling)),
             };
             commands.push(Command::Create {
-                id: index as CommandId,
+                id: ids.of(index),
                 kind: record.kind,
-                parent: Some(self.reference(parent)),
+                parent: Some(self.reference(ids, parent)),
                 after,
             });
             let mut scratch = crate::make_core(record.kind.into()).expect("checked kind");
@@ -1116,9 +1177,9 @@ impl Translation {
                             return Err(Unwritable::Crossed);
                         }
                         let set = Command::Set {
-                            object: ObjectRef::Id(index as CommandId),
+                            object: ObjectRef::Id(ids.of(index)),
                             property: *key,
-                            value: CommandValue::Id(self.reference(named)),
+                            value: CommandValue::Id(self.reference(ids, named)),
                         };
                         if make[named] && position[named] > position[index] {
                             deferred.entry(named).or_default().push(set);
@@ -1158,7 +1219,7 @@ impl Translation {
                     }
                 };
                 commands.push(Command::Set {
-                    object: ObjectRef::Id(index as CommandId),
+                    object: ObjectRef::Id(ids.of(index)),
                     property: *key,
                     value,
                 });
@@ -1421,7 +1482,7 @@ fn build_arranged(
         .map(|(all, without)| *all && !without)
         .collect();
     let none = vec![false; translation.table.len()];
-    let commands = translation.commands_in(arrangement, &make, &none)?;
+    let commands = translation.commands_in(&mut live.ids(), arrangement, &make, &none)?;
     live.apply(&commands)
         .map_err(|error| Unwritable::Other(format!("batch refused: {error}")))?;
     Ok(live)
@@ -1432,7 +1493,7 @@ fn build_whole(translation: &Translation) -> Result<Live, String> {
     let live = Live::load(&translation.prelude).ok_or("the prelude does not load")?;
     let none = vec![false; translation.table.len()];
     let commands = translation
-        .commands(&translation.all(), &none)
+        .commands(&mut live.ids(), &translation.all(), &none)
         .map_err(|error| format!("{error:?}"))?;
     live.apply(&commands)
         .map_err(|error| format!("batch refused: {error}"))?;
@@ -1452,7 +1513,7 @@ fn build_without(translation: &Translation, element: usize) -> Result<Live, Unwr
         .map(|(all, within)| *all && !within)
         .collect();
     let none = vec![false; translation.table.len()];
-    let commands = translation.commands(&make, &none)?;
+    let commands = translation.commands(&mut live.ids(), &make, &none)?;
     live.apply(&commands)
         .map_err(|error| Unwritable::Other(format!("batch refused: {error}")))?;
     Ok(live)
@@ -1942,7 +2003,7 @@ fn an_element_created_late_equals_the_whole_build() {
                     .zip(&within)
                     .map(|(all, within)| *all && !within)
                     .collect();
-                let commands = translation.commands(&within, &made)?;
+                let commands = translation.commands(&mut live.ids(), &within, &made)?;
                 live.apply(&commands)
                     .map_err(|error| Unwritable::Other(format!("batch refused: {error}")))?;
                 for _ in 0..more_frames {
@@ -2046,9 +2107,10 @@ fn a_dropped_element_equals_a_build_without_it() {
                     let reference = without.snapshots();
                     let live = build_whole(&translation).map_err(Unwritable::Other)?;
                     live.frame(0.0);
+                    let element = translation.reference(&live.ids(), element);
                     live.apply(&[Command::Drop {
                         exit: None,
-                        element: translation.reference(element),
+                        element,
                     }])
                     .map_err(|error| Unwritable::Other(format!("drop refused: {error}")))?;
                     let difference = first_difference(&reference, &live.snapshots());
@@ -2732,9 +2794,12 @@ fn compare_batches(
 
 /// The object made for record `index` of `translation`.
 fn record_in(live: &Live, translation: &Translation, index: usize) -> Option<CoreHandle> {
-    match translation.reference(index) {
-        ObjectRef::Loaded(place) => live.table().get(place as usize).cloned().flatten(),
-        ObjectRef::Id(id) => live.instance.command_object(id),
+    match translation.in_prelude[index] {
+        Some(place) => live.table().get(place as usize).cloned().flatten(),
+        None => {
+            let id = live.ids().get(index)?;
+            live.instance.command_object(id)
+        }
     }
 }
 
@@ -3025,14 +3090,15 @@ impl MoveTally {
 
 fn move_command(
     translation: &Translation,
+    ids: &Ids,
     element: usize,
     parent: usize,
     after: Option<usize>,
 ) -> Command {
     Command::Move {
-        id: translation.reference(element),
-        parent: translation.reference(parent),
-        after: after.map(|after| translation.reference(after)),
+        id: translation.reference(ids, element),
+        parent: translation.reference(ids, parent),
+        after: after.map(|after| translation.reference(ids, after)),
     }
 }
 
@@ -3055,6 +3121,9 @@ fn move_fan_out(
 ) {
     let none = vec![false; translation.table.len()];
     let whole = || build_whole(translation).map_err(Unwritable::Other);
+    let whole_ids = translation.ids_after(&translation.all());
+    let move_command =
+        |element, parent, after| move_command(translation, &whole_ids, element, parent, after);
     let (mut kept_done, mut mixed_done) = (false, false);
     for &element in translation.elements.iter().take(limit) {
         tally.elements += 1;
@@ -3087,7 +3156,7 @@ fn move_fan_out(
             // Refused: the element sits under a group or a solo.
             run(
                 "under the artboard",
-                vec![vec![move_command(translation, element, 0, None)]],
+                vec![vec![move_command(element, 0, None)]],
                 translation.moved(element, 0, None),
                 &none,
             );
@@ -3114,7 +3183,7 @@ fn move_fan_out(
             let after = translation.children(new_parent).last().copied();
             run(
                 &format!("under {new_parent}"),
-                vec![vec![move_command(translation, element, new_parent, after)]],
+                vec![vec![move_command(element, new_parent, after)]],
                 translation.moved(element, new_parent, after),
                 &none,
             );
@@ -3129,8 +3198,8 @@ fn move_fan_out(
             run(
                 &format!("under {first} and back"),
                 vec![
-                    vec![move_command(translation, element, first, after)],
-                    vec![move_command(translation, element, parent, previous)],
+                    vec![move_command(element, first, after)],
+                    vec![move_command(element, parent, previous)],
                 ],
                 translation.arrangement(),
                 &none,
@@ -3142,12 +3211,7 @@ fn move_fan_out(
         {
             run(
                 &format!("after sibling {sibling}"),
-                vec![vec![move_command(
-                    translation,
-                    element,
-                    parent,
-                    Some(sibling),
-                )]],
+                vec![vec![move_command(element, parent, Some(sibling))]],
                 translation.moved(element, parent, Some(sibling)),
                 &none,
             );
@@ -3190,7 +3254,6 @@ fn move_fan_out(
                 continue;
             };
             mixed_done = true;
-            let the_move = move_command(translation, element, new_parent, after);
             let late_within = translation.within(late);
             let made: Vec<bool> = translation
                 .all()
@@ -3199,12 +3262,20 @@ fn move_fan_out(
                 .map(|(all, within)| *all && !within)
                 .collect();
             let outcome = catch_unwind(AssertUnwindSafe(|| {
-                let mut batch = translation.commands(&late_within, &made)?;
+                // The ids of the build without the late element, then of it.
+                let mut ids = translation.ids_after(&made);
+                let mut batch = translation.commands(&mut ids, &late_within, &made)?;
                 batch.push(Command::Drop {
                     exit: None,
-                    element: translation.reference(dropped),
+                    element: translation.reference(&ids, dropped),
                 });
-                batch.push(the_move);
+                batch.push(self::move_command(
+                    translation,
+                    &ids,
+                    element,
+                    new_parent,
+                    after,
+                ));
                 compare_batches(
                     translation,
                     &|| build_without(translation, late),
@@ -3238,9 +3309,9 @@ fn refused_with_a_move(
     tally: &mut MoveTally,
 ) {
     let after = translation.children(new_parent).last().copied();
-    let the_move = move_command(translation, element, new_parent, after);
     let refused = catch_unwind(AssertUnwindSafe(|| -> Result<bool, String> {
         let live = build_whole(translation)?;
+        let the_move = move_command(translation, &live.ids(), element, new_parent, after);
         live.frame(0.0);
         let kept_before = kept(&live, &[]);
         let error = live.apply(&[
@@ -3287,6 +3358,7 @@ fn multi_move_fan_out(
 ) {
     let none = vec![false; translation.table.len()];
     let whole = || build_whole(translation).map_err(Unwritable::Other);
+    let whole_ids = translation.ids_after(&translation.all());
     let elements: Vec<usize> = translation.elements.iter().take(limit).copied().collect();
     let movable = |index: usize| translation.is_box(translation.parents[index]);
     let is_scope = |record: usize| {
@@ -3357,8 +3429,14 @@ fn multi_move_fan_out(
             let last = Translation::children_in(&up, inner).last().copied();
             let reversed = translation.moved_in(&up, outer, inner, last);
             let batch = vec![
-                move_command(translation, inner, translation.parents[outer], Some(outer)),
-                move_command(translation, outer, inner, last),
+                move_command(
+                    translation,
+                    &whole_ids,
+                    inner,
+                    translation.parents[outer],
+                    Some(outer),
+                ),
+                move_command(translation, &whole_ids, outer, inner, last),
             ];
             tally.reversed_pairs += 1;
             run(
@@ -3386,9 +3464,15 @@ fn multi_move_fan_out(
                 let middle_last = Translation::children_in(&second, middle).last().copied();
                 let third = translation.moved_in(&second, outer, middle, middle_last);
                 let batch = vec![
-                    move_command(translation, inner, translation.parents[outer], Some(outer)),
-                    move_command(translation, middle, inner, inner_last),
-                    move_command(translation, outer, middle, middle_last),
+                    move_command(
+                        translation,
+                        &whole_ids,
+                        inner,
+                        translation.parents[outer],
+                        Some(outer),
+                    ),
+                    move_command(translation, &whole_ids, middle, inner, inner_last),
+                    move_command(translation, &whole_ids, outer, middle, middle_last),
                 ];
                 tally.reversed_chains += 1;
                 run(
@@ -3458,7 +3542,9 @@ fn multi_move_fan_out(
                 .zip(&target_within)
                 .map(|(all, within)| *all && !within)
                 .collect();
-            let Ok(created) = translation.commands(&target_within, &made) else {
+            // The ids of the build without the target, then of it.
+            let mut ids = translation.ids_after(&made);
+            let Ok(created) = translation.commands(&mut ids, &target_within, &made) else {
                 tally.unwritable += 1;
                 continue;
             };
@@ -3489,7 +3575,7 @@ fn multi_move_fan_out(
                     }
                 };
                 let mut batch = created.clone();
-                batch.push(move_command(translation, element, target, after));
+                batch.push(move_command(translation, &ids, element, target, after));
                 tally.created_into += 1;
                 tally.created_into_ahead_of_records +=
                     usize::from(following.iter().any(|child| is_record(*child)));
@@ -8267,8 +8353,10 @@ fn inside_a_scroll_created_and_dropped_items_equal_the_file() {
         .zip(&within)
         .map(|(all, within)| *all && !within)
         .collect();
-    live.apply(&translation.commands(&within, &made).expect("writable"))
-        .expect("the late batch applies");
+    let late = translation
+        .commands(&mut live.ids(), &within, &made)
+        .expect("writable");
+    live.apply(&late).expect("the late batch applies");
     scroll_to(&constraint_of(&live), -30.0);
     let late = live.snapshots();
     assert_eq!(first_difference(&reference, &late), None);
@@ -8580,7 +8668,10 @@ fn slots_and_ids_are_never_given_again() {
             fixtures::YELLOW,
         ))
         .expect_err("a dropped id is refused");
-    assert_eq!(refused.problem, BatchProblem::IdDropped(100));
+    assert_eq!(
+        refused.problem,
+        BatchProblem::IdNotAboveMark { id: 100, mark: 104 }
+    );
     // A loaded box goes too: its slots stay empty as well.
     live.apply(&[Command::Drop {
         exit: None,
@@ -8712,7 +8803,10 @@ fn create(id: CommandId, kind: u16, parent: ObjectRef) -> Command {
 fn refuses_an_id_in_use() {
     let mut commands = box_commands(100, ObjectRef::Loaded(3), None, fixtures::RED);
     commands.push(create(100, LAYOUT_COMPONENT, ObjectRef::Loaded(3)));
-    assert_eq!(refused(&commands).problem, BatchProblem::IdInUse(100));
+    assert_eq!(
+        refused(&commands).problem,
+        BatchProblem::IdNotAboveMark { id: 100, mark: 104 }
+    );
 }
 
 /// An instance keeps one mark, the highest id given on it. An id at or
@@ -8760,6 +8854,7 @@ fn an_id_at_or_below_the_mark_is_refused_whole() {
             before,
             "a refused batch changes nothing"
         );
+        assert_eq!(mark_of(&live), Some(104), "the mark does not move");
     }
     live.apply(&box_commands(
         105,
@@ -8788,6 +8883,53 @@ fn ids_in_one_batch_out_of_order_are_refused() {
         (error.command, error.problem),
         (at, BatchProblem::IdNotAboveMark { id: 100, mark: 204 })
     );
+}
+
+/// The highest id an instance's batches gave.
+fn mark_of(live: &Live) -> Option<CommandId> {
+    live.root
+        .with_downcast::<Artboard, _>(Artboard::command_id_mark)
+        .flatten()
+}
+
+/// What an instance keeps of the ids it gave does not grow with history:
+/// after 1000 batches that each create a box and drop the one the batch
+/// before made, it is one number, the last id given, and an id at or below
+/// it is refused, the first id given among them.
+#[test]
+fn a_thousand_creates_and_drops_leave_one_mark() {
+    let live = Live::load(&fixtures::flex_row()).expect("flex row");
+    live.frame(0.0);
+    let mut previous = None;
+    for round in 0..1000 {
+        let id: CommandId = 100 + round * 5;
+        let mut batch = box_commands(
+            id,
+            ObjectRef::Loaded(3),
+            Some(ObjectRef::Loaded(16)),
+            fixtures::YELLOW,
+        );
+        if let Some(previous) = previous {
+            batch.push(Command::Drop {
+                element: ObjectRef::Id(previous),
+                exit: None,
+            });
+        }
+        live.apply(&batch).expect("a create and a drop");
+        previous = Some(id);
+    }
+    let last: CommandId = 100 + 999 * 5 + 4;
+    assert_eq!(mark_of(&live), Some(last), "one number: the last id given");
+    for id in [100, last - 4, last] {
+        let error = live
+            .apply(&[create(id, LAYOUT_COMPONENT, ObjectRef::Loaded(3))])
+            .expect_err("at or below the mark");
+        assert_eq!(
+            error.problem,
+            BatchProblem::IdNotAboveMark { id, mark: last }
+        );
+    }
+    live.frame(0.0);
 }
 
 #[test]
@@ -9333,7 +9475,7 @@ fn a_box_measures_a_new_shape_one_advance_late() {
         .map(|(all, within)| *all && !within)
         .collect();
     let commands = translation
-        .commands(&within, &made)
+        .commands(&mut late.ids(), &within, &made)
         .expect("the box and its shape are commands");
     late.apply(&commands).expect("the late create applies");
     assert_eq!(three_frames(&late), expected, "the late create");
@@ -11087,13 +11229,13 @@ fn within_composer_judgment(
 }
 
 /// A scene in which bones, a skin, its tendon, weights and an IK chain each
-/// show in the drawn frame. A root bone (140) at 20, 20 holds a bone (141,
-/// 30 long) holding a bone (142, 20 long) whose IK constraint (143) aims at
-/// box "b" (loaded 11). A red shape (110, fill 123 and color 124) has a
-/// points path (111) with three straight vertices (112, 117, 119) and a
-/// cubic one (121), each fully weighted to the tendon (weights 116, 118,
-/// 120, cubic weight 122), and a skin (113) whose tendon (114) is on bone
-/// 141.
+/// show in the drawn frame. A root bone (105) at 20, 20 holds a bone (106,
+/// 30 long) holding a bone (107, 20 long) whose IK constraint (108) aims at
+/// box "b" (loaded 11). A red shape (109, fill 121 and color 122) has a
+/// points path (110) with three straight vertices (111, 113, 115) and a
+/// cubic one (117), each fully weighted to the tendon (weights 112, 114,
+/// 116, cubic weight 118), and a skin (119) whose tendon (120) is on bone
+/// 106. Ids rise in the order the objects are made, as the mark asks.
 fn skinned_scene() -> Vec<Command> {
     let make =
         |id: CommandId, name: &str, parent: CommandId, after: Option<CommandId>| Command::Create {
@@ -11110,31 +11252,31 @@ fn skinned_scene() -> Vec<Command> {
     let number = CommandValue::Number;
     let mut scene = box_commands(100, ObjectRef::Loaded(3), Some(ObjectRef::Loaded(6)), 0);
     scene.extend([
-        make(140, "RootBone", 100, Some(103)),
-        set(140, "RootBone", "x", number(20.0)),
-        set(140, "RootBone", "y", number(20.0)),
-        make(141, "Bone", 140, None),
-        set(141, "Bone", "length", number(30.0)),
-        make(142, "Bone", 141, None),
-        set(142, "Bone", "length", number(20.0)),
-        make(143, "IKConstraint", 142, None),
+        make(105, "RootBone", 100, Some(103)),
+        set(105, "RootBone", "x", number(20.0)),
+        set(105, "RootBone", "y", number(20.0)),
+        make(106, "Bone", 105, None),
+        set(106, "Bone", "length", number(30.0)),
+        make(107, "Bone", 106, None),
+        set(107, "Bone", "length", number(20.0)),
+        make(108, "IKConstraint", 107, None),
         set(
-            143,
+            108,
             "IKConstraint",
             "targetId",
             CommandValue::Id(ObjectRef::Loaded(11)),
         ),
-        make(110, "Shape", 100, Some(140)),
-        make(111, "PointsPath", 110, None),
+        make(109, "Shape", 100, Some(105)),
+        make(110, "PointsPath", 109, None),
     ]);
     let mut previous = None;
     for (vertex, weight, x, y) in [
-        (112, 116, 0.0, 0.0),
-        (117, 118, 40.0, 0.0),
-        (119, 120, 40.0, 40.0),
+        (111, 112, 0.0, 0.0),
+        (113, 114, 40.0, 0.0),
+        (115, 116, 40.0, 40.0),
     ] {
         scene.extend([
-            make(vertex, "StraightVertex", 111, previous),
+            make(vertex, "StraightVertex", 110, previous),
             set(vertex, "StraightVertex", "x", number(x)),
             set(vertex, "StraightVertex", "y", number(y)),
             make(weight, "Weight", vertex, None),
@@ -11144,32 +11286,32 @@ fn skinned_scene() -> Vec<Command> {
         previous = Some(vertex);
     }
     scene.extend([
-        make(121, "CubicDetachedVertex", 111, previous),
-        set(121, "CubicDetachedVertex", "x", number(0.0)),
-        set(121, "CubicDetachedVertex", "y", number(40.0)),
-        set(121, "CubicDetachedVertex", "inDistance", number(10.0)),
-        set(121, "CubicDetachedVertex", "outDistance", number(10.0)),
-        make(122, "CubicWeight", 121, None),
+        make(117, "CubicDetachedVertex", 110, previous),
+        set(117, "CubicDetachedVertex", "x", number(0.0)),
+        set(117, "CubicDetachedVertex", "y", number(40.0)),
+        set(117, "CubicDetachedVertex", "inDistance", number(10.0)),
+        set(117, "CubicDetachedVertex", "outDistance", number(10.0)),
+        make(118, "CubicWeight", 117, None),
     ]);
     for name in ["values", "inValues", "outValues"] {
-        scene.push(set(122, "CubicWeight", name, CommandValue::Unsigned(255)));
+        scene.push(set(118, "CubicWeight", name, CommandValue::Unsigned(255)));
     }
     for name in ["indices", "inIndices", "outIndices"] {
-        scene.push(set(122, "CubicWeight", name, CommandValue::Unsigned(1)));
+        scene.push(set(118, "CubicWeight", name, CommandValue::Unsigned(1)));
     }
     scene.extend([
-        make(113, "Skin", 111, Some(121)),
-        make(114, "Tendon", 113, None),
+        make(119, "Skin", 110, Some(117)),
+        make(120, "Tendon", 119, None),
         set(
-            114,
+            120,
             "Tendon",
             "boneId",
-            CommandValue::Id(ObjectRef::Id(141)),
+            CommandValue::Id(ObjectRef::Id(106)),
         ),
-        make(123, "Fill", 110, Some(111)),
-        make(124, "SolidColor", 123, None),
+        make(121, "Fill", 109, Some(110)),
+        make(122, "SolidColor", 121, None),
         set(
-            124,
+            122,
             "SolidColor",
             "colorValue",
             CommandValue::Color(fixtures::RED),
@@ -11471,14 +11613,14 @@ fn set_only_on_a_new_object(
 #[test]
 fn a_bind_matrix_or_ik_chain_is_set_only_on_a_new_object() {
     let mut sets = vec![(
-        143,
+        108,
         "IKConstraint",
         "parentBoneCount",
         CommandValue::Unsigned(1),
     )];
     for name in ["xx", "yx", "xy", "yy", "tx", "ty"] {
-        sets.push((113, "Skin", name, CommandValue::Number(2.0)));
-        sets.push((114, "Tendon", name, CommandValue::Number(2.0)));
+        sets.push((119, "Skin", name, CommandValue::Number(2.0)));
+        sets.push((120, "Tendon", name, CommandValue::Number(2.0)));
     }
     set_only_on_a_new_object(&sets, |kind, property| BatchProblem::ResolvedOnlyAtAttach {
         kind,
@@ -11493,16 +11635,16 @@ fn a_bind_matrix_or_ik_chain_is_set_only_on_a_new_object() {
 #[test]
 fn a_value_no_change_reports_is_set_only_on_a_new_object() {
     let mut sets = vec![
-        (111, "PointsPath", "isClosed", CommandValue::Bool(true)),
-        (111, "PointsPath", "pathFlags", CommandValue::Unsigned(1)),
-        (116, "Weight", "values", CommandValue::Unsigned(254)),
-        (116, "Weight", "indices", CommandValue::Unsigned(0)),
+        (110, "PointsPath", "isClosed", CommandValue::Bool(true)),
+        (110, "PointsPath", "pathFlags", CommandValue::Unsigned(1)),
+        (112, "Weight", "values", CommandValue::Unsigned(254)),
+        (112, "Weight", "indices", CommandValue::Unsigned(0)),
     ];
     for name in ["values", "inValues", "outValues"] {
-        sets.push((122, "CubicWeight", name, CommandValue::Unsigned(254)));
+        sets.push((118, "CubicWeight", name, CommandValue::Unsigned(254)));
     }
     for name in ["indices", "inIndices", "outIndices"] {
-        sets.push((122, "CubicWeight", name, CommandValue::Unsigned(0)));
+        sets.push((118, "CubicWeight", name, CommandValue::Unsigned(0)));
     }
     set_only_on_a_new_object(&sets, |kind, property| BatchProblem::NoChangeCallback {
         kind,
@@ -13822,12 +13964,12 @@ fn a_semantic_box_moved_into_a_semantic_box_created_with_it_joins_its_node() {
         let mut setup = Vec::new();
         let (parent, after) = if nested {
             setup.extend(focusable_box(
-                400,
+                50,
                 ObjectRef::Loaded(3),
                 Some(ObjectRef::Loaded(16)),
                 true,
             ));
-            (ObjectRef::Id(400), Some(last_of_focusable(400, true)))
+            (ObjectRef::Id(50), Some(last_of_focusable(50, true)))
         } else {
             (ObjectRef::Loaded(3), Some(ObjectRef::Loaded(16)))
         };
@@ -13866,12 +14008,12 @@ fn a_box_moved_to_the_front_of_a_box_created_with_it_registers_under_its_nodes()
         let mut setup = Vec::new();
         let (parent, after) = if nested {
             setup.extend(focusable_box(
-                400,
+                50,
                 ObjectRef::Loaded(3),
                 Some(ObjectRef::Loaded(16)),
                 true,
             ));
-            (ObjectRef::Id(400), Some(last_of_focusable(400, true)))
+            (ObjectRef::Id(50), Some(last_of_focusable(50, true)))
         } else {
             (ObjectRef::Loaded(3), Some(ObjectRef::Loaded(16)))
         };

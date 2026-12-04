@@ -440,8 +440,11 @@ impl SemanticData {
                 parent.component_is_collapsed() || self.owner_hidden
             })
             .unwrap_or(false);
-        // Our layer (UNIV-7710): a leaving element is out of the tree.
-        hidden || LayoutComponent::is_within_leaving(&parent)
+        // Our layer (UNIV-7710): a leaving element is out of the tree. Up
+        // this artboard only: what holds the artboard is its boundary
+        // node's to answer (`SemanticManager::is_hidden_node`), and a
+        // record syncs here while its artboard's host may be held.
+        hidden || LayoutComponent::is_within_leaving_in_artboard(&parent)
     }
 
     fn sync_semantic_tree_visibility(&mut self) {

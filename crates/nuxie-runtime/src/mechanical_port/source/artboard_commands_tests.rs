@@ -5677,6 +5677,77 @@ mod fixtures {
         b
     }
 
+    /// A CSS artboard 300 by 100 holding a flex row "row" (id 3) of two 40
+    /// by 40 boxes with no records of their own: "holder" (id 6), holding a
+    /// nested artboard "host" (id 9), and "lister" (id 10), holding a keyed
+    /// list "rows" (id 13). Both show the 40 by 40 artboard "inner", whose
+    /// root holds a focus record and a red 30 by 30 square "dot" with a
+    /// semantic record.
+    pub(super) fn hosts_in_boxes() -> Vec<u8> {
+        use V::*;
+        let mut b = header(300.0, 100.0);
+        let mut next = 3;
+        let mut row = sized(300.0, 100.0);
+        row.push(("display", U(1)));
+        let row = css_box(&mut b, &mut next, 0, "row", &row, None);
+        let holder = css_box(&mut b, &mut next, row, "holder", &sized(40.0, 40.0), None);
+        assert_eq!(holder, 6);
+        obj(
+            &mut b,
+            "NestedArtboard",
+            &[
+                ("name", S("host")),
+                ("parentId", U(holder)),
+                ("artboardId", U(1)),
+            ],
+        );
+        next += 1;
+        let lister = css_box(&mut b, &mut next, row, "lister", &sized(40.0, 40.0), None);
+        assert_eq!(lister, 10);
+        obj(
+            &mut b,
+            "ArtboardComponentList",
+            &[
+                ("name", S("rows")),
+                ("parentId", U(lister)),
+                ("rowArtboardId", U(1)),
+            ],
+        );
+        obj(
+            &mut b,
+            "Artboard",
+            &[
+                ("name", S("inner")),
+                ("width", F(40.0)),
+                ("height", F(40.0)),
+            ],
+        );
+        obj(&mut b, "FocusData", &[("parentId", U(0))]);
+        obj(
+            &mut b,
+            "Shape",
+            &[
+                ("name", S("dot")),
+                ("parentId", U(0)),
+                ("x", F(20.0)),
+                ("y", F(20.0)),
+            ],
+        );
+        obj(
+            &mut b,
+            "Rectangle",
+            &[("parentId", U(2)), ("width", F(30.0)), ("height", F(30.0))],
+        );
+        obj(&mut b, "Fill", &[("parentId", U(2))]);
+        obj(
+            &mut b,
+            "SolidColor",
+            &[("parentId", U(4)), ("colorValue", Color(RED))],
+        );
+        obj(&mut b, "SemanticData", &[("parentId", U(2))]);
+        b
+    }
+
     /// A 100 by 100 viewport "view" (id 3) holding a column "content"
     /// (id 6) that scrolls vertically (its ScrollConstraint is id 9) and
     /// holds four 100 by 40 boxes: red (10), green (15), blue (20) and

@@ -1075,6 +1075,213 @@ fn a_box_leaving_mid_transition_holds_its_frame() {
     }
 }
 
+// ---- References across removals ----
+
+/// flex_row with boxes 100, 200 and 300, each holding a 20 by 20 square
+/// (its shape `id + 20`, rectangle `id + 21`), a one-second fade at 1000 and
+/// a half-second one at 3000. With each `(holder, target)` of `follows`, box
+/// `holder` holds a node `holder + 22` with a follow-path constraint
+/// `holder + 23` on the square of box `target`.
+fn linked(follows: &[(u32, u32)]) -> Live {
+    let live = Live::load(&fixtures::flex_row()).expect("flex row");
+    let mut commands = Vec::new();
+    let mut after = ObjectRef::Loaded(6);
+    for id in [100, 200, 300] {
+        commands.extend(box_commands(
+            id,
+            ObjectRef::Loaded(3),
+            Some(after),
+            fixtures::BLUE,
+        ));
+        commands.extend([
+            Command::Create {
+                id: id + 20,
+                kind: kind("Shape"),
+                parent: Some(ObjectRef::Id(id)),
+                after: Some(ObjectRef::Id(id + 3)),
+            },
+            Command::Create {
+                id: id + 21,
+                kind: kind("Rectangle"),
+                parent: Some(ObjectRef::Id(id + 20)),
+                after: None,
+            },
+            set(id + 21, "Rectangle", "width", CommandValue::Number(20.0)),
+            set(id + 21, "Rectangle", "height", CommandValue::Number(20.0)),
+        ]);
+        after = ObjectRef::Id(id);
+    }
+    for &(holder, target) in follows {
+        commands.extend([
+            Command::Create {
+                id: holder + 22,
+                kind: kind("Node"),
+                parent: Some(ObjectRef::Id(holder)),
+                after: Some(ObjectRef::Id(holder + 20)),
+            },
+            Command::Create {
+                id: holder + 23,
+                kind: kind("FollowPathConstraint"),
+                parent: Some(ObjectRef::Id(holder + 22)),
+                after: None,
+            },
+            set(
+                holder + 23,
+                "FollowPathConstraint",
+                "targetId",
+                CommandValue::Id(ObjectRef::Id(target + 20)),
+            ),
+        ]);
+    }
+    commands.extend(fade(1000, 0, &[0]));
+    let mut short = fade(3000, 0, &[0]);
+    short.insert(
+        4,
+        set(
+            3000,
+            "LinearAnimation",
+            "duration",
+            CommandValue::Unsigned(30),
+        ),
+    );
+    commands.extend(short);
+    live.apply(&commands).expect("linked boxes");
+    live.frame(0.0);
+    live
+}
+
+/// The refusal of a batch that would remove the constraint of box `holder`
+/// and the square of box `target` it follows at different times.
+fn split(holder: u32, target: u32) -> BatchProblem {
+    BatchProblem::ExitSplitsReference {
+        holder: ObjectRef::Id(holder + 23),
+        holder_kind: kind("FollowPathConstraint"),
+        property: key("FollowPathConstraint", "targetId"),
+        named: ObjectRef::Id(target + 20),
+        instead: INSTEAD_OF_AN_EXIT_SPLITTING_A_REFERENCE,
+    }
+}
+
+/// The batch `commands` on `linked(follows)` is refused at its second
+/// command with `problem`, and changes nothing.
+fn refused_between_removals(follows: &[(u32, u32)], commands: &[Command], problem: BatchProblem) {
+    let live = linked(follows);
+    let before = kept(&live, &[100, 200, 300]);
+    let error = live.apply(commands).expect_err("refused");
+    assert_eq!((error.command, error.problem), (1, problem));
+    assert_eq!(kept(&live, &[100, 200, 300]), before);
+    assert!(!any_leaving(&live));
+}
+
+/// A batch removes in units, each at its own time: its plain drops
+/// together, now; each box it starts leaving, when that exit ends; each box
+/// already leaving, when its exit ends or a drop of a box above it takes
+/// it. A reference from one unit into another is refused whichever would go
+/// first, since that is not known at the batch. Here an exit's box follows
+/// a box the same batch drops now.
+#[test]
+fn an_exit_whose_box_follows_a_box_dropped_now_is_refused() {
+    refused_between_removals(
+        &[(200, 100)],
+        &[plain_drop(ObjectRef::Id(100)), fade_out(200, 1000)],
+        split(200, 100),
+    );
+}
+
+/// The mirror: a box dropped now follows an exit's box.
+#[test]
+fn a_drop_now_of_a_box_following_an_exits_box_is_refused() {
+    refused_between_removals(
+        &[(100, 200)],
+        &[plain_drop(ObjectRef::Id(100)), fade_out(200, 1000)],
+        split(100, 200),
+    );
+}
+
+/// Two exits of different lengths, one box following the other's.
+#[test]
+fn two_exits_one_following_the_other_are_refused() {
+    refused_between_removals(
+        &[(200, 100)],
+        &[fade_out(100, 1000), fade_out(200, 3000)],
+        split(200, 100),
+    );
+}
+
+/// A box already leaving follows a box that stays: taken, as a drop takes
+/// a reference to what stays. Removing what it follows, now or by an exit,
+/// is refused. A reference within one removal is taken, and so are the two
+/// ways around: a drop of both at once, or one exit on a box holding both.
+#[test]
+fn a_removal_of_what_a_leaving_box_follows_is_refused() {
+    let live = linked(&[(200, 100)]);
+    live.apply(&[fade_out(200, 1000)])
+        .expect("the follower leaves");
+    for command in [plain_drop(ObjectRef::Id(100)), fade_out(100, 3000)] {
+        let error = live.apply(&[command]).expect_err("refused");
+        assert_eq!((error.command, error.problem), (0, split(200, 100)));
+        assert!(is_leaving(&live, 200) && !is_leaving(&live, 100));
+    }
+    for elapsed in TO_THE_END {
+        live.frame(elapsed);
+    }
+    assert!(live.instance.command_object(200).is_none());
+    assert!(live.instance.command_object(100).is_some());
+    // Both at once, or one exit on the row that holds both.
+    let live = linked(&[(200, 100)]);
+    live.apply(&[
+        plain_drop(ObjectRef::Id(100)),
+        plain_drop(ObjectRef::Id(200)),
+    ])
+    .expect("both drop at once");
+    live.frame(0.0);
+    let live = linked(&[(200, 100)]);
+    live.apply(&[exit(
+        ObjectRef::Loaded(3),
+        1000,
+        &[Some(ObjectRef::Loaded(3))],
+    )])
+    .expect("the row leaves with both");
+    for elapsed in TO_THE_END {
+        live.frame(elapsed);
+    }
+    assert!(live.instance.command_object(100).is_none());
+    assert!(!any_leaving(&live));
+}
+
+/// The engine's own batch at an exit's end is never refused for a
+/// reference: every reference touching a leaving box was checked when the
+/// later of its two sides began to go, nothing names a leaving box after,
+/// and the end only joins units. Two exits, one of a box following what
+/// stays and one of a box following its own square, end in different
+/// frames and then in the same frame, each with its one batch.
+#[test]
+fn an_exit_end_is_never_refused_for_a_reference() {
+    for same_frame in [false, true] {
+        let live = linked(&[(100, 300), (200, 200)]);
+        let second = if same_frame { 1000 } else { 3000 };
+        live.apply(&[fade_out(100, 1000), fade_out(200, second)])
+            .expect("both leave");
+        let start = Artboard::rebuilds();
+        for elapsed in TO_THE_END {
+            live.frame(elapsed);
+        }
+        for id in [100, 200] {
+            assert!(
+                live.instance.command_object(id).is_none(),
+                "same frame {same_frame}: {id} dropped"
+            );
+        }
+        assert!(!any_leaving(&live));
+        let batches = if same_frame { 1 } else { 2 };
+        assert_eq!(
+            Artboard::rebuilds(),
+            start + batches,
+            "same frame {same_frame}"
+        );
+    }
+}
+
 // ---- Refusals and rebuilds ----
 
 /// A batch refused for any exit rule changes nothing: the table, ids,

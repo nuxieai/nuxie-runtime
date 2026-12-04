@@ -2478,6 +2478,19 @@ impl HitComponent for HitDrawable {
     }
 
     fn hit_test(&self, position: Vec2D) -> bool {
+        // Our layer: a hit component at `visibility: hidden` is not hit. A
+        // shape's own hit and a text run's skip the drawable's check, and
+        // the walk through ancestors lets a hidden one pass, since a
+        // visible child under it is hit (`Drawable::hit_test_point`), so
+        // the component's own resolved value is asked here: a run's is its
+        // text's.
+        if self
+            .component
+            .authored_handle()
+            .is_some_and(|component| crate::css_layout::visibility::is_hidden_in_place(&component))
+        {
+            return false;
+        }
         if let Some(style) = &self.text_style {
             let Some(style) = style.upgrade() else {
                 return false;

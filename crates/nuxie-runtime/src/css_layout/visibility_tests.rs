@@ -30,6 +30,8 @@ const C_TAPPED: u64 = 33;
 const C_FOCUS: u64 = 34;
 const GROUP: u64 = 35;
 const GROUP_FOCUS: u64 = 37;
+const DOT_TAPPED: u64 = 38;
+const LABEL_RUN: u64 = 39;
 
 const A_COLOR: u32 = 0xffaa_0000;
 const B_COLOR: u32 = 0xff00_aa00;
@@ -202,6 +204,16 @@ fn page(hide: Hide) -> Vec<u8> {
         &[("parentId", U(GROUP)), ("visibility", U(1))],
     ); // 36
     obj(&mut b, "FocusData", &[("parentId", U(GROUP))]); // 37
+    obj(
+        &mut b,
+        "Event",
+        &[("name", S("Dot tapped")), ("parentId", U(0))],
+    ); // 38
+    obj(
+        &mut b,
+        "TextValueRun",
+        &[("parentId", U(LABEL)), ("text", S("label"))],
+    ); // 39
     if let Hide::Keyed = hide {
         obj(
             &mut b,
@@ -246,6 +258,15 @@ fn page(hide: Hide) -> Vec<u8> {
         ],
     );
     obj(&mut b, "ListenerFireEvent", &[("eventId", U(C_TAPPED))]);
+    obj(
+        &mut b,
+        "StateMachineListenerSingle",
+        &[
+            ("targetId", U(DOT)),
+            ("listenerTypeValue", U(ListenerType::Click as u64)),
+        ],
+    );
+    obj(&mut b, "ListenerFireEvent", &[("eventId", U(DOT_TAPPED))]);
     let plays = matches!(hide, Hide::Keyed);
     obj(&mut b, "StateMachineLayer", &[("name", S("layer"))]);
     obj(&mut b, "EntryState", &[]);
@@ -501,6 +522,24 @@ fn under_a_hidden_box_a_visible_child_is_tapped_and_focused_and_content_is_sized
     assert!(tapped.contains(&"C tapped".to_owned()), "{tapped:?}");
     assert!(hidden.focusable(C_FOCUS));
     assert!(!hidden.focusable(GROUP_FOCUS));
+}
+
+/// A listener on a shape that inherits B's hidden value hears no tap, and a
+/// text run resolves to its text's value, which inherits B's.
+#[test]
+fn a_shape_or_text_run_under_a_hidden_box_is_not_hit() {
+    use super::visibility::is_hidden_in_place;
+    let mut shown = Played::new(&page(Hide::Never));
+    shown.play(3);
+    let tapped = shown.click(80.0, 100.0);
+    assert!(tapped.contains(&"Dot tapped".to_owned()), "{tapped:?}");
+    assert!(!is_hidden_in_place(&shown.object(LABEL_RUN)));
+
+    let mut hidden = Played::new(&page(Hide::Written));
+    hidden.play(3);
+    let tapped = hidden.click(80.0, 100.0);
+    assert!(!tapped.contains(&"Dot tapped".to_owned()), "{tapped:?}");
+    assert!(is_hidden_in_place(&hidden.object(LABEL_RUN)));
 }
 
 /// B keyed 0, 1, 0 at frames 0, 20 and 40 holds each value until the next

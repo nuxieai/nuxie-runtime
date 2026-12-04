@@ -359,8 +359,10 @@ pub enum BatchProblem {
     NoOwner {
         kind: u16,
     },
-    /// A `Set` on a part of a motion's definition an earlier batch made. A
-    /// definition is fixed once made; every motion playing it shares it.
+    /// A `Set` on a part of a motion's definition an earlier batch made, an
+    /// interpolator it made among them. A definition is fixed once made;
+    /// every motion playing it shares it. An interpolator the file loaded
+    /// takes a `Set` as any loaded object does.
     DefinitionIsFixed(ObjectRef),
     /// The id value names an object of `kind`, which the property cannot
     /// name: a key frame's interpolator must be a key frame interpolator.

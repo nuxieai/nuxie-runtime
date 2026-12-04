@@ -2896,10 +2896,27 @@ declares it:
 - `Tree`: what the derived lists hold, or what is not yet shown current
   without them. The batch rebuilds them, which reads the value. A box's
   `clip` is here: the rebuild decides whether its clip proxy is in the draw
-  list. So are the properties whose setters run no change callback and that
-  no test shows current without the rebuild's dirt (UNIV-7738): an
-  animation's or a driver's write of one, which never rebuilds, can leave
-  the instance stale.
+  list. So are the properties that no test shows current without the
+  rebuild's dirt (UNIV-7738): those whose setters run no change callback,
+  those whose callback is empty while a reader keeps what it read (a mask's
+  bounds, an image's fit), and those no scene of the set-later test reaches
+  on a drawn instance yet. An animation's or a driver's write of one, which
+  never rebuilds, can leave the instance stale. Two are stale even through
+  the rebuild, as at the pin, with their fixes held for a decision: a drawn
+  clip keeps the fill rule its render path was made with, and a fill set to
+  clockwise asks for a clockwise path its shape's composer did not build.
+
+A `Value` property is shown one of two ways: the set-later test sets it on an
+instance advanced and drawn before the `Set`, in a scene where its readers
+draw, and the frames equal the object created with it; or its change
+callback is empty and every reader reads it fresh when it needs it (a
+paint's `isVisible` at each draw, a component's `name` at each lookup). The
+frames are equal to the bit, but for one kind of difference counted apart:
+a shape's local path points, when a `Set` moved the shape after its composer
+built them and the composer's own unchanged-inputs judgment
+(`local_inputs_unchanged`, within 16 ULPs) kept them, while the shape created
+with the value built from the moved inputs. The rebuild keeps them the same
+way.
 
 A property with no row is treated as `Tree`, and the table test over the
 schema (`every_property_a_set_on_an_existing_object_takes_has_a_class`) fails

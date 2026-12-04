@@ -699,7 +699,7 @@ pub const NUX_SCENE_COMMAND_BUFFER_REVISION: u16 = 1;
 pub const NUX_SCENE_COMMAND_BUFFER_HEADER_SIZE: usize = 24;
 /// The schema digest this runtime reads command buffers by. A buffer that
 /// carries another is refused whole.
-pub const NUX_SCENE_COMMAND_SCHEMA_DIGEST: u64 = 0x8440cdbf96209398;
+pub const NUX_SCENE_COMMAND_SCHEMA_DIGEST: u64 = 0x4012ebbbde10e9ec;
 /// Command record tags.
 pub const NUX_SCENE_COMMAND_TAG_CREATE: u16 = 1;
 pub const NUX_SCENE_COMMAND_TAG_SET: u16 = 2;

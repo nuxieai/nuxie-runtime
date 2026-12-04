@@ -28679,6 +28679,26 @@ pub(crate) const EVERY_TEST: &[(&str, fn())] = &[
         css_clip_box_keeps_its_per_paint_fade_when_a_draw_rule_moves_it_before_its_proxy,
     ),
     (
+        "a_hidden_box_keeps_its_clip_and_held_fade_for_a_visible_child",
+        a_hidden_box_keeps_its_clip_and_held_fade_for_a_visible_child,
+    ),
+    (
+        "a_hidden_boxs_clip_follows_it_and_it_shows_again",
+        a_hidden_boxs_clip_follows_it_and_it_shows_again,
+    ),
+    (
+        "a_hidden_boxs_clip_cuts_its_visible_childs_geometry",
+        a_hidden_boxs_clip_cuts_its_visible_childs_geometry,
+    ),
+    (
+        "a_hidden_boxs_picture_step_saves_its_clip_without_its_paints",
+        a_hidden_boxs_picture_step_saves_its_clip_without_its_paints,
+    ),
+    (
+        "a_hidden_css_artboard_keeps_its_frame_clip",
+        a_hidden_css_artboard_keeps_its_frame_clip,
+    ),
+    (
         "css_flex_taffy_fork_cross_auto_margins_take_positive_space_only",
         css_flex_taffy_fork_cross_auto_margins_take_positive_space_only,
     ),

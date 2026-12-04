@@ -1766,9 +1766,19 @@ impl ScrollConstraint {
     pub fn on_added_clean(&mut self, context: &mut dyn CoreContext) -> StatusCode {
         let result = Core::on_added_clean(self, context);
         if result == StatusCode::Ok {
-            self.decide_scroll_mode();
+            self.derive_from_ancestors();
         }
         result
+    }
+
+    /// Our layer (UNIV-7604): what a scroll constraint keeps about its
+    /// ancestors, read from the tree as it stands: its scroll mode, decided
+    /// from the viewport (its content's parent). Attach decides it here, and
+    /// a move decides it again for every scroll constraint in the moved box
+    /// (`Artboard::derive_from_ancestors_within`).
+    pub(crate) fn derive_from_ancestors(&mut self) {
+        self.scroll_mode = None;
+        self.decide_scroll_mode();
     }
 
     pub fn direction_value_changed(&mut self) {

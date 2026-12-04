@@ -349,10 +349,12 @@ impl TextInput {
     pub fn local_bounds(&self) -> Aabb {
         self.raw_text_input.bounds()
     }
-    /// The scroll constraint the field scrolls into view by: the one on its
-    /// grandparent. Attach reads it, and so does a move of the field's
-    /// parent (UNIV-7604), which changes that grandparent.
-    pub(crate) fn find_scroll_constraint(&mut self) {
+    /// Our layer (UNIV-7604): what a text input keeps about its ancestors,
+    /// read from the tree as it stands: the scroll constraint it scrolls
+    /// into view by, the one on its grandparent. Attach reads it here, and a
+    /// move reads it again for every text input in the moved box
+    /// (`Artboard::derive_from_ancestors_within`).
+    pub(crate) fn derive_from_ancestors(&mut self) {
         self.scroll_constraint = self
             .base
             .parent_handle()
@@ -393,7 +395,7 @@ impl TextInput {
             })
             .cloned();
         self.configure_edit_state();
-        self.find_scroll_constraint();
+        self.derive_from_ancestors();
         self.update_multiline(false);
         self.update_alignment();
         if self.text_style.is_none() {

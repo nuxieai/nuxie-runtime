@@ -1235,8 +1235,9 @@ pub(super) fn physics_named(
     }
     let physics = root
         .with_downcast::<Artboard, _>(Artboard::file)
-        .and_then(|file| file.with_file(|file| file.scroll_physics_at(index as usize)))
-        .flatten();
+        .and_then(|file| {
+            crate::mechanical_port::source::constraints::scrolling::scroll_constraint::ScrollConstraint::physics_in_file(&file, index)
+        });
     Some(
         physics
             .map(Some)

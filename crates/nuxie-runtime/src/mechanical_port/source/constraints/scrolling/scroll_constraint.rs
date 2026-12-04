@@ -22,6 +22,7 @@ use crate::mechanical_port::source::{
     },
     core::{Core, CoreHandle},
     core_context::{CoreContext, StatusCode},
+    file::RuntimeFileWeakHandle,
     generated::{
         constraints::scrolling::scroll_constraint_base::ScrollConstraintBase,
         core_registry::CoreCapabilities,
@@ -1745,6 +1746,18 @@ impl ScrollConstraint {
                 self.has_list_children = true;
             }
         }
+    }
+
+    /// The scroll physics `file` holds at `physics_id`, the index a
+    /// constraint's `physicsId` names (`File::scroll_physics_at`, the list
+    /// import reads), for a constraint that no object of the file stands
+    /// for: a batch that creates one copies it, and so does a reset of one
+    /// a batch created. None for an index the file lacks, `u32::MAX`, the
+    /// property's default, among them.
+    pub fn physics_in_file(file: &RuntimeFileWeakHandle, physics_id: u32) -> Option<CoreHandle> {
+        let index = usize::try_from(physics_id).ok()?;
+        file.with_file(|file| file.scroll_physics_at(index))
+            .flatten()
     }
 
     pub fn import(&mut self, import_stack: &mut ImportStack) -> StatusCode {

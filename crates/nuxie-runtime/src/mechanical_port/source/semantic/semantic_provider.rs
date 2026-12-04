@@ -708,6 +708,51 @@ pub(crate) fn rendered_geometry_visible_bounds(
     (complete && !region.is_empty()).then(|| region.bounds())
 }
 
+/// The clip in force where `component` draws, as a bound in its artboard's
+/// drawing space: the clips the host geometry reads above it
+/// (`walk_rendered_clips`, its own content clip left out, an artboard's frame
+/// kept, crossing hosts), each by the bound of its path or polygon, and those
+/// bounds joined where they overlap. A bound holds every pixel its clip lets
+/// through, so nothing outside it draws. None when the walk can't finish or
+/// nothing bounds both axes: an axis a clip leaves open reaches
+/// `clip_local_bounds`'s far edge.
+pub(crate) fn clip_in_force(component: &CoreHandle) -> Option<Aabb> {
+    const OPEN: f32 = 1.0e6;
+    let artboard = component
+        .with(|object| object.component_artboard_handle())
+        .flatten()?;
+    let mut bound: Option<Aabb> = None;
+    let complete = walk_geometry_clips(component, &[(artboard, Mat2D::identity())], |clip| {
+        let next = match &clip {
+            RenderedClip::Path(path, _) => path.bounds(),
+            RenderedClip::Polygon(corners) => {
+                let mut bound = Aabb::new(f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+                for corner in corners {
+                    bound = Aabb::new(
+                        bound.left().min(corner.x),
+                        bound.top().min(corner.y),
+                        bound.right().max(corner.x),
+                        bound.bottom().max(corner.y),
+                    );
+                }
+                bound
+            }
+        };
+        bound = Some(bound.map_or(next, |bound| {
+            Aabb::new(
+                bound.left().max(next.left()),
+                bound.top().max(next.top()),
+                bound.right().min(next.right()),
+                bound.bottom().min(next.bottom()),
+            )
+        }));
+        true
+    });
+    let bound = bound.filter(|_| complete)?;
+    (bound.left() > -OPEN && bound.top() > -OPEN && bound.right() < OPEN && bound.bottom() < OPEN)
+        .then_some(bound)
+}
+
 pub(crate) fn rendered_geometry_contains_point(
     component: &CoreHandle,
     point: Vec2D,

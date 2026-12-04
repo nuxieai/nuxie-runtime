@@ -328,15 +328,97 @@ fn box_holds_fade(layout: &LayoutComponent) -> bool {
     !skips_own && own > 0.0 && own < 1.0 && box_run_is_whole(layout)
 }
 
-/// Whether a CSS box draws its run as one picture while its effective fade is
-/// strictly between 0 and 1: the one answer to which box takes a picture,
-/// which `draw_box` reads. A box does while it holds its fade
+/// Whether a CSS box's rule gives it a picture while its effective fade is
+/// strictly between 0 and 1. A box does while it holds its fade
 /// (`box_holds_fade`), whether or not it clips, as Chrome does, and one
 /// that clips both axes does at any own fade, so a box at its own 1 under a
 /// fading scope takes its picture too. A box at its own 1 that doesn't clip
-/// takes none, and pays for none.
+/// takes none, and pays for none. `box_picture` reads it.
 fn box_takes_picture(layout: &LayoutComponent) -> bool {
     box_holds_fade(layout) || (layout.clipped_axes() == (true, true) && box_run_is_whole(layout))
+}
+
+/// The one answer to whether a CSS box draws its run from `proxy` as one
+/// picture, and the area that picture takes, in its artboard's space: the
+/// draw reads it (`draw_box`). The box takes one when its rule gives it one
+/// (`box_takes_picture`) and its run has no flight in it and isn't a lone
+/// picture, nor the empty run of a box at `visibility: hidden`. A box that clips both axes takes its overflow clip and own paints
+/// (`clipped_box`). Any other takes what its run draws (`drawn_run`) inside
+/// the clip in force where it draws (`semantic_provider::clip_in_force`):
+/// the nearest clips above it, up through its hosts, which nothing outside
+/// draws past. When its run has no exact bound (a text, a host that doesn't
+/// clip, a list, a mesh, a video), it takes the clip in force alone. None
+/// when neither bounds it: no clip above it up to the surface, whose size a
+/// recording doesn't know, or a lift drawing it out of the clips above.
+fn box_picture(
+    root: &CoreHandle,
+    proxy: &RuntimeDrawableOccurrence,
+    owner: &CoreHandle,
+) -> Option<(RuntimeDrawableOccurrence, Aabb)> {
+    let (clips, paints_hidden) = owner
+        .with(|object| {
+            object
+                .as_layout_component()
+                .filter(|layout| box_takes_picture(layout))
+                .map(|layout| {
+                    (
+                        layout.clipped_axes() == (true, true),
+                        layout.keeps_scope_hidden(),
+                    )
+                })
+        })
+        .flatten()?;
+    // A box at `visibility: hidden` whose content draws nothing draws
+    // nothing at all, so it takes no picture.
+    let run = box_run(proxy, owner).filter(|run| !run.lone && !(paints_hidden && run.empty))?;
+    let term = if clips {
+        owner
+            .with_mut(|object| object.as_layout_component_mut().map(clipped_box))
+            .flatten()?
+    } else {
+        // Read out of the box's borrow: its proxy's bound reads the box, and
+        // the walk of the clips above it starts at the box.
+        let in_force = (!drawn_by_lift(owner))
+            .then(|| crate::source::semantic::semantic_provider::clip_in_force(owner))
+            .flatten();
+        match (drawn_run(root, proxy, &run.end), in_force) {
+            (Term::Area(area), Some(clip)) => Term::of(overlap(area, clip)),
+            (Term::Unknown, Some(clip)) => Term::of(clip),
+            (term, _) => term,
+        }
+    };
+    let Term::Area(area) = term else {
+        return None;
+    };
+    Some((run.end, area))
+}
+
+/// Whether a lift is drawing on `owner`'s artboard or an artboard that hosts
+/// it: a flight's copy draws out of the clips above its element
+/// (`leave_box_clips`), so the clips the host geometry reads above it are not
+/// all in force there.
+fn drawn_by_lift(owner: &CoreHandle) -> bool {
+    let mut board = owner
+        .with(|object| object.component_artboard_handle())
+        .flatten();
+    let mut seen = std::collections::HashSet::new();
+    while let Some(current) = board {
+        if !seen.insert(current.clone()) {
+            return true;
+        }
+        let Some((lifting, host)) = current
+            .with_downcast::<Artboard, _>(|artboard| (artboard.drawing_lift > 0, artboard.host()))
+        else {
+            return true;
+        };
+        if lifting {
+            return true;
+        }
+        board = host
+            .and_then(|host| host.with(|object| object.component_artboard_handle()))
+            .flatten();
+    }
+    false
 }
 
 /// Whether a CSS box's run in the sorted list, its proxy, its content and then
@@ -500,7 +582,7 @@ pub(crate) enum BoxDrawn {
     },
 }
 
-/// Draws a CSS box that takes a picture (`box_takes_picture`), from `proxy`,
+/// Draws a CSS box that takes a picture (`box_picture`), from `proxy`,
 /// its own paint, as one picture while its effective fade is below 1 and it
 /// can take one. `Entries` leaves the run to draw as usual, where a box that
 /// holds its fade puts it back as a scope
@@ -518,16 +600,14 @@ pub(crate) fn draw_box(
     let Some(owner) = proxy.with_proxy(DrawableProxy::owner_handle) else {
         return BoxDrawn::Entries;
     };
-    let Some((takes, own, held, has_canvas, paints_hidden)) = owner
+    let Some((own, held, has_canvas)) = owner
         .with(|object| {
             let layout = object.as_layout_component()?;
             (layout.is_css_mode() && !layout.is_artboard()).then(|| {
                 (
-                    box_takes_picture(layout),
                     layout.opacity(),
                     held_box_fade(layout),
                     layout.group_picture.holds_canvas(),
-                    layout.keeps_scope_hidden(),
                 )
             })
         })
@@ -538,13 +618,12 @@ pub(crate) fn draw_box(
     let effective = effective_fade(own, renderer);
     let layer = pass.map(|pass| pass.list.layer(proxy));
     let hold = pass.zip(layer).map(|(pass, layer)| pass.hold(layer));
-    // A box at `visibility: hidden` whose content draws nothing draws
-    // nothing at all, so it takes no picture.
-    let drew = (takes && plain && effective > 0.0 && effective < 1.0)
-        .then(|| box_run(proxy, &owner))
+    let drew = (plain && effective > 0.0 && effective < 1.0)
+        .then(|| box_picture(root, proxy, &owner))
         .flatten()
-        .filter(|run| !run.lone && !(paints_hidden && run.empty))
-        .and_then(|run| draw_box_picture(root, renderer, proxy, &owner, run.end, held, hold));
+        .and_then(|(end, area)| {
+            draw_box_picture(root, renderer, proxy, &owner, (end, area), held, hold)
+        });
     if drew.is_none() && has_canvas {
         owner.with_mut(|object| {
             if let Some(layout) = object.as_layout_component_mut() {
@@ -628,40 +707,22 @@ fn box_run(proxy: &RuntimeDrawableOccurrence, owner: &CoreHandle) -> Option<BoxR
     None
 }
 
-/// Draws a box's run from `proxy` to `end` into its picture: its own paints
-/// at the strength its children see, its clip, its content and the clip's
-/// restore. The picture goes down at `held`, under whatever scope `renderer`
-/// holds. In a Screen's draw `hold` is the box's pass, which leaves out of
-/// the content what answers otherwise. Answers `end`, and whether anything
-/// was left out.
+/// Draws a box's run from `proxy` to `end` into its picture of `area`
+/// (`box_picture`): its own paints at the strength its children see, its
+/// clip, its content and the clip's restore. The picture goes down at
+/// `held`, under whatever scope `renderer` holds. In a Screen's draw `hold`
+/// is the box's pass, which leaves out of the content what answers
+/// otherwise. Answers `end`, and whether anything was left out.
 fn draw_box_picture(
     root: &CoreHandle,
     renderer: &mut Renderer,
     proxy: &RuntimeDrawableOccurrence,
     owner: &CoreHandle,
-    end: RuntimeDrawableOccurrence,
+    (end, area): (RuntimeDrawableOccurrence, Aabb),
     held: f32,
     hold: Option<ScreenPass>,
 ) -> Option<(RuntimeDrawableOccurrence, bool)> {
     let host = canvas_host(root)?;
-    let clips = owner
-        .with(|object| {
-            object
-                .as_layout_component()
-                .map(|layout| layout.clipped_axes() == (true, true))
-        })
-        .flatten()?;
-    let term = if clips {
-        owner
-            .with_mut(|object| object.as_layout_component_mut().map(clipped_box))
-            .flatten()?
-    } else {
-        // Read out of the box's borrow: its proxy's bound reads the box.
-        drawn_run(root, proxy, &end)
-    };
-    let Term::Area(area) = term else {
-        return None;
-    };
     // Out of the box for the draw: its proxy and its draw borrow it.
     let mut picture = owner
         .with_mut(|object| {
@@ -2062,8 +2123,9 @@ fn box_clip(layout: &LayoutComponent) -> Term {
 /// draws (css_layout/lift.rs), and a box's own paint with no shape paint.
 /// Only an exact bound counts, since a picture cuts off anything its box
 /// misses: one an entry pads (a text's, whose glyphs can reach past its line
-/// boxes) or can't give (a list's, a mesh's) leaves the box with no picture,
-/// and its fade goes paint by paint as a scope.
+/// boxes; a nested artboard's that doesn't clip) or can't give (a mesh's), and
+/// a list's, which covers only the list's own box (`is_list`), answers
+/// `Unknown`, and the box takes the clip in force instead (`box_picture`).
 fn drawn_run(
     root: &CoreHandle,
     proxy: &RuntimeDrawableOccurrence,
@@ -2096,6 +2158,9 @@ fn drawn_run(
         {
             continue;
         }
+        if is_list(&entry) {
+            return Term::Unknown;
+        }
         let mut painted = Aabb::default();
         term = term.joined(match entry.painted_world_bounds(&mut painted) {
             BoundsFidelity::Exact => Term::of(painted),
@@ -2103,6 +2168,20 @@ fn drawn_run(
         });
     }
     term
+}
+
+/// Whether `entry` is a list. A list's entry draws its rows, but its painted
+/// bound is its own box's, as upstream's (a list keeps
+/// `LayoutComponent::paintedWorldBounds`, layout_component.cpp:2302): none
+/// while its box is empty, and otherwise exact for a box that misses a row
+/// drawn past it.
+fn is_list(entry: &RuntimeDrawableOccurrence) -> bool {
+    match entry {
+        RuntimeDrawableOccurrence::Authored(handle) => handle
+            .with_downcast::<ArtboardComponentList, _>(|_| ())
+            .is_some(),
+        RuntimeDrawableOccurrence::RuntimeProxy(_) => false,
+    }
 }
 
 /// A box's own paint with no shape paint, which draws nothing.

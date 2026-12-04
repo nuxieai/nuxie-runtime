@@ -2264,6 +2264,180 @@ fn a_rive_made_node_at_half_fades_paint_by_paint() {
     no_picture(&drawn, "a Rive-made node at 0.5");
 }
 
+/// A CSS root of `FRAME`'s size that clips by its frame, holding `items`
+/// over the backdrop, with `units` for its hosts.
+fn clipped_root_of(items: Vec<Item>, units: Vec<Unit>) -> Vec<u8> {
+    Scene {
+        root: Unit {
+            frame_clip: true,
+            items,
+            ..Unit::css(300.0, 300.0)
+        },
+        units,
+        photo: None,
+    }
+    .bytes()
+}
+
+/// The canvas of a picture that takes the clip in force at a root that clips
+/// by its 300 point frame: 300 points and two guard pixels each side, rounded
+/// up to 64.
+const ROOT_CLIP_CANVAS: (u32, u32) = (320, 320);
+
+/// A box named "fading" at `AT`, 160 points square, that doesn't clip, at
+/// `opacity`, holding a white box of its size and `over` on top of it.
+fn labeled(opacity: f32, over: Item) -> Item {
+    Item::Block(Block {
+        name: Some("fading"),
+        at: AT,
+        size: (160.0, 160.0),
+        opacity: Some(opacity),
+        items: vec![block((0.0, 0.0), (160.0, 160.0), WHITE), over],
+        ..Block::default()
+    })
+}
+
+/// UNIV-7958: a box that doesn't clip and holds text over an opaque
+/// background fades as one picture. A text's bound is its line boxes, not its
+/// ink, so the box takes the clip in force where it draws, here the root's
+/// frame, and every pixel reads one source-over of its full frame at 0.5.
+/// Paint by paint the text's ink lets the white show through: inside a glyph
+/// it reads 0.5·0 + 0.5·(0.5·255 + 0.5·K) where one picture reads 0.5·K.
+#[test]
+fn a_box_holding_text_fades_as_one_picture() {
+    let title = || title_item((10.0, 60.0), 140.0);
+    let full = render(
+        &clipped_root_of(vec![labeled(1.0, title())], Vec::new()),
+        GREEN,
+        FRAME,
+        PLAIN,
+    );
+    let half = render(
+        &clipped_root_of(vec![labeled(0.5, title())], Vec::new()),
+        GREEN,
+        FRAME,
+        PLAIN,
+    );
+    assert_half(&half, &full, GREEN, ALL, "a box holding text at 0.5");
+    one_picture(&half, "a box holding text at 0.5");
+    assert_eq!(half.canvases, [ROOT_CLIP_CANVAS], "the clip in force");
+}
+
+/// UNIV-7958: a box that doesn't clip and holds a CSS artboard hosted with no
+/// clip, red over blue over the box's white, fades as one picture. A hosted
+/// artboard that doesn't clip has no exact bound, so the box takes the clip
+/// in force, the root's frame. Paint by paint the overlap lets blue show.
+#[test]
+fn a_box_holding_a_host_that_does_not_clip_fades_as_one_picture() {
+    let unit = || Unit {
+        items: red_over_blue_items(),
+        ..Unit::css(160.0, 160.0)
+    };
+    let scene = |opacity: f32| {
+        clipped_root_of(
+            vec![labeled(
+                opacity,
+                Item::Host(Host::plain("host", 0, (0.0, 0.0), 1.0)),
+            )],
+            vec![unit()],
+        )
+    };
+    let full = render(&scene(1.0), GREEN, FRAME, PLAIN);
+    let half = render(&scene(0.5), GREEN, FRAME, PLAIN);
+    assert_half(&half, &full, GREEN, ALL, "a box holding a host at 0.5");
+    one_picture(&half, "a box holding a host at 0.5");
+    assert_eq!(half.canvases, [ROOT_CLIP_CANVAS], "the clip in force");
+}
+
+/// UNIV-7958: a box that doesn't clip and holds a list fades as one picture,
+/// and keeps what a row draws past the list's own box. The page, 400 square,
+/// holds "Fade", 300 square, red, at 0.5 with overflow visible, around the
+/// list of one Screen: T10's, 300 square and not clipping, with one more gray
+/// block at (250, 250), 100 square, that reaches past the Screen and the
+/// list. A list has no exact bound, so the box takes the clip in force, the
+/// page's frame. Inside T10's row the Screen covers the red, so it reads
+/// 0.5·85 + 0.5·40, 62.5. Paint by paint the red shows through the row:
+/// [116.25, 52.5, 52.5]. Past the list the block reads 62.5 too; a picture
+/// cut at the list's box would lose it there: 40.
+#[test]
+fn a_box_holding_a_list_fades_as_one_picture() {
+    let mut screen = t10_screen();
+    screen
+        .items
+        .push(block((250.0, 250.0), (100.0, 100.0), ROW_GRAY));
+    let page = Page {
+        fade: Some(0.5),
+        fade_overflow: Overflow::Visible,
+        fade_size: (300.0, 300.0),
+        fade_color: Some(0xffff_0000),
+        ..Page::one((400.0, 400.0), screen)
+    };
+    let mut live = Live::new(
+        &page.bytes(),
+        BLUE_40,
+        (400, 400),
+        false,
+        RenderMode::RasterOrdering,
+        None,
+    );
+    bind_page(&live.file, &live.root);
+    settle(&live.root);
+    let drawn = live.settled(PLAIN);
+    assert_reads(
+        drawn.at(IN_CHILD.0, IN_CHILD.1),
+        gray(0.5 * 85.0 + 0.5 * 40.0),
+        1.0,
+        "the row, in Fade at 0.5",
+    );
+    assert_reads(
+        drawn.at(330, 330),
+        gray(0.5 * 85.0 + 0.5 * 40.0),
+        1.0,
+        "the block past the list, in Fade at 0.5",
+    );
+    one_picture(&drawn, "Fade at 0.5 holding the list");
+    assert_eq!(drawn.canvases, [(448, 448)], "the clip in force");
+}
+
+/// UNIV-7958: nested fading boxes multiply once each when the inner holds
+/// text. Two boxes that don't clip, each at 0.5, the inner holding a black
+/// title over white: every pixel reads one source-over of the full frame at
+/// 0.25, from two canvases, the inner composited in the outer's.
+#[test]
+fn nested_fading_boxes_holding_text_multiply_once_each() {
+    let nested = |outer: f32, inner: f32| {
+        clipped_root_of(
+            vec![Item::Block(Block {
+                name: Some("outer"),
+                at: AT,
+                size: (160.0, 160.0),
+                opacity: Some(outer),
+                items: vec![Item::Block(Block {
+                    name: Some("inner"),
+                    size: (160.0, 160.0),
+                    opacity: Some(inner),
+                    items: vec![
+                        block((0.0, 0.0), (160.0, 160.0), WHITE),
+                        title_item((10.0, 60.0), 140.0),
+                    ],
+                    ..Block::default()
+                })],
+                ..Block::default()
+            })],
+            Vec::new(),
+        )
+    };
+    let full = render(&nested(1.0, 1.0), GREEN, FRAME, PLAIN);
+    let faded = render(&nested(0.5, 0.5), GREEN, FRAME, PLAIN);
+    let k = channels(GREEN);
+    assert_area(&faded, ALL, 2.0, "two boxes at 0.5 holding text", |x, y| {
+        let v = full.at(x, y);
+        Some(each(|c| 0.25 * v[c] + 0.75 * k[c]))
+    });
+    assert_eq!(faded.canvases.len(), 2, "{:?}", faded.canvases);
+    assert_eq!(faded.composites, 1, "the inner composites in the outer's");
+}
+
 /// A box that clips both axes, painting red 240 with one image, 80, at
 /// (40, 40), then `more`.
 fn lone_box(opacity: f32, more: Vec<Item>) -> Vec<u8> {

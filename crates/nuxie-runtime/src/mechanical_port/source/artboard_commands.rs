@@ -27,9 +27,10 @@ use crate::mechanical_port::source::{
                 paint_image_base::PaintImageBase, shape_paint_base::ShapePaintBase,
                 stroke_base::StrokeBase,
             },
+            shape_base::ShapeBase,
         },
     },
-    layout_component::is_transparent_layout_container,
+    layout_component::{is_transparent_layout_container, layout_reaches},
     semantic::semantic_dirt::SemanticDirt,
     shapes::{image::Image, path_flags::PathFlags},
 };
@@ -288,6 +289,28 @@ pub enum BatchProblem {
         element: ObjectRef,
         host_kind: u16,
     },
+    /// The box has a shape above it, where it is or (for a move) where it
+    /// would go. A path finds its shape when it attaches, walking up past
+    /// any box, and the shape lists it among its paths, which nothing takes
+    /// back: a dropped box's paths would stay in the shape's list and draw,
+    /// and a moved box's paths would stay with the shape they left. Our
+    /// compiler never writes a box under a shape; a file made elsewhere may
+    /// (UNIV-7831). `instead` is what the caller does instead.
+    ShapeAboveBox {
+        element: ObjectRef,
+        instead: &'static str,
+    },
+    /// The new parent is a box no layout reaches (`layout_reaches`): it sits
+    /// under something the layout pass does not look through, such as a
+    /// sliced node. Nothing would lay the moved box out there, so it would
+    /// keep the frame it had, where a file (or a box created there) has none.
+    /// Our compiler never writes such a box; a file made elsewhere may
+    /// (UNIV-7833). A move out of such a place applies. `instead` is what
+    /// the caller does instead.
+    MoveOutsideLayout {
+        element: ObjectRef,
+        instead: &'static str,
+    },
     /// Attaching an object this batch created failed: `validate` (answered
     /// as `InvalidObject`), `on_added_dirty` or `on_added_clean` answered
     /// `status`. Everything the batch created was removed again.
@@ -296,6 +319,14 @@ pub enum BatchProblem {
         status: StatusCode,
     },
 }
+
+/// What a caller does instead of a move or drop refused as `ShapeAboveBox`.
+pub const INSTEAD_OF_A_BOX_UNDER_A_SHAPE: &str = "drop the nearest box above the shape, \
+     which takes the shape with it, and create the content again in its new place (UNIV-7831)";
+
+/// What a caller does instead of a move refused as `MoveOutsideLayout`.
+pub const INSTEAD_OF_A_MOVE_OUTSIDE_LAYOUT: &str =
+    "drop the box and create it again in its new place (UNIV-7833)";
 
 impl std::fmt::Display for BatchError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1235,6 +1266,14 @@ impl Artboard {
                     refuse(BatchProblem::DropNotLayoutBox(*element)),
                     &mut first_error,
                 );
+            } else if Self::shape_above(&handle) {
+                note(
+                    refuse(BatchProblem::ShapeAboveBox {
+                        element: *element,
+                        instead: INSTEAD_OF_A_BOX_UNDER_A_SHAPE,
+                    }),
+                    &mut first_error,
+                );
             } else if drops.iter().any(|(_, _, other)| other == &handle) {
                 note(refuse(BatchProblem::DropTwice(*element)), &mut first_error);
             } else {
@@ -1662,6 +1701,15 @@ impl Artboard {
             if !element.is_type_of(LayoutComponentBase::TYPE_KEY) {
                 return Err(refuse(BatchProblem::MoveNotLayoutBox(*id)));
             }
+            // Before the parent's kind: a box right under a shape is
+            // refused with what to do instead.
+            let under_shape = || BatchProblem::ShapeAboveBox {
+                element: *id,
+                instead: INSTEAD_OF_A_BOX_UNDER_A_SHAPE,
+            };
+            if Self::shape_above(&element) {
+                return Err(refuse(under_shape()));
+            }
             if !component_parent(&element)
                 .is_some_and(|parent| parent.is_type_of(LayoutComponentBase::TYPE_KEY))
             {
@@ -1683,6 +1731,25 @@ impl Artboard {
             };
             if !parent_is_box {
                 return Err(refuse(BatchProblem::ParentNotLayoutBox(*parent)));
+            }
+            // A new box sits under the boxes the batch creates above it, and
+            // they under a box that was live before it: that box answers
+            // for all of them.
+            let mut above = parent_target.clone();
+            let live_box = loop {
+                match above {
+                    Target::Existing(handle, _) => break handle,
+                    Target::New(index) => above = creates[index].parent.clone(),
+                }
+            };
+            if Self::shape_above(&live_box) {
+                return Err(refuse(under_shape()));
+            }
+            if !layout_reaches(&live_box) {
+                return Err(refuse(BatchProblem::MoveOutsideLayout {
+                    element: *id,
+                    instead: INSTEAD_OF_A_MOVE_OUTSIDE_LAYOUT,
+                }));
             }
             let element_place = Place::Old(element.clone());
             let parent_place = Place::of(&parent_target);
@@ -1712,6 +1779,18 @@ impl Artboard {
             }
         }
         Ok(moves)
+    }
+
+    /// Whether a shape sits above `object` (`ShapeAboveBox`).
+    fn shape_above(object: &CoreHandle) -> bool {
+        let mut current = component_parent(object);
+        while let Some(node) = current {
+            if node.is_type_of(ShapeBase::TYPE_KEY) {
+                return true;
+            }
+            current = component_parent(&node);
+        }
+        false
     }
 
     /// The kind of the first nested artboard, component list or keyed row

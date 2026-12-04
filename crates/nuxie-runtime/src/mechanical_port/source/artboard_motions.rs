@@ -1345,7 +1345,7 @@ impl Artboard {
             .iter()
             .filter(|exit| {
                 component_parent(&exit.element)
-                    .is_some_and(|parent| !LayoutComponent::is_within_leaving(&parent))
+                    .is_some_and(|parent| !LayoutComponent::is_within_leaving_in_artboard(&parent))
             })
             .map(|exit| Command::Drop {
                 element: exit.name,

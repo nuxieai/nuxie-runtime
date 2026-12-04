@@ -3229,15 +3229,29 @@ a flag on the box; it stays until the box is dropped):
 - the tree: it stays where it is. It moves with its parent, keeps its place
   in paint order and draws as its exit plays on it;
 - hits: `Artboard::hit_test` skips every drawable at or under it, read only
-  while some box of the instance is leaving;
-- focus: `component_allows_focus_traversal` refuses it, so it takes no focus
-  and is no traversal stop; focus it held moves as from a box that hides
+  while some box of the instance is leaving. A nested artboard in it is
+  skipped with it, so the walk never enters what it mounts; a list takes no
+  hit there at all;
+- focus: `FocusData::is_eligible_for_focus_traversal` refuses every record
+  in it, a mounted artboard's or row's included, so it takes no focus and is
+  no traversal stop; focus it held moves as from a box that hides
   (`drop_focus_if_focus_target_hidden`, run once by the batch);
 - semantics: `SemanticData::is_excluded_from_semantic_tree` leaves out every
-  record at or under it; the batch asks for one structure refresh.
+  record at or under it in its artboard, and `SemanticManager::is_hidden_node`
+  leaves out the boundary node of every artboard mounted in it, a nested
+  artboard's or a list row's, with all it holds; the batch asks for one
+  structure refresh.
 
-One question answers all four, `LayoutComponent::is_within_leaving`, a walk
-up the parents that stops at the artboard.
+One question answers all of them, `LayoutComponent::is_within_leaving`: a
+walk up the parents to the artboard, then on from the component the artboard
+is mounted in (read from the artboard's dirty state, never borrowing the
+artboard), artboard by artboard. Focus and the semantic boundaries ask it
+whole. The hit walk, a semantic record and the end of an exit ask its part in
+one artboard (`is_within_leaving_in_artboard`): the hit walk enters a mounted
+artboard only through its host, a record's artboard is answered for by its
+boundary node, and an instance's exits end with its own boxes. A box's layout
+children and a scroll's items are its own children, so the layout and the
+scroll read only whether a child is itself leaving (`is_out_of_parent_layout`).
 
 The batch check asks the same question of the tree as the batch will leave
 it, as it asks every question about ancestry (`artboard_command_check.rs`).

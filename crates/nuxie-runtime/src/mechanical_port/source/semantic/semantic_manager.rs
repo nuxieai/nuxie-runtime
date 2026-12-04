@@ -200,7 +200,8 @@ impl SemanticManager {
 
     fn is_hidden_node(node: &SemanticNodeRef) -> bool {
         use crate::mechanical_port::source::{
-            artboard::Artboard, semantic::semantic_data::SemanticData,
+            artboard::Artboard, layout_component::LayoutComponent,
+            semantic::semantic_data::SemanticData,
         };
         let node = node.borrow();
         if node.is_boundary_node {
@@ -208,6 +209,9 @@ impl SemanticManager {
                 artboard
                     .with_downcast::<Artboard, _>(Artboard::is_host_collapsed)
                     .unwrap_or(false)
+                    // Our layer (UNIV-7710): a mounted artboard in a
+                    // leaving element is out of the tree, with all it holds.
+                    || LayoutComponent::is_within_leaving(artboard)
             })
         } else {
             node.semantic_data.as_ref().is_some_and(|data| {

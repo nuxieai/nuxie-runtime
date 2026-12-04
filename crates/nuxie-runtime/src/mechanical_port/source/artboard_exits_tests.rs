@@ -430,6 +430,132 @@ fn a_leaving_box_is_not_hit_focused_or_read() {
     assert!(present.instance.command_object(400).is_some());
 }
 
+/// `hosts_in_boxes` with a fade at 1000 and one row in its list, with a
+/// focus tree and a root semantic tree.
+fn hosts_in_boxes() -> (Live, RuntimeSemanticManagerHandle) {
+    use crate::mechanical_port::source::artboard_component_list::ArtboardComponentList;
+    let live = Live::load(&fixtures::hosts_in_boxes()).expect("hosts in boxes");
+    live.apply(&fade(1000, 0, &[0])).expect("the fade");
+    let list = live.loaded(13);
+    ArtboardComponentList::mount_keyed_row_occurrence(&list, b"row", 1).expect("a row");
+    ArtboardComponentList::commit_keyed_rows_occurrence(&list);
+    let manager = live
+        .root
+        .with_downcast_mut::<Artboard, _>(Artboard::ensure_focus_manager)
+        .expect("live artboard");
+    Artboard::build_focus_tree_handle(&live.root, Some(manager), None);
+    let semantics = RuntimeSemanticManagerHandle::new(SemanticManager::new());
+    live.instance
+        .build_semantic_tree(Some(semantics.clone()), None);
+    live.frame(0.0);
+    (live, semantics)
+}
+
+/// What a host reads of mounted content, by kind rather than id: the kind
+/// hit at each point of a grid, the focus stops a traversal visits, whether
+/// there is focusable content, and each semantic node's role and bounds.
+#[derive(Debug, PartialEq)]
+struct MountedReads {
+    hits: Vec<String>,
+    stops: usize,
+    focusable_content: bool,
+    semantics: Vec<String>,
+}
+
+impl MountedReads {
+    fn of(live: &Live, semantics: &RuntimeSemanticManagerHandle) -> Self {
+        let mut hits = Vec::new();
+        for y in (0..100).step_by(5) {
+            for x in (0..300).step_by(5) {
+                let mut info = HitInfo {
+                    area: IAabb {
+                        left: x,
+                        top: y,
+                        right: x + 1,
+                        bottom: y + 1,
+                    },
+                    mounts: Vec::new(),
+                };
+                let hit = live
+                    .root
+                    .with_downcast_mut::<Artboard, _>(|artboard| {
+                        artboard.hit_test(&mut info, &Mat2D::identity())
+                    })
+                    .flatten();
+                if let Some(hit) = hit {
+                    hits.push(format!("{x},{y} {}", kind_name(&hit)));
+                }
+            }
+        }
+        let manager = live
+            .root
+            .with_downcast::<Artboard, _>(Artboard::focus_manager)
+            .flatten()
+            .expect("a focus manager");
+        let stops = manager.with_focus_manager(|manager| manager.get_traversable_nodes(None).len());
+        let focusable_content =
+            manager.with_focus_manager_mut(|manager| manager.has_focusable_content());
+        let semantics = semantics.with_semantic_manager_mut(|manager| {
+            manager
+                .snapshot()
+                .iter()
+                .map(|node| {
+                    format!(
+                        "role {} bounds {} {} {} {}",
+                        node.role, node.min_x, node.min_y, node.max_x, node.max_y
+                    )
+                })
+                .collect()
+        });
+        Self {
+            hits,
+            stops,
+            focusable_content,
+            semantics,
+        }
+    }
+}
+
+/// What a leaving box mounts, a nested artboard or a list's rows, is not
+/// hit, takes no focus and is not in the semantic tree, with no record of
+/// the leaving box's own above it: an instance whose host box is leaving
+/// reads as one whose host box was dropped.
+#[test]
+fn what_a_leaving_box_mounts_is_not_hit_focused_or_read() {
+    for (what, slot) in [("a nested artboard", 6), ("a list row", 10)] {
+        let (present, present_semantics) = hosts_in_boxes();
+        let (absent, absent_semantics) = hosts_in_boxes();
+        let before = MountedReads::of(&present, &present_semantics);
+        assert!(
+            !before.hits.is_empty(),
+            "{what}: the nested artboard's square is hit"
+        );
+        assert_eq!(before.stops, 2, "{what}: each host's focus record");
+        assert_eq!(
+            before.semantics.len(),
+            2,
+            "{what}: each host's semantic record: {:?}",
+            before.semantics
+        );
+        let host = ObjectRef::Loaded(slot);
+        present
+            .apply(&[exit(host, 1000, &[Some(host)])])
+            .expect("the host's box leaves");
+        absent
+            .apply(&[plain_drop(host)])
+            .expect("the host's box drops");
+        for elapsed in [0.0, 0.25] {
+            present.frame(elapsed);
+            absent.frame(elapsed);
+            assert_eq!(
+                MountedReads::of(&present, &present_semantics),
+                MountedReads::of(&absent, &absent_semantics),
+                "{what}: read as dropped at {elapsed}"
+            );
+        }
+    }
+}
+
 // ---- In a scroll ----
 
 /// A leaving item of a scroll's content is no scroll item, from the batch

@@ -599,10 +599,10 @@ impl<'a> SceneWriter<'a> {
     /// an early one can measure it before its content's transforms are
     /// known, and appearing is not a move or a resize.
     ///
-    /// While a state machine instance is bound to the target, as every page
-    /// player's machine binds its artboard and every keyed list's machine
-    /// its row, `Drop` and `Move` are refused (until stage 2); `Create` and
-    /// `Set` apply.
+    /// A state machine instance bound to the target, as every page player's
+    /// machine binds its artboard and every keyed list's machine its row,
+    /// follows the batch (stage 2, UNIV-7709): every command applies while
+    /// one is bound.
     pub fn apply_commands(
         &mut self,
         target: &SceneObject,

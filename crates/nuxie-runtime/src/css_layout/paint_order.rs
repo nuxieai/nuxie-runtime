@@ -326,30 +326,45 @@ pub(crate) fn same(a: &RuntimeDrawableOccurrence, b: &RuntimeDrawableOccurrence)
 }
 
 /// A run of a draw list (top first) that keeps what it holds together, as
-/// (top, bottom) indices: a clipping layout's bracket, from its own drawable
-/// (the restore) to its proxy (the save and clip), or a mask's run.
+/// (top, bottom) indices: a layout's bracket, from its own drawable (the
+/// restore) to its proxy (the save), or a mask's run.
 struct Span {
     first: usize,
     last: usize,
-    /// The clipping layout whose bracket this is; None for a mask's run.
+    /// The layout whose bracket this is; None for a mask's run.
     clip: Option<CoreHandle>,
+    /// The bracket saves a held fade and no clip: a CSS box that fades as a
+    /// stacking context and doesn't clip. A flight sits in it where its
+    /// anchor puts it, as in any run that cuts nothing, and draws out of it.
+    fade_only: bool,
 }
 
 /// The runs of a draw list (top first) a flight may sit in only as their
 /// clip allows: a clipping layout's bracket, CSS or not, and a mask's member
 /// run and source run. Each is contiguous, since the order keeps clips and
-/// masked groups atomic. Nothing here borrows the root.
+/// masked groups atomic. Also the bracket a fading CSS box's proxy can save
+/// for its held fade (group_opacity.rs, `fades_as_context`), which the order
+/// keeps whole as a stacking context. Nothing here borrows the root.
 fn spans(root: &CoreHandle, list: &[RuntimeDrawableOccurrence]) -> Vec<Span> {
     let mut spans = Vec::new();
     for (own, item) in list.iter().enumerate() {
         let RuntimeDrawableOccurrence::Authored(layout) = item else {
             continue;
         };
-        if layout == root
-            || !layout
-                .with(|object| object.as_layout_component().is_some_and(|l| l.clips()))
-                .unwrap_or(false)
-        {
+        if layout == root {
+            continue;
+        }
+        let Some((clips, fades)) = layout
+            .with(|object| {
+                object
+                    .as_layout_component()
+                    .map(|l| (l.clips(), super::group_opacity::fades_as_context(l)))
+            })
+            .flatten()
+        else {
+            continue;
+        };
+        if !clips && !fades {
             continue;
         }
         let proxy = list.iter().position(|item| {
@@ -361,6 +376,7 @@ fn spans(root: &CoreHandle, list: &[RuntimeDrawableOccurrence]) -> Vec<Span> {
                 first: own.min(proxy),
                 last: own.max(proxy),
                 clip: Some(layout.clone()),
+                fade_only: !clips,
             });
         }
     }
@@ -384,6 +400,7 @@ fn spans(root: &CoreHandle, list: &[RuntimeDrawableOccurrence]) -> Vec<Span> {
         first,
         last,
         clip: None,
+        fade_only: false,
     }));
     spans
 }
@@ -506,13 +523,15 @@ pub(crate) struct Lifted {
 /// gap stack in placing order. A flight never goes inside a mask's run, nor
 /// a clipping box's bracket that doesn't hold its anchor. It stays inside a
 /// bracket that does, under what covers its anchor there, and draws out of
-/// that box's clip (`Escape`). A list with no lift is left untouched.
+/// that box's clip (`Escape`). A fading box that doesn't clip keeps a flight
+/// wherever its anchor puts it, and the flight draws out of the fade the box
+/// holds. A list with no lift is left untouched.
 ///
 /// `lifts` is in placing order. A lift's anchor is the upper Screen's own
 /// copy, an element of any kind, read where it paints (`anchor_positions`).
 ///
-/// Answers each placed flight that sits inside clipping boxes' brackets,
-/// with those boxes.
+/// Answers each placed flight that sits inside boxes' brackets, with those
+/// boxes.
 pub(crate) fn place(
     root: &CoreHandle,
     root_kind: Container,
@@ -561,10 +580,14 @@ pub(crate) fn place(
         let holds_anchor = |span: &Span| (span.first..=span.last).contains(&anchor);
         // Out of every span the flight can't sit in: above a mask's run that
         // holds the anchor, under any other. A clipping box that holds the
-        // anchor keeps the flight in its place.
+        // anchor keeps the flight in its place, and so does a box that saves
+        // only a fade.
         for _ in 0..=spans.len() {
             let Some(span) = spans.iter().find(|span| {
-                span.first < gap && gap <= span.last && !(span.clip.is_some() && holds_anchor(span))
+                span.first < gap
+                    && gap <= span.last
+                    && !span.fade_only
+                    && !(span.clip.is_some() && holds_anchor(span))
             }) else {
                 break;
             };
@@ -611,10 +634,10 @@ pub(crate) fn place(
     escapes
 }
 
-/// A flight placed inside clipping boxes' brackets: it draws where it sits
-/// in the order, out of those boxes' clips. Its draw restores each box's
-/// open clip, innermost first, and saves them again after it, outermost
-/// first (`Artboard::draw_range_entry`).
+/// A flight placed inside boxes' brackets: it draws where it sits in the
+/// order, out of those boxes' clips and held fades. Its draw restores each
+/// box's open save, innermost first, and saves them again after it,
+/// outermost first (`Artboard::draw_range_entry`).
 pub(crate) struct Escape {
     pub(crate) flight: RuntimeDrawableOccurrence,
     /// The boxes, innermost first.

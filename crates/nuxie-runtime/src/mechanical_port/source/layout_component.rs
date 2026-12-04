@@ -3178,7 +3178,8 @@ impl LayoutComponent {
     }
     /// draw_proxy_with in a Screen's draws (css_layout/group_opacity.rs): its
     /// own paints under a scope at `paints` times `held`, or none of them,
-    /// then its clip's save with `held` on.
+    /// then its clip's save with `held` on. A CSS box that holds a fade and
+    /// doesn't clip saves with `held` on and no clip.
     pub(crate) fn draw_proxy_scoped(
         &mut self,
         renderer: &mut Renderer,
@@ -3190,6 +3191,9 @@ impl LayoutComponent {
         // clips only the content: the box paints first (docs/CSS_LAYOUT.md,
         // 4.2).
         let css = self.is_css_mode();
+        // Our layer: the held fade's scope over the content of a box with no
+        // clip, which `draw` closes as it closes a clip's save.
+        let save_for_fade = css && !save_for_clip && held < 1.0;
         if save_for_clip && !css {
             self.save_clip(renderer);
         }
@@ -3215,8 +3219,14 @@ impl LayoutComponent {
             if held < 1.0 {
                 renderer.modulate_opacity(held);
             }
+        } else if save_for_fade {
+            renderer.save();
+            renderer.modulate_opacity(held);
         }
-        self.set_layout_flag(LayoutComponentFlags::ClipSaved, save_for_clip);
+        self.set_layout_flag(
+            LayoutComponentFlags::ClipSaved,
+            save_for_clip || save_for_fade,
+        );
     }
     /// Save the renderer and clip to this box's clip path, which `draw`
     /// restores after its children.

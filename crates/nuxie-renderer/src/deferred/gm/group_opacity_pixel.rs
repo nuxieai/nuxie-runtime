@@ -1931,11 +1931,14 @@ fn a_clipping_box_at_own_one_takes_no_picture() {
     no_picture(&drawn, "own 1, no scope");
 }
 
-/// T23's box: T1 with T2 on top, at 0.5, over U 120. Paint by paint the
-/// overlap reads 190. As one picture it reads 160.
+/// T23's box: T1 with T2 on top, at its own 1, drawn under a scope at 0.5
+/// (`T23_VIEW`), over U 120. Paint by paint the overlap reads 190. As one
+/// picture it reads 160. At its own 1 only a box that clips both axes takes
+/// a picture, so its overflow decides. Below its own 1 every box takes one
+/// (UNIV-7958), whatever its overflow, so T23 reads the rule at its own 1.
 fn t23_box(overflow: Overflow) -> Live {
     Live::new(
-        &root_of(vec![fading_box(0.5, overflow, T1, T2)], None, None),
+        &root_of(vec![fading_box(1.0, overflow, T1, T2)], None, None),
         U,
         FRAME,
         false,
@@ -1963,50 +1966,302 @@ fn assert_t23_picture(drawn: &Drawn, what: &str) {
     one_picture(drawn, what);
 }
 
-/// Design T23: whether a box holds its fade follows its overflow, with no
-/// opacity write. A split worked out while the box was visible and never
-/// refreshed draws its paints at 0.5 into the canvas and composites at 0.5
-/// again, 155.
+/// Design T23, read at a box's own 1 under a scope at 0.5: whether a box
+/// takes its picture there follows its overflow, with no opacity write.
 #[test]
 fn a_box_that_starts_to_clip_takes_its_picture() {
     let mut live = t23_box(Overflow::Visible);
-    assert_paint_by_paint(&live.settled(PLAIN), "visible");
+    assert_paint_by_paint(&live.settled(under_scope(0.5)), "visible");
     write_style(&live, "fading", OVERFLOW_X, 2);
     write_style(&live, "fading", OVERFLOW_Y, 2);
-    assert_t23_picture(&live.settled(PLAIN), "overflow visible to hidden");
+    assert_t23_picture(
+        &live.settled(under_scope(0.5)),
+        "overflow visible to hidden",
+    );
 }
 
-/// Design T23, a guard: a box that stops clipping fades paint by paint. A
-/// split worked out while it clipped and never refreshed loses the fade, 200.
+/// Design T23, a guard, at a box's own 1 under a scope at 0.5: a box that
+/// stops clipping fades paint by paint.
 #[test]
 fn a_box_that_stops_clipping_fades_paint_by_paint() {
     let mut live = t23_box(Overflow::Hidden);
-    live.settled(PLAIN);
+    live.settled(under_scope(0.5));
     write_style(&live, "fading", OVERFLOW_X, 0);
     write_style(&live, "fading", OVERFLOW_Y, 0);
-    assert_paint_by_paint(&live.settled(PLAIN), "overflow hidden to visible");
+    assert_paint_by_paint(
+        &live.settled(under_scope(0.5)),
+        "overflow hidden to visible",
+    );
 }
 
-/// Design T23: `overflow-x: hidden` alone computes to clipping both axes, so
-/// the box takes its picture. A build that reads the keys as written reads
-/// 190.
+/// Design T23, at a box's own 1 under a scope at 0.5: `overflow-x: hidden`
+/// alone computes to clipping both axes, so the box takes its picture. A
+/// build that reads the keys as written reads 190.
 #[test]
 fn overflow_x_hidden_alone_clips_both_axes() {
     let mut live = t23_box(Overflow::Visible);
-    assert_paint_by_paint(&live.settled(PLAIN), "visible");
+    assert_paint_by_paint(&live.settled(under_scope(0.5)), "visible");
     write_style(&live, "fading", OVERFLOW_X, 2);
-    assert_t23_picture(&live.settled(PLAIN), "overflow-x: hidden alone");
+    assert_t23_picture(&live.settled(under_scope(0.5)), "overflow-x: hidden alone");
 }
 
-/// Design T23, a guard: `overflow-x: clip` alone clips one axis, so the box
-/// has no box and fades paint by paint. A build that reads one axis as
-/// clipping reads 160.
+/// Design T23, a guard, at a box's own 1 under a scope at 0.5:
+/// `overflow-x: clip` alone clips one axis, so the box has no box and fades
+/// paint by paint. A build that reads one axis as clipping reads 160.
 #[test]
 fn overflow_x_clip_alone_clips_one_axis() {
     let mut live = t23_box(Overflow::Visible);
-    live.settled(PLAIN);
+    live.settled(under_scope(0.5));
     write_style(&live, "fading", OVERFLOW_X, 1);
-    assert_paint_by_paint(&live.settled(PLAIN), "overflow-x: clip alone");
+    assert_paint_by_paint(&live.settled(under_scope(0.5)), "overflow-x: clip alone");
+}
+
+/// UNIV-7958: at its own 0.5 a box holds its fade and takes its picture
+/// whatever its overflow, so its overflow changing moves nothing: visible,
+/// hidden, visible again and clipping one axis, it reads 160 as one picture.
+/// A split that followed the overflow and was never refreshed would draw its
+/// paints at 0.5 into the canvas and composite at 0.5 again, 155, or lose the
+/// fade, 200.
+#[test]
+fn a_fading_box_keeps_its_picture_as_its_overflow_changes() {
+    let mut live = Live::new(
+        &root_of(vec![fading_box(0.5, Overflow::Visible, T1, T2)], None, None),
+        U,
+        FRAME,
+        false,
+        RenderMode::RasterOrdering,
+        None,
+    );
+    assert_t23_picture(&live.settled(PLAIN), "visible");
+    write_style(&live, "fading", OVERFLOW_X, 2);
+    write_style(&live, "fading", OVERFLOW_Y, 2);
+    assert_t23_picture(&live.settled(PLAIN), "overflow visible to hidden");
+    write_style(&live, "fading", OVERFLOW_X, 0);
+    write_style(&live, "fading", OVERFLOW_Y, 0);
+    assert_t23_picture(&live.settled(PLAIN), "overflow hidden to visible");
+    write_style(&live, "fading", OVERFLOW_X, 1);
+    assert_t23_picture(&live.settled(PLAIN), "overflow-x: clip alone");
+}
+
+/// A box named "fading" at `AT`, `size` points square, painting nothing of
+/// its own, at `opacity`, holding `items`, in a CSS root over the backdrop.
+fn box_of(opacity: f32, overflow: Overflow, size: f32, items: Vec<Item>) -> Vec<u8> {
+    root_of(
+        vec![Item::Block(Block {
+            name: Some("fading"),
+            at: AT,
+            size: (size, size),
+            opacity: Some(opacity),
+            overflow,
+            items,
+            ..Block::default()
+        })],
+        None,
+        None,
+    )
+}
+
+/// `red_over_blue`'s two boxes, which fit in a box 160 points square.
+fn red_over_blue_items() -> Vec<Item> {
+    vec![
+        block((20.0, 20.0), (90.0, 90.0), BLUE),
+        block((60.0, 60.0), (90.0, 90.0), RED),
+    ]
+}
+
+/// UNIV-7958: any CSS box below opacity 1 fades as one picture, as Chrome's
+/// does, whether or not it clips. A box that doesn't clip, at 0.5 over green,
+/// with red over blue inside it, reads one source-over of its full frame at
+/// 0.5: in the overlap red at 0.5, not blue showing through red, and the same
+/// pixels as the box that clips both axes. Paint by paint, as main draws a box
+/// that doesn't clip, the overlap reads 127.5 red, 63.75 green, 63.75 blue.
+#[test]
+fn a_box_that_does_not_clip_fades_as_one_picture() {
+    let full = render(
+        &box_of(1.0, Overflow::Visible, 160.0, red_over_blue_items()),
+        GREEN,
+        FRAME,
+        PLAIN,
+    );
+    let half = render(
+        &box_of(0.5, Overflow::Visible, 160.0, red_over_blue_items()),
+        GREEN,
+        FRAME,
+        PLAIN,
+    );
+    let clipping = render(
+        &box_of(0.5, Overflow::Hidden, 160.0, red_over_blue_items()),
+        GREEN,
+        FRAME,
+        PLAIN,
+    );
+    assert_one_picture_over_green(&half, 0.5, "a box that doesn't clip at 0.5");
+    assert_half(&half, &full, GREEN, ALL, "a box that doesn't clip at 0.5");
+    assert_area(&half, ALL, 1.0, "against the box that clips", |x, y| {
+        Some(clipping.at(x, y))
+    });
+    one_picture(&half, "a box that doesn't clip at 0.5");
+}
+
+/// UNIV-7958: what a box that doesn't clip draws past its edge still draws,
+/// faded once with the rest. The box is 100 points square at `AT`, blue at
+/// (0, 0) is 80 square, and red at (60, 60), 120 square, runs 80 points past
+/// the box's right and bottom. Every pixel reads one source-over of the full
+/// frame at 0.5, the overflow included. A picture sized to the box would cut
+/// the overflow off, and paint by paint the overlap lets blue show.
+#[test]
+fn overflow_past_a_box_that_does_not_clip_draws_faded_once() {
+    let items = || {
+        vec![
+            block((0.0, 0.0), (80.0, 80.0), BLUE),
+            block((60.0, 60.0), (120.0, 120.0), RED),
+        ]
+    };
+    let full = render(
+        &box_of(1.0, Overflow::Visible, 100.0, items()),
+        GREEN,
+        FRAME,
+        PLAIN,
+    );
+    let half = render(
+        &box_of(0.5, Overflow::Visible, 100.0, items()),
+        GREEN,
+        FRAME,
+        PLAIN,
+    );
+    assert_reads(
+        full.at(200, 200),
+        [255.0, 0.0, 0.0],
+        1.0,
+        "the overflow, at full strength",
+    );
+    assert_half(&half, &full, GREEN, ALL, "overflow past a box at 0.5");
+    one_picture(&half, "overflow past a box at 0.5");
+}
+
+/// UNIV-7958: a child's shadow that reaches past a box that doesn't clip is
+/// in the box's picture, faded once. The box is 100 points square at `AT`,
+/// and its white child at (20, 20), 60 square, casts a black shadow spread 40
+/// points, which reaches 20 points past the box on every side, over a blue
+/// child that sticks out of the box's left edge. Every pixel reads one
+/// source-over of the full frame at 0.5. Paint by paint the shadow over blue,
+/// past the box, reads 0, 63.75, 63.75, and a picture sized to the box would
+/// cut the shadow and the blue off at its edge.
+#[test]
+fn a_childs_shadow_past_a_box_that_does_not_clip_fades_once() {
+    let items = || {
+        vec![
+            block((-30.0, 30.0), (40.0, 40.0), BLUE),
+            Item::Block(Block {
+                at: (20.0, 20.0),
+                size: (60.0, 60.0),
+                color: Some(WHITE),
+                shadow: Some(BoxShadow {
+                    color: BLACK,
+                    blur: 4.0,
+                    spread: 40.0,
+                }),
+                ..Block::default()
+            }),
+        ]
+    };
+    let full = render(
+        &box_of(1.0, Overflow::Visible, 100.0, items()),
+        GREEN,
+        FRAME,
+        PLAIN,
+    );
+    let half = render(
+        &box_of(0.5, Overflow::Visible, 100.0, items()),
+        GREEN,
+        FRAME,
+        PLAIN,
+    );
+    assert_reads(
+        full.at(30, 90),
+        [0.0, 0.0, 0.0],
+        1.0,
+        "the shadow past the box, at full strength",
+    );
+    assert_half(
+        &half,
+        &full,
+        GREEN,
+        ALL,
+        "a child's shadow past a box at 0.5",
+    );
+    one_picture(&half, "a child's shadow past a box at 0.5");
+}
+
+/// UNIV-7958: a fading box inside a fading box multiplies once each. Two
+/// boxes that don't clip, each at 0.5, hold red over blue: every pixel reads
+/// one source-over of the full frame at 0.25, each box one picture
+/// composited once. Paint by paint the overlap lets blue show.
+#[test]
+fn nested_fading_boxes_multiply_once_each() {
+    let nested = |outer: f32, inner: f32| {
+        box_of(
+            outer,
+            Overflow::Visible,
+            160.0,
+            vec![Item::Block(Block {
+                name: Some("inner"),
+                size: (160.0, 160.0),
+                opacity: Some(inner),
+                items: red_over_blue_items(),
+                ..Block::default()
+            })],
+        )
+    };
+    let full = render(&nested(1.0, 1.0), GREEN, FRAME, PLAIN);
+    let faded = render(&nested(0.5, 0.5), GREEN, FRAME, PLAIN);
+    let k = channels(GREEN);
+    assert_area(&faded, ALL, 2.0, "two boxes at 0.5", |x, y| {
+        let v = full.at(x, y);
+        Some(each(|c| 0.25 * v[c] + 0.75 * k[c]))
+    });
+    assert_eq!(faded.canvases.len(), 2, "{:?}", faded.canvases);
+    assert_eq!(faded.composites, 1, "the inner composites in the outer's");
+}
+
+/// UNIV-7958, a guard: a Rive-made node, with no CSS record, keeps upstream's
+/// per-paint fade at 0.5 (transform_component.cpp:110-116 multiplies a node's
+/// opacity down to each paint): in the overlap red at 0.5 over blue at 0.5
+/// over green, and no picture.
+#[test]
+fn a_rive_made_node_at_half_fades_paint_by_paint() {
+    let scene = Scene {
+        root: Unit {
+            items: vec![Item::Group {
+                opacity: 0.5,
+                items: vec![
+                    Item::Shape {
+                        at: (60.0, 60.0),
+                        size: (90.0, 90.0),
+                        color: RED,
+                    },
+                    Item::Shape {
+                        at: (100.0, 100.0),
+                        size: (90.0, 90.0),
+                        color: BLUE,
+                    },
+                ],
+            }],
+            ..Unit::rive(300.0, 300.0)
+        },
+        units: Vec::new(),
+        photo: None,
+    }
+    .bytes();
+    let drawn = render(&scene, GREEN, FRAME, PLAIN);
+    // In a Rive artboard the first item written draws on top.
+    assert_reads(
+        drawn.at(OVERLAP.0, OVERLAP.1),
+        [127.5, 63.75, 63.75],
+        1.0,
+        "the overlap, red over blue paint by paint",
+    );
+    no_picture(&drawn, "a Rive-made node at 0.5");
 }
 
 /// A box that clips both axes, painting red 240 with one image, 80, at
@@ -2583,16 +2838,17 @@ fn own_motion_back_draws_at_its_own_strength() {
     }
 }
 
-/// Design T12 with no box: an element that doesn't clip, marked 1, fades
-/// paint by paint inside the Screen's picture, each paint at o: T1 at 0.5
-/// over 60 is 150, T2 at 0.5 over that 175, and the picture at f over 120
-/// reads 147.5. Paint by paint outside the picture, under a scope at f, it
-/// reads 145.6.
+/// Design T12 with no clip: a box that doesn't clip, marked 1, stays in the
+/// Screen's picture as one group too (UNIV-7958), as the clipping box does:
+/// f·(o·T2 + (1 - o)·B) + (1 - f)·U, 125 at o = f = 0.5. Before UNIV-7958 it
+/// faded paint by paint inside the picture, each paint at o: T1 at 0.5 over
+/// 60 is 150, T2 at 0.5 over that 175, and the picture at f over 120 read
+/// 147.5.
 #[test]
-fn own_motion_with_no_box_fades_paint_by_paint_in_the_picture() {
+fn own_motion_with_no_clip_draws_in_the_screens_picture() {
     assert_reads(
         own_motion(1.0, Overflow::Visible, 0.5),
-        gray(147.5),
+        gray(125.0),
         1.0,
         "marked 1 at own 0.5 with no clip, Screen at 0.5",
     );

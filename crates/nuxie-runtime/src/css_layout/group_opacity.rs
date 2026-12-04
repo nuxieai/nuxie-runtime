@@ -1,10 +1,10 @@
 //! A CSS element that fades draws as one picture (docs/CSS_LAYOUT.md, 4.4):
-//! a hosted CSS artboard, a CSS box that clips both axes, and a Screen, whose
-//! flights draw outside its picture. Rive has no save layer, so opacity
-//! multiplies down the tree and each paint takes it alone. CSS says an element
-//! and its descendants composite as one, so the element draws whole into a
-//! canvas and the canvas goes down at the fade, once. Rive-made content keeps
-//! upstream's per-paint fade.
+//! a hosted CSS artboard, a CSS box whose opacity is below 1 or that clips
+//! both axes, and a Screen, whose flights draw outside its picture. Rive has
+//! no save layer, so opacity multiplies down the tree and each paint takes it
+//! alone. CSS says an element and its descendants composite as one, so the
+//! element draws whole into a canvas and the canvas goes down at the fade,
+//! once. Rive-made content keeps upstream's per-paint fade.
 use super::lift::{Lift, lift_of};
 use super::{
     keys::{ABOVE_RANK, FADE_OUTSIDE},
@@ -304,12 +304,13 @@ fn canvas_host(artboard: &CoreHandle) -> Option<DeferredCanvasHostHandle> {
 
 /// Whether an element holds its own fade out of what it and its children draw
 /// at, to apply it to its picture or as a scope at its draw. Two do. A CSS
-/// box does while it clips both axes at an own fade strictly between 0 and 1,
-/// in a run that holds what it clips; zero reaches its children, so every "is
-/// it hidden" check keeps its answer. A Screen does at an own fade below 1,
-/// zero included, because its flights still draw at its zero. Any other
-/// artboard hands its own opacity down as before. Read by the writer of render
-/// opacity, the draw and a flight's pose, so the three can't disagree.
+/// box does at an own fade strictly between 0 and 1, in a run that holds its
+/// whole subtree (`box_run_is_whole`), whether or not it clips; zero reaches
+/// its children, so every "is it hidden" check keeps its answer. A Screen
+/// does at an own fade below 1, zero included, because its flights still draw
+/// at its zero. Any other artboard hands its own opacity down as before. Read
+/// by the writer of render opacity, the draw and a flight's pose, so the three
+/// can't disagree.
 pub(crate) fn holds_fade(element: &dyn CoreObject) -> bool {
     match element.as_artboard() {
         Some(artboard) => screen_holds_fade(artboard),
@@ -324,22 +325,49 @@ fn box_holds_fade(layout: &LayoutComponent) -> bool {
     let skips_own = layout
         .as_transform_component()
         .is_some_and(|transform| transform.opacity_root == super::lift::OpacityRoot::Nothing);
-    !skips_own
-        && own > 0.0
-        && own < 1.0
+    !skips_own && own > 0.0 && own < 1.0 && box_run_is_whole(layout)
+}
+
+/// Whether a CSS box draws its run as one picture while its effective fade is
+/// strictly between 0 and 1: the one answer to which box takes a picture,
+/// which `draw_box` reads. A box does while it holds its fade
+/// (`box_holds_fade`), whether or not it clips, as Chrome does, and one
+/// that clips both axes does at any own fade, so a box at its own 1 under a
+/// fading scope takes its picture too. A box at its own 1 that doesn't clip
+/// takes none, and pays for none.
+fn box_takes_picture(layout: &LayoutComponent) -> bool {
+    box_holds_fade(layout) || (layout.clipped_axes() == (true, true) && box_run_is_whole(layout))
+}
+
+/// Whether a CSS box's run in the sorted list, its proxy, its content and then
+/// the box, holds its whole subtree, so a picture of the run is a picture of
+/// the box. The CSS sort keeps a box's subtree together while it clips, and
+/// while its own opacity below 1 makes it a stacking context
+/// (`fades_as_context`).
+fn box_run_is_whole(layout: &LayoutComponent) -> bool {
+    (layout.clipped_axes() == (true, true) || fades_as_context(layout))
         && layout.is_css_mode()
         && !layout.is_artboard()
-        && layout.clipped_axes() == (true, true)
         && run_holds_subtree(layout)
 }
 
-/// Whether a clipping CSS box's run, its proxy, its content and then the box,
-/// holds what it clips. The CSS sort keeps it whole, and runs only where the
-/// box's artboard has no draw rules. Draw rules keep Rive's order, which can
-/// move the box's draw or its content out of its run, so a box there keeps
-/// Rive's per-paint fade and takes no picture. Draw targets are file objects,
-/// set at load, so this moves with no write. The box reaches its artboard as
-/// its clip's save does, and nothing that asks holds the artboard's borrow.
+/// Whether a CSS box's own opacity below 1 makes it a stacking context, which
+/// keeps its subtree together in the sort (docs/CSS_LAYOUT.md, 4.4), the
+/// opacity half of `LayoutComponent::css_effect_stacking_context`. Read live,
+/// as the sort reads it, and the sort runs again when the opacity crosses 1.
+/// The sort reads it while it holds the artboard's borrow, so it reads
+/// nothing of the artboard: it runs only where there are no draw rules.
+pub(crate) fn fades_as_context(layout: &LayoutComponent) -> bool {
+    layout.opacity() < 1.0 && layout.is_css_mode() && !layout.is_artboard()
+}
+
+/// Whether a CSS box's run, its proxy, its content and then the box, holds
+/// its subtree. The CSS sort keeps it whole, and runs only where the box's
+/// artboard has no draw rules. Draw rules keep Rive's order, which can move
+/// the box's draw or its content out of its run, so a box there keeps Rive's
+/// per-paint fade and takes no picture. Draw targets are file objects, set at
+/// load, so this moves with no write. The box reaches its artboard as its
+/// clip's save does, and nothing that asks holds the artboard's borrow.
 fn run_holds_subtree(layout: &LayoutComponent) -> bool {
     layout
         .with_artboard(|artboard| !artboard.has_draw_rules())
@@ -472,10 +500,10 @@ pub(crate) enum BoxDrawn {
     },
 }
 
-/// Draws a CSS box that clips both axes, in a run that holds what it clips,
-/// from `proxy`, its own paint, as one picture while its effective fade is
-/// below 1 and it can take one. `Entries` leaves the run to draw as usual,
-/// where a box that holds its fade puts it back as a scope
+/// Draws a CSS box that takes a picture (`box_takes_picture`), from `proxy`,
+/// its own paint, as one picture while its effective fade is below 1 and it
+/// can take one. `Entries` leaves the run to draw as usual, where a box that
+/// holds its fade puts it back as a scope
 /// (`LayoutComponent::draw_proxy`). `plain` is false under a draw visitor,
 /// whose draws a picture would change. In a Screen's draw, `pass`, the
 /// picture holds what answers as the box does and leaves the rest out
@@ -490,12 +518,12 @@ pub(crate) fn draw_box(
     let Some(owner) = proxy.with_proxy(DrawableProxy::owner_handle) else {
         return BoxDrawn::Entries;
     };
-    let Some((whole, own, held, has_canvas, paints_hidden)) = owner
+    let Some((takes, own, held, has_canvas, paints_hidden)) = owner
         .with(|object| {
             let layout = object.as_layout_component()?;
             (layout.is_css_mode() && !layout.is_artboard()).then(|| {
                 (
-                    layout.clipped_axes() == (true, true) && run_holds_subtree(layout),
+                    box_takes_picture(layout),
                     layout.opacity(),
                     held_box_fade(layout),
                     layout.group_picture.holds_canvas(),
@@ -512,7 +540,7 @@ pub(crate) fn draw_box(
     let hold = pass.zip(layer).map(|(pass, layer)| pass.hold(layer));
     // A box at `visibility: hidden` whose content draws nothing draws
     // nothing at all, so it takes no picture.
-    let drew = (whole && plain && effective > 0.0 && effective < 1.0)
+    let drew = (takes && plain && effective > 0.0 && effective < 1.0)
         .then(|| box_run(proxy, &owner))
         .flatten()
         .filter(|run| !run.lone && !(paints_hidden && run.empty))
@@ -563,7 +591,8 @@ pub(crate) fn past_box(
 }
 
 /// A box's run in the sorted list, which the sort keeps whole for a box that
-/// clips: its proxy, its content, then the box, whose draw restores the clip.
+/// clips or fades (`box_run_is_whole`): its proxy, its content, then the box,
+/// whose draw restores what its proxy saved.
 struct BoxRun {
     end: RuntimeDrawableOccurrence,
     /// Its content is one image and nothing else, so it keeps its per-paint
@@ -615,10 +644,22 @@ fn draw_box_picture(
     hold: Option<ScreenPass>,
 ) -> Option<(RuntimeDrawableOccurrence, bool)> {
     let host = canvas_host(root)?;
-    let Term::Area(area) = owner
-        .with_mut(|object| object.as_layout_component_mut().map(clipped_box))
-        .flatten()?
-    else {
+    let clips = owner
+        .with(|object| {
+            object
+                .as_layout_component()
+                .map(|layout| layout.clipped_axes() == (true, true))
+        })
+        .flatten()?;
+    let term = if clips {
+        owner
+            .with_mut(|object| object.as_layout_component_mut().map(clipped_box))
+            .flatten()?
+    } else {
+        // Read out of the box's borrow: its proxy's bound reads the box.
+        drawn_run(root, proxy, &end)
+    };
+    let Term::Area(area) = term else {
         return None;
     };
     // Out of the box for the draw: its proxy and its draw borrow it.
@@ -1280,10 +1321,11 @@ pub(crate) fn save_box_clip(proxy: &RuntimeDrawableOccurrence, renderer: &mut Re
     });
 }
 
-/// A flight's draw inside clipping boxes' brackets (paint_order.rs,
-/// `Escape`): restores the clip each of `boxes`, innermost first, has open
-/// on `renderer`, and answers those it restored. Their held fades go with
-/// their clips, so the flight draws at its own strength as it does outside.
+/// A flight's draw inside boxes' brackets (paint_order.rs, `Escape`):
+/// restores the save each of `boxes`, innermost first, has open on
+/// `renderer`, its clip or a fading box's scope alone, and answers those it
+/// restored. Their held fades go with their saves, so the flight draws at its
+/// own strength as it does outside.
 pub(crate) fn leave_box_clips(boxes: &[CoreHandle], renderer: &mut Renderer) -> Vec<CoreHandle> {
     boxes
         .iter()
@@ -2010,6 +2052,72 @@ fn box_clip(layout: &LayoutComponent) -> Term {
     Term::of(clip)
 }
 
+/// What a box that doesn't clip both axes draws, in its artboard's space: the
+/// painted bound of each entry of its run that draws, from `proxy`, its own
+/// paints, up to `end`, the box, which paints nothing. The walk is upstream's
+/// `rangeDrawBounds` (artboard.cpp:3183), which a layer mask reads for its
+/// run, with its skips: what won't draw, what an empty clip hides, and clip
+/// and mask markers. It also leaves out what our layer draws elsewhere or
+/// not at all: an entry of `root`'s copy flying in place, which its lift
+/// draws (css_layout/lift.rs), and a box's own paint with no shape paint.
+/// Only an exact bound counts, since a picture cuts off anything its box
+/// misses: one an entry pads (a text's, whose glyphs can reach past its line
+/// boxes) or can't give (a list's, a mesh's) leaves the box with no picture,
+/// and its fade goes paint by paint as a scope.
+fn drawn_run(
+    root: &CoreHandle,
+    proxy: &RuntimeDrawableOccurrence,
+    end: &RuntimeDrawableOccurrence,
+) -> Term {
+    let skip = root
+        .with_downcast::<Artboard, _>(|artboard| {
+            (artboard.drawing_lift == 0).then(|| Rc::clone(&artboard.lifts.borrow().skip))
+        })
+        .flatten();
+    let mut term = Term::Empty;
+    let mut empty_clips = 0;
+    let mut current = Some(proxy.clone());
+    while let Some(entry) = current {
+        if entry == *end {
+            break;
+        }
+        current = entry.with(Drawable::prev_drawable).flatten();
+        let before = empty_clips;
+        empty_clips += entry.empty_clip_count();
+        if empty_clips != before
+            || empty_clips > 0
+            || !entry.will_draw()
+            || entry.is_clip_start()
+            || entry.is_clip_end()
+            || entry.is_mask_start()
+            || entry.is_mask_end()
+            || skip.as_ref().is_some_and(|skip| skip.contains(&entry))
+            || is_paintless_box(&entry)
+        {
+            continue;
+        }
+        let mut painted = Aabb::default();
+        term = term.joined(match entry.painted_world_bounds(&mut painted) {
+            BoundsFidelity::Exact => Term::of(painted),
+            BoundsFidelity::Approximate | BoundsFidelity::None => return Term::Unknown,
+        });
+    }
+    term
+}
+
+/// A box's own paint with no shape paint, which draws nothing.
+fn is_paintless_box(entry: &RuntimeDrawableOccurrence) -> bool {
+    box_of(entry).is_some_and(|owner| {
+        owner
+            .with(|object| {
+                object
+                    .as_layout_component()
+                    .is_some_and(|layout| !layout.has_shape_paints())
+            })
+            .unwrap_or(false)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2111,6 +2219,66 @@ mod tests {
         assert_eq!(held("B"), 1.0, "outside it, at its own strength");
         assert_eq!(held("E"), 0.25, "under C, in the Screen's picture");
         assert_eq!(held("D"), 1.0, "lifted above every row, past C");
+    }
+
+    /// UNIV-7958: a CSS box that doesn't clip holds its own fade out of what
+    /// its children render at, as a box that clips does, so its draw applies
+    /// it once, to its picture. A box "inner" under a box "outer" at 0.5,
+    /// neither clipping, renders at 1 and shows at 0.5. Main hands the outer
+    /// box's fade down to each paint, so "inner" renders at 0.5 and nothing
+    /// is held.
+    #[test]
+    fn a_box_that_does_not_clip_holds_its_fade() {
+        use crate::group_opacity_fixture::{Block, Item, Scene, Unit, box_record};
+        use crate::source::transform_component::TransformComponent;
+        use crate::{File, RuntimeFactoryHandle};
+        use nuxie_render_api::{PersistentFactory, RecordingFactory};
+
+        let mut factory = PersistentFactory::new(RecordingFactory::new());
+        let scene = Scene {
+            root: Unit {
+                items: vec![Item::Block(Block {
+                    name: Some("outer"),
+                    at: (40.0, 40.0),
+                    size: (160.0, 160.0),
+                    opacity: Some(0.5),
+                    items: vec![Item::Block(Block {
+                        name: Some("inner"),
+                        size: (60.0, 60.0),
+                        color: Some(0xffc8_c8c8),
+                        ..Block::default()
+                    })],
+                    ..Block::default()
+                })],
+                ..Unit::css(300.0, 300.0)
+            },
+            units: Vec::new(),
+            photo: None,
+        };
+        let file = File::import(
+            &scene.bytes(),
+            RuntimeFactoryHandle::from_factory(&mut factory).unwrap(),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let artboard = file.with_file(File::artboard_default).unwrap();
+        artboard.advance_default(1.0 / 60.0);
+        let inner = box_record(&artboard, "inner")
+            .with(|record| record.component_parent_handle())
+            .flatten()
+            .expect("the box");
+        let renders_at = inner
+            .with(|object| {
+                use crate::mechanical_port::source::generated::core_registry::CoreCapabilities;
+                object
+                    .as_transform_component()
+                    .map(TransformComponent::render_opacity)
+            })
+            .flatten();
+        assert_eq!(renders_at, Some(1.0), "inner renders at 1");
+        assert_eq!(held_out_of(&inner), 0.5, "and shows at outer's 0.5");
     }
 
     /// Ruling U13's check: in a test build, a Screen's draw fails when where

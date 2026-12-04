@@ -5984,8 +5984,8 @@ impl Artboard {
                     }
                 }
             }
-            // Our layer: a CSS box that clips both axes draws its run as one
-            // picture while it fades, and in a Screen's draw goes on to what
+            // Our layer: a CSS box that fades, or clips both axes, draws its
+            // run as one picture while it fades, and in a Screen's draw goes on to what
             // its picture left out (css_layout/group_opacity.rs).
             let drawn = crate::css_layout::group_opacity::draw_box(
                 root,

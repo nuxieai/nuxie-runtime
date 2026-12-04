@@ -1810,6 +1810,64 @@ fn a_page_is_not_settled_while_ended_motions_wait_to_be_reported() {
     }
 }
 
+/// A page that owes its driver a report, and nothing else, is not settled.
+/// On a static page, whose own playback is always settled, a motion ends
+/// with a driver that writes nothing: the host has its report in the step
+/// it ends, and the driver in the first round of the next step. The step it
+/// ends in is not settled, though nothing plays and its driver changed
+/// nothing; the step that hands it over is.
+#[test]
+fn a_page_whose_driver_is_owed_a_report_is_not_settled() {
+    use crate::ArtboardInstance;
+    use crate::page_player::{
+        DriverFault, DriverRound, HostDriver, PagePlayer, Playback, SceneWriter,
+    };
+    use std::{cell::RefCell, rc::Rc};
+    /// Writes nothing; logs the motions each round is told ended.
+    struct Listening(Rc<RefCell<Vec<CommandId>>>);
+    impl HostDriver for Listening {
+        fn drive(
+            &mut self,
+            round: DriverRound<'_>,
+            _: &mut SceneWriter<'_>,
+        ) -> Result<(), DriverFault> {
+            self.0.borrow_mut().extend(
+                round
+                    .reports
+                    .iter()
+                    .filter_map(|report| report.motion_ended),
+            );
+            Ok(())
+        }
+    }
+    let live = Live::load(&fixtures::flex_row()).expect("flex row");
+    let mut board =
+        ArtboardInstance::from_native_handle(live._file.clone(), 0, live.instance.clone());
+    let mut playback = Playback::StaticArtboard;
+    let player = PagePlayer::default();
+    let heard = Rc::new(RefCell::new(Vec::new()));
+    player
+        .set_driver(Some(Box::new(Listening(heard.clone()))))
+        .expect("a driver");
+    assert!(player_step(&player, &mut board, &mut playback, 0.25).settled);
+    let mut commands = fade(1000, 0, &[0]);
+    commands.push(play(1, 1000, &[Some(ObjectRef::Loaded(6))]));
+    live.apply(&commands).expect("the motion plays");
+    let ending = player_step(&player, &mut board, &mut playback, 2.0);
+    let ended: Vec<_> = ending
+        .events
+        .iter()
+        .filter_map(|e| e.motion_ended)
+        .collect();
+    assert_eq!(ended, [1], "the host has it in the step it ends");
+    assert!(heard.borrow().is_empty(), "the driver has not heard it");
+    assert!(!ending.settled, "the page owes its driver the report");
+    let handed = player_step(&player, &mut board, &mut playback, 0.25);
+    assert_eq!(*heard.borrow(), [1], "the driver hears it once");
+    assert!(handed.events.is_empty(), "not to the host a second time");
+    assert!(handed.settled);
+}
+
 /// A motion in flight leaves the page unsettled at every step, one of zero
 /// time too, whatever plays the page: nothing (a static page), a state
 /// machine, or a linear animation that has finished. The zero-time step

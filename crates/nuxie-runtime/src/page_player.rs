@@ -681,8 +681,7 @@ impl PagePlayer {
                         // played by command animates it: while one plays,
                         // the page advances by the step's elapsed time and
                         // keeps going (docs/PORTING.md "Motion by command").
-                        let root = artboard.native_handle().core_handle();
-                        let elapsed = if crate::Artboard::has_playing_motions(&root) {
+                        let elapsed = if self.owed(artboard).motion_playing {
                             prepared.elapsed_seconds
                         } else {
                             0.0
@@ -705,16 +704,6 @@ impl PagePlayer {
                     }
                 }
             };
-        // A motion played by command that is still in flight after the step
-        // is continuation pending, whatever plays the page and whatever time
-        // the step took: the step keeps going and is not settled, as a
-        // playing animation's would be. A zero-time step advances it by
-        // nothing, so the advance alone does not say so. Whether the step
-        // changed anything (`dirty`) is the advance's answer, not this one.
-        if crate::Artboard::has_playing_motions(&artboard.native_handle().core_handle()) {
-            keep_going = true;
-            runtime_settled = false;
-        }
         runtime_dirty |= ticked.wrote;
 
         #[cfg(feature = "test-support")]
@@ -751,12 +740,30 @@ impl PagePlayer {
             state_changes.len(),
         )
         .map_err(budget_error)?;
+        // The step spends its budget in one order (`StepEventBudget`): the
+        // reports carried in for the driver first, oldest first, as many as
+        // fit; then the runtime's own reports, which fit or fail the step;
+        // then, after the driver's rounds, the motions that ended. Carried
+        // reports go only to the driver's first round: the host had them in
+        // the step that made them.
+        let has_driver = self.has_driver();
+        let carried = if advances && has_driver {
+            match self.admit_carried(&mut budget) {
+                Ok(carried) => carried,
+                Err(error) => {
+                    boundary.poisoned.set(true);
+                    return Err(error);
+                }
+            }
+        } else {
+            Vec::new()
+        };
         let mut events = own_dispatched_events(reported_events, &mut budget, &field_text)
             .map_err(budget_error)?;
-        events.extend(own_motion_reports(artboard, &mut budget).map_err(budget_error)?);
         // The driver's rounds run here, after the advance and before the
         // step's result is assembled. What each output does with them:
-        // - events: each round's reports are appended (`drive`).
+        // - events: each round's reports are appended (`drive`); the motions
+        //   that ended follow, after the rounds.
         // - dirty: a round's write or settle change marks the step dirty, and
         //   the C render revision and `render_required` follow `dirty`.
         // - settled: a write or a settle that changed the scene leaves
@@ -784,6 +791,7 @@ impl PagePlayer {
                     driver.as_mut(),
                     artboard,
                     playback,
+                    carried,
                     &mut events,
                     &mut budget,
                     &field_text,
@@ -827,6 +835,35 @@ impl PagePlayer {
                     }
                 }
             }
+        }
+        // The motions that ended spend the step's budget last, after the
+        // driver's rounds, so in this step they never crowd out a report
+        // that cannot wait (`StepEventBudget`). A driver is handed them in
+        // the first round of its next step, behind any report still carried
+        // for it; there they are carried reports, which that step admits
+        // first.
+        let completions = own_motion_reports(artboard, &mut budget);
+        if has_driver && !completions.is_empty() {
+            let Ok(mut undelivered) = self.undelivered_reports.try_borrow_mut() else {
+                boundary.poisoned.set(true);
+                return failure(ErrorKind::ReentrantCall, "player driver is active");
+            };
+            undelivered.extend(completions.iter().cloned());
+        }
+        events.extend(completions);
+        // What the page owes, whatever plays it and whatever its driver did:
+        // a motion in flight, a completion waiting for room, or a report
+        // waiting for the driver each leave the step unsettled. A motion in
+        // flight also keeps the step going, since only time moves it, and a
+        // zero-time step moves it by nothing, so the advance alone does not
+        // say so. Whether the step changed anything (`dirty`) is the
+        // advance's and the rounds' answer, not this one.
+        let owed = self.owed(artboard);
+        if owed.motion_playing {
+            keep_going = true;
+        }
+        if owed.any() {
+            runtime_settled = false;
         }
         // A running transition is work still to do: the step is not
         // settled, which is how a step asks for the next frame.
@@ -1274,6 +1311,25 @@ struct Drive {
     cut_off: bool,
 }
 
+/// Why a page owes another step whatever its playback says
+/// (`PagePlayer::owed`). While any holds the step is not settled.
+struct Owed {
+    /// A motion played by command is in flight: the page also keeps going,
+    /// as a playing animation does, since only time moves it on.
+    motion_playing: bool,
+    /// A one-shot motion ended and waits for a step with room to report it.
+    completion_queued: bool,
+    /// A report waits to be handed to the driver: carried from a round cut
+    /// off at the bound, or a completion the driver has not seen.
+    report_carried: bool,
+}
+
+impl Owed {
+    fn any(&self) -> bool {
+        self.motion_playing || self.completion_queued || self.report_carried
+    }
+}
+
 impl PagePlayer {
     /// Set the host driver every ordinary step asks after its advance, or
     /// clear it with `None`. Returns the driver it replaces. A player with no
@@ -1311,30 +1367,57 @@ impl PagePlayer {
             .map_or(true, |driver| driver.is_some())
     }
 
-    /// The driver's rounds of one step, after its advance. `events` holds the
-    /// step's reports; each settle's reports are appended to it. `budget` is
-    /// the step's, with the advance's reports already charged: the reports
-    /// carried from the last step and each settle's are charged to it before
-    /// the driver sees them. `field_text` is the step's field text bound.
+    /// Admit, oldest first, the reports carried in for the driver that fit
+    /// the step's `budget`, the first it spends (`StepEventBudget`), and take
+    /// them from the queue. The rest stay queued, in order, ahead of any the
+    /// step adds, so the page owes another step (`Owed`).
+    fn admit_carried(&self, budget: &mut StepEventBudget) -> Result<Vec<OwnedPlayerEvent>, Error> {
+        let mut queue = self
+            .undelivered_reports
+            .try_borrow_mut()
+            .map_err(|_| Error {
+                kind: ErrorKind::ReentrantCall,
+                message: "player driver is active".into(),
+            })?;
+        let admitted = budget.admit_waiting(queue.len(), |index, budget| {
+            budget.admit_owned(std::slice::from_ref(&queue[index]))
+        });
+        Ok(queue.drain(..admitted).collect())
+    }
+
+    /// What the page owes after a step: whether it needs another step though
+    /// its playback has nothing more to do. Read once, after the driver's
+    /// rounds and the step's last reports, for every playback.
+    fn owed(&self, artboard: &ArtboardInstance) -> Owed {
+        let root = artboard.native_handle().core_handle();
+        Owed {
+            motion_playing: crate::Artboard::has_playing_motions(&root),
+            completion_queued: crate::Artboard::ended_motion_count(&root) > 0,
+            report_carried: self
+                .undelivered_reports
+                .try_borrow()
+                .map_or(true, |queue| !queue.is_empty()),
+        }
+    }
+
+    /// The driver's rounds of one step, after its advance. `carried` are the
+    /// reports carried in for it that the step admitted (`admit_carried`);
+    /// the first round is handed them, then the step's own `events`. Each
+    /// settle's reports are appended to `events`. `budget` is the step's,
+    /// with the carried reports and the advance's charged already; each
+    /// settle's reports are charged to it before the driver sees them.
+    /// `field_text` is the step's field text bound.
     fn drive(
         &self,
         driver: &mut dyn HostDriver,
         artboard: &mut ArtboardInstance,
         playback: &mut Playback,
+        carried: Vec<OwnedPlayerEvent>,
         events: &mut Vec<OwnedPlayerEvent>,
         budget: &mut StepEventBudget,
         field_text: &FieldTextWindow,
     ) -> Result<Drive, Error> {
-        let mut first_reports = std::mem::take(
-            &mut *self
-                .undelivered_reports
-                .try_borrow_mut()
-                .map_err(|_| Error {
-                    kind: ErrorKind::ReentrantCall,
-                    message: "player driver is active".into(),
-                })?,
-        );
-        budget.admit_owned(&first_reports).map_err(budget_error)?;
+        let mut first_reports = carried;
         first_reports.extend(events.iter().cloned());
         let mut drive = Drive {
             rounds: 0,
@@ -1393,9 +1476,9 @@ impl PagePlayer {
             round_start = events.len();
             events
                 .extend(own_dispatched_events(reported, budget, field_text).map_err(budget_error)?);
-            events.extend(own_motion_reports(artboard, budget).map_err(budget_error)?);
             if drive.rounds == MAX_DRIVER_ROUNDS {
                 drive.cut_off = true;
+                // Behind any carried in that did not fit this step.
                 if let Ok(mut undelivered) = self.undelivered_reports.try_borrow_mut() {
                     undelivered.extend(events[round_start..].iter().cloned());
                 }
@@ -1742,6 +1825,21 @@ type BudgetFailure = (ErrorKind, &'static str);
 /// bound carries into the next step's first round. A batch is charged before
 /// it is copied, kept or handed to a driver, so no batch starts a count of
 /// its own.
+///
+/// A step spends it in one order:
+/// 1. the reports carried in for the driver (`PagePlayer::admit_carried`),
+///    oldest first: they can wait;
+/// 2. the runtime's own reports, from the step's input, its advance and
+///    each settle of a driver round (`own_dispatched_events`): they cannot
+///    wait, so they fit or fail the step;
+/// 3. the one-shot motions that ended (`own_motion_reports`), in the order
+///    they ended, after the driver's rounds: they can wait, and take only
+///    what is left.
+///
+/// The reports that can wait are admitted at one point (`admit_waiting`)
+/// and nowhere else charged or made: what does not fit stays queued, in
+/// order, for a later step, and never fails this one.
+#[derive(Clone)]
 pub struct StepEventBudget {
     events: usize,
     properties: usize,
@@ -1899,13 +1997,25 @@ impl StepEventBudget {
         self.charge(strings, "runtime event bytes exceed step bound")
     }
 
-    /// How many more reports with no properties and no owned bytes the step
-    /// has room for: what its count bound and its structural bytes leave.
-    fn room_for_bare_reports(&self) -> usize {
-        let by_count = MAX_PLAYER_STEP_EVENTS.saturating_sub(self.events);
-        let by_bytes = MAX_PLAYER_STEP_RESULT_BYTES.saturating_sub(self.bytes)
-            / std::mem::size_of::<OwnedPlayerEvent>();
-        by_count.min(by_bytes)
+    /// The one admission point for the reports that can wait: of `count`
+    /// waiting reports, oldest first, admit each that fits whole (`cost`
+    /// charges the one at an index) and stop at the first that does not.
+    /// That one and those behind it stay queued, in order, for a later
+    /// step. A report is charged whole or not at all, and admission never
+    /// fails the step. How many were admitted, from the front.
+    fn admit_waiting(
+        &mut self,
+        count: usize,
+        cost: impl Fn(usize, &mut Self) -> Result<(), BudgetFailure>,
+    ) -> usize {
+        for index in 0..count {
+            let mut trial = self.clone();
+            if cost(index, &mut trial).is_err() {
+                return index;
+            }
+            *self = trial;
+        }
+        count
     }
 
     fn charge(&mut self, bytes: Option<usize>, message: &'static str) -> Result<(), BudgetFailure> {
@@ -1960,6 +2070,18 @@ fn optional_owned_bytes(value: Option<&str>) -> Option<Box<[u8]>> {
 
 /// Own a batch of the step's own reports. A report that came past the step's
 /// field text bound ends the step as one past its budget does.
+///
+/// These reports cannot wait for a later step, so they fit the step's budget
+/// or fail the step, as before reports could wait (`StepEventBudget`):
+/// - the machine's list of them lives one frame: each frame starts it empty
+///   (host_state_machine.rs:639-641, `begin_native_frame`), so a report left
+///   on it is gone by the next step;
+/// - a report's field text is copied, and charged to the step's field text
+///   window, when the runtime makes it (state_machine_instance.rs:271-290,
+///   `FieldTextWindow::copy`, opened per step at page_player.rs:510-511), not
+///   when the step admits it.
+///
+/// Whether they should wait too rather than fail the step is UNIV-7865.
 fn own_dispatched_events(
     reported: Vec<StateMachineReportedEvent>,
     budget: &mut StepEventBudget,
@@ -1977,7 +2099,8 @@ fn own_dispatched_events(
 /// Own a batch of `reported`, charged to the step's `budget` before anything
 /// is allocated: the batch's count, properties and structural size first,
 /// then each report's deep copy (`deep_copy` charges it) before `own` makes
-/// it. Every report a step owns from the runtime is made here.
+/// it. Every report a step owns from the runtime's machines is made here;
+/// those cannot wait (`StepEventBudget`), so a batch fits or fails the step.
 fn own_charged<R>(
     reported: Vec<R>,
     budget: &mut StepEventBudget,
@@ -2072,28 +2195,27 @@ fn own_reported_event(event: StateMachineReportedEvent) -> OwnedPlayerEvent {
 }
 
 /// Own the reports of the one-shot motions played by command on `artboard`
-/// that reached their end since the last take, charged to the step's
-/// `budget` first (`own_charged`). Only as many as the step still has room
-/// for are taken from the artboard's queue; the rest stay queued, in the
-/// order they ended, for the next take. So no report is lost or made twice,
-/// a backlog allocates no more than the step may hold, and it never fails
-/// the step: a step that fails poisons its page occurrence, and no later
-/// step could report them.
+/// that reached their end and wait to be reported, the last of a step's
+/// reports (`StepEventBudget`). They can wait, so they are admitted at the
+/// one point (`admit_waiting`), in the order they ended, and only those
+/// admitted are taken from the artboard's queue and made; the rest stay
+/// queued, in order, for the next step. So none is lost or made twice, a
+/// backlog allocates no more than the step may hold, and it never fails the
+/// step: a step that fails poisons its page occurrence, and no later step
+/// could report them.
 fn own_motion_reports(
     artboard: &ArtboardInstance,
     budget: &mut StepEventBudget,
-) -> Result<Vec<OwnedPlayerEvent>, BudgetFailure> {
-    let ended = crate::Artboard::take_ended_motions(
-        &artboard.native_handle().core_handle(),
-        budget.room_for_bare_reports(),
-    );
-    own_charged(
-        ended,
-        budget,
-        |_| 0,
-        // A motion's report owns nothing beyond its structural size.
-        |_, _| Ok(()),
-        |motion| OwnedPlayerEvent {
+) -> Vec<OwnedPlayerEvent> {
+    let root = artboard.native_handle().core_handle();
+    // A motion's report has no properties and owns nothing beyond its
+    // structural size.
+    let admitted = budget.admit_waiting(crate::Artboard::ended_motion_count(&root), |_, budget| {
+        budget.admit_batch(1, std::iter::once(0))
+    });
+    crate::Artboard::take_ended_motions(&root, admitted)
+        .into_iter()
+        .map(|motion| OwnedPlayerEvent {
             context: None,
             source_artboard_global_id: None,
             event_local_index: usize::MAX,
@@ -2107,8 +2229,8 @@ fn own_motion_reports(
             listener_target_local_id: None,
             field_text: None,
             motion_ended: Some(motion),
-        },
-    )
+        })
+        .collect()
 }
 
 /// The delay a step publishes: how long before the end of the step the event

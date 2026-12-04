@@ -810,10 +810,22 @@ impl ProxyDrawing for LayoutProxy {
             }
         });
     }
+    /// The box's `is_hidden`, which hits, bounds and covering ask. The draw
+    /// list asks `keeps_scope` too: a box at `visibility: hidden` keeps its
+    /// clip and held fade for what it holds.
     fn is_proxy_hidden(&self) -> bool {
         self.owner
             .with(|owner| owner.drawable_is_hidden())
             .unwrap_or(true)
+    }
+    fn keeps_scope(&self) -> bool {
+        self.owner
+            .with(|owner| {
+                owner
+                    .as_layout_component()
+                    .is_some_and(LayoutComponent::keeps_scope_hidden)
+            })
+            .unwrap_or(false)
     }
     fn owner_handle(&self) -> CoreHandle {
         self.owner.clone()
@@ -3066,6 +3078,17 @@ impl LayoutComponent {
     pub(crate) fn is_hidden_except_in_place(&self) -> bool {
         self.base.base.is_hidden_except_in_place() || self.is_collapsed()
     }
+    /// Our layer: this box is hidden only by `visibility: hidden`, so it
+    /// keeps its scope for what it holds (docs/CSS_LAYOUT.md, 4.7): its
+    /// proxy still saves its clip and puts on the fade it holds, and its own
+    /// draw restores them, but it draws none of its own paints
+    /// (`draw_proxy_scoped`). Everything else, hits, bounds, geometry and
+    /// the reading order, asks `is_hidden`. Only a CSS record sets the bit,
+    /// so a Rive-made box never keeps a scope hidden: its hidden flag and
+    /// its collapse skip its proxy, as upstream's do.
+    pub(crate) fn keeps_scope_hidden(&self) -> bool {
+        self.base.base.is_hidden_in_place() && !self.is_hidden_except_in_place()
+    }
     pub fn is_collapsed(&self) -> bool {
         if self.base.base.base.base.base.is_collapsed() {
             return true;
@@ -3162,6 +3185,11 @@ impl LayoutComponent {
         if save_for_clip && !css {
             self.save_clip(renderer);
         }
+        // A box at `visibility: hidden` keeps its clip and its held fade for
+        // what it holds, and draws none of its own paints
+        // (`keeps_scope_hidden`). Every caller comes here: its proxy, its
+        // picture and a Screen's passes.
+        let paints = paints.filter(|_| !self.keeps_scope_hidden());
         if let Some(paints) = paints {
             let scope = paints * held;
             let scoped = scope < 1.0;
@@ -3426,7 +3454,9 @@ impl LayoutComponent {
     }
     pub fn update_render_path(&mut self) {
         {
-            if self.is_hidden()
+            // A box at `visibility: hidden` keeps its paths: its clip still
+            // cuts what it holds, wherever it has moved to.
+            if self.is_hidden_except_in_place()
                 || (self.paints.shape_paints().is_empty()
                     && !self.clips()
                     && !self.has_layout_flag(LayoutComponentFlags::HasForegroundDrawable))
@@ -6916,7 +6946,7 @@ impl LayoutComponent {
         self.has_layout_flag(LayoutComponentFlags::StyleDisplayHidden)
     }
     /// Our layer: a CSS artboard's own paints are hidden, by `display: none`
-    /// or by `visibility: hidden` (docs/CSS_LAYOUT.md, 4 and 4.6). An
+    /// or by `visibility: hidden` (docs/CSS_LAYOUT.md, 4 and 4.7). An
     /// artboard is drawn by its host or the page, not by its own draw list
     /// entry, so its paints ask this, the parts of `is_hidden` its own
     /// record decides, while its host's draw asks the rest.

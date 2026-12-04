@@ -469,6 +469,8 @@ impl ArtboardComponentList {
         self.invalidate_ordered_list_indices_cache();
         for artboard in self.artboard_instances_map.values() {
             artboard.cleanup_focus_tree();
+            // Our layer (UNIV-7710): every row is let go of.
+            Artboard::unmount(artboard);
         }
         self.remove_list_scope_focus_node();
         self.list_row_focus_nodes.clear();
@@ -518,6 +520,8 @@ impl ArtboardComponentList {
         });
         for artboard in &artboards {
             artboard.cleanup_focus_tree();
+            // Our layer (UNIV-7710): every row is let go of.
+            Artboard::unmount(artboard);
         }
         drop(artboards);
         owner.with_downcast_mut::<Self, _>(|list| {
@@ -788,14 +792,7 @@ impl ArtboardComponentList {
 
     fn pool_list_item(&mut self, list_item: &CoreHandle) {
         let source = self.find_artboard(list_item);
-        // Our layer (UNIV-7710): a row that owes time is discarded, not
-        // pooled, as a row of a keyed list is: nothing advances a pooled
-        // row, and its motions and leaving boxes go with it.
-        let owes_time = self
-            .artboard_instances_map
-            .get(list_item)
-            .is_some_and(|row| row.with_artboard(|row| row.owes_time()));
-        let reusable = !owes_time
+        let reusable = !self.row_owes_time(list_item)
             && source.as_ref().is_some_and(|source| {
                 source
                     .with_downcast::<Artboard, _>(|artboard| {
@@ -828,6 +825,17 @@ impl ArtboardComponentList {
                 .push(machine);
         }
         self.remove_artboard(list_item.clone());
+    }
+
+    /// Our layer (UNIV-7710): the one pool rule, for an item scrolled out
+    /// as for one taken out. A row that owes time is never pooled: it is
+    /// discarded with its item, as a row of a keyed list is, since nothing
+    /// gives a pooled row time, and its motions and leaving boxes go with
+    /// it. A pooled row so owes nothing.
+    fn row_owes_time(&self, list_item: &CoreHandle) -> bool {
+        self.artboard_instances_map
+            .get(list_item)
+            .is_some_and(|row| row.with_artboard(|row| row.owes_time()))
     }
 
     fn create_or_reuse_artboard_at_occurrence(owner: &CoreHandle, index: i32) {
@@ -1774,9 +1782,9 @@ impl ArtboardComponentList {
             })
             .expect("live ArtboardComponentList");
         if inactive {
-            // Our layer (UNIV-7710): rows still owe the motions and exits on
-            // them their time.
-            Artboard::advance_owed_time_skipped_by(owner, &[], elapsed_seconds);
+            // Our layer (UNIV-7710): rows are still owed the time of the
+            // motions and exits on them.
+            Artboard::hand_down_owed_time(owner, elapsed_seconds, &[]);
             return false;
         }
         // Upstream 8e1862e2: new fallback fonts reshape text, in quiet rows
@@ -1859,7 +1867,7 @@ impl ArtboardComponentList {
         // Our layer (UNIV-7710): a row this pass did not advance, one a live
         // move put to sleep, still owes the motions and exits on it their
         // time. (A row that owes time is never quiet.)
-        Artboard::advance_owed_time_skipped_by(owner, &advanced, elapsed_seconds);
+        Artboard::hand_down_owed_time(owner, elapsed_seconds, &advanced);
         #[cfg(any(test, feature = "testing"))]
         owner.with_downcast::<Self, _>(|list| {
             list.verify_quiet_rows(
@@ -3074,6 +3082,9 @@ impl ArtboardComponentList {
             artboard.cleanup_semantic_tree();
             artboard.cleanup_focus_tree();
             self.clear_artboard_override(artboard);
+            // Our layer (UNIV-7710): a row discarded is let go of. (A row
+            // pooled left the map first and stays attached, owing nothing.)
+            Artboard::unmount(artboard);
         }
         self.state_machines_map.remove(&item);
         self.artboard_instances_map.remove(&item);
@@ -3243,7 +3254,12 @@ impl ArtboardComponentList {
     }
 
     pub fn remove_virtualizable(&mut self, index: i32) {
-        if let Some(list_item) = self.list_item(index) {
+        // Our layer (UNIV-7710): a row that owes time is discarded below,
+        // not pooled (`row_owes_time`).
+        if let Some(list_item) = self
+            .list_item(index)
+            .filter(|list_item| !self.row_owes_time(list_item))
+        {
             self.set_rows_for_item(index, &list_item, None, None);
             let artboard = self.find_artboard(&list_item);
             let artboard_instance = self.artboard_instances_map.remove(&list_item);

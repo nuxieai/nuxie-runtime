@@ -1346,58 +1346,73 @@ impl Artboard {
         }) else {
             return;
         };
-        state.set_owes_time(root, owes);
+        state.set_owes_time(owes);
     }
 
     /// Our layer (UNIV-7710): the time a host gives an instance it mounts
     /// but does not advance (a hidden or paused nested artboard, a hidden
-    /// list's rows, a row asleep): the motions and exits of `instance` and of
-    /// every instance mounted under it that owes time advance by
-    /// `elapsed_seconds`, and the exits that end drop their boxes, as they do
-    /// in an advance; nothing else of them runs. So no host's skip strands a
-    /// motion or a leaving box.
+    /// list's rows, a row asleep), already at that host's clock. The
+    /// instance's own motions and exits advance by `elapsed_seconds`, and
+    /// the exits that end drop their boxes, as they do in an advance;
+    /// nothing else of it runs. Then each of its hosts hands the time down
+    /// to what it mounts (`hand_down_owed_time`), as the normal advance
+    /// would. So no host's skip strands a motion or a leaving box.
     pub(crate) fn advance_owed_time(instance: &CoreHandle, elapsed_seconds: f32) {
-        let Some(state) =
-            instance.with_downcast::<Artboard, _>(|artboard| artboard.dirty_state.clone())
-        else {
+        let Some(state) = instance.artboard_dirty_handle() else {
             return;
         };
-        let mut owing: Vec<CoreHandle> = state
-            .owing_within()
-            .into_iter()
-            .map(|(root, _)| root)
-            .collect();
         if state.owes_own_time() {
-            owing.insert(0, instance.clone());
+            Self::advance_motions_handle(instance, elapsed_seconds);
+            Self::drop_ended_exits(instance);
         }
-        for root in owing {
-            Self::advance_motions_handle(&root, elapsed_seconds);
-            Self::drop_ended_exits(&root);
+        if !state.has_owing_mounts() {
+            return;
+        }
+        let hosts = instance
+            .with_downcast::<Artboard, _>(|artboard| artboard.artboard_hosts.clone())
+            .unwrap_or_default();
+        for host in hosts.iter() {
+            Self::hand_down_owed_time(host, elapsed_seconds, &[]);
         }
     }
 
-    /// Our layer (UNIV-7710): `advance_owed_time` for each instance `host`
-    /// mounts that owes time, it or what is mounted under it, but that the
-    /// host did not advance this time (`advanced`).
-    pub(crate) fn advance_owed_time_skipped_by(
+    /// Our layer (UNIV-7710): `host` hands owed time to each instance it
+    /// mounts that owes time and that it did not advance this time
+    /// (`advanced`), one host down the chain the normal advance takes: at
+    /// the host's own clock rate (`NestedArtboard::clock_rate`; a list has
+    /// none of its own). Nothing to do unless an instance mounted in the
+    /// host's artboard owes.
+    pub(crate) fn hand_down_owed_time(
         host: &CoreHandle,
-        advanced: &[CoreHandle],
         elapsed_seconds: f32,
+        advanced: &[CoreHandle],
     ) {
-        let Some(state) = host.artboard_dirty_handle() else {
+        let Some((rate, owing)) = host
+            .with(|object| {
+                let host = object.as_artboard_host()?;
+                if !host
+                    .parent_artboard()?
+                    .artboard_dirty_handle()?
+                    .has_owing_mounts()
+                {
+                    return None;
+                }
+                let rate = object
+                    .as_nested_artboard()
+                    .map_or(1.0, NestedArtboard::clock_rate);
+                let owing: Vec<CoreHandle> = (0..host.artboard_count())
+                    .filter_map(|index| host.artboard_instance(index as i32))
+                    .filter(|instance| instance.with_artboard(|artboard| artboard.owes_time()))
+                    .map(|instance| instance.core_handle())
+                    .collect();
+                Some((rate, owing))
+            })
+            .flatten()
+        else {
             return;
         };
-        let mut skipped: Vec<CoreHandle> = Vec::new();
-        for (_, owing) in state.owing_within() {
-            let Some(mounted) = owing.mounted_by(host) else {
-                continue;
-            };
-            if !advanced.contains(&mounted) && !skipped.contains(&mounted) {
-                skipped.push(mounted);
-            }
-        }
-        for instance in skipped {
-            Self::advance_owed_time(&instance, elapsed_seconds);
+        for instance in owing.iter().filter(|owing| !advanced.contains(owing)) {
+            Self::advance_owed_time(instance, elapsed_seconds * rate);
         }
     }
 

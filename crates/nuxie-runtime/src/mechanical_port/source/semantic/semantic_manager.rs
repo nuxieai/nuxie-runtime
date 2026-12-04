@@ -218,11 +218,31 @@ impl SemanticManager {
                     || LayoutComponent::is_within_leaving(artboard)
             })
         } else {
+            // Our layer: a node left out only by its owner's `visibility:
+            // hidden` is passed through, not dropped with what it holds
+            // (`is_passed_through`).
             node.semantic_data.as_ref().is_some_and(|data| {
-                data.with_downcast::<SemanticData, _>(SemanticData::is_excluded_from_semantic_tree)
-                    .unwrap_or(false)
+                data.with_downcast::<SemanticData, _>(|data| {
+                    data.is_excluded_from_semantic_tree() && !data.is_hidden_in_place_only()
+                })
+                .unwrap_or(false)
             })
         }
+    }
+
+    /// Our layer: a node whose owner is at `visibility: hidden`, and is not
+    /// hidden any other way, is not read, but what it holds is read in its
+    /// place, as CSS reads a visible child of a hidden element
+    /// (css_layout/visibility.rs). Every node under it whose owner inherits
+    /// the value is hidden in place too.
+    fn is_passed_through(node: &SemanticNodeRef) -> bool {
+        use crate::mechanical_port::source::semantic::semantic_data::SemanticData;
+        let node = node.borrow();
+        !node.is_boundary_node
+            && node.semantic_data.as_ref().is_some_and(|data| {
+                data.with_downcast::<SemanticData, _>(SemanticData::is_hidden_in_place_only)
+                    .unwrap_or(false)
+            })
     }
 
     pub(crate) fn contains_root(&self, node: &SemanticNodeRef) -> bool {
@@ -402,6 +422,13 @@ impl SemanticManager {
         if Self::is_hidden_node(node) {
             return;
         }
+        if Self::is_passed_through(node) {
+            let children = node.borrow().children.clone();
+            for child in children {
+                Self::collect_labels(&child, text, image, absorbed);
+            }
+            return;
+        }
         let n = node.borrow();
         if is_interactive_role_value(n.role) {
             return;
@@ -425,9 +452,10 @@ impl SemanticManager {
         if Self::is_hidden_node(node) {
             return;
         }
+        let passed_through = Self::is_passed_through(node);
         let n = node.borrow();
         let children = n.children.clone();
-        let derives = is_interactive_role_value(n.role) && n.label.is_empty();
+        let derives = !passed_through && is_interactive_role_value(n.role) && n.label.is_empty();
         let id = n.id;
         drop(n);
         if derives {
@@ -464,9 +492,10 @@ impl SemanticManager {
         if Self::is_hidden_node(node) {
             return;
         }
+        let passed_through = Self::is_passed_through(node);
         let n = node.borrow();
         let children = n.children.clone();
-        if self.excluded_ids.contains(&n.id) || n.is_boundary_node {
+        if self.excluded_ids.contains(&n.id) || n.is_boundary_node || passed_through {
             drop(n);
             for child in children {
                 self.flatten_node(&child, parent_id, sibling, out);

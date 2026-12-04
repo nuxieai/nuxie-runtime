@@ -2121,11 +2121,19 @@ it keeps.
 Commands name objects two ways: `ObjectRef::Loaded(index)`, an object the
 instance was loaded with, by its index in the file's object table, and
 `ObjectRef::Id(id)`, an object created by command, by the id its `Create`
-gave. An id is given once: an id in use and an id whose object was dropped are
-both refused. Since ids are never given twice, a command id is 64 bits wide
-(`CommandId`) everywhere it goes, the byte form and the C receipt included: a
-32-bit counter at a sustained thousand creates a second would run out in
-about 49 days. A loaded index keeps the object table's 32 bits.
+gave. An instance keeps one id mark, the highest id a batch has given on it
+(`IdMark`, `Artboard::command_id_mark`), and every id a batch gives, a
+`Create`'s and a played motion's alike, must rise above it in command order.
+An id at or below the mark is refused (`IdNotAboveMark`), and the whole batch
+with it, leaving the mark where it was; a batch that applies moves the mark
+to the last id it gave. A producer never skips back below it: the machine
+gives ids from one increasing counter per presented instance, in view order;
+gaps above the mark are allowed and mean nothing. The check reads one number,
+so it costs the same after a million creates and drops as after one. Since
+ids are never given twice, a command id is 64 bits wide (`CommandId`)
+everywhere it goes, the byte form, the C receipt and `NuxSceneObject`
+included: a 32-bit counter at a sustained thousand creates a second would run
+out in about 49 days. A loaded index keeps the object table's 32 bits.
 
 What a `Create` may make. The kind must be one `make_core` makes and must be a
 component; animations, state machines, listeners, assets, data binds and the
@@ -2174,16 +2182,23 @@ Some properties take no `Set` at all, on any object:
   layout values, a shape's length, a scroll's position, velocity and
   activity): `NotAFileProperty`, read from the schema's `deserializes`;
 - a property read only when the file loads (`READ_AT_LOAD`): a box record's
-  `flightKey`, which the live move plan reads, and a scroll constraint's
-  `physicsId`, which only its import resolves, cloning the backboard's
-  physics. A created object never runs import: `ReadOnlyAtLoad`.
+  `flightKey`, which the live move plan reads. A created object never runs
+  import: `ReadOnlyAtLoad`.
 
 And some only on an object created in the same batch, where the value is
 written before attach: a property a kind reads only when attached
 (`READ_WHEN_ATTACHED`): a joystick's `xId` and `yId`, the animations it
 takes by index and plays; a tile mode's `patchIndex` and `style`, which it
 registers on its n-slicer; a scroll constraint's `virtualize` and
-`infinite`, from which it decides its scroll mode; an IK constraint's
+`infinite`, from which it decides its scroll mode, and its `physicsId`,
+which names one of the file's scroll physics by index: the created
+constraint takes a clone of it when the batch applies, as import gives a
+loaded one (`ScrollConstraint::import`; upstream
+src/constraints/scrolling/scroll_constraint.cpp:958-979), `u32::MAX` names
+none, and an index the file lacks is refused (`NoSuchPhysics`), on a
+created constraint and an existing one alike. The physics stay with the
+file after load (`File::scroll_physics_at`); a fresh clone on a running
+constraint would drop the velocity and the spring its own holds; an IK constraint's
 `parentBoneCount`, the length of the bone chain it walks once; a skin's and a
 tendon's bind matrix (`xx` to `ty`), which the skin copies and the tendon
 inverts once. On an object that existed such a `Set` is refused as
@@ -2440,7 +2455,8 @@ name an existing object. A rebuild would not take the flags back.
 Table slots and ids are never given again. A created object takes the slot
 past every slot the table has had; a slot a drop emptied, loaded or created,
 stays empty for the life of the instance, and an id whose object was dropped
-is refused (`IdDropped`). So a slot or a handle held from before a drop (a
+is at or below the instance's mark, so it is refused (`IdNotAboveMark`). So a
+slot, an id or a handle held from before a drop (a
 page player's local id, a hit list's handle, a hosted-scene index entry)
 never names a later object: an empty slot reads as nothing and a dropped
 handle reads as gone. A remaining stored table id that names a created
@@ -2967,8 +2983,10 @@ its values are written before it is attached, so each lands at once.
 
 What is not done by command: copying an edited instance, moving anything
 but a layout box, moving a box under a group or a solo or one that holds a
-host, a new asset for an existing image, Rive file values, scroll physics,
-nested artboards and component lists, animators, blends and state machines
+host, a new asset for an existing image, Rive file values, scroll physics of
+its own (a created scroll constraint takes a clone of one of the file's;
+the physics kinds themselves are not created), new physics for an existing
+scroll constraint, nested artboards and component lists, animators, blends and state machines
 and listeners (linear motions are made and played by command, below), drops
 and moves while a state machine instance is bound, and the pressable and hit
 lists of state machines. Left for later: in stage 2 a bound state machine
@@ -3151,7 +3169,9 @@ authored and keyed, a keyed layout key marks its CSS record. Those marks are
 written before the batch's one rebuild, which a `Play` asks for, so the draw
 list reads them; the definition is not touched. `End { motion }` stops a
 playing motion where it is; ending one that ended already changes nothing,
-and one never played is refused (`NoSuchMotion`). A motion id is given once.
+and one never played is refused (`NoSuchMotion`). A motion id is given once:
+like every id a batch gives, it must rise above the instance's one mark, in
+command order with the batch's creates (`IdNotAboveMark`).
 The receipt lists the definition parts among `created`, in batch order, and
 the motions in `played` and `ended`. The tree revision moves only for creates,
 drops and moves.
@@ -3229,6 +3249,15 @@ indexes are that instance's table slots, the local ids its other writes take.
 A batch that applied counts as a change, so the round's settle lays the
 instance out before the frame is drawn, as for any other write; a refused
 batch is no change.
+
+A host names an object a batch created by the id the batch gave it:
+`SceneObject::created(path, rows, id)`, and in C a `NuxSceneObject` whose
+`object_kind` is `NUX_SCENE_OBJECT_CREATED`, with the id in `created_id`.
+Every write, reset, row call, instance replacement and read (island frames,
+text field looks, text copy, semantic node lookup) resolves an object through
+one function (`object_in`, page_player/driver.rs): a loaded object by its
+slot, a created one by its id while it lives. A dropped id, or one never
+given, is `NotFound` (C `NOT_FOUND`).
 
 Through a page, a batch neither drops nor moves: every page player's machine
 binds the page's root artboard, and every keyed list's machine binds its row,

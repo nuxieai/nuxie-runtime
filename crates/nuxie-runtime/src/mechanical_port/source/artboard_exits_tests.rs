@@ -1089,28 +1089,8 @@ fn a_box_mid_transition_in_a_list_row_holds_its_frame() {
 /// the box at slot `holder`, holding that host, starts leaving; p and q hold
 /// their frames.
 fn a_mounted_box_mid_transition_holds_its_frame(what: &str, holder: u32, host: usize) {
-    use crate::mechanical_port::source::artboard_component_list::ArtboardComponentList;
-    let live = Live::load(&fixtures::gliding_hosts()).expect("gliding hosts");
-    live.apply(&fade(1000, 0, &[0])).expect("the fade");
-    let list = live.loaded(13);
-    ArtboardComponentList::mount_keyed_row_occurrence(&list, b"row", 1).expect("a row");
-    ArtboardComponentList::commit_keyed_rows_occurrence(&list);
-    live.frame(0.0);
-    live.frame(2.0);
-    live.frame(2.0);
-    let mounted = live
-        .loaded(host)
-        .with(|host| {
-            host.as_artboard_host()
-                .and_then(|host| host.artboard_instance(0))
-        })
-        .flatten()
-        .expect("a mounted artboard");
-    let [p, q] = ["p", "q"].map(|name| {
-        mounted
-            .with_artboard(|artboard| artboard.find_handle::<LayoutComponent>(name))
-            .expect("a box of the mounted artboard")
-    });
+    let live = gliding();
+    let [p, q] = boxes_of(&mounted(&live, host));
     // p narrows, so q glides over.
     assert!(CoreRegistry::set_double_handle(
         &p,
@@ -1126,6 +1106,153 @@ fn a_mounted_box_mid_transition_holds_its_frame(what: &str, holder: u32, host: u
     live.apply(&[exit(holder, 1000, &[Some(holder)])])
         .expect("the host's box leaves");
     holds(&live, &[p, q], what);
+}
+
+/// `gliding_hosts` with a fade at 1000 and one row in its list, settled.
+fn gliding() -> Live {
+    use crate::mechanical_port::source::artboard_component_list::ArtboardComponentList;
+    let live = Live::load(&fixtures::gliding_hosts()).expect("gliding hosts");
+    live.apply(&fade(1000, 0, &[0])).expect("the fade");
+    let list = live.loaded(13);
+    ArtboardComponentList::mount_keyed_row_occurrence(&list, b"row", 1).expect("a row");
+    ArtboardComponentList::commit_keyed_rows_occurrence(&list);
+    live.frame(0.0);
+    live.frame(2.0);
+    live.frame(2.0);
+    live
+}
+
+/// The first instance the host at slot `host` mounts.
+fn mounted(live: &Live, host: usize) -> RuntimeArtboardInstanceHandle {
+    live.loaded(host)
+        .with(|host| {
+            host.as_artboard_host()
+                .and_then(|host| host.artboard_instance(0))
+        })
+        .flatten()
+        .expect("a mounted artboard")
+}
+
+/// Boxes p and q of a mounted "glide" (its slots 2 and 4).
+fn boxes_of(instance: &RuntimeArtboardInstanceHandle) -> [CoreHandle; 2] {
+    ["p", "q"].map(|name| {
+        instance
+            .with_artboard(|artboard| artboard.find_handle::<LayoutComponent>(name))
+            .expect("a box of the mounted artboard")
+    })
+}
+
+// ---- Owed time across mounts ----
+
+/// Work an instance owes: box p of the nested artboard starts leaving with a
+/// fade of that instance's own; a list's row, where a bound state machine
+/// refuses any drop, plays a fade on p as a motion. Whether that work is
+/// done reads p: dropped, or faded out with no motion left playing.
+struct Owed {
+    instance: RuntimeArtboardInstanceHandle,
+    p: CoreHandle,
+}
+
+impl Owed {
+    fn on(live: &Live, host: usize) -> Self {
+        let instance = mounted(live, host);
+        let [p, _] = boxes_of(&instance);
+        let mut commands = fade(1000, 0, &[0]);
+        let p_slot = Some(ObjectRef::Loaded(2));
+        commands.push(if host == 9 {
+            exit(ObjectRef::Loaded(2), 1000, &[p_slot])
+        } else {
+            play(1, 1000, &[p_slot])
+        });
+        instance.apply_commands(&commands).expect("the work starts");
+        Self { instance, p }
+    }
+
+    fn done(&self) -> bool {
+        !self.p.is_alive()
+            || (opacity(&self.p) == 0.0
+                && self
+                    .instance
+                    .with_artboard(|artboard| artboard.playing_motions().is_empty()))
+    }
+}
+
+/// An exit or a motion on an instance a page mounts, a nested artboard or a
+/// list's row, with nothing else moving on a static page: the page advances
+/// by the step's time and is unsettled while it plays, and the step it
+/// ends in settles (the exit's box dropped in it).
+#[test]
+fn mounted_work_plays_on_a_static_page() {
+    use crate::ArtboardInstance;
+    use crate::page_player::{PagePlayer, Playback};
+    for (what, host) in [("a nested artboard's exit", 9), ("a list row's motion", 13)] {
+        let live = gliding();
+        let mut board =
+            ArtboardInstance::from_native_handle(live._file.clone(), 0, live.instance.clone());
+        let mut playback = Playback::StaticArtboard;
+        let player = PagePlayer::default();
+        player_step(&player, &mut board, &mut playback, 0.25);
+        let quiet = player_step(&player, &mut board, &mut playback, 0.25);
+        assert!(quiet.settled, "{what}: settled before");
+        let owed = Owed::on(&live, host);
+        for step in 0..3 {
+            let output = player_step(&player, &mut board, &mut playback, 0.25);
+            assert!(!owed.done(), "{what}: still playing at step {step}");
+            assert!(
+                output.keep_going && !output.settled,
+                "{what}: step {step}: keep_going {}, settled {}",
+                output.keep_going,
+                output.settled
+            );
+        }
+        let last = player_step(&player, &mut board, &mut playback, 0.25);
+        assert!(owed.done(), "{what}: done in the step it ends");
+        assert!(last.settled, "{what}: settled when it ends");
+        // A neighbor may still glide into the dropped box's place, which a
+        // static page leaves to its own layout; nothing is owed.
+        let after = player_step(&player, &mut board, &mut playback, 0.25);
+        assert!(after.settled, "{what}: settled after");
+    }
+}
+
+/// A list's row that owes time never sleeps: a row gone quiet wakes when a
+/// motion starts on it, and stays awake until the motion ends.
+#[test]
+fn a_row_that_owes_time_never_sleeps() {
+    use crate::mechanical_port::source::artboard_component_list::ArtboardComponentList;
+    let live = gliding();
+    for _ in 0..4 {
+        live.frame(0.25);
+    }
+    let skips = ArtboardComponentList::quiet_row_skips();
+    live.frame(0.25);
+    assert!(
+        ArtboardComponentList::quiet_row_skips() > skips,
+        "the row sleeps"
+    );
+    let owed = Owed::on(&live, 13);
+    for elapsed in TO_THE_END {
+        live.frame(elapsed);
+    }
+    assert!(owed.done(), "the motion ends");
+}
+
+/// A host that does not advance what it mounts still gives the exits in it
+/// their time: a paused nested artboard's box leaves and drops.
+#[test]
+fn a_paused_host_gives_its_exits_their_time() {
+    let live = gliding();
+    assert!(CoreRegistry::set_bool_handle(
+        &live.loaded(9),
+        key("NestedArtboard", "isPaused").into(),
+        true
+    ));
+    live.frame(0.0);
+    let owed = Owed::on(&live, 9);
+    for elapsed in TO_THE_END {
+        live.frame(elapsed);
+    }
+    assert!(owed.done(), "the exit ends and drops p");
 }
 
 // ---- References across removals ----

@@ -788,13 +788,21 @@ impl ArtboardComponentList {
 
     fn pool_list_item(&mut self, list_item: &CoreHandle) {
         let source = self.find_artboard(list_item);
-        let reusable = source.as_ref().is_some_and(|source| {
-            source
-                .with_downcast::<Artboard, _>(|artboard| {
-                    !artboard.hosts_artboards() && !artboard.uses_scripts()
-                })
-                .unwrap_or(false)
-        });
+        // Our layer (UNIV-7710): a row that owes time is discarded, not
+        // pooled, as a row of a keyed list is: nothing advances a pooled
+        // row, and its motions and leaving boxes go with it.
+        let owes_time = self
+            .artboard_instances_map
+            .get(list_item)
+            .is_some_and(|row| row.with_artboard(|row| row.owes_time()));
+        let reusable = !owes_time
+            && source.as_ref().is_some_and(|source| {
+                source
+                    .with_downcast::<Artboard, _>(|artboard| {
+                        !artboard.hosts_artboards() && !artboard.uses_scripts()
+                    })
+                    .unwrap_or(false)
+            });
         if !reusable || !self.artboard_instances_map.contains_key(list_item) {
             self.remove_artboard(list_item.clone());
             return;
@@ -1766,6 +1774,9 @@ impl ArtboardComponentList {
             })
             .expect("live ArtboardComponentList");
         if inactive {
+            // Our layer (UNIV-7710): rows still owe the motions and exits on
+            // them their time.
+            Artboard::advance_owed_time_skipped_by(owner, &[], elapsed_seconds);
             return false;
         }
         // Upstream 8e1862e2: new fallback fonts reshape text, in quiet rows
@@ -1782,6 +1793,7 @@ impl ArtboardComponentList {
         let advance_nested = flags.contains(AdvanceFlags::ADVANCE_NESTED);
         let new_frame = flags.contains(AdvanceFlags::NEW_FRAME);
         let advancing_flags = flags & !AdvanceFlags::IS_ROOT;
+        let mut advanced = Vec::new();
         let mut index = owner
             .with_downcast::<Self, _>(|list| list.next_awake_row(0))
             .unwrap() as i32;
@@ -1821,6 +1833,7 @@ impl ArtboardComponentList {
                 .with_downcast::<Self, _>(|owner| owner.artboard_instance(index))
                 .flatten();
             if let Some(artboard) = artboard {
+                advanced.push(artboard.core_handle());
                 if artboard.advance_internal(elapsed_seconds, advancing_flags) {
                     keep_going = true;
                 }
@@ -1843,6 +1856,10 @@ impl ArtboardComponentList {
                 .with_downcast::<Self, _>(|list| list.next_awake_row(index as usize + 1))
                 .unwrap() as i32;
         }
+        // Our layer (UNIV-7710): a row this pass did not advance, one a live
+        // move put to sleep, still owes the motions and exits on it their
+        // time. (A row that owes time is never quiet.)
+        Artboard::advance_owed_time_skipped_by(owner, &advanced, elapsed_seconds);
         #[cfg(any(test, feature = "testing"))]
         owner.with_downcast::<Self, _>(|list| {
             list.verify_quiet_rows(

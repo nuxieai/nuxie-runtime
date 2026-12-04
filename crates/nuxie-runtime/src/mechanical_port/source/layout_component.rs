@@ -4751,10 +4751,8 @@ impl LayoutComponent {
 
     /// End any layout transition at the frame drawn now, box and item:
     /// both animation frames rest there, nothing is in flight and nothing
-    /// smooths, so no advance moves the box on. A snap ends one so, and
-    /// so does a box that starts leaving, with every box in it: it is drawn
-    /// where it last stood (`Artboard::start_leaving`).
-    pub(crate) fn rest_where_drawn(&mut self) {
+    /// smooths, so no advance moves the box on. A snap ends one so.
+    fn rest_where_drawn(&mut self) {
         let frame = self.current_layout_frame();
         self.css_content_layout = frame.content;
         if let Some(animation) = self.animation.as_mut() {
@@ -7150,7 +7148,11 @@ impl LayoutComponent {
                 !layout.is_collapsed() && Self::interpolation_pending(layout, animate)
             })
             .unwrap_or(false);
-        interpolating && Self::apply_interpolation_occurrence(owner, elapsed, animate)
+        // Our layer (UNIV-7710): a box in a leaving box, across mounts, is
+        // held where it is drawn; its transition never advances again.
+        interpolating
+            && !Self::is_within_leaving(owner)
+            && Self::apply_interpolation_occurrence(owner, elapsed, animate)
     }
 
     /// applyInterpolation's opening test: an animating layout whose current
@@ -7252,6 +7254,18 @@ impl LayoutComponent {
     }
 
     pub fn interrupt_animation_occurrence(owner: &CoreHandle) {
+        // Our layer (UNIV-7710): a box in a leaving box is held where it is
+        // drawn, not finished at its target.
+        let animating = owner
+            .with(|object| {
+                object.as_layout_component().is_some_and(|layout| {
+                    layout.animates() && layout.current_animation_data_ref().is_some()
+                })
+            })
+            .unwrap_or(false);
+        if animating && Self::is_within_leaving(owner) {
+            return;
+        }
         let changed = owner
             .with_mut(|object| {
                 let layout = object.as_layout_component_mut().unwrap();
@@ -7275,8 +7289,13 @@ impl LayoutComponent {
     /// returned in place. Its motion in flight is a state holder: it ends
     /// where it was going, and both of its frames rest there, as a snap
     /// leaves them. That is the layout its properties give, so no property
-    /// is written. Whether one was in flight.
+    /// is written. Whether one was in flight. Our layer (UNIV-7710): a box
+    /// in a leaving box is held where it is drawn until it is dropped, so a
+    /// reset leaves it be.
     pub fn reset_in_place_occurrence(owner: &CoreHandle) -> bool {
+        if Self::is_within_leaving(owner) {
+            return false;
+        }
         let ended = owner
             .with_mut(|object| object.as_layout_component_mut().map(Self::reset_in_place))
             .flatten()

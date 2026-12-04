@@ -4956,12 +4956,17 @@ impl Artboard {
         }
     }
 
+    /// The one solve and commit of an artboard's layout. Our layer
+    /// (UNIV-7710): an artboard mounted in a leaving box solves and commits
+    /// nothing for as long as the box leaves, so its boxes keep the frames
+    /// they are drawn at (docs/CSS_LAYOUT.md 4.6); its styles still sync.
     pub fn sync_style_changes_with_update_handle(root: &CoreHandle, force_update: bool) {
         if Self::sync_style_changes_handle(root)
             && (force_update
                 || root
                     .with_downcast::<Artboard, _>(Artboard::updates_own_layout)
                     .unwrap_or(false))
+            && !LayoutComponent::is_within_leaving(root)
         {
             // This is the translated Artboard::calculateLayout entry, before
             // calculateLayoutInternal delegates to the approved Taffy backend.

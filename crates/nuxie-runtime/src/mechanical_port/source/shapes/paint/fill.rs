@@ -93,6 +93,17 @@ impl Fill {
         fill_rule_path_flags(self.base.fill_rule())
     }
 
+    /// Our layer (UNIV-7695): the fill rule picks which of its shape's paths
+    /// the fill draws, the clockwise one or not
+    /// (`ShapePaint::path_choice_changed`); the pin has no change callback
+    /// for it. Every change marks, so a set to clockwise finds the clockwise
+    /// path built. The registry's setter runs
+    /// `ShapePaint::path_choice_changed_occurrence` once it has released the
+    /// fill.
+    pub fn fill_rule_changed(&mut self) {
+        self.base.base.path_choice_changed();
+    }
+
     pub fn init_render_paint(
         &mut self,
         mutator: CoreHandle,

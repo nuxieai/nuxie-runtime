@@ -3248,7 +3248,11 @@ a flag on the box; it stays until the box is dropped):
   again (docs/CSS_LAYOUT.md 4.6). A layout transition in flight on it or on
   any box in it, smoothing included, ends where it is drawn at that batch
   (`LayoutComponent::rest_where_drawn`, the ending a snap takes), so no
-  advance moves or resizes it;
+  advance moves or resizes it. The boxes of an artboard it mounts, a nested
+  artboard's or a list row's, are among its boxes: their transitions end
+  there too, while the mounted artboard's own animations and state machines
+  play on. One walk finds them all, `subtree_across_mounts`, everything
+  under the box across mounted boundaries;
 - the tree: it stays where it is. It moves with its parent, keeps its place
   in paint order and draws as its exit plays on it;
 - hits: `Artboard::hit_test` skips every drawable at or under it, read only

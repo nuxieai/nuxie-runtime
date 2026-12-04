@@ -1133,6 +1133,74 @@ fn a_scroll_moved_out_of_css_drags_as_translated_content() {
     assert_follows(&early, &bound, &late, &fresh);
 }
 
+// ---- A hidden box ----
+
+/// The visibility page with its box "B" (id 9) at `visibility: hidden`: a
+/// shape "Dot" in it inherits hidden, a box "C" (id 19, with a FocusData)
+/// in it says visible, a group "G" says hidden, and B, C and Dot have click
+/// listeners. Each batch moves, drops, creates or shows and hides boxes
+/// around and in B; after each, a machine bound before it equals one bound
+/// after it, by its hits, groups, grid and script.
+#[test]
+fn a_machine_follows_a_batch_on_a_page_with_a_hidden_box() {
+    use crate::css_layout::{
+        keys::VISIBILITY,
+        visibility_tests::{Hide, page},
+    };
+    const A: u32 = 3;
+    const A_RECORD: u32 = 5;
+    const B: u32 = 9;
+    const B_RECORD: u32 = 11;
+    const C: u32 = 19;
+    const E: u32 = 25;
+    let bytes = page(Hide::Written);
+    let load = || Live::load(&bytes).ok_or_else(|| Unwritable::Other("does not load".into()));
+    let visibility = |record: u32, hidden: bool| Command::Set {
+        object: ObjectRef::Loaded(record),
+        property: VISIBILITY,
+        value: CommandValue::Unsigned(u32::from(hidden)),
+    };
+    let batches: Vec<(&str, Vec<Command>)> = vec![
+        (
+            "B moved after E",
+            vec![move_to(
+                ObjectRef::Loaded(B),
+                ObjectRef::Loaded(0),
+                Some(ObjectRef::Loaded(E)),
+            )],
+        ),
+        (
+            "C moved out of B",
+            vec![move_to(
+                ObjectRef::Loaded(C),
+                ObjectRef::Loaded(0),
+                Some(ObjectRef::Loaded(A)),
+            )],
+        ),
+        (
+            "A dropped",
+            vec![Command::Drop {
+                element: ObjectRef::Loaded(A),
+                exit: None,
+            }],
+        ),
+        (
+            "a box created in B",
+            box_commands(9000, ObjectRef::Loaded(B), None, fixtures::YELLOW),
+        ),
+        ("B shown", vec![visibility(B_RECORD, false)]),
+        ("A hidden", vec![visibility(A_RECORD, true)]),
+    ];
+    for (label, batch) in batches {
+        match bound_before_equals_bound_after(&load, &batch) {
+            Ok(Outcome::Same) => {}
+            Ok(Outcome::Differs(difference)) => panic!("{label}: {difference}"),
+            Ok(Outcome::Refused(problem)) => panic!("{label}: refused, {problem}"),
+            Err(error) => panic!("{label}: {error:?}"),
+        }
+    }
+}
+
 /// `fixtures::flex_row_with_a_scripted_drawable` with a FocusData in the
 /// scripted drawable (id 21).
 fn scripted_drawable_with_focus_data() -> Vec<u8> {

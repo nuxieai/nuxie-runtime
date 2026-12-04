@@ -117,6 +117,22 @@ struct ArtboardDirtyState {
     // artboard instance, each by a weak anchor that dies with it. A batch
     // refuses drops while one is alive (`DropWhileStateMachineBound`).
     bound_machines: RefCell<Vec<std::rc::Weak<dyn std::any::Any>>>,
+    // Our layer (UNIV-7710): whether this instance owes time of its own (a
+    // motion by command plays on it, or a box of it is leaving), and the
+    // instances mounted under it, at any depth, listed when they began to
+    // owe time (`RuntimeArtboardDirtyHandle::owes_time`).
+    owes_time: Cell<bool>,
+    owing_within: RefCell<Vec<OwingInstance>>,
+}
+
+/// Our layer (UNIV-7710): an instance listed by each instance it is mounted
+/// under when it began to owe time. It is read again at each ask: it counts
+/// while it is alive, owes time and is still mounted under the instance
+/// that lists it, and is struck from the list once it does not.
+#[derive(Clone)]
+struct OwingInstance {
+    state: std::rc::Weak<ArtboardDirtyState>,
+    root: CoreHandle,
 }
 
 /// One mount relation, shared with the dirty state rather than duplicated in
@@ -156,6 +172,8 @@ impl Default for RuntimeArtboardDirtyHandle {
             host: RefCell::new(None),
             quiet_host_row: Cell::new(u32::MAX),
             bound_machines: RefCell::new(Vec::new()),
+            owes_time: Cell::new(false),
+            owing_within: RefCell::new(Vec::new()),
         }))
     }
 }
@@ -176,6 +194,133 @@ impl RuntimeArtboardDirtyHandle {
             .iter()
             .any(|machine| machine.strong_count() > 0)
     }
+    /// Our layer (UNIV-7710): this instance's own motions and exits began or
+    /// stopped owing time (`Artboard::note_owed_time`, their one caller). One
+    /// that begins is listed by every instance it is mounted under, and a row
+    /// asleep wakes.
+    pub(crate) fn set_owes_time(&self, root: &CoreHandle, owes: bool) {
+        let owed = self.0.owes_time.replace(owes);
+        if owes && !owed {
+            self.list_above(&[OwingInstance {
+                state: Rc::downgrade(&self.0),
+                root: root.clone(),
+            }]);
+            self.wake_if_quiet_row();
+        }
+    }
+
+    /// Our layer (UNIV-7710): whether this instance, or any instance mounted
+    /// under it at any depth, owes time: a motion by command plays on it or
+    /// a box of it is leaving. The one answer every scheduler reads, from
+    /// the page's clock and continuation to a list putting a row to sleep;
+    /// nothing walks the mounted instances to give it.
+    pub(crate) fn owes_time(&self) -> bool {
+        self.0.owes_time.get() || !self.owing_within().is_empty()
+    }
+
+    /// Our layer (UNIV-7710): the roots of the instances mounted under this
+    /// one that owe time of their own now, striking the rest from its list.
+    pub(crate) fn owing_within(&self) -> Vec<(CoreHandle, RuntimeArtboardDirtyHandle)> {
+        let mut owing = Vec::new();
+        self.0.owing_within.borrow_mut().retain(|listed| {
+            let Some(state) = listed
+                .state
+                .upgrade()
+                .filter(|_| listed.root.is_alive())
+                .map(RuntimeArtboardDirtyHandle)
+            else {
+                return false;
+            };
+            if !state.0.owes_time.get() || !state.is_mounted_under(self) {
+                return false;
+            }
+            owing.push((listed.root.clone(), state));
+            true
+        });
+        owing
+    }
+
+    /// Whether this instance owes time of its own, apart from what is
+    /// mounted under it.
+    pub(crate) fn owes_own_time(&self) -> bool {
+        self.0.owes_time.get()
+    }
+
+    /// The root of the instance `host` mounts that is this one or holds it,
+    /// up the instances it is mounted under.
+    pub(crate) fn mounted_by(&self, host: &CoreHandle) -> Option<CoreHandle> {
+        let mut state = self.clone();
+        loop {
+            let (mounted_here, instance) = {
+                let attachment = state.0.host.borrow();
+                let attachment = attachment.as_ref()?;
+                (&attachment.host == host, attachment.artboard.clone())
+            };
+            if mounted_here {
+                return instance;
+            }
+            state = state.host_state()?;
+        }
+    }
+
+    /// The instance whose artboard holds this one's host.
+    fn host_state(&self) -> Option<RuntimeArtboardDirtyHandle> {
+        self.host_parent_artboard()?.artboard_dirty_handle()
+    }
+
+    fn is_mounted_under(&self, other: &Self) -> bool {
+        let mut above = self.host_state();
+        while let Some(state) = above {
+            if Rc::ptr_eq(&state.0, &other.0) {
+                return true;
+            }
+            above = state.host_state();
+        }
+        false
+    }
+
+    /// `owing` listed by every instance this one is mounted under.
+    fn list_above(&self, owing: &[OwingInstance]) {
+        let mut above = self.host_state();
+        while let Some(state) = above {
+            {
+                let mut listed = state.0.owing_within.borrow_mut();
+                for instance in owing {
+                    if !listed
+                        .iter()
+                        .any(|known| known.state.ptr_eq(&instance.state))
+                    {
+                        listed.push(instance.clone());
+                    }
+                }
+            }
+            above = state.host_state();
+        }
+    }
+
+    /// Our layer (UNIV-7710): after this instance is mounted in a host, what
+    /// owes time in it, it and what is mounted under it, is listed by the
+    /// instances above it there.
+    fn relist_owing(&self, root: &CoreHandle) {
+        let mut owing: Vec<OwingInstance> = self
+            .owing_within()
+            .into_iter()
+            .map(|(root, state)| OwingInstance {
+                state: Rc::downgrade(&state.0),
+                root,
+            })
+            .collect();
+        if self.0.owes_time.get() {
+            owing.push(OwingInstance {
+                state: Rc::downgrade(&self.0),
+                root: root.clone(),
+            });
+        }
+        if !owing.is_empty() {
+            self.list_above(&owing);
+        }
+    }
+
     /// The component this artboard instance is mounted in (a nested
     /// artboard or a list), read without borrowing the artboard.
     pub(crate) fn host(&self) -> Option<CoreHandle> {
@@ -3854,6 +3999,12 @@ impl Artboard {
     pub fn collapse_changed(&self) {
         self.dirty_state.collapse_changed();
     }
+    /// Our layer (UNIV-7710): whether this instance or one mounted under it
+    /// owes time (`RuntimeArtboardDirtyHandle::owes_time`).
+    pub(crate) fn owes_time(&self) -> bool {
+        self.dirty_state.owes_time()
+    }
+
     pub fn row_quiet_state(&self) -> QuietState {
         if !self.artboard_hosts.is_empty()
             || !self.joysticks.empty()
@@ -3861,7 +4012,10 @@ impl Artboard {
         {
             return QuietState::Never;
         }
+        // Our layer (UNIV-7710): a row that owes time stays awake until it
+        // does not (`RuntimeArtboardDirtyHandle::owes_time`).
         if self.has_component_dirt()
+            || self.dirty_state.owes_time()
             || !self.dirty_layout.is_empty()
             || self.host_transform_marked_dirty
             || self.instance_value_binds_pending
@@ -4057,6 +4211,11 @@ impl Artboard {
             page_row,
             own_inactive_change_sequence: Cell::new(0),
         });
+        // Our layer (UNIV-7710): its new host's instances learn what in it
+        // owes time.
+        if let Some(root) = crate::mechanical_port::source::core::CoreObject::core(self).handle() {
+            self.dirty_state.relist_owing(&root);
+        }
         if was_screen != crate::css_layout::group_opacity::is_screen(self) {
             self.add_dirt(ComponentDirt::RENDER_OPACITY, true);
         }

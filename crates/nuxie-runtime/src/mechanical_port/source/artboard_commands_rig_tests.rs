@@ -347,7 +347,7 @@ fn rotations_draw_alike(rig: &Rig, label: &str, sets: &[(usize, f32)], shows: bo
     let batch: Vec<Command> = sets
         .iter()
         .map(|(at, value)| Command::Set {
-            object: ObjectRef::Id(*at as u32),
+            object: ObjectRef::Id(*at as CommandId),
             property: rotation,
             value: CommandValue::Number(*value),
         })

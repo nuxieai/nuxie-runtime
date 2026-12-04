@@ -2887,8 +2887,11 @@ file slot, a dropped one is empty and skipped, and a created object's slot is
 past every slot of the file's table, so it reads no source: nothing panics and
 nothing reads the wrong object. Only a scroll constraint reads its source, for
 the offsets it goes back to and the physics it copies. A scroll constraint a
-batch created goes back to offsets (0, 0), not the offsets the batch gave it;
-one that existed goes back to the file's offsets, not those a batch set.
+batch created goes back to offsets (0, 0), not the offsets the batch gave it,
+and copies the file's physics at its own `physicsId` again, as its create did
+(`ScrollConstraint::physics_in_file`), so it keeps its physics
+(`a_reset_gives_a_created_scroll_the_file_s_physics_again`); one that existed
+goes back to the file's offsets, not those a batch set.
 Stage 1d keeps this as it is: a batch reaches a page player's instance
 through a driver round (below), and a reset of an edited instance reads the
 file by slot, returns what the engine holds and keeps every edit, created

@@ -62,7 +62,7 @@
 //! | --- | --- | --- |
 //! | Nested simple or remap animation's playback | Rebuilt | Made as a host makes it when it mounts an instance; the parent machine's links to hear its events move to it. |
 //! | Nested state machine | Returned in place, its layers rebuilt | Its parent's machine, its host and hit testing hold it. Its layers start at their entry states. Its inputs' values and its pointer latches are left as they are. A rebuilt layer draws from the shared random source where it stands; the source is not restarted. |
-//! | Scroll constraint | Returned in place, its physics rebuilt | An object of the file. Its offsets go back to the file's (above); whether a drag holds it is left as it is. |
+//! | Scroll constraint | Returned in place, its physics rebuilt | An object of the file. Its offsets go back to the file's (above); whether a drag holds it is left as it is. One a batch created copies the file's physics at its own `physicsId` again, as its create did. |
 //! | Text input | Returned in place, its edit state rebuilt | An object of the file. Its text goes back to the text last written to it (above); its focus is left as it is. |
 //! | Artboard component list | Its rows rebuilt, each row's artboard and machine | Made as the list makes a row; the rows it kept pooled are dropped. |
 //! | Hosted artboard | Returned in place, its objects reset by kind | Its host and its host's layout, focus and data context hold it. Its objects keep their property values. |
@@ -103,6 +103,7 @@ use crate::mechanical_port::source::{
     artboard::{Artboard, RuntimeArtboardInstanceHandle},
     artboard_component_list::ArtboardComponentList,
     constraints::scrolling::scroll_constraint::ScrollConstraint,
+    file::RuntimeFileWeakHandle,
     generated::{
         animation::nested_state_machine_base::NestedStateMachineBase,
         artboard_component_list_base::ArtboardComponentListBase,
@@ -131,6 +132,7 @@ pub(super) fn reset_subtree(
     let native = artboard;
     let objects = native.with_artboard(|artboard| artboard.base.objects().to_vec());
     let sources = source_objects(native);
+    let file = native.with_artboard(|artboard| artboard.file());
     let under = ids_under(native, root);
     let mut changed = false;
     let mut visited = HashSet::new();
@@ -139,7 +141,7 @@ pub(super) fn reset_subtree(
         let Some(object) = object else { continue };
         if u32::try_from(local_id).is_ok_and(|id| under.contains(&id)) {
             let source = sources.get(local_id).cloned().flatten();
-            changed |= reset_object(object, source.as_ref(), &mut visited);
+            changed |= reset_object(object, source.as_ref(), &file, &mut visited);
             if hosts_artboards(object) {
                 hosts.push(object.clone());
             }
@@ -238,7 +240,8 @@ fn source_objects(artboard: &RuntimeArtboardInstanceHandle) -> Vec<Option<CoreHa
 
 /// Reset one object's own engine state, and everything inside it when it
 /// hosts artboards. `source` is the object the file holds at the same local
-/// id, when there is one.
+/// id, when there is one; `file` is the file the object's artboard was
+/// made from.
 ///
 /// Each kind is reached through the engine's shared capability, so every
 /// type of that kind is: a layout of any type (an artboard, a layout
@@ -250,19 +253,21 @@ fn source_objects(artboard: &RuntimeArtboardInstanceHandle) -> Vec<Option<CoreHa
 fn reset_object(
     object: &CoreHandle,
     source: Option<&CoreHandle>,
+    file: &RuntimeFileWeakHandle,
     visited: &mut HashSet<(usize, usize, u64)>,
 ) -> bool {
     let is_layout = object
         .with(|object| object.as_layout_component().is_some())
         .unwrap_or(false);
     let laid = is_layout && LayoutComponent::reset_in_place_occurrence(object);
-    laid | reset_kind(object, source, visited)
+    laid | reset_kind(object, source, file, visited)
 }
 
 /// `reset_object` for what an object is besides a layout.
 fn reset_kind(
     object: &CoreHandle,
     source: Option<&CoreHandle>,
+    file: &RuntimeFileWeakHandle,
     visited: &mut HashSet<(usize, usize, u64)>,
 ) -> bool {
     if object.is_type_of(LayoutParticipantBase::TYPE_KEY) {
@@ -282,19 +287,25 @@ fn reset_kind(
             authored(ScrollConstraintBase::SCROLL_OFFSET_X_PROPERTY_KEY),
             authored(ScrollConstraintBase::SCROLL_OFFSET_Y_PROPERTY_KEY),
         );
-        // A copy of the file's physics, as an instance of the file copies it.
-        let physics = source
-            .and_then(|source| {
-                source
-                    .with(|source| source.as_scroll_constraint().map(ScrollConstraint::physics))
-                    .flatten()
-                    .flatten()
-            })
-            .map(|physics| {
-                physics
-                    .clone_occurrence()
-                    .expect("live ScrollPhysics is cloneable")
-            });
+        // A copy of the file's physics, as the constraint first took it: an
+        // object of the file copies its source's, as an instance of the
+        // file copies it; one a batch created, which no object of the file
+        // stands for, copies the file's at its own `physicsId`, as its
+        // create did.
+        let physics = match source {
+            Some(source) => source
+                .with(|source| source.as_scroll_constraint().map(ScrollConstraint::physics))
+                .flatten()
+                .flatten(),
+            None => object
+                .with_downcast::<ScrollConstraint, _>(|scroll| scroll.physics_id())
+                .and_then(|index| ScrollConstraint::physics_in_file(file, index)),
+        }
+        .map(|physics| {
+            physics
+                .clone_occurrence()
+                .expect("live ScrollPhysics is cloneable")
+        });
         let reset = object.with_mut(|object| {
             object
                 .as_scroll_constraint_mut()
@@ -387,9 +398,10 @@ fn reset_artboard(
     artboard.with_artboard_mut(|artboard| artboard.base.reset_in_place());
     let objects = artboard.with_artboard(|artboard| artboard.base.objects().to_vec());
     let sources = source_objects(artboard);
+    let file = artboard.with_artboard(|artboard| artboard.file());
     for (local_id, object) in objects.iter().enumerate() {
         let Some(object) = object else { continue };
         let source = sources.get(local_id).cloned().flatten();
-        reset_object(object, source.as_ref(), visited);
+        reset_object(object, source.as_ref(), &file, visited);
     }
 }

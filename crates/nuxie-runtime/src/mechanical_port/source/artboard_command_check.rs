@@ -372,7 +372,11 @@ impl Artboard {
                             }
                         }
                         let target = resolve(*object, &new_by_id)?;
-                        if let Target::Existing(handle, _) = &target
+                        // An interpolator an earlier batch made is a part of
+                        // a definition; one the file loaded is set as any
+                        // loaded object is.
+                        if let Target::Existing(handle, slot) = &target
+                            && *slot >= loaded_len
                             && handle
                                 .core_type()
                                 .and_then(artboard_motions::definition_part)

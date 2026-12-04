@@ -11696,7 +11696,9 @@ fn a_file_writing_a_boxs_records_after_a_held_box_indexes_nothing_under_0() {
 /// file written with that value does, which differs from how it shaped it
 /// before. A value that is not finite is refused by name. The curve is not a
 /// component, so the schema-driven sweeps, which make each kind by command,
-/// do not reach it; a batch cannot create one (`NotAComponent`).
+/// do not reach it; a batch creates one only with no parent, as a part of a
+/// motion's definition, and that one is fixed once made
+/// (`DefinitionIsFixed`). One the file loaded takes a `Set`.
 #[test]
 fn a_spring_curves_properties_set_on_a_loaded_curve_are_read_back() {
     use crate::spring_interpolator::SpringInterpolator;

@@ -33,7 +33,7 @@ const FRAME: f32 = 1.0 / 60.0;
 
 /// A machine bound to `live`: the file's first state machine, or a machine
 /// with no listeners and no layers where the file has none.
-fn bind(live: &Live) -> RuntimeStateMachineInstanceHandle {
+pub(super) fn bind(live: &Live) -> RuntimeStateMachineInstanceHandle {
     live.instance.state_machine_at(0).unwrap_or_else(|| {
         let definition = live
             .root
@@ -44,7 +44,7 @@ fn bind(live: &Live) -> RuntimeStateMachineInstanceHandle {
 }
 
 /// Two frames, each advancing the machine and then the artboard.
-fn run_frames(live: &Live, machine: &RuntimeStateMachineInstanceHandle) {
+pub(super) fn run_frames(live: &Live, machine: &RuntimeStateMachineInstanceHandle) {
     for _ in 0..2 {
         step(live, machine);
     }
@@ -228,14 +228,14 @@ fn script(live: &Live, machine: &RuntimeStateMachineInstanceHandle) -> Vec<Strin
 }
 
 #[derive(Debug, PartialEq)]
-struct View {
+pub(super) struct View {
     hits: Vec<String>,
     grid: Vec<String>,
     script: Vec<String>,
 }
 
 impl View {
-    fn of(live: &Live, machine: &RuntimeStateMachineInstanceHandle) -> Self {
+    pub(super) fn of(live: &Live, machine: &RuntimeStateMachineInstanceHandle) -> Self {
         Self {
             hits: hits(live, machine),
             grid: grid(live, machine),
@@ -445,18 +445,17 @@ fn a_machine_bound_before_a_batch_equals_one_bound_after_it() {
                 .map(|(all, within)| *all && !within)
                 .collect();
             let create = translation.commands(&within, &made);
-            let mut batches: Vec<(&str, &dyn Fn() -> Result<Live, Unwritable>, Vec<Command>)> =
-                vec![
-                    (
-                        "drop",
-                        &whole,
-                        vec![Command::Drop {
-                            element: reference,
-                            exit: None,
-                        }],
-                    ),
-                    ("set", &whole, vec![made_opaque(reference)]),
-                ];
+            let mut batches: Vec<(&str, &dyn Fn() -> Result<Live, Unwritable>, Vec<Command>)> = vec![
+                (
+                    "drop",
+                    &whole,
+                    vec![Command::Drop {
+                        element: reference,
+                        exit: None,
+                    }],
+                ),
+                ("set", &whole, vec![made_opaque(reference)]),
+            ];
             match create {
                 Ok(commands) => batches.push(("create", &without, commands)),
                 Err(Unwritable::Crossed) => *crossed += 1,
@@ -575,7 +574,7 @@ fn a_scene_machine_bound_before_a_batch_equals_one_bound_after_it() {
 /// `fixtures::flex_row` with a click listener on each of its three boxes,
 /// "a" (id 6), "b" (11) and "c" (16), each firing an event of its box's
 /// name (events 21, 22 and 23). The boxes sit at x 0, 40 and 80, 40 wide.
-fn tapped_row() -> Vec<u8> {
+pub(super) fn tapped_row() -> Vec<u8> {
     use V::*;
     let mut b = fixtures::flex_row();
     for name in ["a", "b", "c"] {
@@ -613,7 +612,7 @@ fn lift(machine: &RuntimeStateMachineInstanceHandle, x: f32, y: f32, id: i32) ->
     fired_since(machine, before)
 }
 
-fn tap(machine: &RuntimeStateMachineInstanceHandle, x: f32, y: f32) -> Vec<String> {
+pub(super) fn tap(machine: &RuntimeStateMachineInstanceHandle, x: f32, y: f32) -> Vec<String> {
     press(machine, x, y, 9);
     lift(machine, x, y, 9)
 }

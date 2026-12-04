@@ -2,7 +2,9 @@
 //! box leaving: out of its parent's layout at once, drawn where it stood
 //! while the exit plays, skipped by hits, focus and semantics, and dropped
 //! by the engine when the exit ends. Every case here runs with no state
-//! machine bound; a bound one refuses the drop, as it refuses any.
+//! machine bound but the ones that need one: a bound one refuses the drop
+//! that starts an exit, and the engine's drop at an exit's end applies under
+//! one bound since the exit began, which follows it (stage 2, UNIV-7709).
 use super::*;
 use crate::mechanical_port::source::{
     hit_info::HitInfo,
@@ -1015,34 +1017,51 @@ fn a_leaving_parent_that_ends_first_takes_a_leaving_child() {
     assert_eq!(Artboard::rebuilds(), start + 1);
 }
 
-/// An exit's end whose drop a state machine bound since refuses leaves
-/// the box leaving; the next advance with none bound drops it.
+/// An exit's end under a state machine bound since the exit began: the
+/// engine's drop applies at the end (stage 2, UNIV-7709), the page is owed
+/// no more time, and the machine follows the drop. After it, the machine
+/// and the drawing equal a machine bound to, and the drawing of, the same
+/// instance with the box dropped outright: its hits, what a grid of points
+/// hits and a script of presses and scrolls, and every pixel command.
 #[test]
-fn an_ended_exit_waits_for_a_bound_machine() {
-    let live = Live::load(&fixtures::flex_row_with_a_state_machine()).expect("flex row");
+fn an_ended_exit_drops_under_a_machine_bound_since_which_follows() {
+    use super::super::machine_tests::{View, bind, run_frames, tap, tapped_row};
+    let live = Live::load(&tapped_row()).expect("the tapped row");
     let mut commands = fade(1000, 0, &[0]);
     commands.push(exit(
         ObjectRef::Loaded(11),
         1000,
         &[Some(ObjectRef::Loaded(11))],
     ));
-    live.apply(&commands).expect("the box leaves");
-    let machine = live
-        .instance
-        .state_machine_at(0)
-        .expect("a state machine instance");
+    live.apply(&commands).expect("b leaves");
+    let machine = bind(&live);
+    run_frames(&live, &machine);
+    assert!(any_leaving(&live), "b leaves while the machine is bound");
     live.frame(1.0);
-    assert!(live.loaded(11).is_alive(), "held while bound");
-    assert!(any_leaving(&live));
-    drop(machine);
-    live.frame(0.0);
     assert!(
         live.root
             .with_downcast::<Artboard, _>(|artboard| artboard.objects[11].is_none())
             .expect("live artboard"),
-        "dropped once none is bound"
+        "dropped at its end while bound"
     );
     assert!(!any_leaving(&live));
+    assert!(
+        !Artboard::has_playing_motions(&live.root),
+        "the page is owed no time"
+    );
+    run_frames(&live, &machine);
+    assert_eq!(tap(&machine, 60.0, 20.0), ["c"], "c sits where b was");
+
+    let gone = Live::load(&tapped_row()).expect("the tapped row");
+    gone.apply(&fade(1000, 0, &[0]))
+        .expect("the same definition");
+    gone.apply(&[plain_drop(ObjectRef::Loaded(11))])
+        .expect("b dropped outright");
+    let fresh = bind(&gone);
+    run_frames(&gone, &fresh);
+    assert_eq!(tap(&fresh, 60.0, 20.0), ["c"]);
+    assert_eq!(live.frame(0.0), gone.frame(0.0), "drawn the same");
+    assert_eq!(View::of(&live, &machine), View::of(&gone, &fresh));
 }
 
 // ---- An exit holds its last pose until its box is dropped ----
@@ -1140,12 +1159,12 @@ fn a_set_on_an_exited_property_is_refused_and_draws_nothing() {
     assert_eq!(a, b);
 }
 
-/// An outermost exit whose drop a bound state machine refuses holds its
-/// last pose while the engine retries: a loop on the box's opacity does
-/// not bring it back. Drawn as with no loop, until it is dropped once no
-/// machine is bound.
+/// An outermost exit under a state machine bound since it began: a loop on
+/// the box's opacity does not bring it back while the exit plays, and the
+/// engine's drop at its end applies (stage 2, UNIV-7709). Drawn as with no
+/// loop on every frame, the one it is dropped in included.
 #[test]
-fn an_exit_whose_drop_is_refused_holds_its_pose_under_a_looping_motion() {
+fn an_exit_under_a_machine_bound_since_holds_its_pose_under_a_looping_motion() {
     let run = |looping: bool| {
         let live = Live::load(&fixtures::flex_row_with_a_state_machine()).expect("flex row");
         let mut commands = fade(1000, 0, &[0]);
@@ -1166,14 +1185,14 @@ fn an_exit_whose_drop_is_refused_holds_its_pose_under_a_looping_motion() {
             .instance
             .state_machine_at(0)
             .expect("a state machine instance");
-        let mut frames = vec![live.frame(1.0)];
+        let mut frames = Vec::new();
         for _ in 0..4 {
             frames.push(live.frame(0.15));
         }
-        assert!(live.loaded(11).is_alive(), "held while bound");
+        assert!(any_leaving(&live), "leaving while bound");
+        frames.push(live.frame(1.0));
+        assert!(!any_leaving(&live), "dropped at its end while bound");
         drop(machine);
-        frames.push(live.frame(0.0));
-        assert!(!any_leaving(&live), "dropped once none is bound");
         frames
     };
     let (a, b) = (run(true), run(false));

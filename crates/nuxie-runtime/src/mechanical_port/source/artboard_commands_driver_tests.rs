@@ -212,8 +212,8 @@ pub(super) fn measuring_scene() -> (Translation, usize) {
     (translation, element)
 }
 
-/// The commands that create `element` late, on a build without it.
-fn late_commands(translation: &Translation, element: usize) -> Vec<Command> {
+/// The commands that create `element` late, on `live`, a build without it.
+fn late_commands(translation: &Translation, live: &Live, element: usize) -> Vec<Command> {
     let within = translation.within(element);
     let made: Vec<bool> = translation
         .all()
@@ -222,7 +222,7 @@ fn late_commands(translation: &Translation, element: usize) -> Vec<Command> {
         .map(|(all, within)| *all && !within)
         .collect();
     translation
-        .commands(&within, &made)
+        .commands(&mut live.ids(), &within, &made)
         .expect("the element is commands")
 }
 
@@ -233,9 +233,15 @@ fn page_without(translation: &Translation, element: usize, machine: bool) -> Pag
     Page::new(live, machine)
 }
 
-/// The width of the box with the command id `id`.
-fn width(page: &Page, id: CommandId) -> f32 {
-    frame_of(&page.live.object(id)).2
+/// The width of the box made for record `element`.
+fn width(page: &Page, element: usize) -> f32 {
+    frame_of(&made(page, element)).2
+}
+
+/// The object made by command for record `element` on the page.
+fn made(page: &Page, element: usize) -> CoreHandle {
+    let id = page.live.ids().of(element);
+    page.live.object(id)
 }
 
 /// UNIV-7661: a box created inside a driver round, holding a shape whose
@@ -248,24 +254,21 @@ fn width(page: &Page, id: CommandId) -> f32 {
 fn a_box_created_in_a_driver_round_takes_its_measured_size_in_that_step() {
     let (translation, element) = measuring_scene();
     let mut page = page_without(&translation, element, true);
-    let (output, answer) = page.step_with(late_commands(&translation, element));
+    let late = late_commands(&translation, &page.live, element);
+    let (output, answer) = page.step_with(late);
     let receipt = answer.expect("a create applies under a bound machine");
-    assert!(receipt.created.contains(&(element as CommandId)));
+    assert!(receipt.created.contains(&page.live.ids().of(element)));
     assert_eq!(
         output.driver_rounds, 2,
         "the batch is a change: a second round"
     );
-    assert_eq!(
-        width(&page, element as CommandId),
-        160.0,
-        "measured in its step"
-    );
+    assert_eq!(width(&page, element), 160.0, "measured in its step");
 
     let whole = build_whole(&translation).expect("the whole build");
     let whole_page = Page::new(whole, true);
     assert_eq!(
-        frame_of(&whole_page.live.object(element as CommandId)),
-        frame_of(&page.live.object(element as CommandId)),
+        frame_of(&made(&whole_page, element)),
+        frame_of(&made(&page, element)),
         "as a page that had it from the start"
     );
 }
@@ -280,13 +283,12 @@ fn a_box_created_in_a_driver_round_takes_its_measured_size_in_that_step() {
 fn a_box_created_in_a_driver_round_with_a_transition_does_not_glide_from_a_stale_size() {
     let (translation, element) = measuring_scene();
     let mut page = page_without(&translation, element, true);
-    page.step_with(with_transition(&translation, element))
-        .1
-        .expect("a create applies");
-    let mut widths = vec![width(&page, element as CommandId)];
+    let batch = with_transition(&translation, &page.live, element);
+    page.step_with(batch).1.expect("a create applies");
+    let mut widths = vec![width(&page, element)];
     for _ in 0..3 {
         page.step(0.1);
-        widths.push(width(&page, element as CommandId));
+        widths.push(width(&page, element));
     }
     assert_eq!(widths, [160.0; 4], "no glide from the stale size");
 }
@@ -298,10 +300,9 @@ fn a_box_created_in_a_driver_round_with_a_transition_does_not_glide_from_a_stale
 fn a_box_created_in_a_driver_round_glides_once_its_step_has_settled() {
     let (translation, element) = measuring_scene();
     let mut page = page_without(&translation, element, true);
-    page.step_with(with_transition(&translation, element))
-        .1
-        .expect("a create applies");
-    let record = css_record(&translation, element);
+    let batch = with_transition(&translation, &page.live, element);
+    page.step_with(batch).1.expect("a create applies");
+    let record = css_record(&translation, &page.live, element);
     page.step_with(vec![
         Command::Set {
             object: record,
@@ -316,10 +317,10 @@ fn a_box_created_in_a_driver_round_glides_once_its_step_has_settled() {
     ])
     .1
     .expect("the set applies");
-    let mut widths = vec![width(&page, element as CommandId)];
+    let mut widths = vec![width(&page, element)];
     for _ in 0..6 {
         page.step(0.1);
-        widths.push(width(&page, element as CommandId));
+        widths.push(width(&page, element));
     }
     assert_eq!(widths.first(), Some(&160.0), "{widths:?}");
     assert!(
@@ -328,26 +329,26 @@ fn a_box_created_in_a_driver_round_glides_once_its_step_has_settled() {
     );
 }
 
-/// The CSS record of the box at `element`.
-fn css_record(translation: &Translation, element: usize) -> ObjectRef {
+/// The CSS record of the box at `element`, as made on `live`.
+fn css_record(translation: &Translation, live: &Live, element: usize) -> ObjectRef {
     let record = (1..translation.table.len())
         .find(|index| {
             translation.parents[*index] == element
                 && translation.table[*index].is_a("LayoutCssStyle")
         })
         .expect("the box has a CSS record");
-    translation.reference(record)
+    translation.reference(&live.ids(), record)
 }
 
-/// The batch that creates the measuring scene's box late, with a linear
-/// transition of one second on the box's style.
-fn with_transition(translation: &Translation, element: usize) -> Vec<Command> {
+/// The batch that creates the measuring scene's box late on `live`, with a
+/// linear transition of one second on the box's style.
+fn with_transition(translation: &Translation, live: &Live, element: usize) -> Vec<Command> {
     let style = translation.table[element]
         .uint(LayoutComponentBase::STYLE_ID_PROPERTY_KEY)
         .expect("the box has a style") as usize;
     assert!(translation.table[style].is_a("LayoutComponentStyle"));
-    let mut batch = late_commands(translation, element);
-    let style = translation.reference(style);
+    let mut batch = late_commands(translation, live, element);
+    let style = translation.reference(&live.ids(), style);
     for (property, value) in [
         ("animationStyleType", CommandValue::Unsigned(2)),
         ("interpolationType", CommandValue::Unsigned(1)),
@@ -372,7 +373,7 @@ fn a_page_on_a_machine_refuses_drops_and_moves_and_a_target_that_is_no_instance(
     let (translation, element) = measuring_scene();
     let whole = build_whole(&translation).expect("the whole build");
     let mut page = Page::new(whole, true);
-    let box_ref = translation.reference(element);
+    let box_ref = translation.reference(&page.live.ids(), element);
     let (output, drop) = page.step_with(vec![Command::Drop {
         element: box_ref,
         exit: None,

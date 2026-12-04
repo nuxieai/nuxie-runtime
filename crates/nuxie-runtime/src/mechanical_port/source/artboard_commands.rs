@@ -43,8 +43,8 @@ pub(super) mod artboard_motions;
 pub(crate) use artboard_motions::{ExitOwner, MotionTargets};
 
 /// The id a `Create` gives an object, a `Play` gives a motion, and a motion
-/// report carries. Ids are never given twice in an instance's life, so they
-/// are 64 bits wide end to end (the producer's counter, the command buffer,
+/// report carries. The ids given on an instance increase over its life
+/// (`IdMark`), so none is given twice, and they are 64 bits wide end to end (the producer's counter, the command buffer,
 /// the receipt and here): a 32-bit counter at a sustained thousand creates a
 /// second runs out in about 49 days. Everything that holds an id names this
 /// one type.
@@ -153,16 +153,14 @@ pub struct BatchError {
 pub enum BatchProblem {
     /// Only an instance made from a file and set up can take commands.
     NotAnInstance,
-    /// The id names an object that is live.
-    IdInUse(CommandId),
-    /// The id was given before and that object was dropped. Ids are never
-    /// given twice.
-    IdDropped(CommandId),
     /// The id is at or below `mark`, the highest id given on this instance
-    /// before it, by an earlier batch or earlier in this one. Ids given on
-    /// an instance increase, so every id live or dropped is at or below the
-    /// mark, and no id is given twice.
-    IdNotAboveMark { id: CommandId, mark: CommandId },
+    /// before it, by an earlier batch or earlier in this one (`IdMark`).
+    /// Ids given on an instance increase, so every id live or dropped is at
+    /// or below the mark, and no id is given twice.
+    IdNotAboveMark {
+        id: CommandId,
+        mark: CommandId,
+    },
     /// No object of this type key can be made.
     UnknownKind(u16),
     /// The kind is not a component, so it has no place in the tree (every
@@ -539,8 +537,9 @@ pub struct BatchApplied {
 pub(super) struct CommandTree {
     /// Each live object created by command: its handle and table slot.
     pub(super) ids: HashMap<CommandId, (CoreHandle, usize)>,
-    /// Every id ever given, live or dropped.
-    pub(super) given: HashSet<CommandId>,
+    /// The highest id given, by a `Create` or a `Play`: all the instance
+    /// keeps of the ids it gave.
+    pub(super) mark: IdMark,
     /// The table's length when the first batch came. Slots below it belong
     /// to the loaded file. No slot is given twice: a created object takes a
     /// slot past every slot the table has had.
@@ -566,6 +565,34 @@ impl CommandTree {
     /// found from them (`CommandTree::objects_within`).
     pub(super) fn leaving_roots(&self) -> Vec<CoreHandle> {
         self.motions.leaving_roots()
+    }
+}
+
+/// The highest id given on one instance, by a `Create` (an object or a part
+/// of a motion's definition) or a `Play` (a motion); none before the first.
+/// Ids given on an instance increase, batch to batch and in command order
+/// within a batch, so this one number is all the instance keeps of the ids
+/// it gave: every id live or dropped is at or below it, and an id is never
+/// given twice. A gap above the mark means nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct IdMark(Option<CommandId>);
+
+impl IdMark {
+    /// Give `id`: refused unless it is above the mark, which then moves to
+    /// it. The one rule every id a batch gives is held to.
+    pub(super) fn give(&mut self, id: CommandId) -> Result<(), BatchProblem> {
+        match self.0 {
+            Some(mark) if id <= mark => Err(BatchProblem::IdNotAboveMark { id, mark }),
+            _ => {
+                self.0 = Some(id);
+                Ok(())
+            }
+        }
+    }
+
+    /// The highest id given, if any was.
+    pub(super) fn highest(self) -> Option<CommandId> {
+        self.0
     }
 }
 
@@ -1476,6 +1503,9 @@ pub(super) struct Plan {
     pub(super) moves: Vec<PlannedMove>,
     /// The motion definitions the batch makes, and its plays and ends.
     pub(super) motions: artboard_motions::MotionPlan,
+    /// The instance's id mark once the batch applies: the highest id it
+    /// gives, or the mark as found.
+    pub(super) mark: IdMark,
 }
 
 // The live tree helpers below are private to the side that applies a batch:
@@ -1659,6 +1689,7 @@ impl Artboard {
                 if tree_changed {
                     tree.revision += 1;
                 }
+                tree.mark = plan.mark;
                 tree.revision
             })
             .expect("a live artboard");
@@ -1704,6 +1735,14 @@ impl Artboard {
     pub fn command_object(&self, id: CommandId) -> Option<CoreHandle> {
         let tree = self.command_tree.as_ref()?;
         tree.ids.get(&id).map(|(handle, _)| handle.clone())
+    }
+
+    /// The highest command id given on this instance (`IdMark`): a batch
+    /// gives only ids above it.
+    pub fn command_id_mark(&self) -> Option<CommandId> {
+        self.command_tree
+            .as_ref()
+            .and_then(|tree| tree.mark.highest())
     }
 
     /// The table slot of the object a command id names, while it is live.
@@ -1806,7 +1845,6 @@ impl Artboard {
                 })
             });
             for created in &plan.creates {
-                tree.given.insert(created.id);
                 tree.ids.insert(
                     created.id,
                     (created.handle.clone().expect("inserted"), created.slot),

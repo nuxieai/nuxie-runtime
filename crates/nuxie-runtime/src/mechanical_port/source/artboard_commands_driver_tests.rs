@@ -20,15 +20,17 @@ const FRAME: f32 = 1.0 / 60.0;
 /// What a driver round answered for a batch.
 type Answer = Rc<RefCell<Vec<Result<BatchApplied, CommandRefusal>>>>;
 
-/// What a driver round answered for a reset.
+/// What a driver round answered for a reset or a write.
 type ResetAnswer = Rc<RefCell<Vec<Result<bool, SceneWriteError>>>>;
 
 /// A batch as a driver hands it to its round: Rust values, or a buffer; or
-/// a reset of the object named.
+/// a reset of the object named, or a write of a number to one of its
+/// properties.
 pub(super) enum Batch {
     Values(Vec<Command>),
     Bytes(Vec<u8>),
     Reset(SceneObject),
+    Number(SceneObject, u16, f32),
 }
 
 /// A driver that applies each batch it is handed in round 0 of the next
@@ -54,6 +56,11 @@ impl HostDriver for Batches {
                     Batch::Bytes(bytes) => scene.apply_command_buffer(&self.target, &bytes),
                     Batch::Reset(object) => {
                         self.resets.borrow_mut().push(scene.reset(&object));
+                        continue;
+                    }
+                    Batch::Number(object, property, value) => {
+                        let written = scene.set_number(&object, property, value);
+                        self.resets.borrow_mut().push(written);
                         continue;
                     }
                 };
@@ -117,13 +124,21 @@ impl Page {
             .expect("no step is running");
     }
 
-    /// Reset `object` in one step's first round; whether anything was
-    /// reset.
-    pub(super) fn step_with_reset(&mut self, object: SceneObject) -> (Output, bool) {
-        self.pending.borrow_mut().push(Batch::Reset(object));
+    /// Reset `object` in one step's first round: whether anything was
+    /// reset, or why the reset was refused.
+    pub(super) fn step_with_reset(
+        &mut self,
+        object: SceneObject,
+    ) -> (Output, Result<bool, SceneWriteError>) {
+        self.step_with_write(Batch::Reset(object))
+    }
+
+    /// A reset or a write in one step's first round, and its answer.
+    fn step_with_write(&mut self, write: Batch) -> (Output, Result<bool, SceneWriteError>) {
+        self.pending.borrow_mut().push(write);
         let output = self.step(FRAME);
-        let answer = self.resets.borrow_mut().pop().expect("the driver reset");
-        (output, answer.expect("the object resets"))
+        let answer = self.resets.borrow_mut().pop().expect("the driver wrote");
+        (output, answer)
     }
 
     pub(super) fn step(&mut self, elapsed_seconds: f32) -> Output {
@@ -509,7 +524,7 @@ fn a_reset_of_an_edited_instance_reads_the_file_by_slot_and_keeps_the_edits() {
     assert_eq!((offset_of(&loaded), offset_of(&created)), (-30.0, -10.0));
 
     let (_, changed) = page.step_with_reset(SceneObject::root(0));
-    assert!(changed, "the scrolls were reset");
+    assert_eq!(changed, Ok(true), "the scrolls were reset");
     assert_eq!(offset_of(&loaded), 0.0, "the file's offset");
     assert_eq!(offset_of(&created), 0.0, "no source: (0, 0)");
     let red = page.live.loaded(10);
@@ -649,4 +664,59 @@ fn the_scene_writer_refuses_a_blend_no_reader_takes() {
         ],
     );
     assert_eq!(answers, [Err(SceneWriteError::InvalidValue); 4]);
+}
+
+/// A driver names an object a batch created by the id the batch gave it
+/// (`SceneObject::created`), an id above `u32::MAX` included: a write
+/// reaches that object, as a write by local id reaches a loaded one. Once a
+/// batch drops it, the id names nothing, as an id never given names
+/// nothing, and the instance's mark still holds it.
+#[test]
+fn a_created_object_is_named_by_its_id_until_it_is_dropped() {
+    let live = Live::load(&fixtures::flex_row()).expect("flex row");
+    let mut page = Page::new(live, false);
+    let id: CommandId = (1 << 32) + 7;
+    page.step_with(box_commands(
+        id,
+        ObjectRef::Loaded(3),
+        Some(ObjectRef::Loaded(16)),
+        fixtures::YELLOW,
+    ))
+    .1
+    .expect("the box is created");
+    let opacity = key("LayoutComponent", "opacity");
+    let opacity_of = |object: &CoreHandle| CoreRegistry::get_double_handle(object, opacity.into());
+    let created = SceneObject::created(Vec::new(), Vec::new(), id);
+    let write = |object: &SceneObject| Batch::Number(object.clone(), opacity, 0.25);
+
+    assert_eq!(page.step_with_write(write(&created)).1, Ok(true));
+    assert_eq!(opacity_of(&page.live.object(id)), Some(0.25));
+    assert_eq!(
+        page.step_with_write(write(&SceneObject::root(6))).1,
+        Ok(true)
+    );
+    assert_eq!(opacity_of(&page.live.loaded(6)), Some(0.25));
+    let never = SceneObject::created(Vec::new(), Vec::new(), id + 100);
+    assert_eq!(
+        page.step_with_write(write(&never)).1,
+        Err(SceneWriteError::NotFound)
+    );
+
+    page.step_with(vec![Command::Drop {
+        element: ObjectRef::Id(id),
+        exit: None,
+    }])
+    .1
+    .expect("the box is dropped");
+    assert_eq!(
+        page.step_with_write(write(&created)).1,
+        Err(SceneWriteError::NotFound)
+    );
+    assert_eq!(
+        page.live
+            .instance
+            .with_artboard(|artboard| artboard.command_id_mark()),
+        Some(id + 4),
+        "the mark holds the box's last id"
+    );
 }

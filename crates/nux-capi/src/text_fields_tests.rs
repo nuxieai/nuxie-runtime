@@ -10,9 +10,12 @@
 //! font asset index, colors, alignment, limit and flags, and the
 //! placeholder's runs and color.
 use super::*;
+use nuxie::page_player::command_buffer::encode_commands;
+use nuxie::page_player::{Command, CommandValue, ObjectRef};
 use nuxie_schema::definition_by_name;
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
+use std::rc::Rc;
 
 /// One property value as the file writes it.
 #[derive(Clone, Copy)]
@@ -303,6 +306,11 @@ enum Holds {
     Field(Spec),
     /// A keyed list, "Cards", whose rows are the artboard at this index.
     Rows(u64),
+    /// A use of the artboard at this index, "Used", 400 by 200, then a
+    /// keyed list of it, "Cards".
+    UsedAndRows(u64),
+    /// Nothing but its own record.
+    Nothing,
 }
 
 /// One artboard: its name, its size and what it holds.
@@ -352,6 +360,30 @@ fn board(artboard: &Artboard, style_base: usize) -> Board {
                 ],
             );
         }
+        Holds::UsedAndRows(card) => {
+            let used = board.named(
+                "Used",
+                "NestedArtboardLayout",
+                &[
+                    ("name", S("Used")),
+                    ("parentId", U(0)),
+                    ("artboardId", U(card)),
+                ],
+            );
+            let mut record = vec![("parentId", U(used as u64))];
+            record.extend(size(400.0, 200.0));
+            board.add("LayoutCssStyle", &record);
+            board.named(
+                "Cards",
+                "ArtboardComponentList",
+                &[
+                    ("name", S("Cards")),
+                    ("parentId", U(0)),
+                    ("rowArtboardId", U(card)),
+                ],
+            );
+        }
+        Holds::Nothing => {}
     }
     board
 }
@@ -439,6 +471,9 @@ fn bytes(key: &'static str) -> NuxByteView {
 /// An object to name, owning the path and row keys that name it.
 struct Object {
     local_id: usize,
+    /// The id a batch gave the object, which names it in place of
+    /// `local_id` when set.
+    created: Option<u64>,
     path: Vec<NuxScenePathSegment>,
     keys: Vec<NuxSceneRowKey>,
 }
@@ -448,8 +483,29 @@ impl Object {
     fn root(local_id: usize) -> Self {
         Self {
             local_id,
+            created: None,
             path: Vec::new(),
             keys: Vec::new(),
+        }
+    }
+
+    /// An object of the artboard the page's object `host` uses.
+    fn nested(host: usize, local_id: usize) -> Self {
+        Self {
+            path: vec![NuxScenePathSegment {
+                artboard_global_id: PAGE_GLOBAL_ID,
+                local_id: host,
+            }],
+            ..Self::root(local_id)
+        }
+    }
+
+    /// The object a batch created with `id`, in the instance this one's
+    /// path and rows lead to.
+    fn created(self, id: u64) -> Self {
+        Self {
+            created: Some(id),
+            ..self
         }
     }
 
@@ -457,6 +513,7 @@ impl Object {
     fn in_row(list: usize, key: &'static str, local_id: usize) -> Self {
         Self {
             local_id,
+            created: None,
             path: vec![NuxScenePathSegment {
                 artboard_global_id: PAGE_GLOBAL_ID,
                 local_id: list,
@@ -485,6 +542,12 @@ impl Object {
                 self.keys.as_ptr()
             },
             row_key_count: self.keys.len(),
+            object_kind: if self.created.is_some() {
+                NUX_SCENE_OBJECT_CREATED
+            } else {
+                NUX_SCENE_OBJECT_LOADED
+            },
+            created_id: self.created.unwrap_or(0),
         }
     }
 }
@@ -1252,4 +1315,423 @@ fn the_read_keeps_its_contract() {
     let mut out = [sentinel];
     assert_eq!(read(&step, &[good], &mut out), NuxStatus::HandleMismatch);
     assert_eq!(out, [sentinel]);
+}
+
+// Objects a batch of commands created, named by the id the batch gave them
+// (UNIV-7604).
+
+/// The field with no placeholder, no weight and no font, which a batch
+/// can make whole.
+const PLAIN: Spec = Spec {
+    placeholder: false,
+    weight: None,
+    font: None,
+    ..AT_REST
+};
+
+fn type_key(name: &str) -> u16 {
+    definition_by_name(name)
+        .unwrap_or_else(|| panic!("type {name}"))
+        .type_key
+        .int
+}
+
+/// The commands that make, under the root of the instance they apply to,
+/// the field `Board::field` writes for `PLAIN`, in the same order: the box
+/// `id` (its style `id + 1`, its record `id + 2`, its semantic record
+/// `id + 3`), the `words` box `id + 4` (style `id + 5`, record `id + 6`),
+/// the input `id + 7`, its focus `id + 8`, its style `id + 9`, its text
+/// `id + 10`, selection `id + 13` and caret `id + 16`, each of those three
+/// with a fill and a color after it.
+fn field_commands(id: u64) -> Vec<Command> {
+    use CommandValue::{Bool, Color, Number, Text, Unsigned};
+    let create = |made: u64, kind: &str, parent: u64, after: Option<u64>| Command::Create {
+        id: made,
+        kind: type_key(kind),
+        parent: Some(ObjectRef::Id(parent)),
+        after: after.map(ObjectRef::Id),
+    };
+    let set = |object: u64, kind: &str, name: &str, value: CommandValue| Command::Set {
+        object: ObjectRef::Id(object),
+        property: key(kind, name),
+        value,
+    };
+    // A box `made` with its style `made + 1` and its record `made + 2`.
+    let css_box = |made: u64, parent: Option<u64>, after: Option<u64>, css: Vec<(&str, V)>| {
+        let mut commands = vec![
+            Command::Create {
+                id: made,
+                kind: type_key("LayoutComponent"),
+                parent: Some(parent.map_or(ObjectRef::Loaded(0), ObjectRef::Id)),
+                after: after.map(ObjectRef::Id),
+            },
+            create(made + 1, "LayoutComponentStyle", made, None),
+            set(
+                made,
+                "LayoutComponent",
+                "styleId",
+                CommandValue::Id(ObjectRef::Id(made + 1)),
+            ),
+            create(made + 2, "LayoutCssStyle", made, Some(made + 1)),
+        ];
+        for (name, value) in css {
+            let value = match value {
+                V::U(number) => Unsigned(u32::try_from(number).expect("a 32-bit value")),
+                V::F(number) => Number(number),
+                _ => panic!("{name}: a CSS record takes numbers"),
+            };
+            commands.push(set(made + 2, "LayoutCssStyle", name, value));
+        }
+        commands
+    };
+    let mut commands = css_box(id, None, None, at(16.0, 100.0, 200.0, 44.0));
+    commands.extend([
+        create(id + 3, "SemanticData", id, Some(id + 2)),
+        set(id + 3, "SemanticData", "role", Unsigned(6)),
+        set(id + 3, "SemanticData", "traitFlags", Unsigned(1 << 5)),
+    ]);
+    commands.extend(css_box(id + 4, Some(id), Some(id + 3), size(200.0, 44.0)));
+    commands.extend([
+        create(id + 7, "TextInput", id + 4, Some(id + 6)),
+        set(id + 7, "TextInput", "text", Text(PLAIN.text.into())),
+        set(id + 7, "TextInput", "multiline", Bool(false)),
+        set(id + 7, "TextInput", "maxCharacters", Unsigned(20)),
+        set(id + 7, "TextInput", "alignValue", Unsigned(2)),
+        set(id + 7, "TextInput", "obscured", Bool(PLAIN.obscured)),
+        create(id + 8, "FocusData", id + 7, None),
+        set(id + 8, "FocusData", "focusFlags", Unsigned(7)),
+        create(id + 9, "TextStylePaint", id + 7, Some(id + 8)),
+        set(id + 9, "TextStylePaint", "fontSize", Number(17.0)),
+        set(id + 9, "TextStylePaint", "letterSpacing", Number(0.5)),
+    ]);
+    let mut after = id + 9;
+    for (part, kind, color) in [
+        (id + 10, "TextInputText", INK),
+        (id + 13, "TextInputSelection", SELECTION),
+        (id + 16, "TextInputCursor", INK),
+    ] {
+        commands.extend([
+            create(part, kind, id + 7, Some(after)),
+            create(part + 1, "Fill", part, None),
+            create(part + 2, "SolidColor", part + 1, None),
+            set(part + 2, "SolidColor", "colorValue", Color(color)),
+        ]);
+        after = part;
+    }
+    commands
+}
+
+/// What a batch applied by `apply` answered: its status and its problem.
+type Answers = Rc<RefCell<Vec<(NuxStatus, u32)>>>;
+
+/// `commands` applied to the instance `target` names, the answer kept.
+fn apply(target: Object, commands: &[Command], answers: &Answers) -> Write {
+    let bytes = encode_commands(commands).expect("the batch encodes");
+    let answers = answers.clone();
+    Box::new(move |writer: *mut NuxSceneWriter| {
+        let mut outcome = NuxSceneCommandOutcome {
+            struct_size: sized::<NuxSceneCommandOutcome>(),
+            refusal: u32::MAX,
+            problem: 0,
+            has_command_index: false,
+            command_index: 0,
+            has_byte_offset: false,
+            byte_offset: 0,
+            reason: NuxStringView::default(),
+            revision: 0,
+            rebuilt: false,
+            created: ptr::null(),
+            created_count: 0,
+            dropped: ptr::null(),
+            dropped_count: 0,
+            moved: ptr::null(),
+            moved_count: 0,
+        };
+        let status = unsafe {
+            nux_scene_writer_apply_commands(
+                writer,
+                &target.raw(),
+                bytes.as_ptr(),
+                bytes.len(),
+                &mut outcome,
+            )
+        };
+        answers.borrow_mut().push((status, outcome.problem));
+        NuxStatus::Ok
+    })
+}
+
+/// What the four reads give for a field: its box's island frame, its
+/// box's semantic node, its look and its text. The look's revision is left
+/// out, since two players count their own.
+#[derive(Debug, PartialEq)]
+struct FieldReads {
+    frame: NuxIslandFrame,
+    /// The node's id, parent, place, role, flags, bounds and actions.
+    node: (u32, i32, u32, u32, u32, u32, [f32; 4], u32),
+    look: NuxTextFieldLook,
+    text: String,
+}
+
+impl Played {
+    /// The island frame of `object`, with no clip buffer.
+    fn island_frame(&self, step: &Step, object: &Object) -> Result<NuxIslandFrame, NuxStatus> {
+        let mut frame = NuxIslandFrame {
+            struct_size: sized::<NuxIslandFrame>(),
+            ..Default::default()
+        };
+        let mut clips = 0;
+        let status = unsafe {
+            nux_player_island_frames(
+                self.player,
+                step.0,
+                &object.raw(),
+                1,
+                &mut frame,
+                ptr::null_mut(),
+                0,
+                &mut clips,
+            )
+        };
+        (status == NuxStatus::Ok).then_some(frame).ok_or(status)
+    }
+
+    /// The semantic node `raw` owns in what the player last presented.
+    fn node(&self, raw: &NuxSceneObject) -> Result<NuxSemanticNodeView, NuxStatus> {
+        let mut snapshot = ptr::null_mut();
+        assert_eq!(
+            unsafe { nux_player_semantic_snapshot(self.player, &mut snapshot) },
+            NuxStatus::Ok
+        );
+        let mut id = u32::MAX;
+        let status =
+            unsafe { nux_player_semantic_node_for_object(self.player, snapshot, raw, &mut id) };
+        let mut info = NuxSemanticSnapshotInfo {
+            struct_size: sized::<NuxSemanticSnapshotInfo>(),
+            ..Default::default()
+        };
+        assert_eq!(
+            unsafe { nux_semantic_snapshot_info(snapshot, &mut info) },
+            NuxStatus::Ok
+        );
+        let node = (0..info.node_count)
+            .map(|index| {
+                let mut node = NuxSemanticNodeView {
+                    struct_size: sized::<NuxSemanticNodeView>(),
+                    ..Default::default()
+                };
+                assert_eq!(
+                    unsafe { nux_semantic_snapshot_node(snapshot, index, &mut node) },
+                    NuxStatus::Ok
+                );
+                node
+            })
+            .find(|node| node.id == id);
+        assert_eq!(
+            unsafe { nux_semantic_snapshot_free(snapshot) },
+            NuxStatus::Ok
+        );
+        match status {
+            NuxStatus::Ok => Ok(node.expect("the node is in the capture")),
+            status => Err(status),
+        }
+    }
+
+    /// The four reads of the field whose box is `field` and whose input is
+    /// `input`, in the step the player last presented.
+    fn field_reads(&self, step: &Step, field: &Object, input: &Object) -> FieldReads {
+        let node = self.node(&field.raw()).expect("the field's node");
+        let look = self
+            .read(step, &[record(input, None)])
+            .expect("the field's look")[0];
+        FieldReads {
+            frame: self.island_frame(step, field).expect("the field's frame"),
+            node: (
+                node.id,
+                node.parent_id,
+                node.sibling_index,
+                node.role,
+                node.state_flags,
+                node.trait_flags,
+                [node.min_x, node.min_y, node.max_x, node.max_y],
+                node.actions,
+            ),
+            look: NuxTextFieldLook {
+                render_revision: 0,
+                ..look
+            },
+            text: self.copy(step, input).expect("the field's text"),
+        }
+    }
+
+    /// Steps until the scene settles and presents the last step.
+    fn presented(&self) -> Step {
+        let step = self.settle();
+        step.present(self.player);
+        step
+    }
+}
+
+/// A page with a used card and a keyed list of cards, the card holding
+/// `card`; its list's row "a" mounted in the first step.
+fn used_and_rows(card: Holds) -> Played {
+    let scene = Played::new(&[
+        Artboard {
+            name: "Page",
+            size: (400.0, 600.0),
+            holds: Holds::UsedAndRows(1),
+        },
+        Artboard {
+            name: "Card",
+            size: (400.0, 200.0),
+            holds: card,
+        },
+    ]);
+    assert_eq!(
+        unsafe { nux_player_enable_semantics(scene.player) },
+        NuxStatus::Ok
+    );
+    scene.drive.list.set(scene.id(0, "Cards"));
+    scene.drive.mount.replace(vec!["a"]);
+    scene
+}
+
+/// A field a batch makes in a card, in the used card and in a keyed row,
+/// read by the id the batch gave it, reads in all four reads (island
+/// frames, text field looks, text copy and semantic node lookup) as the
+/// same field loaded from the file reads by its local id. The row's ids
+/// are past `u32::MAX`. Dropped, a created field names nothing: each read
+/// is NOT_FOUND. The mark keeps the dropped ids: a batch that gives one
+/// again is refused. A caller whose `NuxSceneObject` ends before the id
+/// still names a loaded object; one whose size ends inside the id, or that
+/// names a kind of object there is not, is refused.
+#[test]
+fn a_created_field_reads_by_its_id_as_the_loaded_one_by_its_local_id() {
+    let loaded = used_and_rows(Holds::Field(PLAIN));
+    let created = used_and_rows(Holds::Nothing);
+    let (used, cards) = (created.id(0, "Used"), created.id(0, "Cards"));
+    let wide: u64 = (1 << 32) + 100;
+    let answers = Answers::default();
+    created.write(apply(
+        Object::nested(used, 0),
+        &field_commands(100),
+        &answers,
+    ));
+    created.write(apply(
+        Object::in_row(cards, "a", 0),
+        &field_commands(wide),
+        &answers,
+    ));
+    let made = created.presented();
+    assert_eq!(*answers.borrow(), [(NuxStatus::Ok, 0); 2]);
+    let step = loaded.presented();
+
+    let (field, input) = (loaded.id(1, "Field"), loaded.id(1, "Input"));
+    let in_used = (
+        Object::nested(used, field),
+        Object::nested(used, input),
+        Object::nested(used, 0).created(100),
+        Object::nested(used, 0).created(107),
+    );
+    let in_row = (
+        Object::in_row(cards, "a", field),
+        Object::in_row(cards, "a", input),
+        Object::in_row(cards, "a", 0).created(wide),
+        Object::in_row(cards, "a", 0).created(wide + 7),
+    );
+    for (field, input, made_field, made_input) in [&in_used, &in_row] {
+        let file_s = loaded.field_reads(&step, field, input);
+        assert_eq!(file_s.text, "Ada");
+        assert_eq!(created.field_reads(&made, made_field, made_input), file_s);
+    }
+
+    // An older caller's struct ends before the id: it names the loaded
+    // field by its local id, and reads as the whole struct does.
+    let short = |object: &Object| NuxSceneObject {
+        struct_size: u32::try_from(NUX_SCENE_OBJECT_ROWS_SIZE).unwrap(),
+        ..object.raw()
+    };
+    assert_eq!(
+        loaded.node(&short(&in_row.0)).map(|node| node.id),
+        loaded.node(&in_row.0.raw()).map(|node| node.id)
+    );
+    let copy = |scene: &Played, step: &Step, raw: &NuxSceneObject| {
+        let mut length = 0;
+        unsafe {
+            nux_player_scene_text_copy(scene.player, step.0, raw, ptr::null_mut(), 0, &mut length)
+        }
+    };
+    assert_eq!(copy(&loaded, &step, &short(&in_row.1)), NuxStatus::Ok);
+    let cut = NuxSceneObject {
+        struct_size: u32::try_from(NUX_SCENE_OBJECT_ROWS_SIZE + 4).unwrap(),
+        ..in_row.3.raw()
+    };
+    assert_eq!(
+        copy(&created, &made, &cut),
+        NuxStatus::InvalidStructSize,
+        "a size that ends inside the id"
+    );
+    let unknown = NuxSceneObject {
+        object_kind: 2,
+        ..in_row.3.raw()
+    };
+    assert_eq!(copy(&created, &made, &unknown), NuxStatus::InvalidArgument);
+    drop((step, made));
+
+    // Dropped, each created field names nothing.
+    created.write(apply(
+        Object::nested(used, 0),
+        &[Command::Drop {
+            element: ObjectRef::Id(100),
+            exit: None,
+        }],
+        &answers,
+    ));
+    created.write(apply(
+        Object::in_row(cards, "a", 0),
+        &[Command::Drop {
+            element: ObjectRef::Id(wide),
+            exit: None,
+        }],
+        &answers,
+    ));
+    let after = created.presented();
+    for (_, _, made_field, made_input) in [&in_used, &in_row] {
+        assert_eq!(
+            created.island_frame(&after, made_field),
+            Err(NuxStatus::NotFound)
+        );
+        assert_eq!(
+            created.node(&made_field.raw()).map(|node| node.id),
+            Err(NuxStatus::NotFound)
+        );
+        assert_eq!(
+            created.read(&after, &[record(made_input, None)]),
+            Err(NuxStatus::NotFound)
+        );
+        assert_eq!(created.copy(&after, made_input), Err(NuxStatus::NotFound));
+    }
+
+    // The mark keeps the row's last id: the same batch again is refused.
+    created.write(apply(
+        Object::in_row(cards, "a", 0),
+        &field_commands(wide),
+        &answers,
+    ));
+    drop(after);
+    drop(created.presented());
+    let refused = nuxie::page_player::command_buffer::batch_problem_code(
+        &nuxie::page_player::BatchProblem::IdNotAboveMark {
+            id: wide,
+            mark: wide + 18,
+        },
+    );
+    assert_eq!(
+        answers.borrow()[2..],
+        [
+            (NuxStatus::Ok, 0),
+            (NuxStatus::Ok, 0),
+            (NuxStatus::InvalidArgument, refused)
+        ]
+    );
 }

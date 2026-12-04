@@ -92,6 +92,37 @@ pub(crate) fn resolve(owner: &CoreHandle, hidden: bool) -> bool {
     changed
 }
 
+/// Whether `node`, which need not be drawable (a plain group keeps no
+/// bit), is at `visibility: hidden`: its own record's value, else the
+/// nearest drawable's resolved bit or record above it; the root is
+/// visible. Focus asks it of a group, as the draw asks a drawable's bit.
+pub(crate) fn is_hidden_in_place(node: &CoreHandle) -> bool {
+    let mut current = Some(node.clone());
+    while let Some(node) = current {
+        if let Some(bit) = node
+            .with(|object| {
+                object
+                    .as_drawable()
+                    .map(|drawable| drawable.is_hidden_in_place())
+            })
+            .flatten()
+        {
+            return bit;
+        }
+        if let Some(own) = own_value(&children_of(&node)) {
+            return own;
+        }
+        current = node
+            .with(|object| {
+                object
+                    .as_component()
+                    .and_then(|component| component.parent_handle())
+            })
+            .flatten();
+    }
+    false
+}
+
 /// Resolves every element of `root`'s tree, as a batch leaves it: the root
 /// takes its own record's value, or visible.
 pub(crate) fn resolve_tree(root: &CoreHandle) {

@@ -3060,6 +3060,12 @@ impl LayoutComponent {
     pub fn is_hidden(&self) -> bool {
         self.base.base.is_hidden() || self.is_collapsed()
     }
+    /// Our layer: `is_hidden` without `visibility: hidden`, for content
+    /// sizing, which goes on while a box keeps its place hidden so that its
+    /// content is sized right when it shows (`Drawable::is_hidden_except_in_place`).
+    pub(crate) fn is_hidden_except_in_place(&self) -> bool {
+        self.base.base.is_hidden_except_in_place() || self.is_collapsed()
+    }
     pub fn is_collapsed(&self) -> bool {
         if self.base.base.base.base.base.is_collapsed() {
             return true;
@@ -4712,7 +4718,7 @@ impl LayoutComponent {
         }
         Self::propagate_size_to_children(
             self.base.children().to_vec(),
-            self.is_hidden(),
+            self.is_hidden_except_in_place(),
             size,
             style,
             self.is_css_mode(),
@@ -4979,7 +4985,7 @@ impl LayoutComponent {
             let layout = object.as_layout_component().unwrap();
             (
                 object.as_container_component().unwrap().children().to_vec(),
-                layout.is_hidden(),
+                layout.is_hidden_except_in_place(),
                 layout.propagated_size(),
                 layout.with_style(|style| {
                     (

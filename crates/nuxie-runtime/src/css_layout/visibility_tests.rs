@@ -24,7 +24,12 @@ const B_RECORD: u64 = 11;
 const DOT: u64 = 15;
 const C: u64 = 19;
 const E: u64 = 25;
-const TAPPED: u64 = 31;
+const LABEL: u64 = 31;
+const TAPPED: u64 = 32;
+const C_TAPPED: u64 = 33;
+const C_FOCUS: u64 = 34;
+const GROUP: u64 = 35;
+const GROUP_FOCUS: u64 = 37;
 
 const A_COLOR: u32 = 0xffaa_0000;
 const B_COLOR: u32 = 0xff00_aa00;
@@ -172,11 +177,31 @@ fn page(hide: Hide) -> Vec<u8> {
         &[("visibility", U(0))],
     ); // 19 to 24
     css_box(&mut b, E, 0, "E", (100.0, 40.0), E_COLOR, &[]); // 25 to 30
+    // A text in B that is not a layout participant: B sizes it.
+    obj(
+        &mut b,
+        "Text",
+        &[("parentId", U(BOX_B)), ("width", F(300.0))],
+    ); // 31
     obj(
         &mut b,
         "Event",
         &[("name", S("B tapped")), ("parentId", U(0))],
-    ); // 31
+    ); // 32
+    obj(
+        &mut b,
+        "Event",
+        &[("name", S("C tapped")), ("parentId", U(0))],
+    ); // 33
+    obj(&mut b, "FocusData", &[("parentId", U(C))]); // 34
+    // A plain group whose record says hidden, focusable: it keeps no bit.
+    obj(&mut b, "Node", &[("name", S("G")), ("parentId", U(0))]); // 35
+    obj(
+        &mut b,
+        "LayoutCssStyle",
+        &[("parentId", U(GROUP)), ("visibility", U(1))],
+    ); // 36
+    obj(&mut b, "FocusData", &[("parentId", U(GROUP))]); // 37
     if let Hide::Keyed = hide {
         obj(
             &mut b,
@@ -212,6 +237,15 @@ fn page(hide: Hide) -> Vec<u8> {
         ],
     );
     obj(&mut b, "ListenerFireEvent", &[("eventId", U(TAPPED))]);
+    obj(
+        &mut b,
+        "StateMachineListenerSingle",
+        &[
+            ("targetId", U(C)),
+            ("listenerTypeValue", U(ListenerType::Click as u64)),
+        ],
+    );
+    obj(&mut b, "ListenerFireEvent", &[("eventId", U(C_TAPPED))]);
     let plays = matches!(hide, Hide::Keyed);
     obj(&mut b, "StateMachineLayer", &[("name", S("layer"))]);
     obj(&mut b, "EntryState", &[]);
@@ -313,6 +347,11 @@ impl Played {
 
     /// Whether a click at (`x`, `y`) reports "B tapped".
     fn clicks_b(&mut self, x: f32, y: f32) -> bool {
+        self.click(x, y).iter().any(|name| name == "B tapped")
+    }
+
+    /// The events a click at (`x`, `y`) reports, by name.
+    fn click(&mut self, x: f32, y: f32) -> Vec<String> {
         let pointer = |kind| Pointer {
             kind,
             x,
@@ -325,7 +364,24 @@ impl Played {
         events.extend(self.step(Vec::new(), 0.0));
         events
             .iter()
-            .any(|event| event.name.as_deref() == Some(b"B tapped".as_slice()))
+            .filter_map(|event| event.name.as_deref())
+            .map(|name| String::from_utf8_lossy(name).into_owned())
+            .collect()
+    }
+
+    /// Whether the focus at local id `id` may be traversed to.
+    fn focusable(&self, id: u64) -> bool {
+        use crate::source::focus_data::FocusData;
+        self.object(id)
+            .with_downcast::<FocusData, _>(|focus| focus.is_eligible_for_focus_traversal())
+            .expect("a focus")
+    }
+
+    /// The width B gives the text in it, which is not a layout participant.
+    fn label_width(&self) -> f32 {
+        self.object(LABEL)
+            .with(|object| object.as_text().expect("a text").effective_width())
+            .expect("a live text")
     }
 
     /// The local ids the host's geometry hit finds at (`x`, `y`).
@@ -417,6 +473,34 @@ fn a_hidden_box_keeps_its_place_but_is_not_drawn_tapped_or_read() {
     assert!(!played.clicks_b(70.0, 80.0));
     assert!(!played.hit(70.0, 80.0).contains(&(BOX_B as usize)));
     assert_eq!(played.read(), ["A", "C", "E"]);
+}
+
+/// What lies under a hidden B is not hidden with it: C, whose record says
+/// visible, is tapped through B (and the tap reaches B's listener, as a
+/// click bubbles in a browser) and can take focus; the text B sizes is
+/// sized as when B shows, so it is right when B shows again. A plain group
+/// whose record says hidden cannot take focus, though it keeps no bit.
+#[test]
+fn under_a_hidden_box_a_visible_child_is_tapped_and_focused_and_content_is_sized() {
+    let mut shown = Played::new(&page(Hide::Never));
+    shown.play(3);
+    let shown_width = shown.label_width();
+    assert_ne!(shown_width, 300.0, "B sizes its text");
+    let tapped = shown.click(20.0, 50.0);
+    assert!(tapped.contains(&"C tapped".to_owned()), "{tapped:?}");
+    assert!(shown.focusable(C_FOCUS));
+    assert!(!shown.focusable(GROUP_FOCUS));
+
+    let mut hidden = Played::new(&page(Hide::Written));
+    hidden.play(3);
+    assert_eq!(hidden.label_width(), shown_width, "B sizes its text hidden");
+    let tapped = hidden.click(20.0, 50.0);
+    // B's listener hears it too, as a browser's click on a visible child
+    // bubbles to its hidden parent's handler.
+    assert_eq!(tapped, shown.click(20.0, 50.0));
+    assert!(tapped.contains(&"C tapped".to_owned()), "{tapped:?}");
+    assert!(hidden.focusable(C_FOCUS));
+    assert!(!hidden.focusable(GROUP_FOCUS));
 }
 
 /// B keyed 0, 1, 0 at frames 0, 20 and 40 holds each value until the next

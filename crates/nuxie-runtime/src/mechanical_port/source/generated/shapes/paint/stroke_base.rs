@@ -12,11 +12,6 @@ pub trait StrokeBaseCallbacks:
     fn cap_changed(&mut self) {}
     fn join_changed(&mut self) {}
     fn position_changed(&mut self) {}
-    /// Our layer (UNIV-7695): the pin's setter runs no callback
-    /// (include/rive/generated/shapes/paint/stroke_base.hpp), since nothing
-    /// writes the value after load there; here a batch, a driver and an
-    /// animation do.
-    fn transform_affects_stroke_changed(&mut self) {}
 }
 
 pub struct StrokeBase {
@@ -132,7 +127,6 @@ impl StrokeBase {
         if !self.set_transform_affects_stroke_value(value) {
             return;
         }
-        callbacks.transform_affects_stroke_changed();
         StrokeBaseCallbacks::notify_property_changed(
             callbacks,
             Self::TRANSFORM_AFFECTS_STROKE_PROPERTY_KEY,

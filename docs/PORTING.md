@@ -2905,8 +2905,9 @@ declares it:
   the rebuild, as on main and at the pin, with their fixes held for a
   decision: a drawn clip keeps the fill rule its render path was made with,
   a fill set to clockwise asks for a clockwise path its shape's composer did
-  not build, and the values a constraint reads with no callback at the pin
-  wait for something else to mark the constraint.
+  not build, the values a constraint reads with no callback at the pin wait
+  for something else to mark the constraint, and a stroke's transform flag
+  waits for something else to give its shape path dirt.
 
 A `Value` property is shown one of two ways: the set-later test sets it on an
 instance advanced and drawn before the `Set`, in a scene where its readers
@@ -2943,8 +2944,10 @@ constraint. The other values a constraint reads with no callback at the pin
 limit space, its source and destination spaces and its offset) are `Tree`
 and known stale, by a `Set` as on main: the rebuild rewires the graph
 without marking the constraint, so it keeps what it last constrained to.
-A callback for them is held for a decision. A stroke's `transformAffectsStroke` gives its shape's composer path dirt,
-so it builds the other path. The check borrows the instance's object table for
+So is a stroke's `transformAffectsStroke`, which picks the other of its
+shape's paths: the rebuild gives the shape's composer no path dirt, so the
+other path is not built. A callback for each is held for a decision. The
+check borrows the instance's object table for
 a batch of only `Set`s instead of copying it, so a batch of value sets copies
 nothing the size of the artboard. The tree revision does not move for a batch of
 sets.

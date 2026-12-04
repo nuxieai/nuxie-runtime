@@ -2797,6 +2797,60 @@ impl MoveTally {
         }
     }
 
+    /// Adds another tally's counts and differences to these.
+    fn add(&mut self, other: &MoveTally) {
+        let MoveTally {
+            sources,
+            elements,
+            compared,
+            equal,
+            equal_after_settling,
+            refused,
+            unwritable,
+            different,
+            kept_checked,
+            mixed,
+            reversed_pairs,
+            reversed_chains,
+            created_into,
+            created_into_scope,
+            created_into_ahead_of_records,
+            created_into_semantic,
+            created_into_semantic_top,
+            created_into_semantic_nested,
+            at_root,
+            focus_held,
+            not_focusable,
+            scrolls_carried,
+            listed_as_a_file,
+        } = other;
+        self.sources += sources;
+        self.elements += elements;
+        self.compared += compared;
+        self.equal += equal;
+        self.equal_after_settling += equal_after_settling;
+        for (problem, count) in refused {
+            *self.refused.entry(problem.clone()).or_default() += count;
+        }
+        self.unwritable += unwritable;
+        self.different.extend(different.iter().cloned());
+        self.kept_checked += kept_checked;
+        self.mixed += mixed;
+        self.reversed_pairs += reversed_pairs;
+        self.reversed_chains += reversed_chains;
+        self.created_into += created_into;
+        self.created_into_scope += created_into_scope;
+        self.created_into_ahead_of_records += created_into_ahead_of_records;
+        self.created_into_semantic += created_into_semantic;
+        self.created_into_semantic_top += created_into_semantic_top;
+        self.created_into_semantic_nested += created_into_semantic_nested;
+        self.at_root += at_root;
+        self.focus_held += focus_held;
+        self.not_focusable += not_focusable;
+        self.scrolls_carried += scrolls_carried;
+        self.listed_as_a_file += listed_as_a_file;
+    }
+
     fn note(&mut self, notes: Notes) {
         self.scrolls_carried += notes.scrolls_carried;
         self.listed_as_a_file += usize::from(notes.listed_as_a_file);
@@ -3342,33 +3396,126 @@ fn multi_move_fan_out(
 /// Nested pairs and threes reversed per source in the several-moves oracle.
 const REVERSED_PER_SOURCE: usize = 8;
 
+// ---- Oracles split into parts ----
+//
+// A slow oracle runs as several tests, each over one part of its sources
+// or scenes, so the test harness runs the parts in parallel. Each part
+// reports its own counts and fails on any difference in it. The last part
+// to finish in a process (all of them finish in the oracle target) also
+// reports the sum and checks that the parts covered every source or scene
+// and reached every kind of case.
+
+/// The `part`th of `parts` ranges that cover `0..count` in order, each
+/// index once, their lengths differing by at most one.
+fn part_range(count: usize, part: usize, parts: usize) -> std::ops::Range<usize> {
+    assert!(part < parts, "part {part} of {parts}");
+    let start = |part: usize| part * count / parts;
+    start(part)..start(part + 1)
+}
+
+/// The parts of one split oracle that have finished in this process, with
+/// their counts.
+type FinishedParts = std::sync::Mutex<Vec<(usize, MoveTally)>>;
+
+/// Reports a finished part (`range` of the oracle's `count` sources or
+/// scenes) and adds it to `finished`. Once all `parts` parts have
+/// finished in this process, reports their sum and fails unless the parts
+/// together ran `count` sources or scenes and `reached` holds of the sum.
+/// Then fails on any difference in this part.
+#[allow(clippy::too_many_arguments)]
+fn finish_part(
+    finished: &FinishedParts,
+    title: &str,
+    part: usize,
+    parts: usize,
+    range: std::ops::Range<usize>,
+    count: usize,
+    tally: MoveTally,
+    reached: fn(&MoveTally) -> bool,
+) {
+    tally.report(&format!(
+        "{title} {range:?} of {count} (part {part} of {parts})"
+    ));
+    let different = tally.different.len();
+    let sum = {
+        let mut finished = finished
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        finished.push((part, tally));
+        (finished.len() == parts).then(|| {
+            let mut ran: Vec<usize> = finished.iter().map(|(part, _)| *part).collect();
+            ran.sort_unstable();
+            let mut sum = MoveTally::default();
+            for (_, tally) in finished.iter() {
+                sum.add(tally);
+            }
+            (ran, sum)
+        })
+    };
+    if let Some((ran, sum)) = sum {
+        sum.report(&format!("{title} (sum of {parts} parts)"));
+        assert_eq!(ran, (0..parts).collect::<Vec<_>>(), "each part ran once");
+        assert_eq!(sum.sources, count, "the parts ran every one of {count}");
+        assert!(reached(&sum), "every kind of case is reached");
+    }
+    assert!(different == 0, "{different} different");
+}
+
+/// Parts of the qualifying sources in the several-moves oracle, one test
+/// each.
+const SEVERAL_MOVES_SOURCE_PARTS: usize = 2;
+/// Parts of the nest scenes in the several-moves oracle, one test each.
+const SEVERAL_MOVES_SCENE_PARTS: usize = 4;
+/// The nest scenes: one per mix of focus and semantic records on three
+/// nested boxes.
+const NEST_SCENES: usize = 64;
+
 /// Batches of several moves, and a box moved into a box created with it,
 /// equal a build in the final tree: the whole snapshot, the focus tree
 /// with each node's focus flag and the focused node, clearing focus, and
 /// the semantic tree, with every node and semantic id kept, and the
 /// semantic manager's index, every entry at its own node's id on both
-/// sides. On every
-/// qualifying source, and on scenes of three nested boxes and one beside
-/// them in every mix of focus and semantic records.
-#[test]
-#[ignore = "oracle: several moves in one batch, over the qualifying sources and the nest scenes"]
-fn moves_in_one_batch_equal_a_build_in_the_final_tree() {
+/// sides. On the qualifying sources in one part of them (the tests
+/// `moves_in_one_batch_equal_a_build_in_the_final_tree_sources_*`).
+fn several_moves_over_sources(part: usize) {
+    static FINISHED: FinishedParts = std::sync::Mutex::new(Vec::new());
     let mut tallies = std::collections::BTreeMap::new();
+    let qualified = qualifying(&mut tallies);
+    let range = part_range(qualified.len(), part, SEVERAL_MOVES_SOURCE_PARTS);
     let mut tally = MoveTally::default();
-    for (_, name, translation, _) in qualifying(&mut tallies) {
+    for (_, name, translation, _) in &qualified[range.clone()] {
         tally.sources += 1;
         tally.elements += translation.elements.len().min(MOVED_PER_SOURCE);
         multi_move_fan_out(
-            &name,
-            &translation,
+            name,
+            translation,
             MOVED_PER_SOURCE,
             REVERSED_PER_SOURCE,
             &mut tally,
         );
     }
-    tally.report("several moves in a batch, sources");
+    finish_part(
+        &FINISHED,
+        "several moves in a batch, sources",
+        part,
+        SEVERAL_MOVES_SOURCE_PARTS,
+        range,
+        qualified.len(),
+        tally,
+        |sum| sum.reversed_pairs > 0,
+    );
+}
+
+/// The several-moves oracle (`several_moves_over_sources`), and each
+/// element moved alone, on the nest scenes in one part of them: three
+/// nested boxes and one beside them, in every mix of focus and semantic
+/// records (the tests
+/// `moves_in_one_batch_equal_a_build_in_the_final_tree_nest_scenes_*`).
+fn several_moves_over_nest_scenes(part: usize) {
+    static FINISHED: FinishedParts = std::sync::Mutex::new(Vec::new());
+    let range = part_range(NEST_SCENES, part, SEVERAL_MOVES_SCENE_PARTS);
     let mut scenes = MoveTally::default();
-    for mix in 0..64_u32 {
+    for mix in range.clone() {
         let focus = [mix & 1 != 0, mix & 2 != 0, mix & 4 != 0];
         let semantic = [mix & 8 != 0, mix & 16 != 0, mix & 32 != 0];
         let name = format!("nest {focus:?} {semantic:?}");
@@ -3395,52 +3542,177 @@ fn moves_in_one_batch_equal_a_build_in_the_final_tree() {
         }
         multi_move_fan_out(&name, &translation, usize::MAX, usize::MAX, &mut scenes);
     }
-    scenes.report("several moves in a batch, nest scenes");
-    assert!(
-        tally.reversed_pairs > 0
-            && scenes.focus_held > 0
-            && scenes.created_into_scope > 0
-            && scenes.created_into_ahead_of_records > 0
-            && scenes.created_into_semantic_top > 0
-            && scenes.created_into_semantic_nested > 0
-            && scenes.at_root > 0,
-        "every kind of case is reached"
+    finish_part(
+        &FINISHED,
+        "several moves in a batch, nest scenes",
+        part,
+        SEVERAL_MOVES_SCENE_PARTS,
+        range,
+        NEST_SCENES,
+        scenes,
+        |sum| {
+            sum.focus_held > 0
+                && sum.created_into_scope > 0
+                && sum.created_into_ahead_of_records > 0
+                && sum.created_into_semantic_top > 0
+                && sum.created_into_semantic_nested > 0
+                && sum.at_root > 0
+        },
     );
-    let different: Vec<&String> = tally.different.iter().chain(&scenes.different).collect();
-    assert!(different.is_empty(), "{} different", different.len());
+}
+
+/// Part 0 of `several_moves_over_sources`.
+#[test]
+#[ignore = "oracle: several moves in one batch, over part 0 of the qualifying sources"]
+fn moves_in_one_batch_equal_a_build_in_the_final_tree_sources_0() {
+    several_moves_over_sources(0);
+}
+
+/// Part 1 of `several_moves_over_sources`.
+#[test]
+#[ignore = "oracle: several moves in one batch, over part 1 of the qualifying sources"]
+fn moves_in_one_batch_equal_a_build_in_the_final_tree_sources_1() {
+    several_moves_over_sources(1);
+}
+
+/// Part 0 of `several_moves_over_nest_scenes`.
+#[test]
+#[ignore = "oracle: several moves in one batch, over part 0 of the nest scenes"]
+fn moves_in_one_batch_equal_a_build_in_the_final_tree_nest_scenes_0() {
+    several_moves_over_nest_scenes(0);
+}
+
+/// Part 1 of `several_moves_over_nest_scenes`.
+#[test]
+#[ignore = "oracle: several moves in one batch, over part 1 of the nest scenes"]
+fn moves_in_one_batch_equal_a_build_in_the_final_tree_nest_scenes_1() {
+    several_moves_over_nest_scenes(1);
+}
+
+/// Part 2 of `several_moves_over_nest_scenes`.
+#[test]
+#[ignore = "oracle: several moves in one batch, over part 2 of the nest scenes"]
+fn moves_in_one_batch_equal_a_build_in_the_final_tree_nest_scenes_2() {
+    several_moves_over_nest_scenes(2);
+}
+
+/// Part 3 of `several_moves_over_nest_scenes`.
+#[test]
+#[ignore = "oracle: several moves in one batch, over part 3 of the nest scenes"]
+fn moves_in_one_batch_equal_a_build_in_the_final_tree_nest_scenes_3() {
+    several_moves_over_nest_scenes(3);
 }
 
 /// Moves per source for the move oracle: the first elements of each.
 const MOVED_PER_SOURCE: usize = 12;
 
-/// Each of the first elements of every qualifying source, moved after a
-/// frame (under other boxes, among its siblings, and away and back), equals
-/// the source built whole in the tree the move leaves; so do a mixed batch
-/// per source, and a refused batch with a move changes nothing.
-#[test]
-#[ignore = "oracle: each element of each qualifying source moved alone"]
-fn a_moved_element_equals_a_build_in_its_new_place() {
+/// Parts of the qualifying sources in the move oracle, one test each.
+const MOVE_SOURCE_PARTS: usize = 2;
+
+/// Each of the first elements of every qualifying source in one part of
+/// them, moved after a frame (under other boxes, among its siblings, and
+/// away and back), equals the source built whole in the tree the move
+/// leaves; so do a mixed batch per source, and a refused batch with a move
+/// changes nothing (the tests
+/// `a_moved_element_equals_a_build_in_its_new_place_*`).
+fn moved_alone_over_sources(part: usize) {
+    static FINISHED: FinishedParts = std::sync::Mutex::new(Vec::new());
     let mut tallies = std::collections::BTreeMap::new();
+    let qualified = qualifying(&mut tallies);
+    let range = part_range(qualified.len(), part, MOVE_SOURCE_PARTS);
     let mut tally = MoveTally::default();
-    for (_, name, translation, _) in qualifying(&mut tallies) {
+    for (_, name, translation, _) in &qualified[range.clone()] {
         tally.sources += 1;
         move_fan_out(
-            &name,
-            &translation,
+            name,
+            translation,
             MOVED_PER_SOURCE,
             &|_| {},
             false,
             &mut tally,
         );
     }
-    tally.report(&format!(
-        "move (first {MOVED_PER_SOURCE} elements of each source)"
-    ));
-    assert!(
-        tally.different.is_empty(),
-        "{} different",
-        tally.different.len()
+    finish_part(
+        &FINISHED,
+        &format!("move (first {MOVED_PER_SOURCE} elements of each source)"),
+        part,
+        MOVE_SOURCE_PARTS,
+        range,
+        qualified.len(),
+        tally,
+        |_| true,
     );
+}
+
+/// Part 0 of `moved_alone_over_sources`.
+#[test]
+#[ignore = "oracle: each element of each qualifying source moved alone, over part 0 of them"]
+fn a_moved_element_equals_a_build_in_its_new_place_0() {
+    moved_alone_over_sources(0);
+}
+
+/// Part 1 of `moved_alone_over_sources`.
+#[test]
+#[ignore = "oracle: each element of each qualifying source moved alone, over part 1 of them"]
+fn a_moved_element_equals_a_build_in_its_new_place_1() {
+    moved_alone_over_sources(1);
+}
+
+/// Each split oracle has one test per part, named by the part, that runs
+/// that part, and no test past the last part.
+#[test]
+fn every_part_of_a_split_oracle_has_its_test() {
+    let file = include_str!("artboard_commands_tests.rs");
+    let split = [
+        (
+            "moves_in_one_batch_equal_a_build_in_the_final_tree_sources_",
+            "several_moves_over_sources",
+            SEVERAL_MOVES_SOURCE_PARTS,
+        ),
+        (
+            "moves_in_one_batch_equal_a_build_in_the_final_tree_nest_scenes_",
+            "several_moves_over_nest_scenes",
+            SEVERAL_MOVES_SCENE_PARTS,
+        ),
+        (
+            "a_moved_element_equals_a_build_in_its_new_place_",
+            "moved_alone_over_sources",
+            MOVE_SOURCE_PARTS,
+        ),
+    ];
+    for (prefix, runner, parts) in split {
+        for part in 0..parts {
+            let test = format!("fn {prefix}{part}() {{\n    {runner}({part});\n}}");
+            assert!(file.contains(&test), "no test runs part {part}: {test}");
+        }
+        let named = file.matches(&format!("fn {prefix}")).count();
+        assert_eq!(named, parts, "{prefix}*: {named} tests for {parts} parts");
+    }
+}
+
+/// The parts of a split oracle cover every source once and in order,
+/// whatever the number of sources.
+#[test]
+fn the_parts_of_a_split_oracle_cover_each_source_once() {
+    for parts in 1..=8 {
+        for count in 0..=600 {
+            let ranges: Vec<std::ops::Range<usize>> = (0..parts)
+                .map(|part| part_range(count, part, parts))
+                .collect();
+            let covered: Vec<usize> = ranges.iter().cloned().flatten().collect();
+            assert_eq!(
+                covered,
+                (0..count).collect::<Vec<_>>(),
+                "{count} sources in {parts} parts"
+            );
+            let lengths: Vec<usize> = ranges.iter().map(ExactSizeIterator::len).collect();
+            let (shortest, longest) = (lengths.iter().min(), lengths.iter().max());
+            assert!(
+                longest.zip(shortest).is_some_and(|(l, s)| l - s <= 1),
+                "{count} sources in {parts} parts: {lengths:?}"
+            );
+        }
+    }
 }
 
 /// Inside a scroll, with the content scrolled: every element of the

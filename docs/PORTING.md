@@ -2500,6 +2500,14 @@ gone applies nothing, as for a keyed object. An animation instance outside a
 state machine holds no object across frames: its keyed objects resolve their
 table id at each apply, and an empty slot reads as nothing.
 
+A drop that starts an exit is still refused while a machine is bound
+(`DropWhileStateMachineBound`): the derive does not yet leave a leaving box
+out of the hit lists, while `Artboard::hit_test` skips it. The engine's own
+drop at an exit's end is a drop with no exit, so it applies under a machine
+bound since the exit began, and the machine follows it ("Exits", below).
+Left for later: the derive leaves out what is leaving, as the hit walk does;
+then the exit's start applies under a bound machine too.
+
 File assets. A file names its assets by index, and only import resolves the
 index into the asset and lists the referencing object on it. A batch names an
 asset by its name instead (`CommandValue::Asset`), for a property that names
@@ -2911,8 +2919,9 @@ nested artboards and component lists, animators, blends and state machines
 and listeners (linear motions are made and played by command, below), and the
 pressable lists of state machines. A bound state machine instance derives its
 tree part again after a batch that rebuilt, keeping groups by source (stage
-2, above), so drops and moves apply while one is bound. Left for later: in
-stage 3 animation instances prune by the receipt's dropped objects.
+2, above), so drops and moves apply while one is bound; a drop that starts
+an exit does not yet ("Exits", below). Left for later: in stage 3 animation
+instances prune by the receipt's dropped objects.
 
 The proof is `artboard_commands_tests.rs`. It reads real files: every CSS
 scene the CSS-mode test builders import, the live move and group opacity
@@ -3170,9 +3179,10 @@ batch is no change.
 Through a page, a batch drops and moves as it does anywhere: every page
 player's machine binds the page's root artboard, and every keyed list's
 machine binds its row, and each follows the batch (stage 2, above). A player
-with no machine (a static page) takes them too. The refusal codes 27 and 40,
-which named a drop and a move refused while a machine was bound, are
-retired.
+with no machine (a static page) takes them too. A drop that starts an exit
+is still refused there (`DropWhileStateMachineBound`, code 27, now for that
+drop only; "Exits", below). The refusal code 40, which named a move refused
+while a machine was bound, is retired.
 
 A box created in a round takes its measured size in that step (UNIV-7661).
 The round's first settle can lay a new box out before its content's
@@ -3255,9 +3265,10 @@ checked by the same rules (`NotAMotionDefinition`, `SlotOutOfRange`,
 `SlotEmpty`, `TargetLacksProperty`), a definition part among them refused first
 (`DefinitionIsFixed`), as for a `Play`. Each target must be the box or under it
 (`ExitTargetOutside`): what the exit keys goes with the box. The drop itself
-is checked as a drop is, at once: a bound state machine refuses it
-(`DropWhileStateMachineBound`, the product route's refusal, unchanged), and so
-does a drop inside another drop of the batch.
+is checked as a drop is, at once, and a bound state machine refuses it
+(`DropWhileStateMachineBound`, since stage 2 for a drop that starts an exit
+only: a machine's hit lists do not yet leave a leaving box out), and so does
+a drop inside another drop of the batch.
 
 References across removals. A batch removes in units, each at a time of its
 own: its plain drops together, now; each box it starts leaving, when that
@@ -3390,8 +3401,7 @@ the outer exit ends first, that same batch takes the inner box, its exit cut
 short and forgotten. A leaving box with no live box above it that can be
 dropped goes only when its exit ends: one directly under the artboard (a drop
 of the artboard is refused, `DropRoot`), one whose parents up to the artboard
-are groups that are not boxes (`DropNotLayoutBox`), and any while a state
-machine is bound (`DropWhileStateMachineBound`). A looping or ping-pong exit
+are groups that are not boxes (`DropNotLayoutBox`). A looping or ping-pong exit
 is refused (`ExitLoops`): it has no end, so its box would never go, and
 holding it at a chosen end would make the same definition mean one thing
 when played and another as an exit. A one-shot exit over no frames is taken,
@@ -3411,9 +3421,9 @@ between them, `Artboard::advance_motions_handle`: exits apply after the played
 motions, in the order their boxes started leaving, for the box's whole
 leaving life. An exit that ended is no longer advanced, but it applies its
 end pose on every advance, so an ordinary motion keying the same property
-never shows through. That covers both boxes retained after their exit ended:
-a box in a leaving box whose own exit ended first, which goes with the box
-it is in, and an outermost box whose drop a bound state machine refuses.
+never shows through. That covers a box retained after its exit ended: one
+in a leaving box whose own exit ended first, which goes with the box it is
+in, and an outermost box whose drop at its end were refused.
 Neither a `Set` nor any other command changes what the exit holds: a later
 batch naming the box or anything in it is refused (`Leaving`, above), read
 from the same owner's leaving roots.
@@ -3424,15 +3434,16 @@ instance's next batch point. With no driver that is right after the advance
 ended in that advance drops in one batch of the engine's own
 (`apply_exit_ends`), so the rules, the receipt and the indexes that prune by
 it are the ones a producer's drop has. Its id is then refused as dropped, as
-any dropped id is. If that batch is refused (a state machine bound since the
-exit began), the box stays leaving, drawn at its exit's last pose, and every
-later advance tries again (one check, no rebuild); it is dropped at the
-first advance after the machine is unbound. A leaving box counts as a motion
+any dropped id is. A state machine bound since the exit began does not
+refuse that batch: it follows it, as after any drop (stage 2, UNIV-7709).
+Were that batch refused, the box would stay leaving, drawn at its exit's
+last pose, and every later advance would try again (one check, no
+rebuild). A leaving box counts as a motion
 playing (`Artboard::has_playing_motions`, which counts exits): on every
 page a step after which a box still leaves keeps going and is not settled,
 a step of zero time included, and a static page advances by the step's
-elapsed time, so an exit there ends. The step the box is dropped in settles. While the drop is refused
-the page keeps advancing and does not settle.
+elapsed time, so an exit there ends. The step the box is dropped in settles. A refused drop
+would keep the page advancing and unsettled.
 
 Owed time. An exit, as a played motion, is work its instance owes. The
 instance keeps one flag, written by one writer when a motion or exit starts
@@ -3441,7 +3452,7 @@ or ends (`note_owed_time`), and `Artboard::has_playing_motions` reads it
 settle and a static page's clock, as above. It answers for the instance the
 batch reached, the page's own artboard; what an instance it mounts owes is
 not counted. An exit owes time while it plays, and once it ended while its
-drop waits (the next advance drops it, or retries a refused drop). One that
+drop waits (the next advance drops it, or would retry a refused drop). One that
 ended in a leaving box owes none of its own: it only holds its pose, and the
 exit above it owes the time until both go (`Exit::owes_time`).
 
@@ -3460,13 +3471,15 @@ tree revision, as a drop does. Each advance pays the exit's advance and apply,
 as a played motion's. Hits pay a walk up the parents of each drawable tested,
 only while a box is leaving. The end costs one rebuild on the frame the exit
 ends: one batch of the engine's own, however many exits end on that frame.
-Once stage 2 lands, a bound state machine derives its tree part again on that
-frame, as after any batch that drops. Until then an exit runs only with no
+A bound state machine derives its tree part again on that frame, as after
+any batch that drops (stage 2, UNIV-7709). An exit still starts only with no
 machine bound: a bound machine refuses the drop that starts it.
 
-Not built here: animators and the C records, the gone-target rule (stage 2), a
-`Move` of a leaving box (refused by name, `Leaving`), and the machine's hit
-lists while a box leaves (stage 2).
+Not built here: animators and the C records, a `Move` of a leaving box
+(refused by name, `Leaving`), and the machine's hit lists while a box leaves.
+Stage 2 built the gone-target rule and the machine following the end's drop;
+it left the hit lists for later: the derive does not yet leave a leaving box
+out, so the drop that starts an exit stays refused while a machine is bound.
 
 Left for later, stage 3e: the command buffer has no record for a `Drop` with
 an exit. The encoder refuses one (`EncodeError::NotInRevision`, naming it), a
@@ -3501,7 +3514,10 @@ rebuild, nothing reported and its id refused as dropped, several ends in one
 batch, an exit over no frames, and an exit on a static page; a box leaving
 inside a leaving box, with the inner exit ending first and with the outer
 ending first; a parent moved under a leaving box; a drop of its parent
-mid-exit taking it at once; an end held while a machine is bound; every
+mid-exit taking it at once; an end under a machine bound since the exit
+began, which drops the box, settles, and leaves the machine and the drawing
+equal to a machine bound to, and the drawing of, the tree with the box
+dropped outright; every
 refusal restoring exactly, a `Drop` of the leaving box among them; a
 rebuild mid-exit changing nothing; boxes mid-transition, the boxes of a
 mounted artboard included, holding their frames, and a nested artboard in

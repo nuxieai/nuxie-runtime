@@ -357,7 +357,7 @@ mod exits {
 
         /// Whether this exit owes its instance time of its own: while it
         /// plays, and once it ended while its drop waits (the next advance
-        /// drops it, or retries a refused drop). One that ended in a leaving
+        /// drops it, or would retry a refused drop). One that ended in a leaving
         /// box only holds its pose: the exit above it owes the time until
         /// both go.
         pub(in super::super) fn owes_time(&self) -> bool {
@@ -1489,7 +1489,7 @@ impl Artboard {
         // dropped. One that ended is not advanced, but applies that pose on
         // every advance, so an ordinary motion on the same property never
         // shows through: a box retained in a leaving box after its own exit
-        // ended, or one whose drop a bound state machine refuses
+        // ended, or one whose drop at its end is refused
         // (`Exit::advance_and_apply`).
         let mut exit_ended = false;
         for exit in &exits {
@@ -1543,9 +1543,11 @@ impl Artboard {
     /// every other rule of a producer's batch, so one rebuild
     /// serves them all, and its receipt reaches the indexes that prune by
     /// one; nothing is reported. Only the outermost leaving box drops: one
-    /// leaving inside another goes with it. A refused batch (a state machine
-    /// bound since the exit began) leaves them leaving, and the next advance
-    /// tries again. Answers whether anything was dropped.
+    /// leaving inside another goes with it. A state machine bound since the
+    /// exit began no longer refuses that batch but follows it (stage 2,
+    /// UNIV-7709), and its references were read when the exit began; a
+    /// refused batch would leave its boxes leaving, and the next advance
+    /// would try again. Answers whether anything was dropped.
     pub(crate) fn drop_ended_exits(root: &CoreHandle) -> bool {
         let exits: Vec<Rc<Exit>> = root
             .with_downcast::<Artboard, _>(|artboard| {

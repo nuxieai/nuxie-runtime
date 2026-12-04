@@ -41,6 +41,12 @@
 //! - `Move` (tag 4, 44 bytes): the box's, the parent's and the after
 //!   references (0 for first).
 //!
+//! Revision 1 carries these four and nothing else: a `Create` with no
+//! parent (a part of a motion's definition), `Play` and `End` have no record
+//! yet (stage 3e), so a batch with one is not encoded
+//! ([`EncodeError::NotInRevision`]) and travels as values. What the decoder
+//! reads is exactly what the encoder writes.
+//!
 //! A buffer is a compiler's output, not an author's file, so a malformed
 //! one is refused whole, naming the byte where it went wrong and the record
 //! it was in: a short or over-long buffer, another magic, revision or
@@ -142,26 +148,37 @@ const fn schema_digest(definitions: &[nuxie_schema::Definition]) -> u64 {
     hash
 }
 
-/// A command whose value is too long for a record, whose length is a `u32`.
+/// A batch the buffer cannot carry, naming the command by its index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TooLong {
-    pub command: usize,
+pub enum EncodeError {
+    /// The command's value is too long for a record, whose length is a
+    /// `u32`.
+    TooLong { command: usize },
+    /// The command has no record in this revision: a `Create` with no
+    /// parent (a definition part), a `Play` or an `End` (stage 3e).
+    NotInRevision { command: usize },
 }
 
-impl std::fmt::Display for TooLong {
+impl std::fmt::Display for EncodeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "command {} does not fit a record of 4 GiB less one byte",
-            self.command
-        )
+        match self {
+            Self::TooLong { command } => write!(
+                f,
+                "command {command} does not fit a record of 4 GiB less one byte"
+            ),
+            Self::NotInRevision { command } => write!(
+                f,
+                "command {command} has no record in revision {REVISION}: a buffer carries a \
+                 Create with a parent, a Set, a Drop and a Move"
+            ),
+        }
     }
 }
 
-impl std::error::Error for TooLong {}
+impl std::error::Error for EncodeError {}
 
 /// The buffer for `commands`, with this runtime's schema digest.
-pub fn encode_commands(commands: &[Command]) -> Result<Vec<u8>, TooLong> {
+pub fn encode_commands(commands: &[Command]) -> Result<Vec<u8>, EncodeError> {
     let mut out = Vec::with_capacity(HEADER_LEN + 44 * commands.len());
     out.extend_from_slice(&MAGIC);
     out.extend_from_slice(&REVISION.to_le_bytes());
@@ -170,24 +187,16 @@ pub fn encode_commands(commands: &[Command]) -> Result<Vec<u8>, TooLong> {
     out.extend_from_slice(&0u64.to_le_bytes());
     out.extend_from_slice(&SCHEMA_DIGEST.to_le_bytes());
     for (index, command) in commands.iter().enumerate() {
-        let too_long = TooLong { command: index };
+        let too_long = EncodeError::TooLong { command: index };
         let start = out.len();
-        let tag = match command {
-            Command::Create { .. } => TAG_CREATE,
-            Command::Set { .. } => TAG_SET,
-            Command::Drop { .. } => TAG_DROP,
-            Command::Move { .. } => TAG_MOVE,
-        };
-        out.extend_from_slice(&tag.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes());
         match command {
             Command::Create {
                 id,
                 kind,
-                parent,
+                parent: Some(parent),
                 after,
             } => {
+                put_record_header(&mut out, TAG_CREATE);
                 out.extend_from_slice(&id.to_le_bytes());
                 out.extend_from_slice(&kind.to_le_bytes());
                 out.extend_from_slice(&0u16.to_le_bytes());
@@ -199,6 +208,7 @@ pub fn encode_commands(commands: &[Command]) -> Result<Vec<u8>, TooLong> {
                 property,
                 value,
             } => {
+                put_record_header(&mut out, TAG_SET);
                 put_reference(&mut out, Some(*object));
                 out.extend_from_slice(&property.to_le_bytes());
                 let kind = match value {
@@ -229,11 +239,18 @@ pub fn encode_commands(commands: &[Command]) -> Result<Vec<u8>, TooLong> {
                     CommandValue::Id(object) => put_reference(&mut out, Some(*object)),
                 }
             }
-            Command::Drop { element } => put_reference(&mut out, Some(*element)),
+            Command::Drop { element } => {
+                put_record_header(&mut out, TAG_DROP);
+                put_reference(&mut out, Some(*element));
+            }
             Command::Move { id, parent, after } => {
+                put_record_header(&mut out, TAG_MOVE);
                 put_reference(&mut out, Some(*id));
                 put_reference(&mut out, Some(*parent));
                 put_reference(&mut out, *after);
+            }
+            Command::Create { parent: None, .. } | Command::Play { .. } | Command::End { .. } => {
+                return Err(EncodeError::NotInRevision { command: index });
             }
         }
         let length = u32::try_from(out.len() - start).map_err(|_| too_long)?;
@@ -242,6 +259,14 @@ pub fn encode_commands(commands: &[Command]) -> Result<Vec<u8>, TooLong> {
     let total = out.len() as u64;
     out[8..16].copy_from_slice(&total.to_le_bytes());
     Ok(out)
+}
+
+/// A record's tag, its reserved bytes and a zero length, which the encoder
+/// writes once the record's contents are.
+fn put_record_header(out: &mut Vec<u8>, tag: u16) {
+    out.extend_from_slice(&tag.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
 }
 
 fn put_reference(out: &mut Vec<u8>, object: Option<ObjectRef>) {
@@ -254,7 +279,7 @@ fn put_reference(out: &mut Vec<u8>, object: Option<ObjectRef>) {
     out.extend_from_slice(&value.to_le_bytes());
 }
 
-fn put_bytes(out: &mut Vec<u8>, bytes: &[u8], too_long: TooLong) -> Result<(), TooLong> {
+fn put_bytes(out: &mut Vec<u8>, bytes: &[u8], too_long: EncodeError) -> Result<(), EncodeError> {
     let length = u32::try_from(bytes.len()).map_err(|_| too_long)?;
     out.extend_from_slice(&length.to_le_bytes());
     out.extend_from_slice(bytes);
@@ -546,7 +571,7 @@ pub fn decode_commands(bytes: &[u8]) -> Result<Vec<Command>, DecodeError> {
                 Command::Create {
                     id,
                     kind,
-                    parent,
+                    parent: Some(parent),
                     after,
                 }
             }
@@ -783,6 +808,19 @@ pub fn batch_problem_code(problem: &BatchProblem) -> u32 {
         BatchProblem::AmbiguousAsset { .. } => 44,
         BatchProblem::ShapeAboveBox { .. } => 45,
         BatchProblem::MoveOutsideLayout { .. } => 46,
+        BatchProblem::ParentMissing => 47,
+        BatchProblem::DefinitionHasParent => 48,
+        BatchProblem::ParentNotInTree(_) => 49,
+        BatchProblem::NoOwner { .. } => 50,
+        BatchProblem::DefinitionIsFixed(_) => 51,
+        BatchProblem::WrongKind { .. } => 52,
+        BatchProblem::NoKeyFrames => 53,
+        BatchProblem::NotAMotionDefinition(_) => 54,
+        BatchProblem::SlotOutOfRange { .. } => 55,
+        BatchProblem::SlotEmpty { .. } => 56,
+        BatchProblem::TargetLacksProperty { .. } => 57,
+        BatchProblem::NoSuchMotion(_) => 58,
+        BatchProblem::LoopHasNoLength => 59,
     }
 }
 

@@ -3142,10 +3142,10 @@ A batch that applied counts as a change, so the round's settle lays the
 instance out before the frame is drawn, as for any other write; a refused
 batch is no change.
 
-Through a page, a batch creates and sets only: every page player's machine
+Through a page, a batch neither drops nor moves: every page player's machine
 binds the page's root artboard, and every keyed list's machine binds its row,
 so `Drop` and `Move` are refused there (`DropWhileStateMachineBound`) until
-stage 2. A player with no machine (a static page) takes all four commands.
+stage 2. A player with no machine (a static page) takes them too.
 
 A box created in a round takes its measured size in that step (UNIV-7661).
 The round's first settle can lay a new box out before its content's
@@ -3163,12 +3163,17 @@ The byte form (`page_player/command_buffer.rs`, `encode_commands`,
 `decode_commands`). A buffer is a 24-byte header (the magic `NXCB`, the
 revision, the exact length, the schema digest) and then one self-sized,
 four-aligned record per command; the module documents every byte, and
-`a_buffer_is_laid_out_as_documented` pins one. A buffer decodes into the same
-`Command` values, so the two routes have one check and one apply, and
-answer the same: `a_batch_as_bytes_equals_the_batch_as_values` compares
-every qualifying oracle source's whole build, late create and drop on both
-routes (receipt or refusal, and the whole snapshot), and every test that
-applies through the tests' `Live::apply` goes through bytes. A buffer is a
+`a_buffer_is_laid_out_as_documented` pins one. Revision 1 has records for a
+`Create` with a parent, `Set`, `Drop` and `Move`; a definition part (a
+`Create` with no parent), `Play` and `End` have none until stage 3e, so a
+batch with one is not encoded (`EncodeError::NotInRevision`) and travels as
+values. A buffer decodes into the same `Command` values, so the two routes
+have one check and one apply, and answer the same:
+`a_batch_as_bytes_equals_the_batch_as_values` compares every qualifying
+oracle source's whole build, late create and drop on both routes (receipt or
+refusal, and the whole snapshot), and every test that applies through the
+tests' `Live::apply` goes through bytes, but for a batch with a motion
+command. A buffer is a
 compiler's output, so a malformed one is refused whole, before any command
 is read, naming its byte and record: each malformation has a stable code
 (`DecodeProblem::code`, the refusal table in

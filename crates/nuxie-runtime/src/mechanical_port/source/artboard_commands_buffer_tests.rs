@@ -26,13 +26,13 @@ fn every_kind() -> Vec<Command> {
         Command::Create {
             id: 7,
             kind: LAYOUT_COMPONENT,
-            parent: ObjectRef::Loaded(3),
+            parent: Some(ObjectRef::Loaded(3)),
             after: None,
         },
         Command::Create {
             id: CommandId::MAX,
             kind: u16::MAX,
-            parent: ObjectRef::Id(1 << 32),
+            parent: Some(ObjectRef::Id(1 << 32)),
             after: Some(ObjectRef::Loaded(u32::MAX)),
         },
         set(CommandValue::Number(-0.0)),
@@ -223,7 +223,7 @@ fn table_base() -> Vec<u8> {
         Command::Create {
             id: 100,
             kind: LAYOUT_COMPONENT,
-            parent: ObjectRef::Loaded(3),
+            parent: Some(ObjectRef::Loaded(3)),
             after: Some(ObjectRef::Loaded(6)),
         },
         Command::Set {
@@ -573,6 +573,43 @@ fn a_refusal_that_names_an_alternative_carries_its_code_and_the_alternative() {
         assert_eq!(refusal.problem_code(), code);
         assert!(refusal.to_string().contains(instead), "{refusal}");
     }
+}
+
+/// Revision 1 has records for a `Create` with a parent, `Set`, `Drop` and
+/// `Move` only: a batch with a definition part (a `Create` with no parent),
+/// a `Play` or an `End` is not encoded, naming that command, and nothing
+/// the encoder writes decodes to one.
+#[test]
+fn a_motion_command_has_no_record_in_revision_one() {
+    use crate::page_player::command_buffer::EncodeError;
+    let tree = Command::Create {
+        id: 1,
+        kind: LAYOUT_COMPONENT,
+        parent: Some(ObjectRef::Loaded(3)),
+        after: None,
+    };
+    for motion in [
+        Command::Create {
+            id: 2,
+            kind: kind("LinearAnimation"),
+            parent: None,
+            after: None,
+        },
+        Command::Play {
+            motion: 3,
+            definition: ObjectRef::Id(2),
+            targets: vec![Some(ObjectRef::Id(1))],
+        },
+        Command::End { motion: 3 },
+    ] {
+        assert_eq!(
+            encode_commands(&[tree.clone(), motion.clone()]),
+            Err(EncodeError::NotInRevision { command: 1 }),
+            "{motion:?}"
+        );
+    }
+    let bytes = encode_commands(std::slice::from_ref(&tree)).expect("encodes");
+    assert_eq!(decode_commands(&bytes).expect("decodes"), [tree]);
 }
 
 /// A schema mismatch names both digests.

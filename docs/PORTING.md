@@ -3251,9 +3251,14 @@ Nothing names a leaving box again, nor anything under it: a `Set`, a `Move`
 (the leaving box or something moved beside or under it), a parent, an
 `after`, a target, an id value and a `Drop` are refused with `Leaving`, in the
 batch that starts the exit and in every later one; a `Drop` with an exit is
-refused with `ExitWhileLeaving`. A `Drop` is refused too because otherwise the
-same command would succeed or be refused depending on whether the exit had
-ended, and a batch's result would depend on animation timing. Only the
+refused with `ExitWhileLeaving`. An exit's own targets are read as the tree
+stands before the batch: what its drop starts leaving is taken, what an
+earlier batch started leaving is refused with `Leaving`. Every name but a
+drop's resolves through one rule (`standing`: live and not leaving before the
+batch); a command's names add the batch's own drops and exits to it
+(`named`), an exit's targets do not. A `Drop` is refused too because
+otherwise the same command would succeed or be refused depending on whether
+the exit had ended, and a batch's result would depend on animation timing. Only the
 engine's own end batch names a leaving box (`apply_exit_ends`).
 
 A producer takes a leaving box away early through a live box it is in: a

@@ -2978,7 +2978,17 @@ definition: it would read its object id as a table index, and prune and mark.
 
 A definition is fixed once made and shared by every motion that plays it: a
 `Set` on a part from an earlier batch is refused (`DefinitionIsFixed`), and so
-is a `Set` on an interpolator from an earlier batch. Definition parts live in
+is a `Set` on an interpolator from an earlier batch. A definition part is
+never a motion's target either: a `Play` naming one, from this batch or an
+earlier one, is refused (`DefinitionIsFixed`), since its motion would write
+it at every advance for every definition sharing it. One predicate decides
+all of these (`MotionPlan::is_definition_part`), and every writer in a batch
+asks it before writing an object outside that object's making: a `Set` on an
+object that existed before the batch, a `Play`'s targets, a `Create`'s parent
+(`ParentNotInTree`). A writer added later (a motion's exit targets, a bind's
+or an animator's targets) asks it too. The limit is on batches only: a
+file's own animations key what upstream lets them, an interpolator's
+properties among them, and an interpolator the file loaded takes a `Set`. Definition parts live in
 the arena, outside the object table and the tree; the parts by id are kept on
 the instance's command record. A definition lives as long as the instance,
 as the spec gives it (specs/engine-command-built-tree.md: the machine creates

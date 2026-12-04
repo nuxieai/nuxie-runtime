@@ -522,22 +522,23 @@ pub(in super::super) struct MotionPlan {
     steps: Vec<Step>,
     /// What an earlier batch left, read when the batch is checked.
     before: Motions,
+    /// The table slots the file loaded: an interpolator past them is one a
+    /// batch made.
+    loaded_len: usize,
 }
 
 impl MotionPlan {
     /// The plan for a batch on `root`, with what earlier batches left.
     pub(in super::super) fn new(root: &CoreHandle) -> Self {
-        let before = root
-            .with_downcast::<Artboard, _>(|artboard| {
-                artboard
-                    .command_tree
-                    .as_ref()
-                    .map(|tree| tree.motions.snapshot())
+        let (before, loaded_len) = root
+            .with_downcast::<Artboard, _>(|artboard| match artboard.command_tree.as_ref() {
+                Some(tree) => (tree.motions.snapshot(), tree.loaded_len),
+                None => (Motions::default(), artboard.objects.len()),
             })
-            .flatten()
-            .unwrap_or_default();
+            .expect("a live artboard");
         Self {
             before,
+            loaded_len,
             ..Self::default()
         }
     }
@@ -548,9 +549,42 @@ impl MotionPlan {
         self.by_id.contains_key(&id) || self.before.names(id)
     }
 
-    /// Whether `id` names a definition part an earlier batch made.
-    pub(in super::super) fn is_fixed_definition(&self, id: CommandId) -> bool {
-        self.before.definitions.contains_key(&id)
+    /// Whether `object`, as a batch's command names it and resolves it
+    /// (`target`, if it resolves), is a part of a motion's definition made
+    /// by command, in an earlier batch or in this one: an animation, keyed
+    /// object, keyed property or key frame, or an interpolator a batch made
+    /// (one past the slots the file loaded). A definition is fixed once
+    /// made and shared by every motion that plays it.
+    ///
+    /// The one predicate every writer in a batch asks before it writes an
+    /// object, or under it, outside that object's own making: a `Set` on an
+    /// object that existed before the batch (`DefinitionIsFixed`), each
+    /// target of a `Play`, which its motion writes at every advance
+    /// (`DefinitionIsFixed`), and the parent of a `Create`
+    /// (`ParentNotInTree`). A `Set` on an object the batch makes is its
+    /// making, and asks nothing. A writer added later (a motion's exit
+    /// targets, a bind's or an animator's targets) asks it too. A file's own
+    /// objects are never parts here: an interpolator the file loaded takes
+    /// a `Set`, and a file's own animation keys what it keys.
+    pub(in super::super) fn is_definition_part(
+        &self,
+        object: ObjectRef,
+        target: Option<&Target>,
+        creates: &[NewObject],
+    ) -> bool {
+        if let ObjectRef::Id(id) = object
+            && (self.by_id.contains_key(&id) || self.before.definitions.contains_key(&id))
+        {
+            return true;
+        }
+        let interpolator = |kind: u16| definition_part(kind) == Some(Part::Interpolator);
+        match target {
+            Some(Target::Existing(handle, slot)) => {
+                *slot >= self.loaded_len && handle.core_type().is_some_and(interpolator)
+            }
+            Some(Target::New(index)) => interpolator(creates[*index].kind),
+            None => false,
+        }
     }
 
     /// Whether `id` names a part made earlier in this batch.
@@ -792,7 +826,18 @@ impl MotionPlan {
                     };
                     let resolved = targets
                         .iter()
-                        .map(|named| named.map(|named| target(named, position)).transpose())
+                        .map(|named| {
+                            named
+                                .map(|named| {
+                                    let found = target(named, position);
+                                    if self.is_definition_part(named, found.as_ref().ok(), creates)
+                                    {
+                                        return Err(BatchProblem::DefinitionIsFixed(named));
+                                    }
+                                    found
+                                })
+                                .transpose()
+                        })
                         .collect::<Result<Vec<_>, _>>()
                         .map_err(refuse)?;
                     for (slot, keys) in self.shape(&found) {

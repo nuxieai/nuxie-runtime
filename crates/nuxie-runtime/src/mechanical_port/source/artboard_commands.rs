@@ -359,10 +359,13 @@ pub enum BatchProblem {
     NoOwner {
         kind: u16,
     },
-    /// A `Set` on a part of a motion's definition an earlier batch made, an
-    /// interpolator it made among them. A definition is fixed once made;
-    /// every motion playing it shares it. An interpolator the file loaded
-    /// takes a `Set` as any loaded object does.
+    /// A write of a part of a motion's definition a batch made, an
+    /// interpolator it made among them (`MotionPlan::is_definition_part`):
+    /// a `Set` on one an earlier batch made, or a `Play` naming one, from
+    /// any batch, as a target its motion would write at every advance. A
+    /// definition is fixed once made; every motion playing it shares it. An
+    /// interpolator the file loaded takes a `Set`, and is a target, as any
+    /// loaded object is.
     DefinitionIsFixed(ObjectRef),
     /// The id value names an object of `kind`, which the property cannot
     /// name: a key frame's interpolator must be a key frame interpolator.

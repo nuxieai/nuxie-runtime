@@ -1359,6 +1359,12 @@ fn each_motion_refusal_restores_exactly() {
             vec![play(1, 1000, &[Some(ObjectRef::Id(1100))])],
             BatchProblem::DefinitionIsFixed(ObjectRef::Id(1100)),
         ),
+        // Nothing is made under one either, asked by the same predicate.
+        (
+            with(vec![part(1100, "CubicEaseInterpolator")]),
+            vec![create(2, LAYOUT_COMPONENT, ObjectRef::Id(1100))],
+            BatchProblem::ParentNotInTree(ObjectRef::Id(1100)),
+        ),
         (
             with(vec![play(1, 1000, &[Some(ObjectRef::Loaded(6))])]),
             vec![play(1, 1000, &[Some(ObjectRef::Loaded(11))])],

@@ -43,11 +43,13 @@ const _: () = assert!(NUX_PLAYER_DRIVER_MAX_ROUNDS == MAX_DRIVER_ROUNDS);
 /// `struct_size` ends before `row_keys` names no row.
 ///
 /// `object_kind` says how the object is named in the artboard instance the
-/// path leads to: `NUX_SCENE_OBJECT_LOADED` (0) by `local_id`, its local id
-/// there; `NUX_SCENE_OBJECT_CREATED` (1) by `created_id`, the id the batch
-/// of commands that created it gave it (`nux_scene_writer_apply_commands`),
-/// for as long as it lives, and `local_id` is not read. A caller whose
-/// `struct_size` ends before `object_kind` names a loaded object.
+/// path leads to, with the kinds a command buffer names objects by:
+/// `NUX_SCENE_COMMAND_OBJECT_LOADED` (1) by `local_id`, its local id there;
+/// `NUX_SCENE_COMMAND_OBJECT_ID` (2) by `created_id`, the id the batch of
+/// commands that created it gave it (`nux_scene_writer_apply_commands`), for
+/// as long as it lives, and `local_id` is not read. 0, as a struct left
+/// zeroed holds it, names a loaded object too, and so does a caller whose
+/// `struct_size` ends before `object_kind`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct NuxSceneObject {
@@ -57,17 +59,10 @@ pub struct NuxSceneObject {
     pub path_len: usize,
     pub row_keys: *const NuxSceneRowKey,
     pub row_key_count: usize,
-    /// One of the `NUX_SCENE_OBJECT_*` kinds.
+    /// 0, `NUX_SCENE_COMMAND_OBJECT_LOADED` or `NUX_SCENE_COMMAND_OBJECT_ID`.
     pub object_kind: u32,
     pub created_id: u64,
 }
-
-/// `NuxSceneObject::object_kind`: a loaded object, by `local_id`. Zero, so
-/// a struct left zeroed names one.
-pub const NUX_SCENE_OBJECT_LOADED: u32 = 0;
-/// `NuxSceneObject::object_kind`: an object a batch of commands created, by
-/// `created_id`.
-pub const NUX_SCENE_OBJECT_CREATED: u32 = 1;
 
 pub const NUX_SCENE_OBJECT_MIN_SIZE: usize =
     std::mem::offset_of!(NuxSceneObject, local_id) + std::mem::size_of::<usize>();
@@ -504,7 +499,7 @@ pub(crate) unsafe fn read_scene_object(
         path_len: 0,
         row_keys: std::ptr::null(),
         row_key_count: 0,
-        object_kind: NUX_SCENE_OBJECT_LOADED,
+        object_kind: NUX_SCENE_COMMAND_OBJECT_NONE,
         created_id: 0,
     };
     let prefix = caller_size.min(std::mem::size_of::<NuxSceneObject>());
@@ -512,8 +507,10 @@ pub(crate) unsafe fn read_scene_object(
         std::ptr::copy_nonoverlapping(object.cast::<u8>(), (&raw mut value).cast::<u8>(), prefix);
     }
     let named = |path, rows| match value.object_kind {
-        NUX_SCENE_OBJECT_LOADED => Ok(SceneObject::in_rows(path, rows, value.local_id)),
-        NUX_SCENE_OBJECT_CREATED => Ok(SceneObject::created(path, rows, value.created_id)),
+        NUX_SCENE_COMMAND_OBJECT_NONE | NUX_SCENE_COMMAND_OBJECT_LOADED => {
+            Ok(SceneObject::in_rows(path, rows, value.local_id))
+        }
+        NUX_SCENE_COMMAND_OBJECT_ID => Ok(SceneObject::created(path, rows, value.created_id)),
         _ => Err(NuxStatus::InvalidArgument),
     };
     if value.path_len == 0 {
@@ -1391,7 +1388,7 @@ mod tests {
                 path_len,
                 row_keys: std::ptr::null(),
                 row_key_count: 0,
-                object_kind: NUX_SCENE_OBJECT_LOADED,
+                object_kind: NUX_SCENE_COMMAND_OBJECT_LOADED,
                 created_id: 0,
             };
             unsafe {
@@ -1651,7 +1648,7 @@ mod tests {
                 path_len: 0,
                 row_keys: std::ptr::null(),
                 row_key_count: 0,
-                object_kind: NUX_SCENE_OBJECT_LOADED,
+                object_kind: NUX_SCENE_COMMAND_OBJECT_LOADED,
                 created_id: 0,
             },
         )
@@ -1794,7 +1791,7 @@ mod tests {
                 path_len: report.path_len,
                 row_keys: report.row_keys,
                 row_key_count: report.row_key_count,
-                object_kind: NUX_SCENE_OBJECT_LOADED,
+                object_kind: NUX_SCENE_COMMAND_OBJECT_LOADED,
                 created_id: 0,
             };
             let text = "Chosen";
@@ -2677,7 +2674,7 @@ mod tests {
             path_len: 0,
             row_keys: std::ptr::null(),
             row_key_count: 0,
-            object_kind: NUX_SCENE_OBJECT_LOADED,
+            object_kind: NUX_SCENE_COMMAND_OBJECT_LOADED,
             created_id: 0,
         };
         for (row, artboard) in [(b"a".as_slice(), DRIVER_A), (b"b".as_slice(), DRIVER_B)] {
@@ -2862,7 +2859,7 @@ mod tests {
             path_len: 0,
             row_keys: std::ptr::null(),
             row_key_count: 0,
-            object_kind: NUX_SCENE_OBJECT_LOADED,
+            object_kind: NUX_SCENE_COMMAND_OBJECT_LOADED,
             created_id: 0,
         };
         let row = |name: &'static [u8], board: u32, host: usize| {
@@ -2894,7 +2891,7 @@ mod tests {
                 path_len: path.len(),
                 row_keys: rows.as_ptr(),
                 row_key_count: rows.len(),
-                object_kind: NUX_SCENE_OBJECT_LOADED,
+                object_kind: NUX_SCENE_COMMAND_OBJECT_LOADED,
                 created_id: 0,
             };
         let (a_color, b_color, b_edit) = (
@@ -3053,7 +3050,7 @@ mod tests {
             path_len: 0,
             row_keys: std::ptr::null(),
             row_key_count: 0,
-            object_kind: NUX_SCENE_OBJECT_LOADED,
+            object_kind: NUX_SCENE_COMMAND_OBJECT_LOADED,
             created_id: 0,
         }
     }
@@ -3103,7 +3100,7 @@ mod tests {
             path_len: path.len(),
             row_keys: rows.as_ptr(),
             row_key_count: rows.len(),
-            object_kind: NUX_SCENE_OBJECT_LOADED,
+            object_kind: NUX_SCENE_COMMAND_OBJECT_LOADED,
             created_id: 0,
         };
         let mut length = 0;
@@ -3226,7 +3223,7 @@ mod tests {
                     path_len: path.len(),
                     row_keys: rows.as_ptr(),
                     row_key_count: rows.len(),
-                    object_kind: NUX_SCENE_OBJECT_LOADED,
+                    object_kind: NUX_SCENE_COMMAND_OBJECT_LOADED,
                     created_id: 0,
                 };
                 answers.push(nux_scene_writer_set_text(
@@ -3369,7 +3366,7 @@ mod tests {
             path_len: 0,
             row_keys: std::ptr::null(),
             row_key_count: 0,
-            object_kind: NUX_SCENE_OBJECT_LOADED,
+            object_kind: NUX_SCENE_COMMAND_OBJECT_LOADED,
             created_id: 0,
         };
         let calls: [(&'static str, Option<NuxSceneObject>); 4] = [

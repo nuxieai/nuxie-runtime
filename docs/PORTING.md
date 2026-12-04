@@ -3252,7 +3252,8 @@ batch is no change.
 
 A host names an object a batch created by the id the batch gave it:
 `SceneObject::created(path, rows, id)`, and in C a `NuxSceneObject` whose
-`object_kind` is `NUX_SCENE_OBJECT_CREATED`, with the id in `created_id`.
+`object_kind` is `NUX_SCENE_COMMAND_OBJECT_ID`, the kind a command buffer
+names a created object by, with the id in `created_id`.
 Every write, reset, row call, instance replacement and read (island frames,
 text field looks, text copy, semantic node lookup) resolves an object through
 one function (`object_in`, page_player/driver.rs): a loaded object by its

@@ -230,18 +230,6 @@
 
 #define NUX_SCENE_COMMAND_VALUE_UNSIGNED 2
 
-/**
- * `NuxSceneObject::object_kind`: an object a batch of commands created, by
- * `created_id`.
- */
-#define NUX_SCENE_OBJECT_CREATED 1
-
-/**
- * `NuxSceneObject::object_kind`: a loaded object, by `local_id`. Zero, so
- * a struct left zeroed names one.
- */
-#define NUX_SCENE_OBJECT_LOADED 0
-
 #define NUX_SCRIPT_INTERRUPTS_PER_CALLBACK_HARD_MAX 10000000
 
 #define NUX_SCRIPT_VM_MEMORY_BYTES_HARD_MAX ((1024 * 1024) * 1024)
@@ -1468,11 +1456,13 @@ typedef struct NuxPlayerInfo {
  * `struct_size` ends before `row_keys` names no row.
  *
  * `object_kind` says how the object is named in the artboard instance the
- * path leads to: `NUX_SCENE_OBJECT_LOADED` (0) by `local_id`, its local id
- * there; `NUX_SCENE_OBJECT_CREATED` (1) by `created_id`, the id the batch
- * of commands that created it gave it (`nux_scene_writer_apply_commands`),
- * for as long as it lives, and `local_id` is not read. A caller whose
- * `struct_size` ends before `object_kind` names a loaded object.
+ * path leads to, with the kinds a command buffer names objects by:
+ * `NUX_SCENE_COMMAND_OBJECT_LOADED` (1) by `local_id`, its local id there;
+ * `NUX_SCENE_COMMAND_OBJECT_ID` (2) by `created_id`, the id the batch of
+ * commands that created it gave it (`nux_scene_writer_apply_commands`), for
+ * as long as it lives, and `local_id` is not read. 0, as a struct left
+ * zeroed holds it, names a loaded object too, and so does a caller whose
+ * `struct_size` ends before `object_kind`.
  */
 typedef struct NuxSceneObject {
   uint32_t struct_size;
@@ -1482,7 +1472,7 @@ typedef struct NuxSceneObject {
   const struct NuxSceneRowKey *row_keys;
   size_t row_key_count;
   /**
-   * One of the `NUX_SCENE_OBJECT_*` kinds.
+   * 0, `NUX_SCENE_COMMAND_OBJECT_LOADED` or `NUX_SCENE_COMMAND_OBJECT_ID`.
    */
   uint32_t object_kind;
   uint64_t created_id;

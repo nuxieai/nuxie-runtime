@@ -434,7 +434,7 @@ fn root_object(local_id: usize) -> NuxSceneObject {
         path_len: 0,
         row_keys: ptr::null(),
         row_key_count: 0,
-        object_kind: NUX_SCENE_OBJECT_LOADED,
+        object_kind: NUX_SCENE_COMMAND_OBJECT_LOADED,
         created_id: 0,
     }
 }
@@ -920,7 +920,7 @@ fn a_fade_held_past_the_box_s_artboard_is_read() {
             path_len: path.len(),
             row_keys: std::ptr::null(),
             row_key_count: 0,
-            object_kind: NUX_SCENE_OBJECT_LOADED,
+            object_kind: NUX_SCENE_COMMAND_OBJECT_LOADED,
             created_id: 0,
         };
         scene.read(&scene.settle(), &[field]).expect("read")[0]
@@ -1653,7 +1653,7 @@ fn card_field(scene: &Played) -> NuxSceneObject {
         path_len: path.len(),
         row_keys: ptr::null(),
         row_key_count: 0,
-        object_kind: NUX_SCENE_OBJECT_LOADED,
+        object_kind: NUX_SCENE_COMMAND_OBJECT_LOADED,
         created_id: 0,
     }
 }
@@ -2103,7 +2103,7 @@ fn each_occurrence_of_a_box_reads_its_own_frame() {
         path_len: path.len(),
         row_keys: rows.as_ptr(),
         row_key_count: rows.len(),
-        object_kind: NUX_SCENE_OBJECT_LOADED,
+        object_kind: NUX_SCENE_COMMAND_OBJECT_LOADED,
         created_id: 0,
     };
     let frames = scene
@@ -2573,7 +2573,7 @@ fn each_occurrence_of_a_field_finds_its_own_node() {
         path_len: path.len(),
         row_keys: rows.as_ptr(),
         row_key_count: rows.len(),
-        object_kind: NUX_SCENE_OBJECT_LOADED,
+        object_kind: NUX_SCENE_COMMAND_OBJECT_LOADED,
         created_id: 0,
     };
     let sits_at = |capture: &Capture, object: &NuxSceneObject, top: f32| {

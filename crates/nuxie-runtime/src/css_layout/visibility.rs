@@ -1,0 +1,121 @@
+//! CSS `visibility: hidden` (docs/CSS_LAYOUT.md, 4.6): `LayoutCssStyle`'s
+//! `visibility` (keys::VISIBILITY). A hidden element keeps its place in
+//! layout, which never reads the key, but it is not drawn, not hit and not
+//! read.
+//!
+//! The value inherits, as CSS's does: an element's value is its own
+//! record's, and an element with no record takes its parent's; the root is
+//! visible. Each drawable keeps the value it resolves to as one bit
+//! (`Drawable::is_hidden_in_place`), which `Drawable::is_hidden`, the one
+//! answer to whether a drawable is shown, reads. This module resolves that
+//! bit for a subtree: when a record loads hidden, when a record's value is
+//! written, and when a batch rebuilds the tree.
+//!
+//! Unlike `display: none`, which collapses, nothing here adds dirt that
+//! stops update, layout or advance: a hidden element goes on moving, so it
+//! shows again where it would be.
+//!
+//! Upstream has no such state: its hidden flag is not inherited and not
+//! keyable, and collapse also leaves layout and stops advance.
+use super::{keys, record::LayoutCssStyle};
+use crate::source::{
+    artboard_component_list::ArtboardComponentList,
+    core::CoreHandle,
+    generated::{
+        artboard_component_list_base::ArtboardComponentListBase,
+        nested_artboard_base::NestedArtboardBase, semantic::semantic_data_base::SemanticDataBase,
+    },
+    nested_artboard::NestedArtboard,
+    semantic::semantic_data::SemanticData,
+};
+
+fn children_of(node: &CoreHandle) -> Vec<CoreHandle> {
+    node.with(|object| {
+        object
+            .as_container_component()
+            .map(|container| container.children().to_vec())
+    })
+    .flatten()
+    .unwrap_or_default()
+}
+
+/// `node`'s own `visibility: hidden`, when one of its children is its
+/// record.
+fn own_value(children: &[CoreHandle]) -> Option<bool> {
+    let record = super::record::find_in(children)?;
+    record.with_downcast::<LayoutCssStyle, _>(|record| record.values().visibility_hidden())
+}
+
+/// Resolves the bit for `owner`, whose value is `hidden`, and everything
+/// under it: each element below takes its own record's value or its
+/// parent's. `owner`'s own record is not read, so its record may call this
+/// while it is borrowed. Answers whether any drawable's bit changed, and
+/// tells what changed: the artboard redraws, a box rebuilds the paths a
+/// hidden box doesn't keep, and the reading order hears of every node whose
+/// owner was shown or hidden.
+pub(crate) fn resolve(owner: &CoreHandle, hidden: bool) -> bool {
+    let mut changed = false;
+    let mut stack = vec![(owner.clone(), hidden)];
+    while let Some((node, hidden)) = stack.pop() {
+        let (is_drawable, flipped) = node
+            .with_mut(|object| match object.as_drawable_mut() {
+                Some(drawable) => (true, drawable.set_hidden_in_place(hidden)),
+                None => (false, false),
+            })
+            .unwrap_or((false, false));
+        if flipped {
+            changed = true;
+            shown_or_hidden(&node);
+        }
+        let children = children_of(&node);
+        for child in children.iter().rev() {
+            // A CSS record is not an element, and it may be the caller.
+            if child.is_type_of(keys::LAYOUT_CSS_STYLE) {
+                continue;
+            }
+            if child.is_type_of(SemanticDataBase::TYPE_KEY) {
+                // A node is read when its owner is: a drawable answers for
+                // itself, and a group's answer is passed in.
+                let owner_in_place = !is_drawable && hidden;
+                child.with_downcast_mut::<SemanticData, _>(|data| {
+                    data.owner_visibility_resolved(owner_in_place)
+                });
+                continue;
+            }
+            let own = own_value(&children_of(child));
+            stack.push((child.clone(), own.unwrap_or(hidden)));
+        }
+    }
+    if changed {
+        super::record::mark_drawn_changed(owner);
+    }
+    changed
+}
+
+/// Resolves every element of `root`'s tree, as a batch leaves it: the root
+/// takes its own record's value, or visible.
+pub(crate) fn resolve_tree(root: &CoreHandle) {
+    let hidden = own_value(&children_of(root)).unwrap_or(false);
+    resolve(root, hidden);
+}
+
+/// A drawable's bit changed: what it drew is rebuilt or re-read.
+fn shown_or_hidden(node: &CoreHandle) {
+    use crate::source::{
+        generated::layout_component_base::LayoutComponentBase, layout_component::LayoutComponent,
+    };
+    // A hidden box skips its render path's update, so it builds it again
+    // once shown.
+    if node.is_type_of(LayoutComponentBase::TYPE_KEY) {
+        LayoutComponent::css_paint_changed_occurrence(node);
+    }
+    // What a nested artboard or a list's rows hold is read through the
+    // host's boundary (`SemanticManager::is_hidden_node`).
+    if node.is_type_of(NestedArtboardBase::TYPE_KEY) {
+        NestedArtboard::collapse_after_super_occurrence(node, false);
+    } else if node.is_type_of(ArtboardComponentListBase::TYPE_KEY) {
+        ArtboardComponentList::for_each_realized_occurrence(node, |_, row| {
+            row.sync_semantic_boundary()
+        });
+    }
+}

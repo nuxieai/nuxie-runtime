@@ -988,10 +988,10 @@ fn css_box_paints_at(handle: &CoreHandle, point: NativeVec2D) -> bool {
 fn authored_geometry_contains_point(handle: &CoreHandle, point: NativeVec2D) -> bool {
     handle
         .with_mut(|object| {
-            if object
-                .as_drawable()
-                .is_none_or(|drawable| drawable.is_hidden())
-            {
+            // The drawable's own answer to whether it is shown, as the draw
+            // and the interaction hit test ask it (`Drawable::is_hidden`,
+            // widened by a layout box's collapse).
+            if object.as_drawable().is_none() || object.drawable_is_hidden() {
                 return false;
             }
             if let Some(shape) = object.as_shape_mut() {
@@ -1119,10 +1119,11 @@ fn collect_geometry(
     if let Some((handle, painted, covers)) = artboard.with_artboard(|instance| {
         let root = &instance.base;
         let layout = &root.base.base;
-        // `display: none` leaves it nothing visible; retained geometry
-        // counts hidden geometry too.
+        // `display: none` and `visibility: hidden` leave it nothing visible,
+        // as its draw reads them (`css_own_paints_hidden`); retained
+        // geometry counts hidden geometry too.
         let visible = layout.is_css_mode()
-            && (visibility == GeometryVisibility::Retained || !layout.style_display_hidden())
+            && (visibility == GeometryVisibility::Retained || !layout.css_own_paints_hidden())
             && layout
                 .shape_paint_container()
                 .shape_paints()

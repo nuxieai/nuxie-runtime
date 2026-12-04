@@ -205,9 +205,13 @@ impl SemanticManager {
         };
         let node = node.borrow();
         if node.is_boundary_node {
+            // Our layer: a host at `visibility: hidden` is not read either
+            // (css_layout/visibility.rs).
             node.boundary_artboard.as_ref().is_some_and(|artboard| {
                 artboard
-                    .with_downcast::<Artboard, _>(Artboard::is_host_collapsed)
+                    .with_downcast::<Artboard, _>(|artboard| {
+                        artboard.is_host_collapsed() || artboard.is_host_hidden_in_place()
+                    })
                     .unwrap_or(false)
                     // Our layer (UNIV-7710): a mounted artboard in a
                     // leaving element is out of the tree, with all it holds.

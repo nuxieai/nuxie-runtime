@@ -27,11 +27,20 @@ pub(crate) struct DrawableCells {
     runtime_flags: Rc<Cell<u8>>,
 }
 
+/// `runtime_flags` bit 2: the drawable's element, or the nearest above it
+/// with a CSS record, is at `visibility: hidden` (css_layout/visibility.rs).
+const HIDDEN_IN_PLACE: u8 = 4;
+
 impl DrawableCells {
-    /// Drawable::isHidden's flag half; the collapsed half is the caller's.
+    /// `Drawable::is_hidden` from the cells and the drawable's Component
+    /// `dirt`, as the draw list's preludes read it without borrowing the
+    /// drawable: the hidden flag, the collapsed dirt, or `visibility:
+    /// hidden`.
     #[inline]
-    pub(crate) fn is_flagged_hidden(&self) -> bool {
+    pub(crate) fn is_hidden(&self, dirt: ComponentDirt) -> bool {
         self.flags.get() & DrawableFlag::HIDDEN.0 == DrawableFlag::HIDDEN.0
+            || self.runtime_flags.get() & HIDDEN_IN_PLACE != 0
+            || dirt.contains(ComponentDirt::COLLAPSED)
     }
 
     #[inline]
@@ -53,8 +62,9 @@ pub struct Drawable {
     pub(crate) flattened_draw_rules: Option<CoreHandle>,
     pub(crate) prev: Option<RuntimeDrawableWeakOccurrence>,
     pub(crate) next: Option<RuntimeDrawableWeakOccurrence>,
-    // needsSaveOperation (bit 0) and hasCustomProperties (bit 1); shared with
-    // this drawable's DrawableCells.
+    // needsSaveOperation (bit 0), hasCustomProperties (bit 1) and, our layer,
+    // `visibility: hidden` (bit 2, HIDDEN_IN_PLACE); shared with this
+    // drawable's DrawableCells.
     runtime_flags: Rc<Cell<u8>>,
 }
 
@@ -335,8 +345,19 @@ impl Drawable {
     pub fn is_selectable(&self) -> bool {
         self.base.drawable_flags() as u16 & DrawableFlag::SELECTABLE.0 != 0
     }
+    /// The one answer to whether this drawable is shown now. The draw list,
+    /// hit testing, the host's geometry, the island's draw check and the
+    /// reading order all ask it, through `drawable_is_hidden` where a kind
+    /// widens it (a layout box adds its collapse), or through
+    /// `DrawableCells::is_hidden` where the draw reads the cells. A
+    /// host-drawn tag, when one exists, asks it too.
+    ///
+    /// Upstream's isHidden is the hidden flag or the collapsed dirt. Our
+    /// layer adds `visibility: hidden` (css_layout/visibility.rs): the
+    /// element keeps its place in layout but is not drawn, hit or read.
     pub fn is_hidden(&self) -> bool {
         self.base.drawable_flags() as u16 & DrawableFlag::HIDDEN.0 == DrawableFlag::HIDDEN.0
+            || self.is_hidden_in_place()
             || self
                 .base
                 .base
@@ -344,6 +365,25 @@ impl Drawable {
                 .base
                 .base
                 .has_dirt(ComponentDirt::COLLAPSED)
+    }
+
+    /// Our layer: this drawable is at `visibility: hidden`, its own record's
+    /// value or the nearest one above it (css_layout/visibility.rs).
+    pub(crate) fn is_hidden_in_place(&self) -> bool {
+        self.runtime_flags.get() & HIDDEN_IN_PLACE != 0
+    }
+
+    /// Our layer: sets the `visibility: hidden` bit. Answers whether it
+    /// changed.
+    pub(crate) fn set_hidden_in_place(&mut self, hidden: bool) -> bool {
+        let flags = self.runtime_flags.get();
+        let next = if hidden {
+            flags | HIDDEN_IN_PLACE
+        } else {
+            flags & !HIDDEN_IN_PLACE
+        };
+        self.runtime_flags.set(next);
+        next != flags
     }
 
     pub fn is_target_opaque(&self) -> bool {

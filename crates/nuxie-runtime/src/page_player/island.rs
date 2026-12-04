@@ -486,10 +486,11 @@ fn bounds(aabb: Aabb) -> Bounds {
 /// lift, asking the draw's own question of each node it passes on the way
 /// up: each artboard draws its content (`Artboard::draws_content`), each
 /// host is drawn (its `drawable_will_draw`, as `draw_range_prelude` asks),
-/// and a list draws the row (`ArtboardComponentList::draws_row`). Boxes
-/// above a host are not asked: a hidden flag is not inherited, a box at
-/// opacity 0 does not stop a lift, and collapse and `display: none` reach
-/// the host's own answer.
+/// and a list draws the row (`ArtboardComponentList::draws_row`). Each
+/// host's answer is `Drawable::is_hidden`, the one answer to whether it is
+/// shown. Boxes above a host are not asked: a hidden flag is not inherited,
+/// a box at opacity 0 does not stop a lift, and collapse, `display: none`
+/// and `visibility: hidden`, which inherits, reach the host's own answer.
 fn draws_through(board: &CoreHandle) -> bool {
     let mut current = board.clone();
     let mut seen = std::collections::HashSet::new();

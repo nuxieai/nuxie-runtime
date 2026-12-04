@@ -11,13 +11,14 @@
 //! are its. 61104 and 61105 are `TextStyleCssText`'s (css_text.rs), so no
 //! record here owns them.
 //!
-//! `LayoutCssStyle`'s `flightKey` (61108) follows the band and has no slot:
-//! it is a uint that must compare exactly, so the record keeps it apart from
-//! its numbers (record.rs).
+//! `LayoutCssStyle`'s `flightKey` (61108) follows and has no slot: it is a
+//! uint that must compare exactly, so the record keeps it apart from its
+//! numbers (record.rs). Its `visibility` (61109) came after it and has a
+//! slot; the flight key's place in the band is a slot no record owns.
 
 /// The first and last property keys of the CSS record band.
 pub const FIRST_KEY: u16 = 61000;
-pub const LAST_KEY: u16 = ABOVE_RANK;
+pub const LAST_KEY: u16 = VISIBILITY;
 
 pub const LAYOUT_CSS_STYLE: u16 = 61000;
 pub const BOX_BORDER: u16 = 61001;
@@ -99,6 +100,11 @@ pub const ABOVE_RANK: u16 = 61107;
 /// place). Nonzero keys are unique on one Screen. A uint kept outside the
 /// record's slots, not keyable or bindable; layout doesn't read it.
 pub const FLIGHT_KEY: u16 = 61108;
+/// `LayoutCssStyle`'s `visibility`, CSS's: 0 visible, 1 hidden. A hidden
+/// element keeps its place, since layout doesn't read it, but is not drawn,
+/// hit or read (visibility.rs). It inherits: an element with no record takes
+/// its parent's value.
+pub const VISIBILITY: u16 = 61109;
 
 /// How one property is stored. Enums are `uint8` on the wire and their
 /// largest valid value is given; numbers are `double` (an f32 at run time).
@@ -229,6 +235,8 @@ const FIELDS: [Field; (LAST_KEY - FIRST_KEY + 1) as usize] = [
     N,      // 61105 TextStyleCssText's: no record here owns it
     N,      // 61106 LayoutCssStyle fadeOutside
     N,      // 61107 aboveRank
+    N,      // 61108 flightKey: no slot (record.rs keeps it apart)
+    e(1),   // 61109 visibility
 ];
 
 /// The type that owns `key`, and its first property key.
@@ -241,7 +249,7 @@ pub fn owner(key: u16) -> Option<(u16, u16)> {
         PAINT_WIDTH..=PAINT_HEIGHT | PAINT_WIDTH_PERCENT..=PAINT_HEIGHT_PERCENT => {
             Some((BOX_PAINT, PAINT_WIDTH))
         }
-        Z_INDEX_KIND..=Z_INDEX | FADE_OUTSIDE | ABOVE_RANK | FLIGHT_KEY => {
+        Z_INDEX_KIND..=Z_INDEX | FADE_OUTSIDE | ABOVE_RANK | FLIGHT_KEY | VISIBILITY => {
             Some((LAYOUT_CSS_STYLE, 61000))
         }
         _ => None,
@@ -251,8 +259,9 @@ pub fn owner(key: u16) -> Option<(u16, u16)> {
 /// The property range of a record type, as (first key, count).
 pub fn range(type_key: u16) -> Option<(u16, usize)> {
     match type_key {
-        // Its slots span the band to its `aboveRank`.
-        LAYOUT_CSS_STYLE => Some((61000, 108)),
+        // Its slots span the band to its `visibility`; its flight key's
+        // place among them is never a slot (`field`).
+        LAYOUT_CSS_STYLE => Some((61000, 110)),
         // Its slots span to its style.
         BOX_BORDER => Some((BORDER_SIDES, 21)),
         BOX_GRADIENT => Some((GRADIENT_ANGLE, 12)),
@@ -265,6 +274,9 @@ pub fn range(type_key: u16) -> Option<(u16, usize)> {
 
 pub fn field(key: u16) -> Option<Field> {
     owner(key)?;
+    if key == FLIGHT_KEY {
+        return None;
+    }
     FIELDS.get(usize::from(key - FIRST_KEY)).copied()
 }
 
@@ -332,12 +344,13 @@ mod tests {
             let (first, count) = range(type_key).unwrap();
             assert!(owner(first).is_some() && owner(first + count as u16 - 1).is_some());
         }
-        // Every key of the band a record here owns is one of theirs: the
-        // band's keys less the CSS text record's two.
+        // Every key of the band a record here owns with a slot is one of
+        // theirs: the band's keys less the CSS text record's two and the
+        // flight key, which has none.
         let owned = (FIRST_KEY..=LAST_KEY)
-            .filter(|&key| owner(key).is_some())
+            .filter(|&key| field(key).is_some())
             .count();
         assert_eq!(seen, owned);
-        assert_eq!(owned, usize::from(LAST_KEY - FIRST_KEY + 1) - 2);
+        assert_eq!(owned, usize::from(LAST_KEY - FIRST_KEY + 1) - 3);
     }
 }

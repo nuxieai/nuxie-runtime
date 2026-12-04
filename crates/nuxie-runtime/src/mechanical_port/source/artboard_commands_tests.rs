@@ -11670,11 +11670,11 @@ fn a_refused_or_failed_batch_moves_no_revision() {
     assert_eq!(revision(&live), 1, "failed midway");
 }
 
-/// A drop is refused while a state machine instance is bound to the
-/// instance: the bound instance keeps the objects it was built from. A
-/// create is applied. Once no instance is bound, the drop applies.
+/// A drop applies while a state machine instance is bound to the instance,
+/// as a create does: the bound instance derives its tree part again
+/// (UNIV-7709), and goes on advancing.
 #[test]
-fn a_drop_is_refused_while_a_state_machine_instance_is_bound() {
+fn a_drop_applies_while_a_state_machine_instance_is_bound() {
     let live = Live::load(&fixtures::flex_row_with_a_state_machine()).expect("flex row");
     let machine = live
         .instance
@@ -11684,14 +11684,10 @@ fn a_drop_is_refused_while_a_state_machine_instance_is_bound() {
         exit: None,
         element: ObjectRef::Loaded(11),
     }];
-    let error = live.apply(&drop_b).expect_err("refused");
-    assert_eq!(
-        error,
-        BatchError {
-            command: 0,
-            problem: BatchProblem::DropWhileStateMachineBound,
-        }
-    );
+    let applied = live
+        .apply(&drop_b)
+        .expect("a drop applies while an instance is bound");
+    assert_eq!(applied.dropped.first(), Some(&ObjectRef::Loaded(11)));
     let applied = live
         .apply(&box_commands(
             100,
@@ -11701,10 +11697,12 @@ fn a_drop_is_refused_while_a_state_machine_instance_is_bound() {
         ))
         .expect("a create applies");
     assert_eq!(applied.created.len(), 5);
-    drop(machine);
-    live.apply(&drop_b)
-        .expect("the drop applies once no instance is bound");
+    machine.with_instance_mut(|machine| machine.advance_seconds(0.0));
+    live.frame(0.0);
 }
+
+#[path = "artboard_commands_machine_tests.rs"]
+mod machine_tests;
 
 // ---- The hosted-scene index of a page ----
 

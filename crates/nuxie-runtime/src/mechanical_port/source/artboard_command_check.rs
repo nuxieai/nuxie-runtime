@@ -179,7 +179,11 @@ impl Artboard {
                 drops.push((position, *element, handle));
             }
         }
-        if let Some((position, ..)) = drops.first()
+        // A bound state machine instance follows a batch that drops (stage
+        // 2, UNIV-7709), but not yet one that starts an exit: its derived
+        // hit lists would keep the leaving box. A drop with no exit applies,
+        // the engine's own drop at an exit's end among them.
+        if let Some(position) = exits.keys().min()
             && root
                 .artboard_dirty_handle()
                 .is_some_and(|row| row.has_bound_state_machine())

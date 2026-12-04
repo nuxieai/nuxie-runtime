@@ -362,35 +362,31 @@ fn with_transition(translation: &Translation, element: usize) -> Vec<Command> {
     batch
 }
 
-/// A batch on the driver route answers the engine's refusals as values: a
-/// drop is refused while the page's machine is bound to its root (until
-/// stage 2) and a move applies, a target that leads nowhere is refused before any
-/// command is read, and a target naming an object other than an artboard is
-/// not an instance. Nothing changes and no round is added.
+/// A batch on the driver route applies while the page's machine is bound to
+/// its root: the machine follows it (stage 2, UNIV-7709), so a move and then
+/// a drop apply. It answers the engine's refusals as values: a target that
+/// leads nowhere is refused before any command is read, and a target naming
+/// an object other than an artboard is not an instance.
 #[test]
-fn a_page_on_a_machine_refuses_drops_and_moves_and_a_target_that_is_no_instance() {
+fn a_page_on_a_machine_takes_a_move_and_a_drop_and_refuses_a_target_that_is_no_instance() {
     let (translation, element) = measuring_scene();
     let whole = build_whole(&translation).expect("the whole build");
     let mut page = Page::new(whole, true);
     let box_ref = translation.reference(element);
-    let (output, drop) = page.step_with(vec![Command::Drop {
-        element: box_ref,
-        exit: None,
-    }]);
-    assert_eq!(
-        drop,
-        Err(CommandRefusal::Batch(BatchError {
-            command: 0,
-            problem: BatchProblem::DropWhileStateMachineBound,
-        }))
-    );
-    assert_eq!(output.driver_rounds, 1, "a refused batch is no change");
     let (_, moved) = page.step_with(vec![Command::Move {
         id: box_ref,
         parent: ObjectRef::Loaded(0),
         after: None,
     }]);
     assert!(moved.is_ok(), "a move applies under a bound machine: {moved:?}");
+    let (_, dropped) = page.step_with(vec![Command::Drop {
+        element: box_ref,
+        exit: None,
+    }]);
+    assert!(
+        dropped.is_ok(),
+        "a drop applies under a bound machine: {dropped:?}"
+    );
     page.drive_target(SceneObject::nested(
         vec![crate::RuntimeGeometryHitPathSegment {
             artboard_global_id: 0,

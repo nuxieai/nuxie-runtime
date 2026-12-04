@@ -5014,6 +5014,7 @@ impl StateMachineInstance {
         // As a machine is made: it sorted its hits to the draw order it was
         // made in.
         self.draw_order_change_counter = 0;
+        self.cancel_gone_targets(&old_hits, &old_capture_hits);
         self.fit_held_pointers(&claims);
         let has_capture_hits = self
             .input_extras()
@@ -5029,6 +5030,47 @@ impl StateMachineInstance {
         // What was not kept goes last, with no cell guard held: a group
         // leaves the data it was on as it drops.
         drop((old_hits, old_groups, old_capture_hits, previous));
+    }
+
+    /// A group whose targets a batch took out of the tree has no hit left:
+    /// the pointers it tracks are cancelled, as when the content collapses
+    /// (`update_listeners`), and a drag it held lets its pointer go. Its
+    /// press reports nothing. A group whose target moved still has a hit,
+    /// in the target's new place, and keeps its gesture.
+    fn cancel_gone_targets(
+        &mut self,
+        old_hits: &[Rc<dyn HitComponent>],
+        old_capture_hits: &[CaptureHit],
+    ) {
+        let groups_on = |hits: &[Rc<dyn HitComponent>], captures: &[CaptureHit]| {
+            let mut groups: Vec<RuntimeListenerGroupHandle> = Vec::new();
+            let on_hits = hits
+                .iter()
+                .filter_map(|hit| hit.as_hit_drawable())
+                .flat_map(|hit| hit.listeners.borrow().clone());
+            for group in on_hits.chain(captures.iter().map(|capture| capture.group.clone())) {
+                if !groups.iter().any(|known| known.ptr_eq(&group)) {
+                    groups.push(group);
+                }
+            }
+            groups
+        };
+        let captures = self
+            .input_extras()
+            .map(|extras| extras.capture_hits.clone())
+            .unwrap_or_default();
+        let still_on = groups_on(&self.hit_components, &captures);
+        let mut drag_ended = Vec::new();
+        for group in groups_on(old_hits, old_capture_hits) {
+            if !still_on.iter().any(|kept| kept.ptr_eq(&group)) {
+                group.with_group(|group| {
+                    group.cancel_pointers(Vec2D::default(), 0.0, &mut drag_ended)
+                });
+            }
+        }
+        for (pointer_id, _) in drag_ended {
+            self.enable_pointer_events(pointer_id);
+        }
     }
 
     /// Fit what the machine holds across a batch to its tree part derived

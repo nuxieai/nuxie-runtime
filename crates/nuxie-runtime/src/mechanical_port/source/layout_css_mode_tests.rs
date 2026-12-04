@@ -12492,6 +12492,57 @@ fn field_box(css_mode: bool, listener: Option<&'static str>, text: &'static str)
     field
 }
 
+/// Our layer (UNIV-7709): the bytes of a 400 by 300 scene whose root holds
+/// a CSS box "Outer" with three translated boxes in it: "Input box", a
+/// 180 by 40 field; "Button", 100 by 40, whose click listener fires
+/// "button clicked"; and "Viewport", 200 by 80, scrolling its "List"
+/// vertically. Each is CSS content only through "Outer", so a move to the
+/// translated root takes it out of CSS.
+pub(crate) fn translated_boxes_in_a_css_box() -> Vec<u8> {
+    let sized = |width: f32, height: f32| {
+        vec![
+            F(LayoutComponentBase::WIDTH_PROPERTY_KEY, width),
+            F(LayoutComponentBase::HEIGHT_PROPERTY_KEY, height),
+        ]
+    };
+    let scenes = recording_scenes(|| {
+        scene(
+            (400.0, 300.0),
+            css(
+                "Outer",
+                [width(400.0), height(300.0)].concat(),
+                vec![
+                    B {
+                        name: "Input box",
+                        component: sized(180.0, 40.0),
+                        text_input: true,
+                        text: "hello world",
+                        ..B::default()
+                    },
+                    B {
+                        name: "Button",
+                        component: sized(100.0, 40.0),
+                        listener: Some("button clicked"),
+                        ..B::default()
+                    },
+                    B {
+                        name: "Viewport",
+                        component: sized(200.0, 80.0),
+                        children: vec![B {
+                            name: "List",
+                            component: sized(200.0, 240.0),
+                            scroll: Some(1),
+                            ..B::default()
+                        }],
+                        ..B::default()
+                    },
+                ],
+            ),
+        );
+    });
+    scenes.into_iter().next().expect("the scene imports")
+}
+
 /// A drag goes to the innermost drag handler under the pointer
 /// (docs/CSS_LAYOUT.md, 4.5). An unfocused field is not one: a tap focuses
 /// it on release and fires the clicks around it, while a drag that starts on

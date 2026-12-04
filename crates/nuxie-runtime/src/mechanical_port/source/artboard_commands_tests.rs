@@ -4106,7 +4106,7 @@ mod fixtures {
     pub(super) const BLUE: u32 = 0xff00_00ff;
     pub(super) const YELLOW: u32 = 0xffff_ff00;
 
-    fn sized(width: f32, height: f32) -> Vec<(&'static str, V<'static>)> {
+    pub(super) fn sized(width: f32, height: f32) -> Vec<(&'static str, V<'static>)> {
         vec![
             ("widthKind", V::U(1)),
             ("width", V::F(width)),
@@ -4182,9 +4182,18 @@ mod fixtures {
     }
 
     fn header(width: f32, height: f32) -> Vec<u8> {
+        header_with(width, height, &[])
+    }
+
+    /// `header`, with a record of each kind of `backboard` after the
+    /// backboard, each with its defaults.
+    fn header_with(width: f32, height: f32, backboard: &[&str]) -> Vec<u8> {
         use V::*;
         let mut b = paint_header();
         obj(&mut b, "Backboard", &[]);
+        for kind in backboard {
+            obj(&mut b, kind, &[]);
+        }
         obj(
             &mut b,
             "Artboard",
@@ -6055,27 +6064,47 @@ mod fixtures {
     /// holds four 100 by 40 boxes: red (10), green (15), blue (20) and
     /// yellow (25).
     pub(super) fn scroller() -> Vec<u8> {
+        scroller_after(header(100.0, 100.0), Some(&[]))
+    }
+
+    /// `scroller`, with one elastic scroll physics in the backboard (index
+    /// 0, as the compiler writes the one every scroll names) and an empty
+    /// state machine "machine", so a pointer reaches the scroll. With
+    /// `content` the content's scroll constraint (id 9) names the physics;
+    /// without it the view (id 3, its record 5) is empty.
+    pub(super) fn scroller_with_physics(content: bool) -> Vec<u8> {
+        let b = header_with(100.0, 100.0, &["ElasticScrollPhysics"]);
+        let physics = [("physicsId", V::U(0))];
+        let mut b = scroller_after(b, content.then_some(&physics[..]));
+        obj(&mut b, "StateMachine", &[("name", V::S("machine"))]);
+        b
+    }
+
+    /// The CSS record of `scroller`'s content: a column 100 wide.
+    pub(super) const SCROLLER_CONTENT: [(&str, V<'static>); 4] = [
+        ("display", V::U(1)),
+        ("flexDirection", V::U(2)),
+        ("widthKind", V::U(1)),
+        ("width", V::F(100.0)),
+    ];
+
+    /// `scroller`'s view after `b`, and, when `scroll` is given, its
+    /// content, whose scroll constraint takes `scroll`'s properties, and
+    /// the content's boxes.
+    fn scroller_after(mut b: Vec<u8>, scroll: Option<&[(&str, V<'_>)]>) -> Vec<u8> {
         use V::*;
-        let mut b = header(100.0, 100.0);
         let mut next = 3;
         let mut view = sized(100.0, 100.0);
         view.push(("overflowY", U(2)));
         let view = css_box(&mut b, &mut next, 0, "view", &view, None);
-        let content = css_box(
-            &mut b,
-            &mut next,
-            view,
-            "content",
-            &[
-                ("display", U(1)),
-                ("flexDirection", U(2)),
-                ("widthKind", U(1)),
-                ("width", F(100.0)),
-            ],
-            None,
-        );
+        let Some(own) = scroll else {
+            return b;
+        };
+        let content = css_box(&mut b, &mut next, view, "content", &SCROLLER_CONTENT, None);
         assert_eq!(content, 6);
-        obj(&mut b, "ScrollConstraint", &[("parentId", U(content))]);
+        let mut properties = vec![("parentId", U(content))];
+        properties.extend_from_slice(own);
+        obj(&mut b, "ScrollConstraint", &properties);
         next += 1;
         assert_eq!(next, 10);
         for color in [RED, GREEN, BLUE, YELLOW] {
@@ -10306,41 +10335,261 @@ fn an_index_read_when_attached_is_set_only_on_a_new_object() {
     }
 }
 
-/// Only import resolves a scroll constraint's `physicsId`, cloning the
-/// backboard's physics it names. A `Set` of it is refused on a created
-/// scroll constraint and on one that existed.
-#[test]
-fn a_created_scroll_constraint_refuses_physics() {
-    let live = Live::load(&fixtures::flex_row()).expect("flex row");
+/// One pointer script, run on `scroll` in `live` through a state machine
+/// instance bound after the scroll was made: a drag up let go while moving
+/// (a fling), a pull down past the top let go (an overscroll that springs
+/// back), then a turn of the wheel. The scroll's vertical offset after each
+/// pointer move and release and after each frame, with the part of the
+/// script it was read in.
+fn scroll_script(live: &Live, scroll: &CoreHandle) -> Vec<(&'static str, f32)> {
+    use crate::mechanical_port::source::{
+        constraints::scrolling::scroll_constraint::ScrollConstraint,
+        math::vec2d::Vec2D,
+        pointer_button::PointerButton,
+        scroll_event::{ScrollEvent, ScrollPhase},
+    };
+    const FRAME: f32 = 1.0 / 60.0;
+    let machine = live
+        .instance
+        .state_machine_instance_handle(0)
+        .expect("the machine");
+    machine.advance_and_apply(0.0);
+    let offset = || {
+        scroll
+            .with_downcast::<ScrollConstraint, _>(ScrollConstraint::offset_y)
+            .expect("a scroll constraint")
+    };
+    let mut seen = Vec::new();
+    let mut time = 0.0;
+    let frames = |seen: &mut Vec<_>, time: &mut f32, part, count| {
+        for _ in 0..count {
+            machine.advance_and_apply(FRAME);
+            *time += FRAME;
+            seen.push((part, offset()));
+        }
+    };
+    for (part, from, to) in [("fling", 70.0, 40.0), ("overscroll", 20.0, 95.0)] {
+        machine.with_instance_mut(|machine| {
+            let start = Vec2D::new(50.0, from);
+            machine.pointer_move(start, time, 0);
+            machine.pointer_down(start, 0, PointerButton::Primary);
+        });
+        for step in 1..=6 {
+            let at = Vec2D::new(50.0, from + (to - from) * step as f32 / 6.0);
+            machine.with_instance_mut(|machine| machine.pointer_move(at, time + FRAME, 0));
+            frames(&mut seen, &mut time, part, 1);
+        }
+        machine.with_instance_mut(|machine| {
+            machine.pointer_up(Vec2D::new(50.0, to), 0, PointerButton::Primary)
+        });
+        seen.push((part, offset()));
+        frames(&mut seen, &mut time, part, 90);
+    }
+    let wheel = ScrollEvent {
+        delta: Vec2D::new(0.0, -25.0),
+        phase: ScrollPhase::Update,
+        precise: false,
+    };
+    machine.with_instance_mut(|machine| {
+        machine.pointer_scroll(Vec2D::new(50.0, 50.0), &wheel, time, 0)
+    });
+    seen.push(("wheel", offset()));
+    frames(&mut seen, &mut time, "wheel", 60);
+    seen
+}
+
+/// A box with its style and CSS record, the record taking `css`, and a fill
+/// of `color` when one is given: the box `id`, its style `id + 1`, its
+/// record `id + 2`, its fill `id + 3` and the fill's color `id + 4`.
+fn css_box_commands(
+    id: CommandId,
+    parent: ObjectRef,
+    after: Option<ObjectRef>,
+    css: &[(&str, crate::live_move_fixture::V<'_>)],
+    color: Option<u32>,
+) -> Vec<Command> {
+    use crate::live_move_fixture::V;
+    let mut commands = vec![
+        Command::Create {
+            id,
+            kind: LAYOUT_COMPONENT,
+            parent: Some(parent),
+            after,
+        },
+        Command::Create {
+            id: id + 1,
+            kind: kind("LayoutComponentStyle"),
+            parent: Some(ObjectRef::Id(id)),
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(id),
+            property: key("LayoutComponent", "styleId"),
+            value: CommandValue::Id(ObjectRef::Id(id + 1)),
+        },
+        Command::Create {
+            id: id + 2,
+            kind: kind("LayoutCssStyle"),
+            parent: Some(ObjectRef::Id(id)),
+            after: Some(ObjectRef::Id(id + 1)),
+        },
+    ];
+    for (name, value) in css {
+        let value = match *value {
+            V::U(number) => CommandValue::Unsigned(u32::try_from(number).expect("a 32-bit value")),
+            V::F(number) => CommandValue::Number(number),
+            _ => panic!("{name}: a CSS record takes numbers"),
+        };
+        commands.push(Command::Set {
+            object: ObjectRef::Id(id + 2),
+            property: key("LayoutCssStyle", name),
+            value,
+        });
+    }
+    if let Some(color) = color {
+        commands.extend([
+            Command::Create {
+                id: id + 3,
+                kind: kind("Fill"),
+                parent: Some(ObjectRef::Id(id)),
+                after: Some(ObjectRef::Id(id + 2)),
+            },
+            Command::Create {
+                id: id + 4,
+                kind: kind("SolidColor"),
+                parent: Some(ObjectRef::Id(id + 3)),
+                after: None,
+            },
+            Command::Set {
+                object: ObjectRef::Id(id + 4),
+                property: key("SolidColor", "colorValue"),
+                value: CommandValue::Color(color),
+            },
+        ]);
+    }
+    commands
+}
+
+/// `scroller_with_physics`'s content made by a batch in its empty view, as
+/// the file writes it: the content box (id 100), its scroll constraint
+/// (103), whose physics is named when `physics` is given, and its four
+/// boxes. The scroll's offsets under `scroll_script`.
+fn created_scroll_script(physics: Option<u32>) -> Vec<(&'static str, f32)> {
+    let live = Live::load(&fixtures::scroller_with_physics(false)).expect("the view");
     live.frame(0.0);
-    let property = key("ScrollConstraint", "physicsId");
-    let mut commands = box_commands(
+    let mut batch = css_box_commands(
         100,
         ObjectRef::Loaded(3),
-        Some(ObjectRef::Loaded(6)),
-        fixtures::YELLOW,
+        Some(ObjectRef::Loaded(5)),
+        &fixtures::SCROLLER_CONTENT,
+        None,
     );
-    commands.push(Command::Create {
-        id: 105,
+    batch.push(Command::Create {
+        id: 103,
         kind: kind("ScrollConstraint"),
         parent: Some(ObjectRef::Id(100)),
-        after: Some(ObjectRef::Id(103)),
+        after: Some(ObjectRef::Id(102)),
     });
-    let set = Command::Set {
-        object: ObjectRef::Id(105),
-        property,
-        value: CommandValue::Unsigned(0),
+    if let Some(index) = physics {
+        batch.push(Command::Set {
+            object: ObjectRef::Id(103),
+            property: key("ScrollConstraint", "physicsId"),
+            value: CommandValue::Unsigned(index),
+        });
+    }
+    let mut after = ObjectRef::Id(103);
+    for (place, color) in [
+        fixtures::RED,
+        fixtures::GREEN,
+        fixtures::BLUE,
+        fixtures::YELLOW,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = 104 + 5 * place as CommandId;
+        batch.extend(css_box_commands(
+            id,
+            ObjectRef::Id(100),
+            Some(after),
+            &fixtures::sized(100.0, 40.0),
+            Some(color),
+        ));
+        after = ObjectRef::Id(id);
+    }
+    live.apply(&batch).expect("the scroll is created");
+    live.frame(0.0);
+    scroll_script(&live, &live.object(103))
+}
+
+/// A scroll constraint a batch creates with `physicsId` takes a clone of
+/// the file's physics at that index, as import gives one it loads
+/// (`ScrollConstraint::import`; upstream
+/// src/constraints/scrolling/scroll_constraint.cpp:958-979). Under one
+/// pointer script it drags, flings, overscrolls and springs back, and takes
+/// the wheel, as the file's own scroll does, offset for offset. Created
+/// without the `Set`, or with `u32::MAX`, the default, which names none, it
+/// has no physics: a drag stops at the ends, nothing flings or springs, and
+/// the wheel does not stretch it (`ScrollConstraint::drag_view`,
+/// `can_stretch`).
+#[test]
+fn a_created_scroll_with_physics_scrolls_as_the_file_s() {
+    let loaded = Live::load(&fixtures::scroller_with_physics(true)).expect("the file's scroll");
+    loaded.frame(0.0);
+    let file_s = scroll_script(&loaded, &loaded.loaded(9));
+    let part = |offsets: &[(&str, f32)], wanted: &str| -> Vec<f32> {
+        offsets
+            .iter()
+            .filter(|(part, _)| *part == wanted)
+            .map(|(_, y)| *y)
+            .collect()
     };
-    let mut with_physics = commands.clone();
-    with_physics.push(set.clone());
+    // The script reaches what physics does: the pull goes past the top,
+    // and the scroll springs back to it.
+    let overscroll = part(&file_s, "overscroll");
+    assert!(
+        overscroll.iter().any(|y| *y > 0.0),
+        "the file's scroll overscrolls: {overscroll:?}"
+    );
+    assert_eq!(overscroll.last(), Some(&0.0), "and springs back");
+    assert_eq!(created_scroll_script(Some(0)), file_s);
+
+    let without = created_scroll_script(None);
+    assert_eq!(created_scroll_script(Some(u32::MAX)), without);
+    assert!(
+        without.iter().all(|(_, y)| (-60.0..=0.0).contains(y)),
+        "with no physics a drag stops at the ends: {without:?}"
+    );
+    assert!(
+        part(&without, "overscroll").iter().all(|y| *y == 0.0),
+        "with no physics a pull past the top holds at it"
+    );
+    assert_ne!(without, file_s);
+}
+
+/// A scroll constraint that existed before the batch took its physics when
+/// it loaded and runs it: a `Set` of `physicsId` on it is refused, since a
+/// fresh clone would drop the state the running one holds (its velocity, a
+/// spring in flight).
+#[test]
+fn an_existing_scroll_constraint_keeps_its_physics() {
+    let live = Live::load(&fixtures::scroller_with_physics(true)).expect("scroller");
+    live.frame(0.0);
+    let property = key("ScrollConstraint", "physicsId");
     let error = live
-        .apply(&with_physics)
-        .expect_err("physics is read at import");
-    assert_eq!(error.problem, BatchProblem::ReadOnlyAtLoad { property });
-    live.apply(&commands)
-        .expect("a scroll constraint without physics");
-    let error = live.apply(&[set]).expect_err("physics is read at import");
-    assert_eq!(error.problem, BatchProblem::ReadOnlyAtLoad { property });
+        .apply(&[Command::Set {
+            object: ObjectRef::Loaded(9),
+            property,
+            value: CommandValue::Unsigned(0),
+        }])
+        .expect_err("an existing scroll keeps its physics");
+    assert_eq!(
+        error.problem,
+        BatchProblem::ResolvedOnlyAtAttach {
+            kind: kind("ScrollConstraint"),
+            property,
+        }
+    );
 }
 
 // ---- Copies of an edited instance ----

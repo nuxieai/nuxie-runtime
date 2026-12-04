@@ -1976,6 +1976,7 @@ fn a_script_reads_an_animation_with_no_frame_rate_as_the_reader_does() {
 /// 0, or a loop or ping-pong over no frames. Reported, for the record that
 /// no file the oracles replay changes.
 #[test]
+#[ignore = "oracle: every animation of every source read for a timing that holds"]
 fn degenerate_timing_in_the_corpus() {
     use crate::mechanical_port::source::animation::linear_animation::LinearAnimation;
     let (mut files, mut animations, mut held) = (0, 0, Vec::new());

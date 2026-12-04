@@ -6795,6 +6795,82 @@ fn constrained_writes() -> Vec<ConstrainedWrite> {
     ]
 }
 
+/// Whether the pinned upstream definition of `owner`'s property `name`
+/// (or of an ancestor that declares it) marks it neither animatable nor
+/// bindable: no file the editor makes can change it at run time. A `Set`
+/// of such a value shows on the next frame, as one rule for this class
+/// (decided 2026-12-04, UNIV-7695). The schema is generated from
+/// defs/upstream-runtime with defs/upstream-reconciliation applied, and
+/// nuxie-schema's own tests hold it to those files.
+fn neither_animated_nor_bound(owner: &str, name: &str) -> bool {
+    let definition = nuxie_schema::definition_by_name(owner).expect("a kind");
+    let property = properties_of(definition)
+        .find(|property| property.name == name)
+        .unwrap_or_else(|| panic!("{owner} has {name}"));
+    !property.animates && !property.bindable
+}
+
+/// The values the pin leaves with no change callback that this layer gives
+/// one under the rule for values neither animated nor bound (decided
+/// 2026-12-04): (owner, name).
+const GIVEN_A_CALLBACK_AS_NEITHER_ANIMATED_NOR_BOUND: &[(&str, &str)] = &[
+    ("Drawable", "blendModeValue"),
+    ("ShapePaint", "blendModeValue"),
+    ("Stroke", "transformAffectsStroke"),
+    ("TransformComponentConstraint", "doesCopy"),
+    ("TransformComponentConstraint", "min"),
+    ("TransformComponentConstraint", "max"),
+    ("TransformComponentConstraint", "minMaxSpaceValue"),
+    ("TransformComponentConstraint", "offset"),
+    ("TransformComponentConstraintY", "doesCopyY"),
+    ("TransformComponentConstraintY", "minY"),
+    ("TransformComponentConstraintY", "maxY"),
+    ("TransformSpaceConstraint", "sourceSpaceValue"),
+    ("TransformSpaceConstraint", "destSpaceValue"),
+    ("Fill", "fillRule"),
+    ("ClippingShape", "fillRule"),
+];
+
+/// Each value given a callback under the rule for values neither animated
+/// nor bound is in that class by the pinned definitions, and none of the
+/// seven bindable constraint values given one by their own decision
+/// (2026-12-04) is (UNIV-7695). Each is `Value`.
+#[test]
+fn a_value_given_a_callback_as_neither_animated_nor_bound_is_neither() {
+    let outside: Vec<_> = GIVEN_A_CALLBACK_AS_NEITHER_ANIMATED_NOR_BOUND
+        .iter()
+        .filter(|(owner, name)| !neither_animated_nor_bound(owner, name))
+        .collect();
+    assert!(outside.is_empty(), "animated or bound: {outside:#?}");
+    let bindable_seven = [
+        ("TransformComponentConstraint", "copyFactor"),
+        ("TransformComponentConstraint", "minValue"),
+        ("TransformComponentConstraint", "maxValue"),
+        ("TransformComponentConstraintY", "copyFactorY"),
+        ("TransformComponentConstraintY", "minValueY"),
+        ("TransformComponentConstraintY", "maxValueY"),
+        ("FollowPathConstraint", "offset"),
+    ];
+    let inside: Vec<_> = bindable_seven
+        .iter()
+        .filter(|(owner, name)| neither_animated_nor_bound(owner, name))
+        .collect();
+    assert!(inside.is_empty(), "neither animated nor bound: {inside:#?}");
+    let not_value: Vec<_> = GIVEN_A_CALLBACK_AS_NEITHER_ANIMATED_NOR_BOUND
+        .iter()
+        .filter(|(owner, name)| {
+            !artboard_commands::SET_CLASSES
+                .iter()
+                .any(|(row, class, names)| {
+                    row == owner
+                        && *class == artboard_commands::SetClass::Value
+                        && names.contains(name)
+                })
+        })
+        .collect();
+    assert!(not_value.is_empty(), "not Value: {not_value:#?}");
+}
+
 /// The two frames of `fixtures::constrained` with `props`, drawn once
 /// first.
 fn constrained_snapshots(
@@ -12173,6 +12249,16 @@ fn a_value_set_later_equals_the_value_created_with(part: usize) {
         "value keys set later on a drawn instance and found equal: {} of {}; not shown: {unshown:?}",
         value_keys.len() - unshown.len(),
         value_keys.len()
+    );
+    // Each value given a callback as neither animated nor bound is set
+    // later on a drawn instance here and found equal.
+    let uncovered: Vec<_> = GIVEN_A_CALLBACK_AS_NEITHER_ANIMATED_NOR_BOUND
+        .iter()
+        .filter(|key| !shown_equal.contains(*key))
+        .collect();
+    assert!(
+        uncovered.is_empty(),
+        "not set later on a drawn instance: {uncovered:#?}"
     );
 }
 

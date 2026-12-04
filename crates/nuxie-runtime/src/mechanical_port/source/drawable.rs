@@ -243,7 +243,11 @@ impl Drawable {
         skip_on_unclipped: bool,
         is_primary_hit: bool,
     ) -> bool {
-        if self.is_hidden() {
+        // An ancestor at `visibility: hidden` does not stop a hit on a
+        // descendant: unlike the hidden flag or collapse, it hides only the
+        // drawables that resolve to it, each by its own bit, and a child
+        // whose record says visible is hit under it, as CSS's is.
+        if self.is_hidden_except_in_place() || (is_primary_hit && self.is_hidden_in_place()) {
             return false;
         }
         let this = self.base.base.base.base.base.handle();
@@ -374,8 +378,12 @@ impl Drawable {
     }
 
     /// Our layer: upstream's isHidden, the hidden flag or the collapsed
-    /// dirt, without `visibility: hidden`. Only the reading order asks it,
-    /// to tell a node it leaves out with what it holds from one whose
+    /// dirt, without `visibility: hidden`. `is_hidden` answers for this
+    /// drawable alone; a question about what lies under it asks this, since
+    /// `visibility: hidden` does not hide a subtree (each drawable under it
+    /// carries its own resolved bit): a hit walking up through ancestors,
+    /// content sizing, which goes on while hidden, and the reading order,
+    /// telling a node it leaves out with what it holds from one whose
     /// content may still be read (`SemanticData::is_hidden_in_place_only`).
     pub(crate) fn is_hidden_except_in_place(&self) -> bool {
         self.base.drawable_flags() as u16 & DrawableFlag::HIDDEN.0 == DrawableFlag::HIDDEN.0

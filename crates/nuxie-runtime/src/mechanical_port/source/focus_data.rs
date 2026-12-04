@@ -215,9 +215,23 @@ struct FocusDataFocusable {
     owner: Option<CoreHandle>,
 }
 
+/// Whether `component` lets focus through. `own` says whether it is the
+/// focusable's own owner (or a host whose content it is), which
+/// `visibility: hidden` stops, or an ancestor further up, which it does
+/// not: a child whose record says visible is focused under a hidden
+/// parent, as CSS's is (`Drawable::is_hidden_except_in_place`).
 fn component_allows_focus_traversal(
     component: &crate::mechanical_port::source::core::CoreHandle,
+    own: bool,
 ) -> bool {
+    // Our layer: a plain group keeps no `visibility: hidden` bit, so its
+    // resolved value is read here (a drawable's is in `is_hidden`).
+    if own
+        && component.with(|object| object.as_drawable().is_none()) == Some(true)
+        && crate::css_layout::visibility::is_hidden_in_place(component)
+    {
+        return false;
+    }
     component
         .with(|component| {
             let Some(base) = component.as_component() else {
@@ -226,10 +240,13 @@ fn component_allows_focus_traversal(
             if base.is_collapsed() {
                 return false;
             }
-            if component
-                .as_drawable()
-                .is_some_and(|drawable| drawable.is_hidden())
-            {
+            if component.as_drawable().is_some_and(|drawable| {
+                if own {
+                    drawable.is_hidden()
+                } else {
+                    drawable.is_hidden_except_in_place()
+                }
+            }) {
                 return false;
             }
             if component
@@ -264,13 +281,16 @@ impl FocusData {
             return false;
         }
         let mut traversal = ParentTraversal::from_component(self.component());
+        // The first parent is the focusable's owner.
+        let mut own = true;
         loop {
             let Some(parent) = traversal.next() else {
                 break;
             };
-            if !component_allows_focus_traversal(&parent) {
+            if !component_allows_focus_traversal(&parent, own) {
                 return false;
             }
+            own = false;
             if traversal.did_cross_boundary() {
                 if let Some(host) = traversal.crossing_host() {
                     let allowed = host
@@ -278,7 +298,7 @@ impl FocusData {
                             let host = host.as_artboard_host()?;
                             let component = host.host_component()?;
                             Some(
-                                component_allows_focus_traversal(&component)
+                                component_allows_focus_traversal(&component, true)
                                     && !component
                                         .with(|component| {
                                             component.nested_artboard_is_paused().unwrap_or(false)

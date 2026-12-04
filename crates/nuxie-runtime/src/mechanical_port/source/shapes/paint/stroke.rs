@@ -114,17 +114,37 @@ impl Stroke {
     /// the other space. The setter already refreshed the paint's flags.
     pub fn transform_affects_stroke_changed(&mut self) {
         self.base.add_dirt(ComponentDirt::PAINT, false);
-        // A layout component (an artboard too) builds its local and world
-        // paths together; only a shape's composer builds just the paths its
-        // flags ask for. The type test borrows nothing, so a borrowed
-        // artboard parent is never read.
-        if let Some(parent) = self
-            .base
-            .parent_handle()
-            .filter(|parent| parent.is_type_of(ShapeBase::TYPE_KEY))
-        {
+        if let Some(parent) = self.composing_shape() {
             Shape::compose_paths_again_occurrence(&parent);
         }
+    }
+
+    /// `transform_affects_stroke_changed` for the registry's setter, once
+    /// it has released the stroke (UNIV-7695): the stroke is held only to
+    /// mark its paint. Its shape's composer is marked after, since a shape
+    /// whose composer put off its update then tells the stroke's effects,
+    /// a feather among them, that its path changed, and they read the
+    /// stroke.
+    pub(crate) fn transform_affects_stroke_changed_occurrence(stroke: &CoreHandle) {
+        let parent = stroke
+            .with_downcast_mut::<Self, _>(|this| {
+                this.base.add_dirt(ComponentDirt::PAINT, false);
+                this.composing_shape()
+            })
+            .flatten();
+        if let Some(parent) = parent {
+            Shape::compose_paths_again_occurrence(&parent);
+        }
+    }
+
+    /// The stroke's parent when it is a shape. A layout component (an
+    /// artboard too) builds its local and world paths together; only a
+    /// shape's composer builds just the paths its flags ask for. The type
+    /// test borrows nothing, so a borrowed artboard parent is never read.
+    fn composing_shape(&self) -> Option<CoreHandle> {
+        self.base
+            .parent_handle()
+            .filter(|parent| parent.is_type_of(ShapeBase::TYPE_KEY))
     }
 
     pub fn stroke_position(&self) -> StrokePosition {

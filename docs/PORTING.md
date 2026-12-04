@@ -3522,8 +3522,8 @@ instance's next batch point. With no driver that is right after the advance
 (`Artboard::advance_internal_handle`, `drop_ended_exits`): every exit that
 ended in that advance drops in one batch of the engine's own
 (`apply_exit_ends`), so the rules, the receipt and the indexes that prune by
-it are the ones a producer's drop has. Its id is then refused as dropped, as
-any dropped id is. If that batch is refused (a state machine bound since the
+it are the ones a producer's drop has. Its id is then refused, as at or
+below the mark (`IdNotAboveMark`), as any dropped id is. If that batch is refused (a state machine bound since the
 exit began), the box stays leaving, drawn at its exit's last pose, and every
 later advance tries again (one check, no rebuild); it is dropped at the
 first advance after the machine is unbound. A leaving box counts as a motion
@@ -3595,8 +3595,8 @@ middle; a nested artboard fitted into a padded leaving box's content box,
 drawn at its scale and place in the box on every frame of an exit that
 slides the box; hits, focus traversal, focus and semantics against the tree
 without it, and focus refused; the scroll items without it; the end with one
-rebuild, nothing reported and its id refused as dropped, several ends in one
-batch, an exit over no frames, and an exit on a static page; a box leaving
+rebuild, nothing reported and its id refused below the mark, several ends in
+one batch, an exit over no frames, and an exit on a static page; a box leaving
 inside a leaving box, with the inner exit ending first and with the outer
 ending first; a parent moved under a leaving box; a drop of its parent
 mid-exit taking it at once; an end held while a machine is bound; every

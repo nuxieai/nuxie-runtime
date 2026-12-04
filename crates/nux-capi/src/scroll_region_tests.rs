@@ -34,7 +34,7 @@ unsafe extern "C" fn mount_rows(
         path_len: 0,
         row_keys: ptr::null(),
         row_key_count: 0,
-        object_kind: NUX_SCENE_OBJECT_LOADED,
+        object_kind: NUX_SCENE_COMMAND_OBJECT_LOADED,
         created_id: 0,
     };
     for row in 0..mount.rows {

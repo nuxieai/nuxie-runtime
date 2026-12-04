@@ -37,7 +37,7 @@ unsafe extern "C" fn reset_when_armed(
         path_len: 0,
         row_keys: ptr::null(),
         row_key_count: 0,
-        object_kind: NUX_SCENE_OBJECT_LOADED,
+        object_kind: NUX_SCENE_COMMAND_OBJECT_LOADED,
         created_id: 0,
     };
     unsafe { nux_scene_writer_reset(writer, &page, &mut reset.changed) }

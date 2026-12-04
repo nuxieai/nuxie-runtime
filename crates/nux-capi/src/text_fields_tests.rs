@@ -546,9 +546,9 @@ impl Object {
             },
             row_key_count: self.keys.len(),
             object_kind: if self.created.is_some() {
-                NUX_SCENE_OBJECT_CREATED
+                NUX_SCENE_COMMAND_OBJECT_ID
             } else {
-                NUX_SCENE_OBJECT_LOADED
+                NUX_SCENE_COMMAND_OBJECT_LOADED
             },
             created_id: self.created.unwrap_or(0),
         }
@@ -1666,10 +1666,17 @@ fn a_created_field_reads_by_its_id_as_the_loaded_one_by_its_local_id() {
         struct_size: u32::try_from(NUX_SCENE_OBJECT_ROWS_SIZE).unwrap(),
         ..object.raw()
     };
-    assert_eq!(
-        loaded.node(&short(&in_row.0)).map(|node| node.id),
-        loaded.node(&in_row.0.raw()).map(|node| node.id)
-    );
+    // So does a whole struct whose kind is left 0.
+    let zeroed = NuxSceneObject {
+        object_kind: 0,
+        ..in_row.0.raw()
+    };
+    for object in [short(&in_row.0), zeroed] {
+        assert_eq!(
+            loaded.node(&object).map(|node| node.id),
+            loaded.node(&in_row.0.raw()).map(|node| node.id)
+        );
+    }
     let copy = |scene: &Played, step: &Step, raw: &NuxSceneObject| {
         let mut length = 0;
         unsafe {
@@ -1687,7 +1694,7 @@ fn a_created_field_reads_by_its_id_as_the_loaded_one_by_its_local_id() {
         "a size that ends inside the id"
     );
     let unknown = NuxSceneObject {
-        object_kind: 2,
+        object_kind: 3,
         ..in_row.3.raw()
     };
     assert_eq!(copy(&created, &made, &unknown), NuxStatus::InvalidArgument);

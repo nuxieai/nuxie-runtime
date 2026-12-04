@@ -661,7 +661,7 @@ unsafe extern "C" fn lowercase_field_text(
             path_len: 0,
             row_keys: ptr::null(),
             row_key_count: 0,
-            object_kind: NUX_SCENE_OBJECT_LOADED,
+            object_kind: NUX_SCENE_COMMAND_OBJECT_LOADED,
             created_id: 0,
         };
         let status = unsafe {

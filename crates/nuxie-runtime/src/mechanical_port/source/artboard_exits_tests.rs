@@ -979,16 +979,13 @@ fn an_ended_exit_waits_for_a_bound_machine() {
 
 // ---- Mid-transition ----
 
-/// Each of `slots`, read after the batch that starts the exit, holds its
+/// Each of `boxes`, read after the batch that starts the exit, holds its
 /// frame and place on every frame until the exit's end.
-fn holds(live: &Live, slots: &[usize], what: &str) {
+fn holds(live: &Live, boxes: &[CoreHandle], what: &str) {
     let read = || {
-        slots
+        boxes
             .iter()
-            .map(|slot| {
-                let object = live.loaded(*slot);
-                (frame_of(&object), world(&object))
-            })
+            .map(|object| (frame_of(object), world(object)))
             .collect::<Vec<_>>()
     };
     let held = read();
@@ -999,11 +996,11 @@ fn holds(live: &Live, slots: &[usize], what: &str) {
     }
 }
 
-/// Whether the box at `slot` glides on the next frame of a tenth.
-fn glides(live: &Live, slot: usize) -> bool {
-    let before = frame_of(&live.loaded(slot));
+/// Whether `object` glides on the next frame of a tenth.
+fn glides(live: &Live, object: &CoreHandle) -> bool {
+    let before = frame_of(object);
     live.frame(0.1);
-    frame_of(&live.loaded(slot)) != before
+    frame_of(object) != before
 }
 
 /// A box that starts leaving mid-way through a layout transition holds the
@@ -1041,10 +1038,10 @@ fn a_box_leaving_mid_transition_holds_its_frame() {
                 live.frame(0.0);
                 live.frame(0.1);
             }
-            assert!(glides(&live, a), "{what}: a glides");
+            assert!(glides(&live, &live.loaded(a)), "{what}: a glides");
             live.apply(&[exit(loaded(a), 1000, &[Some(loaded(a))])])
                 .expect("a leaves");
-            holds(&live, &[a], &what);
+            holds(&live, &[live.loaded(a)], &what);
         }
     }
     // a in c, gliding over in c when b moves in before it, while c glides
@@ -1068,11 +1065,67 @@ fn a_box_leaving_mid_transition_holds_its_frame() {
         for _ in 0..3 {
             live.frame(0.1);
         }
-        assert!(glides(&live, a), "{what}: a glides in c");
+        assert!(glides(&live, &live.loaded(a)), "{what}: a glides in c");
         live.apply(&[exit(loaded(c), 1000, &[Some(loaded(c))])])
             .expect("c leaves");
-        holds(&live, &[c, a], what);
+        holds(&live, &[live.loaded(c), live.loaded(a)], what);
     }
+}
+
+/// A box mid-transition in what a leaving box mounts holds its frame too:
+/// what the box mounts is among its boxes. In a nested artboard.
+#[test]
+fn a_box_mid_transition_in_a_nested_artboard_holds_its_frame() {
+    a_mounted_box_mid_transition_holds_its_frame("a nested artboard", 6, 9);
+}
+
+/// The same in a list's row.
+#[test]
+fn a_box_mid_transition_in_a_list_row_holds_its_frame() {
+    a_mounted_box_mid_transition_holds_its_frame("a list row", 10, 13);
+}
+
+/// In `gliding_hosts`, q glides in what the host at slot `host` mounts when
+/// the box at slot `holder`, holding that host, starts leaving; p and q hold
+/// their frames.
+fn a_mounted_box_mid_transition_holds_its_frame(what: &str, holder: u32, host: usize) {
+    use crate::mechanical_port::source::artboard_component_list::ArtboardComponentList;
+    let live = Live::load(&fixtures::gliding_hosts()).expect("gliding hosts");
+    live.apply(&fade(1000, 0, &[0])).expect("the fade");
+    let list = live.loaded(13);
+    ArtboardComponentList::mount_keyed_row_occurrence(&list, b"row", 1).expect("a row");
+    ArtboardComponentList::commit_keyed_rows_occurrence(&list);
+    live.frame(0.0);
+    live.frame(2.0);
+    live.frame(2.0);
+    let mounted = live
+        .loaded(host)
+        .with(|host| {
+            host.as_artboard_host()
+                .and_then(|host| host.artboard_instance(0))
+        })
+        .flatten()
+        .expect("a mounted artboard");
+    let [p, q] = ["p", "q"].map(|name| {
+        mounted
+            .with_artboard(|artboard| artboard.find_handle::<LayoutComponent>(name))
+            .expect("a box of the mounted artboard")
+    });
+    // p narrows, so q glides over.
+    assert!(CoreRegistry::set_double_handle(
+        &p,
+        key("LayoutComponent", "width").into(),
+        20.0
+    ));
+    live.frame(0.0);
+    for _ in 0..3 {
+        live.frame(0.1);
+    }
+    assert!(glides(&live, &q), "{what}: q glides");
+    let holder = ObjectRef::Loaded(holder);
+    live.apply(&[exit(holder, 1000, &[Some(holder)])])
+        .expect("the host's box leaves");
+    holds(&live, &[p, q], what);
 }
 
 // ---- References across removals ----

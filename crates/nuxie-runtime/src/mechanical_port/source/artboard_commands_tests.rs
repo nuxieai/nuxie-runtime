@@ -5559,6 +5559,82 @@ mod fixtures {
         b
     }
 
+    /// `hosts_in_boxes` with 80 by 40 host boxes, both showing the 80 by
+    /// 40 translated artboard "glide": a row of two 40 by 40 boxes "p"
+    /// (id 2) and "q" (id 4), each animating its layout changes linearly
+    /// over one second.
+    pub(super) fn gliding_hosts() -> Vec<u8> {
+        use V::*;
+        let mut b = header(300.0, 100.0);
+        let mut next = 3;
+        let mut row = sized(300.0, 100.0);
+        row.push(("display", U(1)));
+        let row = css_box(&mut b, &mut next, 0, "row", &row, None);
+        let holder = css_box(&mut b, &mut next, row, "holder", &sized(80.0, 40.0), None);
+        assert_eq!(holder, 6);
+        obj(
+            &mut b,
+            "NestedArtboard",
+            &[
+                ("name", S("host")),
+                ("parentId", U(holder)),
+                ("artboardId", U(1)),
+            ],
+        );
+        next += 1;
+        let lister = css_box(&mut b, &mut next, row, "lister", &sized(80.0, 40.0), None);
+        assert_eq!(lister, 10);
+        obj(
+            &mut b,
+            "ArtboardComponentList",
+            &[
+                ("name", S("rows")),
+                ("parentId", U(lister)),
+                ("rowArtboardId", U(1)),
+            ],
+        );
+        obj(
+            &mut b,
+            "Artboard",
+            &[
+                ("name", S("glide")),
+                ("width", F(80.0)),
+                ("height", F(40.0)),
+                ("styleId", U(1)),
+            ],
+        ); // 0
+        obj(
+            &mut b,
+            "LayoutComponentStyle",
+            &[("parentId", U(0)), ("flexDirectionValue", U(2))],
+        ); // 1
+        for (id, name) in [(2, "p"), (4, "q")] {
+            obj(
+                &mut b,
+                "LayoutComponent",
+                &[
+                    ("name", S(name)),
+                    ("parentId", U(0)),
+                    ("width", F(40.0)),
+                    ("height", F(40.0)),
+                    ("styleId", U(id + 1)),
+                ],
+            );
+            obj(
+                &mut b,
+                "LayoutComponentStyle",
+                &[
+                    ("parentId", U(id)),
+                    ("flexDirectionValue", U(2)),
+                    ("animationStyleType", U(2)),
+                    ("interpolationType", U(1)),
+                    ("interpolationTime", F(1.0)),
+                ],
+            );
+        }
+        b
+    }
+
     /// A 100 by 100 viewport "view" (id 3) holding a column "content"
     /// (id 6) that scrolls vertically (its ScrollConstraint is id 9) and
     /// holds four 100 by 40 boxes: red (10), green (15), blue (20) and

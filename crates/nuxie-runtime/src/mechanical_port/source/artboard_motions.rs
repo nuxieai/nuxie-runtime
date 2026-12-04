@@ -1230,6 +1230,7 @@ impl Artboard {
                 ended: &ended,
             });
         });
+        Self::note_owed_time(root);
         (played, ended)
     }
 
@@ -1290,6 +1291,7 @@ impl Artboard {
                     tree.motions.ended.extend(ended);
                 }
             });
+            Self::note_owed_time(root);
         }
         for exit in exits.iter().filter(|exit| !exit.ended.get()) {
             let Ok(mut instance) = exit.instance.try_borrow_mut() else {
@@ -1304,17 +1306,84 @@ impl Artboard {
         elapsed_seconds != 0.0
     }
 
-    /// Whether a motion plays on the instance `root`, or a box is leaving
-    /// (UNIV-7710: its exit plays, or has ended and drops at the next
-    /// advance): a page with no clock of its own (a static page) takes the
-    /// step's elapsed time while one does.
+    /// Whether a motion plays on the instance `root` or on any instance
+    /// mounted in it, or a box of one is leaving (UNIV-7710: its exit plays,
+    /// or has ended and drops at the next advance): a page with no clock of
+    /// its own (a static page) takes the step's elapsed time while one does,
+    /// and every page stays unsettled. Read from the instances' own state
+    /// (`RuntimeArtboardDirtyHandle::owes_time`), with no walk of what is
+    /// mounted.
     pub(crate) fn has_playing_motions(root: &CoreHandle) -> bool {
-        root.with_downcast::<Artboard, _>(|artboard| {
-            artboard.command_tree.as_ref().is_some_and(|tree| {
+        root.with_downcast::<Artboard, _>(|artboard| artboard.dirty_state.owes_time())
+            .unwrap_or(false)
+    }
+
+    /// Our layer (UNIV-7710): after the motions or exits of `root` change,
+    /// whether it owes time of its own, told to its dirty state. The one
+    /// writer of that state; the mutations of the motions and exits each
+    /// end here.
+    fn note_owed_time(root: &CoreHandle) {
+        let Some((owes, state)) = root.with_downcast::<Artboard, _>(|artboard| {
+            let owes = artboard.command_tree.as_ref().is_some_and(|tree| {
                 !tree.motions.roster.playing().is_empty() || !tree.motions.exits.is_empty()
-            })
-        })
-        .unwrap_or(false)
+            });
+            (owes, artboard.dirty_state.clone())
+        }) else {
+            return;
+        };
+        state.set_owes_time(root, owes);
+    }
+
+    /// Our layer (UNIV-7710): the time a host gives an instance it mounts
+    /// but does not advance (a hidden or paused nested artboard, a hidden
+    /// list's rows, a row asleep): the motions and exits of `instance` and of
+    /// every instance mounted under it that owes time advance by
+    /// `elapsed_seconds`, and the exits that end drop their boxes, as they do
+    /// in an advance; nothing else of them runs. So no host's skip strands a
+    /// motion or a leaving box.
+    pub(crate) fn advance_owed_time(instance: &CoreHandle, elapsed_seconds: f32) {
+        let Some(state) =
+            instance.with_downcast::<Artboard, _>(|artboard| artboard.dirty_state.clone())
+        else {
+            return;
+        };
+        let mut owing: Vec<CoreHandle> = state
+            .owing_within()
+            .into_iter()
+            .map(|(root, _)| root)
+            .collect();
+        if state.owes_own_time() {
+            owing.insert(0, instance.clone());
+        }
+        for root in owing {
+            Self::advance_motions_handle(&root, elapsed_seconds);
+            Self::drop_ended_exits(&root);
+        }
+    }
+
+    /// Our layer (UNIV-7710): `advance_owed_time` for each instance `host`
+    /// mounts that owes time, it or what is mounted under it, but that the
+    /// host did not advance this time (`advanced`).
+    pub(crate) fn advance_owed_time_skipped_by(
+        host: &CoreHandle,
+        advanced: &[CoreHandle],
+        elapsed_seconds: f32,
+    ) {
+        let Some(state) = host.artboard_dirty_handle() else {
+            return;
+        };
+        let mut skipped: Vec<CoreHandle> = Vec::new();
+        for (_, owing) in state.owing_within() {
+            let Some(mounted) = owing.mounted_by(host) else {
+                continue;
+            };
+            if !advanced.contains(&mounted) && !skipped.contains(&mounted) {
+                skipped.push(mounted);
+            }
+        }
+        for instance in skipped {
+            Self::advance_owed_time(&instance, elapsed_seconds);
+        }
     }
 
     /// An exit that ended drops its box: at the instance's next batch
@@ -1363,6 +1432,7 @@ impl Artboard {
                 tree.motions.exits.retain(|exit| exit.element.is_alive());
             }
         });
+        Self::note_owed_time(root);
     }
 
     /// How many one-shot motions on the instance `root` reached their end

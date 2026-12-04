@@ -2094,22 +2094,36 @@ impl NestedArtboard {
                     .as_nested_artboard_mut()
                     .expect("NestedArtboard owner");
                 if owner.artboard_referencer.referenced_artboard().is_none() {
-                    return None;
+                    return Err(None);
                 }
                 if owner.is_collapsed() || owner.base.is_paused() {
                     owner.inactive_change_sequence.mark_latest();
-                    return None;
+                    // Our layer (UNIV-7710): what it mounts still owes the
+                    // motions and exits on it their time, at its speed.
+                    let speed = if owner.base.speed() >= 0.0 {
+                        owner.base.speed()
+                    } else {
+                        1.0
+                    };
+                    return Err(owner
+                        .instance
+                        .as_ref()
+                        .map(|instance| (instance.core_handle(), elapsed_seconds * speed)));
                 }
-                Some(
-                    owner
-                        .has_host_flag(NestedArtboardHostFlags::PENDING_STATEFUL_BINDING)
-                        .then(|| owner.take_stateful_bind())
-                        .flatten(),
-                )
+                Ok(owner
+                    .has_host_flag(NestedArtboardHostFlags::PENDING_STATEFUL_BINDING)
+                    .then(|| owner.take_stateful_bind())
+                    .flatten())
             })
             .expect("live NestedArtboard owner");
-        let Some(stateful) = stateful else {
-            return false;
+        let stateful = match stateful {
+            Ok(stateful) => stateful,
+            Err(skipped) => {
+                if let Some((instance, elapsed)) = skipped {
+                    Artboard::advance_owed_time(&instance, elapsed);
+                }
+                return false;
+            }
         };
         if let Some(bind) = stateful {
             bind.run();

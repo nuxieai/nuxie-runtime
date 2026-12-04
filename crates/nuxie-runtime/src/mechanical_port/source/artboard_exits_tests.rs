@@ -1202,194 +1202,6 @@ fn narrow(id: CommandId) -> Vec<Command> {
     commands
 }
 
-// ---- Owed time across mounts ----
-
-/// Work an instance owes: box p of the nested artboard starts leaving with a
-/// fade of that instance's own; a list's row, where a bound state machine
-/// refuses any drop, plays a fade on p as a motion. Whether that work is
-/// done reads p: dropped, or faded out with no motion left playing.
-struct Owed {
-    instance: RuntimeArtboardInstanceHandle,
-    p: CoreHandle,
-}
-
-impl Owed {
-    fn on(live: &Live, host: usize) -> Self {
-        let instance = mounted(live, host);
-        let [p, _] = boxes_of(&instance);
-        let mut commands = fade(1000, 0, &[0]);
-        let p_slot = Some(ObjectRef::Loaded(2));
-        commands.push(if host == 9 {
-            exit(ObjectRef::Loaded(2), 1000, &[p_slot])
-        } else {
-            play(1, 1000, &[p_slot])
-        });
-        instance.apply_commands(&commands).expect("the work starts");
-        Self { instance, p }
-    }
-
-    fn done(&self) -> bool {
-        !self.p.is_alive()
-            || (opacity(&self.p) == 0.0
-                && self
-                    .instance
-                    .with_artboard(|artboard| artboard.playing_motions().is_empty()))
-    }
-}
-
-/// An exit or a motion on an instance a page mounts, a nested artboard or a
-/// list's row, with nothing else moving on a static page: the page advances
-/// by the step's time and is unsettled while it plays, and the step it
-/// ends in settles (the exit's box dropped in it).
-#[test]
-fn mounted_work_plays_on_a_static_page() {
-    use crate::ArtboardInstance;
-    use crate::page_player::{PagePlayer, Playback};
-    for (what, host) in [("a nested artboard's exit", 9), ("a list row's motion", 13)] {
-        let live = gliding();
-        let mut board =
-            ArtboardInstance::from_native_handle(live._file.clone(), 0, live.instance.clone());
-        let mut playback = Playback::StaticArtboard;
-        let player = PagePlayer::default();
-        player_step(&player, &mut board, &mut playback, 0.25);
-        let quiet = player_step(&player, &mut board, &mut playback, 0.25);
-        assert!(quiet.settled, "{what}: settled before");
-        let owed = Owed::on(&live, host);
-        for step in 0..3 {
-            let output = player_step(&player, &mut board, &mut playback, 0.25);
-            assert!(!owed.done(), "{what}: still playing at step {step}");
-            assert!(
-                output.keep_going && !output.settled,
-                "{what}: step {step}: keep_going {}, settled {}",
-                output.keep_going,
-                output.settled
-            );
-        }
-        let last = player_step(&player, &mut board, &mut playback, 0.25);
-        assert!(owed.done(), "{what}: done in the step it ends");
-        assert!(last.settled, "{what}: settled when it ends");
-        // A neighbor may still glide into the dropped box's place, which a
-        // static page leaves to its own layout; nothing is owed.
-        let after = player_step(&player, &mut board, &mut playback, 0.25);
-        assert!(after.settled, "{what}: settled after");
-    }
-}
-
-/// A list's row that owes time never sleeps: a row gone quiet wakes when a
-/// motion starts on it, and stays awake until the motion ends.
-#[test]
-fn a_row_that_owes_time_never_sleeps() {
-    use crate::mechanical_port::source::artboard_component_list::ArtboardComponentList;
-    let live = gliding();
-    for _ in 0..4 {
-        live.frame(0.25);
-    }
-    let skips = ArtboardComponentList::quiet_row_skips();
-    live.frame(0.25);
-    assert!(
-        ArtboardComponentList::quiet_row_skips() > skips,
-        "the row sleeps"
-    );
-    let owed = Owed::on(&live, 13);
-    for elapsed in TO_THE_END {
-        live.frame(elapsed);
-    }
-    assert!(owed.done(), "the motion ends");
-}
-
-/// A host that does not advance what it mounts still gives the exits in it
-/// their time: a paused nested artboard's box leaves and drops.
-#[test]
-fn a_paused_host_gives_its_exits_their_time() {
-    let live = gliding();
-    assert!(CoreRegistry::set_bool_handle(
-        &live.loaded(9),
-        key("NestedArtboard", "isPaused").into(),
-        true
-    ));
-    live.frame(0.0);
-    let owed = Owed::on(&live, 9);
-    for elapsed in TO_THE_END {
-        live.frame(elapsed);
-    }
-    assert!(owed.done(), "the exit ends and drops p");
-}
-
-/// An instance a nested artboard lets go of is no longer the page's, even
-/// while someone else keeps it: the page owes nothing for an exit on it, so
-/// it settles, and the instance gets no more time.
-#[test]
-fn an_instance_swapped_out_owing_time_leaves_the_page_settled() {
-    use crate::mechanical_port::source::nested_artboard::NestedArtboard;
-    let live = gliding();
-    let owed = Owed::on(&live, 9);
-    let glide = live
-        ._file
-        .with_file(|file| file.artboard_at_source(1))
-        .expect("the source of glide");
-    NestedArtboard::live_move_refill_occurrence(&live.loaded(9), &glide).expect("a new instance");
-    assert!(
-        mounted(&live, 9).core_handle() != owed.instance.core_handle(),
-        "the host shows a new instance"
-    );
-    for elapsed in TO_THE_END {
-        live.frame(elapsed);
-    }
-    assert!(
-        !Artboard::has_playing_motions(&live.root),
-        "the page owes nothing"
-    );
-    assert!(!owed.done(), "the instance let go of gets no time");
-}
-
-/// Owed time reaches a mounted instance through every host above it at
-/// each host's own clock: under a nested artboard at `speed` inside
-/// another, an exit takes as long whether or not the outer host is paused,
-/// and under a host at speed 0 it holds.
-#[test]
-fn owed_time_runs_at_each_hosts_clock_whether_or_not_an_outer_host_is_paused() {
-    use crate::mechanical_port::source::nested_artboard::NestedArtboard;
-    for speed in [0.0, 0.5] {
-        for paused in [false, true] {
-            let what = format!("inner speed {speed}, outer paused {paused}");
-            let live = Live::load(&fixtures::stacked_hosts(speed)).expect("stacked hosts");
-            live.frame(0.0);
-            if paused {
-                assert!(CoreRegistry::set_bool_handle(
-                    &live.loaded(9),
-                    key("NestedArtboard", "isPaused").into(),
-                    true
-                ));
-            }
-            let inner = mounted(&live, 9)
-                .with_artboard(|mid| mid.find_handle::<NestedArtboard>("inner"))
-                .and_then(|host| {
-                    host.with(|host| {
-                        host.as_artboard_host()
-                            .and_then(|host| host.artboard_instance(0))
-                    })
-                    .flatten()
-                })
-                .expect("the instance inner mounts");
-            let [p, _] = boxes_of(&inner);
-            let mut commands = fade(1000, 0, &[0]);
-            let p_slot = Some(ObjectRef::Loaded(2));
-            commands.push(exit(ObjectRef::Loaded(2), 1000, &[p_slot]));
-            inner.apply_commands(&commands).expect("p leaves");
-            for _ in 0..6 {
-                live.frame(0.25);
-            }
-            assert!(p.is_alive(), "{what}: p still leaves after 1.5 s");
-            if speed > 0.0 {
-                for _ in 0..3 {
-                    live.frame(0.25);
-                }
-                assert!(!p.is_alive(), "{what}: p is dropped after 2.25 s");
-            }
-        }
-    }
-}
-
 /// An exit's targets ask what every writer in a batch asks
 /// (`MotionPlan::is_definition_part`): a part of a definition made by
 /// command, in the same batch or an earlier one, is no target.
@@ -1412,9 +1224,8 @@ fn an_exit_naming_a_definition_part_as_a_target_is_refused() {
 
 /// A bound list's row a new item reuses from the pool carries nothing of
 /// leaving: a row's bound machine refuses the drop that would start an
-/// exit, and a row that owes time is never pooled. What other command state
-/// it carries (a created box, a motion played to its end) is printed; it is
-/// not this stage's.
+/// exit. What other command state it carries (a created box, a motion
+/// played to its end) is printed; it is UNIV-7876's.
 #[test]
 fn a_pooled_row_reused_for_a_new_item_carries_no_leaving_state() {
     use crate::mechanical_port::source::artboard_component_list::ArtboardComponentList;
@@ -1466,15 +1277,15 @@ fn a_pooled_row_reused_for_a_new_item_carries_no_leaving_state() {
     live.frame(0.0);
     let reused = row_of();
     let same = reused.core_handle() == row.core_handle();
-    let (leaving, owes, created) = reused.with_artboard(|row| {
+    let (leaving, created) = reused.with_artboard(|row| {
         (
             row.command_tree
                 .as_ref()
                 .map_or(0, |tree| tree.leaving_boxes().len()),
-            row.owes_time(),
             row.command_tree.is_some(),
         )
     });
+    let owes = Artboard::has_playing_motions(&reused.core_handle());
     let [p, _] = boxes_of(&reused);
     eprintln!(
         "pooled row: reused the same instance {same}; leaving boxes {leaving}; owes time {owes}; \

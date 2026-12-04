@@ -356,6 +356,51 @@ impl ShapePaint {
     pub fn blend_mode_value_changed(&mut self) {
         self.cells.reapply_blend_mode();
     }
+    /// Our layer (UNIV-7695): the paint now draws another of its shape's
+    /// paths (Fill::pickPath, src/shapes/paint/fill.cpp:26-33;
+    /// Stroke::pickPath, src/shapes/paint/stroke.cpp:87-94), which the
+    /// shape's composer builds only on path dirt, and a gradient on it maps
+    /// through the other space. The setter already refreshed the paint's
+    /// flags. For a setter that still holds the paint.
+    pub(crate) fn path_choice_changed(&mut self) {
+        if let Some(shape) = self.mark_path_choice() {
+            crate::mechanical_port::source::shapes::shape::Shape::compose_paths_again_occurrence(
+                &shape,
+            );
+        }
+    }
+
+    /// `path_choice_changed` for the registry's setter, once it has
+    /// released the paint: the paint is held only to mark it. Its shape's
+    /// composer is marked after, since a shape whose composer put off its
+    /// update then tells the paint's effects, a feather among them, that its
+    /// path changed, and they read the paint.
+    pub(crate) fn path_choice_changed_occurrence(paint: &CoreHandle) {
+        let shape = paint
+            .with_mut(|paint| paint.as_shape_paint_mut().map(Self::mark_path_choice))
+            .flatten()
+            .flatten();
+        if let Some(shape) = shape {
+            crate::mechanical_port::source::shapes::shape::Shape::compose_paths_again_occurrence(
+                &shape,
+            );
+        }
+    }
+
+    /// Mark the paint, and answer its parent when that is a shape. A layout
+    /// component (an artboard too) builds its local and world paths
+    /// together; only a shape's composer builds just the paths its flags ask
+    /// for. The type test borrows nothing, so a borrowed artboard parent is
+    /// never read.
+    fn mark_path_choice(&mut self) -> Option<CoreHandle> {
+        self.base.add_dirt(ComponentDirt::PAINT, false);
+        self.base.parent_handle().filter(|parent| {
+            parent.is_type_of(
+                crate::mechanical_port::source::generated::shapes::shape_base::ShapeBase::TYPE_KEY,
+            )
+        })
+    }
+
     pub fn additive_amount_changed(&mut self) {
         let Some(render_paint) = self.cells.render_paint() else {
             return;

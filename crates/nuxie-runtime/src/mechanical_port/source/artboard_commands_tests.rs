@@ -11850,10 +11850,9 @@ fn semantic_scene() -> Vec<Command> {
 /// A fill rule set later on the fill of the shape a clip takes its path
 /// from, and on a fill nothing clips by, draws as the same object created
 /// with it (UNIV-7695): even-odd, which the fill gives its path at each
-/// draw, and clockwise. A fill set to clockwise where its shape's composer
-/// built no clockwise path stays as it first drew, by a `Set` and its
-/// rebuild as on main and at the pin, its fix held for a decision: each
-/// such case is listed (`known_stale`), printed, and must still differ. A
+/// draw, and clockwise, which needs a clockwise path its shape's composer
+/// had not built: the fill's callback gives the composer path dirt. A case
+/// known stale is listed (`known_stale`), printed, and must still differ. A
 /// clip's fill rule is known stale the same way (`KNOWN_STALE`).
 #[test]
 fn a_fill_rule_set_later_draws_as_one_created_with_it() {
@@ -11865,7 +11864,7 @@ fn a_fill_rule_set_later_draws_as_one_created_with_it() {
             .expect("a fill rule");
         (definition.type_key.int, property)
     };
-    let known_stale = ["Fill 116 = 2"];
+    let known_stale: [&str; 0] = [];
     let mut different = Vec::new();
     let mut stale = Vec::new();
     for (id, owner) in [(112, "Fill"), (116, "Fill")] {

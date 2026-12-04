@@ -948,6 +948,7 @@ pub(super) const SET_CLASSES: &[(&str, SetClass, &[&str])] = &[
     ("DrawTarget", SetClass::Value, &["placementValue"]),
     ("Drawable", SetClass::Value, &["additiveAmount", "blendModeValue", "drawableFlags"]),
     ("Feather", SetClass::Value, &["inner", "offsetX", "offsetY", "spaceValue", "strength"]),
+    ("Fill", SetClass::Value, &["fillRule"]),
     ("FocusData", SetClass::Value, &["edgeBehaviorValue", "focusFlags"]),
     ("FollowPathConstraint", SetClass::Value, &["distance", "orient"]),
     ("GradientStop", SetClass::Value, &["colorValue", "position"]),
@@ -1007,13 +1008,11 @@ pub(super) const SET_CLASSES: &[(&str, SetClass, &[&str])] = &[
     // box clips (src/artboard.cpp:707-745 at the pin decides it once).
     ("LayoutComponent", SetClass::Tree, &["clip"]),
     // Known stale, by a `Set`, the rebuild, an animation or a bind alike, as
-    // at the pin, with their fixes held for a decision (UNIV-7695): a drawn
-    // clip keeps the fill rule its render path was made with
-    // (src/shapes/paint/shape_paint_path.cpp:63-80), and a fill set to
-    // clockwise asks for a clockwise path its shape's composer did not build
-    // (src/shapes/paint/fill.cpp:26-33). The rebuild leaves both as on main.
+    // at the pin, with its fix held for a decision (UNIV-7695): a drawn clip
+    // keeps the fill rule its render path was made with
+    // (src/shapes/paint/shape_paint_path.cpp:63-80). The rebuild leaves it
+    // as on main.
     ("ClippingShape", SetClass::Tree, &["fillRule"]),
-    ("Fill", SetClass::Tree, &["fillRule"]),
     // Not yet shown current without the rebuild (UNIV-7738): no change
     // callback; or an empty one with a reader that keeps what it read
     // (Artboard.viewModelId, ArtboardListMapRule, Image.fit, LayerMask,

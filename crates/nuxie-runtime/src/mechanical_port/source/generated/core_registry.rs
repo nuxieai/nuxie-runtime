@@ -39742,9 +39742,9 @@ impl CoreRegistryObject for crate::mechanical_port::source::shapes::paint::strok
                 if self.base.set_transform_affects_stroke_value(value) {
                     // Our layer (UNIV-7695): the callback marks the shape's
                     // composer, which can reach this stroke again through a
-                    // feather on it (Stroke::transform_affects_stroke_changed).
+                    // feather on it (ShapePaint::path_choice_changed).
                     if let Some(owner) = released_layout_component_owner(crate::mechanical_port::source::core::CoreObject::core(self), crate::mechanical_port::source::generated::shapes::paint::stroke_base::StrokeBase::TYPE_KEY, completion) {
-                        completion.before_notification(owner, crate::mechanical_port::source::shapes::paint::stroke::Stroke::transform_affects_stroke_changed_occurrence);
+                        completion.before_notification(owner, crate::mechanical_port::source::shapes::paint::shape_paint::ShapePaint::path_choice_changed_occurrence);
                     } else {
                         <crate::mechanical_port::source::shapes::paint::stroke::Stroke as crate::mechanical_port::source::generated::shapes::paint::stroke_base::StrokeBaseCallbacks>::transform_affects_stroke_changed(self);
                     }
@@ -40597,7 +40597,14 @@ impl CoreRegistryObject for crate::mechanical_port::source::shapes::paint::fill:
             }
             CoreField::FillFillRule => {
                 if self.base.set_fill_rule_value(value as u8) {
-                    <crate::mechanical_port::source::shapes::paint::fill::Fill as crate::mechanical_port::source::generated::shapes::paint::fill_base::FillBaseCallbacks>::fill_rule_changed(self);
+                    // Our layer (UNIV-7695): the callback marks the shape's
+                    // composer, which can reach this fill again through a
+                    // feather on it (ShapePaint::path_choice_changed).
+                    if let Some(owner) = released_layout_component_owner(crate::mechanical_port::source::core::CoreObject::core(self), crate::mechanical_port::source::generated::shapes::paint::fill_base::FillBase::TYPE_KEY, completion) {
+                        completion.before_notification(owner, crate::mechanical_port::source::shapes::paint::shape_paint::ShapePaint::path_choice_changed_occurrence);
+                    } else {
+                        <crate::mechanical_port::source::shapes::paint::fill::Fill as crate::mechanical_port::source::generated::shapes::paint::fill_base::FillBaseCallbacks>::fill_rule_changed(self);
+                    }
                     completion.record(crate::mechanical_port::source::core::CoreObject::core(self), crate::mechanical_port::source::generated::shapes::paint::fill_base::FillBase::FILL_RULE_PROPERTY_KEY);
                 }
             }
@@ -84425,6 +84432,7 @@ impl crate::mechanical_port::source::generated::component_base::ComponentBaseCal
 impl crate::mechanical_port::source::generated::shapes::paint::fill_base::FillBaseCallbacks
     for crate::mechanical_port::source::shapes::paint::fill::Fill
 {
+    forward_callback_methods!(crate::mechanical_port::source::shapes::paint::fill::Fill; fill_rule_changed);
     fn notify_property_changed(&mut self, property_key: u16) {
         crate::mechanical_port::source::core::Core::notify_property_changed(self, property_key)
     }

@@ -682,8 +682,7 @@ impl PagePlayer {
                         // the page advances by the step's elapsed time and
                         // keeps going (docs/PORTING.md "Motion by command").
                         let root = artboard.native_handle().core_handle();
-                        let animated = crate::Artboard::has_playing_motions(&root);
-                        let elapsed = if animated {
+                        let elapsed = if crate::Artboard::has_playing_motions(&root) {
                             prepared.elapsed_seconds
                         } else {
                             0.0
@@ -700,14 +699,22 @@ impl PagePlayer {
                         };
                         // StaticScene's C++ keepGoing can report true for the initial
                         // zero-time settlement, but it does not represent continuing
-                        // scheduled work for the host presentation loop. A motion
-                        // still playing after the advance is such work.
-                        let playing = animated && crate::Artboard::has_playing_motions(&root);
+                        // scheduled work for the host presentation loop.
                         let dirty = dirty || flushed;
-                        (dirty || playing, dirty, !playing)
+                        (dirty, dirty, true)
                     }
                 }
             };
+        // A motion played by command that is still in flight after the step
+        // is continuation pending, whatever plays the page and whatever time
+        // the step took: the step keeps going and is not settled, as a
+        // playing animation's would be. A zero-time step advances it by
+        // nothing, so the advance alone does not say so. Whether the step
+        // changed anything (`dirty`) is the advance's answer, not this one.
+        if crate::Artboard::has_playing_motions(&artboard.native_handle().core_handle()) {
+            keep_going = true;
+            runtime_settled = false;
+        }
         runtime_dirty |= ticked.wrote;
 
         #[cfg(feature = "test-support")]

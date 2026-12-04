@@ -33,6 +33,8 @@ The host controls stack order through the view-model list. Move the incoming row
 
 A static page advances its artboard by nothing, as a static scene ignores the seconds it is given, unless a motion played by command is playing: then it advances by the step's elapsed time, and the step keeps going, is dirty and is not settled while one plays. The step after the last motion ends is quiet again. With no motion playing a static step costs what it did.
 
+On every page, whatever plays it, a motion still in flight after a step leaves that step keeping going and not settled, a step of zero time included: the step's advance moves a motion by nothing then, so the advance alone does not report it as pending. `dirty` stays the advance's own answer.
+
 The step result's C event view and its accessors expose VM identity but no path, occurrence, source-artboard address or listener target. A host driver's reports (below) carry all four, and the row keys of a report from a keyed row; a C host that needs to know which row reported (a phase's completion on a driver page, below) reads it there, since every driver page has a driver; Preview can read the Rust fields. Publication and rollback retain the existing transaction boundary: rejected steps return no output, and dropping an uncommitted result discards its context snapshot with the rest of the output.
 
 ## Host driver

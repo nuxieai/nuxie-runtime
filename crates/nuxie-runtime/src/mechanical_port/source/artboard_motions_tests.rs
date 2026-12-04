@@ -1694,6 +1694,84 @@ fn a_motion_plays_on_a_static_page() {
     assert!(!after.keep_going && !after.dirty && after.settled);
 }
 
+/// A motion in flight leaves the page unsettled at every step, one of zero
+/// time too, whatever plays the page: nothing (a static page), a state
+/// machine, or a linear animation that has finished. The zero-time step
+/// keeps going, as a playing animation does. Whether it is dirty is the
+/// advance's own answer, which this does not decide.
+#[test]
+fn a_motion_in_flight_leaves_every_page_unsettled_at_a_zero_time_step() {
+    use crate::ArtboardInstance;
+    use crate::page_player::{PagePlayer, Playback};
+    use V::*;
+    // An animation of six frames at 60 fps, done within the first step. It
+    // keys nothing, so only the motion moves the page.
+    let mut short = fixtures::flex_row();
+    obj(
+        &mut short,
+        "LinearAnimation",
+        &[("name", S("short")), ("fps", U(60)), ("duration", U(6))],
+    );
+    // A machine whose one layer plays it once from entry, then rests.
+    let mut with_machine = short.clone();
+    obj(&mut with_machine, "StateMachine", &[("name", S("m"))]);
+    obj(
+        &mut with_machine,
+        "StateMachineLayer",
+        &[("name", S("main"))],
+    );
+    obj(&mut with_machine, "EntryState", &[]);
+    obj(&mut with_machine, "StateTransition", &[("stateToId", U(1))]);
+    obj(
+        &mut with_machine,
+        "AnimationState",
+        &[("animationId", U(0))],
+    );
+    let pages: [(&str, Vec<u8>); 3] = [
+        ("static", fixtures::flex_row()),
+        ("state machine", with_machine),
+        ("finished linear animation", short),
+    ];
+    for (label, bytes) in pages {
+        let live = Live::load(&bytes).expect(label);
+        let mut board =
+            ArtboardInstance::from_native_handle(live._file.clone(), 0, live.instance.clone());
+        let mut playback = match label {
+            "static" => Playback::StaticArtboard,
+            "state machine" => {
+                Playback::StateMachine(Box::new(board.state_machine_instance(0).expect(label)))
+            }
+            _ => Playback::LinearAnimation(Box::new(
+                board.linear_animation_instance(0).expect(label),
+            )),
+        };
+        let player = PagePlayer::default();
+        // The page's own playback runs out first.
+        for _ in 0..3 {
+            player_step(&player, &mut board, &mut playback, 0.25);
+        }
+        // A timed step: a state machine keeps going at every zero-time step
+        // (host_state_machine.rs, `seconds == 0.0`), motion or not.
+        let quiet = player_step(&player, &mut board, &mut playback, 0.25);
+        assert!(quiet.settled, "{label}: settled before the motion");
+
+        let mut commands = fade(1000, 0, &[0]);
+        commands.push(play(1, 1000, &[Some(ObjectRef::Loaded(6))]));
+        live.apply(&commands).expect(label);
+        let moving = player_step(&player, &mut board, &mut playback, 0.25);
+        assert!(!moving.settled, "{label}: settled while the motion moves");
+        let zero = player_step(&player, &mut board, &mut playback, 0.0);
+        assert!(
+            !zero.settled && zero.keep_going,
+            "{label}: a zero-time step with a motion in flight: settled {}, keep_going {}",
+            zero.settled,
+            zero.keep_going
+        );
+        let after = player_step(&player, &mut board, &mut playback, 0.25);
+        assert!(!after.settled, "{label}: settled after the zero-time step");
+    }
+}
+
 /// A keyed callback at a motion's very start, and each later one, is
 /// reported once: the settle passes after a driver's rounds advance the
 /// instance by zero, and an advance by zero reports nothing. On that route

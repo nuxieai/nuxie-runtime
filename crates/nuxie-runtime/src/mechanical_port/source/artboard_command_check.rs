@@ -13,13 +13,13 @@
 //! through the tree the batch leaves.
 use super::artboard_commands::{
     ExistingSet, IdRead, NewObject, Plan, PlannedMove, READ_AT_LOAD, Target, artboard_motions,
-    asset_named, id_read_again, is_file_property, is_layout_kind, listed, names_an_asset,
-    no_change_callback, refused_kind, registers_on_named, resolved_only_at_attach, table_id_keys,
-    value_accepted, value_fits, write_field,
+    asset_named, asset_taken_at_attach, id_read_again, is_file_property, is_layout_kind, listed,
+    names_an_asset, no_change_callback, refused_kind, registers_on_named, resolved_only_at_attach,
+    table_id_keys, value_accepted, value_fits, write_field,
 };
 use super::*;
 use crate::mechanical_port::source::generated::{
-    component_base::ComponentBase, shapes::image_base::ImageBase, solo_base::SoloBase,
+    component_base::ComponentBase, solo_base::SoloBase,
 };
 
 #[path = "artboard_command_tree.rs"]
@@ -478,12 +478,12 @@ impl Artboard {
                             }
                             _ => asset.as_ref().map_or(0, |(index, _)| *index),
                         };
-                        // An image takes its asset when import resolves it,
-                        // and its `assetId` change does nothing after: the
-                        // image would keep showing what it took.
+                        // An image or a scripted kind takes its asset when
+                        // attached, and a change of the property does nothing
+                        // after: it would keep what it took.
                         if matches!(target, Target::Existing(..))
                             && asset.is_some()
-                            && kind == ImageBase::TYPE_KEY
+                            && asset_taken_at_attach(kind)
                         {
                             return Err(refuse(BatchProblem::ResolvedOnlyAtAttach {
                                 kind,

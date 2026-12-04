@@ -2,6 +2,7 @@
 //! (`Artboard::apply_commands`). The oracle replays real files: a file's
 //! records become commands, applied to an instance of a small prelude file,
 //! and the result must equal the file loaded whole.
+use super::artboard_commands::{asset_taken_at_attach, names_an_asset};
 use super::*;
 use crate::mechanical_port::source::{
     component::ComponentOccurrenceHandle,
@@ -5328,6 +5329,61 @@ mod fixtures {
             &mut b,
             "TextValueRun",
             &[("parentId", U(17)), ("styleId", U(18)), ("text", S("Hi"))],
+        );
+        b
+    }
+
+    /// A CSS artboard 300 by 100 whose file has an image "photo" (index
+    /// 0) and a script "ticker" (index 1, no contents): a flex row "row"
+    /// (id 3) holding a scripted drawable (id 6) that names "ticker".
+    pub(super) fn named_script() -> Vec<u8> {
+        use V::*;
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        png.extend_from_slice(&40u32.to_be_bytes());
+        png.extend_from_slice(&40u32.to_be_bytes());
+        let mut b = paint_header();
+        obj(&mut b, "Backboard", &[]);
+        obj(
+            &mut b,
+            "ImageAsset",
+            &[
+                ("name", S("photo")),
+                ("assetId", U(0)),
+                ("width", F(40.0)),
+                ("height", F(40.0)),
+            ],
+        );
+        obj(&mut b, "FileAssetContents", &[("bytes", Bytes(&png))]);
+        obj(
+            &mut b,
+            "ScriptAsset",
+            &[("name", S("ticker")), ("assetId", U(1))],
+        );
+        obj(
+            &mut b,
+            "Artboard",
+            &[
+                ("name", S("commands")),
+                ("width", F(300.0)),
+                ("height", F(100.0)),
+                ("styleId", U(2)),
+            ],
+        );
+        obj(&mut b, "LayoutCssStyle", &[("parentId", U(0))]);
+        obj(&mut b, "LayoutComponentStyle", &[("parentId", U(0))]);
+        let mut next = 3;
+        let mut row = sized(300.0, 100.0);
+        row.push(("display", U(1)));
+        let row = css_box(&mut b, &mut next, 0, "row", &row, None);
+        assert_eq!((row, next), (3, 6));
+        obj(
+            &mut b,
+            "ScriptedDrawable",
+            &[
+                ("name", S("script")),
+                ("parentId", U(row)),
+                ("scriptAssetId", U(1)),
+            ],
         );
         b
     }
@@ -11001,6 +11057,55 @@ fn an_asset_name_is_resolved_by_kind_or_refused_with_its_name() {
     assert_eq!(held_asset(&style), Some(file_asset(&live, 1)));
     assert!(!referencers(&file_asset(&live, 2)).contains(&style));
     assert!(referencers(&file_asset(&live, 1)).contains(&style));
+}
+
+/// A scripted drawable, a scripted layout and a scripted path effect name
+/// a script asset, and take it when attached, as an image does: a loaded
+/// one refuses a script by name (`ResolvedOnlyAtAttach`), a name of
+/// another kind of asset is unknown, and a number is refused.
+#[test]
+fn a_loaded_scripted_kind_keeps_the_script_it_took() {
+    for name in ["ScriptedDrawable", "ScriptedLayout", "ScriptedPathEffect"] {
+        let property = key(name, "scriptAssetId");
+        assert!(names_an_asset(kind(name), property), "{name}");
+        assert!(asset_taken_at_attach(kind(name)), "{name}");
+    }
+    assert!(!asset_taken_at_attach(kind("TextStylePaint")));
+
+    let script = key("ScriptedDrawable", "scriptAssetId");
+    let refusal = |value: CommandValue| {
+        let live = Live::load(&fixtures::named_script()).expect("the file");
+        live.frame(0.0);
+        let before = kept(&live, &[]);
+        let error = live
+            .apply(&[Command::Set {
+                object: ObjectRef::Loaded(6),
+                property: script,
+                value,
+            }])
+            .expect_err("refused");
+        assert_eq!(kept(&live, &[]), before, "a refused batch changes nothing");
+        error.problem
+    };
+    assert_eq!(
+        refusal(CommandValue::Asset("ticker".into())),
+        BatchProblem::ResolvedOnlyAtAttach {
+            kind: kind("ScriptedDrawable"),
+            property: script,
+        }
+    );
+    // "photo" is an image: no script has that name.
+    assert_eq!(
+        refusal(CommandValue::Asset("photo".into())),
+        BatchProblem::UnknownAsset {
+            property: script,
+            name: "photo".into(),
+        }
+    );
+    assert_eq!(
+        refusal(CommandValue::Unsigned(1)),
+        BatchProblem::NamesAnAsset { property: script }
+    );
 }
 
 // ---- The artboard's own sets and data binds ----

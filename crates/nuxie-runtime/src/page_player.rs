@@ -1899,6 +1899,15 @@ impl StepEventBudget {
         self.charge(strings, "runtime event bytes exceed step bound")
     }
 
+    /// How many more reports with no properties and no owned bytes the step
+    /// has room for: what its count bound and its structural bytes leave.
+    fn room_for_bare_reports(&self) -> usize {
+        let by_count = MAX_PLAYER_STEP_EVENTS.saturating_sub(self.events);
+        let by_bytes = MAX_PLAYER_STEP_RESULT_BYTES.saturating_sub(self.bytes)
+            / std::mem::size_of::<OwnedPlayerEvent>();
+        by_count.min(by_bytes)
+    }
+
     fn charge(&mut self, bytes: Option<usize>, message: &'static str) -> Result<(), BudgetFailure> {
         self.bytes = bytes
             .and_then(|bytes| self.bytes.checked_add(bytes))
@@ -1965,97 +1974,126 @@ fn own_dispatched_events(
     own_reported_events(reported, budget)
 }
 
+/// Own a batch of `reported`, charged to the step's `budget` before anything
+/// is allocated: the batch's count, properties and structural size first,
+/// then each report's deep copy (`deep_copy` charges it) before `own` makes
+/// it. Every report a step owns from the runtime is made here.
+fn own_charged<R>(
+    reported: Vec<R>,
+    budget: &mut StepEventBudget,
+    properties: impl Fn(&R) -> usize,
+    deep_copy: impl Fn(&R, &mut StepEventBudget) -> Result<(), BudgetFailure>,
+    own: impl Fn(R) -> OwnedPlayerEvent,
+) -> Result<Vec<OwnedPlayerEvent>, BudgetFailure> {
+    budget.admit_batch(reported.len(), reported.iter().map(&properties))?;
+    let mut events = Vec::with_capacity(reported.len());
+    for report in reported {
+        deep_copy(&report, budget)?;
+        events.push(own(report));
+    }
+    Ok(events)
+}
+
 /// Own a batch of reports, charged to the step's `budget` first.
 pub fn own_reported_events(
     reported: Vec<StateMachineReportedEvent>,
     budget: &mut StepEventBudget,
 ) -> Result<Vec<OwnedPlayerEvent>, BudgetFailure> {
-    budget.admit_batch(
-        reported.len(),
-        reported.iter().map(|event| event.properties().len()),
-    )?;
-    let mut events = Vec::with_capacity(reported.len());
-    for event in reported {
-        // Charge the deep copy before allocating it.
-        let text = |value: Option<&str>| value.map_or(0, str::len);
-        budget.admit_event(
-            event.context(),
-            [
-                text(event.name()),
-                text(event.url()),
-                text(event.target()),
-                text(event.field_text().map(FieldText::as_str)),
-            ]
-            .into_iter()
-            .chain(event.properties().iter().flat_map(|property| {
-                let value = match &property.value {
-                    RuntimeEventPropertyValue::String(value) => value.len(),
-                    _ => 0,
-                };
-                [text(property.name.as_deref()), value]
-            })),
-        )?;
-        let context = event.context().cloned();
-        let name = optional_owned_bytes(event.name());
-        let url = optional_owned_bytes(event.url());
-        let target = optional_owned_bytes(event.target());
-        let mut properties = Vec::with_capacity(event.properties().len());
-        for property in event.properties() {
-            let name = optional_owned_bytes(property.name.as_deref());
-            let value = match &property.value {
-                RuntimeEventPropertyValue::Number(value) => {
-                    OwnedPlayerEventPropertyValue::Number(*value)
-                }
-                RuntimeEventPropertyValue::Bool(value) => {
-                    OwnedPlayerEventPropertyValue::Bool(*value)
-                }
-                RuntimeEventPropertyValue::String(value) => {
-                    OwnedPlayerEventPropertyValue::String(owned_bytes(value))
-                }
-                RuntimeEventPropertyValue::Color(value) => {
-                    OwnedPlayerEventPropertyValue::Color(*value)
-                }
-                RuntimeEventPropertyValue::Enum(value) => {
-                    OwnedPlayerEventPropertyValue::Enum(*value)
-                }
-                RuntimeEventPropertyValue::Trigger(value) => {
-                    OwnedPlayerEventPropertyValue::Trigger(*value)
-                }
-            };
-            properties.push(OwnedPlayerEventProperty { name, value });
-        }
-        events.push(OwnedPlayerEvent {
-            context,
-            source_artboard_global_id: event.source_artboard_global_id(),
-            view_model_instance_id: event
-                .context()
-                .and_then(|context| context.view_model_instance_id()),
-            event_local_index: event.event_local_index().unwrap_or(usize::MAX),
-            event_core_type: event.event_core_type(),
-            name,
-            url,
-            target,
-            seconds_delay: seconds_since_event(event.seconds_delay()),
-            properties,
-            listener_target_local_id: event.listener_target_local_id(),
-            field_text: event.field_text().cloned(),
-            motion_ended: None,
-        });
+    own_charged(
+        reported,
+        budget,
+        |event| event.properties().len(),
+        |event, budget| {
+            let text = |value: Option<&str>| value.map_or(0, str::len);
+            budget.admit_event(
+                event.context(),
+                [
+                    text(event.name()),
+                    text(event.url()),
+                    text(event.target()),
+                    text(event.field_text().map(FieldText::as_str)),
+                ]
+                .into_iter()
+                .chain(event.properties().iter().flat_map(|property| {
+                    let value = match &property.value {
+                        RuntimeEventPropertyValue::String(value) => value.len(),
+                        _ => 0,
+                    };
+                    [text(property.name.as_deref()), value]
+                })),
+            )
+        },
+        own_reported_event,
+    )
+}
+
+/// The owned copy of one report, its deep copy charged already.
+fn own_reported_event(event: StateMachineReportedEvent) -> OwnedPlayerEvent {
+    let context = event.context().cloned();
+    let name = optional_owned_bytes(event.name());
+    let url = optional_owned_bytes(event.url());
+    let target = optional_owned_bytes(event.target());
+    let mut properties = Vec::with_capacity(event.properties().len());
+    for property in event.properties() {
+        let name = optional_owned_bytes(property.name.as_deref());
+        let value = match &property.value {
+            RuntimeEventPropertyValue::Number(value) => {
+                OwnedPlayerEventPropertyValue::Number(*value)
+            }
+            RuntimeEventPropertyValue::Bool(value) => OwnedPlayerEventPropertyValue::Bool(*value),
+            RuntimeEventPropertyValue::String(value) => {
+                OwnedPlayerEventPropertyValue::String(owned_bytes(value))
+            }
+            RuntimeEventPropertyValue::Color(value) => OwnedPlayerEventPropertyValue::Color(*value),
+            RuntimeEventPropertyValue::Enum(value) => OwnedPlayerEventPropertyValue::Enum(*value),
+            RuntimeEventPropertyValue::Trigger(value) => {
+                OwnedPlayerEventPropertyValue::Trigger(*value)
+            }
+        };
+        properties.push(OwnedPlayerEventProperty { name, value });
     }
-    Ok(events)
+    OwnedPlayerEvent {
+        context,
+        source_artboard_global_id: event.source_artboard_global_id(),
+        view_model_instance_id: event
+            .context()
+            .and_then(|context| context.view_model_instance_id()),
+        event_local_index: event.event_local_index().unwrap_or(usize::MAX),
+        event_core_type: event.event_core_type(),
+        name,
+        url,
+        target,
+        seconds_delay: seconds_since_event(event.seconds_delay()),
+        properties,
+        listener_target_local_id: event.listener_target_local_id(),
+        field_text: event.field_text().cloned(),
+        motion_ended: None,
+    }
 }
 
 /// Own the reports of the one-shot motions played by command on `artboard`
 /// that reached their end since the last take, charged to the step's
-/// `budget` first.
+/// `budget` first (`own_charged`). Only as many as the step still has room
+/// for are taken from the artboard's queue; the rest stay queued, in the
+/// order they ended, for the next take. So no report is lost or made twice,
+/// a backlog allocates no more than the step may hold, and it never fails
+/// the step: a step that fails poisons its page occurrence, and no later
+/// step could report them.
 fn own_motion_reports(
     artboard: &ArtboardInstance,
     budget: &mut StepEventBudget,
 ) -> Result<Vec<OwnedPlayerEvent>, BudgetFailure> {
-    let ended = crate::Artboard::take_ended_motions(&artboard.native_handle().core_handle());
-    let events: Vec<OwnedPlayerEvent> = ended
-        .into_iter()
-        .map(|motion| OwnedPlayerEvent {
+    let ended = crate::Artboard::take_ended_motions(
+        &artboard.native_handle().core_handle(),
+        budget.room_for_bare_reports(),
+    );
+    own_charged(
+        ended,
+        budget,
+        |_| 0,
+        // A motion's report owns nothing beyond its structural size.
+        |_, _| Ok(()),
+        |motion| OwnedPlayerEvent {
             context: None,
             source_artboard_global_id: None,
             event_local_index: usize::MAX,
@@ -2069,10 +2107,8 @@ fn own_motion_reports(
             listener_target_local_id: None,
             field_text: None,
             motion_ended: Some(motion),
-        })
-        .collect();
-    budget.admit_owned(&events)?;
-    Ok(events)
+        },
+    )
 }
 
 /// The delay a step publishes: how long before the end of the step the event

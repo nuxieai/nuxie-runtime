@@ -866,9 +866,9 @@ fn a_motion_plays_from_its_batch_to_its_end() {
     });
     live.frame(0.5);
     assert_eq!(opacity(&boxed), 0.0);
-    assert_eq!(Artboard::take_ended_motions(&live.root), [1]);
+    assert_eq!(Artboard::take_ended_motions(&live.root, usize::MAX), [1]);
     assert_eq!(
-        Artboard::take_ended_motions(&live.root),
+        Artboard::take_ended_motions(&live.root, usize::MAX),
         Vec::<CommandId>::new()
     );
     // Ended: a value set now stays.
@@ -1539,7 +1539,7 @@ fn a_one_shot_over_no_frames_holds_its_pose() {
             live.frame(elapsed);
             assert!(opacity(&live.object(100)).is_finite());
         }
-        assert_eq!(Artboard::take_ended_motions(&live.root), [1]);
+        assert_eq!(Artboard::take_ended_motions(&live.root, usize::MAX), [1]);
     }
 }
 
@@ -1692,6 +1692,54 @@ fn a_motion_plays_on_a_static_page() {
     assert_eq!(ended, [1]);
     let after = player_step(&player, &mut board, &mut playback, 0.25);
     assert!(!after.keep_going && !after.dirty && after.settled);
+}
+
+/// More motions end in one step than a step's reports may hold (4096): the
+/// step reports as many as fit, in the order they ended, and the steps
+/// after it report the rest. None is lost and none is reported twice, and
+/// the backlog does not fail the step.
+#[test]
+fn ended_motions_past_a_steps_bound_are_reported_by_the_steps_after() {
+    use crate::ArtboardInstance;
+    use crate::page_player::{Output, PagePlayer, Playback};
+    let live = Live::load(&fixtures::flex_row()).expect("flex row");
+    let motions: Vec<CommandId> = (10_001..=14_100).collect();
+    let mut commands = fade(1000, 0, &[0]);
+    commands.extend(
+        motions
+            .iter()
+            .map(|motion| play(*motion, 1000, &[Some(ObjectRef::Loaded(6))])),
+    );
+    live.apply(&commands).expect("the motions play");
+    let mut board =
+        ArtboardInstance::from_native_handle(live._file.clone(), 0, live.instance.clone());
+    let mut playback = Playback::StaticArtboard;
+    let player = PagePlayer::default();
+    let ended = |output: Output| -> Vec<CommandId> {
+        output
+            .events
+            .iter()
+            .filter_map(|event| event.motion_ended)
+            .collect()
+    };
+    // Each motion is a second long: a step of two seconds ends them all.
+    let first = ended(player_step(&player, &mut board, &mut playback, 2.0));
+    assert!(
+        !first.is_empty() && first.len() < motions.len(),
+        "{} of {} reported by the step they ended in",
+        first.len(),
+        motions.len()
+    );
+    let mut reported = first;
+    for _ in 0..3 {
+        reported.extend(ended(player_step(
+            &player,
+            &mut board,
+            &mut playback,
+            1.0 / 60.0,
+        )));
+    }
+    assert_eq!(reported, motions, "each once, in the order they ended");
 }
 
 /// A motion in flight leaves the page unsettled at every step, one of zero

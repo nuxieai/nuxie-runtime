@@ -925,14 +925,15 @@ impl Artboard {
         .unwrap_or(false)
     }
 
-    /// The one-shot motions that reached their end since the last take, in
-    /// that order.
-    pub(crate) fn take_ended_motions(root: &CoreHandle) -> Vec<CommandId> {
+    /// The first `at_most` of the one-shot motions that reached their end
+    /// since the last take, in that order. The rest stay queued, ahead of
+    /// any that end later, for the next take.
+    pub(crate) fn take_ended_motions(root: &CoreHandle, at_most: usize) -> Vec<CommandId> {
         root.with_downcast_mut::<Artboard, _>(|artboard| {
-            artboard
-                .command_tree
-                .as_mut()
-                .map(|tree| std::mem::take(&mut tree.motions.ended))
+            artboard.command_tree.as_mut().map(|tree| {
+                let ended = &mut tree.motions.ended;
+                ended.drain(..at_most.min(ended.len())).collect()
+            })
         })
         .flatten()
         .unwrap_or_default()

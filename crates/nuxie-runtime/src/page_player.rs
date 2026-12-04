@@ -113,8 +113,9 @@ pub struct PagePlayer {
     /// Our layer (UNIV-7709): a static page's router, an empty state machine
     /// instance the engine binds to the page's artboard once its tree holds
     /// a pressable element, so the page's pointers and keys reach it
-    /// (`PagePlayer::route_presses`). A page whose tree never holds one has
-    /// none, and takes its pointers as it always has: no hit.
+    /// (`PagePlayer::fit_router`). A page whose tree never holds one has
+    /// none, and takes its pointers as it always has: no hit. Which machine
+    /// takes the page's inputs is `PagePlayer::input_machine`'s answer.
     router: RefCell<Option<StateMachineInstance>>,
     /// Whether the tree was looked at for a pressable element since it last
     /// changed: false at the first step, and after a step whose driver
@@ -262,6 +263,33 @@ pub enum Playback {
     StaticArtboard,
     StateMachine(Box<StateMachineInstance>),
     LinearAnimation(Box<LinearAnimationInstance>),
+}
+
+/// Our layer (UNIV-7709): the machine that takes a page's pointers, keys and
+/// text (`PagePlayer::input_machine`): the machine that plays the page, or a
+/// static page's router.
+enum InputMachine<'a> {
+    Played(&'a mut StateMachineInstance),
+    Router(std::cell::RefMut<'a, StateMachineInstance>),
+}
+
+impl std::ops::Deref for InputMachine<'_> {
+    type Target = StateMachineInstance;
+    fn deref(&self) -> &StateMachineInstance {
+        match self {
+            Self::Played(machine) => machine,
+            Self::Router(router) => router,
+        }
+    }
+}
+
+impl std::ops::DerefMut for InputMachine<'_> {
+    fn deref_mut(&mut self) -> &mut StateMachineInstance {
+        match self {
+            Self::Played(machine) => machine,
+            Self::Router(router) => router,
+        }
+    }
 }
 
 #[derive(Debug)]

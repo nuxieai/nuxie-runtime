@@ -1810,6 +1810,62 @@ fn a_page_is_not_settled_while_ended_motions_wait_to_be_reported() {
     }
 }
 
+/// A burst of motions, one-second and three-second ones played in turn,
+/// some ended by command: each advance takes the motions that end out of
+/// the playing list, which keeps the order they were played in, and queues
+/// them in the order they ended; a motion ended by command leaves the list
+/// and is not queued.
+#[test]
+fn a_mixed_burst_keeps_playing_order_and_queues_in_end_order() {
+    let live = two_boxes();
+    let mut commands = fade(1000, 0, &[0]);
+    commands.extend(fade(2000, 0, &[0]));
+    commands.push(set(
+        2000,
+        "LinearAnimation",
+        "duration",
+        CommandValue::Unsigned(180),
+    ));
+    // Odd ids are a second long, even ids three seconds.
+    let motions: Vec<CommandId> = (10_001..=14_000).collect();
+    let length = |motion: CommandId| if motion % 2 == 1 { 1000 } else { 2000 };
+    commands.extend(
+        motions
+            .iter()
+            .map(|motion| play(*motion, length(*motion), &[Some(ObjectRef::Id(100))])),
+    );
+    live.apply(&commands).expect("the burst plays");
+    let playing = || {
+        live.root
+            .with_downcast::<Artboard, _>(|artboard| artboard.playing_motions())
+            .expect("a live artboard")
+    };
+    let take = || Artboard::take_ended_motions(&live.root, usize::MAX);
+    // Every fourth long one is ended by command before it ends.
+    let stopped: Vec<CommandId> = motions.iter().copied().filter(|m| m % 4 == 0).collect();
+    live.frame(0.5);
+    live.apply(
+        &stopped
+            .iter()
+            .map(|motion| Command::End { motion: *motion })
+            .collect::<Vec<_>>(),
+    )
+    .expect("the ends apply");
+    assert!(take().is_empty(), "an end by command is not queued");
+    let short: Vec<CommandId> = motions.iter().copied().filter(|m| m % 2 == 1).collect();
+    let long: Vec<CommandId> = motions.iter().copied().filter(|m| m % 4 == 2).collect();
+    let mut both = short.clone();
+    both.extend(long.iter().copied());
+    both.sort();
+    assert_eq!(playing(), both, "in the order they were played");
+    live.frame(1.0);
+    assert_eq!(take(), short, "the short ones, in the order they ended");
+    assert_eq!(playing(), long, "the rest, in the order they were played");
+    live.frame(2.0);
+    assert_eq!(take(), long, "the long ones, in the order they ended");
+    assert!(playing().is_empty());
+}
+
 /// A page that owes its driver a report, and nothing else, is not settled.
 /// On a static page, whose own playback is always settled, a motion ends
 /// with a driver that writes nothing: the host has its report in the step

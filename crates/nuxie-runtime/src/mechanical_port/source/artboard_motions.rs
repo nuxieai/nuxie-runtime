@@ -31,7 +31,7 @@ use crate::mechanical_port::source::{
 };
 use std::{
     cell::RefCell,
-    collections::{HashMap, HashSet},
+    collections::{HashMap, VecDeque},
     rc::Rc,
 };
 
@@ -75,6 +75,19 @@ fn owner_level(part: Part) -> Option<usize> {
     }
 }
 
+/// A part's own level in that stack; an interpolator is outside it. A
+/// part's own parts follow it in a batch, up to the next part of its level
+/// or above, since making that part moves the stack past it.
+fn level(part: Part) -> Option<usize> {
+    match part {
+        Part::Animation => Some(0),
+        Part::KeyedObject => Some(1),
+        Part::KeyedProperty => Some(2),
+        Part::KeyFrame => Some(3),
+        Part::Interpolator => None,
+    }
+}
+
 /// Table-id properties of a definition part that must name an object of a
 /// kind: a key frame's interpolator, which its attach resolves and would
 /// otherwise answer missing.
@@ -100,6 +113,14 @@ pub(super) struct Motion {
     instance: RefCell<LinearAnimationInstance>,
 }
 
+/// Where a motion played on an instance is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    Playing,
+    /// Reached its end, or ended by command.
+    Ended,
+}
+
 /// What commands keep for motions on one instance.
 #[derive(Default)]
 pub(super) struct Motions {
@@ -108,11 +129,14 @@ pub(super) struct Motions {
     definitions: HashMap<CommandId, CoreHandle>,
     /// The motions playing, in the order they were played.
     playing: Vec<Rc<Motion>>,
-    /// Every motion id ever played on this instance.
-    played: HashSet<CommandId>,
+    /// Every motion id ever played on this instance, and whether it still
+    /// plays: what a batch's checks ask of an id, answered without a walk
+    /// of `playing`. A motion is `Playing` here exactly while it is in
+    /// `playing`.
+    played: HashMap<CommandId, Phase>,
     /// One-shot motions that reached their end, in that order, until the
-    /// player takes them.
-    ended: Vec<CommandId>,
+    /// player takes them from the front.
+    ended: VecDeque<CommandId>,
 }
 
 impl std::fmt::Debug for Motions {
@@ -135,7 +159,7 @@ impl std::fmt::Debug for Motions {
 impl Motions {
     /// Whether `id` names a live definition part or a playing motion.
     fn names(&self, id: CommandId) -> bool {
-        self.definitions.contains_key(&id) || self.playing.iter().any(|motion| motion.id == id)
+        self.definitions.contains_key(&id) || self.played.get(&id) == Some(&Phase::Playing)
     }
 
     fn snapshot(&self) -> Self {
@@ -143,7 +167,7 @@ impl Motions {
             definitions: self.definitions.clone(),
             playing: self.playing.clone(),
             played: self.played.clone(),
-            ended: Vec::new(),
+            ended: VecDeque::new(),
         }
     }
 }
@@ -458,20 +482,22 @@ impl MotionPlan {
     /// Every keyed property the batch makes has a key frame: applying one
     /// with none would read a frame it does not have.
     pub(in super::super) fn check_frames(&self) -> Option<BatchError> {
-        self.parts
-            .iter()
-            .enumerate()
-            .find(|(index, part)| {
-                part.part == Part::KeyedProperty
-                    && !self
-                        .parts
-                        .iter()
-                        .any(|frame| frame.part == Part::KeyFrame && frame.owner == Some(*index))
-            })
-            .map(|(_, part)| BatchError {
-                command: part.command,
-                problem: BatchProblem::NoKeyFrames,
-            })
+        // A keyed property's frames follow it, before the next part of its
+        // level or above (`level`), so one pass in batch order answers it.
+        let mut open: Option<&NewPart> = None;
+        for part in &self.parts {
+            match part.part {
+                Part::KeyFrame => open = None,
+                Part::Interpolator => {}
+                _ if open.is_some() => break,
+                Part::KeyedProperty => open = Some(part),
+                _ => {}
+            }
+        }
+        open.map(|part| BatchError {
+            command: part.command,
+            problem: BatchProblem::NoKeyFrames,
+        })
     }
 
     /// Every animation the batch makes that loops or ping-pongs has a
@@ -540,11 +566,18 @@ impl MotionPlan {
         }
     }
 
-    /// The parts of `part` kind that belong to part `owner`, in batch order.
+    /// The parts of `part` kind that belong to part `owner`, in batch order:
+    /// a walk of the parts after it, up to the next of its level or above
+    /// (`level`), not of the whole batch.
     fn owned_by(&self, owner: usize, part: Part) -> impl Iterator<Item = usize> + '_ {
+        let ceiling = level(self.parts[owner].part);
         self.parts
             .iter()
             .enumerate()
+            .skip(owner + 1)
+            .take_while(move |(_, candidate)| {
+                level(candidate.part).is_none_or(|candidate| Some(candidate) > ceiling)
+            })
             .filter(move |(_, candidate)| candidate.part == part && candidate.owner == Some(owner))
             .map(|(index, _)| index)
     }
@@ -561,9 +594,7 @@ impl MotionPlan {
         target: &dyn Fn(ObjectRef, usize) -> Result<Target, BatchProblem>,
         creates: &[NewObject],
     ) -> Result<(), BatchError> {
-        let mut playing: Vec<CommandId> =
-            self.before.playing.iter().map(|motion| motion.id).collect();
-        let mut played: HashSet<CommandId> = self.before.played.clone();
+        let mut played = self.before.played.clone();
         for (position, command) in commands.iter().enumerate() {
             let refuse = |problem| BatchError {
                 command: position,
@@ -575,7 +606,7 @@ impl MotionPlan {
                     definition,
                     targets,
                 } => {
-                    if self.names(*motion) || played.contains(motion) {
+                    if self.names(*motion) || played.contains_key(motion) {
                         return Err(refuse(BatchProblem::IdInUse(*motion)));
                     }
                     if let Some(problem) = taken(*motion) {
@@ -633,8 +664,7 @@ impl MotionPlan {
                             }
                         }
                     }
-                    played.insert(*motion);
-                    playing.push(*motion);
+                    played.insert(*motion, Phase::Playing);
                     self.steps.push(Step::Play {
                         motion: *motion,
                         definition: found,
@@ -642,12 +672,12 @@ impl MotionPlan {
                     });
                 }
                 Command::End { motion } => {
-                    if !played.contains(motion) {
+                    let Some(phase) = played.get_mut(motion) else {
                         return Err(refuse(BatchProblem::NoSuchMotion(*motion)));
-                    }
+                    };
                     // A motion that has ended already is left as it is.
-                    if let Some(at) = playing.iter().position(|id| id == motion) {
-                        playing.remove(at);
+                    if *phase == Phase::Playing {
+                        *phase = Phase::Ended;
                         self.steps.push(Step::End(*motion));
                     }
                 }
@@ -833,12 +863,7 @@ impl Artboard {
                     }));
                     played.push(*motion);
                 }
-                Step::End(motion) => {
-                    if let Some(at) = started.iter().position(|started| started.id == *motion) {
-                        started.remove(at);
-                    }
-                    ended.push(*motion);
-                }
+                Step::End(motion) => ended.push(*motion),
             }
         }
 
@@ -856,13 +881,24 @@ impl Artboard {
                 tree.given.insert(part.id);
                 tree.motions.definitions.insert(part.id, handle(index));
             }
-            tree.motions
-                .playing
-                .retain(|motion| !ended.contains(&motion.id));
-            tree.motions.playing.extend(started);
+            // In batch order a motion is played before it is ended, so its
+            // last phase is the one the ends leave it in. One pass over the
+            // playing list, the batch's motions appended, keeps those still
+            // playing in the order they were played.
             for motion in &played {
                 tree.given.insert(*motion);
-                tree.motions.played.insert(*motion);
+                tree.motions.played.insert(*motion, Phase::Playing);
+            }
+            for motion in &ended {
+                tree.motions.played.insert(*motion, Phase::Ended);
+            }
+            let motions = &mut tree.motions;
+            motions.playing.extend(started);
+            if !ended.is_empty() {
+                let played = &motions.played;
+                motions
+                    .playing
+                    .retain(|motion| played.get(&motion.id) == Some(&Phase::Playing));
             }
         });
         (played, ended)
@@ -888,23 +924,43 @@ impl Artboard {
         if playing.is_empty() {
             return false;
         }
+        // One pass: each motion advances, and the walk sorts it as it goes,
+        // into those still playing (in the order they were played) and
+        // those that ended (in the order they ended).
+        let mut still = Vec::with_capacity(playing.len());
         let mut ended = Vec::new();
         for motion in &playing {
             let Ok(mut instance) = motion.instance.try_borrow_mut() else {
+                still.push(motion.clone());
                 continue;
             };
             instance.advance_and_report_to_self(elapsed_seconds);
             instance.apply(1.0);
-            if !instance.keep_going() {
+            if instance.keep_going() {
+                still.push(motion.clone());
+            } else {
                 ended.push(motion.id);
             }
         }
         if !ended.is_empty() {
             root.with_downcast_mut::<Artboard, _>(|artboard| {
                 if let Some(tree) = artboard.command_tree.as_mut() {
-                    tree.motions
-                        .playing
-                        .retain(|motion| !ended.contains(&motion.id));
+                    // Nothing plays or ends a motion while motions advance:
+                    // a batch is the host's call, between frames.
+                    debug_assert!(
+                        tree.motions.playing.len() == playing.len()
+                            && tree
+                                .motions
+                                .playing
+                                .iter()
+                                .zip(&playing)
+                                .all(|(now, walked)| Rc::ptr_eq(now, walked)),
+                        "the playing list changed while it advanced"
+                    );
+                    tree.motions.playing = still;
+                    for motion in &ended {
+                        tree.motions.played.insert(*motion, Phase::Ended);
+                    }
                     tree.motions.ended.extend(ended);
                 }
             });
@@ -939,7 +995,8 @@ impl Artboard {
 
     /// The first `at_most` of the one-shot motions that reached their end
     /// since the last take, in that order. The rest stay queued, ahead of
-    /// any that end later, for the next take.
+    /// any that end later, for the next take. Costs what it takes, not the
+    /// queue's length.
     pub(crate) fn take_ended_motions(root: &CoreHandle, at_most: usize) -> Vec<CommandId> {
         root.with_downcast_mut::<Artboard, _>(|artboard| {
             artboard.command_tree.as_mut().map(|tree| {

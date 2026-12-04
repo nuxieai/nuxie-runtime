@@ -4305,7 +4305,12 @@ pub struct StateMachineInstance {
     parent_state_machine_instance: RuntimeStateMachineInstanceWeakHandle,
     parent_nested_artboard: Option<CoreHandle>,
     pub(crate) data_bind_container: DataBindContainer,
-    draw_order_change_counter: u8,
+    /// The artboard's draw order count the hits were last sorted against,
+    /// as upstream's `m_drawOrderChangeCounter` (0 when the machine is
+    /// made). Our layer (UNIV-7709): none after a batch derived the tree
+    /// part again, against a draw order the batch had not sorted yet; the
+    /// hits are owed a sort whatever the count then.
+    hits_sorted_at: Option<u8>,
     reporting: Sidecar<SMIReporting>,
     bindables: Sidecar<SMIBindables>,
     // Shared cell preserves synchronous focus enqueue while the SMI is borrowed.
@@ -4508,7 +4513,7 @@ impl StateMachineInstance {
             parent_state_machine_instance: RuntimeStateMachineInstanceWeakHandle::default(),
             parent_nested_artboard: None,
             data_bind_container: DataBindContainer::default(),
-            draw_order_change_counter: 0,
+            hits_sorted_at: Some(0),
             reporting: Sidecar::default(),
             bindables: Sidecar::default(),
             input_extras: Rc::new(RefCell::new(Sidecar::default())),
@@ -4995,12 +5000,15 @@ impl StateMachineInstance {
             .input_extras()
             .is_some_and(|extras| !extras.capture_hits.is_empty());
         // A claim turned off the pointer in the hits and capture groups in
-        // its scope. Turn them on again; the claim is applied again to the
-        // part derived again.
-        let claims = self
-            .input_extras()
-            .map(|extras| extras.pointer_claims.clone())
-            .unwrap_or_default();
+        // its scope. Turn them on again. The claims are of the old tree:
+        // they leave the machine for the whole derive, so no step before
+        // `fit_held_pointers` applies them (ending a gone target's drag
+        // applies the machine's claims), and come back there only as
+        // fitted to the part derived again.
+        let claims =
+            std::cell::RefMut::filter_map(self.input_extras.borrow_mut(), Sidecar::get_mut)
+                .map(|mut extras| std::mem::take(&mut extras.pointer_claims))
+                .unwrap_or_default();
         for claim in &claims {
             for hit in &claim.hits {
                 hit.enable_pointer_events(claim.pointer_id);
@@ -5049,9 +5057,10 @@ impl StateMachineInstance {
             group.with_group(|group| group.forget_tree_facts());
         }
         self.derive_tree_part(&mut previous);
-        // As a machine is made: it sorted its hits to the draw order it was
-        // made in.
-        self.draw_order_change_counter = 0;
+        // The derive sorted the hits to a draw order the batch has not
+        // sorted yet: they are owed a sort at the next advance, whatever
+        // the artboard's count then.
+        self.hits_sorted_at = None;
         self.cancel_gone_targets(&old_hits, &old_capture_hits);
         self.fit_held_pointers(&claims);
         let has_capture_hits = self
@@ -5114,9 +5123,11 @@ impl StateMachineInstance {
     /// Fit what the machine holds across a batch to its tree part derived
     /// again: the scroll latch moves to the hit that now scrolls the same
     /// component, or lets go; a CSS drag stays with an owner that is still
-    /// here; each claim whose scope is still in the tree is applied to the
-    /// hits now in it; and the pointers turned off stay off in every hit.
-    /// The focus and semantic events queued for a group no longer here go.
+    /// here; each claim `rederive_tree_part` took from the machine whose
+    /// scope is still in the tree comes back, fitted to the hits now in it,
+    /// the one place claims return; and the pointers turned off stay off in
+    /// every hit. The focus and semantic events queued for a group no
+    /// longer here go.
     fn fit_held_pointers(&mut self, claims: &[PointerClaim]) {
         if let Some(latch) = self.scroll_latch.take() {
             let component = latch.component();
@@ -6927,13 +6938,14 @@ impl StateMachineInstance {
     }
 
     /// Put the hits back in paint order when the artboard's draw order
-    /// changed since they were last sorted, as upstream's advance does.
+    /// changed since they were last sorted, as upstream's advance does, or
+    /// when a batch's derive left them owed a sort (`hits_sorted_at`).
     fn sort_hits_to_draw_order(&mut self) {
         let counter = self
             .artboard_draw_order_change_counter()
             .expect("a state machine retains its ArtboardInstance");
-        if self.draw_order_change_counter != counter {
-            self.draw_order_change_counter = counter;
+        if self.hits_sorted_at != Some(counter) {
+            self.hits_sorted_at = Some(counter);
             self.sort_hit_components();
         }
     }
@@ -7077,7 +7089,7 @@ impl StateMachineInstance {
         if self.needs_advance.get()
             || self.settling.binds_pending.get()
             || self.data_bind_container.has_data_bind_work()
-            || self.artboard_draw_order_change_counter() != Some(self.draw_order_change_counter)
+            || self.artboard_draw_order_change_counter() != self.hits_sorted_at
         {
             return QuietState::Busy;
         }
@@ -7245,9 +7257,10 @@ impl StateMachineInstance {
             in_pointer_miss: _,
             performing_listener_target: _,
             reporting: _,
-            // The artboard's draw order count it last saw, which it compares
-            // with on each advance.
-            draw_order_change_counter: _,
+            // The artboard's draw order count the hits were last sorted
+            // against, or none while a derive leaves them owed a sort; each
+            // advance compares it with the artboard's.
+            hits_sorted_at: _,
         } = self;
     }
 

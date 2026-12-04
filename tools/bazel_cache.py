@@ -34,7 +34,8 @@ def startup_options(root):
     value = os.environ.get("NUXIE_BAZEL_CACHE_DIR")
     if value is None:
         helper = Path.home() / '.local/share/nuxie-bazel-storage/cache-storage.py'
-        if (not helper.is_file() or os.environ.get('BUILDKITE') == 'true'
+        if (not helper.is_file() or os.environ.get('CI') in ('true', '1')
+                or os.environ.get('GITHUB_ACTIONS') == 'true' or os.environ.get('BUILDKITE') == 'true'
                 or os.environ.get('BUILDKITE_JOB_ID') or os.environ.get('NUXIE_CI_RUNNER_POLICY_VERSION') == '2'):
             return []
         value = subprocess.check_output([sys.executable, '-I', str(helper), 'legacy'], text=True, timeout=5).strip()

@@ -72,7 +72,7 @@ class CacheTest(unittest.TestCase):
             helper.write_text('print('+repr(str(selected))+')\n')
             self.assertEqual(startup_options(root),['--bazelrc='+str(root/'.bazel-cache.local.bazelrc')])
             self.assertIn(str(selected/'actions'),(root/'.bazel-cache.local.bazelrc').read_text())
-            for env in ({'BUILDKITE':'true'},{'BUILDKITE_JOB_ID':'job'}):
+            for env in ({'CI':'true'},{'CI':'1'},{'GITHUB_ACTIONS':'true'},{'BUILDKITE':'true'},{'BUILDKITE_JOB_ID':'job'}):
                 with patch.dict(os.environ,env,clear=True), patch('bazel_cache.subprocess.check_output',side_effect=AssertionError('CI must retain its paths')):
                     self.assertEqual(startup_options(root),[])
 

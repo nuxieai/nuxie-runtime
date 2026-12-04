@@ -25,9 +25,9 @@ else
 fi
 
 startup_args=(--nosystem_rc --nohome_rc)
-if [[ -n "${NUXIE_BAZEL_CACHE_DIR+x}" ]]; then
+if [[ -n "${NUXIE_BAZEL_CACHE_DIR+x}" || -f "$HOME/.config/nuxie/bazel-storage.json" ]]; then
   cache_options="$(python3 "$ROOT_DIR/tools/bazel_cache.py")"
-  startup_args+=("$cache_options")
+  [[ -z "$cache_options" ]] || startup_args+=("$cache_options")
 fi
 if [[ "${NUXIE_BAZEL_BATCH:-${CI:-0}}" == "1" ]]; then
   startup_args+=("--batch")

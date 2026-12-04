@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import shlex
 import subprocess
+import sys
 import tempfile
 
 
@@ -32,7 +33,13 @@ def startup_options(root):
     guarded_environment()
     value = os.environ.get("NUXIE_BAZEL_CACHE_DIR")
     if value is None:
-        return []
+        helper = Path.home() / '.local/share/nuxie-bazel-storage/cache-storage.py'
+        if (not helper.is_file() or os.environ.get('BUILDKITE') == 'true'
+                or os.environ.get('BUILDKITE_JOB_ID') or os.environ.get('NUXIE_CI_RUNNER_POLICY_VERSION') == '2'):
+            return []
+        value = subprocess.check_output([sys.executable, '-I', str(helper), 'legacy'], text=True, timeout=5).strip()
+        if not value:
+            return []
     directory = Path(value)
     if not value or not directory.is_absolute() or any(c in value for c in "\0\r\n"):
         raise ValueError("NUXIE_BAZEL_CACHE_DIR must be an absolute path on one line")

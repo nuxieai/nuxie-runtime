@@ -33,7 +33,7 @@ class CacheTest(unittest.TestCase):
                 self.assertEqual(dict(os.environ), {"NUXIE_CI_RUNNER_POLICY_VERSION": "2"})
 
     def test_default_keeps_bazel_output_base_and_repository_configuration(self):
-        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {}, clear=True):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {}, clear=True), patch.object(Path,'home',return_value=Path(directory)):
             self.assertEqual(startup_options(Path(directory)), [])
             self.assertEqual(list(Path(directory).iterdir()), [])
 
@@ -63,6 +63,18 @@ class CacheTest(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "absolute path on one line"):
                         startup_options(Path(directory))
                 self.assertEqual(list(Path(directory).iterdir()), [])
+
+    def test_installed_location_chooser_is_used_without_overriding_ci(self):
+        with tempfile.TemporaryDirectory() as d, patch.dict(os.environ,{},clear=True), patch.object(Path,'home',return_value=Path(d)):
+            root=Path(d); helper=root/'.local/share/nuxie-bazel-storage/cache-storage.py'
+            helper.parent.mkdir(parents=True)
+            selected=root/'Dev Storage/cache.noindex/legacy'
+            helper.write_text('print('+repr(str(selected))+')\n')
+            self.assertEqual(startup_options(root),['--bazelrc='+str(root/'.bazel-cache.local.bazelrc')])
+            self.assertIn(str(selected/'actions'),(root/'.bazel-cache.local.bazelrc').read_text())
+            for env in ({'BUILDKITE':'true'},{'BUILDKITE_JOB_ID':'job'}):
+                with patch.dict(os.environ,env,clear=True), patch('bazel_cache.subprocess.check_output',side_effect=AssertionError('CI must retain its paths')):
+                    self.assertEqual(startup_options(root),[])
 
 
 if __name__ == "__main__":

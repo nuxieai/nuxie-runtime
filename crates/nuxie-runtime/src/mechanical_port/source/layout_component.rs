@@ -2485,13 +2485,6 @@ impl LayoutComponent {
     pub fn additive_amount_changed(&mut self) {
         self.sync_shape_paint_blend_modes();
     }
-    /// Our layer (UNIV-7695): as `Shape::blend_mode_value_changed`; the pin
-    /// syncs only in buildDependencies (src/layout_component.cpp:222-229).
-    pub fn blend_mode_value_changed(&mut self) {
-        if self.base.base.has_blend_mode() {
-            self.sync_shape_paint_blend_modes();
-        }
-    }
     pub fn sync_shape_paint_blend_modes(&mut self) {
         let blend = self.base.base.blend_mode();
         let amount = self.base.base.additive_amount();

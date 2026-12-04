@@ -394,7 +394,10 @@ fn a_page_on_a_machine_takes_a_move_and_a_drop_and_refuses_a_target_that_is_no_i
         parent: ObjectRef::Loaded(0),
         after: None,
     }]);
-    assert!(moved.is_ok(), "a move applies under a bound machine: {moved:?}");
+    assert!(
+        moved.is_ok(),
+        "a move applies under a bound machine: {moved:?}"
+    );
     let (_, dropped) = page.step_with(vec![Command::Drop {
         element: box_ref,
         exit: None,

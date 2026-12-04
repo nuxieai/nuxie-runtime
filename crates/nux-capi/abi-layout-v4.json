@@ -1623,7 +1623,7 @@
     },
     {
       "name": "NuxSceneCommandOutcome",
-      "size": 120,
+      "size": 152,
       "alignment": 8,
       "fields": [
         {
@@ -1689,6 +1689,22 @@
         {
           "name": "moved_count",
           "offset": 112
+        },
+        {
+          "name": "played",
+          "offset": 120
+        },
+        {
+          "name": "played_count",
+          "offset": 128
+        },
+        {
+          "name": "ended",
+          "offset": 136
+        },
+        {
+          "name": "ended_count",
+          "offset": 144
         }
       ]
     },

@@ -193,13 +193,21 @@
 #define NUX_SCENE_COMMAND_SCHEMA_DIGEST 1482227989157839790
 
 /**
- * Command record tags.
+ * Command record tags. A `Create` whose parent is
+ * `NUX_SCENE_COMMAND_OBJECT_NONE` makes a part of a motion's definition; a
+ * `Drop` record longer than its element carries an exit, as a `Play`
+ * record carries its motion. A runtime older than a record refuses a
+ * buffer holding it whole (`NUX_SCENE_COMMAND_REFUSAL_BUFFER`).
  */
 #define NUX_SCENE_COMMAND_TAG_CREATE 1
 
 #define NUX_SCENE_COMMAND_TAG_DROP 3
 
+#define NUX_SCENE_COMMAND_TAG_END 6
+
 #define NUX_SCENE_COMMAND_TAG_MOVE 4
+
+#define NUX_SCENE_COMMAND_TAG_PLAY 5
 
 #define NUX_SCENE_COMMAND_TAG_SET 2
 
@@ -2225,12 +2233,14 @@ typedef struct NuxSceneCommandObject {
  * and then the receipt fields hold what it did; otherwise it is the kind of
  * refusal, `problem` its stable code within that kind, and nothing changed.
  * `reason` describes a refusal in words, for logs. The views (`reason`,
- * `created`, `dropped`, `moved`) point into memory the writer owns. Each
- * call's views stay valid and unchanged, later calls in the same turn
- * included, until the `drive` call that received the writer returns; the
- * writer and every view it gave are then freed. Copy what is needed before
- * `drive` returns, and never free or write through a view. A view with a
- * count of zero may hold any pointer and is not read.
+ * `created`, `dropped`, `moved`, `played`, `ended`) point into memory the
+ * writer owns. An outcome whose `struct_size` ends at `moved_count`, as
+ * one did before `played` and `ended` were added, is written up to there
+ * and not past it. Each call's views stay valid and unchanged, later calls
+ * in the same turn included, until the `drive` call that received the
+ * writer returns; the writer and every view it gave are then freed. Copy
+ * what is needed before `drive` returns, and never free or write through a
+ * view. A view with a count of zero may hold any pointer and is not read.
  */
 typedef struct NuxSceneCommandOutcome {
   uint32_t struct_size;
@@ -2257,12 +2267,12 @@ typedef struct NuxSceneCommandOutcome {
   struct NuxStringView reason;
   /**
    * The instance's tree revision after the batch: a batch that creates,
-   * drops or moves anything moves it by one.
+   * drops or moves anything, or starts a box leaving, moves it by one.
    */
   uint64_t revision;
   /**
    * Whether the batch changed anything the instance derives (anything
-   * created, dropped, moved or set).
+   * created, dropped, moved or set, or a motion or an exit started).
    */
   bool rebuilt;
   /**
@@ -2282,6 +2292,18 @@ typedef struct NuxSceneCommandOutcome {
    */
   const struct NuxSceneCommandObject *moved;
   size_t moved_count;
+  /**
+   * The motions the batch started with `Play`, in batch order, by
+   * motion id (64 bits, as in a buffer).
+   */
+  const uint64_t *played;
+  size_t played_count;
+  /**
+   * The motions the batch named in `End`, in batch order, one that had
+   * ended already included.
+   */
+  const uint64_t *ended;
+  size_t ended_count;
 } NuxSceneCommandOutcome;
 
 typedef struct NuxSemanticSnapshotInfo {

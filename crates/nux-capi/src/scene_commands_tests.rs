@@ -1,9 +1,13 @@
 //! `nux_scene_writer_apply_commands` through the C edge (UNIV-7604): a
 //! batch in a driver round with its receipt read back, each kind of refusal
-//! read back, the calls that apply nothing, and a call after the turn.
+//! read back, the calls that apply nothing, and a call after the turn; and
+//! (stage 3e) motions and exits through the C function, answering and
+//! drawing as the same batches as values do.
 use super::*;
 use nuxie::page_player::command_buffer::{SCHEMA_DIGEST, encode_commands};
 use nuxie::page_player::{Command, CommandValue};
+use std::cell::RefCell;
+use std::rc::Rc;
 
 /// A batch's outcome as the driver read it during its turn.
 #[derive(Debug, Default)]
@@ -19,7 +23,15 @@ struct Read {
     created: Vec<u64>,
     dropped: Vec<NuxSceneCommandObject>,
     moved: Vec<NuxSceneCommandObject>,
+    played: Vec<u64>,
+    ended: Vec<u64>,
+    /// For an outcome that ends at `moved_count`: whether the fields past
+    /// it are as the caller left them.
+    played_untouched: bool,
 }
+
+/// What a caller leaves past `moved_count` in an outcome that ends there.
+const UNTOUCHED: usize = usize::MAX;
 
 /// One call the driver makes in its first round.
 enum Call {
@@ -34,6 +46,9 @@ enum Call {
     ShortOutcome(Vec<u8>),
     /// A buffer applied to a list row named with no path through to it.
     RowsWithNoPath(Vec<u8>),
+    /// A buffer with an outcome that ends at `moved_count`, as a host built
+    /// before `played` and `ended` were added hands one.
+    OldOutcome(Vec<u8>),
 }
 
 #[derive(Default)]
@@ -65,6 +80,10 @@ fn empty_outcome() -> NuxSceneCommandOutcome {
         dropped_count: 0,
         moved: std::ptr::null(),
         moved_count: 0,
+        played: std::ptr::null(),
+        played_count: 0,
+        ended: std::ptr::null(),
+        ended_count: 0,
     }
 }
 
@@ -102,6 +121,7 @@ unsafe extern "C" fn drive(
                 });
                 (bytes, Vec::new(), 0)
             }
+            Call::OldOutcome(bytes) => (bytes, Vec::new(), 3),
         };
         let target = NuxSceneObject {
             struct_size: size_of_u32::<NuxSceneObject>(),
@@ -115,8 +135,14 @@ unsafe extern "C" fn drive(
         let out: *mut NuxSceneCommandOutcome = match outcome_kind {
             0 => &raw mut outcome,
             1 => std::ptr::null_mut(),
-            _ => {
+            2 => {
                 outcome.struct_size = 8;
+                &raw mut outcome
+            }
+            _ => {
+                outcome.struct_size = u32::try_from(NUX_SCENE_COMMAND_OUTCOME_MIN_SIZE).unwrap();
+                outcome.played_count = UNTOUCHED;
+                outcome.ended_count = UNTOUCHED;
                 &raw mut outcome
             }
         };
@@ -124,6 +150,18 @@ unsafe extern "C" fn drive(
             nux_scene_writer_apply_commands(writer, &target, bytes.as_ptr(), bytes.len(), out)
         };
         let reason = unsafe { view(outcome.reason.data.cast::<u8>(), outcome.reason.len) };
+        let played_untouched =
+            outcome.played_count == UNTOUCHED && outcome.ended_count == UNTOUCHED;
+        let (played, ended) = if played_untouched {
+            (Vec::new(), Vec::new())
+        } else {
+            unsafe {
+                (
+                    view(outcome.played, outcome.played_count),
+                    view(outcome.ended, outcome.ended_count),
+                )
+            }
+        };
         driver.read.push(Read {
             status: Some(status),
             refusal: outcome.refusal,
@@ -136,6 +174,9 @@ unsafe extern "C" fn drive(
             created: unsafe { view(outcome.created, outcome.created_count) },
             dropped: unsafe { view(outcome.dropped, outcome.dropped_count) },
             moved: unsafe { view(outcome.moved, outcome.moved_count) },
+            played,
+            ended,
+            played_untouched,
         });
     }
     NuxStatus::Ok
@@ -386,4 +427,489 @@ fn a_batch_applies_in_a_round_and_its_receipt_and_refusals_read_back() {
         assert_eq!(crate::nux_file_free(file), NuxStatus::Ok);
     }
     assert_eq!(outcome.refusal, u32::MAX, "nothing was written");
+}
+
+// ---- Stage 3e: motions through the C edge ----
+
+/// The key of property `name` on kind `owner` or a kind it derives from.
+fn key(owner: &str, name: &str) -> u16 {
+    let definition =
+        nuxie_schema::definition_by_name(owner).unwrap_or_else(|| panic!("type {owner}"));
+    std::iter::once(definition)
+        .chain(
+            definition
+                .ancestors
+                .iter()
+                .filter_map(|ancestor| nuxie_schema::definition_by_name(ancestor)),
+        )
+        .flat_map(|definition| definition.properties)
+        .find(|property| property.name == name)
+        .unwrap_or_else(|| panic!("{owner}.{name}"))
+        .key
+        .int
+}
+
+fn part(id: u64, name: &str) -> Command {
+    Command::Create {
+        id,
+        kind: kind(name),
+        parent: None,
+        after: None,
+    }
+}
+
+fn set(id: u64, owner: &str, name: &str, value: CommandValue) -> Command {
+    Command::Set {
+        object: ObjectRef::Id(id),
+        property: key(owner, name),
+        value,
+    }
+}
+
+/// A definition `id` of one second at 60 fps with `loop_value`, keying the
+/// opacity of slot 0 from 1 to 0. Its parts take the four ids after `id`.
+fn fade(id: u64, loop_value: u32) -> Vec<Command> {
+    let mut commands = vec![
+        part(id, "LinearAnimation"),
+        set(id, "LinearAnimation", "fps", CommandValue::Unsigned(60)),
+        set(
+            id,
+            "LinearAnimation",
+            "duration",
+            CommandValue::Unsigned(60),
+        ),
+        set(
+            id,
+            "LinearAnimation",
+            "loopValue",
+            CommandValue::Unsigned(loop_value),
+        ),
+        part(id + 1, "KeyedObject"),
+        set(id + 1, "KeyedObject", "objectId", CommandValue::Unsigned(0)),
+        part(id + 2, "KeyedProperty"),
+        set(
+            id + 2,
+            "KeyedProperty",
+            "propertyKey",
+            CommandValue::Unsigned(key("LayoutComponent", "opacity").into()),
+        ),
+    ];
+    for (at, frame, value) in [(id + 3, 0, 1.0), (id + 4, 60, 0.0)] {
+        commands.extend([
+            part(at, "KeyFrameDouble"),
+            set(at, "KeyFrameDouble", "frame", CommandValue::Unsigned(frame)),
+            set(
+                at,
+                "KeyFrameDouble",
+                "interpolationType",
+                CommandValue::Unsigned(1),
+            ),
+            set(at, "KeyFrameDouble", "value", CommandValue::Number(value)),
+        ]);
+    }
+    commands
+}
+
+fn play(motion: u64, definition: u64, targets: &[Option<ObjectRef>]) -> Command {
+    Command::Play {
+        motion,
+        definition: ObjectRef::Id(definition),
+        targets: targets.to_vec(),
+    }
+}
+
+/// What one batch answered, as a C outcome reads or as the in-process
+/// answer is.
+#[derive(Debug, PartialEq)]
+struct Answer {
+    refusal: u32,
+    problem: u32,
+    command_index: Option<usize>,
+    revision: u64,
+    rebuilt: bool,
+    created: Vec<u64>,
+    dropped: Vec<NuxSceneCommandObject>,
+    moved: Vec<NuxSceneCommandObject>,
+    played: Vec<u64>,
+    ended: Vec<u64>,
+}
+
+impl Answer {
+    fn of(read: &Read) -> Self {
+        Self {
+            refusal: read.refusal,
+            problem: read.problem,
+            command_index: read.command_index,
+            revision: read.revision,
+            rebuilt: read.rebuilt,
+            created: read.created.clone(),
+            dropped: read.dropped.clone(),
+            moved: read.moved.clone(),
+            played: read.played.clone(),
+            ended: read.ended.clone(),
+        }
+    }
+
+    fn in_process(answer: &Result<nuxie::page_player::BatchApplied, CommandRefusal>) -> Self {
+        match answer {
+            Ok(receipt) => Self {
+                refusal: NUX_SCENE_COMMAND_REFUSAL_NONE,
+                problem: 0,
+                command_index: None,
+                revision: receipt.revision,
+                rebuilt: receipt.rebuilt,
+                created: receipt.created.clone(),
+                dropped: receipt.dropped.iter().map(command_object).collect(),
+                moved: receipt.moved.iter().map(command_object).collect(),
+                played: receipt.played.clone(),
+                ended: receipt.ended.clone(),
+            },
+            Err(refusal) => Self {
+                refusal: refusal.kind(),
+                problem: refusal.problem_code(),
+                command_index: refusal.command_index(),
+                revision: 0,
+                rebuilt: false,
+                created: Vec::new(),
+                dropped: Vec::new(),
+                moved: Vec::new(),
+                played: Vec::new(),
+                ended: Vec::new(),
+            },
+        }
+    }
+}
+
+/// A Rust driver that applies each batch it is handed as values, in its
+/// step's first round: the in-process route.
+struct ValuesDriver {
+    pending: Rc<RefCell<Vec<Vec<Command>>>>,
+    answers: Rc<RefCell<Vec<Result<nuxie::page_player::BatchApplied, CommandRefusal>>>>,
+}
+
+impl nuxie::page_player::HostDriver for ValuesDriver {
+    fn drive(
+        &mut self,
+        round: nuxie::page_player::DriverRound<'_>,
+        scene: &mut nuxie::page_player::SceneWriter<'_>,
+    ) -> Result<(), nuxie::page_player::DriverFault> {
+        if round.index != 0 {
+            return Ok(());
+        }
+        let root = nuxie::page_player::SceneObject::root(0);
+        for batch in self.pending.borrow_mut().drain(..) {
+            let answer = scene.apply_commands(&root, &batch);
+            self.answers.borrow_mut().push(answer);
+        }
+        Ok(())
+    }
+}
+
+/// What a drawing calls, in order: each transform, opacity, color and path
+/// drawn.
+type DrawLog = RefCell<Vec<String>>;
+
+unsafe extern "C" fn log_save(user: *mut c_void) {
+    unsafe { &*user.cast::<DrawLog>() }
+        .borrow_mut()
+        .push("save".into());
+}
+
+unsafe extern "C" fn log_restore(user: *mut c_void) {
+    unsafe { &*user.cast::<DrawLog>() }
+        .borrow_mut()
+        .push("restore".into());
+}
+
+unsafe extern "C" fn log_transform(user: *mut c_void, values: *const f32) {
+    let values = unsafe { std::slice::from_raw_parts(values, 6) };
+    unsafe { &*user.cast::<DrawLog>() }
+        .borrow_mut()
+        .push(format!("transform {values:?}"));
+}
+
+unsafe extern "C" fn log_opacity(user: *mut c_void, opacity: f32) {
+    unsafe { &*user.cast::<DrawLog>() }
+        .borrow_mut()
+        .push(format!("opacity {opacity}"));
+}
+
+unsafe extern "C" fn log_color(user: *mut c_void, paint: u64, color: u32) {
+    unsafe { &*user.cast::<DrawLog>() }
+        .borrow_mut()
+        .push(format!("color {paint} {color:#010x}"));
+}
+
+unsafe extern "C" fn log_draw(user: *mut c_void, path: u64, paint: u64) {
+    unsafe { &*user.cast::<DrawLog>() }
+        .borrow_mut()
+        .push(format!("draw {path} {paint}"));
+}
+
+/// A static player of the page fixture with no machine, drawing into
+/// `log`.
+struct Twin {
+    file: *mut crate::NuxFile,
+    instance: *mut crate::NuxArtboardInstance,
+    player: *mut NuxPlayer,
+    log: Box<DrawLog>,
+}
+
+impl Twin {
+    fn new() -> Self {
+        use nuxie_runtime::occurrence_fixture::{PageMachine, two_uses_fixture};
+        let bytes = two_uses_fixture(PageMachine::None);
+        let log = Box::new(DrawLog::default());
+        let callbacks = crate::NuxRenderCallbacks {
+            user_data: std::ptr::from_ref::<DrawLog>(&log).cast_mut().cast(),
+            save: Some(log_save),
+            restore: Some(log_restore),
+            transform: Some(log_transform),
+            modulate_opacity: Some(log_opacity),
+            render_paint_color: Some(log_color),
+            draw_path: Some(log_draw),
+            ..crate::NuxRenderCallbacks::default()
+        };
+        let mut twin = Self {
+            file: std::ptr::null_mut(),
+            instance: std::ptr::null_mut(),
+            player: std::ptr::null_mut(),
+            log,
+        };
+        unsafe {
+            assert_eq!(
+                crate::nux_file_import(bytes.as_ptr(), bytes.len(), &callbacks, &mut twin.file),
+                NuxStatus::Ok
+            );
+            assert_eq!(
+                crate::nux_artboard_instance_new(twin.file, 0, &mut twin.instance),
+                NuxStatus::Ok
+            );
+            assert_eq!(
+                crate::nux_player_new_static(twin.instance, &mut twin.player),
+                NuxStatus::Ok
+            );
+        }
+        twin
+    }
+
+    /// Step by `elapsed`, then draw: the motions that ended in the step, and
+    /// what the drawing called.
+    fn step(&self, elapsed: f32) -> (Vec<u64>, Vec<String>) {
+        let step = crate::NuxPlayerStep {
+            elapsed_seconds: elapsed,
+            ..crate::NuxPlayerStep::default()
+        };
+        let mut result = std::ptr::null_mut();
+        let ended = unsafe {
+            assert_eq!(
+                crate::nux_player_step(self.player, &step, &mut result),
+                NuxStatus::Ok
+            );
+            let ended = (*result)
+                .events
+                .iter()
+                .filter_map(|event| event.motion_ended)
+                .collect();
+            crate::nux_player_step_result_free(result);
+            ended
+        };
+        self.log.borrow_mut().clear();
+        unsafe {
+            assert_eq!(
+                crate::nux_artboard_instance_draw(self.instance),
+                NuxStatus::Ok
+            );
+        }
+        (ended, std::mem::take(&mut *self.log.borrow_mut()))
+    }
+}
+
+impl Drop for Twin {
+    fn drop(&mut self) {
+        unsafe {
+            assert_eq!(nux_player_driver_clear(self.player), NuxStatus::Ok);
+            assert_eq!(crate::nux_player_free(self.player), NuxStatus::Ok);
+            assert_eq!(
+                crate::nux_artboard_instance_free(self.instance),
+                NuxStatus::Ok
+            );
+            assert_eq!(crate::nux_file_free(self.file), NuxStatus::Ok);
+        }
+    }
+}
+
+/// Stage 3e: a host defines a motion, plays it, ends one, starts a box
+/// leaving with an exit and is refused for each motion rule, all through
+/// `nux_scene_writer_apply_commands`, on one static page; a twin page's Rust
+/// driver hands the same batches as values. Every outcome reads the same
+/// (the receipt with the motions played and ended, or the refusal's kind,
+/// code and command), every step reports the same motions ended, and every
+/// frame draws the same.
+#[test]
+fn a_motion_batch_through_the_c_function_equals_the_batch_as_values() {
+    use nuxie_runtime::occurrence_fixture::page;
+    let below = ObjectRef::Loaded(u32::try_from(page::BELOW).unwrap());
+    // "Below" draws nothing of its own; the first card's host does, so its
+    // fade shows in the drawing.
+    let first_card = ObjectRef::Loaded(u32::try_from(page::FIRST).unwrap());
+    let mut first = fade(1000, 0);
+    first.extend(fade(2000, 1));
+    first.push(play(1, 1000, &[Some(first_card)]));
+    first.push(play(2, 2000, &[Some(below)]));
+    let refused = vec![
+        vec![part(3000, "KeyedObject")],
+        vec![play(3, 999, &[Some(below)])],
+        vec![play(3, 1000, &[])],
+        vec![play(3, 1000, &[None])],
+        vec![Command::End { motion: 77 }],
+        vec![Command::Drop {
+            element: below,
+            exit: Some((ObjectRef::Id(2000), vec![Some(below)])),
+        }],
+    ];
+    let steps: Vec<(Vec<Vec<Command>>, Vec<f32>)> = vec![
+        (vec![first], vec![1.0 / 60.0, 0.25, 0.0, 0.25]),
+        (refused, vec![1.0 / 60.0]),
+        (
+            vec![vec![Command::End { motion: 2 }]],
+            vec![1.0 / 60.0, 0.3, 0.3],
+        ),
+        (
+            vec![vec![Command::Drop {
+                element: below,
+                exit: Some((ObjectRef::Id(1000), vec![Some(below)])),
+            }]],
+            vec![1.0 / 60.0, 0.5, 0.5, 0.1],
+        ),
+    ];
+
+    let by_bytes = Twin::new();
+    let by_values = Twin::new();
+    let mut driver = Driver::default();
+    let table = NuxPlayerDriver {
+        struct_size: size_of_u32::<NuxPlayerDriver>(),
+        context: (&raw mut driver).cast(),
+        drive: Some(drive),
+        release: None,
+    };
+    let pending = Rc::new(RefCell::new(Vec::new()));
+    let answers = Rc::new(RefCell::new(Vec::new()));
+    unsafe {
+        assert_eq!(
+            nux_player_driver_set(by_bytes.player, &table),
+            NuxStatus::Ok
+        );
+        (*by_values.player)
+            .page_player
+            .set_driver(Some(Box::new(ValuesDriver {
+                pending: Rc::clone(&pending),
+                answers: Rc::clone(&answers),
+            })))
+            .expect("the values driver is set");
+    }
+    assert_eq!(by_bytes.step(0.0), by_values.step(0.0));
+    let mut kinds = std::collections::BTreeSet::new();
+    let mut ended = Vec::new();
+    // The drawings while the first batch's motions run.
+    let mut fading = std::collections::BTreeSet::new();
+    for (index, (batches, frames)) in steps.into_iter().enumerate() {
+        driver.calls = batches
+            .iter()
+            .map(|batch| Call::Apply {
+                bytes: encode_commands(batch).expect("encodes"),
+                path: Vec::new(),
+            })
+            .collect();
+        *pending.borrow_mut() = batches;
+        let first = (by_bytes.step(1.0 / 60.0), by_values.step(1.0 / 60.0));
+        assert_eq!(first.0, first.1, "step {index}");
+        let read: Vec<Answer> = driver
+            .read
+            .drain(..)
+            .map(|read| Answer::of(&read))
+            .collect();
+        let values: Vec<Answer> = answers
+            .borrow_mut()
+            .drain(..)
+            .map(|answer| Answer::in_process(&answer))
+            .collect();
+        assert_eq!(read, values, "step {index}");
+        kinds.extend(read.iter().map(|answer| (answer.refusal, answer.problem)));
+        for elapsed in frames {
+            let (bytes, values) = (by_bytes.step(elapsed), by_values.step(elapsed));
+            assert_eq!(bytes, values, "step {index}, {elapsed}");
+            ended.extend(bytes.0);
+            if index == 0 {
+                assert!(!bytes.1.is_empty(), "the page draws");
+                fading.insert(bytes.1);
+            }
+        }
+    }
+    let code = |problem: nuxie::page_player::BatchProblem| {
+        nuxie::page_player::command_buffer::batch_problem_code(&problem)
+    };
+    use nuxie::page_player::BatchProblem;
+    for wanted in [
+        code(BatchProblem::NoOwner {
+            kind: kind("KeyedObject"),
+        }),
+        code(BatchProblem::NotAMotionDefinition(ObjectRef::Id(999))),
+        code(BatchProblem::SlotOutOfRange { slot: 0 }),
+        code(BatchProblem::SlotEmpty { slot: 0 }),
+        code(BatchProblem::NoSuchMotion(77)),
+        code(BatchProblem::ExitLoops),
+    ] {
+        assert!(
+            kinds.contains(&(NUX_SCENE_COMMAND_REFUSAL_COMMAND, wanted)),
+            "code {wanted}: {kinds:?}"
+        );
+    }
+    assert!(kinds.contains(&(NUX_SCENE_COMMAND_REFUSAL_NONE, 0)));
+    assert!(ended.contains(&1), "the one-shot motion's end is reported");
+    assert!(fading.len() > 1, "the motion is drawn: {fading:?}");
+}
+
+/// A host built against the header before stage 3e hands an outcome that
+/// ends at `moved_count`: the call takes it and writes it whole, and writes
+/// nothing past it, so the motions played and ended are left for a newer
+/// host to read.
+#[test]
+fn an_outcome_that_ends_at_moved_count_is_written_and_nothing_past_it() {
+    use nuxie_runtime::occurrence_fixture::page;
+    let below = Some(ObjectRef::Loaded(u32::try_from(page::BELOW).unwrap()));
+    let twin = Twin::new();
+    let mut commands = fade(1000, 0);
+    commands.push(play(1, 1000, &[below]));
+    let mut driver = Driver {
+        calls: vec![
+            Call::OldOutcome(encode_commands(&commands).expect("encodes")),
+            Call::Apply {
+                bytes: encode_commands(&[play(2, 1000, &[below])]).expect("encodes"),
+                path: Vec::new(),
+            },
+        ],
+        ..Driver::default()
+    };
+    let table = NuxPlayerDriver {
+        struct_size: size_of_u32::<NuxPlayerDriver>(),
+        context: (&raw mut driver).cast(),
+        drive: Some(drive),
+        release: None,
+    };
+    unsafe {
+        assert_eq!(nux_player_driver_set(twin.player, &table), NuxStatus::Ok);
+    }
+    twin.step(1.0 / 60.0);
+    let [old, new] = driver.read.as_slice() else {
+        panic!("two calls: {:?}", driver.read);
+    };
+    assert_eq!(old.status, Some(NuxStatus::Ok), "{old:?}");
+    assert_eq!(old.created, (1000..1005).collect::<Vec<_>>());
+    assert!(old.played_untouched, "nothing is written past moved_count");
+    assert_eq!(new.played, [2]);
+    assert_eq!(
+        NUX_SCENE_COMMAND_OUTCOME_MIN_SIZE,
+        std::mem::offset_of!(NuxSceneCommandOutcome, played)
+    );
 }

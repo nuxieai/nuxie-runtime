@@ -951,10 +951,7 @@ pub(super) const SET_CLASSES: &[(&str, SetClass, &[&str])] = &[
     ("TextValueRun", SetClass::Value, &["styleId", "text"]),
     ("TextVariationModifier", SetClass::Value, &["axisValue"]),
     ("TransformComponent", SetClass::Value, &["rotation", "scaleX", "scaleY"]),
-    ("TransformComponentConstraint", SetClass::Value, &["doesCopy", "max", "min", "minMaxSpaceValue", "offset"]),
-    ("TransformComponentConstraintY", SetClass::Value, &["doesCopyY", "maxY", "minY"]),
     ("TransformConstraint", SetClass::Value, &["originX", "originY"]),
-    ("TransformSpaceConstraint", SetClass::Value, &["destSpaceValue", "sourceSpaceValue"]),
     ("TrimPath", SetClass::Value, &["end", "modeValue", "offset", "start"]),
     ("Vertex", SetClass::Value, &["x", "y"]),
     ("ViewModelInstanceList", SetClass::Value, &["listSource"]),
@@ -970,6 +967,15 @@ pub(super) const SET_CLASSES: &[(&str, SetClass, &[&str])] = &[
     // (src/shapes/paint/fill.cpp:26-33). The rebuild leaves both as on main.
     ("ClippingShape", SetClass::Tree, &["fillRule"]),
     ("Fill", SetClass::Tree, &["fillRule"]),
+    // Known stale, by a `Set`, an animation or a driver alike, as on main and
+    // at the pin, with their callbacks held for a decision (UNIV-7695): no
+    // change callback at the pin, and the rebuild rewires the graph without
+    // marking what they feed, so the constraint keeps what it last
+    // constrained to (`a_value_no_callback_reported_set_later_draws_as_one_loaded_with_it`
+    // asserts each still differs).
+    ("TransformComponentConstraint", SetClass::Tree, &["doesCopy", "max", "min", "minMaxSpaceValue", "offset"]),
+    ("TransformComponentConstraintY", SetClass::Tree, &["doesCopyY", "maxY", "minY"]),
+    ("TransformSpaceConstraint", SetClass::Tree, &["destSpaceValue", "sourceSpaceValue"]),
     // Not yet shown current without the rebuild (UNIV-7738): no change
     // callback; or an empty one with a reader that keeps what it read
     // (Artboard.viewModelId, ArtboardListMapRule, Image.fit, LayerMask,

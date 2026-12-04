@@ -48,7 +48,6 @@ impl TransformSpaceConstraintBase {
         if !self.set_source_space_value_value(value) {
             return;
         }
-        callbacks.constraint_value_changed();
         TransformSpaceConstraintBaseCallbacks::notify_property_changed(
             callbacks,
             Self::SOURCE_SPACE_VALUE_PROPERTY_KEY,
@@ -73,7 +72,6 @@ impl TransformSpaceConstraintBase {
         if !self.set_dest_space_value_value(value) {
             return;
         }
-        callbacks.constraint_value_changed();
         TransformSpaceConstraintBaseCallbacks::notify_property_changed(
             callbacks,
             Self::DEST_SPACE_VALUE_PROPERTY_KEY,

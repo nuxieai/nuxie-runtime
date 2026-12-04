@@ -1036,6 +1036,143 @@ fn an_ended_exit_waits_for_a_bound_machine() {
     assert!(!any_leaving(&live));
 }
 
+// ---- An exit holds its last pose until its box is dropped ----
+
+/// `nested` with a half-second fade at 3000 and a looping fade at 4000,
+/// played as motion 5 on the child box 300 when `looping`, then a frame of
+/// no time.
+fn nested_with_a_loop(looping: bool) -> Live {
+    let live = nested();
+    let mut commands = fade(3000, 0, &[0]);
+    commands.insert(
+        4,
+        set(
+            3000,
+            "LinearAnimation",
+            "duration",
+            CommandValue::Unsigned(30),
+        ),
+    );
+    commands.extend(fade(4000, 1, &[0]));
+    live.apply(&commands).expect("the fades");
+    if looping {
+        live.apply(&[play(5, 4000, &[Some(ObjectRef::Id(300))])])
+            .expect("the loop plays on the child");
+    }
+    live.frame(0.0);
+    live
+}
+
+/// The child box 300 starts a half-second fade-out, then its parent 100 a
+/// one-second one. Each frame from then to the parent's drop, drawn, and
+/// whether the page is owed time.
+fn inner_exit_ending_first(live: &Live, between: impl Fn(&Live, f32)) -> Vec<(String, bool)> {
+    live.apply(&[fade_out(300, 3000)])
+        .expect("the child leaves");
+    live.apply(&[fade_out(100, 2000)])
+        .expect("its parent leaves");
+    let mut frames = Vec::new();
+    let mut elapsed_total = 0.0;
+    while live.instance.command_object(100).is_some() {
+        between(live, elapsed_total);
+        elapsed_total += 0.1;
+        let drawn = live.frame(0.1);
+        frames.push((drawn, Artboard::has_playing_motions(&live.root)));
+        assert!(frames.len() < 20, "the parent is dropped");
+    }
+    frames
+}
+
+/// An exit holds its last pose until its box is dropped, whatever ordinary
+/// motion plays on the same property: exits apply after the played motions
+/// for the box's whole leaving life. A child whose fade-out ends before its
+/// parent's is retained, and a loop on its opacity does not bring it back:
+/// every frame is drawn as with no loop, while its exit plays and after it
+/// ended. With no loop, the page is owed time until the parent's drop, the
+/// held child owing none of its own, and not after. (The loop owes time of
+/// its own as long as it plays.)
+#[test]
+fn an_ended_exit_holds_its_pose_under_a_looping_motion_until_its_box_drops() {
+    let looping = nested_with_a_loop(true);
+    let plain = nested_with_a_loop(false);
+    let a = inner_exit_ending_first(&looping, |_, _| {});
+    let b = inner_exit_ending_first(&plain, |_, _| {});
+    assert_eq!(a.len(), b.len(), "dropped on the same frame");
+    let frames = b.len();
+    for (index, ((looped, _), (plain, owed))) in a.iter().zip(&b).enumerate() {
+        assert_eq!(looped, plain, "drawn the same on frame {index}");
+        assert_eq!(*owed, index + 1 < frames, "owed on frame {index}");
+    }
+}
+
+/// A later `Set` of an exited property is refused by name (`Leaving`): the
+/// batch check reads which boxes leave from the exits' owner, the same
+/// owner that holds the pose. Nothing it would set is drawn, while the
+/// exit plays or after it ended and holds its pose.
+#[test]
+fn a_set_on_an_exited_property_is_refused_and_draws_nothing() {
+    let tried = nested_with_a_loop(false);
+    let plain = nested_with_a_loop(false);
+    let set_opacity = |live: &Live, at: f32| {
+        if !(0.2..0.3).contains(&at) && !(0.7..0.8).contains(&at) {
+            return;
+        }
+        let error = live
+            .apply(&[Command::Set {
+                object: ObjectRef::Id(300),
+                property: OPACITY,
+                value: CommandValue::Number(1.0),
+            }])
+            .expect_err("the leaving child is not named");
+        assert_eq!(error.problem, BatchProblem::Leaving(ObjectRef::Id(300)));
+    };
+    let a = inner_exit_ending_first(&tried, set_opacity);
+    let b = inner_exit_ending_first(&plain, |_, _| {});
+    assert_eq!(a, b);
+}
+
+/// An outermost exit whose drop a bound state machine refuses holds its
+/// last pose while the engine retries: a loop on the box's opacity does
+/// not bring it back. Drawn as with no loop, until it is dropped once no
+/// machine is bound.
+#[test]
+fn an_exit_whose_drop_is_refused_holds_its_pose_under_a_looping_motion() {
+    let run = |looping: bool| {
+        let live = Live::load(&fixtures::flex_row_with_a_state_machine()).expect("flex row");
+        let mut commands = fade(1000, 0, &[0]);
+        commands.extend(fade(2000, 1, &[0]));
+        live.apply(&commands).expect("the fades");
+        if looping {
+            live.apply(&[play(5, 2000, &[Some(ObjectRef::Loaded(11))])])
+                .expect("the loop");
+        }
+        live.frame(0.0);
+        live.apply(&[exit(
+            ObjectRef::Loaded(11),
+            1000,
+            &[Some(ObjectRef::Loaded(11))],
+        )])
+        .expect("the box leaves");
+        let machine = live
+            .instance
+            .state_machine_at(0)
+            .expect("a state machine instance");
+        let mut frames = vec![live.frame(1.0)];
+        for _ in 0..4 {
+            frames.push(live.frame(0.15));
+        }
+        assert!(live.loaded(11).is_alive(), "held while bound");
+        drop(machine);
+        frames.push(live.frame(0.0));
+        assert!(!any_leaving(&live), "dropped once none is bound");
+        frames
+    };
+    let (a, b) = (run(true), run(false));
+    for (index, (a, b)) in a.iter().zip(&b).enumerate() {
+        assert_eq!(a, b, "drawn the same on frame {index}");
+    }
+}
+
 // ---- Mid-transition ----
 
 /// Each of `boxes`, read after the batch that starts the exit, holds its

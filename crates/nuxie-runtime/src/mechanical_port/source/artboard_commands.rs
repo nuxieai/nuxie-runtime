@@ -766,7 +766,27 @@ pub(super) fn is_file_property(kind: u16, property: u16) -> bool {
 const ASSET_ID_PROPERTIES: &[(&str, &str, &str)] = &[
     ("TextStyle", "fontAssetId", "FontAsset"),
     ("Image", "assetId", "ImageAsset"),
+    // A scripted drawable (a scripted layout is one) and a scripted path
+    // effect run the script asset this names.
+    ("ScriptedDrawable", "scriptAssetId", "ScriptAsset"),
+    ("ScriptedPathEffect", "scriptAssetId", "ScriptAsset"),
 ];
+
+/// Kinds that take the asset they name only when attached (an image its
+/// picture, a scripted drawable or path effect its script) and do nothing
+/// when that property changes after: on an existing one, a `Set` naming
+/// another asset is refused (`ResolvedOnlyAtAttach`).
+const ASSET_TAKEN_AT_ATTACH: &[&str] = &["Image", "ScriptedDrawable", "ScriptedPathEffect"];
+
+/// Whether an existing object of `kind` keeps the asset it took when
+/// attached (`ASSET_TAKEN_AT_ATTACH`).
+pub(super) fn asset_taken_at_attach(kind: u16) -> bool {
+    nuxie_schema::definition_by_type_key(kind).is_some_and(|definition| {
+        ASSET_TAKEN_AT_ATTACH
+            .iter()
+            .any(|owner| definition.is_a(owner))
+    })
+}
 
 /// The type key of the asset kind `property` of `kind` names, when it
 /// names a file asset.

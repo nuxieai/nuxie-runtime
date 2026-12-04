@@ -1527,7 +1527,9 @@ impl Artboard {
     /// (`artboard_motions`); then, if the batch created, dropped or moved
     /// anything, set a property of the `Tree` class (`SET_CLASSES`), or
     /// started a motion or an exit, the derived lists are rebuilt once. A
-    /// batch of `Value` sets rebuilds nothing (UNIV-7695). A value is
+    /// batch of `Value` sets rebuilds nothing (UNIV-7695); one that changed
+    /// a value marks the artboard changed, so a kept result of it is made
+    /// again. A value is
     /// written before what is derived from it, as when a file loads: a set
     /// that decides what a derived list holds (a box's `clip` decides its
     /// clip proxy in the draw list) is read by the rebuild. Last, a batch
@@ -1593,9 +1595,11 @@ impl Artboard {
             deformed = Self::apply_moves(root, &plan);
         }
         let mut written = 0;
+        let mut values_written = false;
         for set in &plan.sets {
             if Self::set_existing(set, route) {
                 written += 1;
+                values_written |= set.class == SetClass::Value;
             }
         }
         let exits_started = plan.motions.starts_exits();
@@ -1613,6 +1617,19 @@ impl Artboard {
         if rebuilt {
             let status = Self::rebuild_derived_lists(root);
             debug_assert_eq!(status, StatusCode::Ok, "a checked instance rebuilds");
+        }
+        // A `Value` set that changed a value marks the artboard changed, as
+        // `Artboard::changed` does (src/artboard.cpp:5104-5120): its content
+        // revision and change serial move, and its parents are told. What
+        // keeps an earlier result of the artboard reads those, not the
+        // property's own callback: a kept image (`raster_image_handle`, for
+        // a bitmap cache and a nested artboard's mesh host), an artboard
+        // paint source (`did_change`), a held pose and a page player's
+        // poison check (`change_serial`). A callback that brings the
+        // instance up to date need not reach them (a paint's `isVisible`
+        // has none), and no rebuild runs to.
+        if values_written && let Some(dirty) = root.artboard_dirty_handle() {
+            dirty.changed();
         }
         if !plan.moves.is_empty() {
             Self::moved_after_rebuild(root, &plan, &deformed);

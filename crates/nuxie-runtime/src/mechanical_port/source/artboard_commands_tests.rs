@@ -114,10 +114,35 @@ impl Live {
     /// Two frames, at time zero and 0.1 s later, each described after it
     /// is drawn.
     pub(super) fn snapshots(&self) -> [Snapshot; 2] {
+        self.snapshots_and_first().0
+    }
+
+    /// `snapshots`, with the first frame's recording and the artboard's
+    /// content revision it was drawn at.
+    pub(super) fn snapshots_and_first(&self) -> ([Snapshot; 2], String, u64) {
         let first = self.frame(0.0);
-        let at_zero = Snapshot::of(&self.root, first);
+        let first_at = self.content_revision();
+        let at_zero = Snapshot::of(&self.root, first.clone());
         let second = self.frame(0.1);
-        [at_zero, Snapshot::of(&self.root, second)]
+        ([at_zero, Snapshot::of(&self.root, second)], first, first_at)
+    }
+
+    /// The recording of the frame drawn last.
+    pub(super) fn last_frame(&self) -> String {
+        self.factory
+            .borrow()
+            .canonical_recording()
+            .stream()
+            .to_owned()
+    }
+
+    /// The content revision a kept image of the artboard keys on
+    /// (`Artboard::raster_image_handle`).
+    pub(super) fn content_revision(&self) -> u64 {
+        self.root
+            .artboard_dirty_handle()
+            .expect("an artboard")
+            .content_revision()
     }
 }
 
@@ -10610,6 +10635,12 @@ enum Equivalence {
     /// Set later, it differs from the object created with the value, or
     /// the `Set` panicked: the first difference, in words.
     Different(String),
+    /// Set later, it draws as the object created with the value, but the
+    /// artboard's content revision did not move, so a consumer that keeps
+    /// an image of the artboard by that revision (a bitmap cache, a nested
+    /// artboard's mesh host: `Artboard::raster_image_handle`) shows the
+    /// frame drawn before the `Set`, which differs: the first difference.
+    HeldImageStale(String),
 }
 
 /// The set-equivalence oracle for `property` of object `id`, which `scene`
@@ -10659,6 +10690,9 @@ fn set_equivalence_with(
             nuxie_schema::definition_by_type_key(kind).map_or("?", |definition| definition.name),
             property.name
         );
+        // What a consumer that keeps an image by the content revision holds:
+        // the frame drawn last, at the revision it was drawn at.
+        let (held, held_at) = (set_later.last_frame(), set_later.content_revision());
         return match catch_unwind(AssertUnwindSafe(|| set_later.apply(&[set]))) {
             Ok(Err(_)) => Equivalence::Refused,
             Err(payload) => Equivalence::Different(format!(
@@ -10666,11 +10700,21 @@ fn set_equivalence_with(
                 panic_message(payload.as_ref())
             )),
             Ok(Ok(_)) => {
-                let (a, b) = (created_with.snapshots(), set_later.snapshots());
+                let a = created_with.snapshots();
+                let (b, drawn, drawn_at) = set_later.snapshots_and_first();
+                let kept_stale = drawn_at == held_at && drawn != held;
                 match first_difference(&a, &b) {
+                    None if kept_stale => Equivalence::HeldImageStale(format!(
+                        "{name}: content revision {held_at} did not move: {}",
+                        first_line_difference(&held, &drawn)
+                    )),
                     None => Equivalence::Equal,
                     Some(difference) => {
                         match within_composer_judgment(&created_with, &set_later, &a, &b) {
+                            Ok(_) if kept_stale => Equivalence::HeldImageStale(format!(
+                                "{name}: content revision {held_at} did not move: {}",
+                                first_line_difference(&held, &drawn)
+                            )),
                             Ok(paths) => Equivalence::WithinComposerJudgment(format!(
                                 "{name}: {}",
                                 paths.join(", ")
@@ -10685,6 +10729,25 @@ fn set_equivalence_with(
         };
     }
     Equivalence::NotTakenAtCreate
+}
+
+/// Where two recorded frames first differ, with a little of each.
+fn first_line_difference(held: &str, drawn: &str) -> String {
+    let at = held
+        .bytes()
+        .zip(drawn.bytes())
+        .position(|(a, b)| a != b)
+        .unwrap_or(held.len().min(drawn.len()));
+    let around = |stream: &str| {
+        let bytes = stream.as_bytes();
+        let end = (at + 80).min(bytes.len());
+        String::from_utf8_lossy(&bytes[at.saturating_sub(40).min(end)..end]).into_owned()
+    };
+    format!(
+        "kept frame differs at byte {at}: {:?} vs {:?}",
+        around(held),
+        around(drawn)
+    )
 }
 
 /// Each shape's composer, by tree place and kind: what its local paths were
@@ -11052,7 +11115,8 @@ fn a_fill_rule_set_later_draws_as_one_created_with_it() {
                     stale.push(label)
                 }
                 Equivalence::Different(difference)
-                | Equivalence::WithinComposerJudgment(difference) => {
+                | Equivalence::WithinComposerJudgment(difference)
+                | Equivalence::HeldImageStale(difference) => {
                     different.push(format!("{label}: {difference}"))
                 }
                 Equivalence::Refused => different.push(format!("{label}: refused")),
@@ -11251,7 +11315,10 @@ const KNOWN_STALE: &[(&str, &str)] = &[("ClippingShape", "fillRule")];
 /// existing object is refused, or the two are equal: to the bit, or but for
 /// local path points a shape's composer kept after the `Set` moved it, by its
 /// own unchanged-inputs judgment (`within_composer_judgment`), a bucket
-/// counted apart and asked to hold something in the clipped scene.
+/// counted apart and asked to hold something in the clipped scene. And an
+/// image of the artboard kept by its content revision (a bitmap cache, a
+/// nested artboard's mesh host) is not reused after a `Set` that changed
+/// what is drawn: the revision moved, or the frame did not change.
 #[test]
 fn a_value_set_later_equals_the_value_created_with() {
     let (mut equal, mut refused) = (0, 0);
@@ -11263,12 +11330,18 @@ fn a_value_set_later_equals_the_value_created_with() {
     let mut stale = Vec::new();
     // What each property upstream fixes after load came to.
     let mut fixed = Vec::new();
+    // Drawn as created with the value, but an image kept by the artboard's
+    // content revision still shows the frame before the `Set`.
+    let mut held_stale = Vec::new();
     let mut tally = |outcome: Equivalence, scene: &str, name: String| match outcome {
         Equivalence::Equal => equal += 1,
         Equivalence::WithinComposerJudgment(paths) => kept.push(format!("{scene}: {paths}")),
         Equivalence::Refused => refused += 1,
         Equivalence::NotTakenAtCreate => not_taken.push(name),
         Equivalence::Different(difference) => different.push(difference),
+        Equivalence::HeldImageStale(difference) => {
+            held_stale.push(format!("{scene}: {difference}"))
+        }
     };
     let mut cases: Vec<(
         &'static str,
@@ -11336,6 +11409,7 @@ fn a_value_set_later_equals_the_value_created_with() {
                     Equivalence::Different(_) | Equivalence::WithinComposerJudgment(_) => {
                         "different"
                     }
+                    Equivalence::HeldImageStale(_) => "held image stale",
                 };
                 fixed.push(format!("{name}: {came_to}"));
             }
@@ -11371,6 +11445,13 @@ fn a_value_set_later_equals_the_value_created_with() {
         different.len(),
         not_taken.len()
     );
+    eprintln!(
+        "an image kept by content revision, after the Set: equal {}, different {}, stale {}: \
+         {held_stale:#?}",
+        equal + kept.len(),
+        different.len(),
+        held_stale.len()
+    );
     eprintln!("equal within the composer's own unchanged-inputs judgment: {kept:#?}");
     eprintln!("known stale, fix held: {KNOWN_STALE:?}, found different: {stale:#?}");
     // A known stale property still differs somewhere, so a fix that lands
@@ -11405,6 +11486,7 @@ fn a_value_set_later_equals_the_value_created_with() {
         value_keys.len()
     );
     assert!(different.is_empty(), "{different:#?}");
+    assert!(held_stale.is_empty(), "{held_stale:#?}");
 }
 
 /// The class table over the schema (UNIV-7695). For every component kind,

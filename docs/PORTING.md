@@ -3135,6 +3135,17 @@ a flag on the box; it stays until the box is dropped):
 One question answers all four, `LayoutComponent::is_within_leaving`, a walk
 up the parents that stops at the artboard.
 
+The batch check asks the same question of the tree as the batch will leave
+it, as it asks every question about ancestry (`artboard_command_check.rs`).
+The leaving boxes are the boxes the instance's exits play on
+(`CommandTree::leaving_boxes`); what is leaving is every object at or under
+one of them, and what starts leaving every object at or under a box a `Drop`
+with an exit names, both read through the planned tree
+(`TreeAfter::objects_within`), as what a batch drops is. A leaving box stays
+in the planned tree where it is, as it stays in the live tree until it is
+dropped: nothing the batch does can place anything under it or move it, as
+nothing names it, so no other answer of the planned tree changes.
+
 Nothing names a leaving box again, nor anything under it: a `Set`, a `Move`
 (the leaving box or something moved beside or under it), a parent, an
 `after`, a target, an id value and a `Drop` are refused with `Leaving`, in the

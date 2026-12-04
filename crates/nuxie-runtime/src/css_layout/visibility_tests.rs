@@ -11,6 +11,7 @@ use crate::live_move_fixture::{V, obj};
 use crate::page_player::{OwnedPlayerEvent, PagePlayer, Playback, Pointer, PointerKind, Step};
 use crate::source::{
     drawable_flag::DrawableFlag,
+    generated::transform_component_base::TransformComponentBase,
     listener_type::ListenerType,
     semantic::semantic_manager::{RuntimeSemanticManagerHandle, SemanticManager},
 };
@@ -49,6 +50,10 @@ enum Hide {
     /// Keyed by the machine's one animation: 0 at frame 0, 1 at frame 20, 0
     /// at frame 40, at 60 frames a second.
     Keyed,
+    /// As `Keyed`, with B's rotation keyed ahead of it by the same
+    /// animation, so B has a world transform to update when the key on its
+    /// visibility lands, as a box that moves while it hides has.
+    KeyedTurning,
 }
 
 /// A CSS box at `id` under `parent`, sized, painted `color`, and read as
@@ -141,7 +146,7 @@ fn page(hide: Hide) -> Vec<u8> {
     css_box(&mut b, A, 0, "A", (100.0, 40.0), A_COLOR, &[]); // 3 to 8
     let hidden = match hide {
         Hide::Written => vec![("visibility", U(1))],
-        Hide::Never | Hide::Keyed => vec![],
+        Hide::Never | Hide::Keyed | Hide::KeyedTurning => vec![],
     };
     css_box(&mut b, BOX_B, 0, "B", (100.0, 80.0), B_COLOR, &hidden); // 9 to 14
     obj(
@@ -214,7 +219,7 @@ fn page(hide: Hide) -> Vec<u8> {
         "TextValueRun",
         &[("parentId", U(LABEL)), ("text", S("label"))],
     ); // 39
-    if let Hide::Keyed = hide {
+    if let Hide::Keyed | Hide::KeyedTurning = hide {
         obj(
             &mut b,
             "LinearAnimation",
@@ -225,6 +230,28 @@ fn page(hide: Hide) -> Vec<u8> {
                 ("loopValue", U(0)),
             ],
         );
+        if let Hide::KeyedTurning = hide {
+            obj(&mut b, "KeyedObject", &[("objectId", U(BOX_B))]);
+            obj(
+                &mut b,
+                "KeyedProperty",
+                &[(
+                    "propertyKey",
+                    U(u64::from(TransformComponentBase::ROTATION_PROPERTY_KEY)),
+                )],
+            );
+            for (frame, value) in [(0, 0.0), (60, 0.01)] {
+                obj(
+                    &mut b,
+                    "KeyFrameDouble",
+                    &[
+                        ("frame", U(frame)),
+                        ("value", F(value)),
+                        ("interpolationType", U(1)),
+                    ],
+                );
+            }
+        }
         obj(&mut b, "KeyedObject", &[("objectId", U(B_RECORD))]);
         obj(
             &mut b,
@@ -267,7 +294,7 @@ fn page(hide: Hide) -> Vec<u8> {
         ],
     );
     obj(&mut b, "ListenerFireEvent", &[("eventId", U(DOT_TAPPED))]);
-    let plays = matches!(hide, Hide::Keyed);
+    let plays = matches!(hide, Hide::Keyed | Hide::KeyedTurning);
     obj(&mut b, "StateMachineLayer", &[("name", S("layer"))]);
     obj(&mut b, "EntryState", &[]);
     if plays {
@@ -574,6 +601,31 @@ fn a_key_on_visibility_holds_until_the_next() {
     assert!(!shown(&mut played), "frame 39 holds the key at 20");
     played.play(11);
     assert!(shown(&mut played), "frame 50 holds the key at 40");
+}
+
+/// A key on B's visibility that lands while B has a world transform to
+/// update, its rotation keyed ahead of it, hides and shows B as the plain
+/// key does. The change used to reach B's clip, which reads the record the
+/// key was still writing, and panicked in debug builds (UNIV-7882).
+#[test]
+fn a_key_on_visibility_lands_while_its_box_turns() {
+    let mut played = Played::new(&page(Hide::KeyedTurning));
+    let drawn = |played: &Played| {
+        let painted = played.painted();
+        assert_eq!(
+            painted.contains(&B_COLOR),
+            painted.contains(&DOT_COLOR),
+            "the Dot follows B"
+        );
+        assert!(painted.contains(&C_COLOR), "C is visible throughout");
+        painted.contains(&B_COLOR)
+    };
+    played.play(10);
+    assert!(drawn(&played), "frame 10 holds the key at 0");
+    played.play(20);
+    assert!(!drawn(&played), "frame 30 holds the key at 20");
+    played.play(20);
+    assert!(drawn(&played), "frame 50 holds the key at 40");
 }
 
 /// Writing B's value at run time, as a binding or a setter does, hides and

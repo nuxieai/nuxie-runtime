@@ -661,6 +661,8 @@ unsafe extern "C" fn lowercase_field_text(
             path_len: 0,
             row_keys: ptr::null(),
             row_key_count: 0,
+            object_kind: NUX_SCENE_OBJECT_LOADED,
+            created_id: 0,
         };
         let status = unsafe {
             nux_scene_writer_set_text(writer, &field, 817, view(&lower), ptr::null_mut())

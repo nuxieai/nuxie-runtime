@@ -107,6 +107,8 @@ struct Spec {
     /// Whether its style's font is bound to the view model's `font`, which
     /// names the file's first font.
     font_bound: bool,
+    /// The most characters it takes; 0 is no limit.
+    max_characters: u64,
 }
 
 /// "Ada" in the second font at 17 points, spaced 0.5, weight 600,
@@ -120,6 +122,7 @@ const AT_REST: Spec = Spec {
     disabled: false,
     focus_flags: 7,
     font_bound: false,
+    max_characters: 20,
 };
 
 fn size(width: f32, height: f32) -> Vec<(&'static str, V)> {
@@ -246,7 +249,7 @@ impl Board {
                 ("parentId", U(words as u64)),
                 ("text", S(spec.text)),
                 ("multiline", U(0)),
-                ("maxCharacters", U(20)),
+                ("maxCharacters", U(spec.max_characters)),
                 ("alignValue", U(2)),
                 ("obscured", U(u64::from(spec.obscured))),
             ],
@@ -1320,12 +1323,15 @@ fn the_read_keeps_its_contract() {
 // Objects a batch of commands created, named by the id the batch gave them
 // (UNIV-7604).
 
-/// The field with no placeholder, no weight and no font, which a batch
-/// can make whole.
+/// The field with no placeholder, no weight, no font and no limit, which a
+/// batch can make whole. A batch cannot set a limit: the registry names no
+/// owner for TextInput's `maxCharacters` (489), so a `Set` of it is refused
+/// as `PropertyNotOnKind`.
 const PLAIN: Spec = Spec {
     placeholder: false,
     weight: None,
     font: None,
+    max_characters: 0,
     ..AT_REST
 };
 
@@ -1395,7 +1401,6 @@ fn field_commands(id: u64) -> Vec<Command> {
         create(id + 7, "TextInput", id + 4, Some(id + 6)),
         set(id + 7, "TextInput", "text", Text(PLAIN.text.into())),
         set(id + 7, "TextInput", "multiline", Bool(false)),
-        set(id + 7, "TextInput", "maxCharacters", Unsigned(20)),
         set(id + 7, "TextInput", "alignValue", Unsigned(2)),
         set(id + 7, "TextInput", "obscured", Bool(PLAIN.obscured)),
         create(id + 8, "FocusData", id + 7, None),
@@ -1456,6 +1461,16 @@ fn apply(target: Object, commands: &[Command], answers: &Answers) -> Write {
                 &mut outcome,
             )
         };
+        if status != NuxStatus::Ok {
+            let reason = unsafe {
+                std::slice::from_raw_parts(outcome.reason.data.cast::<u8>(), outcome.reason.len)
+            };
+            eprintln!(
+                "refused at command {:?}: {}",
+                outcome.has_command_index.then_some(outcome.command_index),
+                String::from_utf8_lossy(reason)
+            );
+        }
         answers.borrow_mut().push((status, outcome.problem));
         NuxStatus::Ok
     })
@@ -1463,12 +1478,13 @@ fn apply(target: Object, commands: &[Command], answers: &Answers) -> Write {
 
 /// What the four reads give for a field: its box's island frame, its
 /// box's semantic node, its look and its text. The look's revision is left
-/// out, since two players count their own.
+/// out, since two players count their own, and so is the node's id, which
+/// a capture gives each node in the order it first saw it.
 #[derive(Debug, PartialEq)]
 struct FieldReads {
     frame: NuxIslandFrame,
-    /// The node's id, parent, place, role, flags, bounds and actions.
-    node: (u32, i32, u32, u32, u32, u32, [f32; 4], u32),
+    /// The node's parent, place, role, flags, bounds and actions.
+    node: (i32, u32, u32, u32, u32, [f32; 4], u32),
     look: NuxTextFieldLook,
     text: String,
 }
@@ -1547,7 +1563,6 @@ impl Played {
         FieldReads {
             frame: self.island_frame(step, field).expect("the field's frame"),
             node: (
-                node.id,
                 node.parent_id,
                 node.sibling_index,
                 node.role,
@@ -1599,12 +1614,12 @@ fn used_and_rows(card: Holds) -> Played {
 /// A field a batch makes in a card, in the used card and in a keyed row,
 /// read by the id the batch gave it, reads in all four reads (island
 /// frames, text field looks, text copy and semantic node lookup) as the
-/// same field loaded from the file reads by its local id. The row's ids
-/// are past `u32::MAX`. Dropped, a created field names nothing: each read
-/// is NOT_FOUND. The mark keeps the dropped ids: a batch that gives one
-/// again is refused. A caller whose `NuxSceneObject` ends before the id
-/// still names a loaded object; one whose size ends inside the id, or that
-/// names a kind of object there is not, is refused.
+/// same field loaded from the file reads by its local id. The used card's
+/// ids are past `u32::MAX`. Dropped from the used card, a created field
+/// names nothing: each read is NOT_FOUND. The mark keeps the dropped ids: a
+/// batch that gives one again is refused. A caller whose `NuxSceneObject`
+/// ends before the id still names a loaded object; one whose size ends
+/// inside the id, or that names a kind of object there is not, is refused.
 #[test]
 fn a_created_field_reads_by_its_id_as_the_loaded_one_by_its_local_id() {
     let loaded = used_and_rows(Holds::Field(PLAIN));
@@ -1614,12 +1629,12 @@ fn a_created_field_reads_by_its_id_as_the_loaded_one_by_its_local_id() {
     let answers = Answers::default();
     created.write(apply(
         Object::nested(used, 0),
-        &field_commands(100),
+        &field_commands(wide),
         &answers,
     ));
     created.write(apply(
         Object::in_row(cards, "a", 0),
-        &field_commands(wide),
+        &field_commands(100),
         &answers,
     ));
     let made = created.presented();
@@ -1630,14 +1645,14 @@ fn a_created_field_reads_by_its_id_as_the_loaded_one_by_its_local_id() {
     let in_used = (
         Object::nested(used, field),
         Object::nested(used, input),
-        Object::nested(used, 0).created(100),
-        Object::nested(used, 0).created(107),
+        Object::nested(used, 0).created(wide),
+        Object::nested(used, 0).created(wide + 7),
     );
     let in_row = (
         Object::in_row(cards, "a", field),
         Object::in_row(cards, "a", input),
-        Object::in_row(cards, "a", 0).created(wide),
-        Object::in_row(cards, "a", 0).created(wide + 7),
+        Object::in_row(cards, "a", 0).created(100),
+        Object::in_row(cards, "a", 0).created(107),
     );
     for (field, input, made_field, made_input) in [&in_used, &in_row] {
         let file_s = loaded.field_reads(&step, field, input);
@@ -1678,60 +1693,72 @@ fn a_created_field_reads_by_its_id_as_the_loaded_one_by_its_local_id() {
     assert_eq!(copy(&created, &made, &unknown), NuxStatus::InvalidArgument);
     drop((step, made));
 
-    // Dropped, each created field names nothing.
+    // Dropped, the used card's created field names nothing. The keyed
+    // list's machine is bound to its row, so a drop there is refused (until
+    // stage 2) and the row's field still reads.
     created.write(apply(
         Object::nested(used, 0),
-        &[Command::Drop {
-            element: ObjectRef::Id(100),
-            exit: None,
-        }],
-        &answers,
-    ));
-    created.write(apply(
-        Object::in_row(cards, "a", 0),
         &[Command::Drop {
             element: ObjectRef::Id(wide),
             exit: None,
         }],
         &answers,
     ));
-    let after = created.presented();
-    for (_, _, made_field, made_input) in [&in_used, &in_row] {
-        assert_eq!(
-            created.island_frame(&after, made_field),
-            Err(NuxStatus::NotFound)
-        );
-        assert_eq!(
-            created.node(&made_field.raw()).map(|node| node.id),
-            Err(NuxStatus::NotFound)
-        );
-        assert_eq!(
-            created.read(&after, &[record(made_input, None)]),
-            Err(NuxStatus::NotFound)
-        );
-        assert_eq!(created.copy(&after, made_input), Err(NuxStatus::NotFound));
-    }
-
-    // The mark keeps the row's last id: the same batch again is refused.
     created.write(apply(
         Object::in_row(cards, "a", 0),
+        &[Command::Drop {
+            element: ObjectRef::Id(100),
+            exit: None,
+        }],
+        &answers,
+    ));
+    let after = created.presented();
+    assert_eq!(
+        created
+            .island_frame(&after, &in_row.2)
+            .map(|frame| frame.visible),
+        Ok(1)
+    );
+    let (_, _, made_field, made_input) = &in_used;
+    assert_eq!(
+        created.island_frame(&after, made_field),
+        Err(NuxStatus::NotFound)
+    );
+    assert_eq!(
+        created.node(&made_field.raw()).map(|node| node.id),
+        Err(NuxStatus::NotFound)
+    );
+    assert_eq!(
+        created.read(&after, &[record(made_input, None)]),
+        Err(NuxStatus::NotFound)
+    );
+    assert_eq!(created.copy(&after, made_input), Err(NuxStatus::NotFound));
+
+    // The mark keeps the used card's last id: the same batch again is
+    // refused.
+    created.write(apply(
+        Object::nested(used, 0),
         &field_commands(wide),
         &answers,
     ));
     drop(after);
     drop(created.presented());
-    let refused = nuxie::page_player::command_buffer::batch_problem_code(
-        &nuxie::page_player::BatchProblem::IdNotAboveMark {
-            id: wide,
-            mark: wide + 18,
-        },
-    );
+    let code = |problem| nuxie::page_player::command_buffer::batch_problem_code(&problem);
     assert_eq!(
         answers.borrow()[2..],
         [
             (NuxStatus::Ok, 0),
-            (NuxStatus::Ok, 0),
-            (NuxStatus::InvalidArgument, refused)
+            (
+                NuxStatus::InvalidArgument,
+                code(nuxie::page_player::BatchProblem::DropWhileStateMachineBound)
+            ),
+            (
+                NuxStatus::InvalidArgument,
+                code(nuxie::page_player::BatchProblem::IdNotAboveMark {
+                    id: wide,
+                    mark: wide + 18,
+                })
+            )
         ]
     );
 }

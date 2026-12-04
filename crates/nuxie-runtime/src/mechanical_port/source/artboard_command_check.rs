@@ -26,6 +26,19 @@ use crate::mechanical_port::source::generated::{
 mod tree;
 use tree::{Place, TreeAfter};
 
+/// Our layer (UNIV-7710): a removal a batch leaves pending, each going at a
+/// time of its own (`Artboard::removals`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Removal {
+    /// The batch's plain drops, all at once, now.
+    Now,
+    /// The box the exit at this command starts leaving, when it ends.
+    Exit(usize),
+    /// A box already leaving before the batch (by its index among the
+    /// leaving boxes), when its exit ends or a drop above it takes it.
+    Leaving(usize),
+}
+
 impl Artboard {
     pub(super) fn check_commands(
         root: &CoreHandle,
@@ -205,24 +218,25 @@ impl Artboard {
                 None => kept_positions.push((*position, handle.clone())),
             }
         }
-        // A box that starts leaving is dropped when its exit ends, so it is
-        // checked as a drop now; until then it stays in the tree, and only
-        // `leaving_now` keeps it from being named.
-        let (mut kept_drops, mut exit_drops) = (Vec::new(), Vec::new());
-        for (position, handle) in &kept_positions {
-            if exits.contains_key(position) {
-                exit_drops.push(handle.clone());
-            } else {
-                kept_drops.push(handle.clone());
-            }
-        }
+        // A box that starts leaving is dropped when its exit ends; until
+        // then it stays in the tree, and only `leaving_now` keeps it from
+        // being named.
+        let (exit_drops, now_drops): (Vec<_>, Vec<_>) = kept_positions
+            .into_iter()
+            .partition(|(position, _)| exits.contains_key(position));
+        let boxes = |drops: &[(usize, CoreHandle)]| -> Vec<CoreHandle> {
+            drops.iter().map(|(_, element)| element.clone()).collect()
+        };
+        let kept_drops = boxes(&now_drops);
         let dropped = tree.objects_within(&objects, &kept_drops);
-        let leaving_now = tree.objects_within(&objects, &exit_drops);
-        let gone: HashSet<CoreHandle> = dropped.union(&leaving_now).cloned().collect();
-        if let Some(error) =
-            Self::check_cut_references(&tree, &objects, loaded_len, &ids, &gone, &kept_positions)
-        {
-            note(error, &mut first_error);
+        let leaving_now = tree.objects_within(&objects, &boxes(&exit_drops));
+        if !dropped.is_empty() || !leaving_now.is_empty() {
+            let removals = Self::removals(&tree, &objects, &leaving_boxes, &exit_drops, &dropped);
+            if let Some(error) =
+                Self::check_cut_references(&tree, &objects, loaded_len, &ids, &removals, &now_drops)
+            {
+                note(error, &mut first_error);
+            }
         }
         tree.drop_objects(dropped.clone());
         // What a command names: standing, not dropped by this batch, and
@@ -860,22 +874,82 @@ impl Artboard {
             .collect()
     }
 
-    /// A drop must not cut a reference an object resolved when attached
-    /// (`DropCutsReference`): a survivor whose table-id property names a
-    /// dropped object, unless its kind reads that id at each use, or a
-    /// dropped object that registered itself on a survivor it names. The
-    /// error is for the drop that takes the dropped side.
+    /// The removal each object goes in (UNIV-7710). Each box already
+    /// leaving is a removal of its own, and so is each box the batch starts
+    /// leaving; the batch's plain drops are one, now, and take with them any
+    /// box leaving under them. A box can start leaving around one already
+    /// leaving, which may end first, so an object goes in the removal of
+    /// the innermost box leaving around it: exits are read first, then the
+    /// boxes already leaving from the outermost in.
+    fn removals(
+        tree: &TreeAfter,
+        objects: &[Option<CoreHandle>],
+        leaving_boxes: &[CoreHandle],
+        exits: &[(usize, CoreHandle)],
+        dropped: &HashSet<CoreHandle>,
+    ) -> HashMap<CoreHandle, Removal> {
+        let mut removals = HashMap::new();
+        for (position, box_) in exits {
+            for object in tree.objects_within(objects, std::slice::from_ref(box_)) {
+                removals.insert(object, Removal::Exit(*position));
+            }
+        }
+        let depth = |box_: &CoreHandle| {
+            leaving_boxes
+                .iter()
+                .filter(|other| {
+                    tree.is_within(&Place::Old(box_.clone()), &Place::Old((*other).clone()))
+                })
+                .count()
+        };
+        let mut outermost_first: Vec<(usize, &CoreHandle)> =
+            leaving_boxes.iter().enumerate().collect();
+        outermost_first.sort_by_key(|(_, box_)| depth(box_));
+        for (index, box_) in outermost_first {
+            for object in tree.objects_within(objects, std::slice::from_ref(box_)) {
+                removals.insert(object, Removal::Leaving(index));
+            }
+        }
+        for object in dropped {
+            removals.insert(object.clone(), Removal::Now);
+        }
+        removals
+    }
+
+    /// A batch must not cut a reference an object resolved when attached.
+    /// The references are each table-id property (`table_id_keys`) of a
+    /// live object naming an object of the table: a holder that stays with
+    /// a named object removed is a cut unless the holder's kind reads that
+    /// id at each use (`id_read_again`); a holder removed with a named
+    /// object that stays is a cut if the holder registered itself on what it
+    /// names (`registers_on_named`).
+    ///
+    /// Each removal (`Removal`) is checked on its own against everything
+    /// outside it, the other removals included: a holder and a named object
+    /// in different removals are a cut if either going first would be one,
+    /// since which goes first is not known at the batch
+    /// (`ExitSplitsReference`); one removal against what stays is
+    /// `DropCutsReference`. Only references with a side in a removal the
+    /// batch makes are read: one between what stays and the boxes already
+    /// leaving, or between two of those, was read when the later of its two
+    /// sides began to go.
+    ///
+    /// So the engine's own batch at an exit's end is never refused here:
+    /// nothing names a leaving box or anything in it after its exit starts,
+    /// so each reference touching it was read when it, or the other side,
+    /// began to go; the end makes no new removal, it only drops what was
+    /// already one removal, alone or with others ending in the same frame,
+    /// which joins removals and never splits one.
+    ///
+    /// The error is for the latest command whose removal takes a side.
     fn check_cut_references(
         tree: &TreeAfter,
         objects: &[Option<CoreHandle>],
         loaded_len: usize,
         ids: &HashMap<u32, (CoreHandle, usize)>,
-        dropped: &HashSet<CoreHandle>,
-        drops: &[(usize, CoreHandle)],
+        removals: &HashMap<CoreHandle, Removal>,
+        now: &[(usize, CoreHandle)],
     ) -> Option<BatchError> {
-        if dropped.is_empty() {
-            return None;
-        }
         let name = |slot: usize| {
             if slot < loaded_len {
                 return ObjectRef::Loaded(slot as u32);
@@ -884,13 +958,16 @@ impl Artboard {
                 .find(|(_, (_, at))| *at == slot)
                 .map_or(ObjectRef::Loaded(slot as u32), |(id, _)| ObjectRef::Id(*id))
         };
-        let position_of = |object: &CoreHandle| {
-            drops
+        // The command whose removal takes `object`, if the batch makes it.
+        let command_of = |object: &CoreHandle| match removals.get(object)? {
+            Removal::Now => now
                 .iter()
                 .find(|(_, element)| {
                     tree.is_within(&Place::Old(object.clone()), &Place::Old(element.clone()))
                 })
-                .map_or(0, |(position, _)| *position)
+                .map(|(position, _)| *position),
+            Removal::Exit(position) => Some(*position),
+            Removal::Leaving(_) => None,
         };
         let mut keys_by_kind: HashMap<u16, Vec<u16>> = HashMap::new();
         let mut first: Option<BatchError> = None;
@@ -901,7 +978,7 @@ impl Artboard {
             let Some(kind) = holder.core_type() else {
                 continue;
             };
-            let holder_dropped = dropped.contains(holder);
+            let holder_goes = removals.get(holder);
             let keys = keys_by_kind
                 .entry(kind)
                 .or_insert_with(|| table_id_keys(kind));
@@ -912,29 +989,41 @@ impl Artboard {
                 let Some(Some(named)) = objects.get(value as usize) else {
                     continue;
                 };
-                let named_dropped = dropped.contains(named);
-                let cut = if holder_dropped {
-                    !named_dropped && registers_on_named(kind, key)
-                } else {
-                    named_dropped && id_read_again(kind, key) != Some(IdRead::AtEachUse)
+                let named_goes = removals.get(named);
+                if holder_goes == named_goes {
+                    continue;
+                }
+                let Some(command) = command_of(holder).max(command_of(named)) else {
+                    continue;
                 };
+                let cut = (holder_goes.is_some() && registers_on_named(kind, key))
+                    || (named_goes.is_some()
+                        && id_read_again(kind, key) != Some(IdRead::AtEachUse));
                 if !cut {
                     continue;
                 }
-                let (survivor, survivor_slot, dropped, dropped_slot) = if holder_dropped {
-                    (named, value as usize, holder, slot)
-                } else {
-                    (holder, slot, named, value as usize)
-                };
-                let error = BatchError {
-                    command: position_of(dropped),
-                    problem: BatchProblem::DropCutsReference {
-                        survivor: name(survivor_slot),
-                        survivor_kind: survivor.core_type().unwrap_or_default(),
+                let problem = match (holder_goes, named_goes) {
+                    (Some(_), Some(_)) => BatchProblem::ExitSplitsReference {
+                        holder: name(slot),
+                        holder_kind: kind,
                         property: key,
-                        dropped: name(dropped_slot),
+                        named: name(value as usize),
+                        instead: INSTEAD_OF_AN_EXIT_SPLITTING_A_REFERENCE,
+                    },
+                    (Some(_), None) => BatchProblem::DropCutsReference {
+                        survivor: name(value as usize),
+                        survivor_kind: named.core_type().unwrap_or_default(),
+                        property: key,
+                        dropped: name(slot),
+                    },
+                    (None, _) => BatchProblem::DropCutsReference {
+                        survivor: name(slot),
+                        survivor_kind: kind,
+                        property: key,
+                        dropped: name(value as usize),
                     },
                 };
+                let error = BatchError { command, problem };
                 if first
                     .as_ref()
                     .is_none_or(|first| error.command < first.command)

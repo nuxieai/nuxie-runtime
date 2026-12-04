@@ -428,7 +428,28 @@ pub enum BatchProblem {
     ExitTargetOutside {
         slot: u32,
     },
+    /// The batch would remove the two sides of a reference at different
+    /// times: `holder` (its machine id, or its table index when it was
+    /// loaded), of kind `holder_kind`, names `named` by `property` as
+    /// `DropCutsReference` reads it, and the two are in different removals.
+    /// A batch removes in units, each at its own time: its plain drops
+    /// together, now; each box it starts leaving, when that exit ends; each
+    /// box already leaving, when its exit ends or a drop of a box above it
+    /// takes it. Which goes first is not known at the batch, and either
+    /// order would leave one side holding the other gone. `instead` is what
+    /// the caller does instead.
+    ExitSplitsReference {
+        holder: ObjectRef,
+        holder_kind: u16,
+        property: u16,
+        named: ObjectRef,
+        instead: &'static str,
+    },
 }
+
+/// What a caller does instead of a batch refused as `ExitSplitsReference`.
+pub const INSTEAD_OF_AN_EXIT_SPLITTING_A_REFERENCE: &str =
+    "give one exit to a box that holds both sides, or drop both at once";
 
 /// What a caller does instead of a move or drop refused as `ShapeAboveBox`.
 pub const INSTEAD_OF_A_BOX_UNDER_A_SHAPE: &str = "drop the nearest box above the shape, \

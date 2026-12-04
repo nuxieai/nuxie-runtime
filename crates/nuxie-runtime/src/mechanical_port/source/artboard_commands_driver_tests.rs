@@ -595,7 +595,7 @@ fn a_batch_of_value_sets_settles_in_its_driver_round() {
     assert_eq!(output.driver_rounds, 1, "an equal set is no change");
 }
 
-// ---- A blend the scene writer refuses ----
+// ---- A blend the scene writer writes ----
 
 /// What a driver round answered for each unsigned write.
 type WriteAnswers = Rc<RefCell<Vec<Result<bool, SceneWriteError>>>>;
@@ -640,6 +640,30 @@ fn write_unsigned(
         .expect("no step is running");
     page.step(FRAME);
     answers.take()
+}
+
+/// A blend the scene writer writes to an object draws as the same object
+/// loaded with that blend: the drawable's blend reaches its paints and a
+/// paint's own blend reaches its render paint (UNIV-7695).
+#[test]
+fn a_blend_the_scene_writer_writes_draws_as_one_created_with_it() {
+    let mut different = Vec::new();
+    for write in blend_writes() {
+        let live = Live::load(&fixtures::blended(&write.before, &[])).expect("blended");
+        let mut page = Page::new(live, false);
+        page.live.frame(0.0);
+        let answers = write_unsigned(
+            &mut page,
+            vec![(write.object as usize, write.key, write.value)],
+        );
+        assert_eq!(answers, [Ok(true)], "{}", write.name);
+        if let Some(difference) =
+            first_difference(&blended_snapshots(&write.after), &page.live.snapshots())
+        {
+            different.push(format!("{}: {difference}", write.name));
+        }
+    }
+    assert!(different.is_empty(), "{different:#?}");
 }
 
 /// The scene writer refuses a blend value no blend reader takes, on a

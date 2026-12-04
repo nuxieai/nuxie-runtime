@@ -745,13 +745,15 @@ impl Artboard {
                     let property = part.owner.expect("checked");
                     let object = plan.parts[property].owner.expect("checked");
                     let animation = plan.parts[object].owner.expect("checked");
-                    let fps = handle(animation)
-                        .with_downcast::<LinearAnimation, _>(|animation| animation.base.fps())
+                    let rate = handle(animation)
+                        .with_downcast::<LinearAnimation, _>(|animation| {
+                            animation.base.cells().rate()
+                        })
                         .expect("an animation");
                     let property = handle(property);
                     this.with_mut(|frame| {
                         if let Some(frame) = frame.as_key_frame_mut() {
-                            add_key_frame_to(fps, &property, this.clone(), frame);
+                            add_key_frame_to(rate, &property, this.clone(), frame);
                         }
                     });
                 }

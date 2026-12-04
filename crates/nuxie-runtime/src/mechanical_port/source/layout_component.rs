@@ -82,8 +82,8 @@ pub fn layout_reaches(owner: &CoreHandle) -> bool {
         if !is_transparent_layout_container(&current) {
             return false;
         }
-        let active = current
-            .with_downcast::<crate::mechanical_port::source::solo::Solo, _>(|solo| {
+        let active =
+            current.with_downcast::<crate::mechanical_port::source::solo::Solo, _>(|solo| {
                 solo.active_component()
             });
         if let Some(active) = active

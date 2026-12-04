@@ -130,16 +130,15 @@ fn ancestor_facts(
 ) -> (Vec<String>, Vec<String>) {
     use crate::mechanical_port::source::{
         constraints::scrolling::scroll_constraint::ScrollConstraint,
-        generated::{
-            layout::n_sliced_node_base::NSlicedNodeBase, shapes::shape_base::ShapeBase,
-        },
+        generated::{layout::n_sliced_node_base::NSlicedNodeBase, shapes::shape_base::ShapeBase},
         shapes::paint::{
             angular_gradient::AngularGradient, linear_gradient::LinearGradient,
             radial_gradient::RadialGradient,
         },
         text::text_input::TextInput,
     };
-    let name = |handle: &Option<CoreHandle>| handle.as_ref().map_or_else(|| "none".to_owned(), place);
+    let name =
+        |handle: &Option<CoreHandle>| handle.as_ref().map_or_else(|| "none".to_owned(), place);
     let parent_of = |handle: &CoreHandle| {
         handle
             .with(|object| object.component_parent_handle())
@@ -155,13 +154,18 @@ fn ancestor_facts(
         }
         None
     };
-    let sliced_node_above =
-        |node: &CoreHandle| at_or_above(parent_of(node), &|node| node.is_type_of(NSlicedNodeBase::TYPE_KEY));
+    let sliced_node_above = |node: &CoreHandle| {
+        at_or_above(parent_of(node), &|node| {
+            node.is_type_of(NSlicedNodeBase::TYPE_KEY)
+        })
+    };
     let mut facts = Vec::new();
     let mut stale = Vec::new();
     let mut fact = |path: &str, what: &str, kept: String, found: String| {
         if kept != found {
-            stale.push(format!("{path} {what}: kept {kept}, the tree gives {found}"));
+            stale.push(format!(
+                "{path} {what}: kept {kept}, the tree gives {found}"
+            ));
         }
         facts.push(format!("{path} {what} {kept}"));
     };
@@ -185,20 +189,30 @@ fn ancestor_facts(
             .with(|object| object.as_shape().map(|shape| shape.deformer()))
             .flatten()
         {
-            fact(path, "sliced node", name(&kept), name(&sliced_node_above(handle)));
+            fact(
+                path,
+                "sliced node",
+                name(&kept),
+                name(&sliced_node_above(handle)),
+            );
         }
         let gradient = handle
             .with_downcast::<LinearGradient, _>(LinearGradient::kept_ancestors)
             .or_else(|| {
-                handle.with_downcast::<RadialGradient, _>(|gradient| gradient.base.base.kept_ancestors())
+                handle.with_downcast::<RadialGradient, _>(|gradient| {
+                    gradient.base.base.kept_ancestors()
+                })
             })
             .or_else(|| {
-                handle.with_downcast::<AngularGradient, _>(|gradient| gradient.base.base.kept_ancestors())
+                handle.with_downcast::<AngularGradient, _>(|gradient| {
+                    gradient.base.base.kept_ancestors()
+                })
             });
         if let Some((container, kept)) = gradient {
             let grandparent = parent_of(handle).and_then(|parent| parent_of(&parent));
             let found = at_or_above(grandparent, &|node| {
-                node.with(|object| object.as_node().is_some()).unwrap_or(false)
+                node.with(|object| object.as_node().is_some())
+                    .unwrap_or(false)
             });
             fact(path, "gradient paints", name(&container), name(&found));
             let found = found
@@ -210,10 +224,13 @@ fn ancestor_facts(
             .with(|object| object.as_path().map(|path| path.cells().shape_handle()))
             .flatten()
         {
-            let found = at_or_above(parent_of(handle), &|node| node.is_type_of(ShapeBase::TYPE_KEY));
+            let found = at_or_above(parent_of(handle), &|node| {
+                node.is_type_of(ShapeBase::TYPE_KEY)
+            });
             fact(path, "path of", name(&kept), name(&found));
         }
-        if let Some(kept) = handle.with_downcast::<TextInput, _>(TextInput::kept_scroll_constraint) {
+        if let Some(kept) = handle.with_downcast::<TextInput, _>(TextInput::kept_scroll_constraint)
+        {
             let found = parent_of(handle)
                 .and_then(|parent| parent_of(&parent))
                 .and_then(|grandparent| {
@@ -3792,17 +3809,20 @@ mod fixtures {
             let row = css_box(&mut b, &mut next, parent, row_name, &row_css, None);
             ids.insert(*row_name, row as u32);
             for item in boxes {
-                let id = css_box(&mut b, &mut next, row, item.name(), &sized(40.0, 40.0), None);
+                let id = css_box(
+                    &mut b,
+                    &mut next,
+                    row,
+                    item.name(),
+                    &sized(40.0, 40.0),
+                    None,
+                );
                 ids.insert(item.name(), id as u32);
                 match *item {
                     Sliced::Solid(_) => sliced_shape(&mut b, &mut next, id, false),
                     Sliced::Gradient(_) => sliced_shape(&mut b, &mut next, id, true),
                     Sliced::Grouped(_) => {
-                        obj(
-                            &mut b,
-                            "Node",
-                            &[("name", S("group")), ("parentId", U(id))],
-                        );
+                        obj(&mut b, "Node", &[("name", S("group")), ("parentId", U(id))]);
                         let group = next;
                         next += 1;
                         sliced_shape(&mut b, &mut next, group, true);
@@ -3863,6 +3883,263 @@ mod fixtures {
             ],
         );
         b
+    }
+
+    /// A 100 by 40 box of a scroll scene: colored (`Plain`), or colored and
+    /// holding a text input (`Typed`), whose scroll constraint is the one on
+    /// the box's parent.
+    #[derive(Clone, Copy, Debug)]
+    pub(super) enum Scrolled {
+        Plain(&'static str),
+        Typed(&'static str),
+    }
+
+    impl Scrolled {
+        pub(super) fn name(&self) -> &'static str {
+            match *self {
+                Scrolled::Plain(name) | Scrolled::Typed(name) => name,
+            }
+        }
+    }
+
+    /// Where a scroll scene's content "c1" sits, and in what kind of
+    /// artboard.
+    #[derive(Clone, Copy, Debug)]
+    pub(super) struct ScrollShape {
+        /// Every box has a CSS record; else none has (a translated
+        /// artboard).
+        pub(super) css: bool,
+        /// View "v3" has a CSS record (with `css` only).
+        pub(super) v3_css: bool,
+        /// "c1" sits in "v3", and "v1" is empty.
+        pub(super) c1_in_v3: bool,
+    }
+
+    /// A 400 by 100 artboard holding a row "row" of four 100 by 100 boxes:
+    /// views "v1" and "v2" that scroll vertically, a column "plain", and a
+    /// view "v3". "v1" holds the 100 by 200 column "c1" (or "v3" does) and
+    /// "v2" the column "c2", each with a scroll constraint written right
+    /// after its style (and record). `columns` fill "c1", "c2" and "plain",
+    /// in order. Answers the bytes and the ids by name; `"<name> first"`
+    /// names the object a box placed first in "<name>" is written after.
+    pub(super) fn scroll_scene(
+        shape: ScrollShape,
+        columns: &[Vec<Scrolled>; 3],
+    ) -> (Vec<u8>, std::collections::HashMap<String, u32>) {
+        use V::*;
+        let mut b;
+        let mut next;
+        if shape.css {
+            b = header(400.0, 100.0);
+            next = 3;
+        } else {
+            b = paint_header();
+            obj(&mut b, "Backboard", &[]);
+            obj(
+                &mut b,
+                "Artboard",
+                &[
+                    ("name", S("scrolls")),
+                    ("width", F(400.0)),
+                    ("height", F(100.0)),
+                    ("styleId", U(1)),
+                ],
+            );
+            obj(
+                &mut b,
+                "LayoutComponentStyle",
+                &[("parentId", U(0)), ("flexDirectionValue", U(2))],
+            );
+            next = 2;
+        }
+        type Ids = std::collections::HashMap<String, u32>;
+        // A box with its style, a CSS record when `css`, and a fill when
+        // `color` is given; laid out as a row, or a column when `column`,
+        // scrolling vertically when `scroll`. Named in `ids` with `first`.
+        #[allow(clippy::too_many_arguments)]
+        fn scroll_box(
+            b: &mut Vec<u8>,
+            next: &mut u64,
+            ids: &mut Ids,
+            css: bool,
+            parent: u64,
+            name: &str,
+            (width, height): (f32, f32),
+            column: bool,
+            scroll: bool,
+            color: Option<u32>,
+        ) -> u64 {
+            use V::*;
+            let id = *next;
+            if css {
+                let mut record = sized(width, height);
+                record.push(("display", U(1)));
+                if column {
+                    record.push(("flexDirection", U(2)));
+                }
+                if scroll {
+                    record.push(("overflowY", U(2)));
+                }
+                css_box(b, next, parent, name, &record, color);
+            } else {
+                obj(
+                    b,
+                    "LayoutComponent",
+                    &[
+                        ("name", S(name)),
+                        ("parentId", U(parent)),
+                        ("width", F(width)),
+                        ("height", F(height)),
+                        ("styleId", U(id + 1)),
+                    ],
+                );
+                obj(
+                    b,
+                    "LayoutComponentStyle",
+                    &[
+                        ("parentId", U(id)),
+                        ("flexDirectionValue", U(if column { 0 } else { 2 })),
+                    ],
+                );
+                *next += 2;
+                if let Some(color) = color {
+                    obj(b, "Fill", &[("parentId", U(id))]);
+                    obj(
+                        b,
+                        "SolidColor",
+                        &[("parentId", U(*next)), ("colorValue", Color(color))],
+                    );
+                    *next += 2;
+                }
+            }
+            ids.insert(name.to_owned(), id as u32);
+            ids.insert(
+                format!("{name} first"),
+                (id + if css { 2 } else { 1 }) as u32,
+            );
+            id
+        }
+        // The boxes of a column, each colored by its name so that it draws
+        // the same wherever a scene writes it.
+        fn items(
+            b: &mut Vec<u8>,
+            next: &mut u64,
+            ids: &mut Ids,
+            css: bool,
+            parent: u64,
+            boxes: &[Scrolled],
+        ) {
+            use V::*;
+            for item in boxes {
+                let name = item.name();
+                let color = [RED, GREEN, BLUE, YELLOW][usize::from(name.as_bytes()[0]) % 4];
+                let id = scroll_box(
+                    b,
+                    next,
+                    ids,
+                    css,
+                    parent,
+                    name,
+                    (100.0, 40.0),
+                    false,
+                    false,
+                    Some(color),
+                );
+                if let Scrolled::Typed(name) = item {
+                    obj(
+                        b,
+                        "TextInput",
+                        &[
+                            ("name", S(&format!("{name} input"))),
+                            ("parentId", U(id)),
+                            ("text", S("")),
+                        ],
+                    );
+                    *next += 1;
+                }
+            }
+        }
+        // A 100 by 200 column with a scroll constraint, under `view`.
+        fn content(
+            b: &mut Vec<u8>,
+            next: &mut u64,
+            ids: &mut Ids,
+            css: bool,
+            view: u64,
+            name: &str,
+            boxes: &[Scrolled],
+        ) {
+            use V::*;
+            let column = scroll_box(
+                b,
+                next,
+                ids,
+                css,
+                view,
+                name,
+                (100.0, 200.0),
+                true,
+                false,
+                None,
+            );
+            obj(b, "ScrollConstraint", &[("parentId", U(column))]);
+            ids.insert(format!("{name} first"), *next as u32);
+            *next += 1;
+            items(b, next, ids, css, column, boxes);
+        }
+        let css = shape.css;
+        let mut ids = Ids::new();
+        let (b_, n_) = (&mut b, &mut next);
+        let row = scroll_box(
+            b_,
+            n_,
+            &mut ids,
+            css,
+            0,
+            "row",
+            (400.0, 100.0),
+            false,
+            false,
+            None,
+        );
+        let view = |b: &mut Vec<u8>, next: &mut u64, ids: &mut Ids, css: bool, name: &str| {
+            scroll_box(
+                b,
+                next,
+                ids,
+                css,
+                row,
+                name,
+                (100.0, 100.0),
+                false,
+                css,
+                None,
+            )
+        };
+        let v1 = view(b_, n_, &mut ids, css, "v1");
+        if !shape.c1_in_v3 {
+            content(b_, n_, &mut ids, css, v1, "c1", &columns[0]);
+        }
+        let v2 = view(b_, n_, &mut ids, css, "v2");
+        content(b_, n_, &mut ids, css, v2, "c2", &columns[1]);
+        let plain = scroll_box(
+            b_,
+            n_,
+            &mut ids,
+            css,
+            row,
+            "plain",
+            (100.0, 100.0),
+            true,
+            false,
+            None,
+        );
+        items(b_, n_, &mut ids, css, plain, &columns[2]);
+        let v3 = view(b_, n_, &mut ids, css && shape.v3_css, "v3");
+        if shape.c1_in_v3 {
+            content(b_, n_, &mut ids, css, v3, "c1", &columns[0]);
+        }
+        (b, ids)
     }
 
     /// `flex_row`, with each of the three boxes animating its layout
@@ -5801,6 +6078,301 @@ fn a_box_is_not_moved_where_no_layout_reaches() {
         ObjectRef::Loaded(ids["out"]),
     )])
     .expect("a box moved out of a sliced node");
+}
+
+use fixtures::{ScrollShape, Scrolled};
+
+/// A scroll scene's columns, in order (see `fixtures::scroll_scene`).
+const SCROLL_COLUMNS: [&str; 3] = ["c1", "c2", "plain"];
+
+/// `columns` with the box named `name` taken out.
+fn scrolled_without(columns: &[Vec<Scrolled>; 3], name: &str) -> [Vec<Scrolled>; 3] {
+    columns.clone().map(|column| {
+        column
+            .into_iter()
+            .filter(|item| item.name() != name)
+            .collect()
+    })
+}
+
+/// `columns` with the box named `name` placed in column `column` at `at`,
+/// counted among the other boxes.
+fn scrolled_moved(
+    columns: &[Vec<Scrolled>; 3],
+    name: &str,
+    column: usize,
+    at: usize,
+) -> [Vec<Scrolled>; 3] {
+    let item = *columns
+        .iter()
+        .flatten()
+        .find(|item| item.name() == name)
+        .expect("a box of the scene");
+    let mut moved = scrolled_without(columns, name);
+    moved[column].insert(at, item);
+    moved
+}
+
+/// One case on a scroll scene: batches applied in turn, with a frame drawn
+/// between two, and the scene a file is written in to compare with.
+struct ScrollCase {
+    name: String,
+    batches: Vec<Vec<Command>>,
+    expected: (ScrollShape, [Vec<Scrolled>; 3]),
+}
+
+/// Every case on a scroll scene: each box dropped; each box moved to every
+/// place of every column, alone and in one batch after the content "c1"
+/// moves to the other view; and "c1" moved to the other view, alone and
+/// back in a second batch. A box moved between the columns takes the scroll
+/// constraint of its new column for the text input it holds; "c1" moved
+/// between a CSS view and a translated one decides its scroll mode again.
+fn scroll_cases(shape: ScrollShape, columns: &[Vec<Scrolled>; 3]) -> Vec<ScrollCase> {
+    let (_, ids) = fixtures::scroll_scene(shape, columns);
+    let loaded = |name: &str| ObjectRef::Loaded(ids[name]);
+    let first = |name: &str| ObjectRef::Loaded(ids[&format!("{name} first")]);
+    // A place in a column of `columns`, as a file writes it: after the box
+    // before it, or first, after the column's scroll constraint.
+    let after = |columns: &[Vec<Scrolled>; 3], column: usize, at: usize| {
+        Some(at.checked_sub(1).map_or_else(
+            || first(SCROLL_COLUMNS[column]),
+            |before| loaded(columns[column][before].name()),
+        ))
+    };
+    let (home, other) = if shape.c1_in_v3 {
+        ("v3", "v1")
+    } else {
+        ("v1", "v3")
+    };
+    let content_to = |view: &str| Command::Move {
+        id: loaded("c1"),
+        parent: loaded(view),
+        after: Some(first(view)),
+    };
+    let moved_shape = ScrollShape {
+        c1_in_v3: !shape.c1_in_v3,
+        ..shape
+    };
+    let names: Vec<&'static str> = columns.iter().flatten().map(Scrolled::name).collect();
+    let mut cases = Vec::new();
+    let mut case = |name: String, batches: Vec<Vec<Command>>, expected| {
+        cases.push(ScrollCase {
+            name,
+            batches,
+            expected,
+        });
+    };
+    for name in &names {
+        case(
+            format!("drop {name}"),
+            vec![vec![Command::Drop {
+                element: loaded(name),
+            }]],
+            (shape, scrolled_without(columns, name)),
+        );
+        let others = scrolled_without(columns, name);
+        for column in 0..3 {
+            for at in 0..=others[column].len() {
+                let place = format!("{}:{at}", SCROLL_COLUMNS[column]);
+                let command = Command::Move {
+                    id: loaded(name),
+                    parent: loaded(SCROLL_COLUMNS[column]),
+                    after: after(&others, column, at),
+                };
+                let expected = scrolled_moved(columns, name, column, at);
+                case(
+                    format!("move {name} to {place}"),
+                    vec![vec![command.clone()]],
+                    (shape, expected.clone()),
+                );
+                case(
+                    format!("move c1 to {other}, move {name} to {place}"),
+                    vec![vec![content_to(other), command]],
+                    (moved_shape, expected),
+                );
+            }
+        }
+    }
+    case(
+        format!("move c1 to {other}"),
+        vec![vec![content_to(other)]],
+        (moved_shape, columns.clone()),
+    );
+    case(
+        format!("move c1 to {other}; back"),
+        vec![vec![content_to(other)], vec![content_to(home)]],
+        (shape, columns.clone()),
+    );
+    cases
+}
+
+/// How `case` on the scroll scene `start` differs from the file written in
+/// its final tree.
+fn scroll_case_difference(
+    start: ScrollShape,
+    columns: &[Vec<Scrolled>; 3],
+    case: &ScrollCase,
+) -> Option<String> {
+    let (expected, _) = fixtures::scroll_scene(case.expected.0, &case.expected.1);
+    let file = Live::load(&expected).expect("the final tree loads");
+    file.frame(0.0);
+    let (bytes, _) = fixtures::scroll_scene(start, columns);
+    let live = Live::load(&bytes).expect("the scene loads");
+    live.frame(0.0);
+    for (index, batch) in case.batches.iter().enumerate() {
+        if index > 0 {
+            // A host draws between batches.
+            live.frame(0.0);
+        }
+        if let Err(error) = live.apply(batch) {
+            return Some(format!("batch {index} is refused: {error:?}"));
+        }
+    }
+    let difference = first_difference(&file.snapshots(), &live.snapshots());
+    for _ in 0..4 {
+        live.frame(1.0 / 60.0);
+    }
+    difference
+}
+
+/// The scroll scenes this module proves moves on: two CSS views, a CSS
+/// view and a translated one (mixed), and a translated artboard.
+fn scroll_shapes() -> [(&'static str, ScrollShape); 3] {
+    let shape = |css, v3_css| ScrollShape {
+        css,
+        v3_css,
+        c1_in_v3: false,
+    };
+    [
+        ("css", shape(true, true)),
+        ("mixed", shape(true, false)),
+        ("translated", shape(false, false)),
+    ]
+}
+
+/// Whether each text input keeps a scroll constraint, and the kept scroll
+/// mode of each scroll constraint, in table order, as a scroll scene's
+/// instance holds them.
+fn scroll_facts(live: &Live) -> (Vec<bool>, Vec<&'static str>) {
+    use crate::mechanical_port::source::constraints::scrolling::scroll_constraint::ScrollConstraint;
+    use crate::mechanical_port::source::text::text_input::TextInput;
+    let objects: Vec<CoreHandle> = live.table().into_iter().flatten().collect();
+    let bound = objects
+        .iter()
+        .filter_map(|object| {
+            object.with_downcast::<TextInput, _>(|input| input.kept_scroll_constraint().is_some())
+        })
+        .collect();
+    let modes = objects
+        .iter()
+        .filter_map(|object| {
+            object.with_downcast::<ScrollConstraint, _>(|scroll| scroll.kept_scroll_mode())
+        })
+        .collect();
+    (bound, modes)
+}
+
+/// Boxes holding a text input, moved between scroll columns and out of
+/// them, and scroll content moved between views, in CSS, mixed and
+/// translated scenes: every case of `scroll_cases` must equal the file
+/// written in its final tree, every kept ancestor fact included. The
+/// scenes are written as files, since a text input cannot be created by
+/// command.
+#[test]
+fn moves_between_scrolls_equal_the_file_in_the_final_tree() {
+    use Scrolled::{Plain, Typed};
+    let columns = [
+        vec![Typed("a"), Plain("b")],
+        vec![Typed("c")],
+        vec![Plain("d"), Typed("e")],
+    ];
+    let mut tally: std::collections::BTreeMap<String, usize> = Default::default();
+    let mut mismatches = Vec::new();
+    for (scene, shape) in scroll_shapes() {
+        for case in scroll_cases(shape, &columns) {
+            let kind = case
+                .name
+                .split_whitespace()
+                .next()
+                .unwrap_or_default()
+                .to_owned();
+            *tally.entry(kind).or_default() += 1;
+            let outcome = catch_unwind(AssertUnwindSafe(|| {
+                scroll_case_difference(shape, &columns, &case)
+            }));
+            match outcome {
+                Ok(None) => {}
+                Ok(Some(difference)) => {
+                    mismatches.push(format!("{scene}, {}: {difference}", case.name));
+                }
+                Err(_) => mismatches.push(format!("{scene}, {}: panics", case.name)),
+            }
+        }
+    }
+    eprintln!(
+        "[commands] scroll scenes: {} scenes, cases {tally:?}, {} differ",
+        scroll_shapes().len(),
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(20) {
+        eprintln!("[commands] {mismatch}");
+    }
+    assert!(mismatches.is_empty(), "{} mismatches", mismatches.len());
+}
+
+/// The scroll scenes hold what they are meant to prove: text inputs under
+/// a scroll column keep its constraint, one in the plain column none, and
+/// after a batch that moves them across, the other way round; a content
+/// moved from a CSS view to a translated one decides "translated".
+#[test]
+fn the_scroll_scenes_hold_the_facts_they_prove() {
+    use Scrolled::{Plain, Typed};
+    let columns = [
+        vec![Typed("a"), Plain("b")],
+        vec![Typed("c")],
+        vec![Plain("d"), Typed("e")],
+    ];
+    for (scene, shape) in scroll_shapes() {
+        let (bytes, ids) = fixtures::scroll_scene(shape, &columns);
+        let live = Live::load(&bytes).expect("a scroll scene");
+        live.frame(0.0);
+        let mode = if shape.css { "css" } else { "translated" };
+        // Text inputs in "a", "c" and "e", in table order.
+        assert_eq!(
+            scroll_facts(&live),
+            (vec![true, true, false], vec![mode, mode]),
+            "{scene}"
+        );
+        live.apply(&[
+            Command::Move {
+                id: ObjectRef::Loaded(ids["c1"]),
+                parent: ObjectRef::Loaded(ids["v3"]),
+                after: Some(ObjectRef::Loaded(ids["v3 first"])),
+            },
+            Command::Move {
+                id: ObjectRef::Loaded(ids["e"]),
+                parent: ObjectRef::Loaded(ids["c2"]),
+                after: None,
+            },
+            Command::Move {
+                id: ObjectRef::Loaded(ids["a"]),
+                parent: ObjectRef::Loaded(ids["plain"]),
+                after: None,
+            },
+        ])
+        .expect("the moves apply");
+        live.frame(0.0);
+        let c1_mode = if shape.css && shape.v3_css {
+            "css"
+        } else {
+            "translated"
+        };
+        assert_eq!(
+            scroll_facts(&live),
+            (vec![false, true, true], vec![c1_mode, mode]),
+            "{scene}"
+        );
+    }
 }
 
 /// The parent-changed step, run on a loaded box with the rebuild after it,

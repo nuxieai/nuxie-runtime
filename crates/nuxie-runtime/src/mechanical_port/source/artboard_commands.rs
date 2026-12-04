@@ -290,13 +290,12 @@ pub enum BatchProblem {
     },
     /// Only a layout box other than the artboard can be dropped.
     DropNotLayoutBox(ObjectRef),
-    /// Nothing is dropped while a state machine instance is bound to this
-    /// instance. A bound instance keeps the objects it was built from: its
-    /// hit components, the targets its listeners act on and hold during a
-    /// gesture, and the resets of the transitions it runs; a later advance
-    /// or pointer event would read a dropped one (some of those reads expect
-    /// a live object). Rebuilding them after a batch comes in stage 2. A
-    /// create is applied: the new objects are not hit-tested until then.
+    /// A drop that starts an exit, while a state machine instance is bound
+    /// to this instance. A bound instance derives its tree part again after
+    /// a drop (stage 2, UNIV-7709), but its derived hit lists do not yet
+    /// leave out a leaving box, which takes no hit (`Artboard::hit_test`).
+    /// A drop with no exit applies, and so does the engine's own drop at an
+    /// exit's end.
     DropWhileStateMachineBound,
     DropRoot,
     /// An object created in this batch cannot be dropped in it.

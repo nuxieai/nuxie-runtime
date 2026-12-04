@@ -93,13 +93,27 @@ impl AnimationReset {
         }
     }
 
+    /// Whether a value written for `object_id` applies. Our layer
+    /// (UNIV-7709): a target that has gone applies nothing. A batch of
+    /// commands can drop an object a reset was written for while its
+    /// transition or blend state runs; upstream resolves the id and writes
+    /// through it unchecked (`animation_reset.cpp:43-63`), where its editor
+    /// never drops a target mid-run. This is the rule a keyed object keeps
+    /// when its target has gone (`KeyedObject::apply` applies nothing), and
+    /// the one place it is kept for a reset: its writes (`apply`) and its
+    /// seeds of a blend accumulator (`seed`) both ask here. An accumulator
+    /// holds only what was seeded or applied this frame, each through a
+    /// target that resolved, so it never writes to a gone one.
+    fn applies_to<T: AnimationResetTarget>(artboard: &T, object_id: u32) -> bool {
+        artboard.resolves(object_id)
+    }
+
     pub fn apply<T: AnimationResetTarget>(&self, artboard: &mut T) {
         self.for_each_value(|object_id, property_key, value| {
+            if !Self::applies_to(artboard, object_id) {
+                return;
+            }
             let field_id = T::property_field_id(property_key);
-            assert!(
-                artboard.resolves(object_id),
-                "AnimationReset resolved a missing object"
-            );
             if field_id == 2 {
                 artboard.set_double(object_id, property_key, value);
             } else if field_id == 3 {
@@ -112,9 +126,12 @@ impl AnimationReset {
 
     pub fn seed<T: AnimationResetTarget>(&self, artboard: &T, accumulator: &mut BlendAccumulator) {
         self.for_each_value(|object_id, property_key, value| {
+            if !Self::applies_to(artboard, object_id) {
+                return;
+            }
             let object = artboard
                 .resolve(object_id)
-                .expect("AnimationReset resolved a missing object");
+                .expect("a target the reset applies to resolves");
             match T::property_field_id(property_key) {
                 2 => accumulator.seed_double(&object, property_key as i32, value),
                 3 => accumulator.seed_color(&object, property_key as i32, value as i32 as u32),

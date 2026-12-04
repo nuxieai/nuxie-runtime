@@ -909,6 +909,7 @@ pub fn batch_problem_code(problem: &BatchProblem) -> u32 {
         BatchProblem::ReadOnlyAtLoad { .. } => 24,
         BatchProblem::NamesAnAsset { .. } => 25,
         BatchProblem::DropNotLayoutBox(_) => 26,
+        // Since stage 2 (UNIV-7709), only for a drop that starts an exit.
         BatchProblem::DropWhileStateMachineBound => 27,
         BatchProblem::DropRoot => 28,
         BatchProblem::DropNewObject(_) => 29,

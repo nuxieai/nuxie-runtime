@@ -19,7 +19,7 @@ use nuxie_render_api::{PersistentFactory, RecordingFactory, Vec2D};
 
 /// Local ids of the page.
 const A: u64 = 3;
-const B: u64 = 9;
+const BOX_B: u64 = 9;
 const B_RECORD: u64 = 11;
 const DOT: u64 = 15;
 const C: u64 = 19;
@@ -136,13 +136,13 @@ fn page(hide: Hide) -> Vec<u8> {
         Hide::Written => vec![("visibility", U(1))],
         Hide::Never | Hide::Keyed => vec![],
     };
-    css_box(&mut b, B, 0, "B", (100.0, 80.0), B_COLOR, &hidden); // 9 to 14
+    css_box(&mut b, BOX_B, 0, "B", (100.0, 80.0), B_COLOR, &hidden); // 9 to 14
     obj(
         &mut b,
         "Shape",
         &[
             ("name", S("Dot")),
-            ("parentId", U(B)),
+            ("parentId", U(BOX_B)),
             ("x", F(80.0)),
             ("y", F(60.0)),
         ],
@@ -165,7 +165,7 @@ fn page(hide: Hide) -> Vec<u8> {
     css_box(
         &mut b,
         C,
-        B,
+        BOX_B,
         "C",
         (40.0, 20.0),
         C_COLOR,
@@ -207,7 +207,7 @@ fn page(hide: Hide) -> Vec<u8> {
         &mut b,
         "StateMachineListenerSingle",
         &[
-            ("targetId", U(B)),
+            ("targetId", U(BOX_B)),
             ("listenerTypeValue", U(ListenerType::Click as u64)),
         ],
     );
@@ -393,7 +393,7 @@ fn a_visible_box_is_drawn_tapped_and_read() {
         assert!(painted.contains(&color), "{color:08x} in {painted:08x?}");
     }
     assert!(played.clicks_b(70.0, 80.0));
-    assert!(played.hit(70.0, 80.0).contains(&(B as usize)));
+    assert!(played.hit(70.0, 80.0).contains(&(BOX_B as usize)));
     assert_eq!(played.read(), ["A", "B", "C", "E"]);
     assert_eq!(played.top(E), 120.0);
 }
@@ -415,7 +415,7 @@ fn a_hidden_box_keeps_its_place_but_is_not_drawn_tapped_or_read() {
         assert!(!painted.contains(&color), "{color:08x} in {painted:08x?}");
     }
     assert!(!played.clicks_b(70.0, 80.0));
-    assert!(!played.hit(70.0, 80.0).contains(&(B as usize)));
+    assert!(!played.hit(70.0, 80.0).contains(&(BOX_B as usize)));
     assert_eq!(played.read(), ["A", "C", "E"]);
 }
 
@@ -435,7 +435,7 @@ fn a_key_on_visibility_holds_until_the_next() {
         assert!(read.contains(&"C".to_owned()), "{read:?}");
         let tapped = played.clicks_b(70.0, 80.0);
         assert_eq!(tapped, drawn, "tapped as drawn");
-        assert_eq!(played.hit(70.0, 80.0).contains(&(B as usize)), drawn);
+        assert_eq!(played.hit(70.0, 80.0).contains(&(BOX_B as usize)), drawn);
         assert_eq!(played.top(E), 120.0, "B keeps its place");
         drawn
     };

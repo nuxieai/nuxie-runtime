@@ -687,7 +687,9 @@ const ACCEPTED_VALUES: &[(u16, &[RangeInclusive<u32>])] = &[
     // Frames per second: the reader divides by it unchecked (a key frame's
     // seconds, upstream keyframe.cpp:10; the start and end seconds,
     // linear_animation.cpp:175-182), so a file at 0 plays NaN times. No
-    // other rate keeps a definition's key times, so 0 is refused.
+    // other rate keeps a definition's key times, so 0 is refused. Every
+    // other rate, up to u32::MAX, times the key frames and the clock alike
+    // (`LinearAnimationCells::rate`, `KeyFrame::compute_seconds_at`).
     (LinearAnimationBase::FPS_PROPERTY_KEY, &[1..=u32::MAX]),
 ];
 

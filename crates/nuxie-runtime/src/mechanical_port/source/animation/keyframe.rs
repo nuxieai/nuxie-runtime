@@ -27,14 +27,25 @@ impl KeyFrame {
         self.cells.seconds()
     }
 
-    /// keyframe.cpp:10 divides by the rate unchecked. Our layer (UNIV-7604):
-    /// a rate of 0 reads as 1 (`LinearAnimationCells::rate`), so the frames
-    /// keep their order and no seconds are NaN or infinite; an animation at
-    /// rate 0 holds its pose, so these seconds are never reached in time.
+    /// The key frame's seconds at `rate` frames per second: the animation's
+    /// one rate (`LinearAnimationCells::rate`), which its clock reads too.
+    /// keyframe.cpp:10 divides by the animation's `uint32_t` fps passed as
+    /// an `int` (keyed_property_importer.cpp:17), unchecked, while the clock
+    /// divides by it as a `float` (linear_animation.cpp:177, :181). Our layer
+    /// (UNIV-7604): one rate for both. A rate of 0 reads as 1, so the frames
+    /// keep their order and no seconds are NaN or infinite (an animation at
+    /// fps 0 holds its pose, so these seconds are never reached in time); a
+    /// rate past `i32::MAX` stays positive, where the `int` would turn it
+    /// negative and put every key frame before the clock's start.
+    pub(crate) fn compute_seconds_at(&mut self, rate: f32) {
+        self.cells.set_seconds(self.base.frame() as f32 / rate);
+    }
+
+    /// `compute_seconds_at` for a whole-number rate, as upstream's
+    /// `computeSeconds(int)` takes it; a rate below 1 reads as 1, as
+    /// `LinearAnimationCells::rate` reads a rate of 0.
     pub fn compute_seconds(&mut self, fps: i32) {
-        let rate = if fps == 0 { 1 } else { fps };
-        self.cells
-            .set_seconds(self.base.frame() as f32 / rate as f32);
+        self.compute_seconds_at(fps.max(1) as f32);
     }
 
     pub(crate) fn cells(&self) -> &Rc<KeyFrameCells> {

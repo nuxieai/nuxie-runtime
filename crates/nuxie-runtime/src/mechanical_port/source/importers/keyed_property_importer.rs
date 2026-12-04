@@ -21,19 +21,20 @@ impl KeyedPropertyImporter {
     }
 
     pub fn add_key_frame(&mut self, owner: CoreHandle, key_frame: &mut KeyFrame) {
-        let fps = self
+        let rate = self
             .animation
-            .with_downcast::<LinearAnimation, _>(|animation| animation.base.fps())
+            .with_downcast::<LinearAnimation, _>(|animation| animation.base.cells().rate())
             .expect("KeyedPropertyImporter retains a LinearAnimation");
-        add_key_frame_to(fps, &self.keyed_property, owner, key_frame);
+        add_key_frame_to(rate, &self.keyed_property, owner, key_frame);
     }
 }
 
 /// Import's step for one key frame, shared with a batch that makes one: its
-/// seconds come from its frame and the animation's fps, then the property
-/// takes it. `owner` is the frame's own handle.
+/// seconds come from its frame and the animation's rate (the one its clock
+/// reads, `LinearAnimationCells::rate`), then the property takes it.
+/// `owner` is the frame's own handle.
 pub(crate) fn add_key_frame_to(
-    fps: u32,
+    rate: f32,
     property: &CoreHandle,
     owner: CoreHandle,
     key_frame: &mut KeyFrame,
@@ -41,7 +42,7 @@ pub(crate) fn add_key_frame_to(
     // KeyFrame::import already borrows this same occurrence. Use its actual
     // embedded base for computeSeconds before transferring its handle to
     // the property, matching upstream without borrowing the arena slot again.
-    key_frame.compute_seconds(fps as i32);
+    key_frame.compute_seconds_at(rate);
     let cells = std::rc::Rc::clone(key_frame.cells());
     property
         .with_downcast_mut::<KeyedProperty, _>(|property| {

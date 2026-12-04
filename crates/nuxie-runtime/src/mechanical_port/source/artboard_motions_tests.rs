@@ -2006,6 +2006,111 @@ fn a_file_with_no_time_holds_its_pose() {
     }
 }
 
+/// An animation at the largest frame rate a file can carry (`u32::MAX`),
+/// keying box "a"'s opacity from 1 at frame 0 to 0 at frame 2^31 (half its
+/// duration of `u32::MAX` frames, so half a second): its key seconds and its
+/// clock read the one rate, so a quarter second in shows 0.5, loaded from a
+/// file and made by a batch alike, to the bit.
+#[test]
+fn a_huge_frame_rate_times_keys_and_clock_alike_in_file_and_batch() {
+    use crate::ArtboardInstance;
+    use crate::page_player::{PagePlayer, Playback};
+    use V::*;
+    let half = 1u32 << 31;
+    let mut bytes = fixtures::flex_row();
+    obj(
+        &mut bytes,
+        "LinearAnimation",
+        &[
+            ("name", S("huge")),
+            ("fps", U(u32::MAX.into())),
+            ("duration", U(u32::MAX.into())),
+        ],
+    );
+    obj(&mut bytes, "KeyedObject", &[("objectId", U(6))]);
+    obj(
+        &mut bytes,
+        "KeyedProperty",
+        &[("propertyKey", U(OPACITY.into()))],
+    );
+    for (frame, value) in [(0, 1.0), (half, 0.0)] {
+        obj(
+            &mut bytes,
+            "KeyFrameDouble",
+            &[
+                ("frame", U(frame.into())),
+                ("value", F(value)),
+                ("interpolationType", U(1)),
+            ],
+        );
+    }
+    let file = Live::load(&bytes).expect("the file");
+    let mut file_board =
+        ArtboardInstance::from_native_handle(file._file.clone(), 0, file.instance.clone());
+    let mut file_playback = Playback::LinearAnimation(Box::new(
+        file_board
+            .linear_animation_instance(0)
+            .expect("its animation"),
+    ));
+    let file_player = PagePlayer::default();
+
+    let batch = Live::load(&fixtures::flex_row()).expect("flex row");
+    let mut commands = vec![
+        part(1000, "LinearAnimation"),
+        set(
+            1000,
+            "LinearAnimation",
+            "fps",
+            CommandValue::Unsigned(u32::MAX),
+        ),
+        set(
+            1000,
+            "LinearAnimation",
+            "duration",
+            CommandValue::Unsigned(u32::MAX),
+        ),
+        part(1001, "KeyedObject"),
+        set(1001, "KeyedObject", "objectId", CommandValue::Unsigned(0)),
+        part(1002, "KeyedProperty"),
+        set(
+            1002,
+            "KeyedProperty",
+            "propertyKey",
+            CommandValue::Unsigned(OPACITY.into()),
+        ),
+    ];
+    for (at, frame, value) in [(1003, 0, 1.0), (1004, half, 0.0)] {
+        commands.extend([
+            part(at, "KeyFrameDouble"),
+            set(at, "KeyFrameDouble", "frame", CommandValue::Unsigned(frame)),
+            set(
+                at,
+                "KeyFrameDouble",
+                "interpolationType",
+                CommandValue::Unsigned(1),
+            ),
+            set(at, "KeyFrameDouble", "value", CommandValue::Number(value)),
+        ]);
+    }
+    commands.push(play(1, 1000, &[Some(ObjectRef::Loaded(6))]));
+    batch.apply(&commands).expect("the motion plays");
+    let mut batch_board =
+        ArtboardInstance::from_native_handle(batch._file.clone(), 0, batch.instance.clone());
+    let mut batch_playback = Playback::StaticArtboard;
+    let batch_player = PagePlayer::default();
+
+    for expected in [0.75, 0.5, 0.25] {
+        player_step(&file_player, &mut file_board, &mut file_playback, 0.125);
+        player_step(&batch_player, &mut batch_board, &mut batch_playback, 0.125);
+        let (from_file, from_batch) = (opacity(&file.loaded(6)), opacity(&batch.loaded(6)));
+        assert!(
+            (from_file - expected).abs() < 1e-3,
+            "the file shows {from_file}, not {expected}"
+        );
+        assert_eq!(from_file.to_bits(), from_batch.to_bits(), "file and batch");
+    }
+}
+
 /// A script reads an animation at fps 0 through the reader's rate: its
 /// duration is finite and equals the reader's, and setting its time by
 /// frames or by percentage holds the pose at the start (each first key

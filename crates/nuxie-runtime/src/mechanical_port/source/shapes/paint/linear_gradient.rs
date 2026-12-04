@@ -83,15 +83,28 @@ impl LinearGradient {
         self.update_deformer();
     }
 
+    /// The node whose shape this gradient paints, and that shape's sliced
+    /// node as the gradient keeps it, for the command oracles (UNIV-7604).
+    #[cfg(test)]
+    pub(crate) fn kept_ancestors(&self) -> (Option<CoreHandle>, Option<CoreHandle>) {
+        (self.shape_paint_container.clone(), self.deformer.clone())
+    }
+
+    /// The sliced node deforming the shape this gradient paints, read from
+    /// the shape: none when the shape has none. Each rebuild reads it again
+    /// (UNIV-7604), so a gradient whose shape moved out of a sliced node
+    /// stops deforming; a gradient read only once, at load, starts with
+    /// none, so load is unchanged.
     fn update_deformer(&mut self) {
-        if let Some(container) = self.shape_paint_container.as_ref() {
-            if let Some(deformer) = container
-                .with(|container| container.as_shape().and_then(|shape| shape.deformer()))
-                .flatten()
-            {
-                self.deformer = deformer.with_downcast::<NSlicedNode, _>(|_| deformer.clone());
-            }
-        }
+        self.deformer = self
+            .shape_paint_container
+            .as_ref()
+            .and_then(|container| {
+                container
+                    .with(|container| container.as_shape().and_then(|shape| shape.deformer()))
+                    .flatten()
+            })
+            .and_then(|deformer| deformer.with_downcast::<NSlicedNode, _>(|_| deformer.clone()));
     }
 
     pub fn add_stop(&mut self, stop: CoreHandle) {

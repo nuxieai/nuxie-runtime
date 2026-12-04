@@ -349,6 +349,12 @@ impl TextInput {
     pub fn local_bounds(&self) -> Aabb {
         self.raw_text_input.bounds()
     }
+    /// The scroll constraint as this text input keeps it, for the command
+    /// oracles (UNIV-7604).
+    #[cfg(test)]
+    pub(crate) fn kept_scroll_constraint(&self) -> Option<CoreHandle> {
+        self.scroll_constraint.clone()
+    }
     /// Our layer (UNIV-7604): what a text input keeps about its ancestors,
     /// read from the tree as it stands: the scroll constraint it scrolls
     /// into view by, the one on its grandparent. Attach reads it here, and a

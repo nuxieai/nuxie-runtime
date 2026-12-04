@@ -2302,7 +2302,7 @@ impl Artboard {
         Self::place_element(parent, element, after);
         element.with_mut(|object| {
             if let Some(transform) = object.as_transform_component_mut() {
-                transform.cache_parent();
+                transform.derive_from_ancestors();
             }
         });
         if let Some(old) = &old {
@@ -2314,7 +2314,7 @@ impl Artboard {
         restyle_viewports();
         for child in &below {
             child.with_downcast_mut::<crate::mechanical_port::source::text::text_input::TextInput, _>(
-                |input| input.find_scroll_constraint(),
+                |input| input.derive_from_ancestors(),
             );
         }
     }

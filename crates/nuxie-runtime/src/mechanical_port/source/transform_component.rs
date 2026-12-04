@@ -244,14 +244,16 @@ impl TransformComponent {
     }
 
     pub fn on_added_clean(&mut self, _context: &mut dyn CoreContext) -> StatusCode {
-        self.cache_parent();
+        self.derive_from_ancestors();
         StatusCode::Ok
     }
 
-    /// The parent this component composes its world transform with, read
-    /// from its cached parent. Attach reads it, and so does a move to
-    /// another parent (UNIV-7604).
-    pub(crate) fn cache_parent(&mut self) {
+    /// Our layer (UNIV-7604): what a transform component keeps about its
+    /// ancestors, read from the tree as it stands: the parent it composes
+    /// its world transform with, read from its cached parent. Attach reads
+    /// it here, and a move reads it again for every object in the moved box
+    /// (`Artboard::derive_from_ancestors_within`).
+    pub(crate) fn derive_from_ancestors(&mut self) {
         let parent = self.base.base.base.base.base.parent_handle();
         let (parent_cells, parent_is_transform) = parent
             .as_ref()

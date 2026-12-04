@@ -509,9 +509,13 @@ pub struct BatchApplied {
     /// drops or moves anything, or starts an exit, moves it by one; a batch
     /// of sets leaves it.
     pub revision: u64,
-    /// Whether the derived lists were rebuilt: anything created, dropped,
-    /// moved or set, or a motion or an exit started.
+    /// Whether the derived lists were rebuilt: the batch created, dropped
+    /// or moved anything, set a property of the `Tree` class (a box's
+    /// `clip`), or started a motion or an exit. A batch of other sets does
+    /// not rebuild.
     pub rebuilt: bool,
+    /// How many `Set`s the batch wrote to objects that existed before it.
+    pub written: usize,
     /// The motions the batch started, in batch order.
     pub played: Vec<CommandId>,
     /// The motions the batch stopped with `End`, in batch order.
@@ -1396,6 +1400,7 @@ pub(super) struct ExistingSet {
     pub(super) property: u16,
     pub(super) value: CommandValue,
     pub(super) id_slot: u32,
+    pub(super) class: SetClass,
 }
 
 /// A shape's or a path's own path flags, read before a batch attaches.
@@ -1481,14 +1486,16 @@ impl Artboard {
     /// Then `Set`s on objects that existed before the batch go through the
     /// setters, with their change callbacks; then the motion definitions it
     /// made are finished, its motions start and stop and its exits start
-    /// (`artboard_motions`); then, if the batch created, dropped, moved or
-    /// set anything, or started a motion or an exit, the derived lists are
-    /// rebuilt once. A value is written before what is derived from it, as
-    /// when a file loads: a set that decides what a derived list holds (a
-    /// box's `clip` decides its clip proxy in the draw list) is read by the
-    /// rebuild. Last, a batch that created or moved anything fits the focus
-    /// and semantic trees to its final tree, once, and one that started an
-    /// exit has them read the leaving state again.
+    /// (`artboard_motions`); then, if the batch created, dropped or moved
+    /// anything, set a property of the `Tree` class (`SET_CLASSES`), or
+    /// started a motion or an exit, the derived lists are rebuilt once. A
+    /// batch of `Value` sets rebuilds nothing (UNIV-7695). A value is
+    /// written before what is derived from it, as when a file loads: a set
+    /// that decides what a derived list holds (a box's `clip` decides its
+    /// clip proxy in the draw list) is read by the rebuild. Last, a batch
+    /// that created or moved anything fits the focus and semantic trees to
+    /// its final tree, once, and one that started an exit has them read the
+    /// leaving state again.
     ///
     /// A batch that applies answers its receipt: the ids it created, every
     /// object it removed and the boxes it moved, with the tree revision it
@@ -1548,6 +1555,7 @@ impl Artboard {
         for set in &plan.sets {
             Self::set_existing(set);
         }
+        let written = plan.sets.len();
         let exits_started = plan.motions.starts_exits();
         let (played, ended) = Self::apply_motions(root, &mut plan.motions, &plan.creates);
         // A box that starts leaving goes out of layout: its parent's layout
@@ -1557,7 +1565,9 @@ impl Artboard {
             || !plan.moves.is_empty()
             || exits_started;
         // A motion played marks its targets, which the rebuild reads.
-        let rebuilt = tree_changed || !plan.sets.is_empty() || !played.is_empty();
+        let rebuilt = tree_changed
+            || plan.sets.iter().any(|set| set.class == SetClass::Tree)
+            || !played.is_empty();
         if rebuilt {
             let status = Self::rebuild_derived_lists(root);
             debug_assert_eq!(status, StatusCode::Ok, "a checked instance rebuilds");
@@ -1596,6 +1606,7 @@ impl Artboard {
             moved: plan.moves.iter().map(|planned| planned.id).collect(),
             revision,
             rebuilt,
+            written,
             played,
             ended,
             removed: removed.into_iter().map(|(_, object)| object).collect(),

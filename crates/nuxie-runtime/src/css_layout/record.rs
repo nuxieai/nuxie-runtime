@@ -43,6 +43,9 @@ pub struct CssRecord<const TYPE: u16> {
     /// `LayoutCssStyle`'s `flightKey` (keys::FLIGHT_KEY), kept exact outside
     /// the slots. 0 for every other type.
     flight_key: u32,
+    /// Our layer (UNIV-7882): the key a setter wrote, until the change is
+    /// followed once the setter has released this record (`set_number`).
+    pending_change: Option<u16>,
 }
 
 pub type LayoutCssStyle = CssRecord<{ keys::LAYOUT_CSS_STYLE }>;
@@ -70,6 +73,7 @@ impl<const TYPE: u16> Default for CssRecord<TYPE> {
                 .collect(),
             layout_keyed: false,
             flight_key: 0,
+            pending_change: None,
         }
     }
 }
@@ -138,13 +142,76 @@ impl<const TYPE: u16> CssRecord<TYPE> {
         }
         self.values[slot] = value;
         completion.record(CoreObject::core(self), key);
-        self.changed(key);
+        // Our layer (UNIV-7882): what follows the change dirties the
+        // record's owner, whose own dirt can read this record again (a box's
+        // clip, when its world transform is due). A setter still holds the
+        // record until it returns, so the change is followed once it has
+        // released it, as generated setters defer theirs. A borrowed setter
+        // holds nothing and follows it here.
+        let this = (!completion.is_borrowed_setter())
+            .then(|| self.component.handle())
+            .flatten();
+        if let Some(this) = this {
+            self.pending_change = Some(key);
+            completion.before_notification(this, Self::changed_occurrence);
+        } else if let Some(change) = self.change(key) {
+            change.follow();
+        }
     }
-    fn changed(&mut self, key: u16) {
-        let Some(parent) = self.component.parent_handle() else {
-            return;
+    /// What a write to `key` changes, read while the record is held, so it
+    /// is followed without reading the record again.
+    fn change(&self, key: u16) -> Option<Change> {
+        let parent = self.component.parent_handle()?;
+        let (visibility_hidden, display_none) = if TYPE == keys::LAYOUT_CSS_STYLE {
+            let values = self.values();
+            (values.visibility_hidden(), values.display_none())
+        } else {
+            (false, false)
         };
-        match TYPE {
+        Some(Change {
+            record_type: TYPE,
+            key,
+            parent,
+            visibility_hidden,
+            display_none,
+        })
+    }
+    /// Follows the change a setter left pending on `record` once it has
+    /// released it.
+    fn changed_occurrence(record: &CoreHandle) {
+        let change = record
+            .with_downcast_mut::<Self, _>(|record| {
+                let key = record.pending_change.take()?;
+                record.change(key)
+            })
+            .flatten();
+        if let Some(change) = change {
+            change.follow();
+        }
+    }
+}
+
+/// A write to one record's value, to follow with its owner: the record's
+/// type, the key written, the record's parent, and the values the change
+/// reads, so nothing reads the record while it is followed.
+struct Change {
+    record_type: u16,
+    key: u16,
+    parent: CoreHandle,
+    visibility_hidden: bool,
+    display_none: bool,
+}
+
+impl Change {
+    fn follow(self) {
+        let Self {
+            record_type,
+            key,
+            parent,
+            visibility_hidden,
+            display_none,
+        } = self;
+        match record_type {
             // A mark, and the rank of a mark of 3, say where a fading Screen
             // draws its element, which the draw reads live (group_opacity.rs).
             // Layout doesn't read them, but what the artboard draws changes
@@ -155,13 +222,12 @@ impl<const TYPE: u16> CssRecord<TYPE> {
             // `visibility: hidden` is drawn, hit and read, never laid out: the
             // element and what inherits it resolve again (visibility.rs).
             keys::LAYOUT_CSS_STYLE if key == keys::VISIBILITY => {
-                super::visibility::resolve(&parent, self.values().visibility_hidden());
+                super::visibility::resolve(&parent, visibility_hidden);
             }
             keys::LAYOUT_CSS_STYLE => {
                 if parent.is_type_of(LayoutComponentBase::TYPE_KEY) {
                     if key == keys::DISPLAY {
-                        let hidden = self.values().display_none();
-                        LayoutComponent::css_display_changed_occurrence(&parent, hidden);
+                        LayoutComponent::css_display_changed_occurrence(&parent, display_none);
                     }
                     // Boxes that inherit the direction follow it.
                     if key == keys::DIRECTION {
@@ -222,6 +288,9 @@ impl<const TYPE: u16> CssRecord<TYPE> {
             _ => {}
         }
     }
+}
+
+impl<const TYPE: u16> CssRecord<TYPE> {
     /// Parent kinds each record type accepts (docs/CSS_LAYOUT.md, 1.1).
     fn parent_supported(parent: &CoreHandle) -> bool {
         use crate::source::generated::shapes::paint::{

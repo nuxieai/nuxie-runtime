@@ -11771,6 +11771,29 @@ fn css_animated_radius_clips_child_hits_live() {
     assert!(tapped(&f, "Picture", (50.0, 20.0)));
 }
 
+/// A box's radius keyed from 0 to 40% while its rotation is keyed ahead of
+/// it, so each radius key lands while the box has a world transform to
+/// update, rounds the box's hit shape as it is at each frame. The change
+/// used to reach the box's clip, which reads the record the key was still
+/// writing, and panicked in debug builds (UNIV-7882).
+#[test]
+fn css_radius_keyed_while_its_box_turns_rounds_its_hits() {
+    let f = frame(vec![B {
+        component_keys: vec![(BOX_ROTATION, vec![(0, 0.0), (60, 0.01)])],
+        css_keys: RADIUS_PERCENTS
+            .iter()
+            .map(|&key| (key, vec![(0, 0.0), (60, 40.0)]))
+            .collect(),
+        ..css("Front", [width(100.0), height(100.0)].concat(), vec![])
+    }]);
+    animate(&f, 0.0);
+    assert!(tapped(&f, "Front", (2.0, 2.0)));
+    animate(&f, 0.5);
+    animate(&f, 1.0);
+    assert!(!tapped(&f, "Front", (2.0, 2.0)));
+    assert!(tapped(&f, "Front", (50.0, 20.0)));
+}
+
 /// `display: none` hides a CSS artboard's own paint, as it hides a box's:
 /// no fill, border or shadow draws, whatever its BoxPaint's size and
 /// whether or not it clips, and it is no visible geometry. A hidden
@@ -28317,6 +28340,10 @@ pub(crate) const EVERY_TEST: &[(&str, fn())] = &[
     (
         "css_animated_radius_clips_child_hits_live",
         css_animated_radius_clips_child_hits_live,
+    ),
+    (
+        "css_radius_keyed_while_its_box_turns_rounds_its_hits",
+        css_radius_keyed_while_its_box_turns_rounds_its_hits,
     ),
     (
         "css_hidden_artboard_paints_none_of_its_own_paints",

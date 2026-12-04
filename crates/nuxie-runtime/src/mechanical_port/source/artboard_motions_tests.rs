@@ -1694,73 +1694,20 @@ fn a_motion_plays_on_a_static_page() {
     assert!(!after.keep_going && !after.dirty && after.settled);
 }
 
-/// More motions end in one step than a step's reports may hold (4096): the
-/// step reports as many as fit, in the order they ended, and the steps
-/// after it report the rest. None is lost and none is reported twice, and
-/// the backlog does not fail the step.
-#[test]
-fn ended_motions_past_a_steps_bound_are_reported_by_the_steps_after() {
-    use crate::ArtboardInstance;
-    use crate::page_player::{Output, PagePlayer, Playback};
-    let live = Live::load(&fixtures::flex_row()).expect("flex row");
-    let motions: Vec<CommandId> = (10_001..=14_100).collect();
-    let mut commands = fade(1000, 0, &[0]);
-    commands.extend(
-        motions
-            .iter()
-            .map(|motion| play(*motion, 1000, &[Some(ObjectRef::Loaded(6))])),
-    );
-    live.apply(&commands).expect("the motions play");
-    let mut board =
-        ArtboardInstance::from_native_handle(live._file.clone(), 0, live.instance.clone());
-    let mut playback = Playback::StaticArtboard;
-    let player = PagePlayer::default();
-    let ended = |output: Output| -> Vec<CommandId> {
-        output
-            .events
-            .iter()
-            .filter_map(|event| event.motion_ended)
-            .collect()
-    };
-    // Each motion is a second long: a step of two seconds ends them all.
-    let first = ended(player_step(&player, &mut board, &mut playback, 2.0));
-    assert!(
-        !first.is_empty() && first.len() < motions.len(),
-        "{} of {} reported by the step they ended in",
-        first.len(),
-        motions.len()
-    );
-    let mut reported = first;
-    for _ in 0..3 {
-        reported.extend(ended(player_step(
-            &player,
-            &mut board,
-            &mut playback,
-            1.0 / 60.0,
-        )));
-    }
-    assert_eq!(reported, motions, "each once, in the order they ended");
-}
-
-/// A motion in flight leaves the page unsettled at every step, one of zero
-/// time too, whatever plays the page: nothing (a static page), a state
-/// machine, or a linear animation that has finished. The zero-time step
-/// keeps going, as a playing animation does, and is dirty exactly when the
-/// same page's zero-time step with no motion is.
-#[test]
-fn a_motion_in_flight_leaves_every_page_unsettled_at_a_zero_time_step() {
-    use crate::ArtboardInstance;
-    use crate::page_player::{PagePlayer, Playback};
+/// Three pages a motion plays on, each with nothing of its own to play
+/// after its first second: a static page (flex row), a state machine whose
+/// one layer plays a six-frame animation once from entry and then rests,
+/// and that animation played as a linear page, which finishes. The
+/// animation keys nothing, so only a motion moves the page.
+fn idle_pages() -> [(&'static str, Vec<u8>); 3] {
     use V::*;
-    // An animation of six frames at 60 fps, done within the first step. It
-    // keys nothing, so only the motion moves the page.
+    // Six frames at 60 fps, done within the first step.
     let mut short = fixtures::flex_row();
     obj(
         &mut short,
         "LinearAnimation",
         &[("name", S("short")), ("fps", U(60)), ("duration", U(6))],
     );
-    // A machine whose one layer plays it once from entry, then rests.
     let mut with_machine = short.clone();
     obj(&mut with_machine, "StateMachine", &[("name", S("m"))]);
     obj(
@@ -1775,24 +1722,108 @@ fn a_motion_in_flight_leaves_every_page_unsettled_at_a_zero_time_step() {
         "AnimationState",
         &[("animationId", U(0))],
     );
-    let pages: [(&str, Vec<u8>); 3] = [
+    [
         ("static", fixtures::flex_row()),
         ("state machine", with_machine),
         ("finished linear animation", short),
-    ];
-    for (label, bytes) in pages {
+    ]
+}
+
+/// What plays the idle page `label` (`idle_pages`) on `board`.
+fn idle_page_playback(
+    label: &str,
+    board: &mut crate::ArtboardInstance,
+) -> crate::page_player::Playback {
+    use crate::page_player::Playback;
+    match label {
+        "static" => Playback::StaticArtboard,
+        "state machine" => {
+            Playback::StateMachine(Box::new(board.state_machine_instance(0).expect(label)))
+        }
+        _ => Playback::LinearAnimation(Box::new(board.linear_animation_instance(0).expect(label))),
+    }
+}
+
+/// More one-shot motions end in one step than two steps' reports may hold
+/// (4096 each), on a page with nothing else to do, whatever plays it. Each
+/// step reports as many as fit, in the order they ended, and the rest wait
+/// for the steps after it. A step after which any still waits is not
+/// settled, since the page owes a step to report it; the step that reports
+/// the last one is. Over the steps each is reported once, in order, and
+/// the backlog fails no step.
+#[test]
+fn a_page_is_not_settled_while_ended_motions_wait_to_be_reported() {
+    use crate::ArtboardInstance;
+    use crate::page_player::PagePlayer;
+    const STEP_EVENTS: u32 = 4096;
+    let motions: Vec<CommandId> = (10_001..=10_000 + 2 * STEP_EVENTS + 4).collect();
+    for (label, bytes) in idle_pages() {
         let live = Live::load(&bytes).expect(label);
         let mut board =
             ArtboardInstance::from_native_handle(live._file.clone(), 0, live.instance.clone());
-        let mut playback = match label {
-            "static" => Playback::StaticArtboard,
-            "state machine" => {
-                Playback::StateMachine(Box::new(board.state_machine_instance(0).expect(label)))
+        let mut playback = idle_page_playback(label, &mut board);
+        let player = PagePlayer::default();
+        // The page's own playback runs out first.
+        for _ in 0..4 {
+            player_step(&player, &mut board, &mut playback, 0.25);
+        }
+        let mut commands = fade(1000, 0, &[0]);
+        commands.extend(
+            motions
+                .iter()
+                .map(|motion| play(*motion, 1000, &[Some(ObjectRef::Loaded(6))])),
+        );
+        live.apply(&commands).expect(label);
+        let mut reported = Vec::new();
+        // Each motion is a second long: a step of two seconds ends them
+        // all, and quarter-second steps follow.
+        for (step, elapsed) in [2.0, 0.25, 0.25, 0.25].into_iter().enumerate() {
+            let output = player_step(&player, &mut board, &mut playback, elapsed);
+            let ended: Vec<_> = output
+                .events
+                .iter()
+                .filter_map(|e| e.motion_ended)
+                .collect();
+            assert!(
+                ended.len() <= STEP_EVENTS as usize,
+                "{label}: step {step} reports {}",
+                ended.len()
+            );
+            reported.extend(ended);
+            assert_eq!(
+                output.settled,
+                reported.len() == motions.len(),
+                "{label}: step {step} settled with {} of {} reported",
+                reported.len(),
+                motions.len()
+            );
+            if reported.len() == motions.len() {
+                break;
             }
-            _ => Playback::LinearAnimation(Box::new(
-                board.linear_animation_instance(0).expect(label),
-            )),
-        };
+        }
+        assert_eq!(
+            reported, motions,
+            "{label}: each once, in the order they ended"
+        );
+        let after = player_step(&player, &mut board, &mut playback, 0.25);
+        assert!(after.settled && after.events.is_empty(), "{label}: after");
+    }
+}
+
+/// A motion in flight leaves the page unsettled at every step, one of zero
+/// time too, whatever plays the page: nothing (a static page), a state
+/// machine, or a linear animation that has finished. The zero-time step
+/// keeps going, as a playing animation does, and is dirty exactly when the
+/// same page's zero-time step with no motion is.
+#[test]
+fn a_motion_in_flight_leaves_every_page_unsettled_at_a_zero_time_step() {
+    use crate::ArtboardInstance;
+    use crate::page_player::PagePlayer;
+    for (label, bytes) in idle_pages() {
+        let live = Live::load(&bytes).expect(label);
+        let mut board =
+            ArtboardInstance::from_native_handle(live._file.clone(), 0, live.instance.clone());
+        let mut playback = idle_page_playback(label, &mut board);
         let player = PagePlayer::default();
         // The page's own playback runs out first.
         for _ in 0..3 {

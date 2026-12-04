@@ -10480,6 +10480,14 @@ fn css_box_commands(
 fn created_scroll_script(physics: Option<u32>) -> Vec<(&'static str, f32)> {
     let live = Live::load(&fixtures::scroller_with_physics(false)).expect("the view");
     live.frame(0.0);
+    live.apply(&created_scroll(physics))
+        .expect("the scroll is created");
+    live.frame(0.0);
+    scroll_script(&live, &live.object(103))
+}
+
+/// The batch `created_scroll_script` applies.
+fn created_scroll(physics: Option<u32>) -> Vec<Command> {
     let mut batch = css_box_commands(
         100,
         ObjectRef::Loaded(3),
@@ -10520,9 +10528,7 @@ fn created_scroll_script(physics: Option<u32>) -> Vec<(&'static str, f32)> {
         ));
         after = ObjectRef::Id(id);
     }
-    live.apply(&batch).expect("the scroll is created");
-    live.frame(0.0);
-    scroll_script(&live, &live.object(103))
+    batch
 }
 
 /// A scroll constraint a batch creates with `physicsId` takes a clone of

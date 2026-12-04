@@ -143,6 +143,26 @@ impl LocalPathInput {
     }
 }
 
+/// The composer's judgment that local paths built from `built` still stand for
+/// the inputs `now`: one input per path, each within the tolerance `now`
+/// carries. The only place that judgment is written; the composer's skip and
+/// the set-later oracle both ask it.
+pub(crate) fn local_inputs_unchanged(built: &[LocalPathInput], now: &[LocalPathInput]) -> bool {
+    built.len() == now.len() && built.iter().zip(now).all(|(built, now)| built.matches(now))
+}
+
+/// A composer's local paths as the set-later oracle sees them
+/// (`PathComposer::local_build`).
+#[cfg(test)]
+pub(crate) struct LocalBuild {
+    /// The inputs the local paths were last built from, if ever built.
+    pub(crate) built: Option<Vec<LocalPathInput>>,
+    /// The inputs they would be built from now.
+    pub(crate) now: Vec<LocalPathInput>,
+    pub(crate) local: Vec<crate::mechanical_port::source::math::vec2d::Vec2D>,
+    pub(crate) clockwise: Vec<crate::mechanical_port::source::math::vec2d::Vec2D>,
+}
+
 pub struct PathComposer {
     pub component: Component,
     // Shared with its Shape and the paths: the shape link and this
@@ -201,6 +221,26 @@ impl PathComposer {
         changed
     }
     pub fn local_inputs_changed(&mut self) -> bool {
+        let local_flags = self.cells.path_flags() & (PathFlags::LOCAL | PathFlags::LOCAL_CLOCKWISE);
+        let mut now = std::mem::take(&mut self.scratch_inputs);
+        self.current_local_inputs(&mut now);
+        let changed = !self.has_local_inputs
+            || !(local_flags & !self.built_local_flags).is_empty()
+            || !local_inputs_unchanged(&self.local_inputs, &now);
+        if changed {
+            // Compare future frames to the inputs actually used for the build,
+            // never to a running snapshot that would accumulate tolerated drift.
+            self.local_inputs.clone_from(&now);
+            self.has_local_inputs = true;
+            self.built_local_flags = local_flags;
+        }
+        self.scratch_inputs = now;
+        changed
+    }
+
+    /// The inputs the local paths would be built from now, one per path, into
+    /// `out` (PathComposer::localInputsChanged, src/shapes/path_composer.cpp:50-91).
+    fn current_local_inputs(&self, out: &mut Vec<LocalPathInput>) {
         // Preserve std::max's operand selection, including unordered values.
         fn source_max(a: f32, b: f32) -> f32 {
             if a < b { b } else { a }
@@ -217,19 +257,18 @@ impl PathComposer {
         assert!(self.shape().is_occupied(), "live PathComposer Shape");
         let paths = self.cells.paths();
         let world = self.cells.world();
-        let local_flags = self.cells.path_flags() & (PathFlags::LOCAL | PathFlags::LOCAL_CLOCKWISE);
         let inverse = world.invert_or_identity();
         const ULPS: f32 = 16.0 * f32::EPSILON;
         let inverse_linear = linear_magnitude(inverse);
         let inverse_translation = source_max(inverse[4].abs(), inverse[5].abs());
-        self.scratch_inputs.clear();
-        self.scratch_inputs.reserve(paths.len());
+        out.clear();
+        out.reserve(paths.len());
         for path in paths.iter() {
             let path = &path.cells;
             let path_world = path.path_transform();
             let path_linear = linear_magnitude(path_world);
             let path_translation = source_max(path_world[4].abs(), path_world[5].abs());
-            self.scratch_inputs.push(LocalPathInput {
+            out.push(LocalPathInput {
                 transform: inverse * path_world,
                 geometry_version: path.geometry_version(),
                 skipped: path.is_hidden() || path.is_collapsed(),
@@ -238,23 +277,20 @@ impl PathComposer {
                     * source_max(1.0, inverse_linear * path_translation + inverse_translation),
             });
         }
-        let mut changed = !self.has_local_inputs
-            || self.local_inputs.len() != paths.len()
-            || !(local_flags & !self.built_local_flags).is_empty();
-        for i in 0..paths.len() {
-            if changed {
-                break;
-            }
-            changed = !self.local_inputs[i].matches(&self.scratch_inputs[i]);
+    }
+
+    /// What the local paths were built from, what they would be built from
+    /// now, and their points, for the set-later oracle (UNIV-7695).
+    #[cfg(test)]
+    pub(crate) fn local_build(&self) -> LocalBuild {
+        let mut now = Vec::new();
+        self.current_local_inputs(&mut now);
+        LocalBuild {
+            built: self.has_local_inputs.then(|| self.local_inputs.clone()),
+            now,
+            local: self.local_path.raw_path().points().to_vec(),
+            clockwise: self.local_clockwise_path.raw_path().points().to_vec(),
         }
-        if changed {
-            // Compare future frames to the inputs actually used for the build,
-            // never to a running snapshot that would accumulate tolerated drift.
-            self.local_inputs.clone_from(&self.scratch_inputs);
-            self.has_local_inputs = true;
-            self.built_local_flags = local_flags;
-        }
-        changed
     }
     pub fn shape(&self) -> CoreHandle {
         self.cells.shape().expect("arena-installed Shape")

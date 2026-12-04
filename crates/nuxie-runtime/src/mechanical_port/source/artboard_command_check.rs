@@ -92,6 +92,16 @@ impl Artboard {
             })
             .unwrap_or_default();
         let left = tree.objects_within(&objects, &leaving_boxes);
+        // What a name resolves to as the tree stands before the batch: live
+        // and not leaving. `named` adds what the batch's own drops take; an
+        // exit's targets are read here, since its drop starts them leaving.
+        let standing = |reference: ObjectRef| -> Result<(CoreHandle, usize), BatchProblem> {
+            let (handle, slot) = live(reference).ok_or(BatchProblem::NoSuchObject(reference))?;
+            if left.contains(&handle) {
+                return Err(BatchProblem::Leaving(reference));
+            }
+            Ok((handle, slot))
+        };
         let mut drops: Vec<(usize, ObjectRef, CoreHandle)> = Vec::new();
         let mut exits: HashMap<usize, artboard_motions::Leaves> = HashMap::new();
         for (position, command) in commands.iter().enumerate() {
@@ -143,7 +153,7 @@ impl Artboard {
                 note(refuse(problem), &mut first_error);
             } else {
                 if let Some((_, targets)) = exit {
-                    match Self::exit_targets(&tree, targets, &handle, &live) {
+                    match Self::exit_targets(&tree, targets, &handle, &standing) {
                         Ok(targets) => {
                             exits.insert(
                                 position,
@@ -197,7 +207,7 @@ impl Artboard {
         }
         // A box that starts leaving is dropped when its exit ends, so it is
         // checked as a drop now; until then it stays in the tree, and only
-        // `leaving` keeps it from being named.
+        // `leaving_now` keeps it from being named.
         let (mut kept_drops, mut exit_drops) = (Vec::new(), Vec::new());
         for (position, handle) in &kept_positions {
             if exits.contains_key(position) {
@@ -215,17 +225,16 @@ impl Artboard {
             note(error, &mut first_error);
         }
         tree.drop_objects(dropped.clone());
-        // Everything leaving once the batch's exits start: what was leaving
-        // and what starts to.
-        let leaving: HashSet<CoreHandle> = left.union(&leaving_now).cloned().collect();
-        // What a command names: live, not dropped by this batch, and not
-        // leaving. The one owner of those rules for every name but a drop's.
+        // What a command names: standing, not dropped by this batch, and
+        // not starting to leave with it. The one owner of those rules for
+        // every name but a drop's and an exit target's, which read
+        // `standing`.
         let named = |reference: ObjectRef| -> Result<(CoreHandle, usize), BatchProblem> {
-            let (handle, slot) = live(reference).ok_or(BatchProblem::NoSuchObject(reference))?;
+            let (handle, slot) = standing(reference)?;
             if dropped.contains(&handle) {
                 return Err(BatchProblem::BeingDropped(reference));
             }
-            if leaving.contains(&handle) {
+            if leaving_now.contains(&handle) {
                 return Err(BatchProblem::Leaving(reference));
             }
             Ok((handle, slot))
@@ -853,15 +862,17 @@ impl Artboard {
         Ok(moves)
     }
 
-    /// Our layer (UNIV-7710): an exit's targets, each a live object that is
-    /// `element` or under it (`ExitTargetOutside`), as the tree stands
-    /// before the batch. An object this batch creates is not one: nothing
-    /// is created under a box that starts leaving.
+    /// Our layer (UNIV-7710): an exit's targets, each `standing` (live and
+    /// not already leaving) and `element` or under it
+    /// (`ExitTargetOutside`), as the tree stands before the batch: what
+    /// the exit's own drop starts leaving is taken. An object this batch
+    /// creates is not one: nothing is created under a box that starts
+    /// leaving.
     fn exit_targets(
         tree: &TreeAfter,
         targets: &[Option<ObjectRef>],
         element: &CoreHandle,
-        live: &dyn Fn(ObjectRef) -> Option<(CoreHandle, usize)>,
+        standing: &dyn Fn(ObjectRef) -> Result<(CoreHandle, usize), BatchProblem>,
     ) -> Result<Vec<Option<Target>>, BatchProblem> {
         let element = Place::Old(element.clone());
         targets
@@ -870,8 +881,7 @@ impl Artboard {
             .map(|(slot, target)| {
                 target
                     .map(|target| {
-                        let (handle, at) =
-                            live(target).ok_or(BatchProblem::NoSuchObject(target))?;
+                        let (handle, at) = standing(target)?;
                         if !tree.is_within(&Place::Old(handle.clone()), &element) {
                             return Err(BatchProblem::ExitTargetOutside { slot: slot as u32 });
                         }

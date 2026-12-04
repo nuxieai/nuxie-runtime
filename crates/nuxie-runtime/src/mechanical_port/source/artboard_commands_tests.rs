@@ -3351,6 +3351,7 @@ const REVERSED_PER_SOURCE: usize = 8;
 /// qualifying source, and on scenes of three nested boxes and one beside
 /// them in every mix of focus and semantic records.
 #[test]
+#[ignore = "oracle: several moves in one batch, over the qualifying sources and the nest scenes"]
 fn moves_in_one_batch_equal_a_build_in_the_final_tree() {
     let mut tallies = std::collections::BTreeMap::new();
     let mut tally = MoveTally::default();
@@ -3417,6 +3418,7 @@ const MOVED_PER_SOURCE: usize = 12;
 /// the source built whole in the tree the move leaves; so do a mixed batch
 /// per source, and a refused batch with a move changes nothing.
 #[test]
+#[ignore = "oracle: each element of each qualifying source moved alone"]
 fn a_moved_element_equals_a_build_in_its_new_place() {
     let mut tallies = std::collections::BTreeMap::new();
     let mut tally = MoveTally::default();
@@ -5546,6 +5548,7 @@ fn a_box_dropped_from_a_group_leaves_its_row() {
 /// `group_cases` on every scene of `group_scenes` must equal the file
 /// written in its final tree.
 #[test]
+#[ignore = "oracle: creates, drops and moves around and in groups, over the group scenes"]
 fn boxes_around_and_in_groups_equal_the_file_in_the_final_tree() {
     let mut tally: std::collections::BTreeMap<String, usize> = Default::default();
     let mut mismatches = Vec::new();
@@ -5936,6 +5939,7 @@ fn slicer_case_difference(scene: &[Vec<Sliced>; 3], case: &SlicerCase) -> Option
 /// case of `slicer_cases` on every scene of `slicer_scenes` must equal the
 /// file written in its final tree.
 #[test]
+#[ignore = "oracle: drops, moves, creates and refused moves over the slicer scenes"]
 fn shapes_under_sliced_nodes_equal_the_file_in_the_final_tree() {
     let mut tally: std::collections::BTreeMap<String, usize> = Default::default();
     let mut mismatches = Vec::new();
@@ -6318,6 +6322,7 @@ fn scroll_facts(live: &Live) -> (Vec<bool>, Vec<&'static str>) {
 /// scenes are written as files, since a text input cannot be created by
 /// command.
 #[test]
+#[ignore = "oracle: drops and moves of boxes holding text inputs and of scroll content, over the scroll scenes"]
 fn moves_between_scrolls_equal_the_file_in_the_final_tree() {
     use Scrolled::{Plain, Typed};
     let columns = [

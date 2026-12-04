@@ -562,21 +562,33 @@ impl Shape {
         if code != StatusCode::Ok {
             return code;
         }
-        self.cells.set_deformer(None);
+        self.derive_from_ancestors();
+        StatusCode::Ok
+    }
+    /// Our layer (UNIV-7604): what a shape keeps about its ancestors, read
+    /// from the tree as it stands: the nearest sliced node above it, which
+    /// deforms its paths (none when there is none). Answers whether that
+    /// changed. Attach reads it here, after the transform component's own
+    /// part, and a move reads it again for every shape in the moved box
+    /// (`Artboard::derive_from_ancestors_within`).
+    pub(crate) fn derive_from_ancestors(&self) -> bool {
+        let mut deformer = None;
         let mut parent = self.base.parent_handle();
         while let Some(current) = parent {
             if current
                 .with(|current| render_path_deformer_from(current).is_some())
                 .unwrap_or(false)
             {
-                self.cells.set_deformer(Some(current));
-                return StatusCode::Ok;
+                deformer = Some(current);
+                break;
             }
             parent = current
                 .with(|current| current.component_parent_handle())
                 .flatten();
         }
-        StatusCode::Ok
+        let changed = self.cells.deformer() != deformer;
+        self.cells.set_deformer(deformer);
+        changed
     }
     pub fn is_empty(&self) -> bool {
         self.cells.is_empty()

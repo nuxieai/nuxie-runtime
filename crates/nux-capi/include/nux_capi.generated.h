@@ -1472,10 +1472,14 @@ typedef struct NuxSceneObject {
   const struct NuxSceneRowKey *row_keys;
   size_t row_key_count;
   /**
+   * Read when `object_kind` is `NUX_SCENE_COMMAND_OBJECT_ID`. It comes
+   * before the kind so that no target pads the struct ahead of it.
+   */
+  uint64_t created_id;
+  /**
    * 0, `NUX_SCENE_COMMAND_OBJECT_LOADED` or `NUX_SCENE_COMMAND_OBJECT_ID`.
    */
   uint32_t object_kind;
-  uint64_t created_id;
 } NuxSceneObject;
 
 /**

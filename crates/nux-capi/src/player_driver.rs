@@ -59,9 +59,11 @@ pub struct NuxSceneObject {
     pub path_len: usize,
     pub row_keys: *const NuxSceneRowKey,
     pub row_key_count: usize,
+    /// Read when `object_kind` is `NUX_SCENE_COMMAND_OBJECT_ID`. It comes
+    /// before the kind so that no target pads the struct ahead of it.
+    pub created_id: u64,
     /// 0, `NUX_SCENE_COMMAND_OBJECT_LOADED` or `NUX_SCENE_COMMAND_OBJECT_ID`.
     pub object_kind: u32,
-    pub created_id: u64,
 }
 
 pub const NUX_SCENE_OBJECT_MIN_SIZE: usize =
@@ -77,7 +79,7 @@ pub const NUX_SCENE_OBJECT_ROWS_SIZE: usize =
 
 /// The size of a `NuxSceneObject` that can name a created object.
 pub const NUX_SCENE_OBJECT_ID_SIZE: usize =
-    std::mem::offset_of!(NuxSceneObject, created_id) + std::mem::size_of::<u64>();
+    std::mem::offset_of!(NuxSceneObject, object_kind) + std::mem::size_of::<u32>();
 
 /// One keyed list row on the way from the player's artboard to an
 /// occurrence: the list's host, by its local id in the artboard with

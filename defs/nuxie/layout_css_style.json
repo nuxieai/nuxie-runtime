@@ -894,6 +894,14 @@
       "description": "CSS visibility: 0 visible, 1 hidden. A hidden element keeps its place in layout but is not drawn, hit or read. It inherits: an element with no record takes its parent's, and an element's own record may set it visible under a hidden parent. Keys hold their value; layout doesn't read it.",
       "bindable": true,
       "animates": true
+    },
+    "pressable": {
+      "type": "uint8",
+      "key": {
+        "int": 61110
+      },
+      "initialValue": "0",
+      "description": "Whether the element takes presses with no listener: 0 no, 1 yes. A bound state machine instance reports a tap on a pressable element by its name, a screen reader's tap through its SemanticData as the same tap, and for a pressable TextInput a change with its whole text on each edit and a submit on Return (docs/CSS_LAYOUT.md, 4.8). Not keyable or bindable; layout doesn't read it."
     }
   }
 }

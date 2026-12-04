@@ -243,6 +243,11 @@ impl CssValues<'_> {
     pub fn visibility_hidden(&self) -> bool {
         self.choice(keys::VISIBILITY) == 1
     }
+    /// The element takes presses with no listener (docs/CSS_LAYOUT.md,
+    /// 4.8): a bound state machine instance derives a press group for it.
+    pub fn pressable(&self) -> bool {
+        self.choice(keys::PRESSABLE) == 1
+    }
     /// Computed overflow: when one axis is a scroll container (hidden,
     /// scroll or auto), `visible` on the other computes to `auto` and
     /// `clip` to `hidden`, as CSS Overflow 3 says. `auto` is a scroll

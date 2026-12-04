@@ -317,7 +317,11 @@ impl<'a> SceneWriter<'a> {
         field: i32,
     ) -> Result<CoreHandle, SceneWriteError> {
         let handle = scene_object_handle(self.artboard, object)?;
-        let supported = CoreRegistry::property_field_id(i32::from(key)) == field
+        // Our layer (UNIV-7709): `pressable` is written by a batch's `Set`,
+        // after which every bound machine derives its press groups again; a
+        // write here would leave them as they were.
+        let supported = key != crate::css_layout::keys::PRESSABLE
+            && CoreRegistry::property_field_id(i32::from(key)) == field
             && handle
                 .with(|object| CoreRegistry::object_supports_property(object, u32::from(key)))
                 .unwrap_or(false);

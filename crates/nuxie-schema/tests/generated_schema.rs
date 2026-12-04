@@ -49,8 +49,8 @@ fn generated_schema_exposes_current_runtime_definition_set() {
     // (487) from upstream's artboard paint sources; LinearGradient's
     // transform (1103 to 1107) from upstream's angular gradients; Video's
     // paused, position, duration, ended, state and drawnByScript (60016 to
-    // 60021); and TextStyleDecoration's line (60022). CSS layout and text add 110
-    // (61000 to 61109): LayoutCssStyle's 89, BoxGradient's 12, BoxPaint's 4,
+    // 60021); and TextStyleDecoration's line (60022). CSS layout and text add 111
+    // (61000 to 61110): LayoutCssStyle's 90, BoxGradient's 12, BoxPaint's 4,
     // BoxBorder's 2, BoxShadow's 1 and TextStyleCssText's 2.
     // LiveStep adds 4, LiveStepUnit 6 and LiveFlight 17 (62006 to 62012, 62026
     // and 62029 to 62047).
@@ -64,7 +64,7 @@ fn generated_schema_exposes_current_runtime_definition_set() {
     // and KeyedRowArtboard adds its artboardId (60025). SpringInterpolator
     // adds its bounce, stiffness, damping and mass (60029 to 60032), and
     // PropertyTransition its five (60033 to 60037).
-    assert_eq!(runtime_property_count, 847);
+    assert_eq!(runtime_property_count, 848);
 
     let animatable_property_count = DEFINITIONS
         .iter()
@@ -104,7 +104,7 @@ fn generated_schema_exposes_current_runtime_definition_set() {
         .count();
     // Video's paused, position, duration, ended, state and drawnByScript and
     // TextStyleDecoration's line are described, and so is each of CSS
-    // layout's 108 and CSS text's 2.
+    // layout's 109 and CSS text's 2.
     // StateTransition's isHold (60023) and ArtboardComponentList's
     // rowArtboardId (60024), Nuxie augmentations, are described, and so are LiveStep's flightAnimationId (62030) and LiveStepUnit's
     // transfers (62029), LiveFlight's key and sizeMode (62031, 62032), and
@@ -112,7 +112,7 @@ fn generated_schema_exposes_current_runtime_definition_set() {
     // artboardId (60025) and ArtboardComponentList's isPageRows (60026), and
     // SpringInterpolator's bounce, stiffness, damping and mass (60029 to 60032),
     // and PropertyTransition's five (60033 to 60037).
-    assert_eq!(described_property_count, 603);
+    assert_eq!(described_property_count, 604);
 }
 
 #[test]

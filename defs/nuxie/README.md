@@ -21,7 +21,7 @@ resolved explicitly.
 - PropertyTransition: type 60005; properties 60033–60037.
 - StateTransition (upstream type 65, augmented by `state_transition_hold.json`): property 60023.
 - ArtboardComponentList (upstream type 559, augmented by `artboard_component_list_rows.json`): properties 60024 and 60026.
-- LayoutCssStyle: type 61000; properties 61000–61082, 61099–61100 and 61106–61109.
+- LayoutCssStyle: type 61000; properties 61000–61082, 61099–61100 and 61106–61110.
 - BoxBorder: type 61001; properties 61083 and 61103.
 - BoxGradient: type 61002; properties 61084–61095.
 - BoxShadow: type 61003; property 61096.

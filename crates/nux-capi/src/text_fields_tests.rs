@@ -2212,3 +2212,64 @@ fn a_created_field_in_a_leaving_box_reads_as_a_loaded_one_leaving() {
     assert_eq!(leaving.look, at_rest.look, "the field keeps its look");
     assert_eq!(leaving.text, Ok("Ada".to_owned()));
 }
+
+/// A created box written `visibility: hidden`, and a field within it,
+/// answer a host as the same loaded box hidden does, named by id as that
+/// one is by local id, in each of the four reads.
+#[test]
+fn a_created_hidden_box_reads_as_a_loaded_one_hidden() {
+    let loaded = used_and_rows(Holds::Field(PLAIN));
+    let created = used_and_rows(Holds::Nothing);
+    let used = created.id(0, "Used");
+    let wide: u64 = (1 << 32) + 100;
+    let answers = Answers::default();
+    created.write(apply(
+        Object::nested(used, 0),
+        &field_commands(wide),
+        &answers,
+    ));
+    drop(created.presented());
+    let (field, input) = (loaded.id(1, "Field"), loaded.id(1, "Input"));
+    let step = loaded.presented();
+    let at_rest = loaded.leaving_reads(
+        &step,
+        &Object::nested(used, field),
+        &Object::nested(used, input),
+    );
+    drop(step);
+    let hide = |record: ObjectRef| {
+        [Command::Set {
+            object: record,
+            property: key("LayoutCssStyle", "visibility"),
+            value: CommandValue::Unsigned(1),
+        }]
+    };
+    // The field's record follows its box in the file, and is the box's id
+    // plus two in the batch.
+    loaded.write(apply(
+        Object::nested(used, 0),
+        &hide(ObjectRef::Loaded(u32::try_from(field + 1).unwrap())),
+        &answers,
+    ));
+    created.write(apply(
+        Object::nested(used, 0),
+        &hide(ObjectRef::Id(wide + 2)),
+        &answers,
+    ));
+    let (step, made) = (loaded.presented(), created.presented());
+    assert_eq!(*answers.borrow(), [(NuxStatus::Ok, 0); 3]);
+    let hidden = loaded.leaving_reads(
+        &step,
+        &Object::nested(used, field),
+        &Object::nested(used, input),
+    );
+    assert_eq!(
+        created.leaving_reads(
+            &made,
+            &Object::nested(used, 0).created(wide),
+            &Object::nested(used, 0).created(wide + 7),
+        ),
+        hidden
+    );
+    assert_ne!(hidden, at_rest, "hiding the box changes what a host reads");
+}

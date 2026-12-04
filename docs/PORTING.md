@@ -3211,8 +3211,31 @@ checked by the same rules (`NotAMotionDefinition`, `SlotOutOfRange`,
 (`ExitTargetOutside`): what the exit keys goes with the box. The drop itself
 is checked as a drop is, at once: a bound state machine refuses it
 (`DropWhileStateMachineBound`, the product route's refusal, unchanged), and so
-do a drop inside another drop of the batch and a stored id outside the box
-that names something in it.
+does a drop inside another drop of the batch.
+
+References across removals. A batch removes in units, each at a time of its
+own: its plain drops together, now; each box it starts leaving, when that
+exit ends; each box already leaving, when its exit ends or a drop of a box
+above it takes it (a box can start leaving around one already leaving, which
+is then a unit of its own, as it may end first). The check reads one list of
+references, `check_cut_references`: each table-id property (`table_id_keys`)
+of a live object naming an object of the table. A unit is read against
+everything outside it, the other units and the boxes already leaving
+included. A holder that stays naming an object a unit takes is a cut unless
+its kind reads the id at each use (`id_read_again`); a holder a unit takes
+naming an object that stays is a cut if it registered itself on that object
+(`registers_on_named`); both are `DropCutsReference`. A holder and a named
+object in two different units are a cut if either going first would be one,
+since which goes first is not known at the batch: `ExitSplitsReference`,
+with what to do instead (one exit on a box holding both, or a drop of both at
+once). Only references with a side in a unit the batch makes are read; the
+error is for the latest command whose unit takes a side.
+
+So the engine's own batch at an exit's end is never refused for a
+reference: after a box starts leaving nothing names it or anything in it, so
+every reference touching it was read when it or its other side began to go,
+and the end makes no new unit, it only drops one, alone or with the others
+ending in the same frame, which joins units and never splits one.
 
 From that batch's rebuild the box is leaving (`LayoutComponent::is_leaving`,
 a flag on the box; it stays until the box is dropped):

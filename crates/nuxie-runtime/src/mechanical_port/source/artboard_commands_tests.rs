@@ -5593,24 +5593,96 @@ mod fixtures {
                 ("rowArtboardId", U(1)),
             ],
         );
+        glide(&mut b, None);
+        b
+    }
+
+    /// A CSS page whose list "rows" (id 9, in box "lister", id 6) is bound,
+    /// not keyed: an item whose model instance is of view model 7 shows
+    /// "glide" as `gliding_hosts` has it, the artboard of that view model.
+    pub(super) fn pooled_rows() -> Vec<u8> {
+        use V::*;
+        let mut b = header(300.0, 100.0);
+        let mut next = 3;
+        let mut row = sized(300.0, 100.0);
+        row.push(("display", U(1)));
+        let row = css_box(&mut b, &mut next, 0, "row", &row, None);
+        let lister = css_box(&mut b, &mut next, row, "lister", &sized(80.0, 40.0), None);
+        assert_eq!(lister, 6);
+        obj(
+            &mut b,
+            "ArtboardComponentList",
+            &[("name", S("rows")), ("parentId", U(lister))],
+        );
+        glide(&mut b, Some(7));
+        b
+    }
+
+    /// A CSS page holding, in box "holder" (id 6), a nested artboard "outer"
+    /// (id 9) showing the plain artboard "mid", whose nested artboard
+    /// "inner" (its id 1) runs at `inner_speed` and shows "glide" as
+    /// `gliding_hosts` has it.
+    pub(super) fn stacked_hosts(inner_speed: f32) -> Vec<u8> {
+        use V::*;
+        let mut b = header(300.0, 100.0);
+        let mut next = 3;
+        let mut row = sized(300.0, 100.0);
+        row.push(("display", U(1)));
+        let row = css_box(&mut b, &mut next, 0, "row", &row, None);
+        let holder = css_box(&mut b, &mut next, row, "holder", &sized(80.0, 40.0), None);
+        assert_eq!(holder, 6);
+        obj(
+            &mut b,
+            "NestedArtboard",
+            &[
+                ("name", S("outer")),
+                ("parentId", U(holder)),
+                ("artboardId", U(1)),
+            ],
+        );
         obj(
             &mut b,
             "Artboard",
-            &[
-                ("name", S("glide")),
-                ("width", F(80.0)),
-                ("height", F(40.0)),
-                ("styleId", U(1)),
-            ],
-        ); // 0
+            &[("name", S("mid")), ("width", F(80.0)), ("height", F(40.0))],
+        );
         obj(
             &mut b,
+            "NestedArtboard",
+            &[
+                ("name", S("inner")),
+                ("parentId", U(0)),
+                ("artboardId", U(2)),
+                ("speed", F(inner_speed)),
+            ],
+        );
+        glide(&mut b, None);
+        b
+    }
+
+    /// The 80 by 40 translated artboard "glide": a row of two 40 by 40
+    /// boxes "p" (id 2) and "q" (id 4), each animating its layout changes
+    /// linearly over one second; the artboard of the view model
+    /// `view_model`, when given.
+    fn glide(b: &mut Vec<u8>, view_model: Option<u64>) {
+        use V::*;
+        let mut artboard = vec![
+            ("name", S("glide")),
+            ("width", F(80.0)),
+            ("height", F(40.0)),
+            ("styleId", U(1)),
+        ];
+        if let Some(view_model) = view_model {
+            artboard.push(("viewModelId", U(view_model)));
+        }
+        obj(b, "Artboard", &artboard); // 0
+        obj(
+            b,
             "LayoutComponentStyle",
             &[("parentId", U(0)), ("flexDirectionValue", U(2))],
         ); // 1
         for (id, name) in [(2, "p"), (4, "q")] {
             obj(
-                &mut b,
+                b,
                 "LayoutComponent",
                 &[
                     ("name", S(name)),
@@ -5621,7 +5693,7 @@ mod fixtures {
                 ],
             );
             obj(
-                &mut b,
+                b,
                 "LayoutComponentStyle",
                 &[
                     ("parentId", U(id)),
@@ -5632,7 +5704,6 @@ mod fixtures {
                 ],
             );
         }
-        b
     }
 
     /// A 100 by 100 viewport "view" (id 3) holding a column "content"

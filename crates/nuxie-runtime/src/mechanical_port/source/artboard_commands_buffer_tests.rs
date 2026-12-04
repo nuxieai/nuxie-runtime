@@ -13,6 +13,7 @@ use crate::page_player::command_buffer::{
     DecodeError, DecodeProblem, HEADER_LEN, MAGIC, REVISION, SCHEMA_DIGEST, decode_commands,
     encode_commands, refusal,
 };
+use std::collections::BTreeSet;
 
 /// One of each command kind, value kind and reference kind, with and
 /// without `after`, text and bytes of every padding.
@@ -73,7 +74,84 @@ fn every_kind() -> Vec<Command> {
             parent: ObjectRef::Loaded(3),
             after: Some(ObjectRef::Id(9)),
         },
+        // Stage 3e: the parts of a motion's definition, `Play`, `End` and a
+        // `Drop` with an exit. A part with an `after` decodes; the engine
+        // refuses it (`DefinitionHasParent`).
+        Command::Create {
+            id: 11,
+            kind: kind("LinearAnimation"),
+            parent: None,
+            after: None,
+        },
+        Command::Create {
+            id: CommandId::MAX - 1,
+            kind: 0,
+            parent: None,
+            after: Some(ObjectRef::Id(1 << 40)),
+        },
+        Command::Play {
+            motion: CommandId::MAX,
+            definition: ObjectRef::Id(11),
+            targets: Vec::new(),
+        },
+        Command::Play {
+            motion: 3,
+            definition: ObjectRef::Loaded(5),
+            targets: vec![
+                Some(ObjectRef::Id(1 << 40)),
+                None,
+                Some(ObjectRef::Loaded(u32::MAX)),
+            ],
+        },
+        Command::End { motion: 3 },
+        Command::End {
+            motion: CommandId::MAX,
+        },
+        Command::Drop {
+            element: ObjectRef::Id(7),
+            exit: Some((ObjectRef::Id(11), Vec::new())),
+        },
+        Command::Drop {
+            element: ObjectRef::Loaded(6),
+            exit: Some((ObjectRef::Id(11), vec![Some(ObjectRef::Id(7)), None])),
+        },
     ]
+}
+
+/// Which record a command takes, one name for each command and form. A
+/// command added to `Command` does not compile here until it is named, and
+/// `every_command_and_value_kind_round_trips` then fails until the encoder
+/// writes it: the encoder refuses no command.
+fn form(command: &Command) -> &'static str {
+    match command {
+        Command::Create {
+            parent: Some(_), ..
+        } => "create",
+        Command::Create { parent: None, .. } => "definition part",
+        Command::Set { .. } => "set",
+        Command::Drop { exit: None, .. } => "drop",
+        Command::Drop { exit: Some(_), .. } => "drop with an exit",
+        Command::Move { .. } => "move",
+        Command::Play { .. } => "play",
+        Command::End { .. } => "end",
+    }
+}
+
+/// Every form `form` names.
+const FORMS: [&str; 8] = [
+    "create",
+    "definition part",
+    "set",
+    "drop",
+    "drop with an exit",
+    "move",
+    "play",
+    "end",
+];
+
+/// The forms `commands` holds.
+fn forms(commands: &[Command]) -> BTreeSet<&'static str> {
+    commands.iter().map(form).collect()
 }
 
 /// Whether two batches are the same, numbers compared bit for bit.
@@ -101,10 +179,13 @@ fn same_bits(a: &[Command], b: &[Command]) -> bool {
 }
 
 /// Every command kind and value kind decodes to what was encoded, bit for
-/// bit, each record four-aligned and as long as its contents.
+/// bit, each record four-aligned and as long as its contents. Every form a
+/// command takes is among them, so the buffer carries every batch the
+/// engine takes.
 #[test]
 fn every_command_and_value_kind_round_trips() {
     let commands = every_kind();
+    assert_eq!(forms(&commands), BTreeSet::from(FORMS));
     let bytes = encode_commands(&commands).expect("encodes");
     let decoded = decode_commands(&bytes).expect("decodes");
     assert!(same_bits(&decoded, &commands), "{decoded:?}");
@@ -123,7 +204,7 @@ fn every_command_and_value_kind_round_trips() {
         lengths,
         [
             44, 44, 28, 28, 28, 28, 28, 28, 28, 28, 28, 32, 32, 32, 40, 28, 32, 36, 36, 36, 28, 32,
-            20, 20, 44, 44
+            20, 20, 44, 44, 44, 44, 32, 68, 16, 16, 36, 60
         ]
     );
     let empty = encode_commands(&[]).expect("encodes");
@@ -217,6 +298,68 @@ fn a_buffer_is_laid_out_as_documented() {
     assert_eq!(bytes, expected);
     assert_eq!(&bytes[..4], &MAGIC);
     assert_eq!(REVISION, 1);
+}
+
+/// The records stage 3e adds, byte for byte: a definition part is a
+/// `Create` whose parent is none; `Play` (tag 5) is its motion id, its
+/// definition, a target count and the targets; `End` (tag 6) is its motion
+/// id; a `Drop` with an exit is the drop's record followed by the exit's
+/// definition, count and targets. A record that was already there keeps its
+/// bytes (`a_buffer_is_laid_out_as_documented`).
+#[test]
+fn the_motion_records_are_laid_out_as_documented() {
+    let bytes = encode_commands(&[
+        Command::Create {
+            id: 0x0102_0304_0506_0708,
+            kind: 31,
+            parent: None,
+            after: None,
+        },
+        Command::Play {
+            motion: 9,
+            definition: ObjectRef::Id(0x0102_0304_0506_0708),
+            targets: vec![Some(ObjectRef::Loaded(6)), None],
+        },
+        Command::End { motion: 9 },
+        Command::Drop {
+            element: ObjectRef::Loaded(11),
+            exit: Some((ObjectRef::Id(1000), vec![Some(ObjectRef::Id(1 << 33))])),
+        },
+    ])
+    .expect("encodes");
+    let reference = |kind: u32, value: u64| {
+        let mut bytes = kind.to_le_bytes().to_vec();
+        bytes.extend_from_slice(&value.to_le_bytes());
+        bytes
+    };
+    let mut expected = Vec::new();
+    expected.extend_from_slice(b"NXCB");
+    expected.extend_from_slice(&[1, 0, 0, 0]);
+    expected.extend_from_slice(&(24u64 + 44 + 56 + 16 + 48).to_le_bytes());
+    expected.extend_from_slice(&SCHEMA_DIGEST.to_le_bytes());
+    // A definition part: a create with no parent and no after.
+    expected.extend_from_slice(&[1, 0, 0, 0, 44, 0, 0, 0]);
+    expected.extend_from_slice(&0x0102_0304_0506_0708u64.to_le_bytes());
+    expected.extend_from_slice(&[31, 0, 0, 0]);
+    expected.extend(reference(0, 0));
+    expected.extend(reference(0, 0));
+    // Play: motion 9, definition, two targets, the second slot empty.
+    expected.extend_from_slice(&[5, 0, 0, 0, 56, 0, 0, 0]);
+    expected.extend_from_slice(&9u64.to_le_bytes());
+    expected.extend(reference(2, 0x0102_0304_0506_0708));
+    expected.extend_from_slice(&2u32.to_le_bytes());
+    expected.extend(reference(1, 6));
+    expected.extend(reference(0, 0));
+    // End: motion 9.
+    expected.extend_from_slice(&[6, 0, 0, 0, 16, 0, 0, 0]);
+    expected.extend_from_slice(&9u64.to_le_bytes());
+    // Drop with an exit: the element, then the exit.
+    expected.extend_from_slice(&[3, 0, 0, 0, 48, 0, 0, 0]);
+    expected.extend(reference(1, 11));
+    expected.extend(reference(2, 1000));
+    expected.extend_from_slice(&1u32.to_le_bytes());
+    expected.extend(reference(2, 1 << 33));
+    assert_eq!(bytes, expected);
 }
 
 /// The batch the refusal table mutates, on `fixtures::flex_row`: a create
@@ -387,13 +530,15 @@ fn malformations() -> Vec<(&'static str, Mutation, usize, Option<usize>, DecodeP
             DecodeProblem::Truncated,
         ),
         (
+            // A create's length is fixed; a drop's grows with an exit
+            // (`motion_malformations`).
             "a record longer than its contents",
-            |bytes| put_u32(bytes, 132, 48),
-            132,
-            Some(3),
+            |bytes| put_u32(bytes, 28, 48),
+            28,
+            Some(0),
             DecodeProblem::RecordLength {
                 declared: 48,
-                expected: 20,
+                expected: 44,
             },
         ),
         (
@@ -424,10 +569,10 @@ fn malformations() -> Vec<(&'static str, Mutation, usize, Option<usize>, DecodeP
             DecodeProblem::ReservedNotZero,
         ),
         (
-            "a create with no parent",
-            |bytes| put_u32(bytes, 44, 0),
-            44,
-            Some(0),
+            "a drop with no element",
+            |bytes| put_u32(bytes, 136, 0),
+            136,
+            Some(3),
             DecodeProblem::MissingReference,
         ),
         (
@@ -509,39 +654,261 @@ fn a_malformed_buffer_is_refused_whole_with_its_byte_and_record() {
     for (name, mutate, offset, command, problem) in malformations() {
         let mut bytes = table_base();
         mutate(&mut bytes);
-        let expected = DecodeError {
-            offset,
-            command,
-            problem: problem.clone(),
-        };
-        assert_eq!(decode_commands(&bytes), Err(expected.clone()), "{name}");
         codes.insert(problem.code());
-
-        let mut page = Page::new(Live::load(&fixtures::flex_row()).expect("flex row"), false);
-        let mut untouched = Page::new(Live::load(&fixtures::flex_row()).expect("flex row"), false);
-        let (output, answer) = page.step_with_bytes(bytes);
-        let refused = answer.expect_err(name);
-        assert_eq!(refused, CommandRefusal::Buffer(expected), "{name}");
-        assert_eq!(refused.byte_offset(), Some(offset), "{name}");
-        assert_eq!(refused.command_index(), command, "{name}");
-        assert_eq!(refused.problem_code(), problem.code(), "{name}");
-        let kind = match problem {
-            DecodeProblem::SchemaMismatch { .. } => refusal::SCHEMA,
-            _ => refusal::BUFFER,
-        };
-        assert_eq!(refused.kind(), kind, "{name}");
-        assert_eq!(output.driver_rounds, 1, "{name}: no change");
-        untouched.step(1.0 / 60.0);
-        assert_eq!(
-            first_difference(&untouched.live.snapshots(), &page.live.snapshots()),
-            None,
-            "{name}: nothing changed"
-        );
+        refused_whole(name, bytes, offset, command, problem);
     }
     assert_eq!(codes.len(), 17, "every decode problem is in the table");
     assert_eq!(
         decode_commands(&table_base()).map(|batch| batch.len()),
         Ok(5)
+    );
+}
+
+/// `bytes` is refused with `problem` at `offset` in record `command`, by
+/// the decoder and through the driver route, where it is no change and the
+/// page is as a page that was handed nothing.
+fn refused_whole(
+    name: &str,
+    bytes: Vec<u8>,
+    offset: usize,
+    command: Option<usize>,
+    problem: DecodeProblem,
+) {
+    let expected = DecodeError {
+        offset,
+        command,
+        problem: problem.clone(),
+    };
+    assert_eq!(decode_commands(&bytes), Err(expected.clone()), "{name}");
+    let mut page = Page::new(Live::load(&fixtures::flex_row()).expect("flex row"), false);
+    let mut untouched = Page::new(Live::load(&fixtures::flex_row()).expect("flex row"), false);
+    let (output, answer) = page.step_with_bytes(bytes);
+    let refused = answer.expect_err(name);
+    assert_eq!(refused, CommandRefusal::Buffer(expected), "{name}");
+    assert_eq!(refused.byte_offset(), Some(offset), "{name}");
+    assert_eq!(refused.command_index(), command, "{name}");
+    assert_eq!(refused.problem_code(), problem.code(), "{name}");
+    let kind = match problem {
+        DecodeProblem::SchemaMismatch { .. } => refusal::SCHEMA,
+        _ => refusal::BUFFER,
+    };
+    assert_eq!(refused.kind(), kind, "{name}");
+    assert_eq!(output.driver_rounds, 1, "{name}: no change");
+    untouched.step(1.0 / 60.0);
+    assert_eq!(
+        first_difference(&untouched.live.snapshots(), &page.live.snapshots()),
+        None,
+        "{name}: nothing changed"
+    );
+}
+
+/// The batch the motion refusal table mutates: a definition part (bytes 24
+/// to 68), a `Play` of two targets (68 to 124: motion at 76, definition at
+/// 84, count at 96, targets at 100 and 112), an `End` (124 to 140) and a
+/// `Drop` with an exit of one target (140 to 188: element at 148,
+/// definition at 160, count at 172, target at 176).
+fn motion_table_base() -> Vec<u8> {
+    let bytes = encode_commands(&[
+        Command::Create {
+            id: 1000,
+            kind: kind("LinearAnimation"),
+            parent: None,
+            after: None,
+        },
+        Command::Play {
+            motion: 1,
+            definition: ObjectRef::Id(1000),
+            targets: vec![Some(ObjectRef::Loaded(6)), None],
+        },
+        Command::End { motion: 1 },
+        Command::Drop {
+            element: ObjectRef::Loaded(11),
+            exit: Some((ObjectRef::Id(1000), vec![Some(ObjectRef::Loaded(11))])),
+        },
+    ])
+    .expect("encodes");
+    assert_eq!(bytes.len(), 188);
+    bytes
+}
+
+/// Each malformation of the motion table's base: lengths that disagree
+/// with a count, a count past what the buffer holds (refused before
+/// anything is kept for it), a definition that names nothing, a target of
+/// an unknown kind, and the rest of what any record can get wrong. The new
+/// records hold no number, so nothing in them can fail to be finite: a
+/// definition's numbers travel in `Set` records.
+fn motion_malformations() -> Vec<(&'static str, Mutation, usize, Option<usize>, DecodeProblem)> {
+    vec![
+        (
+            "a play cut inside its definition",
+            |bytes| put_u32(bytes, 72, 24),
+            72,
+            Some(1),
+            DecodeProblem::RecordLength {
+                declared: 24,
+                expected: 32,
+            },
+        ),
+        (
+            "a play counting more targets than it holds",
+            |bytes| put_u32(bytes, 96, 3),
+            72,
+            Some(1),
+            DecodeProblem::RecordLength {
+                declared: 56,
+                expected: 68,
+            },
+        ),
+        (
+            "a play counting fewer targets than it holds",
+            |bytes| put_u32(bytes, 96, 1),
+            72,
+            Some(1),
+            DecodeProblem::RecordLength {
+                declared: 56,
+                expected: 44,
+            },
+        ),
+        (
+            "a play counting the most targets a count holds",
+            |bytes| put_u32(bytes, 96, u32::MAX),
+            72,
+            Some(1),
+            DecodeProblem::RecordLength {
+                declared: 56,
+                expected: 32 + 12 * u64::from(u32::MAX),
+            },
+        ),
+        (
+            "a play with no definition",
+            |bytes| put_u32(bytes, 84, 0),
+            84,
+            Some(1),
+            DecodeProblem::MissingReference,
+        ),
+        (
+            "a play target of an unknown kind",
+            |bytes| put_u32(bytes, 100, 7),
+            100,
+            Some(1),
+            DecodeProblem::UnknownReferenceKind(7),
+        ),
+        (
+            "an empty play target with a value",
+            |bytes| put_u32(bytes, 116, 9),
+            116,
+            Some(1),
+            DecodeProblem::ReservedNotZero,
+        ),
+        (
+            "a play target past a table index's 32 bits",
+            |bytes| bytes[108] = 1,
+            104,
+            Some(1),
+            DecodeProblem::LoadedIndexTooWide((1 << 32) + 6),
+        ),
+        (
+            "a play's reserved bytes",
+            |bytes| bytes[70] = 1,
+            70,
+            Some(1),
+            DecodeProblem::ReservedNotZero,
+        ),
+        (
+            "a play past the end",
+            |bytes| put_u32(bytes, 72, 200),
+            72,
+            Some(1),
+            DecodeProblem::Truncated,
+        ),
+        (
+            "a buffer cut inside a play's targets",
+            |bytes| {
+                bytes.truncate(116);
+                fix_length(bytes);
+            },
+            72,
+            Some(1),
+            DecodeProblem::Truncated,
+        ),
+        (
+            "an end longer than its motion",
+            |bytes| put_u32(bytes, 128, 20),
+            128,
+            Some(2),
+            DecodeProblem::RecordLength {
+                declared: 20,
+                expected: 16,
+            },
+        ),
+        (
+            "an end shorter than its motion",
+            |bytes| put_u32(bytes, 128, 12),
+            128,
+            Some(2),
+            DecodeProblem::RecordLength {
+                declared: 12,
+                expected: 16,
+            },
+        ),
+        (
+            "a drop between its two lengths",
+            |bytes| put_u32(bytes, 144, 28),
+            144,
+            Some(3),
+            DecodeProblem::RecordLength {
+                declared: 28,
+                expected: 36,
+            },
+        ),
+        (
+            "an exit with no definition",
+            |bytes| put_u32(bytes, 160, 0),
+            160,
+            Some(3),
+            DecodeProblem::MissingReference,
+        ),
+        (
+            "an exit counting more targets than it holds",
+            |bytes| put_u32(bytes, 172, 2),
+            144,
+            Some(3),
+            DecodeProblem::RecordLength {
+                declared: 48,
+                expected: 60,
+            },
+        ),
+        (
+            "an exit target of an unknown kind",
+            |bytes| put_u32(bytes, 176, 3),
+            176,
+            Some(3),
+            DecodeProblem::UnknownReferenceKind(3),
+        ),
+        (
+            "an unknown tag past the motion records",
+            |bytes| put_u16(bytes, 124, 7),
+            124,
+            Some(2),
+            DecodeProblem::UnknownTag(7),
+        ),
+    ]
+}
+
+/// Stage 3e: each malformation of a motion record is refused whole with
+/// its byte and record, through the driver route too, and nothing changes;
+/// nothing is allocated for a count before the record is known to hold it.
+/// The base itself decodes to its four commands.
+#[test]
+fn a_malformed_motion_record_is_refused_whole_with_its_byte_and_record() {
+    for (name, mutate, offset, command, problem) in motion_malformations() {
+        let mut bytes = motion_table_base();
+        mutate(&mut bytes);
+        refused_whole(name, bytes, offset, command, problem);
+    }
+    assert_eq!(
+        decode_commands(&motion_table_base()).map(|batch| batch.len()),
+        Ok(4)
     );
 }
 
@@ -580,64 +947,68 @@ fn a_refusal_that_names_an_alternative_carries_its_code_and_the_alternative() {
     }
 }
 
-/// Revision 1 has records for a `Create` with a parent, `Set`, `Drop` and
-/// `Move` only: a batch with a definition part (a `Create` with no parent),
-/// a `Play` or an `End` is not encoded, naming that command, and nothing
-/// the encoder writes decodes to one.
+/// Stage 3e adds records under revision 1 and changes the bytes of none: a
+/// producer that writes only the four records it had before writes the
+/// same bytes and they read as the same batch, a `Drop` with no exit among
+/// them. One answer moves: a `Create` whose parent is none was a malformed
+/// buffer (`MissingReference`, buffer code 12) and is now a definition
+/// part, so a tree kind made with none is the engine's refusal
+/// (`ParentMissing`, command code 47), refused whole as before.
 #[test]
-fn a_motion_command_has_no_record_in_revision_one() {
-    use crate::page_player::command_buffer::EncodeError;
-    let tree = Command::Create {
-        id: 1,
-        kind: LAYOUT_COMPONENT,
-        parent: Some(ObjectRef::Loaded(3)),
-        after: None,
-    };
-    for motion in [
+fn a_buffer_of_the_first_four_records_reads_as_it_did() {
+    use crate::page_player::command_buffer::batch_problem_code;
+    let batch = [
         Command::Create {
-            id: 2,
-            kind: kind("LinearAnimation"),
-            parent: None,
+            id: 100,
+            kind: LAYOUT_COMPONENT,
+            parent: Some(ObjectRef::Loaded(3)),
+            after: Some(ObjectRef::Loaded(6)),
+        },
+        Command::Set {
+            object: ObjectRef::Id(100),
+            property: key("LayoutComponent", "name"),
+            value: CommandValue::Text("ab".to_owned()),
+        },
+        Command::Drop {
+            element: ObjectRef::Loaded(11),
+            exit: None,
+        },
+        Command::Move {
+            id: ObjectRef::Loaded(16),
+            parent: ObjectRef::Loaded(3),
             after: None,
         },
-        Command::Play {
-            motion: 3,
-            definition: ObjectRef::Id(2),
-            targets: vec![Some(ObjectRef::Id(1))],
-        },
-        Command::End { motion: 3 },
-    ] {
-        assert_eq!(
-            encode_commands(&[tree.clone(), motion.clone()]),
-            Err(EncodeError::NotInRevision { command: 1 }),
-            "{motion:?}"
-        );
-    }
-    let bytes = encode_commands(std::slice::from_ref(&tree)).expect("encodes");
-    assert_eq!(decode_commands(&bytes).expect("decodes"), [tree]);
-}
+    ];
+    let bytes = encode_commands(&batch).expect("encodes");
+    // The bytes `table_base` pins, less its number set.
+    let mut before = table_base();
+    before.drain(100..128);
+    fix_length(&mut before);
+    assert_eq!(bytes, before);
+    assert_eq!(decode_commands(&bytes).expect("decodes"), batch);
 
-/// Our layer (UNIV-7710): a `Drop` with an exit has no record in revision 1
-/// either (stage 3e): it is not encoded, naming it. A `Drop` with no exit
-/// encodes as before and decodes with none.
-#[test]
-fn a_drop_with_an_exit_has_no_record_in_revision_one() {
-    use crate::page_player::command_buffer::EncodeError;
-    let plain = Command::Drop {
-        element: ObjectRef::Loaded(6),
-        exit: None,
-    };
-    let leaving = Command::Drop {
-        element: ObjectRef::Loaded(6),
-        exit: Some((ObjectRef::Id(2), vec![Some(ObjectRef::Loaded(6))])),
-    };
+    let mut parentless = table_base();
+    put_u32(&mut parentless, 44, 0);
+    put_u32(&mut parentless, 48, 0);
+    let decoded = decode_commands(&parentless).expect("a definition part");
+    assert!(matches!(
+        decoded[0],
+        Command::Create {
+            id: 100,
+            parent: None,
+            ..
+        }
+    ));
+    let mut page = Page::new(Live::load(&fixtures::flex_row()).expect("flex row"), false);
+    let (_, answer) = page.step_with_bytes(parentless);
+    let refused = answer.expect_err("a box with no parent");
+    assert_eq!(refused.kind(), refusal::COMMAND);
+    assert_eq!(refused.command_index(), Some(0));
     assert_eq!(
-        encode_commands(&[plain.clone(), leaving]),
-        Err(EncodeError::NotInRevision { command: 1 })
+        refused.problem_code(),
+        batch_problem_code(&BatchProblem::ParentMissing)
     );
-    let bytes = encode_commands(std::slice::from_ref(&plain)).expect("encodes");
-    assert_eq!(bytes.len(), HEADER_LEN + 20);
-    assert_eq!(decode_commands(&bytes).expect("decodes"), [plain]);
+    assert_eq!(refused.problem_code(), 47);
 }
 
 /// Our layer (UNIV-7710): stage 3d's refusals take the codes after 59, in
@@ -779,10 +1150,12 @@ const FUZZ_SEEDS: [u64; 3] = [0x5eed_0001, 0x5eed_0002, 0x5eed_0003];
 const FUZZ_SOURCES: usize = 4;
 const FUZZ_CASES: usize = 150;
 
-/// Mutated buffers of whole builds of the first CSS scenes that build:
-/// each is refused whole, by the decoder or by the engine, leaving the
-/// instance as an untouched twin, or is applied whole, creating every
-/// object its batch creates. Nothing panics. Fixed seeds.
+/// Mutated buffers of whole builds of the first CSS scenes that build, and
+/// of one batch of every form a command takes (motion definitions, `Play`,
+/// `End` and an exit among them): each is refused whole, by the decoder or
+/// by the engine, leaving the instance as an untouched twin, or is applied
+/// whole, creating every object its batch creates. Nothing panics. Fixed
+/// seeds.
 #[test]
 fn a_mutated_buffer_is_refused_whole_or_applied_whole() {
     let mut bases = Vec::new();
@@ -804,6 +1177,34 @@ fn a_mutated_buffer_is_refused_whole_or_applied_whole() {
         bases.push((name.clone(), translation.prelude.clone(), buffer));
     }
     assert_eq!(bases.len(), FUZZ_SOURCES);
+    // Stage 3e: one batch of every form, on flex_row.
+    let mut motions = every_form_scenario().swap_remove(0).0;
+    motions.extend([
+        Command::End { motion: 2 },
+        Command::Move {
+            id: ObjectRef::Loaded(16),
+            parent: ObjectRef::Loaded(3),
+            after: None,
+        },
+        Command::Drop {
+            element: ObjectRef::Loaded(11),
+            exit: Some((ObjectRef::Id(1000), vec![Some(ObjectRef::Loaded(11))])),
+        },
+        Command::Drop {
+            element: ObjectRef::Loaded(6),
+            exit: None,
+        },
+    ]);
+    assert_eq!(forms(&motions), BTreeSet::from(FORMS));
+    Live::load(&fixtures::flex_row())
+        .expect("flex row")
+        .apply_values(&motions)
+        .expect("the batch of every form applies");
+    bases.push((
+        "every form".to_owned(),
+        fixtures::flex_row(),
+        encode_commands(&motions).expect("encodes"),
+    ));
     let (mut by_decoder, mut by_engine, mut applied) = (0, 0, 0);
     for seed in FUZZ_SEEDS {
         let mut rng = SplitMix(seed);
@@ -851,7 +1252,7 @@ fn a_mutated_buffer_is_refused_whole_or_applied_whole() {
     eprintln!(
         "[buffer fuzz] {} cases: refused by the decoder {by_decoder}, by the engine \
          {by_engine}, applied {applied}",
-        FUZZ_SEEDS.len() * FUZZ_SOURCES * FUZZ_CASES
+        FUZZ_SEEDS.len() * bases.len() * FUZZ_CASES
     );
     assert!(by_decoder > 0 && by_engine > 0 && applied > 0);
 }
@@ -975,4 +1376,237 @@ fn a_buffer_in_a_driver_round_equals_the_batch_as_values() {
             None
         );
     }
+}
+
+/// What a receipt says, the motions it started and ended among it.
+type Said = (
+    (Vec<CommandId>, Vec<ObjectRef>, Vec<ObjectRef>, u64, bool),
+    Vec<CommandId>,
+    Vec<CommandId>,
+);
+
+fn said_whole(receipt: &BatchApplied) -> Said {
+    (said(receipt), receipt.played.clone(), receipt.ended.clone())
+}
+
+/// The batches of `every_command_form_as_bytes_equals_the_batch_as_values`
+/// on flex_row, with the elapsed times played after each: boxes, two
+/// definitions and two motions; a definition played again, an end, a move
+/// and a set; a box leaving with its exit; a loaded box dropped at once,
+/// then on past the exit's end.
+fn every_form_scenario() -> Vec<(Vec<Command>, Vec<f32>)> {
+    use super::motions::{OPACITY, fade, play};
+    let frames = vec![0.0, 1.0 / 60.0, 1.0 / 60.0, 0.3, 0.0, 0.25];
+    // Box 100 goes first, so a batch may drop any loaded box with it.
+    let mut first = box_commands(100, ObjectRef::Loaded(3), None, 0);
+    first.extend(box_commands(
+        200,
+        ObjectRef::Loaded(3),
+        Some(ObjectRef::Id(100)),
+        fixtures::RED,
+    ));
+    first.extend(fade(1000, 0, &[0]));
+    first.extend(fade(2000, 1, &[0, 1]));
+    first.push(play(1, 1000, &[Some(ObjectRef::Id(100))]));
+    first.push(play(
+        2,
+        2000,
+        &[Some(ObjectRef::Id(200)), Some(ObjectRef::Loaded(16))],
+    ));
+    vec![
+        (first, frames.clone()),
+        (
+            vec![
+                play(3, 1000, &[Some(ObjectRef::Id(200))]),
+                Command::End { motion: 2 },
+                Command::Move {
+                    id: ObjectRef::Loaded(16),
+                    parent: ObjectRef::Loaded(3),
+                    after: None,
+                },
+                Command::Set {
+                    object: ObjectRef::Loaded(16),
+                    property: OPACITY,
+                    value: CommandValue::Number(0.5),
+                },
+            ],
+            frames.clone(),
+        ),
+        (
+            vec![Command::Drop {
+                element: ObjectRef::Id(100),
+                exit: Some((ObjectRef::Id(1000), vec![Some(ObjectRef::Id(100))])),
+            }],
+            frames.clone(),
+        ),
+        (
+            vec![Command::Drop {
+                element: ObjectRef::Loaded(11),
+                exit: None,
+            }],
+            vec![0.0, 0.5, 0.5, 0.1, 0.0],
+        ),
+    ]
+}
+
+/// Stage 3e, 1d's proof over every form a command takes: one scenario
+/// holding each (`FORMS`), applied as values to one instance and as bytes
+/// (encoded, decoded to the same batch, applied) to another, answers the
+/// same receipt for every batch, the motions played and ended among it,
+/// and draws the same frames, with the same tree, lists and layout, at
+/// every advance after it, through a motion's end and an exit's.
+#[test]
+fn every_command_form_as_bytes_equals_the_batch_as_values() {
+    let scenario = every_form_scenario();
+    let all: Vec<Command> = scenario
+        .iter()
+        .flat_map(|(batch, _)| batch.iter().cloned())
+        .collect();
+    assert_eq!(forms(&all), BTreeSet::from(FORMS));
+    let values = Live::load(&fixtures::flex_row()).expect("flex row");
+    let bytes = Live::load(&fixtures::flex_row()).expect("flex row");
+    values.frame(0.0);
+    bytes.frame(0.0);
+    let mut ended = false;
+    for (index, (batch, frames)) in scenario.iter().enumerate() {
+        let by_values = values.apply_values(batch).expect("applies as values");
+        let by_bytes = bytes.apply(batch).expect("applies as bytes");
+        assert_eq!(
+            said_whole(&by_values),
+            said_whole(&by_bytes),
+            "batch {index}"
+        );
+        for (step, elapsed) in frames.iter().enumerate() {
+            let a = Snapshot::of(&values.root, values.frame(*elapsed));
+            let b = Snapshot::of(&bytes.root, bytes.frame(*elapsed));
+            assert_eq!(a.difference(&b), None, "batch {index}, step {step}");
+        }
+        let taken = (
+            Artboard::take_ended_motions(&values.root, usize::MAX),
+            Artboard::take_ended_motions(&bytes.root, usize::MAX),
+        );
+        assert_eq!(taken.0, taken.1, "batch {index}: the motions that ended");
+        ended |= !taken.0.is_empty();
+    }
+    assert!(ended, "a motion ends on both");
+    assert!(
+        values.instance.command_object(100).is_none()
+            && bytes.instance.command_object(100).is_none(),
+        "the exit ended and dropped its box on both"
+    );
+}
+
+/// Stage 3e: every refusal the motion and exit rules give, and a definition
+/// number that is not finite, is the same refusal through bytes as through
+/// values (the same command, the same problem) and leaves both instances
+/// alike; through a driver round it is refused whole as a command with
+/// that problem's stable code. Every code from 47 to 64 is among them.
+#[test]
+fn each_motion_and_exit_refusal_is_the_same_through_bytes() {
+    use super::motions::exits::{
+        exit_refusal_cases, exit_refusal_start, exit_split_cases, exit_split_start,
+    };
+    use super::motions::{RefusalCase, motion_refusal_cases, motion_refusal_start, part, set};
+    use crate::page_player::command_buffer::batch_problem_code;
+    let not_finite: Vec<RefusalCase> = vec![(
+        Vec::new(),
+        vec![
+            part(1, "LinearAnimation"),
+            part(2, "KeyedObject"),
+            part(3, "KeyedProperty"),
+            set(
+                3,
+                "KeyedProperty",
+                "propertyKey",
+                CommandValue::Unsigned(super::motions::OPACITY.into()),
+            ),
+            part(4, "KeyFrameDouble"),
+            set(4, "KeyFrameDouble", "value", CommandValue::Number(f32::NAN)),
+        ],
+        BatchProblem::NotFinite {
+            property: key("KeyFrameDouble", "value"),
+        },
+    )];
+    let tables: [(fn() -> Live, Vec<RefusalCase>); 4] = [
+        (motion_refusal_start, motion_refusal_cases()),
+        (motion_refusal_start, not_finite),
+        (exit_refusal_start, exit_refusal_cases()),
+        (exit_split_start, exit_split_cases()),
+    ];
+    let mut codes = BTreeSet::new();
+    for (start, cases) in tables {
+        for (setup, commands, wanted) in cases {
+            let [values, bytes, driven] = [start(), start(), start()];
+            if !setup.is_empty() {
+                for live in [&values, &bytes, &driven] {
+                    live.apply_values(&setup).expect("the setup applies");
+                }
+            }
+            let by_values = values.apply_values(&commands).expect_err("refused");
+            assert_eq!(by_values.problem, wanted, "{commands:?}");
+            let by_bytes = bytes.apply(&commands).expect_err("refused as bytes");
+            assert_eq!(by_bytes, by_values, "{commands:?}");
+            assert_eq!(
+                first_difference(&values.snapshots(), &bytes.snapshots()),
+                None,
+                "{wanted:?}"
+            );
+            let mut page = Page::new(driven, false);
+            let (_, answer) = page.step_with_bytes(encode_commands(&commands).expect("encodes"));
+            let refused = answer.expect_err("refused in a round");
+            assert_eq!(refused, CommandRefusal::Batch(by_values.clone()));
+            assert_eq!(refused.kind(), refusal::COMMAND);
+            assert_eq!(refused.command_index(), Some(by_values.command));
+            assert_eq!(refused.problem_code(), batch_problem_code(&wanted));
+            codes.insert(batch_problem_code(&wanted));
+        }
+    }
+    let motion_and_exit_codes: BTreeSet<u32> = (47..=64).collect();
+    assert!(
+        codes.is_superset(&motion_and_exit_codes),
+        "missing: {:?}",
+        motion_and_exit_codes.difference(&codes).collect::<Vec<_>>()
+    );
+}
+
+/// Stage 3e, on the driver route: a batch that makes a definition, plays
+/// it and starts a box leaving with it, then one that ends a motion, handed
+/// as bytes and as values to two static pages, answer the same receipts
+/// and step the same pages, the player's report of the motion that ended
+/// among them.
+#[test]
+fn a_motion_buffer_in_a_driver_round_equals_the_batch_as_values() {
+    let scenario = every_form_scenario();
+    let mut by_values = Page::new(Live::load(&fixtures::flex_row()).expect("loads"), false);
+    let mut by_bytes = Page::new(Live::load(&fixtures::flex_row()).expect("loads"), false);
+    let mut reported = Vec::new();
+    for (index, (batch, frames)) in scenario.into_iter().enumerate() {
+        let (values_output, values) = by_values.step_with(batch.clone());
+        let (bytes_output, bytes) =
+            by_bytes.step_with_bytes(encode_commands(&batch).expect("encodes"));
+        let (values, bytes) = (values.expect("applies"), bytes.expect("applies"));
+        assert_eq!(said_whole(&values), said_whole(&bytes), "batch {index}");
+        for (values_output, bytes_output) in std::iter::once((values_output, bytes_output)).chain(
+            frames
+                .iter()
+                .map(|elapsed| (by_values.step(*elapsed), by_bytes.step(*elapsed))),
+        ) {
+            assert_eq!(values_output.driver_rounds, bytes_output.driver_rounds);
+            let ended = |output: &crate::page_player::Output| -> Vec<CommandId> {
+                output
+                    .events
+                    .iter()
+                    .filter_map(|event| event.motion_ended)
+                    .collect()
+            };
+            assert_eq!(ended(&values_output), ended(&bytes_output), "batch {index}");
+            reported.extend(ended(&values_output));
+        }
+        assert_eq!(
+            first_difference(&by_values.live.snapshots(), &by_bytes.live.snapshots()),
+            None,
+            "batch {index}"
+        );
+    }
+    assert!(!reported.is_empty(), "a motion's end is reported on both");
 }

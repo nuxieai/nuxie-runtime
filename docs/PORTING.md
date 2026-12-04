@@ -3091,21 +3091,21 @@ Ids. A motion id, the ids in `played` and `ended`, and `motion_ended` are a
 `CommandId`, the one id type of the batch; widening the batch's ids widens
 them.
 
-Reports reach the player from its own artboard only. Today no route plays a
-motion on a nested or row instance from a player (a batch applies to the
-player's own artboard); once one does, the player must take the ended motions
-of each instance it played on and report them with that instance's path and
-row keys. A motion's Event key frames report to the instance's nested event
-notifier, as a nested animation's do, and do not reach the player's events
-yet.
+Reports reach the player from its own artboard only. A batch, as values or as
+a buffer, can play a motion on a nested or row instance its target path names,
+and the player does not take that instance's ended motions: none is reported
+(UNIV-7878). It must take the ended motions of each instance it played on and
+report them with that instance's path and row keys. A motion's Event key
+frames report to the instance's nested event notifier, as a nested
+animation's do, and do not reach the player's events yet (UNIV-7879).
 
 What it costs. A `Play` pays one rebuild (the marks). Each advance pays, per
 playing motion, what a file's linear animation pays to advance and apply, plus
 a slot lookup per keyed object instead of a table lookup. A definition's parts
 cost what the same records cost at import.
 
-Not built here: animators, `Bind`, inputs and triggers (3c), the C records
-(3e), and a reset or blend that skips a gone target (stage 2). Exits (3d) are
+Not built here: animators, `Bind`, inputs and triggers (3c), and a reset or
+blend that skips a gone target (stage 2). Exits (3d) are
 the next section. For 3c, an animator makes a `LinearAnimationInstance` and
 gives it the same `MotionTargets` (`set_targets`); the targets are shared by
 reference and a slot is read at each apply, so binding a slot later is a write
@@ -3164,18 +3164,34 @@ The byte form (`page_player/command_buffer.rs`, `encode_commands`,
 `decode_commands`). A buffer is a 24-byte header (the magic `NXCB`, the
 revision, the exact length, the schema digest) and then one self-sized,
 four-aligned record per command; the module documents every byte, and
-`a_buffer_is_laid_out_as_documented` pins one. Revision 1 has records for a
-`Create` with a parent, `Set`, `Drop` with no exit and `Move`; a definition
-part (a `Create` with no parent), `Play`, `End` and a `Drop` with an exit
-(stage 3d) have none until stage 3e, so a batch with one is not encoded
-(`EncodeError::NotInRevision`, naming it) and travels as values. A `Drop`
-record decodes with no exit. A buffer decodes into the same `Command` values, so the two routes
-have one check and one apply, and answer the same:
+`a_buffer_is_laid_out_as_documented` pins one, and
+`the_motion_records_are_laid_out_as_documented` the motion records. Every
+command has a record (tags: `Create` 1, `Set` 2, `Drop` 3, `Move` 4, `Play`
+5, `End` 6). A definition part is a `Create` whose parent reference is none;
+a `Drop` with an exit is the `Drop` record followed by the exit's motion,
+which is what a `Play` record holds after its motion id: the definition's
+reference, a `u32` target count and a reference per slot (none for an empty
+one). The encoder is one match over `Command` with no other arm, so a command
+added to `Command` does not compile until it has a record, and
+`every_command_and_value_kind_round_trips` holds a batch of every form
+(`FORMS`, by an exhaustive classifier) and checks each is there. The format
+grows by new tags or new lengths of a record, never by a new meaning for
+bytes a record already has, so the revision stays 1: a buffer written before
+these records reads as it did, but for a `Create` with no parent, a buffer
+refusal (missing reference, code 12) before and now a definition part, which
+for a tree kind is the engine's `ParentMissing` (47). A runtime older than a
+record refuses a buffer holding it whole (unknown tag, or a `Drop` longer than
+its element). A buffer decodes into the same `Command` values, so the two
+routes have one check and one apply, and answer the same:
 `a_batch_as_bytes_equals_the_batch_as_values` compares every qualifying
 oracle source's whole build, late create and drop on both routes (receipt or
-refusal, and the whole snapshot), and every test that applies through the
-tests' `Live::apply` goes through bytes, but for a batch with a motion
-command. A buffer is a
+refusal, and the whole snapshot);
+`every_command_form_as_bytes_equals_the_batch_as_values` does so for a
+batch of every form, with its frames and ended motions;
+`each_motion_and_exit_refusal_is_the_same_through_bytes` gives each motion
+and exit refusal (codes 47 to 64) the same code on both routes and through a
+driver round; and every test that applies through the tests' `Live::apply`
+goes through bytes, motion and exit tests included. A buffer is a
 compiler's output, so a malformed one is refused whole, before any command
 is read, naming its byte and record: each malformation has a stable code
 (`DecodeProblem::code`, the refusal table in
@@ -3184,7 +3200,9 @@ digest is a hash of the schema the runtime reads commands by (every type key
 and name, and each property's key, name, declared type and field kind); a
 buffer made against another is refused whole, naming both digests, since its
 keys may mean something else here. The format holds no bound of its own past
-what its fields can hold: a text's or bytes' length is the record's `u32`.
+what its fields can hold: a text's or bytes' length is the record's `u32`,
+and a target count is checked against the record's length before anything is
+kept for the targets (`a_malformed_motion_record_is_refused_whole_with_its_byte_and_record`).
 What the engine does with a value it does on both routes alike: a value
 past a limit the engine keeps is held there, never refused. Mutated buffers
 (fixed seeds) are refused whole by the decoder or the engine, leaving the
@@ -3197,7 +3215,10 @@ C `NuxSceneCommandOutcome` carries the kind (`NUX_SCENE_COMMAND_REFUSAL_*`),
 the problem's stable code, the command index and byte offset when known, the
 reason in words, and for a batch that applied the receipt: the created ids,
 the dropped and moved objects (`NuxSceneCommandObject`), the revision and
-whether it rebuilt. Its views live until the `drive` call returns. A call
+whether it rebuilt, and the motion ids it played and ended (`played`,
+`ended`, appended after `moved_count`; an outcome as large as the one before
+them, `NUX_SCENE_COMMAND_OUTCOME_MIN_SIZE`, is written up to `moved_count`
+and not past it). Its views live until the `drive` call returns. A call
 with no outcome or one too small applies nothing, and a call after the turn
 finds no writer (HANDLE_MISMATCH).
 
@@ -3420,16 +3441,15 @@ Once stage 2 lands, a bound state machine derives its tree part again on that
 frame, as after any batch that drops. Until then an exit runs only with no
 machine bound: a bound machine refuses the drop that starts it.
 
-Not built here: animators and the C records, the gone-target rule (stage 2), a
-`Move` of a leaving box (refused by name, `Leaving`), and the machine's hit
-lists while a box leaves (stage 2).
+Not built here: animators, the gone-target rule (stage 2), a `Move` of a
+leaving box (refused by name, `Leaving`), and the machine's hit lists while a
+box leaves (stage 2).
 
-Left for later, stage 3e: the command buffer has no record for a `Drop` with
-an exit. The encoder refuses one (`EncodeError::NotInRevision`, naming it), a
-`Drop` with no exit encodes as before, and the decoder builds `exit: None`, so
-an exit travels only as values until then. Stage 3d's refusals have their
-codes already (`batch_problem_code`): `Leaving` 60, `ExitWhileLeaving` 61,
-`ExitLoops` 62, `ExitTargetOutside` 63, `ExitSplitsReference` 64.
+In a buffer (stage 3e) a `Drop` with an exit is the `Drop` record with the
+exit's motion after the element (see "The byte form" above). Stage 3d's
+refusals keep their codes (`batch_problem_code`): `Leaving` 60,
+`ExitWhileLeaving` 61, `ExitLoops` 62, `ExitTargetOutside` 63,
+`ExitSplitsReference` 64.
 
 Scrolling. A leaving child of a `ScrollConstraint` is no scroll item: the
 items (`layout_children`, which give the scroll extent and the snap points)

@@ -737,9 +737,9 @@ fn a_motion_made_by_hand_equals_the_files_animation() {
 
 // ---- Definitions made by hand ----
 
-const OPACITY: u16 = WorldTransformComponentBase::OPACITY_PROPERTY_KEY;
+pub(super) const OPACITY: u16 = WorldTransformComponentBase::OPACITY_PROPERTY_KEY;
 
-fn part(id: CommandId, name: &str) -> Command {
+pub(super) fn part(id: CommandId, name: &str) -> Command {
     Command::Create {
         id,
         kind: kind(name),
@@ -748,7 +748,7 @@ fn part(id: CommandId, name: &str) -> Command {
     }
 }
 
-fn set(id: CommandId, owner: &str, name: &str, value: CommandValue) -> Command {
+pub(super) fn set(id: CommandId, owner: &str, name: &str, value: CommandValue) -> Command {
     Command::Set {
         object: ObjectRef::Id(id),
         property: key(owner, name),
@@ -759,7 +759,7 @@ fn set(id: CommandId, owner: &str, name: &str, value: CommandValue) -> Command {
 /// A definition `id` of one second at 60 fps, with `loop_value`, keying
 /// the opacity of each slot in `slots` from 1 to 0 over the second. Its
 /// parts take the ids after `id`.
-fn fade(id: CommandId, loop_value: u32, slots: &[u32]) -> Vec<Command> {
+pub(super) fn fade(id: CommandId, loop_value: u32, slots: &[u32]) -> Vec<Command> {
     keying(id, loop_value, slots, OPACITY)
 }
 
@@ -858,7 +858,11 @@ fn keying(id: CommandId, loop_value: u32, slots: &[u32], property: u16) -> Vec<C
     commands
 }
 
-fn play(motion: CommandId, definition: CommandId, targets: &[Option<ObjectRef>]) -> Command {
+pub(super) fn play(
+    motion: CommandId,
+    definition: CommandId,
+    targets: &[Option<ObjectRef>],
+) -> Command {
     Command::Play {
         motion,
         definition: ObjectRef::Id(definition),
@@ -1135,11 +1139,49 @@ fn play_marks_its_targets_and_leaves_the_definition() {
     assert_eq!(count(&definition), 2);
 }
 
+/// A refusal case: what an earlier batch applied, the batch refused, and
+/// why.
+pub(super) type RefusalCase = (Vec<Command>, Vec<Command>, BatchProblem);
+
+/// The instance every case of `motion_refusal_cases` starts from: flex_row,
+/// drawn once.
+pub(super) fn motion_refusal_start() -> Live {
+    let live = Live::load(&fixtures::flex_row()).expect("flex row");
+    live.frame(0.0);
+    live
+}
+
 /// A batch refused for any motion rule changes nothing: the table, ids,
 /// order, dependents, registrations and frame (`kept`), and the
 /// definitions and motions.
 #[test]
 fn each_motion_refusal_restores_exactly() {
+    for (setup, commands, wanted) in motion_refusal_cases() {
+        let live = motion_refusal_start();
+        if !setup.is_empty() {
+            live.apply(&setup).expect("the setup applies");
+        }
+        let motions = |live: &Live| {
+            live.root.with_downcast::<Artboard, _>(|artboard| {
+                (
+                    artboard.playing_motions(),
+                    [1, 1000, 1001, 1100].map(|id| artboard.command_definition(id)),
+                )
+            })
+        };
+        let before = (kept(&live, &[1, 1100]), motions(&live));
+        let error = live.apply(&commands).expect_err("refused");
+        assert_eq!(error.problem, wanted, "{commands:?}");
+        assert_eq!(
+            (kept(&live, &[1, 1100]), motions(&live)),
+            before,
+            "a refused batch changes nothing: {wanted:?}"
+        );
+    }
+}
+
+/// Each motion rule's refusal, on `motion_refusal_start`.
+pub(super) fn motion_refusal_cases() -> Vec<RefusalCase> {
     let opacity_key = || CommandValue::Unsigned(OPACITY.into());
     let definition = || fade(1000, 0, &[0]);
     let with = |extra: Vec<Command>| {
@@ -1147,7 +1189,7 @@ fn each_motion_refusal_restores_exactly() {
         commands.extend(extra);
         commands
     };
-    let cases: Vec<(Vec<Command>, Vec<Command>, BatchProblem)> = vec![
+    vec![
         (
             Vec::new(),
             vec![Command::Create {
@@ -1376,30 +1418,7 @@ fn each_motion_refusal_restores_exactly() {
             vec![create(1, LAYOUT_COMPONENT, ObjectRef::Loaded(3))],
             BatchProblem::IdInUse(1),
         ),
-    ];
-    for (setup, commands, wanted) in cases {
-        let live = Live::load(&fixtures::flex_row()).expect("flex row");
-        live.frame(0.0);
-        if !setup.is_empty() {
-            live.apply(&setup).expect("the setup applies");
-        }
-        let motions = |live: &Live| {
-            live.root.with_downcast::<Artboard, _>(|artboard| {
-                (
-                    artboard.playing_motions(),
-                    [1, 1000, 1001, 1100].map(|id| artboard.command_definition(id)),
-                )
-            })
-        };
-        let before = (kept(&live, &[1, 1100]), motions(&live));
-        let error = live.apply(&commands).expect_err("refused");
-        assert_eq!(error.problem, wanted, "{commands:?}");
-        assert_eq!(
-            (kept(&live, &[1, 1100]), motions(&live)),
-            before,
-            "a refused batch changes nothing: {wanted:?}"
-        );
-    }
+    ]
 }
 
 /// Every definition kind a batch makes (every kind of animation, keyed
@@ -2731,4 +2750,4 @@ fn degenerate_timing_in_the_corpus() {
 }
 
 #[path = "artboard_exits_tests.rs"]
-mod exits;
+pub(super) mod exits;

@@ -5786,6 +5786,57 @@ mod fixtures {
         b
     }
 
+    /// A CSS artboard 300 by 100 holding a 200 by 100 box "padded" (id 3),
+    /// padded 10 above and below and 30 at either side, that fits the 100
+    /// by 50 artboard "inner" into its content box: a nested artboard leaf
+    /// (id 6), contained. "inner" is a red 100 by 50 rectangle.
+    pub(super) fn leaf_in_a_padded_box() -> Vec<u8> {
+        use V::*;
+        let mut b = header(300.0, 100.0);
+        let mut next = 3;
+        let mut css = sized(200.0, 100.0);
+        css.extend([
+            ("boxSizing", U(1)),
+            ("paddingTop", F(10.0)),
+            ("paddingRight", F(30.0)),
+            ("paddingBottom", F(10.0)),
+            ("paddingLeft", F(30.0)),
+        ]);
+        let padded = css_box(&mut b, &mut next, 0, "padded", &css, None);
+        assert_eq!(padded, 3);
+        obj(
+            &mut b,
+            "NestedArtboardLeaf",
+            &[("parentId", U(padded)), ("artboardId", U(1)), ("fit", U(1))],
+        );
+        obj(
+            &mut b,
+            "Artboard",
+            &[
+                ("name", S("inner")),
+                ("width", F(100.0)),
+                ("height", F(50.0)),
+            ],
+        );
+        obj(
+            &mut b,
+            "Shape",
+            &[("parentId", U(0)), ("x", F(50.0)), ("y", F(25.0))],
+        );
+        obj(
+            &mut b,
+            "Rectangle",
+            &[("parentId", U(1)), ("width", F(100.0)), ("height", F(50.0))],
+        );
+        obj(&mut b, "Fill", &[("parentId", U(1))]);
+        obj(
+            &mut b,
+            "SolidColor",
+            &[("parentId", U(3)), ("colorValue", Color(RED))],
+        );
+        b
+    }
+
     /// A CSS page whose list "rows" (id 9, in box "lister", id 6) is bound,
     /// not keyed: an item whose model instance is of view model 7 shows
     /// "glide" as `gliding_hosts` has it, the artboard of that view model.

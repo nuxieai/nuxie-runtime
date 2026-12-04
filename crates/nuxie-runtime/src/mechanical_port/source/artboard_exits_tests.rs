@@ -199,6 +199,64 @@ fn a_leaving_box_is_drawn_as_its_exit_played_on_a_box_that_stays() {
     }
 }
 
+/// A leaving box keeps every solved layout output it had when it began to
+/// leave. A nested artboard fitted into a padded box's content box is
+/// drawn at the scale and place in its box it had before the exit, on
+/// every frame of an exit that slides the box, and the whole drawing is
+/// that of the same slide played on the box that stays.
+#[test]
+fn a_nested_artboard_fitted_in_a_leaving_padded_box_keeps_its_fit() {
+    let bytes = fixtures::leaf_in_a_padded_box();
+    let leaving = Live::load(&bytes).expect("a padded box");
+    let staying = Live::load(&bytes).expect("a padded box");
+    for live in [&leaving, &staying] {
+        live.apply(&slide(1000)).expect("the slide");
+        live.frame(0.0);
+    }
+    // The leaf's scale and its place in the box.
+    let in_box = |live: &Live| {
+        let (boxed, leaf) = (world(&live.loaded(3)), world(&live.loaded(6)));
+        (
+            leaf.xx(),
+            leaf.yy(),
+            leaf.translation() - boxed.translation(),
+        )
+    };
+    let fitted = in_box(&leaving);
+    assert_eq!(fitted, in_box(&staying));
+    let start = world(&leaving.loaded(3)).translation();
+    let padded = ObjectRef::Loaded(3);
+    leaving
+        .apply(&[exit(padded, 1000, &[Some(padded)])])
+        .expect("the box slides out");
+    staying
+        .apply(&[play(1, 1000, &[Some(padded)])])
+        .expect("the same slide plays");
+    let mut slid = false;
+    let mut elapsed_total = 0.0;
+    for elapsed in TO_THE_END {
+        elapsed_total += elapsed;
+        let a = leaving.frame(elapsed);
+        let b = staying.frame(elapsed);
+        if elapsed_total >= 1.0 {
+            assert!(!any_leaving(&leaving));
+            break;
+        }
+        slid |= world(&leaving.loaded(3)).translation() != start;
+        // The place in the box is read off world translations that move
+        // with the slide, so it is the same within their rounding.
+        let (x, y, place) = in_box(&leaving);
+        let moved = place - fitted.2;
+        assert!(
+            (x, y) == (fitted.0, fitted.1) && moved.x.abs() < 1e-4 && moved.y.abs() < 1e-4,
+            "fitted at {elapsed_total}: {:?}, before the exit {fitted:?}",
+            (x, y, place)
+        );
+        assert_eq!(a, b, "drawn the same at {elapsed_total}");
+    }
+    assert!(slid, "the box slides");
+}
+
 // ---- Hits, focus and semantics ----
 
 /// A focusable, semantic box `focusable_box` makes, holding a shape that
@@ -1167,6 +1225,18 @@ fn boxes_of(instance: &RuntimeArtboardInstanceHandle) -> [CoreHandle; 2] {
 /// A definition `id` of one second at 60 fps keying the width of slot 0
 /// from 40 to 10. Its parts take the ids after `id`.
 fn narrow(id: CommandId) -> Vec<Command> {
+    keyed_double(id, key("LayoutComponent", "width"), 40.0, 10.0)
+}
+
+/// A definition `id` of one second at 60 fps sliding slot 0 right by 60:
+/// its x from 0 to 60. Its parts take the ids after `id`.
+fn slide(id: CommandId) -> Vec<Command> {
+    keyed_double(id, key("Node", "x"), 0.0, 60.0)
+}
+
+/// A definition `id` of one second at 60 fps keying `property` of slot 0
+/// linearly from `from` to `to`. Its parts take the ids after `id`.
+fn keyed_double(id: CommandId, property: u16, from: f32, to: f32) -> Vec<Command> {
     let mut commands = vec![
         part(id, "LinearAnimation"),
         set(id, "LinearAnimation", "fps", CommandValue::Unsigned(60)),
@@ -1183,10 +1253,10 @@ fn narrow(id: CommandId) -> Vec<Command> {
             id + 2,
             "KeyedProperty",
             "propertyKey",
-            CommandValue::Unsigned(key("LayoutComponent", "width").into()),
+            CommandValue::Unsigned(property.into()),
         ),
     ];
-    for (at, frame, value) in [(id + 3, 0, 40.0), (id + 4, 60, 10.0)] {
+    for (at, frame, value) in [(id + 3, 0, from), (id + 4, 60, to)] {
         commands.extend([
             part(at, "KeyFrameDouble"),
             set(at, "KeyFrameDouble", "frame", CommandValue::Unsigned(frame)),

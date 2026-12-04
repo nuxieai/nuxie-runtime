@@ -1314,6 +1314,157 @@ fn a_paused_host_gives_its_exits_their_time() {
     assert!(owed.done(), "the exit ends and drops p");
 }
 
+/// An instance a nested artboard lets go of is no longer the page's, even
+/// while someone else keeps it: the page owes nothing for an exit on it, so
+/// it settles, and the instance gets no more time.
+#[test]
+fn an_instance_swapped_out_owing_time_leaves_the_page_settled() {
+    use crate::mechanical_port::source::nested_artboard::NestedArtboard;
+    let live = gliding();
+    let owed = Owed::on(&live, 9);
+    let glide = live
+        ._file
+        .with_file(|file| file.artboard_at_source(1))
+        .expect("the source of glide");
+    NestedArtboard::live_move_refill_occurrence(&live.loaded(9), &glide).expect("a new instance");
+    assert!(
+        mounted(&live, 9).core_handle() != owed.instance.core_handle(),
+        "the host shows a new instance"
+    );
+    for elapsed in TO_THE_END {
+        live.frame(elapsed);
+    }
+    assert!(
+        !Artboard::has_playing_motions(&live.root),
+        "the page owes nothing"
+    );
+    assert!(!owed.done(), "the instance let go of gets no time");
+}
+
+/// Owed time reaches a mounted instance through every host above it at
+/// each host's own clock: under a nested artboard at `speed` inside
+/// another, an exit takes as long whether or not the outer host is paused,
+/// and under a host at speed 0 it holds.
+#[test]
+fn owed_time_runs_at_each_hosts_clock_whether_or_not_an_outer_host_is_paused() {
+    use crate::mechanical_port::source::nested_artboard::NestedArtboard;
+    for speed in [0.0, 0.5] {
+        for paused in [false, true] {
+            let what = format!("inner speed {speed}, outer paused {paused}");
+            let live = Live::load(&fixtures::stacked_hosts(speed)).expect("stacked hosts");
+            live.frame(0.0);
+            if paused {
+                assert!(CoreRegistry::set_bool_handle(
+                    &live.loaded(9),
+                    key("NestedArtboard", "isPaused").into(),
+                    true
+                ));
+            }
+            let inner = mounted(&live, 9)
+                .with_artboard(|mid| mid.find_handle::<NestedArtboard>("inner"))
+                .and_then(|host| {
+                    host.with(|host| {
+                        host.as_artboard_host()
+                            .and_then(|host| host.artboard_instance(0))
+                    })
+                    .flatten()
+                })
+                .expect("the instance inner mounts");
+            let [p, _] = boxes_of(&inner);
+            let mut commands = fade(1000, 0, &[0]);
+            let p_slot = Some(ObjectRef::Loaded(2));
+            commands.push(exit(ObjectRef::Loaded(2), 1000, &[p_slot]));
+            inner.apply_commands(&commands).expect("p leaves");
+            for _ in 0..6 {
+                live.frame(0.25);
+            }
+            assert!(p.is_alive(), "{what}: p still leaves after 1.5 s");
+            if speed > 0.0 {
+                for _ in 0..3 {
+                    live.frame(0.25);
+                }
+                assert!(!p.is_alive(), "{what}: p is dropped after 2.25 s");
+            }
+        }
+    }
+}
+
+/// A bound list's row a new item reuses from the pool carries nothing of
+/// leaving: a row's bound machine refuses the drop that would start an
+/// exit, and a row that owes time is never pooled. What other command state
+/// it carries (a created box, a motion played to its end) is printed; it is
+/// not this stage's.
+#[test]
+fn a_pooled_row_reused_for_a_new_item_carries_no_leaving_state() {
+    use crate::mechanical_port::source::artboard_component_list::ArtboardComponentList;
+    use crate::mechanical_port::source::viewmodel::{
+        viewmodel_instance::ViewModelInstance,
+        viewmodel_instance_list_item::ViewModelInstanceListItem,
+    };
+    let live = Live::load(&fixtures::pooled_rows()).expect("pooled rows");
+    let list = live.loaded(9);
+    let item = || {
+        let arena = list.retain_arena().expect("list arena");
+        let model = arena.insert(ViewModelInstance::default());
+        model.with_downcast_mut::<ViewModelInstance, _>(|model| {
+            model.base.set_view_model_id_value(7)
+        });
+        let item = arena.insert(ViewModelInstanceListItem::default());
+        item.with_downcast_mut::<ViewModelInstanceListItem, _>(|item| {
+            item.set_view_model_instance(Some(model))
+        });
+        item
+    };
+    let row_of = || {
+        list.with_downcast::<ArtboardComponentList, _>(|list| list.artboard_instance(0))
+            .flatten()
+            .expect("a row")
+    };
+    ArtboardComponentList::update_list_occurrence(&list, &[item()]);
+    live.frame(0.0);
+    let row = row_of();
+    let p_slot = Some(ObjectRef::Loaded(2));
+    let mut leave = fade(1000, 0, &[0]);
+    leave.push(exit(ObjectRef::Loaded(2), 1000, &[p_slot]));
+    let error = row
+        .apply_commands(&leave)
+        .expect_err("a row's drop is refused");
+    assert_eq!(error.problem, BatchProblem::DropWhileStateMachineBound);
+    let mut other = box_commands(100, ObjectRef::Loaded(0), None, fixtures::BLUE);
+    other.extend(fade(1000, 0, &[0]));
+    other.push(play(1, 1000, &[p_slot]));
+    row.apply_commands(&other).expect("a box and a motion");
+    for elapsed in TO_THE_END {
+        live.frame(elapsed);
+    }
+    assert!(
+        row.with_artboard(|row| row.playing_motions().is_empty()),
+        "the motion ends"
+    );
+    ArtboardComponentList::update_list_occurrence(&list, &[item()]);
+    live.frame(0.0);
+    let reused = row_of();
+    let same = reused.core_handle() == row.core_handle();
+    let (leaving, owes, created) = reused.with_artboard(|row| {
+        (
+            row.command_tree
+                .as_ref()
+                .map_or(0, |tree| tree.leaving_boxes().len()),
+            row.owes_time(),
+            row.command_tree.is_some(),
+        )
+    });
+    let [p, _] = boxes_of(&reused);
+    eprintln!(
+        "pooled row: reused the same instance {same}; leaving boxes {leaving}; owes time {owes}; \
+         a batch's tree {created}; the created box {}; p's opacity {}",
+        reused.command_object(100).is_some(),
+        opacity(&p)
+    );
+    assert_eq!(leaving, 0, "no box of the reused row is leaving");
+    assert!(!owes, "the reused row owes no time");
+}
+
 // ---- References across removals ----
 
 /// flex_row with boxes 100, 200 and 300, each holding a 20 by 20 square

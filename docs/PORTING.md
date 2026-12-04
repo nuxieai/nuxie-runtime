@@ -3222,7 +3222,10 @@ a flag on the box; it stays until the box is dropped):
   commit, cascade and style sync read), so its neighbors reflow on the next
   layout as if it were gone. Its parent's children are synced again, as for a
   drop. Its own boxes keep the frames they last had: nothing lays them out
-  again (docs/CSS_LAYOUT.md 4.6);
+  again (docs/CSS_LAYOUT.md 4.6). A layout transition in flight on it or on
+  any box in it, smoothing included, ends where it is drawn at that batch
+  (`LayoutComponent::rest_where_drawn`, the ending a snap takes), so no
+  advance moves or resizes it;
 - the tree: it stays where it is. It moves with its parent, keeps its place
   in paint order and draws as its exit plays on it;
 - hits: `Artboard::hit_test` skips every drawable at or under it, read only

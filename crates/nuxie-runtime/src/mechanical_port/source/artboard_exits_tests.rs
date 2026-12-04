@@ -851,6 +851,104 @@ fn an_ended_exit_waits_for_a_bound_machine() {
     assert!(!any_leaving(&live));
 }
 
+// ---- Mid-transition ----
+
+/// Each of `slots`, read after the batch that starts the exit, holds its
+/// frame and place on every frame until the exit's end.
+fn holds(live: &Live, slots: &[usize], what: &str) {
+    let read = || {
+        slots
+            .iter()
+            .map(|slot| {
+                let object = live.loaded(*slot);
+                (frame_of(&object), world(&object))
+            })
+            .collect::<Vec<_>>()
+    };
+    let held = read();
+    live.frame(0.0);
+    for step in 0..8 {
+        live.frame(0.1);
+        assert_eq!(read(), held, "{what}: frame {step} after the exit starts");
+    }
+}
+
+/// Whether the box at `slot` glides on the next frame of a tenth.
+fn glides(live: &Live, slot: usize) -> bool {
+    let before = frame_of(&live.loaded(slot));
+    live.frame(0.1);
+    frame_of(&live.loaded(slot)) != before
+}
+
+/// A box that starts leaving mid-way through a layout transition holds the
+/// frame it has at that batch, and so does every box in it: the transition
+/// ends where it stands, smoothing included, as it does for a box moved to
+/// another parent. For the box itself, gliding and after a retarget, and
+/// for a box in it, in a translated row (no CSS record) and a CSS one.
+#[test]
+fn a_box_leaving_mid_transition_holds_its_frame() {
+    let loaded = |slot: usize| ObjectRef::Loaded(slot as u32);
+    let settle = |live: &Live| {
+        live.frame(0.0);
+        live.frame(2.0);
+        live.frame(2.0);
+    };
+    // The row, a, b and c of each file, a in the row.
+    let rows = [
+        ("translated", fixtures::translated_row(false), [2, 4, 8, 12]),
+        ("css", fixtures::animated_row(), [3, 6, 11, 16]),
+    ];
+    for (what, bytes, [row, a, b, c]) in rows {
+        for retarget in [false, true] {
+            let what = format!("{what}, retarget {retarget}");
+            let live = Live::load(&bytes).expect("a row");
+            live.apply(&fade(1000, 0, &[0])).expect("the fade");
+            settle(&live);
+            let to = |after: usize| move_to(loaded(a), loaded(row), Some(loaded(after)));
+            live.apply(&[to(c)]).expect("a after c");
+            live.frame(0.0);
+            for _ in 0..3 {
+                live.frame(0.1);
+            }
+            if retarget {
+                live.apply(&[to(b)]).expect("a after b");
+                live.frame(0.0);
+                live.frame(0.1);
+            }
+            assert!(glides(&live, a), "{what}: a glides");
+            live.apply(&[exit(loaded(a), 1000, &[Some(loaded(a))])])
+                .expect("a leaves");
+            holds(&live, &[a], &what);
+        }
+    }
+    // a in c, gliding over in c when b moves in before it, while c glides
+    // over in the row; then c leaves. The row, b, c and a of each file.
+    let nested = [
+        ("translated", fixtures::translated_row(true), [2, 4, 8, 12]),
+        ("css", fixtures::animated_row(), [3, 11, 16, 6]),
+    ];
+    for (what, bytes, [_, b, c, a]) in nested {
+        let live = Live::load(&bytes).expect("a row");
+        live.apply(&fade(1000, 0, &[0])).expect("the fade");
+        settle(&live);
+        if what == "css" {
+            live.apply(&[move_to(loaded(a), loaded(c), None)])
+                .expect("a into c");
+            settle(&live);
+        }
+        live.apply(&[move_to(loaded(b), loaded(c), None)])
+            .expect("b into c, before a");
+        live.frame(0.0);
+        for _ in 0..3 {
+            live.frame(0.1);
+        }
+        assert!(glides(&live, a), "{what}: a glides in c");
+        live.apply(&[exit(loaded(c), 1000, &[Some(loaded(c))])])
+            .expect("c leaves");
+        holds(&live, &[c, a], what);
+    }
+}
+
 // ---- Refusals and rebuilds ----
 
 /// A batch refused for any exit rule changes nothing: the table, ids,

@@ -1941,13 +1941,25 @@ impl Artboard {
     /// children syncs them again, as for a drop, and leaves it out
     /// (`LayoutComponent::is_leaving`), so its neighbors are laid out
     /// without it at the next layout. Hits, focus and the semantic tree read
-    /// the same state where they decide (`left_focus_and_semantics`).
+    /// the same state where they decide (`left_focus_and_semantics`). It is
+    /// drawn where it last stood: it and every box in it hold the frame
+    /// drawn now, any layout transition ending there
+    /// (`LayoutComponent::rest_where_drawn`).
     fn start_leaving(element: &CoreHandle) {
         element.with_mut(|object| {
             if let Some(layout) = object.as_layout_component_mut() {
                 layout.set_leaving();
             }
         });
+        let mut under = vec![element.clone()];
+        while let Some(object) = under.pop() {
+            object.with_mut(|object| {
+                if let Some(layout) = object.as_layout_component_mut() {
+                    layout.rest_where_drawn();
+                }
+            });
+            under.extend(children_of(&object));
+        }
         if let Some(parent) = component_parent(element) {
             Self::resync_layout_parent(&parent);
         }

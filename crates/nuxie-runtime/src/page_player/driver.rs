@@ -618,7 +618,7 @@ impl<'a> SceneWriter<'a> {
     ) -> Result<BatchApplied, CommandRefusal> {
         let root = scene_object_handle(self.artboard, target).map_err(CommandRefusal::Target)?;
         let receipt = Artboard::apply_commands(&root, commands).map_err(CommandRefusal::Batch)?;
-        if receipt.rebuilt {
+        if receipt.rebuilt || receipt.written > 0 {
             self.changes += 1;
         }
         let created = root

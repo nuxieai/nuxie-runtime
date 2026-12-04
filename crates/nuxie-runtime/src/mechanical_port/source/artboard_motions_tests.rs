@@ -983,6 +983,35 @@ fn motions_play_with_no_rebuild() {
     assert!(opacity(&live.object(200)) < 1.0);
 }
 
+/// UNIV-7695: a batch of definition parts only, or of an `End` only,
+/// rebuilds nothing: a definition has no parent and is in no derived list,
+/// and an end writes nothing. A `Play` rebuilds once, since it marks its
+/// targets (clip, transform, layout) and the rebuild reads the marks.
+#[test]
+fn only_a_play_rebuilds_among_motion_commands() {
+    let live = two_boxes();
+    let before = Artboard::rebuilds();
+    let defined = live
+        .apply(&fade(1000, 1, &[0]))
+        .expect("the definition is made");
+    assert!(!defined.rebuilt);
+    assert_eq!(
+        Artboard::rebuilds(),
+        before,
+        "a definition rebuilds nothing"
+    );
+    let played = live
+        .apply(&[play(1, 1000, &[Some(ObjectRef::Id(100))])])
+        .expect("the motion plays");
+    assert!(played.rebuilt);
+    assert_eq!(Artboard::rebuilds(), before + 1, "a play rebuilds once");
+    let ended = live
+        .apply(&[Command::End { motion: 1 }])
+        .expect("the motion ends");
+    assert_eq!((ended.ended.as_slice(), ended.rebuilt), (&[1][..], false));
+    assert_eq!(Artboard::rebuilds(), before + 1, "an end rebuilds nothing");
+}
+
 /// A target dropped while its motion plays, on an instance with no machine
 /// bound: nothing panics, and the other targets go on as they do in a run
 /// whose definition never named it.

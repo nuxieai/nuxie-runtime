@@ -6185,12 +6185,13 @@ fn a_box_created_in_a_row_takes_its_place() {
 }
 
 /// Changing a loaded box's CSS record by command goes through its setter,
-/// then the derived lists are rebuilt (a set may decide what they hold); the
-/// tree revision stays, since the tree did not change.
+/// whose change callback marks the layout; a value set rebuilds nothing
+/// (UNIV-7695), and the tree revision stays, since the tree did not change.
 #[test]
-fn a_set_on_a_loaded_object_rebuilds_and_leaves_the_revision() {
+fn a_value_set_on_a_loaded_object_rebuilds_nothing_and_leaves_the_revision() {
     let live = Live::load(&fixtures::flex_row()).expect("flex row");
     live.frame(0.0);
+    let rebuilds = Artboard::rebuilds();
     let applied = live
         .apply(&[Command::Set {
             object: ObjectRef::Loaded(8),
@@ -6201,9 +6202,14 @@ fn a_set_on_a_loaded_object_rebuilds_and_leaves_the_revision() {
     assert_eq!(
         applied,
         BatchApplied {
-            rebuilt: true,
+            written: 1,
             ..BatchApplied::default()
         }
+    );
+    assert_eq!(
+        Artboard::rebuilds(),
+        rebuilds,
+        "a value set runs no rebuild"
     );
     live.frame(0.0);
     assert_eq!(frame_of(&live.loaded(6)).2, 60.0);
@@ -6211,14 +6217,16 @@ fn a_set_on_a_loaded_object_rebuilds_and_leaves_the_revision() {
 }
 
 /// A box that existed before the batch, with no paint of its own, set to
-/// clip: the rebuild reads the value, so its clip proxy goes into the draw
-/// list as in a file whose box clips. `Set`s go through before the rebuild.
+/// clip: `clip` has the `Tree` class, so the batch rebuilds once, and the
+/// rebuild reads the value, so its clip proxy goes into the draw list as in
+/// a file whose box clips. `Set`s go through before the rebuild.
 #[test]
 fn clip_set_on_an_existing_box_equals_a_file_whose_box_clips() {
     let file = Live::load(&fixtures::flex_row_clipping(true)).expect("clipping row");
     let set_later = Live::load(&fixtures::flex_row_clipping(false)).expect("row");
     file.frame(0.0);
     set_later.frame(0.0);
+    let rebuilds = Artboard::rebuilds();
     let applied = set_later
         .apply(&[Command::Set {
             object: ObjectRef::Loaded(3),
@@ -6226,7 +6234,16 @@ fn clip_set_on_an_existing_box_equals_a_file_whose_box_clips() {
             value: CommandValue::Bool(true),
         }])
         .expect("a clip is set");
-    assert!(applied.rebuilt, "a batch that sets rebuilds");
+    assert!(
+        applied.rebuilt,
+        "a batch that sets a tree property rebuilds"
+    );
+    assert_eq!(applied.written, 1);
+    assert_eq!(
+        Artboard::rebuilds(),
+        rebuilds + 1,
+        "the batch rebuilds once"
+    );
     assert_eq!(
         applied.revision, 0,
         "a batch of sets leaves the tree revision"

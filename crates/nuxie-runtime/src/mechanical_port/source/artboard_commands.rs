@@ -982,7 +982,7 @@ pub(super) const SET_CLASSES: &[(&str, SetClass, &[&str])] = &[
     ("Solo", SetClass::Value, &["activeComponentId"]),
     ("Star", SetClass::Value, &["innerRadius"]),
     ("StraightVertex", SetClass::Value, &["radius"]),
-    ("Stroke", SetClass::Value, &["cap", "join", "position", "thickness"]),
+    ("Stroke", SetClass::Value, &["cap", "join", "position", "thickness", "transformAffectsStroke"]),
     ("Text", SetClass::Value, &["alignValue", "fitFontSizeResizesBox", "height", "originValue", "originX", "originY", "overflowValue", "paragraphSpacing", "sizingValue", "verticalTrimValue", "width", "wordBreakValue"]),
     ("TextFollowPathModifier", SetClass::Value, &["end", "offset", "orient", "radial", "start", "strength"]),
     ("TextModifierGroup", SetClass::Value, &["modifierFlags", "opacity", "originX", "originY", "rotation", "scaleX", "scaleY", "x", "y"]),
@@ -1015,10 +1015,8 @@ pub(super) const SET_CLASSES: &[(&str, SetClass, &[&str])] = &[
     // at the pin, with their callbacks held for a decision (UNIV-7695): no
     // change callback at the pin, and the rebuild rewires the graph without
     // marking what they feed, so the constraint keeps what it last
-    // constrained to and the stroke's shape keeps the paths it built
-    // (`a_value_no_callback_reported_set_later_draws_as_one_loaded_with_it`
+    // constrained to (`a_value_no_callback_reported_set_later_draws_as_one_loaded_with_it`
     // asserts each still differs).
-    ("Stroke", SetClass::Tree, &["transformAffectsStroke"]),
     ("TransformComponentConstraint", SetClass::Tree, &["doesCopy", "max", "min", "minMaxSpaceValue", "offset"]),
     ("TransformComponentConstraintY", SetClass::Tree, &["doesCopyY", "maxY", "minY"]),
     ("TransformSpaceConstraint", SetClass::Tree, &["destSpaceValue", "sourceSpaceValue"]),

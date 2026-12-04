@@ -6244,6 +6244,14 @@ mod fixtures {
     /// constraint (16) puts on the first shape's path. `props` adds
     /// properties to objects, by id.
     pub(super) fn constrained(props: &[(u64, &'static str, V<'static>)]) -> Vec<u8> {
+        constrained_and(props, &[])
+    }
+
+    /// `constrained`, then `more` records, which take ids from 17 on.
+    pub(super) fn constrained_and(
+        props: &[(u64, &'static str, V<'static>)],
+        more: &[(&str, Vec<(&'static str, V<'static>)>)],
+    ) -> Vec<u8> {
         use V::*;
         let with = |id: u64, mut properties: Vec<(&'static str, V<'static>)>| {
             properties.extend(
@@ -6311,6 +6319,9 @@ mod fixtures {
         ];
         for (id, (kind, properties)) in (3..).zip(records) {
             obj(&mut b, kind, &with(id, properties));
+        }
+        for (id, (kind, properties)) in (17..).zip(more) {
+            obj(&mut b, kind, &with(id, properties.clone()));
         }
         b
     }
@@ -6809,7 +6820,6 @@ const KNOWN_STALE_WRITES: &[(&str, &str)] = &[
     ("TranslationConstraint", "maxY"),
     ("TranslationConstraint", "sourceSpaceValue"),
     ("TranslationConstraint", "destSpaceValue"),
-    ("Stroke", "transformAffectsStroke"),
 ];
 
 /// A value whose setter reported no change, set by a batch on an object
@@ -6856,6 +6866,53 @@ fn a_value_no_callback_reported_set_later_draws_as_one_loaded_with_it() {
          known stale yet drawn as loaded: {fixed:#?}"
     );
     assert_eq!(stale.len(), KNOWN_STALE_WRITES.len(), "{stale:#?}");
+}
+
+/// A stroke's `transformAffectsStroke` set on a shape drawn transparent,
+/// whose path composer put off its update, with a feather on the stroke
+/// (UNIV-7695). The flag's callback marks the composer, which tells the
+/// shape its path changed, which reaches the stroke's feather: it must run
+/// once the stroke is released. Shown again, the shape draws as the same
+/// file loaded with the flag.
+#[test]
+fn a_transform_flag_set_on_a_feathered_stroke_of_a_transparent_shape_draws() {
+    use crate::live_move_fixture::V::{B, F, U};
+    // A feather (17) of strength 4 on the stroke (14).
+    let feathered = |props: &[(u64, &'static str, crate::live_move_fixture::V<'static>)]| {
+        let file = fixtures::constrained_and(
+            props,
+            &[("Feather", vec![("parentId", U(14)), ("strength", F(4.0))])],
+        );
+        let live = Live::load(&file).expect("the constrained scene");
+        live.frame(0.0);
+        live
+    };
+    let show = Command::Set {
+        object: ObjectRef::Loaded(12),
+        property: key("Shape", "opacity"),
+        value: CommandValue::Number(1.0),
+    };
+    let loaded_with = feathered(&[
+        (12, "opacity", F(0.0)),
+        (14, "transformAffectsStroke", B(false)),
+    ]);
+    loaded_with.apply(&[show.clone()]).expect("shown");
+    loaded_with.frame(0.0);
+    let set_later = feathered(&[(12, "opacity", F(0.0))]);
+    let applied = set_later
+        .apply(&[Command::Set {
+            object: ObjectRef::Loaded(14),
+            property: key("Stroke", "transformAffectsStroke"),
+            value: CommandValue::Bool(false),
+        }])
+        .expect("the flag is set");
+    assert!(!applied.rebuilt);
+    set_later.frame(0.0);
+    set_later.apply(&[show]).expect("shown");
+    set_later.frame(0.0);
+    if let Some(difference) = first_difference(&loaded_with.snapshots(), &set_later.snapshots()) {
+        panic!("{difference}");
+    }
 }
 
 /// A dropped box leaves its row, and the boxes after it move back.

@@ -2,7 +2,8 @@
 //! read from a step: its look and its text.
 
 use super::player_driver::{
-    NUX_SCENE_OBJECT_FIELDS, NUX_SCENE_OBJECT_MIN_SIZE, read_scene_object, scene_object_align,
+    NUX_SCENE_OBJECT_FIELDS, NUX_SCENE_OBJECT_MIN_SIZE, SceneObjectFieldPlace, read_scene_object,
+    scene_object_align,
 };
 use super::*;
 use nuxie::page_player::{SceneObject, TextFieldReadError, scene_text, text_field_look};
@@ -19,15 +20,16 @@ const NUX_PLAYER_SCENE_TEXT_MAX: usize = 1024 * 1024;
 /// The record holds two `NuxSceneObject`s by value, so it is not
 /// append-only: a field appended to `NuxSceneObject` moves
 /// `has_placeholder` and `placeholder`. The record is read as C lays it out
-/// from the header the host was built against, found from
-/// `field.struct_size`, which is `sizeof(NuxSceneObject)` there: `field`
-/// follows `struct_size` at the scene object's alignment, `has_placeholder`
-/// follows `field`, `placeholder` follows it at that alignment, and the
-/// record ends at a whole number of it. `struct_size` must be the size that
-/// layout gives, `field.struct_size` at least the first size a scene object
-/// had and a whole number of its alignment, and, when `has_placeholder` is
-/// 1, `placeholder.struct_size` the same as `field.struct_size`, or
-/// INVALID_STRUCT_SIZE. Initialize every `struct_size` to its `sizeof`.
+/// from the header the host was built against, found from its own
+/// `struct_size` alone: `field` follows `struct_size` at the scene object's
+/// alignment, `has_placeholder` follows `field`, `placeholder` follows it at
+/// that alignment, and the record ends at a whole number of it, so a record
+/// size gives one size of `NuxSceneObject`, `sizeof(NuxSceneObject)` in that
+/// header. A record size that gives none is INVALID_STRUCT_SIZE.
+/// `field.struct_size` must be that size, and so must
+/// `placeholder.struct_size` when `has_placeholder` is 1, or
+/// INVALID_STRUCT_SIZE. Padding is never read. Initialize every
+/// `struct_size` to its `sizeof`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct NuxTextFieldObjects {
@@ -53,8 +55,35 @@ impl RecordLayout {
     /// that is below the first size a scene object had or not a whole
     /// number of its alignment, or the layout would not fit in memory.
     pub(crate) fn of(object_size: usize) -> Option<Self> {
-        let align = scene_object_align(object_size);
-        if object_size < NUX_SCENE_OBJECT_MIN_SIZE || !object_size.is_multiple_of(align) {
+        Self::of_in(
+            &NUX_SCENE_OBJECT_FIELDS,
+            NUX_SCENE_OBJECT_MIN_SIZE,
+            object_size,
+        )
+    }
+
+    /// The layout of a record `size` bytes long, and the size of the scene
+    /// objects it holds, worked out from `size` alone: no byte of the
+    /// record is read. None when no layout gives that size, or two do.
+    pub(crate) fn of_record(size: usize) -> Option<(Self, usize)> {
+        let mut found =
+            Self::candidates_in(&NUX_SCENE_OBJECT_FIELDS, NUX_SCENE_OBJECT_MIN_SIZE, size);
+        match (found.next(), found.next()) {
+            (Some(layout), None) => Some(layout),
+            _ => None,
+        }
+    }
+
+    /// `of` for a scene object laid out as `fields`, whose first size was
+    /// `first_size`. The tests use it to stand for targets other than this
+    /// one.
+    pub(crate) fn of_in(
+        fields: &[SceneObjectFieldPlace],
+        first_size: usize,
+        object_size: usize,
+    ) -> Option<Self> {
+        let align = scene_object_align(fields, object_size);
+        if object_size < first_size || !object_size.is_multiple_of(align) {
             return None;
         }
         let flag = std::mem::size_of::<u32>();
@@ -73,14 +102,58 @@ impl RecordLayout {
             size,
         })
     }
+
+    /// Each layout a record `size` bytes long can have around scene objects
+    /// laid out as `fields`, one for each place its field can sit, with the
+    /// scene object size it holds. Only `size` is used.
+    ///
+    /// The field sits at `4` rounded up to the scene object's alignment.
+    /// Every part of the record is a whole number of that alignment, and
+    /// the gap before `placeholder` is the same as the gap before `field`,
+    /// so a record is two halves of that gap and a scene object, and the
+    /// scene object is `size / 2 - field` bytes. That size is kept only when
+    /// `of_in` lays it out with the field in that place and the record
+    /// exactly `size` bytes, so the arithmetic only finds the candidate and
+    /// `of_in` decides it.
+    ///
+    /// On every kind of target a host builds for (64-bit, and 32-bit with a
+    /// u64 aligned to 8 or to 4), at most one place survives for any size,
+    /// and the record sizes of every header (first size, path, row keys,
+    /// created id) each find their own scene object: no size has two
+    /// layouts. A test checks this for every size up to four times the
+    /// largest record.
+    pub(crate) fn candidates_in(
+        fields: &[SceneObjectFieldPlace],
+        first_size: usize,
+        size: usize,
+    ) -> impl Iterator<Item = (Self, usize)> + '_ {
+        let field_at = |align: usize| std::mem::size_of::<u32>().checked_next_multiple_of(align);
+        fields
+            .iter()
+            .enumerate()
+            // One try for each place the field can sit, however many
+            // alignments put it there.
+            .filter(move |(index, place)| {
+                !fields[..*index]
+                    .iter()
+                    .any(|earlier| field_at(earlier.align) == field_at(place.align))
+            })
+            .filter_map(move |(_, place)| {
+                let field = field_at(place.align)?;
+                let object_size = (size / 2).checked_sub(field)?;
+                Self::of_in(fields, first_size, object_size)
+                    .filter(|layout| layout.field == field && layout.size == size)
+                    .map(|layout| (layout, object_size))
+            })
+    }
 }
 
 /// The objects the host's record at `record`, `size` bytes long, names:
-/// its field, and its placeholder when `has_placeholder` is 1. The record
-/// is laid out from its field's size (`RecordLayout`), which sits where the
-/// layout its own alignment gives puts it: each alignment a scene object
-/// can have is tried, and exactly one must give a layout of `size` bytes
-/// with the field where it was read. Nothing past that check is read.
+/// its field, and its placeholder when `has_placeholder` is 1. The layout,
+/// and the size of the scene objects in it, come from `size` alone
+/// (`RecordLayout::of_record`), before any byte is read. Only then is the
+/// field's `struct_size` read, from where that layout puts it, and it must
+/// be the size the layout holds. Padding is never read.
 ///
 /// # Safety
 /// `record` points to `size` readable bytes, aligned for a `u32`.
@@ -88,29 +161,12 @@ unsafe fn read_record(
     record: *const u8,
     size: usize,
 ) -> Result<(SceneObject, Option<SceneObject>), NuxStatus> {
+    let (layout, object_size) =
+        RecordLayout::of_record(size).ok_or(NuxStatus::InvalidStructSize)?;
     let u32_at = |offset: usize| unsafe { record.add(offset).cast::<u32>().read() };
-    let mut aligns: Vec<usize> = NUX_SCENE_OBJECT_FIELDS
-        .iter()
-        .map(|field| field.align)
-        .collect();
-    aligns.sort_unstable();
-    aligns.dedup();
-    let mut found = aligns.into_iter().filter_map(|align| {
-        let field = std::mem::size_of::<u32>().checked_next_multiple_of(align)?;
-        if field.checked_add(std::mem::size_of::<u32>())? > size {
-            return None;
-        }
-        let object_size = usize::try_from(u32_at(field)).ok()?;
-        RecordLayout::of(object_size)
-            .filter(|layout| layout.field == field && layout.size == size)
-            .map(|layout| (layout, object_size))
-    });
-    let (layout, object_size) = match (found.next(), found.next()) {
-        (Some(first), None) => first,
-        // Two alignments put the field in two places, each giving a layout
-        // of this size, or none does.
-        (Some(_), Some(_)) | (None, _) => return Err(NuxStatus::InvalidStructSize),
-    };
+    if usize::try_from(u32_at(layout.field)).ok() != Some(object_size) {
+        return Err(NuxStatus::InvalidStructSize);
+    }
     let object_at = |offset: usize| unsafe { record.add(offset).cast::<NuxSceneObject>() };
     let field = unsafe { read_scene_object(object_at(layout.field)) }?;
     let placeholder = match u32_at(layout.has_placeholder) {

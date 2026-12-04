@@ -1814,15 +1814,16 @@ typedef struct NuxPlayerStateChangeView {
  * The record holds two `NuxSceneObject`s by value, so it is not
  * append-only: a field appended to `NuxSceneObject` moves
  * `has_placeholder` and `placeholder`. The record is read as C lays it out
- * from the header the host was built against, found from
- * `field.struct_size`, which is `sizeof(NuxSceneObject)` there: `field`
- * follows `struct_size` at the scene object's alignment, `has_placeholder`
- * follows `field`, `placeholder` follows it at that alignment, and the
- * record ends at a whole number of it. `struct_size` must be the size that
- * layout gives, `field.struct_size` at least the first size a scene object
- * had and a whole number of its alignment, and, when `has_placeholder` is
- * 1, `placeholder.struct_size` the same as `field.struct_size`, or
- * INVALID_STRUCT_SIZE. Initialize every `struct_size` to its `sizeof`.
+ * from the header the host was built against, found from its own
+ * `struct_size` alone: `field` follows `struct_size` at the scene object's
+ * alignment, `has_placeholder` follows `field`, `placeholder` follows it at
+ * that alignment, and the record ends at a whole number of it, so a record
+ * size gives one size of `NuxSceneObject`, `sizeof(NuxSceneObject)` in that
+ * header. A record size that gives none is INVALID_STRUCT_SIZE.
+ * `field.struct_size` must be that size, and so must
+ * `placeholder.struct_size` when `has_placeholder` is 1, or
+ * INVALID_STRUCT_SIZE. Padding is never read. Initialize every
+ * `struct_size` to its `sizeof`.
  */
 typedef struct NuxTextFieldObjects {
   uint32_t struct_size;

@@ -5,11 +5,7 @@ use crate::mechanical_port::source::{
 
 pub trait TransformComponentConstraintBaseCallbacks: crate::mechanical_port::source::generated::constraints::transform_space_constraint_base::TransformSpaceConstraintBaseCallbacks {
     fn notify_property_changed(&mut self, property_key: u16);
-    /// The pin's `offsetChanged` does nothing; here an offset written after
-    /// load reaches the constraint (UNIV-7695).
-    fn offset_changed(&mut self) {
-        self.constraint_value_changed();
-    }
+    fn offset_changed(&mut self) {}
 }
 
 pub struct TransformComponentConstraintBase {
@@ -72,7 +68,6 @@ impl TransformComponentConstraintBase {
         if !self.set_min_max_space_value_value(value) {
             return;
         }
-        callbacks.constraint_value_changed();
         TransformComponentConstraintBaseCallbacks::notify_property_changed(
             callbacks,
             Self::MIN_MAX_SPACE_VALUE_PROPERTY_KEY,
@@ -197,7 +192,6 @@ impl TransformComponentConstraintBase {
         if !self.set_does_copy_value(value) {
             return;
         }
-        callbacks.constraint_value_changed();
         TransformComponentConstraintBaseCallbacks::notify_property_changed(
             callbacks,
             Self::DOES_COPY_PROPERTY_KEY,
@@ -230,7 +224,6 @@ impl TransformComponentConstraintBase {
             return;
         }
         self.min = value;
-        callbacks.constraint_value_changed();
         TransformComponentConstraintBaseCallbacks::notify_property_changed(
             callbacks,
             Self::MIN_PROPERTY_KEY,
@@ -255,7 +248,6 @@ impl TransformComponentConstraintBase {
             return;
         }
         self.max = value;
-        callbacks.constraint_value_changed();
         TransformComponentConstraintBaseCallbacks::notify_property_changed(
             callbacks,
             Self::MAX_PROPERTY_KEY,

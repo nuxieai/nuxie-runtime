@@ -117,27 +117,10 @@ struct ArtboardDirtyState {
     // artboard instance, each by a weak anchor that dies with it. A batch
     // refuses drops while one is alive (`DropWhileStateMachineBound`).
     bound_machines: RefCell<Vec<std::rc::Weak<dyn std::any::Any>>>,
-    // Our layer (UNIV-7710): whether this instance owes time of its own (a
-    // motion by command plays on it, or a box of it is leaving), and how
-    // many instances mounted directly in its hosts owe time, themselves or
-    // below (`RuntimeArtboardDirtyHandle::owes_time`). Each such instance
-    // holds one count here through its attachment (`OwingEdge`).
-    owes_own_time: Cell<bool>,
-    owing_mounts: Cell<u32>,
-}
-
-/// Our layer (UNIV-7710): the one count an attached instance that owes time
-/// holds in the instance it is mounted under. Letting it go takes the count
-/// back, so an attachment that is replaced, cleared or dropped with its
-/// instance never leaves a count behind.
-struct OwingEdge(std::rc::Weak<ArtboardDirtyState>);
-
-impl Drop for OwingEdge {
-    fn drop(&mut self) {
-        if let Some(parent) = self.0.upgrade() {
-            RuntimeArtboardDirtyHandle(parent).owing_mount_ended();
-        }
-    }
+    // Our layer (UNIV-7710): whether this instance owes time: a motion by
+    // command plays on it, or a box of it is leaving
+    // (`RuntimeArtboardDirtyHandle::owes_time`).
+    owes_time: Cell<bool>,
 }
 
 /// One mount relation, shared with the dirty state rather than duplicated in
@@ -159,9 +142,6 @@ struct ArtboardHostAttachment {
     // carries to another host takes the changes it missed with it
     // (live_move/transport.rs).
     own_inactive_change_sequence: Cell<u64>,
-    // Our layer (UNIV-7710): held while the instance owes time and has an
-    // instance to be counted in (`settle_owing_edge`).
-    owing_edge: Option<OwingEdge>,
 }
 /// The actual Artboard dirty fields live separately from its mutable geometry,
 /// so synchronous property callbacks can dirty the root currently being set.
@@ -180,8 +160,7 @@ impl Default for RuntimeArtboardDirtyHandle {
             host: RefCell::new(None),
             quiet_host_row: Cell::new(u32::MAX),
             bound_machines: RefCell::new(Vec::new()),
-            owes_own_time: Cell::new(false),
-            owing_mounts: Cell::new(0),
+            owes_time: Cell::new(false),
         }))
     }
 }
@@ -205,109 +184,14 @@ impl RuntimeArtboardDirtyHandle {
     /// Our layer (UNIV-7710): this instance's own motions and exits began or
     /// stopped owing time (`Artboard::note_owed_time`, their one caller).
     pub(crate) fn set_owes_time(&self, owes: bool) {
-        let owed = self.owes_time();
-        self.0.owes_own_time.set(owes);
-        self.owing_changed(owed);
+        self.0.owes_time.set(owes);
     }
 
-    /// Our layer (UNIV-7710): whether this instance, or any instance mounted
-    /// under it at any depth, owes time: a motion by command plays on it or
-    /// a box of it is leaving. The one answer every scheduler reads, from
-    /// the page's clock and continuation to a list putting a row to sleep.
-    /// Its own flag and the count of its direct mounts that owe; no walk.
+    /// Our layer (UNIV-7710): whether this instance owes time: a motion by
+    /// command plays on it, or a box of it is leaving. What an instance it
+    /// mounts owes is not counted here (UNIV-7888).
     pub(crate) fn owes_time(&self) -> bool {
-        self.0.owes_own_time.get() || self.0.owing_mounts.get() > 0
-    }
-
-    /// Whether this instance owes time of its own, apart from what is
-    /// mounted under it.
-    pub(crate) fn owes_own_time(&self) -> bool {
-        self.0.owes_own_time.get()
-    }
-
-    /// Whether an instance mounted directly in one of this instance's hosts
-    /// owes time, itself or below.
-    pub(crate) fn has_owing_mounts(&self) -> bool {
-        self.0.owing_mounts.get() > 0
-    }
-
-    fn owing_mount_began(&self) {
-        let owed = self.owes_time();
-        self.0.owing_mounts.set(self.0.owing_mounts.get() + 1);
-        self.owing_changed(owed);
-    }
-
-    fn owing_mount_ended(&self) {
-        let owed = self.owes_time();
-        self.0
-            .owing_mounts
-            .set(self.0.owing_mounts.get().saturating_sub(1));
-        self.owing_changed(owed);
-    }
-
-    /// After this instance's flag or count moves: a row asleep that begins
-    /// to owe wakes, and the count it holds in the instance it is mounted
-    /// under follows, one edge up at a time.
-    fn owing_changed(&self, owed: bool) {
-        let owes = self.owes_time();
-        if owes == owed {
-            return;
-        }
-        if owes {
-            self.wake_if_quiet_row();
-        }
-        self.settle_owing_edge();
-    }
-
-    /// The count this instance holds in the instance it is mounted under is
-    /// held exactly while it owes time and is attached there. The change is
-    /// worked out under the attachment's borrow and told to that instance
-    /// after it.
-    fn settle_owing_edge(&self) {
-        let owes = self.owes_time();
-        let (began, ended) = {
-            let mut slot = self.0.host.borrow_mut();
-            let Some(attachment) = slot.as_mut() else {
-                return;
-            };
-            match (owes, attachment.owing_edge.is_some()) {
-                (true, false) => {
-                    let parent = attachment
-                        .parent_artboard
-                        .as_ref()
-                        .and_then(CoreHandle::artboard_dirty_handle);
-                    if let Some(parent) = &parent {
-                        attachment.owing_edge = Some(OwingEdge(Rc::downgrade(&parent.0)));
-                    }
-                    (parent, None)
-                }
-                (false, true) => (None, attachment.owing_edge.take()),
-                _ => (None, None),
-            }
-        };
-        if let Some(parent) = began {
-            parent.owing_mount_began();
-        }
-        drop(ended);
-    }
-
-    /// Our layer (UNIV-7710): the one writer of this instance's attachment,
-    /// for every way it is mounted, moved or let go of. The new attachment
-    /// takes the instance's count to its new host's instance before the old
-    /// one gives it back, so a re-mount in the same place never flickers.
-    fn set_attachment(&self, attachment: Option<ArtboardHostAttachment>) {
-        let old = self.0.host.replace(attachment);
-        self.settle_owing_edge();
-        drop(old);
-    }
-
-    /// Our layer (UNIV-7710): this instance stops being mounted: its host
-    /// let go of it (a swap, a row discarded, its host dropped, its list
-    /// cleared). Its count leaves its old host's instance and its attachment
-    /// is cleared. An instance someone else still holds is no longer the
-    /// page's, so no host gives it time.
-    pub(crate) fn unmount(&self) {
-        self.set_attachment(None);
+        self.0.owes_time.get()
     }
 
     /// The component this artboard instance is mounted in (a nested
@@ -3988,12 +3872,6 @@ impl Artboard {
     pub fn collapse_changed(&self) {
         self.dirty_state.collapse_changed();
     }
-    /// Our layer (UNIV-7710): whether this instance or one mounted under it
-    /// owes time (`RuntimeArtboardDirtyHandle::owes_time`).
-    pub(crate) fn owes_time(&self) -> bool {
-        self.dirty_state.owes_time()
-    }
-
     pub fn row_quiet_state(&self) -> QuietState {
         if !self.artboard_hosts.is_empty()
             || !self.joysticks.empty()
@@ -4001,10 +3879,7 @@ impl Artboard {
         {
             return QuietState::Never;
         }
-        // Our layer (UNIV-7710): a row that owes time stays awake until it
-        // does not (`RuntimeArtboardDirtyHandle::owes_time`).
         if self.has_component_dirt()
-            || self.dirty_state.owes_time()
             || !self.dirty_layout.is_empty()
             || self.host_transform_marked_dirty
             || self.instance_value_binds_pending
@@ -4181,29 +4056,25 @@ impl Artboard {
                 page.with_downcast::<Artboard, _>(|page| page.clip() && page.host().is_none())
                     .unwrap_or(false)
             });
-        // Our layer (UNIV-7710): through the one writer, which moves what
-        // the instance owes to its new host's instance.
-        self.dirty_state
-            .set_attachment(host.map(|host| ArtboardHostAttachment {
-                inactive_change_sequence:
-                    inactive_change_sequence.expect("ArtboardHost sequence state"),
-                quiet_rows: if host.is_type_of(ArtboardComponentList::TYPE_KEY) {
-                    Some(
-                        host.with_downcast::<ArtboardComponentList, _>(
-                            ArtboardComponentList::quiet_row_host_state,
-                        )
-                        .expect("list host"),
+        *self.dirty_state.0.host.borrow_mut() = host.map(|host| ArtboardHostAttachment {
+            inactive_change_sequence: inactive_change_sequence
+                .expect("ArtboardHost sequence state"),
+            quiet_rows: if host.is_type_of(ArtboardComponentList::TYPE_KEY) {
+                Some(
+                    host.with_downcast::<ArtboardComponentList, _>(
+                        ArtboardComponentList::quiet_row_host_state,
                     )
-                } else {
-                    None
-                },
-                artboard: crate::mechanical_port::source::core::CoreObject::core(self).handle(),
-                host,
-                parent_artboard,
-                page_row,
-                own_inactive_change_sequence: Cell::new(0),
-                owing_edge: None,
-            }));
+                    .expect("list host"),
+                )
+            } else {
+                None
+            },
+            artboard: crate::mechanical_port::source::core::CoreObject::core(self).handle(),
+            host,
+            parent_artboard,
+            page_row,
+            own_inactive_change_sequence: Cell::new(0),
+        });
         if was_screen != crate::css_layout::group_opacity::is_screen(self) {
             self.add_dirt(ComponentDirt::RENDER_OPACITY, true);
         }
@@ -4235,15 +4106,6 @@ impl Artboard {
 
     pub fn set_host_handle(&mut self, host: Option<CoreHandle>) {
         self.set_host(host);
-    }
-
-    /// Our layer (UNIV-7710): a host lets go of `instance`
-    /// (`RuntimeArtboardDirtyHandle::unmount`). Borrows the instance only
-    /// to read its dirty state, so a host may call it mid-mutation.
-    pub(crate) fn unmount(instance: &RuntimeArtboardInstanceHandle) {
-        instance
-            .with_artboard(|artboard| artboard.dirty_state.clone())
-            .unmount();
     }
 
     pub fn host(&self) -> Option<CoreHandle> {

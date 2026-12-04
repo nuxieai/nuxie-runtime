@@ -255,12 +255,17 @@ impl Artboard {
                         if part.is_some() {
                             return Err(refuse(BatchProblem::DefinitionHasParent));
                         }
-                        let parent_target = resolve(*parent, &new_by_id)?;
-                        if let Target::New(index) = parent_target
-                            && creates[index].parent.is_none()
-                        {
+                        // Nothing is made under a definition part: it is in
+                        // no tree (`is_definition_part`).
+                        let parent_target = resolve(*parent, &new_by_id);
+                        if motions.is_definition_part(
+                            *parent,
+                            parent_target.as_ref().ok(),
+                            &creates,
+                        ) {
                             return Err(refuse(BatchProblem::ParentNotInTree(*parent)));
                         }
+                        let parent_target = parent_target?;
                         if is_layout_kind(*kind) {
                             let parent_is_box = match &parent_target {
                                 Target::Existing(handle, _) => {
@@ -367,23 +372,17 @@ impl Artboard {
                                 motions.set(*id, *property, value, named).map_err(refuse)?;
                                 continue;
                             }
-                            if motions.is_fixed_definition(*id) {
-                                return Err(refuse(BatchProblem::DefinitionIsFixed(*object)));
-                            }
                         }
-                        let target = resolve(*object, &new_by_id)?;
-                        // An interpolator an earlier batch made is a part of
-                        // a definition; one the file loaded is set as any
-                        // loaded object is.
-                        if let Target::Existing(handle, slot) = &target
-                            && *slot >= loaded_len
-                            && handle
-                                .core_type()
-                                .and_then(artboard_motions::definition_part)
-                                == Some(artboard_motions::Part::Interpolator)
+                        // A set on an object the batch makes is its making;
+                        // any other is a write of a made object, which is
+                        // never a definition part (`is_definition_part`).
+                        let target = resolve(*object, &new_by_id);
+                        if !matches!(target, Ok(Target::New(_)))
+                            && motions.is_definition_part(*object, target.as_ref().ok(), &creates)
                         {
                             return Err(refuse(BatchProblem::DefinitionIsFixed(*object)));
                         }
+                        let target = target?;
                         if *property == ComponentBase::PARENT_ID_PROPERTY_KEY {
                             return Err(refuse(BatchProblem::ParentIdNotSettable));
                         }

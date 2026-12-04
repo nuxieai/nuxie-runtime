@@ -8715,6 +8715,81 @@ fn refuses_an_id_in_use() {
     assert_eq!(refused(&commands).problem, BatchProblem::IdInUse(100));
 }
 
+/// An instance keeps one mark, the highest id given on it. An id at or
+/// below the mark is refused, by itself or after commands that would have
+/// applied: the batch is refused whole, nothing changes, and the mark does
+/// not move, so the next id above the old mark is still given.
+#[test]
+fn an_id_at_or_below_the_mark_is_refused_whole() {
+    let live = Live::load(&fixtures::flex_row()).expect("flex row");
+    live.apply(&box_commands(
+        100,
+        ObjectRef::Loaded(3),
+        None,
+        fixtures::RED,
+    ))
+    .expect("ids 100 to 104");
+    let before = kept(&live, &[100, 105, 300]);
+    let below_after_good = {
+        let mut commands = box_commands(300, ObjectRef::Loaded(3), None, fixtures::GREEN);
+        commands.push(create(200, LAYOUT_COMPONENT, ObjectRef::Loaded(3)));
+        commands
+    };
+    let below_after_good_at = below_after_good.len() - 1;
+    for (commands, command, wanted) in [
+        (
+            vec![create(104, LAYOUT_COMPONENT, ObjectRef::Loaded(3))],
+            0,
+            BatchProblem::IdNotAboveMark { id: 104, mark: 104 },
+        ),
+        (
+            vec![create(50, LAYOUT_COMPONENT, ObjectRef::Loaded(3))],
+            0,
+            BatchProblem::IdNotAboveMark { id: 50, mark: 104 },
+        ),
+        (
+            below_after_good,
+            below_after_good_at,
+            BatchProblem::IdNotAboveMark { id: 200, mark: 304 },
+        ),
+    ] {
+        let error = live.apply(&commands).expect_err("refused");
+        assert_eq!((error.command, error.problem), (command, wanted));
+        assert_eq!(
+            kept(&live, &[100, 105, 300]),
+            before,
+            "a refused batch changes nothing"
+        );
+    }
+    live.apply(&box_commands(
+        105,
+        ObjectRef::Loaded(3),
+        None,
+        fixtures::GREEN,
+    ))
+    .expect("the mark did not move: 105 is above it");
+}
+
+/// Ids in one batch increase in command order: a create whose id is below
+/// one given earlier in the batch is refused, though no batch before gave
+/// either.
+#[test]
+fn ids_in_one_batch_out_of_order_are_refused() {
+    let mut commands = box_commands(200, ObjectRef::Loaded(3), None, fixtures::RED);
+    let at = commands.len();
+    commands.extend(box_commands(
+        100,
+        ObjectRef::Loaded(3),
+        Some(ObjectRef::Id(200)),
+        fixtures::GREEN,
+    ));
+    let error = refused(&commands);
+    assert_eq!(
+        (error.command, error.problem),
+        (at, BatchProblem::IdNotAboveMark { id: 100, mark: 204 })
+    );
+}
+
 #[test]
 fn refuses_an_unknown_kind() {
     assert_eq!(

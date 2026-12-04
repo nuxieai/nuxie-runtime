@@ -3257,30 +3257,47 @@ the page keeps advancing and does not settle.
 
 Owed time. An exit, as a played motion, is work its instance owes, and
 whatever decides whether that instance gets time knows it. Each instance
-keeps one flag of its own, written by one writer when a motion or exit starts
-or ends (`note_owed_time`), and each instance it is mounted under lists it
-(`owing_within`), so one read answers "this instance or anything it mounts
-has a motion playing or an exit pending" (`Artboard::owes_time`) without a
-walk of the mounted instances. An instance is listed up its mount chain when
-it starts owing and when it is mounted (`set_host_state`), and struck at the
-next read once it is gone, owes nothing or is mounted elsewhere. Every place
-that can skip an advance reads it:
+keeps a flag of its own, written by one writer when a motion or exit starts
+or ends (`note_owed_time`), and a count of the instances mounted directly in
+its hosts that owe, themselves or below. An instance that owes and is
+attached holds one count in the instance it is mounted under (`OwingEdge`),
+so one read answers "this instance or anything it mounts has a motion
+playing or an exit pending" (`Artboard::owes_time`: the flag, or a count
+above zero) with no walk. A change moves the count up one edge at a time,
+only as far as an answer changes. The attachment has one writer
+(`RuntimeArtboardDirtyHandle::set_attachment`): a mount (`set_host_state`)
+takes the count to the new host's instance, and every way an instance stops
+being mounted lets go of it there (`unmount`): a nested artboard swapping its
+instance, binding it to null, or dropped; a list discarding a row, cleared,
+unbound or dropped; a live move or a renewal taking the instance out. An
+instance dropped while attached gives its count back as it goes. An instance
+someone else still holds after its host lets go of it is no longer the
+page's: the page owes nothing for it, and no host gives it time. Every place
+that can skip an advance reads the answer:
 
 - a page: `has_playing_motions` is that answer, so a page whose only motion
   or exit plays on a mounted instance keeps going, is unsettled and, if
   static, advances;
 - a list row never sleeps while it owes (`Artboard::row_quiet_state`), and a
-  sleeping row that starts owing wakes;
-- a nested artboard that is collapsed (hidden, or a solo's inactive child) or
-  paused does not advance its instance, but the motions and exits owed in it
-  advance by the host's elapsed time times its speed, and nothing else in it
-  does (`Artboard::advance_owed_time`). A speed of zero stands its clock
-  still, so owed work under it holds, as the rest of the instance does; a
-  hidden or paused host never holds a leaving box forever;
-- a list that is collapsed or has no rows, and rows a live move puts to
-  sleep, give the owed work in them the list's elapsed time the same way
-  (`advance_owed_time_skipped_by`);
-- a row that owes is not pooled for reuse when its item goes: it is dropped.
+  sleeping row whose answer turns to owing wakes;
+- a host that does not advance what it mounts hands the owed time down the
+  chain the normal advance takes, one host at a time
+  (`Artboard::hand_down_owed_time`, `Artboard::advance_owed_time`): each
+  mounted instance that owes gets the time at the host's clock rate, its own
+  motions and exits advance and drop their boxes and nothing else of it
+  runs, and each of its hosts hands the time on. A nested artboard's rate is
+  its speed, a negative speed counting as 1 (`NestedArtboard::clock_rate`,
+  the rule its advance asks too); a list has no clock of its own. So a speed
+  of zero holds owed work under it as it holds the rest of the instance, and
+  an exit under a host at half speed takes as long whether or not a host
+  above it is paused. The hosts that skip: a nested artboard collapsed
+  (hidden, or a solo's inactive child) or paused, a list collapsed or with
+  no rows, and rows a live move puts to sleep. A hidden or paused host never
+  holds a leaving box forever. A quantized host's quantum is not applied to
+  the owed time it hands down;
+- a row that owes is never pooled, whether its item is taken out or
+  scrolled out of a virtualized list: it is discarded (`row_owes_time`, the
+  one rule), so a pooled row owes nothing.
 
 A row that is not realized has no instance and owes nothing. The report of a
 motion ending on a mounted instance is left for later; its time is not.
@@ -3329,7 +3346,10 @@ mounted artboard included, holding their frames, and a nested artboard in
 a leaving box holding its frames while its own motion changes a layout
 style; and owed time across mounts: a nested artboard's exit and a list
 row's motion on an otherwise static page, a row that owes never sleeping,
-and a paused host's exit ending. The leaving boxes are part of the tree oracle's snapshot and of the rebuild
+a paused host's exit ending, an instance let go of while it owes leaving
+the page settled and getting no time, and an exit under a host at half
+speed or at zero taking the same time whether or not a host above it is
+paused. The leaving boxes are part of the tree oracle's snapshot and of the rebuild
 oracle's lists.
 
 ### Known: measured size arrives one advance late

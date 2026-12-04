@@ -34,7 +34,10 @@ use crate::mechanical_port::source::{
     },
     generated::core_registry::CoreRegistry,
 };
-use crate::{ArtboardInstance, CoreHandle, RuntimeNestedArtboardOccurrence, StateMachineInstance};
+use crate::{
+    ArtboardInstance, CoreHandle, RuntimeArtboardInstanceHandle, RuntimeNestedArtboardOccurrence,
+    StateMachineInstance,
+};
 use std::cell::RefCell;
 
 /// The most driver rounds one step runs. A driver still writing in the last
@@ -54,35 +57,35 @@ pub const MAX_DRIVER_ROUNDS: usize = 8;
 /// key the row was mounted by. These are the path and the row keys a
 /// reported event carries (`StateMachineEventContext::path` and `rows`), so
 /// a driver can hand back what it heard. An empty path names the player's
-/// own artboard. `local_id` is the object's local id in the artboard the
-/// path leads to.
+/// own artboard. `object` names the object in the artboard instance the
+/// path leads to: a loaded one by its local id (`ObjectRef::Loaded`), or
+/// one a batch of commands created by the id the batch gave it
+/// (`ObjectRef::Id`), for as long as it lives.
 ///
 /// A path through a list that is not keyed leads nowhere.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct SceneObject {
-    pub local_id: usize,
+    pub object: ObjectRef,
     pub path: Vec<RuntimeGeometryHitPathSegment>,
     pub rows: Vec<RuntimeListRowKey>,
+}
+
+/// A loaded object by its local id. An id past the table's limit names no
+/// object, as one past its end does.
+fn loaded(local_id: usize) -> ObjectRef {
+    ObjectRef::Loaded(u32::try_from(local_id).unwrap_or(u32::MAX))
 }
 
 impl SceneObject {
     /// An object of the player's own artboard.
     pub fn root(local_id: usize) -> Self {
-        Self {
-            local_id,
-            path: Vec::new(),
-            rows: Vec::new(),
-        }
+        Self::in_rows(Vec::new(), Vec::new(), local_id)
     }
 
     /// An object of the nested artboard occurrence `path` leads to.
     pub fn nested(path: Vec<RuntimeGeometryHitPathSegment>, local_id: usize) -> Self {
-        Self {
-            local_id,
-            path,
-            rows: Vec::new(),
-        }
+        Self::in_rows(path, Vec::new(), local_id)
     }
 
     /// An object of the occurrence `path` leads to through the keyed list
@@ -93,7 +96,22 @@ impl SceneObject {
         local_id: usize,
     ) -> Self {
         Self {
-            local_id,
+            object: loaded(local_id),
+            path,
+            rows,
+        }
+    }
+
+    /// The object a batch of commands created with `id`, in the instance
+    /// `path` and `rows` lead to (both empty for the player's own
+    /// artboard).
+    pub fn created(
+        path: Vec<RuntimeGeometryHitPathSegment>,
+        rows: Vec<RuntimeListRowKey>,
+        id: CommandId,
+    ) -> Self {
+        Self {
+            object: ObjectRef::Id(id),
             path,
             rows,
         }
@@ -103,7 +121,8 @@ impl SceneObject {
 /// Why a write or reset was refused. A refused call changes nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SceneWriteError {
-    /// The artboard the path leads to has no object with this local id.
+    /// The artboard instance the path leads to has no object with this
+    /// local id, or no live object a batch created with this id.
     NotFound,
     /// The path leads to no mounted occurrence: a step names no object, an
     /// object that hosts no nested artboard, or an artboard other than the
@@ -200,17 +219,50 @@ fn scene_occurrence(
         .ok_or(SceneWriteError::PathNotFound)
 }
 
+/// The artboard instance `object`'s path and rows lead to, and the
+/// occurrence it is, or None for the player's own artboard.
+fn scene_instance(
+    artboard: &ArtboardInstance,
+    object: &SceneObject,
+) -> Result<
+    (
+        RuntimeArtboardInstanceHandle,
+        Option<RuntimeNestedArtboardOccurrence>,
+    ),
+    SceneWriteError,
+> {
+    match scene_occurrence(artboard, object)? {
+        None => Ok((artboard.native_handle(), None)),
+        Some(occurrence) => {
+            let instance = occurrence.artboard().ok_or(SceneWriteError::PathNotFound)?;
+            Ok((instance, Some(occurrence)))
+        }
+    }
+}
+
+/// The object `object` names in `instance`: a loaded one by its table
+/// slot, or a created one by its id while it lives.
+fn object_in(
+    instance: &RuntimeArtboardInstanceHandle,
+    object: ObjectRef,
+) -> Result<CoreHandle, SceneWriteError> {
+    match object {
+        ObjectRef::Loaded(local_id) => {
+            instance.with_artboard(|artboard| artboard.base.resolve_handle(local_id))
+        }
+        ObjectRef::Id(id) => instance.command_object(id),
+    }
+    .ok_or(SceneWriteError::NotFound)
+}
+
 /// The object `object` names: through the occurrence its path and rows
 /// lead to, or in the player's own artboard when the path is empty.
 pub fn scene_object_handle(
     artboard: &ArtboardInstance,
     object: &SceneObject,
 ) -> Result<CoreHandle, SceneWriteError> {
-    match scene_occurrence(artboard, object)? {
-        None => artboard.object_handle(object.local_id),
-        Some(occurrence) => occurrence.object_handle(object.local_id),
-    }
-    .ok_or(SceneWriteError::NotFound)
+    let (instance, _) = scene_instance(artboard, object)?;
+    object_in(&instance, object.object)
 }
 
 /// Mark `object`, when it is a layout box, created in the running driver
@@ -485,36 +537,34 @@ impl<'a> SceneWriter<'a> {
         // any change: it counts even where the reset itself changes nothing.
         let landed = scene_object_handle(self.artboard, object)
             .is_ok_and(|handle| self.transitions.borrow_mut().land_under(&handle));
-        let reset = match scene_occurrence(self.artboard, object)? {
-            None => {
-                let handle = self
-                    .artboard
-                    .object_handle(object.local_id)
-                    .ok_or(SceneWriteError::NotFound)?;
-                let machines: Vec<_> = self
-                    .machine
-                    .map(|m| m.native_handle())
-                    .into_iter()
-                    .collect();
-                super::reset::reset_subtree(&self.artboard.native_handle(), &machines, &handle)
-            }
-            Some(occurrence) => {
-                let handle = occurrence
-                    .object_handle(object.local_id)
-                    .ok_or(SceneWriteError::NotFound)?;
-                let (Some(artboard), Some(host)) = (occurrence.artboard(), occurrence.host())
-                else {
-                    return Err(SceneWriteError::PathNotFound);
-                };
-                let machines = hosted_machines(&host, occurrence.host_list_item().as_ref());
-                super::reset::reset_subtree(&artboard, &machines, &handle)
-            }
-        };
+        let (instance, occurrence) = scene_instance(self.artboard, object)?;
+        let handle = object_in(&instance, object.object)?;
+        let machines = self.machines_on(occurrence.as_ref())?;
+        let reset = super::reset::reset_subtree(&instance, &machines, &handle);
         let changed = reset || landed;
         if changed {
             self.changes += 1;
         }
         Ok(changed)
+    }
+
+    /// The machines that play the instance `occurrence` is: those its host
+    /// plays on it, or the player's own for the player's artboard (None).
+    fn machines_on(
+        &self,
+        occurrence: Option<&RuntimeNestedArtboardOccurrence>,
+    ) -> Result<Vec<RuntimeStateMachineInstanceHandle>, SceneWriteError> {
+        match occurrence {
+            None => Ok(self
+                .machine
+                .map(|m| m.native_handle())
+                .into_iter()
+                .collect()),
+            Some(occurrence) => {
+                let host = occurrence.host().ok_or(SceneWriteError::PathNotFound)?;
+                Ok(hosted_machines(&host, occurrence.host_list_item().as_ref()))
+            }
+        }
     }
 
     /// Apply one batch of commands to the artboard instance `target` names:
@@ -594,30 +644,10 @@ impl<'a> SceneWriter<'a> {
     /// chooses, or that carries a view model instance is refused
     /// ([`SceneWriteError::NotReplaceable`]). Always a change otherwise.
     pub fn replace_instance(&mut self, host: &SceneObject) -> Result<bool, SceneWriteError> {
-        let (artboard, machines, handle) = match scene_occurrence(self.artboard, host)? {
-            None => (
-                self.artboard.native_handle(),
-                self.machine
-                    .map(|m| m.native_handle())
-                    .into_iter()
-                    .collect::<Vec<_>>(),
-                self.artboard
-                    .object_handle(host.local_id)
-                    .ok_or(SceneWriteError::NotFound)?,
-            ),
-            Some(occurrence) => {
-                let handle = occurrence
-                    .object_handle(host.local_id)
-                    .ok_or(SceneWriteError::NotFound)?;
-                let (Some(artboard), Some(owner)) = (occurrence.artboard(), occurrence.host())
-                else {
-                    return Err(SceneWriteError::PathNotFound);
-                };
-                let machines = hosted_machines(&owner, occurrence.host_list_item().as_ref());
-                (artboard, machines, handle)
-            }
-        };
-        super::renew::renew_hosted_instance(&artboard, &machines, &handle)
+        let (instance, occurrence) = scene_instance(self.artboard, host)?;
+        let handle = object_in(&instance, host.object)?;
+        let machines = self.machines_on(occurrence.as_ref())?;
+        super::renew::renew_hosted_instance(&instance, &machines, &handle)
             .map_err(|_| SceneWriteError::NotReplaceable)?;
         self.changes += 1;
         Ok(true)

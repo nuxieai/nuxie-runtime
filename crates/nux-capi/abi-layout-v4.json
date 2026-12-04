@@ -1733,7 +1733,7 @@
     },
     {
       "name": "NuxSceneObject",
-      "size": 48,
+      "size": 64,
       "alignment": 8,
       "fields": [
         {
@@ -1759,6 +1759,14 @@
         {
           "name": "row_key_count",
           "offset": 40
+        },
+        {
+          "name": "object_kind",
+          "offset": 48
+        },
+        {
+          "name": "created_id",
+          "offset": 56
         }
       ]
     },
@@ -2045,7 +2053,7 @@
     },
     {
       "name": "NuxTextFieldObjects",
-      "size": 112,
+      "size": 144,
       "alignment": 8,
       "fields": [
         {
@@ -2058,11 +2066,11 @@
         },
         {
           "name": "has_placeholder",
-          "offset": 56
+          "offset": 72
         },
         {
           "name": "placeholder",
-          "offset": 64
+          "offset": 80
         }
       ]
     },

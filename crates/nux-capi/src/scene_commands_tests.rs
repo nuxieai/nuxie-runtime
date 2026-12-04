@@ -149,6 +149,8 @@ unsafe extern "C" fn drive(
             path_len: path.len(),
             row_keys: rows.as_ptr(),
             row_key_count: rows.len(),
+            object_kind: NUX_SCENE_OBJECT_LOADED,
+            created_id: 0,
         };
         let mut outcome = empty_outcome();
         let out: *mut NuxSceneCommandOutcome = match outcome_kind {
@@ -436,6 +438,8 @@ fn a_batch_applies_in_a_round_and_its_receipt_and_refusals_read_back() {
         path_len: 0,
         row_keys: std::ptr::null(),
         row_key_count: 0,
+        object_kind: NUX_SCENE_OBJECT_LOADED,
+        created_id: 0,
     };
     let batch = a_box(60);
     let mut outcome = empty_outcome();

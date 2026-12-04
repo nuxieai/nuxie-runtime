@@ -242,6 +242,7 @@ fn a_batch_applies_in_a_round_and_its_receipt_and_refusals_read_back() {
     other_schema[16] ^= 0xff;
     let drop_below = encode_commands(&[Command::Drop {
         element: ObjectRef::Loaded(u32::try_from(page::BELOW).unwrap()),
+        exit: None,
     }])
     .unwrap();
     let nowhere = vec![NuxScenePathSegment {

@@ -57,9 +57,11 @@ fn every_kind() -> Vec<Command> {
         set(CommandValue::Asset("face".to_owned())),
         Command::Drop {
             element: ObjectRef::Loaded(6),
+            exit: None,
         },
         Command::Drop {
             element: ObjectRef::Id(u64::from(u32::MAX) + 9),
+            exit: None,
         },
         Command::Move {
             id: ObjectRef::Loaded(16),
@@ -160,6 +162,7 @@ fn an_id_past_32_bits_round_trips_through_bytes_and_the_engine() {
     let dropped = live
         .apply(&[Command::Drop {
             element: ObjectRef::Id(id),
+            exit: None,
         }])
         .expect("dropped");
     assert_eq!(
@@ -182,6 +185,7 @@ fn a_buffer_is_laid_out_as_documented() {
     let bytes = encode_commands(&[
         Command::Drop {
             element: ObjectRef::Loaded(6),
+            exit: None,
         },
         Command::Set {
             object: ObjectRef::Id(100),
@@ -238,6 +242,7 @@ fn table_base() -> Vec<u8> {
         },
         Command::Drop {
             element: ObjectRef::Loaded(11),
+            exit: None,
         },
         Command::Move {
             id: ObjectRef::Loaded(16),
@@ -612,6 +617,55 @@ fn a_motion_command_has_no_record_in_revision_one() {
     assert_eq!(decode_commands(&bytes).expect("decodes"), [tree]);
 }
 
+/// Our layer (UNIV-7710): a `Drop` with an exit has no record in revision 1
+/// either (stage 3e): it is not encoded, naming it. A `Drop` with no exit
+/// encodes as before and decodes with none.
+#[test]
+fn a_drop_with_an_exit_has_no_record_in_revision_one() {
+    use crate::page_player::command_buffer::EncodeError;
+    let plain = Command::Drop {
+        element: ObjectRef::Loaded(6),
+        exit: None,
+    };
+    let leaving = Command::Drop {
+        element: ObjectRef::Loaded(6),
+        exit: Some((ObjectRef::Id(2), vec![Some(ObjectRef::Loaded(6))])),
+    };
+    assert_eq!(
+        encode_commands(&[plain.clone(), leaving]),
+        Err(EncodeError::NotInRevision { command: 1 })
+    );
+    let bytes = encode_commands(std::slice::from_ref(&plain)).expect("encodes");
+    assert_eq!(bytes.len(), HEADER_LEN + 20);
+    assert_eq!(decode_commands(&bytes).expect("decodes"), [plain]);
+}
+
+/// Our layer (UNIV-7710): stage 3d's refusals take the codes after 59, in
+/// the order they are declared.
+#[test]
+fn each_exit_refusal_has_the_next_code() {
+    use crate::page_player::command_buffer::batch_problem_code;
+    let element = ObjectRef::Loaded(6);
+    for (problem, code) in [
+        (BatchProblem::Leaving(element), 60),
+        (BatchProblem::ExitWhileLeaving(element), 61),
+        (BatchProblem::ExitLoops, 62),
+        (BatchProblem::ExitTargetOutside { slot: 0 }, 63),
+        (
+            BatchProblem::ExitSplitsReference {
+                holder: element,
+                holder_kind: 0,
+                property: 0,
+                named: element,
+                instead: "",
+            },
+            64,
+        ),
+    ] {
+        assert_eq!(batch_problem_code(&problem), code, "{problem:?}");
+    }
+}
+
 /// A schema mismatch names both digests.
 #[test]
 fn a_schema_mismatch_names_both_digests() {
@@ -876,6 +930,7 @@ fn a_batch_as_bytes_equals_the_batch_as_values() {
                     &bytes,
                     &[Command::Drop {
                         element: translation.reference(element),
+                        exit: None,
                     }],
                 )?;
             }

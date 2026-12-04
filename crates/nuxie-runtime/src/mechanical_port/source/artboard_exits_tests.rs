@@ -11,7 +11,7 @@ use crate::mechanical_port::source::{
 };
 
 /// A drop of `element` with the exit `definition` played on `targets`.
-fn exit(element: ObjectRef, definition: u32, targets: &[Option<ObjectRef>]) -> Command {
+fn exit(element: ObjectRef, definition: CommandId, targets: &[Option<ObjectRef>]) -> Command {
     Command::Drop {
         element,
         exit: Some((ObjectRef::Id(definition), targets.to_vec())),
@@ -19,7 +19,7 @@ fn exit(element: ObjectRef, definition: u32, targets: &[Option<ObjectRef>]) -> C
 }
 
 /// A drop of `element` with its own fade `definition` as its exit.
-fn fade_out(element: u32, definition: u32) -> Command {
+fn fade_out(element: CommandId, definition: CommandId) -> Command {
     exit(
         ObjectRef::Id(element),
         definition,
@@ -47,7 +47,7 @@ fn any_leaving(live: &Live) -> bool {
 }
 
 /// Whether the box `id` is leaving itself.
-fn is_leaving(live: &Live, id: u32) -> bool {
+fn is_leaving(live: &Live, id: CommandId) -> bool {
     live.object(id)
         .with_downcast::<LayoutComponent, _>(LayoutComponent::is_leaving)
         .expect("a box")
@@ -66,7 +66,7 @@ fn world(object: &CoreHandle) -> Mat2D {
 
 /// Each loaded box of flex_row and each box `ids` names: its frame, world
 /// transform and opacity.
-fn placed_boxes(live: &Live, ids: &[u32]) -> Vec<String> {
+fn placed_boxes(live: &Live, ids: &[CommandId]) -> Vec<String> {
     let mut boxes: Vec<(String, CoreHandle)> = [6, 11, 16]
         .map(|index| (format!("loaded {index}"), live.loaded(index)))
         .into();
@@ -79,7 +79,7 @@ fn placed_boxes(live: &Live, ids: &[u32]) -> Vec<String> {
 
 /// flex_row with a fade at 1000, and the boxes `boxes` made in order, each
 /// after the object given with it.
-fn row_with(boxes: &[(u32, ObjectRef)]) -> Live {
+fn row_with(boxes: &[(CommandId, ObjectRef)]) -> Live {
     let live = Live::load(&fixtures::flex_row()).expect("flex row");
     let mut commands = fade(1000, 0, &[0]);
     for (id, after) in boxes {
@@ -262,7 +262,7 @@ fn a_nested_artboard_fitted_in_a_leaving_padded_box_keeps_its_fit() {
 /// A focusable, semantic box `focusable_box` makes, holding a shape that
 /// hits: the shape `id + 10`, its rectangle `id + 11`, its fill `id + 12`
 /// and color `id + 13`.
-fn hit_box(id: u32, after: ObjectRef) -> Vec<Command> {
+fn hit_box(id: CommandId, after: ObjectRef) -> Vec<Command> {
     let mut commands = focusable_box(id, ObjectRef::Loaded(3), Some(after), true);
     commands.extend([
         Command::Create {
@@ -315,13 +315,13 @@ struct Reads {
 }
 
 impl Reads {
-    fn of(live: &Live, semantics: &RuntimeSemanticManagerHandle, boxes: &[u32]) -> Self {
-        let present: Vec<u32> = boxes
+    fn of(live: &Live, semantics: &RuntimeSemanticManagerHandle, boxes: &[CommandId]) -> Self {
+        let present: Vec<CommandId> = boxes
             .iter()
             .copied()
             .filter(|id| live.instance.command_object(*id).is_some())
             .collect();
-        let shapes: Vec<(CoreHandle, u32)> = present
+        let shapes: Vec<(CoreHandle, CommandId)> = present
             .iter()
             .map(|id| (live.object(id + 10), *id))
             .collect();
@@ -352,7 +352,7 @@ impl Reads {
                 }
             }
         }
-        let focus_ids: Vec<(FocusNodeRef, u32)> = present
+        let focus_ids: Vec<(FocusNodeRef, CommandId)> = present
             .iter()
             .map(|id| (focus_node_of(live, id + 5), *id))
             .collect();
@@ -377,14 +377,14 @@ impl Reads {
         let focused = manager
             .with_focus_manager(|manager| manager.primary_focus())
             .map(|node| focus_name(&node));
-        let semantic_ids: HashMap<u32, u32> = present
+        let semantic_ids: HashMap<u32, CommandId> = present
             .iter()
             .map(|id| (semantic_node_of(live, id + 6).borrow().id(), *id))
             .collect();
         let semantic_name = |node: u32| {
             semantic_ids
                 .get(&node)
-                .map_or_else(|| format!("node {node}"), u32::to_string)
+                .map_or_else(|| format!("node {node}"), CommandId::to_string)
         };
         let semantics = semantics.with_semantic_manager_mut(|manager| {
             manager
@@ -419,7 +419,7 @@ impl Reads {
 /// flex_row with a fade at 1000 and the hit boxes `boxes` made in order,
 /// each after the object given with it, with a focus tree and a root
 /// semantic tree.
-fn input_row(boxes: &[(u32, ObjectRef)]) -> (Live, RuntimeSemanticManagerHandle) {
+fn input_row(boxes: &[(CommandId, ObjectRef)]) -> (Live, RuntimeSemanticManagerHandle) {
     let live = Live::load(&fixtures::flex_row()).expect("flex row");
     let mut commands = fade(1000, 0, &[0]);
     for (id, after) in boxes {
@@ -1374,7 +1374,7 @@ fn a_pooled_row_reused_for_a_new_item_carries_no_leaving_state() {
 /// a half-second one at 3000. With each `(holder, target)` of `follows`, box
 /// `holder` holds a node `holder + 22` with a follow-path constraint
 /// `holder + 23` on the square of box `target`.
-fn linked(follows: &[(u32, u32)]) -> Live {
+fn linked(follows: &[(CommandId, CommandId)]) -> Live {
     let live = Live::load(&fixtures::flex_row()).expect("flex row");
     let mut commands = Vec::new();
     let mut after = ObjectRef::Loaded(6);
@@ -1444,7 +1444,7 @@ fn linked(follows: &[(u32, u32)]) -> Live {
 
 /// The refusal of a batch that would remove the constraint of box `holder`
 /// and the square of box `target` it follows at different times.
-fn split(holder: u32, target: u32) -> BatchProblem {
+fn split(holder: CommandId, target: CommandId) -> BatchProblem {
     BatchProblem::ExitSplitsReference {
         holder: ObjectRef::Id(holder + 23),
         holder_kind: kind("FollowPathConstraint"),
@@ -1456,7 +1456,11 @@ fn split(holder: u32, target: u32) -> BatchProblem {
 
 /// The batch `commands` on `linked(follows)` is refused at its second
 /// command with `problem`, and changes nothing.
-fn refused_between_removals(follows: &[(u32, u32)], commands: &[Command], problem: BatchProblem) {
+fn refused_between_removals(
+    follows: &[(CommandId, CommandId)],
+    commands: &[Command],
+    problem: BatchProblem,
+) {
     let live = linked(follows);
     let before = kept(&live, &[100, 200, 300]);
     let error = live.apply(commands).expect_err("refused");

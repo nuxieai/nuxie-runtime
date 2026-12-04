@@ -74,7 +74,8 @@ impl Live {
     /// decoded to the same commands bit for bit, then applied. Every oracle
     /// and test that applies through here takes the bytes route, except a
     /// batch with a command the buffer has no record for yet (a definition
-    /// part, `Play`, `End`; stage 3e), which goes as values.
+    /// part, `Play`, `End`, a `Drop` with an exit; stage 3e), which goes as
+    /// values.
     pub(super) fn apply(&self, commands: &[Command]) -> Result<BatchApplied, BatchError> {
         use crate::page_player::command_buffer::{EncodeError, decode_commands, encode_commands};
         let bytes = match encode_commands(commands) {
@@ -11266,9 +11267,11 @@ fn two_styles_naming_one_face_share_it_and_dropping_both_releases_it() {
     live.apply(&[
         Command::Drop {
             element: ObjectRef::Id(100),
+            exit: None,
         },
         Command::Drop {
             element: ObjectRef::Id(200),
+            exit: None,
         },
     ])
     .expect("both drop");

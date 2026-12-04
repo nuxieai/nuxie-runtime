@@ -37,13 +37,15 @@
 //!   `u32` length, the bytes, and zero bytes up to the next multiple of
 //!   four; an object (7) as a reference; a file asset by its name (8) as
 //!   text is.
-//! - `Drop` (tag 3, 20 bytes): the element's reference.
+//! - `Drop` (tag 3, 20 bytes): the element's reference. A drop with no
+//!   exit: it decodes with none.
 //! - `Move` (tag 4, 44 bytes): the box's, the parent's and the after
 //!   references (0 for first).
 //!
 //! Revision 1 carries these four and nothing else: a `Create` with no
-//! parent (a part of a motion's definition), `Play` and `End` have no record
-//! yet (stage 3e), so a batch with one is not encoded
+//! parent (a part of a motion's definition), `Play`, `End` and a `Drop`
+//! with an exit have no record yet (stage 3e), so a batch with one is not
+//! encoded
 //! ([`EncodeError::NotInRevision`]) and travels as values. What the decoder
 //! reads is exactly what the encoder writes.
 //!
@@ -155,7 +157,8 @@ pub enum EncodeError {
     /// `u32`.
     TooLong { command: usize },
     /// The command has no record in this revision: a `Create` with no
-    /// parent (a definition part), a `Play` or an `End` (stage 3e).
+    /// parent (a definition part), a `Play`, an `End` or a `Drop` with an
+    /// exit (stage 3e).
     NotInRevision { command: usize },
 }
 
@@ -169,7 +172,7 @@ impl std::fmt::Display for EncodeError {
             Self::NotInRevision { command } => write!(
                 f,
                 "command {command} has no record in revision {REVISION}: a buffer carries a \
-                 Create with a parent, a Set, a Drop and a Move"
+                 Create with a parent, a Set, a Drop with no exit and a Move"
             ),
         }
     }
@@ -239,7 +242,10 @@ pub fn encode_commands(commands: &[Command]) -> Result<Vec<u8>, EncodeError> {
                     CommandValue::Id(object) => put_reference(&mut out, Some(*object)),
                 }
             }
-            Command::Drop { element } => {
+            Command::Drop {
+                element,
+                exit: None,
+            } => {
                 put_record_header(&mut out, TAG_DROP);
                 put_reference(&mut out, Some(*element));
             }
@@ -249,7 +255,10 @@ pub fn encode_commands(commands: &[Command]) -> Result<Vec<u8>, EncodeError> {
                 put_reference(&mut out, Some(*parent));
                 put_reference(&mut out, *after);
             }
-            Command::Create { parent: None, .. } | Command::Play { .. } | Command::End { .. } => {
+            Command::Create { parent: None, .. }
+            | Command::Play { .. }
+            | Command::End { .. }
+            | Command::Drop { exit: Some(_), .. } => {
                 return Err(EncodeError::NotInRevision { command: index });
             }
         }
@@ -659,8 +668,10 @@ pub fn decode_commands(bytes: &[u8]) -> Result<Vec<Command>, DecodeError> {
             }
             TAG_DROP => {
                 expect(&reader, RECORD_HEADER_LEN + REFERENCE_LEN)?;
+                // Revision 1 has no exit (stage 3e).
                 Command::Drop {
                     element: record.object()?,
+                    exit: None,
                 }
             }
             TAG_MOVE => {
@@ -821,6 +832,11 @@ pub fn batch_problem_code(problem: &BatchProblem) -> u32 {
         BatchProblem::TargetLacksProperty { .. } => 57,
         BatchProblem::NoSuchMotion(_) => 58,
         BatchProblem::LoopHasNoLength => 59,
+        BatchProblem::Leaving(_) => 60,
+        BatchProblem::ExitWhileLeaving(_) => 61,
+        BatchProblem::ExitLoops => 62,
+        BatchProblem::ExitTargetOutside { .. } => 63,
+        BatchProblem::ExitSplitsReference { .. } => 64,
     }
 }
 

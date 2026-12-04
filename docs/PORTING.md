@@ -3165,10 +3165,11 @@ The byte form (`page_player/command_buffer.rs`, `encode_commands`,
 revision, the exact length, the schema digest) and then one self-sized,
 four-aligned record per command; the module documents every byte, and
 `a_buffer_is_laid_out_as_documented` pins one. Revision 1 has records for a
-`Create` with a parent, `Set`, `Drop` and `Move`; a definition part (a
-`Create` with no parent), `Play` and `End` have none until stage 3e, so a
-batch with one is not encoded (`EncodeError::NotInRevision`) and travels as
-values. A buffer decodes into the same `Command` values, so the two routes
+`Create` with a parent, `Set`, `Drop` with no exit and `Move`; a definition
+part (a `Create` with no parent), `Play`, `End` and a `Drop` with an exit
+(stage 3d) have none until stage 3e, so a batch with one is not encoded
+(`EncodeError::NotInRevision`, naming it) and travels as values. A `Drop`
+record decodes with no exit. A buffer decodes into the same `Command` values, so the two routes
 have one check and one apply, and answer the same:
 `a_batch_as_bytes_equals_the_batch_as_values` compares every qualifying
 oracle source's whole build, late create and drop on both routes (receipt or
@@ -3256,7 +3257,14 @@ a flag on the box; it stays until the box is dropped):
   reset (`reset_in_place_occurrence`) pass over a box in one; so a
   transition in flight, smoothing included, stops where it is drawn and
   nothing moves or resizes it. The page's own solve never reaches the box,
-  which is out of its parent's layout children. The boxes of an artboard it
+  which is out of its parent's layout children. Taken out of them, it keeps
+  every solved layout output it had when it began to leave (its solved
+  frame and padding among them), and so does everything in it, across
+  mounts: its content is drawn from them, a nested artboard fitted into its
+  content box and its content's offset in it. A node out of its parent's
+  layout otherwise forgets its solve, as Yoga's removal does; one function
+  says what leaving keeps (`LayoutComponent::forget_solve_out_of_layout`).
+  The boxes of an artboard it
   mounts, a nested artboard's or a list row's, are among its boxes: their
   frames are held with it, while the mounted artboard's own animations and
   state machines play on (spec 5.5, point 2);
@@ -3385,6 +3393,13 @@ Not built here: animators and the C records, the gone-target rule (stage 2), a
 `Move` of a leaving box (refused by name, `Leaving`), and the machine's hit
 lists while a box leaves (stage 2).
 
+Left for later, stage 3e: the command buffer has no record for a `Drop` with
+an exit. The encoder refuses one (`EncodeError::NotInRevision`, naming it), a
+`Drop` with no exit encodes as before, and the decoder builds `exit: None`, so
+an exit travels only as values until then. Stage 3d's refusals have their
+codes already (`batch_problem_code`): `Leaving` 60, `ExitWhileLeaving` 61,
+`ExitLoops` 62, `ExitTargetOutside` 63, `ExitSplitsReference` 64.
+
 Scrolling. A leaving child of a `ScrollConstraint` is no scroll item: the
 items (`layout_children`, which give the scroll extent and the snap points)
 leave it out, so they equal the tree without it, while it stays registered
@@ -3403,8 +3418,10 @@ the refusals that need one. The neighbors of a leaving box against the tree
 without it, frame for frame, and the whole instance once it is dropped; the
 leaving box against the same definition played on a box that stays, the whole
 drawing when it is last in its row and its frame, place and opacity in the
-middle; hits, focus traversal, focus and semantics against the tree without
-it, and focus refused; the scroll items without it; the end with one
+middle; a nested artboard fitted into a padded leaving box's content box,
+drawn at its scale and place in the box on every frame of an exit that
+slides the box; hits, focus traversal, focus and semantics against the tree
+without it, and focus refused; the scroll items without it; the end with one
 rebuild, nothing reported and its id refused as dropped, several ends in one
 batch, an exit over no frames, and an exit on a static page; a box leaving
 inside a leaving box, with the inner exit ending first and with the outer

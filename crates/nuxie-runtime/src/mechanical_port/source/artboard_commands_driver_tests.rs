@@ -373,7 +373,10 @@ fn a_page_on_a_machine_refuses_drops_and_moves_and_a_target_that_is_no_instance(
     let whole = build_whole(&translation).expect("the whole build");
     let mut page = Page::new(whole, true);
     let box_ref = translation.reference(element);
-    let (output, drop) = page.step_with(vec![Command::Drop { element: box_ref }]);
+    let (output, drop) = page.step_with(vec![Command::Drop {
+        element: box_ref,
+        exit: None,
+    }]);
     assert_eq!(
         drop,
         Err(CommandRefusal::Batch(BatchError {
@@ -424,6 +427,7 @@ fn a_static_page_takes_drops_and_moves_in_a_driver_round() {
     let (output, answer) = page.step_with(vec![
         Command::Drop {
             element: ObjectRef::Loaded(6),
+            exit: None,
         },
         Command::Move {
             id: ObjectRef::Loaded(16),
@@ -475,6 +479,7 @@ fn a_reset_of_an_edited_instance_reads_the_file_by_slot_and_keeps_the_edits() {
         },
         Command::Drop {
             element: ObjectRef::Loaded(15),
+            exit: None,
         },
         Command::Move {
             id: ObjectRef::Loaded(25),

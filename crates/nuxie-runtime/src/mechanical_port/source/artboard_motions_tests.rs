@@ -760,6 +760,51 @@ fn set(id: CommandId, owner: &str, name: &str, value: CommandValue) -> Command {
 /// the opacity of each slot in `slots` from 1 to 0 over the second. Its
 /// parts take the ids after `id`.
 fn fade(id: CommandId, loop_value: u32, slots: &[u32]) -> Vec<Command> {
+    keying(id, loop_value, slots, OPACITY)
+}
+
+/// The first whole frame that is not an `f32`: 2^24 + 1 reads as 2^24.
+const PAST_F32: u32 = (1 << 24) + 1;
+
+/// An animation `id` with `loop_value` over a work area from frame 2^24 to
+/// `PAST_F32`: one frame as whole numbers, none as playback reads them.
+fn work_area_past_f32(id: CommandId, loop_value: u32) -> Vec<Command> {
+    vec![
+        part(id, "LinearAnimation"),
+        set(
+            id,
+            "LinearAnimation",
+            "loopValue",
+            CommandValue::Unsigned(loop_value),
+        ),
+        set(
+            id,
+            "LinearAnimation",
+            "enableWorkArea",
+            CommandValue::Bool(true),
+        ),
+        set(
+            id,
+            "LinearAnimation",
+            "workStart",
+            CommandValue::Unsigned(PAST_F32 - 1),
+        ),
+        set(
+            id,
+            "LinearAnimation",
+            "workEnd",
+            CommandValue::Unsigned(PAST_F32),
+        ),
+    ]
+}
+
+/// A cubic interpolator's `y1`, a property a definition can key.
+fn y1() -> u16 {
+    key("CubicEaseInterpolator", "y1")
+}
+
+/// `fade`, keying `property` of each slot from 1 to 0.
+fn keying(id: CommandId, loop_value: u32, slots: &[u32], property: u16) -> Vec<Command> {
     let mut commands = vec![
         part(id, "LinearAnimation"),
         set(id, "LinearAnimation", "fps", CommandValue::Unsigned(60)),
@@ -791,7 +836,7 @@ fn fade(id: CommandId, loop_value: u32, slots: &[u32]) -> Vec<Command> {
                 next + 1,
                 "KeyedProperty",
                 "propertyKey",
-                CommandValue::Unsigned(OPACITY.into()),
+                CommandValue::Unsigned(property.into()),
             ),
         ]);
         for (frame, value) in [(0, 1.0), (60, 0.0)] {
@@ -1205,6 +1250,30 @@ fn each_motion_refusal_restores_exactly() {
             ]),
             BatchProblem::LoopHasNoLength,
         ),
+        // A work area whose ends differ as whole frames and are one `f32`,
+        // as playback reads them: a loop and a ping-pong over no time.
+        (
+            Vec::new(),
+            work_area_past_f32(1, 1),
+            BatchProblem::LoopHasNoLength,
+        ),
+        (
+            Vec::new(),
+            work_area_past_f32(1, 2),
+            BatchProblem::LoopHasNoLength,
+        ),
+        // A definition part is never a motion's target: an interpolator
+        // made earlier in the batch, keyed by a definition made after it.
+        (
+            Vec::new(),
+            {
+                let mut commands = vec![part(1100, "CubicEaseInterpolator")];
+                commands.extend(keying(1000, 0, &[0], y1()));
+                commands.push(play(1, 1000, &[Some(ObjectRef::Id(1100))]));
+                commands
+            },
+            BatchProblem::DefinitionIsFixed(ObjectRef::Id(1100)),
+        ),
         (
             Vec::new(),
             vec![
@@ -1278,6 +1347,16 @@ fn each_motion_refusal_restores_exactly() {
                 "x1",
                 CommandValue::Number(0.5),
             )],
+            BatchProblem::DefinitionIsFixed(ObjectRef::Id(1100)),
+        ),
+        // An interpolator an earlier batch made, as a later batch's target.
+        (
+            {
+                let mut commands = vec![part(1100, "CubicEaseInterpolator")];
+                commands.extend(keying(1000, 0, &[0], y1()));
+                commands
+            },
+            vec![play(1, 1000, &[Some(ObjectRef::Id(1100))])],
             BatchProblem::DefinitionIsFixed(ObjectRef::Id(1100)),
         ),
         (
@@ -2306,6 +2385,149 @@ fn a_file_with_no_time_holds_its_pose() {
                 assert!(!output.keep_going, "{label} step {step} keeps going");
             }
         }
+    }
+}
+
+/// The pose of the "held" animation of `bytes` (`timed_by_hand`) after
+/// each of a run of advances, and whether it keeps going after each.
+fn poses_over_advances(bytes: &[u8]) -> Vec<([f32; 3], bool)> {
+    use crate::ArtboardInstance;
+    use crate::page_player::{PagePlayer, Playback};
+    let live = Live::load(bytes).expect("the file");
+    let boxed = live.loaded(6);
+    let css = live.loaded(8);
+    let mut board =
+        ArtboardInstance::from_native_handle(live._file.clone(), 0, live.instance.clone());
+    let mut playback = Playback::LinearAnimation(Box::new(
+        board.linear_animation_instance(0).expect("its animation"),
+    ));
+    let player = PagePlayer::default();
+    let read = |object: &CoreHandle, key: u16| {
+        CoreRegistry::get_double_handle(object, i32::from(key)).expect("a value")
+    };
+    [1.0 / 60.0, 0.5, 0.0, 7.0, 1.0e6, 1.0 / 60.0]
+        .into_iter()
+        .map(|elapsed| {
+            let output = player_step(&player, &mut board, &mut playback, elapsed);
+            let pose = [
+                read(&boxed, OPACITY),
+                read(&boxed, key("LayoutComponent", "rotation")),
+                read(&css, key("LayoutCssStyle", "width")),
+            ];
+            (pose, output.keep_going)
+        })
+        .collect()
+}
+
+/// A file whose animation loops or ping-pongs over a work area from frame
+/// 2^24 to 2^24 + 1, one frame as whole numbers and none as playback reads
+/// them, is read and holds the pose at its start, as other timing with no
+/// time does: every keyed value is finite (a loop took a remainder modulo
+/// 0), each advance returns (a ping-pong turned at both ends forever), and
+/// it does not keep going. At frame 2^24 every keyed property is past its
+/// last key frame. Each plays on a thread of its own under one bound, so a
+/// hang fails the test rather than spinning it.
+#[test]
+fn a_file_whose_work_area_is_one_f32_holds_its_pose() {
+    use V::*;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    for loop_value in [1u64, 2] {
+        let bytes = timed_by_hand(&[
+            ("fps", U(60)),
+            ("duration", U(60)),
+            ("loopValue", U(loop_value)),
+            ("enableWorkArea", B(true)),
+            ("workStart", U(u64::from(PAST_F32 - 1))),
+            ("workEnd", U(u64::from(PAST_F32))),
+        ]);
+        let sender = sender.clone();
+        std::thread::spawn(move || {
+            let _ = sender.send((loop_value, poses_over_advances(&bytes)));
+        });
+    }
+    drop(sender);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let held = [0.9, 1.5, 80.0];
+    for _ in 0..2 {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let (loop_value, poses) = receiver
+            .recv_timeout(left)
+            .unwrap_or_else(|error| panic!("an advance did not return ({error:?})"));
+        for (step, (pose, keep_going)) in poses.iter().enumerate() {
+            for (value, held) in pose.iter().zip(held) {
+                assert!(
+                    (value - held).abs() < 1e-4,
+                    "loop {loop_value} step {step}: {pose:?}"
+                );
+            }
+            // From the second step, as `a_file_with_no_time_holds_its_pose`
+            // asks it: the step that starts a playback answers going on.
+            assert!(
+                step == 0 || !keep_going,
+                "loop {loop_value} step {step} keeps going"
+            );
+        }
+    }
+}
+
+/// A file's own animation keys a property of an interpolator the file
+/// loaded (a curve's `y1`): it loads and plays as before. That a definition
+/// part is never a motion's target is a limit on batches only.
+#[test]
+fn a_files_animation_keying_its_own_interpolator_plays() {
+    use crate::ArtboardInstance;
+    use crate::page_player::{PagePlayer, Playback};
+    use V::*;
+    let mut bytes = fixtures::flex_row();
+    // At table index 21, as in `timed_by_hand`.
+    obj(
+        &mut bytes,
+        "CubicEaseInterpolator",
+        &[
+            ("x1", F(0.42)),
+            ("y1", F(0.0)),
+            ("x2", F(0.58)),
+            ("y2", F(1.0)),
+        ],
+    );
+    obj(
+        &mut bytes,
+        "LinearAnimation",
+        &[("name", S("curve")), ("fps", U(60)), ("duration", U(60))],
+    );
+    obj(&mut bytes, "KeyedObject", &[("objectId", U(21))]);
+    obj(
+        &mut bytes,
+        "KeyedProperty",
+        &[("propertyKey", U(y1().into()))],
+    );
+    for (frame, value) in [(0, 0.0), (60, 1.0)] {
+        obj(
+            &mut bytes,
+            "KeyFrameDouble",
+            &[
+                ("frame", U(frame)),
+                ("value", F(value)),
+                ("interpolationType", U(1)),
+            ],
+        );
+    }
+    let live = Live::load(&bytes).expect("the file");
+    let curve = live.loaded(21);
+    assert_eq!(
+        curve.core_type().and_then(definition_part),
+        Some(Part::Interpolator)
+    );
+    let mut board =
+        ArtboardInstance::from_native_handle(live._file.clone(), 0, live.instance.clone());
+    let mut playback = Playback::LinearAnimation(Box::new(
+        board.linear_animation_instance(0).expect("its animation"),
+    ));
+    let player = PagePlayer::default();
+    for expected in [0.25, 0.5, 0.75] {
+        player_step(&player, &mut board, &mut playback, 0.25);
+        let read = CoreRegistry::get_double_handle(&curve, i32::from(y1())).expect("a y1");
+        assert!((read - expected).abs() < 1e-5, "{read}, not {expected}");
     }
 }
 

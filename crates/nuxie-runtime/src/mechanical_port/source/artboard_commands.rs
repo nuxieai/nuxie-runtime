@@ -860,7 +860,9 @@ pub(super) enum SetClass {
 /// for it, and for a row that names no such property.
 ///
 /// A `Value` property's setter runs a change callback that marks what reads
-/// it, as for an animation or a driver writing it. A test sets values
+/// it, as for an animation or a driver writing it; what a batch's set must
+/// reach beyond that callback, `Artboard::value_set_reaches` decides (a
+/// drawable's `drawableFlags`). A test sets values
 /// later, with no rebuild, and compares the frame with the file loaded with
 /// them, for every value its scenes show
 /// (`a_value_set_later_equals_the_value_created_with`); the values whose
@@ -1599,7 +1601,10 @@ impl Artboard {
         for set in &plan.sets {
             if Self::set_existing(set, route) {
                 written += 1;
-                values_written |= set.class == SetClass::Value;
+                if set.class == SetClass::Value {
+                    values_written = true;
+                    Self::value_set_reaches(set);
+                }
             }
         }
         let exits_started = plan.motions.starts_exits();
@@ -2999,6 +3004,26 @@ impl Artboard {
         let written = write_existing(route, object, set.property, value);
         debug_assert!(written.is_some(), "a checked set reads its property");
         written.is_some_and(|written| written.changed)
+    }
+
+    /// What a `Value` set that changed its value reaches beyond its
+    /// setter's change callback, on the batch path only (UNIV-7695): the
+    /// one place that decides it, by property. One `Value` property is
+    /// read into kept state that no callback brings up to date: a
+    /// drawable's `drawableFlags`, whose hidden bit a semantic record keeps
+    /// as its owner's answer (`SemanticData::owner_visibility_resolved`,
+    /// which the rebuild's `visibility::resolve_tree` ran) and a box reads
+    /// to skip building its paths. It has no change callback at the pin
+    /// (include/rive/generated/drawable_base.hpp:55-65), and a file's write
+    /// keeps it so; the draw and hit testing read it fresh. A batch's set
+    /// of it tells what keeps it (`visibility::hidden_flag_written`).
+    fn value_set_reaches(set: &ExistingSet) {
+        use crate::{
+            css_layout::visibility, mechanical_port::source::generated::drawable_base::DrawableBase,
+        };
+        if set.property == DrawableBase::DRAWABLE_FLAGS_PROPERTY_KEY {
+            visibility::hidden_flag_written(&set.object);
+        }
     }
 
     /// The node of the nearest focus scope at or above `parent`: a container

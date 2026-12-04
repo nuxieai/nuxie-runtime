@@ -1745,8 +1745,8 @@ fn ended_motions_past_a_steps_bound_are_reported_by_the_steps_after() {
 /// A motion in flight leaves the page unsettled at every step, one of zero
 /// time too, whatever plays the page: nothing (a static page), a state
 /// machine, or a linear animation that has finished. The zero-time step
-/// keeps going, as a playing animation does. Whether it is dirty is the
-/// advance's own answer, which this does not decide.
+/// keeps going, as a playing animation does, and is dirty exactly when the
+/// same page's zero-time step with no motion is.
 #[test]
 fn a_motion_in_flight_leaves_every_page_unsettled_at_a_zero_time_step() {
     use crate::ArtboardInstance;
@@ -1802,6 +1802,21 @@ fn a_motion_in_flight_leaves_every_page_unsettled_at_a_zero_time_step() {
         // (host_state_machine.rs, `seconds == 0.0`), motion or not.
         let quiet = player_step(&player, &mut board, &mut playback, 0.25);
         assert!(quiet.settled, "{label}: settled before the motion");
+        // A zero-time step after a timed one, with no motion: whether it is
+        // dirty is the page's own answer. A finished linear page's is yes:
+        // each timed step past its end spills time, and every advance
+        // clears the spill first (linear_animation_instance.rs, as upstream
+        // linear_animation_instance.cpp:294), and the spill is part of
+        // what the linear branch compares to say the step changed
+        // (host_animation.rs, `state_observation`). A static page and the
+        // state machine have no such state.
+        let baseline = player_step(&player, &mut board, &mut playback, 0.0);
+        assert_eq!(
+            baseline.dirty,
+            label == "finished linear animation",
+            "{label}: a zero-time step's own dirty"
+        );
+        player_step(&player, &mut board, &mut playback, 0.25);
 
         let mut commands = fade(1000, 0, &[0]);
         commands.push(play(1, 1000, &[Some(ObjectRef::Loaded(6))]));
@@ -1814,6 +1829,12 @@ fn a_motion_in_flight_leaves_every_page_unsettled_at_a_zero_time_step() {
             "{label}: a zero-time step with a motion in flight: settled {}, keep_going {}",
             zero.settled,
             zero.keep_going
+        );
+        // The motion in flight changes nothing of that: it moves by nothing
+        // at zero time, and pending continuation is not a change.
+        assert_eq!(
+            zero.dirty, baseline.dirty,
+            "{label}: the zero-time step's dirty with a motion in flight"
         );
         let after = player_step(&player, &mut board, &mut playback, 0.25);
         assert!(!after.settled, "{label}: settled after the zero-time step");

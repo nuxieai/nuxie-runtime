@@ -1173,6 +1173,69 @@ fn an_exit_whose_drop_is_refused_holds_its_pose_under_a_looping_motion() {
     }
 }
 
+// ---- One fact: whether a box is leaving ----
+
+/// The boxes whose flag says they are leaving, read from every object of
+/// the table, and the leaving roots the exit owner indexes.
+fn flagged_and_indexed(live: &Live) -> (HashSet<CoreHandle>, HashSet<CoreHandle>) {
+    live.root
+        .with_downcast::<Artboard, _>(|artboard| {
+            let flagged = artboard
+                .objects
+                .iter()
+                .flatten()
+                .filter(|object| !object.is_type_of(ArtboardBase::TYPE_KEY))
+                .filter(|object| LayoutComponent::is_leaving_box(object))
+                .cloned()
+                .collect();
+            let indexed = artboard
+                .command_tree
+                .as_ref()
+                .map(|tree| tree.leaving_roots().into_iter().collect())
+                .unwrap_or_default();
+            (flagged, indexed)
+        })
+        .expect("live artboard")
+}
+
+/// The flag on a box and the exit owner's index change together, in one
+/// owner, so they name the same boxes after every step: a box starting to
+/// leave, one starting around it, a refused batch that would start a third
+/// (refused at its check, before either changes), the inner exit ending
+/// (held, both still leaving) and the outer one's drop.
+#[test]
+fn the_leaving_flags_and_the_exit_index_name_the_same_boxes() {
+    let live = nested_with_a_loop(false);
+    let agree = |live: &Live, ids: &[CommandId], step: &str| {
+        let (flagged, indexed) = flagged_and_indexed(live);
+        let wanted: HashSet<CoreHandle> = ids.iter().map(|id| live.object(*id)).collect();
+        assert_eq!(flagged, indexed, "{step}: the flags and the index agree");
+        assert_eq!(flagged, wanted, "{step}: the boxes leaving");
+    };
+    agree(&live, &[], "before");
+    live.apply(&[fade_out(300, 3000)])
+        .expect("the child leaves");
+    agree(&live, &[300], "start");
+    live.apply(&[fade_out(100, 2000)])
+        .expect("its parent leaves");
+    agree(&live, &[100, 300], "nested start");
+    let error = live
+        .apply(&[fade_out(200, 1000), plain_drop(ObjectRef::Id(300))])
+        .expect_err("the leaving child is named");
+    assert_eq!(error.problem, BatchProblem::Leaving(ObjectRef::Id(300)));
+    agree(&live, &[100, 300], "refused batch");
+    live.frame(0.6);
+    assert!(
+        live.instance.command_object(300).is_some(),
+        "the child's end drops nothing"
+    );
+    agree(&live, &[100, 300], "end of the inner exit");
+    live.frame(0.5);
+    assert!(live.instance.command_object(100).is_none(), "dropped");
+    agree(&live, &[], "drop of the outer box");
+    assert!(!any_leaving(&live));
+}
+
 // ---- Mid-transition ----
 
 /// Each of `boxes`, read after the batch that starts the exit, holds its
@@ -1488,7 +1551,7 @@ fn a_pooled_row_reused_for_a_new_item_carries_no_leaving_state() {
         (
             row.command_tree
                 .as_ref()
-                .map_or(0, |tree| tree.leaving_boxes().len()),
+                .map_or(0, |tree| tree.leaving_roots().len()),
             row.command_tree.is_some(),
         )
     });

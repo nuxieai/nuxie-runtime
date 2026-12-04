@@ -91,20 +91,21 @@ impl Artboard {
             }
         };
         // Our layer (UNIV-7710): what is leaving before the batch, every
-        // object at or under a box an exit plays on, read through the
-        // tree. A leaving box stays in it where it is, as it stays in the
+        // object at or under a leaving root, as the exit owner indexes them
+        // (`CommandTree::leaving_roots`), read through the tree. A leaving
+        // box stays in it where it is, as it stays in the
         // live tree until it is dropped; nothing the batch does can place
         // anything under it or move it, as nothing names it.
-        let leaving_boxes = root
+        let leaving_roots = root
             .with_downcast::<Artboard, _>(|artboard| {
                 artboard
                     .command_tree
                     .as_deref()
-                    .map(CommandTree::leaving_boxes)
+                    .map(CommandTree::leaving_roots)
                     .unwrap_or_default()
             })
             .unwrap_or_default();
-        let left = tree.objects_within(&objects, &leaving_boxes);
+        let left = tree.objects_within(&objects, &leaving_roots);
         // What a name resolves to as the tree stands before the batch: live
         // and not leaving. `named` adds what the batch's own drops take; an
         // exit's targets are read here, since its drop starts them leaving.
@@ -153,7 +154,7 @@ impl Artboard {
             } else if drops.iter().any(|(_, _, other)| other == &handle) {
                 note(refuse(BatchProblem::DropTwice(*element)), &mut first_error);
             } else if left.contains(&handle)
-                && !(origin == Origin::ExitEnds && leaving_boxes.contains(&handle))
+                && !(origin == Origin::ExitEnds && leaving_roots.contains(&handle))
             {
                 // A producer names no leaving box nor anything in it, so a
                 // batch's result never hangs on whether an exit has ended.
@@ -223,7 +224,7 @@ impl Artboard {
         let dropped = tree.objects_within(&objects, &kept_drops);
         let leaving_now = tree.objects_within(&objects, &boxes(&exit_drops));
         if !dropped.is_empty() || !leaving_now.is_empty() {
-            let removals = Self::removals(&tree, &objects, &leaving_boxes, &exit_drops, &dropped);
+            let removals = Self::removals(&tree, &objects, &leaving_roots, &exit_drops, &dropped);
             if let Some(error) =
                 Self::check_cut_references(&tree, &objects, loaded_len, &ids, &removals, &now_drops)
             {
@@ -907,7 +908,7 @@ impl Artboard {
     fn removals(
         tree: &TreeAfter,
         objects: &[Option<CoreHandle>],
-        leaving_boxes: &[CoreHandle],
+        leaving_roots: &[CoreHandle],
         exits: &[(usize, CoreHandle)],
         dropped: &HashSet<CoreHandle>,
     ) -> HashMap<CoreHandle, Removal> {
@@ -918,7 +919,7 @@ impl Artboard {
             }
         }
         let depth = |box_: &CoreHandle| {
-            leaving_boxes
+            leaving_roots
                 .iter()
                 .filter(|other| {
                     tree.is_within(&Place::Old(box_.clone()), &Place::Old((*other).clone()))
@@ -926,7 +927,7 @@ impl Artboard {
                 .count()
         };
         let mut outermost_first: Vec<(usize, &CoreHandle)> =
-            leaving_boxes.iter().enumerate().collect();
+            leaving_roots.iter().enumerate().collect();
         outermost_first.sort_by_key(|(_, box_)| depth(box_));
         for (index, box_) in outermost_first {
             for object in tree.objects_within(objects, std::slice::from_ref(box_)) {

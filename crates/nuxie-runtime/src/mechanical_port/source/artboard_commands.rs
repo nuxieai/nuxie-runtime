@@ -40,7 +40,7 @@ use std::ops::RangeInclusive;
 
 #[path = "artboard_motions.rs"]
 pub(super) mod artboard_motions;
-pub(crate) use artboard_motions::MotionTargets;
+pub(crate) use artboard_motions::{ExitOwner, MotionTargets};
 
 /// The id a `Create` gives an object, a `Play` gives a motion, and a motion
 /// report carries. Ids are never given twice in an instance's life, so they
@@ -542,14 +542,18 @@ pub(super) struct CommandTree {
 }
 
 impl CommandTree {
-    /// Whether any box of this instance is leaving.
+    /// Whether the exit owner's index of leaving roots is not empty: some
+    /// box of this instance is leaving. A gate; whether a given box is
+    /// leaving is its flag (`LayoutComponent::is_within_leaving`).
     pub(super) fn has_exits(&self) -> bool {
         self.motions.has_exits()
     }
 
-    /// The leaving boxes: each box an exit plays on, until it is dropped.
-    pub(super) fn leaving_boxes(&self) -> Vec<CoreHandle> {
-        self.motions.leaving_boxes()
+    /// The leaving roots, from the exit owner: each box that is itself
+    /// leaving, outermost or not, until it is dropped. What is in one is
+    /// found from them (`CommandTree::objects_within`).
+    pub(super) fn leaving_roots(&self) -> Vec<CoreHandle> {
+        self.motions.leaving_roots()
     }
 }
 
@@ -1957,8 +1961,9 @@ impl Artboard {
         }
     }
 
-    /// Our layer (UNIV-7710): `element` starts leaving, in the motion step
-    /// of its batch, before the rebuild. The box laying out its parent's
+    /// Our layer (UNIV-7710): `element` has started leaving (the exit owner
+    /// set its flag, `Exits::start`), in the motion step of its batch,
+    /// before the rebuild. The box laying out its parent's
     /// children syncs them again, as for a drop, and leaves it out
     /// (`LayoutComponent::is_leaving`), so its neighbors are laid out
     /// without it at the next layout. Hits, focus and the semantic tree read
@@ -1971,12 +1976,7 @@ impl Artboard {
     /// solved output it had (`LayoutComponent::forget_solve_out_of_layout`
     /// says what leaving keeps), since its content is drawn from them.
     /// What it mounts plays on: only its layout holds.
-    fn start_leaving(element: &CoreHandle) {
-        element.with_mut(|object| {
-            if let Some(layout) = object.as_layout_component_mut() {
-                layout.set_leaving();
-            }
-        });
+    fn leave_parent_layout(element: &CoreHandle) {
         if let Some(parent) = component_parent(element) {
             Self::resync_layout_parent(&parent);
         }

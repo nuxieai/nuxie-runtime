@@ -18226,11 +18226,13 @@ impl CoreRegistryObject
             }
             CoreField::TransformSpaceConstraintSourceSpaceValue => {
                 if self.base.base.base.set_source_space_value_value(value) {
+                    released_constraint_value_changed(self, completion);
                     completion.record(crate::mechanical_port::source::core::CoreObject::core(self), crate::mechanical_port::source::generated::constraints::transform_space_constraint_base::TransformSpaceConstraintBase::SOURCE_SPACE_VALUE_PROPERTY_KEY);
                 }
             }
             CoreField::TransformSpaceConstraintDestSpaceValue => {
                 if self.base.base.base.set_dest_space_value_value(value) {
+                    released_constraint_value_changed(self, completion);
                     completion.record(crate::mechanical_port::source::core::CoreObject::core(self), crate::mechanical_port::source::generated::constraints::transform_space_constraint_base::TransformSpaceConstraintBase::DEST_SPACE_VALUE_PROPERTY_KEY);
                 }
             }
@@ -18458,11 +18460,13 @@ impl CoreRegistryObject for crate::mechanical_port::source::constraints::list_fo
             },
             CoreField::TransformSpaceConstraintSourceSpaceValue => {
                 if self.base.base.base.base.base.set_source_space_value_value(value) {
+                    released_constraint_value_changed(self, completion);
                     completion.record(crate::mechanical_port::source::core::CoreObject::core(self), crate::mechanical_port::source::generated::constraints::transform_space_constraint_base::TransformSpaceConstraintBase::SOURCE_SPACE_VALUE_PROPERTY_KEY);
                 }
             },
             CoreField::TransformSpaceConstraintDestSpaceValue => {
                 if self.base.base.base.base.base.set_dest_space_value_value(value) {
+                    released_constraint_value_changed(self, completion);
                     completion.record(crate::mechanical_port::source::core::CoreObject::core(self), crate::mechanical_port::source::generated::constraints::transform_space_constraint_base::TransformSpaceConstraintBase::DEST_SPACE_VALUE_PROPERTY_KEY);
                 }
             },
@@ -18856,6 +18860,7 @@ impl CoreRegistryObject
                     .base
                     .set_source_space_value_value(value)
                 {
+                    released_constraint_value_changed(self, completion);
                     completion.record(crate::mechanical_port::source::core::CoreObject::core(self), crate::mechanical_port::source::generated::constraints::transform_space_constraint_base::TransformSpaceConstraintBase::SOURCE_SPACE_VALUE_PROPERTY_KEY);
                 }
             }
@@ -18870,6 +18875,7 @@ impl CoreRegistryObject
                     .base
                     .set_dest_space_value_value(value)
                 {
+                    released_constraint_value_changed(self, completion);
                     completion.record(crate::mechanical_port::source::core::CoreObject::core(self), crate::mechanical_port::source::generated::constraints::transform_space_constraint_base::TransformSpaceConstraintBase::DEST_SPACE_VALUE_PROPERTY_KEY);
                 }
             }
@@ -18882,6 +18888,7 @@ impl CoreRegistryObject
                     .base
                     .set_min_max_space_value_value(value)
                 {
+                    released_constraint_value_changed(self, completion);
                     completion.record(crate::mechanical_port::source::core::CoreObject::core(self), crate::mechanical_port::source::generated::constraints::transform_component_constraint_base::TransformComponentConstraintBase::MIN_MAX_SPACE_VALUE_PROPERTY_KEY);
                 }
             }
@@ -18936,37 +18943,43 @@ impl CoreRegistryObject
         match field {
             CoreField::TransformComponentConstraintOffset => {
                 if self.base.base.base.base.base.set_offset_value(value) {
-                    <Self as crate::mechanical_port::source::generated::constraints::transform_component_constraint_base::TransformComponentConstraintBaseCallbacks>::offset_changed(self);
+                    released_constraint_value_changed(self, completion);
                     completion.record(crate::mechanical_port::source::core::CoreObject::core(self), crate::mechanical_port::source::generated::constraints::transform_component_constraint_base::TransformComponentConstraintBase::OFFSET_PROPERTY_KEY);
                 }
             }
             CoreField::TransformComponentConstraintDoesCopy => {
                 if self.base.base.base.base.base.set_does_copy_value(value) {
+                    released_constraint_value_changed(self, completion);
                     completion.record(crate::mechanical_port::source::core::CoreObject::core(self), crate::mechanical_port::source::generated::constraints::transform_component_constraint_base::TransformComponentConstraintBase::DOES_COPY_PROPERTY_KEY);
                 }
             }
             CoreField::TransformComponentConstraintMin => {
                 if self.base.base.base.base.base.set_min_enabled_value(value) {
+                    released_constraint_value_changed(self, completion);
                     completion.record(crate::mechanical_port::source::core::CoreObject::core(self), crate::mechanical_port::source::generated::constraints::transform_component_constraint_base::TransformComponentConstraintBase::MIN_PROPERTY_KEY);
                 }
             }
             CoreField::TransformComponentConstraintMax => {
                 if self.base.base.base.base.base.set_max_enabled_value(value) {
+                    released_constraint_value_changed(self, completion);
                     completion.record(crate::mechanical_port::source::core::CoreObject::core(self), crate::mechanical_port::source::generated::constraints::transform_component_constraint_base::TransformComponentConstraintBase::MAX_PROPERTY_KEY);
                 }
             }
             CoreField::TransformComponentConstraintYDoesCopyY => {
                 if self.base.base.base.set_does_copy_y_value(value) {
+                    released_constraint_value_changed(self, completion);
                     completion.record(crate::mechanical_port::source::core::CoreObject::core(self), crate::mechanical_port::source::generated::constraints::transform_component_constraint_y_base::TransformComponentConstraintYBase::DOES_COPY_Y_PROPERTY_KEY);
                 }
             }
             CoreField::TransformComponentConstraintYMinY => {
                 if self.base.base.base.set_min_y_value(value) {
+                    released_constraint_value_changed(self, completion);
                     completion.record(crate::mechanical_port::source::core::CoreObject::core(self), crate::mechanical_port::source::generated::constraints::transform_component_constraint_y_base::TransformComponentConstraintYBase::MIN_Y_PROPERTY_KEY);
                 }
             }
             CoreField::TransformComponentConstraintYMaxY => {
                 if self.base.base.base.set_max_y_value(value) {
+                    released_constraint_value_changed(self, completion);
                     completion.record(crate::mechanical_port::source::core::CoreObject::core(self), crate::mechanical_port::source::generated::constraints::transform_component_constraint_y_base::TransformComponentConstraintYBase::MAX_Y_PROPERTY_KEY);
                 }
             }
@@ -19923,11 +19936,13 @@ impl CoreRegistryObject
             }
             CoreField::TransformSpaceConstraintSourceSpaceValue => {
                 if self.base.base.base.set_source_space_value_value(value) {
+                    released_constraint_value_changed(self, completion);
                     completion.record(crate::mechanical_port::source::core::CoreObject::core(self), crate::mechanical_port::source::generated::constraints::transform_space_constraint_base::TransformSpaceConstraintBase::SOURCE_SPACE_VALUE_PROPERTY_KEY);
                 }
             }
             CoreField::TransformSpaceConstraintDestSpaceValue => {
                 if self.base.base.base.set_dest_space_value_value(value) {
+                    released_constraint_value_changed(self, completion);
                     completion.record(crate::mechanical_port::source::core::CoreObject::core(self), crate::mechanical_port::source::generated::constraints::transform_space_constraint_base::TransformSpaceConstraintBase::DEST_SPACE_VALUE_PROPERTY_KEY);
                 }
             }
@@ -20193,6 +20208,7 @@ impl CoreRegistryObject
                     .base
                     .set_source_space_value_value(value)
                 {
+                    released_constraint_value_changed(self, completion);
                     completion.record(crate::mechanical_port::source::core::CoreObject::core(self), crate::mechanical_port::source::generated::constraints::transform_space_constraint_base::TransformSpaceConstraintBase::SOURCE_SPACE_VALUE_PROPERTY_KEY);
                 }
             }
@@ -20207,6 +20223,7 @@ impl CoreRegistryObject
                     .base
                     .set_dest_space_value_value(value)
                 {
+                    released_constraint_value_changed(self, completion);
                     completion.record(crate::mechanical_port::source::core::CoreObject::core(self), crate::mechanical_port::source::generated::constraints::transform_space_constraint_base::TransformSpaceConstraintBase::DEST_SPACE_VALUE_PROPERTY_KEY);
                 }
             }
@@ -20219,6 +20236,7 @@ impl CoreRegistryObject
                     .base
                     .set_min_max_space_value_value(value)
                 {
+                    released_constraint_value_changed(self, completion);
                     completion.record(crate::mechanical_port::source::core::CoreObject::core(self), crate::mechanical_port::source::generated::constraints::transform_component_constraint_base::TransformComponentConstraintBase::MIN_MAX_SPACE_VALUE_PROPERTY_KEY);
                 }
             }
@@ -20273,37 +20291,43 @@ impl CoreRegistryObject
         match field {
             CoreField::TransformComponentConstraintOffset => {
                 if self.base.base.base.base.base.set_offset_value(value) {
-                    <Self as crate::mechanical_port::source::generated::constraints::transform_component_constraint_base::TransformComponentConstraintBaseCallbacks>::offset_changed(self);
+                    released_constraint_value_changed(self, completion);
                     completion.record(crate::mechanical_port::source::core::CoreObject::core(self), crate::mechanical_port::source::generated::constraints::transform_component_constraint_base::TransformComponentConstraintBase::OFFSET_PROPERTY_KEY);
                 }
             }
             CoreField::TransformComponentConstraintDoesCopy => {
                 if self.base.base.base.base.base.set_does_copy_value(value) {
+                    released_constraint_value_changed(self, completion);
                     completion.record(crate::mechanical_port::source::core::CoreObject::core(self), crate::mechanical_port::source::generated::constraints::transform_component_constraint_base::TransformComponentConstraintBase::DOES_COPY_PROPERTY_KEY);
                 }
             }
             CoreField::TransformComponentConstraintMin => {
                 if self.base.base.base.base.base.set_min_enabled_value(value) {
+                    released_constraint_value_changed(self, completion);
                     completion.record(crate::mechanical_port::source::core::CoreObject::core(self), crate::mechanical_port::source::generated::constraints::transform_component_constraint_base::TransformComponentConstraintBase::MIN_PROPERTY_KEY);
                 }
             }
             CoreField::TransformComponentConstraintMax => {
                 if self.base.base.base.base.base.set_max_enabled_value(value) {
+                    released_constraint_value_changed(self, completion);
                     completion.record(crate::mechanical_port::source::core::CoreObject::core(self), crate::mechanical_port::source::generated::constraints::transform_component_constraint_base::TransformComponentConstraintBase::MAX_PROPERTY_KEY);
                 }
             }
             CoreField::TransformComponentConstraintYDoesCopyY => {
                 if self.base.base.base.set_does_copy_y_value(value) {
+                    released_constraint_value_changed(self, completion);
                     completion.record(crate::mechanical_port::source::core::CoreObject::core(self), crate::mechanical_port::source::generated::constraints::transform_component_constraint_y_base::TransformComponentConstraintYBase::DOES_COPY_Y_PROPERTY_KEY);
                 }
             }
             CoreField::TransformComponentConstraintYMinY => {
                 if self.base.base.base.set_min_y_value(value) {
+                    released_constraint_value_changed(self, completion);
                     completion.record(crate::mechanical_port::source::core::CoreObject::core(self), crate::mechanical_port::source::generated::constraints::transform_component_constraint_y_base::TransformComponentConstraintYBase::MIN_Y_PROPERTY_KEY);
                 }
             }
             CoreField::TransformComponentConstraintYMaxY => {
                 if self.base.base.base.set_max_y_value(value) {
+                    released_constraint_value_changed(self, completion);
                     completion.record(crate::mechanical_port::source::core::CoreObject::core(self), crate::mechanical_port::source::generated::constraints::transform_component_constraint_y_base::TransformComponentConstraintYBase::MAX_Y_PROPERTY_KEY);
                 }
             }
@@ -20628,6 +20652,7 @@ impl CoreRegistryObject
                     .base
                     .set_source_space_value_value(value)
                 {
+                    released_constraint_value_changed(self, completion);
                     completion.record(crate::mechanical_port::source::core::CoreObject::core(self), crate::mechanical_port::source::generated::constraints::transform_space_constraint_base::TransformSpaceConstraintBase::SOURCE_SPACE_VALUE_PROPERTY_KEY);
                 }
             }
@@ -20640,11 +20665,13 @@ impl CoreRegistryObject
                     .base
                     .set_dest_space_value_value(value)
                 {
+                    released_constraint_value_changed(self, completion);
                     completion.record(crate::mechanical_port::source::core::CoreObject::core(self), crate::mechanical_port::source::generated::constraints::transform_space_constraint_base::TransformSpaceConstraintBase::DEST_SPACE_VALUE_PROPERTY_KEY);
                 }
             }
             CoreField::TransformComponentConstraintMinMaxSpaceValue => {
                 if self.base.base.base.set_min_max_space_value_value(value) {
+                    released_constraint_value_changed(self, completion);
                     completion.record(crate::mechanical_port::source::core::CoreObject::core(self), crate::mechanical_port::source::generated::constraints::transform_component_constraint_base::TransformComponentConstraintBase::MIN_MAX_SPACE_VALUE_PROPERTY_KEY);
                 }
             }
@@ -20697,22 +20724,25 @@ impl CoreRegistryObject
         match field {
             CoreField::TransformComponentConstraintOffset => {
                 if self.base.base.base.set_offset_value(value) {
-                    <Self as crate::mechanical_port::source::generated::constraints::transform_component_constraint_base::TransformComponentConstraintBaseCallbacks>::offset_changed(self);
+                    released_constraint_value_changed(self, completion);
                     completion.record(crate::mechanical_port::source::core::CoreObject::core(self), crate::mechanical_port::source::generated::constraints::transform_component_constraint_base::TransformComponentConstraintBase::OFFSET_PROPERTY_KEY);
                 }
             }
             CoreField::TransformComponentConstraintDoesCopy => {
                 if self.base.base.base.set_does_copy_value(value) {
+                    released_constraint_value_changed(self, completion);
                     completion.record(crate::mechanical_port::source::core::CoreObject::core(self), crate::mechanical_port::source::generated::constraints::transform_component_constraint_base::TransformComponentConstraintBase::DOES_COPY_PROPERTY_KEY);
                 }
             }
             CoreField::TransformComponentConstraintMin => {
                 if self.base.base.base.set_min_enabled_value(value) {
+                    released_constraint_value_changed(self, completion);
                     completion.record(crate::mechanical_port::source::core::CoreObject::core(self), crate::mechanical_port::source::generated::constraints::transform_component_constraint_base::TransformComponentConstraintBase::MIN_PROPERTY_KEY);
                 }
             }
             CoreField::TransformComponentConstraintMax => {
                 if self.base.base.base.set_max_enabled_value(value) {
+                    released_constraint_value_changed(self, completion);
                     completion.record(crate::mechanical_port::source::core::CoreObject::core(self), crate::mechanical_port::source::generated::constraints::transform_component_constraint_base::TransformComponentConstraintBase::MAX_PROPERTY_KEY);
                 }
             }

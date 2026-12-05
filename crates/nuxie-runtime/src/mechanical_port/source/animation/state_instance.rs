@@ -145,10 +145,32 @@ pub trait StateInstanceBehavior {
     /// on the targets instead
     /// (`CoreCapabilities::layer_state_make_animator_instance`).
     fn play_on(&mut self, _targets: &Rc<MotionTargets>) {}
-    /// Nuxie: slot `slot` of the targets this state plays on was bound
+    /// Nuxie: `advance` for an animator, whose keyed callbacks resolve
+    /// through `targets` by slot rather than the artboard's table. A state
+    /// with no animation inherits `advance`.
+    fn advance_on(
+        &mut self,
+        seconds: f32,
+        state_machine_instance: &mut StateMachineInstance,
+        _targets: &MotionTargets,
+    ) {
+        self.advance(seconds, state_machine_instance);
+    }
+    /// Nuxie: `apply` for an animator, whose state resets seed through
+    /// `targets` by slot rather than the artboard's table. A state without
+    /// its own reset inherits `apply`.
+    fn apply_on(
+        &mut self,
+        artboard_instance: &RuntimeArtboardInstanceWeakHandle,
+        _targets: &MotionTargets,
+        mix: f32,
+    ) {
+        self.apply(artboard_instance, mix);
+    }
+    /// Nuxie: slot `slot` of `targets` was bound
     /// (`RuntimeStateMachineInstanceHandle::targets_changed`, the one place
     /// that asks). A state that wrote anything from its targets when made
     /// writes it again; one that resolves them at each apply has nothing to
     /// do.
-    fn targets_changed(&mut self, _slot: u32) {}
+    fn targets_changed(&mut self, _targets: &MotionTargets, _slot: u32) {}
 }

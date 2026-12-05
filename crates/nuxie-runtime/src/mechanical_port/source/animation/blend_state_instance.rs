@@ -2,8 +2,9 @@ use std::{any::Any, cell::RefCell, marker::PhantomData, rc::Rc};
 
 use crate::mechanical_port::source::{
     animation::{
-        linear_animation_instance::LinearAnimationInstance, state_instance::StateInstance,
-        state_machine_instance::StateMachineInstance,
+        linear_animation_instance::LinearAnimationInstance,
+        state_instance::StateInstance,
+        state_machine_instance::{AnimatorCallbackReporter, StateMachineInstance},
     },
     artboard::{MotionTargets, RuntimeArtboardInstanceWeakHandle},
     core::CoreHandle,
@@ -138,6 +139,24 @@ where
     pub(crate) fn play_on(&mut self, targets: &Rc<MotionTargets>) {
         for animation in &mut self.animation_instances {
             animation.animation_instance.set_targets(Rc::clone(targets));
+        }
+    }
+
+    /// Nuxie: `advance` for an animator, resolving keyed callbacks through
+    /// `targets` by slot.
+    pub(crate) fn advance_on(
+        &mut self,
+        seconds: f32,
+        state_machine_instance: &mut StateMachineInstance,
+        targets: &MotionTargets,
+    ) {
+        let mut reporter = AnimatorCallbackReporter::new(state_machine_instance, targets);
+        for animation in &mut self.animation_instances {
+            if animation.animation_instance.keep_going() {
+                animation
+                    .animation_instance
+                    .advance(seconds, Some(&mut reporter));
+            }
         }
     }
 

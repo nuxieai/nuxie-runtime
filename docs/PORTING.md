@@ -3348,25 +3348,28 @@ import's own importers (`add_input`, `add_layer`, `add_state`,
 and each layer's `resolve`), and the machine attaches after its animations.
 
 A `Play` of a machine starts an animator (`StateMachineInstance::new_animator`)
-on the motion's `MotionTargets`. The animations its states and blend
-animations play share one slot numbering: what the machine keys on a slot is
-what any of them keys there, and that is what `Play` and `Bind` check. An
-animator has no listeners, no hit tests and no data binds, and is not bound to
-the artboard instance: it derives no tree part, so a batch has nothing of it to
-follow (`StateMachineInstance::follow_batch`), and it never holds back the drop
-that starts an exit (`DropWhileStateMachineBound` is for a host's machine). A
-host's machine bound to the instance follows a batch's animator parts, `Play`,
-`Bind`, `Input` and `Fire` as it follows the rest of the batch: it equals one
-bound after the batch. Its states apply
-through the motion's targets (`StateInstanceBehavior::play_on`): their
-animation instances, a transition's reset, a blend's reset and a hold resolve
-slots, not the table. A state that writes a reset when made, a
-one-dimensional blend's, is made on the targets
-(`CoreCapabilities::layer_state_make_animator_instance`), so it never reads
-the table, where a slot names some other object. In the one advance an animator advances as a host's
-machine does each frame: by the elapsed time on a new frame, or on any advance
-that carries time, then up to five state changes the advance settles into
-(`try_change_state`, then an advance of 0, as
+on the motion's `MotionTargets`. The command layer (`artboard_motions::Motion`)
+owns `MotionTargets` and passes it into `new_animator`, `advance_animator`, and
+`targets_changed`; neither `StateMachineInstance` nor `BlendState1DInstance`
+adds a field, and every Rive-file path runs unchanged. The animations its
+states and blend animations play share one slot numbering: what the machine
+keys on a slot is what any of them keys there, and that is what `Play` and
+`Bind` check. An animator has no listeners, no hit tests and no data binds, and
+is not bound to the artboard instance: it derives no tree part, so a batch has
+nothing of it to follow (`StateMachineInstance::follow_batch`), and it never
+holds back the drop that starts an exit (`DropWhileStateMachineBound` is for a
+host's machine). A host's machine bound to the instance follows a batch's
+animator parts, `Play`, `Bind`, `Input` and `Fire` as it follows the rest of
+the batch: it equals one bound after the batch. Its states apply through the
+motion's targets passed on the animator-only path (`StateInstanceBehavior::play_on`,
+`advance_on`, `apply_on`): their animation instances, a transition's reset, a
+blend's reset, keyed callbacks, and a hold resolve slots, not the table. A
+state that writes a reset when made, a one-dimensional blend's, is made on the
+targets (`CoreCapabilities::layer_state_make_animator_instance`), so it never
+reads the table, where a slot names some other object. In the one advance an
+animator advances as a host's machine does each frame: by the elapsed time on a
+new frame, or on any advance that carries time, then up to five state changes
+the advance settles into (`try_change_state_on`, then an advance of 0, as
 `advance_and_apply_view_models`). The advances of no time a frame repeats after
 its first leave it where it is. It never ends by itself; `End` stops it. A
 quiet animator settles, and an input or a bind wakes it.

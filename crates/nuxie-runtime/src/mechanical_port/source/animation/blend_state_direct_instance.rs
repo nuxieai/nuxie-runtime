@@ -52,6 +52,15 @@ where
     fn play_on(&mut self, targets: &std::rc::Rc<MotionTargets>) {
         self.base.play_on(targets);
     }
+
+    fn advance_on(
+        &mut self,
+        seconds: f32,
+        machine: &mut StateMachineInstance,
+        targets: &MotionTargets,
+    ) {
+        Self::advance_on(self, seconds, machine, targets);
+    }
 }
 pub struct BlendStateDirectInstance<K, T>
 where
@@ -72,6 +81,44 @@ where
     }
     pub fn advance(&mut self, seconds: f32, machine: &mut StateMachineInstance) {
         self.base.advance(seconds, machine);
+        for animation in &mut self.base.animation_instances {
+            let (blend_source, mix_value, bindable_property, input_id) = animation
+                .with_blend_animation(|definition| {
+                    (
+                        definition.blend_source(),
+                        definition.mix_value(),
+                        definition.bindable_property(),
+                        definition.input_id(),
+                    )
+                });
+            if blend_source == DirectBlendSource::MixValue as u32 {
+                let value = mix_value;
+                animation.mix((value / 100.0).max(0.0).min(1.0));
+            } else if blend_source == DirectBlendSource::DataBindId as u32 {
+                let Some(bindable_property) = bindable_property else {
+                    continue;
+                };
+                if let Some(value) = machine.bindable_property_number_value(&bindable_property) {
+                    animation.mix((value / 100.0).max(0.0).min(1.0));
+                }
+            } else {
+                let value = machine
+                    .number_input_value(input_id)
+                    .expect("inputId direct blends are validated as number inputs during import");
+                animation.mix((value / 100.0).max(0.0).min(1.0));
+            }
+        }
+    }
+
+    /// Nuxie: `advance` for an animator, resolving keyed callbacks through
+    /// `targets` by slot.
+    pub(crate) fn advance_on(
+        &mut self,
+        seconds: f32,
+        machine: &mut StateMachineInstance,
+        targets: &MotionTargets,
+    ) {
+        self.base.advance_on(seconds, machine, targets);
         for animation in &mut self.base.animation_instances {
             let (blend_source, mix_value, bindable_property, input_id) = animation
                 .with_blend_animation(|definition| {

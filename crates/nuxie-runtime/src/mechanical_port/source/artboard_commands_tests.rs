@@ -14487,7 +14487,14 @@ fn layer_mask_value_cases() -> Vec<MaskedValueCase> {
             let Command::Create { id, kind, .. } = command else {
                 continue;
             };
-            if *id < 100 || *id >= 290 {
+            // Skip container `100`: it holds `Text 260` as a direct child, and
+            // `LayoutComponent::propagate_size_to_children` returns early when
+            // hidden (`layout_component.rs:4949`, upstream
+            // `src/layout_component.cpp:1481`), so creating `100` hidden never
+            // sets `Text.css_owned = true` while hiding it later keeps it set
+            // (independent of `LayerMask`). `LayoutComponent` is still tested
+            // on `140` here and on every `set_equivalence_cases` box.
+            if *id <= 100 || *id >= 290 {
                 continue;
             }
             if scene_name == "masked additive scene"
@@ -14615,11 +14622,13 @@ fn a_value_set_later_reaches_layer_masks(part: usize) {
                     if !matches!(taken, Ok(Ok(_))) {
                         continue;
                     }
+                    a.frame(0.0);
                     let a_frame = a.frame(0.0);
 
                     let b = layer_mask_recording::MaskedLive::load(bytes).expect("b");
                     b.frame(0.0);
                     b.apply(scene).expect("b created");
+                    b.frame(0.0);
                     let b_before = b.frame(0.0);
                     let raster_before = b.rasterize_count();
                     tally.checked += 1;

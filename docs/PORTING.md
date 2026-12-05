@@ -2536,10 +2536,11 @@ derive gives it again where it gives a new group one
 translated content at once. The hits are made again. The derive keeps only structure (which
 objects a group targets, the boxes a hit reads its CSS box from, a scroll's
 viewport and thumb) and reads every value it hits by (opacity, display,
-overflow, the drawable flags, scroll offsets) at each hit. A property whose
-value the derive does keep must be one whose `Set` rebuilds, or be named in
-`needs_tree_part_derived`, or a bound machine keeps the old value; the
-`pressable` flag of stage 2's press groups is the first such property. A
+overflow, scroll offsets) at each hit. It does keep some values it read
+from objects (a hit drawable's early out, from the drawable flags; a scripted
+drawable's hit, from what its script listens to), and a `Value` set rebuilds
+nothing, so a batch that sets anything derives again too
+(`needs_tree_part_derived`): a bound machine never keeps an old value. A
 text link's hit marks its text dirty
 through the component graph, not a borrow of the text: a clean text's dirt
 comes back to it through its styles, which panicked for an instance bound

@@ -1730,7 +1730,7 @@ impl Artboard {
         // Nothing after `apply_creates` can fail. Tell each bound state
         // machine before the drops remove anything from the arena, paired
         // with `follow_batch` below.
-        let follows = Self::needs_tree_part_derived(rebuilt, !plan.sets.is_empty());
+        let follows = Self::needs_tree_part_derived(rebuilt);
         if follows {
             crate::mechanical_port::source::animation::state_machine_instance::StateMachineInstance::before_batch_changes(
                 root,
@@ -1829,15 +1829,14 @@ impl Artboard {
     /// Our layer (UNIV-7709): whether a batch needs the state machine
     /// instances bound to the instance to prepare before the drops
     /// (`before_batch_changes`) and derive their tree part again after
-    /// (`follow_batch`). A machine derives it from the lists a rebuild makes
-    /// again, so every batch that rebuilds does. The derive also keeps
-    /// values it read from objects (a hit drawable's `can_early_out` from
-    /// `Drawable.drawableFlags`, a scripted drawable's hit from what its
-    /// script listens to), and a `Value` set rebuilds nothing, so every
-    /// batch that sets anything derives too: which keys the derive keeps is
-    /// not listed anywhere a set could read it (docs/PORTING.md).
-    fn needs_tree_part_derived(rebuilt: bool, sets: bool) -> bool {
-        rebuilt || sets
+    /// (`follow_batch`). A machine derives its tree part from the lists a
+    /// rebuild makes again, and reads every `SetClass::Value` property it
+    /// hits by (including `Drawable.drawableFlags` in `HitDrawable::early_outs`)
+    /// at each hit, so only a batch that rebuilds derives again. Any future
+    /// property whose value the derive keeps must be `SetClass::Tree` or be
+    /// named here (docs/PORTING.md).
+    fn needs_tree_part_derived(rebuilt: bool) -> bool {
+        rebuilt
     }
 
     /// Our layer (UNIV-7604): whether this artboard can be copied. A copy

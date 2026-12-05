@@ -2535,12 +2535,14 @@ derive gives it again where it gives a new group one
 (`HitDrawable::add_listener`); a box moved out of its last CSS box is
 translated content at once. The hits are made again. The derive keeps only structure (which
 objects a group targets, the boxes a hit reads its CSS box from, a scroll's
-viewport and thumb) and reads every value it hits by (opacity, display,
-overflow, scroll offsets) at each hit. It does keep some values it read
-from objects (a hit drawable's early out, from the drawable flags; a scripted
-drawable's hit, from what its script listens to), and a `Value` set rebuilds
-nothing, so a batch that sets anything derives again too
-(`needs_tree_part_derived`): a bound machine never keeps an old value. A
+viewport and thumb) and reads every `SetClass::Value` property it hits by (opacity, display,
+overflow, the drawable flags in `HitDrawable::early_outs`, scroll offsets) at each hit.
+Only a batch that rebuilds derives the tree part again (`needs_tree_part_derived(rebuilt)`):
+a `Value` set never forces a bound machine to re-derive, and draw-order `Value` sets re-sort
+hits on the next advance or pointer event through `draw_order_change_counter`. Any future
+property whose value the derive does keep must be `SetClass::Tree` or be named in
+`needs_tree_part_derived`, or a bound machine keeps the old value; the `pressable` flag of
+stage 2's press groups is the first such property. A
 text link's hit marks its text dirty
 through the component graph, not a borrow of the text: a clean text's dirt
 comes back to it through its styles, which panicked for an instance bound

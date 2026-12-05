@@ -2252,6 +2252,87 @@ fn a_zero_sized_child_box_still_fades_as_one_picture() {
     one_picture(&half, "with a 0-height child box");
 }
 
+/// UNIV-7958, round 2 finding 3: a child CSS box at `visibility: hidden`
+/// with a background fill draws no own paints, so a fading non-clipping parent
+/// holding an oversized hidden child (past Metal's canvas limit) or an 80x0
+/// hidden child (with no outer clip) still fades as one tight picture.
+#[test]
+fn a_visibility_hidden_child_box_with_fill_keeps_the_parents_picture() {
+    let cases = [
+        (
+            "oversized hidden child with background fill",
+            Item::Block(Block {
+                at: (0.0, 0.0),
+                size: (20000.0, 20000.0),
+                color: Some(WHITE),
+                visibility_hidden: Some(true),
+                ..Block::default()
+            }),
+        ),
+        (
+            "80x0 hidden child with background fill",
+            Item::Block(Block {
+                at: (10.0, 10.0),
+                size: (80.0, 0.0),
+                color: Some(WHITE),
+                visibility_hidden: Some(true),
+                ..Block::default()
+            }),
+        ),
+    ];
+    for (label, hidden_child) in cases {
+        let mut items = red_over_blue_items();
+        items.push(hidden_child);
+        let full = render(
+            &box_of(1.0, Overflow::Visible, 160.0, items.clone()),
+            GREEN,
+            FRAME,
+            PLAIN,
+        );
+        let half = render(
+            &box_of(0.5, Overflow::Visible, 160.0, items),
+            GREEN,
+            FRAME,
+            PLAIN,
+        );
+        assert_one_picture_over_green(&half, 0.5, label);
+        assert_half(&half, &full, GREEN, ALL, label);
+        one_picture(&half, label);
+    }
+}
+
+/// UNIV-7958, round 2 cause A: a fading non-clipping box holding a LayerMask
+/// over two overlapping shapes (and no outer clip) bounds the masked group
+/// and fades it as one picture.
+#[test]
+fn a_fading_box_holding_a_layer_mask_fades_as_one_picture() {
+    let scene = |opacity: f32| {
+        Scene {
+            root: Unit {
+                items: vec![Item::Block(Block {
+                    at: AT,
+                    size: (160.0, 160.0),
+                    opacity: Some(opacity),
+                    items: vec![Item::Masked {
+                        at: AT,
+                        size: (160.0, 160.0),
+                        items: red_over_blue_items(),
+                    }],
+                    ..Block::default()
+                })],
+                ..Unit::css(300.0, 300.0)
+            },
+            units: Vec::new(),
+            photo: None,
+        }
+        .bytes()
+    };
+    let full = render(&scene(1.0), GREEN, FRAME, PLAIN);
+    let half = render(&scene(0.5), GREEN, FRAME, PLAIN);
+    assert_one_picture_over_green(&half, 0.5, "fading box holding a layer mask");
+    assert_half(&half, &full, GREEN, ALL, "fading box holding a layer mask");
+}
+
 /// UNIV-7958, round 1 finding 3: a clipping hosted artboard with a non-identity
 /// self_transform (scale, rotation, or CSS slot offset) inside a fading
 /// non-clipping CSS box must not be cut off by the parent box's picture.
@@ -3874,6 +3955,50 @@ fn a_cached_host_after_a_flight_makes_no_canvas_at_zero() {
 #[test]
 fn a_layer_mask_after_a_flight_makes_no_canvas_at_zero() {
     assert_no_canvas_after_a_flight_at_zero(true);
+}
+
+/// UNIV-7958, round 2 finding 1: a Screen at 0.5 with a LayerMask group in
+/// `ScreenLayer::Scope` (after a flight) must apply the Screen's 0.5 fade to
+/// the masked pixels, not composite them at 1.0.
+#[test]
+fn a_layer_mask_in_a_fading_screens_scope_reads_half() {
+    // Scope layer: Screen B at 0.5 with `red` in flight (gray 40) and
+    // `masked` (gray 200) after the flight. 0.5 * 200 + 0.5 * 40 = 120.
+    let scope_drawn = match_at(PaintCase::MaskAfterFlight, 0.5);
+    assert_reads(
+        scope_drawn.at(50, 50),
+        gray(120.0),
+        1.0,
+        "layer mask in ScreenLayer::Scope reads 0.5 over flight",
+    );
+}
+
+/// UNIV-7958, round 2 finding 1: a Screen at 0.5 with a LayerMask group in
+/// `ScreenPassKind::Fallback` (under a draw visitor) must apply the Screen's
+/// 0.5 fade to the masked pixels, not composite them at 1.0.
+#[test]
+fn a_layer_mask_in_a_fading_screens_fallback_reads_half() {
+    // Over BLUE_40 (gray 40): 0.5 * [255, 0, 0] + 0.5 * [40, 40, 40] = [147.5, 20, 20].
+    let screen = Unit {
+        items: vec![Item::Masked {
+            at: (40.0, 40.0),
+            size: (120.0, 120.0),
+            items: vec![Item::Shape {
+                at: (40.0, 40.0),
+                size: (120.0, 120.0),
+                color: RED,
+            }],
+        }],
+        ..Unit::css(300.0, 300.0)
+    };
+    let (mut live, _) = page_at(Page::one((300.0, 300.0), screen), 0.5);
+    let fallback_drawn = live.draw_visited(PLAIN);
+    assert_reads(
+        fallback_drawn.at(100, 100),
+        [147.5, 20.0, 20.0],
+        1.0,
+        "layer mask in ScreenPassKind::Fallback reads 0.5 over backdrop",
+    );
 }
 
 /// Test 11: the runtime's test 10 crossfade drawn to pixels right after the

@@ -1108,6 +1108,147 @@ fn a_large_paintless_child_box_does_not_inflate_the_picture() {
     assert_eq!(composites(&frame), [0.5]);
 }
 
+/// UNIV-7958, round 2 finding 3: a child CSS box at `visibility: hidden`
+/// draws none of its own paints even when it has a background fill, so its
+/// proxy must neither inflate the parent's picture bounds (5000x5000 under
+/// limit 1024) nor discard exact bounds (80x0 with no outer clip).
+#[test]
+fn a_visibility_hidden_child_box_with_fill_does_not_affect_bounds() {
+    let large_hidden = Item::Block(Block {
+        at: (20.0, 20.0),
+        size: (160.0, 160.0),
+        opacity: Some(0.5),
+        items: vec![
+            block((0.0, 0.0), (50.0, 50.0), 0xff00_00ff),
+            block((20.0, 20.0), (50.0, 50.0), 0xffff_0000),
+            Item::Block(Block {
+                at: (0.0, 0.0),
+                size: (5000.0, 5000.0),
+                color: Some(0xff00_ff00),
+                visibility_hidden: Some(true),
+                ..Block::default()
+            }),
+        ],
+        ..Block::default()
+    });
+    let mut stage = Stage::new(&root_holding(large_hidden), 1024);
+    let frame = stage.frame(IDENTITY);
+    assert_eq!(
+        canvas_sizes(&frame),
+        [(128, 128)],
+        "hidden 5000x5000 child with background fill must not inflate picture"
+    );
+    assert_eq!(composites(&frame), [0.5]);
+
+    let zero_hidden = Item::Block(Block {
+        at: (20.0, 20.0),
+        size: (160.0, 160.0),
+        opacity: Some(0.5),
+        items: vec![
+            block((0.0, 0.0), (50.0, 50.0), 0xff00_00ff),
+            block((20.0, 20.0), (50.0, 50.0), 0xffff_0000),
+            Item::Block(Block {
+                at: (10.0, 10.0),
+                size: (80.0, 0.0),
+                color: Some(0xff00_ff00),
+                visibility_hidden: Some(true),
+                ..Block::default()
+            }),
+        ],
+        ..Block::default()
+    });
+    let mut stage = Stage::new(&root_holding(zero_hidden), BIG_LIMIT);
+    let frame = stage.frame(IDENTITY);
+    assert_eq!(
+        canvas_sizes(&frame),
+        [(128, 128)],
+        "hidden 80x0 child with background fill must not discard exact bounds"
+    );
+    assert_eq!(composites(&frame), [0.5]);
+}
+
+/// UNIV-7958, round 2 cause A: a MaskStart..MaskEnd run inside a fading
+/// non-clipping box draws the masked group, so `drawn_run` must bound its
+/// contents (exact for shapes, unknown -> clip in force for text) and never
+/// count the masked group as empty.
+#[test]
+fn a_fading_box_holding_a_layer_mask_bounds_the_masked_group() {
+    let masked_shapes = Item::Block(Block {
+        at: (20.0, 20.0),
+        size: (160.0, 160.0),
+        opacity: Some(0.5),
+        items: vec![Item::Masked {
+            at: (20.0, 20.0),
+            size: (100.0, 100.0),
+            items: vec![
+                Item::Shape {
+                    at: (0.0, 0.0),
+                    size: (50.0, 50.0),
+                    color: 0xff00_00ff,
+                },
+                Item::Shape {
+                    at: (20.0, 20.0),
+                    size: (50.0, 50.0),
+                    color: 0xffff_0000,
+                },
+            ],
+        }],
+        ..Block::default()
+    });
+    let mut stage = Stage::new(&root_holding(masked_shapes), BIG_LIMIT);
+    let frame = stage.frame(IDENTITY);
+    // Two canvases for the LayerMask (mask + content) and one tight canvas for
+    // the fading box picture.
+    assert_eq!(
+        canvas_sizes(&frame),
+        [(128, 128), (128, 128), (128, 128)],
+        "masked exact shapes take a tight picture even with no outer clip"
+    );
+    assert!(
+        composites(&frame).contains(&0.5),
+        "fading box composites its tight picture at 0.5: {:?}",
+        composites(&frame)
+    );
+
+    let masked_text = Scene {
+        root: Unit {
+            frame_clip: true,
+            items: vec![Item::Block(Block {
+                at: (20.0, 20.0),
+                size: (160.0, 160.0),
+                opacity: Some(0.5),
+                items: vec![Item::Masked {
+                    at: (20.0, 20.0),
+                    size: (160.0, 160.0),
+                    items: vec![Item::Title {
+                        at: (0.0, 0.0),
+                        size: (120.0, 40.0),
+                        text: "Hi",
+                        color: 0xffff_0000,
+                    }],
+                }],
+                ..Block::default()
+            })],
+            ..Unit::css(300.0, 300.0)
+        },
+        units: Vec::new(),
+        photo: None,
+    }
+    .bytes();
+    let mut stage = Stage::new(&masked_text, BIG_LIMIT);
+    let frame = stage.frame(IDENTITY);
+    assert!(
+        canvas_sizes(&frame).contains(&(320, 320)),
+        "masked text has unknown bounds and takes the outer frame clip: {:?}",
+        canvas_sizes(&frame)
+    );
+    assert!(
+        composites(&frame).contains(&0.5),
+        "fading box composites its clip-in-force picture at 0.5: {:?}",
+        composites(&frame)
+    );
+}
+
 /// UNIV-7958, round 1 finding 1: a visible Rive ClippingShape covering a
 /// non-clipping fading CSS box with a translated (non-CSS) LayoutComponent
 /// child must not splice ClippingShapeEnd inside the box's picture canvas

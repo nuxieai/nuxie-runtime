@@ -6275,6 +6275,9 @@ pub enum PaintCase {
     CanvasAfterFlight {
         mask: bool,
     },
+    /// A CSS box masked by a Shape source after a flight, so the masked run
+    /// sits in `ScreenLayer::Scope` and paints through `LayerMask`.
+    MaskAfterFlight,
     /// A tab bar on the lower Screen, for an Above mark (UNIV-6210): the
     /// marks cases' page (`mark_spec`), with A holding "bar", `ABOVE_BAR`,
     /// at (0, 150, 400 by 40), after the red's resting slot, so the red's
@@ -6638,6 +6641,8 @@ enum PaintKind {
     /// A CSS box holding a text of these words, 14 points on 18, with the
     /// file's asset `font` as its font.
     Words { words: &'static str, font: u64 },
+    /// A Node holding a filled Rectangle Shape (used as a LayerMask source).
+    MaskRect { at: (f32, f32), size: (f32, f32) },
 }
 
 #[derive(Clone)]
@@ -8271,6 +8276,33 @@ impl PaintArt<'_> {
                 for kid in &el.kids {
                     self.emit(kid, id);
                 }
+            }
+            PaintKind::MaskRect { at, size } => {
+                self.add("Node", &[("name", S(&el.name)), ("parentId", U(parent))]);
+                let shape = self.add(
+                    "Shape",
+                    &[
+                        ("parentId", U(id)),
+                        ("x", F(at.0 + size.0 / 2.0)),
+                        ("y", F(at.1 + size.1 / 2.0)),
+                    ],
+                );
+                self.add(
+                    "Rectangle",
+                    &[
+                        ("parentId", U(shape)),
+                        ("width", F(size.0)),
+                        ("height", F(size.1)),
+                    ],
+                );
+                let fill = self.add("Fill", &[("parentId", U(shape))]);
+                self.add(
+                    "SolidColor",
+                    &[
+                        ("parentId", U(fill)),
+                        ("colorValue", Color(el.color.unwrap_or(0xffff_ffff))),
+                    ],
+                );
             }
             PaintKind::Translated => {
                 self.add(
@@ -10649,6 +10681,26 @@ fn paint_spec(case: PaintCase) -> PaintSpec {
             spec.units
                 .push(unit("cached", 80.0, 80.0).colored(MARK_CHILD).cached());
             spec
+        }
+        PaintCase::MaskAfterFlight => {
+            let b = vec![
+                bx("catch", css_at(0.0, 0.0, 400.0, 300.0)).paintless(),
+                at_rest("red", 1, 0.0, 0.0, 400.0, 200.0),
+                mark_panel(1.0, 1.0),
+                bx("masked", css_at(20.0, 20.0, 80.0, 80.0))
+                    .color(MARK_CHILD)
+                    .mask("mask source"),
+                PaintEl::new(
+                    "mask source",
+                    PaintKind::MaskRect {
+                        at: (20.0, 20.0),
+                        size: (80.0, 80.0),
+                    },
+                    Vec::new(),
+                ),
+                fly("red", 1, 11),
+            ];
+            mark_spec(b)
         }
         PaintCase::AboveBar { badge } => {
             let mut b = vec![

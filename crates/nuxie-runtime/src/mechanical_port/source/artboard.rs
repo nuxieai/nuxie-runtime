@@ -1248,6 +1248,16 @@ impl Artboard {
         &self.objects
     }
 
+    /// Our layer (UNIV-7709): whether this instance's object table holds any
+    /// `LayoutCssStyle` record marked `pressable` (animation/press_group.rs).
+    /// Zero allocation; checks `is_type_of(LAYOUT_CSS_STYLE)` before reading.
+    pub(crate) fn holds_pressable(&self) -> bool {
+        self.objects.iter().flatten().any(|object| {
+            crate::mechanical_port::source::animation::press_group::pressable_element(object)
+                .is_some()
+        })
+    }
+
     /// Every drawable in the artboard, including layout proxies. This is much
     /// smaller than objects() and preserves relative Text order.
     pub fn drawables(&self) -> &[RuntimeDrawableOccurrence] {
@@ -9498,19 +9508,12 @@ impl RuntimeArtboardInstanceHandle {
         }
         Some(instance)
     }
-    /// Our layer (UNIV-7709): whether this CSS-mode instance's tree holds a
-    /// pressable element (animation/press_group.rs). Non-CSS instances return
-    /// false without walking the object table.
+    /// Our layer (UNIV-7709): whether this instance's tree holds a pressable
+    /// `LayoutCssStyle` record (animation/press_group.rs). Checks each table
+    /// slot's type key with zero allocation; any file without `LayoutCssStyle`
+    /// records returns false.
     pub(crate) fn holds_pressable(&self) -> bool {
-        self.with_artboard(|artboard| {
-            artboard.base.base.is_css_mode()
-                && artboard.objects.iter().flatten().any(|object| {
-                    crate::mechanical_port::source::animation::press_group::pressable_element(
-                        object,
-                    )
-                    .is_some()
-                })
-        })
+        self.with_artboard(|artboard| artboard.holds_pressable())
     }
     /// Our layer (UNIV-7709): an empty state machine instance the engine
     /// makes and binds to this instance, for a page whose playback has no

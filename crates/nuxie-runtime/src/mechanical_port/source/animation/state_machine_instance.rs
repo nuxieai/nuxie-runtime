@@ -6558,23 +6558,16 @@ impl StateMachineInstance {
     }
 
     /// Our layer (UNIV-7709, UNIV-8082): derive press groups at bind time only
-    /// when the loaded tree already holds a `pressable` record, storing the
-    /// machine's `TreeSources` on `Artboard::command_tree`. Files with no
-    /// pressable records return immediately without allocating `CommandTree`
-    /// or `TreeSources`.
+    /// when the artboard's loaded tree already holds a `pressable`
+    /// `LayoutCssStyle` record, storing the machine's `TreeSources` on
+    /// `Artboard::command_tree`. Files without `LayoutCssStyle` records return
+    /// immediately with zero allocation and leave `CommandTree` and
+    /// `TreeSources` absent (`follows_tree()` false).
     fn initialize_presses(&mut self, hit_lookup: &mut HashMap<RuntimeDrawableOccurrence, usize>) {
         let Some(artboard) = self.artboard_instance.upgrade() else {
             return;
         };
-        let holds_pressable = artboard.with_artboard(|artboard| {
-            artboard.base.base.is_css_mode()
-                && artboard.objects().iter().flatten().any(|object| {
-                    crate::mechanical_port::source::animation::press_group::pressable_element(
-                        object,
-                    )
-                    .is_some()
-                })
-        });
+        let holds_pressable = artboard.holds_pressable();
         if !holds_pressable {
             return;
         }

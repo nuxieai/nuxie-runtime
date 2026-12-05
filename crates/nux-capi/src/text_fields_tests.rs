@@ -2194,9 +2194,9 @@ fn a_created_field_reads_by_its_id_as_the_loaded_one_by_its_local_id() {
     assert_eq!(copy(&created, &made, &unknown), NuxStatus::InvalidArgument);
     drop((step, made));
 
-    // Dropped, the used card's created field names nothing. The keyed
-    // list's machine is bound to its row, so a drop there is refused (until
-    // stage 2) and the row's field still reads.
+    // Dropped, each card's created field names nothing. The keyed list's
+    // machine is bound to its row and follows the drop there (stage 2,
+    // UNIV-7709).
     created.write(apply(
         Object::nested(used, 0),
         &[Command::Drop {
@@ -2218,7 +2218,7 @@ fn a_created_field_reads_by_its_id_as_the_loaded_one_by_its_local_id() {
         created
             .island_frame(&after, &in_row.2)
             .map(|frame| frame.visible),
-        Ok(1)
+        Err(NuxStatus::NotFound)
     );
     let (_, _, made_field, made_input) = &in_used;
     assert_eq!(
@@ -2249,10 +2249,7 @@ fn a_created_field_reads_by_its_id_as_the_loaded_one_by_its_local_id() {
         answers.borrow()[2..],
         [
             (NuxStatus::Ok, 0),
-            (
-                NuxStatus::InvalidArgument,
-                code(nuxie::page_player::BatchProblem::DropWhileStateMachineBound)
-            ),
+            (NuxStatus::Ok, 0),
             (
                 NuxStatus::InvalidArgument,
                 code(nuxie::page_player::BatchProblem::IdNotAboveMark {

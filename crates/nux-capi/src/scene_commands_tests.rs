@@ -1200,8 +1200,10 @@ fn every_status_writes_the_outcome_as_the_header_says() {
     bad_magic[0] = b'X';
     let mut other_schema = next_box();
     other_schema[16] ^= 0xff;
+    // A slot the instance never loaded: a drop of a loaded box applies
+    // under the page's machine (stage 2, UNIV-7709).
     let drop_below = encode_commands(&[Command::Drop {
-        element: ObjectRef::Loaded(u32::try_from(page::BELOW).unwrap()),
+        element: ObjectRef::Loaded(u32::MAX),
         exit: None,
     }])
     .unwrap();

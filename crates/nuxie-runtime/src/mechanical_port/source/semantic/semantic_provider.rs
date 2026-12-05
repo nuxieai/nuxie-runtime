@@ -305,6 +305,11 @@ fn walk_drawn_clips(
         component,
         own_clip,
         flight.map(|flight| ClipStop::Node(&flight.copy)),
+        if flight.is_some() {
+            AboveClipSkip::None
+        } else {
+            AboveClipSkip::Inferred
+        },
         shapes,
         |artboard, clip, shape| to_root_space(artboard, clip, shape, pose),
     ) {
@@ -327,6 +332,7 @@ fn walk_drawn_clips(
         &flight.upper,
         true,
         None,
+        AboveClipSkip::Inferred,
         shapes,
         |artboard, clip, shape| to_root_space(artboard, clip, shape, None),
     )
@@ -606,13 +612,14 @@ fn walk_geometry_clips(
     spaces: &[(CoreHandle, Mat2D)],
     visit: impl FnMut(RenderedClip) -> bool,
 ) -> bool {
-    walk_geometry_clips_to(component, spaces, None, visit)
+    walk_geometry_clips_to(component, spaces, None, AboveClipSkip::Inferred, visit)
 }
 
 fn walk_geometry_clips_to(
     component: &CoreHandle,
     spaces: &[(CoreHandle, Mat2D)],
-    raster: Option<&crate::source::artboard::ActiveRaster>,
+    stop: Option<ClipStop<'_>>,
+    above: AboveClipSkip,
     mut visit: impl FnMut(RenderedClip) -> bool,
 ) -> bool {
     let mut hosts = None;
@@ -625,12 +632,8 @@ fn walk_geometry_clips_to(
         };
         find(spaces).or_else(|| find(hosts.get_or_insert_with(|| host_spaces(spaces))))
     };
-    let complete = walk_rendered_clips(
-        component,
-        false,
-        raster.map(ClipStop::Raster),
-        false,
-        |artboard, clip, _| {
+    let complete =
+        walk_rendered_clips(component, false, stop, above, false, |artboard, clip, _| {
             let clip = if let Some(artboard) = artboard {
                 let Some(transform) = map_space(artboard, &mut hosts) else {
                     return false;
@@ -640,12 +643,11 @@ fn walk_geometry_clips_to(
                 clip
             };
             visit(clip)
-        },
-    );
+        });
     if !complete {
         return false;
     }
-    if let Some(raster) = raster {
+    if let Some(ClipStop::Raster(raster)) = stop {
         let Some(transform) = map_space(&raster.artboard, &mut hosts) else {
             return false;
         };
@@ -741,20 +743,17 @@ pub(crate) fn rendered_geometry_visible_bounds(
 }
 
 /// The clip in force where `component` draws, as a bound in its artboard's
-/// drawing space: the clips the host geometry reads above it
+/// drawing space: the clips on the renderer above `component`
 /// (`walk_rendered_clips`, its own content clip left out, an artboard's frame
-/// kept, crossing hosts up to `raster`), each by the bound of its path or
-/// polygon, and those bounds joined where they overlap. With `raster` naming
-/// the kept offscreen raster currently being drawn into
-/// (`Artboard::active_raster`), the walk stops at that raster's subtree root
-/// and includes that raster's rectangle, never climbing into clips outside
-/// that raster. A bound holds every pixel its clip lets through, so nothing
-/// outside it draws. None when the walk can't finish or nothing bounds both
-/// axes: an axis a clip leaves open reaches `clip_local_bounds`'s far edge.
-pub(crate) fn clip_in_force(
-    component: &CoreHandle,
-    raster: Option<&crate::source::artboard::ActiveRaster>,
-) -> Option<Aabb> {
+/// kept, crossing hosts up to `stop`), each by the bound of its path or
+/// polygon, and those bounds joined where they overlap. `stop` names where the
+/// climb ends (a flight's copy root, a kept offscreen raster, or the root
+/// surface), and `AboveClipSkip::ActivePass` reads independently from each
+/// artboard whether `draw_lifted` is currently executing `ScreenPassKind::Above`
+/// on it. A bound holds every pixel its clip lets through, so nothing outside
+/// it draws. None when the walk can't finish or nothing bounds both axes: an
+/// axis a clip leaves open reaches `clip_local_bounds`'s far edge.
+pub(crate) fn clip_in_force(component: &CoreHandle, stop: Option<ClipStop<'_>>) -> Option<Aabb> {
     const OPEN: f32 = 1.0e6;
     let artboard = component
         .with(|object| object.component_artboard_handle())
@@ -763,7 +762,8 @@ pub(crate) fn clip_in_force(
     let complete = walk_geometry_clips_to(
         component,
         &[(artboard, Mat2D::identity())],
-        raster,
+        stop,
+        AboveClipSkip::ActivePass,
         |clip| {
             let next = match &clip {
                 RenderedClip::Path(path, _) => path.bounds(),
@@ -805,7 +805,7 @@ pub(crate) fn rendered_geometry_contains_point(
 }
 
 #[derive(Clone, Copy)]
-enum ClipStop<'a> {
+pub(crate) enum ClipStop<'a> {
     /// Stop after this node's clips (a lifted flight's copy root).
     Node(&'a CoreHandle),
     /// Stop at the active kept raster's artboard, including only the clips on
@@ -813,16 +813,34 @@ enum ClipStop<'a> {
     Raster(&'a crate::source::artboard::ActiveRaster),
 }
 
+/// Whether a Screen's `Above` pass skips ancestor box clips (`!marked_above`)
+/// during this walk, independent of where the climb ends (`ClipStop`).
+#[derive(Clone, Copy)]
+enum AboveClipSkip {
+    /// No Screen `Above` pass skips ancestor box clips (for example, walking
+    /// below a flight's copy root, which `draw_lift_entries` draws with no
+    /// Screen pass).
+    None,
+    /// Live draw (`clip_in_force`): read directly from each artboard whether
+    /// `draw_lifted` is currently executing `ScreenPassKind::Above` on it.
+    ActivePass,
+    /// Offline query (`walk_drawn_clips`, `walk_geometry_clips`): infer
+    /// whether a plain draw lifts the node into `Above` (`lifted_on`).
+    Inferred,
+}
+
 /// Yield each rendered clip once, crossing hosts into their parent
 /// artboards. Own paint precedes the owner's content clip, but stays
 /// inside an artboard's frame and any clipping shapes that cover it.
-/// With `stop` the walk ends, complete, after that ancestor's clips. With
+/// With `stop` the walk ends, complete, after that boundary; `above` decides
+/// independently whether an `Above` pass skips ancestor box clips. With
 /// `shapes`, each clip comes with the shape its path is built from, in the
 /// same artboard's drawing space.
 fn walk_rendered_clips(
     component: &CoreHandle,
     own_clip: bool,
     stop: Option<ClipStop<'_>>,
+    above: AboveClipSkip,
     shapes: bool,
     mut visit: impl FnMut(Option<&CoreHandle>, RenderedClip, Option<ClipShape>) -> bool,
 ) -> bool {
@@ -830,9 +848,14 @@ fn walk_rendered_clips(
     let mut current = Some(component.clone());
     let mut visited = std::collections::HashSet::new();
     let mut applied_shapes = std::collections::HashSet::new();
-    // Our layer: the artboard the walk is on, and whether a Screen's draw
-    // lifts what the walk came from there above every row, which leaves out
-    // the box clips above its mark of 3 (css_layout/group_opacity.rs).
+    let stop_node_artboard = match stop {
+        Some(ClipStop::Node(node)) => node
+            .with(|object| object.component_artboard_handle())
+            .flatten(),
+        _ => None,
+    };
+    // Our layer: the artboard the walk is on, and whether a Screen's `Above`
+    // pass skips ancestor box clips above its mark of 3 on that artboard.
     let mut lift: Option<(CoreHandle, bool)> = None;
     while let Some(owner) = current {
         if !visited.insert(owner.clone()) {
@@ -848,17 +871,25 @@ fn walk_rendered_clips(
                     .flatten()
             })
             .flatten();
-        // A walk with a stop reads a copy flying in place, whose lift draws
-        // its entries with no Screen pass (`Artboard::draw_lift_entries`),
-        // so the `Above` pass's skip doesn't apply below the copy.
-        let lifted_past = stop.is_none()
-            && on.as_ref().is_some_and(|artboard| {
+        let lifted_past = match above {
+            AboveClipSkip::None => false,
+            AboveClipSkip::ActivePass => on.as_ref().is_some_and(|artboard| {
+                if lift.as_ref().is_none_or(|(seen, _)| seen != artboard) {
+                    let active = artboard
+                        .with_downcast::<Artboard, _>(Artboard::drawing_above)
+                        .unwrap_or(false);
+                    lift = Some((artboard.clone(), active));
+                }
+                lift.as_ref().is_some_and(|&(_, active)| active) && !marked_above(&owner)
+            }),
+            AboveClipSkip::Inferred => on.as_ref().is_some_and(|artboard| {
                 if lift.as_ref().is_none_or(|(seen, _)| seen != artboard) {
                     let lifted = lifted_on(artboard, &owner);
                     lift = Some((artboard.clone(), lifted));
                 }
                 lift.as_ref().is_some_and(|&(_, lifted)| lifted) && !marked_above(&owner)
-            });
+            }),
+        };
         let outside_raster_artboard_clips = matches!(
             stop,
             Some(ClipStop::Raster(raster))
@@ -1009,11 +1040,22 @@ fn walk_rendered_clips(
             let Some((artboard, path)) = clip else {
                 continue;
             };
-            if let Some(ClipStop::Raster(raster)) = stop
-                && artboard.as_ref() == Some(&raster.artboard)
-                && !raster.includes_clipping_shape(&shape)
-            {
-                continue;
+            match stop {
+                Some(ClipStop::Raster(raster))
+                    if artboard.as_ref() == Some(&raster.artboard)
+                        && !raster.includes_clipping_shape(&shape) =>
+                {
+                    continue;
+                }
+                Some(ClipStop::Node(node)) => {
+                    if let Some(root) = stop_node_artboard.as_ref()
+                        && artboard.as_ref() == Some(root)
+                        && !crate::css_layout::lift::under_copy(&shape, node, root)
+                    {
+                        continue;
+                    }
+                }
+                _ => {}
             }
             // A visible clip without a path suppresses drawing altogether.
             let Some((path, rule)) = path else {

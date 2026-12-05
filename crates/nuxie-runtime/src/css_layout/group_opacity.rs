@@ -382,9 +382,20 @@ fn box_picture(
         // Read out of the box's borrow: its proxy's bound reads the box, and
         // the walk of the clips above it starts at the box.
         let in_force = match canvas_boundary(owner) {
-            CanvasBoundary::Lifted => None,
+            CanvasBoundary::None => None,
+            CanvasBoundary::Node(node) => {
+                crate::source::semantic::semantic_provider::clip_in_force(
+                    owner,
+                    Some(crate::source::semantic::semantic_provider::ClipStop::Node(
+                        &node,
+                    )),
+                )
+            }
             CanvasBoundary::Raster(raster) => {
-                crate::source::semantic::semantic_provider::clip_in_force(owner, Some(&raster))
+                crate::source::semantic::semantic_provider::clip_in_force(
+                    owner,
+                    Some(crate::source::semantic::semantic_provider::ClipStop::Raster(&raster)),
+                )
             }
             CanvasBoundary::Surface => {
                 crate::source::semantic::semantic_provider::clip_in_force(owner, None)
@@ -405,14 +416,16 @@ fn box_picture(
 /// Where the canvas `owner` is drawing into starts, found by climbing from
 /// `owner`'s artboard through its hosts.
 enum CanvasBoundary {
-    /// A lift is drawing on an artboard below any kept-raster boundary: a
-    /// flight's copy draws out of the clips above its element
-    /// (`leave_box_clips`), so those clips are not in force there.
-    Lifted,
+    /// A cycle or missing artboard kept the climb from finishing.
+    None,
+    /// Drawing inside a lifted flight's copy (`Artboard::draw_lift_entries`):
+    /// stop after the copy root's clips so clips strictly above it on its
+    /// Screen are never applied, while clips inside the copy still apply.
+    Node(CoreHandle),
     /// Drawing into a kept offscreen raster (`Artboard::active_raster`, used
     /// by BitmapCache, mesh hosts, LayerMask content and mask canvases, and
-    /// ArtboardPaintSource): clips strictly outside that raster's subtree are
-    /// not in force in that raster and the climb stops at it.
+    /// ArtboardPaintSource): clips outside that raster's draw range are not in
+    /// force in that raster and the climb stops at its artboard.
     Raster(crate::source::artboard::ActiveRaster),
     /// Drawing onto the host surface; climb all the way to the root.
     Surface,
@@ -425,22 +438,28 @@ fn canvas_boundary(owner: &CoreHandle) -> CanvasBoundary {
     let mut seen = std::collections::HashSet::new();
     while let Some(current) = board {
         if !seen.insert(current.clone()) {
-            return CanvasBoundary::Lifted;
+            return CanvasBoundary::None;
         }
-        let Some((lifting, raster, host)) = current.with_downcast::<Artboard, _>(|artboard| {
-            (
-                artboard.drawing_lift > 0,
-                artboard.active_raster(),
-                artboard.host(),
-            )
-        }) else {
-            return CanvasBoundary::Lifted;
+        let Some((lift, lift_depth, raster, host)) =
+            current.with_downcast::<Artboard, _>(|artboard| {
+                let lifts = artboard.active_lifts.borrow();
+                (
+                    lifts.last().cloned(),
+                    lifts.len(),
+                    artboard.active_raster(),
+                    artboard.host(),
+                )
+            })
+        else {
+            return CanvasBoundary::None;
         };
-        if lifting {
-            return CanvasBoundary::Lifted;
-        }
-        if let Some(raster) = raster {
+        if let Some(raster) = raster
+            && raster.lift_depth == lift_depth
+        {
             return CanvasBoundary::Raster(raster);
+        }
+        if let Some(copy) = lift {
+            return CanvasBoundary::Node(copy);
         }
         board = host
             .and_then(|host| host.with(|object| object.component_artboard_handle()))
@@ -1676,7 +1695,9 @@ pub(crate) fn draw_lifted(rows: &[([f32; 6], Lifted)], renderer: &mut Renderer) 
                 lifted.list.clone(),
             )),
         );
+        let _above = Artboard::enter_above(&lifted.row);
         Artboard::draw_content_with_visitor_handle(&lifted.row, renderer, None);
+        drop(_above);
         set_screen_pass(&lifted.row, None);
         renderer.restore();
     }
@@ -2252,7 +2273,7 @@ fn drawn_run(
 ) -> Term {
     let skip = root
         .with_downcast::<Artboard, _>(|artboard| {
-            (artboard.drawing_lift == 0).then(|| Rc::clone(&artboard.lifts.borrow().skip))
+            (!artboard.drawing_lift()).then(|| Rc::clone(&artboard.lifts.borrow().skip))
         })
         .flatten();
     let mut term = Term::Empty;
@@ -2695,7 +2716,7 @@ mod tests {
         let first = root.with_artboard(|artboard| artboard.first_drawable());
         let mask_bounds = Aabb::from_ltwh(20.0, 20.0, 120.0, 120.0);
         let mut area = None;
-        crate::css_layout::lift::drawing_lift(&board, None, || {
+        crate::css_layout::lift::drawing_lift(&board, &fading, None, || {
             let _raster = Artboard::enter_raster(
                 &board,
                 mask_bounds,
@@ -2814,10 +2835,11 @@ mod tests {
                 .flatten()
                 .expect("proxy")
         };
+        let copy_clip = find("copy_clip");
         let inner_clipped = find("inner_clipped");
         let proxy_clipped = proxy_of(&inner_clipped);
         let mut clipped_area = None;
-        crate::css_layout::lift::drawing_lift(&board, None, || {
+        crate::css_layout::lift::drawing_lift(&board, &copy_clip, None, || {
             clipped_area = box_picture(&board, &proxy_clipped, &inner_clipped).map(|(_, a)| a);
         });
         assert_eq!(
@@ -2825,10 +2847,11 @@ mod tests {
             Some(Aabb::from_ltwh(10.0, 10.0, 120.0, 120.0)),
             "clipping copy root must bound its fading text child without reading outer_clip"
         );
+        let copy_open = find("copy_open");
         let inner_open = find("inner_open");
         let proxy_open = proxy_of(&inner_open);
         let mut open_area = None;
-        crate::css_layout::lift::drawing_lift(&board, None, || {
+        crate::css_layout::lift::drawing_lift(&board, &copy_open, None, || {
             open_area = box_picture(&board, &proxy_open, &inner_open).map(|(_, a)| a);
         });
         assert_eq!(

@@ -5055,6 +5055,7 @@ fn text_ink_past_line_box_is_not_cut_in_a_fading_box() {
                 line_height: 44.0,
                 stroke: Some((24.0, RED, 0)),
                 feather: None,
+                stroke_feather: None,
                 overflow: 0,
                 align: 0,
                 sizing: 2,
@@ -5071,6 +5072,7 @@ fn text_ink_past_line_box_is_not_cut_in_a_fading_box() {
                 line_height: 44.0,
                 stroke: None,
                 feather: Some((20.0, 16.0, 10.0)),
+                stroke_feather: None,
                 overflow: 0,
                 align: 0,
                 sizing: 2,
@@ -5087,6 +5089,7 @@ fn text_ink_past_line_box_is_not_cut_in_a_fading_box() {
                 line_height: 12.0,
                 stroke: None,
                 feather: None,
+                stroke_feather: None,
                 overflow: 0,
                 align: 0,
                 sizing: 2,
@@ -5282,5 +5285,85 @@ fn fading_box_stroked_zero_scaled_foreground_layout_keeps_pixels() {
             transform_affects_stroke: false,
             foreground: true,
         },
+    );
+}
+
+/// UNIV-8029: a text Stroke whose Feather has `inner = true` draws as an outer
+/// feather because `Feather::is_inner` requires a Fill parent; a non-clipping
+/// fading box holding that text must keep its stroke and glow pixels uncropped.
+#[test]
+fn text_stroke_with_inner_flagged_feather_is_not_cropped_in_fading_box() {
+    let frame = (400u32, 400u32);
+    let all = (0usize, 0usize, 400usize, 400usize);
+    let spec = StyledTitle {
+        at: (10.0, 20.0),
+        size: (120.0, 44.0),
+        text: "Wjy",
+        color: BLACK,
+        font_size: 40.0,
+        line_height: 44.0,
+        stroke: Some((16.0, RED, 1)),
+        feather: None,
+        stroke_feather: Some((20.0, 24.0, 18.0, true)),
+        overflow: 0,
+        align: 0,
+        sizing: 2,
+    };
+    let box_item = |opacity: f32| {
+        Item::Block(Block {
+            name: Some("fading"),
+            at: (90.0, 140.0),
+            size: (100.0, 70.0),
+            opacity: Some(opacity),
+            items: vec![
+                block((0.0, 0.0), (100.0, 70.0), WHITE),
+                Item::StyledTitle(spec.clone()),
+            ],
+            ..Block::default()
+        })
+    };
+    let scene = |items: Vec<Item>| {
+        Scene {
+            root: Unit {
+                frame_clip: true,
+                items,
+                ..Unit::css(400.0, 400.0)
+            },
+            units: Vec::new(),
+            photo: None,
+        }
+        .bytes()
+    };
+    let full = render(&scene(vec![box_item(1.0)]), GREEN, frame, PLAIN);
+    let half = render(&scene(vec![box_item(0.5)]), GREEN, frame, PLAIN);
+    let clip_ref = render(
+        &scene(vec![Item::Block(Block {
+            name: Some("clip_ref"),
+            at: (0.0, 0.0),
+            size: (400.0, 400.0),
+            opacity: Some(0.5),
+            overflow: Overflow::Hidden,
+            items: vec![box_item(1.0)],
+            ..Block::default()
+        })]),
+        GREEN,
+        frame,
+        PLAIN,
+    );
+    let what = "text stroke with inner-flagged feather";
+    one_picture(&half, what);
+    assert_eq!(half.canvases.len(), 1, "{what}: {:?}", half.canvases);
+    let (cw, ch) = half.canvases[0];
+    assert!(
+        cw < 448 || ch < 448,
+        "{what}: expected tight canvas smaller than 400x400 clip (448, 448), got ({cw}, {ch})"
+    );
+    assert_half(&half, &full, GREEN, all, what);
+    assert_area(
+        &half,
+        all,
+        1.0,
+        "text stroke with inner-flagged feather vs clipping ref",
+        |x, y| Some(clip_ref.at(x, y)),
     );
 }

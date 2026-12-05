@@ -4868,8 +4868,10 @@ mod exact_ink_bounds_tests {
         text_props: Vec<(&'a str, FixtureValue)>,
         stroke: Option<(f32, u64, u64)>,
         feather: Option<(f32, f32, f32, u64, bool)>,
+        stroke_feather: Option<(f32, f32, f32, u64, bool)>,
         decoration: Option<u64>,
         background: bool,
+        bg_stroke_feather: Option<(f32, f32, f32, u64, bool)>,
         modifier: Option<Vec<(&'a str, FixtureValue)>>,
         trim_stroke: bool,
         fill_visible: bool,
@@ -4892,8 +4894,10 @@ mod exact_ink_bounds_tests {
                 ],
                 stroke: None,
                 feather: None,
+                stroke_feather: None,
                 decoration: None,
                 background: false,
+                bg_stroke_feather: None,
                 modifier: None,
                 trim_stroke: false,
                 fill_visible: true,
@@ -4985,6 +4989,19 @@ mod exact_ink_bounds_tests {
                     ("colorValue", Color(0xffff_0000)),
                 ],
             ));
+            if let Some((strength, ox, oy, space, inner)) = spec.stroke_feather {
+                records.push(record(
+                    "Feather",
+                    vec![
+                        ("parentId", Uint(stroke_id)),
+                        ("strength", Double(strength)),
+                        ("offsetX", Double(ox)),
+                        ("offsetY", Double(oy)),
+                        ("spaceValue", Uint(space)),
+                        ("inner", Bool(inner)),
+                    ],
+                ));
+            }
             if spec.trim_stroke {
                 records.push(record(
                     "TrimPath",
@@ -5030,6 +5047,19 @@ mod exact_ink_bounds_tests {
                     ("colorValue", Color(0xff00_00ff)),
                 ],
             ));
+            if let Some((strength, ox, oy, space, inner)) = spec.bg_stroke_feather {
+                records.push(record(
+                    "Feather",
+                    vec![
+                        ("parentId", Uint(bg_stroke)),
+                        ("strength", Double(strength)),
+                        ("offsetX", Double(ox)),
+                        ("offsetY", Double(oy)),
+                        ("spaceValue", Uint(space)),
+                        ("inner", Bool(inner)),
+                    ],
+                ));
+            }
         }
         records.push(record(
             "TextValueRun",
@@ -5476,5 +5506,53 @@ mod exact_ink_bounds_tests {
                 spec.label
             );
         }
+    }
+
+    /// UNIV-8029: a Feather with `inner = true` on a Stroke (text stroke or
+    /// background stroke) draws as an outer feather because `Feather::is_inner`
+    /// requires a Fill parent, so `ink_world_bounds` must include the stroke
+    /// outset, feather radius, and offset rather than taking the inner branch.
+    #[test]
+    fn stroke_with_inner_flagged_feather_matches_recorded_draw() {
+        let cases = [
+            CaseSpec {
+                fill_visible: false,
+                stroke: Some((12.0, 1, 1)),
+                stroke_feather: Some((20.0, 16.0, 12.0, 1, true)),
+                ..CaseSpec::plain("text stroke with inner-flagged feather", ROBOTO, "Glow")
+            },
+            CaseSpec {
+                background: true,
+                bg_stroke_feather: Some((18.0, 18.0, 14.0, 1, true)),
+                ..CaseSpec::plain(
+                    "background stroke with inner-flagged feather",
+                    ROBOTO,
+                    "Back",
+                )
+            },
+        ];
+        for case in &cases {
+            assert_case_exact(case);
+        }
+    }
+
+    /// Non-finite Feather strength (`NaN`) must drop to Approximate rather
+    /// than collapsing to 0 through `f32::max`.
+    #[test]
+    fn non_finite_feather_strength_drops_to_approximate() {
+        let spec = CaseSpec {
+            feather: Some((f32::NAN, 0.0, 0.0, 1, false)),
+            ..CaseSpec::plain("nan feather strength", ROBOTO, "Nan")
+        };
+        let (_factory, _file, _artboard, text_handle) = build_text_artboard(&spec);
+        let mut bounds = Aabb::default();
+        let fidelity = text_handle
+            .with_downcast_mut::<Text, _>(|text| text.ink_world_bounds(&mut bounds))
+            .unwrap();
+        assert_eq!(
+            fidelity,
+            BoundsFidelity::Approximate,
+            "NaN feather strength must drop to Approximate"
+        );
     }
 }

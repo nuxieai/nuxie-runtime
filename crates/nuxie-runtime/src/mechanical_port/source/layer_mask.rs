@@ -284,6 +284,39 @@ impl LayerMask {
     pub fn mark_raster_dirty(&mut self) {
         self.invalidate();
     }
+    /// Our layer (UNIV-8000): mark every `LayerMask` on `artboard` whose
+    /// masked content (`parent`) or coverage source (`source`) encloses
+    /// `target` dirty. Called from `Artboard::value_set_reaches` when a batch
+    /// `Value` set changes a property without a rebuild, so kept mask canvases
+    /// refresh even for properties whose setter has no runtime callback or
+    /// calls `add_dirt(..., false)`. No-op when `artboard` has no `LayerMask`s.
+    pub(crate) fn mark_enclosing_dirty(artboard: &CoreHandle, target: &CoreHandle) {
+        let masks = artboard
+            .with_downcast::<Artboard, _>(|a| {
+                let masks = a.all_layer_masks();
+                if masks.is_empty() {
+                    Vec::new()
+                } else {
+                    masks.to_vec()
+                }
+            })
+            .unwrap_or_default();
+        if masks.is_empty() {
+            return;
+        }
+        for mask in masks {
+            let needs_mark = mask
+                .with_downcast::<Self, _>(|m| {
+                    !m.dirty
+                        && (Self::encloses(m.parent_handle().as_ref(), Some(target))
+                            || Self::encloses(m.source.as_ref(), Some(target)))
+                })
+                .unwrap_or(false);
+            if needs_mark {
+                mask.with_downcast_mut::<Self, _>(Self::mark_raster_dirty);
+            }
+        }
+    }
     fn invalidate(&mut self) {
         self.dirty = true;
         self.shrink_streak = 0;

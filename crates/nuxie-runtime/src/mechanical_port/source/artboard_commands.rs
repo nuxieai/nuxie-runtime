@@ -1663,7 +1663,7 @@ impl Artboard {
                 written += 1;
                 if set.class == SetClass::Value {
                     values_written = true;
-                    Self::value_set_reaches(set);
+                    Self::value_set_reaches(root, set);
                 }
             }
         }
@@ -3091,23 +3091,32 @@ impl Artboard {
     }
 
     /// What a `Value` set that changed its value reaches beyond its
-    /// setter's change callback, on the batch path only (UNIV-7695): the
-    /// one place that decides it, by property. One `Value` property is
-    /// read into kept state that no callback brings up to date: a
-    /// drawable's `drawableFlags`, whose hidden bit a semantic record keeps
-    /// as its owner's answer (`SemanticData::owner_visibility_resolved`,
-    /// which the rebuild's `visibility::resolve_tree` ran) and a box reads
-    /// to skip building its paths. It has no change callback at the pin
-    /// (include/rive/generated/drawable_base.hpp:55-65), and a file's write
-    /// keeps it so; the draw and hit testing read it fresh. A batch's set
-    /// of it tells what keeps it (`visibility::hidden_flag_written`).
-    fn value_set_reaches(set: &ExistingSet) {
+    /// setter's change callback, on the batch path only (UNIV-7695, UNIV-8000):
+    /// the one place that decides it.
+    ///
+    /// - A drawable's `drawableFlags` hidden bit is kept by semantic records
+    ///   (`SemanticData::owner_visibility_resolved`) and layout box path
+    ///   skipping (`visibility::hidden_flag_written`); at the pin the setter
+    ///   has no change callback (include/rive/generated/drawable_base.hpp:55-65).
+    /// - Any `LayerMask` whose content or coverage source encloses `set.object`
+    ///   keeps offscreen canvases (`mask.dirty`) that a rebuild used to mark
+    ///   dirty via `LayerMask::forget_registration`. Many `Value` setters
+    ///   either have no runtime callback or call `add_dirt(..., false)`, which
+    ///   does not cascade to dependent `LayerMask`s at the pin
+    ///   (include/rive/component.hpp:216, src/component.cpp:111-133). Marking
+    ///   enclosing masks here keeps every batch `Value` set current without
+    ///   changing what an animation of a Rive-made file draws.
+    fn value_set_reaches(root: &CoreHandle, set: &ExistingSet) {
         use crate::{
-            css_layout::visibility, mechanical_port::source::generated::drawable_base::DrawableBase,
+            css_layout::visibility,
+            mechanical_port::source::{
+                generated::drawable_base::DrawableBase, layer_mask::LayerMask,
+            },
         };
         if set.property == DrawableBase::DRAWABLE_FLAGS_PROPERTY_KEY {
             visibility::hidden_flag_written(&set.object);
         }
+        LayerMask::mark_enclosing_dirty(root, &set.object);
     }
 
     /// The node of the nearest focus scope at or above `parent`: a container

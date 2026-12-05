@@ -77,9 +77,9 @@ pub const NUX_SCENE_OBJECT_PATH_SIZE: usize =
 pub const NUX_SCENE_OBJECT_ROWS_SIZE: usize =
     std::mem::offset_of!(NuxSceneObject, row_key_count) + std::mem::size_of::<usize>();
 
-/// The size of a `NuxSceneObject` that can name a created object.
-pub const NUX_SCENE_OBJECT_ID_SIZE: usize =
-    std::mem::offset_of!(NuxSceneObject, object_kind) + std::mem::size_of::<u32>();
+/// The size of a `NuxSceneObject` that can name a created object: the whole
+/// struct, trailing padding included, since that is the size a header gives.
+pub const NUX_SCENE_OBJECT_ID_SIZE: usize = std::mem::size_of::<NuxSceneObject>();
 
 /// Where one field of `NuxSceneObject` sits: its offset, size and alignment.
 #[derive(Debug, Clone, Copy)]

@@ -1298,6 +1298,10 @@ pub(super) const SET_CLASSES: &[(&str, SetClass, &[&str])] = &[
     // The clip proxy the rebuild puts in the draw list decides whether the
     // box clips (src/artboard.cpp:707-745 at the pin decides it once).
     ("LayoutComponent", SetClass::Tree, &["clip"]),
+    // Only a bound state machine instance's derived press groups read
+    // `pressable` (animation/press_group.rs): a batch `Set` rebuilds so
+    // bound machines derive their tree part again.
+    ("LayoutCssStyle", SetClass::Tree, &["pressable"]),
     // Not yet shown current without the rebuild (UNIV-7738): no change
     // callback; or an empty one with a reader that keeps what it read
     // (Artboard.viewModelId, ArtboardListMapRule, Image.fit, LayerMask,

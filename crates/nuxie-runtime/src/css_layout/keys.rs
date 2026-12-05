@@ -13,12 +13,13 @@
 //!
 //! `LayoutCssStyle`'s `flightKey` (61108) follows and has no slot: it is a
 //! uint that must compare exactly, so the record keeps it apart from its
-//! numbers (record.rs). Its `visibility` (61109) came after it and has a
-//! slot; the flight key's place in the band is a slot no record owns.
+//! numbers (record.rs). Its `visibility` (61109) and `pressable` (61110)
+//! came after it and have slots; the flight key's place in the band is a
+//! slot no record owns.
 
 /// The first and last property keys of the CSS record band.
 pub const FIRST_KEY: u16 = 61000;
-pub const LAST_KEY: u16 = VISIBILITY;
+pub const LAST_KEY: u16 = PRESSABLE;
 
 pub const LAYOUT_CSS_STYLE: u16 = 61000;
 pub const BOX_BORDER: u16 = 61001;
@@ -105,6 +106,11 @@ pub const FLIGHT_KEY: u16 = 61108;
 /// hit or read (visibility.rs). It inherits: an element with no record takes
 /// its parent's value.
 pub const VISIBILITY: u16 = 61109;
+/// `LayoutCssStyle`'s `pressable`: 1 when the element takes presses with no
+/// listener, as a bound state machine instance derives them (its press
+/// groups, docs/CSS_LAYOUT.md 4.8). Not keyable or bindable; layout doesn't
+/// read it.
+pub const PRESSABLE: u16 = 61110;
 
 /// How one property is stored. Enums are `uint8` on the wire and their
 /// largest valid value is given; numbers are `double` (an f32 at run time).
@@ -237,6 +243,7 @@ const FIELDS: [Field; (LAST_KEY - FIRST_KEY + 1) as usize] = [
     N,      // 61107 aboveRank
     N,      // 61108 flightKey: no slot (record.rs keeps it apart)
     e(1),   // 61109 visibility
+    e(1),   // 61110 pressable
 ];
 
 /// The type that owns `key`, and its first property key.
@@ -249,9 +256,12 @@ pub fn owner(key: u16) -> Option<(u16, u16)> {
         PAINT_WIDTH..=PAINT_HEIGHT | PAINT_WIDTH_PERCENT..=PAINT_HEIGHT_PERCENT => {
             Some((BOX_PAINT, PAINT_WIDTH))
         }
-        Z_INDEX_KIND..=Z_INDEX | FADE_OUTSIDE | ABOVE_RANK | FLIGHT_KEY | VISIBILITY => {
-            Some((LAYOUT_CSS_STYLE, 61000))
-        }
+        Z_INDEX_KIND..=Z_INDEX
+        | FADE_OUTSIDE
+        | ABOVE_RANK
+        | FLIGHT_KEY
+        | VISIBILITY
+        | PRESSABLE => Some((LAYOUT_CSS_STYLE, 61000)),
         _ => None,
     }
 }
@@ -259,9 +269,9 @@ pub fn owner(key: u16) -> Option<(u16, u16)> {
 /// The property range of a record type, as (first key, count).
 pub fn range(type_key: u16) -> Option<(u16, usize)> {
     match type_key {
-        // Its slots span the band to its `visibility`; its flight key's
+        // Its slots span the band to its `pressable`; its flight key's
         // place among them is never a slot (`field`).
-        LAYOUT_CSS_STYLE => Some((61000, 110)),
+        LAYOUT_CSS_STYLE => Some((61000, 111)),
         // Its slots span to its style.
         BOX_BORDER => Some((BORDER_SIDES, 21)),
         BOX_GRADIENT => Some((GRADIENT_ANGLE, 12)),

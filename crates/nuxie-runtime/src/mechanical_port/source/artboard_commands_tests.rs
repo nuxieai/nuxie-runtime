@@ -12062,19 +12062,19 @@ fn creating_a_display_none_box_with_a_semantic_record_in_one_batch_does_not_pani
 /// (UNIV-7695, review round 1 on #1555). A box (100, fill 103) holds a
 /// shape (110) moved (5, 7) and scaled 2 in x, with a 30 by 30 rectangle
 /// (111) and two closed triangles wound opposite ways (112, flagged
-/// counter-clockwise, vertices 113 to 115; 116, vertices 117 to 119), so
+/// counter-clockwise, vertices 114 to 116; 113, vertices 117 to 119), so
 /// its clockwise path differs from its local path, a clamped translation
-/// constraint (190) and a half-strength unclamped translation constraint
-/// (191) targeting node 230. A box after it (140, fill 143) is scaled 2 in
-/// x, under a scale constraint (195) on the same target. Each of the shape
-/// (from 150, plus 340) and the box (from 170, plus 360) carries, after
-/// what it has: a fill with a linear gradient and a synchronized trim path,
-/// a fill with a color and an inner feather, a stroke with a radial
-/// gradient and a synchronized trim path, a stroke with an angular gradient
-/// and a dash path of two dashes, and a plain stroke with a linear
-/// gradient. A box after those (220, fill 223) is clipped (225) by the
-/// shape, and target node 230 sits beside the shape under box 100 so no
-/// constraint forms a dependency cycle with the clip.
+/// constraint (240) and a half-strength unclamped translation constraint
+/// (241) targeting node 230. A box after it (140, fill 143) is scaled 2 in
+/// x, under a scale constraint (245) on the same target. Each of the shape
+/// (from 150, plain stroke 170) and the box (from 180, plain stroke 200)
+/// carries, after what it has: a fill with a linear gradient and a
+/// synchronized trim path, a fill with a color and an inner feather, a
+/// stroke with a radial gradient and a synchronized trim path, a stroke
+/// with an angular gradient and a dash path of two dashes, and a plain
+/// stroke with a linear gradient. A box after those (220, fill 223) is
+/// clipped (225) by the shape, and target node 230 sits beside the shape
+/// under box 100 so no constraint forms a dependency cycle with the clip.
 fn painted_scene() -> Vec<Command> {
     let make =
         |id: CommandId, name: &str, parent: CommandId, after: Option<CommandId>| Command::Create {
@@ -12109,13 +12109,13 @@ fn painted_scene() -> Vec<Command> {
         set(112, "Path", "pathFlags", CommandValue::Unsigned(2)),
     ]);
     scene.extend([
-        make(116, "PointsPath", 110, Some(112)),
-        set(116, "PointsPath", "isClosed", CommandValue::Bool(true)),
+        make(113, "PointsPath", 110, Some(112)),
+        set(113, "PointsPath", "isClosed", CommandValue::Bool(true)),
     ]);
     for (path, vertices) in [
-        (112, [(113, 0.0, 0.0), (114, 0.0, 20.0), (115, 20.0, 20.0)]),
+        (112, [(114, 0.0, 0.0), (115, 0.0, 20.0), (116, 20.0, 20.0)]),
         (
-            116,
+            113,
             [(117, -12.0, -12.0), (118, 8.0, 8.0), (119, -12.0, 8.0)],
         ),
     ] {
@@ -12139,7 +12139,7 @@ fn painted_scene() -> Vec<Command> {
     // Match LayoutComponent::update_render_path's initial FillRule::Clockwise (2)
     // on paths.local so toggling Fill 143's isVisible does not trip upstream's
     // in-place RenderPath::fillRule mutation (src/shapes/paint/shape_paint.cpp:223,251)
-    // before Fill 175's inner feather clips to paths.local.
+    // before Fill 185's inner feather clips to paths.local.
     scene.push(set(143, "Fill", "fillRule", CommandValue::Unsigned(2)));
     let stops = |gradient: CommandId, owner: &str| {
         let mut commands = Vec::new();
@@ -12173,9 +12173,9 @@ fn painted_scene() -> Vec<Command> {
             set(id, "TrimPath", "modeValue", CommandValue::Unsigned(2)),
         ]
     };
-    for (owner, first, last) in [(110, 150, 116), (140, 170, 143)] {
+    for (owner, first, last) in [(110, 150, 113), (140, 180, 143)] {
         let (fill, feathered, stroke, dashed, plain_stroke) =
-            (first, first + 5, first + 8, first + 13, first + 190);
+            (first, first + 5, first + 8, first + 13, first + 20);
         scene.extend([
             make(fill, "Fill", owner, Some(last)),
             make(fill + 1, "LinearGradient", fill, None),
@@ -12242,27 +12242,27 @@ fn painted_scene() -> Vec<Command> {
     let target = || CommandValue::Id(ObjectRef::Id(230));
     scene.extend([
         set(110, "Shape", "y", number(7.0)),
-        make(190, "TranslationConstraint", 110, Some(340)),
-        set(190, "TranslationConstraint", "targetId", target()),
-        set(190, "TranslationConstraint", "copyFactor", number(0.5)),
-        set(190, "TranslationConstraint", "minValue", number(10.0)),
-        set(190, "TranslationConstraint", "maxValue", number(20.0)),
-        set(190, "TranslationConstraint", "minValueY", number(10.0)),
-        set(190, "TranslationConstraint", "maxValueY", number(20.0)),
-        make(191, "TranslationConstraint", 110, Some(190)),
-        set(191, "TranslationConstraint", "targetId", target()),
-        set(191, "TranslationConstraint", "strength", number(0.5)),
-        set(191, "TranslationConstraint", "copyFactor", number(0.5)),
-        set(191, "TranslationConstraint", "copyFactorY", number(0.5)),
-        make(195, "ScaleConstraint", 140, Some(360)),
-        set(195, "ScaleConstraint", "targetId", target()),
-        set(195, "ScaleConstraint", "copyFactor", number(0.5)),
-        set(195, "ScaleConstraint", "minValue", number(1.25)),
-        set(195, "ScaleConstraint", "maxValue", number(1.75)),
+        make(240, "TranslationConstraint", 110, Some(170)),
+        set(240, "TranslationConstraint", "targetId", target()),
+        set(240, "TranslationConstraint", "copyFactor", number(0.5)),
+        set(240, "TranslationConstraint", "minValue", number(10.0)),
+        set(240, "TranslationConstraint", "maxValue", number(20.0)),
+        set(240, "TranslationConstraint", "minValueY", number(10.0)),
+        set(240, "TranslationConstraint", "maxValueY", number(20.0)),
+        make(241, "TranslationConstraint", 110, Some(240)),
+        set(241, "TranslationConstraint", "targetId", target()),
+        set(241, "TranslationConstraint", "strength", number(0.5)),
+        set(241, "TranslationConstraint", "copyFactor", number(0.5)),
+        set(241, "TranslationConstraint", "copyFactorY", number(0.5)),
+        make(245, "ScaleConstraint", 140, Some(200)),
+        set(245, "ScaleConstraint", "targetId", target()),
+        set(245, "ScaleConstraint", "copyFactor", number(0.5)),
+        set(245, "ScaleConstraint", "minValue", number(1.25)),
+        set(245, "ScaleConstraint", "maxValue", number(1.75)),
     ]);
     // Each limit of the first constraint of each on, so its space shows in
     // the frame.
-    for (constraint, owner) in [(190, "TranslationConstraint"), (195, "ScaleConstraint")] {
+    for (constraint, owner) in [(240, "TranslationConstraint"), (245, "ScaleConstraint")] {
         for limit in ["min", "max", "minY", "maxY"] {
             scene.push(set(constraint, owner, limit, CommandValue::Bool(true)));
         }

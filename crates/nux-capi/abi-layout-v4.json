@@ -1075,6 +1075,33 @@
       ]
     },
     {
+      "name": "NuxPlayerPress",
+      "size": 48,
+      "alignment": 8,
+      "fields": [
+        {
+          "name": "struct_size",
+          "offset": 0
+        },
+        {
+          "name": "kind",
+          "offset": 4
+        },
+        {
+          "name": "object",
+          "offset": 8
+        },
+        {
+          "name": "has_text",
+          "offset": 24
+        },
+        {
+          "name": "text",
+          "offset": 32
+        }
+      ]
+    },
+    {
       "name": "NuxPlayerSchedulingInfo",
       "size": 32,
       "alignment": 8,
@@ -1181,7 +1208,7 @@
     },
     {
       "name": "NuxPlayerStepInfo",
-      "size": 72,
+      "size": 80,
       "alignment": 8,
       "fields": [
         {
@@ -1223,6 +1250,10 @@
         {
           "name": "taken_pointer_count",
           "offset": 64
+        },
+        {
+          "name": "press_count",
+          "offset": 72
         }
       ]
     },

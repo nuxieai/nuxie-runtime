@@ -17,7 +17,10 @@ use nuxie_runtime::{
         artboard::{Command, CommandValue, ObjectRef, RuntimeArtboardInstanceHandle},
         core::CoreHandle,
         drawable::RuntimeDrawableOccurrence,
-        generated::world_transform_component_base::WorldTransformComponentBase,
+        generated::{
+            layout::layout_component_style_base::LayoutComponentStyleBase,
+            layout_component_base::LayoutComponentBase,
+        },
         lua::scripting_vm::RuntimeScriptingVmHandle,
         math::vec2d::Vec2D,
     },
@@ -163,9 +166,10 @@ impl Page {
     /// driver round.
     fn apply(&mut self, commands: Vec<Command>) {
         let write = move |scene: &mut SceneWriter<'_>| {
-            scene
+            let receipt = scene
                 .apply_commands(&SceneObject::root(0), &commands)
                 .expect("the batch applies");
+            assert!(receipt.rebuilt, "the batch rebuilds");
         };
         self.player
             .set_driver(Some(Box::new(Once(RefCell::new(Some(write))))))
@@ -181,12 +185,28 @@ impl Page {
 #[test]
 fn a_scripted_drawable_that_stopped_listening_loses_its_hit_at_a_batch() {
     let (file, _factory) = load();
-    let batch = |slot: u32| {
-        vec![Command::Set {
-            object: ObjectRef::Loaded(slot),
-            property: WorldTransformComponentBase::OPACITY_PROPERTY_KEY,
-            value: CommandValue::Number(0.9),
-        }]
+    // A rebuilding batch (a new box under the artboard): `SetClass::Value`
+    // sets do not rebuild, and no command can edit a script's methods.
+    let batch = || {
+        vec![
+            Command::Create {
+                id: 1,
+                kind: LayoutComponentBase::TYPE_KEY,
+                parent: Some(ObjectRef::Loaded(0)),
+                after: None,
+            },
+            Command::Create {
+                id: 2,
+                kind: LayoutComponentStyleBase::TYPE_KEY,
+                parent: Some(ObjectRef::Id(1)),
+                after: None,
+            },
+            Command::Set {
+                object: ObjectRef::Id(1),
+                property: LayoutComponentBase::STYLE_ID_PROPERTY_KEY,
+                value: CommandValue::Id(ObjectRef::Id(2)),
+            },
+        ]
     };
 
     let mut early = pointer_handler(&file);
@@ -199,7 +219,7 @@ fn a_scripted_drawable_that_stopped_listening_loses_its_hit_at_a_batch() {
         "the script listens, so the drawable has a hit"
     );
     stop_listening(&drawable);
-    page.apply(batch(slot));
+    page.apply(batch());
 
     let late = pointer_handler(&file);
     let late_root = late.native_handle();
@@ -207,7 +227,7 @@ fn a_scripted_drawable_that_stopped_listening_loses_its_hit_at_a_batch() {
     assert_eq!(late_slot, slot);
     let mut static_page = Page::open(late, Playback::StaticArtboard);
     stop_listening(&late_drawable);
-    static_page.apply(batch(slot));
+    static_page.apply(batch());
     let fresh = late_root
         .state_machine_instance_handle(0)
         .expect("a machine");

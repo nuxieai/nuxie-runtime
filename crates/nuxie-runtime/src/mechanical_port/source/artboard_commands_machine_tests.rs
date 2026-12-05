@@ -20,6 +20,7 @@ use crate::mechanical_port::source::{
     drawable::RuntimeDrawableOccurrence,
     drawable_flag::DrawableFlag,
     generated::{core_registry::CoreRegistry, layout_component_base::LayoutComponentBase},
+    hit_result::HitResult,
     listener_type::ListenerType,
     math::vec2d::Vec2D,
     pointer_button::PointerButton,
@@ -79,17 +80,20 @@ fn place(places: &HashMap<CoreHandle, String>, occurrence: &RuntimeDrawableOccur
     }
 }
 
-/// The machine's hits in order, each as its kind and its tree place.
+/// The machine's hits in order, each as its kind (with whether a drawable hit
+/// early-outs on pointer moves) and its tree place.
 fn hits(live: &Live, machine: &RuntimeStateMachineInstanceHandle) -> Vec<String> {
     let places = places(live);
     machine.with_instance(|machine| {
         (0..machine.hit_components_count())
             .map(|index| {
                 let hit = machine.hit_component(index).expect("a hit");
-                let kind = if hit.as_hit_drawable().is_some() {
-                    "drawable"
-                } else {
-                    "other"
+                let kind = match hit.as_hit_drawable() {
+                    Some(drawable) => format!(
+                        "drawable early_out {}",
+                        drawable.early_outs(ListenerType::Move)
+                    ),
+                    None => "other".to_owned(),
                 };
                 format!("{kind} {}", place(&places, &hit.component()))
             })
@@ -205,6 +209,7 @@ fn script(live: &Live, machine: &RuntimeStateMachineInstanceHandle) -> Vec<Strin
         let id = index as i32 + 1;
         let before = reported(machine);
         let lifted = Vec2D::new(point.x, point.y - 40.0);
+        let hover = machine.with_instance_mut(|machine| machine.pointer_move(point, 0.0, id));
         machine.with_instance_mut(|machine| {
             machine.pointer_down(point, id, PointerButton::Primary);
             machine.pointer_move(Vec2D::new(point.x, point.y - 15.0), 0.0, id);
@@ -214,7 +219,7 @@ fn script(live: &Live, machine: &RuntimeStateMachineInstanceHandle) -> Vec<Strin
         step(live, machine);
         let taken = machine.with_instance_mut(|machine| machine.take_scroll_taken());
         lines.push(format!(
-            "press {index}: events {:?} taken {taken:?} offsets {:?}",
+            "press {index}: hover {hover:?} events {:?} taken {taken:?} offsets {:?}",
             fired_since(machine, before),
             offsets(live)
         ));
@@ -340,6 +345,15 @@ fn made_opaque(element: ObjectRef) -> Command {
         object: element,
         property: key("LayoutComponent", "drawableFlags"),
         value: CommandValue::Unsigned(u32::from(DrawableFlag::OPAQUE.0)),
+    }
+}
+
+/// A clear of the drawable flags, which lets a hit stop blocking.
+fn cleared_opaque(element: ObjectRef) -> Command {
+    Command::Set {
+        object: element,
+        property: key("LayoutComponent", "drawableFlags"),
+        value: CommandValue::Unsigned(0),
     }
 }
 
@@ -474,6 +488,7 @@ fn a_machine_bound_before_a_batch_equals_one_bound_after_it() {
                     }],
                 ),
                 ("set", &whole, vec![made_opaque(reference)]),
+                ("clear opaque", &whole, vec![cleared_opaque(reference)]),
             ];
             match create {
                 Ok(commands) => batches.push(("create", &without, commands)),
@@ -569,6 +584,10 @@ fn a_scene_machine_bound_before_a_batch_equals_one_bound_after_it() {
                 }],
             ));
             batches.push((format!("set {slot}"), vec![made_opaque(element)]));
+            batches.push((
+                format!("clear opaque {slot}"),
+                vec![cleared_opaque(element)],
+            ));
             if let Some(command) = to_the_root(element, &root_boxes, ObjectRef::Loaded(0)) {
                 batches.push((format!("move {slot}"), vec![command]));
             }
@@ -2713,6 +2732,218 @@ fn dropping_a_text_run_box_mid_press() {
     let late = Live::load(&b).expect("named_assets loads");
     late.frame(0.0);
     late.apply(&batch).expect("words box drops");
+    let fresh = bind(&late);
+    run_frames(&late, &fresh);
+    let expected = View::of(&late, &fresh);
+    assert_eq!(View::of(&early, &bound).difference(&expected), None);
+}
+
+// ---- Round 3: Value sets on Drawable.drawableFlags (OPAQUE) ----
+
+/// Two overlapping 40 by 40 boxes at (0, 0) in a 100 by 100 artboard: back
+/// box A (id 3, optional `Enter` listener firing "a_enter") and front box B
+/// (id 6, `Click` listener firing "b_click", starting with `front_flags`).
+fn overlapping_click_over_hover(front_flags: u64, with_back: bool) -> Vec<u8> {
+    use crate::live_move_fixture::paint_header;
+    use V::*;
+    let mut b = paint_header();
+    obj(&mut b, "Backboard", &[]);
+    obj(
+        &mut b,
+        "Artboard",
+        &[
+            ("name", S("opaque_early_out")),
+            ("width", F(100.0)),
+            ("height", F(100.0)),
+            ("styleId", U(2)),
+        ],
+    ); // 0
+    obj(&mut b, "LayoutCssStyle", &[("parentId", U(0))]); // 1
+    obj(&mut b, "LayoutComponentStyle", &[("parentId", U(0))]); // 2
+    let mut box_at = |b: &mut Vec<u8>, id: u64, name: &str, flags: u64| {
+        obj(
+            b,
+            "LayoutComponent",
+            &[
+                ("name", S(name)),
+                ("parentId", U(0)),
+                ("styleId", U(id + 1)),
+                ("width", F(40.0)),
+                ("height", F(40.0)),
+                ("drawableFlags", U(flags)),
+            ],
+        );
+        obj(b, "LayoutComponentStyle", &[("parentId", U(id))]);
+        obj(
+            b,
+            "LayoutCssStyle",
+            &[
+                ("parentId", U(id)),
+                ("position", U(2)),
+                ("insetLeft", F(0.0)),
+                ("insetLeftKind", U(1)),
+                ("insetTop", F(0.0)),
+                ("insetTopKind", U(1)),
+                ("width", F(40.0)),
+                ("widthKind", U(1)),
+                ("height", F(40.0)),
+                ("heightKind", U(1)),
+            ],
+        );
+    };
+    box_at(&mut b, 3, "a", 0); // 3, 4, 5
+    box_at(&mut b, 6, "b", front_flags); // 6, 7, 8
+    obj(
+        &mut b,
+        "Event",
+        &[("name", S("a_enter")), ("parentId", U(0))],
+    ); // 9
+    obj(
+        &mut b,
+        "Event",
+        &[("name", S("b_click")), ("parentId", U(0))],
+    ); // 10
+    obj(&mut b, "StateMachine", &[("name", S("sm"))]);
+    if with_back {
+        obj(&mut b, "StateMachineListener", &[("targetId", U(3))]);
+        obj(
+            &mut b,
+            "ListenerInputType",
+            &[("listenerTypeValue", U(ListenerType::Enter as u64))],
+        );
+        obj(&mut b, "ListenerFireEvent", &[("eventId", U(9))]);
+    }
+    obj(&mut b, "StateMachineListener", &[("targetId", U(6))]);
+    obj(
+        &mut b,
+        "ListenerInputType",
+        &[("listenerTypeValue", U(ListenerType::Click as u64))],
+    );
+    obj(&mut b, "ListenerFireEvent", &[("eventId", U(10))]);
+    obj(&mut b, "StateMachineLayer", &[]);
+    for state in ["EntryState", "AnyState", "ExitState"] {
+        obj(&mut b, state, &[]);
+    }
+    b
+}
+
+/// Finding 2 (set OPAQUE): setting `DrawableFlag::OPAQUE` on a front box
+/// whose only listener is `Click` (a `SetClass::Value` batch that rebuilds
+/// nothing) stops it from early-outing on `pointer_move`, so it returns
+/// `HitOpaque` and blocks hover on a back box behind it, matching a machine
+/// bound after the batch.
+#[test]
+fn setting_opaque_on_a_click_box_blocks_hover_behind_it() {
+    let bytes = overlapping_click_over_hover(0, true);
+    let batch = [made_opaque(ObjectRef::Loaded(6))];
+
+    let early = Live::load(&bytes).expect("scene loads");
+    early.frame(0.0);
+    let bound = bind(&early);
+    run_frames(&early, &bound);
+
+    // Before the batch, non-opaque B early-outs on moves and A hears Enter.
+    let before = reported(&bound);
+    let initial = bound.with_instance_mut(|m| m.pointer_move(Vec2D::new(20.0, 20.0), 0.0, 1));
+    assert_eq!(initial, HitResult::Hit);
+    assert_eq!(fired_since(&bound, before), ["a_enter"]);
+    bound.with_instance_mut(|m| m.pointer_move(Vec2D::new(90.0, 90.0), 0.0, 1));
+
+    let receipt = early.apply(&batch).expect("Value set applies");
+    assert!(!receipt.rebuilt, "drawableFlags is SetClass::Value");
+    run_frames(&early, &bound);
+
+    let before = reported(&bound);
+    let after = bound.with_instance_mut(|m| m.pointer_move(Vec2D::new(20.0, 20.0), 0.0, 1));
+    assert_eq!(
+        after,
+        HitResult::HitOpaque,
+        "opaque B must not early-out on move"
+    );
+    assert_eq!(
+        fired_since(&bound, before),
+        Vec::<String>::new(),
+        "opaque B must block A's Enter listener"
+    );
+    bound.with_instance_mut(|m| m.pointer_move(Vec2D::new(90.0, 90.0), 0.0, 1));
+
+    let late = Live::load(&bytes).expect("scene loads");
+    late.frame(0.0);
+    late.apply(&batch).expect("Value set applies");
+    let fresh = bind(&late);
+    run_frames(&late, &fresh);
+    let expected = View::of(&late, &fresh);
+    assert_eq!(View::of(&early, &bound).difference(&expected), None);
+}
+
+/// Finding 2 (clear OPAQUE): clearing `DrawableFlag::OPAQUE` on a box whose
+/// only listener is `Click` (a `SetClass::Value` batch that rebuilds nothing)
+/// lets it early-out on `pointer_move` again, returning `HitResult::None`
+/// alone and letting hover reach a back box behind it, matching a machine
+/// bound after the batch.
+#[test]
+fn clearing_opaque_on_a_click_box_lets_moves_early_out_and_reach_behind_it() {
+    let opaque = u64::from(DrawableFlag::OPAQUE.0);
+    let batch = [cleared_opaque(ObjectRef::Loaded(6))];
+
+    // Case 1: B alone returns HitResult::None after OPAQUE is cleared.
+    let alone_bytes = overlapping_click_over_hover(opaque, false);
+    let early_alone = Live::load(&alone_bytes).expect("scene loads");
+    early_alone.frame(0.0);
+    let bound_alone = bind(&early_alone);
+    run_frames(&early_alone, &bound_alone);
+    assert_eq!(
+        bound_alone.with_instance_mut(|m| m.pointer_move(Vec2D::new(20.0, 20.0), 0.0, 1)),
+        HitResult::HitOpaque
+    );
+    let receipt = early_alone.apply(&batch).expect("Value set applies");
+    assert!(!receipt.rebuilt, "drawableFlags is SetClass::Value");
+    run_frames(&early_alone, &bound_alone);
+    assert_eq!(
+        bound_alone.with_instance_mut(|m| m.pointer_move(Vec2D::new(20.0, 20.0), 0.0, 1)),
+        HitResult::None,
+        "non-opaque Click-only B must early-out on move"
+    );
+
+    let late_alone = Live::load(&alone_bytes).expect("scene loads");
+    late_alone.frame(0.0);
+    late_alone.apply(&batch).expect("Value set applies");
+    let fresh_alone = bind(&late_alone);
+    run_frames(&late_alone, &fresh_alone);
+    let expected_alone = View::of(&late_alone, &fresh_alone);
+    assert_eq!(
+        View::of(&early_alone, &bound_alone).difference(&expected_alone),
+        None
+    );
+
+    // Case 2: B over A lets A's Enter listener fire after OPAQUE is cleared.
+    let pair_bytes = overlapping_click_over_hover(opaque, true);
+    let early = Live::load(&pair_bytes).expect("scene loads");
+    early.frame(0.0);
+    let bound = bind(&early);
+    run_frames(&early, &bound);
+    let before = reported(&bound);
+    assert_eq!(
+        bound.with_instance_mut(|m| m.pointer_move(Vec2D::new(20.0, 20.0), 0.0, 1)),
+        HitResult::HitOpaque
+    );
+    assert_eq!(fired_since(&bound, before), Vec::<String>::new());
+    bound.with_instance_mut(|m| m.pointer_move(Vec2D::new(90.0, 90.0), 0.0, 1));
+
+    let receipt = early.apply(&batch).expect("Value set applies");
+    assert!(!receipt.rebuilt, "drawableFlags is SetClass::Value");
+    run_frames(&early, &bound);
+    let before = reported(&bound);
+    assert_eq!(
+        bound.with_instance_mut(|m| m.pointer_move(Vec2D::new(20.0, 20.0), 0.0, 1)),
+        HitResult::Hit
+    );
+    assert_eq!(fired_since(&bound, before), ["a_enter"]);
+    bound.with_instance_mut(|m| m.pointer_move(Vec2D::new(90.0, 90.0), 0.0, 1));
+
+    let late = Live::load(&pair_bytes).expect("scene loads");
+    late.frame(0.0);
+    late.apply(&batch).expect("Value set applies");
     let fresh = bind(&late);
     run_frames(&late, &fresh);
     let expected = View::of(&late, &fresh);

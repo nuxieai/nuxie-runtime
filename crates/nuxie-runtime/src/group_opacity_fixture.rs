@@ -133,6 +133,11 @@ pub enum Item {
     Photo {
         at: (f32, f32),
     },
+    /// The file's picture scaled by `scale`, its top left at `at`.
+    ScaledPhoto {
+        at: (f32, f32),
+        scale: (f32, f32),
+    },
     /// A text title in the file's font, its top left at `at`.
     Title {
         at: (f32, f32),
@@ -177,6 +182,20 @@ pub enum Item {
         transform_affects_stroke: bool,
         foreground: bool,
     },
+    /// A non-CSS `LayoutComponent` holding a paintless `ForegroundLayoutDrawable`.
+    PaintlessForeground {
+        at: (f32, f32),
+        size: (f32, f32),
+    },
+    /// An empty `ArtboardComponentList`.
+    EmptyList,
+    /// A `TextInput`, optionally holding a child `TextInputText` helper drawable.
+    TextInput {
+        at: (f32, f32),
+        with_text_drawable: bool,
+    },
+    /// A `ScriptedDrawable` with no bound override.
+    ScriptedDrawable,
     /// A video at its poster's natural size, its top left at `at`. It plays
     /// nothing, and its poster is the file's picture.
     Video {
@@ -869,6 +888,22 @@ impl Board<'_> {
                     ],
                 );
             }
+            Item::ScaledPhoto { at, scale } => {
+                let asset = self.assets.photo;
+                self.add(
+                    "Image",
+                    &[
+                        ("parentId", U(parent)),
+                        ("assetId", U(asset)),
+                        ("x", F(at.0)),
+                        ("y", F(at.1)),
+                        ("scaleX", F(scale.0)),
+                        ("scaleY", F(scale.1)),
+                        ("originX", F(0.0)),
+                        ("originY", F(0.0)),
+                    ],
+                );
+            }
             Item::Title {
                 at,
                 size,
@@ -1077,6 +1112,44 @@ impl Board<'_> {
                     "SolidColor",
                     &[("parentId", U(stroke)), ("colorValue", Color(*color))],
                 );
+            }
+            Item::PaintlessForeground { at, size } => {
+                let style = self.next + 1;
+                let id = self.add(
+                    "LayoutComponent",
+                    &[
+                        ("name", S("paintless_fg_host")),
+                        ("parentId", U(parent)),
+                        ("styleId", U(style)),
+                        ("x", F(at.0)),
+                        ("y", F(at.1)),
+                        ("width", F(size.0)),
+                        ("height", F(size.1)),
+                    ],
+                );
+                self.add("LayoutComponentStyle", &[("parentId", U(id))]);
+                self.add("ForegroundLayoutDrawable", &[("parentId", U(id))]);
+            }
+            Item::EmptyList => {
+                self.add(
+                    "ArtboardComponentList",
+                    &[("name", S("empty_list")), ("parentId", U(parent))],
+                );
+            }
+            Item::TextInput {
+                at,
+                with_text_drawable,
+            } => {
+                let input = self.add(
+                    "TextInput",
+                    &[("parentId", U(parent)), ("x", F(at.0)), ("y", F(at.1))],
+                );
+                if *with_text_drawable {
+                    self.add("TextInputText", &[("parentId", U(input))]);
+                }
+            }
+            Item::ScriptedDrawable => {
+                self.add("ScriptedDrawable", &[("parentId", U(parent))]);
             }
             Item::StrokedLayoutBox {
                 at,

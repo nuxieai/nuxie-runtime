@@ -3162,3 +3162,436 @@ fn fading_box_stroked_zero_scaled_foreground_layout_canvas_does_not_crop() {
         },
     );
 }
+
+fn one_by_one_png() -> Vec<u8> {
+    vec![
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6,
+        0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 11, 73, 68, 65, 84, 120, 156, 99, 248, 15, 4, 0, 9,
+        251, 3, 253, 251, 94, 107, 43, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ]
+}
+
+/// Helper for UNIV-8032 table-row tests: an unclipped CSS root holding a
+/// non-clipping fading box with two overlapping painted siblings plus `extra`.
+/// With no clip in force, any truly-empty/skipped entry keeps one picture
+/// (`expect_picture = true`), while any unknown bound falls back to opacity
+/// scopes (`expect_picture = false`).
+fn assert_unclipped_fading_box_row(
+    what: &str,
+    extra: Item,
+    units: Vec<Unit>,
+    photo: Option<Vec<u8>>,
+    expect_picture: bool,
+) {
+    let bytes = Scene {
+        root: Unit {
+            frame_clip: false,
+            overflow: Overflow::Visible,
+            items: vec![Item::Block(Block {
+                name: Some("fading"),
+                at: (20.0, 20.0),
+                size: (160.0, 160.0),
+                opacity: Some(0.5),
+                items: vec![
+                    Item::Block(Block {
+                        name: Some("a"),
+                        at: (0.0, 0.0),
+                        size: (100.0, 100.0),
+                        color: Some(0xffff_0000),
+                        ..Block::default()
+                    }),
+                    Item::Block(Block {
+                        name: Some("b"),
+                        at: (40.0, 40.0),
+                        size: (100.0, 100.0),
+                        color: Some(0xff00_00ff),
+                        ..Block::default()
+                    }),
+                    extra,
+                ],
+                ..Block::default()
+            })],
+            ..Unit::css(300.0, 300.0)
+        },
+        units,
+        photo,
+    }
+    .bytes();
+    let frame = Stage::new(&bytes, 2048).frame(IDENTITY);
+    if expect_picture {
+        assert_eq!(
+            canvas_sizes(&frame).len(),
+            1,
+            "{what}: expected one picture, got {:?}",
+            canvas_sizes(&frame)
+        );
+        assert_eq!(composites(&frame), [0.5], "{what}: composite at 0.5");
+        assert!(
+            scopes(&frame).is_empty(),
+            "{what}: no fallback scopes, got {:?}",
+            scopes(&frame)
+        );
+    } else {
+        assert!(
+            canvas_sizes(&frame).is_empty(),
+            "{what}: expected unknown bound fallback (no picture), got {:?}",
+            canvas_sizes(&frame)
+        );
+        assert!(
+            !scopes(&frame).is_empty(),
+            "{what}: expected fallback opacity scopes"
+        );
+    }
+}
+
+/// Table row 1: Text (`Text::ink_world_bounds`), empty or whitespace-only ->
+/// truly exact empty, box keeps its picture.
+#[test]
+fn drawn_run_table_row_1_text_empty_and_whitespace_takes_picture() {
+    for (what, text) in [("empty text", ""), ("whitespace text", "   ")] {
+        assert_unclipped_fading_box_row(
+            what,
+            Item::Title {
+                at: (10.0, 10.0),
+                size: (120.0, 40.0),
+                text,
+                color: 0xff00_0000,
+            },
+            Vec::new(),
+            None,
+            true,
+        );
+    }
+}
+
+/// Table row 2: Image (`Image::painted_world_bounds`), zero-scaled non-mesh
+/// image -> truly exact empty (`paints = None`), box keeps its picture; empty
+/// `local_bounds` (no image asset) -> `None` -> unknown, box falls back.
+#[test]
+fn drawn_run_table_row_2_image_zero_scaled_takes_picture() {
+    assert_unclipped_fading_box_row(
+        "zero-scaled loaded image",
+        Item::ScaledPhoto {
+            at: (10.0, 10.0),
+            scale: (1.0, 0.0),
+        },
+        Vec::new(),
+        Some(one_by_one_png()),
+        true,
+    );
+}
+
+/// Table row 3: Shape with paints (`Shape::painted_world_bounds`), collapsed
+/// line -> empty Exact means unknown, box falls back.
+#[test]
+fn drawn_run_table_row_3_shape_collapsed_is_unknown() {
+    assert_unclipped_fading_box_row(
+        "collapsed horizontal stroked line",
+        Item::StrokedPath {
+            points: vec![(10.0, 10.0), (100.0, 10.0)],
+            thickness: 10.0,
+            color: 0xffff_0000,
+            cap: 0,
+            transform_affects_stroke: true,
+        },
+        Vec::new(),
+        None,
+        false,
+    );
+}
+
+/// Table row 4: LayoutComponent proxy (`LayoutComponent::painted_world_bounds`),
+/// zero-scaled box with unscaled stroke -> empty Exact means unknown, box falls
+/// back; paintless box proxy is skipped and keeps the picture.
+#[test]
+fn drawn_run_table_row_4_layout_proxy_zero_scaled_is_unknown() {
+    assert_unclipped_fading_box_row(
+        "zero-scaled CSS box with unscaled stroke",
+        Item::Block(Block {
+            name: Some("collapsed"),
+            at: (10.0, 10.0),
+            size: (60.0, 30.0),
+            scale: Some((1.0, 0.0)),
+            stroke: Some((10.0, 0xffff_0000)),
+            stroke_transform_affects: Some(false),
+            ..Block::default()
+        }),
+        Vec::new(),
+        None,
+        false,
+    );
+    assert_unclipped_fading_box_row(
+        "zero-scaled non-CSS layout box with unscaled stroke",
+        Item::StrokedLayoutBox {
+            at: (10.0, 10.0),
+            size: (60.0, 30.0),
+            scale: (1.0, 0.0),
+            thickness: 10.0,
+            color: 0xffff_0000,
+            transform_affects_stroke: false,
+            foreground: false,
+        },
+        Vec::new(),
+        None,
+        false,
+    );
+}
+
+/// Table row 5: ForegroundLayoutDrawable (`Drawable::painted_bounds_from_local`),
+/// zero-scaled box with unscaled foreground stroke -> empty Exact means unknown,
+/// box falls back.
+#[test]
+fn drawn_run_table_row_5_foreground_layout_zero_scaled_is_unknown() {
+    assert_unclipped_fading_box_row(
+        "zero-scaled foreground layout stroke",
+        Item::StrokedLayoutBox {
+            at: (10.0, 10.0),
+            size: (60.0, 30.0),
+            scale: (1.0, 0.0),
+            thickness: 10.0,
+            color: 0xffff_0000,
+            transform_affects_stroke: false,
+            foreground: true,
+        },
+        Vec::new(),
+        None,
+        false,
+    );
+}
+
+/// Table row 6: NestedArtboard / CSS slot host (`hosted_bound`), empty hosted
+/// unit -> Term::Empty, box keeps its picture; unclipped unit with unknown
+/// content -> Term::Unknown, box falls back.
+#[test]
+fn drawn_run_table_row_6_nested_artboard_empty_takes_picture_and_unknown_falls_back() {
+    assert_unclipped_fading_box_row(
+        "empty hosted CSS unit",
+        Item::Host(Host::plain("empty_host", 0, (10.0, 10.0), 1.0)),
+        vec![Unit::css(80.0, 80.0)],
+        None,
+        true,
+    );
+    assert_unclipped_fading_box_row(
+        "unclipped hosted CSS unit with video",
+        Item::Host(Host::plain("unknown_host", 0, (10.0, 10.0), 1.0)),
+        vec![Unit {
+            items: vec![Item::Video { at: (0.0, 0.0) }],
+            ..Unit::css(80.0, 80.0)
+        }],
+        Some(one_by_one_png()),
+        false,
+    );
+}
+
+/// Table row 7: ArtboardComponentList with a mounted row (`is_list`) -> always
+/// Term::Unknown, box falls back to opacity scopes; an empty list has
+/// `will_draw() == false` and is skipped, so the box keeps its picture.
+#[test]
+fn drawn_run_table_row_7_component_list_is_unknown() {
+    assert_unclipped_fading_box_row(
+        "empty ArtboardComponentList",
+        Item::EmptyList,
+        Vec::new(),
+        None,
+        true,
+    );
+    let bytes = Page {
+        clips: false,
+        fade: Some(0.5),
+        fade_size: (160.0, 160.0),
+        fade_overflow: Overflow::Visible,
+        fade_color: Some(0xffff_0000),
+        ..Page::one((300.0, 300.0), Unit::rive(80.0, 80.0))
+    }
+    .bytes();
+    let frame = Stage::page(&bytes, 2048).frame(IDENTITY);
+    assert!(
+        canvas_sizes(&frame).is_empty(),
+        "mounted ArtboardComponentList: expected unknown bound fallback (no picture), got {:?}",
+        canvas_sizes(&frame)
+    );
+    assert!(
+        !scopes(&frame).is_empty(),
+        "mounted ArtboardComponentList: expected fallback opacity scopes"
+    );
+}
+
+/// Table row 8: TextInput (`TextInput::painted_world_bounds`) -> Approximate/None
+/// -> Term::Unknown, box falls back.
+#[test]
+fn drawn_run_table_row_8_text_input_is_unknown() {
+    assert_unclipped_fading_box_row(
+        "text input",
+        Item::TextInput {
+            at: (10.0, 10.0),
+            with_text_drawable: false,
+        },
+        Vec::new(),
+        None,
+        false,
+    );
+}
+
+/// Table row 9: TextInput helper drawable (`TextInputText`, default
+/// `CoreObject::painted_world_bounds`) -> BoundsFidelity::None -> Term::Unknown,
+/// box falls back.
+#[test]
+fn drawn_run_table_row_9_text_input_helper_drawable_is_unknown() {
+    assert_unclipped_fading_box_row(
+        "text input with TextInputText helper",
+        Item::TextInput {
+            at: (10.0, 10.0),
+            with_text_drawable: true,
+        },
+        Vec::new(),
+        None,
+        false,
+    );
+}
+
+/// Table row 10: Video (default `CoreObject::painted_world_bounds`) ->
+/// BoundsFidelity::None -> Term::Unknown, box falls back.
+#[test]
+fn drawn_run_table_row_10_video_is_unknown() {
+    assert_unclipped_fading_box_row(
+        "video",
+        Item::Video { at: (10.0, 10.0) },
+        Vec::new(),
+        Some(one_by_one_png()),
+        false,
+    );
+}
+
+/// Table row 11: ScriptedDrawable without a draw script has `will_draw() == false`
+/// and is skipped by `draw_range_step` (box keeps its picture); when drawing,
+/// `entry_term` returns `Term::Unknown` (pinned in `group_opacity::tests`).
+#[test]
+fn drawn_run_table_row_11_scripted_drawable_unscripted_is_skipped() {
+    assert_unclipped_fading_box_row(
+        "unscripted ScriptedDrawable",
+        Item::ScriptedDrawable,
+        Vec::new(),
+        None,
+        true,
+    );
+}
+
+/// Table row 12: LayoutComponent closing entry (`closes_bracket`) and paintless
+/// child box proxy -> skipped by `entry_paints`, box keeps its picture.
+#[test]
+fn drawn_run_table_row_12_layout_closing_entry_is_skipped() {
+    assert_unclipped_fading_box_row(
+        "paintless child block with closing LayoutComponent entry",
+        Item::Block(Block {
+            name: Some("empty_wrapper"),
+            at: (10.0, 10.0),
+            size: (60.0, 60.0),
+            ..Block::default()
+        }),
+        Vec::new(),
+        None,
+        true,
+    );
+}
+
+/// Table row 13: ClippingShape proxy markers (`ClipStart` / `ClipEnd`) ->
+/// skipped by `draw_range_step` / `entry_paints`, box keeps its picture.
+#[test]
+fn drawn_run_table_row_13_clipping_shape_markers_are_skipped() {
+    assert_unclipped_fading_box_row(
+        "clipping shape around exact shape",
+        Item::Clipped {
+            at: (10.0, 10.0),
+            size: (80.0, 80.0),
+            items: vec![Item::Shape {
+                at: (20.0, 20.0),
+                size: (40.0, 40.0),
+                color: 0xff00_ffff,
+            }],
+        },
+        Vec::new(),
+        None,
+        true,
+    );
+}
+
+/// Table row 14: LayerMask proxy markers (`MaskStart` / `MaskEnd`) -> skipped
+/// without jumping, inner exact shape is bounded, box keeps its picture (the
+/// LayerMask itself allocates its own two mask canvases alongside the box's
+/// `(192, 192)` picture).
+#[test]
+fn drawn_run_table_row_14_layer_mask_markers_are_skipped() {
+    let bytes = Scene {
+        root: Unit {
+            frame_clip: false,
+            overflow: Overflow::Visible,
+            items: vec![Item::Block(Block {
+                name: Some("fading"),
+                at: (20.0, 20.0),
+                size: (160.0, 160.0),
+                opacity: Some(0.5),
+                items: vec![
+                    Item::Block(Block {
+                        name: Some("a"),
+                        at: (0.0, 0.0),
+                        size: (100.0, 100.0),
+                        color: Some(0xffff_0000),
+                        ..Block::default()
+                    }),
+                    Item::Block(Block {
+                        name: Some("b"),
+                        at: (40.0, 40.0),
+                        size: (100.0, 100.0),
+                        color: Some(0xff00_00ff),
+                        ..Block::default()
+                    }),
+                    Item::Masked {
+                        at: (10.0, 10.0),
+                        size: (80.0, 80.0),
+                        items: vec![Item::Shape {
+                            at: (20.0, 20.0),
+                            size: (40.0, 40.0),
+                            color: 0xff00_ffff,
+                        }],
+                    },
+                ],
+                ..Block::default()
+            })],
+            ..Unit::css(300.0, 300.0)
+        },
+        units: Vec::new(),
+        photo: None,
+    }
+    .bytes();
+    let frame = Stage::new(&bytes, 2048).frame(IDENTITY);
+    assert!(
+        canvas_sizes(&frame).contains(&(192, 192)),
+        "layer mask markers skipped: expected box picture (192, 192), got {:?}",
+        canvas_sizes(&frame)
+    );
+    assert_eq!(composites(&frame), [0.5], "box picture composited at 0.5");
+    assert!(scopes(&frame).is_empty(), "no fallback scopes");
+}
+
+/// Table row 16: Paintless Shape and paintless ForegroundLayoutDrawable ->
+/// skipped by `entry_paints`, box keeps its picture.
+#[test]
+fn drawn_run_table_row_16_paintless_shape_and_foreground_are_skipped() {
+    assert_unclipped_fading_box_row(
+        "paintless shape",
+        Item::PaintlessShape { at: (10.0, 10.0) },
+        Vec::new(),
+        None,
+        true,
+    );
+    assert_unclipped_fading_box_row(
+        "paintless foreground layout drawable",
+        Item::PaintlessForeground {
+            at: (10.0, 10.0),
+            size: (50.0, 50.0),
+        },
+        Vec::new(),
+        None,
+        true,
+    );
+}

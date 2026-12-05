@@ -609,7 +609,7 @@ impl<'a> SceneWriter<'a> {
         };
         let receipt =
             Artboard::apply_commands(&root, commands, route).map_err(CommandRefusal::Batch)?;
-        if receipt.rebuilt || receipt.written > 0 {
+        if receipt.rebuilt || receipt.written > 0 || receipt.source_rebound {
             self.changes += 1;
         }
         let created = root

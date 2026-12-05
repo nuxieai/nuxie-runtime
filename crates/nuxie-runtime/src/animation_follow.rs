@@ -101,7 +101,7 @@ pub enum FollowSample {
 /// One resolved scene-file follow link owned by a CSS-mode artboard instance.
 pub(crate) struct SceneFollowLink {
     pub(crate) record: CoreHandle,
-    pub(crate) source: Option<CoreHandle>,
+    pub(crate) source: RefCell<Option<CoreHandle>>,
     pub(crate) instance: RefCell<LinearAnimationInstance>,
 }
 

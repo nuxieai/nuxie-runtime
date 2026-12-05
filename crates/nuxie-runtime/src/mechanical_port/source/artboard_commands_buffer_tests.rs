@@ -115,6 +115,30 @@ fn every_kind() -> Vec<Command> {
             element: ObjectRef::Loaded(6),
             exit: Some((ObjectRef::Id(11), vec![Some(ObjectRef::Id(7)), None])),
         },
+        Command::PlayFollow {
+            motion: CommandId::MAX - 2,
+            definition: ObjectRef::Id(11),
+            targets: Vec::new(),
+            source: None,
+        },
+        Command::PlayFollow {
+            motion: 4,
+            definition: ObjectRef::Loaded(5),
+            targets: vec![
+                Some(ObjectRef::Id(1 << 40)),
+                None,
+                Some(ObjectRef::Loaded(u32::MAX)),
+            ],
+            source: Some(ObjectRef::Id(1 << 35)),
+        },
+        Command::BindSource {
+            motion: 4,
+            source: None,
+        },
+        Command::BindSource {
+            motion: CommandId::MAX - 2,
+            source: Some(ObjectRef::Loaded(9)),
+        },
     ]
 }
 
@@ -133,12 +157,14 @@ fn form(command: &Command) -> &'static str {
         Command::Drop { exit: Some(_), .. } => "drop with an exit",
         Command::Move { .. } => "move",
         Command::Play { .. } => "play",
+        Command::PlayFollow { .. } => "play follow",
+        Command::BindSource { .. } => "bind source",
         Command::End { .. } => "end",
     }
 }
 
 /// Every form `form` names.
-const FORMS: [&str; 8] = [
+const FORMS: [&str; 10] = [
     "create",
     "definition part",
     "set",
@@ -146,6 +172,8 @@ const FORMS: [&str; 8] = [
     "drop with an exit",
     "move",
     "play",
+    "play follow",
+    "bind source",
     "end",
 ];
 
@@ -204,7 +232,7 @@ fn every_command_and_value_kind_round_trips() {
         lengths,
         [
             44, 44, 28, 28, 28, 28, 28, 28, 28, 28, 28, 32, 32, 32, 40, 28, 32, 36, 36, 36, 28, 32,
-            20, 20, 44, 44, 44, 44, 32, 68, 16, 16, 36, 60
+            20, 20, 44, 44, 44, 44, 32, 68, 16, 16, 36, 60, 44, 80, 28, 28
         ]
     );
     let empty = encode_commands(&[]).expect("encodes");
@@ -893,13 +921,278 @@ fn motion_malformations() -> Vec<(&'static str, Mutation, usize, Option<usize>, 
             DecodeProblem::UnknownReferenceKind(3),
         ),
         (
-            "an unknown tag past the motion records",
-            |bytes| put_u16(bytes, 124, 7),
+            "an unknown tag past the motion and follow records",
+            |bytes| put_u16(bytes, 124, 9),
             124,
             Some(2),
-            DecodeProblem::UnknownTag(7),
+            DecodeProblem::UnknownTag(9),
         ),
     ]
+}
+
+/// The follow records, byte for byte: `PlayFollow` (tag 7) is its motion id,
+/// its optional source reference, its definition reference, target count and
+/// targets; `BindSource` (tag 8) is its motion id and optional source
+/// reference.
+#[test]
+fn the_follow_records_are_laid_out_as_documented() {
+    let bytes = encode_commands(&[
+        Command::PlayFollow {
+            motion: 12,
+            definition: ObjectRef::Id(1000),
+            targets: vec![Some(ObjectRef::Loaded(6)), None],
+            source: Some(ObjectRef::Loaded(9)),
+        },
+        Command::PlayFollow {
+            motion: 13,
+            definition: ObjectRef::Id(1000),
+            targets: Vec::new(),
+            source: None,
+        },
+        Command::BindSource {
+            motion: 12,
+            source: Some(ObjectRef::Id(0x0102_0304_0506_0708)),
+        },
+        Command::BindSource {
+            motion: 13,
+            source: None,
+        },
+    ])
+    .expect("encodes");
+    let reference = |kind: u32, value: u64| {
+        let mut out = kind.to_le_bytes().to_vec();
+        out.extend_from_slice(&value.to_le_bytes());
+        out
+    };
+    let mut expected = Vec::new();
+    expected.extend_from_slice(b"NXCB");
+    expected.extend_from_slice(&[1, 0, 0, 0]);
+    expected.extend_from_slice(&(24u64 + 68 + 44 + 28 + 28).to_le_bytes());
+    expected.extend_from_slice(&SCHEMA_DIGEST.to_le_bytes());
+    // PlayFollow (tag 7), connected source, two targets (68 bytes).
+    expected.extend_from_slice(&[7, 0, 0, 0, 68, 0, 0, 0]);
+    expected.extend_from_slice(&12u64.to_le_bytes());
+    expected.extend(reference(1, 9));
+    expected.extend(reference(2, 1000));
+    expected.extend_from_slice(&2u32.to_le_bytes());
+    expected.extend(reference(1, 6));
+    expected.extend(reference(0, 0));
+    // PlayFollow (tag 7), unconnected source, zero targets (44 bytes).
+    expected.extend_from_slice(&[7, 0, 0, 0, 44, 0, 0, 0]);
+    expected.extend_from_slice(&13u64.to_le_bytes());
+    expected.extend(reference(0, 0));
+    expected.extend(reference(2, 1000));
+    expected.extend_from_slice(&0u32.to_le_bytes());
+    // BindSource (tag 8), connected source (28 bytes).
+    expected.extend_from_slice(&[8, 0, 0, 0, 28, 0, 0, 0]);
+    expected.extend_from_slice(&12u64.to_le_bytes());
+    expected.extend(reference(2, 0x0102_0304_0506_0708));
+    // BindSource (tag 8), unconnected source (28 bytes).
+    expected.extend_from_slice(&[8, 0, 0, 0, 28, 0, 0, 0]);
+    expected.extend_from_slice(&13u64.to_le_bytes());
+    expected.extend(reference(0, 0));
+    assert_eq!(bytes, expected);
+}
+
+/// Base buffer for follow-record malformation tests:
+/// - record 0 (`PlayFollow`, bytes 24..92): header 24..32, motion 32..40,
+///   source 40..52, definition 52..64, count 64..68, target 0 68..80,
+///   target 1 80..92.
+/// - record 1 (`BindSource`, bytes 92..120): header 92..100, motion 100..108,
+///   source 108..120.
+fn follow_table_base() -> Vec<u8> {
+    let bytes = encode_commands(&[
+        Command::PlayFollow {
+            motion: 12,
+            definition: ObjectRef::Id(1000),
+            targets: vec![Some(ObjectRef::Loaded(6)), None],
+            source: Some(ObjectRef::Loaded(9)),
+        },
+        Command::BindSource {
+            motion: 12,
+            source: None,
+        },
+    ])
+    .expect("encodes");
+    assert_eq!(bytes.len(), 120);
+    bytes
+}
+
+#[test]
+fn a_malformed_follow_record_is_refused_whole_with_its_byte_and_record() {
+    let cases: Vec<(&'static str, Mutation, usize, Option<usize>, DecodeProblem)> = vec![
+        (
+            "a play follow cut before its target count",
+            |bytes| put_u32(bytes, 28, 36),
+            28,
+            Some(0),
+            DecodeProblem::RecordLength {
+                declared: 36,
+                expected: 44,
+            },
+        ),
+        (
+            "a play follow counting more targets than it holds",
+            |bytes| put_u32(bytes, 64, 3),
+            28,
+            Some(0),
+            DecodeProblem::RecordLength {
+                declared: 68,
+                expected: 80,
+            },
+        ),
+        (
+            "a play follow counting fewer targets than it holds",
+            |bytes| put_u32(bytes, 64, 1),
+            28,
+            Some(0),
+            DecodeProblem::RecordLength {
+                declared: 68,
+                expected: 56,
+            },
+        ),
+        (
+            "a play follow counting u32::MAX targets",
+            |bytes| put_u32(bytes, 64, u32::MAX),
+            28,
+            Some(0),
+            DecodeProblem::RecordLength {
+                declared: 68,
+                expected: 44 + 12 * u64::from(u32::MAX),
+            },
+        ),
+        (
+            "a play follow with an unknown source reference kind",
+            |bytes| put_u32(bytes, 40, 3),
+            40,
+            Some(0),
+            DecodeProblem::UnknownReferenceKind(3),
+        ),
+        (
+            "a play follow with no source but non-zero value",
+            |bytes| {
+                put_u32(bytes, 40, 0);
+                put_u32(bytes, 44, 5);
+            },
+            44,
+            Some(0),
+            DecodeProblem::ReservedNotZero,
+        ),
+        (
+            "a play follow with no definition",
+            |bytes| put_u32(bytes, 52, 0),
+            52,
+            Some(0),
+            DecodeProblem::MissingReference,
+        ),
+        (
+            "a play follow target of unknown kind",
+            |bytes| put_u32(bytes, 68, 7),
+            68,
+            Some(0),
+            DecodeProblem::UnknownReferenceKind(7),
+        ),
+        (
+            "a play follow empty target with non-zero value",
+            |bytes| put_u32(bytes, 84, 1),
+            84,
+            Some(0),
+            DecodeProblem::ReservedNotZero,
+        ),
+        (
+            "a play follow reserved header byte",
+            |bytes| bytes[26] = 1,
+            26,
+            Some(0),
+            DecodeProblem::ReservedNotZero,
+        ),
+        (
+            "a bind source shorter than its layout",
+            |bytes| put_u32(bytes, 96, 20),
+            96,
+            Some(1),
+            DecodeProblem::RecordLength {
+                declared: 20,
+                expected: 28,
+            },
+        ),
+        (
+            "a bind source longer than its layout",
+            |bytes| {
+                bytes.extend_from_slice(&[0; 4]);
+                put_u32(bytes, 96, 32);
+                fix_length(bytes);
+            },
+            96,
+            Some(1),
+            DecodeProblem::RecordLength {
+                declared: 32,
+                expected: 28,
+            },
+        ),
+        (
+            "a bind source with no source and non-zero value",
+            |bytes| put_u32(bytes, 112, 9),
+            112,
+            Some(1),
+            DecodeProblem::ReservedNotZero,
+        ),
+        (
+            "a bind source with unknown reference kind",
+            |bytes| put_u32(bytes, 108, 4),
+            108,
+            Some(1),
+            DecodeProblem::UnknownReferenceKind(4),
+        ),
+        (
+            "a bind source loaded index past 32 bits",
+            |bytes| {
+                put_u32(bytes, 108, 1);
+                bytes[116] = 1;
+            },
+            112,
+            Some(1),
+            DecodeProblem::LoadedIndexTooWide(1 << 32),
+        ),
+        (
+            "a bind source reserved header byte",
+            |bytes| bytes[94] = 1,
+            94,
+            Some(1),
+            DecodeProblem::ReservedNotZero,
+        ),
+    ];
+    for (name, mutate, offset, command, problem) in cases {
+        let mut bytes = follow_table_base();
+        mutate(&mut bytes);
+        refused_whole(name, bytes, offset, command, problem);
+    }
+    assert_eq!(
+        decode_commands(&follow_table_base()).map(|batch| batch.len()),
+        Ok(2)
+    );
+}
+
+/// Follow refusals take the next free codes starting at 79, in declaration order.
+#[test]
+fn each_follow_refusal_has_the_next_code() {
+    use crate::page_player::command_buffer::batch_problem_code;
+    let source = ObjectRef::Loaded(6);
+    for (problem, code) in [
+        (BatchProblem::DuplicateFollow, 79),
+        (
+            BatchProblem::FollowDefinitionPropertyNotSettable { property: 60038 },
+            80,
+        ),
+        (BatchProblem::FollowRangeEmpty, 81),
+        (BatchProblem::FollowDefinitionRequiresPlayFollow, 82),
+        (BatchProblem::DefinitionHasNoFollow, 83),
+        (BatchProblem::NotCssMode, 84),
+        (BatchProblem::NotAFollowSource { source, kind: 409 }, 85),
+        (BatchProblem::NotAFollowMotion(42), 86),
+    ] {
+        assert_eq!(batch_problem_code(&problem), code, "{problem:?}");
+    }
 }
 
 /// Stage 3e: each malformation of a motion record is refused whole with
@@ -1188,6 +1481,10 @@ fn a_mutated_buffer_is_refused_whole_or_applied_whole() {
     // Stage 3e: one batch of every form, on flex_row.
     let mut motions = every_form_scenario().swap_remove(0).0;
     motions.extend([
+        Command::BindSource {
+            motion: 5003,
+            source: None,
+        },
         Command::End { motion: 5002 },
         Command::Move {
             id: ObjectRef::Loaded(16),
@@ -1419,19 +1716,46 @@ fn every_form_scenario() -> Vec<(Vec<Command>, Vec<f32>)> {
     ));
     first.extend(fade(1000, 0, &[0]));
     first.extend(fade(2000, 1, &[0, 1]));
-    // Every id a batch gives rises above the instance's mark: the fades
-    // give 1000 to 2008, so the motions take 5001 and up.
+    first.extend(fade(3000, 0, &[0]));
+    first.push(Command::Create {
+        id: 3020,
+        kind: kind("AnimationFollow"),
+        parent: None,
+        after: None,
+    });
+    first.push(Command::Set {
+        object: ObjectRef::Id(3020),
+        property: key("AnimationFollow", "rangeStart"),
+        value: CommandValue::Number(0.0),
+    });
+    first.push(Command::Set {
+        object: ObjectRef::Id(3020),
+        property: key("AnimationFollow", "rangeEnd"),
+        value: CommandValue::Number(100.0),
+    });
+    // Every id a batch gives rises above the instance's mark: the definitions
+    // give 1000 to 3020, so the motions take 5001 and up.
     first.push(play(5001, 1000, &[Some(ObjectRef::Id(100))]));
     first.push(play(
         5002,
         2000,
         &[Some(ObjectRef::Id(200)), Some(ObjectRef::Loaded(16))],
     ));
+    first.push(Command::PlayFollow {
+        motion: 5003,
+        definition: ObjectRef::Id(3000),
+        targets: vec![Some(ObjectRef::Loaded(16))],
+        source: None,
+    });
     vec![
         (first, frames.clone()),
         (
             vec![
-                play(5003, 1000, &[Some(ObjectRef::Id(200))]),
+                play(5004, 1000, &[Some(ObjectRef::Id(200))]),
+                Command::BindSource {
+                    motion: 5003,
+                    source: None,
+                },
                 Command::End { motion: 5002 },
                 Command::Move {
                     id: ObjectRef::Loaded(16),

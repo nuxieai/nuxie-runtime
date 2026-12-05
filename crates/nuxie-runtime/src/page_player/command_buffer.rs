@@ -50,6 +50,11 @@
 //!   for each target slot, 0 for a slot left empty. 32 bytes, and 12 more
 //!   for each target.
 //! - `End` (tag 6, 16 bytes): the motion id (`u64`).
+//! - `PlayFollow` (tag 7): the motion id (`u64`), the source reference (0 for
+//!   none), then its motion (definition reference, target count `u32`, and one
+//!   reference per slot). 44 bytes, and 12 more for each target.
+//! - `BindSource` (tag 8, 28 bytes): the motion id (`u64`) and the source
+//!   reference (0 for none).
 //!
 //! Every command the engine takes has a record, and the encoder is one
 //! match over `Command` with no other arm, so a command added to `Command`
@@ -108,6 +113,10 @@ const PLAY_PREFIX_LEN: usize = RECORD_HEADER_LEN + 8;
 const MOTION_LEN: usize = REFERENCE_LEN + 4;
 /// An `End` record: header and motion id.
 const END_LEN: usize = RECORD_HEADER_LEN + 8;
+/// A `PlayFollow` record before its motion: header, motion id and source.
+const PLAY_FOLLOW_PREFIX_LEN: usize = RECORD_HEADER_LEN + 8 + REFERENCE_LEN;
+/// A `BindSource` record: header, motion id and source.
+const BIND_SOURCE_LEN: usize = RECORD_HEADER_LEN + 8 + REFERENCE_LEN;
 
 /// Record tags.
 pub const TAG_CREATE: u16 = 1;
@@ -116,6 +125,8 @@ pub const TAG_DROP: u16 = 3;
 pub const TAG_MOVE: u16 = 4;
 pub const TAG_PLAY: u16 = 5;
 pub const TAG_END: u16 = 6;
+pub const TAG_PLAY_FOLLOW: u16 = 7;
+pub const TAG_BIND_SOURCE: u16 = 8;
 
 /// Reference kinds: none (only where a command takes none), an object the
 /// instance was loaded with by table index, an object created by its id.
@@ -288,6 +299,22 @@ pub fn encode_commands(commands: &[Command]) -> Result<Vec<u8>, EncodeError> {
                 put_record_header(&mut out, TAG_PLAY);
                 out.extend_from_slice(&motion.to_le_bytes());
                 put_motion(&mut out, *definition, targets, too_long)?;
+            }
+            Command::PlayFollow {
+                motion,
+                definition,
+                targets,
+                source,
+            } => {
+                put_record_header(&mut out, TAG_PLAY_FOLLOW);
+                out.extend_from_slice(&motion.to_le_bytes());
+                put_reference(&mut out, *source);
+                put_motion(&mut out, *definition, targets, too_long)?;
+            }
+            Command::BindSource { motion, source } => {
+                put_record_header(&mut out, TAG_BIND_SOURCE);
+                out.extend_from_slice(&motion.to_le_bytes());
+                put_reference(&mut out, *source);
             }
             Command::End { motion } => {
                 put_record_header(&mut out, TAG_END);
@@ -789,6 +816,26 @@ pub fn decode_commands(bytes: &[u8]) -> Result<Vec<Command>, DecodeError> {
                     motion: record.u64()?,
                 }
             }
+            TAG_PLAY_FOLLOW => {
+                if size < PLAY_FOLLOW_PREFIX_LEN + MOTION_LEN {
+                    return Err(wrong_length(&reader, PLAY_FOLLOW_PREFIX_LEN + MOTION_LEN));
+                }
+                let motion: CommandId = record.u64()?;
+                let source = record.reference(true)?;
+                let (definition, targets) = record.motion(start, length_at, length)?;
+                Command::PlayFollow {
+                    motion,
+                    definition,
+                    targets,
+                    source,
+                }
+            }
+            TAG_BIND_SOURCE => {
+                expect(&reader, BIND_SOURCE_LEN)?;
+                let motion: CommandId = record.u64()?;
+                let source = record.reference(true)?;
+                Command::BindSource { motion, source }
+            }
             tag => return Err(reader.fail(start, DecodeProblem::UnknownTag(tag))),
         };
         debug_assert_eq!(record.at, start + size, "a record is read to its end");
@@ -949,6 +996,15 @@ pub fn batch_problem_code(problem: &BatchProblem) -> u32 {
         BatchProblem::ExitSplitsReference { .. } => 64,
         BatchProblem::IdNotAboveMark { .. } => 65,
         BatchProblem::NoSuchPhysics { .. } => 66,
+        // Codes 67..=78 are reserved for sibling engine-tree work.
+        BatchProblem::DuplicateFollow => 79,
+        BatchProblem::FollowDefinitionPropertyNotSettable { .. } => 80,
+        BatchProblem::FollowRangeEmpty => 81,
+        BatchProblem::FollowDefinitionRequiresPlayFollow => 82,
+        BatchProblem::DefinitionHasNoFollow => 83,
+        BatchProblem::NotCssMode => 84,
+        BatchProblem::NotAFollowSource { .. } => 85,
+        BatchProblem::NotAFollowMotion(_) => 86,
     }
 }
 

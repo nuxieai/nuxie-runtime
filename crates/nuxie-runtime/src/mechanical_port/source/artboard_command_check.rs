@@ -519,6 +519,10 @@ impl Artboard {
                     } => {
                         if let ObjectRef::Id(id) = object {
                             if motions.is_new_part(*id) {
+                                if let Some(problem) = motions.rejects_part_property(*id, *property)
+                                {
+                                    return Err(refuse(problem));
+                                }
                                 // An id value names a tree object or an
                                 // interpolator, by its table slot.
                                 let named = match value {
@@ -708,10 +712,16 @@ impl Artboard {
                         }
                     }
                     // A motion's id is given from the same mark, in command
-                    // order with the creates; the rest of a `Play` is checked
-                    // with the other steps (`check_steps`).
-                    Command::Play { motion, .. } => mark.give(*motion).map_err(refuse)?,
-                    Command::Drop { .. } | Command::Move { .. } | Command::End { .. } => {}
+                    // order with the creates; the rest of a `Play` or
+                    // `PlayFollow` is checked with the other steps
+                    // (`check_steps`).
+                    Command::Play { motion, .. } | Command::PlayFollow { motion, .. } => {
+                        mark.give(*motion).map_err(refuse)?
+                    }
+                    Command::Drop { .. }
+                    | Command::Move { .. }
+                    | Command::End { .. }
+                    | Command::BindSource { .. } => {}
                 }
             }
             Ok(())
@@ -719,6 +729,7 @@ impl Artboard {
         // Moves, plays and ends are checked against what the creates make,
         // so after every create is known; those after a refused command are
         // not reached, as the other commands after it are not.
+        let all_reached = result.is_ok();
         let reached = result
             .as_ref()
             .err()
@@ -730,6 +741,12 @@ impl Artboard {
             note(error, &mut first_error);
         }
         if let Some(error) = motions.check_timing() {
+            note(error, &mut first_error);
+        }
+        // A new `AnimationFollow` defaults to an empty range (0..0) until its
+        // `Set` commands run, so check follow ranges only when every `Set` in
+        // the batch was reached.
+        if all_reached && let Some(error) = motions.check_follows() {
             note(error, &mut first_error);
         }
         let target_at = |reference: ObjectRef, position: usize| -> Result<Target, BatchProblem> {

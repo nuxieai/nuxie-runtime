@@ -135,6 +135,22 @@ pub enum Command {
         definition: ObjectRef,
         targets: Vec<Option<ObjectRef>>,
     },
+    /// Start a follow motion `motion` on a CSS-mode instance: the
+    /// LinearAnimation `definition` carrying a `Part::Follow` on `targets`,
+    /// driven by live `source` (a `ScrollConstraint`, or `None` to start
+    /// unconnected at progress 0).
+    PlayFollow {
+        motion: CommandId,
+        definition: ObjectRef,
+        targets: Vec<Option<ObjectRef>>,
+        source: Option<ObjectRef>,
+    },
+    /// Rebind a live follow motion `motion` on a CSS-mode instance to live
+    /// `source`, or unbind it when `source` is `None`.
+    BindSource {
+        motion: CommandId,
+        source: Option<ObjectRef>,
+    },
     /// Stop motion `motion` where it is. A motion that ended already is
     /// left as it is.
     End { motion: CommandId },
@@ -477,6 +493,29 @@ pub enum BatchProblem {
         named: ObjectRef,
         instead: &'static str,
     },
+    /// A LinearAnimation definition has more than one AnimationFollow part.
+    DuplicateFollow,
+    /// `animationId` or `sourceId` was set on a command-route AnimationFollow
+    /// definition part (both are supplied by structure and `PlayFollow`/`BindSource`).
+    FollowDefinitionPropertyNotSettable {
+        property: u16,
+    },
+    /// A command-route AnimationFollow part has `rangeStart == rangeEnd`.
+    FollowRangeEmpty,
+    /// Plain `Play` or a `Drop` exit named a definition carrying a follow part.
+    FollowDefinitionRequiresPlayFollow,
+    /// `PlayFollow` named a definition without a follow part.
+    DefinitionHasNoFollow,
+    /// `PlayFollow` or `BindSource` was called on an instance that is not CSS mode.
+    NotCssMode,
+    /// `PlayFollow` or `BindSource` named a non-none source that is not a supported
+    /// follow source kind (`ScrollConstraint`).
+    NotAFollowSource {
+        source: ObjectRef,
+        kind: u16,
+    },
+    /// `BindSource` named a motion that is not a live follow motion.
+    NotAFollowMotion(CommandId),
 }
 
 /// What a caller does instead of a batch refused as `ExitSplitsReference`.
@@ -537,6 +576,9 @@ pub struct BatchApplied {
     /// `dropped`, for the crate's own indexes of this instance's objects to
     /// prune by.
     pub(crate) removed: Vec<CoreHandle>,
+    /// Whether any `BindSource` command ran in this batch, so a driver round
+    /// settles and seeks the newly bound follow source on this frame.
+    pub(crate) source_rebound: bool,
 }
 
 /// What commands applied to one instance keep.
@@ -1678,7 +1720,8 @@ impl Artboard {
             }
         }
         let exits_started = plan.motions.starts_exits();
-        let (played, ended) = Self::apply_motions(root, &mut plan.motions, &plan.creates);
+        let (played, ended, source_rebound) =
+            Self::apply_motions(root, &mut plan.motions, &plan.creates);
         // A box that starts leaving goes out of layout: its parent's layout
         // children change, as for a drop.
         let tree_changed = !plan.creates.is_empty()
@@ -1703,7 +1746,9 @@ impl Artboard {
         // poison check (`change_serial`). A callback that brings the
         // instance up to date need not reach them (a paint's `isVisible`
         // has none), and no rebuild runs to.
-        if values_written && let Some(dirty) = root.artboard_dirty_handle() {
+        if (values_written || source_rebound)
+            && let Some(dirty) = root.artboard_dirty_handle()
+        {
             dirty.changed();
         }
         if !plan.moves.is_empty() {
@@ -1745,6 +1790,7 @@ impl Artboard {
             played,
             ended,
             removed: removed.into_iter().map(|(_, object)| object).collect(),
+            source_rebound,
         };
         crate::hosted_scene::batch_applied(root, &receipt);
         Ok(receipt)
@@ -2895,6 +2941,15 @@ impl Artboard {
                 artboard
                     .scripted_objects
                     .erase_if(|object| gone.contains(object));
+                for link in &artboard.follow_links {
+                    let mut source = link.source.borrow_mut();
+                    if source.as_ref().is_some_and(|handle| gone.contains(handle)) {
+                        *source = None;
+                    }
+                }
+                if let Some(tree) = artboard.command_tree.as_ref() {
+                    tree.motions.unbind_follow_sources(gone);
+                }
                 (freed, artboard.core_arena.clone())
             })
             .expect("a live artboard");

@@ -1525,6 +1525,19 @@ fn a_set_on_a_new_definition_part_is_refused_or_read_back() {
         match part_of {
             Part::Animation | Part::Interpolator => (vec![made], 9),
             Part::KeyedObject => (vec![part(1, "LinearAnimation"), made], 9),
+            Part::Follow => (
+                vec![
+                    part(1, "LinearAnimation"),
+                    made,
+                    set(
+                        9,
+                        "AnimationFollow",
+                        "rangeEnd",
+                        CommandValue::Number(100.0),
+                    ),
+                ],
+                9,
+            ),
             Part::KeyedProperty => (
                 vec![
                     part(1, "LinearAnimation"),

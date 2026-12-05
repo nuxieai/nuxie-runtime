@@ -610,6 +610,10 @@ pub struct Artboard {
     // for the one that eases it (page_player/transition.rs). Derived with
     // the other lists, at setup and by `rebuild_derived_lists`.
     property_transitions: Vec<CoreHandle>,
+    // Nuxie: the AnimationFollow records collected at setup, and the resolved
+    // scene-file follow links (populated only on CSS-mode instances).
+    animation_follows: Vec<CoreHandle>,
+    follow_links: Vec<Rc<crate::animation_follow::SceneFollowLink>>,
     nested_artboards: LazyVector<CoreHandle>,
     component_lists: LazyVector<CoreHandle>,
     // Fixed once the artboard is initialized; shared so walks need no copy.
@@ -769,6 +773,8 @@ impl Default for Artboard {
             layer_masks: LazyVector::default(),
             draw_targets: LazyVector::default(),
             property_transitions: Vec::new(),
+            animation_follows: Vec::new(),
+            follow_links: Vec::new(),
             nested_artboards: LazyVector::default(),
             component_lists: LazyVector::default(),
             artboard_hosts: Rc::default(),
@@ -1533,6 +1539,8 @@ impl Artboard {
             layer_masks: _,
             draw_targets: _,
             property_transitions: _,
+            animation_follows: _,
+            follow_links: _,
             nested_artboards: _,
             component_lists: _,
             artboard_hosts: _,
@@ -2065,6 +2073,7 @@ impl Artboard {
             &component_draw_rules,
             DependencySort::MayReplaySource,
         );
+        Self::init_follow_links_handle(root);
         Self::init_scripted_objects_handle(root);
         StatusCode::Ok
     }
@@ -2334,6 +2343,7 @@ impl Artboard {
             artboard.host_data_context_consumers = Rc::default();
             artboard.draw_targets.clear();
             artboard.property_transitions.clear();
+            artboard.animation_follows.clear();
         });
         for object in objects {
             object.with_mut(|object| {
@@ -2426,6 +2436,8 @@ impl Artboard {
             root.with_downcast_mut::<Artboard, _>(|artboard| artboard.bitmap_cache = Some(object.clone()));
         } else if object.is_type_of(crate::property_transition::PropertyTransition::TYPE_KEY) {
             root.with_downcast_mut::<Artboard, _>(|artboard| artboard.property_transitions.push(object.clone()));
+        } else if object.is_type_of(crate::animation_follow::AnimationFollow::TYPE_KEY) {
+            root.with_downcast_mut::<Artboard, _>(|artboard| artboard.animation_follows.push(object.clone()));
         }
         if object
             .with(|object| object.is_advancing_component())
@@ -5127,7 +5139,93 @@ impl Artboard {
         did_update |= Self::advance_data_binds_handle(root, elapsed_seconds);
         // Our layer (UNIV-7710): an exit that ended drops its element here,
         // right after the advance, as one batch of the engine's own.
-        Self::drop_ended_exits(root) | did_update
+        let did_update = Self::drop_ended_exits(root) | did_update;
+        // Our layer (UNIV-7604): follow links sample their sources after
+        // advancing components (scroll physics) and before the update pass.
+        Self::advance_follows_handle(root);
+        did_update
+    }
+
+    /// Our layer (UNIV-7604): resolve scene-file `AnimationFollow` records on
+    /// CSS-mode instances. Non-CSS instances keep the records and do nothing.
+    fn init_follow_links_handle(root: &CoreHandle) {
+        let Some((is_instance, is_css, records)) = root.with_downcast::<Artboard, _>(|artboard| {
+            (
+                artboard.is_instance,
+                artboard.base.base.is_css_mode(),
+                artboard.animation_follows.clone(),
+            )
+        }) else {
+            return;
+        };
+        if !is_instance || !is_css || records.is_empty() {
+            return;
+        }
+        let Some(instance_handle) = root.runtime_artboard_instance() else {
+            return;
+        };
+        let weak = instance_handle.downgrade();
+        let mut links = Vec::with_capacity(records.len());
+        for record in records {
+            let Some((animation_id, source_id)) = record
+                .with_downcast::<crate::animation_follow::AnimationFollow, _>(|follow| {
+                    (follow.animation_id(), follow.source_id())
+                })
+            else {
+                continue;
+            };
+            let Some((animation, source)) = root
+                .with_downcast::<Artboard, _>(|artboard| {
+                    let animation = usize::try_from(animation_id)
+                        .ok()
+                        .and_then(|index| artboard.animation_handle_at(index))?;
+                    let source = artboard
+                        .resolve_handle(source_id)
+                        .filter(crate::animation_follow::is_follow_source);
+                    Some((animation, source))
+                })
+                .flatten()
+            else {
+                continue;
+            };
+            let animation_instance = LinearAnimationInstance::new(animation, weak.clone(), 1.0);
+            links.push(Rc::new(crate::animation_follow::SceneFollowLink {
+                record,
+                source,
+                instance: RefCell::new(animation_instance),
+            }));
+        }
+        root.with_downcast_mut::<Artboard, _>(|artboard| {
+            artboard.follow_links = links;
+        });
+    }
+
+    /// Our layer (UNIV-7604): seek and apply all awake follow links after
+    /// advancing components and before the update pass.
+    fn advance_follows_handle(root: &CoreHandle) {
+        let scene_links = root
+            .with_downcast::<Artboard, _>(|artboard| {
+                if artboard.follow_links.is_empty() {
+                    None
+                } else {
+                    Some(artboard.follow_links.clone())
+                }
+            })
+            .flatten();
+        if let Some(links) = scene_links {
+            for link in &links {
+                if !link.record.is_alive() {
+                    continue;
+                }
+                if let Ok(mut instance) = link.instance.try_borrow_mut() {
+                    crate::animation_follow::seek_and_apply_follow(
+                        &mut instance,
+                        &link.record,
+                        link.source.as_ref(),
+                    );
+                }
+            }
+        }
     }
 
     /// Kept as upstream's public no-op: nothing is consumed at frame end.

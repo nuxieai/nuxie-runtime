@@ -58,6 +58,7 @@ pub fn drawn_entry_owner(
         }
     }
 }
+pub mod animation_follow;
 pub mod keyed_row_artboard;
 pub mod page_player;
 pub mod property_transition;
@@ -80,6 +81,7 @@ pub(crate) fn make_core(type_key: i32) -> Option<Box<dyn source::core::CoreObjec
         60003 => Some(Box::new(keyed_row_artboard::KeyedRowArtboard::default())),
         60004 => Some(Box::new(spring_interpolator::SpringInterpolator::default())),
         60005 => Some(Box::new(property_transition::PropertyTransition::default())),
+        60006 => Some(Box::new(animation_follow::AnimationFollow::default())),
         62001 => Some(Box::new(live_move::records::LiveStep::default())),
         62002 => Some(Box::new(live_move::records::LiveStepUnit::default())),
         62003 => Some(Box::new(live_move::records::LiveFlight::default())),

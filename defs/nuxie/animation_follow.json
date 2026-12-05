@@ -1,0 +1,62 @@
+{
+  "name": "AnimationFollow",
+  "key": {
+    "int": 60006,
+    "string": "animationfollow"
+  },
+  "extends": "component.json",
+  "properties": {
+    "animationId": {
+      "type": "Id",
+      "typeRuntime": "uint",
+      "initialValue": "Core.missingId",
+      "initialValueRuntime": "-1",
+      "key": {
+        "int": 60038
+      },
+      "description": "The LinearAnimation this follow link drives: its index in the artboard's animations in a scene file, and implicit from the owning LinearAnimation definition on the command route (setting it on a command definition is refused)."
+    },
+    "sourceId": {
+      "type": "Id",
+      "typeRuntime": "uint",
+      "initialValue": "Core.missingId",
+      "initialValueRuntime": "-1",
+      "key": {
+        "int": 60039
+      },
+      "description": "The live source object in the same instance (a ScrollConstraint for scroll, or the drag record for drag). Set in a scene file; left unset on a command-route definition and bound by PlayFollow or BindSource (setting it on a command definition is refused)."
+    },
+    "axis": {
+      "type": "uint8",
+      "key": {
+        "int": 60040
+      },
+      "initialValue": "0",
+      "description": "Which axis of the source to read: 0 for y (block on scroll), 1 for x (inline on scroll)."
+    },
+    "rangeUnit": {
+      "type": "uint",
+      "key": {
+        "int": 60041
+      },
+      "initialValue": "0",
+      "description": "Unit of rangeStart and rangeEnd: 0 for points, 1 for a fraction of the source's travel."
+    },
+    "rangeStart": {
+      "type": "double",
+      "key": {
+        "int": 60042
+      },
+      "initialValue": "0",
+      "description": "Source value in rangeUnit mapped to 0% progress (workStart when a work area is enabled, else 0)."
+    },
+    "rangeEnd": {
+      "type": "double",
+      "key": {
+        "int": 60043
+      },
+      "initialValue": "0",
+      "description": "Source value in rangeUnit mapped to 100% progress (workEnd when a work area is enabled, else duration). May be less than rangeStart for negative travel."
+    }
+  }
+}

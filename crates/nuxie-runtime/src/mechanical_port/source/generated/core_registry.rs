@@ -9384,6 +9384,15 @@ impl CoreRegistry {
         ) {
             return;
         }
+        // Nuxie AnimationFollow uint properties.
+        if crate::animation_follow::AnimationFollow::set_uint_property(
+            object.as_registry_any_mut(),
+            property_key,
+            value,
+            completion,
+        ) {
+            return;
+        }
         if crate::css_text::is_property(property_key)
             && let Some(record) = object
                 .as_registry_any_mut()
@@ -9963,6 +9972,15 @@ impl CoreRegistry {
         ) {
             return;
         }
+        // Nuxie AnimationFollow.rangeStart and rangeEnd.
+        if crate::animation_follow::AnimationFollow::set_double_property(
+            object.as_registry_any_mut(),
+            property_key,
+            value,
+            completion,
+        ) {
+            return;
+        }
         // Nuxie SpringInterpolator's bounce, stiffness, damping and mass.
         if crate::spring_interpolator::SpringInterpolator::set_double_property(
             object.as_registry_any_mut(),
@@ -10151,6 +10169,13 @@ impl CoreRegistry {
     pub fn get_uint<O: CoreRegistryObject + ?Sized>(object: &mut O, property_key: i32) -> u32 {
         // Nuxie PropertyTransition.propertyKey and interpolatorId.
         if let Some(value) = crate::property_transition::PropertyTransition::uint_property(
+            object.as_registry_any(),
+            property_key,
+        ) {
+            return value;
+        }
+        // Nuxie AnimationFollow uint properties.
+        if let Some(value) = crate::animation_follow::AnimationFollow::uint_property(
             object.as_registry_any(),
             property_key,
         ) {
@@ -10635,6 +10660,13 @@ impl CoreRegistry {
         ) {
             return value;
         }
+        // Nuxie AnimationFollow.rangeStart and rangeEnd.
+        if let Some(value) = crate::animation_follow::AnimationFollow::double_property(
+            object.as_registry_any(),
+            property_key,
+        ) {
+            return value;
+        }
         // Nuxie SpringInterpolator's bounce, stiffness, damping and mass.
         if crate::spring_interpolator::SpringInterpolator::field_id(property_key)
             == Some(crate::mechanical_port::source::core::field_types::core_double_type::CoreDoubleType::ID)
@@ -11095,6 +11127,10 @@ impl CoreRegistry {
         // Nuxie PropertyTransition's properties.
         if let Some(field) = crate::property_transition::PropertyTransition::field_id(property_key)
         {
+            return field;
+        }
+        // Nuxie AnimationFollow's properties.
+        if let Some(field) = crate::animation_follow::AnimationFollow::field_id(property_key) {
             return field;
         }
         // Nuxie ArtboardComponentList.rowArtboardId is a uint.
@@ -12479,6 +12515,12 @@ impl CoreRegistry {
             return object
                 .as_registry_any()
                 .is::<crate::property_transition::PropertyTransition>();
+        }
+        // Nuxie AnimationFollow's properties.
+        if crate::animation_follow::AnimationFollow::field_id(property_key as i32).is_some() {
+            return object
+                .as_registry_any()
+                .is::<crate::animation_follow::AnimationFollow>();
         }
         // Nuxie TextStyleDecoration.line, so keyed and host writes reach it.
         if property_key == u32::from(crate::text_decoration::LINE_PROPERTY_KEY) {

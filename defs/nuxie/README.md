@@ -19,6 +19,8 @@ resolved explicitly.
 - KeyedRowArtboard: type 60003; property 60025.
 - SpringInterpolator: type 60004; properties 60029–60032 (60027–60028, its retired kind and strength, are never reused).
 - PropertyTransition: type 60005; properties 60033–60037.
+- AnimationFollow: type 60006; properties 60038–60043.
+- Drag record (reserved for follow drag source): type 60007 (no definition file yet).
 - StateTransition (upstream type 65, augmented by `state_transition_hold.json`): property 60023.
 - ArtboardComponentList (upstream type 559, augmented by `artboard_component_list_rows.json`): properties 60024 and 60026.
 - LayoutCssStyle: type 61000; properties 61000–61082, 61099–61100 and 61106–61109.
@@ -154,6 +156,21 @@ properties that move or resize an element. The record attaches to its
 parent without joining its children, so a parent that is not a container
 takes it. Readers without the type skip the record, and every write lands at
 once.
+
+AnimationFollow (60006), from `animation_follow.json`, links a
+`LinearAnimation` to a live position source (a `ScrollConstraint` for scroll;
+type key 60007 is reserved for the future drag record) over a range in points
+or as a fraction of the source's travel. Active only on CSS-mode content: a
+file not in CSS mode keeps the record and it does nothing. In a scene file,
+the record attaches to the artboard (`parentId = 0`) without joining layout
+children; the artboard collects its follow links at setup, resolves
+`animationId` (60038) and `sourceId` (60039), and owns one
+`LinearAnimationInstance` per link, seeking it from the source after the
+advancing-component loop and before the update pass. On the command route, it
+is a definition part (`Part::Follow`) directly under its `LinearAnimation`
+definition with `axis` (60040), `rangeUnit` (60041), `rangeStart` (60042) and
+`rangeEnd` (60043), started by `PlayFollow` and rebound by `BindSource`.
+Readers without the type skip the record.
 
 The CSS layout, box paint and text records (LayoutCssStyle, BoxBorder,
 BoxGradient, BoxShadow, BoxPaint, TextStyleCssText)

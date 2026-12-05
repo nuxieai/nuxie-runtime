@@ -2813,6 +2813,282 @@ fn a_cached_hosted_artboard_with_a_content_transform_is_not_clipped_in_cached_ra
     );
 }
 
+/// UNIV-7958, round 2 finding 2 (hosted artboard): an uncached hosted artboard
+/// (frame_clip off) sits under a parent scroll viewport and contains a
+/// LayerMask around a 200x200 non-clipping fading CSS box. Frame 1 rasterizes
+/// the box into the LayerMask's cached content_canvas while only y=0..50 sits
+/// inside the parent scroll viewport. On frame 2 the parent scrolls to y=0 and
+/// LayerMask reuses its cached content_canvas; y=50..200 must not be baked
+/// away by the frame 1 scroll clip.
+#[test]
+fn a_layer_mask_in_a_hosted_artboard_under_a_moving_scroll_does_not_bake_the_scroll_clip() {
+    use nuxie_runtime::mechanical_port::source::constraints::scrolling::scroll_constraint::ScrollConstraint;
+    use nuxie_runtime::mechanical_port::source::generated::constraints::scrolling::scroll_constraint_base::ScrollConstraintBase;
+
+    let masked_unit = Unit {
+        cached: false,
+        frame_clip: false,
+        items: vec![Item::Masked {
+            at: (0.0, 0.0),
+            size: (200.0, 200.0),
+            items: vec![Item::Block(Block {
+                name: Some("fading"),
+                at: (0.0, 0.0),
+                size: (200.0, 200.0),
+                opacity: Some(0.5),
+                items: vec![
+                    block((0.0, 0.0), (200.0, 200.0), BLUE),
+                    block((20.0, 20.0), (160.0, 160.0), RED),
+                ],
+                ..Block::default()
+            })],
+        }],
+        ..Unit::css(200.0, 200.0)
+    };
+    let scene = Scene {
+        root: Unit {
+            items: vec![Item::Block(Block {
+                name: Some("viewport"),
+                at: (0.0, 0.0),
+                size: (200.0, 200.0),
+                overflow: Overflow::Hidden,
+                items: vec![Item::Block(Block {
+                    name: Some("content"),
+                    at: (0.0, 0.0),
+                    size: (200.0, 350.0),
+                    scroll: true,
+                    items: vec![Item::Block(Block {
+                        name: Some("row"),
+                        at: (0.0, 150.0),
+                        size: (200.0, 200.0),
+                        items: vec![Item::Host(Host::plain("host", 0, (0.0, 0.0), 1.0))],
+                        ..Block::default()
+                    })],
+                    ..Block::default()
+                })],
+                ..Block::default()
+            })],
+            ..Unit::css(200.0, 200.0)
+        },
+        units: vec![masked_unit],
+        photo: None,
+    }
+    .bytes();
+
+    let mut live = Live::new(
+        &scene,
+        GREEN,
+        (200, 200),
+        false,
+        RenderMode::RasterOrdering,
+        None,
+    );
+    let frame1 = live.settled(PLAIN);
+    assert_reads(
+        frame1.at(100, 180),
+        [127.5, 127.5, 0.0],
+        1.0,
+        "frame 1 visible top band of masked fading box",
+    );
+    assert_reads(
+        frame1.at(100, 20),
+        [0.0, 255.0, 0.0],
+        1.0,
+        "frame 1 above scrolled host",
+    );
+
+    let scroller = live
+        .root
+        .with_artboard(|root| {
+            root.find_all_handles::<ScrollConstraint>()
+                .into_iter()
+                .next()
+        })
+        .expect("scroll constraint");
+    assert!(CoreRegistry::set_double_handle(
+        &scroller,
+        i32::from(ScrollConstraintBase::SCROLL_OFFSET_Y_PROPERTY_KEY),
+        -150.0,
+    ));
+    let frame2 = live.settled(PLAIN);
+    assert_reads(
+        frame2.at(100, 30),
+        [127.5, 127.5, 0.0],
+        1.0,
+        "frame 2 top band after scrolling into view",
+    );
+    assert_reads(
+        frame2.at(100, 120),
+        [127.5, 127.5, 0.0],
+        1.0,
+        "frame 2 bottom band must not be baked away by frame 1 scroll clip in LayerMask canvas",
+    );
+}
+
+/// UNIV-7958, round 2 finding 2 (single artboard): an ancestor clip outside a
+/// LayerMask (both a CSS overflow clip that opens to visible and a Rive
+/// ClippingShape whose source rectangle grows from height 50 to height 200)
+/// changes on frame 2 without dirtying the masked subtree. The fading
+/// non-clipping box inside the LayerMask must not bake the frame-1 outer clip
+/// into the LayerMask's cached content_canvas.
+#[test]
+fn a_layer_mask_under_a_growing_ancestor_clip_does_not_bake_the_old_clip() {
+    use nuxie_runtime::mechanical_port::source::generated::shapes::parametric_path_base::ParametricPathBase;
+    use nuxie_runtime::mechanical_port::source::shapes::rectangle::Rectangle;
+
+    // Case 1: CSS overflow clip on `outer` (height 50) switches to visible on
+    // frame 2 without changing layout or dirtying the masked subtree.
+    let css_scene = Scene {
+        root: Unit {
+            items: vec![Item::Block(Block {
+                name: Some("outer"),
+                at: (0.0, 0.0),
+                size: (200.0, 50.0),
+                overflow: Overflow::Hidden,
+                items: vec![Item::Masked {
+                    at: (0.0, 0.0),
+                    size: (200.0, 200.0),
+                    items: vec![Item::Block(Block {
+                        name: Some("fading"),
+                        at: (0.0, 0.0),
+                        size: (200.0, 200.0),
+                        opacity: Some(0.5),
+                        items: vec![
+                            block((0.0, 0.0), (200.0, 200.0), BLUE),
+                            block((20.0, 20.0), (160.0, 160.0), RED),
+                        ],
+                        ..Block::default()
+                    })],
+                }],
+                ..Block::default()
+            })],
+            ..Unit::css(200.0, 200.0)
+        },
+        units: Vec::new(),
+        photo: None,
+    }
+    .bytes();
+
+    let mut live = Live::new(
+        &css_scene,
+        GREEN,
+        (200, 200),
+        false,
+        RenderMode::RasterOrdering,
+        None,
+    );
+    let frame1 = live.settled(PLAIN);
+    assert_reads(
+        frame1.at(100, 30),
+        [127.5, 127.5, 0.0],
+        1.0,
+        "css outer clip: frame 1 inside 50px clip",
+    );
+    assert_reads(
+        frame1.at(100, 120),
+        [0.0, 255.0, 0.0],
+        1.0,
+        "css outer clip: frame 1 outside 50px clip",
+    );
+
+    let outer = box_record(&live.root, "outer");
+    assert!(CoreRegistry::set_double_handle(
+        &outer,
+        i32::from(OVERFLOW_X),
+        0.0,
+    ));
+    assert!(CoreRegistry::set_double_handle(
+        &outer,
+        i32::from(OVERFLOW_Y),
+        0.0,
+    ));
+    let frame2 = live.settled(PLAIN);
+    assert_reads(
+        frame2.at(100, 120),
+        [127.5, 127.5, 0.0],
+        1.0,
+        "css outer clip: frame 2 bottom band must not be baked away by frame 1 overflow clip",
+    );
+
+    // Case 2: Rive ClippingShape outside the LayerMask grows from height 50 to
+    // height 200 on frame 2 without dirtying the masked subtree.
+    let clip_scene = Scene {
+        root: Unit {
+            items: vec![Item::Clipped {
+                at: (0.0, 0.0),
+                size: (200.0, 50.0),
+                items: vec![Item::Masked {
+                    at: (0.0, 0.0),
+                    size: (200.0, 200.0),
+                    items: vec![Item::Block(Block {
+                        name: Some("fading"),
+                        at: (0.0, 0.0),
+                        size: (200.0, 200.0),
+                        opacity: Some(0.5),
+                        items: vec![
+                            block((0.0, 0.0), (200.0, 200.0), BLUE),
+                            block((20.0, 20.0), (160.0, 160.0), RED),
+                        ],
+                        ..Block::default()
+                    })],
+                }],
+            }],
+            ..Unit::css(200.0, 200.0)
+        },
+        units: Vec::new(),
+        photo: None,
+    }
+    .bytes();
+
+    let mut live = Live::new(
+        &clip_scene,
+        GREEN,
+        (200, 200),
+        false,
+        RenderMode::RasterOrdering,
+        None,
+    );
+    let frame1 = live.settled(PLAIN);
+    assert_reads(
+        frame1.at(100, 30),
+        [127.5, 127.5, 0.0],
+        1.0,
+        "clipping shape: frame 1 inside 50px clip",
+    );
+    assert_reads(
+        frame1.at(100, 120),
+        [0.0, 255.0, 0.0],
+        1.0,
+        "clipping shape: frame 1 outside 50px clip",
+    );
+
+    // Grow the ClippingShape's source rectangle from 50 to 400 (centered at
+    // y=25 so it covers y=0..200).
+    let clip_rect = live
+        .root
+        .with_artboard(|root| {
+            root.find_all_handles::<Rectangle>().into_iter().find(|h| {
+                CoreRegistry::get_double_handle(
+                    h,
+                    i32::from(ParametricPathBase::HEIGHT_PROPERTY_KEY),
+                ) == Some(50.0)
+            })
+        })
+        .expect("clipping shape source rectangle");
+    assert!(CoreRegistry::set_double_handle(
+        &clip_rect,
+        i32::from(ParametricPathBase::HEIGHT_PROPERTY_KEY),
+        400.0,
+    ));
+    let frame2 = live.settled(PLAIN);
+    assert_reads(
+        frame2.at(100, 120),
+        [127.5, 127.5, 0.0],
+        1.0,
+        "clipping shape: frame 2 bottom band must not be baked away by frame 1 clipping shape",
+    );
+}
+
 /// UNIV-7958, a guard: a Rive-made node, with no CSS record, keeps upstream's
 /// per-paint fade at 0.5 (transform_component.cpp:110-116 multiplies a node's
 /// opacity down to each paint): in the overlap red at 0.5 over blue at 0.5

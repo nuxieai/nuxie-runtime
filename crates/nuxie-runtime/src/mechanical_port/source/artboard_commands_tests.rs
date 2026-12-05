@@ -99,6 +99,20 @@ impl Live {
         })
     }
 
+    /// Wrap an existing sub-artboard instance (such as a list row) for machine
+    /// oracle comparison.
+    pub(super) fn for_instance(&self, instance: RuntimeArtboardInstanceHandle) -> Self {
+        let root = instance.core_handle();
+        Self {
+            factory: PersistentFactory::new(RecordingFactory::new()),
+            _file: self._file.clone(),
+            instance,
+            root,
+            ids: std::cell::RefCell::default(),
+            machines: std::cell::RefCell::default(),
+        }
+    }
+
     pub(super) fn track_machine(
         &self,
         machine: &crate::mechanical_port::source::animation::state_machine_instance::RuntimeStateMachineInstanceHandle,

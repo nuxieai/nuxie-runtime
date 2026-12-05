@@ -3110,3 +3110,444 @@ fn a_text_style_served_before_a_batch_derives_its_hit_when_the_batch_drops_the_l
         "serving a text style on a non-CSS Rive-made file must not allocate TreeSources"
     );
 }
+
+/// UNIV-8096 item 1 (capi-smoke scenario): a standalone state machine and a
+/// page player's state machine are both bound to the same artboard instance.
+/// When the player's driver applies a command batch, the batch applies and
+/// both machines follow it (each equals a machine bound after the batch).
+#[test]
+fn a_batch_follows_both_a_standalone_machine_and_a_page_players_machine() {
+    use crate::ArtboardInstance;
+    use crate::page_player::{
+        CommandRefusal, DriverFault, DriverRound, HostDriver, PagePlayer, Playback, SceneObject,
+        SceneWriter, Step,
+    };
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    struct ApplyOnce {
+        batch: Option<Vec<Command>>,
+        answer: Rc<RefCell<Option<Result<BatchApplied, CommandRefusal>>>>,
+    }
+    impl HostDriver for ApplyOnce {
+        fn drive(
+            &mut self,
+            round: DriverRound<'_>,
+            scene: &mut SceneWriter<'_>,
+        ) -> Result<(), DriverFault> {
+            if round.index == 0
+                && let Some(batch) = self.batch.take()
+            {
+                let res = scene.apply_commands(&SceneObject::root(0), &batch);
+                *self.answer.borrow_mut() = Some(res);
+            }
+            Ok(())
+        }
+    }
+
+    let bytes = tapped_row();
+    let batch = vec![Command::Drop {
+        element: ObjectRef::Loaded(6),
+        exit: None,
+    }];
+
+    let early = Live::load(&bytes).expect("early scene loads");
+    early.frame(0.0);
+    // Standalone machine bound directly to the artboard instance (as in capi_smoke.c).
+    let standalone = early
+        .instance
+        .state_machine_at(0)
+        .expect("standalone state machine");
+    run_frames(&early, &standalone);
+
+    // PagePlayer bound with its own state machine on the same artboard instance.
+    let mut board =
+        ArtboardInstance::from_native_handle(early._file.clone(), 0, early.instance.clone());
+    let player_sm_wrapper = board
+        .state_machine_instance(0)
+        .expect("player state machine");
+    let player_sm = player_sm_wrapper.native_handle();
+    let mut playback = Playback::StateMachine(Box::new(player_sm_wrapper));
+    let player = PagePlayer::default();
+    let answer = Rc::new(RefCell::new(None));
+    player
+        .set_driver(Some(Box::new(ApplyOnce {
+            batch: Some(batch.clone()),
+            answer: answer.clone(),
+        })))
+        .expect("driver sets");
+    player
+        .step(
+            &mut board,
+            &mut playback,
+            Step {
+                elapsed_seconds: FRAME,
+                ..Step::default()
+            },
+            &[],
+            None,
+        )
+        .expect("player step runs");
+    answer
+        .borrow_mut()
+        .take()
+        .expect("driver ran")
+        .expect("batch applies with both standalone and player machines bound");
+    run_frames(&early, &standalone);
+    run_frames(&early, &player_sm);
+
+    let late = Live::load(&bytes).expect("late scene loads");
+    late.frame(0.0);
+    late.instance
+        .apply_commands(&batch)
+        .expect("batch applies on late");
+    let fresh = late
+        .instance
+        .state_machine_at(0)
+        .expect("fresh state machine");
+    run_frames(&late, &fresh);
+    let expected = View::of(&late, &fresh);
+
+    assert_eq!(
+        View::of(&early, &standalone).difference(&expected),
+        None,
+        "standalone machine must equal a machine bound after the batch"
+    );
+    assert_eq!(
+        View::of(&early, &player_sm).difference(&expected),
+        None,
+        "page player's machine must equal a machine bound after the batch"
+    );
+}
+
+/// UNIV-8096: a state machine bound after the first command batch follows the
+/// next command batch on the same instance.
+#[test]
+fn a_machine_bound_after_the_first_batch_follows_the_next_batch() {
+    let bytes = tapped_row();
+    let batch1 = [Command::Drop {
+        element: ObjectRef::Loaded(16),
+        exit: None,
+    }];
+    let batch2 = [Command::Drop {
+        element: ObjectRef::Loaded(6),
+        exit: None,
+    }];
+
+    let early = Live::load(&bytes).expect("early scene loads");
+    early.frame(0.0);
+    early
+        .instance
+        .apply_commands(&batch1)
+        .expect("first batch applies");
+    let bound = early
+        .instance
+        .state_machine_at(0)
+        .expect("machine bound after first batch");
+    run_frames(&early, &bound);
+    early
+        .instance
+        .apply_commands(&batch2)
+        .expect("second batch applies");
+    run_frames(&early, &bound);
+
+    let late = Live::load(&bytes).expect("late scene loads");
+    late.frame(0.0);
+    late.instance
+        .apply_commands(&batch1)
+        .expect("first batch applies on late");
+    late.instance
+        .apply_commands(&batch2)
+        .expect("second batch applies on late");
+    let fresh = late
+        .instance
+        .state_machine_at(0)
+        .expect("fresh state machine");
+    run_frames(&late, &fresh);
+    let expected = View::of(&late, &fresh);
+
+    assert_eq!(
+        View::of(&early, &bound).difference(&expected),
+        None,
+        "machine bound after the first batch must follow the next batch"
+    );
+}
+
+/// UNIV-8096: a state machine dropped before a command batch is not followed
+/// and leaves no dangling entry, while a remaining live machine follows it.
+#[test]
+fn a_machine_dropped_before_a_batch_is_not_followed_and_leaves_no_dangling_entry() {
+    let bytes = tapped_row();
+    let batch = [Command::Drop {
+        element: ObjectRef::Loaded(6),
+        exit: None,
+    }];
+
+    let early = Live::load(&bytes).expect("early scene loads");
+    early.frame(0.0);
+    let dropped = early
+        .instance
+        .state_machine_at(0)
+        .expect("first state machine");
+    let kept = early
+        .instance
+        .state_machine_at(0)
+        .expect("second state machine");
+    run_frames(&early, &dropped);
+    run_frames(&early, &kept);
+
+    let weak_dropped = dropped.weak_instance();
+    drop(dropped);
+    assert!(
+        weak_dropped.upgrade().is_none(),
+        "dropped machine must not upgrade before the batch"
+    );
+
+    let rederives_before = StateMachineInstance::rederive_count();
+    early
+        .instance
+        .apply_commands(&batch)
+        .expect("batch applies with one dropped and one live machine");
+    assert_eq!(
+        StateMachineInstance::rederive_count(),
+        rederives_before + 1,
+        "only the remaining live machine must rederive"
+    );
+    assert!(
+        weak_dropped.upgrade().is_none(),
+        "dropped machine must remain dead after the batch"
+    );
+    run_frames(&early, &kept);
+
+    let late = Live::load(&bytes).expect("late scene loads");
+    late.frame(0.0);
+    late.instance
+        .apply_commands(&batch)
+        .expect("batch applies on late");
+    let fresh = late
+        .instance
+        .state_machine_at(0)
+        .expect("fresh state machine");
+    run_frames(&late, &fresh);
+    let expected = View::of(&late, &fresh);
+
+    assert_eq!(
+        View::of(&early, &kept).difference(&expected),
+        None,
+        "remaining live machine must equal a machine bound after the batch"
+    );
+}
+
+/// UNIV-8096 items 1 and 2: a batch applied to a keyed component-list row
+/// follows that row's machine (and any standalone machine bound to that row)
+/// through the row artboard's own bound-machine list.
+#[test]
+fn a_batch_into_a_list_row_follows_the_rows_machine() {
+    use crate::live_move_fixture::paint_header;
+    use crate::mechanical_port::source::artboard_component_list::ArtboardComponentList;
+    use V::*;
+
+    let mut b = paint_header();
+    obj(&mut b, "Backboard", &[]);
+    obj(
+        &mut b,
+        "Artboard",
+        &[
+            ("name", S("outer")),
+            ("width", F(120.0)),
+            ("height", F(120.0)),
+            ("styleId", U(2)),
+        ],
+    ); // 0
+    obj(&mut b, "LayoutCssStyle", &[("parentId", U(0))]); // 1
+    obj(&mut b, "LayoutComponentStyle", &[("parentId", U(0))]); // 2
+    obj(
+        &mut b,
+        "LayoutComponent",
+        &[("name", S("holder")), ("parentId", U(0)), ("styleId", U(4))],
+    ); // 3
+    obj(&mut b, "LayoutComponentStyle", &[("parentId", U(3))]); // 4
+    obj(
+        &mut b,
+        "LayoutCssStyle",
+        &[
+            ("parentId", U(3)),
+            ("widthKind", U(1)),
+            ("width", F(120.0)),
+            ("heightKind", U(1)),
+            ("height", F(120.0)),
+        ],
+    ); // 5
+    obj(
+        &mut b,
+        "ArtboardComponentList",
+        &[
+            ("name", S("rows")),
+            ("parentId", U(3)),
+            ("rowArtboardId", U(1)),
+        ],
+    ); // 6
+    obj(&mut b, "StateMachine", &[("name", S("outer_sm"))]);
+    obj(&mut b, "StateMachineLayer", &[]);
+    for state in ["EntryState", "AnyState", "ExitState"] {
+        obj(&mut b, state, &[]);
+    }
+
+    // Artboard 1: row artboard with two clickable boxes "a" (id 6) and "b" (id 11).
+    obj(
+        &mut b,
+        "Artboard",
+        &[
+            ("name", S("row_board")),
+            ("width", F(120.0)),
+            ("height", F(40.0)),
+            ("styleId", U(2)),
+        ],
+    ); // 0
+    obj(&mut b, "LayoutCssStyle", &[("parentId", U(0))]); // 1
+    obj(&mut b, "LayoutComponentStyle", &[("parentId", U(0))]); // 2
+    let mut next = 3u64;
+    let box_of = |b: &mut Vec<u8>,
+                  next: &mut u64,
+                  parent: u64,
+                  name: &str,
+                  w: f32,
+                  h: f32,
+                  extra: &[(&str, V<'_>)],
+                  color: Option<u32>| {
+        let id = *next;
+        obj(
+            b,
+            "LayoutComponent",
+            &[
+                ("name", S(name)),
+                ("parentId", U(parent)),
+                ("styleId", U(id + 1)),
+            ],
+        );
+        obj(b, "LayoutComponentStyle", &[("parentId", U(id))]);
+        let mut css = vec![
+            ("parentId", U(id)),
+            ("widthKind", U(1)),
+            ("width", F(w)),
+            ("heightKind", U(1)),
+            ("height", F(h)),
+        ];
+        css.extend_from_slice(extra);
+        obj(b, "LayoutCssStyle", &css);
+        *next += 3;
+        if let Some(color) = color {
+            obj(b, "Fill", &[("parentId", U(id))]);
+            obj(
+                b,
+                "SolidColor",
+                &[("parentId", U(*next)), ("colorValue", Color(color))],
+            );
+            *next += 2;
+        }
+        id
+    };
+    let row = box_of(
+        &mut b,
+        &mut next,
+        0,
+        "row",
+        120.0,
+        40.0,
+        &[("display", U(1))],
+        None,
+    );
+    let a = box_of(
+        &mut b,
+        &mut next,
+        row,
+        "a",
+        40.0,
+        40.0,
+        &[],
+        Some(fixtures::RED),
+    );
+    let b_box = box_of(
+        &mut b,
+        &mut next,
+        row,
+        "b",
+        40.0,
+        40.0,
+        &[],
+        Some(fixtures::GREEN),
+    );
+    assert_eq!((row, a, b_box, next), (3, 6, 11, 16));
+    obj(&mut b, "Event", &[("name", S("a")), ("parentId", U(0))]); // 16
+    obj(&mut b, "Event", &[("name", S("b")), ("parentId", U(0))]); // 17
+    obj(&mut b, "StateMachine", &[("name", S("row_sm"))]);
+    for (target, event) in [(a, 16u64), (b_box, 17u64)] {
+        obj(&mut b, "StateMachineListener", &[("targetId", U(target))]);
+        obj(
+            &mut b,
+            "ListenerInputType",
+            &[("listenerTypeValue", U(ListenerType::Click as u64))],
+        );
+        obj(&mut b, "ListenerFireEvent", &[("eventId", U(event))]);
+    }
+    obj(&mut b, "StateMachineLayer", &[]);
+    for state in ["EntryState", "AnyState", "ExitState"] {
+        obj(&mut b, state, &[]);
+    }
+
+    let load_three_rows = || {
+        let live = Live::load(&b).expect("outer loads");
+        let list = live.loaded(6);
+        for key in [b"r0".as_slice(), b"r1", b"r2"] {
+            ArtboardComponentList::mount_keyed_row_occurrence(&list, key, 1).expect("row");
+        }
+        ArtboardComponentList::commit_keyed_rows_occurrence(&list);
+        live.frame(0.0);
+        let row_instance = list
+            .with_downcast::<ArtboardComponentList, _>(|list| list.artboard_instance(1))
+            .flatten()
+            .expect("row 1 instance");
+        let row_machine = list
+            .with_downcast::<ArtboardComponentList, _>(|list| list.state_machine_instance(1))
+            .flatten()
+            .expect("row 1 machine");
+        let row_live = live.for_instance(row_instance.clone());
+        (live, row_live, row_instance, row_machine)
+    };
+
+    let batch = [Command::Drop {
+        element: ObjectRef::Loaded(6),
+        exit: None,
+    }];
+
+    let (_early_outer, early_row_live, early_row, early_row_sm) = load_three_rows();
+    let early_row_standalone = early_row
+        .state_machine_at(0)
+        .expect("standalone machine on row 1");
+    run_frames(&early_row_live, &early_row_sm);
+    run_frames(&early_row_live, &early_row_standalone);
+    early_row
+        .apply_commands(&batch)
+        .expect("row batch applies to both row machine and standalone machine");
+    run_frames(&early_row_live, &early_row_sm);
+    run_frames(&early_row_live, &early_row_standalone);
+
+    let (_late_outer, late_row_live, late_row, _) = load_three_rows();
+    late_row
+        .apply_commands(&batch)
+        .expect("row batch applies on late");
+    let fresh_row_sm = late_row.state_machine_at(0).expect("fresh row sm");
+    run_frames(&late_row_live, &fresh_row_sm);
+    let expected = View::of(&late_row_live, &fresh_row_sm);
+
+    assert_eq!(
+        View::of(&early_row_live, &early_row_sm).difference(&expected),
+        None,
+        "list row machine must follow a batch into its row"
+    );
+    assert_eq!(
+        View::of(&early_row_live, &early_row_standalone).difference(&expected),
+        None,
+        "standalone machine on a list row must follow a batch into that row"
+    );
+}

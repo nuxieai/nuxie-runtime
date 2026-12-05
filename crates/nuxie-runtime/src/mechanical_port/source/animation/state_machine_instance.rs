@@ -4151,6 +4151,9 @@ impl RuntimeStateMachineInstanceHandle {
 }
 
 impl RuntimeStateMachineInstanceWeakHandle {
+    pub(crate) fn weak_instance(&self) -> Weak<RefCell<StateMachineInstance>> {
+        self.0.clone()
+    }
     pub(crate) fn nested_event_listener_links(&self) -> Option<Rc<NestedEventListenerLinks>> {
         self.6.upgrade()
     }
@@ -5302,10 +5305,18 @@ impl StateMachineInstance {
                 });
             }
         }
+        if let Some(artboard) = self.artboard_instance.upgrade() {
+            sources
+                .served
+                .extend(artboard.take_served_text_styles(&self.occurrence.weak_instance()));
+        }
         for hit in &self.hit_components {
             if let Some(drawable) = hit.as_hit_drawable()
                 && let Some(style) = &drawable.text_style
                 && let Some(text) = hit.component().authored_handle()
+                && !sources.served.iter().any(|(known_text, known_style)| {
+                    *known_text == text && known_style.upgrade() == style.upgrade()
+                })
             {
                 sources.served.push((text, style.clone()));
             }
@@ -6246,6 +6257,14 @@ impl StateMachineInstance {
     pub fn serve_text_style_weak(&mut self, text: &CoreHandle, style: &TextStyleReferenceWeak) {
         if let Some(sources) = self.tree_sources.get_mut() {
             sources.served.push((text.clone(), style.clone()));
+        } else if let Some(artboard) = self.artboard_instance.upgrade()
+            && artboard.records_served_text_styles()
+        {
+            artboard.record_served_text_style(
+                self.occurrence.weak_instance(),
+                text.clone(),
+                style.clone(),
+            );
         }
         self.push_served_hit(text, style);
         self.host_space_pointers = true;

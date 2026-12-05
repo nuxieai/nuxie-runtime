@@ -1396,6 +1396,7 @@ fn each_animator_refusal_has_its_code() {
         (BatchProblem::NotAnInput(1), 75),
         (BatchProblem::WrongInputKind(1), 76),
         (BatchProblem::InputNotFinite(1), 77),
+        (BatchProblem::TooManyLayers, 78),
     ] {
         assert_eq!(batch_problem_code(&problem), code, "{problem:?}");
     }

@@ -1127,7 +1127,7 @@ pub fn batch_problem_code(problem: &BatchProblem) -> u32 {
         BatchProblem::NotAnInput(_) => 75,
         BatchProblem::WrongInputKind(_) => 76,
         BatchProblem::InputNotFinite(_) => 77,
-        // 78 is reserved for TooManyLayers.
+        BatchProblem::TooManyLayers => 78,
         BatchProblem::DuplicateFollow => 79,
         BatchProblem::FollowDefinitionPropertyNotSettable { .. } => 80,
         BatchProblem::FollowRangeEmpty => 81,

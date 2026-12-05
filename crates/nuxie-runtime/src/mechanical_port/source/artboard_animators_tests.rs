@@ -1732,6 +1732,273 @@ fn a_batch_cut_short_names_an_earlier_command_already_wrong() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// An `Input` or `Fire` naming an id no `Create` could be given is refused
+/// where it is, on a batch cut short too: whether a later `Create` could
+/// make the id is what a `Create` of it would be told
+/// (`MotionPlan::id_refused`, the one answer both ask). Taken by a tree
+/// object or an interpolator, made by this batch or an earlier one, dropped
+/// by an earlier one, or a motion's id, it never becomes an input.
+#[test]
+fn an_input_no_create_could_make_is_refused_on_a_batch_cut_short() {
+    let bytes = Animator {
+        records: Vec::new(),
+    }
+    .bytes();
+    const D: CommandId = 9000;
+    const MOTION: CommandId = D + 10;
+    const TAKEN: CommandId = 50;
+    let refused = || Command::Set {
+        object: ObjectRef::Loaded(9_999),
+        property: OPACITY,
+        value: CommandValue::Number(1.0),
+    };
+    let no_such = Live::load(&bytes)
+        .expect("the fixture loads")
+        .apply(&[refused()])
+        .expect_err("refused alone")
+        .problem;
+    let input = |input: CommandId| Command::Input {
+        motion: MOTION,
+        input,
+        value: CommandValue::Bool(true),
+    };
+    let fire = |input: CommandId| Command::Fire {
+        motion: MOTION,
+        input,
+    };
+    let a_box = || create(TAKEN, LAYOUT_COMPONENT, ObjectRef::Loaded(BOX_A as u32));
+    // A box an earlier batch makes whole, after box "a" in flex_row's row.
+    let a_whole_box = || box_commands(TAKEN, ObjectRef::Loaded(3), Some(ObjectRef::Loaded(6)), 0);
+    // `made`, then an open machine with a layer and its entry, played as
+    // `MOTION`, then `last`, then the refused command.
+    let batch = |made: Vec<Command>, last: Command| {
+        let mut batch = made;
+        batch.extend([
+            part(D, "StateMachine"),
+            part(D + 1, "StateMachineLayer"),
+            part(D + 2, "EntryState"),
+            Command::Play {
+                motion: MOTION,
+                definition: ObjectRef::Id(D),
+                targets: Vec::new(),
+            },
+            last,
+            refused(),
+        ]);
+        batch
+    };
+    let cases: Vec<(&str, Vec<Vec<Command>>, Vec<Command>, usize, BatchProblem)> = vec![
+        (
+            "a box this batch made",
+            Vec::new(),
+            batch(vec![a_box()], input(TAKEN)),
+            5,
+            BatchProblem::NotAnInput(TAKEN),
+        ),
+        (
+            "a fire of a box this batch made",
+            Vec::new(),
+            batch(vec![a_box()], fire(TAKEN)),
+            5,
+            BatchProblem::NotAnInput(TAKEN),
+        ),
+        (
+            "an interpolator this batch made",
+            Vec::new(),
+            batch(vec![part(TAKEN, "CubicEaseInterpolator")], input(TAKEN)),
+            5,
+            BatchProblem::NotAnInput(TAKEN),
+        ),
+        (
+            "the motion's own id",
+            Vec::new(),
+            batch(Vec::new(), input(MOTION)),
+            4,
+            BatchProblem::NotAnInput(MOTION),
+        ),
+        (
+            "a box an earlier batch made",
+            vec![a_whole_box()],
+            batch(Vec::new(), input(TAKEN)),
+            4,
+            BatchProblem::NotAnInput(TAKEN),
+        ),
+        (
+            "an id an earlier batch dropped",
+            vec![
+                a_whole_box(),
+                vec![Command::Drop {
+                    element: ObjectRef::Id(TAKEN),
+                    exit: None,
+                }],
+            ],
+            batch(Vec::new(), fire(TAKEN)),
+            4,
+            BatchProblem::NotAnInput(TAKEN),
+        ),
+        (
+            "a motion an earlier batch plays",
+            vec![vec![
+                part(10, "LinearAnimation"),
+                Command::Play {
+                    motion: TAKEN,
+                    definition: ObjectRef::Id(10),
+                    targets: Vec::new(),
+                },
+            ]],
+            batch(Vec::new(), input(TAKEN)),
+            4,
+            BatchProblem::NotAnInput(TAKEN),
+        ),
+        (
+            "an id free, of a machine still open",
+            Vec::new(),
+            batch(Vec::new(), input(MOTION + 10)),
+            5,
+            no_such,
+        ),
+    ];
+    let wrong: Vec<String> = cases
+        .into_iter()
+        .filter_map(|(label, setup, batch, at, wanted)| {
+            let live = Live::load(&bytes).expect("the fixture loads");
+            for earlier in &setup {
+                live.apply(earlier)
+                    .unwrap_or_else(|error| panic!("{label}: an earlier batch: {error:?}"));
+            }
+            let error = live.apply(&batch).expect_err("refused");
+            ((error.command, &error.problem) != (at, &wanted)).then(|| {
+                format!(
+                    "{label}: command {} {:?}, wanted command {at} {wanted:?}",
+                    error.command, error.problem
+                )
+            })
+        })
+        .collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A machine's layers are held to the bound a file's machine is held to at
+/// import (`layer_count_fits`, the one judge): a batch is refused
+/// (`TooManyLayers`) at the first layer past it. Exercised at the function
+/// `check_machines` asks, on a machine's layer positions, so the test makes
+/// no 65,536 layers; a batch that does takes close to a second to check.
+#[test]
+fn a_machine_is_refused_at_its_first_layer_past_the_bound() {
+    use super::super::super::artboard_commands::artboard_motions::{MAX_LAYERS, layer_past_bound};
+    // A machine at 1, each layer followed by its entry state.
+    let layer_at = |layer: usize| 2 + 2 * layer;
+    let at_bound: Vec<usize> = (0..MAX_LAYERS).map(layer_at).collect();
+    assert_eq!(layer_past_bound(&[]), None);
+    assert_eq!(layer_past_bound(&at_bound), None);
+    let mut past = at_bound;
+    past.push(layer_at(MAX_LAYERS));
+    past.push(layer_at(MAX_LAYERS + 1));
+    assert_eq!(layer_past_bound(&past), Some(layer_at(MAX_LAYERS)));
+}
+
+/// Of two commands that give one id, the later is refused, whichever is the
+/// `Play` and whichever the `Create`: each is judged against the commands
+/// before it through `IdMark::give`. A `Play` is never refused for a `Create`
+/// the reader has not read.
+#[test]
+fn the_later_of_a_play_and_a_create_of_one_id_is_refused() {
+    let bytes = Animator {
+        records: Vec::new(),
+    }
+    .bytes();
+    const EARLIER: CommandId = 8000;
+    const D: CommandId = 9000;
+    const MOTION: CommandId = 9010;
+    let refused = || Command::Set {
+        object: ObjectRef::Loaded(9_999),
+        property: OPACITY,
+        value: CommandValue::Number(1.0),
+    };
+    let no_such = Live::load(&bytes)
+        .expect("the fixture loads")
+        .apply(&[refused()])
+        .expect_err("refused alone")
+        .problem;
+    let play_as = |motion: CommandId| Command::Play {
+        motion,
+        definition: ObjectRef::Id(D),
+        targets: Vec::new(),
+    };
+    let a_box = |id: CommandId| create(id, LAYOUT_COMPONENT, ObjectRef::Loaded(BOX_A as u32));
+    let cases: Vec<(&str, Vec<Command>, usize, BatchProblem)> = vec![
+        (
+            "a part made after the play",
+            vec![
+                part(D, "LinearAnimation"),
+                play_as(MOTION),
+                part(MOTION, "LinearAnimation"),
+            ],
+            2,
+            BatchProblem::IdNotAboveMark {
+                id: MOTION,
+                mark: MOTION,
+            },
+        ),
+        (
+            "a box made after the play",
+            vec![part(D, "LinearAnimation"), play_as(MOTION), a_box(MOTION)],
+            2,
+            BatchProblem::IdNotAboveMark {
+                id: MOTION,
+                mark: MOTION,
+            },
+        ),
+        (
+            "a part made before the play",
+            vec![
+                part(EARLIER, "LinearAnimation"),
+                part(D, "LinearAnimation"),
+                play_as(EARLIER),
+            ],
+            2,
+            BatchProblem::IdNotAboveMark {
+                id: EARLIER,
+                mark: D,
+            },
+        ),
+        (
+            "a box made before the play",
+            vec![a_box(EARLIER), part(D, "LinearAnimation"), play_as(EARLIER)],
+            2,
+            BatchProblem::IdNotAboveMark {
+                id: EARLIER,
+                mark: D,
+            },
+        ),
+        (
+            "a box made after the cut",
+            vec![
+                part(D, "LinearAnimation"),
+                play_as(MOTION),
+                refused(),
+                a_box(MOTION),
+            ],
+            2,
+            no_such,
+        ),
+    ];
+    let wrong: Vec<String> = cases
+        .into_iter()
+        .filter_map(|(label, batch, at, wanted)| {
+            let live = Live::load(&bytes).expect("the fixture loads");
+            let error = live.apply(&batch).expect_err("refused");
+            ((error.command, &error.problem) != (at, &wanted)).then(|| {
+                format!(
+                    "{label}: command {} {:?}, wanted command {at} {wanted:?}",
+                    error.command, error.problem
+                )
+            })
+        })
+        .collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// A key frame belongs to the keyed property `create` gives it: the latest
 /// made before it in the animation's stack. A machine made between the two
 /// is of the other stack and ends nothing there, so the keyed property has

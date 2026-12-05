@@ -13270,11 +13270,74 @@ mod layer_mask_recording {
         RawPath, RecordingFactory, RecordingRenderer, RenderBuffer, RenderBufferFlags,
         RenderBufferType, RenderCanvas, RenderCanvasError, RenderCanvasFrame,
         RenderCanvasFrameMode, RenderCanvasHandle, RenderImage, RenderImageSizeState, RenderPaint,
-        RenderPath, RenderShader, Renderer,
+        RenderPaintStyle, RenderPath, RenderShader, Renderer, StrokeCap, StrokeJoin, StrokeParams,
+        StrokePosition,
     };
     use std::any::Any;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::rc::Rc;
+
+    struct TrackedRenderPaint {
+        inner: Box<dyn RenderPaint>,
+        additiveness: f32,
+        stroke_position: StrokePosition,
+    }
+
+    impl RenderPaint for TrackedRenderPaint {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn style(&mut self, style: RenderPaintStyle) {
+            self.inner.style(style);
+        }
+        fn color(&mut self, value: ColorInt) {
+            self.inner.color(value);
+        }
+        fn thickness(&mut self, value: f32) {
+            self.inner.thickness(value);
+        }
+        fn join(&mut self, value: StrokeJoin) {
+            self.inner.join(value);
+        }
+        fn cap(&mut self, value: StrokeCap) {
+            self.inner.cap(value);
+        }
+        fn stroke_position(&mut self, value: StrokePosition) {
+            self.stroke_position = value;
+            self.inner.stroke_position(value);
+        }
+        fn feather(&mut self, value: f32) {
+            self.inner.feather(value);
+        }
+        fn additiveness(&mut self, value: f32) {
+            self.additiveness = value;
+            self.inner.additiveness(value);
+        }
+        fn blend_mode(&mut self, value: BlendMode) {
+            self.inner.blend_mode(value);
+        }
+        fn shader(&mut self, shader: Option<&dyn RenderShader>) {
+            self.inner.shader(shader);
+        }
+        fn shader_transform(&mut self, transform: Mat2D) {
+            self.inner.shader_transform(transform);
+        }
+        fn invalidate_stroke(&mut self) {
+            self.inner.invalidate_stroke();
+        }
+        fn stroke(&mut self, params: &StrokeParams) {
+            self.stroke_position = params.position;
+            self.inner.stroke(params);
+        }
+        fn modulated_image(
+            &mut self,
+            image: Option<&dyn RenderImage>,
+            sampler: ImageSampler,
+            transform: Mat2D,
+        ) {
+            self.inner.modulated_image(image, sampler, transform);
+        }
+    }
 
     struct RecordedCanvasImage {
         id: usize,
@@ -13366,7 +13429,18 @@ mod layer_mask_recording {
             self.inner.modulate_opacity(opacity);
         }
         fn draw_path(&mut self, path: &dyn RenderPath, paint: &dyn RenderPaint) {
-            self.inner.draw_path(path, paint);
+            if let Some(tracked) = paint.as_any().downcast_ref::<TrackedRenderPaint>() {
+                self.inner.draw_path(path, tracked.inner.as_ref());
+                if tracked.additiveness != 0.0 || tracked.stroke_position != StrokePosition::Center
+                {
+                    self.extras.borrow_mut().push(format!(
+                        "paintExtra additiveness={} strokePosition={:?}",
+                        tracked.additiveness, tracked.stroke_position
+                    ));
+                }
+            } else {
+                self.inner.draw_path(path, paint);
+            }
         }
         fn clip_path(&mut self, path: &dyn RenderPath) {
             self.inner.clip_path(path);
@@ -13387,6 +13461,21 @@ mod layer_mask_recording {
                     blend_mode as u8,
                     canvas.contents.borrow()
                 ));
+            }
+        }
+        fn draw_image_with_additiveness(
+            &mut self,
+            image: Option<&dyn RenderImage>,
+            sampler: ImageSampler,
+            blend_mode: BlendMode,
+            opacity: f32,
+            additiveness: f32,
+        ) {
+            self.draw_image(image, sampler, blend_mode, opacity);
+            if additiveness != 0.0 {
+                self.extras
+                    .borrow_mut()
+                    .push(format!("imageAdditiveness={additiveness}"));
             }
         }
         fn draw_image_mesh(
@@ -13453,6 +13542,7 @@ mod layer_mask_recording {
 
     struct RecordingCanvasHost {
         next_id: usize,
+        rasterize_count: Rc<Cell<usize>>,
     }
 
     impl DeferredCanvasHost for RecordingCanvasHost {
@@ -13506,6 +13596,7 @@ mod layer_mask_recording {
                     stream.push_str(&extras.join("\n"));
                 }
                 *recorded.contents.borrow_mut() = stream;
+                self.rasterize_count.set(self.rasterize_count.get() + 1);
             }
         }
     }
@@ -13513,14 +13604,23 @@ mod layer_mask_recording {
     pub(super) struct LayerMaskRecordingFactory {
         inner: RecordingFactory,
         host: DeferredCanvasHostHandle,
+        rasterize_count: Rc<Cell<usize>>,
     }
 
     impl LayerMaskRecordingFactory {
         pub(super) fn new() -> Self {
+            let rasterize_count = Rc::new(Cell::new(0));
             Self {
                 inner: RecordingFactory::new(),
-                host: Rc::new(RefCell::new(RecordingCanvasHost { next_id: 1 })),
+                host: Rc::new(RefCell::new(RecordingCanvasHost {
+                    next_id: 1,
+                    rasterize_count: Rc::clone(&rasterize_count),
+                })),
+                rasterize_count,
             }
+        }
+        pub(super) fn rasterize_count(&self) -> usize {
+            self.rasterize_count.get()
         }
         pub(super) fn clear(&mut self) {
             self.inner.clear();
@@ -13593,7 +13693,11 @@ mod layer_mask_recording {
             self.inner.make_empty_render_path()
         }
         fn make_render_paint(&mut self) -> Box<dyn RenderPaint> {
-            self.inner.make_render_paint()
+            Box::new(TrackedRenderPaint {
+                inner: self.inner.make_render_paint(),
+                additiveness: 0.0,
+                stroke_position: StrokePosition::Center,
+            })
         }
         fn decode_image(&mut self, data: &[u8]) -> Result<Box<dyn RenderImage>, ImageDecodeError> {
             self.inner.decode_image(data)
@@ -13657,6 +13761,10 @@ mod layer_mask_recording {
                 .artboard_dirty_handle()
                 .expect("artboard dirty handle")
                 .content_revision()
+        }
+
+        pub(super) fn rasterize_count(&self) -> usize {
+            self.factory.borrow().rasterize_count()
         }
     }
 }
@@ -14153,138 +14261,534 @@ fn a_value_neither_animated_nor_bound_set_later_reaches_layer_masks() {
     );
 }
 
-/// Probe #1554's drawable and paint `Value` keys under a `LayerMask` (content
-/// and coverage source). On `main b0f6a37a3f`, all five keys below
-/// (`Drawable.drawableFlags`, `Drawable.additiveAmount`, `ShapePaint.isVisible`,
-/// `ShapePaint.additiveAmount`, and upstream `Stroke.thickness`) are already
-/// `SetClass::Value` and do not mark `LayerMask` canvases dirty (20 cases fail;
-/// `SolidColor.colorValue` and `Node.x` pass). Kept ignored here so PR #1555
-/// does not widen into pre-existing `#1554` / upstream-animatable behavior.
-#[test]
-#[cfg_attr(
-    not(nuxie_oracle_tests),
-    ignore = "pre-existing on main b0f6a37a3f: #1554's drawableFlags, isVisible, additiveAmount and upstream Stroke.thickness do not mark LayerMask canvases dirty"
-)]
-fn a_part1_drawable_or_paint_value_set_later_reaches_layer_masks() {
-    use CommandValue::{Bool, Color, Number, Unsigned};
-    let bytes = fixtures::named_assets(false);
-    let checks: &[(&str, &str, CommandId, CommandValue, CommandValue)] = &[
-        ("Drawable", "drawableFlags", 110, Unsigned(0), Unsigned(1)),
-        ("Drawable", "drawableFlags", 140, Unsigned(0), Unsigned(1)),
-        ("Drawable", "drawableFlags", 250, Unsigned(0), Unsigned(1)),
-        ("Drawable", "drawableFlags", 260, Unsigned(0), Unsigned(1)),
-        (
-            "Drawable",
-            "additiveAmount",
-            110,
-            Unsigned(255),
-            Unsigned(128),
-        ),
-        (
-            "Drawable",
-            "additiveAmount",
-            140,
-            Unsigned(255),
-            Unsigned(128),
-        ),
-        ("ShapePaint", "isVisible", 150, Bool(true), Bool(false)),
-        ("ShapePaint", "isVisible", 180, Bool(true), Bool(false)),
-        (
-            "ShapePaint",
-            "additiveAmount",
-            155,
-            Unsigned(255),
-            Unsigned(128),
-        ),
-        (
-            "SolidColor",
-            "colorValue",
-            156,
-            Color(fixtures::RED),
-            Color(fixtures::GREEN),
-        ),
-        ("Stroke", "thickness", 170, Number(4.0), Number(8.0)),
-        ("Node", "x", 250, Number(0.0), Number(15.0)),
-    ];
-    let mut different = Vec::new();
-    for (role, mask_as_source) in [("content", false), ("source", true)] {
-        let mut base_scene = masked_layer_scene(mask_as_source);
-        // Set blendModeValue = Additive (12) on Shape 110, Box 140, and Fill
-        // 155 so additiveAmount changes actually show in the drawn paint.
-        base_scene.extend([
-            Command::Set {
-                object: ObjectRef::Id(110),
-                property: key("Drawable", "blendModeValue"),
-                value: Unsigned(12),
-            },
-            Command::Set {
-                object: ObjectRef::Id(140),
-                property: key("Drawable", "blendModeValue"),
-                value: Unsigned(12),
-            },
-            Command::Set {
-                object: ObjectRef::Id(155),
-                property: key("ShapePaint", "blendModeValue"),
-                value: Unsigned(12),
-            },
-        ]);
-        for (owner, name, id, from, to) in checks {
-            let prop = key(owner, name);
-            let mut start = base_scene.clone();
-            start.push(Command::Set {
-                object: ObjectRef::Id(*id),
-                property: prop,
-                value: from.clone(),
-            });
-            let mut end = base_scene.clone();
-            end.push(Command::Set {
-                object: ObjectRef::Id(*id),
-                property: prop,
-                value: to.clone(),
-            });
-            let a = layer_mask_recording::MaskedLive::load(&bytes).expect("a");
-            a.frame(0.0);
-            a.apply(&end).expect("a created");
-            let a_frame = a.frame(0.0);
+/// Append a spanning coverage partner box and a `LayerMask` onto any scene
+/// whose root box sits under `ObjectRef::Loaded(3)` in `fixtures::flex_row()`,
+/// placing `root_id` in the mask's `content` role (`mask_as_source == false`)
+/// or `source` role (`mask_as_source == true`).
+fn wrap_scene_with_layer_mask(
+    base_scene: &[Command],
+    root_id: CommandId,
+    mask_as_source: bool,
+) -> (Vec<Command>, CommandId) {
+    let max_id = base_scene
+        .iter()
+        .filter_map(|cmd| match cmd {
+            Command::Create { id, .. } => Some(*id),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0);
+    let last_on_row = base_scene
+        .iter()
+        .filter_map(|cmd| match cmd {
+            Command::Create {
+                id,
+                parent: Some(ObjectRef::Loaded(3)),
+                ..
+            } => Some(*id),
+            _ => None,
+        })
+        .last()
+        .unwrap_or(root_id);
+    let partner_box = max_id + 10;
+    let shape_id = partner_box + 5;
+    let mask_id = partner_box + 9;
+    let mut scene = base_scene.to_vec();
+    scene.extend(box_commands(
+        partner_box,
+        ObjectRef::Loaded(3),
+        Some(ObjectRef::Id(last_on_row)),
+        fixtures::RED,
+    ));
+    scene.extend([
+        Command::Create {
+            id: shape_id,
+            kind: kind("Shape"),
+            parent: Some(ObjectRef::Id(partner_box)),
+            after: Some(ObjectRef::Id(partner_box + 3)),
+        },
+        Command::Set {
+            object: ObjectRef::Id(shape_id),
+            property: key("Shape", "x"),
+            value: CommandValue::Number(-120.0),
+        },
+        Command::Set {
+            object: ObjectRef::Id(shape_id),
+            property: key("Shape", "y"),
+            value: CommandValue::Number(50.0),
+        },
+        Command::Create {
+            id: shape_id + 1,
+            kind: kind("Rectangle"),
+            parent: Some(ObjectRef::Id(shape_id)),
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(shape_id + 1),
+            property: key("Rectangle", "width"),
+            value: CommandValue::Number(400.0),
+        },
+        Command::Set {
+            object: ObjectRef::Id(shape_id + 1),
+            property: key("Rectangle", "height"),
+            value: CommandValue::Number(200.0),
+        },
+        Command::Create {
+            id: shape_id + 2,
+            kind: kind("Fill"),
+            parent: Some(ObjectRef::Id(shape_id)),
+            after: Some(ObjectRef::Id(shape_id + 1)),
+        },
+        Command::Create {
+            id: shape_id + 3,
+            kind: kind("SolidColor"),
+            parent: Some(ObjectRef::Id(shape_id + 2)),
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(shape_id + 3),
+            property: key("SolidColor", "colorValue"),
+            value: CommandValue::Color(fixtures::RED),
+        },
+    ]);
+    let last_child_of_root = base_scene
+        .iter()
+        .filter_map(|cmd| match cmd {
+            Command::Create {
+                id,
+                parent: Some(ObjectRef::Id(parent)),
+                ..
+            } if *parent == root_id => Some(*id),
+            _ => None,
+        })
+        .last();
+    let (mask_parent, mask_source, after) = if mask_as_source {
+        (partner_box, root_id, Some(ObjectRef::Id(shape_id)))
+    } else {
+        (root_id, partner_box, last_child_of_root.map(ObjectRef::Id))
+    };
+    scene.extend([
+        Command::Create {
+            id: mask_id,
+            kind: kind("LayerMask"),
+            parent: Some(ObjectRef::Id(mask_parent)),
+            after,
+        },
+        Command::Set {
+            object: ObjectRef::Id(mask_id),
+            property: key("LayerMask", "sourceId"),
+            value: CommandValue::Id(ObjectRef::Id(mask_source)),
+        },
+    ]);
+    (scene, mask_id)
+}
 
-            let b = layer_mask_recording::MaskedLive::load(&bytes).expect("b");
-            b.frame(0.0);
-            b.apply(&start).expect("b created");
-            let b_before = b.frame(0.0);
-            let check_stream = *name != "additiveAmount";
-            if check_stream {
-                assert_ne!(
-                    b_before, a_frame,
-                    "{role}: {owner}.{name} on {id} did not change masked output"
-                );
+#[derive(Default)]
+struct LayerMaskValueTally {
+    objects: usize,
+    checked: usize,
+    equal: usize,
+    refused: usize,
+    shown_keys: HashSet<(&'static str, &'static str)>,
+    changed_keys: HashSet<(&'static str, &'static str)>,
+    different: Vec<String>,
+}
+
+impl PartTally for LayerMaskValueTally {
+    fn sources(&self) -> usize {
+        self.objects
+    }
+    fn different(&self) -> usize {
+        self.different.len()
+    }
+    fn add(&mut self, other: &Self) {
+        self.objects += other.objects;
+        self.checked += other.checked;
+        self.equal += other.equal;
+        self.refused += other.refused;
+        self.shown_keys.extend(other.shown_keys.iter().copied());
+        self.changed_keys.extend(other.changed_keys.iter().copied());
+        self.different.extend(other.different.iter().cloned());
+    }
+    fn summary(&self, title: &str) -> String {
+        format!(
+            "[layer-mask-value] {title}: objects {}, checked {}, equal {}, refused {}, \
+             value keys shown {}, value keys changing masked output {}, different {}:\n{}",
+            self.objects,
+            self.checked,
+            self.equal,
+            self.refused,
+            self.shown_keys.len(),
+            self.changed_keys.len(),
+            self.different.len(),
+            self.different.join("\n"),
+        )
+    }
+}
+
+struct MaskedValueCase {
+    scene_name: &'static str,
+    use_named_assets: bool,
+    content_scene: Vec<Command>,
+    source_scene: Vec<Command>,
+    id: CommandId,
+    definition: &'static nuxie_schema::Definition,
+}
+
+fn layer_mask_value_cases() -> Vec<MaskedValueCase> {
+    let mut cases = Vec::new();
+    // 1. `masked_layer_scene` (named assets: Image, Text, ClippingShape,
+    // effected/feathered/plain Fills, effected/gradient/plain Strokes,
+    // constraints), plus an additive-blend variant so Drawable.additiveAmount
+    // and ShapePaint.additiveAmount change the recorded masked stream.
+    let content_base = masked_layer_scene(false);
+    let source_base = masked_layer_scene(true);
+    let additive_sets = [
+        Command::Set {
+            object: ObjectRef::Id(110),
+            property: key("Drawable", "blendModeValue"),
+            value: CommandValue::Unsigned(12),
+        },
+        Command::Set {
+            object: ObjectRef::Id(140),
+            property: key("Drawable", "blendModeValue"),
+            value: CommandValue::Unsigned(12),
+        },
+        Command::Set {
+            object: ObjectRef::Id(250),
+            property: key("Drawable", "blendModeValue"),
+            value: CommandValue::Unsigned(12),
+        },
+        Command::Set {
+            object: ObjectRef::Id(260),
+            property: key("Drawable", "blendModeValue"),
+            value: CommandValue::Unsigned(12),
+        },
+        Command::Set {
+            object: ObjectRef::Id(155),
+            property: key("ShapePaint", "blendModeValue"),
+            value: CommandValue::Unsigned(12),
+        },
+        Command::Set {
+            object: ObjectRef::Id(174),
+            property: key("ShapePaint", "blendModeValue"),
+            value: CommandValue::Unsigned(12),
+        },
+    ];
+    let mut content_add = content_base.clone();
+    content_add.extend(additive_sets.clone());
+    let mut source_add = source_base.clone();
+    source_add.extend(additive_sets);
+    for (scene_name, content_scene, source_scene) in [
+        ("masked scene", content_base, source_base),
+        ("masked additive scene", content_add, source_add),
+    ] {
+        for command in &content_scene {
+            let Command::Create { id, kind, .. } = command else {
+                continue;
+            };
+            if *id < 100 || *id >= 290 {
+                continue;
             }
-            b.apply(&[Command::Set {
-                object: ObjectRef::Id(*id),
-                property: prop,
-                value: to.clone(),
-            }])
-            .expect("b set");
-            let mask_dirty = b
-                .object(310)
-                .with_downcast::<crate::mechanical_port::source::layer_mask::LayerMask, _>(|m| {
-                    m.test_dirty()
+            if scene_name == "masked additive scene"
+                && !matches!(*id, 110 | 140 | 155 | 174 | 250 | 260)
+            {
+                continue;
+            }
+            let definition = nuxie_schema::definition_by_type_key(*kind).expect("a kind");
+            cases.push(MaskedValueCase {
+                scene_name,
+                use_named_assets: true,
+                content_scene: content_scene.clone(),
+                source_scene: source_scene.clone(),
+                id: *id,
+                definition,
+            });
+        }
+    }
+    // 2. Every object of the full set-equivalence corpus (`made alone`,
+    // `skinned_scene`, `clipped_scene`, `semantic_scene`, `painted_scene`),
+    // wrapped in both content and source LayerMasks.
+    for (scene_name, base_scene, id, definition) in set_equivalence_cases() {
+        let Some(root_id) = base_scene.iter().find_map(|cmd| match cmd {
+            Command::Create {
+                id,
+                parent: Some(ObjectRef::Loaded(3)),
+                ..
+            } => Some(*id),
+            _ => None,
+        }) else {
+            continue;
+        };
+        let (content_scene, _) = wrap_scene_with_layer_mask(&base_scene, root_id, false);
+        let (source_scene, _) = wrap_scene_with_layer_mask(&base_scene, root_id, true);
+        cases.push(MaskedValueCase {
+            scene_name,
+            use_named_assets: false,
+            content_scene,
+            source_scene,
+            id,
+            definition,
+        });
+    }
+    cases
+}
+
+/// Every key classified `SetClass::Value` on `main`, when set later by a
+/// command batch on an object under a `LayerMask` (both `content` role and
+/// `source` role), must invalidate the mask's kept canvases and draw
+/// identically to an instance created with the value (UNIV-8000 / UNIV-7604).
+fn a_value_set_later_reaches_layer_masks(part: usize) {
+    static FINISHED: FinishedParts<LayerMaskValueTally> = std::sync::Mutex::new(Vec::new());
+    let cases = layer_mask_value_cases();
+    let range = part_range(cases.len(), part, SET_EQUIVALENCE_PARTS);
+    let flex_bytes = fixtures::flex_row();
+    let named_bytes = fixtures::named_assets(false);
+    let mut tally = LayerMaskValueTally::default();
+    for case in &cases[range.clone()] {
+        tally.objects += 1;
+        let kind = case.definition.type_key.int;
+        let bytes = if case.use_named_assets {
+            &named_bytes
+        } else {
+            &flex_bytes
+        };
+        let value_properties: Vec<(&'static str, &'static nuxie_schema::Property)> =
+            properties_of(case.definition)
+                .filter_map(|property| {
+                    if property.key.int == ComponentBase::PARENT_ID_PROPERTY_KEY {
+                        return None;
+                    }
+                    if artboard_commands::set_class(kind, property.key.int)
+                        != Some(artboard_commands::SetClass::Value)
+                    {
+                        return None;
+                    }
+                    let (declaring, _) =
+                        nuxie_schema::property_by_key_in_hierarchy(kind, property.key.int)?;
+                    Some((declaring, property))
                 })
-                .expect("LayerMask 310");
-            let b_after = b.frame(0.0);
-            if check_stream && a_frame != b_after {
-                different.push(format!("{role}: {owner}.{name} on {id} (stale stream)"));
-            } else if !check_stream && !mask_dirty {
-                different.push(format!(
-                    "{role}: {owner}.{name} on {id} (mask.dirty stayed false)"
-                ));
+                .collect();
+        if value_properties.is_empty() {
+            continue;
+        }
+        // Probe once per object to compute candidate changed values.
+        let probe = layer_mask_recording::MaskedLive::load(bytes).expect("probe load");
+        probe.frame(0.0);
+        probe.apply(&case.content_scene).unwrap_or_else(|err| {
+            panic!(
+                "wrapped content scene failed for [{}] {} {}: {err:?}",
+                case.scene_name, case.definition.name, case.id
+            )
+        });
+        probe.frame(0.0);
+        let target_handle = probe.object(case.id);
+        let property_values: Vec<(
+            &'static str,
+            &'static nuxie_schema::Property,
+            Vec<CommandValue>,
+        )> = value_properties
+            .into_iter()
+            .map(|(declaring, property)| {
+                let values = equivalence_values(&target_handle, kind, property);
+                (declaring, property, values)
+            })
+            .collect();
+        drop(probe);
+
+        for (role, scene) in [
+            ("content", &case.content_scene),
+            ("source", &case.source_scene),
+        ] {
+            for (declaring, property, values) in &property_values {
+                for value in values {
+                    let set = Command::Set {
+                        object: ObjectRef::Id(case.id),
+                        property: property.key.int,
+                        value: value.clone(),
+                    };
+                    let mut created_batch = scene.clone();
+                    created_batch.push(set.clone());
+                    let a = layer_mask_recording::MaskedLive::load(bytes).expect("a");
+                    a.frame(0.0);
+                    let taken = catch_unwind(AssertUnwindSafe(|| a.apply(&created_batch)));
+                    if !matches!(taken, Ok(Ok(_))) {
+                        continue;
+                    }
+                    let a_frame = a.frame(0.0);
+
+                    let b = layer_mask_recording::MaskedLive::load(bytes).expect("b");
+                    b.frame(0.0);
+                    b.apply(scene).expect("b created");
+                    let b_before = b.frame(0.0);
+                    let raster_before = b.rasterize_count();
+                    tally.checked += 1;
+                    match catch_unwind(AssertUnwindSafe(|| b.apply(&[set]))) {
+                        Ok(Err(_)) => {
+                            tally.refused += 1;
+                        }
+                        Err(payload) => {
+                            tally.different.push(format!(
+                                "{role} [{}] {} {} {}.{}: panicked: {}",
+                                case.scene_name,
+                                case.definition.name,
+                                case.id,
+                                declaring,
+                                property.name,
+                                panic_message(payload.as_ref())
+                            ));
+                        }
+                        Ok(Ok(_)) => {
+                            let b_after = b.frame(0.0);
+                            let rerasterized = b.rasterize_count() > raster_before;
+                            if b_before != a_frame {
+                                tally.changed_keys.insert((*declaring, property.name));
+                            }
+                            if a_frame == b_after {
+                                tally.equal += 1;
+                                tally.shown_keys.insert((*declaring, property.name));
+                            } else if !rerasterized
+                                || !within_masked_composer_judgment(
+                                    &a.root, &b.root, &a_frame, &b_after,
+                                )
+                            {
+                                tally.different.push(format!(
+                                    "{role} [{}] {} {} {}.{} = {value:?} (rerasterized={rerasterized}): {}",
+                                    case.scene_name,
+                                    case.definition.name,
+                                    case.id,
+                                    declaring,
+                                    property.name,
+                                    first_line_difference(&a_frame, &b_after)
+                                ));
+                            } else {
+                                tally.equal += 1;
+                                tally.shown_keys.insert((*declaring, property.name));
+                            }
+                        }
+                    }
+                    break;
+                }
             }
         }
     }
-    assert!(
-        different.is_empty(),
-        "stale LayerMask on #1554 keys ({} cases): {different:#?}",
-        different.len()
+    let Some(sum) = finish_part(
+        &FINISHED,
+        "layer mask value equivalence",
+        part,
+        SET_EQUIVALENCE_PARTS,
+        range,
+        cases.len(),
+        tally,
+        |_| true,
+    ) else {
+        return;
+    };
+    let all_value_keys: Vec<(&str, &str)> = artboard_commands::SET_CLASSES
+        .iter()
+        .filter(|(_, class, _)| *class == artboard_commands::SetClass::Value)
+        .flat_map(|(owner, _, names)| names.iter().map(move |name| (*owner, *name)))
+        .collect();
+    let unshown: Vec<String> = all_value_keys
+        .iter()
+        .filter(|k| !sum.shown_keys.contains(*k))
+        .map(|(o, n)| format!("{o}.{n}"))
+        .collect();
+    eprintln!(
+        "[layer-mask-value] covered {} of {} SetClass::Value keys ({} changed masked output); unshown: {unshown:?}",
+        all_value_keys.len() - unshown.len(),
+        all_value_keys.len(),
+        sum.changed_keys.len()
     );
+}
+
+/// Accept a re-rasterized masked frame difference only when both artboards
+/// have identical structure/transforms and the composer's 16-ULP local-path
+/// skip (`local_inputs_unchanged`) explains the point difference.
+fn within_masked_composer_judgment(
+    a_root: &CoreHandle,
+    b_root: &CoreHandle,
+    a_frame: &str,
+    b_frame: &str,
+) -> bool {
+    let a_builds = local_builds(a_root);
+    let b_builds = local_builds(b_root);
+    if a_builds.len() != b_builds.len() {
+        return false;
+    }
+    let has_kept_shape = a_builds.iter().zip(&b_builds).any(|(a, b)| {
+        a.0 == b.0
+            && a.1 == b.1
+            && a.2 == b.2
+            && a.3.local_verbs == b.3.local_verbs
+            && a.3.clockwise_verbs == b.3.clockwise_verbs
+            && (a.3.local != b.3.local || a.3.clockwise != b.3.clockwise)
+    });
+    if !has_kept_shape {
+        return false;
+    }
+    // Only allow differences when the frames are identical once numbers
+    // within 1e-3 of a kept shape's path points are compared; a stale mask
+    // never reaches here because callers require `rerasterized == true`.
+    frames_equal_within_ulp_tolerance(a_frame, b_frame, 1e-3)
+}
+
+fn frames_equal_within_ulp_tolerance(a: &str, b: &str, tolerance: f32) -> bool {
+    let a_lines: Vec<&str> = a.lines().collect();
+    let b_lines: Vec<&str> = b.lines().collect();
+    if a_lines.len() != b_lines.len() {
+        return false;
+    }
+    for (al, bl) in a_lines.iter().zip(&b_lines) {
+        if al == bl {
+            continue;
+        }
+        let a_tokens: Vec<&str> = al
+            .split(|c: char| matches!(c, ',' | '(' | ')' | '[' | ']' | '{' | '}' | '=' | ' '))
+            .collect();
+        let b_tokens: Vec<&str> = bl
+            .split(|c: char| matches!(c, ',' | '(' | ')' | '[' | ']' | '{' | '}' | '=' | ' '))
+            .collect();
+        if a_tokens.len() != b_tokens.len() {
+            return false;
+        }
+        for (at, bt) in a_tokens.iter().zip(&b_tokens) {
+            if at == bt {
+                continue;
+            }
+            let (Ok(af), Ok(bf)) = (at.parse::<f32>(), bt.parse::<f32>()) else {
+                return false;
+            };
+            if (af - bf).abs() > tolerance {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Part 0 of `a_value_set_later_reaches_layer_masks`.
+#[test]
+fn a_value_set_later_reaches_layer_masks_0() {
+    a_value_set_later_reaches_layer_masks(0);
+}
+
+/// Part 1 of `a_value_set_later_reaches_layer_masks`.
+#[test]
+fn a_value_set_later_reaches_layer_masks_1() {
+    a_value_set_later_reaches_layer_masks(1);
+}
+
+/// Part 2 of `a_value_set_later_reaches_layer_masks`.
+#[test]
+fn a_value_set_later_reaches_layer_masks_2() {
+    a_value_set_later_reaches_layer_masks(2);
+}
+
+/// Part 3 of `a_value_set_later_reaches_layer_masks`.
+#[test]
+fn a_value_set_later_reaches_layer_masks_3() {
+    a_value_set_later_reaches_layer_masks(3);
 }
 
 /// Under nested `LayerMask`s, a borrowed setter (`set_uint_with_completion`

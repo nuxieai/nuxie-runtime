@@ -432,13 +432,17 @@ pub(crate) enum RasterClips {
 }
 
 /// One kept offscreen raster currently being drawn into on an artboard:
-/// `artboard` is the artboard whose drawing space `bounds` is in, and `clips`
-/// names which clips on `artboard` are installed on the raster's renderer.
+/// `artboard` is the artboard whose drawing space `bounds` is in, `clips`
+/// names which clips on `artboard` are installed on the raster's renderer, and
+/// `lift_depth` is `artboard.active_lifts.len()` when this raster was entered
+/// (so an inner raster entered during a flight is distinguished from an outer
+/// raster entered before the flight).
 #[derive(Clone)]
 pub(crate) struct ActiveRaster {
     pub(crate) artboard: CoreHandle,
     pub(crate) bounds: Aabb,
     pub(crate) clips: RasterClips,
+    pub(crate) lift_depth: usize,
 }
 
 impl ActiveRaster {
@@ -514,6 +518,17 @@ impl Drop for ActiveRasterGuard {
     }
 }
 
+pub(crate) struct ActiveAboveGuard(CoreHandle);
+impl Drop for ActiveAboveGuard {
+    fn drop(&mut self) {
+        self.0.with_downcast::<Artboard, _>(|artboard| {
+            artboard
+                .drawing_above
+                .set(artboard.drawing_above.get().saturating_sub(1));
+        });
+    }
+}
+
 /// drawDrawableRange's loop-carried state.
 struct DrawRangeState {
     // Like the C++ method's live `this`, retain the existing runtime root for
@@ -545,7 +560,7 @@ impl DrawRangeState {
         let runtime_receiver = root.runtime_artboard_instance();
         let (skip, escapes) = Artboard::with_root(root, runtime_receiver.as_ref(), |artboard| {
             (
-                (artboard.drawing_lift == 0)
+                (!artboard.drawing_lift())
                     .then(|| Rc::clone(&artboard.lifts.borrow().skip))
                     .filter(|skip| !skip.is_empty()),
                 (!artboard.flight_escapes.is_empty()).then(|| Rc::clone(&artboard.flight_escapes)),
@@ -721,9 +736,14 @@ pub struct Artboard {
     // brackets, which draw out of those clips (css_layout/paint_order.rs,
     // `Escape`). Empty outside a step.
     pub(crate) flight_escapes: Rc<Vec<crate::css_layout::paint_order::Escape>>,
-    // Our layer: how many lift draws of this Screen are running; while one
-    // is, its ranges keep what its own draw leaves out.
-    pub(crate) drawing_lift: u32,
+    // Our layer: copy roots of active lift draws on this Screen; while
+    // non-empty, its ranges keep what its own draw leaves out and
+    // `canvas_boundary` stops at the innermost active copy root.
+    pub(crate) active_lifts: RefCell<Vec<CoreHandle>>,
+    // Our layer: how many `ScreenPassKind::Above` passes (`draw_lifted`) are
+    // currently running on this Screen. Read directly by `walk_rendered_clips`
+    // during live draws (`clip_in_force`).
+    drawing_above: Cell<u32>,
     // Our layer: stack of kept offscreen rasters currently being drawn into on
     // this artboard (BitmapCache, NestedArtboardMeshHost, LayerMask content
     // and mask canvases, and ArtboardPaintSource). Read by `canvas_boundary`
@@ -860,7 +880,8 @@ impl Default for Artboard {
             lifted: Default::default(),
             lifts: RefCell::default(),
             flight_escapes: Rc::default(),
-            drawing_lift: 0,
+            active_lifts: RefCell::new(Vec::new()),
+            drawing_above: Cell::new(0),
             active_rasters: RefCell::new(Vec::new()),
             #[cfg(any(test, feature = "testing"))]
             split_seen: Cell::default(),
@@ -1673,7 +1694,8 @@ impl Artboard {
             lifted: _,
             lifts: _,
             flight_escapes: _,
-            drawing_lift: _,
+            active_lifts: _,
+            drawing_above: _,
             active_rasters: _,
             #[cfg(feature = "tools")]
                 seen_image_reveal_generation: _,
@@ -3939,6 +3961,27 @@ impl Artboard {
         root.with_downcast_mut::<Artboard, _>(|a| a.skip_self_transform = previous);
     }
 
+    /// Whether this artboard is currently drawing a lifted copy's entries
+    /// (`Artboard::draw_lift`).
+    pub(crate) fn drawing_lift(&self) -> bool {
+        !self.active_lifts.borrow().is_empty()
+    }
+
+    /// Whether `draw_lifted` is currently executing `ScreenPassKind::Above` on
+    /// this artboard.
+    pub(crate) fn drawing_above(&self) -> bool {
+        self.drawing_above.get() > 0
+    }
+
+    /// Records that `draw_lifted` is executing `ScreenPassKind::Above` on
+    /// `artboard`, cleared when the returned guard drops.
+    pub(crate) fn enter_above(artboard: &CoreHandle) -> ActiveAboveGuard {
+        artboard.with_downcast::<Artboard, _>(|a| {
+            a.drawing_above.set(a.drawing_above.get() + 1);
+        });
+        ActiveAboveGuard(artboard.clone())
+    }
+
     /// The innermost kept offscreen raster currently being drawn into on this
     /// artboard, if any (`render_into_canvas_handle` for `BitmapCache` and
     /// `NestedArtboardMeshHost`, `draw_masked_handle` for `LayerMask` content
@@ -3957,10 +4000,12 @@ impl Artboard {
         clips: RasterClips,
     ) -> ActiveRasterGuard {
         artboard.with_downcast::<Artboard, _>(|a| {
+            let lift_depth = a.active_lifts.borrow().len();
             a.active_rasters.borrow_mut().push(ActiveRaster {
                 artboard: artboard.clone(),
                 bounds,
                 clips,
+                lift_depth,
             });
         });
         ActiveRasterGuard(artboard.clone())
@@ -5995,7 +6040,7 @@ impl Artboard {
             if let Some(clip) = clip {
                 crate::css_layout::lift::apply_clip(renderer, &element, &row, clip, clip_space);
             }
-            crate::css_layout::lift::drawing_lift(&row, visitor.clone(), || {
+            crate::css_layout::lift::drawing_lift(&row, &element, visitor.clone(), || {
                 Self::draw_lift_entries(&row, renderer, &entries);
             });
             renderer.restore();

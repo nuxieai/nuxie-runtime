@@ -160,6 +160,8 @@ thread_local! {
 #[cfg(test)]
 thread_local! {
     static REDERIVE_COUNT: Cell<u64> = const { Cell::new(0) };
+    static IN_PLACE_HIT_SORTS: Cell<u64> = const { Cell::new(0) };
+    static MAPPED_HIT_SORTS: Cell<u64> = const { Cell::new(0) };
 }
 
 #[derive(Default)]
@@ -4307,6 +4309,8 @@ pub struct StateMachineInstance {
     /// What the tree part is derived from that the machine made once
     /// (UNIV-7709): see `derive_tree_part`.
     tree_sources: TreeSources,
+    /// Whether this machine has followed a command batch (UNIV-8074).
+    follows_tree: bool,
     host_dispatching: Rc<Cell<bool>>,
     capture_run_by_host: bool,
     in_pointer_miss: bool,
@@ -4521,6 +4525,7 @@ impl StateMachineInstance {
             scroll_taken_presses: Vec::new(),
             listener_groups: Vec::new(),
             tree_sources: TreeSources::default(),
+            follows_tree: false,
             host_dispatching: Rc::new(Cell::new(false)),
             capture_run_by_host: false,
             in_pointer_miss: false,
@@ -5028,10 +5033,18 @@ impl StateMachineInstance {
         }
     }
 
+    /// Our layer (UNIV-8074): the one gate read by every command-following
+    /// path on `StateMachineInstance`. False for every Rive-made file with no
+    /// command batch; true once a command batch reaches this machine.
+    fn follows_tree(&self) -> bool {
+        self.follows_tree
+    }
+
     /// Undo pointer claims and end every held gesture on objects in `gone`
     /// while those objects and everything they name are still alive
     /// (`before_batch_changes`). Paired with `rederive_tree_part`.
     fn prepare_for_batch(&mut self, gone: &std::collections::HashSet<CoreHandle>) {
+        self.follows_tree = true;
         debug_assert!(
             self.tree_sources.pending_batch_claims.is_empty(),
             "before_batch_changes pairs with follow_batch"
@@ -5251,6 +5264,7 @@ impl StateMachineInstance {
     /// the batch is then fitted to the part derived again
     /// (`fit_held_pointers`).
     fn rederive_tree_part(&mut self) {
+        self.follows_tree = true;
         #[cfg(test)]
         REDERIVE_COUNT.with(|count| count.set(count.get() + 1));
         let had_capture_hits = self
@@ -6786,11 +6800,113 @@ impl StateMachineInstance {
     /// (`state_machine_instance.cpp:4947-4997`): the artboard's hits first,
     /// then, walking the draw chain from its start, each drawable takes the
     /// hits that draw at it, each swapped with the first hit not yet sorted.
+    ///
+    /// Our layer (UNIV-8074): instances that do not follow a command tree run
+    /// the zero-allocation in-place swap sort (`sort_hit_components_in_place`);
+    /// instances that follow a command tree use the one-walk map sort
+    /// (`sort_hit_components_mapped`), which leaves hits in the same order.
+    fn sort_hit_components(&mut self) {
+        if self.follows_tree() {
+            self.sort_hit_components_mapped();
+        } else {
+            self.sort_hit_components_in_place();
+        }
+    }
+
+    /// Zero-allocation in-place hit sort (before #1557), run for every
+    /// Rive-made file that receives no command batch.
+    fn sort_hit_components_in_place(&mut self) {
+        #[cfg(test)]
+        IN_PLACE_HIT_SORTS.with(|count| count.set(count.get() + 1));
+        let count = self.hit_components.len();
+        let mut sorted = 0;
+        for index in 0..count {
+            if self.hit_components[index].component().authored_handle().is_some_and(|handle|
+                handle.is_type_of(crate::mechanical_port::source::generated::artboard_base::ArtboardBase::TYPE_KEY)) {
+                self.hit_components.swap(sorted, index);
+                sorted += 1;
+            }
+        }
+        let mut last = self
+            .artboard_instance
+            .with_artboard(|artboard| artboard.first_drawable())
+            .flatten();
+        while let Some(previous) = last.as_ref().and_then(|last| {
+            last.with(|drawable| {
+                drawable
+                    .prev
+                    .as_ref()
+                    .and_then(|previous| previous.upgrade())
+            })
+            .flatten()
+        }) {
+            last = Some(previous);
+        }
+        while let Some(drawable) = last {
+            for index in sorted..count {
+                // A CSS-content hit sorts where its drawable draws, as hits
+                // follow paint order there (docs/CSS_LAYOUT.md, 4.5): a text
+                // run's hit sits at its Text. Only a run's hit has the two
+                // differ. Translated content keeps upstream's order, where a
+                // run is no drawable and its hit stays at the end.
+                let hit = &self.hit_components[index];
+                let draws_here = match hit.as_hit_drawable() {
+                    Some(hit) if hit.in_css => hit.drawable.ptr_eq(&drawable),
+                    _ => hit.component().ptr_eq(&drawable),
+                };
+                if draws_here {
+                    self.hit_components.swap(sorted, index);
+                    sorted += 1;
+                }
+            }
+            if sorted == count {
+                break;
+            }
+            last = drawable
+                .with(|drawable| drawable.next.as_ref().and_then(|next| next.upgrade()))
+                .flatten();
+        }
+        self.css_hits = self
+            .hit_components
+            .iter()
+            .any(|component| component.as_hit_drawable().is_some_and(|hit| hit.in_css));
+        self.css_hover_boxes = self
+            .hit_components
+            .iter()
+            .filter_map(|component| {
+                let hit = component.as_hit_drawable()?;
+                if hit.hears_hover.get() {
+                    hit.css_box.clone()
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if let Some(mut extras) =
+            std::cell::RefMut::filter_map(self.input_extras.borrow_mut(), Sidecar::get_mut).ok()
+        {
+            for capture in &mut extras.capture_hits {
+                if let Some(index) = self
+                    .hit_components
+                    .iter()
+                    .position(|hit| Rc::ptr_eq(hit, &capture.hit))
+                {
+                    capture.draw_index = index;
+                }
+            }
+            extras
+                .capture_hits
+                .sort_by_key(|capture| (capture.depth, capture.draw_index));
+        }
+    }
+
     /// Our layer (UNIV-7709): the swaps are done in one walk of the hits.
     /// Each drawable finds its hits by a map from where they draw, built
     /// once, instead of a scan of every hit not yet sorted; the hits sit
     /// where the same swaps would leave them.
-    fn sort_hit_components(&mut self) {
+    fn sort_hit_components_mapped(&mut self) {
+        #[cfg(test)]
+        MAPPED_HIT_SORTS.with(|count| count.set(count.get() + 1));
         let count = self.hit_components.len();
         let mut sorted = 0;
         for index in 0..count {
@@ -7478,6 +7594,7 @@ impl StateMachineInstance {
             // The pointer listeners' groups, each also in `listener_groups`
             // or the capture groups: they are reset with those lists.
             tree_sources: _,
+            follows_tree: _,
             // Left as they are: the values of the machine's inputs, which its
             // listeners and its host set.
             input_instances: _,
@@ -9372,6 +9489,15 @@ impl StateMachineInstance {
     #[cfg(test)]
     pub(crate) fn rederive_count() -> u64 {
         REDERIVE_COUNT.with(Cell::get)
+    }
+
+    /// `(in_place, mapped)` hit sort counts on this thread (tests).
+    #[cfg(test)]
+    pub(crate) fn hit_sort_counts() -> (u64, u64) {
+        (
+            IN_PLACE_HIT_SORTS.with(Cell::get),
+            MAPPED_HIT_SORTS.with(Cell::get),
+        )
     }
 
     #[cfg(any(test, feature = "tools"))]

@@ -732,3 +732,160 @@ fn event_listener_rejects_a_different_artboard_with_colliding_event_id() {
     }
     assert_eq!(hits.get(), 3);
 }
+
+#[test]
+fn rive_made_scene_sorts_hits_in_place_without_allocating_and_keeps_pre_1557_order() {
+    use crate::{File, RuntimeFactoryHandle};
+    use nuxie_render_api::{PersistentFactory, RecordingFactory};
+    use std::path::PathBuf;
+
+    let upstream = PathBuf::from(
+        std::env::var_os("RIVE_RUNTIME_DIR")
+            .unwrap_or_else(|| "/Users/levi/dev/oss/rive-runtime".into()),
+    )
+    .join("tests/unit_tests/assets");
+
+    let hit_summary = |artboard: &RuntimeArtboardInstanceHandle,
+                       machine: &RuntimeStateMachineInstanceHandle|
+     -> Vec<String> {
+        let objects = artboard.with_artboard(|a| a.objects().to_vec());
+        let slot_of = |handle: &CoreHandle| {
+            objects
+                .iter()
+                .position(|o| o.as_ref() == Some(handle))
+                .map(|i| i.to_string())
+                .unwrap_or_else(|| "?".to_owned())
+        };
+        machine.with_instance(|machine| {
+            (0..machine.hit_components_count())
+                .map(|index| {
+                    let hit = machine.hit_component(index).expect("hit");
+                    let kind = if hit.as_hit_drawable().is_some() {
+                        "drawable"
+                    } else {
+                        "other"
+                    };
+                    let target = match hit.component() {
+                        RuntimeDrawableOccurrence::Authored(handle) => handle
+                            .with(|obj| {
+                                let name = obj
+                                    .as_component()
+                                    .map(|c| c.base.name().to_owned())
+                                    .unwrap_or_default();
+                                format!("@{}:{}:{}", slot_of(&handle), obj.core_type(), name)
+                            })
+                            .unwrap_or_default(),
+                        RuntimeDrawableOccurrence::RuntimeProxy(proxy) => proxy
+                            .borrow()
+                            .hittable_component()
+                            .and_then(|owner| {
+                                owner.with(|obj| {
+                                    let name = obj
+                                        .as_component()
+                                        .map(|c| c.base.name().to_owned())
+                                        .unwrap_or_default();
+                                    format!(
+                                        "proxy@{}:{}:{}",
+                                        slot_of(&owner),
+                                        obj.core_type(),
+                                        name
+                                    )
+                                })
+                            })
+                            .unwrap_or_else(|| "proxy:none".to_owned()),
+                    };
+                    format!("{kind}:{target}")
+                })
+                .collect()
+        })
+    };
+
+    let fixtures: &[(&str, &[&str])] = &[
+        ("click_event.riv", &["drawable:@3:3:", "drawable:@7:3:"]),
+        (
+            "capture_listeners.riv",
+            &[
+                "drawable:proxy@2:409:Overlay",
+                "other:@9:92:Field A",
+                "drawable:proxy@6:409:Slot A",
+                "other:@16:92:Field B",
+                "drawable:proxy@13:409:Slot B",
+            ],
+        ),
+        (
+            "hit_test_nested.riv",
+            &[
+                "other:@10:92:Nested1",
+                "drawable:@14:3:RectangleInner",
+                "other:@17:92:Nested2",
+                "drawable:@8:135:",
+            ],
+        ),
+        (
+            "interactive_scrolling.riv",
+            &["other:@13:452:", "drawable:proxy@2:409:"],
+        ),
+        ("text_listener_simpler.riv", &["drawable:@7:135:"]),
+    ];
+    for &(rel, expected_order) in fixtures {
+        let bytes = std::fs::read(upstream.join(rel)).unwrap_or_else(|e| panic!("read {rel}: {e}"));
+        let mut factory = PersistentFactory::new(RecordingFactory::new());
+        let file = File::import(
+            &bytes,
+            RuntimeFactoryHandle::from_factory(&mut factory).expect("factory"),
+            None,
+            None,
+            None,
+        )
+        .unwrap_or_else(|| panic!("{rel} imports"));
+        let artboard = file
+            .with_file(File::artboard_default)
+            .expect("default artboard");
+        if let Some(vm) = file.with_file(|f| {
+            f.create_default_view_model_instance_for_artboard(artboard.core_handle())
+        }) {
+            artboard.bind_view_model_instance(Some(vm));
+        }
+        let any_css = artboard.with_artboard(|a| {
+            a.objects().iter().flatten().any(|o| {
+                o.with(|obj| obj.as_layout_component().is_some_and(|l| l.is_css_mode()))
+                    .unwrap_or(false)
+            })
+        });
+        assert!(!any_css, "{rel} must not be CSS mode");
+
+        let (in_place_before, mapped_before) = StateMachineInstance::hit_sort_counts();
+        let machine = artboard
+            .default_state_machine()
+            .or_else(|| artboard.state_machine_at(0))
+            .unwrap_or_else(|| panic!("{rel} has a state machine"));
+        machine.advance_and_apply(0.0);
+        // Trigger a second sort, as when draw order animates on a later frame.
+        machine.with_instance_mut(|m| m.sort_hit_components());
+        let (in_place_after, mapped_after) = StateMachineInstance::hit_sort_counts();
+        let in_place_order = hit_summary(&artboard, &machine);
+        assert!(
+            in_place_after > in_place_before,
+            "{rel}: Rive-made scene must take the zero-allocation in-place hit sort"
+        );
+        assert_eq!(
+            mapped_after, mapped_before,
+            "{rel}: Rive-made scene must not take the allocating mapped hit sort"
+        );
+        assert_eq!(
+            in_place_order,
+            expected_order
+                .iter()
+                .map(|entry| (*entry).to_owned())
+                .collect::<Vec<_>>(),
+            "{rel}: hit order must match pre-#1557 sort order"
+        );
+        // Verify the mapped sort produces the exact same order as the in-place sort.
+        machine.with_instance_mut(|m| m.sort_hit_components_mapped());
+        assert_eq!(
+            hit_summary(&artboard, &machine),
+            in_place_order,
+            "{rel}: mapped sort must match in-place sort order"
+        );
+    }
+}

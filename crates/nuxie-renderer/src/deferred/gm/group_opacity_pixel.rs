@@ -23,7 +23,7 @@ use crate::RenderMode;
 use nuxie_runtime::css_layout::keys::{ABOVE_RANK, DISPLAY, FADE_OUTSIDE, OVERFLOW_X, OVERFLOW_Y};
 use nuxie_runtime::group_opacity_fixture::{
     artboard_record, bind_page, box_record, row_opacity, screen_row, set_row_opacity, Block,
-    BoxShadow, Host, Item, Overflow, Page, Scene, Unit, KEYED_SCREEN, MARKS,
+    BoxShadow, Host, Item, Overflow, Page, Scene, StyledTitle, Unit, KEYED_SCREEN, MARKS,
 };
 use nuxie_runtime::live_move::{records::LiveFlight, LiveMoves};
 use nuxie_runtime::live_move_fixture::{
@@ -4972,5 +4972,183 @@ fn a_fading_ancestor_does_not_fade_the_lift() {
             let what = format!("{case:?} at {progress}");
             as_recorded(&zoom_at(case, progress), &what);
         }
+    }
+}
+
+/// UNIV-7977: a non-clipping box at 0.5 holding text and an opaque background
+/// takes a canvas sized to what it draws (the 160x160 box plus text ink,
+/// 192x192 with guard and 64-pixel alignment), not the 300x300 clip in force
+/// (320x320), with every pixel unchanged against the same scene at a
+/// clip-sized canvas.
+#[test]
+fn a_fading_box_holding_text_takes_a_tight_canvas_matching_clip_sized_pixels() {
+    let title = || title_item((10.0, 60.0), 140.0);
+    let full = render(
+        &clipped_root_of(vec![labeled(1.0, title())], Vec::new()),
+        GREEN,
+        FRAME,
+        PLAIN,
+    );
+    let tight = render(
+        &clipped_root_of(vec![labeled(0.5, title())], Vec::new()),
+        GREEN,
+        FRAME,
+        PLAIN,
+    );
+    // Clip-sized reference: a 300x300 clipping box at 0.5 wrapping the same
+    // white box + text at opacity 1.
+    let clip_sized = render(
+        &clipped_root_of(
+            vec![Item::Block(Block {
+                name: Some("clip_ref"),
+                at: (0.0, 0.0),
+                size: (300.0, 300.0),
+                opacity: Some(0.5),
+                overflow: Overflow::Hidden,
+                items: vec![labeled(1.0, title())],
+                ..Block::default()
+            })],
+            Vec::new(),
+        ),
+        GREEN,
+        FRAME,
+        PLAIN,
+    );
+    assert_eq!(
+        clip_sized.canvases,
+        [ROOT_CLIP_CANVAS],
+        "reference uses the clip-sized canvas"
+    );
+    assert_eq!(
+        tight.canvases,
+        [(192, 192)],
+        "tight canvas sized to what the fading box and its text draw"
+    );
+    one_picture(&tight, "a fading box holding text");
+    assert_half(&tight, &full, GREEN, ALL, "tight canvas vs full at 0.5");
+    assert_area(
+        &tight,
+        ALL,
+        1.0,
+        "tight canvas matches clip-sized canvas pixel for pixel",
+        |x, y| Some(clip_sized.at(x, y)),
+    );
+}
+
+/// UNIV-7977: glyph ink reaching past the text's line box (large stroke,
+/// large outer feather with offset, and tall font overshooting a small
+/// Visible line box) stays inside the exact ink bound with zero pixels cut,
+/// compared against both the full frame at 0.5 and a full-frame clipping box.
+#[test]
+fn text_ink_past_line_box_is_not_cut_in_a_fading_box() {
+    let frame = (400u32, 400u32);
+    let all = (0usize, 0usize, 400usize, 400usize);
+    let cases = [
+        (
+            "large miter stroke",
+            StyledTitle {
+                at: (10.0, 20.0),
+                size: (120.0, 44.0),
+                text: "Wjy",
+                color: BLACK,
+                font_size: 40.0,
+                line_height: 44.0,
+                stroke: Some((24.0, RED, 0)),
+                feather: None,
+                overflow: 0,
+                align: 0,
+                sizing: 2,
+            },
+        ),
+        (
+            "large outer feather",
+            StyledTitle {
+                at: (10.0, 20.0),
+                size: (120.0, 44.0),
+                text: "Wjy",
+                color: BLACK,
+                font_size: 40.0,
+                line_height: 44.0,
+                stroke: None,
+                feather: Some((20.0, 16.0, 10.0)),
+                overflow: 0,
+                align: 0,
+                sizing: 2,
+            },
+        ),
+        (
+            "tall glyph overshoot past line box",
+            StyledTitle {
+                at: (10.0, 20.0),
+                size: (40.0, 12.0),
+                text: "gjpqyW",
+                color: BLACK,
+                font_size: 64.0,
+                line_height: 12.0,
+                stroke: None,
+                feather: None,
+                overflow: 0,
+                align: 0,
+                sizing: 2,
+            },
+        ),
+    ];
+    for (what, spec) in cases {
+        let box_item = |opacity: f32| {
+            Item::Block(Block {
+                name: Some("fading"),
+                at: (90.0, 140.0),
+                size: (100.0, 70.0),
+                opacity: Some(opacity),
+                items: vec![
+                    block((0.0, 0.0), (100.0, 70.0), WHITE),
+                    Item::StyledTitle(spec.clone()),
+                ],
+                ..Block::default()
+            })
+        };
+        let scene = |items: Vec<Item>| {
+            Scene {
+                root: Unit {
+                    frame_clip: true,
+                    items,
+                    ..Unit::css(400.0, 400.0)
+                },
+                units: Vec::new(),
+                photo: None,
+            }
+            .bytes()
+        };
+        let full = render(&scene(vec![box_item(1.0)]), GREEN, frame, PLAIN);
+        let half = render(&scene(vec![box_item(0.5)]), GREEN, frame, PLAIN);
+        let clip_ref = render(
+            &scene(vec![Item::Block(Block {
+                name: Some("clip_ref"),
+                at: (0.0, 0.0),
+                size: (400.0, 400.0),
+                opacity: Some(0.5),
+                overflow: Overflow::Hidden,
+                items: vec![box_item(1.0)],
+                ..Block::default()
+            })]),
+            GREEN,
+            frame,
+            PLAIN,
+        );
+        one_picture(&half, what);
+        assert_eq!(half.canvases.len(), 1, "{what}: {:?}", half.canvases);
+        let (cw, ch) = half.canvases[0];
+        assert!(
+            cw < 448 || ch < 448,
+            "{what}: expected tight canvas smaller than 400x400 clip (448, 448), got ({cw}, {ch})"
+        );
+        assert_half(&half, &full, GREEN, all, what);
+        assert_area(
+            &half,
+            all,
+            1.0,
+            &format!("{what} vs clipping ref"),
+            |x, y| Some(clip_ref.at(x, y)),
+        );
     }
 }

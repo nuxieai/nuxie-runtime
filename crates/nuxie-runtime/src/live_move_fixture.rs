@@ -6241,6 +6241,9 @@ pub enum PaintCase {
     TextRefill {
         a: u16,
     },
+    /// A box E hosting an unclipped CSS unit with a child box, on a clipping
+    /// Page: E has an unknown `drawn_run` bound at rest and during flight.
+    FlightUnclippedHost,
     /// E holding a flex row "row" of two boxes; E's own timeline switches
     /// the row to a column at half a second, mid-step.
     StyleSwitch,
@@ -10425,6 +10428,19 @@ fn paint_spec(case: PaintCase) -> PaintSpec {
                 ("go", "A", "B", vec![[2, 1, 12, 11, 0]]),
                 ("back", "B", "A", vec![[1, 2, 14, 13, 0]]),
             ];
+            spec
+        }
+        PaintCase::FlightUnclippedHost => {
+            let mut spec = PaintSpec::new(
+                vec![
+                    unit("E", 160.0, 100.0).hosts(3),
+                    unit("inner", 40.0, 30.0).with_child(),
+                ],
+                vec![at_rest("E", 1, 36.0, 20.0, 160.0, 100.0)],
+                vec![at_rest("E", 1, 120.0, 60.0, 160.0, 100.0), fly("E", 1, 11)],
+            )
+            .one_version(&[(1, 11)]);
+            spec.page_clips = true;
             spec
         }
         PaintCase::StyleSwitch => PaintSpec::new(

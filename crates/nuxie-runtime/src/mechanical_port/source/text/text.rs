@@ -4312,3 +4312,985 @@ mod color_image_cache_tests {
         assert_eq!(font.extractions.load(Ordering::SeqCst), 1);
     }
 }
+
+#[cfg(test)]
+mod exact_ink_bounds_tests {
+    use super::*;
+    use crate::mechanical_port::source::{
+        advance_flags::AdvanceFlags,
+        drawable::BoundsFidelity,
+        math::path_types::PathDirection,
+        text::text_selection_controller::TextSelectionController,
+        text_engine::{
+            Axis, ColorGlyphLayer, ColorGlyphPaintType, Coord, Feature, Font, FontBase, LineMetrics,
+        },
+    };
+    use nuxie_binary::{
+        FixtureProperty, FixtureRecord, FixtureValue, RuntimeFile, encode_runtime_file,
+    };
+    use nuxie_render_api::{
+        BlendMode, ColorInt, Factory, FillRule, ImageDecodeError, ImageSampler, PersistentFactory,
+        RawPathRef, RecordingFactory, RenderBuffer, RenderBufferFlags, RenderBufferType,
+        RenderImage, RenderPaint, RenderPaintStyle, RenderPath, RenderShader, Renderer, StrokeCap,
+        StrokeJoin, StrokeParams, StrokePosition,
+    };
+    use std::any::Any;
+    use std::sync::Arc;
+
+    const ROBOTO: &[u8] = include_bytes!("../../../../../../fixtures/fonts/roboto-input.ttf");
+    const ROBOTO_FLEX: &[u8] =
+        include_bytes!("../../../../../../fixtures/fonts/roboto-flex-awake.ttf");
+    const ARABIC: &[u8] =
+        include_bytes!("../../../../../../fixtures/fonts/ibm-plex-sans-arabic.ttf");
+
+    #[derive(Clone, Default)]
+    struct BoundsPath {
+        raw: RawPath,
+    }
+
+    impl RenderPath for BoundsPath {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
+        fn rewind(&mut self) {
+            self.raw.rewind();
+        }
+        fn fill_rule(&mut self, _value: FillRule) {}
+        fn add_render_path(&mut self, path: &dyn RenderPath, transform: nuxie_render_api::Mat2D) {
+            if let Some(other) = path.as_any().downcast_ref::<BoundsPath>() {
+                let v = transform.0;
+                let m = Mat2D::new(v[0], v[1], v[2], v[3], v[4], v[5]);
+                self.raw.add_path(&other.raw, Some(&m));
+            }
+        }
+        fn add_render_path_self(&mut self, transform: nuxie_render_api::Mat2D) {
+            let snapshot = self.raw.clone();
+            let v = transform.0;
+            let m = Mat2D::new(v[0], v[1], v[2], v[3], v[4], v[5]);
+            self.raw.add_path(&snapshot, Some(&m));
+        }
+        fn add_raw_path(&mut self, path: RawPathRef<'_>) {
+            let pts = path.points();
+            let mut idx = 0usize;
+            for &verb in path.verbs() {
+                match verb {
+                    nuxie_render_api::PathVerb::Move => {
+                        self.raw.move_to(pts[idx].x, pts[idx].y);
+                        idx += 1;
+                    }
+                    nuxie_render_api::PathVerb::Line => {
+                        self.raw.line_to(pts[idx].x, pts[idx].y);
+                        idx += 1;
+                    }
+                    nuxie_render_api::PathVerb::Quad => {
+                        self.raw
+                            .quad_to(pts[idx].x, pts[idx].y, pts[idx + 1].x, pts[idx + 1].y);
+                        idx += 2;
+                    }
+                    nuxie_render_api::PathVerb::Cubic => {
+                        self.raw.cubic_to(
+                            pts[idx].x,
+                            pts[idx].y,
+                            pts[idx + 1].x,
+                            pts[idx + 1].y,
+                            pts[idx + 2].x,
+                            pts[idx + 2].y,
+                        );
+                        idx += 3;
+                    }
+                    nuxie_render_api::PathVerb::Close => self.raw.close(),
+                }
+            }
+        }
+        fn move_to(&mut self, x: f32, y: f32) {
+            self.raw.move_to(x, y);
+        }
+        fn line_to(&mut self, x: f32, y: f32) {
+            self.raw.line_to(x, y);
+        }
+        fn cubic_to(&mut self, ox: f32, oy: f32, ix: f32, iy: f32, x: f32, y: f32) {
+            self.raw.cubic_to(ox, oy, ix, iy, x, y);
+        }
+        fn close(&mut self) {
+            self.raw.close();
+        }
+    }
+
+    #[derive(Clone)]
+    struct BoundsPaint {
+        style: RenderPaintStyle,
+        stroke: StrokeParams,
+        feather: f32,
+    }
+
+    impl Default for BoundsPaint {
+        fn default() -> Self {
+            Self {
+                style: RenderPaintStyle::Fill,
+                stroke: StrokeParams {
+                    thickness: 1.0,
+                    join: StrokeJoin::Miter,
+                    cap: StrokeCap::Butt,
+                    position: StrokePosition::Center,
+                },
+                feather: 0.0,
+            }
+        }
+    }
+
+    impl RenderPaint for BoundsPaint {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn style(&mut self, style: RenderPaintStyle) {
+            self.style = style;
+        }
+        fn color(&mut self, _value: ColorInt) {}
+        fn thickness(&mut self, value: f32) {
+            self.stroke.thickness = value;
+        }
+        fn join(&mut self, value: StrokeJoin) {
+            self.stroke.join = value;
+        }
+        fn cap(&mut self, value: StrokeCap) {
+            self.stroke.cap = value;
+        }
+        fn stroke_position(&mut self, value: StrokePosition) {
+            self.stroke.position = value;
+        }
+        fn feather(&mut self, value: f32) {
+            self.feather = value;
+        }
+        fn blend_mode(&mut self, _value: BlendMode) {}
+        fn shader(&mut self, _shader: Option<&dyn RenderShader>) {}
+        fn shader_transform(&mut self, _transform: nuxie_render_api::Mat2D) {}
+        fn invalidate_stroke(&mut self) {}
+    }
+
+    struct BoundsFactory {
+        inner: RecordingFactory,
+    }
+
+    impl BoundsFactory {
+        fn new() -> Self {
+            Self {
+                inner: RecordingFactory::new(),
+            }
+        }
+    }
+
+    impl Factory for BoundsFactory {
+        fn make_render_buffer(
+            &mut self,
+            buffer_type: RenderBufferType,
+            flags: RenderBufferFlags,
+            size_in_bytes: usize,
+        ) -> Box<dyn RenderBuffer> {
+            self.inner
+                .make_render_buffer(buffer_type, flags, size_in_bytes)
+        }
+        fn make_linear_gradient(
+            &mut self,
+            sx: f32,
+            sy: f32,
+            ex: f32,
+            ey: f32,
+            colors: &[ColorInt],
+            stops: &[f32],
+        ) -> Box<dyn RenderShader> {
+            self.inner
+                .make_linear_gradient(sx, sy, ex, ey, colors, stops)
+        }
+        fn make_radial_gradient(
+            &mut self,
+            cx: f32,
+            cy: f32,
+            radius: f32,
+            colors: &[ColorInt],
+            stops: &[f32],
+        ) -> Box<dyn RenderShader> {
+            self.inner
+                .make_radial_gradient(cx, cy, radius, colors, stops)
+        }
+        fn make_render_path(
+            &mut self,
+            raw_path: nuxie_render_api::RawPath,
+            _fill_rule: FillRule,
+        ) -> Box<dyn RenderPath> {
+            let mut path = BoundsPath::default();
+            path.add_raw_path(raw_path.as_ref());
+            Box::new(path)
+        }
+        fn make_empty_render_path(&mut self) -> Box<dyn RenderPath> {
+            Box::new(BoundsPath::default())
+        }
+        fn make_render_paint(&mut self) -> Box<dyn RenderPaint> {
+            Box::new(BoundsPaint::default())
+        }
+        fn decode_image(&mut self, data: &[u8]) -> Result<Box<dyn RenderImage>, ImageDecodeError> {
+            self.inner.decode_image(data)
+        }
+    }
+
+    struct BoundsRenderer {
+        stack: Vec<(Mat2D, Option<Aabb>)>,
+        recorded: Aabb,
+        draws: usize,
+    }
+
+    impl BoundsRenderer {
+        fn new() -> Self {
+            Self {
+                stack: vec![(Mat2D::identity(), None)],
+                recorded: Aabb::for_expansion(),
+                draws: 0,
+            }
+        }
+        fn ctm(&self) -> Mat2D {
+            self.stack.last().unwrap().0
+        }
+        fn clip(&self) -> Option<Aabb> {
+            self.stack.last().unwrap().1
+        }
+        fn record_aabb(&mut self, mut bounds: Aabb) {
+            if bounds.is_empty_or_nan() {
+                return;
+            }
+            if let Some(clip) = self.clip() {
+                bounds = Aabb::new(
+                    bounds.min_x.max(clip.min_x),
+                    bounds.min_y.max(clip.min_y),
+                    bounds.max_x.min(clip.max_x),
+                    bounds.max_y.min(clip.max_y),
+                );
+                if bounds.is_empty_or_nan() {
+                    return;
+                }
+            }
+            self.recorded.expand(bounds);
+            self.draws += 1;
+        }
+    }
+
+    impl Renderer for BoundsRenderer {
+        fn save(&mut self) {
+            let top = *self.stack.last().unwrap();
+            self.stack.push(top);
+        }
+        fn restore(&mut self) {
+            if self.stack.len() > 1 {
+                self.stack.pop();
+            }
+        }
+        fn transform(&mut self, transform: nuxie_render_api::Mat2D) {
+            let top = self.stack.last_mut().unwrap();
+            let v = transform.0;
+            top.0 = top.0 * Mat2D::new(v[0], v[1], v[2], v[3], v[4], v[5]);
+        }
+        fn draw_path(&mut self, path: &dyn RenderPath, paint: &dyn RenderPaint) {
+            let Some(path) = path.as_any().downcast_ref::<BoundsPath>() else {
+                return;
+            };
+            let Some(paint) = paint.as_any().downcast_ref::<BoundsPaint>() else {
+                return;
+            };
+            if path.raw.empty() {
+                return;
+            }
+            let ctm = self.ctm();
+            let base = path.raw.precise_bounds_with_transform(ctm);
+            if base.min_x > base.max_x || base.min_y > base.max_y {
+                return;
+            }
+            let stroke = (paint.style == RenderPaintStyle::Stroke).then_some(paint.stroke);
+            let outset = nuxie_render_api::paint_outset::paint_bounds_outset(
+                stroke.as_ref(),
+                paint.feather.max(0.0),
+            ) * ctm.find_max_scale();
+            self.record_aabb(base.outset(outset, outset));
+        }
+        fn clip_path(&mut self, path: &dyn RenderPath) {
+            let Some(path) = path.as_any().downcast_ref::<BoundsPath>() else {
+                return;
+            };
+            if path.raw.empty() {
+                return;
+            }
+            let next = path.raw.precise_bounds_with_transform(self.ctm());
+            let top = self.stack.last_mut().unwrap();
+            top.1 = Some(match top.1 {
+                Some(prev) => Aabb::new(
+                    prev.min_x.max(next.min_x),
+                    prev.min_y.max(next.min_y),
+                    prev.max_x.min(next.max_x),
+                    prev.max_y.min(next.max_y),
+                ),
+                None => next,
+            });
+        }
+        fn draw_image(
+            &mut self,
+            image: Option<&dyn RenderImage>,
+            _sampler: ImageSampler,
+            _blend_mode: BlendMode,
+            opacity: f32,
+        ) {
+            let Some(image) = image else { return };
+            if opacity <= 0.0 {
+                return;
+            }
+            let rect = Aabb::from_ltwh(0.0, 0.0, image.width() as f32, image.height() as f32);
+            self.record_aabb(self.ctm().map_bounding_box(rect));
+        }
+        fn draw_image_mesh(
+            &mut self,
+            _image: Option<&dyn RenderImage>,
+            _sampler: ImageSampler,
+            _vertices: Option<&dyn RenderBuffer>,
+            _uv_coords: Option<&dyn RenderBuffer>,
+            _indices: Option<&dyn RenderBuffer>,
+            _vertex_count: u32,
+            _index_count: u32,
+            _blend_mode: BlendMode,
+            _opacity: f32,
+        ) {
+        }
+        fn modulate_opacity(&mut self, _opacity: f32) {}
+    }
+
+    fn property(owner: &str, name: &str, value: FixtureValue) -> FixtureProperty {
+        let def = nuxie_schema::definition_by_name(owner).unwrap();
+        let key = std::iter::once(def.name)
+            .chain(def.ancestors.iter().copied())
+            .filter_map(nuxie_schema::definition_by_name)
+            .flat_map(|d| d.properties)
+            .find(|p| p.name == name)
+            .unwrap_or_else(|| panic!("{owner}.{name}"))
+            .key
+            .int;
+        FixtureProperty { key, value }
+    }
+
+    fn record(owner: &str, properties: Vec<(&str, FixtureValue)>) -> FixtureRecord {
+        FixtureRecord {
+            type_key: nuxie_schema::definition_by_name(owner)
+                .unwrap()
+                .type_key
+                .int,
+            properties: properties
+                .into_iter()
+                .map(|(name, value)| property(owner, name, value))
+                .collect(),
+        }
+    }
+
+    struct CaseSpec<'a> {
+        label: &'a str,
+        font: &'a [u8],
+        text: &'a str,
+        font_size: f32,
+        line_height: f32,
+        text_props: Vec<(&'a str, FixtureValue)>,
+        stroke: Option<(f32, u64, u64)>,
+        feather: Option<(f32, f32, f32, u64, bool)>,
+        decoration: Option<u64>,
+        background: bool,
+        modifier: Option<Vec<(&'a str, FixtureValue)>>,
+        trim_stroke: bool,
+        fill_visible: bool,
+    }
+
+    impl<'a> CaseSpec<'a> {
+        fn plain(label: &'a str, font: &'a [u8], text: &'a str) -> Self {
+            Self {
+                label,
+                font,
+                text,
+                font_size: 32.0,
+                line_height: 36.0,
+                text_props: vec![
+                    ("x", FixtureValue::Double(25.0)),
+                    ("y", FixtureValue::Double(35.0)),
+                    ("sizingValue", FixtureValue::Uint(2)),
+                    ("width", FixtureValue::Double(180.0)),
+                    ("height", FixtureValue::Double(140.0)),
+                ],
+                stroke: None,
+                feather: None,
+                decoration: None,
+                background: false,
+                modifier: None,
+                trim_stroke: false,
+                fill_visible: true,
+            }
+        }
+    }
+
+    fn build_text_artboard(
+        spec: &CaseSpec<'_>,
+    ) -> (
+        PersistentFactory<BoundsFactory>,
+        crate::RuntimeFileHandle,
+        crate::RuntimeArtboardInstanceHandle,
+        CoreHandle,
+    ) {
+        use FixtureValue::{Bool, Bytes, Color, Double, String as Str, Uint};
+        let mut records = vec![
+            record("Backboard", vec![]),
+            record("FontAsset", vec![("assetId", Uint(0))]),
+            record(
+                "FileAssetContents",
+                vec![("bytes", Bytes(spec.font.to_vec()))],
+            ),
+            record(
+                "Artboard",
+                vec![("width", Double(400.0)), ("height", Double(400.0))],
+            ),
+        ];
+        // Artboard-local object indices start at Artboard = 0 (offset 3).
+        let next_id = |records: &Vec<FixtureRecord>| (records.len() - 3) as u64;
+        let text_id = next_id(&records);
+        let mut text_props = vec![("parentId", Uint(0))];
+        text_props.extend(spec.text_props.clone());
+        records.push(record("Text", text_props));
+
+        let style_id = next_id(&records);
+        records.push(record(
+            "TextStylePaint",
+            vec![
+                ("parentId", Uint(text_id)),
+                ("fontSize", Double(spec.font_size)),
+                ("fontAssetId", Uint(0)),
+                ("lineHeight", Double(spec.line_height)),
+            ],
+        ));
+        let fill_id = next_id(&records);
+        records.push(record(
+            "Fill",
+            vec![
+                ("parentId", Uint(style_id)),
+                ("isVisible", Bool(spec.fill_visible)),
+            ],
+        ));
+        records.push(record(
+            "SolidColor",
+            vec![
+                ("parentId", Uint(fill_id)),
+                ("colorValue", Color(0xff11_2233)),
+            ],
+        ));
+        if let Some((strength, ox, oy, space, inner)) = spec.feather {
+            records.push(record(
+                "Feather",
+                vec![
+                    ("parentId", Uint(fill_id)),
+                    ("strength", Double(strength)),
+                    ("offsetX", Double(ox)),
+                    ("offsetY", Double(oy)),
+                    ("spaceValue", Uint(space)),
+                    ("inner", Bool(inner)),
+                ],
+            ));
+        }
+        if let Some((thickness, join, cap)) = spec.stroke {
+            let stroke_id = next_id(&records);
+            records.push(record(
+                "Stroke",
+                vec![
+                    ("parentId", Uint(style_id)),
+                    ("thickness", Double(thickness)),
+                    ("join", Uint(join)),
+                    ("cap", Uint(cap)),
+                ],
+            ));
+            records.push(record(
+                "SolidColor",
+                vec![
+                    ("parentId", Uint(stroke_id)),
+                    ("colorValue", Color(0xffff_0000)),
+                ],
+            ));
+            if spec.trim_stroke {
+                records.push(record(
+                    "TrimPath",
+                    vec![
+                        ("parentId", Uint(stroke_id)),
+                        ("modeValue", Uint(1)),
+                        ("start", Double(0.0)),
+                        ("end", Double(0.5)),
+                    ],
+                ));
+            }
+        }
+        if let Some(line) = spec.decoration {
+            records.push(record(
+                "TextStyleDecoration",
+                vec![("parentId", Uint(style_id)), ("line", Uint(line))],
+            ));
+        }
+        if spec.background {
+            let bg_id = next_id(&records);
+            records.push(record(
+                "TextStyleBackground",
+                vec![("parentId", Uint(style_id)), ("cornerRadius", Double(4.0))],
+            ));
+            let bg_fill = next_id(&records);
+            records.push(record("Fill", vec![("parentId", Uint(bg_id))]));
+            records.push(record(
+                "SolidColor",
+                vec![
+                    ("parentId", Uint(bg_fill)),
+                    ("colorValue", Color(0xffff_ee00)),
+                ],
+            ));
+            let bg_stroke = next_id(&records);
+            records.push(record(
+                "Stroke",
+                vec![("parentId", Uint(bg_id)), ("thickness", Double(6.0))],
+            ));
+            records.push(record(
+                "SolidColor",
+                vec![
+                    ("parentId", Uint(bg_stroke)),
+                    ("colorValue", Color(0xff00_00ff)),
+                ],
+            ));
+        }
+        records.push(record(
+            "TextValueRun",
+            vec![
+                ("parentId", Uint(text_id)),
+                ("styleId", Uint(style_id)),
+                ("text", Str(spec.text.into())),
+            ],
+        ));
+        if let Some(modifier) = &spec.modifier {
+            let group_id = next_id(&records);
+            let mut props = vec![("parentId", Uint(text_id))];
+            props.extend(modifier.clone());
+            records.push(record("TextModifierGroup", props));
+            records.push(record(
+                "TextModifierRange",
+                vec![("parentId", Uint(group_id))],
+            ));
+        }
+
+        let bytes =
+            encode_runtime_file(&RuntimeFile::from_fixture_records(records).unwrap()).unwrap();
+        let mut factory = PersistentFactory::new(BoundsFactory::new());
+        let handle = crate::RuntimeFactoryHandle::from_factory(&mut factory).unwrap();
+        let file = crate::File::import(&bytes, handle, None, None, None).unwrap();
+        let artboard = file.with_file(crate::File::artboard_default).unwrap();
+        artboard.advance(0.0, AdvanceFlags::NEW_FRAME);
+        let text_handle = artboard
+            .with_artboard(|ab| ab.find_all_handles::<Text>().into_iter().next())
+            .expect("Text object in artboard");
+        (factory, file, artboard, text_handle)
+    }
+
+    fn assert_bounds_match(label: &str, actual: Aabb, expected: Aabb, tolerance: f32) {
+        let edges = [
+            ("min_x", actual.min_x, expected.min_x),
+            ("min_y", actual.min_y, expected.min_y),
+            ("max_x", actual.max_x, expected.max_x),
+            ("max_y", actual.max_y, expected.max_y),
+        ];
+        for (edge, a, e) in edges {
+            assert!(
+                (a - e).abs() <= tolerance,
+                "{label}: {edge} mismatch: painted_world_bounds={actual:?}, recorded_draw={expected:?} (diff={}, tol={tolerance})",
+                (a - e).abs(),
+            );
+        }
+    }
+
+    fn assert_case_exact(spec: &CaseSpec<'_>) {
+        let (_factory, _file, _artboard, text_handle) = build_text_artboard(spec);
+        let mut bounds = Aabb::default();
+        let fidelity = text_handle
+            .with_downcast_mut::<Text, _>(|text| text.painted_world_bounds(&mut bounds))
+            .unwrap();
+        assert_eq!(
+            fidelity,
+            BoundsFidelity::Exact,
+            "{}: expected Exact bounds",
+            spec.label
+        );
+        let mut renderer = BoundsRenderer::new();
+        text_handle
+            .with_downcast_mut::<Text, _>(|text| text.draw(&mut renderer))
+            .unwrap();
+        assert!(
+            renderer.draws > 0,
+            "{}: test must draw at least one path or image",
+            spec.label
+        );
+        assert_bounds_match(spec.label, bounds, renderer.recorded, 1e-2);
+    }
+
+    #[test]
+    fn exact_ink_bounds_match_recorded_draw_across_fonts_sizes_alignments_wraps_and_stroke() {
+        use FixtureValue::{Double, Uint};
+        let cases = vec![
+            CaseSpec::plain("roboto 32px left wrap", ROBOTO, "Hello World gjpqy"),
+            CaseSpec {
+                font_size: 16.0,
+                line_height: 20.0,
+                ..CaseSpec::plain("roboto 16px small", ROBOTO, "Quick brown fox jumps over")
+            },
+            CaseSpec {
+                font_size: 72.0,
+                line_height: 80.0,
+                ..CaseSpec::plain("roboto 72px large", ROBOTO, "Wjy")
+            },
+            CaseSpec {
+                ..CaseSpec::plain("roboto-flex variable", ROBOTO_FLEX, "Awake Flex 123")
+            },
+            CaseSpec {
+                ..CaseSpec::plain("arabic rtl", ARABIC, "مرحبا بالعالم")
+            },
+            CaseSpec {
+                text_props: vec![
+                    ("x", Double(20.0)),
+                    ("y", Double(30.0)),
+                    ("sizingValue", Uint(2)),
+                    ("width", Double(160.0)),
+                    ("height", Double(120.0)),
+                    ("alignValue", Uint(2)),
+                    ("verticalAlignValue", Uint(1)),
+                ],
+                ..CaseSpec::plain("center middle align", ROBOTO, "Centered\nLines")
+            },
+            CaseSpec {
+                text_props: vec![
+                    ("x", Double(20.0)),
+                    ("y", Double(30.0)),
+                    ("sizingValue", Uint(2)),
+                    ("width", Double(160.0)),
+                    ("height", Double(120.0)),
+                    ("alignValue", Uint(1)),
+                    ("verticalAlignValue", Uint(2)),
+                ],
+                ..CaseSpec::plain("right bottom align", ROBOTO, "Right aligned")
+            },
+            CaseSpec {
+                text_props: vec![
+                    ("x", Double(15.0)),
+                    ("y", Double(25.0)),
+                    ("sizingValue", Uint(2)),
+                    ("width", Double(80.0)),
+                    ("height", Double(100.0)),
+                    ("wrapValue", Uint(1)),
+                ],
+                ..CaseSpec::plain("no-wrap overflow visible", ROBOTO, "Long unwrapped line")
+            },
+            CaseSpec {
+                text_props: vec![
+                    ("x", Double(15.0)),
+                    ("y", Double(25.0)),
+                    ("sizingValue", Uint(2)),
+                    ("width", Double(80.0)),
+                    ("height", Double(30.0)),
+                    ("overflowValue", Uint(2)),
+                ],
+                ..CaseSpec::plain("clipped overflow", ROBOTO, "Clipped text across lines")
+            },
+            CaseSpec {
+                text_props: vec![
+                    ("x", Double(15.0)),
+                    ("y", Double(25.0)),
+                    ("sizingValue", Uint(2)),
+                    ("width", Double(80.0)),
+                    ("height", Double(40.0)),
+                    ("overflowValue", Uint(3)),
+                ],
+                ..CaseSpec::plain("ellipsis overflow", ROBOTO, "Long text truncated here")
+            },
+            CaseSpec {
+                text_props: vec![
+                    ("x", Double(15.0)),
+                    ("y", Double(25.0)),
+                    ("sizingValue", Uint(2)),
+                    ("width", Double(60.0)),
+                    ("height", Double(40.0)),
+                    ("overflowValue", Uint(4)),
+                ],
+                ..CaseSpec::plain("fit overflow", ROBOTO, "Scaled to fit box")
+            },
+            CaseSpec {
+                stroke: Some((14.0, 0, 2)),
+                ..CaseSpec::plain("miter square stroke", ROBOTO, "WVA")
+            },
+            CaseSpec {
+                stroke: Some((10.0, 1, 1)),
+                ..CaseSpec::plain("round stroke", ROBOTO, "OQS")
+            },
+            CaseSpec {
+                feather: Some((16.0, 12.0, -8.0, 1, false)),
+                ..CaseSpec::plain("outer feather local offset", ROBOTO, "Glow")
+            },
+            CaseSpec {
+                text_props: vec![
+                    ("x", Double(40.0)),
+                    ("y", Double(50.0)),
+                    ("scaleX", Double(1.5)),
+                    ("scaleY", Double(2.0)),
+                    ("rotation", Double(0.35)),
+                    ("sizingValue", Uint(2)),
+                    ("width", Double(160.0)),
+                    ("height", Double(100.0)),
+                ],
+                stroke: Some((6.0, 1, 1)),
+                feather: Some((10.0, 14.0, 6.0, 0, false)),
+                ..CaseSpec::plain("scaled rotated stroke and world feather", ROBOTO, "Tilt")
+            },
+            CaseSpec {
+                feather: Some((14.0, 10.0, 10.0, 1, true)),
+                ..CaseSpec::plain("inner feather clipped to fill", ROBOTO, "Inner")
+            },
+            CaseSpec {
+                decoration: Some(3),
+                ..CaseSpec::plain("underline and line-through decoration", ROBOTO, "Decorated")
+            },
+            CaseSpec {
+                background: true,
+                ..CaseSpec::plain("text style background fill and stroke", ROBOTO, "Highlight")
+            },
+            CaseSpec {
+                modifier: Some(vec![
+                    ("modifierFlags", Uint((1 << 2) | (1 << 3) | (1 << 4))),
+                    ("x", Double(45.0)),
+                    ("y", Double(-20.0)),
+                    ("rotation", Double(0.4)),
+                    ("scaleX", Double(1.4)),
+                    ("scaleY", Double(1.4)),
+                ]),
+                ..CaseSpec::plain("modifier transform move scale rotate", ROBOTO, "Mod")
+            },
+        ];
+        for case in &cases {
+            assert_case_exact(case);
+        }
+
+        // Selection highlight draws behind glyphs and must be included when present.
+        let spec = CaseSpec::plain("selection highlight", ROBOTO, "Select me");
+        let (_factory, _file, _artboard, text_handle) = build_text_artboard(&spec);
+        let mut controller = TextSelectionController::new();
+        assert!(controller.add(&text_handle, ""));
+        controller.select_all();
+        let mut bounds = Aabb::default();
+        let fidelity = text_handle
+            .with_downcast_mut::<Text, _>(|text| text.painted_world_bounds(&mut bounds))
+            .unwrap();
+        assert_eq!(fidelity, BoundsFidelity::Exact, "selection highlight");
+        let mut renderer = BoundsRenderer::new();
+        text_handle
+            .with_downcast_mut::<Text, _>(|text| text.draw(&mut renderer))
+            .unwrap();
+        assert_bounds_match("selection highlight", bounds, renderer.recorded, 1e-2);
+
+        // Color glyphs: both decoded bitmap image (uncached + cached) and vector COLR layers.
+        let color_spec = CaseSpec::plain("color glyph host", ROBOTO, "A");
+        let (_factory, _file, _artboard, text_handle) = build_text_artboard(&color_spec);
+        let one_by_one_png = [
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1,
+            8, 6, 0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 11, 73, 68, 65, 84, 120, 156, 99, 248, 15, 4,
+            0, 9, 251, 3, 253, 251, 94, 107, 43, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+        ];
+        let mut colr_path = RawPath::default();
+        colr_path.add_rect(
+            Aabb::from_ltwh(2.0, -18.0, 20.0, 22.0),
+            PathDirection::Clockwise,
+        );
+        let image_layer = ColorGlyphLayer {
+            paint_type: ColorGlyphPaintType::Image,
+            image_bytes: Arc::from(one_by_one_png),
+            image_width: 1,
+            image_height: 1,
+            image_bearing_x: 3.0,
+            image_bearing_y: 12.0,
+            image_extent_x: 24.0,
+            image_extent_y: -26.0,
+            ..Default::default()
+        };
+        let vector_layer = ColorGlyphLayer {
+            paint_type: ColorGlyphPaintType::Solid,
+            path: colr_path,
+            color: 0xff00_aaff,
+            ..Default::default()
+        };
+        let img_font = ColorGlyphTestFont::new(vec![image_layer]);
+        let vec_font = ColorGlyphTestFont::new(vec![vector_layer]);
+        text_handle
+            .with_downcast_mut::<Text, _>(|text| {
+                text.draw_commands.push(TextDrawCommand::ColorGlyph {
+                    font: img_font.clone(),
+                    glyph_id: 1,
+                    cluster_text: Arc::from([65u32]),
+                    transform: Mat2D::from_translate(110.0, 40.0),
+                    foreground_color: 0xff00_0000,
+                    opacity: 1.0,
+                });
+                text.draw_commands.push(TextDrawCommand::ColorGlyph {
+                    font: vec_font.clone(),
+                    glyph_id: 2,
+                    cluster_text: Arc::from([66u32]),
+                    transform: Mat2D::from_scale_and_translation(1.5, 1.5, 160.0, 50.0),
+                    foreground_color: 0xff00_0000,
+                    opacity: 1.0,
+                });
+            })
+            .unwrap();
+        // Check before draw (uncached color glyph image) AND after draw (cached image).
+        let mut uncached = Aabb::default();
+        let uncached_fidelity = text_handle
+            .with_downcast_mut::<Text, _>(|text| text.painted_world_bounds(&mut uncached))
+            .unwrap();
+        assert_eq!(uncached_fidelity, BoundsFidelity::Exact);
+        let mut renderer = BoundsRenderer::new();
+        text_handle
+            .with_downcast_mut::<Text, _>(|text| text.draw(&mut renderer))
+            .unwrap();
+        assert_bounds_match("color glyphs uncached", uncached, renderer.recorded, 1e-2);
+
+        let mut cached = Aabb::default();
+        let cached_fidelity = text_handle
+            .with_downcast_mut::<Text, _>(|text| text.painted_world_bounds(&mut cached))
+            .unwrap();
+        assert_eq!(cached_fidelity, BoundsFidelity::Exact);
+        assert_bounds_match("color glyphs cached", cached, renderer.recorded, 1e-2);
+    }
+
+    struct ColorGlyphTestFont {
+        base: FontBase,
+        layers: Vec<ColorGlyphLayer>,
+    }
+
+    impl ColorGlyphTestFont {
+        fn new(layers: Vec<ColorGlyphLayer>) -> Arc<Self> {
+            Arc::new(Self {
+                base: FontBase::new(LineMetrics {
+                    ascent: -1.0,
+                    descent: 0.25,
+                    cap_height: 1.0,
+                    x_height: 1.0,
+                }),
+                layers,
+            })
+        }
+    }
+
+    impl Font for ColorGlyphTestFont {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn base(&self) -> &FontBase {
+            &self.base
+        }
+        fn get_axis_count(&self) -> u16 {
+            0
+        }
+        fn get_axis(&self, _index: u16) -> Axis {
+            unreachable!()
+        }
+        fn get_axis_value(&self, _axis_tag: u32) -> f32 {
+            0.0
+        }
+        fn get_weight(&self) -> u16 {
+            400
+        }
+        fn is_italic(&self) -> bool {
+            false
+        }
+        fn features(&self) -> Vec<u32> {
+            Vec::new()
+        }
+        fn has_glyph(&self, _codepoint: u32) -> bool {
+            true
+        }
+        fn codepoints(&self) -> Vec<u32> {
+            vec![65, 66]
+        }
+        fn get_feature_value(&self, _feature_tag: u32) -> u32 {
+            0
+        }
+        fn with_options(&self, _coords: &[Coord], _features: &[Feature]) -> FontRef {
+            unreachable!()
+        }
+        fn get_path(&self, _glyph_id: u16) -> RawPath {
+            RawPath::default()
+        }
+        fn on_shape_text(&self, _text: &[u32], _runs: &[TextRun], _dir: i32) -> Vec<Paragraph> {
+            unreachable!()
+        }
+        fn get_color_layers(
+            &self,
+            _glyph_id: u16,
+            layers: &mut Vec<ColorGlyphLayer>,
+            _foreground_color: ColorInt,
+        ) -> usize {
+            layers.extend(self.layers.clone());
+            self.layers.len()
+        }
+    }
+
+    #[test]
+    fn text_with_stroke_effect_stays_approximate() {
+        let spec = CaseSpec {
+            stroke: Some((8.0, 0, 0)),
+            trim_stroke: true,
+            ..CaseSpec::plain("trimmed stroke", ROBOTO, "Trim")
+        };
+        let (_factory, _file, _artboard, text_handle) = build_text_artboard(&spec);
+        let mut bounds = Aabb::default();
+        let fidelity = text_handle
+            .with_downcast_mut::<Text, _>(|text| text.painted_world_bounds(&mut bounds))
+            .unwrap();
+        assert_eq!(
+            fidelity,
+            BoundsFidelity::Approximate,
+            "TrimPath on a Text stroke must stay Approximate"
+        );
+    }
+
+    #[test]
+    fn empty_text_returns_exact_empty_bounds() {
+        use FixtureValue::Uint;
+        let cases = [
+            CaseSpec::plain("empty string", ROBOTO, ""),
+            CaseSpec::plain("spaces only", ROBOTO, "   "),
+            CaseSpec {
+                fill_visible: false,
+                ..CaseSpec::plain("invisible paint", ROBOTO, "Hidden")
+            },
+            CaseSpec {
+                modifier: Some(vec![
+                    ("modifierFlags", Uint(1 << 5)),
+                    ("opacity", FixtureValue::Double(0.0)),
+                ]),
+                ..CaseSpec::plain("modifier opacity 0", ROBOTO, "Zero")
+            },
+        ];
+        for spec in &cases {
+            let (_factory, _file, _artboard, text_handle) = build_text_artboard(spec);
+            let mut bounds = Aabb::new(1.0, 1.0, 2.0, 2.0);
+            let fidelity = text_handle
+                .with_downcast_mut::<Text, _>(|text| text.painted_world_bounds(&mut bounds))
+                .unwrap();
+            assert_eq!(
+                fidelity,
+                BoundsFidelity::Exact,
+                "{}: empty draw should be Exact",
+                spec.label
+            );
+            assert!(
+                bounds.is_empty_or_nan(),
+                "{}: empty draw should yield empty bounds, got {bounds:?}",
+                spec.label
+            );
+        }
+    }
+}

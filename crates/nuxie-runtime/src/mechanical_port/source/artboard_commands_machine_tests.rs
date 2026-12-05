@@ -1060,7 +1060,7 @@ fn a_scroll_dragged_from_a_new_viewport_after_a_move() {
     assert_eq!(
         hits(&early, &bound),
         [
-            "drawable early_out false proxy of /1",
+            "drawable early_out true proxy of /1",
             "drawable early_out false proxy of "
         ]
     );

@@ -814,6 +814,13 @@ impl MotionPlan {
             .any(|step| matches!(step, Step::Exit { .. }))
     }
 
+    /// Whether the batch starts any motion (`Step::Play`).
+    pub(super) fn plays_motions(&self) -> bool {
+        self.steps
+            .iter()
+            .any(|step| matches!(step, Step::Play { .. }))
+    }
+
     /// A `Create` with no parent of a part other than an interpolator. It
     /// belongs to the latest part of the level above made before it in the
     /// batch, as import's stack gives it.

@@ -2220,15 +2220,14 @@ fn box_clip(layout: &LayoutComponent) -> Term {
 /// also leaves out what our layer draws elsewhere or not at all: an entry of
 /// `root`'s copy flying in place, which its lift draws (css_layout/lift.rs),
 /// and a box proxy that draws no own paints (`LayoutComponent::proxy_paints`).
-/// Only an exact, non-empty bound counts, since a picture cuts off anything its
-/// box misses: `Text` supplies its exact ink bound via `Text::ink_world_bounds`
-/// (leaving paints with path effects or non-finite bounds `Approximate`),
-/// while one an entry pads (`TextInput`, a nested artboard that doesn't clip)
-/// or can't give (a mesh's), a list's (which covers only the list's own box,
-/// `is_list`), or an empty `Exact` bound on a painting entry (which
-/// `painted_world_bounds` returns before adding paint outsets when geometry
-/// collapses to zero width or height) answers `Unknown`, and the box takes the
-/// clip in force instead (`box_picture`).
+/// Only an exact bound counts, since a picture cuts off anything its box
+/// misses: `entry_term` decides per bound source whether an empty `Exact`
+/// bound means the entry paints nothing (`Text::ink_world_bounds`,
+/// `Image::painted_world_bounds`, `hosted_bound`) or means the bound is
+/// unknown (geometry-based `painted_world_bounds` implementations that return
+/// empty `Exact` before adding paint outsets when geometry collapses to zero
+/// width or height). When any painting entry answers `Unknown`, the box takes
+/// the clip in force instead (`box_picture`).
 fn drawn_run(
     root: &CoreHandle,
     proxy: &RuntimeDrawableOccurrence,
@@ -2256,39 +2255,69 @@ fn drawn_run(
         {
             continue;
         }
-        if is_list(&entry) {
-            return Term::Unknown;
+        match entry_term(&entry) {
+            Term::Unknown => return Term::Unknown,
+            other => term = term.joined(other),
         }
-        if let Some(host) = entry.authored_handle()
-            && let Some(hosted) = hosted_bound(&host)
-        {
-            match hosted {
-                Term::Unknown => return Term::Unknown,
-                other => term = term.joined(other),
-            }
-            continue;
-        }
-        let mut painted = Aabb::default();
-        let fidelity = match &entry {
-            RuntimeDrawableOccurrence::Authored(handle) => handle
-                .with_downcast_mut::<crate::source::text::text::Text, _>(|text| {
-                    text.ink_world_bounds(&mut painted)
-                })
-                .unwrap_or_else(|| entry.painted_world_bounds(&mut painted)),
-            RuntimeDrawableOccurrence::RuntimeProxy(_) => entry.painted_world_bounds(&mut painted),
-        };
-        // An entry that paints and answers Exact with an empty box has an
-        // unknown bound, because painted_world_bounds returns empty Exact
-        // before adding paint outsets whenever geometry collapses to zero
-        // width or height.
-        term = term.joined(match fidelity {
-            BoundsFidelity::Exact if !painted.is_empty_or_nan() => Term::Area(painted),
-            BoundsFidelity::Exact | BoundsFidelity::Approximate | BoundsFidelity::None => {
-                return Term::Unknown;
-            }
-        });
     }
     term
+}
+
+/// The bound term contributed by one painting entry in `drawn_run`, decided per
+/// bound source:
+/// - `ArtboardComponentList`: `Unknown` (`is_list`; its painted bound omits its
+///   rows).
+/// - `NestedArtboard` / `NestedArtboardLeaf` / `NestedArtboardLayout`:
+///   `hosted_bound` returns `Empty`, `Area`, or `Unknown` directly.
+/// - `Text`: `Text::ink_world_bounds` already includes all paint outsets, so an
+///   empty `Exact` means the text draws nothing (`Term::Empty`).
+/// - `Image` (non-`Video`): `Image::painted_world_bounds` passes `paints = None`
+///   to `Drawable::painted_bounds_from_local`, so an empty `Exact` happens only
+///   under a zero-scale transform where the image draws zero pixels
+///   (`Term::Empty`); meshes and empty `local_bounds()` answer `None` ->
+///   `Term::Unknown`.
+/// - All other entries (`Shape`, `LayoutComponent` proxy,
+///   `ForegroundLayoutDrawable`, `TextInput`, `TextInput*` helpers, `Video`,
+///   `Scripted*`, `LiftEntry`, `Artboard`): `painted_world_bounds` either
+///   returns empty `Exact` before adding paint outsets when geometry collapses
+///   to zero width or height, or answers `Approximate`/`None`. Only a non-empty
+///   `Exact` box counts; empty `Exact`, `Approximate`, and `None` are
+///   `Term::Unknown`.
+fn entry_term(entry: &RuntimeDrawableOccurrence) -> Term {
+    if is_list(entry) {
+        return Term::Unknown;
+    }
+    if let Some(handle) = entry.authored_handle() {
+        if let Some(hosted) = hosted_bound(&handle) {
+            return hosted;
+        }
+        let mut painted = Aabb::default();
+        if let Some(fidelity) =
+            handle.with_downcast_mut::<crate::source::text::text::Text, _>(|text| {
+                text.ink_world_bounds(&mut painted)
+            })
+        {
+            return match fidelity {
+                BoundsFidelity::Exact => Term::of(painted),
+                BoundsFidelity::Approximate | BoundsFidelity::None => Term::Unknown,
+            };
+        }
+        if let Some(fidelity) =
+            handle.with_downcast_mut::<crate::source::shapes::image::Image, _>(|image| {
+                image.painted_world_bounds(&mut painted)
+            })
+        {
+            return match fidelity {
+                BoundsFidelity::Exact => Term::of(painted),
+                BoundsFidelity::Approximate | BoundsFidelity::None => Term::Unknown,
+            };
+        }
+    }
+    let mut painted = Aabb::default();
+    match entry.painted_world_bounds(&mut painted) {
+        BoundsFidelity::Exact if !painted.is_empty_or_nan() => Term::Area(painted),
+        BoundsFidelity::Exact | BoundsFidelity::Approximate | BoundsFidelity::None => Term::Unknown,
+    }
 }
 
 /// Whether `entry` is a list. A list's entry draws its rows, but its painted
@@ -3035,6 +3064,199 @@ mod tests {
         assert!(
             box_picture(&board, &proxy, &fading).is_none(),
             "with LiftEntry in the run, box_picture returns None"
+        );
+    }
+
+    /// UNIV-8032 table rows pinned directly on `entry_term`:
+    /// - Row 1: empty and whitespace-only `Text` -> `Term::Empty`
+    /// - Row 2: zero-scaled loaded `Image` -> `Term::Empty`
+    /// - Row 9: `TextInputText` helper drawable alone -> `Term::Unknown`
+    /// - Row 11: `ScriptedDrawable` directly -> `Term::Unknown`
+    /// - Row 15: `LiftEntry` directly -> `Term::Unknown`
+    /// - Row 17: `Artboard` (non-empty -> `Term::Area`; zero-sized CSS and
+    ///   non-CSS -> `Term::Unknown`)
+    #[test]
+    fn drawn_run_table_entry_term_direct_rows() {
+        use crate::css_layout::lift::Lift;
+        use crate::group_opacity_fixture::{Block, Item, Overflow, Scene, Unit};
+        use crate::source::{
+            scripted::scripted_drawable::ScriptedDrawable, shapes::image::Image, text::text::Text,
+            text::text_input_text::TextInputText,
+        };
+        use crate::{File, RuntimeFactoryHandle};
+        use nuxie_render_api::{PersistentFactory, RecordingFactory};
+
+        let one_by_one_png = vec![
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1,
+            8, 6, 0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 11, 73, 68, 65, 84, 120, 156, 99, 248, 15, 4,
+            0, 9, 251, 3, 253, 251, 94, 107, 43, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+        ];
+        let mut factory = PersistentFactory::new(RecordingFactory::new());
+        let scene = Scene {
+            root: Unit {
+                frame_clip: false,
+                overflow: Overflow::Visible,
+                items: vec![Item::Block(Block {
+                    name: Some("holder"),
+                    at: (10.0, 10.0),
+                    size: (120.0, 120.0),
+                    items: vec![
+                        Item::Title {
+                            at: (0.0, 0.0),
+                            size: (80.0, 30.0),
+                            text: "",
+                            color: 0xff00_0000,
+                        },
+                        Item::Title {
+                            at: (0.0, 30.0),
+                            size: (80.0, 30.0),
+                            text: "   ",
+                            color: 0xff00_0000,
+                        },
+                        Item::ScaledPhoto {
+                            at: (0.0, 60.0),
+                            scale: (1.0, 0.0),
+                        },
+                        Item::TextInput {
+                            at: (0.0, 70.0),
+                            with_text_drawable: true,
+                        },
+                        Item::ScriptedDrawable,
+                    ],
+                    ..Block::default()
+                })],
+                ..Unit::css(300.0, 300.0)
+            },
+            units: Vec::new(),
+            photo: Some(one_by_one_png),
+        };
+        let file = File::import(
+            &scene.bytes(),
+            RuntimeFactoryHandle::from_factory(&mut factory).unwrap(),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let root = file.with_file(File::artboard_default).unwrap();
+        for _ in 0..3 {
+            root.advance_default(1.0 / 60.0);
+        }
+        let handles_of = |pred: fn(&CoreHandle) -> bool| -> Vec<CoreHandle> {
+            root.with_artboard(|a| {
+                a.objects()
+                    .iter()
+                    .flatten()
+                    .filter(|h| pred(h))
+                    .cloned()
+                    .collect()
+            })
+        };
+        let texts = handles_of(|h| h.with_downcast::<Text, _>(|_| ()).is_some());
+        assert_eq!(texts.len(), 2, "two Text entries (empty and whitespace)");
+        for text in texts {
+            assert!(
+                matches!(
+                    entry_term(&RuntimeDrawableOccurrence::Authored(text)),
+                    Term::Empty
+                ),
+                "row 1: empty/whitespace Text must answer Term::Empty"
+            );
+        }
+        let images = handles_of(|h| h.with_downcast::<Image, _>(|_| ()).is_some());
+        assert_eq!(images.len(), 1, "one zero-scaled Image");
+        assert!(
+            matches!(
+                entry_term(&RuntimeDrawableOccurrence::Authored(images[0].clone())),
+                Term::Empty
+            ),
+            "row 2: zero-scaled loaded Image must answer Term::Empty"
+        );
+        let text_input_texts =
+            handles_of(|h| h.with_downcast::<TextInputText, _>(|_| ()).is_some());
+        assert_eq!(text_input_texts.len(), 1, "one TextInputText helper");
+        assert!(
+            matches!(
+                entry_term(&RuntimeDrawableOccurrence::Authored(
+                    text_input_texts[0].clone()
+                )),
+                Term::Unknown
+            ),
+            "row 9: TextInputText alone must answer Term::Unknown"
+        );
+        let scripted = handles_of(|h| h.with_downcast::<ScriptedDrawable, _>(|_| ()).is_some());
+        assert_eq!(scripted.len(), 1, "one ScriptedDrawable");
+        assert!(
+            matches!(
+                entry_term(&RuntimeDrawableOccurrence::Authored(scripted[0].clone())),
+                Term::Unknown
+            ),
+            "row 11: ScriptedDrawable must answer Term::Unknown"
+        );
+        let board = root.core_handle();
+        let holder = root
+            .with_artboard(|a| a.find_handle::<LayoutComponent>("holder"))
+            .expect("holder box");
+        let lift = Lift::new(board.clone(), holder.clone(), holder);
+        let lift_entry = lift.entry();
+        assert!(
+            matches!(entry_term(&lift_entry), Term::Unknown),
+            "row 15: LiftEntry directly must answer Term::Unknown"
+        );
+        assert!(
+            matches!(
+                entry_term(&RuntimeDrawableOccurrence::Authored(board)),
+                Term::Area(_)
+            ),
+            "row 17: non-empty CSS Artboard directly answers Term::Area"
+        );
+
+        let collapsed_css = Scene {
+            root: Unit::css(0.0, 0.0),
+            units: Vec::new(),
+            photo: None,
+        };
+        let css_file = File::import(
+            &collapsed_css.bytes(),
+            RuntimeFactoryHandle::from_factory(&mut factory).unwrap(),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let css_root = css_file.with_file(File::artboard_default).unwrap();
+        css_root.advance_default(1.0 / 60.0);
+        assert!(
+            matches!(
+                entry_term(&RuntimeDrawableOccurrence::Authored(css_root.core_handle())),
+                Term::Unknown
+            ),
+            "row 17: zero-sized CSS Artboard directly must answer Term::Unknown"
+        );
+
+        let collapsed_rive = Scene {
+            root: Unit::rive(0.0, 0.0),
+            units: Vec::new(),
+            photo: None,
+        };
+        let rive_file = File::import(
+            &collapsed_rive.bytes(),
+            RuntimeFactoryHandle::from_factory(&mut factory).unwrap(),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let rive_root = rive_file.with_file(File::artboard_default).unwrap();
+        rive_root.advance_default(1.0 / 60.0);
+        assert!(
+            matches!(
+                entry_term(&RuntimeDrawableOccurrence::Authored(
+                    rive_root.core_handle()
+                )),
+                Term::Unknown
+            ),
+            "row 17: zero-sized non-CSS Artboard directly must answer Term::Unknown"
         );
     }
 }

@@ -4444,6 +4444,133 @@ fn a_layer_mask_in_a_fading_screens_fallback_reads_half() {
     );
 }
 
+/// Helper for round 4: a 200x200 Screen where a clipping 100x100 `Outer` box
+/// holds a non-clipping 0.5 fading box `B` marked `FADE_OUTSIDE = 3` (`Above`)
+/// whose overlapping children extend to 180x180 (red under yellow at 110..180).
+fn above_outside_clip_screen() -> Unit {
+    let b = Block {
+        name: Some("B"),
+        at: (0.0, 0.0),
+        size: (180.0, 180.0),
+        opacity: Some(0.5),
+        overflow: Overflow::Visible,
+        mark: Some(3.0),
+        items: vec![
+            Item::Block(Block {
+                at: (0.0, 0.0),
+                size: (180.0, 180.0),
+                color: Some(0xff_ff_00_00),
+                ..Default::default()
+            }),
+            Item::Block(Block {
+                at: (110.0, 110.0),
+                size: (70.0, 70.0),
+                color: Some(0xff_ff_ff_00),
+                ..Default::default()
+            }),
+        ],
+        ..Default::default()
+    };
+    let outer = Block {
+        name: Some("Outer"),
+        at: (0.0, 0.0),
+        size: (100.0, 100.0),
+        overflow: Overflow::Hidden,
+        items: vec![Item::Block(b)],
+        ..Default::default()
+    };
+    Unit {
+        items: vec![Item::Block(outer)],
+        ..Unit::css(200.0, 200.0)
+    }
+}
+
+/// UNIV-7958, round 4 control: with no LayerMask on the Page, the `Above` pass
+/// skips `Outer`'s 100x100 clip, so `B` fades as one picture at 0.5 across all
+/// 180x180 pixels. Must already pass before the round 4 fix.
+#[test]
+fn an_above_box_with_no_layer_mask_is_not_cropped_by_a_skipped_ancestor() {
+    let page = Page::one((200.0, 200.0), above_outside_clip_screen());
+    let mut live = Live::page(&page.bytes(), 0xff_00_00_00);
+    let row = screen_row(&live.root, "Screen");
+    set_row_opacity(&row, 0.5);
+    play(&row, MARKS);
+    live.settled(PLAIN);
+    let drawn = live.draw(PLAIN);
+    assert_reads(
+        drawn.at(50, 50),
+        [127.5, 0.0, 0.0],
+        1.0,
+        "Above box inside Outer reads red at 0.5",
+    );
+    assert_reads(
+        drawn.at(140, 140),
+        [127.5, 127.5, 0.0],
+        1.0,
+        "Above box outside Outer fades as one picture at 0.5 with no LayerMask",
+    );
+}
+
+/// UNIV-7958, round 4 finding: wrapping the Page's `screens` in a LayerMask
+/// puts `ClipStop::Raster` in force, which must not suppress skipping `Outer`'s
+/// clip during `ScreenPassKind::Above`.
+#[test]
+fn an_above_box_inside_a_pages_layer_mask_is_not_cropped_by_a_skipped_ancestor() {
+    let page = Page {
+        mask: Some(((0.0, 0.0), (200.0, 200.0))),
+        ..Page::one((200.0, 200.0), above_outside_clip_screen())
+    };
+    let mut live = Live::page(&page.bytes(), 0xff_00_00_00);
+    let row = screen_row(&live.root, "Screen");
+    set_row_opacity(&row, 0.5);
+    play(&row, MARKS);
+    live.settled(PLAIN);
+    let drawn = live.draw(PLAIN);
+    assert_reads(
+        drawn.at(50, 50),
+        [127.5, 0.0, 0.0],
+        1.0,
+        "Above box inside Outer reads red at 0.5 inside Page LayerMask",
+    );
+    assert_reads(
+        drawn.at(140, 140),
+        [127.5, 127.5, 0.0],
+        1.0,
+        "Above box outside Outer must not be cropped by skipped ancestor inside Page LayerMask",
+    );
+}
+
+/// UNIV-7958, round 4 table (`Above` x `none` under outer scope): when the
+/// Screen's own opacity is 1.0 and no step is running, an outer renderer scope
+/// of 0.5 still causes `draw_screen` to lift `B` into `ScreenPassKind::Above`
+/// (skipping `Outer`). Reading the active `Above` pass instead of inferring
+/// from `held_screen_fade` keeps `B` uncropped.
+#[test]
+fn an_above_box_under_an_outer_scope_is_not_cropped_by_a_skipped_ancestor() {
+    let page = Page::one((200.0, 200.0), above_outside_clip_screen());
+    let mut live = Live::page(&page.bytes(), 0xff_00_00_00);
+    let row = screen_row(&live.root, "Screen");
+    play(&row, MARKS);
+    live.settled(PLAIN);
+    let scoped = View {
+        scope: Some(0.5),
+        ..PLAIN
+    };
+    let drawn = live.draw(scoped);
+    assert_reads(
+        drawn.at(50, 50),
+        [63.75, 0.0, 0.0],
+        1.0,
+        "Above box inside Outer reads red at 0.25 under outer 0.5 scope",
+    );
+    assert_reads(
+        drawn.at(140, 140),
+        [63.75, 63.75, 0.0],
+        1.0,
+        "Above box outside Outer must not be cropped by skipped ancestor under outer 0.5 scope",
+    );
+}
+
 /// Test 11: the runtime's test 10 crossfade drawn to pixels right after the
 /// step begins, with no advance. Take-off starts each flight at its
 /// timeline's first frame (upstream `keyed_property.cpp:174-177`), so the

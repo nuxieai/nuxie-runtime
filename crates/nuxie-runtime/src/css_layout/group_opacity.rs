@@ -350,8 +350,8 @@ fn box_takes_picture(layout: &LayoutComponent) -> bool {
 /// Any other takes what its run draws (`drawn_run`). In the ordinary pass on
 /// the main surface (`may_borrow_crop`), that bound is cut to the clip in
 /// force above it (`semantic_provider::clip_in_force`), and when its run has
-/// no exact bound (a text, a host that doesn't clip, a list, a mesh, a
-/// video) it takes that clip in force alone. Inside any kept offscreen
+/// no exact bound (a text with paint path effects, a `TextInput`, a host that
+/// doesn't clip, a list, a mesh, a video) it takes that clip in force alone. Inside any kept offscreen
 /// raster or lift pass, no crop is borrowed from above: an exact bound
 /// keeps its tight picture, and an unknown bound takes no picture and fades
 /// paint by paint. None also when the ordinary pass finds no clip bounding
@@ -2221,10 +2221,12 @@ fn box_clip(layout: &LayoutComponent) -> Term {
 /// `root`'s copy flying in place, which its lift draws (css_layout/lift.rs),
 /// and a box proxy that draws no own paints (`LayoutComponent::proxy_paints`).
 /// Only an exact bound counts, since a picture cuts off anything its box
-/// misses: one an entry pads (a text's, whose glyphs can reach past its line
-/// boxes; a nested artboard's that doesn't clip) or can't give (a mesh's), and
-/// a list's, which covers only the list's own box (`is_list`), answers
-/// `Unknown`, and the box takes the clip in force instead (`box_picture`).
+/// misses: `Text` supplies its exact ink bound via `Text::ink_world_bounds`
+/// (leaving paints with path effects or non-finite bounds `Approximate`),
+/// while one an entry pads (`TextInput`, a nested artboard that doesn't clip)
+/// or can't give (a mesh's), and a list's, which covers only the list's own
+/// box (`is_list`), answers `Unknown`, and the box takes the clip in force
+/// instead (`box_picture`).
 fn drawn_run(
     root: &CoreHandle,
     proxy: &RuntimeDrawableOccurrence,

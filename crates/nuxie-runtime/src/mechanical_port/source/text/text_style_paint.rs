@@ -420,74 +420,79 @@ pub(super) fn add_paint_bounds(
         return;
     }
     for handle in paints.shape_paints() {
-        handle
-            .with(|object| {
-                let Some(behavior) = object.as_shape_paint_behavior() else {
-                    return;
-                };
-                if !behavior.should_draw() {
-                    return;
-                }
-                let shape_paint = behavior.shape_paint();
-                if shape_paint.effects_container.has_effects() {
-                    *trustworthy = false;
-                }
-                let stroke = object
-                    .as_registry_any()
-                    .downcast_ref::<Stroke>()
-                    .map(|stroke| nuxie_render_api::StrokeParams {
-                        thickness: stroke.base.thickness(),
-                        join: StrokeJoin::from(u32::from(stroke.base.join())).into(),
-                        cap: StrokeCap::from(u32::from(stroke.base.cap())).into(),
-                        position: stroke.stroke_position(),
-                    });
-                let mut feather_strength = 0.0f32;
-                let mut shift = Vec2D::new(0.0, 0.0);
-                let mut is_inner_feather = false;
-                if let Some(feather) = shape_paint.feather() {
-                    feather
-                        .with(|f| {
-                            let f = f
-                                .as_registry_any()
-                                .downcast_ref::<Feather>()
-                                .expect("paint feather");
-                            if f.base.inner() {
-                                is_inner_feather = true;
-                            } else {
-                                feather_strength = f.base.strength().max(0.0);
-                                let offset = Vec2D::new(f.base.offset_x(), f.base.offset_y());
-                                shift = if f.space() == TransformSpace::World {
-                                    offset
-                                } else {
-                                    Vec2D::transform_dir(offset, world)
-                                };
-                            }
-                        })
-                        .expect("live paint feather");
-                }
-                // Inner feather clips to shape_paint_path itself (shape_paint.rs:676),
-                // so neither feather radius nor stroke outset escapes `base`.
-                // Text and background paths are always local (`is_local == true`),
-                // so `world` always scales stroke thickness and outer feather radius.
-                let world_outset = if is_inner_feather {
-                    0.0
-                } else {
-                    nuxie_render_api::paint_outset::paint_bounds_outset(
-                        stroke.as_ref(),
-                        feather_strength,
-                    ) * world_scale
-                };
-                if !world_outset.is_finite() || !shift.x.is_finite() || !shift.y.is_finite() {
-                    *trustworthy = false;
-                    return;
-                }
-                let drawn = base
-                    .offset(shift.x, shift.y)
-                    .outset(world_outset, world_outset);
-                if !drawn.is_empty_or_nan() {
-                    accumulated.expand(drawn);
-                }
-            })
-            .expect("live shape paint");
+        let _ = handle.with(|object| {
+            let Some(behavior) = object.as_shape_paint_behavior() else {
+                return;
+            };
+            if !behavior.should_draw() {
+                return;
+            }
+            let shape_paint = behavior.shape_paint();
+            if shape_paint.effects_container.has_effects() {
+                *trustworthy = false;
+            }
+            let stroke = object
+                .as_registry_any()
+                .downcast_ref::<Stroke>()
+                .map(|stroke| nuxie_render_api::StrokeParams {
+                    thickness: stroke.base.thickness(),
+                    join: StrokeJoin::from(u32::from(stroke.base.join())).into(),
+                    cap: StrokeCap::from(u32::from(stroke.base.cap())).into(),
+                    position: stroke.stroke_position(),
+                });
+            let mut feather_strength = 0.0f32;
+            let mut shift = Vec2D::new(0.0, 0.0);
+            let mut is_inner_feather = false;
+            let mut non_finite_feather = false;
+            if let Some(feather) = shape_paint.feather() {
+                // Skip retired feathers as ShapePaint::draw_with_context does
+                // via live_feather(), and ask Feather::is_inner() (flag and
+                // Fill parent) rather than the raw inner flag.
+                feather.with_downcast::<Feather, _>(|f| {
+                    if f.is_inner() {
+                        is_inner_feather = true;
+                    } else {
+                        let raw_strength = f.base.strength();
+                        if !raw_strength.is_finite() {
+                            non_finite_feather = true;
+                            return;
+                        }
+                        feather_strength = raw_strength.max(0.0);
+                        let offset = Vec2D::new(f.base.offset_x(), f.base.offset_y());
+                        shift = if f.space() == TransformSpace::World {
+                            offset
+                        } else {
+                            Vec2D::transform_dir(offset, world)
+                        };
+                    }
+                });
+            }
+            if non_finite_feather {
+                *trustworthy = false;
+                return;
+            }
+            // Inner feather clips to shape_paint_path itself (shape_paint.rs:676),
+            // so neither feather radius nor stroke outset escapes `base`.
+            // Text and background paths are always local (`is_local == true`),
+            // so `world` always scales stroke thickness and outer feather radius.
+            let world_outset = if is_inner_feather {
+                0.0
+            } else {
+                nuxie_render_api::paint_outset::paint_bounds_outset(
+                    stroke.as_ref(),
+                    feather_strength,
+                ) * world_scale
+            };
+            if !world_outset.is_finite() || !shift.x.is_finite() || !shift.y.is_finite() {
+                *trustworthy = false;
+                return;
+            }
+            let drawn = base
+                .offset(shift.x, shift.y)
+                .outset(world_outset, world_outset);
+            if !drawn.is_empty_or_nan() {
+                accumulated.expand(drawn);
+            }
+        });
     }
 }

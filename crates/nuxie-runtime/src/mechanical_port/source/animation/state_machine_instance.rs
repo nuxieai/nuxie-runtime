@@ -7564,8 +7564,9 @@ impl StateMachineInstance {
             {
                 let group =
                     Self::kept_keyboard_group(previous, None, &focus_data).unwrap_or_else(|| {
-                        RuntimeKeyboardListenerGroupHandle::new_pressable_field(
+                        RuntimeKeyboardListenerGroupHandle::new(
                             focus_data,
+                            None,
                             self.occurrence.clone(),
                         )
                     });

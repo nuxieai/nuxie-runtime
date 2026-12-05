@@ -983,3 +983,28 @@ fn a_driver_call_is_judged_when_made_in_either_order() {
         "half way over the second it started with",
     );
 }
+
+/// Our layer (UNIV-7709): a driver's direct write of `pressable` is refused
+/// as a property the record does not take, and leaves it as it was, since
+/// a bound machine derives its press groups after a batch `Set` only
+/// (docs/CSS_LAYOUT.md, 4.8). The record's `visibility`, a choice of the
+/// same kind, is still written.
+#[test]
+fn a_driver_write_of_pressable_is_refused() {
+    use crate::css_layout::keys::{PRESSABLE, VISIBILITY};
+    let unsigned = |key: u16| -> Write {
+        Box::new(move |scene| scene.set_unsigned(&SceneObject::root(CSS), key, 1))
+    };
+    let mut p = Played::new(Anim::None);
+    let answers = p.written(FRAME, vec![unsigned(PRESSABLE), unsigned(VISIBILITY)]);
+    assert_eq!(
+        answers,
+        [Err(SceneWriteError::UnknownProperty), Ok(true)],
+        "pressable refused, visibility written"
+    );
+    assert_eq!(
+        CoreRegistry::get_uint_handle(&p.handle(CSS), i32::from(PRESSABLE)),
+        Some(0),
+        "left as it was"
+    );
+}

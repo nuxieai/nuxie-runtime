@@ -182,7 +182,8 @@
 #define NUX_SCENE_COMMAND_REFUSAL_SCHEMA 2
 
 /**
- * The target names no artboard instance the round can reach.
+ * The target names no artboard instance the round can reach, or names its
+ * object by a kind this runtime does not know.
  */
 #define NUX_SCENE_COMMAND_REFUSAL_TARGET 3
 
@@ -3517,7 +3518,8 @@ NuxStatus nux_player_scroll_region_by(struct NuxPlayer *player,
  * view it places over a box that box's place in the one reading order.
  * Any role is answered; the capture carries the node's role.
  * Checked in order: a NULL `out_node_id`, then `object`, which answers as
- * the island read's boxes do (NULL_ARGUMENT, INVALID_STRUCT_SIZE), then
+ * the island read's boxes do (NULL_ARGUMENT, INVALID_STRUCT_SIZE, and
+ * INVALID_ARGUMENT for an `object_kind` this runtime does not know), then
  * `player` and `snapshot`. Stale captures return HANDLE_MISMATCH: the
  * capture must name this player's current presentation, as
  * `nux_player_validate_semantic_snapshot` checks. NOT_FOUND when `object`
@@ -4248,16 +4250,22 @@ NuxStatus nux_renderer_resize(struct NuxRenderer *renderer,
  * applied whole or not at all, and a batch that applied counts as a change,
  * so the round settles and lays it out in this step.
  *
- * `out_outcome` is required and receives the receipt or the refusal. OK
- * for a batch that applied; INVALID_ARGUMENT for a malformed buffer, one
- * made against another schema, or a batch the engine refused; NOT_FOUND
- * for a target that leads nowhere (list rows named with no path included).
- * These three answers always write `out_outcome`. On a player whose state
- * machine is bound to its artboard (every page with a machine), drops and
- * moves are refused and creates and sets apply. NULL_ARGUMENT for a NULL
- * `out_outcome` or a NULL `commands` with a length, INVALID_STRUCT_SIZE
- * for an outcome too small, and HANDLE_MISMATCH for a writer whose turn has
- * ended; none of these applies anything or writes `out_outcome`.
+ * `out_outcome` is required and receives the receipt or the refusal. The
+ * status alone says whether it was written. These always write it, and its
+ * `struct_size` then reads the smaller of the caller's size and this
+ * runtime's: OK for a batch that applied; INVALID_ARGUMENT for a malformed
+ * buffer, one made against another schema, a batch the engine refused, or
+ * a target whose `object_kind` this runtime does not know; NOT_FOUND for a
+ * target that leads nowhere (list rows named with no path included). On a
+ * player whose state machine is bound to its artboard (every page with a
+ * machine), drops and moves are refused and creates and sets apply. No
+ * other status writes a byte of `out_outcome`, its `struct_size` included,
+ * or applies anything: NULL_ARGUMENT for a NULL `writer`, `out_outcome` or
+ * `target`, a NULL path, row keys or row key bytes the target gives with a
+ * length, or a NULL `commands` with a length; INVALID_STRUCT_SIZE for an
+ * outcome too small or a target of a size no header gave; HANDLE_MISMATCH
+ * for a writer whose turn has ended; WRONG_THREAD, REENTRANT_CALL and
+ * RUNTIME_ERROR as for any handle.
  */
 NuxStatus nux_scene_writer_apply_commands(struct NuxSceneWriter *writer,
                                           const struct NuxSceneObject *target,

@@ -3042,8 +3042,10 @@ its values are written before it is attached, so each lands at once.
 
 What is not done by command: copying an edited instance, moving anything
 but a layout box, moving a box under a group or a solo or one that holds a
-host, a new asset for an existing image, Rive file values, scroll physics,
-nested artboards and component lists, animators, blends and state machines
+host, a new asset for an existing image, Rive file values, scroll physics of
+its own (a created scroll constraint takes a clone of one of the file's;
+the physics kinds themselves are not created), new physics for an existing
+scroll constraint, nested artboards and component lists, animators, blends and state machines
 and listeners (linear motions are made and played by command, below), and the
 pressable lists of state machines. A bound state machine instance derives its
 tree part again after a batch that rebuilt, keeping groups by source (stage
@@ -3305,6 +3307,21 @@ indexes are that instance's table slots, the local ids its other writes take.
 A batch that applied counts as a change, so the round's settle lays the
 instance out before the frame is drawn, as for any other write; a refused
 batch is no change.
+
+A host names an object a batch created by the id the batch gave it:
+`SceneObject::created(path, rows, id)`, and in C a `NuxSceneObject` whose
+`object_kind` is `NUX_SCENE_COMMAND_OBJECT_ID`, the kind a command buffer
+names a created object by, with the id in `created_id`.
+Every write, reset, row call, instance replacement and read (island frames,
+text field looks, text copy, semantic node lookup) resolves an object through
+one function (`object_in`, page_player/driver.rs): a loaded object by its
+slot, a created one by its id while it lives. A dropped id, or one never
+given, is `NotFound` (C `NOT_FOUND`). A created box that is leaving, or an
+object within one, is still live until its exit ends, and answers as a
+loaded one leaving does: its island frame is the frame it is drawn at, held
+where it stood when it began to leave, with its exit's opacity; it has no
+semantic node (`NOT_FOUND`), as a leaving box is out of the semantic tree; a
+text field within it keeps its look and its text.
 
 Through a page, a batch drops and moves as it does anywhere: every page
 player's machine binds the page's root artboard, and every keyed list's
@@ -3588,8 +3605,8 @@ instance's next batch point. With no driver that is right after the advance
 (`Artboard::advance_internal_handle`, `drop_ended_exits`): every exit that
 ended in that advance drops in one batch of the engine's own
 (`apply_exit_ends`), so the rules, the receipt and the indexes that prune by
-it are the ones a producer's drop has. Its id is then refused as dropped, as
-any dropped id is. A state machine bound since the exit began does not
+it are the ones a producer's drop has. Its id is then refused, as at or
+below the mark (`IdNotAboveMark`), as any dropped id is. A state machine bound since the exit began does not
 refuse that batch: it follows it, as after any drop (stage 2, UNIV-7709).
 Were that batch refused, the box would stay leaving, drawn at its exit's
 last pose, and every later advance would try again (one check, no
@@ -3630,7 +3647,7 @@ A bound state machine derives its tree part again on that frame, as after
 any batch that drops (stage 2, UNIV-7709). An exit still starts only with no
 machine bound: a bound machine refuses the drop that starts it.
 
-Not built here: animators and the C records, a `Move` of a leaving box
+Not built here: animators, a `Move` of a leaving box
 (refused by name, `Leaving`), and the machine's hit lists while a box leaves.
 Stage 2 built the gone-target rule and the machine following the end's drop;
 it left the hit lists for later: the derive does not yet leave a leaving box

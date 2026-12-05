@@ -7217,7 +7217,7 @@ pub trait CoreRegistryObject: CoreCapabilities {
     );
     fn set_string(&mut self, field: CoreField, value: String) {
         let mut completion =
-            crate::mechanical_port::source::core::PropertySetterCompletion::default();
+            crate::mechanical_port::source::core::PropertySetterCompletion::borrowed_setter();
         self.set_string_with_completion(field, value, &mut completion);
         completion.finish();
     }
@@ -7229,7 +7229,7 @@ pub trait CoreRegistryObject: CoreCapabilities {
     );
     fn set_color(&mut self, field: CoreField, value: i32) {
         let mut completion =
-            crate::mechanical_port::source::core::PropertySetterCompletion::default();
+            crate::mechanical_port::source::core::PropertySetterCompletion::borrowed_setter();
         self.set_color_with_completion(field, value, &mut completion);
         completion.finish();
     }
@@ -7265,7 +7265,7 @@ pub trait CoreRegistryObject: CoreCapabilities {
     );
     fn set_callback(&mut self, field: CoreField, value: CallbackData<'_>) {
         let mut completion =
-            crate::mechanical_port::source::core::PropertySetterCompletion::default();
+            crate::mechanical_port::source::core::PropertySetterCompletion::borrowed_setter();
         self.set_callback_with_completion(field, value, &mut completion);
         completion.finish();
     }
@@ -7277,7 +7277,7 @@ pub trait CoreRegistryObject: CoreCapabilities {
     );
     fn set_int(&mut self, field: CoreField, value: i32) {
         let mut completion =
-            crate::mechanical_port::source::core::PropertySetterCompletion::default();
+            crate::mechanical_port::source::core::PropertySetterCompletion::borrowed_setter();
         self.set_int_with_completion(field, value, &mut completion);
         completion.finish();
     }
@@ -9263,7 +9263,7 @@ impl CoreRegistry {
     }
     pub fn set_id<O: CoreRegistryObject + ?Sized>(object: &mut O, property_key: i32, value: u32) {
         let mut completion =
-            crate::mechanical_port::source::core::PropertySetterCompletion::default();
+            crate::mechanical_port::source::core::PropertySetterCompletion::borrowed_setter();
         Self::set_id_with_completion(object, property_key, value, &mut completion);
         completion.finish();
     }
@@ -9749,7 +9749,7 @@ impl CoreRegistry {
         value: String,
     ) {
         let mut completion =
-            crate::mechanical_port::source::core::PropertySetterCompletion::default();
+            crate::mechanical_port::source::core::PropertySetterCompletion::borrowed_setter();
         Self::set_string_with_completion(object, property_key, value, &mut completion);
         completion.finish();
     }
@@ -9798,7 +9798,7 @@ impl CoreRegistry {
         value: i32,
     ) {
         let mut completion =
-            crate::mechanical_port::source::core::PropertySetterCompletion::default();
+            crate::mechanical_port::source::core::PropertySetterCompletion::borrowed_setter();
         Self::set_color_with_completion(object, property_key, value, &mut completion);
         completion.finish();
     }
@@ -10018,7 +10018,7 @@ impl CoreRegistry {
         value: CallbackData<'_>,
     ) {
         let mut completion =
-            crate::mechanical_port::source::core::PropertySetterCompletion::default();
+            crate::mechanical_port::source::core::PropertySetterCompletion::borrowed_setter();
         Self::set_callback_with_completion(object, property_key, value, &mut completion);
         completion.finish();
     }
@@ -10039,7 +10039,7 @@ impl CoreRegistry {
     }
     pub fn set_int<O: CoreRegistryObject + ?Sized>(object: &mut O, property_key: i32, value: i32) {
         let mut completion =
-            crate::mechanical_port::source::core::PropertySetterCompletion::default();
+            crate::mechanical_port::source::core::PropertySetterCompletion::borrowed_setter();
         Self::set_int_with_completion(object, property_key, value, &mut completion);
         completion.finish();
     }

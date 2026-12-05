@@ -191,6 +191,9 @@ impl IKConstraint {
 
     pub fn mark_constraint_dirty(&mut self) {
         self.base.mark_constraint_dirty();
+        if self.base.handle().is_some() {
+            return;
+        }
         let length = self.fk_chain.len().saturating_sub(1);
         for link in &self.fk_chain[..length] {
             Self::with_bone_mut(&link.bone, |bone| bone.mark_transform_dirty());

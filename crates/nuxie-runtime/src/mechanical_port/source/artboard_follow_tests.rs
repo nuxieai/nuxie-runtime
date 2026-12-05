@@ -2052,3 +2052,348 @@ fn scene_file_follow_source_drop_matches_command_route() {
         }
     }
 }
+
+/// Finding 2 (UNIV-8055, working choice): while a box is leaving, its exit
+/// owns every property the exit keys and a follow does not write those;
+/// followed properties the exit does not key keep following during the exit,
+/// and non-leaving boxes are unaffected. Verified on both scene-file and
+/// command routes.
+#[test]
+fn follow_yields_exit_keyed_properties_while_keeping_other_followed_properties() {
+    use V::*;
+    // Build a scene-file fixture with one AnimationFollow whose animation keys
+    // target_a.opacity (0.2 -> 1.0), target_a.x (0 -> 100), and
+    // target_b.opacity (0.2 -> 1.0).
+    let base_bytes = build_scroll_scene(&ScrollSceneSpec::default(), &[], false);
+    let mut file_bytes = base_bytes.clone();
+    obj(
+        &mut file_bytes,
+        "AnimationFollow",
+        &[
+            ("parentId", U(0)),
+            ("animationId", U(0)),
+            ("sourceId", U(u64::from(SCROLL_ID))),
+            ("axis", U(0)),
+            ("rangeUnit", U(0)),
+            ("rangeStart", F(0.0)),
+            ("rangeEnd", F(200.0)),
+        ],
+    );
+    obj(
+        &mut file_bytes,
+        "LinearAnimation",
+        &[
+            ("name", S("follow_exit_anim")),
+            ("fps", U(60)),
+            ("duration", U(60)),
+            ("loopValue", U(0)),
+        ],
+    );
+    obj(
+        &mut file_bytes,
+        "KeyedObject",
+        &[("objectId", U(u64::from(TARGET_A_ID)))],
+    );
+    obj(
+        &mut file_bytes,
+        "KeyedProperty",
+        &[("propertyKey", U(u64::from(OPACITY_KEY)))],
+    );
+    obj(
+        &mut file_bytes,
+        "KeyFrameDouble",
+        &[
+            ("frame", U(0)),
+            ("value", F(0.2)),
+            ("interpolationType", U(1)),
+        ],
+    );
+    obj(
+        &mut file_bytes,
+        "KeyFrameDouble",
+        &[
+            ("frame", U(60)),
+            ("value", F(1.0)),
+            ("interpolationType", U(1)),
+        ],
+    );
+    obj(
+        &mut file_bytes,
+        "KeyedProperty",
+        &[("propertyKey", U(u64::from(X_KEY)))],
+    );
+    obj(
+        &mut file_bytes,
+        "KeyFrameDouble",
+        &[
+            ("frame", U(0)),
+            ("value", F(0.0)),
+            ("interpolationType", U(1)),
+        ],
+    );
+    obj(
+        &mut file_bytes,
+        "KeyFrameDouble",
+        &[
+            ("frame", U(60)),
+            ("value", F(100.0)),
+            ("interpolationType", U(1)),
+        ],
+    );
+    obj(
+        &mut file_bytes,
+        "KeyedObject",
+        &[("objectId", U(u64::from(TARGET_B_ID)))],
+    );
+    obj(
+        &mut file_bytes,
+        "KeyedProperty",
+        &[("propertyKey", U(u64::from(OPACITY_KEY)))],
+    );
+    obj(
+        &mut file_bytes,
+        "KeyFrameDouble",
+        &[
+            ("frame", U(0)),
+            ("value", F(0.2)),
+            ("interpolationType", U(1)),
+        ],
+    );
+    obj(
+        &mut file_bytes,
+        "KeyFrameDouble",
+        &[
+            ("frame", U(60)),
+            ("value", F(1.0)),
+            ("interpolationType", U(1)),
+        ],
+    );
+
+    let by_file = Live::load(&file_bytes).expect("file scene loads");
+    let by_cmd = Live::load(&base_bytes).expect("command scene loads");
+
+    // Identical follow on the command route: slot 0 = target_a (opacity + x),
+    // slot 1 = target_b (opacity).
+    let mut start_cmd = vec![
+        part(1000, "LinearAnimation"),
+        set_prop(1000, "LinearAnimation", "fps", CommandValue::Unsigned(60)),
+        set_prop(
+            1000,
+            "LinearAnimation",
+            "duration",
+            CommandValue::Unsigned(60),
+        ),
+        set_prop(
+            1000,
+            "LinearAnimation",
+            "loopValue",
+            CommandValue::Unsigned(0),
+        ),
+        part(1001, "KeyedObject"),
+        set_prop(1001, "KeyedObject", "objectId", CommandValue::Unsigned(0)),
+        part(1002, "KeyedProperty"),
+        set_prop(
+            1002,
+            "KeyedProperty",
+            "propertyKey",
+            CommandValue::Unsigned(u32::from(OPACITY_KEY)),
+        ),
+        part(1003, "KeyFrameDouble"),
+        set_prop(1003, "KeyFrameDouble", "frame", CommandValue::Unsigned(0)),
+        set_prop(1003, "KeyFrameDouble", "value", CommandValue::Number(0.2)),
+        set_prop(
+            1003,
+            "KeyFrameDouble",
+            "interpolationType",
+            CommandValue::Unsigned(1),
+        ),
+        part(1004, "KeyFrameDouble"),
+        set_prop(1004, "KeyFrameDouble", "frame", CommandValue::Unsigned(60)),
+        set_prop(1004, "KeyFrameDouble", "value", CommandValue::Number(1.0)),
+        set_prop(
+            1004,
+            "KeyFrameDouble",
+            "interpolationType",
+            CommandValue::Unsigned(1),
+        ),
+        part(1005, "KeyedProperty"),
+        set_prop(
+            1005,
+            "KeyedProperty",
+            "propertyKey",
+            CommandValue::Unsigned(u32::from(X_KEY)),
+        ),
+        part(1006, "KeyFrameDouble"),
+        set_prop(1006, "KeyFrameDouble", "frame", CommandValue::Unsigned(0)),
+        set_prop(1006, "KeyFrameDouble", "value", CommandValue::Number(0.0)),
+        set_prop(
+            1006,
+            "KeyFrameDouble",
+            "interpolationType",
+            CommandValue::Unsigned(1),
+        ),
+        part(1007, "KeyFrameDouble"),
+        set_prop(1007, "KeyFrameDouble", "frame", CommandValue::Unsigned(60)),
+        set_prop(1007, "KeyFrameDouble", "value", CommandValue::Number(100.0)),
+        set_prop(
+            1007,
+            "KeyFrameDouble",
+            "interpolationType",
+            CommandValue::Unsigned(1),
+        ),
+        part(1008, "KeyedObject"),
+        set_prop(1008, "KeyedObject", "objectId", CommandValue::Unsigned(1)),
+        part(1009, "KeyedProperty"),
+        set_prop(
+            1009,
+            "KeyedProperty",
+            "propertyKey",
+            CommandValue::Unsigned(u32::from(OPACITY_KEY)),
+        ),
+        part(1010, "KeyFrameDouble"),
+        set_prop(1010, "KeyFrameDouble", "frame", CommandValue::Unsigned(0)),
+        set_prop(1010, "KeyFrameDouble", "value", CommandValue::Number(0.2)),
+        set_prop(
+            1010,
+            "KeyFrameDouble",
+            "interpolationType",
+            CommandValue::Unsigned(1),
+        ),
+        part(1011, "KeyFrameDouble"),
+        set_prop(1011, "KeyFrameDouble", "frame", CommandValue::Unsigned(60)),
+        set_prop(1011, "KeyFrameDouble", "value", CommandValue::Number(1.0)),
+        set_prop(
+            1011,
+            "KeyFrameDouble",
+            "interpolationType",
+            CommandValue::Unsigned(1),
+        ),
+        part(1012, "AnimationFollow"),
+        set_prop(1012, "AnimationFollow", "axis", CommandValue::Unsigned(0)),
+        set_prop(
+            1012,
+            "AnimationFollow",
+            "rangeUnit",
+            CommandValue::Unsigned(0),
+        ),
+        set_prop(
+            1012,
+            "AnimationFollow",
+            "rangeStart",
+            CommandValue::Number(0.0),
+        ),
+        set_prop(
+            1012,
+            "AnimationFollow",
+            "rangeEnd",
+            CommandValue::Number(200.0),
+        ),
+    ];
+    start_cmd.push(Command::PlayFollow {
+        motion: 2000,
+        definition: ObjectRef::Id(1000),
+        targets: vec![
+            Some(ObjectRef::Loaded(TARGET_A_ID)),
+            Some(ObjectRef::Loaded(TARGET_B_ID)),
+        ],
+        source: Some(ObjectRef::Loaded(SCROLL_ID)),
+    });
+    by_cmd.apply(&start_cmd).expect("command follow starts");
+
+    let f_scroll = by_file.loaded(SCROLL_ID as usize);
+    let c_scroll = by_cmd.loaded(SCROLL_ID as usize);
+    let f_a = by_file.loaded(TARGET_A_ID as usize);
+    let c_a = by_cmd.loaded(TARGET_A_ID as usize);
+    let f_b = by_file.loaded(TARGET_B_ID as usize);
+    let c_b = by_cmd.loaded(TARGET_B_ID as usize);
+
+    // Lay out and scroll to 50% (opacity 0.6, x 50.0).
+    by_file.frame(0.0);
+    by_cmd.frame(0.0);
+    set_scroll(&by_file, &f_scroll, 0.0, -100.0);
+    set_scroll(&by_cmd, &c_scroll, 0.0, -100.0);
+    let _ = (by_file.frame(0.0), by_cmd.frame(0.0));
+    for (label, a, b) in [("scene-file", &f_a, &f_b), ("command", &c_a, &c_b)] {
+        approx(
+            read_double(a, OPACITY_KEY),
+            0.6,
+            &format!("{label} pre a.opacity"),
+        );
+        approx(read_double(a, X_KEY), 50.0, &format!("{label} pre a.x"));
+        approx(
+            read_double(b, OPACITY_KEY),
+            0.6,
+            &format!("{label} pre b.opacity"),
+        );
+    }
+
+    // Drop target_a with an opacity fade exit (1.0 -> 0.0 over 1.0s); exit does
+    // not key x and does not touch target_b.
+    let mut exit_batch = super::motions::fade(3000, 0, &[0]);
+    exit_batch.push(Command::Drop {
+        element: ObjectRef::Loaded(TARGET_A_ID),
+        exit: Some((
+            ObjectRef::Id(3000),
+            vec![Some(ObjectRef::Loaded(TARGET_A_ID))],
+        )),
+    });
+    by_file.apply(&exit_batch).expect("scene-file exit starts");
+    by_cmd.apply(&exit_batch).expect("command exit starts");
+
+    let check = |step: &str, elapsed: f32, a_opacity: f32, a_x: f32, b_opacity: f32| {
+        let f_snap = Snapshot::of(&by_file.root, by_file.frame(elapsed));
+        let c_snap = Snapshot::of(&by_cmd.root, by_cmd.frame(elapsed));
+        assert_eq!(
+            f_snap.stream, c_snap.stream,
+            "{step}: scene-file vs command stream"
+        );
+        for (label, a, b) in [("scene-file", &f_a, &f_b), ("command", &c_a, &c_b)] {
+            approx(
+                read_double(a, OPACITY_KEY),
+                a_opacity,
+                &format!("{label} {step}: leaving a.opacity owned by exit"),
+            );
+            approx(
+                read_double(a, X_KEY),
+                a_x,
+                &format!("{label} {step}: leaving a.x keeps following"),
+            );
+            approx(
+                read_double(b, OPACITY_KEY),
+                b_opacity,
+                &format!("{label} {step}: non-leaving b.opacity unaffected"),
+            );
+        }
+    };
+
+    check("exit start (t=0.00)", 0.0, 1.0, 50.0, 0.6);
+    check("exit quarter (t=0.25)", 0.25, 0.75, 50.0, 0.6);
+
+    // Move scroll to 75% mid-exit: a.x and b.opacity follow live while a.opacity
+    // stays on the exit's fade curve.
+    set_scroll(&by_file, &f_scroll, 0.0, -150.0);
+    set_scroll(&by_cmd, &c_scroll, 0.0, -150.0);
+    check("exit half after scroll (t=0.50)", 0.25, 0.5, 75.0, 0.8);
+    check("exit three-quarter (t=0.75)", 0.25, 0.25, 75.0, 0.8);
+
+    // Finish exit and drop target_a; target_b continues following unaffected.
+    let _ = (by_file.frame(0.3), by_cmd.frame(0.3));
+    let _ = (by_file.frame(0.0), by_cmd.frame(0.0));
+    assert!(
+        !f_a.is_alive() && !c_a.is_alive(),
+        "target_a dropped after exit"
+    );
+    set_scroll(&by_file, &f_scroll, 0.0, -200.0);
+    set_scroll(&by_cmd, &c_scroll, 0.0, -200.0);
+    let _ = (by_file.frame(0.0), by_cmd.frame(0.0));
+    approx(
+        read_double(&f_b, OPACITY_KEY),
+        1.0,
+        "scene-file post b.opacity",
+    );
+    approx(
+        read_double(&c_b, OPACITY_KEY),
+        1.0,
+        "command post b.opacity",
+    );
+}

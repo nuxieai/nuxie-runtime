@@ -13100,6 +13100,18 @@ fn painted_scene() -> Vec<Command> {
             make(plain_stroke + 1, "LinearGradient", plain_stroke, None),
         ]);
         scene.extend(stops(plain_stroke + 1, "LinearGradient"));
+        let solid_stroke = first + 24;
+        scene.extend([
+            make(solid_stroke, "Stroke", owner, Some(plain_stroke)),
+            set(solid_stroke, "Stroke", "thickness", number(4.0)),
+            make(solid_stroke + 1, "SolidColor", solid_stroke, None),
+            set(
+                solid_stroke + 1,
+                "SolidColor",
+                "colorValue",
+                CommandValue::Color(fixtures::BLUE),
+            ),
+        ]);
     }
     scene.extend(box_commands(
         220,
@@ -13122,7 +13134,7 @@ fn painted_scene() -> Vec<Command> {
     let target = || CommandValue::Id(ObjectRef::Id(230));
     scene.extend([
         set(110, "Shape", "y", number(7.0)),
-        make(240, "TranslationConstraint", 110, Some(170)),
+        make(240, "TranslationConstraint", 110, Some(174)),
         set(240, "TranslationConstraint", "targetId", target()),
         set(240, "TranslationConstraint", "copyFactor", number(0.5)),
         set(240, "TranslationConstraint", "minValue", number(10.0)),
@@ -13134,7 +13146,7 @@ fn painted_scene() -> Vec<Command> {
         set(241, "TranslationConstraint", "strength", number(0.5)),
         set(241, "TranslationConstraint", "copyFactor", number(0.5)),
         set(241, "TranslationConstraint", "copyFactorY", number(0.5)),
-        make(245, "ScaleConstraint", 140, Some(200)),
+        make(245, "ScaleConstraint", 140, Some(204)),
         set(245, "ScaleConstraint", "targetId", target()),
         set(245, "ScaleConstraint", "copyFactor", number(0.5)),
         set(245, "ScaleConstraint", "minValue", number(1.25)),
@@ -13248,6 +13260,1324 @@ fn a_value_neither_animated_nor_bound_set_later_reaches_every_consumer() {
     assert!(different.is_empty(), "{different:#?}");
     assert!(unequal.is_empty(), "never found equal: {unequal:#?}");
     assert!(unshown.is_empty(), "no case draws the value: {unshown:#?}");
+}
+
+mod layer_mask_recording {
+    use super::*;
+    use nuxie_render_api::{
+        self as api, BlendMode, ColorInt, DeferredCanvasHost, DeferredCanvasHostHandle, Factory,
+        FillRule, ImageDecodeError, ImageMeshInstancesHandle, ImageSampler, LayerMaskMode, Mat2D,
+        RawPath, RecordingFactory, RecordingRenderer, RenderBuffer, RenderBufferFlags,
+        RenderBufferType, RenderCanvas, RenderCanvasError, RenderCanvasFrame,
+        RenderCanvasFrameMode, RenderCanvasHandle, RenderImage, RenderImageSizeState, RenderPaint,
+        RenderPath, RenderShader, Renderer,
+    };
+    use std::any::Any;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    struct RecordedCanvasImage {
+        id: usize,
+        width: u32,
+        height: u32,
+        size_state: RenderImageSizeState,
+        contents: Rc<RefCell<String>>,
+    }
+
+    impl RenderImage for RecordedCanvasImage {
+        fn image_size_state(&self) -> &RenderImageSizeState {
+            &self.size_state
+        }
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn retain_image(&self) -> Rc<dyn RenderImage> {
+            Rc::new(Self {
+                id: self.id,
+                width: self.width,
+                height: self.height,
+                size_state: RenderImageSizeState::default(),
+                contents: Rc::clone(&self.contents),
+            })
+        }
+        fn image_identity(&self) -> usize {
+            self.id
+        }
+        fn width(&self) -> u32 {
+            self.size_state.visible_width(self.width)
+        }
+        fn height(&self) -> u32 {
+            self.size_state.visible_height(self.height)
+        }
+    }
+
+    struct RecordedCanvas {
+        id: usize,
+        width: u32,
+        height: u32,
+        contents: Rc<RefCell<String>>,
+        active: RefCell<Option<(RecordingFactory, Rc<RefCell<Vec<String>>>)>>,
+    }
+
+    impl RenderCanvas for RecordedCanvas {
+        fn width(&self) -> u32 {
+            self.width
+        }
+        fn height(&self) -> u32 {
+            self.height
+        }
+        fn is_backed(&self) -> bool {
+            true
+        }
+        fn render_image(&self) -> Rc<dyn RenderImage> {
+            Rc::new(RecordedCanvasImage {
+                id: self.id,
+                width: self.width,
+                height: self.height,
+                size_state: RenderImageSizeState::default(),
+                contents: Rc::clone(&self.contents),
+            })
+        }
+        fn begin_frame_with_mode(
+            &mut self,
+            _: ColorInt,
+            _: RenderCanvasFrameMode,
+        ) -> Result<Box<dyn RenderCanvasFrame>, RenderCanvasError> {
+            Err(RenderCanvasError::unsupported())
+        }
+    }
+
+    struct MaskedRecordingRenderer {
+        inner: RecordingRenderer,
+        extras: Rc<RefCell<Vec<String>>>,
+    }
+
+    impl Renderer for MaskedRecordingRenderer {
+        fn save(&mut self) {
+            self.inner.save();
+        }
+        fn restore(&mut self) {
+            self.inner.restore();
+        }
+        fn transform(&mut self, transform: Mat2D) {
+            self.inner.transform(transform);
+        }
+        fn modulate_opacity(&mut self, opacity: f32) {
+            self.inner.modulate_opacity(opacity);
+        }
+        fn draw_path(&mut self, path: &dyn RenderPath, paint: &dyn RenderPaint) {
+            self.inner.draw_path(path, paint);
+        }
+        fn clip_path(&mut self, path: &dyn RenderPath) {
+            self.inner.clip_path(path);
+        }
+        fn draw_image(
+            &mut self,
+            image: Option<&dyn RenderImage>,
+            sampler: ImageSampler,
+            blend_mode: BlendMode,
+            opacity: f32,
+        ) {
+            self.inner.draw_image(image, sampler, blend_mode, opacity);
+            if let Some(canvas) =
+                image.and_then(|img| img.as_any().downcast_ref::<RecordedCanvasImage>())
+            {
+                self.extras.borrow_mut().push(format!(
+                    "canvasComposite blendMode={} opacity={opacity} content=[{}]",
+                    blend_mode as u8,
+                    canvas.contents.borrow()
+                ));
+            }
+        }
+        fn draw_image_mesh(
+            &mut self,
+            image: Option<&dyn RenderImage>,
+            sampler: ImageSampler,
+            vertices: Option<&dyn RenderBuffer>,
+            uv_coords: Option<&dyn RenderBuffer>,
+            indices: Option<&dyn RenderBuffer>,
+            vertex_count: u32,
+            index_count: u32,
+            blend_mode: BlendMode,
+            opacity: f32,
+        ) {
+            self.inner.draw_image_mesh(
+                image,
+                sampler,
+                vertices,
+                uv_coords,
+                indices,
+                vertex_count,
+                index_count,
+                blend_mode,
+                opacity,
+            );
+        }
+        fn draw_image_mesh_instanced(
+            &mut self,
+            image: Option<&dyn RenderImage>,
+            sampler: ImageSampler,
+            vertices: Option<&dyn RenderBuffer>,
+            uv_coords: Option<&dyn RenderBuffer>,
+            indices: Option<&dyn RenderBuffer>,
+            vertex_count: u32,
+            index_count: u32,
+            instances: Option<&ImageMeshInstancesHandle>,
+        ) {
+            self.inner.draw_image_mesh_instanced(
+                image,
+                sampler,
+                vertices,
+                uv_coords,
+                indices,
+                vertex_count,
+                index_count,
+                instances,
+            );
+        }
+        fn apply_layer_mask(
+            &mut self,
+            image: Option<&dyn RenderImage>,
+            _sampler: ImageSampler,
+            mode: LayerMaskMode,
+        ) {
+            let content = image
+                .and_then(|img| img.as_any().downcast_ref::<RecordedCanvasImage>())
+                .map(|canvas| canvas.contents.borrow().clone())
+                .unwrap_or_default();
+            self.extras
+                .borrow_mut()
+                .push(format!("applyLayerMask mode={mode:?} mask=[{content}]"));
+        }
+    }
+
+    struct RecordingCanvasHost {
+        next_id: usize,
+    }
+
+    impl DeferredCanvasHost for RecordingCanvasHost {
+        fn supports_layer_mask(&self) -> bool {
+            true
+        }
+        fn make_content_canvas(&mut self, width: u32, height: u32) -> Option<RenderCanvasHandle> {
+            self.next_id += 1;
+            Some(Rc::new(RefCell::new(Box::new(RecordedCanvas {
+                id: self.next_id,
+                width,
+                height,
+                contents: Rc::new(RefCell::new(String::new())),
+                active: RefCell::new(None),
+            }))))
+        }
+        fn content_canvas_image(
+            &mut self,
+            canvas: &RenderCanvasHandle,
+        ) -> Option<Rc<dyn RenderImage>> {
+            Some(canvas.borrow().render_image())
+        }
+        fn begin_canvas_content(
+            &mut self,
+            canvas: RenderCanvasHandle,
+            _clear_color: ColorInt,
+        ) -> Option<Box<dyn Renderer>> {
+            let sub_factory = RecordingFactory::new();
+            let sub_extras = Rc::new(RefCell::new(Vec::new()));
+            let renderer = MaskedRecordingRenderer {
+                inner: sub_factory.make_renderer(),
+                extras: Rc::clone(&sub_extras),
+            };
+            let canvas_ref = canvas.borrow();
+            let recorded = (&**canvas_ref as &dyn Any)
+                .downcast_ref::<RecordedCanvas>()
+                .expect("RecordedCanvas");
+            *recorded.active.borrow_mut() = Some((sub_factory, sub_extras));
+            Some(Box::new(renderer))
+        }
+        fn end_canvas_content(&mut self, canvas: &RenderCanvasHandle) {
+            let canvas_ref = canvas.borrow();
+            let recorded = (&**canvas_ref as &dyn Any)
+                .downcast_ref::<RecordedCanvas>()
+                .expect("RecordedCanvas");
+            if let Some((sub_factory, sub_extras)) = recorded.active.borrow_mut().take() {
+                let mut stream = sub_factory.canonical_recording().stream().to_owned();
+                let extras = sub_extras.borrow();
+                if !extras.is_empty() {
+                    stream.push('\n');
+                    stream.push_str(&extras.join("\n"));
+                }
+                *recorded.contents.borrow_mut() = stream;
+            }
+        }
+    }
+
+    pub(super) struct LayerMaskRecordingFactory {
+        inner: RecordingFactory,
+        host: DeferredCanvasHostHandle,
+    }
+
+    impl LayerMaskRecordingFactory {
+        pub(super) fn new() -> Self {
+            Self {
+                inner: RecordingFactory::new(),
+                host: Rc::new(RefCell::new(RecordingCanvasHost { next_id: 1 })),
+            }
+        }
+        pub(super) fn clear(&mut self) {
+            self.inner.clear();
+        }
+        pub(super) fn canonical_stream(&self) -> String {
+            self.inner.canonical_recording().stream().to_owned()
+        }
+        pub(super) fn make_renderer(&self, extras: Rc<RefCell<Vec<String>>>) -> Box<dyn Renderer> {
+            Box::new(MaskedRecordingRenderer {
+                inner: self.inner.make_renderer(),
+                extras,
+            })
+        }
+    }
+
+    impl Factory for LayerMaskRecordingFactory {
+        fn supports_layer_mask(&self) -> bool {
+            true
+        }
+        fn canvas_content_host(&mut self) -> Option<DeferredCanvasHostHandle> {
+            Some(Rc::clone(&self.host))
+        }
+        fn make_render_buffer(
+            &mut self,
+            buffer_type: RenderBufferType,
+            flags: RenderBufferFlags,
+            size_in_bytes: usize,
+        ) -> Box<dyn RenderBuffer> {
+            self.inner
+                .make_render_buffer(buffer_type, flags, size_in_bytes)
+        }
+        fn make_linear_gradient(
+            &mut self,
+            sx: f32,
+            sy: f32,
+            ex: f32,
+            ey: f32,
+            colors: &[ColorInt],
+            stops: &[f32],
+        ) -> Box<dyn RenderShader> {
+            self.inner
+                .make_linear_gradient(sx, sy, ex, ey, colors, stops)
+        }
+        fn make_radial_gradient(
+            &mut self,
+            cx: f32,
+            cy: f32,
+            radius: f32,
+            colors: &[ColorInt],
+            stops: &[f32],
+        ) -> Box<dyn RenderShader> {
+            self.inner
+                .make_radial_gradient(cx, cy, radius, colors, stops)
+        }
+        fn make_angular_gradient(
+            &mut self,
+            colors: &[ColorInt],
+            stops: &[f32],
+        ) -> Box<dyn RenderShader> {
+            self.inner.make_angular_gradient(colors, stops)
+        }
+        fn make_render_path(
+            &mut self,
+            raw_path: RawPath,
+            fill_rule: FillRule,
+        ) -> Box<dyn RenderPath> {
+            self.inner.make_render_path(raw_path, fill_rule)
+        }
+        fn make_empty_render_path(&mut self) -> Box<dyn RenderPath> {
+            self.inner.make_empty_render_path()
+        }
+        fn make_render_paint(&mut self) -> Box<dyn RenderPaint> {
+            self.inner.make_render_paint()
+        }
+        fn decode_image(&mut self, data: &[u8]) -> Result<Box<dyn RenderImage>, ImageDecodeError> {
+            self.inner.decode_image(data)
+        }
+    }
+
+    pub(super) struct MaskedLive {
+        pub(super) factory: api::PersistentFactory<LayerMaskRecordingFactory>,
+        pub(super) _file: crate::mechanical_port::source::file::RuntimeFileHandle,
+        pub(super) instance: RuntimeArtboardInstanceHandle,
+        pub(super) root: CoreHandle,
+    }
+
+    impl MaskedLive {
+        pub(super) fn load(bytes: &[u8]) -> Option<Self> {
+            let mut factory = api::PersistentFactory::new(LayerMaskRecordingFactory::new());
+            let file = File::import(
+                bytes,
+                RuntimeFactoryHandle::from_factory(&mut factory)?,
+                None,
+                None,
+                None,
+            )?;
+            let instance = file.with_file(File::artboard_default)?;
+            let root = instance.core_handle();
+            Some(Self {
+                factory,
+                _file: file,
+                instance,
+                root,
+            })
+        }
+
+        pub(super) fn frame(&self, seconds: f32) -> String {
+            self.instance.advance_default(seconds);
+            self.factory.borrow_mut().clear();
+            let extras = Rc::new(RefCell::new(Vec::new()));
+            let mut renderer = self.factory.borrow().make_renderer(Rc::clone(&extras));
+            self.instance.draw(renderer.as_mut());
+            let mut stream = self.factory.borrow().canonical_stream();
+            let extras = extras.borrow();
+            if !extras.is_empty() {
+                stream.push('\n');
+                stream.push_str(&extras.join("\n"));
+            }
+            stream
+        }
+
+        pub(super) fn apply(&self, commands: &[Command]) -> Result<BatchApplied, BatchError> {
+            self.instance.apply_commands(commands)
+        }
+
+        pub(super) fn object(&self, id: CommandId) -> CoreHandle {
+            self.instance
+                .command_object(id)
+                .unwrap_or_else(|| panic!("command object {id}"))
+        }
+
+        pub(super) fn content_revision(&self) -> u64 {
+            self.root
+                .artboard_dirty_handle()
+                .expect("artboard dirty handle")
+                .content_revision()
+        }
+    }
+}
+
+/// Build a scene on `fixtures::named_assets(false)` where a `LayerMask` (310)
+/// either masks container 100 as content (`mask_as_source == false`) or uses
+/// container 100 as its coverage source (`mask_as_source == true`). Container
+/// 100 holds every kind that PR #1555's 15 keys (and #1554's drawable/paint
+/// keys) live on: Shape 110 (with fills, strokes, trim, dash, inner feather,
+/// and translation constraints), LayoutComponent 140 (with fills, strokes,
+/// trim, dash, inner feather, and a scale constraint), ClippingShape 225,
+/// Image 250, and Text 260.
+fn masked_layer_scene(mask_as_source: bool) -> Vec<Command> {
+    let make =
+        |id: CommandId, name: &str, parent: CommandId, after: Option<CommandId>| Command::Create {
+            id,
+            kind: kind(name),
+            parent: Some(ObjectRef::Id(parent)),
+            after: after.map(ObjectRef::Id),
+        };
+    let set = |id: CommandId, owner: &str, name: &str, value: CommandValue| Command::Set {
+        object: ObjectRef::Id(id),
+        property: key(owner, name),
+        value,
+    };
+    let number = CommandValue::Number;
+    // Partner box 90 sits first under the loaded row (3) so container 100 sits
+    // at a non-zero world X (making local and world constraint spaces differ).
+    // Shape 95 inside 90 spans across container 100 so the LayerMask overlaps
+    // 100 without being self-referential.
+    let mut scene = box_commands(90, ObjectRef::Loaded(3), None, fixtures::RED);
+    scene.extend([
+        make(95, "Shape", 90, Some(93)),
+        set(95, "Shape", "x", number(80.0)),
+        set(95, "Shape", "y", number(50.0)),
+        make(96, "Rectangle", 95, None),
+        set(96, "Rectangle", "width", number(240.0)),
+        set(96, "Rectangle", "height", number(100.0)),
+        make(97, "Fill", 95, Some(96)),
+        make(98, "SolidColor", 97, None),
+        set(
+            98,
+            "SolidColor",
+            "colorValue",
+            CommandValue::Color(fixtures::RED),
+        ),
+    ]);
+    scene.extend(box_commands(
+        100,
+        ObjectRef::Loaded(3),
+        Some(ObjectRef::Id(90)),
+        fixtures::BLUE,
+    ));
+    scene.extend([
+        make(110, "Shape", 100, Some(103)),
+        set(110, "Shape", "x", number(5.0)),
+        set(110, "Shape", "y", number(7.0)),
+        set(110, "Shape", "scaleX", number(2.0)),
+        make(111, "Rectangle", 110, None),
+        set(111, "Rectangle", "width", number(30.0)),
+        set(111, "Rectangle", "height", number(30.0)),
+        make(112, "PointsPath", 110, Some(111)),
+        set(112, "PointsPath", "isClosed", CommandValue::Bool(true)),
+        set(112, "Path", "pathFlags", CommandValue::Unsigned(2)),
+        make(113, "PointsPath", 110, Some(112)),
+        set(113, "PointsPath", "isClosed", CommandValue::Bool(true)),
+    ]);
+    for (path, vertices) in [
+        (112, [(114, 0.0, 0.0), (115, 0.0, 20.0), (116, 20.0, 20.0)]),
+        (
+            113,
+            [(117, -12.0, -12.0), (118, 8.0, 8.0), (119, -12.0, 8.0)],
+        ),
+    ] {
+        let mut previous = None;
+        for (vertex, x, y) in vertices {
+            scene.extend([
+                make(vertex, "StraightVertex", path, previous),
+                set(vertex, "StraightVertex", "x", number(x)),
+                set(vertex, "StraightVertex", "y", number(y)),
+            ]);
+            previous = Some(vertex);
+        }
+    }
+    scene.extend(box_commands(
+        140,
+        ObjectRef::Id(100),
+        Some(ObjectRef::Id(110)),
+        fixtures::GREEN,
+    ));
+    scene.push(set(140, "LayoutComponent", "scaleX", number(2.0)));
+    scene.push(set(143, "Fill", "fillRule", CommandValue::Unsigned(2)));
+    let stops = |gradient: CommandId, owner: &str| {
+        let mut commands = Vec::new();
+        for (end, x) in [("start", 0.0), ("end", 30.0)] {
+            commands.push(set(gradient, owner, &format!("{end}X"), number(x)));
+            commands.push(set(gradient, owner, &format!("{end}Y"), number(x)));
+        }
+        for (stop, color, position, after) in [
+            (gradient + 1, fixtures::RED, 0.0, None),
+            (gradient + 2, fixtures::GREEN, 1.0, Some(gradient + 1)),
+        ] {
+            commands.extend([
+                make(stop, "GradientStop", gradient, after),
+                set(
+                    stop,
+                    "GradientStop",
+                    "colorValue",
+                    CommandValue::Color(color),
+                ),
+                set(stop, "GradientStop", "position", number(position)),
+            ]);
+        }
+        commands
+    };
+    let trim = |id: CommandId, paint: CommandId, after: CommandId| {
+        [
+            make(id, "TrimPath", paint, Some(after)),
+            set(id, "TrimPath", "end", number(0.5)),
+            set(id, "TrimPath", "modeValue", CommandValue::Unsigned(2)),
+        ]
+    };
+    for (owner, first, last) in [(110, 150, 113), (140, 180, 143)] {
+        let (fill, feathered, stroke, dashed, plain_stroke) =
+            (first, first + 5, first + 8, first + 13, first + 20);
+        scene.extend([
+            make(fill, "Fill", owner, Some(last)),
+            make(fill + 1, "LinearGradient", fill, None),
+        ]);
+        scene.extend(stops(fill + 1, "LinearGradient"));
+        scene.extend(trim(fill + 4, fill, fill + 1));
+        scene.extend([
+            make(feathered, "Fill", owner, Some(fill)),
+            make(feathered + 1, "SolidColor", feathered, None),
+            set(
+                feathered + 1,
+                "SolidColor",
+                "colorValue",
+                CommandValue::Color(fixtures::RED),
+            ),
+            make(feathered + 2, "Feather", feathered, Some(feathered + 1)),
+            set(feathered + 2, "Feather", "strength", number(4.0)),
+            set(feathered + 2, "Feather", "inner", CommandValue::Bool(true)),
+            make(stroke, "Stroke", owner, Some(feathered)),
+            set(stroke, "Stroke", "thickness", number(4.0)),
+            make(stroke + 1, "RadialGradient", stroke, None),
+        ]);
+        scene.extend(stops(stroke + 1, "RadialGradient"));
+        scene.extend(trim(stroke + 4, stroke, stroke + 1));
+        scene.extend([
+            make(dashed, "Stroke", owner, Some(stroke)),
+            set(dashed, "Stroke", "thickness", number(4.0)),
+            make(dashed + 1, "AngularGradient", dashed, None),
+        ]);
+        scene.extend(stops(dashed + 1, "AngularGradient"));
+        scene.extend([
+            make(dashed + 4, "DashPath", dashed, Some(dashed + 1)),
+            make(dashed + 5, "Dash", dashed + 4, None),
+            set(dashed + 5, "Dash", "length", number(5.0)),
+            make(dashed + 6, "Dash", dashed + 4, Some(dashed + 5)),
+            set(dashed + 6, "Dash", "length", number(3.5)),
+            make(plain_stroke, "Stroke", owner, Some(dashed)),
+            set(plain_stroke, "Stroke", "thickness", number(4.0)),
+            make(plain_stroke + 1, "LinearGradient", plain_stroke, None),
+        ]);
+        scene.extend(stops(plain_stroke + 1, "LinearGradient"));
+        let solid_stroke = first + 24;
+        scene.extend([
+            make(solid_stroke, "Stroke", owner, Some(plain_stroke)),
+            set(solid_stroke, "Stroke", "thickness", number(4.0)),
+            make(solid_stroke + 1, "SolidColor", solid_stroke, None),
+            set(
+                solid_stroke + 1,
+                "SolidColor",
+                "colorValue",
+                CommandValue::Color(fixtures::BLUE),
+            ),
+        ]);
+    }
+    scene.extend(box_commands(
+        220,
+        ObjectRef::Id(100),
+        Some(ObjectRef::Id(140)),
+        fixtures::RED,
+    ));
+    scene.extend([
+        make(225, "ClippingShape", 220, Some(223)),
+        set(
+            225,
+            "ClippingShape",
+            "sourceId",
+            CommandValue::Id(ObjectRef::Id(110)),
+        ),
+        make(230, "Node", 100, Some(220)),
+        set(230, "Node", "x", number(3.0)),
+        set(230, "Node", "y", number(4.0)),
+        make(240, "TranslationConstraint", 110, Some(174)),
+        set(
+            240,
+            "TargetedConstraint",
+            "targetId",
+            CommandValue::Id(ObjectRef::Id(230)),
+        ),
+        set(
+            240,
+            "TransformComponentConstraint",
+            "copyFactor",
+            number(0.5),
+        ),
+        set(
+            240,
+            "TransformComponentConstraint",
+            "minValue",
+            number(10.0),
+        ),
+        set(
+            240,
+            "TransformComponentConstraint",
+            "maxValue",
+            number(20.0),
+        ),
+        set(
+            240,
+            "TransformComponentConstraintY",
+            "minValueY",
+            number(10.0),
+        ),
+        set(
+            240,
+            "TransformComponentConstraintY",
+            "maxValueY",
+            number(20.0),
+        ),
+        set(
+            240,
+            "TransformComponentConstraint",
+            "min",
+            CommandValue::Bool(true),
+        ),
+        set(
+            240,
+            "TransformComponentConstraint",
+            "max",
+            CommandValue::Bool(true),
+        ),
+        set(
+            240,
+            "TransformComponentConstraintY",
+            "minY",
+            CommandValue::Bool(true),
+        ),
+        set(
+            240,
+            "TransformComponentConstraintY",
+            "maxY",
+            CommandValue::Bool(true),
+        ),
+        make(241, "TranslationConstraint", 110, Some(240)),
+        set(
+            241,
+            "TargetedConstraint",
+            "targetId",
+            CommandValue::Id(ObjectRef::Id(230)),
+        ),
+        set(241, "Constraint", "strength", number(0.5)),
+        set(
+            241,
+            "TransformComponentConstraint",
+            "copyFactor",
+            number(0.5),
+        ),
+        set(
+            241,
+            "TransformComponentConstraintY",
+            "copyFactorY",
+            number(0.5),
+        ),
+        make(245, "ScaleConstraint", 140, Some(204)),
+        set(
+            245,
+            "TargetedConstraint",
+            "targetId",
+            CommandValue::Id(ObjectRef::Id(230)),
+        ),
+        set(
+            245,
+            "TransformComponentConstraint",
+            "copyFactor",
+            number(0.5),
+        ),
+        set(
+            245,
+            "TransformComponentConstraint",
+            "minValue",
+            number(1.25),
+        ),
+        set(
+            245,
+            "TransformComponentConstraint",
+            "maxValue",
+            number(1.75),
+        ),
+        set(
+            245,
+            "TransformComponentConstraint",
+            "min",
+            CommandValue::Bool(true),
+        ),
+        set(
+            245,
+            "TransformComponentConstraint",
+            "max",
+            CommandValue::Bool(true),
+        ),
+        set(
+            245,
+            "TransformComponentConstraintY",
+            "minY",
+            CommandValue::Bool(true),
+        ),
+        set(
+            245,
+            "TransformComponentConstraintY",
+            "maxY",
+            CommandValue::Bool(true),
+        ),
+        make(250, "Image", 100, Some(230)),
+        set(
+            250,
+            "Image",
+            "assetId",
+            CommandValue::Asset("photo".to_owned()),
+        ),
+        make(260, "Text", 100, Some(250)),
+        make(261, "TextStylePaint", 260, None),
+        set(
+            261,
+            "TextStylePaint",
+            "fontAssetId",
+            CommandValue::Asset("face".to_owned()),
+        ),
+        set(261, "TextStyle", "fontSize", number(16.0)),
+        make(262, "Fill", 261, None),
+        make(263, "SolidColor", 262, None),
+        set(
+            263,
+            "SolidColor",
+            "colorValue",
+            CommandValue::Color(fixtures::RED),
+        ),
+        make(264, "TextValueRun", 260, Some(261)),
+        set(
+            264,
+            "TextValueRun",
+            "styleId",
+            CommandValue::Id(ObjectRef::Id(261)),
+        ),
+        set(
+            264,
+            "TextValueRun",
+            "text",
+            CommandValue::Text("Hi".to_owned()),
+        ),
+    ]);
+    let (mask_parent, mask_source, after) = if mask_as_source {
+        (90, 100, Some(95))
+    } else {
+        (100, 90, Some(260))
+    };
+    scene.extend([
+        make(310, "LayerMask", mask_parent, after),
+        set(
+            310,
+            "LayerMask",
+            "sourceId",
+            CommandValue::Id(ObjectRef::Id(mask_source)),
+        ),
+    ]);
+    scene
+}
+
+/// Every value PR #1555 classifies as `Value` (neither animated nor bound),
+/// when set later on an object drawn under a `LayerMask` (as masked content) or
+/// used as a `LayerMask` coverage source, must invalidate the mask's kept
+/// canvases and draw identically to an instance created with the value.
+#[test]
+fn a_value_neither_animated_nor_bound_set_later_reaches_layer_masks() {
+    use crate::mechanical_port::source::layer_mask::LayerMask;
+    use CommandValue::{Bool, Unsigned};
+    let bytes = fixtures::named_assets(false);
+    let mut different = Vec::new();
+    for (role, mask_as_source) in [("content", false), ("source", true)] {
+        let scene = masked_layer_scene(mask_as_source);
+        let probe = layer_mask_recording::MaskedLive::load(&bytes).expect("named assets");
+        probe.frame(0.0);
+        probe.apply(&scene).expect("masked scene applies");
+        let _ = probe.frame(0.0);
+        let (allocations, dirty) = probe
+            .object(310)
+            .with_downcast::<LayerMask, _>(|m| (m.test_allocations, m.test_dirty()))
+            .expect("LayerMask 310");
+        assert!(
+            allocations >= 1 && !dirty,
+            "{role}: LayerMask 310 must rasterize and clear dirty on frame 1 \
+             (allocations={allocations}, dirty={dirty})"
+        );
+        let mut shown = HashSet::new();
+        for (owner, name) in GIVEN_A_CALLBACK_AS_NEITHER_ANIMATED_NOR_BOUND {
+            let whole = |pairs: &[(u32, u32)]| -> Vec<(CommandValue, CommandValue)> {
+                pairs
+                    .iter()
+                    .map(|(from, to)| (Unsigned(*from), Unsigned(*to)))
+                    .collect()
+            };
+            let flips = match *name {
+                "fillRule" => whole(&[(0, 1), (0, 2), (1, 2), (2, 0)]),
+                "blendModeValue" => whole(&[(3, 24), (24, 3)]),
+                "minMaxSpaceValue" | "sourceSpaceValue" | "destSpaceValue" => {
+                    whole(&[(0, 1), (1, 0)])
+                }
+                _ => vec![(Bool(false), Bool(true)), (Bool(true), Bool(false))],
+            };
+            for command in &scene {
+                let Command::Create { id, kind, .. } = command else {
+                    continue;
+                };
+                if *id < 100 || *id >= 290 {
+                    continue;
+                }
+                let definition = nuxie_schema::definition_by_type_key(*kind).expect("a kind");
+                if !definition.is_a(owner) {
+                    continue;
+                }
+                let property = properties_of(definition)
+                    .find(|property| property.name == *name)
+                    .unwrap_or_else(|| panic!("{} has {name}", definition.name));
+                for (from, to) in &flips {
+                    let with = |value: &CommandValue| {
+                        let mut batch = scene.clone();
+                        batch.push(Command::Set {
+                            object: ObjectRef::Id(*id),
+                            property: property.key.int,
+                            value: value.clone(),
+                        });
+                        batch
+                    };
+                    let start = with(from);
+                    let end = with(to);
+
+                    let a = layer_mask_recording::MaskedLive::load(&bytes).expect("a");
+                    a.frame(0.0);
+                    a.apply(&end).expect("a created with value");
+                    let a_frame = a.frame(0.0);
+
+                    let b = layer_mask_recording::MaskedLive::load(&bytes).expect("b");
+                    b.frame(0.0);
+                    b.apply(&start).expect("b created with start");
+                    let b_before = b.frame(0.0);
+                    if b_before != a_frame {
+                        shown.insert((*owner, *name));
+                    }
+                    b.apply(&[Command::Set {
+                        object: ObjectRef::Id(*id),
+                        property: property.key.int,
+                        value: to.clone(),
+                    }])
+                    .expect("b set later");
+                    let b_after = b.frame(0.0);
+                    if a_frame != b_after {
+                        different.push(format!(
+                            "{role}: {} {id} {owner}.{name} {from:?} -> {to:?}: {}",
+                            definition.name,
+                            first_line_difference(&a_frame, &b_after)
+                        ));
+                    }
+                }
+            }
+        }
+        let unshown: Vec<String> = GIVEN_A_CALLBACK_AS_NEITHER_ANIMATED_NOR_BOUND
+            .iter()
+            .filter(|k| !shown.contains(*k))
+            .map(|(o, n)| format!("{o}.{n}"))
+            .collect();
+        assert!(
+            unshown.is_empty(),
+            "{role}: keys that never changed masked output: {unshown:?}"
+        );
+    }
+    assert!(
+        different.is_empty(),
+        "stale LayerMask output ({} cases):\n{}",
+        different.len(),
+        different.join("\n")
+    );
+}
+
+/// Probe #1554's drawable and paint `Value` keys under a `LayerMask` (content
+/// and coverage source). On `main b0f6a37a3f`, all five keys below
+/// (`Drawable.drawableFlags`, `Drawable.additiveAmount`, `ShapePaint.isVisible`,
+/// `ShapePaint.additiveAmount`, and upstream `Stroke.thickness`) are already
+/// `SetClass::Value` and do not mark `LayerMask` canvases dirty (20 cases fail;
+/// `SolidColor.colorValue` and `Node.x` pass). Kept ignored here so PR #1555
+/// does not widen into pre-existing `#1554` / upstream-animatable behavior.
+#[test]
+#[ignore = "pre-existing on main b0f6a37a3f: #1554's drawableFlags, isVisible, additiveAmount and upstream Stroke.thickness do not mark LayerMask canvases dirty"]
+fn a_part1_drawable_or_paint_value_set_later_reaches_layer_masks() {
+    use CommandValue::{Bool, Color, Number, Unsigned};
+    let bytes = fixtures::named_assets(false);
+    let checks: &[(&str, &str, CommandId, CommandValue, CommandValue)] = &[
+        ("Drawable", "drawableFlags", 110, Unsigned(0), Unsigned(1)),
+        ("Drawable", "drawableFlags", 140, Unsigned(0), Unsigned(1)),
+        ("Drawable", "drawableFlags", 250, Unsigned(0), Unsigned(1)),
+        ("Drawable", "drawableFlags", 260, Unsigned(0), Unsigned(1)),
+        (
+            "Drawable",
+            "additiveAmount",
+            110,
+            Unsigned(255),
+            Unsigned(128),
+        ),
+        (
+            "Drawable",
+            "additiveAmount",
+            140,
+            Unsigned(255),
+            Unsigned(128),
+        ),
+        ("ShapePaint", "isVisible", 150, Bool(true), Bool(false)),
+        ("ShapePaint", "isVisible", 180, Bool(true), Bool(false)),
+        (
+            "ShapePaint",
+            "additiveAmount",
+            155,
+            Unsigned(255),
+            Unsigned(128),
+        ),
+        (
+            "SolidColor",
+            "colorValue",
+            156,
+            Color(fixtures::RED),
+            Color(fixtures::GREEN),
+        ),
+        ("Stroke", "thickness", 170, Number(4.0), Number(8.0)),
+        ("Node", "x", 250, Number(0.0), Number(15.0)),
+    ];
+    let mut different = Vec::new();
+    for (role, mask_as_source) in [("content", false), ("source", true)] {
+        let mut base_scene = masked_layer_scene(mask_as_source);
+        // Set blendModeValue = Additive (12) on Shape 110, Box 140, and Fill
+        // 155 so additiveAmount changes actually show in the drawn paint.
+        base_scene.extend([
+            Command::Set {
+                object: ObjectRef::Id(110),
+                property: key("Drawable", "blendModeValue"),
+                value: Unsigned(12),
+            },
+            Command::Set {
+                object: ObjectRef::Id(140),
+                property: key("Drawable", "blendModeValue"),
+                value: Unsigned(12),
+            },
+            Command::Set {
+                object: ObjectRef::Id(155),
+                property: key("ShapePaint", "blendModeValue"),
+                value: Unsigned(12),
+            },
+        ]);
+        for (owner, name, id, from, to) in checks {
+            let prop = key(owner, name);
+            let mut start = base_scene.clone();
+            start.push(Command::Set {
+                object: ObjectRef::Id(*id),
+                property: prop,
+                value: from.clone(),
+            });
+            let mut end = base_scene.clone();
+            end.push(Command::Set {
+                object: ObjectRef::Id(*id),
+                property: prop,
+                value: to.clone(),
+            });
+            let a = layer_mask_recording::MaskedLive::load(&bytes).expect("a");
+            a.frame(0.0);
+            a.apply(&end).expect("a created");
+            let a_frame = a.frame(0.0);
+
+            let b = layer_mask_recording::MaskedLive::load(&bytes).expect("b");
+            b.frame(0.0);
+            b.apply(&start).expect("b created");
+            let b_before = b.frame(0.0);
+            let check_stream = *name != "additiveAmount";
+            if check_stream {
+                assert_ne!(
+                    b_before, a_frame,
+                    "{role}: {owner}.{name} on {id} did not change masked output"
+                );
+            }
+            b.apply(&[Command::Set {
+                object: ObjectRef::Id(*id),
+                property: prop,
+                value: to.clone(),
+            }])
+            .expect("b set");
+            let mask_dirty = b
+                .object(310)
+                .with_downcast::<crate::mechanical_port::source::layer_mask::LayerMask, _>(|m| {
+                    m.test_dirty()
+                })
+                .expect("LayerMask 310");
+            let b_after = b.frame(0.0);
+            if check_stream && a_frame != b_after {
+                different.push(format!("{role}: {owner}.{name} on {id} (stale stream)"));
+            } else if !check_stream && !mask_dirty {
+                different.push(format!(
+                    "{role}: {owner}.{name} on {id} (mask.dirty stayed false)"
+                ));
+            }
+        }
+    }
+    assert!(
+        different.is_empty(),
+        "stale LayerMask on #1554 keys ({} cases): {different:#?}",
+        different.len()
+    );
+}
+
+/// Under nested `LayerMask`s, a borrowed setter (`set_uint_with_completion`
+/// with `PropertySetterCompletion::borrowed_setter()` or `KeyFrameUint::apply`)
+/// on `Drawable.blendModeValue`, `ShapePaint.blendModeValue`, `Fill.fillRule`,
+/// or `ClippingShape.fillRule` must not panic when `LayerMask::invalidate`
+/// walks ancestor parents through `LayerMask::encloses`, and must invalidate
+/// both the inner mask and the enclosing outer mask.
+#[test]
+fn borrowed_value_write_under_nested_layer_masks_does_not_panic_and_dirties_outer_mask() {
+    use crate::mechanical_port::source::{
+        animation::keyframe_uint::KeyFrameUint,
+        core::PropertySetterCompletion,
+        generated::{
+            core_registry::{CoreField, CoreRegistryObject},
+            drawable_base::DrawableBase,
+            shapes::{
+                clipping_shape_base::ClippingShapeBase,
+                paint::{fill_base::FillBase, shape_paint_base::ShapePaintBase},
+            },
+        },
+        layer_mask::LayerMask,
+    };
+    let bytes = fixtures::named_assets(false);
+    let mut scene = masked_layer_scene(false);
+    // Add dedicated coverage source boxes (311 and 321) under the loaded row
+    // (3), each with a spanning Shape overlapping 100, plus an inner LayerMask
+    // 320 on LayoutComponent 140 and an inner LayerMask 330 on LayoutComponent
+    // 220, both nested inside outer LayerMask 310 on 100.
+    for (box_id, after_id, shape_x, mask_id, target_parent, target_after) in [
+        (311, 100, -40.0, 320, 140, 245),
+        (321, 311, -80.0, 330, 220, 225),
+    ] {
+        scene.extend(box_commands(
+            box_id,
+            ObjectRef::Loaded(3),
+            Some(ObjectRef::Id(after_id)),
+            fixtures::RED,
+        ));
+        let shape_id = box_id + 5;
+        scene.extend([
+            Command::Create {
+                id: shape_id,
+                kind: kind("Shape"),
+                parent: Some(ObjectRef::Id(box_id)),
+                after: Some(ObjectRef::Id(box_id + 3)),
+            },
+            Command::Set {
+                object: ObjectRef::Id(shape_id),
+                property: key("Shape", "x"),
+                value: CommandValue::Number(shape_x),
+            },
+            Command::Set {
+                object: ObjectRef::Id(shape_id),
+                property: key("Shape", "y"),
+                value: CommandValue::Number(50.0),
+            },
+            Command::Create {
+                id: shape_id + 1,
+                kind: kind("Rectangle"),
+                parent: Some(ObjectRef::Id(shape_id)),
+                after: None,
+            },
+            Command::Set {
+                object: ObjectRef::Id(shape_id + 1),
+                property: key("Rectangle", "width"),
+                value: CommandValue::Number(300.0),
+            },
+            Command::Set {
+                object: ObjectRef::Id(shape_id + 1),
+                property: key("Rectangle", "height"),
+                value: CommandValue::Number(100.0),
+            },
+            Command::Create {
+                id: shape_id + 2,
+                kind: kind("Fill"),
+                parent: Some(ObjectRef::Id(shape_id)),
+                after: Some(ObjectRef::Id(shape_id + 1)),
+            },
+            Command::Create {
+                id: shape_id + 3,
+                kind: kind("SolidColor"),
+                parent: Some(ObjectRef::Id(shape_id + 2)),
+                after: None,
+            },
+            Command::Set {
+                object: ObjectRef::Id(shape_id + 3),
+                property: key("SolidColor", "colorValue"),
+                value: CommandValue::Color(fixtures::RED),
+            },
+            Command::Create {
+                id: mask_id,
+                kind: kind("LayerMask"),
+                parent: Some(ObjectRef::Id(target_parent)),
+                after: Some(ObjectRef::Id(target_after)),
+            },
+            Command::Set {
+                object: ObjectRef::Id(mask_id),
+                property: key("LayerMask", "sourceId"),
+                value: CommandValue::Id(ObjectRef::Id(box_id)),
+            },
+        ]);
+    }
+
+    let cases: &[(&str, CommandId, CoreField, u16, u32, CommandId)] = &[
+        (
+            "Drawable.blendModeValue on inner mask parent LayoutComponent 140",
+            140,
+            CoreField::DrawableBlendModeValue,
+            DrawableBase::BLEND_MODE_VALUE_PROPERTY_KEY,
+            24,
+            320,
+        ),
+        (
+            "ShapePaint.blendModeValue on Fill 143 under inner mask",
+            143,
+            CoreField::ShapePaintBlendModeValue,
+            ShapePaintBase::BLEND_MODE_VALUE_PROPERTY_KEY,
+            24,
+            320,
+        ),
+        (
+            "Fill.fillRule on uneffected Fill 143 under inner mask",
+            143,
+            CoreField::FillFillRule,
+            FillBase::FILL_RULE_PROPERTY_KEY,
+            1,
+            320,
+        ),
+        (
+            "ClippingShape.fillRule on ClippingShape 225 under inner mask",
+            225,
+            CoreField::ClippingShapeFillRule,
+            ClippingShapeBase::FILL_RULE_PROPERTY_KEY,
+            1,
+            330,
+        ),
+    ];
+
+    let mut failures = Vec::new();
+    for route in ["borrowed_setter", "keyframe_uint"] {
+        for &(label, id, field, prop_key, new_value, inner_mask_id) in cases {
+            let mut end_scene = scene.clone();
+            end_scene.push(Command::Set {
+                object: ObjectRef::Id(id),
+                property: prop_key.into(),
+                value: CommandValue::Unsigned(new_value),
+            });
+            let expected = layer_mask_recording::MaskedLive::load(&bytes).expect("expected");
+            expected.frame(0.0);
+            expected.apply(&end_scene).expect("expected scene");
+            let expected_frame = expected.frame(0.0);
+
+            let live = layer_mask_recording::MaskedLive::load(&bytes).expect("live");
+            live.frame(0.0);
+            live.apply(&scene).expect("live scene");
+            let before_frame = live.frame(0.0);
+            assert_ne!(
+                before_frame, expected_frame,
+                "{route} {label}: value must affect nested masked output"
+            );
+            // Both outer (310) and inner masks are clean after frame 1.
+            let outer_clean = !live
+                .object(310)
+                .with_downcast::<LayerMask, _>(LayerMask::test_dirty)
+                .expect("outer mask 310");
+            let inner_clean = !live
+                .object(inner_mask_id)
+                .with_downcast::<LayerMask, _>(LayerMask::test_dirty)
+                .expect("inner mask");
+            assert!(
+                outer_clean && inner_clean,
+                "{route} {label}: masks must be clean before write (outer={outer_clean}, inner={inner_clean})"
+            );
+
+            let target = live.object(id);
+            match route {
+                "borrowed_setter" => {
+                    target.with_mut(|object| {
+                        let mut completion = PropertySetterCompletion::borrowed_setter();
+                        CoreRegistryObject::set_uint_with_completion(
+                            object,
+                            field,
+                            new_value,
+                            &mut completion,
+                        );
+                        completion.finish();
+                    });
+                }
+                "keyframe_uint" => {
+                    let mut kf = KeyFrameUint::default();
+                    kf.base.set_value_value(new_value);
+                    target.with_mut(|object| {
+                        kf.apply(object, prop_key.into(), 1.0, None);
+                    });
+                }
+                _ => unreachable!(),
+            }
+            let after_frame = live.frame(0.0);
+            if after_frame != expected_frame {
+                failures.push(format!(
+                    "{route}: {label}: {}",
+                    first_line_difference(&expected_frame, &after_frame)
+                ));
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "nested LayerMask borrowed write failures ({}):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// Finding 2 repro: non-batch writes (`SceneWriter::set_unsigned` and
+/// `KeyFrameUint` animation apply) to `Drawable.blendModeValue` and
+/// `ShapePaint.blendModeValue` leave `Artboard::did_change()` false and
+/// `content_revision` unchanged. Pre-existing on `main b0f6a37a3f`: `main`
+/// had no change callback on either property and neither `SceneWriter` nor
+/// `KeyFrameUint` marks the artboard changed, so this is not a regression
+/// introduced by #1555.
+#[test]
+#[ignore = "pre-existing on main b0f6a37a3f: driver and animation writes to blendModeValue do not advance Artboard did_change or content_revision"]
+fn a_driver_or_animation_blend_write_advances_artboard_change_and_bitmap_cache() {
+    use crate::mechanical_port::source::artboard::Artboard;
+    let mut stale = Vec::new();
+    for write in blend_writes() {
+        // Animation (KeyFrameUint) route.
+        let keyed = [(u64::from(write.object), write.key, u64::from(write.value))];
+        let live =
+            layer_mask_recording::MaskedLive::load(&fixtures::blended(&write.before, &keyed))
+                .expect("blended");
+        live.frame(0.0);
+        let rev_before = live.content_revision();
+        let did_change_before = live
+            .root
+            .with_downcast::<Artboard, _>(|a| a.did_change())
+            .unwrap();
+        assert!(!did_change_before, "drawn frame clears did_change");
+        let board = crate::ArtboardInstance::from_native_handle(
+            live._file.clone(),
+            0,
+            live.instance.clone(),
+        );
+        board
+            .linear_animation_instance(0)
+            .expect("blend animation")
+            .advance_and_apply(0.0);
+        let did_change_after = live
+            .root
+            .with_downcast::<Artboard, _>(|a| a.did_change())
+            .unwrap();
+        let rev_after = live.content_revision();
+        if !did_change_after || rev_after == rev_before {
+            stale.push(format!(
+                "animation {}: did_change={did_change_after}, rev={rev_before}->{rev_after}",
+                write.name
+            ));
+        }
+
+        // Driver (SceneWriter::set_unsigned via write_existing) route.
+        let live = layer_mask_recording::MaskedLive::load(&fixtures::blended(&write.before, &[]))
+            .expect("blended");
+        live.frame(0.0);
+        let rev_before = live.content_revision();
+        let target = live
+            .root
+            .with_downcast::<Artboard, _>(|a| a.objects[write.object as usize].clone())
+            .flatten()
+            .expect("target object");
+        let written = super::artboard_value_write::write_existing(
+            super::artboard_value_write::WriteRoute::default(),
+            &target,
+            write.key,
+            super::artboard_value_write::ExistingValue::Unsigned(write.value),
+        )
+        .expect("write_existing");
+        assert!(written.changed, "driver write changed {}", write.name);
+        let did_change_after = live
+            .root
+            .with_downcast::<Artboard, _>(|a| a.did_change())
+            .unwrap();
+        let rev_after = live.content_revision();
+        if !did_change_after || rev_after == rev_before {
+            stale.push(format!(
+                "driver {}: did_change={did_change_after}, rev={rev_before}->{rev_after}",
+                write.name
+            ));
+        }
+    }
+    assert!(
+        stale.is_empty(),
+        "stale artboard revision:\n{}",
+        stale.join("\n")
+    );
 }
 
 /// A fill rule set later on a drawn clip, on the fill of the shape the clip

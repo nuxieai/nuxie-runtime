@@ -2455,6 +2455,24 @@ fn the_read_keeps_its_contract() {
     );
     assert_eq!(short[0].opacity, 7.0);
 
+    // A size that ends inside the frame's trailing padding is a size no
+    // header gave, and a stride the frame's alignment does not divide.
+    let last_field_end =
+        std::mem::offset_of!(NuxIslandFrame, placeable) + std::mem::size_of::<u32>();
+    assert!(
+        last_field_end < std::mem::size_of::<NuxIslandFrame>(),
+        "the frame has trailing padding on this target"
+    );
+    let mut padded = [NuxIslandFrame {
+        struct_size: u32::try_from(last_field_end).unwrap(),
+        ..sentinel
+    }];
+    assert_eq!(
+        read(&step, &[field], &mut padded),
+        NuxStatus::InvalidStructSize
+    );
+    assert_eq!(padded[0].opacity, 7.0);
+
     // Each array steps by its first element's size, so boxes of two sizes
     // in one array are refused.
     let mut out = [sentinel; 2];

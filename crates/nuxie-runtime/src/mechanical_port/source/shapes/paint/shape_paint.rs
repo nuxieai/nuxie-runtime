@@ -356,30 +356,37 @@ impl ShapePaint {
     pub fn blend_mode_value_changed(&mut self) {
         self.cells.reapply_blend_mode();
     }
-    /// Our layer (UNIV-7695): the paint now draws another of its shape's
-    /// paths (Fill::pickPath, src/shapes/paint/fill.cpp:26-33;
-    /// Stroke::pickPath, src/shapes/paint/stroke.cpp:87-94), which the
-    /// shape's composer builds only on path dirt, and a gradient on it maps
-    /// through the other space. The setter already refreshed the paint's
-    /// flags. For a setter that still holds the paint.
+    /// Our layer (UNIV-7695): the paint now draws another of its container's
+    /// paths (`Fill::pickPath`, `src/shapes/paint/fill.cpp:26-33`;
+    /// `Stroke::pickPath`, `src/shapes/paint/stroke.cpp:87-94`). Neither
+    /// `Fill.fillRule` (`include/rive/generated/shapes/paint/fill_base.hpp:24-34,55`)
+    /// nor `Stroke.transformAffectsStroke` (`stroke_base.hpp:76-88`) has a
+    /// runtime change hook at the pin, and neither is animatable or bindable in
+    /// the schema.
+    ///
+    /// The setter has already refreshed the paint's flags. Every consumer that
+    /// derives state from this paint's path choice is marked here in one place,
+    /// matching what a fresh build derives:
+    /// - this paint gets `ComponentDirt::PAINT`;
+    /// - its mutator (gradient or color) gets `ComponentDirt::PAINT`, because a
+    ///   gradient depends on the container node rather than the paint and only
+    ///   rebuilds its shader in the new local or world space on its own paint
+    ///   dirt (`LinearGradient::update_with_kind`);
+    /// - its effects (trim, dash, group, scripted), its feather (an inner
+    ///   feather takes `ComponentDirt::PATH` to rebuild its inner path), and
+    ///   its rendering (`ComponentDirt::PATH`, cascading to any `ClippingShape`
+    ///   reading an effected fill) are invalidated as
+    ///   `ShapePaint::invalidateEffects` does (`src/shapes/paint/shape_paint.cpp:319-337`);
+    /// - if the parent is a `Shape`, its `PathComposer` takes `ComponentDirt::PATH`
+    ///   last so it builds any local, clockwise, or world path the new flags
+    ///   ask for before the paint, effects, and feather update. A
+    ///   `LayoutComponent` builds its local and world paths together and needs
+    ///   only the steps above.
+    ///
+    /// For a setter that still holds the paint.
     pub(crate) fn path_choice_changed(&mut self) {
-        if let Some(shape) = self.mark_path_choice() {
-            crate::mechanical_port::source::shapes::shape::Shape::compose_paths_again_occurrence(
-                &shape,
-            );
-        }
-    }
-
-    /// `path_choice_changed` for the registry's setter, once it has
-    /// released the paint: the paint is held only to mark it. Its shape's
-    /// composer is marked after, since a shape whose composer put off its
-    /// update then tells the paint's effects, a feather among them, that its
-    /// path changed, and they read the paint.
-    pub(crate) fn path_choice_changed_occurrence(paint: &CoreHandle) {
-        let shape = paint
-            .with_mut(|paint| paint.as_shape_paint_mut().map(Self::mark_path_choice))
-            .flatten()
-            .flatten();
+        let shape = self.mark_path_choice();
+        self.invalidate_effects_from(None);
         if let Some(shape) = shape {
             crate::mechanical_port::source::shapes::shape::Shape::compose_paths_again_occurrence(
                 &shape,
@@ -387,13 +394,36 @@ impl ShapePaint {
         }
     }
 
-    /// Mark the paint, and answer its parent when that is a shape. A layout
-    /// component (an artboard too) builds its local and world paths
-    /// together; only a shape's composer builds just the paths its flags ask
-    /// for. The type test borrows nothing, so a borrowed artboard parent is
-    /// never read.
+    /// `path_choice_changed` for the registry's setter, once it has released
+    /// the paint: the paint is held only to mark itself and its mutator. Its
+    /// effects, feather, rendering, and (for a `Shape`) composer are marked
+    /// after, since effect invalidation and a deferred composer read the paint.
+    pub(crate) fn path_choice_changed_occurrence(paint: &CoreHandle) {
+        let shape = paint
+            .with_mut(|paint| paint.as_shape_paint_mut().map(Self::mark_path_choice))
+            .flatten()
+            .flatten();
+        crate::mechanical_port::source::shapes::paint::effects_container::invalidate_effects_handle(
+            paint, None,
+        );
+        if let Some(shape) = shape {
+            crate::mechanical_port::source::shapes::shape::Shape::compose_paths_again_occurrence(
+                &shape,
+            );
+        }
+    }
+
+    /// Mark the paint and its mutator with `ComponentDirt::PAINT`, and answer
+    /// its parent when that is a `Shape`. The type test borrows nothing, so a
+    /// borrowed artboard parent is never read.
     fn mark_path_choice(&mut self) -> Option<CoreHandle> {
         self.base.add_dirt(ComponentDirt::PAINT, false);
+        if let Some(mutator) = self.paint_mutator.as_ref() {
+            crate::mechanical_port::source::component::ComponentOccurrenceHandle::Authored(
+                mutator.clone(),
+            )
+            .add_dirt(ComponentDirt::PAINT, false);
+        }
         self.base.parent_handle().filter(|parent| {
             parent.is_type_of(
                 crate::mechanical_port::source::generated::shapes::shape_base::ShapeBase::TYPE_KEY,

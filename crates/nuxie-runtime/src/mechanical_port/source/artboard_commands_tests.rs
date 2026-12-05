@@ -11923,6 +11923,311 @@ fn semantic_scene() -> Vec<Command> {
     scene
 }
 
+/// A scene in which each object that keeps something it derives from a
+/// paint's path choice, a drawable's blend or a constraint's switches shows
+/// in the drawn frame, on a shape and on a box, each moved off the identity
+/// (UNIV-7695, review round 1 on #1555). A box (100, fill 103) holds a
+/// shape (110) moved (5, 7) and scaled 2 in x, with a 30 by 30 rectangle
+/// (111) and two closed triangles wound opposite ways (112, flagged
+/// counter-clockwise, vertices 113 to 115; 116, vertices 117 to 119), so
+/// its clockwise path differs from its local path, a clamped translation
+/// constraint (190) and a half-strength unclamped translation constraint
+/// (191) targeting node 230. A box after it (140, fill 143) is scaled 2 in
+/// x, under a scale constraint (195) on the same target. Each of the shape
+/// (from 150, plus 340) and the box (from 170, plus 360) carries, after
+/// what it has: a fill with a linear gradient and a synchronized trim path,
+/// a fill with a color and an inner feather, a stroke with a radial
+/// gradient and a synchronized trim path, a stroke with an angular gradient
+/// and a dash path of two dashes, and a plain stroke with a linear
+/// gradient. A box after those (220, fill 223) is clipped (225) by the
+/// shape and holds target node 230.
+fn painted_scene() -> Vec<Command> {
+    let make =
+        |id: CommandId, name: &str, parent: CommandId, after: Option<CommandId>| Command::Create {
+            id,
+            kind: kind(name),
+            parent: Some(ObjectRef::Id(parent)),
+            after: after.map(ObjectRef::Id),
+        };
+    let set = |id: CommandId, owner: &str, name: &str, value: CommandValue| Command::Set {
+        object: ObjectRef::Id(id),
+        property: key(owner, name),
+        value,
+    };
+    let number = CommandValue::Number;
+    let mut scene = box_commands(
+        100,
+        ObjectRef::Loaded(3),
+        Some(ObjectRef::Loaded(6)),
+        fixtures::BLUE,
+    );
+    scene.extend([
+        make(110, "Shape", 100, Some(103)),
+        set(110, "Shape", "x", number(5.0)),
+        set(110, "Shape", "scaleX", number(2.0)),
+        make(111, "Rectangle", 110, None),
+        set(111, "Rectangle", "width", number(30.0)),
+        set(111, "Rectangle", "height", number(30.0)),
+        make(112, "PointsPath", 110, Some(111)),
+        set(112, "PointsPath", "isClosed", CommandValue::Bool(true)),
+        // ShapePathFlags::IsCounterClockwise (2) so localClockwisePath reverses
+        // this contour and differs from localPath for trim and inner feather.
+        set(112, "Path", "pathFlags", CommandValue::Unsigned(2)),
+    ]);
+    scene.extend([
+        make(116, "PointsPath", 110, Some(112)),
+        set(116, "PointsPath", "isClosed", CommandValue::Bool(true)),
+    ]);
+    for (path, vertices) in [
+        (112, [(113, 0.0, 0.0), (114, 0.0, 20.0), (115, 20.0, 20.0)]),
+        (
+            116,
+            [(117, -12.0, -12.0), (118, 8.0, 8.0), (119, -12.0, 8.0)],
+        ),
+    ] {
+        let mut previous = None;
+        for (vertex, x, y) in vertices {
+            scene.extend([
+                make(vertex, "StraightVertex", path, previous),
+                set(vertex, "StraightVertex", "x", number(x)),
+                set(vertex, "StraightVertex", "y", number(y)),
+            ]);
+            previous = Some(vertex);
+        }
+    }
+    scene.extend(box_commands(
+        140,
+        ObjectRef::Loaded(3),
+        Some(ObjectRef::Id(100)),
+        fixtures::GREEN,
+    ));
+    scene.push(set(140, "LayoutComponent", "scaleX", number(2.0)));
+    let stops = |gradient: CommandId, owner: &str| {
+        let mut commands = Vec::new();
+        for (end, x) in [("start", 0.0), ("end", 30.0)] {
+            commands.push(set(gradient, owner, &format!("{end}X"), number(x)));
+            commands.push(set(gradient, owner, &format!("{end}Y"), number(x)));
+        }
+        for (stop, color, position, after) in [
+            (gradient + 1, fixtures::RED, 0.0, None),
+            (gradient + 2, fixtures::GREEN, 1.0, Some(gradient + 1)),
+        ] {
+            commands.extend([
+                make(stop, "GradientStop", gradient, after),
+                set(
+                    stop,
+                    "GradientStop",
+                    "colorValue",
+                    CommandValue::Color(color),
+                ),
+                set(stop, "GradientStop", "position", number(position)),
+            ]);
+        }
+        commands
+    };
+    let trim = |id: CommandId, paint: CommandId, after: CommandId| {
+        [
+            make(id, "TrimPath", paint, Some(after)),
+            set(id, "TrimPath", "end", number(0.5)),
+            // Each contour trimmed on its own, so a contour drawn the
+            // other way round shows.
+            set(id, "TrimPath", "modeValue", CommandValue::Unsigned(2)),
+        ]
+    };
+    for (owner, first, last) in [(110, 150, 116), (140, 170, 143)] {
+        let (fill, feathered, stroke, dashed, plain_stroke) =
+            (first, first + 5, first + 8, first + 13, first + 190);
+        scene.extend([
+            make(fill, "Fill", owner, Some(last)),
+            make(fill + 1, "LinearGradient", fill, None),
+        ]);
+        scene.extend(stops(fill + 1, "LinearGradient"));
+        scene.extend(trim(fill + 4, fill, fill + 1));
+        scene.extend([
+            make(feathered, "Fill", owner, Some(fill)),
+            make(feathered + 1, "SolidColor", feathered, None),
+            set(
+                feathered + 1,
+                "SolidColor",
+                "colorValue",
+                CommandValue::Color(fixtures::RED),
+            ),
+            make(feathered + 2, "Feather", feathered, Some(feathered + 1)),
+            set(feathered + 2, "Feather", "strength", number(4.0)),
+            set(feathered + 2, "Feather", "inner", CommandValue::Bool(true)),
+            make(stroke, "Stroke", owner, Some(feathered)),
+            set(stroke, "Stroke", "thickness", number(4.0)),
+            make(stroke + 1, "RadialGradient", stroke, None),
+        ]);
+        scene.extend(stops(stroke + 1, "RadialGradient"));
+        scene.extend(trim(stroke + 4, stroke, stroke + 1));
+        scene.extend([
+            make(dashed, "Stroke", owner, Some(stroke)),
+            set(dashed, "Stroke", "thickness", number(4.0)),
+            make(dashed + 1, "AngularGradient", dashed, None),
+        ]);
+        scene.extend(stops(dashed + 1, "AngularGradient"));
+        scene.extend([
+            make(dashed + 4, "DashPath", dashed, Some(dashed + 1)),
+            make(dashed + 5, "Dash", dashed + 4, None),
+            set(dashed + 5, "Dash", "length", number(5.0)),
+            make(dashed + 6, "Dash", dashed + 4, Some(dashed + 5)),
+            set(dashed + 6, "Dash", "length", number(3.0)),
+            make(plain_stroke, "Stroke", owner, Some(dashed)),
+            set(plain_stroke, "Stroke", "thickness", number(4.0)),
+            make(plain_stroke + 1, "LinearGradient", plain_stroke, None),
+        ]);
+        scene.extend(stops(plain_stroke + 1, "LinearGradient"));
+    }
+    scene.extend(box_commands(
+        220,
+        ObjectRef::Loaded(3),
+        Some(ObjectRef::Id(140)),
+        fixtures::BLUE,
+    ));
+    scene.extend([
+        make(225, "ClippingShape", 220, Some(223)),
+        set(
+            225,
+            "ClippingShape",
+            "sourceId",
+            CommandValue::Id(ObjectRef::Id(110)),
+        ),
+        make(230, "Node", 220, Some(225)),
+        set(230, "Node", "x", number(3.0)),
+        set(230, "Node", "y", number(4.0)),
+    ]);
+    let target = || CommandValue::Id(ObjectRef::Id(230));
+    scene.extend([
+        set(110, "Shape", "y", number(7.0)),
+        make(190, "TranslationConstraint", 110, Some(340)),
+        set(190, "TranslationConstraint", "targetId", target()),
+        set(190, "TranslationConstraint", "copyFactor", number(0.5)),
+        set(190, "TranslationConstraint", "minValue", number(10.0)),
+        set(190, "TranslationConstraint", "maxValue", number(20.0)),
+        set(190, "TranslationConstraint", "minValueY", number(10.0)),
+        set(190, "TranslationConstraint", "maxValueY", number(20.0)),
+        make(191, "TranslationConstraint", 110, Some(190)),
+        set(191, "TranslationConstraint", "targetId", target()),
+        set(191, "TranslationConstraint", "strength", number(0.5)),
+        set(191, "TranslationConstraint", "copyFactor", number(0.5)),
+        set(191, "TranslationConstraint", "copyFactorY", number(0.5)),
+        make(195, "ScaleConstraint", 140, Some(360)),
+        set(195, "ScaleConstraint", "targetId", target()),
+        set(195, "ScaleConstraint", "copyFactor", number(0.5)),
+        set(195, "ScaleConstraint", "minValue", number(1.25)),
+        set(195, "ScaleConstraint", "maxValue", number(1.75)),
+    ]);
+    // Each limit of the first constraint of each on, so its space shows in
+    // the frame.
+    for (constraint, owner) in [(190, "TranslationConstraint"), (195, "ScaleConstraint")] {
+        for limit in ["min", "max", "minY", "maxY"] {
+            scene.push(set(constraint, owner, limit, CommandValue::Bool(true)));
+        }
+    }
+    scene
+}
+
+/// Each value given a callback as neither animated nor bound, set later
+/// each way between two of its values on every object of `painted_scene`
+/// that has it, draws as the object created with the value, an image kept
+/// by content revision included (UNIV-7695, review round 1 on #1555): with
+/// the gradient shaders, effect paths, inner feathers, clip paths and
+/// constrained transforms that keep what they derive from it, on a shape
+/// and on a box. A difference only in local path points a composer kept by
+/// its own unchanged-inputs judgment, after a `Set` moved the shape, is
+/// counted apart, as the oracle counts it.
+#[test]
+fn a_value_neither_animated_nor_bound_set_later_reaches_every_consumer() {
+    use CommandValue::{Bool, Unsigned};
+    let scene = painted_scene();
+    assert!(made_by(&scene).is_some(), "the painted scene is made");
+    let (mut cases, mut kept) = (0, Vec::new());
+    let (mut reached, mut shown) = (HashSet::new(), HashSet::new());
+    let mut different = Vec::new();
+    for (owner, name) in GIVEN_A_CALLBACK_AS_NEITHER_ANIMATED_NOR_BOUND {
+        let whole = |pairs: &[(u32, u32)]| -> Vec<(CommandValue, CommandValue)> {
+            pairs
+                .iter()
+                .map(|(from, to)| (Unsigned(*from), Unsigned(*to)))
+                .collect()
+        };
+        let flips = match *name {
+            "fillRule" => whole(&[(0, 1), (0, 2), (1, 2), (2, 0)]),
+            // 3 is the default blend; 24 names another.
+            "blendModeValue" => whole(&[(3, 24), (24, 3)]),
+            "minMaxSpaceValue" | "sourceSpaceValue" | "destSpaceValue" => whole(&[(0, 1), (1, 0)]),
+            _ => vec![(Bool(false), Bool(true)), (Bool(true), Bool(false))],
+        };
+        for command in &scene {
+            let Command::Create { id, kind, .. } = command else {
+                continue;
+            };
+            let definition = nuxie_schema::definition_by_type_key(*kind).expect("a kind");
+            if !definition.is_a(owner) {
+                continue;
+            }
+            let property = properties_of(definition)
+                .find(|property| property.name == *name)
+                .unwrap_or_else(|| panic!("{} has {name}", definition.name));
+            for (from, to) in &flips {
+                let with = |value: &CommandValue| {
+                    let mut batch = scene.clone();
+                    batch.push(Command::Set {
+                        object: ObjectRef::Id(*id),
+                        property: property.key.int,
+                        value: value.clone(),
+                    });
+                    batch
+                };
+                let start = with(from);
+                let drawn = |batch: &[Command]| made_by(batch).map(|live| live.frame(0.0));
+                if drawn(&start) != drawn(&with(to)) {
+                    shown.insert((*owner, *name));
+                }
+                cases += 1;
+                let label = format!("{} {id} {name} {from:?} to {to:?}", definition.name);
+                match set_equivalence_with(&start, *id, *kind, property, vec![to.clone()]) {
+                    Equivalence::Equal => {
+                        reached.insert((*owner, *name));
+                    }
+                    Equivalence::WithinComposerJudgment(paths) => {
+                        reached.insert((*owner, *name));
+                        kept.push(format!("{label}: {paths}"));
+                    }
+                    Equivalence::Different(difference)
+                    | Equivalence::HeldImageStale(difference) => {
+                        different.push(format!("{label}: {difference}"))
+                    }
+                    Equivalence::Refused => different.push(format!("{label}: refused")),
+                    Equivalence::NotTakenAtCreate => {
+                        different.push(format!("{label}: not taken at create"))
+                    }
+                }
+            }
+        }
+    }
+    let missing = |found: &HashSet<(&str, &str)>| -> Vec<String> {
+        GIVEN_A_CALLBACK_AS_NEITHER_ANIMATED_NOR_BOUND
+            .iter()
+            .filter(|key| !found.contains(*key))
+            .map(|(owner, name)| format!("{owner}.{name}"))
+            .collect()
+    };
+    // Each value changes the drawn frame in some case, so the scene draws
+    // what each consumer derives from it.
+    let (unequal, unshown) = (missing(&reached), missing(&shown));
+    eprintln!(
+        "cases {cases}, different {}, equal within the composer's own judgment {}: {kept:#?}; \
+         never found equal: {unequal:?}; never drawn otherwise: {unshown:?}",
+        different.len(),
+        kept.len()
+    );
+    assert!(different.is_empty(), "{different:#?}");
+    assert!(unequal.is_empty(), "never found equal: {unequal:#?}");
+    assert!(unshown.is_empty(), "no case draws the value: {unshown:#?}");
+}
+
 /// A fill rule set later on a drawn clip, on the fill of the shape the clip
 /// takes its path from, and on a fill nothing clips by, draws as the same
 /// object created with it (UNIV-7695): even-odd, which a fill gives its path
@@ -12381,9 +12686,9 @@ impl PartTally for SetTally {
 }
 
 /// The set-equivalence objects: each kind the harness makes, as object 200
-/// in its first way, and each object of `skinned_scene`, `clipped_scene`
-/// and `semantic_scene`, by where it is made, the batch that makes it and
-/// its id.
+/// in its first way, and each object of `skinned_scene`, `clipped_scene`,
+/// `semantic_scene` and `painted_scene`, by where it is made, the batch that
+/// makes it and its id.
 fn set_equivalence_cases() -> Vec<(
     &'static str,
     Vec<Command>,
@@ -12403,6 +12708,7 @@ fn set_equivalence_cases() -> Vec<(
         ("skinned scene", skinned_scene()),
         ("clipped scene", clipped_scene()),
         ("semantic scene", semantic_scene()),
+        ("painted scene", painted_scene()),
     ] {
         assert!(made_by(&scene).is_some(), "the {name} is made");
         cases.extend(scene.iter().filter_map(|command| match command {

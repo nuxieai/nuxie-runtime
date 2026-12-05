@@ -527,6 +527,14 @@ impl Artboard {
                                 {
                                     return Err(refuse(problem));
                                 }
+                                // A state's or a blend animation's animation
+                                // is a motion definition, named by its id.
+                                if motions.links_an_animation(*id, *property) {
+                                    motions
+                                        .link_animation(*id, *property, value)
+                                        .map_err(refuse)?;
+                                    continue;
+                                }
                                 // An id value names a tree object or an
                                 // interpolator, by its table slot.
                                 let named = match value {
@@ -725,7 +733,10 @@ impl Artboard {
                     Command::Drop { .. }
                     | Command::Move { .. }
                     | Command::End { .. }
-                    | Command::BindSource { .. } => {}
+                    | Command::BindSource { .. }
+                    | Command::Bind { .. }
+                    | Command::Input { .. }
+                    | Command::Fire { .. } => {}
                 }
             }
             Ok(())
@@ -751,6 +762,9 @@ impl Artboard {
         // `Set` commands run, so check follow ranges only when every `Set` in
         // the batch was reached.
         if all_reached && let Some(error) = motions.check_follows() {
+            note(error, &mut first_error);
+        }
+        if let Some(error) = motions.check_machines() {
             note(error, &mut first_error);
         }
         let target_at = |reference: ObjectRef, position: usize| -> Result<Target, BatchProblem> {

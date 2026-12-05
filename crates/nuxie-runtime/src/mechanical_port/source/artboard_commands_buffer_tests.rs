@@ -139,6 +139,25 @@ fn every_kind() -> Vec<Command> {
             motion: CommandId::MAX - 2,
             source: Some(ObjectRef::Loaded(9)),
         },
+        Command::Bind {
+            motion: 5003,
+            slot: 2,
+            object: ObjectRef::Id(100),
+        },
+        Command::Input {
+            motion: 5003,
+            input: 1001,
+            value: CommandValue::Bool(true),
+        },
+        Command::Input {
+            motion: 5003,
+            input: 1002,
+            value: CommandValue::Number(f32::from_bits(0x7fc0_1234)),
+        },
+        Command::Fire {
+            motion: 5003,
+            input: 1003,
+        },
     ]
 }
 
@@ -160,11 +179,14 @@ fn form(command: &Command) -> &'static str {
         Command::PlayFollow { .. } => "play follow",
         Command::BindSource { .. } => "bind source",
         Command::End { .. } => "end",
+        Command::Bind { .. } => "bind",
+        Command::Input { .. } => "input",
+        Command::Fire { .. } => "fire",
     }
 }
 
 /// Every form `form` names.
-const FORMS: [&str; 10] = [
+const FORMS: [&str; 13] = [
     "create",
     "definition part",
     "set",
@@ -175,6 +197,9 @@ const FORMS: [&str; 10] = [
     "play follow",
     "bind source",
     "end",
+    "bind",
+    "input",
+    "fire",
 ];
 
 /// The forms `commands` holds.
@@ -200,6 +225,22 @@ fn same_bits(a: &[Command], b: &[Command]) -> bool {
             ) => {
                 a_object == b_object
                     && a_property == b_property
+                    && a_number.to_bits() == b_number.to_bits()
+            }
+            (
+                Command::Input {
+                    motion: a_motion,
+                    input: a_input,
+                    value: CommandValue::Number(a_number),
+                },
+                Command::Input {
+                    motion: b_motion,
+                    input: b_input,
+                    value: CommandValue::Number(b_number),
+                },
+            ) => {
+                a_motion == b_motion
+                    && a_input == b_input
                     && a_number.to_bits() == b_number.to_bits()
             }
             (a, b) => a == b,
@@ -232,7 +273,7 @@ fn every_command_and_value_kind_round_trips() {
         lengths,
         [
             44, 44, 28, 28, 28, 28, 28, 28, 28, 28, 28, 32, 32, 32, 40, 28, 32, 36, 36, 36, 28, 32,
-            20, 20, 44, 44, 44, 44, 32, 68, 16, 16, 36, 60, 44, 80, 28, 28
+            20, 20, 44, 44, 44, 44, 32, 68, 16, 16, 36, 60, 44, 80, 28, 28, 32, 32, 32, 24
         ]
     );
     let empty = encode_commands(&[]).expect("encodes");
@@ -531,10 +572,10 @@ fn malformations() -> Vec<(&'static str, Mutation, usize, Option<usize>, DecodeP
         ),
         (
             "an unknown tag",
-            |bytes| put_u16(bytes, 24, 9),
+            |bytes| put_u16(bytes, 24, 12),
             24,
             Some(0),
-            DecodeProblem::UnknownTag(9),
+            DecodeProblem::UnknownTag(12),
         ),
         (
             "a reserved record byte",
@@ -921,11 +962,11 @@ fn motion_malformations() -> Vec<(&'static str, Mutation, usize, Option<usize>, 
             DecodeProblem::UnknownReferenceKind(3),
         ),
         (
-            "an unknown tag past the motion and follow records",
-            |bytes| put_u16(bytes, 124, 9),
+            "an unknown tag past the motion, follow and animator records",
+            |bytes| put_u16(bytes, 124, 12),
             124,
             Some(2),
-            DecodeProblem::UnknownTag(9),
+            DecodeProblem::UnknownTag(12),
         ),
     ]
 }
@@ -1337,6 +1378,29 @@ fn each_exit_refusal_has_the_next_code() {
     }
 }
 
+/// Our layer (UNIV-7710): stage 3c's refusals take the codes after 66, in
+/// the order they are declared. 65 and 66 are taken by the change that
+/// creates objects by id; a code is never reused.
+#[test]
+fn each_animator_refusal_has_its_code() {
+    use crate::page_player::command_buffer::batch_problem_code;
+    for (problem, code) in [
+        (BatchProblem::OwnerOfWrongKind { kind: 0, owner: 0 }, 67),
+        (BatchProblem::NoEntryState, 68),
+        (BatchProblem::StateOutOfRange { state: 0 }, 69),
+        (BatchProblem::InvalidHold { rule: "" }, 70),
+        (BatchProblem::NoSuchInput { input: 0 }, 71),
+        (BatchProblem::InputOfWrongKind { input: 0 }, 72),
+        (BatchProblem::NotAnAnimator(1), 73),
+        (BatchProblem::NotPlaying(1), 74),
+        (BatchProblem::NotAnInput(1), 75),
+        (BatchProblem::WrongInputKind(1), 76),
+        (BatchProblem::InputNotFinite(1), 77),
+    ] {
+        assert_eq!(batch_problem_code(&problem), code, "{problem:?}");
+    }
+}
+
 /// A schema mismatch names both digests.
 #[test]
 fn a_schema_mismatch_names_both_digests() {
@@ -1484,6 +1548,20 @@ fn a_mutated_buffer_is_refused_whole_or_applied_whole() {
         Command::BindSource {
             motion: 5003,
             source: None,
+        },
+        Command::Bind {
+            motion: 5004,
+            slot: 0,
+            object: ObjectRef::Id(200),
+        },
+        Command::Input {
+            motion: 5004,
+            input: 4001,
+            value: CommandValue::Bool(true),
+        },
+        Command::Fire {
+            motion: 5004,
+            input: 4002,
         },
         Command::End { motion: 5002 },
         Command::Move {
@@ -1733,8 +1811,60 @@ fn every_form_scenario() -> Vec<(Vec<Command>, Vec<f32>)> {
         property: key("AnimationFollow", "rangeEnd"),
         value: CommandValue::Number(100.0),
     });
+    first.push(Command::Create {
+        id: 4000,
+        kind: kind("StateMachine"),
+        parent: None,
+        after: None,
+    });
+    first.push(Command::Create {
+        id: 4001,
+        kind: kind("StateMachineBool"),
+        parent: None,
+        after: None,
+    });
+    first.push(Command::Create {
+        id: 4002,
+        kind: kind("StateMachineTrigger"),
+        parent: None,
+        after: None,
+    });
+    first.push(Command::Create {
+        id: 4003,
+        kind: kind("StateMachineLayer"),
+        parent: None,
+        after: None,
+    });
+    first.push(Command::Create {
+        id: 4004,
+        kind: kind("EntryState"),
+        parent: None,
+        after: None,
+    });
+    first.push(Command::Create {
+        id: 4005,
+        kind: kind("StateTransition"),
+        parent: None,
+        after: None,
+    });
+    first.push(Command::Set {
+        object: ObjectRef::Id(4005),
+        property: key("StateTransition", "stateToId"),
+        value: CommandValue::Unsigned(1),
+    });
+    first.push(Command::Create {
+        id: 4006,
+        kind: kind("AnimationState"),
+        parent: None,
+        after: None,
+    });
+    first.push(Command::Set {
+        object: ObjectRef::Id(4006),
+        property: key("AnimationState", "animationId"),
+        value: CommandValue::Id(ObjectRef::Id(1000)),
+    });
     // Every id a batch gives rises above the instance's mark: the definitions
-    // give 1000 to 3020, so the motions take 5001 and up.
+    // give 1000 to 4006, so the motions take 5001 and up.
     first.push(play(5001, 1000, &[Some(ObjectRef::Id(100))]));
     first.push(play(
         5002,
@@ -1747,14 +1877,29 @@ fn every_form_scenario() -> Vec<(Vec<Command>, Vec<f32>)> {
         targets: vec![Some(ObjectRef::Loaded(16))],
         source: None,
     });
+    first.push(play(5004, 4000, &[None]));
     vec![
         (first, frames.clone()),
         (
             vec![
-                play(5004, 1000, &[Some(ObjectRef::Id(200))]),
+                play(5005, 1000, &[Some(ObjectRef::Id(200))]),
                 Command::BindSource {
                     motion: 5003,
                     source: None,
+                },
+                Command::Bind {
+                    motion: 5004,
+                    slot: 0,
+                    object: ObjectRef::Loaded(6),
+                },
+                Command::Input {
+                    motion: 5004,
+                    input: 4001,
+                    value: CommandValue::Bool(true),
+                },
+                Command::Fire {
+                    motion: 5004,
+                    input: 4002,
                 },
                 Command::End { motion: 5002 },
                 Command::Move {
@@ -1947,4 +2092,73 @@ fn a_motion_buffer_in_a_driver_round_equals_the_batch_as_values() {
         );
     }
     assert!(!reported.is_empty(), "a motion's end is reported on both");
+}
+
+/// Stage 3c records (`Bind` tag 9, `Input` tag 10, `Fire` tag 11): each
+/// round-trips through bytes and values, and malformed bytes (wrong length,
+/// non-zero reserved bytes, missing object reference, non-canonical bool)
+/// are refused whole at the offending byte.
+#[test]
+fn bind_input_and_fire_records_round_trip_and_refuse_malformed_bytes() {
+    use crate::page_player::command_buffer::{TAG_BIND, TAG_FIRE, TAG_INPUT};
+    assert_eq!(TAG_BIND, 9);
+    assert_eq!(TAG_INPUT, 10);
+    assert_eq!(TAG_FIRE, 11);
+    let batch = vec![
+        Command::Bind {
+            motion: 5001,
+            slot: 2,
+            object: ObjectRef::Id(700),
+        },
+        Command::Input {
+            motion: 5001,
+            input: 1002,
+            value: CommandValue::Bool(true),
+        },
+        Command::Input {
+            motion: 5001,
+            input: 1003,
+            value: CommandValue::Number(1.25),
+        },
+        Command::Input {
+            motion: 5001,
+            input: 1004,
+            value: CommandValue::Text("abc".to_owned()),
+        },
+        Command::Fire {
+            motion: 5001,
+            input: 1005,
+        },
+    ];
+    let bytes = encode_commands(&batch).expect("encodes");
+    assert_eq!(decode_commands(&bytes).expect("decodes"), batch);
+
+    // Non-zero reserved byte in `Input` header (offset 24 + 25..28).
+    let mut bad_reserved = encode_commands(&[batch[1].clone()]).expect("encodes");
+    bad_reserved[24 + 26] = 1;
+    let err = decode_commands(&bad_reserved).expect_err("reserved byte refused");
+    assert_eq!(err.offset, 24 + 26);
+    assert_eq!(err.problem, DecodeProblem::ReservedNotZero);
+
+    // `Bind` with missing object reference (kind 0).
+    let mut bad_bind = encode_commands(&[batch[0].clone()]).expect("encodes");
+    put_u32(&mut bad_bind, 24 + 20, 0);
+    let err = decode_commands(&bad_bind).expect_err("missing reference refused");
+    assert_eq!(err.offset, 24 + 20);
+    assert_eq!(err.problem, DecodeProblem::MissingReference);
+
+    // `Fire` with wrong length (28 instead of 24).
+    let mut bad_fire = encode_commands(&[batch[4].clone()]).expect("encodes");
+    bad_fire.extend_from_slice(&[0, 0, 0, 0]);
+    put_u32(&mut bad_fire, 24 + 4, 28);
+    fix_length(&mut bad_fire);
+    let err = decode_commands(&bad_fire).expect_err("wrong length refused");
+    assert_eq!(err.offset, 24 + 4);
+    assert_eq!(
+        err.problem,
+        DecodeProblem::RecordLength {
+            declared: 28,
+            expected: 24,
+        }
+    );
 }

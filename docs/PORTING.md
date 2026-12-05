@@ -3240,12 +3240,13 @@ element they name.
 
 `Play { motion, definition, targets }` starts motion `motion`, an id of the
 same space as the batch's other ids, on the instance. The definition is a
-`LinearAnimation` made by command, earlier in the batch or in an earlier one
-(`NotAMotionDefinition` otherwise). Each slot the definition keys must be
-given (`SlotOutOfRange`, `SlotEmpty`) and its target must have every property
-keyed on it (`TargetLacksProperty`); the batch is refused whole, and the
-definition is never pruned to fit. A target created earlier in the batch may
-be named. Starting a motion writes on each target what keying marks
+`LinearAnimation` or a `StateMachine` made by command, earlier in the batch or
+in an earlier one (`NotAMotionDefinition` otherwise). Each slot the definition
+keys must be in the list (`SlotOutOfRange`). A slot may be left empty, for a
+later `Bind`; what keys it is not applied until then. A target given must have
+every property keyed on its slot (`TargetLacksProperty`); the batch is refused
+whole, and the definition is never pruned to fit. A target created earlier in
+the batch may be named. Starting a motion writes on each target what keying marks
 (`mark_keyed_target`, split from attach's pruning in `keyed_object.rs`): a
 keyed clip marks the box's clip as dynamic, a keyed transform marks it
 authored and keyed, a keyed layout key marks its CSS record. Those marks are
@@ -3294,12 +3295,102 @@ playing motion, what a file's linear animation pays to advance and apply, plus
 a slot lookup per keyed object instead of a table lookup. A definition's parts
 cost what the same records cost at import.
 
-Not built here: animators, `Bind`, inputs and triggers (3c), and a reset or
-blend that skips a gone target (stage 2). Exits (3d) are
-the next section. For 3c, an animator makes a `LinearAnimationInstance` and
-gives it the same `MotionTargets` (`set_targets`); the targets are shared by
-reference and a slot is read at each apply, so binding a slot later is a write
-to it.
+Animators (stage 3c, UNIV-7710). A `StateMachine` made by command plays as an
+animator. Its parts are made as an animation's are, by a `Create` with no
+parent: the machine, an input (`StateMachineBool`, `StateMachineNumber`,
+`StateMachineTrigger`), a `StateMachineLayer`, a state (animation, any, entry,
+exit, one-dimensional blend, direct blend), a transition (plain or blend), a
+condition (bool, number, trigger) and a blend animation (one-dimensional or
+direct). Each belongs to the latest part of the level above made before it in
+the batch, as import's stack gives it: an input or a layer to the machine, a
+state to the layer, a transition or a blend animation to the state, a
+condition to the transition. An animation's parts and a machine's are two
+stacks, as at import. A blend animation belongs to a blend state of its own
+kind (`OwnerOfWrongKind`). Kinds that read listeners, view models, data binds,
+scripts or events make no part: an animator has none of those. A transition's
+`isHold` is accepted on the command route (`part_supports_property`), leaving
+`CoreRegistry::object_supports_property` unchanged for Rive-made files.
+
+A state's or a blend animation's `animationId` names a `LinearAnimation` made
+by command, by its id (`CommandValue::Id`), where a file names one by index;
+any other value is refused (`ValueDoesNotFit`, `NotAMotionDefinition`).
+`stateToId`, `inputId` and `exitBlendAnimationId` are indices, as in a file; a
+transition's `interpolatorId` names an interpolator in the table, as a key
+frame's does. A condition's `opValue` takes 0 to 5, and a direct blend's
+`blendSource` 0 or 1 (its data-bind source needs a data bind). Read after the
+batch's sets, a machine is refused where import refuses a file: a layer with
+no entry state (`NoEntryState`), a transition to no state of its layer
+(`StateOutOfRange`), a hold that breaks a hold rule (`InvalidHold`; matching
+`StateMachineLayerImporter::resolve_state_hold` on the command route), and an
+input read (by a condition, a one-dimensional blend or a direct blend whose
+source is an input) that is not one of the machine's (`NoSuchInput`) or not of
+the kind read (`InputOfWrongKind`). A one-dimensional blend with no input
+blends at 0, as a file's does. When the batch applies, the parts go through
+import's own importers (`add_input`, `add_layer`, `add_state`,
+`add_transition`, `add_blend_animation`, `add_condition`, then each state's
+and each layer's `resolve`), and the machine attaches after its animations.
+
+A `Play` of a machine starts an animator (`StateMachineInstance::new_animator`)
+on the motion's `MotionTargets`. The animations its states and blend
+animations play share one slot numbering: what the machine keys on a slot is
+what any of them keys there, and that is what `Play` and `Bind` check. An
+animator has no listeners, no hit tests and no data binds, and is not bound to
+the artboard instance: it derives no tree part, so a batch has nothing of it to
+follow (`StateMachineInstance::follow_batch`), and it never holds back the drop
+that starts an exit (`DropWhileStateMachineBound` is for a host's machine). A
+host's machine bound to the instance follows a batch's animator parts, `Play`,
+`Bind`, `Input` and `Fire` as it follows the rest of the batch: it equals one
+bound after the batch. Its states apply
+through the motion's targets (`StateInstanceBehavior::play_on`): their
+animation instances, a transition's reset, a blend's reset and a hold resolve
+slots, not the table. In the one advance an animator advances as a host's
+machine does each frame: by the elapsed time on a new frame, or on any advance
+that carries time, then up to five state changes the advance settles into
+(`try_change_state`, then an advance of 0, as
+`advance_and_apply_view_models`). The advances of no time a frame repeats after
+its first leave it where it is. It never ends by itself; `End` stops it. A
+quiet animator settles, and an input or a bind wakes it.
+
+`Bind { motion, slot, object }` (buffer tag 9, `NUX_SCENE_COMMAND_TAG_BIND`)
+fills slot `slot` of a playing motion, linear
+or animator, with `object`, in place of what it held. It writes the marks of
+what the definition keys on that slot, as `Play` does, and so asks for the
+rebuild; the motion does not restart, and its next advance applies to the
+object the sample at the motion's own time. Refused: a slot out of the list
+(`SlotOutOfRange`), an object lacking a property keyed on the slot
+(`TargetLacksProperty`), a motion never played (`NoSuchMotion`) or not playing
+(`NotPlaying`).
+
+`Input { motion, input, value }` (buffer tag 10, `NUX_SCENE_COMMAND_TAG_INPUT`)
+sets an animator's bool or number input;
+`Fire { motion, input }` (buffer tag 11, `NUX_SCENE_COMMAND_TAG_FIRE`) fires
+its trigger. `input` is the input's definition
+part id. Refused: a motion never played (`NoSuchMotion`), not playing
+(`NotPlaying`) or linear (`NotAnAnimator`); an id that is not one of its
+machine's inputs (`NotAnInput`); a value of the other kind, or a `Fire` of a
+bool or a number (`WrongInputKind`); a number that is not finite
+(`InputNotFinite`). The input is read at the next advance, as a host's is.
+Neither rebuilds. Motions and inputs are named by `CommandId`.
+
+An animator's `Play` pays one rebuild (the marks); each advance pays what a
+host's machine with no listeners pays, plus a slot lookup per keyed object.
+`artboard_animators_tests.rs` is the proof: a machine with every kind of part,
+made by command, equals the file's own machine instance frame for frame given
+the same inputs at the same times (everything the linear oracle compares, and
+each layer's state and the state it mixes from).
+
+Not built here: listeners and
+events from an animator. Exits (3d) are the next section; an exit plays a
+`LinearAnimationInstance` on its own `MotionTargets` (`set_targets`), as a
+`Play` does. A `Play`, `Bind` or `Set` aimed at a leaving box, or at one inside
+a leaving box, is refused (`Leaving`), as a `Set` is.
+
+Stage 3c's refusals have their codes (`batch_problem_code`):
+`OwnerOfWrongKind` 67, `NoEntryState` 68, `StateOutOfRange` 69, `InvalidHold`
+70, `NoSuchInput` 71, `InputOfWrongKind` 72, `NotAnAnimator` 73, `NotPlaying`
+74, `NotAnInput` 75, `WrongInputKind` 76, `InputNotFinite` 77; 65 and 66 are
+taken by `IdNotAboveMark` and `NoSuchPhysics`. `SlotEmpty` (56)
+remains for exits and `PlayFollow`: a `Play` may leave a slot empty for a later `Bind`.
 
 The proof is `artboard_motions_tests.rs`. It replays the animations of the
 same sources as the tree oracle (`translate_in` cuts the artboard's records at
@@ -3672,7 +3763,7 @@ A bound state machine derives its tree part again on that frame, as after
 any batch that drops (stage 2, UNIV-7709). An exit still starts only with no
 machine bound: a bound machine refuses the drop that starts it.
 
-Not built here: animators, a `Move` of a leaving box
+Not built here: a `Move` of a leaving box
 (refused by name, `Leaving`), and the machine's hit lists while a box leaves.
 Stage 2 built the gone-target rule and the machine following the end's drop;
 it left the hit lists for later: the derive does not yet leave a leaving box

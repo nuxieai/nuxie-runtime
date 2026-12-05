@@ -5,7 +5,7 @@ use crate::mechanical_port::source::{
         linear_animation_instance::LinearAnimationInstance, state_instance::StateInstance,
         state_machine_instance::StateMachineInstance,
     },
-    artboard::RuntimeArtboardInstanceWeakHandle,
+    artboard::{MotionTargets, RuntimeArtboardInstanceWeakHandle},
     core::CoreHandle,
 };
 
@@ -130,6 +130,14 @@ where
     pub fn clear_spilled_time(&mut self) {
         for animation in &mut self.animation_instances {
             animation.animation_instance.clear_spilled_time();
+        }
+    }
+
+    /// Nuxie: each blended animation plays on `targets`
+    /// (`StateInstanceBehavior::play_on`).
+    pub(crate) fn play_on(&mut self, targets: &Rc<MotionTargets>) {
+        for animation in &mut self.animation_instances {
+            animation.animation_instance.set_targets(Rc::clone(targets));
         }
     }
 

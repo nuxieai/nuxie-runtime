@@ -9500,7 +9500,7 @@ fn refuses_an_unknown_kind() {
 
 #[test]
 fn refuses_a_kind_that_is_not_a_component() {
-    for name in ["StateMachine", "ImageAsset", "Backboard", "DataBind"] {
+    for name in ["ImageAsset", "Backboard", "DataBind"] {
         let error = refused(&[create(1, kind(name), ObjectRef::Loaded(3))]);
         assert_eq!(
             error.problem,
@@ -9508,6 +9508,11 @@ fn refuses_a_kind_that_is_not_a_component() {
             "{name}"
         );
     }
+    // A StateMachine is made as a definition, with no parent (stage 3c).
+    assert_eq!(
+        refused(&[create(1, kind("StateMachine"), ObjectRef::Loaded(3))]).problem,
+        BatchProblem::DefinitionHasParent
+    );
 }
 
 #[test]

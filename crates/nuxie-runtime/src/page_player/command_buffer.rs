@@ -55,6 +55,11 @@
 //!   reference per slot). 44 bytes, and 12 more for each target.
 //! - `BindSource` (tag 8, 28 bytes): the motion id (`u64`) and the source
 //!   reference (0 for none).
+//! - `Bind` (tag 9, 32 bytes): the motion id (`u64`), the target slot (`u32`)
+//!   and the object reference.
+//! - `Input` (tag 10): the motion id (`u64`), the input id (`u64`), value kind
+//!   (`u8`), three reserved bytes (zero), then the value, as `Set` carries one.
+//! - `Fire` (tag 11, 24 bytes): the motion id (`u64`) and the input id (`u64`).
 //!
 //! Every command the engine takes has a record, and the encoder is one
 //! match over `Command` with no other arm, so a command added to `Command`
@@ -117,6 +122,13 @@ const END_LEN: usize = RECORD_HEADER_LEN + 8;
 const PLAY_FOLLOW_PREFIX_LEN: usize = RECORD_HEADER_LEN + 8 + REFERENCE_LEN;
 /// A `BindSource` record: header, motion id and source.
 const BIND_SOURCE_LEN: usize = RECORD_HEADER_LEN + 8 + REFERENCE_LEN;
+/// A `Bind` record: header, motion id, slot and object.
+const BIND_LEN: usize = RECORD_HEADER_LEN + 8 + 4 + REFERENCE_LEN;
+/// What an `Input` record holds before its value: header, motion id, input id,
+/// value kind, three reserved bytes.
+const INPUT_PREFIX_LEN: usize = RECORD_HEADER_LEN + 8 + 8 + 4;
+/// A `Fire` record: header, motion id and input id.
+const FIRE_LEN: usize = RECORD_HEADER_LEN + 8 + 8;
 
 /// Record tags.
 pub const TAG_CREATE: u16 = 1;
@@ -127,6 +139,9 @@ pub const TAG_PLAY: u16 = 5;
 pub const TAG_END: u16 = 6;
 pub const TAG_PLAY_FOLLOW: u16 = 7;
 pub const TAG_BIND_SOURCE: u16 = 8;
+pub const TAG_BIND: u16 = 9;
+pub const TAG_INPUT: u16 = 10;
+pub const TAG_FIRE: u16 = 11;
 
 /// Reference kinds: none (only where a command takes none), an object the
 /// instance was loaded with by table index, an object created by its id.
@@ -250,33 +265,8 @@ pub fn encode_commands(commands: &[Command]) -> Result<Vec<u8>, EncodeError> {
                 put_record_header(&mut out, TAG_SET);
                 put_reference(&mut out, Some(*object));
                 out.extend_from_slice(&property.to_le_bytes());
-                let kind = match value {
-                    CommandValue::Number(_) => VALUE_NUMBER,
-                    CommandValue::Unsigned(_) => VALUE_UNSIGNED,
-                    CommandValue::Bool(_) => VALUE_BOOL,
-                    CommandValue::Color(_) => VALUE_COLOR,
-                    CommandValue::Text(_) => VALUE_TEXT,
-                    CommandValue::Bytes(_) => VALUE_BYTES,
-                    CommandValue::Id(_) => VALUE_ID,
-                    CommandValue::Asset(_) => VALUE_ASSET,
-                };
-                out.extend_from_slice(&[kind, 0]);
-                match value {
-                    CommandValue::Number(number) => {
-                        out.extend_from_slice(&number.to_bits().to_le_bytes())
-                    }
-                    CommandValue::Unsigned(value) | CommandValue::Color(value) => {
-                        out.extend_from_slice(&value.to_le_bytes())
-                    }
-                    CommandValue::Bool(value) => {
-                        out.extend_from_slice(&u32::from(*value).to_le_bytes())
-                    }
-                    CommandValue::Text(text) | CommandValue::Asset(text) => {
-                        put_bytes(&mut out, text.as_bytes(), too_long)?
-                    }
-                    CommandValue::Bytes(bytes) => put_bytes(&mut out, bytes, too_long)?,
-                    CommandValue::Id(object) => put_reference(&mut out, Some(*object)),
-                }
+                out.extend_from_slice(&[value_kind(value), 0]);
+                put_value(&mut out, value, too_long)?;
             }
             Command::Drop { element, exit } => {
                 put_record_header(&mut out, TAG_DROP);
@@ -320,6 +310,32 @@ pub fn encode_commands(commands: &[Command]) -> Result<Vec<u8>, EncodeError> {
                 put_record_header(&mut out, TAG_END);
                 out.extend_from_slice(&motion.to_le_bytes());
             }
+            Command::Bind {
+                motion,
+                slot,
+                object,
+            } => {
+                put_record_header(&mut out, TAG_BIND);
+                out.extend_from_slice(&motion.to_le_bytes());
+                out.extend_from_slice(&slot.to_le_bytes());
+                put_reference(&mut out, Some(*object));
+            }
+            Command::Input {
+                motion,
+                input,
+                value,
+            } => {
+                put_record_header(&mut out, TAG_INPUT);
+                out.extend_from_slice(&motion.to_le_bytes());
+                out.extend_from_slice(&input.to_le_bytes());
+                out.extend_from_slice(&[value_kind(value), 0, 0, 0]);
+                put_value(&mut out, value, too_long)?;
+            }
+            Command::Fire { motion, input } => {
+                put_record_header(&mut out, TAG_FIRE);
+                out.extend_from_slice(&motion.to_le_bytes());
+                out.extend_from_slice(&input.to_le_bytes());
+            }
         }
         let length = u32::try_from(out.len() - start).map_err(|_| too_long)?;
         out[start + 4..start + 8].copy_from_slice(&length.to_le_bytes());
@@ -360,6 +376,39 @@ fn put_motion(
     out.extend_from_slice(&count.to_le_bytes());
     for target in targets {
         put_reference(out, *target);
+    }
+    Ok(())
+}
+
+fn value_kind(value: &CommandValue) -> u8 {
+    match value {
+        CommandValue::Number(_) => VALUE_NUMBER,
+        CommandValue::Unsigned(_) => VALUE_UNSIGNED,
+        CommandValue::Bool(_) => VALUE_BOOL,
+        CommandValue::Color(_) => VALUE_COLOR,
+        CommandValue::Text(_) => VALUE_TEXT,
+        CommandValue::Bytes(_) => VALUE_BYTES,
+        CommandValue::Id(_) => VALUE_ID,
+        CommandValue::Asset(_) => VALUE_ASSET,
+    }
+}
+
+fn put_value(
+    out: &mut Vec<u8>,
+    value: &CommandValue,
+    too_long: EncodeError,
+) -> Result<(), EncodeError> {
+    match value {
+        CommandValue::Number(number) => out.extend_from_slice(&number.to_bits().to_le_bytes()),
+        CommandValue::Unsigned(value) | CommandValue::Color(value) => {
+            out.extend_from_slice(&value.to_le_bytes())
+        }
+        CommandValue::Bool(value) => out.extend_from_slice(&u32::from(*value).to_le_bytes()),
+        CommandValue::Text(text) | CommandValue::Asset(text) => {
+            put_bytes(out, text.as_bytes(), too_long)?
+        }
+        CommandValue::Bytes(bytes) => put_bytes(out, bytes, too_long)?,
+        CommandValue::Id(object) => put_reference(out, Some(*object)),
     }
     Ok(())
 }
@@ -592,6 +641,90 @@ impl<'a> Reader<'a> {
         }
         Ok((definition, targets))
     }
+
+    /// A `CommandValue`, as `Set` and `Input` carry one, read to the end of
+    /// the record that starts at `start` with prefix `prefix_len`, total
+    /// length `size` (`declared`), declared at `length_at`.
+    #[allow(clippy::too_many_arguments)]
+    fn value(
+        &mut self,
+        kind_at: usize,
+        kind: u8,
+        prefix_len: usize,
+        start: usize,
+        size: usize,
+        length_at: usize,
+        declared: u32,
+    ) -> Result<CommandValue, DecodeError> {
+        let expect = |reader: &Self, expected: usize| {
+            if size == expected {
+                Ok(())
+            } else {
+                Err(reader.fail(
+                    length_at,
+                    DecodeProblem::RecordLength {
+                        declared,
+                        expected: expected as u64,
+                    },
+                ))
+            }
+        };
+        match kind {
+            VALUE_NUMBER | VALUE_UNSIGNED | VALUE_BOOL | VALUE_COLOR => {
+                expect(self, prefix_len + 4)?;
+                let value_at = self.at;
+                let bits = self.u32()?;
+                match kind {
+                    VALUE_NUMBER => Ok(CommandValue::Number(f32::from_bits(bits))),
+                    VALUE_UNSIGNED => Ok(CommandValue::Unsigned(bits)),
+                    VALUE_COLOR => Ok(CommandValue::Color(bits)),
+                    _ => match bits {
+                        0 => Ok(CommandValue::Bool(false)),
+                        1 => Ok(CommandValue::Bool(true)),
+                        bits => Err(self.fail(value_at, DecodeProblem::BoolNotCanonical(bits))),
+                    },
+                }
+            }
+            VALUE_ID => {
+                expect(self, prefix_len + REFERENCE_LEN)?;
+                Ok(CommandValue::Id(self.object()?))
+            }
+            VALUE_TEXT | VALUE_BYTES | VALUE_ASSET => {
+                let count = self.u32()?;
+                let expected =
+                    (prefix_len as u64 + 4) + u64::from(count) + padding(count as usize) as u64;
+                if size as u64 != expected {
+                    return Err(self.fail(
+                        length_at,
+                        DecodeProblem::RecordLength { declared, expected },
+                    ));
+                }
+                let content_at = self.at;
+                let content = &self.bytes[content_at..content_at + count as usize];
+                let pad_at = content_at + count as usize;
+                if let Some(nonzero) = self.bytes[pad_at..start + size]
+                    .iter()
+                    .position(|byte| *byte != 0)
+                {
+                    return Err(self.fail(pad_at + nonzero, DecodeProblem::PaddingNotZero));
+                }
+                self.at = start + size;
+                if kind == VALUE_BYTES {
+                    Ok(CommandValue::Bytes(content.to_vec()))
+                } else {
+                    let text = std::str::from_utf8(content).map_err(|error| {
+                        self.fail(content_at + error.valid_up_to(), DecodeProblem::NotUtf8)
+                    })?;
+                    if kind == VALUE_TEXT {
+                        Ok(CommandValue::Text(text.to_owned()))
+                    } else {
+                        Ok(CommandValue::Asset(text.to_owned()))
+                    }
+                }
+            }
+            kind => Err(self.fail(kind_at, DecodeProblem::UnknownValueKind(kind))),
+        }
+    }
 }
 
 /// The commands `bytes` holds, or why the buffer is refused whole.
@@ -698,73 +831,15 @@ pub fn decode_commands(bytes: &[u8]) -> Result<Vec<Command>, DecodeError> {
                 let kind_at = record.at;
                 let kind = record.u8()?;
                 record.reserved_u8()?;
-                let value = match kind {
-                    VALUE_NUMBER | VALUE_UNSIGNED | VALUE_BOOL | VALUE_COLOR => {
-                        expect(&reader, SET_PREFIX_LEN + 4)?;
-                        let value_at = record.at;
-                        let bits = record.u32()?;
-                        match kind {
-                            VALUE_NUMBER => CommandValue::Number(f32::from_bits(bits)),
-                            VALUE_UNSIGNED => CommandValue::Unsigned(bits),
-                            VALUE_COLOR => CommandValue::Color(bits),
-                            _ => match bits {
-                                0 => CommandValue::Bool(false),
-                                1 => CommandValue::Bool(true),
-                                bits => {
-                                    return Err(record
-                                        .fail(value_at, DecodeProblem::BoolNotCanonical(bits)));
-                                }
-                            },
-                        }
-                    }
-                    VALUE_ID => {
-                        expect(&reader, SET_PREFIX_LEN + REFERENCE_LEN)?;
-                        CommandValue::Id(record.object()?)
-                    }
-                    VALUE_TEXT | VALUE_BYTES | VALUE_ASSET => {
-                        let count = record.u32()?;
-                        let expected = (SET_PREFIX_LEN as u64 + 4)
-                            + u64::from(count)
-                            + padding(count as usize) as u64;
-                        if size as u64 != expected {
-                            return Err(record.fail(
-                                length_at,
-                                DecodeProblem::RecordLength {
-                                    declared: length,
-                                    expected,
-                                },
-                            ));
-                        }
-                        let content_at = record.at;
-                        let content = &bytes[content_at..content_at + count as usize];
-                        let pad_at = content_at + count as usize;
-                        if let Some(nonzero) = bytes[pad_at..start + size]
-                            .iter()
-                            .position(|byte| *byte != 0)
-                        {
-                            return Err(
-                                record.fail(pad_at + nonzero, DecodeProblem::PaddingNotZero)
-                            );
-                        }
-                        record.at = start + size;
-                        if kind == VALUE_BYTES {
-                            CommandValue::Bytes(content.to_vec())
-                        } else {
-                            let text = std::str::from_utf8(content).map_err(|error| {
-                                record
-                                    .fail(content_at + error.valid_up_to(), DecodeProblem::NotUtf8)
-                            })?;
-                            if kind == VALUE_TEXT {
-                                CommandValue::Text(text.to_owned())
-                            } else {
-                                CommandValue::Asset(text.to_owned())
-                            }
-                        }
-                    }
-                    kind => {
-                        return Err(record.fail(kind_at, DecodeProblem::UnknownValueKind(kind)));
-                    }
-                };
+                let value = record.value(
+                    kind_at,
+                    kind,
+                    SET_PREFIX_LEN,
+                    start,
+                    size,
+                    length_at,
+                    length,
+                )?;
                 Command::Set {
                     object,
                     property,
@@ -835,6 +910,49 @@ pub fn decode_commands(bytes: &[u8]) -> Result<Vec<Command>, DecodeError> {
                 let motion: CommandId = record.u64()?;
                 let source = record.reference(true)?;
                 Command::BindSource { motion, source }
+            }
+            TAG_BIND => {
+                expect(&reader, BIND_LEN)?;
+                let motion: CommandId = record.u64()?;
+                let slot = record.u32()?;
+                let object = record.object()?;
+                Command::Bind {
+                    motion,
+                    slot,
+                    object,
+                }
+            }
+            TAG_INPUT => {
+                if size < INPUT_PREFIX_LEN + 4 {
+                    return Err(wrong_length(&reader, INPUT_PREFIX_LEN + 4));
+                }
+                let motion: CommandId = record.u64()?;
+                let input: CommandId = record.u64()?;
+                let kind_at = record.at;
+                let kind = record.u8()?;
+                record.reserved_u8()?;
+                record.reserved_u8()?;
+                record.reserved_u8()?;
+                let value = record.value(
+                    kind_at,
+                    kind,
+                    INPUT_PREFIX_LEN,
+                    start,
+                    size,
+                    length_at,
+                    length,
+                )?;
+                Command::Input {
+                    motion,
+                    input,
+                    value,
+                }
+            }
+            TAG_FIRE => {
+                expect(&reader, FIRE_LEN)?;
+                let motion: CommandId = record.u64()?;
+                let input: CommandId = record.u64()?;
+                Command::Fire { motion, input }
             }
             tag => return Err(reader.fail(start, DecodeProblem::UnknownTag(tag))),
         };
@@ -998,7 +1116,18 @@ pub fn batch_problem_code(problem: &BatchProblem) -> u32 {
         BatchProblem::ExitSplitsReference { .. } => 64,
         BatchProblem::IdNotAboveMark { .. } => 65,
         BatchProblem::NoSuchPhysics { .. } => 66,
-        // Codes 67..=78 are reserved for sibling engine-tree work.
+        BatchProblem::OwnerOfWrongKind { .. } => 67,
+        BatchProblem::NoEntryState => 68,
+        BatchProblem::StateOutOfRange { .. } => 69,
+        BatchProblem::InvalidHold { .. } => 70,
+        BatchProblem::NoSuchInput { .. } => 71,
+        BatchProblem::InputOfWrongKind { .. } => 72,
+        BatchProblem::NotAnAnimator(_) => 73,
+        BatchProblem::NotPlaying(_) => 74,
+        BatchProblem::NotAnInput(_) => 75,
+        BatchProblem::WrongInputKind(_) => 76,
+        BatchProblem::InputNotFinite(_) => 77,
+        // 78 is reserved for TooManyLayers.
         BatchProblem::DuplicateFollow => 79,
         BatchProblem::FollowDefinitionPropertyNotSettable { .. } => 80,
         BatchProblem::FollowRangeEmpty => 81,

@@ -1,16 +1,19 @@
-//! Our layer (UNIV-7604, stage 3b): linear motion by command. A batch makes
+//! Our layer (UNIV-7604, stages 3b and 3c): motion by command. A batch makes
 //! a motion's definition with `Create` commands that name no parent (a
 //! LinearAnimation, its keyed objects, keyed properties and key frames, and
-//! the interpolators the key frames use) and `Set`s on them, and starts it
-//! on the instance with `Play`; `End` stops it. The rules are in
+//! the interpolators the key frames use; or a StateMachine, its inputs,
+//! layers, states, transitions, conditions and blend animations) and `Set`s
+//! on them, and starts it on the instance with `Play`; `End` stops it.
+//! `Bind` fills a playing motion's slot; `Input` and `Fire` drive an
+//! animator, a StateMachine played this way. The rules are in
 //! docs/PORTING.md ("Motion by command").
 //!
 //! A definition is shared and fixed once made: nothing a `Play` does edits
 //! it. Its keyed objects name their targets by slot, a number into the
 //! target list each `Play` gives, so one definition plays on any objects
-//! that have its keyed properties. The instance owns its playing motions;
-//! they advance inside its one advance (`Artboard::advance_internal_handle`),
-//! before its components.
+//! that have its keyed properties. A machine's animations share one slot
+//! numbering. The instance owns its playing motions; they advance inside its
+//! one advance (`Artboard::advance_internal_handle`), before its components.
 //!
 //! Exits (UNIV-7710): a `Drop` with an exit starts the box leaving and plays
 //! the exit, a one-shot motion of its own, on the box. When the exit ends the
@@ -19,6 +22,12 @@
 use super::*;
 use crate::mechanical_port::source::{
     animation::{
+        animation_reset::AnimationResetTarget,
+        animation_reset_factory::ResetArtboard,
+        animation_state::AnimationState,
+        blend_animation_1d::BlendAnimation1D,
+        blend_animation_direct::{BlendAnimationDirect, DirectBlendSource},
+        blend_state_instance::BlendAnimationDefinition,
         interpolating_keyframe::KeyFrameValueContext,
         keyed_object::{KeyedObject, KeyedObjectContext, mark_keyed_target},
         keyed_property::KeyedProperty,
@@ -27,11 +36,28 @@ use crate::mechanical_port::source::{
         linear_animation::{Hold, LinearAnimation, LinearAnimationArtboard, LinearAnimationOwner},
         linear_animation_instance::LinearAnimationInstance,
         r#loop::Loop,
+        state_machine::StateMachine,
+        state_machine_instance::{RuntimeStateMachineInstanceHandle, StateMachineInstance},
+        state_transition::StateTransition,
     },
     core_context::CoreContext,
+    generated::animation::{
+        any_state_base::AnyStateBase, blend_state_1d_input_base::BlendState1DInputBase,
+        entry_state_base::EntryStateBase, exit_state_base::ExitStateBase,
+        state_machine_base::StateMachineBase, state_machine_bool_base::StateMachineBoolBase,
+        state_machine_number_base::StateMachineNumberBase,
+        state_machine_trigger_base::StateMachineTriggerBase,
+        state_transition_base::StateTransitionBase,
+        transition_input_condition_base::TransitionInputConditionBase,
+    },
     importers::{
+        import_stack::ImportStackObject,
         keyed_property_importer::add_key_frame_to,
+        layer_state_importer::LayerStateImporter,
         linear_animation_importer::{note_keyed_property, reset_keyed_callbacks},
+        state_machine_importer::StateMachineImporter,
+        state_machine_layer_importer::StateMachineLayerImporter,
+        state_transition_importer::StateTransitionImporter,
     },
 };
 use std::{
@@ -52,12 +78,55 @@ pub(crate) enum Part {
     Interpolator,
     /// `AnimationFollow` part directly under a `LinearAnimation` definition.
     Follow,
+    /// An animator's StateMachine.
+    Machine,
+    /// A machine's bool, number or trigger input.
+    Input,
+    Layer,
+    /// A layer's animation, any, entry, exit or blend state.
+    State,
+    /// A state's transition, plain or blend.
+    Transition,
+    /// A transition's bool, number or trigger condition.
+    Condition,
+    /// A blend state's animation.
+    BlendAnimation,
 }
+
+/// The kinds that make a part of an animator's definition, by name. Abstract
+/// kinds make none, nor do those that read listeners, view models, data
+/// binds, scripts or events, which an animator does not have.
+const ANIMATOR_PARTS: &[(&str, Part)] = &[
+    ("StateMachine", Part::Machine),
+    ("StateMachineBool", Part::Input),
+    ("StateMachineNumber", Part::Input),
+    ("StateMachineTrigger", Part::Input),
+    ("StateMachineLayer", Part::Layer),
+    ("AnimationState", Part::State),
+    ("AnyState", Part::State),
+    ("EntryState", Part::State),
+    ("ExitState", Part::State),
+    ("BlendState1DInput", Part::State),
+    ("BlendStateDirect", Part::State),
+    ("StateTransition", Part::Transition),
+    ("BlendStateTransition", Part::Transition),
+    ("TransitionBoolCondition", Part::Condition),
+    ("TransitionNumberCondition", Part::Condition),
+    ("TransitionTriggerCondition", Part::Condition),
+    ("BlendAnimation1D", Part::BlendAnimation),
+    ("BlendAnimationDirect", Part::BlendAnimation),
+];
 
 /// The part `kind` makes, if it makes one: the kinds a `Create` with no
 /// parent makes.
 pub(crate) fn definition_part(kind: u16) -> Option<Part> {
     let definition = nuxie_schema::definition_by_type_key(kind)?;
+    if let Some((_, part)) = ANIMATOR_PARTS
+        .iter()
+        .find(|(name, _)| definition.name == *name)
+    {
+        return Some(*part);
+    }
     [
         ("LinearAnimation", Part::Animation),
         ("KeyedObject", Part::KeyedObject),
@@ -71,39 +140,115 @@ pub(crate) fn definition_part(kind: u16) -> Option<Part> {
     .map(|(_, part)| part)
 }
 
+/// The levels of `MotionPlan::latest`: the latest part of each kind that
+/// holds parts, which the parts made after it belong to. An animation's
+/// levels and a machine's are two stacks, as import's are.
+const ANIMATION_LEVELS: std::ops::RangeInclusive<usize> = 0..=2;
+const MACHINE_LEVELS: std::ops::RangeInclusive<usize> = 3..=6;
+const LEVELS: usize = 7;
+
 /// The level of the part a part belongs to, as import's stack gives it: an
 /// animation's keyed object or follow link, a keyed object's property, a
-/// property's key frame.
+/// property's key frame; a machine's input or layer, a layer's state, a
+/// state's transition or blend animation, a transition's condition.
 fn owner_level(part: Part) -> Option<usize> {
     match part {
         Part::KeyedObject | Part::Follow => Some(0),
         Part::KeyedProperty => Some(1),
         Part::KeyFrame => Some(2),
-        Part::Animation | Part::Interpolator => None,
+        Part::Input | Part::Layer => Some(3),
+        Part::State => Some(4),
+        Part::Transition | Part::BlendAnimation => Some(5),
+        Part::Condition => Some(6),
+        Part::Animation | Part::Interpolator | Part::Machine => None,
     }
 }
 
-/// A part's own level in that stack; an interpolator is outside it. A
-/// part's own parts follow it in a batch, up to the next part of its level
-/// or above, since making that part moves the stack past it.
-fn level(part: Part) -> Option<usize> {
+/// A part's own level in its stack; an interpolator is outside both. A
+/// part's own parts follow it in a batch, up to the next part of its stack
+/// at its level or above, since making that part moves the stack past it.
+/// A part of the other stack, or one that holds nothing of the machine
+/// stack (an input, a condition, a blend animation), does not end the
+/// walk: the two stacks are kept apart, as import's are.
+fn level(part: Part) -> Option<(bool, usize)> {
+    let machine = matches!(
+        part,
+        Part::Machine
+            | Part::Input
+            | Part::Layer
+            | Part::State
+            | Part::Transition
+            | Part::Condition
+            | Part::BlendAnimation
+    );
+    let level = match part {
+        Part::Follow => Some(1),
+        Part::KeyFrame => Some(3),
+        _ => own_level(part),
+    };
+    level.map(|level| (machine, level))
+}
+
+/// The level a part holds the parts below it at (`MotionPlan::latest`), if
+/// it holds any.
+fn own_level(part: Part) -> Option<usize> {
     match part {
         Part::Animation => Some(0),
-        Part::KeyedObject | Part::Follow => Some(1),
+        Part::KeyedObject => Some(1),
         Part::KeyedProperty => Some(2),
-        Part::KeyFrame => Some(3),
-        Part::Interpolator => None,
+        Part::Machine => Some(3),
+        Part::Layer => Some(4),
+        Part::State => Some(5),
+        Part::Transition => Some(6),
+        Part::Follow
+        | Part::KeyFrame
+        | Part::Interpolator
+        | Part::Input
+        | Part::Condition
+        | Part::BlendAnimation => None,
     }
 }
 
+/// The blend state kind each blend animation kind belongs to: a blend state
+/// reads its animations as its own kind of blend animation.
+const BLEND_OWNERS: &[(&str, &str)] = &[
+    ("BlendAnimation1D", "BlendState1DInput"),
+    ("BlendAnimationDirect", "BlendStateDirect"),
+];
+
 /// Table-id properties of a definition part that must name an object of a
-/// kind: a key frame's interpolator, which its attach resolves and would
-/// otherwise answer missing.
-const ID_KINDS: &[(&str, &str, &str)] = &[(
-    "InterpolatingKeyFrame",
-    "interpolatorId",
-    "KeyFrameInterpolator",
-)];
+/// kind: a key frame's or a transition's interpolator, which its attach
+/// resolves and would otherwise answer missing.
+const ID_KINDS: &[(&str, &str, &str)] = &[
+    (
+        "InterpolatingKeyFrame",
+        "interpolatorId",
+        "KeyFrameInterpolator",
+    ),
+    ("StateTransition", "interpolatorId", "KeyFrameInterpolator"),
+];
+
+/// Properties of an animator's parts that name the LinearAnimation they
+/// play: a motion definition, named by the id its `Create` gave it, where a
+/// file names one of its animations by index.
+const ANIMATION_LINKS: &[(&str, &str)] = &[
+    ("AnimationState", "animationId"),
+    ("BlendAnimation", "animationId"),
+];
+
+/// The input kind each part that reads an input by `inputId` reads.
+const INPUT_READERS: &[(&str, &str)] = &[
+    ("TransitionBoolCondition", "StateMachineBool"),
+    ("TransitionNumberCondition", "StateMachineNumber"),
+    ("TransitionTriggerCondition", "StateMachineTrigger"),
+    ("BlendState1DInput", "StateMachineNumber"),
+    ("BlendAnimationDirect", "StateMachineNumber"),
+];
+
+/// The schema name of `kind`.
+fn kind_name(kind: u16) -> &'static str {
+    nuxie_schema::definition_by_type_key(kind).map_or("", |definition| definition.name)
+}
 
 /// The kind `property` of `kind` must name, if it must name one.
 fn id_kind(kind: u16, property: u16) -> Option<&'static str> {
@@ -115,10 +260,75 @@ fn id_kind(kind: u16, property: u16) -> Option<&'static str> {
         .map(|(_, _, wanted)| *wanted)
 }
 
+/// Each slot a definition keys, with the keys of its properties: what the
+/// target in that slot must have. A slot can be listed more than once.
+type Shape = Vec<(u32, Vec<u32>)>;
+
 /// One playing motion: the instance's own, by its id.
 pub(super) struct Motion {
     id: CommandId,
-    instance: RefCell<LinearAnimationInstance>,
+    /// The objects it plays on, by slot.
+    targets: Rc<MotionTargets>,
+    /// What its definition keys on each slot, which a `Bind` checks.
+    shape: Shape,
+    playing: Playing,
+}
+
+/// What plays a motion.
+enum Playing {
+    /// A LinearAnimation, until it ends or is ended.
+    Linear(RefCell<LinearAnimationInstance>),
+    /// A StateMachine, until it is ended (`StateMachineInstance::new_animator`).
+    Animator(RuntimeStateMachineInstanceHandle),
+}
+
+impl Motion {
+    /// What a later command checks against.
+    fn facts(&self) -> Playable {
+        Playable {
+            slots: self.targets.len(),
+            shape: self.shape.clone(),
+            inputs: match &self.playing {
+                Playing::Linear(_) => None,
+                Playing::Animator(machine) => Some(existing_inputs(
+                    &machine.with_instance(StateMachineInstance::state_machine),
+                )),
+            },
+        }
+    }
+}
+
+/// A motion playing while a batch is checked: what a `Bind`, `Input` or
+/// `Fire` on it is checked against.
+#[derive(Clone)]
+struct Playable {
+    slots: usize,
+    shape: Shape,
+    /// An animator's inputs, in its machine's order, each with its kind.
+    inputs: Option<Vec<(PartRef, u16)>>,
+}
+
+/// A definition part: made in this batch, by position among its parts, or
+/// by an earlier one.
+#[derive(Clone, PartialEq)]
+enum PartRef {
+    New(usize),
+    Existing(CoreHandle),
+}
+
+/// The inputs of a machine an earlier batch made, each with its kind.
+fn existing_inputs(machine: &CoreHandle) -> Vec<(PartRef, u16)> {
+    machine
+        .with_downcast::<StateMachine, _>(|machine| {
+            (0..machine.input_count())
+                .filter_map(|index| machine.input(index))
+                .map(|input| {
+                    let kind = input.core_type().unwrap_or_default();
+                    (PartRef::Existing(input), kind)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// One playing follow motion started by `PlayFollow`: seeks its instance from
@@ -334,6 +544,12 @@ mod roster {
         /// Whether `id` is currently a live follow motion.
         pub(in super::super) fn is_playing_follow(&self, id: CommandId) -> bool {
             self.phase(id) == Some(Phase::PlayingFollow)
+        }
+
+        /// Whether `id` plays, before the batch or from it, and the batch
+        /// has not ended it.
+        pub(in super::super) fn is_playing(&self, id: CommandId) -> bool {
+            self.phase(id) == Some(Phase::Playing)
         }
 
         /// The batch plays `id`, which was never played.
@@ -657,8 +873,11 @@ impl Motions {
 /// tree; one whose object was dropped reads as empty, and what keys it is
 /// not applied. It is shared by the motion's instance and its copies, so a
 /// slot written later is read at the next apply.
+///
+/// `pub` so it may appear in `StateInstanceBehavior::play_on`, a method of
+/// a public trait; its module and re-export keep it inside the crate.
 #[derive(Debug, Default)]
-pub(crate) struct MotionTargets {
+pub struct MotionTargets {
     slots: RefCell<Vec<Option<CoreHandle>>>,
 }
 
@@ -677,6 +896,16 @@ impl MotionTargets {
             .cloned()
             .flatten()
             .filter(CoreHandle::is_alive)
+    }
+
+    /// The number of slots, filled or not.
+    fn len(&self) -> usize {
+        self.slots.borrow().len()
+    }
+
+    /// Put `object` in `slot`, which the motion's shape has.
+    fn bind(&self, slot: u32, object: CoreHandle) {
+        self.slots.borrow_mut()[slot as usize] = Some(object);
     }
 
     /// Apply `animation` at `time` to these targets, on `artboard`.
@@ -720,6 +949,52 @@ impl MotionTargets {
             targets: self,
         };
         animation.apply_skipping(&mut target, time, mix, context, skip_properties);
+    }
+}
+
+/// An animator's resets read the values they return to through its targets.
+impl ResetArtboard for MotionTargets {
+    fn resolves(&self, slot: u32) -> bool {
+        self.resolve(slot).is_some()
+    }
+
+    fn double_value(&self, slot: u32, property_key: u32) -> f32 {
+        self.resolve(slot)
+            .and_then(|object| CoreRegistry::get_double_handle(&object, property_key as i32))
+            .unwrap_or_default()
+    }
+
+    fn color_value(&self, slot: u32, property_key: u32) -> u32 {
+        self.resolve(slot)
+            .and_then(|object| CoreRegistry::get_color_handle(&object, property_key as i32))
+            .unwrap_or_default() as u32
+    }
+}
+
+/// An animator's resets write through its targets.
+impl AnimationResetTarget for &MotionTargets {
+    fn resolve(&self, slot: u32) -> Option<CoreHandle> {
+        MotionTargets::resolve(self, slot)
+    }
+
+    fn resolves(&self, slot: u32) -> bool {
+        MotionTargets::resolve(self, slot).is_some()
+    }
+
+    fn property_field_id(property_key: u32) -> u32 {
+        CoreRegistry::property_field_id(property_key as i32) as u32
+    }
+
+    fn set_double(&mut self, slot: u32, property_key: u32, value: f32) -> bool {
+        MotionTargets::resolve(self, slot).is_some_and(|object| {
+            CoreRegistry::set_double_handle(&object, property_key as i32, value)
+        })
+    }
+
+    fn set_color(&mut self, slot: u32, property_key: u32, value: u32) -> bool {
+        MotionTargets::resolve(self, slot).is_some_and(|object| {
+            CoreRegistry::set_color_handle(&object, property_key as i32, value as i32)
+        })
     }
 }
 
@@ -838,10 +1113,18 @@ struct NewPart {
     owner: Option<usize>,
 }
 
-/// The animation a `Play` plays.
+/// The animation or machine a `Play` plays, or the animation a state or a
+/// blend animation plays.
+#[derive(Clone)]
 enum Definition {
     New(usize),
     Existing(CoreHandle),
+}
+
+/// A value an `Input` gives.
+enum InputValue {
+    Bool(bool),
+    Number(f32),
 }
 
 enum Step {
@@ -849,6 +1132,8 @@ enum Step {
         motion: CommandId,
         definition: Definition,
         targets: Vec<Option<Target>>,
+        shape: Shape,
+        animator: bool,
     },
     PlayFollow {
         motion: CommandId,
@@ -869,17 +1154,34 @@ enum Step {
         definition: Definition,
         targets: Vec<Option<Target>>,
     },
+    Bind {
+        motion: CommandId,
+        slot: u32,
+        target: Target,
+    },
+    Input {
+        motion: CommandId,
+        index: u32,
+        value: InputValue,
+    },
+    Fire {
+        motion: CommandId,
+        index: u32,
+    },
 }
 
 /// What a batch does to motions, checked: the definition parts it makes, in
-/// batch order, and its `Play`s and `End`s.
+/// batch order, and its `Play`s, `End`s, `Bind`s, `Input`s and `Fire`s.
 #[derive(Default)]
 pub(in super::super) struct MotionPlan {
     parts: Vec<NewPart>,
     by_id: HashMap<CommandId, usize>,
-    /// The latest animation, keyed object and keyed property made, by
-    /// position among `parts`.
-    latest: [Option<usize>; 3],
+    /// The latest part made of each level (`owner_level`), by position
+    /// among `parts`.
+    latest: [Option<usize>; LEVELS],
+    /// The animation each state or blend animation made in the batch plays
+    /// (`ANIMATION_LINKS`), by its position among `parts`.
+    links: HashMap<usize, Definition>,
     steps: Vec<Step>,
     /// What an earlier batch left, read when the batch is checked.
     before: Motions,
@@ -967,6 +1269,12 @@ impl MotionPlan {
             .any(|step| matches!(step, Step::Play { .. } | Step::PlayFollow { .. }))
     }
 
+    pub(super) fn binds_targets(&self) -> bool {
+        self.steps
+            .iter()
+            .any(|step| matches!(step, Step::Bind { .. }))
+    }
+
     /// A `Create` with no parent of a part other than an interpolator. It
     /// belongs to the latest part of the level above made before it in the
     /// batch, as import's stack gives it.
@@ -988,13 +1296,32 @@ impl MotionPlan {
         {
             return Err(BatchProblem::DuplicateFollow);
         }
+        if let Some(owner) = owner
+            && let Some((_, wanted)) = BLEND_OWNERS
+                .iter()
+                .find(|(blend, _)| *blend == kind_name(kind))
+            && kind_name(self.parts[owner].kind) != *wanted
+        {
+            return Err(BatchProblem::OwnerOfWrongKind {
+                kind,
+                owner: self.parts[owner].kind,
+            });
+        }
         let index = self.parts.len();
-        match part {
-            Part::Animation => self.latest = [Some(index), None, None],
-            Part::KeyedObject => self.latest = [self.latest[0], Some(index), None],
-            Part::Follow => self.latest = [self.latest[0], None, None],
-            Part::KeyedProperty => self.latest[2] = Some(index),
-            Part::KeyFrame | Part::Interpolator => {}
+        if part == Part::Follow {
+            self.latest[1] = None;
+            self.latest[2] = None;
+        } else if let Some(level) = own_level(part) {
+            // A part ends the parts below it in its own stack.
+            let stack = if ANIMATION_LEVELS.contains(&level) {
+                ANIMATION_LEVELS
+            } else {
+                MACHINE_LEVELS
+            };
+            self.latest[level] = Some(index);
+            for below in level + 1..=*stack.end() {
+                self.latest[below] = None;
+            }
         }
         self.by_id.insert(id, index);
         self.parts.push(NewPart {
@@ -1048,7 +1375,7 @@ impl MotionPlan {
         let part = &mut self.parts[self.by_id[&id]];
         let kind = part.kind;
         let object = part.object.as_deref_mut().expect("made at check");
-        if !CoreRegistry::object_supports_property(object, property.into()) {
+        if !part_supports_property(object, property) {
             return Err(BatchProblem::PropertyNotOnKind { kind, property });
         }
         if let Some(problem) = value_problem(kind, property, value) {
@@ -1146,9 +1473,236 @@ impl MotionPlan {
             })
     }
 
+    /// Whether `property` of part `id`, made earlier in this batch, names
+    /// the animation it plays (`ANIMATION_LINKS`).
+    pub(in super::super) fn links_an_animation(&self, id: CommandId, property: u16) -> bool {
+        let kind = self.parts[self.by_id[&id]].kind;
+        let (Some(definition), Some(named)) = (
+            nuxie_schema::definition_by_type_key(kind),
+            schema_property(kind, property),
+        ) else {
+            return false;
+        };
+        ANIMATION_LINKS
+            .iter()
+            .any(|(owner, read)| definition.is_a(owner) && *read == named.name)
+    }
+
+    /// A `Set` of the animation part `id` plays: a LinearAnimation made by
+    /// command before it, named by its id.
+    pub(in super::super) fn link_animation(
+        &mut self,
+        id: CommandId,
+        property: u16,
+        value: &CommandValue,
+    ) -> Result<(), BatchProblem> {
+        let CommandValue::Id(reference) = value else {
+            return Err(BatchProblem::ValueDoesNotFit { property });
+        };
+        let animation = match reference {
+            ObjectRef::Id(animation) => match self.by_id.get(animation) {
+                Some(&index) => {
+                    (self.parts[index].part == Part::Animation).then_some(Definition::New(index))
+                }
+                None => self
+                    .before
+                    .definitions
+                    .get(animation)
+                    .filter(|handle| handle.is_type_of(LinearAnimationBase::TYPE_KEY))
+                    .map(|handle| Definition::Existing(handle.clone())),
+            },
+            ObjectRef::Loaded(_) => None,
+        };
+        let Some(animation) = animation else {
+            return Err(BatchProblem::NotAMotionDefinition(*reference));
+        };
+        self.links.insert(self.by_id[&id], animation);
+        Ok(())
+    }
+
+    /// A whole-number property of part `index`, as made at check.
+    fn uint(&mut self, index: usize, property: u16) -> u32 {
+        let object = self.parts[index]
+            .object
+            .as_deref_mut()
+            .expect("made at check");
+        CoreRegistry::get_uint(object, property.into())
+    }
+
+    /// Every machine the batch makes is one its instance can run: each layer
+    /// has an entry state, each transition leads to a state of its layer and
+    /// keeps the rules of a hold, and each input read is one of the
+    /// machine's, of the kind read. A file that breaks one is refused at
+    /// import; so is a batch. Read after the batch's sets.
+    pub(in super::super) fn check_machines(&mut self) -> Option<BatchError> {
+        let mut first: Option<BatchError> = None;
+        let mut note = |index: usize, problem: BatchProblem, parts: &[NewPart]| {
+            let command = parts[index].command;
+            if first.as_ref().is_none_or(|first| command < first.command) {
+                first = Some(BatchError { command, problem });
+            }
+        };
+        let machines: Vec<usize> = (0..self.parts.len())
+            .filter(|index| self.parts[*index].part == Part::Machine)
+            .collect();
+        for machine in machines {
+            let inputs: Vec<u16> = self
+                .owned_by(machine, Part::Input)
+                .map(|input| self.parts[input].kind)
+                .collect();
+            let input_problem = |input: u32, wanted: &str| match inputs.get(input as usize) {
+                None => Some(BatchProblem::NoSuchInput { input }),
+                Some(kind) if kind_name(*kind) != wanted => {
+                    Some(BatchProblem::InputOfWrongKind { input })
+                }
+                Some(_) => None,
+            };
+            let layers: Vec<usize> = self.owned_by(machine, Part::Layer).collect();
+            for layer in layers {
+                let states: Vec<usize> = self.owned_by(layer, Part::State).collect();
+                if !states
+                    .iter()
+                    .any(|state| self.parts[*state].kind == EntryStateBase::TYPE_KEY)
+                {
+                    note(layer, BatchProblem::NoEntryState, &self.parts);
+                }
+                for (state_index, &state) in states.iter().enumerate() {
+                    let mut readers = vec![state];
+                    readers.extend(self.owned_by(state, Part::BlendAnimation));
+                    let transitions: Vec<usize> = self.owned_by(state, Part::Transition).collect();
+                    for &transition in &transitions {
+                        readers.extend(self.owned_by(transition, Part::Condition));
+                    }
+                    for reader in readers {
+                        let kind = self.parts[reader].kind;
+                        let Some((_, wanted)) = INPUT_READERS
+                            .iter()
+                            .find(|(name, _)| *name == kind_name(kind))
+                        else {
+                            continue;
+                        };
+                        let input = if kind == BlendState1DInputBase::TYPE_KEY {
+                            let input =
+                                self.uint(reader, BlendState1DInputBase::INPUT_ID_PROPERTY_KEY);
+                            // A one-dimensional blend with no input blends at 0.
+                            if input == u32::MAX {
+                                continue;
+                            }
+                            input
+                        } else if kind == BlendAnimationDirectBase::TYPE_KEY {
+                            // Only a direct blend whose source is an input reads one.
+                            if self
+                                .uint(reader, BlendAnimationDirectBase::BLEND_SOURCE_PROPERTY_KEY)
+                                != DirectBlendSource::InputId as u32
+                            {
+                                continue;
+                            }
+                            self.uint(reader, BlendAnimationDirectBase::INPUT_ID_PROPERTY_KEY)
+                        } else {
+                            self.uint(reader, TransitionInputConditionBase::INPUT_ID_PROPERTY_KEY)
+                        };
+                        if let Some(problem) = input_problem(input, wanted) {
+                            note(reader, problem, &self.parts);
+                        }
+                    }
+                    for transition in transitions {
+                        let state_to =
+                            self.uint(transition, StateTransitionBase::STATE_TO_ID_PROPERTY_KEY);
+                        if state_to as usize >= states.len() {
+                            note(
+                                transition,
+                                BatchProblem::StateOutOfRange { state: state_to },
+                                &self.parts,
+                            );
+                            continue;
+                        }
+                        let conditions = self.owned_by(transition, Part::Condition).count();
+                        let hold = self.parts[transition]
+                            .object
+                            .as_deref()
+                            .and_then(|object| object.as_state_transition())
+                            .filter(|transition| transition.is_hold())
+                            .map(|transition| transition.enable_exit_time());
+                        if let Some(enables_exit_time) = hold
+                            && let Some(rule) = state_hold_rule(
+                                state_index,
+                                self.parts[state].kind,
+                                state_to as usize,
+                                enables_exit_time,
+                                conditions,
+                            )
+                        {
+                            note(transition, BatchProblem::InvalidHold { rule }, &self.parts);
+                        }
+                    }
+                }
+            }
+        }
+        first
+    }
+
+    /// Whether `definition` is a StateMachine, which plays as an animator.
+    fn is_machine(&self, definition: &Definition) -> bool {
+        match definition {
+            Definition::New(index) => self.parts[*index].part == Part::Machine,
+            Definition::Existing(handle) => handle.is_type_of(StateMachineBase::TYPE_KEY),
+        }
+    }
+
+    /// What `definition` keys on each slot: an animation's keyed objects, or
+    /// those of every animation a machine's states and blend animations play.
+    fn shape(&self, definition: &Definition) -> Shape {
+        match definition {
+            Definition::New(machine) if self.parts[*machine].part == Part::Machine => {
+                let mut shape = Shape::new();
+                for layer in self.owned_by(*machine, Part::Layer) {
+                    for state in self.owned_by(layer, Part::State) {
+                        let players = std::iter::once(state)
+                            .chain(self.owned_by(state, Part::BlendAnimation));
+                        for player in players {
+                            if let Some(animation) = self.links.get(&player) {
+                                shape.extend(self.animation_shape(animation));
+                            }
+                        }
+                    }
+                }
+                shape
+            }
+            Definition::Existing(machine) if machine.is_type_of(StateMachineBase::TYPE_KEY) => {
+                existing_machine_shape(machine)
+            }
+            animation => self.animation_shape(animation),
+        }
+    }
+
+    /// The inputs of machine `definition`, each with its kind.
+    fn inputs(&self, definition: &Definition) -> Vec<(PartRef, u16)> {
+        match definition {
+            Definition::New(machine) => self
+                .owned_by(*machine, Part::Input)
+                .map(|input| (PartRef::New(input), self.parts[input].kind))
+                .collect(),
+            Definition::Existing(machine) => existing_inputs(machine),
+        }
+    }
+
+    /// The definition part `id` names: made earlier in this batch, or by an
+    /// earlier one.
+    fn part_ref(&self, id: CommandId) -> Option<PartRef> {
+        match self.by_id.get(&id) {
+            Some(&index) => Some(PartRef::New(index)),
+            None => self
+                .before
+                .definitions
+                .get(&id)
+                .cloned()
+                .map(PartRef::Existing),
+        }
+    }
+
     /// Each keyed object of animation `definition` with the keys of its
     /// properties: the slot it names and what its target must have.
-    fn shape(&self, definition: &Definition) -> Vec<(u32, Vec<u32>)> {
+    fn animation_shape(&self, definition: &Definition) -> Shape {
         match definition {
             Definition::New(animation) => self
                 .owned_by(*animation, Part::KeyedObject)
@@ -1195,25 +1749,40 @@ impl MotionPlan {
             .enumerate()
             .skip(owner + 1)
             .take_while(move |(_, candidate)| {
-                level(candidate.part).is_none_or(|candidate| Some(candidate) > ceiling)
+                level(candidate.part).is_none_or(|(stack, candidate)| {
+                    ceiling.is_none_or(|(owner_stack, ceiling)| {
+                        stack != owner_stack || candidate > ceiling
+                    })
+                })
             })
             .filter(move |(_, candidate)| candidate.part == part && candidate.owner == Some(owner))
             .map(|(index, _)| index)
     }
 
-    /// The animation `definition` names for a command at `position`: one
-    /// made earlier in this batch or by an earlier one.
-    fn definition(&self, definition: &ObjectRef, position: usize) -> Option<Definition> {
+    /// The animation `definition` names for a command at `position`, or,
+    /// when `machines`, the animation or state machine: one made earlier in
+    /// this batch or by an earlier one. A `Play` plays either; an exit plays
+    /// an animation, as a machine has no end.
+    fn definition(
+        &self,
+        definition: &ObjectRef,
+        position: usize,
+        machines: bool,
+    ) -> Option<Definition> {
         match definition {
             ObjectRef::Id(id) => match self.by_id.get(id) {
-                Some(&index) => (self.parts[index].part == Part::Animation
+                Some(&index) => ((self.parts[index].part == Part::Animation
+                    || (machines && self.parts[index].part == Part::Machine))
                     && self.parts[index].command < position)
                     .then_some(Definition::New(index)),
                 None => self
                     .before
                     .definitions
                     .get(id)
-                    .filter(|handle| handle.is_type_of(LinearAnimationBase::TYPE_KEY))
+                    .filter(|handle| {
+                        handle.is_type_of(LinearAnimationBase::TYPE_KEY)
+                            || (machines && handle.is_type_of(StateMachineBase::TYPE_KEY))
+                    })
                     .map(|handle| Definition::Existing(handle.clone())),
             },
             ObjectRef::Loaded(_) => None,
@@ -1251,34 +1820,29 @@ impl MotionPlan {
         value == Some(Loop::OneShot.value())
     }
 
-    /// Each slot `definition` keys is given in `targets`, and its target has
-    /// every property keyed on it.
+    /// Each slot `shape` keys is given in `targets`, and its target has every
+    /// property keyed on it. A slot left empty is refused (`SlotEmpty`)
+    /// unless `bindable`: a `Play`'s motion has an id, and a later `Bind`
+    /// fills the slot; an exit has none.
     fn check_targets(
-        &self,
-        definition: &Definition,
+        shape: &Shape,
         targets: &[Option<Target>],
         creates: &[NewObject],
+        bindable: bool,
     ) -> Result<(), BatchProblem> {
-        for (slot, keys) in self.shape(definition) {
+        for (slot, keys) in shape {
+            let slot = *slot;
             let Some(slot_target) = targets.get(slot as usize) else {
                 return Err(BatchProblem::SlotOutOfRange { slot });
             };
             let Some(slot_target) = slot_target else {
+                if bindable {
+                    continue;
+                }
                 return Err(BatchProblem::SlotEmpty { slot });
             };
-            for property in keys {
-                let supported = match slot_target {
-                    Target::Existing(handle, _) => handle
-                        .with(|object| CoreRegistry::object_supports_property(object, property))
-                        .unwrap_or(false),
-                    Target::New(index) => CoreRegistry::object_supports_property(
-                        creates[*index].object.as_deref().expect("made at check"),
-                        property,
-                    ),
-                };
-                if !supported {
-                    return Err(BatchProblem::TargetLacksProperty { slot, property });
-                }
+            if let Some(property) = lacked_key(slot_target, keys, creates) {
+                return Err(BatchProblem::TargetLacksProperty { slot, property });
             }
         }
         Ok(())
@@ -1311,8 +1875,9 @@ impl MotionPlan {
         Ok(resolved)
     }
 
-    /// Check each `Play`, `End` and exit of `commands`, the commands before
-    /// the first one refused, in batch order. A `Play`'s id was given before
+    /// Check each `Play`, `PlayFollow`, `BindSource`, `End`, exit, `Bind`,
+    /// `Input` and `Fire` of `commands`, the commands before the first one
+    /// refused, in batch order. A `Play` or `PlayFollow`'s id was given before
     /// this, from the instance's one mark (`IdMark`), so it is above every
     /// id given before it, motions' and objects' alike. `target` resolves a
     /// tree object a command at a position names. `exits` holds the boxes
@@ -1330,6 +1895,46 @@ impl MotionPlan {
         let is_css_mode = root
             .with_downcast::<Artboard, _>(|artboard| artboard.base.base.is_css_mode())
             .unwrap_or(false);
+        // What a `Bind`, `Input` or `Fire` checks a playing motion against,
+        // by id: the motions playing before the batch, then its `Play`s.
+        let mut facts: HashMap<CommandId, Playable> = self
+            .before
+            .roster
+            .playing()
+            .iter()
+            .map(|motion| (motion.id, motion.facts()))
+            .collect();
+        // The motion a `Bind`, `Input` or `Fire` names, playing.
+        let live = |motion: CommandId,
+                    forecast: &roster::Forecast<'_>,
+                    facts: &HashMap<CommandId, Playable>|
+         -> Result<Playable, BatchProblem> {
+            if forecast.is_playing(motion)
+                && let Some(playable) = facts.get(&motion)
+            {
+                Ok(playable.clone())
+            } else if forecast.was_played(motion) {
+                Err(BatchProblem::NotPlaying(motion))
+            } else {
+                Err(BatchProblem::NoSuchMotion(motion))
+            }
+        };
+        // An animator's input `input` names, by its index, with its kind.
+        let input_at = |this: &Self,
+                        motion: CommandId,
+                        facts: &Playable,
+                        input: CommandId|
+         -> Result<(u32, u16), BatchProblem> {
+            let Some(inputs) = &facts.inputs else {
+                return Err(BatchProblem::NotAnAnimator(motion));
+            };
+            let named = this.part_ref(input);
+            inputs
+                .iter()
+                .position(|(each, _)| Some(each) == named.as_ref())
+                .map(|index| (index as u32, inputs[index].1))
+                .ok_or(BatchProblem::NotAnInput(input))
+        };
         for (position, command) in commands.iter().enumerate() {
             let refuse = |problem| BatchError {
                 command: position,
@@ -1344,7 +1949,7 @@ impl MotionPlan {
                     if root.runtime_artboard_instance().is_none() {
                         return Err(refuse(BatchProblem::NotAnInstance));
                     }
-                    let Some(found) = self.definition(definition, position) else {
+                    let Some(found) = self.definition(definition, position, true) else {
                         return Err(refuse(BatchProblem::NotAMotionDefinition(*definition)));
                     };
                     if self.follow_of(&found).is_some() {
@@ -1366,13 +1971,25 @@ impl MotionPlan {
                         })
                         .collect::<Result<Vec<_>, _>>()
                         .map_err(refuse)?;
-                    self.check_targets(&found, &resolved, creates)
-                        .map_err(refuse)?;
+                    // An empty slot is filled by a later `Bind`.
+                    let shape = self.shape(&found);
+                    Self::check_targets(&shape, &resolved, creates, true).map_err(refuse)?;
+                    let animator = self.is_machine(&found);
                     forecast.play(*motion);
+                    facts.insert(
+                        *motion,
+                        Playable {
+                            slots: resolved.len(),
+                            shape: shape.clone(),
+                            inputs: animator.then(|| self.inputs(&found)),
+                        },
+                    );
                     self.steps.push(Step::Play {
                         motion: *motion,
                         definition: found,
                         targets: resolved,
+                        shape,
+                        animator,
                     });
                 }
                 Command::PlayFollow {
@@ -1387,7 +2004,7 @@ impl MotionPlan {
                     if !is_css_mode {
                         return Err(refuse(BatchProblem::NotCssMode));
                     }
-                    let Some(found) = self.definition(definition, position) else {
+                    let Some(found) = self.definition(definition, position, false) else {
                         return Err(refuse(BatchProblem::NotAMotionDefinition(*definition)));
                     };
                     let Some(follow_part) = self.follow_of(&found) else {
@@ -1409,7 +2026,7 @@ impl MotionPlan {
                         })
                         .collect::<Result<Vec<_>, _>>()
                         .map_err(refuse)?;
-                    self.check_targets(&found, &resolved, creates)
+                    Self::check_targets(&self.shape(&found), &resolved, creates, false)
                         .map_err(refuse)?;
                     let resolved_source = source
                         .map(|source_ref| {
@@ -1483,7 +2100,7 @@ impl MotionPlan {
                     if root.runtime_artboard_instance().is_none() {
                         return Err(refuse(BatchProblem::NotAnInstance));
                     }
-                    let Some(found) = self.definition(definition, position) else {
+                    let Some(found) = self.definition(definition, position, false) else {
                         return Err(refuse(BatchProblem::NotAMotionDefinition(*definition)));
                     };
                     if self.follow_of(&found).is_some() {
@@ -1495,7 +2112,7 @@ impl MotionPlan {
                     if !self.is_one_shot(&found) {
                         return Err(refuse(BatchProblem::ExitLoops));
                     }
-                    self.check_targets(&found, &targets, creates)
+                    Self::check_targets(&self.shape(&found), &targets, creates, false)
                         .map_err(refuse)?;
                     self.steps.push(Step::Exit {
                         element: leaves.element.clone(),
@@ -1504,11 +2121,160 @@ impl MotionPlan {
                         targets,
                     });
                 }
-                _ => {}
+                Command::Bind {
+                    motion,
+                    slot,
+                    object,
+                } => {
+                    let playable = live(*motion, &forecast, &facts).map_err(refuse)?;
+                    if *slot as usize >= playable.slots {
+                        return Err(refuse(BatchProblem::SlotOutOfRange { slot: *slot }));
+                    }
+                    // A bound target asks what a `Play`'s does: a definition
+                    // part is fixed, and a leaving object is named by nothing
+                    // (`target` refuses it as `Leaving`, as a `Set`'s).
+                    let found = target(*object, position);
+                    if self.is_definition_part(*object, found.as_ref().ok(), creates) {
+                        return Err(refuse(BatchProblem::DefinitionIsFixed(*object)));
+                    }
+                    let bound = found.map_err(refuse)?;
+                    for (_, keys) in playable.shape.iter().filter(|(each, _)| each == slot) {
+                        if let Some(property) = lacked_key(&bound, keys, creates) {
+                            return Err(refuse(BatchProblem::TargetLacksProperty {
+                                slot: *slot,
+                                property,
+                            }));
+                        }
+                    }
+                    self.steps.push(Step::Bind {
+                        motion: *motion,
+                        slot: *slot,
+                        target: bound,
+                    });
+                }
+                Command::Input {
+                    motion,
+                    input,
+                    value,
+                } => {
+                    let playable = live(*motion, &forecast, &facts).map_err(refuse)?;
+                    let (index, kind) =
+                        input_at(self, *motion, &playable, *input).map_err(refuse)?;
+                    let value = match (kind, value) {
+                        (StateMachineBoolBase::TYPE_KEY, CommandValue::Bool(value)) => {
+                            InputValue::Bool(*value)
+                        }
+                        (StateMachineNumberBase::TYPE_KEY, CommandValue::Number(value)) => {
+                            if !value.is_finite() {
+                                return Err(refuse(BatchProblem::InputNotFinite(*input)));
+                            }
+                            InputValue::Number(*value)
+                        }
+                        _ => return Err(refuse(BatchProblem::WrongInputKind(*input))),
+                    };
+                    self.steps.push(Step::Input {
+                        motion: *motion,
+                        index,
+                        value,
+                    });
+                }
+                Command::Fire { motion, input } => {
+                    let playable = live(*motion, &forecast, &facts).map_err(refuse)?;
+                    let (index, kind) =
+                        input_at(self, *motion, &playable, *input).map_err(refuse)?;
+                    if kind != StateMachineTriggerBase::TYPE_KEY {
+                        return Err(refuse(BatchProblem::WrongInputKind(*input)));
+                    }
+                    self.steps.push(Step::Fire {
+                        motion: *motion,
+                        index,
+                    });
+                }
+                Command::Create { .. }
+                | Command::Set { .. }
+                | Command::Drop { .. }
+                | Command::Move { .. } => {}
             }
         }
         Ok(())
     }
+}
+
+/// The first of `keys` that `target` lacks, if it lacks one.
+fn lacked_key(target: &Target, keys: &[u32], creates: &[NewObject]) -> Option<u32> {
+    keys.iter().copied().find(|property| {
+        let supported = match target {
+            Target::Existing(handle, _) => handle
+                .with(|object| CoreRegistry::object_supports_property(object, *property))
+                .unwrap_or(false),
+            Target::New(index) => CoreRegistry::object_supports_property(
+                creates[*index].object.as_deref().expect("made at check"),
+                *property,
+            ),
+        };
+        !supported
+    })
+}
+
+/// The object `target` names, once the batch's creates are inserted.
+fn target_handle(target: &Target, creates: &[NewObject]) -> CoreHandle {
+    match target {
+        Target::Existing(object, _) => object.clone(),
+        Target::New(index) => creates[*index].handle.clone().expect("inserted"),
+    }
+}
+
+/// The definition `definition` names, once the batch's parts are inserted.
+fn linked(definition: &Definition, handle: &dyn Fn(usize) -> CoreHandle) -> CoreHandle {
+    match definition {
+        Definition::New(index) => handle(*index),
+        Definition::Existing(definition) => definition.clone(),
+    }
+}
+
+/// `MotionPlan::shape` of a machine an earlier batch made.
+fn existing_machine_shape(machine: &CoreHandle) -> Shape {
+    let layers = machine
+        .with_downcast::<StateMachine, _>(|machine| {
+            (0..machine.layer_count())
+                .filter_map(|index| machine.layer(index))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let mut shape = Shape::new();
+    for layer in layers {
+        let states = layer
+            .with_downcast::<crate::mechanical_port::source::animation::state_machine_layer::StateMachineLayer, _>(
+                |layer| layer.states().to_vec(),
+            )
+            .unwrap_or_default();
+        for state in states {
+            if let Some(animation) = state
+                .with_downcast::<AnimationState, _>(AnimationState::animation)
+                .flatten()
+            {
+                shape.extend(existing_shape(&animation));
+            }
+            let blends = state
+                .with(|state| state.blend_state_animations())
+                .flatten()
+                .unwrap_or_default();
+            for blend in blends {
+                let animation = blend
+                    .with_downcast::<BlendAnimation1D, _>(BlendAnimationDefinition::animation)
+                    .or_else(|| {
+                        blend.with_downcast::<BlendAnimationDirect, _>(
+                            BlendAnimationDefinition::animation,
+                        )
+                    })
+                    .flatten();
+                if let Some(animation) = animation {
+                    shape.extend(existing_shape(&animation));
+                }
+            }
+        }
+    }
+    shape
 }
 
 /// `MotionPlan::shape` of an animation an earlier batch made.
@@ -1540,19 +2306,21 @@ fn existing_shape(animation: &CoreHandle) -> Vec<(u32, Vec<u32>)> {
 impl Artboard {
     /// The motion step of a batch, after its sets and before its rebuild:
     /// insert the definition parts it made and finish them as import does,
-    /// then start and stop its motions and start its exits, in batch order.
-    /// Starting one writes on each target what keying it marks; the
+    /// then start and stop its motions, start its exits and run its binds
+    /// and inputs, in batch order. Starting one writes on each target what
+    /// keying it marks, as a `Bind` does on the object it binds; the
     /// definition is not touched. An exit's box starts leaving through the
     /// exit owner (`Exits::start`), then leaves its parent's layout
-    /// (`Artboard::leave_parent_layout`). Answers the motions played and the
-    /// motions ended.
+    /// (`Artboard::leave_parent_layout`). Answers the motions played, the
+    /// motions ended, whether a slot was bound, and whether a follow source
+    /// was rebound.
     pub(super) fn apply_motions(
         root: &CoreHandle,
         plan: &mut MotionPlan,
         creates: &[NewObject],
-    ) -> (Vec<CommandId>, Vec<CommandId>, bool) {
+    ) -> (Vec<CommandId>, Vec<CommandId>, bool, bool) {
         if plan.parts.is_empty() && plan.steps.is_empty() {
-            return (Vec::new(), Vec::new(), false);
+            return (Vec::new(), Vec::new(), false, false);
         }
         let arena = root
             .with_downcast::<Artboard, _>(|artboard| artboard.core_arena.clone())
@@ -1618,7 +2386,69 @@ impl Artboard {
                     let animation = handle(part.owner.expect("checked"));
                     new_follow_defs.push((animation, this));
                 }
-                Part::Interpolator => {}
+                Part::Interpolator | Part::Machine => {}
+                Part::Input => {
+                    StateMachineImporter::new(handle(part.owner.expect("checked")))
+                        .add_input(Some(this));
+                }
+                Part::Layer => {
+                    StateMachineImporter::new(handle(part.owner.expect("checked"))).add_layer(this);
+                }
+                Part::State => {
+                    StateMachineLayerImporter::new(
+                        handle(part.owner.expect("checked")),
+                        root.clone(),
+                    )
+                    .add_state(this.clone());
+                    if let Some(animation) = plan.links.get(&index) {
+                        let animation = linked(animation, &handle);
+                        let assigned = this
+                            .with_mut(|state| state.animation_state_set_animation_handle(animation))
+                            .unwrap_or(false);
+                        debug_assert!(assigned, "a linked state is an animation state");
+                    }
+                }
+                Part::Transition => {
+                    LayerStateImporter::new(handle(part.owner.expect("checked")))
+                        .add_transition(this);
+                }
+                Part::Condition => {
+                    StateTransitionImporter::new(handle(part.owner.expect("checked")))
+                        .add_condition(this);
+                }
+                Part::BlendAnimation => {
+                    let added = LayerStateImporter::new(handle(part.owner.expect("checked")))
+                        .add_blend_animation(this.clone());
+                    debug_assert!(added, "a checked blend animation's owner is a blend state");
+                    if let Some(animation) = plan.links.get(&index) {
+                        let animation = linked(animation, &handle);
+                        this.with_downcast_mut::<BlendAnimation1D, _>(|blend| {
+                            blend.base.base.set_animation(animation.clone())
+                        })
+                        .or_else(|| {
+                            this.with_downcast_mut::<BlendAnimationDirect, _>(|blend| {
+                                blend.base.base.set_animation(animation)
+                            })
+                        });
+                    }
+                }
+            }
+        }
+        // A machine's states, then its layers, resolve what they name by
+        // index, as at import: a blend transition's exit animation, then a
+        // transition's state and a layer's holds. Its animations are linked
+        // above; a state's `animationId` is never written by command, so the
+        // layer resolves no animation of the instance's file.
+        for (index, part) in plan.parts.iter().enumerate() {
+            if part.part == Part::State {
+                let status = LayerStateImporter::new(handle(index)).resolve();
+                debug_assert_eq!(status, StatusCode::Ok, "a checked state resolves");
+            }
+        }
+        for (index, part) in plan.parts.iter().enumerate() {
+            if part.part == Part::Layer {
+                let status = StateMachineLayerImporter::new(handle(index), root.clone()).resolve();
+                debug_assert_eq!(status, StatusCode::Ok, "a checked layer resolves");
             }
         }
         // Then attach, as the source artboard does for its animations, but
@@ -1649,54 +2479,91 @@ impl Artboard {
                 debug_assert_eq!(status, StatusCode::Ok, "a checked animation attaches");
             }
         }
+        for (index, part) in plan.parts.iter().enumerate() {
+            if part.part == Part::Machine {
+                let status = handle(index)
+                    .with_downcast_mut::<StateMachine, _>(|machine| {
+                        match machine.on_added_dirty(&mut context) {
+                            StatusCode::Ok => machine.on_added_clean(&mut context),
+                            status => status,
+                        }
+                    })
+                    .unwrap_or(StatusCode::MissingObject);
+                debug_assert_eq!(status, StatusCode::Ok, "a checked machine attaches");
+            }
+        }
 
         let instance = (!plan.steps.is_empty())
             .then(|| root.runtime_artboard_instance())
             .flatten();
-        let (mut played, mut ended) = (Vec::new(), Vec::new());
-        let mut started = Vec::new();
+        let before = root
+            .with_downcast::<Artboard, _>(|artboard| {
+                artboard
+                    .command_tree
+                    .as_ref()
+                    .map(|tree| tree.motions.roster.playing().to_vec())
+            })
+            .flatten()
+            .unwrap_or_default();
+        let (mut played, mut ended, mut bound) = (Vec::new(), Vec::new(), false);
+        let mut started: Vec<Rc<Motion>> = Vec::new();
         let mut started_follows = Vec::new();
         let mut rebinds = Vec::new();
         let mut leaving = Vec::new();
-        let resolve_target_handle = |target: &Target| -> CoreHandle {
-            match target {
-                Target::Existing(object, _) => object.clone(),
-                Target::New(index) => creates[*index].handle.clone().expect("inserted"),
-            }
-        };
-        // A motion's start: the marks its keys write on its targets, then
-        // its instance on those targets, from its start.
-        let start = |definition: &Definition, targets: &[Option<Target>]| {
-            let definition = match definition {
-                Definition::New(index) => handle(*index),
-                Definition::Existing(animation) => animation.clone(),
-            };
+        // The objects a motion or an exit plays on, by slot, after the marks
+        // its keys (`shape`) write on each.
+        let place = |shape: &Shape, targets: &[Option<Target>]| {
             let slots: Vec<Option<CoreHandle>> = targets
                 .iter()
-                .map(|target| target.as_ref().map(resolve_target_handle))
+                .map(|target| target.as_ref().map(|target| target_handle(target, creates)))
                 .collect();
-            for (slot, keys) in existing_shape(&definition) {
-                if let Some(Some(target)) = slots.get(slot as usize) {
+            for (slot, keys) in shape {
+                if let Some(Some(target)) = slots.get(*slot as usize) {
                     for key in keys {
-                        mark_keyed_target(target, key);
+                        mark_keyed_target(target, *key);
                     }
                 }
             }
-            let instance = instance.as_ref().expect("checked");
-            let mut animation = LinearAnimationInstance::new(definition, instance.downgrade(), 1.0);
-            animation.set_targets(Rc::new(MotionTargets::new(slots)));
-            RefCell::new(animation)
+            Rc::new(MotionTargets::new(slots))
         };
         for step in &plan.steps {
+            // The motion a step names: started by this batch, or playing.
+            let find = |started: &[Rc<Motion>], motion: CommandId| {
+                started
+                    .iter()
+                    .chain(before.iter())
+                    .find(|playing| playing.id == motion)
+                    .cloned()
+                    .expect("checked")
+            };
             match step {
                 Step::Play {
                     motion,
                     definition,
                     targets,
+                    shape,
+                    animator,
                 } => {
+                    let definition = linked(definition, &handle);
+                    let instance = instance.as_ref().expect("checked");
+                    let targets = place(shape, targets);
+                    let playing = if *animator {
+                        Playing::Animator(StateMachineInstance::new_animator(
+                            definition,
+                            instance.downgrade(),
+                            Rc::clone(&targets),
+                        ))
+                    } else {
+                        let mut animation =
+                            LinearAnimationInstance::new(definition, instance.downgrade(), 1.0);
+                        animation.set_targets(Rc::clone(&targets));
+                        Playing::Linear(RefCell::new(animation))
+                    };
                     started.push(Rc::new(Motion {
                         id: *motion,
-                        instance: start(definition, targets),
+                        targets,
+                        shape: shape.clone(),
+                        playing,
                     }));
                     played.push(*motion);
                 }
@@ -1707,21 +2574,28 @@ impl Artboard {
                     targets,
                     source,
                 } => {
-                    let follow = match follow_part {
-                        Definition::New(index) => handle(*index),
-                        Definition::Existing(follow) => follow.clone(),
-                    };
-                    let source_handle = source.as_ref().map(resolve_target_handle);
+                    let definition = linked(definition, &handle);
+                    let targets = place(&existing_shape(&definition), targets);
+                    let instance = instance.as_ref().expect("checked");
+                    let mut animation =
+                        LinearAnimationInstance::new(definition, instance.downgrade(), 1.0);
+                    animation.set_targets(targets);
+                    let follow = linked(follow_part, &handle);
+                    let source_handle =
+                        source.as_ref().map(|target| target_handle(target, creates));
                     started_follows.push(Rc::new(FollowMotion {
                         id: *motion,
                         follow,
                         source: RefCell::new(source_handle),
-                        instance: start(definition, targets),
+                        instance: RefCell::new(animation),
                     }));
                     played.push(*motion);
                 }
                 Step::BindSource { motion, source } => {
-                    rebinds.push((*motion, source.as_ref().map(resolve_target_handle)));
+                    rebinds.push((
+                        *motion,
+                        source.as_ref().map(|target| target_handle(target, creates)),
+                    ));
                 }
                 Step::End(motion) => ended.push(*motion),
                 Step::Exit {
@@ -1730,7 +2604,50 @@ impl Artboard {
                     definition,
                     targets,
                 } => {
-                    leaving.push((element.clone(), *name, start(definition, targets)));
+                    let definition = linked(definition, &handle);
+                    let targets = place(&existing_shape(&definition), targets);
+                    let instance = instance.as_ref().expect("checked");
+                    let mut animation =
+                        LinearAnimationInstance::new(definition, instance.downgrade(), 1.0);
+                    animation.set_targets(targets);
+                    leaving.push((element.clone(), *name, RefCell::new(animation)));
+                }
+                Step::Bind {
+                    motion,
+                    slot,
+                    target,
+                } => {
+                    let motion = find(&started, *motion);
+                    let object = target_handle(target, creates);
+                    for (_, keys) in motion.shape.iter().filter(|(each, _)| each == slot) {
+                        for key in keys {
+                            mark_keyed_target(&object, *key);
+                        }
+                    }
+                    motion.targets.bind(*slot, object);
+                    if let Playing::Animator(machine) = &motion.playing {
+                        machine.targets_changed();
+                    }
+                    bound = true;
+                }
+                Step::Input {
+                    motion,
+                    index,
+                    value,
+                } => {
+                    if let Playing::Animator(machine) = &find(&started, *motion).playing {
+                        let set = match value {
+                            InputValue::Bool(value) => machine.set_bool_at(*index, *value),
+                            InputValue::Number(value) => machine.set_number_at(*index, *value),
+                        };
+                        debug_assert!(set.is_some(), "a checked input is of its kind");
+                    }
+                }
+                Step::Fire { motion, index } => {
+                    if let Playing::Animator(machine) = &find(&started, *motion).playing {
+                        let fired = machine.fire_at(*index);
+                        debug_assert!(fired.is_some(), "a checked input is a trigger");
+                    }
                 }
             }
         }
@@ -1772,7 +2689,7 @@ impl Artboard {
             Self::leave_parent_layout(element);
         }
         Self::note_owed_time(root);
-        (played, ended, source_rebound)
+        (played, ended, bound, source_rebound)
     }
 
     /// Our layer (UNIV-8055, working choice): which property keys active exits
@@ -1847,10 +2764,20 @@ impl Artboard {
     /// applies the same way, after the motions, reporting nothing; one that
     /// reaches its end applies that pose and is marked for the drop
     /// (`drop_ended_exits`), and one that ended holds that pose. Runs
-    /// whatever the flags, so every route that
-    /// advances the artboard advances its motions once. Answers whether a
-    /// motion moved.
-    pub(crate) fn advance_motions_handle(root: &CoreHandle, elapsed_seconds: f32) -> bool {
+    /// whatever the flags, so every route that advances the artboard
+    /// advances its motions once.
+    ///
+    /// An animator advances as a host's state machine does each frame: by
+    /// the time elapsed on a new frame, or on any advance that carries time,
+    /// then taking the state changes that settles into. The advances of no
+    /// time a frame repeats after its first leave it where it is. It never
+    /// ends by itself. Answers whether a motion moved or an animator wants
+    /// another frame.
+    pub(crate) fn advance_motions_handle(
+        root: &CoreHandle,
+        elapsed_seconds: f32,
+        flags: AdvanceFlags,
+    ) -> bool {
         let (playing, exits) = root
             .with_downcast::<Artboard, _>(|artboard| {
                 artboard.command_tree.as_ref().map(|tree| {
@@ -1865,22 +2792,35 @@ impl Artboard {
         if playing.is_empty() && exits.is_empty() {
             return false;
         }
+        let new_frame = flags.contains(AdvanceFlags::NEW_FRAME);
         // One pass: each motion advances, and the walk sorts it as it goes,
         // into those still playing (in the order they were played) and
-        // those that ended (in the order they ended).
+        // those that ended (in the order they ended). An animator never
+        // ends by itself.
         let mut still = Vec::with_capacity(playing.len());
         let mut ended = Vec::new();
+        let mut keep_going = false;
         for motion in &playing {
-            let Ok(mut instance) = motion.instance.try_borrow_mut() else {
-                still.push(motion.clone());
-                continue;
-            };
-            instance.advance_and_report_to_self(elapsed_seconds);
-            instance.apply(1.0);
-            if instance.keep_going() {
-                still.push(motion.clone());
-            } else {
-                ended.push(motion.id);
+            match &motion.playing {
+                Playing::Linear(instance) => {
+                    let Ok(mut instance) = instance.try_borrow_mut() else {
+                        still.push(motion.clone());
+                        continue;
+                    };
+                    instance.advance_and_report_to_self(elapsed_seconds);
+                    instance.apply(1.0);
+                    if instance.keep_going() {
+                        still.push(motion.clone());
+                    } else {
+                        ended.push(motion.id);
+                    }
+                }
+                Playing::Animator(machine) => {
+                    if new_frame || elapsed_seconds != 0.0 {
+                        keep_going |= machine.advance_animator(elapsed_seconds, new_frame);
+                    }
+                    still.push(motion.clone());
+                }
             }
         }
         if !ended.is_empty() {
@@ -1912,7 +2852,7 @@ impl Artboard {
         if exit_ended {
             Self::note_owed_time(root);
         }
-        elapsed_seconds != 0.0
+        elapsed_seconds != 0.0 || keep_going
     }
 
     /// Whether a motion plays on the instance `root`, or a box of it is
@@ -2039,6 +2979,42 @@ impl Artboard {
     }
 }
 
+/// Whether a definition part accepts a command `Set` on `property`. Nuxie's
+/// `StateTransition.isHold` (60023) is accepted here on the command route so
+/// `CoreRegistry::object_supports_property` stays unchanged for Rive-made files.
+fn part_supports_property(object: &dyn CoreObject, property: u16) -> bool {
+    CoreRegistry::object_supports_property(object, property.into())
+        || (property == StateTransition::IS_HOLD_PROPERTY_KEY
+            && CoreObject::is_type_of(object, StateTransitionBase::TYPE_KEY))
+}
+
+/// The rule a command-built state hold breaks, if it breaks one: a hold on the
+/// state at `state_index` of its layer, of kind `state_kind`, leading to the
+/// state at `state_to_id`. Matches `StateMachineLayerImporter::resolve_state_hold`
+/// without touching the file importer.
+fn state_hold_rule(
+    state_index: usize,
+    state_kind: u16,
+    state_to_id: usize,
+    enables_exit_time: bool,
+    condition_count: usize,
+) -> Option<&'static str> {
+    if state_to_id != state_index {
+        Some("its target is another state")
+    } else if matches!(
+        state_kind,
+        AnyStateBase::TYPE_KEY | EntryStateBase::TYPE_KEY | ExitStateBase::TYPE_KEY
+    ) {
+        Some("it is on an Any, Entry or Exit state")
+    } else if enables_exit_time {
+        Some("it enables exit time")
+    } else if condition_count == 0 {
+        Some("it has no condition")
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     static REBUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -2062,5 +3038,25 @@ impl Artboard {
         self.command_tree
             .as_ref()
             .is_none_or(|tree| tree.motions.roster.agrees())
+    }
+
+    /// Test support: the state each layer of animator `motion` is in, and
+    /// the one it mixes from (`RuntimeStateMachineInstanceHandle::
+    /// current_states`); None when no animator of that id plays.
+    pub(crate) fn animator_states(
+        &self,
+        motion: CommandId,
+    ) -> Option<Vec<(Option<usize>, Option<usize>)>> {
+        let tree = self.command_tree.as_ref()?;
+        let motion = tree
+            .motions
+            .roster
+            .playing()
+            .iter()
+            .find(|each| each.id == motion)?;
+        match &motion.playing {
+            Playing::Animator(machine) => Some(machine.current_states()),
+            Playing::Linear(_) => None,
+        }
     }
 }

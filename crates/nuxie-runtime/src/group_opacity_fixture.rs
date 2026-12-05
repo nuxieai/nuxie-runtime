@@ -114,6 +114,8 @@ pub struct StyledTitle {
     pub stroke: Option<(f32, u32, u64)>,
     /// Optional outer feather on the fill: `(strength, offset_x, offset_y)`.
     pub feather: Option<(f32, f32, f32)>,
+    /// Optional feather on the stroke: `(strength, offset_x, offset_y, inner)`.
+    pub stroke_feather: Option<(f32, f32, f32, bool)>,
     /// `TextOverflow` raw enum value: 0 = visible, 1 = hidden, 2 = clipped,
     /// 3 = ellipsis, 4 = fit.
     pub overflow: u64,
@@ -965,6 +967,19 @@ impl Board<'_> {
                         "SolidColor",
                         &[("parentId", U(stroke)), ("colorValue", Color(stroke_color))],
                     );
+                    if let Some((strength, ox, oy, inner)) = spec.stroke_feather {
+                        self.add(
+                            "Feather",
+                            &[
+                                ("parentId", U(stroke)),
+                                ("spaceValue", U(1)),
+                                ("strength", F(strength)),
+                                ("offsetX", F(ox)),
+                                ("offsetY", F(oy)),
+                                ("inner", B(inner)),
+                            ],
+                        );
+                    }
                 }
                 self.add(
                     "TextValueRun",

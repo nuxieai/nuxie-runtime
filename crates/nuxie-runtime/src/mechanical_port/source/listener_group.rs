@@ -458,6 +458,20 @@ pub trait ListenerGroupBehavior {
     fn press_element(&self) -> Option<CoreHandle> {
         None
     }
+    /// Our layer (UNIV-7709): the tree element this group sits on: a listener
+    /// group resolves its target id through `resolve`, and a press group
+    /// returns its element directly.
+    fn target_element(&self, _resolve: &dyn Fn(u32) -> Option<CoreHandle>) -> Option<CoreHandle> {
+        None
+    }
+    /// Our layer (UNIV-7709): whether this group turns its hit into an opaque
+    /// cover that never early-outs on pointer moves, from one fact
+    /// (`PressGroup`). Listener groups keep upstream's early-out on drawables
+    /// without the OPAQUE flag (rive-runtime
+    /// `src/animation/state_machine_instance.cpp:1197-1205`).
+    fn covers(&self) -> bool {
+        false
+    }
     fn pointer_button(&self, _id: i32) -> PointerButton {
         PointerButton::Primary
     }
@@ -566,6 +580,18 @@ impl ListenerGroupBehavior for ListenerGroup {
     }
     fn listener_handle(&self) -> Option<CoreHandle> {
         self.listener.clone()
+    }
+    fn target_element(&self, resolve: &dyn Fn(u32) -> Option<CoreHandle>) -> Option<CoreHandle> {
+        let target_id = self
+            .listener
+            .as_ref()?
+            .with(|listener| {
+                listener
+                    .as_state_machine_listener()
+                    .map(|listener| listener.target_id())
+            })
+            .flatten()?;
+        resolve(target_id)
     }
     fn mark_in_css(&self) {
         self.in_css.set(true);

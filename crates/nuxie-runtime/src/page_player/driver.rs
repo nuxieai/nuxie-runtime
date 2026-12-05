@@ -659,9 +659,8 @@ impl<'a> SceneWriter<'a> {
     /// chooses, or that carries a view model instance is refused
     /// ([`SceneWriteError::NotReplaceable`]). Always a change otherwise.
     pub fn replace_instance(&mut self, host: &SceneObject) -> Result<bool, SceneWriteError> {
-        let (artboard, machines, handle) = match scene_occurrence(self.artboard, host)? {
+        let (machines, handle) = match scene_occurrence(self.artboard, host)? {
             None => (
-                self.artboard.native_handle(),
                 self.machine
                     .map(|m| m.native_handle())
                     .into_iter()
@@ -674,15 +673,15 @@ impl<'a> SceneWriter<'a> {
                 let handle = occurrence
                     .object_handle(host.local_id)
                     .ok_or(SceneWriteError::NotFound)?;
-                let (Some(artboard), Some(owner)) = (occurrence.artboard(), occurrence.host())
+                let (Some(_artboard), Some(owner)) = (occurrence.artboard(), occurrence.host())
                 else {
                     return Err(SceneWriteError::PathNotFound);
                 };
                 let machines = hosted_machines(&owner, occurrence.host_list_item().as_ref());
-                (artboard, machines, handle)
+                (machines, handle)
             }
         };
-        super::renew::renew_hosted_instance(&artboard, &machines, &handle)
+        super::renew::renew_hosted_instance(&machines, &handle)
             .map_err(|_| SceneWriteError::NotReplaceable)?;
         self.changes += 1;
         Ok(true)

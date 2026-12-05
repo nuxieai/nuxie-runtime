@@ -2240,6 +2240,13 @@ impl HitDrawable {
         }
     }
 
+    /// Mark this hit as an opaque cover that never early-outs on pointer
+    /// moves: one fact for a press group's opacity and no-early-out.
+    fn cover(&self) {
+        self.is_opaque.set(true);
+        self.can_early_out.set(false);
+    }
+
     fn add_listener(&self, group: RuntimeListenerGroupHandle) {
         self.component
             .with_component(|component| {
@@ -2256,6 +2263,9 @@ impl HitDrawable {
                         if group.needs_up_listener(component) {
                             self.has_up_listener.set(true);
                         }
+                    }
+                    if group.covers() {
+                        self.cover();
                     }
                 })
             })
@@ -2515,10 +2525,7 @@ impl HitComponent for HitDrawable {
     }
 
     fn prepare_event(&self, position: Vec2D, hit_type: ListenerType, pointer_id: i32) {
-        if self.can_early_out.get()
-            && (hit_type != ListenerType::Down || !self.has_down_listener.get())
-            && (hit_type != ListenerType::Up || !self.has_up_listener.get())
-        {
+        if self.early_outs(hit_type) {
             #[cfg(any(test, feature = "tools"))]
             {
                 self.early_out_count.set(self.early_out_count.get() + 1);
@@ -5802,7 +5809,7 @@ impl StateMachineInstance {
                     hit.add_listener(group.clone());
                 }
             } else if let Some((hit_target, is_layout)) = Self::hit_target_of(&element) {
-                self.add_to_hit_lookup(hit_target, is_layout, hit_lookup, group.clone(), true);
+                self.add_to_hit_lookup(hit_target, is_layout, hit_lookup, group.clone(), false);
             }
             self.listener_groups.push(group.clone());
             self.tree_sources.presses.push((element.clone(), group));
@@ -7458,25 +7465,19 @@ impl StateMachineInstance {
         } = self;
     }
 
-    /// Forget the pointers held by the listeners whose target `is_target`
-    /// accepts, as `reset_state` forgets every listener's: a press or a hover
-    /// they were tracking is dropped without dispatching anything. Whether
-    /// any listener held a pointer.
-    pub fn release_listener_pointers(&mut self, mut is_target: impl FnMut(u32) -> bool) -> bool {
+    /// Forget the pointers held by the listener and press groups whose target
+    /// `is_target` accepts, as `reset_state` forgets every group's: a press or
+    /// a hover they were tracking is dropped without dispatching anything.
+    /// Whether any group held a pointer.
+    pub fn release_listener_pointers(
+        &mut self,
+        mut is_target: impl FnMut(&CoreHandle) -> bool,
+    ) -> bool {
         let mut released = false;
+        let resolve = |id: u32| self.resolve_artboard_object(id);
         for group in &self.listener_groups {
-            let target = group
-                .with_group(|group| group.listener_handle())
-                .and_then(|listener| {
-                    listener
-                        .with(|listener| {
-                            listener
-                                .as_state_machine_listener()
-                                .map(|listener| listener.target_id())
-                        })
-                        .flatten()
-                });
-            if target.is_some_and(&mut is_target) {
+            let target = group.with_group(|group| group.target_element(&resolve));
+            if target.as_ref().is_some_and(&mut is_target) {
                 group.with_group(|group| {
                     released |= !group.tracked_pointer_ids().is_empty();
                     group.release_all_pointers();

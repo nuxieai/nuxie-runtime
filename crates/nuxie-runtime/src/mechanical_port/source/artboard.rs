@@ -411,6 +411,26 @@ impl Drop for DrawVisitorScope {
     }
 }
 
+/// One kept offscreen raster currently being drawn into on an artboard:
+/// `artboard` is the artboard whose drawing space `bounds` is in, and `stop`
+/// is the root node of the subtree drawn into that raster (clips strictly
+/// above `stop` are not in force inside that raster).
+#[derive(Clone)]
+pub(crate) struct ActiveRaster {
+    pub(crate) artboard: CoreHandle,
+    pub(crate) stop: CoreHandle,
+    pub(crate) bounds: Aabb,
+}
+
+pub(crate) struct ActiveRasterGuard(CoreHandle);
+impl Drop for ActiveRasterGuard {
+    fn drop(&mut self) {
+        self.0.with_downcast::<Artboard, _>(|artboard| {
+            artboard.active_rasters.borrow_mut().pop();
+        });
+    }
+}
+
 /// drawDrawableRange's loop-carried state.
 struct DrawRangeState {
     // Like the C++ method's live `this`, retain the existing runtime root for
@@ -621,6 +641,11 @@ pub struct Artboard {
     // Our layer: how many lift draws of this Screen are running; while one
     // is, its ranges keep what its own draw leaves out.
     pub(crate) drawing_lift: u32,
+    // Our layer: stack of kept offscreen rasters currently being drawn into on
+    // this artboard (BitmapCache, NestedArtboardMeshHost, LayerMask content
+    // and mask canvases, and ArtboardPaintSource). Read by `canvas_boundary`
+    // and `semantic_provider::clip_in_force`.
+    active_rasters: RefCell<Vec<ActiveRaster>>,
     // Our layer, test builds: what a Screen's last draw read of its split, and
     // the content revision after it (css_layout/group_opacity.rs).
     #[cfg(any(test, feature = "testing"))]
@@ -753,6 +778,7 @@ impl Default for Artboard {
             lifts: RefCell::default(),
             flight_escapes: Rc::default(),
             drawing_lift: 0,
+            active_rasters: RefCell::new(Vec::new()),
             #[cfg(any(test, feature = "testing"))]
             split_seen: Cell::default(),
             scripted_objects: LazyVector::default(),
@@ -1565,6 +1591,7 @@ impl Artboard {
             lifts: _,
             flight_escapes: _,
             drawing_lift: _,
+            active_rasters: _,
             #[cfg(feature = "tools")]
                 seen_image_reveal_generation: _,
             #[cfg(feature = "tools")]
@@ -3829,12 +3856,31 @@ impl Artboard {
         root.with_downcast_mut::<Artboard, _>(|a| a.skip_self_transform = previous);
     }
 
-    /// Whether this artboard is currently drawing into its own offscreen
-    /// raster (`render_into_canvas_handle` -> `draw_content_untransformed_handle`,
-    /// used by both `BitmapCache` and `NestedArtboardMeshHost`). Clips above
-    /// this artboard's host are not in force in that raster.
-    pub(crate) fn drawing_own_raster(&self) -> bool {
-        self.skip_self_transform
+    /// The innermost kept offscreen raster currently being drawn into on this
+    /// artboard, if any (`render_into_canvas_handle` for `BitmapCache` and
+    /// `NestedArtboardMeshHost`, `draw_masked_handle` for `LayerMask` content
+    /// and mask canvases, and `ArtboardPaintSource::rasterize`). Read by
+    /// `canvas_boundary` and `semantic_provider::clip_in_force`.
+    pub(crate) fn active_raster(&self) -> Option<ActiveRaster> {
+        self.active_rasters.borrow().last().cloned()
+    }
+
+    /// Records that `artboard` is drawing the subtree rooted at `stop` into a
+    /// kept offscreen raster covering `bounds` in `artboard`'s drawing space,
+    /// popped when the returned guard drops.
+    pub(crate) fn enter_raster(
+        artboard: &CoreHandle,
+        stop: CoreHandle,
+        bounds: Aabb,
+    ) -> ActiveRasterGuard {
+        artboard.with_downcast::<Artboard, _>(|a| {
+            a.active_rasters.borrow_mut().push(ActiveRaster {
+                artboard: artboard.clone(),
+                stop,
+                bounds,
+            });
+        });
+        ActiveRasterGuard(artboard.clone())
     }
 
     /// Our layer: whether this artboard's draw draws anything. A draw of its
@@ -6505,11 +6551,16 @@ impl Artboard {
                 let mut scope =
                     offscreen::CanvasContentScope::new(Some(&host), Some(&coverage), &plan, 0);
                 if let Some(r) = scope.renderer() {
-                    let (source_start, source_end) = mask
+                    let (source, source_start, source_end) = mask
                         .with_downcast::<LayerMask, _>(|m| {
-                            (m.source_start.clone(), m.source_end.clone())
+                            (m.source(), m.source_start.clone(), m.source_end.clone())
                         })
                         .unwrap();
+                    let _raster = Self::enter_raster(
+                        root,
+                        source.unwrap_or_else(|| root.clone()),
+                        plan.bounds,
+                    );
                     Self::draw_drawable_range_handle(
                         root,
                         r,
@@ -6530,6 +6581,11 @@ impl Artboard {
                 let mut scope =
                     offscreen::CanvasContentScope::new(Some(&host), Some(&content), &plan, 0);
                 if let Some(r) = scope.renderer() {
+                    let parent = mask
+                        .with_downcast::<LayerMask, _>(|m| m.parent_handle())
+                        .flatten()
+                        .unwrap_or_else(|| root.clone());
+                    let _raster = Self::enter_raster(root, parent, plan.bounds);
                     Self::draw_drawable_range_handle(
                         root,
                         r,
@@ -6775,7 +6831,19 @@ impl Artboard {
         let revision = root
             .with_downcast::<Artboard, _>(|a| a.dirty_state.0.content_revision.get())
             .unwrap();
+        let drawing_bounds = root
+            .with_downcast::<Artboard, _>(|a| {
+                if a.frame_origin() {
+                    let origin = a.content_origin();
+                    plan.bounds.offset(-origin.x, -origin.y)
+                } else {
+                    plan.bounds
+                }
+            })
+            .unwrap_or(plan.bounds);
+        let _raster = Self::enter_raster(root, root.clone(), drawing_bounds);
         Self::draw_content_untransformed_handle(root, renderer);
+        drop(_raster);
         drop(scope);
         let mut raster = raster.borrow_mut();
         raster.width_px = plan.width_px;

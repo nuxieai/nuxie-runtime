@@ -12,7 +12,7 @@ use std::rc::Rc;
 fn bound_count(live: &Live) -> usize {
     live.root
         .artboard_dirty_handle()
-        .map_or(0, |row| row.bound_state_machines().len())
+        .map_or(0, |row| row.live_bound_machine_anchors().len())
 }
 
 fn board_of(live: &Live) -> crate::ArtboardInstance {

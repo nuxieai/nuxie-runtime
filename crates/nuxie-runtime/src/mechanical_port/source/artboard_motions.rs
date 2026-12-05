@@ -1221,9 +1221,40 @@ impl MotionPlan {
         Ok(())
     }
 
+    /// Whether a part made later in the batch could still belong to part
+    /// `index`: it is the latest of its level, as `create` gives an owner.
+    /// Once a part of its stack at its level or above is made, nothing
+    /// made after can be its own.
+    fn is_open(&self, index: usize) -> bool {
+        own_level(self.parts[index].part).is_some_and(|level| self.latest[level] == Some(index))
+    }
+
+    /// Whether `input`, named by an `Input` or `Fire` to `motion`, could
+    /// still become one of its machine's inputs after a refused command
+    /// (`whole` false): the motion plays a machine this batch makes, still
+    /// open (`is_open`), and `input` names no part yet, so a `Create` after
+    /// the refused command could make it there. A part already made has
+    /// its owner and its kind, so whether it is one, and of which kind, is
+    /// decided.
+    fn input_may_come(
+        &self,
+        played_new: &HashMap<CommandId, usize>,
+        motion: CommandId,
+        input: CommandId,
+        whole: bool,
+    ) -> bool {
+        !whole
+            && played_new
+                .get(&motion)
+                .is_some_and(|&machine| self.part_ref(input).is_none() && self.is_open(machine))
+    }
+
     /// Every keyed property the batch makes has a key frame: applying one
-    /// with none would read a frame it does not have.
-    pub(in super::super) fn check_frames(&self) -> Option<BatchError> {
+    /// with none would read a frame it does not have. Over a batch cut
+    /// short (`whole` false), a keyed property still open (`is_open`) is
+    /// not judged, as a frame made after the refused command would be its
+    /// own; one closed has all the frames it will have.
+    pub(in super::super) fn check_frames(&self, whole: bool) -> Option<BatchError> {
         // A key frame's keyed property is the owner `create` gave it, asked
         // through `owned_by` as every other check asks: a part of the
         // machine stack made between the two ends nothing in the
@@ -1231,7 +1262,9 @@ impl MotionPlan {
         self.parts
             .iter()
             .enumerate()
-            .filter(|(_, part)| part.part == Part::KeyedProperty)
+            .filter(|(index, part)| {
+                part.part == Part::KeyedProperty && (whole || !self.is_open(*index))
+            })
             .find(|(index, _)| self.owned_by(*index, Part::KeyFrame).next().is_none())
             .map(|(_, part)| BatchError {
                 command: part.command,
@@ -1326,8 +1359,11 @@ impl MotionPlan {
     /// has an entry state, each transition leads to a state of its layer and
     /// keeps the rules of a hold, and each input read is one of the
     /// machine's, of the kind read. A file that breaks one is refused at
-    /// import; so is a batch. Read after the batch's sets.
-    pub(in super::super) fn check_machines(&mut self) -> Option<BatchError> {
+    /// import; so is a batch. Read after the batch's sets. Over a batch cut
+    /// short (`whole` false), only a closed layer's entry state is judged
+    /// (`is_open`): a state made later is the open layer's, and an input
+    /// id, a transition's state and a hold's flags can each be set later.
+    pub(in super::super) fn check_machines(&mut self, whole: bool) -> Option<BatchError> {
         let mut first: Option<BatchError> = None;
         let mut note = |index: usize, problem: BatchProblem, parts: &[NewPart]| {
             let command = parts[index].command;
@@ -1353,11 +1389,17 @@ impl MotionPlan {
             let layers: Vec<usize> = self.owned_by(machine, Part::Layer).collect();
             for layer in layers {
                 let states: Vec<usize> = self.owned_by(layer, Part::State).collect();
-                if !states
-                    .iter()
-                    .any(|state| self.parts[*state].kind == EntryStateBase::TYPE_KEY)
+                if (whole || !self.is_open(layer))
+                    && !states
+                        .iter()
+                        .any(|state| self.parts[*state].kind == EntryStateBase::TYPE_KEY)
                 {
                     note(layer, BatchProblem::NoEntryState, &self.parts);
+                }
+                // What follows reads ids and flags a later set could
+                // change: an input id, a transition's state, a hold.
+                if !whole {
+                    continue;
                 }
                 for (state_index, &state) in states.iter().enumerate() {
                     let mut readers = vec![state];
@@ -1632,9 +1674,12 @@ impl MotionPlan {
     /// a position names. `exits` holds the boxes the batch's drops start
     /// leaving, by command, with their targets, checked with the drops; a
     /// drop refused there is not here. What a step reads of a definition
-    /// the batch makes (its keys, whether it loops, its inputs) is read
-    /// after the batch's sets, so it is checked only when every command was
-    /// read (`whole`): a set after a refused command could change it.
+    /// the batch makes is read after the batch's sets. Over a batch cut
+    /// short (`whole` false), what a set or create after the refused
+    /// command could change is not judged: a target's keys, whether an
+    /// exit loops, and an input not made yet (`input_may_come`). What is
+    /// decided by the commands read is: whether the motion is an animator,
+    /// whether a part made is one of its inputs, its kind, and the value.
     #[allow(clippy::too_many_arguments)]
     pub(in super::super) fn check_steps(
         &mut self,
@@ -1657,9 +1702,9 @@ impl MotionPlan {
             .map(|motion| (motion.id, motion.facts()))
             .collect();
         // The motions a `Play` of this batch plays from a definition this
-        // batch makes: what a later step reads of one is not judged unless
-        // `whole`.
-        let mut played_new = std::collections::HashSet::new();
+        // batch makes, with that definition's part: what a set after a
+        // refused command could change of one is not judged unless `whole`.
+        let mut played_new: HashMap<CommandId, usize> = HashMap::new();
         // The motion a `Bind`, `Input` or `Fire` names, playing.
         let live = |motion: CommandId,
                     forecast: &roster::Forecast<'_>,
@@ -1735,8 +1780,8 @@ impl MotionPlan {
                     if whole || !found.is_new() {
                         Self::check_targets(&shape, &resolved, creates, true).map_err(refuse)?;
                     }
-                    if found.is_new() {
-                        played_new.insert(*motion);
+                    if let Definition::New(index) = &found {
+                        played_new.insert(*motion, *index);
                     }
                     let animator = self.is_machine(&found);
                     forecast.play(*motion);
@@ -1829,7 +1874,7 @@ impl MotionPlan {
                         return Err(refuse(BatchProblem::DefinitionIsFixed(*object)));
                     }
                     let bound = found.map_err(refuse)?;
-                    let judged = whole || !played_new.contains(motion);
+                    let judged = whole || !played_new.contains_key(motion);
                     let keyed = playable
                         .shape
                         .iter()
@@ -1854,11 +1899,11 @@ impl MotionPlan {
                     value,
                 } => {
                     let playable = live(*motion, &forecast, &facts).map_err(refuse)?;
-                    if !whole && played_new.contains(motion) {
-                        continue;
-                    }
-                    let (index, kind) =
-                        input_at(self, *motion, &playable, *input).map_err(refuse)?;
+                    let undecided = self.input_may_come(&played_new, *motion, *input, whole);
+                    let (index, kind) = match input_at(self, *motion, &playable, *input) {
+                        Err(BatchProblem::NotAnInput(_)) if undecided => continue,
+                        found => found.map_err(refuse)?,
+                    };
                     let value = match (kind, value) {
                         (StateMachineBoolBase::TYPE_KEY, CommandValue::Bool(value)) => {
                             InputValue::Bool(*value)
@@ -1879,11 +1924,11 @@ impl MotionPlan {
                 }
                 Command::Fire { motion, input } => {
                     let playable = live(*motion, &forecast, &facts).map_err(refuse)?;
-                    if !whole && played_new.contains(motion) {
-                        continue;
-                    }
-                    let (index, kind) =
-                        input_at(self, *motion, &playable, *input).map_err(refuse)?;
+                    let undecided = self.input_may_come(&played_new, *motion, *input, whole);
+                    let (index, kind) = match input_at(self, *motion, &playable, *input) {
+                        Err(BatchProblem::NotAnInput(_)) if undecided => continue,
+                        found => found.map_err(refuse)?,
+                    };
                     if kind != StateMachineTriggerBase::TYPE_KEY {
                         return Err(refuse(BatchProblem::WrongInputKind(*input)));
                     }

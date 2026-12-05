@@ -181,6 +181,13 @@ impl LinearAnimationInstance {
         self.animation.with(f)
     }
 
+    /// The animation's `[start, end]` bounds in seconds for follow seeking:
+    /// `[workStart / fps, workEnd / fps]` when a work area is enabled, else
+    /// `[0, duration / fps]`.
+    pub(crate) fn follow_time_bounds(&self) -> (f32, f32) {
+        (self.cells.start_seconds(), self.cells.end_seconds())
+    }
+
     pub fn clear_spilled_time(&mut self) {
         self.spilled_time = 0.0
     }

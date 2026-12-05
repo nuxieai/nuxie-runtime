@@ -732,6 +732,13 @@ const READ_WHEN_ATTACHED: &[(&str, &str)] = &[
     // a loaded one runs the clone it took, and a fresh one would drop the
     // state that holds (a velocity, a spring in flight).
     ("ScrollConstraint", "physicsId"),
+    // AnimationFollow links are fixed at setup in a scene file and fixed
+    // definition parts on the command route.
+    ("AnimationFollow", "animationId"),
+    ("AnimationFollow", "axis"),
+    ("AnimationFollow", "rangeUnit"),
+    ("AnimationFollow", "rangeStart"),
+    ("AnimationFollow", "rangeEnd"),
 ];
 
 /// Properties read at each use whose change nothing reports: the kind has
@@ -834,6 +841,9 @@ const ACCEPTED_VALUES: &[(u16, &[RangeInclusive<u32>])] = &[
     // (`LinearAnimationCells::global_to_local_seconds`; upstream reaches
     // unreachable there, linear_animation.cpp:222).
     (LinearAnimationBase::LOOP_VALUE_PROPERTY_KEY, &[0..=2]),
+    // AnimationFollow: axis (0 y, 1 x) and rangeUnit (0 points, 1 fraction).
+    (crate::animation_follow::AXIS_PROPERTY_KEY, &[0..=1]),
+    (crate::animation_follow::RANGE_UNIT_PROPERTY_KEY, &[0..=1]),
     // A frame rate of 0 is not listed here: it is refused by the judge the
     // reader holds on (`LinearAnimationCells::hold`), which the batch asks
     // of the animation once its sets are read (`MotionPlan::check_timing`).

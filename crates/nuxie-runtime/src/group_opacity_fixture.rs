@@ -157,6 +157,17 @@ pub enum Item {
         size: (f32, f32),
         items: Vec<Item>,
     },
+    /// A Rive Node with a visible alpha LayerMask whose source node holds
+    /// `source_items` and whose masked node holds `items`, plus a visible
+    /// `ClippingShape` over `clip_at`/`clip_size` attached to the source node
+    /// (`clip_on_source: true`) or to the masked node (`false`).
+    MaskedClipped {
+        clip_at: (f32, f32),
+        clip_size: (f32, f32),
+        clip_on_source: bool,
+        source_items: Vec<Item>,
+        items: Vec<Item>,
+    },
 }
 
 /// An artboard: the root, or a unit a host names.
@@ -882,6 +893,54 @@ impl Board<'_> {
                     "LayerMask",
                     &[("parentId", U(content)), ("sourceId", U(source))],
                 );
+                for child in items {
+                    self.item(content, css_parent, child);
+                }
+            }
+            Item::MaskedClipped {
+                clip_at,
+                clip_size,
+                clip_on_source,
+                source_items,
+                items,
+            } => {
+                let clip_source =
+                    self.add("Node", &[("name", S("clip source")), ("parentId", U(0))]);
+                let clip_rect = self.add(
+                    "Shape",
+                    &[
+                        ("parentId", U(clip_source)),
+                        ("x", F(clip_at.0 + clip_size.0 / 2.0)),
+                        ("y", F(clip_at.1 + clip_size.1 / 2.0)),
+                    ],
+                );
+                self.add(
+                    "Rectangle",
+                    &[
+                        ("parentId", U(clip_rect)),
+                        ("width", F(clip_size.0)),
+                        ("height", F(clip_size.1)),
+                    ],
+                );
+                let mask_source =
+                    self.add("Node", &[("name", S("mask source")), ("parentId", U(0))]);
+                let content = self.add("Node", &[("name", S("masked")), ("parentId", U(parent))]);
+                let clip_parent = if *clip_on_source {
+                    mask_source
+                } else {
+                    content
+                };
+                self.add(
+                    "ClippingShape",
+                    &[("parentId", U(clip_parent)), ("sourceId", U(clip_source))],
+                );
+                self.add(
+                    "LayerMask",
+                    &[("parentId", U(content)), ("sourceId", U(mask_source))],
+                );
+                for child in source_items {
+                    self.item(mask_source, css_parent, child);
+                }
                 for child in items {
                     self.item(content, css_parent, child);
                 }

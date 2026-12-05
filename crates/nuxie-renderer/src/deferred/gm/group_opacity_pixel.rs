@@ -3089,6 +3089,168 @@ fn a_layer_mask_under_a_growing_ancestor_clip_does_not_bake_the_old_clip() {
     );
 }
 
+/// UNIV-7958, round 3 finding 1 (case 1, mask source): a ClippingShape on the
+/// LayerMask's source node sits outside SourceStart..SourceEnd, so it is not
+/// in force on the mask_canvas renderer. A fading 200x200 box at opacity 0.5
+/// under that source node must not be cropped to the 200x50 ClippingShape and
+/// must mask the same 200x200 region as at opacity 1.0.
+#[test]
+fn a_clip_on_a_layer_mask_source_node_does_not_crop_its_fading_box() {
+    let scene = |opacity: f32| {
+        Scene {
+            root: Unit {
+                items: vec![Item::MaskedClipped {
+                    clip_at: (0.0, 0.0),
+                    clip_size: (200.0, 50.0),
+                    clip_on_source: true,
+                    source_items: vec![
+                        Item::Block(Block {
+                            name: Some("fading_mask"),
+                            at: (0.0, 0.0),
+                            size: (200.0, 200.0),
+                            color: Some(WHITE),
+                            opacity: Some(opacity),
+                            items: vec![block((0.0, 0.0), (200.0, 200.0), WHITE)],
+                            ..Block::default()
+                        }),
+                        // Drawn first under the source Node so SourceStart
+                        // precedes fading_mask's LayoutProxy in draw order.
+                        Item::Shape {
+                            at: (0.0, 0.0),
+                            size: (10.0, 10.0),
+                            color: WHITE,
+                        },
+                    ],
+                    items: vec![Item::Shape {
+                        at: (0.0, 0.0),
+                        size: (200.0, 200.0),
+                        color: RED,
+                    }],
+                }],
+                ..Unit::css(200.0, 200.0)
+            },
+            units: Vec::new(),
+            photo: None,
+        }
+        .bytes()
+    };
+
+    let full = render(&scene(1.0), GREEN, (200, 200), PLAIN);
+    assert_reads(
+        full.at(100, 25),
+        [255.0, 0.0, 0.0],
+        1.0,
+        "opacity 1.0 mask source top band",
+    );
+    assert_reads(
+        full.at(100, 120),
+        [255.0, 0.0, 0.0],
+        1.0,
+        "opacity 1.0 mask source bottom band (outside ClippingShape)",
+    );
+
+    let half = render(&scene(0.5), GREEN, (200, 200), PLAIN);
+    assert_reads(
+        half.at(100, 25),
+        [127.5, 127.5, 0.0],
+        1.0,
+        "opacity 0.5 mask source top band",
+    );
+    assert_reads(
+        half.at(100, 120),
+        [127.5, 127.5, 0.0],
+        1.0,
+        "opacity 0.5 mask source bottom band must not be cropped by ClippingShape outside SourceStart..SourceEnd",
+    );
+}
+
+/// UNIV-7958, round 3 finding 1 (case 2, mask content): a LayerMask and a
+/// visible 200x50 ClippingShape on the same parent node place ClipStart..End
+/// outside MaskStart..MaskEnd. On frame 1 the fading box's picture inside
+/// content_canvas must not bake that ClippingShape's crop; on frame 2 after
+/// the ClippingShape is hidden, the cached content_canvas shows the whole box.
+#[test]
+fn a_clip_on_the_same_node_as_a_layer_mask_does_not_bake_into_content_canvas() {
+    use nuxie_runtime::mechanical_port::source::generated::shapes::clipping_shape_base::ClippingShapeBase;
+    use nuxie_runtime::mechanical_port::source::shapes::clipping_shape::ClippingShape;
+
+    let scene = Scene {
+        root: Unit {
+            items: vec![Item::MaskedClipped {
+                clip_at: (0.0, 0.0),
+                clip_size: (200.0, 50.0),
+                clip_on_source: false,
+                source_items: vec![Item::Shape {
+                    at: (0.0, 0.0),
+                    size: (200.0, 200.0),
+                    color: WHITE,
+                }],
+                items: vec![Item::Block(Block {
+                    name: Some("fading"),
+                    at: (0.0, 0.0),
+                    size: (200.0, 200.0),
+                    opacity: Some(0.5),
+                    items: vec![
+                        block((0.0, 0.0), (200.0, 200.0), BLUE),
+                        block((20.0, 20.0), (160.0, 160.0), RED),
+                    ],
+                    ..Block::default()
+                })],
+            }],
+            ..Unit::css(200.0, 200.0)
+        },
+        units: Vec::new(),
+        photo: None,
+    }
+    .bytes();
+
+    let mut live = Live::new(
+        &scene,
+        GREEN,
+        (200, 200),
+        false,
+        RenderMode::RasterOrdering,
+        None,
+    );
+    let frame1 = live.settled(PLAIN);
+    assert_reads(
+        frame1.at(100, 25),
+        [127.5, 127.5, 0.0],
+        1.0,
+        "frame 1 inside 50px ClippingShape on same node as LayerMask",
+    );
+    assert_reads(
+        frame1.at(100, 120),
+        [0.0, 255.0, 0.0],
+        1.0,
+        "frame 1 outside 50px ClippingShape on same node as LayerMask",
+    );
+
+    // Hide the ClippingShape without dirtying the LayerMask.
+    let clip = live
+        .root
+        .with_artboard(|root| root.find_all_handles::<ClippingShape>().into_iter().next())
+        .expect("clipping shape");
+    assert!(CoreRegistry::set_bool_handle(
+        &clip,
+        i32::from(ClippingShapeBase::IS_VISIBLE_PROPERTY_KEY),
+        false,
+    ));
+    let frame2 = live.settled(PLAIN);
+    assert_reads(
+        frame2.at(100, 25),
+        [127.5, 127.5, 0.0],
+        1.0,
+        "frame 2 top band after hiding ClippingShape",
+    );
+    assert_reads(
+        frame2.at(100, 120),
+        [127.5, 127.5, 0.0],
+        1.0,
+        "frame 2 bottom band must not be baked away by ClippingShape on same node as LayerMask",
+    );
+}
+
 /// UNIV-7958, a guard: a Rive-made node, with no CSS record, keeps upstream's
 /// per-paint fade at 0.5 (transform_component.cpp:110-116 multiplies a node's
 /// opacity down to each paint): in the overlap red at 0.5 over blue at 0.5

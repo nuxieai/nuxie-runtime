@@ -5073,7 +5073,7 @@ mod exact_ink_bounds_tests {
         for (edge, a, e) in edges {
             assert!(
                 (a - e).abs() <= tolerance,
-                "{label}: {edge} mismatch: painted_world_bounds={actual:?}, recorded_draw={expected:?} (diff={}, tol={tolerance})",
+                "{label}: {edge} mismatch: ink_world_bounds={actual:?}, recorded_draw={expected:?} (diff={}, tol={tolerance})",
                 (a - e).abs(),
             );
         }
@@ -5083,12 +5083,24 @@ mod exact_ink_bounds_tests {
         let (_factory, _file, _artboard, text_handle) = build_text_artboard(spec);
         let mut bounds = Aabb::default();
         let fidelity = text_handle
-            .with_downcast_mut::<Text, _>(|text| text.painted_world_bounds(&mut bounds))
+            .with_downcast_mut::<Text, _>(|text| text.ink_world_bounds(&mut bounds))
             .unwrap();
         assert_eq!(
             fidelity,
             BoundsFidelity::Exact,
             "{}: expected Exact bounds",
+            spec.label
+        );
+        // Text::painted_world_bounds keeps upstream's Approximate answer so
+        // Rive-made LayerMask sizing is unchanged on this branch.
+        let mut upstream = Aabb::default();
+        let upstream_fidelity = text_handle
+            .with_downcast_mut::<Text, _>(|text| text.painted_world_bounds(&mut upstream))
+            .unwrap();
+        assert_ne!(
+            upstream_fidelity,
+            BoundsFidelity::Exact,
+            "{}: painted_world_bounds stays upstream Approximate",
             spec.label
         );
         let mut renderer = BoundsRenderer::new();
@@ -5255,7 +5267,7 @@ mod exact_ink_bounds_tests {
         controller.select_all();
         let mut bounds = Aabb::default();
         let fidelity = text_handle
-            .with_downcast_mut::<Text, _>(|text| text.painted_world_bounds(&mut bounds))
+            .with_downcast_mut::<Text, _>(|text| text.ink_world_bounds(&mut bounds))
             .unwrap();
         assert_eq!(fidelity, BoundsFidelity::Exact, "selection highlight");
         let mut renderer = BoundsRenderer::new();
@@ -5319,7 +5331,7 @@ mod exact_ink_bounds_tests {
         // Check before draw (uncached color glyph image) AND after draw (cached image).
         let mut uncached = Aabb::default();
         let uncached_fidelity = text_handle
-            .with_downcast_mut::<Text, _>(|text| text.painted_world_bounds(&mut uncached))
+            .with_downcast_mut::<Text, _>(|text| text.ink_world_bounds(&mut uncached))
             .unwrap();
         assert_eq!(uncached_fidelity, BoundsFidelity::Exact);
         let mut renderer = BoundsRenderer::new();
@@ -5330,7 +5342,7 @@ mod exact_ink_bounds_tests {
 
         let mut cached = Aabb::default();
         let cached_fidelity = text_handle
-            .with_downcast_mut::<Text, _>(|text| text.painted_world_bounds(&mut cached))
+            .with_downcast_mut::<Text, _>(|text| text.ink_world_bounds(&mut cached))
             .unwrap();
         assert_eq!(cached_fidelity, BoundsFidelity::Exact);
         assert_bounds_match("color glyphs cached", cached, renderer.recorded, 1e-2);
@@ -5419,7 +5431,7 @@ mod exact_ink_bounds_tests {
         let (_factory, _file, _artboard, text_handle) = build_text_artboard(&spec);
         let mut bounds = Aabb::default();
         let fidelity = text_handle
-            .with_downcast_mut::<Text, _>(|text| text.painted_world_bounds(&mut bounds))
+            .with_downcast_mut::<Text, _>(|text| text.ink_world_bounds(&mut bounds))
             .unwrap();
         assert_eq!(
             fidelity,
@@ -5450,7 +5462,7 @@ mod exact_ink_bounds_tests {
             let (_factory, _file, _artboard, text_handle) = build_text_artboard(spec);
             let mut bounds = Aabb::new(1.0, 1.0, 2.0, 2.0);
             let fidelity = text_handle
-                .with_downcast_mut::<Text, _>(|text| text.painted_world_bounds(&mut bounds))
+                .with_downcast_mut::<Text, _>(|text| text.ink_world_bounds(&mut bounds))
                 .unwrap();
             assert_eq!(
                 fidelity,

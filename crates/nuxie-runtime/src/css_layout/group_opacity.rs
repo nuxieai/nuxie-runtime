@@ -383,11 +383,8 @@ fn box_picture(
         // the walk of the clips above it starts at the box.
         let in_force = match canvas_boundary(owner) {
             CanvasBoundary::Lifted => None,
-            CanvasBoundary::OwnRaster(raster_board) => {
-                crate::source::semantic::semantic_provider::clip_in_force(
-                    owner,
-                    Some(&raster_board),
-                )
+            CanvasBoundary::Raster(raster) => {
+                crate::source::semantic::semantic_provider::clip_in_force(owner, Some(&raster))
             }
             CanvasBoundary::Surface => {
                 crate::source::semantic::semantic_provider::clip_in_force(owner, None)
@@ -408,15 +405,15 @@ fn box_picture(
 /// Where the canvas `owner` is drawing into starts, found by climbing from
 /// `owner`'s artboard through its hosts.
 enum CanvasBoundary {
-    /// A lift is drawing on an artboard below any own-raster boundary: a
+    /// A lift is drawing on an artboard below any kept-raster boundary: a
     /// flight's copy draws out of the clips above its element
     /// (`leave_box_clips`), so those clips are not in force there.
     Lifted,
-    /// This artboard is drawing into its own offscreen raster
-    /// (`Artboard::drawing_own_raster`, used by BitmapCache and mesh hosts),
-    /// so clips above its host are not in force in that raster and the climb
-    /// stops at it.
-    OwnRaster(CoreHandle),
+    /// Drawing into a kept offscreen raster (`Artboard::active_raster`, used
+    /// by BitmapCache, mesh hosts, LayerMask content and mask canvases, and
+    /// ArtboardPaintSource): clips strictly outside that raster's subtree are
+    /// not in force in that raster and the climb stops at it.
+    Raster(crate::source::artboard::ActiveRaster),
     /// Drawing onto the host surface; climb all the way to the root.
     Surface,
 }
@@ -430,10 +427,10 @@ fn canvas_boundary(owner: &CoreHandle) -> CanvasBoundary {
         if !seen.insert(current.clone()) {
             return CanvasBoundary::Lifted;
         }
-        let Some((lifting, own_raster, host)) = current.with_downcast::<Artboard, _>(|artboard| {
+        let Some((lifting, raster, host)) = current.with_downcast::<Artboard, _>(|artboard| {
             (
                 artboard.drawing_lift > 0,
-                artboard.drawing_own_raster(),
+                artboard.active_raster(),
                 artboard.host(),
             )
         }) else {
@@ -442,8 +439,8 @@ fn canvas_boundary(owner: &CoreHandle) -> CanvasBoundary {
         if lifting {
             return CanvasBoundary::Lifted;
         }
-        if own_raster {
-            return CanvasBoundary::OwnRaster(current);
+        if let Some(raster) = raster {
+            return CanvasBoundary::Raster(raster);
         }
         board = host
             .and_then(|host| host.with(|object| object.component_artboard_handle()))

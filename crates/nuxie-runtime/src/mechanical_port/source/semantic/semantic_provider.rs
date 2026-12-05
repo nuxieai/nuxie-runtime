@@ -304,7 +304,7 @@ fn walk_drawn_clips(
     if !walk_rendered_clips(
         component,
         own_clip,
-        flight.map(|flight| &flight.copy),
+        flight.map(|flight| ClipStop::Node(&flight.copy)),
         shapes,
         |artboard, clip, shape| to_root_space(artboard, clip, shape, pose),
     ) {
@@ -612,29 +612,49 @@ fn walk_geometry_clips(
 fn walk_geometry_clips_to(
     component: &CoreHandle,
     spaces: &[(CoreHandle, Mat2D)],
-    stop: Option<&CoreHandle>,
+    raster: Option<&crate::source::artboard::ActiveRaster>,
     mut visit: impl FnMut(RenderedClip) -> bool,
 ) -> bool {
     let mut hosts = None;
-    walk_rendered_clips(component, false, stop, false, |artboard, clip, _| {
-        let clip = if let Some(artboard) = artboard {
-            let find = |spaces: &[(CoreHandle, Mat2D)]| {
-                spaces
-                    .iter()
-                    .find(|(owner, _)| owner == artboard)
-                    .map(|(_, transform)| *transform)
-            };
-            let Some(transform) =
-                find(spaces).or_else(|| find(hosts.get_or_insert_with(|| host_spaces(spaces))))
-            else {
-                return false;
-            };
-            clip.mapped(|point| transform * point)
-        } else {
-            clip
+    let map_space = |artboard: &CoreHandle, hosts: &mut Option<Vec<(CoreHandle, Mat2D)>>| {
+        let find = |spaces: &[(CoreHandle, Mat2D)]| {
+            spaces
+                .iter()
+                .find(|(owner, _)| owner == artboard)
+                .map(|(_, transform)| *transform)
         };
-        visit(clip)
-    })
+        find(spaces).or_else(|| find(hosts.get_or_insert_with(|| host_spaces(spaces))))
+    };
+    let complete = walk_rendered_clips(
+        component,
+        false,
+        raster.map(ClipStop::Raster),
+        false,
+        |artboard, clip, _| {
+            let clip = if let Some(artboard) = artboard {
+                let Some(transform) = map_space(artboard, &mut hosts) else {
+                    return false;
+                };
+                clip.mapped(|point| transform * point)
+            } else {
+                clip
+            };
+            visit(clip)
+        },
+    );
+    if !complete {
+        return false;
+    }
+    if let Some(raster) = raster {
+        let Some(transform) = map_space(&raster.artboard, &mut hosts) else {
+            return false;
+        };
+        let corners = bounds_corners(raster.bounds).map(|point| transform * point);
+        if !visit(RenderedClip::Polygon(corners)) {
+            return false;
+        }
+    }
+    true
 }
 
 /// The drawing spaces of the artboards hosting the query's root (the first
@@ -651,7 +671,7 @@ fn host_spaces(spaces: &[(CoreHandle, Mat2D)]) -> Vec<(CoreHandle, Mat2D)> {
         let Some((host, frame, weak)) = child
             .with(|object| {
                 let artboard = object.as_artboard()?;
-                if artboard.drawing_own_raster() {
+                if artboard.active_raster().is_some() {
                     return None;
                 }
                 let frame_offset = if artboard.frame_origin() {
@@ -723,21 +743,28 @@ pub(crate) fn rendered_geometry_visible_bounds(
 /// The clip in force where `component` draws, as a bound in its artboard's
 /// drawing space: the clips the host geometry reads above it
 /// (`walk_rendered_clips`, its own content clip left out, an artboard's frame
-/// kept, crossing hosts up to `stop`), each by the bound of its path or
-/// polygon, and those bounds joined where they overlap. With `stop` naming an
-/// artboard drawing into its own raster (`Artboard::drawing_own_raster`), the
-/// walk stops there and includes that raster's own bounds, never climbing into
-/// its host. A bound holds every pixel its clip lets through, so nothing
+/// kept, crossing hosts up to `raster`), each by the bound of its path or
+/// polygon, and those bounds joined where they overlap. With `raster` naming
+/// the kept offscreen raster currently being drawn into
+/// (`Artboard::active_raster`), the walk stops at that raster's subtree root
+/// and includes that raster's rectangle, never climbing into clips outside
+/// that raster. A bound holds every pixel its clip lets through, so nothing
 /// outside it draws. None when the walk can't finish or nothing bounds both
 /// axes: an axis a clip leaves open reaches `clip_local_bounds`'s far edge.
-pub(crate) fn clip_in_force(component: &CoreHandle, stop: Option<&CoreHandle>) -> Option<Aabb> {
+pub(crate) fn clip_in_force(
+    component: &CoreHandle,
+    raster: Option<&crate::source::artboard::ActiveRaster>,
+) -> Option<Aabb> {
     const OPEN: f32 = 1.0e6;
     let artboard = component
         .with(|object| object.component_artboard_handle())
         .flatten()?;
     let mut bound: Option<Aabb> = None;
-    let complete =
-        walk_geometry_clips_to(component, &[(artboard, Mat2D::identity())], stop, |clip| {
+    let complete = walk_geometry_clips_to(
+        component,
+        &[(artboard, Mat2D::identity())],
+        raster,
+        |clip| {
             let next = match &clip {
                 RenderedClip::Path(path, _) => path.bounds(),
                 RenderedClip::Polygon(corners) => {
@@ -762,7 +789,8 @@ pub(crate) fn clip_in_force(component: &CoreHandle, stop: Option<&CoreHandle>) -
                 )
             }));
             true
-        });
+        },
+    );
     let bound = bound.filter(|_| complete)?;
     (bound.left() > -OPEN && bound.top() > -OPEN && bound.right() < OPEN && bound.bottom() < OPEN)
         .then_some(bound)
@@ -776,6 +804,15 @@ pub(crate) fn rendered_geometry_contains_point(
     walk_geometry_clips(component, spaces, |clip| clip.contains(point))
 }
 
+#[derive(Clone, Copy)]
+enum ClipStop<'a> {
+    /// Stop after this node's clips (a lifted flight's copy root).
+    Node(&'a CoreHandle),
+    /// Stop at the active kept raster's subtree root (or its artboard),
+    /// skipping clipping shapes attached strictly outside that subtree.
+    Raster(&'a crate::source::artboard::ActiveRaster),
+}
+
 /// Yield each rendered clip once, crossing hosts into their parent
 /// artboards. Own paint precedes the owner's content clip, but stays
 /// inside an artboard's frame and any clipping shapes that cover it.
@@ -785,7 +822,7 @@ pub(crate) fn rendered_geometry_contains_point(
 fn walk_rendered_clips(
     component: &CoreHandle,
     own_clip: bool,
-    stop: Option<&CoreHandle>,
+    stop: Option<ClipStop<'_>>,
     shapes: bool,
     mut visit: impl FnMut(Option<&CoreHandle>, RenderedClip, Option<ClipShape>) -> bool,
 ) -> bool {
@@ -847,8 +884,7 @@ fn walk_rendered_clips(
                 .component_parent_handle()
                 .or_else(|| object.as_artboard().and_then(Artboard::host));
             let fallback = if let Some(artboard) = object.as_artboard() {
-                let own_raster = stop == Some(&owner) && artboard.drawing_own_raster();
-                (artboard.clip() || own_raster).then(|| {
+                artboard.clip().then(|| {
                     let origin = artboard.content_origin();
                     let bounds = Aabb::from_ltwh(
                         -origin.x,
@@ -868,12 +904,7 @@ fn walk_rendered_clips(
                             )),
                         )
                     });
-                    (
-                        bounds_corners(bounds),
-                        Some(owner.clone()),
-                        shapes,
-                        artboard.clip(),
-                    )
+                    (bounds_corners(bounds), Some(owner.clone()), shapes, true)
                 })
             } else if skip_own
                 || lifted_past
@@ -951,16 +982,26 @@ fn walk_rendered_clips(
                     return None;
                 }
                 let artboard = shape.base.artboard_handle();
+                let parent = shape.base.parent_handle();
                 let path = shape
                     .path()
                     .map(|path| (path.raw_path().clone(), path.fill_rule()));
-                Some((artboard, path))
+                Some((artboard, parent, path))
             }) else {
                 return false;
             };
-            let Some((artboard, path)) = clip else {
+            let Some((artboard, shape_parent, path)) = clip else {
                 continue;
             };
+            if let Some(ClipStop::Raster(raster)) = stop
+                && artboard.as_ref() == Some(&raster.artboard)
+                && !crate::source::layer_mask::LayerMask::encloses(
+                    Some(&raster.stop),
+                    shape_parent.as_ref(),
+                )
+            {
+                continue;
+            }
             // A visible clip without a path suppresses drawing altogether.
             let Some((path, rule)) = path else {
                 return false;
@@ -994,7 +1035,11 @@ fn walk_rendered_clips(
                 return false;
             }
         }
-        if stop == Some(&owner) {
+        if match stop {
+            Some(ClipStop::Node(node)) => node == &owner,
+            Some(ClipStop::Raster(raster)) => raster.stop == owner || raster.artboard == owner,
+            None => false,
+        } {
             return true;
         }
         current = parent;

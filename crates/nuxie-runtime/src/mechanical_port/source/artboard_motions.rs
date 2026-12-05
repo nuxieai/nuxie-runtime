@@ -959,11 +959,12 @@ impl MotionPlan {
             .any(|step| matches!(step, Step::Exit { .. }))
     }
 
-    /// Whether the batch starts any motion (`Step::Play`).
+    /// Whether the batch starts any motion (`Step::Play` or
+    /// `Step::PlayFollow`): what `apply_motions` reports as played.
     pub(super) fn plays_motions(&self) -> bool {
         self.steps
             .iter()
-            .any(|step| matches!(step, Step::Play { .. }))
+            .any(|step| matches!(step, Step::Play { .. } | Step::PlayFollow { .. }))
     }
 
     /// A `Create` with no parent of a part other than an interpolator. It

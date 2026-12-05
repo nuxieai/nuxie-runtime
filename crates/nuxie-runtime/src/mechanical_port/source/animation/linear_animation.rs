@@ -380,6 +380,89 @@ impl LinearAnimationOwner {
         }
     }
 
+    /// Our layer (UNIV-8055): apply like `apply`, skipping properties returned
+    /// by `skip_properties` for each resolved target. Only called by CSS-mode
+    /// follow links/motions when a box is leaving.
+    pub(crate) fn apply_skipping(
+        &self,
+        artboard: &mut dyn crate::mechanical_port::source::animation::keyed_object::KeyedObjectContext,
+        mut time: f32,
+        mix: f32,
+        context: Option<&dyn KeyFrameValueContext>,
+        skip_properties: &dyn Fn(&CoreHandle) -> Vec<u32>,
+    ) {
+        let (objects, cells) = self.with(|animation| {
+            time = animation.base.cells().quantized(time);
+            (
+                animation.keyed_objects.snapshot(),
+                animation.keyed_object_cells.snapshot(),
+            )
+        });
+        for (object, cells) in objects.iter().zip(cells.iter()) {
+            match cells {
+                Some(cells) => {
+                    KeyedObject::apply_cells_skipping(
+                        cells,
+                        artboard,
+                        time,
+                        mix,
+                        context,
+                        skip_properties,
+                    );
+                }
+                None => {
+                    let cells = object
+                        .with_downcast::<KeyedObject, _>(|ko| Rc::clone(ko.base.cells()))
+                        .expect("animation application retains its KeyedObject");
+                    KeyedObject::apply_cells_skipping(
+                        &cells,
+                        artboard,
+                        time,
+                        mix,
+                        context,
+                        skip_properties,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Collect every non-callback property key this animation keys on objects
+    /// matching `target` via `resolve_id`.
+    pub(crate) fn collect_keyed_properties_for(
+        &self,
+        resolve_id: &dyn Fn(u32) -> Option<CoreHandle>,
+        target: &CoreHandle,
+        out: &mut Vec<u32>,
+    ) {
+        let (objects, cells) = self.with(|animation| {
+            (
+                animation.keyed_objects.snapshot(),
+                animation.keyed_object_cells.snapshot(),
+            )
+        });
+        for (object, cells) in objects.iter().zip(cells.iter()) {
+            let cells = match cells {
+                Some(cells) => Rc::clone(cells),
+                None => object
+                    .with_downcast::<KeyedObject, _>(|ko| Rc::clone(ko.base.cells()))
+                    .expect("animation retains its KeyedObject"),
+            };
+            if resolve_id(cells.object_id()).as_ref() != Some(target) {
+                continue;
+            }
+            for property in cells.properties().iter() {
+                let key = property.cells.property_key();
+                if !crate::mechanical_port::source::generated::core_registry::CoreRegistry::is_callback(
+                    key,
+                ) && !out.contains(&key)
+                {
+                    out.push(key);
+                }
+            }
+        }
+    }
+
     pub(crate) fn report_keyed_callbacks(
         &self,
         reporter: &mut dyn KeyedCallbackReporter,

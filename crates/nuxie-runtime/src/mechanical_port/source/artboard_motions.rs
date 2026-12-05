@@ -438,6 +438,20 @@ mod exits {
             !self.ended.get() || self.drops_its_box()
         }
 
+        /// Collect every non-callback property key this exit keys on `target`.
+        pub(in super::super) fn collect_owned_properties(
+            &self,
+            target: &CoreHandle,
+            out: &mut Vec<u32>,
+        ) {
+            if !self.element.is_alive() {
+                return;
+            }
+            if let Ok(instance) = self.instance.try_borrow() {
+                instance.collect_keyed_properties_for(target, out);
+            }
+        }
+
         /// The drop this exit's end asks for: once it ended, if its box is
         /// the outermost leaving one, as its `Drop` named it.
         pub(in super::super) fn drop_at_end(&self) -> Option<Command> {
@@ -684,6 +698,28 @@ impl MotionTargets {
             targets: self,
         };
         animation.apply(&mut target, time, mix, context);
+    }
+    /// Apply `animation` at `time` to these targets, on `artboard`, skipping
+    /// properties returned by `skip_properties` for each resolved target.
+    pub(crate) fn apply_skipping(
+        &self,
+        artboard: &RuntimeArtboardInstanceHandle,
+        animation: &LinearAnimationOwner,
+        time: f32,
+        mix: f32,
+        context: Option<&dyn KeyFrameValueContext>,
+        skip_properties: &dyn Fn(&CoreHandle) -> Vec<u32>,
+    ) {
+        let root = artboard.core_handle();
+        let arena = root
+            .retain_arena()
+            .expect("live Artboard animation retains its object arena");
+        let mut target = TargetContext {
+            arena,
+            root,
+            targets: self,
+        };
+        animation.apply_skipping(&mut target, time, mix, context, skip_properties);
     }
 }
 
@@ -1729,6 +1765,43 @@ impl Artboard {
         }
         Self::note_owed_time(root);
         (played, ended, source_rebound)
+    }
+
+    /// Our layer (UNIV-8055, working choice): which property keys active exits
+    /// on `root` own for `target`. Empty unless `target` is a leaving box or
+    /// inside one, and empty when no box on `root` is leaving.
+    pub(crate) fn exit_owned_properties(root: &CoreHandle, target: &CoreHandle) -> Vec<u32> {
+        if !LayoutComponent::is_within_leaving_in_artboard(target) {
+            return Vec::new();
+        }
+        let exits = root
+            .with_downcast::<Artboard, _>(|artboard| {
+                artboard
+                    .command_tree
+                    .as_ref()
+                    .filter(|tree| tree.has_exits())
+                    .map(|tree| tree.motions.exits.exits())
+            })
+            .flatten();
+        let Some(exits) = exits else {
+            return Vec::new();
+        };
+        let mut owned = Vec::new();
+        for exit in &exits {
+            exit.collect_owned_properties(target, &mut owned);
+        }
+        owned
+    }
+
+    /// Whether any box on `root` is currently leaving with an exit.
+    pub(crate) fn has_exits_handle(root: &CoreHandle) -> bool {
+        root.with_downcast::<Artboard, _>(|artboard| {
+            artboard
+                .command_tree
+                .as_ref()
+                .is_some_and(|tree| tree.has_exits())
+        })
+        .unwrap_or(false)
     }
 
     /// Our layer (UNIV-7604): seek and apply every playing command-route follow

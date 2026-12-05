@@ -2945,4 +2945,96 @@ mod tests {
             "unknown-bound box inside a flight must not borrow a crop from outer_skipped"
         );
     }
+
+    /// UNIV-8032 table row 15: a `LiftEntry` spliced into a fading box's draw
+    /// run makes `box_run` return `None`, so the box takes no picture.
+    #[test]
+    fn drawn_run_table_row_15_lift_entry_excludes_box_picture() {
+        use crate::css_layout::lift::Lift;
+        use crate::group_opacity_fixture::{Block, Item, Overflow, Scene, Unit};
+        use crate::{File, RuntimeFactoryHandle};
+        use nuxie_render_api::{PersistentFactory, RecordingFactory};
+
+        let mut factory = PersistentFactory::new(RecordingFactory::new());
+        let scene = Scene {
+            root: Unit {
+                frame_clip: false,
+                overflow: Overflow::Visible,
+                items: vec![Item::Block(Block {
+                    name: Some("fading"),
+                    at: (20.0, 20.0),
+                    size: (120.0, 120.0),
+                    opacity: Some(0.5),
+                    items: vec![Item::Block(Block {
+                        name: Some("inner"),
+                        at: (10.0, 10.0),
+                        size: (60.0, 60.0),
+                        color: Some(0xffff_0000),
+                        ..Block::default()
+                    })],
+                    ..Block::default()
+                })],
+                ..Unit::css(300.0, 300.0)
+            },
+            units: Vec::new(),
+            photo: None,
+        };
+        let file = File::import(
+            &scene.bytes(),
+            RuntimeFactoryHandle::from_factory(&mut factory).unwrap(),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let root = file.with_file(File::artboard_default).unwrap();
+        for _ in 0..3 {
+            root.advance_default(1.0 / 60.0);
+        }
+        let board = root.core_handle();
+        let fading = root
+            .with_artboard(|artboard| artboard.find_handle::<LayoutComponent>("fading"))
+            .expect("fading box");
+        let inner = root
+            .with_artboard(|artboard| artboard.find_handle::<LayoutComponent>("inner"))
+            .expect("inner box");
+        let proxy = fading
+            .with(|object| {
+                object
+                    .as_layout_component()
+                    .and_then(LayoutComponent::existing_proxy)
+                    .cloned()
+                    .map(RuntimeDrawableOccurrence::runtime_proxy)
+            })
+            .flatten()
+            .expect("fading proxy");
+
+        assert!(
+            box_run(&proxy, &fading).is_some(),
+            "before splicing LiftEntry, box_run succeeds"
+        );
+        assert!(
+            box_picture(&board, &proxy, &fading).is_some(),
+            "before splicing LiftEntry, fading box takes a picture"
+        );
+
+        let lift = Lift::new(board.clone(), inner, fading.clone());
+        let lift_entry = lift.entry();
+        let next = proxy.with(Drawable::prev_drawable).flatten();
+        lift_entry.with_mut(|d| {
+            d.prev = next.as_ref().map(RuntimeDrawableOccurrence::downgrade);
+        });
+        proxy.with_mut(|d| {
+            d.prev = Some(lift_entry.downgrade());
+        });
+
+        assert!(
+            box_run(&proxy, &fading).is_none(),
+            "with LiftEntry in the run, box_run returns None"
+        );
+        assert!(
+            box_picture(&board, &proxy, &fading).is_none(),
+            "with LiftEntry in the run, box_picture returns None"
+        );
+    }
 }

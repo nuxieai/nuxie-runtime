@@ -5367,3 +5367,46 @@ fn text_stroke_with_inner_flagged_feather_is_not_cropped_in_fading_box() {
         |x, y| Some(clip_ref.at(x, y)),
     );
 }
+
+/// UNIV-8032: empty and whitespace-only text inside a non-clipping fading box
+/// with two overlapping painted siblings and no clip in force still produces
+/// one picture so the overlap reads the group fade without the lower sibling
+/// showing through.
+#[test]
+fn empty_and_whitespace_text_in_unclipped_fading_box_keep_one_picture() {
+    for (what, text) in [("empty text", ""), ("whitespace-only text", "   ")] {
+        let scene = |opacity: f32| {
+            Scene {
+                root: Unit {
+                    frame_clip: false,
+                    overflow: Overflow::Visible,
+                    items: vec![Item::Block(Block {
+                        name: Some("fading"),
+                        at: (20.0, 20.0),
+                        size: (160.0, 160.0),
+                        opacity: Some(opacity),
+                        items: vec![
+                            block((0.0, 0.0), (100.0, 100.0), RED),
+                            block((40.0, 40.0), (100.0, 100.0), BLUE),
+                            Item::Title {
+                                at: (10.0, 10.0),
+                                size: (120.0, 40.0),
+                                text,
+                                color: BLACK,
+                            },
+                        ],
+                        ..Block::default()
+                    })],
+                    ..Unit::css(300.0, 300.0)
+                },
+                units: Vec::new(),
+                photo: None,
+            }
+            .bytes()
+        };
+        let full = render(&scene(1.0), GREEN, FRAME, PLAIN);
+        let half = render(&scene(0.5), GREEN, FRAME, PLAIN);
+        assert_half(&half, &full, GREEN, ALL, what);
+        one_picture(&half, what);
+    }
+}

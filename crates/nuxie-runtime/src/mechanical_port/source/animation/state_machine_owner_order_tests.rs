@@ -889,3 +889,69 @@ fn rive_made_scene_sorts_hits_in_place_without_allocating_and_keeps_pre_1557_ord
         );
     }
 }
+
+#[test]
+fn rive_made_scene_holds_no_tree_sources_and_keeps_thin_bound_handle() {
+    use crate::mechanical_port::source::artboard::RuntimeArtboardDirtyHandle;
+    use crate::mechanical_port::source::math::vec2d::Vec2D;
+    use crate::mechanical_port::source::pointer_button::PointerButton;
+    use crate::{File, RuntimeFactoryHandle};
+    use nuxie_render_api::{PersistentFactory, RecordingFactory};
+    use std::path::PathBuf;
+
+    let pre_1557_entry_size = std::mem::size_of::<std::rc::Weak<dyn std::any::Any>>();
+    let entry_size = RuntimeArtboardDirtyHandle::bound_machine_entry_size();
+    assert!(
+        entry_size <= pre_1557_entry_size,
+        "bound_machines entry must not grow past pre-#1557 Weak<dyn Any> ({entry_size} bytes > {pre_1557_entry_size} bytes)"
+    );
+
+    let upstream = PathBuf::from(
+        std::env::var("RIVE_RUNTIME_DIR")
+            .unwrap_or_else(|_| "/Users/levi/dev/oss/rive-runtime".to_owned()),
+    )
+    .join("tests/unit_tests/assets");
+
+    let fixtures = [
+        "click_event.riv",
+        "capture_listeners.riv",
+        "hit_test_nested.riv",
+        "interactive_scrolling.riv",
+        "text_listener_simpler.riv",
+    ];
+    for rel in fixtures {
+        let bytes = std::fs::read(upstream.join(rel)).unwrap_or_else(|e| panic!("read {rel}: {e}"));
+        let mut factory = PersistentFactory::new(RecordingFactory::new());
+        let file = File::import(
+            &bytes,
+            RuntimeFactoryHandle::from_factory(&mut factory).expect("factory"),
+            None,
+            None,
+            None,
+        )
+        .unwrap_or_else(|| panic!("{rel} imports"));
+        let artboard = file
+            .with_file(File::artboard_default)
+            .expect("default artboard");
+        if let Some(vm) = file.with_file(|f| {
+            f.create_default_view_model_instance_for_artboard(artboard.core_handle())
+        }) {
+            artboard.bind_view_model_instance(Some(vm));
+        }
+        let machine = artboard
+            .default_state_machine()
+            .or_else(|| artboard.state_machine_at(0))
+            .unwrap_or_else(|| panic!("{rel} has a state machine"));
+        machine.advance_and_apply(0.0);
+        machine.with_instance_mut(|m| {
+            m.pointer_move(Vec2D::new(10.0, 10.0), 0.0, 0);
+            m.pointer_down(Vec2D::new(10.0, 10.0), 0, PointerButton::Primary);
+            m.pointer_up(Vec2D::new(10.0, 10.0), 0, PointerButton::Primary);
+        });
+        machine.advance_and_apply(0.016);
+        assert!(
+            !machine.with_instance(|m| m.has_tree_sources()),
+            "{rel}: Rive-made scene with no command batch must hold no tree_sources"
+        );
+    }
+}

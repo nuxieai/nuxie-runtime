@@ -2488,16 +2488,25 @@ removed no host leaves them. A C host reads the receipt in
 `NuxSceneCommandOutcome` (below, "A batch through a driver round").
 
 A state machine instance bound to the instance follows each batch (stage 2,
-UNIV-7709). An instance is made in two parts. Its once part comes from its
-definition and lives as long as it does: inputs, layers, data binds, view
-model watchers, a listener group for each pointer listener (which tracks
-each pointer's gesture), nested event links and script instances. Its tree
-part is derived from the tree in one place (`derive_tree_part`): the hit
-components, the focus, keyboard, semantic and gamepad groups, the groups a
-scroll provides, a scripted drawable's hit, the text inputs' groups and the
-capture hits, sorted to draw order. Each instance registers a weak handle
-with its artboard instance when it is made. When a batch will rebuild
-(`needs_tree_part_derived`), each live machine is told in two paired halves:
+UNIV-7709, UNIV-8074). At bind time, every instance runs the pre-#1557
+single-pass initialization and the zero-allocation in-place hit sort
+(`sort_hit_components_in_place`), allocating no `TreeSources` sidecar and
+registering a thin weak handle (`Weak<RefCell<StateMachineInstance>>`, one
+pointer) with its artboard instance. One gate (`StateMachineInstance::follows_tree`,
+true iff the `TreeSources` sidecar is present) guards every command-following
+path. A Rive-made file that receives no command batch never allocates
+`TreeSources` and never runs the allocating mapped hit sort.
+
+When the first command batch that needs a derive (`needs_tree_part_derived`)
+reaches a live bound machine, `ensure_tree_sources` populates the `TreeSources`
+sidecar lazily from the machine's live listener groups and hit components
+before the batch changes the tree. From that point on, the instance has a once
+part (inputs, layers, data binds, view model watchers, a listener group for
+each pointer listener, nested event links and script instances) and a tree part
+derived in one place (`derive_tree_part`: hit components, focus, keyboard,
+semantic and gamepad groups, component-provided groups, scripted drawable hits,
+text inputs' groups and capture hits, sorted by the one-walk mapped sort).
+Each live machine is told in two paired halves:
 
 - Before the tree changes (`before_batch_changes`), after `apply_creates`
   succeeds and before `apply_drops` removes anything from the arena, once

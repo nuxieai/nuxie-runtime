@@ -113,12 +113,11 @@ struct ArtboardDirtyState {
     draw_order_change_counter: Cell<u8>,
     host: RefCell<Option<ArtboardHostAttachment>>,
     quiet_host_row: Cell<u32>,
-    // Our layer (UNIV-7604, UNIV-7709): the state machine instances bound to
-    // this artboard instance, each by a weak handle. A batch that edits the
-    // tree has each live one derive its tree part again.
-    bound_machines: RefCell<
-        Vec<crate::mechanical_port::source::animation::state_machine_instance::RuntimeStateMachineInstanceWeakHandle>,
-    >,
+    // Our layer (UNIV-7604, UNIV-7709, UNIV-8074): the state machine instances
+    // bound to this artboard instance, each by a thin weak handle (one pointer,
+    // half of pre-#1557's `Weak<dyn Any>`). A batch that edits the tree has
+    // each live one derive its tree part again.
+    bound_machines: RefCell<Vec<Weak<RefCell<StateMachineInstance>>>>,
     // Our layer (UNIV-7710): whether this instance owes time: a motion by
     // command plays on it, or a box of it is leaving
     // (`RuntimeArtboardDirtyHandle::owes_time`).
@@ -169,25 +168,19 @@ impl Default for RuntimeArtboardDirtyHandle {
 impl RuntimeArtboardDirtyHandle {
     /// Our layer (UNIV-7604): a state machine instance bound to this
     /// artboard instance.
-    pub(crate) fn bind_state_machine(
-        &self,
-        machine: crate::mechanical_port::source::animation::state_machine_instance::RuntimeStateMachineInstanceWeakHandle,
-    ) {
+    pub(crate) fn bind_state_machine(&self, machine: Weak<RefCell<StateMachineInstance>>) {
         let mut machines = self.0.bound_machines.borrow_mut();
         machines.retain(|machine| machine.upgrade().is_some());
         machines.push(machine);
     }
     /// Our layer (UNIV-7709): the live state machine instances bound to this
     /// artboard instance, in the order they were bound.
-    pub(crate) fn bound_state_machines(
-        &self,
-    ) -> Vec<crate::mechanical_port::source::animation::state_machine_instance::RuntimeStateMachineInstanceHandle>
-    {
+    pub(crate) fn bound_state_machines(&self) -> Vec<Rc<RefCell<StateMachineInstance>>> {
         self.0
             .bound_machines
             .borrow()
             .iter()
-            .filter_map(|machine| machine.upgrade())
+            .filter_map(Weak::upgrade)
             .collect()
     }
     /// Our layer (UNIV-7604): whether a state machine instance is bound to
@@ -198,6 +191,10 @@ impl RuntimeArtboardDirtyHandle {
             .borrow()
             .iter()
             .any(|machine| machine.upgrade().is_some())
+    }
+    #[cfg(test)]
+    pub(crate) fn bound_machine_entry_size() -> usize {
+        std::mem::size_of::<Weak<RefCell<StateMachineInstance>>>()
     }
     /// Our layer (UNIV-7710): this instance's own motions and exits began or
     /// stopped owing time (`Artboard::note_owed_time`, their one caller).

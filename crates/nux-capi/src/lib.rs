@@ -4123,13 +4123,11 @@ fn player_operation_body(
                 return publish_player_step_failure(out_result, status, message);
             }
         },
-        Playback::LinearAnimation(_) | Playback::StaticArtboard
-            if !inputs.is_empty() || !focus_inputs.is_empty() =>
-        {
+        Playback::LinearAnimation(_) | Playback::StaticArtboard if !inputs.is_empty() => {
             return publish_player_step_failure(
                 out_result,
                 NuxStatus::NotFound,
-                "named and focus inputs require a state-machine player",
+                "named inputs require a state-machine player",
             );
         }
         Playback::LinearAnimation(_) | Playback::StaticArtboard => Vec::new(),

@@ -3021,3 +3021,144 @@ fn a_fading_box_holding_text_takes_a_tight_picture_in_kept_rasters_and_lift_pass
         scopes(&flying)
     );
 }
+
+/// UNIV-8027: a stroked horizontal line, vertical line, single-point round-cap
+/// path, or zero-scaled box with an unscaled stroke inside a non-clipping
+/// fading box treats the empty Exact bound as unknown rather than cropping the
+/// picture to the 50x50 box.
+fn assert_fading_box_does_not_crop_stroked_child(what: &str, child: Item) {
+    let make = |frame_clip: bool| {
+        Scene {
+            root: Unit {
+                frame_clip,
+                items: vec![Item::Block(Block {
+                    name: Some("fading"),
+                    at: (10.0, 10.0),
+                    size: (50.0, 50.0),
+                    color: Some(0xffff_ffff),
+                    opacity: Some(0.5),
+                    items: vec![child.clone()],
+                    ..Block::default()
+                })],
+                ..Unit::css(300.0, 300.0)
+            },
+            units: Vec::new(),
+            photo: None,
+        }
+        .bytes()
+    };
+
+    // Clipped 300x300 root: the unknown bound borrows the clip in force
+    // (320x320 quantized), never cropping to the 50x50 box (64x64).
+    let clipped = Stage::new(&make(true), 2048).frame(IDENTITY);
+    assert_eq!(
+        canvas_sizes(&clipped),
+        [(320, 320)],
+        "{what} (clipped): must borrow clip in force instead of cropping to 50x50 box"
+    );
+    assert_eq!(composites(&clipped), [0.5], "{what} (clipped) composites");
+    assert!(scopes(&clipped).is_empty(), "{what} (clipped) no scope");
+
+    // Unclipped root: the unknown bound has no clip to borrow, so it takes
+    // no picture rather than cropping to the 50x50 box (64x64).
+    let unclipped = Stage::new(&make(false), 2048).frame(IDENTITY);
+    assert!(
+        canvas_sizes(&unclipped).is_empty(),
+        "{what} (unclipped): must not crop to 50x50 box, got {:?}",
+        canvas_sizes(&unclipped)
+    );
+    assert!(
+        !scopes(&unclipped).is_empty(),
+        "{what} (unclipped): falls back to opacity scopes"
+    );
+}
+
+#[test]
+fn fading_box_stroked_horizontal_line_canvas_does_not_crop() {
+    assert_fading_box_does_not_crop_stroked_child(
+        "horizontal line",
+        Item::StrokedPath {
+            points: vec![(100.0, 100.0), (200.0, 100.0)],
+            thickness: 10.0,
+            color: 0xffff_0000,
+            cap: 0,
+            transform_affects_stroke: true,
+        },
+    );
+}
+
+#[test]
+fn fading_box_stroked_vertical_line_canvas_does_not_crop() {
+    assert_fading_box_does_not_crop_stroked_child(
+        "vertical line",
+        Item::StrokedPath {
+            points: vec![(100.0, 100.0), (100.0, 200.0)],
+            thickness: 10.0,
+            color: 0xffff_0000,
+            cap: 0,
+            transform_affects_stroke: true,
+        },
+    );
+}
+
+#[test]
+fn fading_box_stroked_single_point_round_cap_canvas_does_not_crop() {
+    assert_fading_box_does_not_crop_stroked_child(
+        "single-point round cap",
+        Item::StrokedPath {
+            points: vec![(150.0, 150.0), (150.0, 150.0)],
+            thickness: 20.0,
+            color: 0xffff_0000,
+            cap: 1,
+            transform_affects_stroke: true,
+        },
+    );
+}
+
+#[test]
+fn fading_box_stroked_zero_scaled_css_box_canvas_does_not_crop() {
+    assert_fading_box_does_not_crop_stroked_child(
+        "zero-scaled CSS box with unscaled stroke",
+        Item::Block(Block {
+            name: Some("collapsed_css"),
+            at: (100.0, 100.0),
+            size: (80.0, 40.0),
+            scale: Some((1.0, 0.0)),
+            stroke: Some((10.0, 0xffff_0000)),
+            stroke_transform_affects: Some(false),
+            ..Block::default()
+        }),
+    );
+}
+
+#[test]
+fn fading_box_stroked_zero_scaled_non_css_layout_box_canvas_does_not_crop() {
+    assert_fading_box_does_not_crop_stroked_child(
+        "zero-scaled non-CSS layout box with unscaled stroke",
+        Item::StrokedLayoutBox {
+            at: (100.0, 100.0),
+            size: (80.0, 40.0),
+            scale: (1.0, 0.0),
+            thickness: 10.0,
+            color: 0xffff_0000,
+            transform_affects_stroke: false,
+            foreground: false,
+        },
+    );
+}
+
+#[test]
+fn fading_box_stroked_zero_scaled_foreground_layout_canvas_does_not_crop() {
+    assert_fading_box_does_not_crop_stroked_child(
+        "zero-scaled layout box with unscaled foreground stroke",
+        Item::StrokedLayoutBox {
+            at: (100.0, 100.0),
+            size: (80.0, 40.0),
+            scale: (1.0, 0.0),
+            thickness: 10.0,
+            color: 0xffff_0000,
+            transform_affects_stroke: false,
+            foreground: true,
+        },
+    );
+}

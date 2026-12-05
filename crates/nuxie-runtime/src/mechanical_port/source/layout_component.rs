@@ -2456,6 +2456,13 @@ impl LayoutComponent {
     pub fn has_shape_paints(&self) -> bool {
         !self.paints.shape_paints().is_empty()
     }
+    /// Our layer: whether this box's proxy draws any of its own paints. A box
+    /// at `visibility: hidden` keeps its clip and held fade for what it holds
+    /// (`keeps_scope_hidden`), and draws none of its own paints. Read by both
+    /// `draw_proxy_scoped` and the group-opacity bounds walk (`drawn_run`).
+    pub(crate) fn proxy_paints(&self) -> bool {
+        !self.keeps_scope_hidden() && self.has_shape_paints()
+    }
     pub fn shape_paint_container(&self) -> &ShapePaintContainer {
         &self.paints
     }
@@ -3201,12 +3208,10 @@ impl LayoutComponent {
             self.save_clip(renderer);
         }
         // A box at `visibility: hidden` keeps its clip and its held fade for
-        // what it holds, and draws none of its own paints
-        // (`keeps_scope_hidden`). Every caller comes here: its proxy, its
-        // picture and a Screen's passes.
-        let paints = paints.filter(|_| !self.keeps_scope_hidden());
+        // what it holds, and draws none of its own paints (`proxy_paints`).
+        // Every caller comes here: its proxy, its picture and a Screen's passes.
         if let Some(paints) = paints
-            && self.has_shape_paints()
+            && self.proxy_paints()
         {
             let scope = paints * held;
             let scoped = scope < 1.0;

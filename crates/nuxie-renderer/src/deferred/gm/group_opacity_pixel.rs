@@ -2316,7 +2316,12 @@ fn a_fading_box_holding_a_layer_mask_fades_as_one_picture() {
                     items: vec![Item::Masked {
                         at: AT,
                         size: (160.0, 160.0),
-                        items: red_over_blue_items(),
+                        items: vec![Item::Block(Block {
+                            at: (0.0, 0.0),
+                            size: (160.0, 160.0),
+                            items: red_over_blue_items(),
+                            ..Block::default()
+                        })],
                     }],
                     ..Block::default()
                 })],

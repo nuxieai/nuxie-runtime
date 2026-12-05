@@ -1407,14 +1407,16 @@ pub(crate) fn is_box_proxy(entry: &RuntimeDrawableOccurrence) -> bool {
     box_of(entry).is_some()
 }
 
-/// Whether `entry` paints ink of its own when drawn. Bracket markers (clip
-/// starts, layer mask markers, and `closes_bracket`, which `ScreenPass::step`
-/// reads for clip ends and a box's closing `LayoutComponent::draw`), a box
-/// proxy with no shape paints (`LayoutComponent::has_shape_paints`, which
-/// `LayoutComponent::draw_proxy_scoped` reads), and a shape or foreground
-/// drawable with no shape paints draw nothing into a picture. Both the draw
-/// path (`draw_range_scoped`) and the bounds walk (`drawn_run`) read this.
-pub(crate) fn entry_paints(entry: &RuntimeDrawableOccurrence) -> bool {
+/// Whether `entry` paints ink of its own when `drawn_run` walks a box's run.
+/// Bracket markers (clip starts, layer mask markers, and `closes_bracket`,
+/// which `ScreenPass::step` reads for clip ends and a box's closing
+/// `LayoutComponent::draw`), a box proxy that draws no own paints
+/// (`LayoutComponent::proxy_paints`, shared with `draw_proxy_scoped`), and a
+/// shape or foreground drawable with no shape paints draw nothing themselves.
+/// `MaskStart` is skipped here without jumping to `MaskEnd`, so `drawn_run`
+/// walks the masked group's inner drawables directly and bounds them. Read
+/// only by `drawn_run`.
+fn entry_paints(entry: &RuntimeDrawableOccurrence) -> bool {
     if entry.is_clip_start() || entry.layer_mask_marker().is_some() || closes_bracket(entry) {
         return false;
     }
@@ -1423,7 +1425,7 @@ pub(crate) fn entry_paints(entry: &RuntimeDrawableOccurrence) -> bool {
             .with(|object| {
                 object
                     .as_layout_component()
-                    .is_some_and(LayoutComponent::has_shape_paints)
+                    .is_some_and(LayoutComponent::proxy_paints)
             })
             .unwrap_or(false);
     }
@@ -2235,9 +2237,12 @@ fn box_clip(layout: &LayoutComponent) -> Term {
 /// paints, up to `end`, the box, which paints nothing. The walk is upstream's
 /// `rangeDrawBounds` (artboard.cpp:3183), which a layer mask reads for its
 /// run, with its skips: what won't draw, what an empty clip hides, and clip
-/// and mask markers. It also leaves out what our layer draws elsewhere or
-/// not at all: an entry of `root`'s copy flying in place, which its lift
-/// draws (css_layout/lift.rs), and a box's own paint with no shape paint.
+/// and mask markers. It does not jump from `MaskStart` to `MaskEnd`, so a
+/// masked group contributes the bounds of its inner drawables (exact, or
+/// `Unknown` when any inner drawable has non-exact bounds; never nothing). It
+/// also leaves out what our layer draws elsewhere or not at all: an entry of
+/// `root`'s copy flying in place, which its lift draws (css_layout/lift.rs),
+/// and a box proxy that draws no own paints (`LayoutComponent::proxy_paints`).
 /// Only an exact bound counts, since a picture cuts off anything its box
 /// misses: one an entry pads (a text's, whose glyphs can reach past its line
 /// boxes; a nested artboard's that doesn't clip) or can't give (a mesh's), and

@@ -11839,27 +11839,33 @@ fn first_line_difference(held: &str, drawn: &str) -> String {
     )
 }
 
-/// Each shape's composer, by tree place and kind: what its local paths were
-/// built from, what they would be built from now, and their points.
+/// Each shape's composer, by tree place and kind: its world transform, what
+/// its local paths were built from, what they would be built from now, and
+/// their points and verbs.
 fn local_builds(
     root: &CoreHandle,
 ) -> Vec<(
     String,
     String,
+    crate::mechanical_port::source::math::mat2d::Mat2D,
     crate::mechanical_port::source::shapes::path_composer::LocalBuild,
 )> {
     let (_, order) = tree_paths(root);
     order
         .iter()
         .filter_map(|(handle, place)| {
-            let builder = handle
-                .with(|object| object.as_shape().map(|shape| shape.path_builder()))
+            let (world, builder) = handle
+                .with(|object| {
+                    object
+                        .as_shape()
+                        .map(|shape| (shape.world_transform(), shape.path_builder()))
+                })
                 .flatten()?;
             let ComponentOccurrenceHandle::PathComposer(composer) = builder else {
                 return None;
             };
             let build = composer.upgrade()?.borrow().local_build();
-            Some((place.clone(), kind_name(handle), build))
+            Some((place.clone(), kind_name(handle), world, build))
         })
         .collect()
 }
@@ -11916,7 +11922,7 @@ fn within_composer_judgment(
     b_frames: &[Snapshot; 2],
 ) -> Result<Vec<String>, String> {
     use crate::mechanical_port::source::{
-        math::vec2d::Vec2D,
+        math::{mat2d::Mat2D, path_types::PathVerb, vec2d::Vec2D},
         shapes::path_composer::{LocalPathInput, local_inputs_unchanged},
     };
     use std::collections::BTreeSet;
@@ -11927,29 +11933,75 @@ fn within_composer_judgment(
             .map(|point| (point.x.to_bits(), point.y.to_bits()))
             .collect()
     };
+    let mat_bits = |m: Mat2D| -> [u32; 6] { std::array::from_fn(|i| m[i].to_bits()) };
+    let max_point_distance = |a_pts: &[Vec2D], b_pts: &[Vec2D]| -> f64 {
+        a_pts.iter().zip(b_pts).fold(0.0_f64, |worst, (pa, pb)| {
+            let d = ((pa.x as f64) - (pb.x as f64)).hypot((pa.y as f64) - (pb.y as f64));
+            if d.is_nan() { f64::NAN } else { worst.max(d) }
+        })
+    };
+    // Control-polygon chord count of a path: perturbing every vertex by at most
+    // delta changes each chord's length by at most 2 * delta, so total arc
+    // length changes by at most 2 * chords * delta.
+    let control_chords = |verbs: &[PathVerb]| -> usize {
+        verbs
+            .iter()
+            .map(|verb| match verb {
+                PathVerb::Move => 0,
+                PathVerb::Line | PathVerb::Close => 1,
+                PathVerb::Quad => 2,
+                PathVerb::Cubic => 3,
+            })
+            .sum()
+    };
+    // Float arithmetic rounding slack for derived path arithmetic itself;
+    // added only when a derived path's kept local input actually moved
+    // (input_delta > 0.0).
+    let float_ulp_slack = |points: &[Vec2D]| -> f64 {
+        let max_coord = points.iter().fold(1.0_f64, |m, p| {
+            m.max((p.x as f64).abs()).max((p.y as f64).abs())
+        });
+        16.0 * f32::EPSILON as f64 * max_coord
+    };
     let transforms = |inputs: &[LocalPathInput]| -> Vec<([u32; 6], bool)> {
         inputs
             .iter()
-            .map(|input| {
-                (
-                    std::array::from_fn(|i| input.transform[i].to_bits()),
-                    input.skipped,
-                )
-            })
+            .map(|input| (mat_bits(input.transform), input.skipped))
             .collect()
     };
     let (a_builds, b_builds) = (local_builds(&a.root), local_builds(&b.root));
     if a_builds.len() != b_builds.len() {
         return Err("the instances have different shapes".to_owned());
     }
+    struct KeptShape {
+        local_delta: f64,
+        local_chords: usize,
+        clockwise_delta: f64,
+        clockwise_chords: usize,
+        world: Mat2D,
+    }
     let mut kept: Vec<(String, Points, Points)> = Vec::new();
-    let mut kept_places: BTreeSet<String> = BTreeSet::new();
-    for ((place, kind, a_build), (_, _, b_build)) in a_builds.iter().zip(&b_builds) {
+    let mut kept_shapes: HashMap<String, KeptShape> = HashMap::new();
+    for ((place, kind, a_world, a_build), (_, _, b_world, b_build)) in
+        a_builds.iter().zip(&b_builds)
+    {
         let paths = [
-            ("local path", &a_build.local, &b_build.local),
-            ("clockwise path", &a_build.clockwise, &b_build.clockwise),
+            (
+                "local path",
+                &a_build.local,
+                &b_build.local,
+                &a_build.local_verbs,
+                &b_build.local_verbs,
+            ),
+            (
+                "clockwise path",
+                &a_build.clockwise,
+                &b_build.clockwise,
+                &a_build.clockwise_verbs,
+                &b_build.clockwise_verbs,
+            ),
         ];
-        if paths.iter().all(|(_, a, b)| bits(a) == bits(b)) {
+        if paths.iter().all(|(_, a, b, _, _)| bits(a) == bits(b)) {
             continue;
         }
         let shape = format!("{kind} {place}");
@@ -11972,26 +12024,150 @@ fn within_composer_judgment(
                  from other inputs"
             ));
         }
-        kept_places.insert(place.clone());
-        for (which, a, b) in paths {
-            if bits(a) != bits(b) {
-                kept.push((format!("{shape} {which}"), bits(a), bits(b)));
+        if mat_bits(*a_world) != mat_bits(*b_world) {
+            return Err(format!(
+                "{shape}: world transform differs despite kept local paths"
+            ));
+        }
+        for (which, a_pts, b_pts, a_verbs, b_verbs) in paths {
+            if a_verbs != b_verbs {
+                return Err(format!("{shape} {which}: verbs differ"));
+            }
+            if a_pts.len() != b_pts.len() {
+                return Err(format!("{shape} {which}: point counts differ"));
+            }
+            if bits(a_pts) != bits(b_pts) {
+                kept.push((format!("{shape} {which}"), bits(a_pts), bits(b_pts)));
             }
         }
+        kept_shapes.insert(
+            place.clone(),
+            KeptShape {
+                local_delta: max_point_distance(&a_build.local, &b_build.local),
+                local_chords: control_chords(&a_build.local_verbs),
+                clockwise_delta: max_point_distance(&a_build.clockwise, &b_build.clockwise),
+                clockwise_chords: control_chords(&a_build.clockwise_verbs),
+                world: *a_world,
+            },
+        );
     }
-    // Paint effects, inner feathers, and clips sourcing a shape whose composer
-    // kept its local path inherit those exact point bits from it.
-    if !kept_places.is_empty() {
+    // Paint effects, inner feathers, and clips sourcing a kept shape may differ
+    // only by what that shape's observed local path difference explains after
+    // passing through the effect and transform that build the derived path.
+    // World-space effects, clips reading only world paths, and effects without
+    // an analytic bound (such as GroupEffect or ScriptedPathEffect) receive no
+    // tolerance and must match to the bit.
+    if !kept_shapes.is_empty() {
         use crate::mechanical_port::source::shapes::{
             clipping_shape::ClippingShape,
-            paint::{effects_container::EffectsContainer, feather::Feather},
+            paint::{
+                dash::Dash,
+                dash_path::DashPath,
+                effects_container::EffectsContainer,
+                feather::Feather,
+                shape_paint::{ShapePaintPathKind, ShapePaintType},
+                trim_path::TrimPath,
+            },
         };
-        let derived = |root: &CoreHandle| -> Vec<(String, Points)> {
+        struct DerivedPath {
+            label: String,
+            verbs: Vec<PathVerb>,
+            points: Vec<Vec2D>,
+            bound: Option<f64>,
+        }
+        // Carry an observed local path difference `(input_delta, input_chords)`
+        // through a paint's local effect chain. Returns `None` when the effect
+        // is in world space, its input did not move, or an effect in the chain
+        // has no derived bound.
+        let effect_chain_bound = |paint: &CoreHandle,
+                                  input_delta: f64,
+                                  input_chords: usize,
+                                  effect_is_local: bool|
+         -> Option<f64> {
+            if !effect_is_local || input_delta == 0.0 {
+                return None;
+            }
+            let (paint_type, provider, effects) = paint
+                .with_mut(|object| {
+                    let paint = object.as_shape_paint_mut()?;
+                    Some((
+                        paint.paint_type(),
+                        *paint.path_provider(),
+                        paint.effects_container.effects().to_vec(),
+                    ))
+                })
+                .flatten()?;
+            let mut delta = input_delta;
+            let mut chords = input_chords;
+            for effect in effects {
+                let step_path = effect
+                    .with_mut(|object| object.as_stroke_effect_mut()?.effect_path(&provider))
+                    .flatten();
+                let (step_chords, step_slack) = match &step_path {
+                    Some(path) => {
+                        let path = path.borrow();
+                        let raw = path.raw_path();
+                        (control_chords(raw.verbs()), float_ulp_slack(raw.points()))
+                    }
+                    None => (chords, 0.0),
+                };
+                if let Some(next_delta) = effect.with_downcast::<TrimPath, _>(|trim| {
+                    // Each control chord's length shifts by at most 2 * delta,
+                    // so total contour length L shifts by at most dl = 2 * chords * delta.
+                    // TrimPath places start and end at L * (param + render_offset)
+                    // with render_offset in [0, 1); wrapping and contour sum add
+                    // up to (1 + max(|start|, |end|) + 1) * dl along unit-speed
+                    // arc length, plus delta from vertex perturbation.
+                    let dl = 2.0 * (chords as f64) * delta;
+                    let scale = (trim.base.start().abs().max(trim.base.end().abs()) as f64) + 1.0;
+                    delta + (1.0 + scale) * dl + step_slack
+                }) {
+                    delta = next_delta;
+                    chords = step_chords;
+                } else if let Some(next_delta) = effect.with_downcast::<DashPath, _>(|dash_path| {
+                    if paint_type == ShapePaintType::Fill {
+                        // DashPath copies a Fill's source path verbatim.
+                        return delta;
+                    }
+                    // Contour length L shifts by at most dl = 2 * chords * delta.
+                    // Arc-length measurement adds up to dl; a percentage or
+                    // negative wrapping offset shifts the start by up to dl;
+                    // percentage dashes sum to at most 1.0 * L over one pass,
+                    // shifting cut positions by up to dl; vertex motion adds delta.
+                    let dl = 2.0 * (chords as f64) * delta;
+                    let offset_factor =
+                        if dash_path.base.offset_is_percentage() || dash_path.base.offset() < 0.0 {
+                            1.0
+                        } else {
+                            0.0
+                        };
+                    let has_pct_dash = dash_path.base.children().iter().any(|child| {
+                        child
+                            .with_downcast::<Dash, _>(|dash| dash.base.length_is_percentage())
+                            .unwrap_or(false)
+                    });
+                    let dash_pct_factor = if has_pct_dash { 1.0 } else { 0.0 };
+                    delta + (1.0 + offset_factor + dash_pct_factor) * dl + step_slack
+                }) {
+                    delta = next_delta;
+                    chords = step_chords;
+                } else {
+                    // Unbounded effect kind (such as GroupEffect or
+                    // ScriptedPathEffect): require exact bit equality.
+                    return None;
+                }
+            }
+            Some(delta)
+        };
+        let derived = |root: &CoreHandle| -> Vec<DerivedPath> {
             let (_, order) = tree_paths(root);
             let places: HashMap<CoreHandle, String> = order.iter().cloned().collect();
             let mut out = Vec::new();
+            // Per kept shape place: for each Fill on that shape with a local
+            // effect path, the effect's derived bound (None if unbounded).
+            let mut local_effected_fill_bounds: HashMap<String, Vec<Option<f64>>> = HashMap::new();
             for (handle, place) in &order {
-                if kept_places.contains(place) {
+                if let Some(kept_shape) = kept_shapes.get(place) {
                     let paints = handle
                         .with(|object| {
                             object
@@ -12003,6 +12179,22 @@ fn within_composer_judgment(
                     for paint in paints {
                         let paint_place =
                             places.get(&paint).cloned().unwrap_or_else(|| place.clone());
+                        let (paint_type, path_kind) = paint
+                            .with(|object| {
+                                let behavior = object.as_shape_paint_behavior()?;
+                                Some((behavior.paint_type(), behavior.pick_path_kind()))
+                            })
+                            .flatten()
+                            .unwrap_or((ShapePaintType::Fill, ShapePaintPathKind::World));
+                        let (input_delta, input_chords) = match path_kind {
+                            ShapePaintPathKind::Local => {
+                                (kept_shape.local_delta, kept_shape.local_chords)
+                            }
+                            ShapePaintPathKind::LocalClockwise => {
+                                (kept_shape.clockwise_delta, kept_shape.clockwise_chords)
+                            }
+                            ShapePaintPathKind::World => (0.0, 0),
+                        };
                         if let Some(effect) = paint
                             .with_mut(|object| {
                                 let paint = object.as_shape_paint_mut()?;
@@ -12014,50 +12206,174 @@ fn within_composer_judgment(
                             })
                             .flatten()
                         {
-                            out.push((
-                                format!("{paint_place} effect path"),
-                                bits(effect.borrow().raw_path().points()),
-                            ));
+                            let effect_ref = effect.borrow();
+                            let effect_is_local = effect_ref.is_local();
+                            let raw = effect_ref.raw_path();
+                            let verbs = raw.verbs().to_vec();
+                            let points = raw.points().to_vec();
+                            drop(effect_ref);
+                            let bound = effect_chain_bound(
+                                &paint,
+                                input_delta,
+                                input_chords,
+                                effect_is_local,
+                            );
+                            if paint_type == ShapePaintType::Fill && effect_is_local {
+                                local_effected_fill_bounds
+                                    .entry(place.clone())
+                                    .or_default()
+                                    .push(bound);
+                            }
+                            out.push(DerivedPath {
+                                label: format!("{paint_place} effect path"),
+                                verbs,
+                                points,
+                                bound,
+                            });
                         }
                         if let Some(feather) = paint
                             .with(|object| object.as_shape_paint().and_then(|p| p.feather()))
                             .flatten()
                             && let Some(inner) = feather
                                 .with_downcast::<Feather, _>(|feather| {
-                                    feather.base.inner().then(|| feather.inner_path())
+                                    feather.is_inner().then(|| feather.inner_path())
                                 })
                                 .flatten()
                         {
-                            out.push((
-                                format!("{paint_place} inner feather"),
-                                bits(inner.borrow().raw_path().points()),
-                            ));
+                            // Feather::rebuild_inner_path pads the shape path's
+                            // AABB by strength * 1.5 (moving each rect corner by
+                            // at most sqrt(2) * input_delta) and adds the
+                            // reversed path translated by offset (moving each
+                            // point by at most input_delta).
+                            let inner_ref = inner.borrow();
+                            let raw = inner_ref.raw_path();
+                            let verbs = raw.verbs().to_vec();
+                            let points = raw.points().to_vec();
+                            let bound = if input_delta > 0.0 {
+                                Some(
+                                    std::f64::consts::SQRT_2 * input_delta
+                                        + float_ulp_slack(&points),
+                                )
+                            } else {
+                                None
+                            };
+                            out.push(DerivedPath {
+                                label: format!("{paint_place} inner feather"),
+                                verbs,
+                                points,
+                                bound,
+                            });
                         }
                     }
                 }
-                if let Some(clip_points) = handle
+                if let Some((verbs, points, source_places)) = handle
                     .with_downcast_mut::<ClippingShape, _>(|clip| {
-                        let reads_kept = clip.shapes().iter().any(|shape| {
-                            places
-                                .get(shape)
-                                .is_some_and(|shape_place| kept_places.contains(shape_place))
-                        });
-                        if !reads_kept {
+                        let kept_sources: Vec<String> = clip
+                            .shapes()
+                            .iter()
+                            .filter_map(|shape| {
+                                let shape_place = places.get(shape)?;
+                                kept_shapes
+                                    .contains_key(shape_place)
+                                    .then(|| shape_place.clone())
+                            })
+                            .collect();
+                        if kept_sources.is_empty() {
                             return None;
                         }
-                        clip.path().map(|path| bits(path.raw_path().points()))
+                        clip.path().map(|path| {
+                            let raw = path.raw_path();
+                            (raw.verbs().to_vec(), raw.points().to_vec(), kept_sources)
+                        })
                     })
                     .flatten()
                 {
-                    out.push((format!("{place} clip path"), clip_points));
+                    // ClippingShape transforms each local effected Fill of a
+                    // source shape by that shape's world transform W; fills
+                    // without effects or with world effects read world_path and
+                    // contribute zero error from a kept local path. The linear
+                    // Frobenius norm ||W_lin||_F bounds ||W_lin * v||_2 / ||v||_2.
+                    let mut bound: Option<f64> = None;
+                    let mut unbounded = false;
+                    for shape_place in &source_places {
+                        let Some(fill_bounds) = local_effected_fill_bounds.get(shape_place) else {
+                            continue;
+                        };
+                        let w = kept_shapes[shape_place].world;
+                        let w_norm = ((w[0] as f64) * (w[0] as f64)
+                            + (w[1] as f64) * (w[1] as f64)
+                            + (w[2] as f64) * (w[2] as f64)
+                            + (w[3] as f64) * (w[3] as f64))
+                            .sqrt();
+                        for fill_bound in fill_bounds {
+                            match fill_bound {
+                                Some(delta) => {
+                                    let carried = w_norm * delta + float_ulp_slack(&points);
+                                    bound = Some(bound.map_or(carried, |prev| prev.max(carried)));
+                                }
+                                None => {
+                                    unbounded = true;
+                                }
+                            }
+                        }
+                    }
+                    if unbounded {
+                        bound = None;
+                    }
+                    out.push(DerivedPath {
+                        label: format!("{place} clip path"),
+                        verbs,
+                        points,
+                        bound,
+                    });
                 }
             }
             out
         };
-        for ((label, a_pts), (_, b_pts)) in derived(&a.root).into_iter().zip(derived(&b.root)) {
-            if a_pts != b_pts {
-                kept.push((label, a_pts, b_pts));
+        let (a_derived, b_derived) = (derived(&a.root), derived(&b.root));
+        if a_derived.len() != b_derived.len() {
+            return Err(format!(
+                "derived path count differs: {} vs {}",
+                a_derived.len(),
+                b_derived.len()
+            ));
+        }
+        for (a_d, b_d) in a_derived.into_iter().zip(b_derived) {
+            if a_d.label != b_d.label {
+                return Err(format!(
+                    "derived path label differs: {:?} vs {:?}",
+                    a_d.label, b_d.label
+                ));
             }
+            if a_d.verbs != b_d.verbs {
+                return Err(format!("{}: verbs differ", a_d.label));
+            }
+            if a_d.points.len() != b_d.points.len() {
+                return Err(format!(
+                    "{}: point count differs: {} vs {}",
+                    a_d.label,
+                    a_d.points.len(),
+                    b_d.points.len()
+                ));
+            }
+            let (a_pts, b_pts) = (bits(&a_d.points), bits(&b_d.points));
+            if a_pts == b_pts {
+                continue;
+            }
+            let Some(limit) = a_d.bound.zip(b_d.bound).map(|(x, y)| x.min(y)) else {
+                return Err(format!(
+                    "{}: points differ with no local-skip bound",
+                    a_d.label
+                ));
+            };
+            let dist = max_point_distance(&a_d.points, &b_d.points);
+            if !dist.is_finite() || dist > limit {
+                return Err(format!(
+                    "{}: max point difference {dist:e} exceeds derived bound {limit:e}",
+                    a_d.label
+                ));
+            }
+            kept.push((a_d.label, a_pts, b_pts));
         }
     }
     let mut drawn = BTreeSet::new();

@@ -2173,6 +2173,20 @@ fn a_created_field_reads_by_its_id_as_the_loaded_one_by_its_local_id() {
         NuxStatus::InvalidStructSize,
         "a size that ends inside the id"
     );
+    // A header's struct ends after its padding, so no header gives a size
+    // that ends between the kind and the end of the struct.
+    let kind_end = std::mem::offset_of!(NuxSceneObject, object_kind) + std::mem::size_of::<u32>();
+    for size in kind_end..std::mem::size_of::<NuxSceneObject>() {
+        let padded = NuxSceneObject {
+            struct_size: u32::try_from(size).unwrap(),
+            ..in_row.3.raw()
+        };
+        assert_eq!(
+            copy(&created, &made, &padded),
+            NuxStatus::InvalidStructSize,
+            "size {size} ends inside the struct's trailing padding"
+        );
+    }
     let unknown = NuxSceneObject {
         object_kind: 3,
         ..in_row.3.raw()

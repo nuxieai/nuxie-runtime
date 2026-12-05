@@ -2213,7 +2213,6 @@ impl HitDrawable {
         hit_path: bool,
         hit_clip: bool,
     ) -> Self {
-        let can_early_out = !drawable.is_target_opaque();
         let css_box = crate::css_layout::pointer::css_box_of(&component);
         let css_boxes_around = crate::css_layout::pointer::css_boxes_around(&component);
         let in_css = css_box.is_some() || !css_boxes_around.is_empty();
@@ -2223,7 +2222,10 @@ impl HitDrawable {
             hit_radius: 2.0,
             text_style: None,
             is_hovered: Cell::new(false),
-            can_early_out: Cell::new(can_early_out),
+            // Listener-derived only; `early_outs` reads `drawable.is_target_opaque()`
+            // live at each hit so a `Value` set of `Drawable.drawableFlags` takes
+            // effect without re-deriving the tree part (UNIV-7709).
+            can_early_out: Cell::new(true),
             has_down_listener: Cell::new(false),
             has_up_listener: Cell::new(false),
             is_opaque: Cell::new(is_opaque),
@@ -2283,9 +2285,12 @@ impl HitDrawable {
         })
     }
 
-    /// Whether this hit skips `hit_type`: none of its listeners hears it.
-    fn early_outs(&self, hit_type: ListenerType) -> bool {
+    /// Whether this hit skips `hit_type`: none of its listeners hears it and
+    /// its drawable is not target-opaque (read live from `drawableFlags`, as
+    /// `process_listeners`, `occludes_pointer` and `occludes_scroll` do).
+    pub(crate) fn early_outs(&self, hit_type: ListenerType) -> bool {
         self.can_early_out.get()
+            && !self.drawable.is_target_opaque()
             && (hit_type != ListenerType::Down || !self.has_down_listener.get())
             && (hit_type != ListenerType::Up || !self.has_up_listener.get())
     }
@@ -2514,10 +2519,7 @@ impl HitComponent for HitDrawable {
     }
 
     fn prepare_event(&self, position: Vec2D, hit_type: ListenerType, pointer_id: i32) {
-        if self.can_early_out.get()
-            && (hit_type != ListenerType::Down || !self.has_down_listener.get())
-            && (hit_type != ListenerType::Up || !self.has_up_listener.get())
-        {
+        if self.early_outs(hit_type) {
             #[cfg(any(test, feature = "tools"))]
             {
                 self.early_out_count.set(self.early_out_count.get() + 1);

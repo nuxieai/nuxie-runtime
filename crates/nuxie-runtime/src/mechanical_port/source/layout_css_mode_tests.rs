@@ -28357,6 +28357,10 @@ pub(crate) const EVERY_TEST: &[(&str, fn())] = &[
         css_opaque_box_clears_the_hover_under_it,
     ),
     (
+        "css_pressable_box_clears_the_hover_under_it",
+        css_pressable_box_clears_the_hover_under_it,
+    ),
+    (
         "css_press_in_a_nested_artboard_survives_a_cover",
         css_press_in_a_nested_artboard_survives_a_cover,
     ),

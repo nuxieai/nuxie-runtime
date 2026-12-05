@@ -1927,6 +1927,10 @@ fn apply(target: Object, commands: &[Command], answers: &Answers) -> Write {
             dropped_count: 0,
             moved: ptr::null(),
             moved_count: 0,
+            played: ptr::null(),
+            played_count: 0,
+            ended: ptr::null(),
+            ended_count: 0,
         };
         let status = unsafe {
             nux_scene_writer_apply_commands(

@@ -388,7 +388,7 @@ fn a_page_on_a_machine_takes_a_move_and_a_drop_and_refuses_a_target_that_is_no_i
     let (translation, element) = measuring_scene();
     let whole = build_whole(&translation).expect("the whole build");
     let mut page = Page::new(whole, true);
-    let box_ref = translation.reference(element);
+    let box_ref = translation.reference(&page.live.ids(), element);
     let (_, moved) = page.step_with(vec![Command::Move {
         id: box_ref,
         parent: ObjectRef::Loaded(0),

@@ -438,11 +438,14 @@ fn a_machine_bound_before_a_batch_equals_one_bound_after_it() {
             continue;
         }
         let tally = tallies.get_mut(&family).expect("tallied");
+        // The ids the whole build gives, which every batch but the create
+        // goes to.
+        let whole_ids = translation.ids_after(&translation.all());
         let root_boxes: Vec<ObjectRef> = translation
             .children(0)
             .into_iter()
             .filter(|index| translation.is_box(*index))
-            .map(|index| translation.reference(index))
+            .map(|index| translation.reference(&whole_ids, index))
             .collect();
         let mut all_matched = true;
         for &element in translation
@@ -450,7 +453,7 @@ fn a_machine_bound_before_a_batch_equals_one_bound_after_it() {
             .iter()
             .take(MACHINE_ELEMENTS_PER_SOURCE)
         {
-            let reference = translation.reference(element);
+            let reference = translation.reference(&whole_ids, element);
             let whole = || build_whole(&translation).map_err(Unwritable::Other);
             let without = || build_without(&translation, element);
             let within = translation.within(element);
@@ -460,7 +463,7 @@ fn a_machine_bound_before_a_batch_equals_one_bound_after_it() {
                 .zip(&within)
                 .map(|(all, within)| *all && !within)
                 .collect();
-            let create = translation.commands(&within, &made);
+            let create = translation.commands(&mut translation.ids_after(&made), &within, &made);
             let mut batches: Vec<(&str, &dyn Fn() -> Result<Live, Unwritable>, Vec<Command>)> = vec![
                 (
                     "drop",

@@ -1672,7 +1672,10 @@ impl Artboard {
             || exits_started;
         // A motion played marks its targets, which the rebuild reads.
         let plays_motions = plan.motions.plays_motions();
-        let rebuilt = tree_changed || !plan.sets.is_empty() || plays_motions;
+        // A `Value` set reaches its consumers itself and rebuilds nothing.
+        let rebuilt = tree_changed
+            || plan.sets.iter().any(|set| set.class == SetClass::Tree)
+            || plays_motions;
         // Nothing after `apply_creates` can fail. Tell each bound state
         // machine before the drops remove anything from the arena, paired
         // with `follow_batch` below.

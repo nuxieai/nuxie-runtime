@@ -437,13 +437,14 @@ impl PaintCells {
     /// blendModeValue changed, with what its parent last passed down. A
     /// paint with no render paint yet takes it when its parent first syncs,
     /// and a value that names no blend mode is not applied.
-    pub(crate) fn reapply_blend_mode(&self) {
+    pub(crate) fn reapply_blend_mode(&self) -> bool {
         let value = self.blend.mode_value();
         if self.render_paint().is_none() || !matches!(value, 3 | 12 | 14..=28 | 127) {
-            return;
+            return false;
         }
         let (parent_value, parent_additive_amount) = self.blend.inherited.get();
         self.apply_blend_mode(parent_value, parent_additive_amount);
+        true
     }
 
     /// ShapePaintMutator::isVisible from the flags the mutator shared, while a

@@ -420,8 +420,20 @@ impl ClippingShape {
     /// the render path it already made. The pin runs no callback for it
     /// (`fillRuleChanged` is editor-only, include/rive/shapes/
     /// clipping_shape.hpp:117-128), and a drawn clip keeps its first rule.
+    /// Cascade `PATH` dirt after active Core borrows end so dependent
+    /// `LayerMask`s invalidate their kept canvases without crossing borrows
+    /// while this clip is held.
     pub fn fill_rule_changed(&mut self) {
-        self.base.add_dirt(ComponentDirt::PATH, false);
+        if let Some(clip) = self.base.handle() {
+            crate::source::layout::picture_layout_mode::after_core_borrows(move || {
+                crate::mechanical_port::source::component::ComponentOccurrenceHandle::Authored(
+                    clip,
+                )
+                .add_dirt(ComponentDirt::PATH, true);
+            });
+        } else {
+            self.base.add_dirt(ComponentDirt::PATH, false);
+        }
     }
 
     pub fn is_visible_changed(&mut self) {

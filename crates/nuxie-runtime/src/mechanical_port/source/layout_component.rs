@@ -2490,6 +2490,7 @@ impl LayoutComponent {
     pub fn blend_mode_value_changed(&mut self) {
         if self.base.base.has_blend_mode() {
             self.sync_shape_paint_blend_modes();
+            self.base.base.mark_layer_masks_dirty();
         }
     }
     pub fn sync_shape_paint_blend_modes(&mut self) {

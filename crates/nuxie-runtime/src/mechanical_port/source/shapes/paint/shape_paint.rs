@@ -354,7 +354,13 @@ impl ShapePaint {
     /// Its render paint takes it at once, or its parent's blend when it now
     /// inherits, as `blend_mode` gives it.
     pub fn blend_mode_value_changed(&mut self) {
-        self.cells.reapply_blend_mode();
+        if self.cells.reapply_blend_mode()
+            && let Some(parent) = self.base.parent_handle()
+        {
+            crate::mechanical_port::source::drawable::Drawable::mark_owning_layer_masks_dirty(
+                &parent,
+            );
+        }
     }
     /// Our layer (UNIV-7695): the paint now draws another of its container's
     /// paths (`Fill::pickPath`, `src/shapes/paint/fill.cpp:26-33`;
@@ -412,6 +418,12 @@ impl ShapePaint {
                 &shape,
             );
         }
+        // An uneffected `Fill` has no dependency edges (`Fill::build_dependencies`
+        // returns early when `effects().is_empty()`), so it stays outside the
+        // dependency order with its initial `FILTHY` dirt and `add_path_dirt`
+        // early-outs before cascading to dependent `LayerMask`s. Mark any mask
+        // holding the owning `Drawable` directly through the shared route.
+        crate::mechanical_port::source::drawable::Drawable::mark_owning_layer_masks_dirty(paint);
     }
 
     /// Mark the paint and its mutator with `ComponentDirt::PAINT`, and answer

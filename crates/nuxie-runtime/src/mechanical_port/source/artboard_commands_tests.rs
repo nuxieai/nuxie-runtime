@@ -11923,6 +11923,53 @@ fn semantic_scene() -> Vec<Command> {
     scene
 }
 
+/// Creating a box whose style sets `displayValue = 1` (YGDisplay::None) and
+/// attaching a `SemanticData` child in the same batch must not panic.
+/// Fails on origin/main too: `Artboard::attach_created` calls
+/// `object.with_mut(|object| object.on_added_clean(&mut context))` on
+/// `LayoutComponent` instead of `LayoutComponent::on_added_clean_occurrence`,
+/// so `LayoutComponent::on_added_clean` propagates collapse to `SemanticData`
+/// while the parent box is still mutably borrowed, and
+/// `SemanticData::is_drawable_hidden` (`semantic_data.rs:431`) reborrows the
+/// parent.
+#[test]
+#[ignore = "fails on origin/main too: Artboard::attach_created holds a mutable RefCell borrow on LayoutComponent during on_added_clean, and collapse propagation reborrows the parent at semantic_data.rs:431"]
+fn creating_a_display_none_box_with_a_semantic_record_in_one_batch_does_not_panic() {
+    let commands = vec![
+        Command::Create {
+            id: 100,
+            kind: LAYOUT_COMPONENT,
+            parent: Some(ObjectRef::Loaded(3)),
+            after: Some(ObjectRef::Loaded(6)),
+        },
+        Command::Create {
+            id: 101,
+            kind: kind("LayoutComponentStyle"),
+            parent: Some(ObjectRef::Id(100)),
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(100),
+            property: key("LayoutComponent", "styleId"),
+            value: CommandValue::Id(ObjectRef::Id(101)),
+        },
+        Command::Set {
+            object: ObjectRef::Id(101),
+            property: key("LayoutComponentStyle", "displayValue"),
+            value: CommandValue::Unsigned(1),
+        },
+        Command::Create {
+            id: 102,
+            kind: kind("SemanticData"),
+            parent: Some(ObjectRef::Id(100)),
+            after: Some(ObjectRef::Id(101)),
+        },
+    ];
+    let live = Live::load(&fixtures::flex_row()).expect("flex_row loads");
+    live.apply(&commands)
+        .expect("display: none box with semantic record applies");
+}
+
 /// A scene in which each object that keeps something it derives from a
 /// paint's path choice, a drawable's blend or a constraint's switches shows
 /// in the drawn frame, on a shape and on a box, each moved off the identity

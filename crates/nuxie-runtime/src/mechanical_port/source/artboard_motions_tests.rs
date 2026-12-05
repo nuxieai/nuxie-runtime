@@ -1035,14 +1035,17 @@ fn only_a_play_rebuilds_among_motion_commands() {
         "a definition rebuilds nothing"
     );
     let played = live
-        .apply(&[play(1, 1000, &[Some(ObjectRef::Id(100))])])
+        .apply(&[play(5001, 1000, &[Some(ObjectRef::Id(100))])])
         .expect("the motion plays");
     assert!(played.rebuilt);
     assert_eq!(Artboard::rebuilds(), before + 1, "a play rebuilds once");
     let ended = live
-        .apply(&[Command::End { motion: 1 }])
+        .apply(&[Command::End { motion: 5001 }])
         .expect("the motion ends");
-    assert_eq!((ended.ended.as_slice(), ended.rebuilt), (&[1][..], false));
+    assert_eq!(
+        (ended.ended.as_slice(), ended.rebuilt),
+        (&[5001][..], false)
+    );
     assert_eq!(Artboard::rebuilds(), before + 1, "an end rebuilds nothing");
 }
 

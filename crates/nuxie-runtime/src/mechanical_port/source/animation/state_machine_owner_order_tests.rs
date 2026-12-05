@@ -901,9 +901,9 @@ fn rive_made_scene_holds_no_tree_sources_and_keeps_thin_bound_handle() {
 
     let pre_1557_entry_size = std::mem::size_of::<std::rc::Weak<dyn std::any::Any>>();
     let entry_size = RuntimeArtboardDirtyHandle::bound_machine_entry_size();
-    assert!(
-        entry_size <= pre_1557_entry_size,
-        "bound_machines entry must not grow past pre-#1557 Weak<dyn Any> ({entry_size} bytes > {pre_1557_entry_size} bytes)"
+    assert_eq!(
+        entry_size, pre_1557_entry_size,
+        "bound_machines entry must match pre-#1557 Weak<dyn Any> ({entry_size} bytes != {pre_1557_entry_size} bytes)"
     );
 
     let upstream = PathBuf::from(
@@ -954,4 +954,72 @@ fn rive_made_scene_holds_no_tree_sources_and_keeps_thin_bound_handle() {
             "{rel}: Rive-made scene with no command batch must hold no tree_sources"
         );
     }
+}
+
+#[test]
+fn dropping_a_bound_machine_releases_its_instance_block_while_artboard_lives() {
+    use crate::{File, RuntimeFactoryHandle};
+    use nuxie_render_api::{PersistentFactory, RecordingFactory};
+    use std::path::PathBuf;
+
+    let upstream = PathBuf::from(
+        std::env::var("RIVE_RUNTIME_DIR")
+            .unwrap_or_else(|_| "/Users/levi/dev/oss/rive-runtime".to_owned()),
+    )
+    .join("tests/unit_tests/assets");
+    let bytes = std::fs::read(upstream.join("click_event.riv")).expect("read click_event.riv");
+    let mut factory = PersistentFactory::new(RecordingFactory::new());
+    let file = File::import(
+        &bytes,
+        RuntimeFactoryHandle::from_factory(&mut factory).expect("factory"),
+        None,
+        None,
+        None,
+    )
+    .expect("click_event.riv imports");
+    let artboard = file
+        .with_file(File::artboard_default)
+        .expect("default artboard");
+    let dirty = artboard
+        .core_handle()
+        .artboard_dirty_handle()
+        .expect("artboard dirty handle");
+    let machine = artboard
+        .default_state_machine()
+        .or_else(|| artboard.state_machine_at(0))
+        .expect("click_event.riv state machine");
+    assert!(dirty.has_bound_state_machine());
+
+    // At 64684e2ffa, `bound_machines` held a `Weak<dyn Any>` to the small
+    // `LayerSettling` allocation rather than to `StateMachineInstance`:
+    // every weak ref on `StateMachineInstance` belongs to fields inside the
+    // instance itself (occurrence + data_bind_container owner + one per input),
+    // while `LayerSettling` holds one extra weak ref from `bound_machines`.
+    // Dropping `machine` drops all internal weak refs and releases the
+    // `StateMachineInstance` block immediately while `artboard` stays alive.
+    let live_inputs =
+        machine.with_instance(|m| m.input_instances.iter().filter(|i| i.is_some()).count());
+    let expected_pre_1557_instance_weaks = 2 + live_inputs;
+    assert_eq!(
+        machine.instance_weak_count(),
+        expected_pre_1557_instance_weaks,
+        "bound_machines must not hold a Weak to StateMachineInstance"
+    );
+    assert_eq!(
+        machine.settling_weak_count(),
+        expected_pre_1557_instance_weaks + 1,
+        "bound_machines must hold its Weak anchor on LayerSettling, matching 64684e2ffa"
+    );
+
+    let weak = machine.weak_instance();
+    drop(machine);
+
+    assert!(
+        weak.upgrade().is_none(),
+        "dropped machine must not upgrade while artboard lives"
+    );
+    assert!(
+        !dirty.has_bound_state_machine(),
+        "dropped machine must no longer report as bound"
+    );
 }

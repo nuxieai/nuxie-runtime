@@ -4119,6 +4119,16 @@ impl RuntimeStateMachineInstanceHandle {
         Rc::downgrade(&self.0)
     }
 
+    #[cfg(test)]
+    pub(crate) fn instance_weak_count(&self) -> usize {
+        Rc::weak_count(&self.0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn settling_weak_count(&self) -> usize {
+        Rc::weak_count(&self.5)
+    }
+
     pub fn downgrade(&self) -> RuntimeStateMachineInstanceWeakHandle {
         RuntimeStateMachineInstanceWeakHandle(
             Rc::downgrade(&self.0),
@@ -4493,13 +4503,20 @@ impl StateMachineInstance {
         machine: CoreHandle,
         artboard_instance: RuntimeArtboardInstanceWeakHandle,
     ) -> RuntimeStateMachineInstanceHandle {
+        let artboard = artboard_instance.upgrade();
         let settling = Rc::new(LayerSettling {
-            row: artboard_instance
-                .upgrade()
+            row: artboard
+                .as_ref()
                 .and_then(|artboard| artboard.core_handle().artboard_dirty_handle()),
             ..LayerSettling::default()
         });
-        let row = settling.row.clone();
+        // Our layer (UNIV-7604): the artboard instance knows a state machine
+        // instance is bound to it while this settling state lives, which is
+        // as long as the machine does.
+        if let Some(row) = &settling.row {
+            let anchor: Rc<dyn std::any::Any> = settling.clone();
+            row.bind_state_machine(Rc::downgrade(&anchor));
+        }
         let instance = Self {
             occurrence: RuntimeStateMachineInstanceWeakHandle::default(),
             machine,
@@ -4540,11 +4557,13 @@ impl StateMachineInstance {
             input_changed_callback: Default::default(),
         };
         let handle = RuntimeStateMachineInstanceHandle::new(instance);
-        // Our layer (UNIV-7709, UNIV-8074): the artboard instance lists the
-        // machines bound to it by a thin weak handle, so a batch that edits
-        // its tree has each derive its tree part again (`follow_batch`).
-        if let Some(row) = &row {
-            row.bind_state_machine(handle.weak_instance());
+        // Our layer (UNIV-8082): only when a command batch has already reached
+        // this artboard does `CommandTree` record newly bound machines. A file
+        // no batch has reached never enters this branch.
+        if let Some(artboard) = artboard
+            && artboard.has_command_tree()
+        {
+            artboard.register_machine_if_command_tree(handle.weak_instance());
         }
         handle.with_instance_mut(|instance| {
             instance.occurrence = handle.downgrade();
@@ -5430,14 +5449,17 @@ impl StateMachineInstance {
     /// held gesture, the gesture is ended as a cancel while every object it
     /// touches is still alive, and every effect it had on an object that
     /// survives is undone; nothing is called on an object that is gone.
+    /// Identity of this machine's `LayerSettling` allocation, read only on the
+    /// command-batch path to match against `ArtboardDirtyState::bound_machines`.
+    pub(crate) fn settling_ptr(&self) -> *const () {
+        Rc::as_ptr(&self.settling) as *const ()
+    }
+
     pub(crate) fn before_batch_changes(
-        root: &CoreHandle,
+        machines: &[Rc<RefCell<StateMachineInstance>>],
         gone: &std::collections::HashSet<CoreHandle>,
     ) {
-        let Some(row) = root.artboard_dirty_handle() else {
-            return;
-        };
-        for machine in row.bound_state_machines() {
+        for machine in machines {
             machine
                 .try_borrow_mut()
                 .expect("no bound state machine instance is borrowed while a batch applies")
@@ -5446,13 +5468,10 @@ impl StateMachineInstance {
     }
 
     /// Our layer (UNIV-7709): every state machine instance bound to the
-    /// instance whose artboard is `root` derives its tree part again, after
-    /// a batch of commands edited that tree (`Artboard::apply_commands`).
-    pub(crate) fn follow_batch(root: &CoreHandle) {
-        let Some(row) = root.artboard_dirty_handle() else {
-            return;
-        };
-        for machine in row.bound_state_machines() {
+    /// instance derives its tree part again, after a batch of commands edited
+    /// that tree (`Artboard::apply_commands`).
+    pub(crate) fn follow_batch(machines: &[Rc<RefCell<StateMachineInstance>>]) {
+        for machine in machines {
             machine
                 .try_borrow_mut()
                 .expect("no bound state machine instance is borrowed while a batch applies")

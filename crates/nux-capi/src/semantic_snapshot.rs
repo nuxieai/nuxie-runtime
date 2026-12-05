@@ -750,7 +750,8 @@ pub unsafe extern "C" fn nux_player_validate_semantic_snapshot(
 /// view it places over a box that box's place in the one reading order.
 /// Any role is answered; the capture carries the node's role.
 /// Checked in order: a NULL `out_node_id`, then `object`, which answers as
-/// the island read's boxes do (NULL_ARGUMENT, INVALID_STRUCT_SIZE), then
+/// the island read's boxes do (NULL_ARGUMENT, INVALID_STRUCT_SIZE, and
+/// INVALID_ARGUMENT for an `object_kind` this runtime does not know), then
 /// `player` and `snapshot`. Stale captures return HANDLE_MISMATCH: the
 /// capture must name this player's current presentation, as
 /// `nux_player_validate_semantic_snapshot` checks. NOT_FOUND when `object`

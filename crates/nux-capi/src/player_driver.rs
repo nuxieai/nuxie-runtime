@@ -501,7 +501,8 @@ fn write_status(error: SceneWriteError) -> NuxStatus {
         | SceneWriteError::KeyExists
         | SceneWriteError::PlaceOutOfRange
         | SceneWriteError::NotReplaceable
-        | SceneWriteError::UnknownInput => NuxStatus::InvalidArgument,
+        | SceneWriteError::UnknownInput
+        | SceneWriteError::UnknownObjectKind => NuxStatus::InvalidArgument,
     }
 }
 
@@ -516,15 +517,47 @@ unsafe fn byte_slice<'a>(data: *const u8, len: usize) -> Result<&'a [u8], NuxSta
     Ok(unsafe { std::slice::from_raw_parts(data, len) })
 }
 
+/// Why a host's scene object names no object.
+pub(crate) enum SceneObjectFault {
+    /// The struct cannot be read: NULL_ARGUMENT for a NULL struct or a NULL
+    /// pointer it gives with a length, INVALID_STRUCT_SIZE for a size no
+    /// header gave. Answered by its status alone.
+    Unreadable(NuxStatus),
+    /// The struct reads, and names nothing a write can reach: list rows with
+    /// no path through to them, or an object kind this runtime does not
+    /// know. A batch apply refuses it as a target, with its outcome written.
+    Target(SceneWriteError),
+}
+
+impl SceneObjectFault {
+    /// The status a call that reads a scene object answers for this fault.
+    pub(crate) fn status(self) -> NuxStatus {
+        match self {
+            Self::Unreadable(status) => status,
+            Self::Target(error) => write_status(error),
+        }
+    }
+}
+
+/// The object a host's scene object names, or the status its fault answers
+/// (`SceneObjectFault::status`).
 pub(crate) unsafe fn read_scene_object(
     object: *const NuxSceneObject,
 ) -> Result<SceneObject, NuxStatus> {
+    unsafe { read_scene_target(object) }.map_err(SceneObjectFault::status)
+}
+
+/// The object a host's scene object names, or why it names none.
+unsafe fn read_scene_target(
+    object: *const NuxSceneObject,
+) -> Result<SceneObject, SceneObjectFault> {
+    use SceneObjectFault::{Target, Unreadable};
     if object.is_null() {
-        return Err(NuxStatus::NullArgument);
+        return Err(Unreadable(NuxStatus::NullArgument));
     }
     let caller_size = unsafe { object.cast::<u32>().read() };
     if !struct_size_supports(caller_size, NUX_SCENE_OBJECT_MIN_SIZE) {
-        return Err(NuxStatus::InvalidStructSize);
+        return Err(Unreadable(NuxStatus::InvalidStructSize));
     }
     let caller_size = caller_size as usize;
     // A caller built before the path, the row keys or the id were appended
@@ -537,7 +570,7 @@ pub(crate) unsafe fn read_scene_object(
         NUX_SCENE_OBJECT_ROWS_SIZE,
     ];
     if caller_size < NUX_SCENE_OBJECT_ID_SIZE && !known.contains(&caller_size) {
-        return Err(NuxStatus::InvalidStructSize);
+        return Err(Unreadable(NuxStatus::InvalidStructSize));
     }
     let mut value = NuxSceneObject {
         struct_size: 0,
@@ -558,18 +591,18 @@ pub(crate) unsafe fn read_scene_object(
             Ok(SceneObject::in_rows(path, rows, value.local_id))
         }
         NUX_SCENE_COMMAND_OBJECT_ID => Ok(SceneObject::created(path, rows, value.created_id)),
-        _ => Err(NuxStatus::InvalidArgument),
+        _ => Err(Target(SceneWriteError::UnknownObjectKind)),
     };
     if value.path_len == 0 {
         return if value.row_key_count == 0 {
             named(Vec::new(), Vec::new())
         } else {
             // Row keys need a path through the lists they name.
-            Err(NuxStatus::NotFound)
+            Err(Target(SceneWriteError::PathNotFound))
         };
     }
     if value.path.is_null() {
-        return Err(NuxStatus::NullArgument);
+        return Err(Unreadable(NuxStatus::NullArgument));
     }
     let path = unsafe { std::slice::from_raw_parts(value.path, value.path_len) }
         .iter()
@@ -582,7 +615,7 @@ pub(crate) unsafe fn read_scene_object(
         return named(path, Vec::new());
     }
     if value.row_keys.is_null() {
-        return Err(NuxStatus::NullArgument);
+        return Err(Unreadable(NuxStatus::NullArgument));
     }
     let rows = unsafe { std::slice::from_raw_parts(value.row_keys, value.row_key_count) }
         .iter()
@@ -590,10 +623,12 @@ pub(crate) unsafe fn read_scene_object(
             Ok(RuntimeListRowKey {
                 artboard_global_id: row.artboard_global_id,
                 host_local_id: row.host_local_id,
-                key: unsafe { byte_slice(row.key.data, row.key.len) }?.into(),
+                key: unsafe { byte_slice(row.key.data, row.key.len) }
+                    .map_err(Unreadable)?
+                    .into(),
             })
         })
-        .collect::<Result<Vec<_>, NuxStatus>>()?;
+        .collect::<Result<Vec<_>, SceneObjectFault>>()?;
     named(path, rows)
 }
 
@@ -756,7 +791,8 @@ pub const NUX_SCENE_COMMAND_REFUSAL_BUFFER: u32 = 1;
 /// The buffer was made against another schema, refused whole; `reason`
 /// names both digests.
 pub const NUX_SCENE_COMMAND_REFUSAL_SCHEMA: u32 = 2;
-/// The target names no artboard instance the round can reach.
+/// The target names no artboard instance the round can reach, or names its
+/// object by a kind this runtime does not know.
 pub const NUX_SCENE_COMMAND_REFUSAL_TARGET: u32 = 3;
 /// The engine refused the command at `command_index`, or attaching what the
 /// batch created failed; nothing changed.
@@ -946,16 +982,22 @@ fn command_object(object: &ObjectRef) -> NuxSceneCommandObject {
 /// applied whole or not at all, and a batch that applied counts as a change,
 /// so the round settles and lays it out in this step.
 ///
-/// `out_outcome` is required and receives the receipt or the refusal. OK
-/// for a batch that applied; INVALID_ARGUMENT for a malformed buffer, one
-/// made against another schema, or a batch the engine refused; NOT_FOUND
-/// for a target that leads nowhere (list rows named with no path included).
-/// These three answers always write `out_outcome`. On a player whose state
-/// machine is bound to its artboard (every page with a machine), drops and
-/// moves are refused and creates and sets apply. NULL_ARGUMENT for a NULL
-/// `out_outcome` or a NULL `commands` with a length, INVALID_STRUCT_SIZE
-/// for an outcome too small, and HANDLE_MISMATCH for a writer whose turn has
-/// ended; none of these applies anything or writes `out_outcome`.
+/// `out_outcome` is required and receives the receipt or the refusal. The
+/// status alone says whether it was written. These always write it, and its
+/// `struct_size` then reads the smaller of the caller's size and this
+/// runtime's: OK for a batch that applied; INVALID_ARGUMENT for a malformed
+/// buffer, one made against another schema, a batch the engine refused, or
+/// a target whose `object_kind` this runtime does not know; NOT_FOUND for a
+/// target that leads nowhere (list rows named with no path included). On a
+/// player whose state machine is bound to its artboard (every page with a
+/// machine), drops and moves are refused and creates and sets apply. No
+/// other status writes a byte of `out_outcome`, its `struct_size` included,
+/// or applies anything: NULL_ARGUMENT for a NULL `writer`, `out_outcome` or
+/// `target`, a NULL path, row keys or row key bytes the target gives with a
+/// length, or a NULL `commands` with a length; INVALID_STRUCT_SIZE for an
+/// outcome too small or a target of a size no header gave; HANDLE_MISMATCH
+/// for a writer whose turn has ended; WRONG_THREAD, REENTRANT_CALL and
+/// RUNTIME_ERROR as for any handle.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nux_scene_writer_apply_commands(
     writer: *mut NuxSceneWriter,
@@ -978,13 +1020,14 @@ pub unsafe extern "C" fn nux_scene_writer_apply_commands(
         if !struct_size_supports(caller_size, NUX_SCENE_COMMAND_OUTCOME_MIN_SIZE) {
             return NuxStatus::InvalidStructSize;
         }
-        let target = match unsafe { read_scene_object(target) } {
-            Ok(target) => Some(target),
-            // List rows named with no path lead nowhere, as a path that
-            // leads nowhere does: refused with the outcome written, so the
-            // status alone says whether the outcome was.
-            Err(NuxStatus::NotFound) => None,
-            Err(status) => return status,
+        // A target that cannot be read answers its status with nothing
+        // written. One that reads but names nothing a write can reach (rows
+        // with no path, an unknown object kind) is refused as a target, with
+        // the outcome written, as a path that leads nowhere is.
+        let target = match unsafe { read_scene_target(target) } {
+            Ok(target) => Ok(target),
+            Err(SceneObjectFault::Target(error)) => Err(CommandRefusal::Target(error)),
+            Err(SceneObjectFault::Unreadable(status)) => return status,
         };
         let bytes = match unsafe { byte_slice(commands, commands_len) } {
             Ok(bytes) => bytes,
@@ -998,10 +1041,7 @@ pub unsafe extern "C" fn nux_scene_writer_apply_commands(
         let Some(scene) = (unsafe { writer.scene.as_mut() }) else {
             return NuxStatus::RuntimeError;
         };
-        let answer = match &target {
-            Some(target) => scene.apply_command_buffer(target, bytes),
-            None => Err(CommandRefusal::Target(SceneWriteError::PathNotFound)),
-        };
+        let answer = target.and_then(|target| scene.apply_command_buffer(&target, bytes));
         let (status, stored) = match &answer {
             Ok(receipt) => (
                 NuxStatus::Ok,

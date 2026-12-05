@@ -156,6 +156,10 @@ pub enum SceneWriteError {
     /// A row input write named an input the row's machine does not have, by
     /// that name and of that kind, or a row whose artboard has no machine.
     UnknownInput,
+    /// A host's scene object names its object by a kind that is neither a
+    /// loaded object nor a created one. Only the C edge, which reads the
+    /// kind from the host's struct, gives it.
+    UnknownObjectKind,
 }
 
 /// Why a round's batch of commands was refused. A refused batch changes

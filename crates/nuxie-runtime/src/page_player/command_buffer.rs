@@ -859,7 +859,8 @@ impl CommandRefusal {
     }
 }
 
-/// A target refusal's stable code.
+/// A target refusal's stable code. A new problem takes the next code; a
+/// code is never given to another problem.
 pub fn scene_write_error_code(error: SceneWriteError) -> u32 {
     match error {
         SceneWriteError::NotFound => 1,
@@ -874,6 +875,7 @@ pub fn scene_write_error_code(error: SceneWriteError) -> u32 {
         SceneWriteError::PlaceOutOfRange => 10,
         SceneWriteError::NotReplaceable => 11,
         SceneWriteError::UnknownInput => 12,
+        SceneWriteError::UnknownObjectKind => 13,
     }
 }
 

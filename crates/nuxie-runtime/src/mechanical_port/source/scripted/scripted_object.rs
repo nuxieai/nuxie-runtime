@@ -1245,6 +1245,13 @@ impl ScriptedObject {
         self.implemented_methods & WANTS_GAMEPAD_EVENT_BIT != 0
     }
     pub fn listens_to_pointer_events(&self) -> bool {
+        self.pointer_methods() != 0
+    }
+    /// Our layer (UNIV-7709): the pointer and gamepad methods the script
+    /// implements, which decide whether it takes a hit. A machine that
+    /// follows a batch keeps a scripted drawable's hit while these are the
+    /// ones it was made for.
+    pub fn pointer_methods(&self) -> u32 {
         self.implemented_methods
             & (WANTS_POINTER_DOWN_BIT
                 | WANTS_POINTER_MOVE_BIT
@@ -1255,7 +1262,6 @@ impl ScriptedObject {
                 | WANTS_GAMEPAD_CONNECT_BIT
                 | WANTS_GAMEPAD_DISCONNECT_BIT
                 | WANTS_GAMEPAD_EVENT_BIT)
-            != 0
     }
     /// Retain the approved Rust VM in place of exposing its internal Lua state.
     pub fn scripting_vm(

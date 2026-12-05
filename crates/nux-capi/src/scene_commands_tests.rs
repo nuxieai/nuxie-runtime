@@ -274,15 +274,15 @@ unsafe fn step(player: *mut NuxPlayer) {
 }
 
 /// On a page played on a machine bound to its root: a batch that creates a
-/// box applies in the round and its receipt reads back; a drop is refused
-/// by the engine (the machine holds the root), a malformed buffer and one
+/// box applies in the round and its receipt reads back; a drop of the root
+/// is refused by the engine, a malformed buffer and one
 /// of another schema are refused whole naming where and why, a target path
 /// that leads nowhere is refused, and so are list rows named with no path,
 /// each with its outcome written; a call with no outcome or a short one
 /// applies nothing; and a call after the turn finds no writer.
 #[test]
 fn a_batch_applies_in_a_round_and_its_receipt_and_refusals_read_back() {
-    use nuxie_runtime::occurrence_fixture::{PageMachine, page, two_uses_fixture};
+    use nuxie_runtime::occurrence_fixture::{PageMachine, two_uses_fixture};
     let bytes = two_uses_fixture(PageMachine::OneLayer);
     let mut file = std::ptr::null_mut();
     let mut instance = std::ptr::null_mut();
@@ -312,8 +312,8 @@ fn a_batch_applies_in_a_round_and_its_receipt_and_refusals_read_back() {
     bad_magic[0] = b'X';
     let mut other_schema = a_box(10);
     other_schema[16] ^= 0xff;
-    let drop_below = encode_commands(&[Command::Drop {
-        element: ObjectRef::Loaded(u32::try_from(page::BELOW).unwrap()),
+    let drop_root = encode_commands(&[Command::Drop {
+        element: ObjectRef::Loaded(0),
         exit: None,
     }])
     .unwrap();
@@ -332,7 +332,7 @@ fn a_batch_applies_in_a_round_and_its_receipt_and_refusals_read_back() {
                 path: Vec::new(),
             },
             Call::Apply {
-                bytes: drop_below,
+                bytes: drop_root,
                 path: Vec::new(),
             },
             Call::Apply {
@@ -392,16 +392,12 @@ fn a_batch_applies_in_a_round_and_its_receipt_and_refusals_read_back() {
     assert_eq!(
         dropped.problem,
         nuxie::page_player::command_buffer::batch_problem_code(
-            &nuxie::page_player::BatchProblem::DropWhileStateMachineBound
+            &nuxie::page_player::BatchProblem::DropRoot
         )
     );
     assert_eq!(dropped.command_index, Some(0));
     assert_eq!(dropped.byte_offset, None);
-    assert!(
-        dropped.reason.contains("DropWhileStateMachineBound"),
-        "{}",
-        dropped.reason
-    );
+    assert!(dropped.reason.contains("DropRoot"), "{}", dropped.reason);
     assert!(dropped.created.is_empty());
 
     assert_eq!(magic.status, Some(NuxStatus::InvalidArgument));

@@ -909,6 +909,7 @@ pub fn batch_problem_code(problem: &BatchProblem) -> u32 {
         BatchProblem::ReadOnlyAtLoad { .. } => 24,
         BatchProblem::NamesAnAsset { .. } => 25,
         BatchProblem::DropNotLayoutBox(_) => 26,
+        // Since stage 2 (UNIV-7709), only for a drop that starts an exit.
         BatchProblem::DropWhileStateMachineBound => 27,
         BatchProblem::DropRoot => 28,
         BatchProblem::DropNewObject(_) => 29,
@@ -922,7 +923,8 @@ pub fn batch_problem_code(problem: &BatchProblem) -> u32 {
         BatchProblem::MoveNewObject(_) => 37,
         BatchProblem::MoveTwice(_) => 38,
         BatchProblem::MoveUnderItself(_) => 39,
-        BatchProblem::MoveWhileStateMachineBound => 40,
+        // 40 was `MoveWhileStateMachineBound`, which stage 2 lifted
+        // (UNIV-7709); it is retired.
         BatchProblem::MoveHoldsHost { .. } => 41,
         BatchProblem::Lifecycle { .. } => 42,
         BatchProblem::UnknownAsset { .. } => 43,

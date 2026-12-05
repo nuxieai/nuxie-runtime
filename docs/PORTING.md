@@ -2391,8 +2391,8 @@ unchanged: a rebuild of every loaded corpus file equals its first build
 
 A `Drop` takes a layout box other than the artboard, with everything under it.
 An element inside another element dropped in the same batch is refused; drop
-the outer one. Every drop is refused while a state machine instance is bound
-to the instance (below). A drop takes the element out of its parent's
+the outer one. A state machine instance bound to the instance follows the
+drop (below). A drop takes the element out of its parent's
 children; takes dropped focus nodes and semantic nodes out of their trees;
 deletes data binds whose target is dropped; takes the objects out of the order
 list, the table, the artboard's own sets, the referencer lists of the file
@@ -2487,19 +2487,86 @@ storage drop the host and what it showed on their next read. A batch that
 removed no host leaves them. A C host reads the receipt in
 `NuxSceneCommandOutcome` (below, "A batch through a driver round").
 
-A state machine instance keeps the objects it was built from: its hit
-components, the targets its listeners act on and hold during a gesture, and
-the animation resets of the transitions it runs. A later advance or pointer
-event reads them, and some of those reads expect a live object. So a `Drop`
-is refused while a state machine instance is bound to the instance
-(`DropWhileStateMachineBound`). Each state machine instance registers a weak
-anchor with its artboard instance when it is made, so the check sees only
-live ones. Stage 2 has the instance rebuild its hit lists and listener groups
-by its own setup when the tree revision moved, and lifts the refusal. A
-create is applied under a bound instance: the new objects are not hit-tested
-until then. An animation instance outside a state machine holds no object
-across frames: its keyed objects resolve their table id at each apply, and an
-empty slot reads as nothing.
+A state machine instance bound to the instance follows each batch (stage 2,
+UNIV-7709). An instance is made in two parts. Its once part comes from its
+definition and lives as long as it does: inputs, layers, data binds, view
+model watchers, a listener group for each pointer listener (which tracks
+each pointer's gesture), nested event links and script instances. Its tree
+part is derived from the tree in one place (`derive_tree_part`): the hit
+components, the focus, keyboard, semantic and gamepad groups, the groups a
+scroll provides, a scripted drawable's hit, the text inputs' groups and the
+capture hits, sorted to draw order. Each instance registers a weak handle
+with its artboard instance when it is made. When a batch will rebuild
+(`needs_tree_part_derived`), each live machine is told in two paired halves:
+
+- Before the tree changes (`before_batch_changes`), after `apply_creates`
+  succeeds and before `apply_drops` removes anything from the arena, once
+  failure is impossible so a refused or failed batch ends no gesture. Rule:
+  when a batch removes an object that holds or is covered by a held gesture,
+  the gesture is ended as a cancel while every object it touches is still
+  alive, and every effect it had on an object that survives is undone;
+  nothing is called on an object that is gone. Pointer claims leave the
+  machine and turn their pointers back on across every old hit and capture
+  group while every host is still alive; any scroll latch on a dropped hit
+  or dropped scroll constraint cancels; every group whose provider, text
+  input or all hits are being dropped cancels its pointers (re-enabling
+  pointers disabled by a drag, clearing `is_scroll_bar_dragging` on a
+  surviving scroll constraint, and clearing CSS drag ownership) and releases
+  them; and focus, keyboard, semantic and gamepad groups on dropped records
+  unregister while those records are still alive. An exit's ending drop
+  (`apply_exit_ends`) goes through the same `apply_batch` and runs the same
+  step.
+- After the batch applies (`follow_batch`), each live machine derives its
+  tree part again,
+keeping groups by source: a focus, keyboard, semantic or gamepad group by
+its listener and the data it is on (a keyboard group also while it
+registered for what a group made now would register for, from one
+function, `KeyboardRegistration::of`: a script can come to want text), what
+a component provides by the
+component while it targets what it did (a scroll whose content box moved to
+another parent drags a new viewport, so its groups are made again) and
+listens to what it did (a scripted drawable's pointer methods, which decide
+whether it has a hit; `ListenerGroupProvider::listening`), a nested
+artboard's or list's hit by its host and a text input's group by the text
+input. A kept group holds its gesture, and nothing it learned of the old
+tree: before the derive, each listener group it may keep forgets its mark
+of CSS content (`ListenerGroupBehavior::forget_tree_facts`), which the
+derive gives it again where it gives a new group one
+(`HitDrawable::add_listener`); a box moved out of its last CSS box is
+translated content at once. The hits are made again. The derive keeps only structure (which
+objects a group targets, the boxes a hit reads its CSS box from, a scroll's
+viewport and thumb) and reads every value it hits by (opacity, display,
+overflow, the drawable flags, scroll offsets) at each hit. A property whose
+value the derive does keep must be one whose `Set` rebuilds, or be named in
+`needs_tree_part_derived`, or a bound machine keeps the old value; the
+`pressable` flag of stage 2's press groups is the first such property. A
+text link's hit marks its text dirty
+through the component graph, not a borrow of the text: a clean text's dirt
+comes back to it through its styles, which panicked for an instance bound
+after a frame. The scroll latch, the CSS
+drag owners, the pointer claims and the pointers turned off are fitted to the
+part derived again, and focus and semantic events queued for a group that
+went are dropped. The claims taken out before the drops come back only fitted,
+in one place (`fit_held_pointers`), so ending a gone target's drag does not
+apply them to groups a move took out of their scope. The derive sorts the hits to a draw
+order the batch has not sorted yet, so it leaves them owed a sort
+(`hits_sorted_at` is none) and the next advance sorts them whatever the
+artboard's draw order count, which can wrap to the value they last saw. A group whose targets a batch dropped or moved out of reach cancels the pointers
+it tracks, as collapsed content does: its press reports nothing. A target
+that moved keeps its gesture and is judged in its new place. An animation
+reset skips a target that has gone, in its writes and in the seeds of a blend
+accumulator, by one rule (`AnimationReset::applies_to`): a target that has
+gone applies nothing, as for a keyed object. An animation instance outside a
+state machine holds no object across frames: its keyed objects resolve their
+table id at each apply, and an empty slot reads as nothing.
+
+A drop that starts an exit is still refused while a machine is bound
+(`DropWhileStateMachineBound`): the derive does not yet leave a leaving box
+out of the hit lists, while `Artboard::hit_test` skips it. The engine's own
+drop at an exit's end is a drop with no exit, so it applies under a machine
+bound since the exit began, and the machine follows it ("Exits", below).
+Left for later: the derive leaves out what is leaving, as the hit walk does;
+then the exit's start applies under a bound machine too.
 
 File assets. A file names its assets by index, and only import resolves the
 index into the asset and lists the referencing object on it. A batch names an
@@ -2563,10 +2630,6 @@ after the drops and before the `Set`s, in batch order. The check refuses:
   (`MoveHoldsHost`): their focus scope, semantic boundary, rows and page
   index key on their ancestors (UNIV-7744). Such hosts cannot be created by
   command either;
-- every move while a state machine instance is bound to the instance
-  (`MoveWhileStateMachineBound`): each hit drawable it built keeps facts
-  about its ancestors from when it was bound. Stage 2 lifts this with the
-  drop refusal (UNIV-7709);
 - a box with a shape above it, where it is or where it would go
   (`ShapeAboveBox`, also for a `Drop`): a path finds its shape when it
   attaches, walking up past any box, and the shape lists it among its
@@ -2609,6 +2672,10 @@ the live tree in a test that ties the walk to the pass's downward
 collection (`layout_providers_occurrence`). When a batch is refused, the
 earliest refused command is reported; a new parent no layout reaches is
 read from the moves checked up to that command.
+
+A move applies while a state machine instance is bound to the instance: the
+instance derives its tree part again (above), and each hit it makes reads
+its target's ancestors where the move left it.
 
 A move to where the box already is (the same parent, after the sibling it
 already follows) is accepted and does nothing: it is not in the receipt,
@@ -2990,13 +3057,12 @@ host, a new asset for an existing image, Rive file values, scroll physics of
 its own (a created scroll constraint takes a clone of one of the file's;
 the physics kinds themselves are not created), new physics for an existing
 scroll constraint, nested artboards and component lists, animators, blends and state machines
-and listeners (linear motions are made and played by command, below), drops
-and moves while a state machine instance is bound, and the pressable and hit
-lists of state machines. Left for later: in stage 2 a bound state machine
-instance rebuilds its hit lists
-and listener groups by its own setup when the tree revision moved, and checks
-the targets it holds again; in stage 3 animation instances prune by the
-receipt's dropped objects.
+and listeners (linear motions are made and played by command, below), and the
+pressable lists of state machines. A bound state machine instance derives its
+tree part again after a batch that rebuilt, keeping groups by source (stage
+2, above), so drops and moves apply while one is bound; a drop that starts
+an exit does not yet ("Exits", below). Left for later: in stage 3 animation
+instances prune by the receipt's dropped objects.
 
 The proof is `artboard_commands_tests.rs`. It reads real files: every CSS
 scene the CSS-mode test builders import, the live move and group opacity
@@ -3268,10 +3334,13 @@ where it stood when it began to leave, with its exit's opacity; it has no
 semantic node (`NOT_FOUND`), as a leaving box is out of the semantic tree; a
 text field within it keeps its look and its text.
 
-Through a page, a batch neither drops nor moves: every page player's machine
-binds the page's root artboard, and every keyed list's machine binds its row,
-so `Drop` and `Move` are refused there (`DropWhileStateMachineBound`) until
-stage 2. A player with no machine (a static page) takes them too.
+Through a page, a batch drops and moves as it does anywhere: every page
+player's machine binds the page's root artboard, and every keyed list's
+machine binds its row, and each follows the batch (stage 2, above). A player
+with no machine (a static page) takes them too. A drop that starts an exit
+is still refused there (`DropWhileStateMachineBound`, code 27, now for that
+drop only; "Exits", below). The refusal code 40, which named a move refused
+while a machine was bound, is retired.
 
 A box created in a round takes its measured size in that step (UNIV-7661).
 The round's first settle can lay a new box out before its content's
@@ -3347,6 +3416,28 @@ and not past it). Its views live until the `drive` call returns. A call
 with no outcome or one too small applies nothing, and a call after the turn
 finds no writer (HANDLE_MISMATCH).
 
+Stage 2's proof is `artboard_commands_machine_tests.rs`: a machine bound
+before a batch equals one bound right after it on the same tree, for a
+`Create`, a `Drop`, a `Move` and a `Set` of the first two elements of each
+qualifying source (bound to a machine with no listeners) and of each CSS
+scene that holds a state machine (bound to it), two tests, taking the first
+scene of each CSS test (a test imports one scene per case it checks; every
+scene would not fit the unit test target's time). They
+compare by the hits as tree places in order, by each listener group's mark
+of CSS content, by what a grid of points hits,
+listens to, is covered by and scrolls, and by what a script of presses,
+drags and scrolls reports, takes and scrolls, with the focus after it. A
+press whose target is dropped reports nothing; one whose target moves lands
+in its new place; a press and a scroll drag go on across an unrelated batch;
+a keyed target dropped mid-transition and under a blend state applies
+nothing; a seeded sweep of creates, drops and moves with taps between
+keeps the bound machine equal to a fresh one; the two things the scene
+oracle found stay fixed (a text link under a machine bound after a frame, a
+scroll's new viewport after a move); a field, a listened box and a scroll's
+viewport moved out of their last CSS box are translated content (the field
+focuses on press); and a scripted drawable whose script came to want text
+registers its keyboard group for text.
+
 ### Exits
 
 Our layer (UNIV-7710, stage 3d; `artboard_motions.rs` and
@@ -3357,9 +3448,10 @@ checked by the same rules (`NotAMotionDefinition`, `SlotOutOfRange`,
 `SlotEmpty`, `TargetLacksProperty`), a definition part among them refused first
 (`DefinitionIsFixed`), as for a `Play`. Each target must be the box or under it
 (`ExitTargetOutside`): what the exit keys goes with the box. The drop itself
-is checked as a drop is, at once: a bound state machine refuses it
-(`DropWhileStateMachineBound`, the product route's refusal, unchanged), and so
-does a drop inside another drop of the batch.
+is checked as a drop is, at once, and a bound state machine refuses it
+(`DropWhileStateMachineBound`, since stage 2 for a drop that starts an exit
+only: a machine's hit lists do not yet leave a leaving box out), and so does
+a drop inside another drop of the batch.
 
 References across removals. A batch removes in units, each at a time of its
 own: its plain drops together, now; each box it starts leaving, when that
@@ -3492,8 +3584,7 @@ the outer exit ends first, that same batch takes the inner box, its exit cut
 short and forgotten. A leaving box with no live box above it that can be
 dropped goes only when its exit ends: one directly under the artboard (a drop
 of the artboard is refused, `DropRoot`), one whose parents up to the artboard
-are groups that are not boxes (`DropNotLayoutBox`), and any while a state
-machine is bound (`DropWhileStateMachineBound`). A looping or ping-pong exit
+are groups that are not boxes (`DropNotLayoutBox`). A looping or ping-pong exit
 is refused (`ExitLoops`): it has no end, so its box would never go, and
 holding it at a chosen end would make the same definition mean one thing
 when played and another as an exit. A one-shot exit over no frames is taken,
@@ -3513,9 +3604,9 @@ between them, `Artboard::advance_motions_handle`: exits apply after the played
 motions, in the order their boxes started leaving, for the box's whole
 leaving life. An exit that ended is no longer advanced, but it applies its
 end pose on every advance, so an ordinary motion keying the same property
-never shows through. That covers both boxes retained after their exit ended:
-a box in a leaving box whose own exit ended first, which goes with the box
-it is in, and an outermost box whose drop a bound state machine refuses.
+never shows through. That covers a box retained after its exit ended: one
+in a leaving box whose own exit ended first, which goes with the box it is
+in, and an outermost box whose drop at its end were refused.
 Neither a `Set` nor any other command changes what the exit holds: a later
 batch naming the box or anything in it is refused (`Leaving`, above), read
 from the same owner's leaving roots.
@@ -3526,15 +3617,16 @@ instance's next batch point. With no driver that is right after the advance
 ended in that advance drops in one batch of the engine's own
 (`apply_exit_ends`), so the rules, the receipt and the indexes that prune by
 it are the ones a producer's drop has. Its id is then refused, as at or
-below the mark (`IdNotAboveMark`), as any dropped id is. If that batch is refused (a state machine bound since the
-exit began), the box stays leaving, drawn at its exit's last pose, and every
-later advance tries again (one check, no rebuild); it is dropped at the
-first advance after the machine is unbound. A leaving box counts as a motion
+below the mark (`IdNotAboveMark`), as any dropped id is. A state machine bound since the exit began does not
+refuse that batch: it follows it, as after any drop (stage 2, UNIV-7709).
+Were that batch refused, the box would stay leaving, drawn at its exit's
+last pose, and every later advance would try again (one check, no
+rebuild). A leaving box counts as a motion
 playing (`Artboard::has_playing_motions`, which counts exits): on every
 page a step after which a box still leaves keeps going and is not settled,
 a step of zero time included, and a static page advances by the step's
-elapsed time, so an exit there ends. The step the box is dropped in settles. While the drop is refused
-the page keeps advancing and does not settle.
+elapsed time, so an exit there ends. The step the box is dropped in settles. A refused drop
+would keep the page advancing and unsettled.
 
 Owed time. An exit, as a played motion, is work its instance owes. The
 instance keeps one flag, written by one writer when a motion or exit starts
@@ -3543,7 +3635,7 @@ or ends (`note_owed_time`), and `Artboard::has_playing_motions` reads it
 settle and a static page's clock, as above. It answers for the instance the
 batch reached, the page's own artboard; what an instance it mounts owes is
 not counted. An exit owes time while it plays, and once it ended while its
-drop waits (the next advance drops it, or retries a refused drop). One that
+drop waits (the next advance drops it, or would retry a refused drop). One that
 ended in a leaving box owes none of its own: it only holds its pose, and the
 exit above it owes the time until both go (`Exit::owes_time`).
 
@@ -3562,13 +3654,15 @@ tree revision, as a drop does. Each advance pays the exit's advance and apply,
 as a played motion's. Hits pay a walk up the parents of each drawable tested,
 only while a box is leaving. The end costs one rebuild on the frame the exit
 ends: one batch of the engine's own, however many exits end on that frame.
-Once stage 2 lands, a bound state machine derives its tree part again on that
-frame, as after any batch that drops. Until then an exit runs only with no
+A bound state machine derives its tree part again on that frame, as after
+any batch that drops (stage 2, UNIV-7709). An exit still starts only with no
 machine bound: a bound machine refuses the drop that starts it.
 
-Not built here: animators, the gone-target rule (stage 2), a `Move` of a
-leaving box (refused by name, `Leaving`), and the machine's hit lists while a
-box leaves (stage 2).
+Not built here: animators, a `Move` of a leaving box
+(refused by name, `Leaving`), and the machine's hit lists while a box leaves.
+Stage 2 built the gone-target rule and the machine following the end's drop;
+it left the hit lists for later: the derive does not yet leave a leaving box
+out, so the drop that starts an exit stays refused while a machine is bound.
 
 In a buffer (stage 3e) a `Drop` with an exit is the `Drop` record with the
 exit's motion after the element (see "The byte form" above). Stage 3d's
@@ -3602,7 +3696,10 @@ rebuild, nothing reported and its id refused below the mark, several ends in
 one batch, an exit over no frames, and an exit on a static page; a box leaving
 inside a leaving box, with the inner exit ending first and with the outer
 ending first; a parent moved under a leaving box; a drop of its parent
-mid-exit taking it at once; an end held while a machine is bound; every
+mid-exit taking it at once; an end under a machine bound since the exit
+began, which drops the box, settles, and leaves the machine and the drawing
+equal to a machine bound to, and the drawing of, the tree with the box
+dropped outright; every
 refusal restoring exactly, a `Drop` of the leaving box among them; a
 rebuild mid-exit changing nothing; boxes mid-transition, the boxes of a
 mounted artboard included, holding their frames, and a nested artboard in

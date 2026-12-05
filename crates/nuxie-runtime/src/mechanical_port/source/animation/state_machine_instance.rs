@@ -10,7 +10,7 @@ use crate::mechanical_port::source::{
         blend_state_instance::BlendAnimationDefinition,
         focus_listener_group::RuntimeFocusListenerGroupHandle,
         gamepad_listener_group::RuntimeGamepadListenerGroupHandle,
-        keyboard_listener_group::RuntimeKeyboardListenerGroupHandle,
+        keyboard_listener_group::{KeyboardRegistration, RuntimeKeyboardListenerGroupHandle},
         layer_state::LayerState,
         linear_animation::LinearAnimation,
         linear_animation_instance::LinearAnimationInstance,
@@ -4113,6 +4113,27 @@ impl RuntimeStateMachineInstanceHandle {
     pub fn with_instance_mut<R>(&self, f: impl FnOnce(&mut StateMachineInstance) -> R) -> R {
         f(&mut self.0.borrow_mut())
     }
+
+    /// Our layer (UNIV-7709): the machine derives its tree part again after
+    /// a batch edited its artboard's tree. A batch is applied between a
+    /// machine's steps, never in one: no advance, pointer event, listener
+    /// action or reported event applies commands, so no bound machine is
+    /// borrowed while a batch applies. A host's driver round applies its
+    /// batch after the frame's advance, holding the machine's handle but no
+    /// borrow of it.
+    fn prepare_for_batch(&self, gone: &std::collections::HashSet<CoreHandle>) {
+        self.0
+            .try_borrow_mut()
+            .expect("no bound state machine instance is borrowed while a batch applies")
+            .prepare_for_batch(gone);
+    }
+
+    fn rederive_tree_part(&self) {
+        self.0
+            .try_borrow_mut()
+            .expect("no bound state machine instance is borrowed while a batch applies")
+            .rederive_tree_part();
+    }
 }
 
 impl RuntimeStateMachineInstanceWeakHandle {
@@ -4278,6 +4299,9 @@ pub struct StateMachineInstance {
     /// second finger on the same scroll restarts it).
     scroll_taken_presses: Vec<i32>,
     listener_groups: Vec<RuntimeListenerGroupHandle>,
+    /// What the tree part is derived from that the machine made once
+    /// (UNIV-7709): see `derive_tree_part`.
+    tree_sources: TreeSources,
     host_dispatching: Rc<Cell<bool>>,
     capture_run_by_host: bool,
     in_pointer_miss: bool,
@@ -4288,7 +4312,12 @@ pub struct StateMachineInstance {
     parent_state_machine_instance: RuntimeStateMachineInstanceWeakHandle,
     parent_nested_artboard: Option<CoreHandle>,
     pub(crate) data_bind_container: DataBindContainer,
-    draw_order_change_counter: u8,
+    /// The artboard's draw order count the hits were last sorted against,
+    /// as upstream's `m_drawOrderChangeCounter` (0 when the machine is
+    /// made). Our layer (UNIV-7709): none after a batch derived the tree
+    /// part again, against a draw order the batch had not sorted yet; the
+    /// hits are owed a sort whatever the count then.
+    hits_sorted_at: Option<u8>,
     reporting: Sidecar<SMIReporting>,
     bindables: Sidecar<SMIBindables>,
     // Shared cell preserves synchronous focus enqueue while the SMI is borrowed.
@@ -4302,6 +4331,96 @@ pub struct StateMachineInstance {
     #[cfg(feature = "tools")]
     input_changed_callback:
         crate::mechanical_port::source::animation::state_machine_input_instance::InputChangedCallbackSlot,
+}
+
+/// Our layer (UNIV-7709): a state machine instance is made in two parts.
+/// Its once part comes from its definition and lives as long as it does: its
+/// inputs, layers and data binds, its view model watchers, a listener group
+/// for each pointer listener (which holds the gesture of each pointer it
+/// tracks), its nested event links and its script instances. Its tree part
+/// is derived from the artboard's tree (`derive_tree_part`): the hit
+/// components, the focus, keyboard, semantic and gamepad groups, the groups
+/// the tree's components provide, the text inputs' groups and the capture
+/// hits. A batch that edits the tree has it derived again
+/// (`rederive_tree_part`), and what the tree part made that holds state is
+/// kept by its source.
+#[derive(Default)]
+struct TreeSources {
+    /// Each pointer listener's group, in listener order.
+    pointer_listeners: Vec<PointerListener>,
+    /// The text styles a host served (`serve_text_style_weak`), in order.
+    served: Vec<(CoreHandle, TextStyleReferenceWeak)>,
+    /// Kept by source: what each component that provides listeners
+    /// provided, in table order.
+    provided: Vec<ProvidedSource>,
+    /// Kept by source: each nested artboard's and component list's hit,
+    /// which holds the pointers it turned off in its host.
+    hosted: Vec<(CoreHandle, Rc<dyn HitComponent>)>,
+    /// Kept by source: each text input's group, which holds its gesture.
+    text_inputs: Vec<(CoreHandle, RuntimeListenerGroupHandle)>,
+    /// Pointer claims taken out before a batch changed the tree
+    /// (`before_batch_changes`), waiting to return fitted in
+    /// `fit_held_pointers`.
+    pending_batch_claims: Vec<PointerClaim>,
+}
+
+/// The groups and hits a component provides: a scroll's drag groups, each
+/// with its targets, or a scripted drawable's hit. Kept whole by the
+/// component, as a scroll makes a listener of its own for each group.
+struct ProvidedSource {
+    provider: CoreHandle,
+    groups: Vec<(RuntimeListenerGroupHandle, Vec<ProvidedTarget>)>,
+    hits: Vec<Rc<dyn HitComponent>>,
+    /// What the provider listened to when these were made
+    /// (`ListenerGroupProvider::listening`).
+    listening: u32,
+}
+
+impl ProvidedSource {
+    /// What its groups target, each with whether it is opaque, in the
+    /// shape `ListenerGroupProvider::targets` answers.
+    fn targets(&self) -> Vec<(RuntimeDrawableOccurrence, bool)> {
+        self.groups
+            .iter()
+            .flat_map(|(_, targets)| targets)
+            .map(|target| (target.component.clone(), target.opaque))
+            .collect()
+    }
+}
+
+#[derive(Clone)]
+struct ProvidedTarget {
+    component: RuntimeDrawableOccurrence,
+    layout: bool,
+    opaque: bool,
+}
+
+/// The tree part a batch left behind, which the tree part derived again
+/// takes what it keeps from (`rederive_tree_part`).
+#[derive(Default)]
+struct PreviousTreePart {
+    focus: Vec<RuntimeFocusListenerGroupHandle>,
+    keyboard: Vec<RuntimeKeyboardListenerGroupHandle>,
+    semantic: Vec<RuntimeSemanticListenerGroupHandle>,
+    gamepad: Vec<RuntimeGamepadListenerGroupHandle>,
+    provided: Vec<ProvidedSource>,
+    hosted: Vec<(CoreHandle, Rc<dyn HitComponent>)>,
+    text_inputs: Vec<(CoreHandle, RuntimeListenerGroupHandle)>,
+}
+
+/// Takes the first item of `items` that `matches`.
+fn take_kept<T>(items: &mut Vec<T>, matches: impl Fn(&T) -> bool) -> Option<T> {
+    let at = items.iter().position(matches)?;
+    Some(items.remove(at))
+}
+
+#[derive(Clone)]
+struct PointerListener {
+    listener: CoreHandle,
+    group: RuntimeListenerGroupHandle,
+    /// The listener captures: its group is one of `capture_groups` and its
+    /// hits are capture hits.
+    capture: bool,
 }
 
 struct StateMachineGamepadDispatcher {
@@ -4375,13 +4494,7 @@ impl StateMachineInstance {
                 .and_then(|artboard| artboard.core_handle().artboard_dirty_handle()),
             ..LayerSettling::default()
         });
-        // Our layer (UNIV-7604): the artboard instance knows a state machine
-        // instance is bound to it while this settling state lives, which is
-        // as long as the machine does.
-        if let Some(row) = &settling.row {
-            let anchor: Rc<dyn std::any::Any> = settling.clone();
-            row.bind_state_machine(Rc::downgrade(&anchor));
-        }
+        let row = settling.row.clone();
         let instance = Self {
             occurrence: RuntimeStateMachineInstanceWeakHandle::default(),
             machine,
@@ -4402,6 +4515,7 @@ impl StateMachineInstance {
             scroll_taken: Vec::new(),
             scroll_taken_presses: Vec::new(),
             listener_groups: Vec::new(),
+            tree_sources: TreeSources::default(),
             host_dispatching: Rc::new(Cell::new(false)),
             capture_run_by_host: false,
             in_pointer_miss: false,
@@ -4410,7 +4524,7 @@ impl StateMachineInstance {
             parent_state_machine_instance: RuntimeStateMachineInstanceWeakHandle::default(),
             parent_nested_artboard: None,
             data_bind_container: DataBindContainer::default(),
-            draw_order_change_counter: 0,
+            hits_sorted_at: Some(0),
             reporting: Sidecar::default(),
             bindables: Sidecar::default(),
             input_extras: Rc::new(RefCell::new(Sidecar::default())),
@@ -4421,6 +4535,12 @@ impl StateMachineInstance {
             input_changed_callback: Default::default(),
         };
         let handle = RuntimeStateMachineInstanceHandle::new(instance);
+        // Our layer (UNIV-7709): the artboard instance lists the machines
+        // bound to it, each by a weak handle, so a batch that edits its tree
+        // has each derive its tree part again (`follow_batch`).
+        if let Some(row) = &row {
+            row.bind_state_machine(handle.downgrade());
+        }
         handle.with_instance_mut(|instance| {
             instance.occurrence = handle.downgrade();
             instance
@@ -4465,14 +4585,10 @@ impl StateMachineInstance {
                 instance.ensure_bindables();
             }
             instance.initialize_data_binds();
-            let mut hit_lookup = HashMap::new();
-            instance.initialize_listeners(&mut hit_lookup);
-            instance.initialize_component_provided_listeners(&mut hit_lookup);
-            instance.initialize_nested_hit_components();
-            instance.initialize_text_style_runs();
-            instance.initialize_text_inputs();
+            instance.initialize_listeners();
+            instance.initialize_nested_event_listeners();
+            instance.derive_tree_part(&mut PreviousTreePart::default());
             instance.initialize_scripted_objects();
-            instance.sort_hit_components();
             if instance
                 .input_extras()
                 .is_some_and(|extras| !extras.capture_hits.is_empty())
@@ -4773,23 +4889,26 @@ impl StateMachineInstance {
         }
     }
 
-    fn initialize_listeners(&mut self, hit_lookup: &mut HashMap<RuntimeDrawableOccurrence, usize>) {
-        let machine = self.occurrence.clone();
-        let mut index = 0;
-        while index
-            < self
-                .machine
-                .with_downcast::<StateMachine, _>(StateMachine::listener_count)
-                .unwrap_or(0)
-        {
-            let listener = self
-                .machine
-                .with_downcast::<StateMachine, _>(|machine| machine.listener(index))
-                .flatten();
-            index += 1;
-            let Some(listener) = listener else {
-                continue;
-            };
+    /// The machine definition's listeners, in order.
+    fn listener_definitions(&self) -> Vec<CoreHandle> {
+        let count = self
+            .machine
+            .with_downcast::<StateMachine, _>(StateMachine::listener_count)
+            .unwrap_or(0);
+        (0..count)
+            .filter_map(|index| {
+                self.machine
+                    .with_downcast::<StateMachine, _>(|machine| machine.listener(index))
+                    .flatten()
+            })
+            .collect()
+    }
+
+    /// The listeners' once part: a watcher for each view model listener,
+    /// and a group for each pointer listener, which tracks the pointers'
+    /// gestures whatever the tree part is derived from (UNIV-7709).
+    fn initialize_listeners(&mut self) {
+        for listener in self.listener_definitions() {
             if self.listener_has(&listener, ListenerType::Event) {
                 continue;
             }
@@ -4805,47 +4924,6 @@ impl StateMachineInstance {
                 ));
                 continue;
             }
-            if self.listener_has(&listener, ListenerType::Focus)
-                || self.listener_has(&listener, ListenerType::Blur)
-            {
-                let target = self.resolve_artboard_object(Self::listener_target_id(&listener));
-                if let Some(focus_data) = target.as_ref().and_then(Self::focus_data_child) {
-                    let group = RuntimeFocusListenerGroupHandle::new(
-                        focus_data,
-                        listener.clone(),
-                        machine.clone(),
-                    );
-                    self.ensure_input_extras().focus_listener_groups.push(group);
-                }
-            }
-            if self.listener_has(&listener, ListenerType::Keyboard)
-                || self.listener_has(&listener, ListenerType::TextInput)
-            {
-                let target = self.resolve_artboard_object(Self::listener_target_id(&listener));
-                if let Some(focus_data) = target.as_ref().and_then(Self::focus_data_child) {
-                    let group = RuntimeKeyboardListenerGroupHandle::new(
-                        focus_data,
-                        Some(listener.clone()),
-                        machine.clone(),
-                    );
-                    self.ensure_input_extras()
-                        .keyboard_listener_groups
-                        .push(group);
-                }
-            }
-            if self.listener_has(&listener, ListenerType::SemanticAction) {
-                let target = self.resolve_artboard_object(Self::listener_target_id(&listener));
-                if let Some(semantic_data) = target.as_ref().and_then(Self::semantic_data_child) {
-                    let group = RuntimeSemanticListenerGroupHandle::new(
-                        semantic_data,
-                        listener.clone(),
-                        machine.clone(),
-                    );
-                    self.ensure_input_extras()
-                        .semantic_listener_groups
-                        .push(group);
-                }
-            }
             if listener
                 .with(super::state_machine_listener::has_pointer_listeners)
                 .unwrap_or(false)
@@ -4859,73 +4937,615 @@ impl StateMachineInstance {
                     .unwrap_or(false);
                 let group =
                     RuntimeListenerGroupHandle::new(Box::new(ListenerGroup::new(listener.clone())));
-                let target = self.resolve_artboard_object(Self::listener_target_id(&listener));
-                if let Some(target) = target.as_ref() {
-                    let is_layout = target
-                        .with(|target| target.as_layout_component().is_some())
-                        .unwrap_or(false);
-                    let hit_target = if is_layout {
-                        target
-                            .with_mut(|target| {
-                                target
-                                    .as_layout_component_mut()
-                                    .and_then(|layout| layout.proxy())
-                            })
-                            .flatten()
-                    } else {
-                        Some(RuntimeDrawableOccurrence::Authored(target.clone()))
-                    };
-                    if let Some(hit_target) = hit_target {
-                        if capture {
-                            let mut hits = Vec::new();
-                            self.add_to_hit_lookup_capture(
-                                hit_target,
-                                is_layout,
-                                hit_lookup,
-                                group.clone(),
-                                false,
-                                Some(&mut hits),
-                            );
-                            let mut depth = 0;
-                            let mut parent = component_parent(target);
-                            while let Some(current) = parent {
-                                depth += 1;
-                                parent = component_parent(&current);
-                            }
-                            for hit in hits {
-                                self.ensure_input_extras().capture_hits.push(CaptureHit {
-                                    hit,
-                                    group: group.clone(),
-                                    target: target.clone(),
-                                    depth,
-                                    draw_index: 0,
-                                });
-                            }
-                        } else {
-                            self.add_to_hit_lookup(
-                                hit_target,
-                                is_layout,
-                                hit_lookup,
-                                group.clone(),
-                                false,
-                            );
-                        }
+                if capture {
+                    self.ensure_input_extras()
+                        .capture_groups
+                        .push(group.clone());
+                }
+                self.tree_sources.pointer_listeners.push(PointerListener {
+                    listener,
+                    group,
+                    capture,
+                });
+            }
+        }
+    }
+
+    /// Our layer (UNIV-7709): the machine's tree part, derived from the
+    /// artboard's tree in one place, in the order the machine is made with
+    /// it: the listeners' focus, keyboard, semantic and gamepad groups and
+    /// the pointer listeners' hits; then what the tree's components provide
+    /// (scroll groups and scripted hits); the nested artboards' and
+    /// component lists' hits; text runs that may listen; text inputs; the
+    /// scripted components' keyboard groups and gamepad drawables; the hits
+    /// of the text styles a host served. Last, the hits sort to draw order.
+    ///
+    /// A part derived again keeps from `previous` what holds state, by its
+    /// source: a focus, keyboard, semantic or gamepad group by its listener
+    /// (or scripted component) and the data it is on (a keyboard group also
+    /// while it registered for what one made now would), what a component
+    /// provided by the component, a hosted hit by its host and a text
+    /// input's group by the text input. Everything else is made again, as
+    /// `new` makes it. A kept group holds its gesture and nothing it learned
+    /// of the old tree (`rederive_tree_part`).
+    fn derive_tree_part(&mut self, previous: &mut PreviousTreePart) {
+        let objects: Vec<CoreHandle> = self
+            .artboard_instance
+            .with_artboard(|artboard| artboard.objects().iter().flatten().cloned().collect())
+            .expect("a state machine retains its ArtboardInstance");
+        self.derive_listener_groups(previous);
+        let mut hit_lookup = HashMap::new();
+        self.derive_pointer_hits(&mut hit_lookup);
+        self.derive_provided_listeners(&objects, &mut hit_lookup, previous);
+        self.derive_hosted_hit_components(previous);
+        self.derive_text_style_runs(&objects);
+        self.derive_text_inputs(&objects, previous);
+        self.derive_scripted_input_groups(&objects, previous);
+        for (text, style) in self.tree_sources.served.clone() {
+            if text.is_alive() {
+                self.push_served_hit(&text, &style);
+            }
+        }
+        self.sort_hit_components();
+    }
+
+    /// Our layer (UNIV-7709): the "before the tree changes" half of following
+    /// a batch (`Artboard::apply_batch`), paired with [`Self::follow_batch`].
+    /// Runs after the batch's creates succeed and before its drops remove
+    /// anything from the arena, once failure is impossible, so a refused or
+    /// failed batch ends no gesture.
+    ///
+    /// Rule: when a batch removes an object that holds or is covered by a
+    /// held gesture, the gesture is ended as a cancel while every object it
+    /// touches is still alive, and every effect it had on an object that
+    /// survives is undone; nothing is called on an object that is gone.
+    pub(crate) fn before_batch_changes(
+        root: &CoreHandle,
+        gone: &std::collections::HashSet<CoreHandle>,
+    ) {
+        let Some(row) = root.artboard_dirty_handle() else {
+            return;
+        };
+        for machine in row.bound_state_machines() {
+            machine.prepare_for_batch(gone);
+        }
+    }
+
+    /// Our layer (UNIV-7709): every state machine instance bound to the
+    /// instance whose artboard is `root` derives its tree part again, after
+    /// a batch of commands edited that tree (`Artboard::apply_commands`).
+    pub(crate) fn follow_batch(root: &CoreHandle) {
+        let Some(row) = root.artboard_dirty_handle() else {
+            return;
+        };
+        for machine in row.bound_state_machines() {
+            machine.rederive_tree_part();
+        }
+    }
+
+    /// Undo pointer claims and end every held gesture on objects in `gone`
+    /// while those objects and everything they name are still alive
+    /// (`before_batch_changes`). Paired with `rederive_tree_part`.
+    fn prepare_for_batch(&mut self, gone: &std::collections::HashSet<CoreHandle>) {
+        debug_assert!(
+            self.tree_sources.pending_batch_claims.is_empty(),
+            "before_batch_changes pairs with follow_batch"
+        );
+        // A claim turned off the pointer in the hits and capture groups in
+        // its scope. Turn them on again while every object in the old tree is
+        // still alive, and keep the claims out of the machine until
+        // `fit_held_pointers` returns the surviving ones fitted to the new
+        // tree, so ending a gone target's drag does not apply stale claims.
+        let claims =
+            std::cell::RefMut::filter_map(self.input_extras.borrow_mut(), Sidecar::get_mut)
+                .map(|mut extras| std::mem::take(&mut extras.pointer_claims))
+                .unwrap_or_default();
+        for claim in &claims {
+            for hit in &claim.hits {
+                hit.enable_pointer_events(claim.pointer_id);
+            }
+            for group in &claim.capture_groups {
+                group.with_group(|group| group.enable(claim.pointer_id));
+            }
+        }
+        self.tree_sources.pending_batch_claims = claims;
+        if gone.is_empty() {
+            return;
+        }
+        if let Some(latch) = self.scroll_latch.clone() {
+            if hierarchy_component(latch.as_ref())
+                .is_some_and(|component| gone.contains(&component))
+            {
+                latch.cancel_scroll();
+                self.scroll_latch = None;
+            } else if let Some(hit) = latch.as_hit_drawable() {
+                let mut cancelled = false;
+                for group in hit.listeners.borrow().iter() {
+                    let is_gone_provider = self.tree_sources.provided.iter().any(|source| {
+                        gone.contains(&source.provider)
+                            && source
+                                .groups
+                                .iter()
+                                .any(|(provided, _)| provided.ptr_eq(group))
+                    });
+                    if is_gone_provider
+                        && let Some(proxy) = group.with_group(|group| group.scroll_proxy())
+                    {
+                        proxy.borrow_mut().cancel_scroll();
+                        cancelled = true;
                     }
                 }
-                if capture {
-                    self.ensure_input_extras().capture_groups.push(group);
+                if cancelled && !latch.scroll_gesture_active() {
+                    self.scroll_latch = None;
+                }
+            }
+        }
+        let mut to_cancel: Vec<RuntimeListenerGroupHandle> = Vec::new();
+        let push_unique = |list: &mut Vec<RuntimeListenerGroupHandle>,
+                           group: &RuntimeListenerGroupHandle| {
+            if !list.iter().any(|known| known.ptr_eq(group)) {
+                list.push(group.clone());
+            }
+        };
+        for source in &self.tree_sources.provided {
+            if gone.contains(&source.provider) {
+                for (group, _) in &source.groups {
+                    push_unique(&mut to_cancel, group);
+                }
+            }
+        }
+        let mut gone_text_inputs: Vec<RuntimeListenerGroupHandle> = Vec::new();
+        for (text_input, group) in &self.tree_sources.text_inputs {
+            if gone.contains(text_input) {
+                push_unique(&mut gone_text_inputs, group);
+                push_unique(&mut to_cancel, group);
+            }
+        }
+        let captures = self
+            .input_extras()
+            .map(|extras| extras.capture_hits.clone())
+            .unwrap_or_default();
+        let mut surviving_hit_groups: Vec<RuntimeListenerGroupHandle> = Vec::new();
+        for hit in &self.hit_components {
+            if hierarchy_component(hit.as_ref()).is_some_and(|component| gone.contains(&component))
+            {
+                continue;
+            }
+            if let Some(drawable) = hit.as_hit_drawable() {
+                for group in drawable.listeners.borrow().iter() {
+                    if !to_cancel.iter().any(|known| known.ptr_eq(group)) {
+                        push_unique(&mut surviving_hit_groups, group);
+                    }
+                }
+            }
+        }
+        for capture in &captures {
+            let capture_gone = gone.contains(&capture.target)
+                || hierarchy_component(capture.hit.as_ref())
+                    .is_some_and(|component| gone.contains(&component));
+            if !capture_gone && !to_cancel.iter().any(|known| known.ptr_eq(&capture.group)) {
+                push_unique(&mut surviving_hit_groups, &capture.group);
+            }
+        }
+        for hit in &self.hit_components {
+            if !hierarchy_component(hit.as_ref()).is_some_and(|component| gone.contains(&component))
+            {
+                continue;
+            }
+            if let Some(drawable) = hit.as_hit_drawable() {
+                for group in drawable.listeners.borrow().iter() {
+                    if !surviving_hit_groups.iter().any(|kept| kept.ptr_eq(group)) {
+                        push_unique(&mut to_cancel, group);
+                    }
+                }
+            }
+        }
+        for capture in &captures {
+            let capture_gone = gone.contains(&capture.target)
+                || hierarchy_component(capture.hit.as_ref())
+                    .is_some_and(|component| gone.contains(&component));
+            if capture_gone
+                && !surviving_hit_groups
+                    .iter()
+                    .any(|kept| kept.ptr_eq(&capture.group))
+            {
+                push_unique(&mut to_cancel, &capture.group);
+            }
+        }
+        let mut drag_ended = Vec::new();
+        for group in &to_cancel {
+            let group_id = group.identity();
+            let tracked = group.with_group(|group| group.tracked_pointer_ids());
+            let is_text_input = gone_text_inputs.iter().any(|known| known.ptr_eq(group));
+            group.with_group(|group| group.cancel_pointers(Vec2D::default(), 0.0, &mut drag_ended));
+            for id in tracked {
+                let owned = self
+                    .css_drag_owners
+                    .iter()
+                    .any(|&(pid, owner)| pid == id && owner == group_id);
+                if owned {
+                    self.css_drag_owners
+                        .retain(|&(pid, owner)| !(pid == id && owner == group_id));
+                    self.drag_holders.retain(|&pid| pid != id);
+                } else if is_text_input {
+                    self.drag_holders.retain(|&pid| pid != id);
+                }
+            }
+        }
+        for (pointer_id, _) in &drag_ended {
+            self.drag_holders.retain(|&pid| pid != *pointer_id);
+            self.enable_pointer_events(*pointer_id);
+        }
+        for group in &to_cancel {
+            group.with_group(|group| group.release_all_pointers());
+        }
+        // Unregister focus, keyboard, semantic and gamepad groups whose
+        // records are being dropped, while those records are still alive.
+        let gone_records = if let Ok(mut extras) =
+            std::cell::RefMut::filter_map(self.input_extras.borrow_mut(), Sidecar::get_mut)
+        {
+            let extras = &mut *extras;
+            let mut take_focus = Vec::new();
+            let mut keep_focus = Vec::new();
+            for group in std::mem::take(&mut extras.focus_listener_groups) {
+                if gone.contains(&group.with_group(|group| group.focus_data())) {
+                    take_focus.push(group);
                 } else {
-                    self.listener_groups.push(group);
+                    keep_focus.push(group);
+                }
+            }
+            extras.focus_listener_groups = keep_focus;
+            let mut take_keyboard = Vec::new();
+            let mut keep_keyboard = Vec::new();
+            for group in std::mem::take(&mut extras.keyboard_listener_groups) {
+                if gone.contains(&group.with_group_mut(|group| group.focus_data())) {
+                    take_keyboard.push(group);
+                } else {
+                    keep_keyboard.push(group);
+                }
+            }
+            extras.keyboard_listener_groups = keep_keyboard;
+            let mut take_semantic = Vec::new();
+            let mut keep_semantic = Vec::new();
+            for group in std::mem::take(&mut extras.semantic_listener_groups) {
+                if gone.contains(&group.with_group(|group| group.semantic_data())) {
+                    take_semantic.push(group);
+                } else {
+                    keep_semantic.push(group);
+                }
+            }
+            extras.semantic_listener_groups = keep_semantic;
+            let mut take_gamepad = Vec::new();
+            let mut keep_gamepad = Vec::new();
+            for group in std::mem::take(&mut extras.gamepad_listener_groups) {
+                if gone.contains(&group.with_group_mut(|group| group.focus_data())) {
+                    take_gamepad.push(group);
+                } else {
+                    keep_gamepad.push(group);
+                }
+            }
+            extras.gamepad_listener_groups = keep_gamepad;
+            let focus = &extras.focus_listener_groups;
+            extras
+                .queued_focus_events
+                .retain(|event| focus.iter().any(|group| group.ptr_eq(&event.group)));
+            let semantic = &extras.semantic_listener_groups;
+            extras
+                .queued_semantic_events
+                .retain(|event| semantic.iter().any(|group| group.ptr_eq(&event.group)));
+            Some((take_focus, take_keyboard, take_semantic, take_gamepad))
+        } else {
+            None
+        };
+        drop(gone_records);
+    }
+
+    /// Derive the tree part again (`derive_tree_part`), keeping by source
+    /// what holds state, so that the machine equals one bound to the edited
+    /// tree, but for the gestures and focus it holds. What it holds across
+    /// the batch is then fitted to the part derived again
+    /// (`fit_held_pointers`).
+    fn rederive_tree_part(&mut self) {
+        let had_capture_hits = self
+            .input_extras()
+            .is_some_and(|extras| !extras.capture_hits.is_empty());
+        // Claims were taken out and undone before the drops in
+        // `prepare_for_batch`; `fit_held_pointers` puts the surviving ones
+        // back fitted to the new tree.
+        let claims = std::mem::take(&mut self.tree_sources.pending_batch_claims);
+        let old_hits = std::mem::take(&mut self.hit_components);
+        let old_groups = std::mem::take(&mut self.listener_groups);
+        let mut previous = PreviousTreePart {
+            provided: std::mem::take(&mut self.tree_sources.provided),
+            hosted: std::mem::take(&mut self.tree_sources.hosted),
+            text_inputs: std::mem::take(&mut self.tree_sources.text_inputs),
+            ..PreviousTreePart::default()
+        };
+        let old_capture_hits = if let Ok(mut extras) =
+            std::cell::RefMut::filter_map(self.input_extras.borrow_mut(), Sidecar::get_mut)
+        {
+            previous.focus = std::mem::take(&mut extras.focus_listener_groups);
+            previous.keyboard = std::mem::take(&mut extras.keyboard_listener_groups);
+            previous.semantic = std::mem::take(&mut extras.semantic_listener_groups);
+            previous.gamepad = std::mem::take(&mut extras.gamepad_listener_groups);
+            extras.gamepad_scripted_drawables.clear();
+            std::mem::take(&mut extras.capture_hits)
+        } else {
+            Vec::new()
+        };
+        // Every listener group the part may keep (each pointer listener's,
+        // what a component provided, each text input's) forgets what it
+        // learned of the old tree; deriving the part teaches it again, as it
+        // teaches a group made for the edited tree.
+        let kept_groups = self
+            .tree_sources
+            .pointer_listeners
+            .iter()
+            .map(|pointer| &pointer.group)
+            .chain(
+                previous
+                    .provided
+                    .iter()
+                    .flat_map(|source| source.groups.iter().map(|(group, _)| group)),
+            )
+            .chain(previous.text_inputs.iter().map(|(_, group)| group));
+        for group in kept_groups {
+            group.with_group(|group| group.forget_tree_facts());
+        }
+        self.derive_tree_part(&mut previous);
+        // The derive sorted the hits to a draw order the batch has not
+        // sorted yet: they are owed a sort at the next advance, whatever
+        // the artboard's count then.
+        self.hits_sorted_at = None;
+        self.cancel_gone_targets(&old_hits, &old_capture_hits);
+        self.fit_held_pointers(&claims);
+        let has_capture_hits = self
+            .input_extras()
+            .is_some_and(|extras| !extras.capture_hits.is_empty());
+        if has_capture_hits != had_capture_hits {
+            if has_capture_hits {
+                LIVE_CAPTURE_MACHINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                LIVE_CAPTURE_MACHINES.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        Self::capture_topology_changed();
+        // What was not kept goes last, with no cell guard held: a group
+        // leaves the data it was on as it drops.
+        drop((old_hits, old_groups, old_capture_hits, previous));
+    }
+
+    /// A group whose targets a batch took out of the tree has no hit left:
+    /// the pointers it tracks are cancelled, as when the content collapses
+    /// (`update_listeners`), and a drag it held lets its pointer go. Its
+    /// press reports nothing. A group whose target moved still has a hit,
+    /// in the target's new place, and keeps its gesture.
+    fn cancel_gone_targets(
+        &mut self,
+        old_hits: &[Rc<dyn HitComponent>],
+        old_capture_hits: &[CaptureHit],
+    ) {
+        let groups_on = |hits: &[Rc<dyn HitComponent>], captures: &[CaptureHit]| {
+            let mut groups: Vec<RuntimeListenerGroupHandle> = Vec::new();
+            let on_hits = hits
+                .iter()
+                .filter_map(|hit| hit.as_hit_drawable())
+                .flat_map(|hit| hit.listeners.borrow().clone());
+            for group in on_hits.chain(captures.iter().map(|capture| capture.group.clone())) {
+                if !groups.iter().any(|known| known.ptr_eq(&group)) {
+                    groups.push(group);
+                }
+            }
+            groups
+        };
+        let captures = self
+            .input_extras()
+            .map(|extras| extras.capture_hits.clone())
+            .unwrap_or_default();
+        let still_on = groups_on(&self.hit_components, &captures);
+        let mut drag_ended = Vec::new();
+        for group in groups_on(old_hits, old_capture_hits) {
+            if !still_on.iter().any(|kept| kept.ptr_eq(&group)) {
+                let group_id = group.identity();
+                let tracked = group.with_group(|group| group.tracked_pointer_ids());
+                group.with_group(|group| {
+                    group.cancel_pointers(Vec2D::default(), 0.0, &mut drag_ended)
+                });
+                for id in tracked {
+                    let owned = self
+                        .css_drag_owners
+                        .iter()
+                        .any(|&(pid, owner)| pid == id && owner == group_id);
+                    if owned {
+                        self.css_drag_owners
+                            .retain(|&(pid, owner)| !(pid == id && owner == group_id));
+                        self.drag_holders.retain(|&pid| pid != id);
+                    }
+                }
+            }
+        }
+        for (pointer_id, _) in drag_ended {
+            self.drag_holders.retain(|&pid| pid != pointer_id);
+            self.enable_pointer_events(pointer_id);
+        }
+    }
+
+    /// Fit what the machine holds across a batch to its tree part derived
+    /// again: the scroll latch moves to the hit that now scrolls the same
+    /// component, or lets go; a CSS drag stays with an owner that is still
+    /// here; each claim `rederive_tree_part` took from the machine whose
+    /// scope is still in the tree comes back, fitted to the hits now in it,
+    /// the one place claims return; and the pointers turned off stay off in
+    /// every hit. The focus and semantic events queued for a group no
+    /// longer here go.
+    fn fit_held_pointers(&mut self, claims: &[PointerClaim]) {
+        if let Some(latch) = self.scroll_latch.take() {
+            let component = latch.component();
+            self.scroll_latch = if self
+                .hit_components
+                .iter()
+                .any(|hit| Rc::ptr_eq(hit, &latch))
+            {
+                Some(latch)
+            } else {
+                self.hit_components
+                    .iter()
+                    .find(|hit| hit.component().ptr_eq(&component) && hit.scroll_gesture_active())
+                    .cloned()
+            };
+        }
+        const HOST: usize = usize::MAX;
+        let mut owners: std::collections::HashSet<usize> = self
+            .hit_components
+            .iter()
+            .filter_map(|hit| hit.as_hit_drawable())
+            .flat_map(|hit| {
+                hit.listeners
+                    .borrow()
+                    .iter()
+                    .map(RuntimeListenerGroupHandle::identity)
+                    .collect::<Vec<_>>()
+            })
+            .chain(
+                self.hit_components
+                    .iter()
+                    .map(|hit| Rc::as_ptr(hit) as *const () as usize),
+            )
+            .collect();
+        if let Some(extras) = self.input_extras() {
+            owners.extend(
+                extras
+                    .capture_hits
+                    .iter()
+                    .map(|capture| capture.group.identity()),
+            );
+        }
+        self.css_drag_owners
+            .retain(|(_, owner)| *owner == HOST || owners.contains(owner));
+        if !claims.is_empty() {
+            let claims = claims
+                .iter()
+                .filter(|claim| claim.scope.is_alive())
+                .map(|claim| {
+                    let (hits, capture_groups) = self.claim_reach(&claim.scope);
+                    PointerClaim {
+                        hits,
+                        capture_groups,
+                        ..claim.clone()
+                    }
+                })
+                .collect();
+            self.ensure_input_extras().pointer_claims = claims;
+        }
+        let mut pointers: Vec<i32> = claims
+            .iter()
+            .map(|claim| claim.pointer_id)
+            .chain(self.disabled_pointer_ids.iter().copied())
+            .collect();
+        pointers.sort_unstable();
+        pointers.dedup();
+        for pointer_id in pointers {
+            self.apply_pointer_claims(pointer_id);
+        }
+        if let Ok(mut extras) =
+            std::cell::RefMut::filter_map(self.input_extras.borrow_mut(), Sidecar::get_mut)
+        {
+            let extras = &mut *extras;
+            let focus = &extras.focus_listener_groups;
+            extras
+                .queued_focus_events
+                .retain(|event| focus.iter().any(|group| group.ptr_eq(&event.group)));
+            let semantic = &extras.semantic_listener_groups;
+            extras
+                .queued_semantic_events
+                .retain(|event| semantic.iter().any(|group| group.ptr_eq(&event.group)));
+        }
+    }
+
+    /// The listeners' focus, keyboard, semantic and gamepad groups, each on
+    /// its target's data.
+    fn derive_listener_groups(&mut self, previous: &mut PreviousTreePart) {
+        let machine = self.occurrence.clone();
+        for listener in self.listener_definitions() {
+            if self.listener_has(&listener, ListenerType::Event)
+                || self.listener_has(&listener, ListenerType::ViewModel)
+            {
+                continue;
+            }
+            if self.listener_has(&listener, ListenerType::Focus)
+                || self.listener_has(&listener, ListenerType::Blur)
+            {
+                let target = self.resolve_artboard_object(Self::listener_target_id(&listener));
+                if let Some(focus_data) = target.as_ref().and_then(Self::focus_data_child) {
+                    let group = take_kept(&mut previous.focus, |group| {
+                        group.with_group(|group| {
+                            group.listener() == listener && group.focus_data() == focus_data
+                        })
+                    })
+                    .unwrap_or_else(|| {
+                        RuntimeFocusListenerGroupHandle::new(
+                            focus_data,
+                            listener.clone(),
+                            machine.clone(),
+                        )
+                    });
+                    self.ensure_input_extras().focus_listener_groups.push(group);
+                }
+            }
+            if self.listener_has(&listener, ListenerType::Keyboard)
+                || self.listener_has(&listener, ListenerType::TextInput)
+            {
+                let target = self.resolve_artboard_object(Self::listener_target_id(&listener));
+                if let Some(focus_data) = target.as_ref().and_then(Self::focus_data_child) {
+                    let group = Self::kept_keyboard_group(previous, Some(&listener), &focus_data)
+                        .unwrap_or_else(|| {
+                            RuntimeKeyboardListenerGroupHandle::new(
+                                focus_data,
+                                Some(listener.clone()),
+                                machine.clone(),
+                            )
+                        });
+                    self.ensure_input_extras()
+                        .keyboard_listener_groups
+                        .push(group);
+                }
+            }
+            if self.listener_has(&listener, ListenerType::SemanticAction) {
+                let target = self.resolve_artboard_object(Self::listener_target_id(&listener));
+                if let Some(semantic_data) = target.as_ref().and_then(Self::semantic_data_child) {
+                    let group = take_kept(&mut previous.semantic, |group| {
+                        group.with_group(|group| {
+                            group.listener() == listener && group.semantic_data() == semantic_data
+                        })
+                    })
+                    .unwrap_or_else(|| {
+                        RuntimeSemanticListenerGroupHandle::new(
+                            semantic_data,
+                            listener.clone(),
+                            machine.clone(),
+                        )
+                    });
+                    self.ensure_input_extras()
+                        .semantic_listener_groups
+                        .push(group);
                 }
             }
             if self.listener_has(&listener, ListenerType::Gamepad) {
                 let target = self.resolve_artboard_object(Self::listener_target_id(&listener));
                 if let Some(focus_data) = target.as_ref().and_then(Self::focus_data_child) {
-                    let group = RuntimeGamepadListenerGroupHandle::new(
-                        focus_data,
-                        Some(listener.clone()),
-                        machine.clone(),
-                    );
+                    let kept = take_kept(&mut previous.gamepad, |group| {
+                        group.with_group_mut(|group| {
+                            group.listener().as_ref() == Some(&listener)
+                                && group.focus_data() == focus_data
+                        })
+                    });
+                    let group = kept.unwrap_or_else(|| {
+                        RuntimeGamepadListenerGroupHandle::new(
+                            focus_data,
+                            Some(listener.clone()),
+                            machine.clone(),
+                        )
+                    });
                     self.ensure_input_extras()
                         .gamepad_listener_groups
                         .push(group);
@@ -4934,66 +5554,181 @@ impl StateMachineInstance {
         }
     }
 
-    fn initialize_component_provided_listeners(
-        &mut self,
-        hit_lookup: &mut HashMap<RuntimeDrawableOccurrence, usize>,
-    ) {
-        let providers: Vec<ListenerGroupProvider> = self
-            .artboard_instance
-            .with_artboard(|artboard| {
-                artboard
-                    .objects()
-                    .iter()
-                    .flatten()
-                    .cloned()
-                    .collect::<Vec<_>>()
+    /// The keyboard group of `listener` (none: of a scripted component) on
+    /// `focus_data` that the previous tree part made, while it registered
+    /// for what a group made now would (`KeyboardRegistration::of`). A
+    /// group holds no gesture, so one that registered for other input is
+    /// made again; the old one takes its registration back as it drops.
+    fn kept_keyboard_group(
+        previous: &mut PreviousTreePart,
+        listener: Option<&CoreHandle>,
+        focus_data: &CoreHandle,
+    ) -> Option<RuntimeKeyboardListenerGroupHandle> {
+        let registration = KeyboardRegistration::of(listener, focus_data);
+        take_kept(&mut previous.keyboard, |group| {
+            group.with_group_mut(|group| {
+                group.listener().as_ref() == listener
+                    && group.focus_data() == *focus_data
+                    && group.registration() == registration
             })
-            .expect("a state machine retains its ArtboardInstance")
-            .into_iter()
-            .filter_map(|object| ListenerGroupProvider::from(&object))
-            .collect();
-        for provider in providers {
-            let groups = provider.listener_groups();
-            for group_with_targets in groups {
-                let (group, targets) = group_with_targets.into_parts();
-                for target in targets {
-                    let target_component = target.component();
-                    let layout = match &target_component {
-                        RuntimeDrawableOccurrence::RuntimeProxy(_) => true,
-                        RuntimeDrawableOccurrence::Authored(target) => target
-                            .with(|target| {
-                                target.as_layout_component().is_some()
-                                    || target
-                                        .as_drawable()
-                                        .is_some_and(|drawable| drawable.is_proxy())
-                            })
-                            .unwrap_or(false),
-                    };
-                    self.add_to_hit_lookup(
-                        target_component,
-                        layout,
-                        hit_lookup,
-                        group.clone(),
-                        target.is_opaque(),
-                    );
+        })
+    }
+
+    /// The pointer listeners' hits, each listener's group (made once) on
+    /// the hits of the target it names, where that target is in the tree.
+    fn derive_pointer_hits(&mut self, hit_lookup: &mut HashMap<RuntimeDrawableOccurrence, usize>) {
+        for PointerListener {
+            listener,
+            group,
+            capture,
+        } in self.tree_sources.pointer_listeners.clone()
+        {
+            let target = self.resolve_artboard_object(Self::listener_target_id(&listener));
+            if let Some(target) = target.as_ref() {
+                let is_layout = target
+                    .with(|target| target.as_layout_component().is_some())
+                    .unwrap_or(false);
+                let hit_target = if is_layout {
+                    target
+                        .with_mut(|target| {
+                            target
+                                .as_layout_component_mut()
+                                .and_then(|layout| layout.proxy())
+                        })
+                        .flatten()
+                } else {
+                    Some(RuntimeDrawableOccurrence::Authored(target.clone()))
+                };
+                if let Some(hit_target) = hit_target {
+                    if capture {
+                        let mut hits = Vec::new();
+                        self.add_to_hit_lookup_capture(
+                            hit_target,
+                            is_layout,
+                            hit_lookup,
+                            group.clone(),
+                            false,
+                            Some(&mut hits),
+                        );
+                        let mut depth = 0;
+                        let mut parent = component_parent(target);
+                        while let Some(current) = parent {
+                            depth += 1;
+                            parent = component_parent(&current);
+                        }
+                        for hit in hits {
+                            self.ensure_input_extras().capture_hits.push(CaptureHit {
+                                hit,
+                                group: group.clone(),
+                                target: target.clone(),
+                                depth,
+                                draw_index: 0,
+                            });
+                        }
+                    } else {
+                        self.add_to_hit_lookup(
+                            hit_target,
+                            is_layout,
+                            hit_lookup,
+                            group.clone(),
+                            false,
+                        );
+                    }
                 }
+            }
+            if !capture {
                 self.listener_groups.push(group);
             }
-            let hits = provider.hit_components();
-            self.hit_components.extend(hits.into_iter().map(Rc::from));
         }
     }
 
-    fn initialize_nested_hit_components(&mut self) {
+    /// What each component that provides listeners provides: its groups on
+    /// their targets' hits, then its own hits.
+    fn derive_provided_listeners(
+        &mut self,
+        objects: &[CoreHandle],
+        hit_lookup: &mut HashMap<RuntimeDrawableOccurrence, usize>,
+        previous: &mut PreviousTreePart,
+    ) {
+        for object in objects {
+            let Some(provider) = ListenerGroupProvider::from(object) else {
+                continue;
+            };
+            let kept = take_kept(&mut previous.provided, |source| {
+                source.provider == *object
+                    && source.targets() == provider.targets()
+                    && source.listening == provider.listening()
+            });
+            let source = kept.unwrap_or_else(|| Self::provided_by(object, &provider));
+            for (group, targets) in &source.groups {
+                for target in targets {
+                    self.add_to_hit_lookup(
+                        target.component.clone(),
+                        target.layout,
+                        hit_lookup,
+                        group.clone(),
+                        target.opaque,
+                    );
+                }
+                self.listener_groups.push(group.clone());
+            }
+            self.hit_components.extend(source.hits.iter().cloned());
+            self.tree_sources.provided.push(source);
+        }
+    }
+
+    fn provided_by(object: &CoreHandle, provider: &ListenerGroupProvider) -> ProvidedSource {
+        let groups = provider
+            .listener_groups()
+            .into_iter()
+            .map(|group_with_targets| {
+                let (group, targets) = group_with_targets.into_parts();
+                let targets = targets
+                    .into_iter()
+                    .map(|target| {
+                        let component = target.component();
+                        let layout = match &component {
+                            RuntimeDrawableOccurrence::RuntimeProxy(_) => true,
+                            RuntimeDrawableOccurrence::Authored(target) => target
+                                .with(|target| {
+                                    target.as_layout_component().is_some()
+                                        || target
+                                            .as_drawable()
+                                            .is_some_and(|drawable| drawable.is_proxy())
+                                })
+                                .unwrap_or(false),
+                        };
+                        ProvidedTarget {
+                            component,
+                            layout,
+                            opaque: target.is_opaque(),
+                        }
+                    })
+                    .collect();
+                (group, targets)
+            })
+            .collect();
+        ProvidedSource {
+            provider: object.clone(),
+            groups,
+            hits: provider
+                .hit_components()
+                .into_iter()
+                .map(Rc::from)
+                .collect(),
+            listening: provider.listening(),
+        }
+    }
+
+    /// The nested artboards' animations report their events to this
+    /// machine. A nested artboard is never created by command, so this is
+    /// part of the once part.
+    fn initialize_nested_event_listeners(&mut self) {
         for nested in self
             .artboard_instance
             .with_artboard(|artboard| artboard.nested_artboards().to_vec())
             .expect("a state machine retains its ArtboardInstance")
         {
-            self.hit_components.push(Rc::new(HitNestedArtboard {
-                pointers_off: HostedPointersOff::default(),
-                component: nested.clone(),
-            }));
             for animation in nested_animations(&nested) {
                 if animation.is_type_of(crate::mechanical_port::source::generated::animation::nested_state_machine_base::NestedStateMachineBase::TYPE_KEY)
                 {
@@ -5016,15 +5751,37 @@ impl StateMachineInstance {
                 }
             }
         }
-        for list in self
+    }
+
+    /// A hit for each nested artboard, then for each component list.
+    fn derive_hosted_hit_components(&mut self, previous: &mut PreviousTreePart) {
+        let (nested_artboards, lists) = self
             .artboard_instance
-            .with_artboard(|artboard| artboard.artboard_component_lists().to_vec())
-            .expect("a state machine retains its ArtboardInstance")
-        {
-            self.hit_components.push(Rc::new(HitComponentList {
-                component: list,
-                pointers_off: HostedPointersOff::default(),
-            }));
+            .with_artboard(|artboard| {
+                (
+                    artboard.nested_artboards().to_vec(),
+                    artboard.artboard_component_lists().to_vec(),
+                )
+            })
+            .expect("a state machine retains its ArtboardInstance");
+        let hosts = nested_artboards
+            .into_iter()
+            .map(|host| (host, true))
+            .chain(lists.into_iter().map(|host| (host, false)));
+        for (host, nested) in hosts {
+            let hit = match take_kept(&mut previous.hosted, |(kept, _)| *kept == host) {
+                Some((_, hit)) => hit,
+                None if nested => Rc::new(HitNestedArtboard {
+                    pointers_off: HostedPointersOff::default(),
+                    component: host.clone(),
+                }),
+                None => Rc::new(HitComponentList {
+                    component: host.clone(),
+                    pointers_off: HostedPointersOff::default(),
+                }),
+            };
+            self.tree_sources.hosted.push((host, hit.clone()));
+            self.hit_components.push(hit);
         }
     }
 
@@ -5033,6 +5790,14 @@ impl StateMachineInstance {
     }
 
     pub fn serve_text_style_weak(&mut self, text: &CoreHandle, style: &TextStyleReferenceWeak) {
+        self.tree_sources.served.push((text.clone(), style.clone()));
+        self.push_served_hit(text, style);
+        self.host_space_pointers = true;
+    }
+
+    /// The hit of a text style served to `text`, on the pointer listeners'
+    /// groups whose target is not in this artboard.
+    fn push_served_hit(&mut self, text: &CoreHandle, style: &TextStyleReferenceWeak) {
         let mut hit_runs: Option<HitTextStyleTarget> = None;
         for group in &self.listener_groups {
             let Some(listener) = group.with_group(|group| group.listener_handle()) else {
@@ -5063,55 +5828,42 @@ impl StateMachineInstance {
         if let Some(hit) = hit_runs {
             self.hit_components.push(Rc::new(hit));
         }
-        self.host_space_pointers = true;
     }
 
-    fn initialize_text_style_runs(&mut self) {
-        let texts = self
-            .artboard_instance
-            .with_artboard(|artboard| {
-                artboard
-                    .objects()
-                    .iter()
-                    .flatten()
-                    .filter(|owner| {
-                        owner
-                            .with(|owner| {
-                                owner
-                                    .as_text()
-                                    .is_some_and(|text| text.may_have_listening_runs())
-                            })
-                            .unwrap_or(false)
-                    })
-                    .cloned()
-                    .collect::<Vec<_>>()
-            })
-            .expect("a state machine retains its ArtboardInstance");
-        for component in texts {
-            self.hit_components
-                .push(Rc::new(HitTextStyleRuns { component }));
+    fn derive_text_style_runs(&mut self, objects: &[CoreHandle]) {
+        for component in objects.iter().filter(|owner| {
+            owner
+                .with(|owner| {
+                    owner
+                        .as_text()
+                        .is_some_and(|text| text.may_have_listening_runs())
+                })
+                .unwrap_or(false)
+        }) {
+            self.hit_components.push(Rc::new(HitTextStyleRuns {
+                component: component.clone(),
+            }));
         }
     }
 
-    fn initialize_text_inputs(&mut self) {
-        for text_input in self
-            .artboard_instance
-            .with_artboard(|artboard| {
-                artboard
-                    .objects()
-                    .iter()
-                    .flatten()
-                    .filter(|object| {
-                        object
-                            .with(|object| object.as_text_input().is_some())
-                            .unwrap_or(false)
-                    })
-                    .cloned()
-                    .collect::<Vec<_>>()
+    fn derive_text_inputs(&mut self, objects: &[CoreHandle], previous: &mut PreviousTreePart) {
+        for text_input in objects
+            .iter()
+            .filter(|object| {
+                object
+                    .with(|object| object.as_text_input().is_some())
+                    .unwrap_or(false)
             })
-            .expect("a state machine retains its ArtboardInstance")
+            .cloned()
         {
-            let group = RuntimeListenerGroupHandle::new(Box::new(crate::mechanical_port::source::animation::text_input_listener_group::TextInputListenerGroup::new(text_input.clone())));
+            let group = match take_kept(&mut previous.text_inputs, |(kept, _)| *kept == text_input)
+            {
+                Some((_, group)) => group,
+                None => RuntimeListenerGroupHandle::new(Box::new(crate::mechanical_port::source::animation::text_input_listener_group::TextInputListenerGroup::new(text_input.clone()))),
+            };
+            self.tree_sources
+                .text_inputs
+                .push((text_input.clone(), group.clone()));
             let mut hit = HitDrawable::new(
                 RuntimeDrawableOccurrence::Authored(text_input.clone()),
                 RuntimeDrawableOccurrence::Authored(text_input),
@@ -5166,18 +5918,15 @@ impl StateMachineInstance {
             });
         }
         self.init_scripted_objects();
-        for object in self
-            .artboard_instance
-            .with_artboard(|artboard| {
-                artboard
-                    .objects()
-                    .iter()
-                    .flatten()
-                    .cloned()
-                    .collect::<Vec<_>>()
-            })
-            .expect("a state machine retains its ArtboardInstance")
-        {
+    }
+
+    /// The scripted components' keyboard groups and gamepad drawables.
+    fn derive_scripted_input_groups(
+        &mut self,
+        objects: &[CoreHandle],
+        previous: &mut PreviousTreePart,
+    ) {
+        for object in objects.iter().cloned() {
             let Some((wants_keyboard, wants_gamepad)) = object
                 .with(|object| {
                     object.as_container_component()?;
@@ -5196,11 +5945,14 @@ impl StateMachineInstance {
             };
             if wants_keyboard {
                 if let Some(focus_data) = Self::focus_data_child(&object) {
-                    let group = RuntimeKeyboardListenerGroupHandle::new(
-                        focus_data,
-                        None,
-                        self.occurrence.clone(),
-                    );
+                    let group = Self::kept_keyboard_group(previous, None, &focus_data)
+                        .unwrap_or_else(|| {
+                            RuntimeKeyboardListenerGroupHandle::new(
+                                focus_data,
+                                None,
+                                self.occurrence.clone(),
+                            )
+                        });
                     self.ensure_input_extras()
                         .keyboard_listener_groups
                         .push(group);
@@ -6023,6 +6775,14 @@ impl StateMachineInstance {
         hit
     }
 
+    /// Hits sort to draw order as upstream's sort does
+    /// (`state_machine_instance.cpp:4947-4997`): the artboard's hits first,
+    /// then, walking the draw chain from its start, each drawable takes the
+    /// hits that draw at it, each swapped with the first hit not yet sorted.
+    /// Our layer (UNIV-7709): the swaps are done in one walk of the hits.
+    /// Each drawable finds its hits by a map from where they draw, built
+    /// once, instead of a scan of every hit not yet sorted; the hits sit
+    /// where the same swaps would leave them.
     fn sort_hit_components(&mut self) {
         let count = self.hit_components.len();
         let mut sorted = 0;
@@ -6032,6 +6792,24 @@ impl StateMachineInstance {
                 self.hit_components.swap(sorted, index);
                 sorted += 1;
             }
+        }
+        // Each hit is named by its place after the artboard's hits sorted;
+        // `hit_at` says which hit sits at each place, and `place` where
+        // each hit sits, as the swaps move them.
+        let mut hit_at: Vec<usize> = (0..count).collect();
+        let mut place: Vec<usize> = (0..count).collect();
+        let mut by_drawable: HashMap<RuntimeDrawableOccurrence, Vec<usize>> = HashMap::new();
+        for (index, hit) in self.hit_components.iter().enumerate().skip(sorted) {
+            // A CSS-content hit sorts where its drawable draws, as hits
+            // follow paint order there (docs/CSS_LAYOUT.md, 4.5): a text
+            // run's hit sits at its Text. Only a run's hit has the two
+            // differ. Translated content keeps upstream's order, where a
+            // run is no drawable and its hit stays at the end.
+            let draws_at = match hit.as_hit_drawable() {
+                Some(hit) if hit.in_css => hit.drawable.clone(),
+                _ => hit.component(),
+            };
+            by_drawable.entry(draws_at).or_default().push(index);
         }
         let mut last = self
             .artboard_instance
@@ -6049,19 +6827,17 @@ impl StateMachineInstance {
             last = Some(previous);
         }
         while let Some(drawable) = last {
-            for index in sorted..count {
-                // A CSS-content hit sorts where its drawable draws, as hits
-                // follow paint order there (docs/CSS_LAYOUT.md, 4.5): a text
-                // run's hit sits at its Text. Only a run's hit has the two
-                // differ. Translated content keeps upstream's order, where a
-                // run is no drawable and its hit stays at the end.
-                let hit = &self.hit_components[index];
-                let draws_here = match hit.as_hit_drawable() {
-                    Some(hit) if hit.in_css => hit.drawable.ptr_eq(&drawable),
-                    _ => hit.component().ptr_eq(&drawable),
-                };
-                if draws_here {
-                    self.hit_components.swap(sorted, index);
+            if let Some(hits) = by_drawable.remove(&drawable) {
+                // The scan this replaces met these hits in the order they
+                // sit, and each swap moves only places at or past the one
+                // it is at, so taking them by place in turn swaps alike.
+                let mut places: Vec<usize> = hits.iter().map(|hit| place[*hit]).collect();
+                places.sort_unstable();
+                for at in places {
+                    let (moved, taken) = (hit_at[sorted], hit_at[at]);
+                    hit_at.swap(sorted, at);
+                    place[moved] = at;
+                    place[taken] = sorted;
                     sorted += 1;
                 }
             }
@@ -6072,6 +6848,14 @@ impl StateMachineInstance {
                 .with(|drawable| drawable.next.as_ref().and_then(|next| next.upgrade()))
                 .flatten();
         }
+        let mut hits: Vec<Option<Rc<dyn HitComponent>>> = std::mem::take(&mut self.hit_components)
+            .into_iter()
+            .map(Some)
+            .collect();
+        self.hit_components = hit_at
+            .into_iter()
+            .map(|hit| hits[hit].take().expect("each hit sits in one place"))
+            .collect();
         self.css_hits = self
             .hit_components
             .iter()
@@ -6091,13 +6875,17 @@ impl StateMachineInstance {
         if let Some(mut extras) =
             std::cell::RefMut::filter_map(self.input_extras.borrow_mut(), Sidecar::get_mut).ok()
         {
-            for capture in &mut extras.capture_hits {
-                if let Some(index) = self
+            if !extras.capture_hits.is_empty() {
+                let draw_index: HashMap<*const (), usize> = self
                     .hit_components
                     .iter()
-                    .position(|hit| Rc::ptr_eq(hit, &capture.hit))
-                {
-                    capture.draw_index = index;
+                    .enumerate()
+                    .map(|(index, hit)| (Rc::as_ptr(hit) as *const (), index))
+                    .collect();
+                for capture in &mut extras.capture_hits {
+                    if let Some(&index) = draw_index.get(&(Rc::as_ptr(&capture.hit) as *const ())) {
+                        capture.draw_index = index;
+                    }
                 }
             }
             extras
@@ -6407,13 +7195,14 @@ impl StateMachineInstance {
     }
 
     /// Put the hits back in paint order when the artboard's draw order
-    /// changed since they were last sorted, as upstream's advance does.
+    /// changed since they were last sorted, as upstream's advance does, or
+    /// when a batch's derive left them owed a sort (`hits_sorted_at`).
     fn sort_hits_to_draw_order(&mut self) {
         let counter = self
             .artboard_draw_order_change_counter()
             .expect("a state machine retains its ArtboardInstance");
-        if self.draw_order_change_counter != counter {
-            self.draw_order_change_counter = counter;
+        if self.hits_sorted_at != Some(counter) {
+            self.hits_sorted_at = Some(counter);
             self.sort_hit_components();
         }
     }
@@ -6557,7 +7346,7 @@ impl StateMachineInstance {
         if self.needs_advance.get()
             || self.settling.binds_pending.get()
             || self.data_bind_container.has_data_bind_work()
-            || self.artboard_draw_order_change_counter() != Some(self.draw_order_change_counter)
+            || self.artboard_draw_order_change_counter() != self.hits_sorted_at
         {
             return QuietState::Busy;
         }
@@ -6679,6 +7468,9 @@ impl StateMachineInstance {
             listener_groups: _,
             input_extras: _,
             bindables: _,
+            // The pointer listeners' groups, each also in `listener_groups`
+            // or the capture groups: they are reset with those lists.
+            tree_sources: _,
             // Left as they are: the values of the machine's inputs, which its
             // listeners and its host set.
             input_instances: _,
@@ -6722,9 +7514,10 @@ impl StateMachineInstance {
             in_pointer_miss: _,
             performing_listener_target: _,
             reporting: _,
-            // The artboard's draw order count it last saw, which it compares
-            // with on each advance.
-            draw_order_change_counter: _,
+            // The artboard's draw order count the hits were last sorted
+            // against, or none while a derive leaves them owed a sort; each
+            // advance compares it with the artboard's.
+            hits_sorted_at: _,
         } = self;
     }
 
@@ -7830,36 +8623,48 @@ impl StateMachineInstance {
             self.ensure_input_extras().pointer_claims.push(claim);
             return;
         }
-        let mut claim = PointerClaim {
-            scope: scope.clone(),
+        let (hits, capture_groups) = self.claim_reach(&scope);
+        for hit in &hits {
+            hit.disable_pointer_events(pointer_id);
+        }
+        for group in &capture_groups {
+            group.with_group(|g| g.disable(pointer_id));
+        }
+        let claim = PointerClaim {
+            scope,
             pointer_id,
             button,
-            hits: Vec::new(),
-            capture_groups: Vec::new(),
+            hits,
+            capture_groups,
         };
-        for hit in &self.hit_components {
-            if component_within(hierarchy_component(hit.as_ref()), &scope) {
-                hit.disable_pointer_events(pointer_id);
-                claim.hits.push(hit.clone());
-            }
-        }
+        self.ensure_input_extras().pointer_claims.push(claim);
+    }
+    /// What a claim scoped to `scope` turns its pointer off in: the hits in
+    /// the scope, and the groups of the capture hits under it.
+    fn claim_reach(
+        &self,
+        scope: &CoreHandle,
+    ) -> (Vec<Rc<dyn HitComponent>>, Vec<RuntimeListenerGroupHandle>) {
         let hits = self
+            .hit_components
+            .iter()
+            .filter(|hit| component_within(hierarchy_component(hit.as_ref()), scope))
+            .cloned()
+            .collect();
+        let mut capture_groups: Vec<RuntimeListenerGroupHandle> = Vec::new();
+        let captures = self
             .input_extras()
             .map(|e| e.capture_hits.clone())
             .unwrap_or_default();
-        for capture in hits {
-            if capture.target != scope
-                && component_within(Some(capture.target), &scope)
-                && !claim
-                    .capture_groups
-                    .iter()
-                    .any(|g| g.ptr_eq(&capture.group))
+        for capture in captures {
+            if capture.target != *scope
+                && component_within(Some(capture.target), scope)
+                && !capture_groups.iter().any(|g| g.ptr_eq(&capture.group))
             {
-                capture.group.with_group(|g| g.disable(pointer_id));
-                claim.capture_groups.push(capture.group);
+                capture_groups.push(capture.group);
             }
         }
-        self.ensure_input_extras().pointer_claims.push(claim);
+        (hits, capture_groups)
     }
     fn release_pointer_claims(
         &mut self,
@@ -8534,6 +9339,15 @@ impl StateMachineInstance {
         self.hit_components.len()
     }
 
+    /// Each listener group's mark of CSS content, in order (tests).
+    #[cfg(test)]
+    pub(crate) fn listener_groups_in_css(&self) -> Vec<bool> {
+        self.listener_groups
+            .iter()
+            .map(|group| group.with_group(|group| group.in_css()))
+            .collect()
+    }
+
     #[cfg(any(test, feature = "tools"))]
     pub fn hit_component(&self, index: usize) -> Option<&dyn HitComponent> {
         self.hit_components.get(index).map(Rc::as_ref)
@@ -8595,6 +9409,7 @@ impl Drop for StateMachineInstance {
         self.unbind();
         self.input_instances.clear();
         self.listener_groups.clear();
+        self.tree_sources = TreeSources::default();
         let data_binds = self.data_bind_container.data_binds().to_vec();
         self.data_bind_container.delete_data_binds();
         for data_bind in data_binds {

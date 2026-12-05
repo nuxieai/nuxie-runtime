@@ -386,6 +386,23 @@ impl FocusData {
                 .any(RuntimeKeyboardListenerHandle::is_alive)
     }
 
+    /// How many live keyboard groups registered here for keys, for keys in
+    /// the capture phase, and for text (tests).
+    #[cfg(test)]
+    pub(crate) fn keyboard_registrations(&self) -> (usize, usize, usize) {
+        let live = |listeners: &LazyVector<RuntimeKeyboardListenerHandle>| {
+            listeners
+                .iter()
+                .filter(|listener| listener.is_alive())
+                .count()
+        };
+        (
+            live(&self.keyboard_listeners),
+            live(&self.capture_keyboard_listeners),
+            live(&self.text_input_listeners),
+        )
+    }
+
     pub fn accepts_text_input(&self) -> bool {
         self.component().parent_handle().is_some_and(|parent| {
             parent.is_type_of(crate::mechanical_port::source::text::text_input::TextInput::TYPE_KEY)

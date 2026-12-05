@@ -9,6 +9,7 @@ use crate::mechanical_port::source::{
         listener_invocation::ListenerInvocation, state_machine_instance::StateMachineInstance,
     },
     component::Component,
+    constraints::draggable_constraint::DraggableProxy,
     core::{Core, CoreHandle},
     drawable::RuntimeDrawableOccurrence,
     gesture_click_phase::GestureClickPhase,
@@ -464,6 +465,18 @@ pub trait ListenerGroupBehavior {
     }
     /// The group listens on CSS content (docs/CSS_LAYOUT.md, 4.5).
     fn mark_in_css(&self) {}
+    /// Our layer (UNIV-7709): forget what the group learned of the tree it
+    /// is on (its mark of CSS content), as a group is made knowing nothing
+    /// of it. A machine that follows a batch calls it on each group it
+    /// keeps before it derives its tree part again, which teaches the group
+    /// again in the one place a new group learns it
+    /// (`HitDrawable::add_listener`). The gesture it holds stays.
+    fn forget_tree_facts(&self) {}
+    /// Whether the group was marked as listening on CSS content (tests).
+    #[cfg(test)]
+    fn in_css(&self) -> bool {
+        false
+    }
     /// Whether the group handles a pointer's drag: a scroll's or a scroll
     /// bar's, an authored drag listener, or a field's selection. In CSS
     /// content the innermost drag handler under the pointer takes the drag
@@ -552,6 +565,13 @@ impl ListenerGroupBehavior for ListenerGroup {
     fn mark_in_css(&self) {
         self.in_css.set(true);
     }
+    fn forget_tree_facts(&self) {
+        self.in_css.set(false);
+    }
+    #[cfg(test)]
+    fn in_css(&self) -> bool {
+        self.in_css.get()
+    }
     fn takes_drag(&self) -> bool {
         self.has_listener(ListenerType::Drag)
     }
@@ -622,6 +642,13 @@ impl ListenerGroupBehavior
     fn scroll_proxy(&self) -> Option<Rc<RefCell<Box<dyn crate::mechanical_port::source::constraints::draggable_constraint::DraggableProxy>>>> { Self::scroll_proxy(self) }
     fn mark_in_css(&self) {
         Self::mark_in_css(self);
+    }
+    fn forget_tree_facts(&self) {
+        Self::forget_tree_facts(self);
+    }
+    #[cfg(test)]
+    fn in_css(&self) -> bool {
+        Self::in_css(self)
     }
     fn takes_drag(&self) -> bool {
         Self::takes_drag(self)
@@ -724,29 +751,72 @@ impl ListenerGroupProvider {
         }
     }
 
-    pub fn listener_groups(&self) -> Vec<ListenerGroupWithTargets> {
-        use crate::mechanical_port::source::constraints::{
-            draggable_constraint::DraggableConstraint,
-            scrolling::{
-                scroll_bar_constraint::ScrollBarConstraint, scroll_constraint::ScrollConstraint,
-            },
+    /// The constraint's draggables, with the constraint; none for a
+    /// scripted provider.
+    fn draggables(&self) -> Option<(&CoreHandle, Vec<Box<dyn DraggableProxy>>)> {
+        use crate::mechanical_port::source::constraints::scrolling::{
+            scroll_bar_constraint::ScrollBarConstraint, scroll_constraint::ScrollConstraint,
         };
-        let (owner, draggables) = match self {
-            Self::ScrollConstraint(owner) => (
+        match self {
+            Self::ScrollConstraint(owner) => Some((
                 owner,
                 owner
                     .with_downcast_mut::<ScrollConstraint, _>(ScrollConstraint::draggables)
                     .expect("a scroll listener provider remains alive"),
-            ),
-            Self::ScrollBarConstraint(owner) => (
+            )),
+            Self::ScrollBarConstraint(owner) => Some((
                 owner,
                 owner
                     .with_downcast_mut::<ScrollBarConstraint, _>(ScrollBarConstraint::draggables)
                     .expect("a scroll-bar listener provider remains alive"),
-            ),
-            Self::ScriptedDrawable(_) => return Vec::new(),
+            )),
+            Self::ScriptedDrawable(_) => None,
+        }
+    }
+
+    pub fn listener_groups(&self) -> Vec<ListenerGroupWithTargets> {
+        use crate::mechanical_port::source::constraints::draggable_constraint::DraggableConstraint;
+        let Some((owner, draggables)) = self.draggables() else {
+            return Vec::new();
         };
         DraggableConstraint::listener_groups(owner.clone(), draggables)
+    }
+
+    /// Our layer (UNIV-7709): what `listener_groups` targets now, each with
+    /// whether it is opaque, without making its groups. A machine that
+    /// follows a batch keeps a provider's groups while these are the ones
+    /// they target; a box moved into or out of a scroll changes them.
+    pub fn targets(&self) -> Vec<(RuntimeDrawableOccurrence, bool)> {
+        self.draggables()
+            .map(|(_, draggables)| {
+                draggables
+                    .iter()
+                    .filter_map(|draggable| {
+                        draggable
+                            .hittable()
+                            .map(|hittable| (hittable, draggable.is_opaque()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Our layer (UNIV-7709): the pointer methods a scripted provider's
+    /// script implements (`ScriptedObject::pointer_methods`), none for a
+    /// scroll. It makes a hit when there are any; a machine that follows a
+    /// batch keeps what it provides while these are unchanged.
+    pub fn listening(&self) -> u32 {
+        let Self::ScriptedDrawable(owner) = self else {
+            return 0;
+        };
+        owner
+            .with(|owner| {
+                owner
+                    .as_scripted_object()
+                    .map(|scripted| scripted.pointer_methods())
+            })
+            .flatten()
+            .expect("a scripted listener provider retains ScriptedObject")
     }
 
     pub fn hit_components(
@@ -756,15 +826,7 @@ impl ListenerGroupProvider {
         let Self::ScriptedDrawable(owner) = self else {
             return Vec::new();
         };
-        let listens = owner
-            .with(|owner| {
-                owner
-                    .as_scripted_object()
-                    .map(|scripted| scripted.listens_to_pointer_events())
-            })
-            .flatten()
-            .expect("a scripted listener provider retains ScriptedObject");
-        if listens {
+        if self.listening() != 0 {
             vec![Box::new(crate::mechanical_port::source::scripted::scripted_drawable::HitScriptedDrawable::new(owner.clone()))]
         } else {
             Vec::new()

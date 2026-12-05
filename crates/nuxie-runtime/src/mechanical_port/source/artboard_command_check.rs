@@ -255,7 +255,11 @@ impl Artboard {
                 drops.push((position, *element, handle));
             }
         }
-        if let Some((position, ..)) = drops.first()
+        // A bound state machine instance follows a batch that drops (stage
+        // 2, UNIV-7709), but not yet one that starts an exit: its derived
+        // hit lists would keep the leaving box. A drop with no exit applies,
+        // the engine's own drop at an exit's end among them.
+        if let Some(position) = exits.keys().min()
             && root
                 .artboard_dirty_handle()
                 .is_some_and(|row| row.has_bound_state_machine())
@@ -801,20 +805,11 @@ impl Artboard {
         new_by_id: &HashMap<CommandId, usize>,
         tree: &mut TreeAfter,
     ) -> Result<Vec<PlannedMove>, BatchError> {
-        let first_move = commands
+        if !commands
             .iter()
-            .position(|command| matches!(command, Command::Move { .. }));
-        let Some(first_move) = first_move else {
-            return Ok(Vec::new());
-        };
-        if root
-            .artboard_dirty_handle()
-            .is_some_and(|row| row.has_bound_state_machine())
+            .any(|command| matches!(command, Command::Move { .. }))
         {
-            return Err(BatchError {
-                command: first_move,
-                problem: BatchProblem::MoveWhileStateMachineBound,
-            });
+            return Ok(Vec::new());
         }
         let mut moves = Vec::new();
         // Each move's command, box and new parent, for the layout check.

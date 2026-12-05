@@ -290,13 +290,12 @@ pub enum BatchProblem {
     },
     /// Only a layout box other than the artboard can be dropped.
     DropNotLayoutBox(ObjectRef),
-    /// Nothing is dropped while a state machine instance is bound to this
-    /// instance. A bound instance keeps the objects it was built from: its
-    /// hit components, the targets its listeners act on and hold during a
-    /// gesture, and the resets of the transitions it runs; a later advance
-    /// or pointer event would read a dropped one (some of those reads expect
-    /// a live object). Rebuilding them after a batch comes in stage 2. A
-    /// create is applied: the new objects are not hit-tested until then.
+    /// A drop that starts an exit, while a state machine instance is bound
+    /// to this instance. A bound instance derives its tree part again after
+    /// a drop (stage 2, UNIV-7709), but its derived hit lists do not yet
+    /// leave out a leaving box, which takes no hit (`Artboard::hit_test`).
+    /// A drop with no exit applies, and so does the engine's own drop at an
+    /// exit's end.
     DropWhileStateMachineBound,
     DropRoot,
     /// An object created in this batch cannot be dropped in it.
@@ -342,12 +341,6 @@ pub enum BatchProblem {
     MoveTwice(ObjectRef),
     /// The parent is the box itself or under it.
     MoveUnderItself(ObjectRef),
-    /// Nothing is moved while a state machine instance is bound to this
-    /// instance: each hit drawable it built keeps facts about its ancestors
-    /// from when it was bound, so hover and bubbling would run through the
-    /// old ones. Rebuilding them after a batch comes in stage 2
-    /// (UNIV-7709), as for a drop.
-    MoveWhileStateMachineBound,
     /// The box holds, at `host`, a nested artboard, a component list or a
     /// keyed row host: their focus scope, semantic boundary, rows and page
     /// index key on their ancestors, and are not moved yet (UNIV-7744).
@@ -1670,6 +1663,29 @@ impl Artboard {
         if !plan.creates.is_empty() {
             Self::apply_creates(root, &mut plan)?;
         }
+        // A box that starts leaving goes out of layout: its parent's layout
+        // children change, as for a drop.
+        let exits_started = plan.motions.starts_exits();
+        let tree_changed = !plan.creates.is_empty()
+            || !plan.drops.is_empty()
+            || !plan.moves.is_empty()
+            || exits_started;
+        // A motion played marks its targets, which the rebuild reads.
+        let plays_motions = plan.motions.plays_motions();
+        // A `Value` set reaches its consumers itself and rebuilds nothing.
+        let rebuilt = tree_changed
+            || plan.sets.iter().any(|set| set.class == SetClass::Tree)
+            || plays_motions;
+        // Nothing after `apply_creates` can fail. Tell each bound state
+        // machine before the drops remove anything from the arena, paired
+        // with `follow_batch` below.
+        let follows = Self::needs_tree_part_derived(rebuilt);
+        if follows {
+            crate::mechanical_port::source::animation::state_machine_instance::StateMachineInstance::before_batch_changes(
+                root,
+                &plan.dropped,
+            );
+        }
         let mut removed = Vec::new();
         if !plan.drops.is_empty() {
             removed = Self::apply_drops(root, &plan);
@@ -1690,18 +1706,8 @@ impl Artboard {
                 }
             }
         }
-        let exits_started = plan.motions.starts_exits();
         let (played, ended) = Self::apply_motions(root, &mut plan.motions, &plan.creates);
-        // A box that starts leaving goes out of layout: its parent's layout
-        // children change, as for a drop.
-        let tree_changed = !plan.creates.is_empty()
-            || !plan.drops.is_empty()
-            || !plan.moves.is_empty()
-            || exits_started;
-        // A motion played marks its targets, which the rebuild reads.
-        let rebuilt = tree_changed
-            || plan.sets.iter().any(|set| set.class == SetClass::Tree)
-            || !played.is_empty();
+        debug_assert_eq!(!played.is_empty(), plays_motions);
         if rebuilt {
             let status = Self::rebuild_derived_lists(root);
             debug_assert_eq!(status, StatusCode::Ok, "a checked instance rebuilds");
@@ -1760,7 +1766,20 @@ impl Artboard {
             removed: removed.into_iter().map(|(_, object)| object).collect(),
         };
         crate::hosted_scene::batch_applied(root, &receipt);
+        if follows {
+            crate::mechanical_port::source::animation::state_machine_instance::StateMachineInstance::follow_batch(root);
+        }
         Ok(receipt)
+    }
+
+    /// Our layer (UNIV-7709): whether a batch needs the state machine
+    /// instances bound to the instance to prepare before the drops
+    /// (`before_batch_changes`) and derive their tree part again after
+    /// (`follow_batch`). A machine derives it from the lists a rebuild makes
+    /// again, so every batch that rebuilds does. A property whose value the
+    /// derive keeps must rebuild when set, or be named here (docs/PORTING.md).
+    fn needs_tree_part_derived(rebuilt: bool) -> bool {
+        rebuilt
     }
 
     /// Our layer (UNIV-7604): whether this artboard can be copied. A copy

@@ -277,6 +277,14 @@ impl DraggableConstraintListenerGroup {
     pub fn mark_in_css(&self) {
         self.in_css.set(true);
     }
+    /// `ListenerGroupBehavior::forget_tree_facts`.
+    pub fn forget_tree_facts(&self) {
+        self.in_css.set(false);
+    }
+    #[cfg(test)]
+    pub(crate) fn in_css(&self) -> bool {
+        self.in_css.get()
+    }
     pub fn takes_drag(&self) -> bool {
         self.draggable.borrow().takes_drag()
     }

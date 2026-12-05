@@ -4235,6 +4235,32 @@ mod fixtures {
         b
     }
 
+    /// A CSS artboard 300 by 100 holding a flex row "row" (id 3): a 40 by 40
+    /// box "d" (id 6, red) placed absolutely at the row's start; then, in
+    /// flow over it, a 40 by 40 box "s" (id 11, no paint) holding a 40 by 40
+    /// box "b" (id 14, green). No box is opaque, so a press at the row's
+    /// start reaches b, s and d.
+    pub(super) fn box_in_a_box_over_another() -> Vec<u8> {
+        let mut b = header(300.0, 100.0);
+        let mut next = 3;
+        let mut row = sized(300.0, 100.0);
+        row.extend([("display", V::U(1)), ("position", V::U(1))]);
+        let row = css_box(&mut b, &mut next, 0, "row", &row, None);
+        let mut placed = sized(40.0, 40.0);
+        placed.extend([
+            ("position", V::U(2)),
+            ("insetLeftKind", V::U(1)),
+            ("insetLeft", V::F(0.0)),
+            ("insetTopKind", V::U(1)),
+            ("insetTop", V::F(0.0)),
+        ]);
+        let d = css_box(&mut b, &mut next, row, "d", &placed, Some(RED));
+        let s = css_box(&mut b, &mut next, row, "s", &sized(40.0, 40.0), None);
+        let inner = css_box(&mut b, &mut next, s, "b", &sized(40.0, 40.0), Some(GREEN));
+        assert_eq!((row, d, s, inner, next), (3, 6, 11, 14, 19));
+        b
+    }
+
     /// What a group scene holds in its row, in order: 40 by 40 boxes with a
     /// fill, and groups (plain nodes) holding more of either.
     #[derive(Clone, Debug)]
@@ -13631,11 +13657,11 @@ fn a_refused_or_failed_batch_moves_no_revision() {
     assert_eq!(revision(&live), 1, "failed midway");
 }
 
-/// A drop is refused while a state machine instance is bound to the
-/// instance: the bound instance keeps the objects it was built from. A
-/// create is applied. Once no instance is bound, the drop applies.
+/// A drop applies while a state machine instance is bound to the instance,
+/// as a create does: the bound instance derives its tree part again
+/// (UNIV-7709), and goes on advancing.
 #[test]
-fn a_drop_is_refused_while_a_state_machine_instance_is_bound() {
+fn a_drop_applies_while_a_state_machine_instance_is_bound() {
     let live = Live::load(&fixtures::flex_row_with_a_state_machine()).expect("flex row");
     let machine = live
         .instance
@@ -13645,14 +13671,10 @@ fn a_drop_is_refused_while_a_state_machine_instance_is_bound() {
         exit: None,
         element: ObjectRef::Loaded(11),
     }];
-    let error = live.apply(&drop_b).expect_err("refused");
-    assert_eq!(
-        error,
-        BatchError {
-            command: 0,
-            problem: BatchProblem::DropWhileStateMachineBound,
-        }
-    );
+    let applied = live
+        .apply(&drop_b)
+        .expect("a drop applies while an instance is bound");
+    assert_eq!(applied.dropped.first(), Some(&ObjectRef::Loaded(11)));
     let applied = live
         .apply(&box_commands(
             100,
@@ -13662,10 +13684,12 @@ fn a_drop_is_refused_while_a_state_machine_instance_is_bound() {
         ))
         .expect("a create applies");
     assert_eq!(applied.created.len(), 5);
-    drop(machine);
-    live.apply(&drop_b)
-        .expect("the drop applies once no instance is bound");
+    machine.with_instance_mut(|machine| machine.advance_seconds(0.0));
+    live.frame(0.0);
 }
+
+#[path = "artboard_commands_machine_tests.rs"]
+mod machine_tests;
 
 // ---- The hosted-scene index of a page ----
 
@@ -15071,10 +15095,10 @@ fn refuses_moving_a_box_that_sits_under_a_group() {
     assert_eq!(kept(&live, &[]), before);
 }
 
-/// A move is refused while a state machine instance is bound, as a drop
-/// is; once none is bound, it applies.
+/// A move applies while a state machine instance is bound: the instance
+/// derives its tree part again (UNIV-7709), and goes on advancing.
 #[test]
-fn a_move_is_refused_while_a_state_machine_instance_is_bound() {
+fn a_move_applies_while_a_state_machine_instance_is_bound() {
     let live = Live::load(&fixtures::flex_row_with_a_state_machine()).expect("flex row");
     let machine = live
         .instance
@@ -15092,16 +15116,12 @@ fn a_move_is_refused_while_a_state_machine_instance_is_bound() {
             Some(ObjectRef::Loaded(16)),
         ),
     ];
-    assert_eq!(
-        live.apply(&move_a).expect_err("refused"),
-        BatchError {
-            command: 1,
-            problem: BatchProblem::MoveWhileStateMachineBound,
-        }
-    );
-    drop(machine);
-    live.apply(&move_a)
-        .expect("the move applies once no instance is bound");
+    let applied = live
+        .apply(&move_a)
+        .expect("the move applies while an instance is bound");
+    assert_eq!(applied.moved, [ObjectRef::Loaded(6)]);
+    machine.with_instance_mut(|machine| machine.advance_seconds(0.0));
+    live.frame(0.0);
 }
 
 /// A box holding a nested artboard is not moved.

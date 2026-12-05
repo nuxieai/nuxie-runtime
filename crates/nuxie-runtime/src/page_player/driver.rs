@@ -310,6 +310,11 @@ impl<'a> SceneWriter<'a> {
         self.changes
     }
 
+    #[cfg(test)]
+    pub(crate) fn has_machine(&self) -> bool {
+        self.machine.is_some()
+    }
+
     fn property(
         &self,
         object: &SceneObject,

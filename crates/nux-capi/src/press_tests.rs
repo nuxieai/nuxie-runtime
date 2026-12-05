@@ -144,3 +144,132 @@ fn a_page_with_no_pressable_box_lists_no_press() {
     assert!(presses.is_empty());
     assert_eq!(older.pointer_result_count, 2);
 }
+
+/// A static page with a pressable field takes focus inputs through its
+/// router and reports change and submit through the C edge. A static page
+/// with no pressable element still refuses focus inputs with NotFound.
+#[test]
+fn a_pressable_field_on_a_static_page_takes_focus_inputs_and_reports_change_and_submit() {
+    let field = item(
+        "FieldInput",
+        Kind::Input("hi"),
+        vec![("pressable", V::U(1))],
+        Vec::new(),
+    );
+    let played = Played::new(&[page(vec![field_box(
+        at(16.0, 100.0, 200.0, 44.0),
+        vec![field],
+    )])]);
+    played.settle().present(played.player);
+
+    let bang = "!";
+    let enter = nuxie::runtime::input::focusable::Key::ENTER.raw();
+    let focus_inputs = [
+        NuxPlayerFocusInput {
+            kind: NUX_PLAYER_FOCUS_KIND_NEXT,
+            ..NuxPlayerFocusInput::default()
+        },
+        NuxPlayerFocusInput {
+            kind: NUX_PLAYER_FOCUS_KIND_TEXT,
+            text: NuxStringView {
+                data: bang.as_ptr().cast(),
+                len: bang.len(),
+            },
+            ..NuxPlayerFocusInput::default()
+        },
+        NuxPlayerFocusInput {
+            kind: NUX_PLAYER_FOCUS_KIND_KEY,
+            key_code: enter,
+            pressed: 1,
+            ..NuxPlayerFocusInput::default()
+        },
+        NuxPlayerFocusInput {
+            kind: NUX_PLAYER_FOCUS_KIND_KEY,
+            key_code: enter,
+            pressed: 0,
+            ..NuxPlayerFocusInput::default()
+        },
+    ];
+    let step = NuxPlayerStep {
+        focus_inputs: focus_inputs.as_ptr(),
+        focus_input_count: focus_inputs.len(),
+        elapsed_seconds: 1.0 / 60.0,
+        ..NuxPlayerStep::default()
+    };
+    let mut result = ptr::null_mut();
+    assert_eq!(
+        unsafe { nux_player_step(played.player, &step, &mut result) },
+        NuxStatus::Ok
+    );
+    let result = Step(result);
+    let presses = unsafe {
+        let mut info = NuxPlayerStepInfo::default();
+        assert_eq!(
+            nux_player_step_result_info(result.0, &mut info),
+            NuxStatus::Ok
+        );
+        let mut owned = Vec::new();
+        for index in 0..info.press_count {
+            let mut press = NuxPlayerPress {
+                struct_size: sized::<NuxPlayerPress>(),
+                kind: u32::MAX,
+                object: NuxSceneCommandObject::default(),
+                has_text: false,
+                text: NuxStringView::default(),
+            };
+            assert_eq!(
+                nux_player_step_result_press(result.0, index, &mut press),
+                NuxStatus::Ok
+            );
+            let text = press.has_text.then(|| {
+                let bytes =
+                    std::slice::from_raw_parts(press.text.data.cast::<u8>(), press.text.len);
+                std::str::from_utf8(bytes)
+                    .expect("utf-8 press text")
+                    .to_owned()
+            });
+            owned.push((press.kind, press.object, text));
+        }
+        owned
+    };
+    result.present(played.player);
+
+    let field_object = NuxSceneCommandObject {
+        kind: NUX_SCENE_COMMAND_OBJECT_LOADED,
+        reserved: 0,
+        value: played.id(0, "FieldInput") as u64,
+    };
+    assert_eq!(
+        presses,
+        vec![
+            (NUX_PLAYER_PRESS_CHANGE, field_object, Some("!".to_owned())),
+            (NUX_PLAYER_PRESS_SUBMIT, field_object, Some("!".to_owned())),
+        ]
+    );
+
+    // An unrouted static page still refuses focus inputs with NotFound.
+    let plain = Played::new(&[page(vec![boxed(
+        "Plain",
+        at(16.0, 100.0, 200.0, 44.0),
+        Vec::new(),
+    )])]);
+    plain.settle().present(plain.player);
+    let next = [NuxPlayerFocusInput {
+        kind: NUX_PLAYER_FOCUS_KIND_NEXT,
+        ..NuxPlayerFocusInput::default()
+    }];
+    let plain_step = NuxPlayerStep {
+        focus_inputs: next.as_ptr(),
+        focus_input_count: next.len(),
+        elapsed_seconds: 1.0 / 60.0,
+        ..NuxPlayerStep::default()
+    };
+    let mut refused = ptr::null_mut();
+    assert_eq!(
+        unsafe { nux_player_step(plain.player, &plain_step, &mut refused) },
+        NuxStatus::NotFound
+    );
+    if !refused.is_null() {
+        let _ = Step(refused);
+    }
+}

@@ -268,18 +268,26 @@ impl Board {
                 self.add("Text", &named);
             }
             Kind::Input(text) => {
-                self.add(
-                    "TextInput",
-                    &[
-                        ("name", S("editable")),
-                        ("parentId", U(parent as u64)),
-                        ("text", S(text)),
-                    ],
-                );
+                let mut props = vec![
+                    ("name", S("editable")),
+                    ("parentId", U(parent as u64)),
+                    ("text", S(text)),
+                ];
+                if !item.css.is_empty() {
+                    props.push(("multiline", U(0)));
+                }
+                self.add("TextInput", &props);
                 self.add(
                     "TextStylePaint",
                     &[("parentId", U(id as u64)), ("fontSize", F(16.0))],
                 );
+                if !item.css.is_empty() {
+                    self.add(
+                        "FocusData",
+                        &[("parentId", U(id as u64)), ("focusFlags", U(7))],
+                    );
+                    self.record(id, &item.css);
+                }
             }
             Kind::Clip(corners) => {
                 self.add("Shape", &named);

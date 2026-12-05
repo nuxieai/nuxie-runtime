@@ -582,6 +582,10 @@ pub enum BatchProblem {
     /// `Input` gives a number input a number that is not a number or is
     /// infinite.
     InputNotFinite(CommandId),
+    /// A machine is made with more layers than its instance counts
+    /// (`state_machine_importer::MAX_LAYERS`), as a file's is refused at
+    /// import. Named at the first layer past the bound.
+    TooManyLayers,
 }
 
 /// What a caller does instead of a batch refused as `ExitSplitsReference`.
@@ -847,6 +851,12 @@ impl IdMark {
                 Ok(())
             }
         }
+    }
+
+    /// Whether a later `Create` could still be given `id`: the same judge as
+    /// `give`, without advancing the mark.
+    pub(super) fn accepts(mut self, id: CommandId) -> bool {
+        self.give(id).is_ok()
     }
 
     /// The highest id given, if any was.

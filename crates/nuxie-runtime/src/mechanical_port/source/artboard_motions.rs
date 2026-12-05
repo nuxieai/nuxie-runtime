@@ -1420,21 +1420,23 @@ impl MotionPlan {
     /// Whether `input`, named by an `Input` or `Fire` to `motion`, could
     /// still become one of its machine's inputs after a refused command
     /// (`whole` false): the motion plays a machine this batch makes, still
-    /// open (`is_open`), and `input` names no part yet, so a `Create` after
-    /// the refused command could make it there. A part already made has
-    /// its owner and its kind, so whether it is one, and of which kind, is
-    /// decided.
+    /// open (`is_open`), and a `Create` after the refused command could be
+    /// given `input` (`IdMark::accepts`, the same judge `Create` asks), so
+    /// it could make it there. Any id at or below `mark` (taken by a tree
+    /// object, interpolator, definition part or motion, or dropped by an
+    /// earlier batch) never becomes an input.
     fn input_may_come(
         &self,
         played_new: &HashMap<CommandId, usize>,
         motion: CommandId,
         input: CommandId,
         whole: bool,
+        mark: IdMark,
     ) -> bool {
         !whole
             && played_new
                 .get(&motion)
-                .is_some_and(|&machine| self.part_ref(input).is_none() && self.is_open(machine))
+                .is_some_and(|&machine| mark.accepts(input) && self.is_open(machine))
     }
 
     /// Every keyed property the batch makes has a key frame: applying one
@@ -1566,14 +1568,16 @@ impl MotionPlan {
         CoreRegistry::get_uint(object, property.into())
     }
 
-    /// Every machine the batch makes is one its instance can run: each layer
+    /// Every machine the batch makes is one its instance can run: it has no
+    /// more layers than its instance counts (`layer_past_bound`), each layer
     /// has an entry state, each transition leads to a state of its layer and
     /// keeps the rules of a hold, and each input read is one of the
     /// machine's, of the kind read. A file that breaks one is refused at
     /// import; so is a batch. Read after the batch's sets. Over a batch cut
-    /// short (`whole` false), only a closed layer's entry state is judged
-    /// (`is_open`): a state made later is the open layer's, and an input
-    /// id, a transition's state and a hold's flags can each be set later.
+    /// short (`whole` false), the layer bound and a closed layer's entry
+    /// state are judged (`is_open`): a later command only adds layers, and
+    /// a state made later is the open layer's; an input id, a transition's
+    /// state and a hold's flags can each be set later.
     pub(in super::super) fn check_machines(&mut self, whole: bool) -> Option<BatchError> {
         let mut first: Option<BatchError> = None;
         let mut note = |index: usize, problem: BatchProblem, parts: &[NewPart]| {
@@ -1598,6 +1602,9 @@ impl MotionPlan {
                 Some(_) => None,
             };
             let layers: Vec<usize> = self.owned_by(machine, Part::Layer).collect();
+            if let Some(over) = layer_past_bound(&layers) {
+                note(over, BatchProblem::TooManyLayers, &self.parts);
+            }
             for layer in layers {
                 let states: Vec<usize> = self.owned_by(layer, Part::State).collect();
                 if (whole || !self.is_open(layer))
@@ -1932,9 +1939,11 @@ impl MotionPlan {
     /// reads of a definition the batch makes is read after the batch's sets.
     /// Over a batch cut short (`whole` false), what a set or create after the
     /// refused command could change is not judged: a target's keys, whether an
-    /// exit loops, and an input not made yet (`input_may_come`). What is
+    /// exit loops, and an input a later create could still make
+    /// (`input_may_come`, judged against `mark` as of the cut). What is
     /// decided by the commands read is: whether the motion is an animator,
-    /// whether a part made is one of its inputs, its kind, and the value.
+    /// whether an id is one of its inputs or can no longer be one, the input's
+    /// kind, and the value.
     #[allow(clippy::too_many_arguments)]
     pub(in super::super) fn check_steps(
         &mut self,
@@ -1944,6 +1953,7 @@ impl MotionPlan {
         creates: &[NewObject],
         exits: &HashMap<usize, Leaves>,
         whole: bool,
+        mark: IdMark,
     ) -> Result<(), BatchError> {
         let mut forecast = self.before.roster.forecast();
         let is_css_mode = root
@@ -2230,7 +2240,7 @@ impl MotionPlan {
                     value,
                 } => {
                     let playable = live(*motion, &forecast, &facts).map_err(refuse)?;
-                    let undecided = self.input_may_come(&played_new, *motion, *input, whole);
+                    let undecided = self.input_may_come(&played_new, *motion, *input, whole, mark);
                     let (index, kind) = match input_at(self, *motion, &playable, *input) {
                         Err(BatchProblem::NotAnInput(_)) if undecided => continue,
                         found => found.map_err(refuse)?,
@@ -2255,7 +2265,7 @@ impl MotionPlan {
                 }
                 Command::Fire { motion, input } => {
                     let playable = live(*motion, &forecast, &facts).map_err(refuse)?;
-                    let undecided = self.input_may_come(&played_new, *motion, *input, whole);
+                    let undecided = self.input_may_come(&played_new, *motion, *input, whole, mark);
                     let (index, kind) = match input_at(self, *motion, &playable, *input) {
                         Err(BatchProblem::NotAnInput(_)) if undecided => continue,
                         found => found.map_err(refuse)?,
@@ -2276,6 +2286,23 @@ impl MotionPlan {
         }
         Ok(())
     }
+}
+
+/// The most layers a command-built state machine has, matching
+/// `StateMachineImporter::resolve` (`u16::MAX` because `StateMachineInstance`
+/// counts layers in 16 bits) without touching the file importer.
+pub(in super::super) const MAX_LAYERS: usize = u16::MAX as usize;
+
+/// Whether a command-built state machine with `count` layers fits `MAX_LAYERS`.
+fn layer_count_fits(count: usize) -> bool {
+    count <= MAX_LAYERS
+}
+
+/// The first of a machine's `layers` (parts, in batch order) past the bound
+/// (`MAX_LAYERS`), if the machine has more: the layer a batch is refused at
+/// (`TooManyLayers`).
+pub(in super::super) fn layer_past_bound(layers: &[usize]) -> Option<usize> {
+    (!layer_count_fits(layers.len())).then(|| layers[MAX_LAYERS])
 }
 
 /// The first of `keys` that `target` lacks, if it lacks one.

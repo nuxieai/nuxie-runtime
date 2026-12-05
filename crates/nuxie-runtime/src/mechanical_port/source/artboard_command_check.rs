@@ -756,10 +756,11 @@ impl Artboard {
         // animation's time, which a later set can change; a keyed property
         // or layer still open, which a later create can fill
         // (`MotionPlan::is_open`); an input id, a transition's state and a
-        // hold's flags; a played definition's keys and loop, and an input
-        // not made yet (`MotionPlan::check_steps`); and where a layout
-        // reaches (`check_moves`). A closed keyed property's frames and a
-        // closed layer's entry state are judged.
+        // hold's flags; a played definition's keys and loop, and an input id
+        // a later create could still be given (`IdMark::accepts`, what that
+        // create would be told; `MotionPlan::check_steps`); and where a
+        // layout reaches (`check_moves`). A closed keyed property's frames, a
+        // closed layer's entry state and a machine's layer bound are judged.
         let whole = result.is_ok();
         if let Err(error) = result {
             note(error, &mut first_error);
@@ -799,6 +800,7 @@ impl Artboard {
             &creates,
             &exits,
             whole,
+            mark,
         ) {
             note(error, &mut first_error);
         }

@@ -5483,7 +5483,13 @@ impl StateMachineInstance {
         self.derive_text_style_runs(&objects);
         let text_input_hits = self.derive_text_inputs(&objects, previous, sources);
         self.derive_scripted_input_groups(&objects, previous);
-        self.derive_presses(&objects, &mut hit_lookup, &text_input_hits, previous, sources);
+        self.derive_presses(
+            &objects,
+            &mut hit_lookup,
+            &text_input_hits,
+            previous,
+            sources,
+        );
         for (text, style) in sources.served.clone() {
             if text.is_alive() {
                 self.push_served_hit(&text, &style);
@@ -6573,8 +6579,8 @@ impl StateMachineInstance {
         }
         let mut sources_slot = None;
         let sources = self.ensure_tree_sources(&mut sources_slot);
-        let objects: Vec<CoreHandle> =
-            artboard.with_artboard(|artboard| artboard.objects().iter().flatten().cloned().collect());
+        let objects: Vec<CoreHandle> = artboard
+            .with_artboard(|artboard| artboard.objects().iter().flatten().cloned().collect());
         let text_input_hits: Vec<(CoreHandle, usize)> = self
             .hit_components
             .iter()
@@ -6588,7 +6594,13 @@ impl StateMachineInstance {
             })
             .collect();
         let mut previous = PreviousTreePart::default();
-        self.derive_presses(&objects, hit_lookup, &text_input_hits, &mut previous, sources);
+        self.derive_presses(
+            &objects,
+            hit_lookup,
+            &text_input_hits,
+            &mut previous,
+            sources,
+        );
         artboard.store_following_machine_sources(
             self.occurrence.weak_instance(),
             sources_slot.expect("ensure_tree_sources allocated"),

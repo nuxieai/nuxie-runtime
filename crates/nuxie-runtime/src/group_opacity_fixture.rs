@@ -53,6 +53,9 @@ pub struct Block {
     pub color: Option<u32>,
     /// Its own `opacity`, 1 when none is given.
     pub opacity: Option<f32>,
+    pub rotation: f32,
+    pub scale: Option<(f32, f32)>,
+    pub stroke: Option<(f32, u32)>,
     pub overflow: Overflow,
     /// Its style's corner radius in points, linked on every corner.
     pub radius: Option<f32>,
@@ -149,6 +152,9 @@ pub struct Unit {
     pub shadow: Option<BoxShadow>,
     /// Carries an enabled `BitmapCache`.
     pub cached: bool,
+    pub offset: (f32, f32),
+    pub rotation: f32,
+    pub scale: (f32, f32),
     pub items: Vec<Item>,
 }
 
@@ -165,6 +171,9 @@ impl Unit {
             border: None,
             shadow: None,
             cached: false,
+            offset: (0.0, 0.0),
+            rotation: 0.0,
+            scale: (1.0, 1.0),
             items: Vec::new(),
         }
     }
@@ -600,6 +609,13 @@ impl Board<'_> {
                 if let Some(opacity) = block.opacity {
                     props.push(("opacity", F(opacity)));
                 }
+                if block.rotation != 0.0 {
+                    props.push(("rotation", F(block.rotation)));
+                }
+                if let Some((sx, sy)) = block.scale {
+                    props.push(("scaleX", F(sx)));
+                    props.push(("scaleY", F(sy)));
+                }
                 let id = self.add("LayoutComponent", &props);
                 let mut style = vec![("parentId", U(id))];
                 if let Some(radius) = block.radius {
@@ -620,6 +636,16 @@ impl Board<'_> {
                     self.marks.push((record, mark));
                 }
                 self.paints(id, block.shadow, block.color, None);
+                if let Some((thickness, color)) = block.stroke {
+                    let stroke = self.add(
+                        "Stroke",
+                        &[("parentId", U(id)), ("thickness", F(thickness))],
+                    );
+                    self.add(
+                        "SolidColor",
+                        &[("parentId", U(stroke)), ("colorValue", Color(color))],
+                    );
+                }
                 for child in &block.items {
                     self.item(id, true, child);
                 }
@@ -815,6 +841,21 @@ fn write_artboard(
     }
     if unit.css {
         props.push(("styleId", U(2)));
+    }
+    if unit.offset.0 != 0.0 {
+        props.push(("x", F(unit.offset.0)));
+    }
+    if unit.offset.1 != 0.0 {
+        props.push(("y", F(unit.offset.1)));
+    }
+    if unit.rotation != 0.0 {
+        props.push(("rotation", F(unit.rotation)));
+    }
+    if unit.scale.0 != 1.0 {
+        props.push(("scaleX", F(unit.scale.0)));
+    }
+    if unit.scale.1 != 1.0 {
+        props.push(("scaleY", F(unit.scale.1)));
     }
     board.add("Artboard", &props);
     if unit.css {

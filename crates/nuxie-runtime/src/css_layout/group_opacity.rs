@@ -15,7 +15,10 @@ use crate::source::{
     artboard_component_list::ArtboardComponentList,
     bitmap_cache::BitmapCache,
     core::{CoreHandle, CoreObject},
-    drawable::{BoundsFidelity, Drawable, DrawableProxy, RuntimeDrawableOccurrence},
+    drawable::{
+        BoundsFidelity, DrawRangePrelude, Drawable, DrawableProxy, RuntimeDrawableOccurrence,
+    },
+    foreground_layout_drawable::ForegroundLayoutDrawable,
     generated::shapes::image_base::ImageBase,
     layout_component::LayoutComponent,
     math::{aabb::Aabb, mat2d::Mat2D},
@@ -1366,6 +1369,41 @@ pub(crate) fn is_box_proxy(entry: &RuntimeDrawableOccurrence) -> bool {
     box_of(entry).is_some()
 }
 
+/// Whether `entry` paints ink of its own when drawn. Bracket markers (clip
+/// starts, layer mask markers, and `closes_bracket`, which `ScreenPass::step`
+/// reads for clip ends and a box's closing `LayoutComponent::draw`), a box
+/// proxy with no shape paints (`LayoutComponent::has_shape_paints`, which
+/// `LayoutComponent::draw_proxy_scoped` reads), and a shape or foreground
+/// drawable with no shape paints draw nothing into a picture. Both the draw
+/// path (`draw_range_scoped`) and the bounds walk (`drawn_run`) read this.
+pub(crate) fn entry_paints(entry: &RuntimeDrawableOccurrence) -> bool {
+    if entry.is_clip_start() || entry.layer_mask_marker().is_some() || closes_bracket(entry) {
+        return false;
+    }
+    if let Some(owner) = box_of(entry) {
+        return owner
+            .with(|object| {
+                object
+                    .as_layout_component()
+                    .is_some_and(LayoutComponent::has_shape_paints)
+            })
+            .unwrap_or(false);
+    }
+    if is_paintless_shape(entry) {
+        return false;
+    }
+    if let Some(handle) = entry.authored_handle()
+        && handle
+            .with_downcast::<ForegroundLayoutDrawable, _>(|fg| {
+                fg.shape_paint_container().shape_paints().is_empty()
+            })
+            .unwrap_or(false)
+    {
+        return false;
+    }
+    true
+}
+
 /// A box's own paint left in a picture, in a pass that draws what is outside
 /// it: nothing of its own, which the picture holds, but its clip saved with
 /// its held fade on, so what draws outside under it is clipped and faded as
@@ -2021,19 +2059,60 @@ fn listed_content(list: &DrawList, has_rules: bool) -> Term {
 /// it. A mesh host draws through its mesh, which no clip bounds.
 fn one_hosted_component(list: &DrawList) -> Option<Term> {
     let host = list.first.as_ref()?.authored_handle()?;
-    let (hosted, world) = host
+    hosted_bound(&host)
+}
+
+/// What a hosted artboard entry (`NestedArtboard` or `NestedArtboardLayout`)
+/// reaches in its parent artboard's space: its bounded area (`box_term`, or
+/// its frame clip if its render paths have not been built yet) mapped by both
+/// the host's world transform and the hosted artboard's `content_transform`.
+/// Upstream `NestedArtboard::paintedWorldBounds` (`src/nested_artboard.cpp:1227-1253`)
+/// omits `selfTransform`, so CSS picture bounds compute it here without
+/// changing what Rive-made files read. None when `host` is not a nested
+/// artboard host.
+fn hosted_bound(host: &CoreHandle) -> Option<Term> {
+    let info = host
         .with(|object| {
             let nested = object.as_nested_artboard()?;
             if nested.hosted_mesh().is_some() {
-                return None;
+                return Some(None);
             }
-            let hosted = nested.artboard_instance_default()?.core_handle();
-            Some((hosted, nested.world_transform()))
+            let Some(hosted) = nested.artboard_instance_default() else {
+                return Some(Some((None, nested.world_transform())));
+            };
+            Some(Some((Some(hosted.core_handle()), nested.world_transform())))
         })
         .flatten()?;
-    Some(match box_term(&hosted) {
+    let Some((hosted, world)) = info else {
+        return Some(Term::Unknown);
+    };
+    let Some(hosted) = hosted else {
+        return Some(Term::Empty);
+    };
+    let area = match box_term(&hosted) {
+        Term::Area(area) => Term::Area(area),
+        Term::Empty => Term::Empty,
+        Term::Unknown => hosted
+            .with_downcast::<Artboard, _>(|artboard| {
+                artboard.clip().then(|| {
+                    let origin = artboard.content_origin();
+                    Term::of(Aabb::from_ltwh(
+                        -origin.x,
+                        -origin.y,
+                        artboard.layout_width(),
+                        artboard.layout_height(),
+                    ))
+                })
+            })
+            .flatten()
+            .unwrap_or(Term::Unknown),
+    };
+    Some(match area {
         Term::Area(area) => {
-            let content = hosted.with_downcast::<Artboard, _>(Artboard::content_transform)?;
+            let Some(content) = hosted.with_downcast::<Artboard, _>(Artboard::content_transform)
+            else {
+                return Some(Term::Unknown);
+            };
             Term::of((world * content).map_bounding_box(area))
         }
         term => term,
@@ -2144,22 +2223,26 @@ fn drawn_run(
             break;
         }
         current = entry.with(Drawable::prev_drawable).flatten();
-        let before = empty_clips;
-        empty_clips += entry.empty_clip_count();
-        if empty_clips != before
-            || empty_clips > 0
-            || !entry.will_draw()
-            || entry.is_clip_start()
-            || entry.is_clip_end()
-            || entry.is_mask_start()
-            || entry.is_mask_end()
-            || skip.as_ref().is_some_and(|skip| skip.contains(&entry))
-            || is_paintless_box(&entry)
+        if skip.as_ref().is_some_and(|skip| skip.contains(&entry))
+            || !matches!(
+                entry.draw_range_step(&mut empty_clips, true),
+                DrawRangePrelude::Draw
+            )
+            || !entry_paints(&entry)
         {
             continue;
         }
         if is_list(&entry) {
             return Term::Unknown;
+        }
+        if let Some(host) = entry.authored_handle()
+            && let Some(hosted) = hosted_bound(&host)
+        {
+            match hosted {
+                Term::Unknown => return Term::Unknown,
+                other => term = term.joined(other),
+            }
+            continue;
         }
         let mut painted = Aabb::default();
         term = term.joined(match entry.painted_world_bounds(&mut painted) {
@@ -2182,19 +2265,6 @@ fn is_list(entry: &RuntimeDrawableOccurrence) -> bool {
             .is_some(),
         RuntimeDrawableOccurrence::RuntimeProxy(_) => false,
     }
-}
-
-/// A box's own paint with no shape paint, which draws nothing.
-fn is_paintless_box(entry: &RuntimeDrawableOccurrence) -> bool {
-    box_of(entry).is_some_and(|owner| {
-        owner
-            .with(|object| {
-                object
-                    .as_layout_component()
-                    .is_some_and(|layout| !layout.has_shape_paints())
-            })
-            .unwrap_or(false)
-    })
 }
 
 #[cfg(test)]

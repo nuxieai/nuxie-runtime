@@ -3022,3 +3022,90 @@ fn a_value_set_not_kept_by_derive_does_not_rederive_the_machine() {
         "a Value set in DERIVE_KEPT_VALUE_KEYS re-derives the bound machine once"
     );
 }
+
+/// UNIV-8082 finding 2: a text style served before the first batch while every
+/// pointer listener's target resolves makes no hit then, yet must still derive
+/// its served hit once a later batch drops one of those listeners' targets.
+#[test]
+fn a_text_style_served_before_a_batch_derives_its_hit_when_the_batch_drops_the_listeners_target() {
+    use crate::mechanical_port::source::text::text_style_reference::TextStyleReferenceWeak;
+
+    let bytes = tapped_row();
+    let host = Live::load(&bytes).expect("host scene loads");
+    let served_text = host.loaded(6);
+    let served_style = TextStyleReferenceWeak::Authored(host.loaded(11));
+
+    let served_hit_count = |machine: &RuntimeStateMachineInstanceHandle| -> usize {
+        machine.with_instance(|machine| {
+            (0..machine.hit_components_count())
+                .filter(|&index| {
+                    machine
+                        .hit_component(index)
+                        .and_then(|hit| hit.component().authored_handle())
+                        .is_some_and(|handle| handle == served_text)
+                })
+                .count()
+        })
+    };
+
+    let early = Live::load(&bytes).expect("early scene loads");
+    early.frame(0.0);
+    let bound = bind(&early);
+    run_frames(&early, &bound);
+
+    // Every pointer listener target (6, 11, 16) currently resolves, so serving
+    // a text style before the first batch creates no hit yet.
+    bound.with_instance_mut(|machine| machine.serve_text_style_weak(&served_text, &served_style));
+    assert_eq!(
+        served_hit_count(&bound),
+        0,
+        "no served hit exists while every listener target resolves"
+    );
+
+    let drop_a = [Command::Drop {
+        element: ObjectRef::Loaded(6),
+        exit: None,
+    }];
+    early.apply(&drop_a).expect("dropping box a applies");
+
+    let late = Live::load(&bytes).expect("late scene loads");
+    late.frame(0.0);
+    late.apply(&drop_a).expect("dropping box a applies on late");
+    let fresh = bind(&late);
+    fresh.with_instance_mut(|machine| machine.serve_text_style_weak(&served_text, &served_style));
+
+    assert_eq!(
+        served_hit_count(&fresh),
+        1,
+        "fresh machine derives the served hit for the unresolved listener"
+    );
+    assert_eq!(
+        served_hit_count(&bound),
+        served_hit_count(&fresh),
+        "a text style served before the first batch must derive its hit once a batch drops a listener's target"
+    );
+
+    // On a non-CSS Rive-made file with no command batch, serving a text style
+    // must not allocate CommandTree or TreeSources.
+    let upstream = std::path::PathBuf::from(
+        std::env::var("RIVE_RUNTIME_DIR")
+            .unwrap_or_else(|_| "/Users/levi/dev/oss/rive-runtime".to_owned()),
+    )
+    .join("tests/unit_tests/assets/click_event.riv");
+    let rive_bytes = std::fs::read(&upstream).expect("read click_event.riv");
+    let rive_live = Live::load(&rive_bytes).expect("click_event.riv loads");
+    let rive_sm = rive_live
+        .instance
+        .default_state_machine()
+        .or_else(|| rive_live.instance.state_machine_at(0))
+        .expect("click_event.riv state machine");
+    rive_sm.with_instance_mut(|machine| machine.serve_text_style_weak(&served_text, &served_style));
+    assert!(
+        !rive_live.instance.has_command_tree(),
+        "serving a text style on a non-CSS Rive-made file must not allocate CommandTree"
+    );
+    assert!(
+        !rive_sm.with_instance(|machine| machine.has_tree_sources()),
+        "serving a text style on a non-CSS Rive-made file must not allocate TreeSources"
+    );
+}

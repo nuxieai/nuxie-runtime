@@ -575,7 +575,7 @@ pub struct BatchApplied {
 }
 
 /// What commands applied to one instance keep.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(super) struct CommandTree {
     /// Each live object created by command: its handle and table slot.
     pub(super) ids: HashMap<CommandId, (CoreHandle, usize)>,
@@ -603,9 +603,63 @@ pub(super) struct CommandTree {
             >,
         >,
     >,
+    /// Our layer (UNIV-8082): text styles served to a machine before its first
+    /// command batch on a CSS-mode or command-built artboard, where
+    /// `push_served_hit` may not have created a hit yet. Never populated for a
+    /// non-CSS Rive-made file with no command batch.
+    served_styles: Vec<(
+        std::rc::Weak<
+            std::cell::RefCell<
+                crate::mechanical_port::source::animation::state_machine_instance::StateMachineInstance,
+            >,
+        >,
+        CoreHandle,
+        crate::mechanical_port::source::text::text_style_reference::TextStyleReferenceWeak,
+    )>,
 }
 
 impl CommandTree {
+    pub(super) fn record_served_style(
+        &mut self,
+        machine: std::rc::Weak<
+            std::cell::RefCell<
+                crate::mechanical_port::source::animation::state_machine_instance::StateMachineInstance,
+            >,
+        >,
+        text: CoreHandle,
+        style: crate::mechanical_port::source::text::text_style_reference::TextStyleReferenceWeak,
+    ) {
+        self.served_styles
+            .retain(|(known, _, _)| known.strong_count() > 0);
+        self.served_styles.push((machine, text, style));
+    }
+
+    pub(super) fn take_served_styles(
+        &mut self,
+        machine: &std::rc::Weak<
+            std::cell::RefCell<
+                crate::mechanical_port::source::animation::state_machine_instance::StateMachineInstance,
+            >,
+        >,
+    ) -> Vec<(
+        CoreHandle,
+        crate::mechanical_port::source::text::text_style_reference::TextStyleReferenceWeak,
+    )> {
+        let mut taken = Vec::new();
+        let mut keep = Vec::new();
+        for (known, text, style) in std::mem::take(&mut self.served_styles) {
+            if known.strong_count() == 0 {
+                continue;
+            }
+            if known.ptr_eq(machine) {
+                taken.push((text, style));
+            } else {
+                keep.push((known, text, style));
+            }
+        }
+        self.served_styles = keep;
+        taken
+    }
     pub(super) fn register_machine(
         &mut self,
         machine: std::rc::Weak<
@@ -3537,6 +3591,66 @@ impl RuntimeArtboardInstanceHandle {
                 tree.register_machine(machine);
             }
         });
+    }
+
+    /// Whether `serve_text_style_weak` should record served styles on this
+    /// artboard before a machine's first batch: true only for CSS-mode or
+    /// command-built artboards, never for a non-CSS Rive-made file with no
+    /// command batch.
+    pub(crate) fn records_served_text_styles(&self) -> bool {
+        self.with_artboard(|artboard| {
+            artboard.command_tree.is_some() || artboard.base.base.is_css_mode()
+        })
+    }
+
+    /// Our layer (UNIV-8082): record a text style served before the first batch
+    /// when this artboard is CSS-mode or already has a `CommandTree`. Never
+    /// records or allocates for a non-CSS Rive-made file with no command batch.
+    pub(crate) fn record_served_text_style(
+        &self,
+        machine: std::rc::Weak<
+            std::cell::RefCell<
+                crate::mechanical_port::source::animation::state_machine_instance::StateMachineInstance,
+            >,
+        >,
+        text: CoreHandle,
+        style: crate::mechanical_port::source::text::text_style_reference::TextStyleReferenceWeak,
+    ) {
+        self.with_artboard_mut(|artboard| {
+            if artboard.command_tree.is_none() && !artboard.base.base.is_css_mode() {
+                return;
+            }
+            let objects_len = artboard.objects.len();
+            let tree = artboard.command_tree.get_or_insert_with(|| {
+                Box::new(CommandTree {
+                    loaded_len: objects_len,
+                    ..CommandTree::default()
+                })
+            });
+            tree.record_served_style(machine, text, style);
+        });
+    }
+
+    /// Our layer (UNIV-8082): drain any served text styles recorded for
+    /// `machine` on `CommandTree` before its first batch.
+    pub(crate) fn take_served_text_styles(
+        &self,
+        machine: &std::rc::Weak<
+            std::cell::RefCell<
+                crate::mechanical_port::source::animation::state_machine_instance::StateMachineInstance,
+            >,
+        >,
+    ) -> Vec<(
+        CoreHandle,
+        crate::mechanical_port::source::text::text_style_reference::TextStyleReferenceWeak,
+    )> {
+        self.with_artboard_mut(|artboard| {
+            artboard
+                .command_tree
+                .as_deref_mut()
+                .map(|tree| tree.take_served_styles(machine))
+                .unwrap_or_default()
+        })
     }
 
     /// Our layer (UNIV-7604): apply one batch of commands to this instance;

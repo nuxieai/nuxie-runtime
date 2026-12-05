@@ -62,11 +62,10 @@ pub(super) enum RenewRefusal {
 }
 
 /// Replace the instance `host` holds with a fresh one of the same artboard,
-/// made as the file has it (module docs). `artboard` is the artboard that
-/// holds `host`, and `machines` the machines that play on it. Always a change
-/// when it is not refused.
+/// made as the file has it (module docs). `machines` are the machines that
+/// play on the artboard holding `host`. Always a change when it is not
+/// refused.
 pub(super) fn renew_hosted_instance(
-    artboard: &RuntimeArtboardInstanceHandle,
     machines: &[RuntimeStateMachineInstanceHandle],
     host: &CoreHandle,
 ) -> Result<(), RenewRefusal> {
@@ -132,7 +131,7 @@ pub(super) fn renew_hosted_instance(
     LayoutComponent::sync_style_occurrence(&instance.core_handle());
     crate::hosted_scene::membership_changed_for(host);
 
-    super::reset::release_pointers_under(artboard, machines, host);
+    super::reset::release_pointers_under(machines, host);
     AdvancingComponentHandle::classified(host).advance(0.0, super::reset::FIRST_FRAME);
     Ok(())
 }

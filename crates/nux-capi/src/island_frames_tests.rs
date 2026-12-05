@@ -268,18 +268,26 @@ impl Board {
                 self.add("Text", &named);
             }
             Kind::Input(text) => {
-                self.add(
-                    "TextInput",
-                    &[
-                        ("name", S("editable")),
-                        ("parentId", U(parent as u64)),
-                        ("text", S(text)),
-                    ],
-                );
+                let mut props = vec![
+                    ("name", S("editable")),
+                    ("parentId", U(parent as u64)),
+                    ("text", S(text)),
+                ];
+                if !item.css.is_empty() {
+                    props.push(("multiline", U(0)));
+                }
+                self.add("TextInput", &props);
                 self.add(
                     "TextStylePaint",
                     &[("parentId", U(id as u64)), ("fontSize", F(16.0))],
                 );
+                if !item.css.is_empty() {
+                    self.add(
+                        "FocusData",
+                        &[("parentId", U(id as u64)), ("focusFlags", U(7))],
+                    );
+                    self.record(id, &item.css);
+                }
             }
             Kind::Clip(corners) => {
                 self.add("Shape", &named);
@@ -2676,3 +2684,8 @@ fn arguments_are_checked_in_order() {
     );
     assert_eq!(call(scene.player, capture.0, &object), (NuxStatus::Ok, 1));
 }
+
+// Our layer (UNIV-7709): presses through the C edge, on pages written by
+// the builders above.
+#[path = "press_tests.rs"]
+mod press_tests;

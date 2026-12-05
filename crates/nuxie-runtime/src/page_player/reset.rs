@@ -145,7 +145,7 @@ pub(super) fn reset_subtree(
             }
         }
     }
-    changed |= release_pointers(machines, &under);
+    changed |= release_pointers_under(machines, root);
     // Only this artboard's own hosts: the first frame recurses into the
     // artboards they host, so a host inside one is advanced once, by it.
     for host in &hosts {
@@ -189,26 +189,19 @@ fn ids_under(artboard: &RuntimeArtboardInstanceHandle, root: &CoreHandle) -> Has
         .collect()
 }
 
-/// `machines` drop the presses and hovers their listeners hold on the
-/// objects whose local ids are `under`. Whether any held one.
-fn release_pointers(machines: &[RuntimeStateMachineInstanceHandle], under: &HashSet<u32>) -> bool {
-    let mut released = false;
-    for machine in machines {
-        released |= machine.with_instance_mut(|machine| {
-            machine.release_listener_pointers(|id| under.contains(&id))
-        });
-    }
-    released
-}
-
-/// `machines`, which play on `artboard`, drop the presses and hovers their
-/// listeners hold on `root` and on everything under it. Whether any held one.
+/// `machines` drop the presses and hovers their listeners and press groups
+/// hold on `root` and on everything under it. Whether any held one.
 pub(super) fn release_pointers_under(
-    artboard: &RuntimeArtboardInstanceHandle,
     machines: &[RuntimeStateMachineInstanceHandle],
     root: &CoreHandle,
 ) -> bool {
-    release_pointers(machines, &ids_under(artboard, root))
+    let mut released = false;
+    for machine in machines {
+        released |= machine.with_instance_mut(|machine| {
+            machine.release_listener_pointers(|target| descends_from(target, root))
+        });
+    }
+    released
 }
 
 fn descends_from(object: &CoreHandle, root: &CoreHandle) -> bool {

@@ -732,3 +732,45 @@ fn event_listener_rejects_a_different_artboard_with_colliding_event_id() {
     }
     assert_eq!(hits.get(), 3);
 }
+
+/// A listener-made opaque hit on a drawable without the OPAQUE flag keeps
+/// upstream's move early-out (`rive-runtime`
+/// `src/animation/state_machine_instance.cpp:1197-1205`), so editor-made
+/// files behave as before. A press group sets opacity and no-early-out
+/// together from one fact (`PressGroup::covers`).
+#[test]
+fn listener_made_opaque_hit_without_opaque_flag_keeps_upstream_early_out() {
+    let arena = CoreArena::default();
+    let drawable =
+        arena.insert(crate::mechanical_port::source::layout_component::LayoutComponent::default());
+    let occurrence = RuntimeDrawableOccurrence::Authored(drawable.clone());
+
+    let mut click_listener = StateMachineListenerSingle::default();
+    click_listener
+        .base
+        .set_listener_type_value_value(ListenerType::Click as u32);
+    let click_listener = arena.insert(click_listener);
+    let listener_group =
+        RuntimeListenerGroupHandle::new(Box::new(ListenerGroup::new(click_listener)));
+
+    let listener_hit = HitDrawable::new(occurrence.clone(), occurrence.clone(), true, false, true);
+    listener_hit.add_listener(listener_group);
+    assert!(listener_hit.is_opaque.get(), "listener hit is opaque");
+    assert!(
+        listener_hit.early_outs(ListenerType::Move),
+        "non-OPAQUE drawable with click-only opaque listener keeps upstream move early-out"
+    );
+    assert!(
+        !listener_hit.early_outs(ListenerType::Down),
+        "click listener still hears down"
+    );
+
+    let press_group = RuntimeListenerGroupHandle::new(Box::new(PressGroup::new(drawable)));
+    let press_hit = HitDrawable::new(occurrence.clone(), occurrence, false, false, true);
+    press_hit.add_listener(press_group);
+    assert!(press_hit.is_opaque.get(), "press group marks hit opaque");
+    assert!(
+        !press_hit.early_outs(ListenerType::Move),
+        "press group clears move early-out together with opacity"
+    );
+}

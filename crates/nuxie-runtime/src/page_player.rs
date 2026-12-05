@@ -9,6 +9,7 @@ pub(crate) mod transition;
 #[cfg(test)]
 mod transition_tests;
 pub use crate::FieldText;
+pub use crate::mechanical_port::source::animation::press_group::{PressKind, PressReport};
 pub use driver::*;
 #[cfg(feature = "test-support")]
 pub use island::island_drawn_clips;
@@ -109,6 +110,17 @@ pub struct PagePlayer {
     /// The CSS transitions the driver's writes started that are running
     /// (transition.rs), and whether the host asks for reduced motion.
     transitions: RefCell<transition::Transitions>,
+    /// Our layer (UNIV-7709): a static page's router, an empty state machine
+    /// instance the engine binds to the page's artboard once its tree holds
+    /// a pressable element, so the page's pointers and keys reach it
+    /// (`PagePlayer::fit_router`). A page whose tree never holds one has
+    /// none, and takes its pointers as it always has: no hit. Which machine
+    /// takes the page's inputs is `PagePlayer::input_machine`'s answer.
+    router: RefCell<Option<StateMachineInstance>>,
+    /// Whether the tree was looked at for a pressable element since it last
+    /// changed: false at the first step, and after a step whose driver
+    /// changed the page.
+    router_looked: Cell<bool>,
 }
 #[derive(Debug)]
 pub struct StateChange {
@@ -125,6 +137,12 @@ pub struct Output {
     /// whose move started the scroll: those presses are no longer taps
     /// (docs/CSS_LAYOUT.md, 4.5). Translated content lists none.
     pub taken_pointers: Vec<i32>,
+    /// What the pressable elements took in this step, in the order they took
+    /// it: a tap, a screen reader's tap, or a pressable field's change or
+    /// submit, each naming its element as a command does
+    /// (docs/CSS_LAYOUT.md, 4.8). Content with no pressable element lists
+    /// none.
+    pub presses: Vec<PressReport>,
     pub focus: Vec<u32>,
     pub states: Vec<StateChange>,
     pub events: Vec<OwnedPlayerEvent>,
@@ -245,6 +263,33 @@ pub enum Playback {
     StaticArtboard,
     StateMachine(Box<StateMachineInstance>),
     LinearAnimation(Box<LinearAnimationInstance>),
+}
+
+/// Our layer (UNIV-7709): the machine that takes a page's pointers, keys and
+/// text (`PagePlayer::input_machine`): the machine that plays the page, or a
+/// static page's router.
+enum InputMachine<'a> {
+    Played(&'a mut StateMachineInstance),
+    Router(std::cell::RefMut<'a, StateMachineInstance>),
+}
+
+impl std::ops::Deref for InputMachine<'_> {
+    type Target = StateMachineInstance;
+    fn deref(&self) -> &StateMachineInstance {
+        match self {
+            Self::Played(machine) => machine,
+            Self::Router(router) => router,
+        }
+    }
+}
+
+impl std::ops::DerefMut for InputMachine<'_> {
+    fn deref_mut(&mut self) -> &mut StateMachineInstance {
+        match self {
+            Self::Played(machine) => machine,
+            Self::Router(router) => router,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -376,8 +421,12 @@ impl PagePlayer {
         if !prepared.elapsed_seconds.is_finite() || prepared.elapsed_seconds < 0.0 {
             return failure(ErrorKind::InvalidArgument, "invalid elapsed time");
         }
-        validate_step(artboard, playback, &prepared)?;
         let advances = live_operation.is_none();
+        if advances {
+            self.fit_router(artboard, playback)?;
+        }
+        let takes_focus_inputs = advances && self.input_machine(playback)?.is_some();
+        validate_step(artboard, playback, takes_focus_inputs, &prepared)?;
         let has_value_policy =
             policy.is_some_and(|p| p.has_markers() || p.has_rules() || p.has_groups());
         #[cfg(feature = "test-support")]
@@ -495,6 +544,7 @@ impl PagePlayer {
         let mut rule_reports = Vec::new();
         let mut pointer_results = Vec::with_capacity(prepared.pointers.len());
         let mut taken_pointers = Vec::new();
+        let mut presses = Vec::new();
         let mut focus_input_results = Vec::with_capacity(prepared.focus_inputs.len());
         let mut state_changes = Vec::new();
         let mut reported_events = Vec::new();
@@ -582,33 +632,35 @@ impl PagePlayer {
                         );
                     }
                 }
-                match playback {
-                    Playback::StateMachine(machine) => {
-                        // Upstream command_server.cpp separates bindViewModelInstance from
-                        // advanceStateMachine. Binding reports pending triggers, so it must
-                        // not be repeated merely because the player advances another frame.
-                        if let Some(view_model) = binding {
-                            machine.bind_owned_view_model_handle(view_model.clone());
-                        }
-                        let mut input_dirty = false;
-                        for input in prepared.inputs {
-                            match input {
-                                Input::Bool { index, value } => {
-                                    input_dirty |= machine.set_bool(index, value);
-                                }
-                                Input::Number { index, value } => {
-                                    input_dirty |= machine.set_number(index, value);
-                                }
-                                Input::Trigger { index } => {
-                                    input_dirty |= machine.fire_trigger(index);
-                                }
+                let mut input_dirty = false;
+                if let Playback::StateMachine(machine) = playback {
+                    // Upstream command_server.cpp separates bindViewModelInstance from
+                    // advanceStateMachine. Binding reports pending triggers, so it must
+                    // not be repeated merely because the player advances another frame.
+                    if let Some(view_model) = binding {
+                        machine.bind_owned_view_model_handle(view_model.clone());
+                    }
+                    for input in prepared.inputs {
+                        match input {
+                            Input::Bool { index, value } => {
+                                input_dirty |= machine.set_bool(index, value);
+                            }
+                            Input::Number { index, value } => {
+                                input_dirty |= machine.set_number(index, value);
+                            }
+                            Input::Trigger { index } => {
+                                input_dirty |= machine.fire_trigger(index);
                             }
                         }
+                    }
+                }
+                match self.input_machine(playback) {
+                    Ok(Some(mut machine)) => {
                         for pointer in prepared.pointers.iter().copied() {
-                            pointer_results.push(apply_player_pointer(machine, pointer));
+                            pointer_results.push(apply_player_pointer(&mut machine, pointer));
                         }
                         for input in &prepared.focus_inputs {
-                            focus_input_results.push(apply_focus_input(machine, input));
+                            focus_input_results.push(apply_focus_input(&mut machine, input));
                         }
                         // Pointer and focus callbacks can report events immediately. Drain
                         // those before advancement, then append events authored by the
@@ -618,6 +670,18 @@ impl PagePlayer {
                         // step's taken pointers are all known here, before the
                         // advance starts a new frame.
                         taken_pointers = machine.take_scroll_taken();
+                        presses = machine.take_presses();
+                    }
+                    Ok(None) => {
+                        pointer_results.resize(prepared.pointers.len(), RuntimeHitResult::None);
+                    }
+                    Err(error) => {
+                        boundary.poisoned.set(true);
+                        return Err(error);
+                    }
+                }
+                match playback {
+                    Playback::StateMachine(machine) => {
                         let advance = match artboard.advance_state_machine_instances(
                             std::slice::from_mut(&mut **machine),
                             prepared.elapsed_seconds,
@@ -640,6 +704,7 @@ impl PagePlayer {
                             }
                         };
                         reported_events.extend(machine.take_reported_events());
+                        presses.extend(machine.take_presses());
                         // A changed advance keeps going (host_state_machine.rs).
                         let keep_going = advance.keep_going || flushed;
                         (
@@ -649,7 +714,6 @@ impl PagePlayer {
                         )
                     }
                     Playback::LinearAnimation(animation) => {
-                        pointer_results.resize(prepared.pointers.len(), RuntimeHitResult::None);
                         let advance = match artboard
                             .advance_linear_animation_instance(animation, prepared.elapsed_seconds)
                         {
@@ -668,7 +732,6 @@ impl PagePlayer {
                         (keep_going, flushed || advance.changed, !keep_going)
                     }
                     Playback::StaticArtboard => {
-                        pointer_results.resize(prepared.pointers.len(), RuntimeHitResult::None);
                         // A static scene has no clock and advances by zero
                         // (upstream static_scene.cpp:22-28 ignores the
                         // seconds, as the scene is not animated). A motion
@@ -795,6 +858,11 @@ impl PagePlayer {
                     Ok(drive) => {
                         driver_rounds = drive.rounds;
                         runtime_dirty |= drive.changed;
+                        // A round that changed the page may have made an
+                        // element pressable: the next step looks again.
+                        if drive.changed {
+                            self.router_looked.set(false);
+                        }
                         // A driver cut off at the bound changed the scene too.
                         if drive.changed {
                             runtime_settled = false;
@@ -1109,6 +1177,7 @@ impl PagePlayer {
                 settled: runtime_settled,
                 pointers: pointer_results,
                 taken_pointers,
+                presses,
                 focus: focus_input_results,
                 states: state_changes,
                 events,
@@ -1235,6 +1304,7 @@ pub fn is_poisoned(root: &RuntimeArtboardInstanceHandle) -> bool {
 fn validate_step(
     artboard: &ArtboardInstance,
     playback: &Playback,
+    takes_focus_inputs: bool,
     step: &Step,
 ) -> Result<(), Error> {
     if step.inputs.len() > 4096 || step.pointers.len() > 4096 || step.focus_inputs.len() > 4096 {
@@ -1275,10 +1345,13 @@ fn validate_step(
                 }
             }
         }
-        _ if !step.inputs.is_empty() || !step.focus_inputs.is_empty() => {
+        _ if !step.inputs.is_empty() => {
             return failure(ErrorKind::NotFound, "inputs require a state-machine player");
         }
         _ => {}
+    }
+    if !step.focus_inputs.is_empty() && !takes_focus_inputs {
+        return failure(ErrorKind::NotFound, "inputs require a state-machine player");
     }
     for p in &step.pointers {
         if !p.x.is_finite()
@@ -1300,6 +1373,68 @@ fn validate_step(
     }
     Ok(())
 }
+impl PagePlayer {
+    /// Our layer (UNIV-7709): the machine that takes this page's pointers,
+    /// keys and text: the played machine, or a static page's router, or none.
+    /// Call only with the page's real playback, never with the placeholder a
+    /// live operation carries.
+    fn input_machine<'a>(
+        &'a self,
+        playback: &'a mut Playback,
+    ) -> Result<Option<InputMachine<'a>>, Error> {
+        match playback {
+            Playback::StateMachine(machine) => Ok(Some(InputMachine::Played(machine))),
+            Playback::LinearAnimation(_) => Ok(None),
+            Playback::StaticArtboard => {
+                let Ok(router) = self.router.try_borrow_mut() else {
+                    return failure(ErrorKind::ReentrantCall, "player router is active");
+                };
+                Ok(std::cell::RefMut::filter_map(router, Option::as_mut)
+                    .ok()
+                    .map(InputMachine::Router))
+            }
+        }
+    }
+
+    /// Our layer (UNIV-7709): align the router with the page's real playback
+    /// before an ordinary step (`live_operation.is_none()`). A static page
+    /// makes its router the first time its tree holds a pressable element
+    /// (one walk of its table, at its first step and after a step whose
+    /// driver changed it), and drops it if the artboard changes. Any other
+    /// playback needs no router: if one was bound for an earlier static
+    /// playback, dropping it unbinds it from the artboard and clears the look
+    /// flag.
+    fn fit_router(&self, artboard: &ArtboardInstance, playback: &Playback) -> Result<(), Error> {
+        let Ok(mut router) = self.router.try_borrow_mut() else {
+            return failure(ErrorKind::ReentrantCall, "player router is active");
+        };
+        if !matches!(playback, Playback::StaticArtboard) {
+            *router = None;
+            self.router_looked.set(false);
+            return Ok(());
+        }
+        let root = artboard.native_handle();
+        if router
+            .as_ref()
+            .is_some_and(|router| router.native_artboard().core_handle() != root.core_handle())
+        {
+            *router = None;
+            self.router_looked.set(false);
+        }
+        if router.is_none() && !self.router_looked.replace(true) && root.holds_pressable() {
+            *router = root.router_state_machine_handle().map(|native| {
+                StateMachineInstance::from_native_handle(
+                    artboard.native_file(),
+                    root.clone(),
+                    usize::MAX,
+                    native,
+                )
+            });
+        }
+        Ok(())
+    }
+}
+
 struct Drive {
     rounds: usize,
     changed: bool,
@@ -1429,11 +1564,8 @@ impl PagePlayer {
         // Dropped when the drive returns, after its last settle.
         let mut created = driver::CreatedInRound::default();
         loop {
-            let machine = match playback {
-                Playback::StateMachine(machine) => Some(&**machine),
-                _ => None,
-            };
-            let mut scene = SceneWriter::new(artboard, machine, &self.transitions);
+            let input_machine = self.input_machine(playback)?;
+            let mut scene = SceneWriter::new(artboard, input_machine.as_deref(), &self.transitions);
             let reports = if drive.rounds == 0 {
                 first_reports.as_slice()
             } else {
@@ -1450,12 +1582,15 @@ impl PagePlayer {
             // when the driver failed after changing them.
             scene.finish_round();
             created.extend(scene.take_created_boxes());
+            let changes = scene.changes();
+            drop(scene);
+            drop(input_machine);
             driven.map_err(|fault| Error {
                 kind: ErrorKind::RuntimeError,
                 message: format!("player driver failed: {}", fault.0),
             })?;
             drive.rounds += 1;
-            if scene.changes() == 0 {
+            if changes == 0 {
                 break;
             }
             drive.changed = true;

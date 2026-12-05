@@ -238,6 +238,8 @@ struct B {
     image_participants: Vec<(&'static str, Vec<P>)>,
     /// An empty Text (named "Note") hosting a LayoutParticipant.
     text_participant: bool,
+    /// A LayoutCssStyle of these properties on the text input itself.
+    field_css: Option<Vec<P>>,
 }
 
 /// A paint on a box, with its CSS additions (docs/CSS_LAYOUT.md, 4).
@@ -691,6 +693,9 @@ fn try_scene_spec(size: (f32, f32), spec: ArtboardSpec, root: Option<B>) -> Opti
             let input = slots(entries);
             entries.push(Entry::FocusData(input));
             entries.push(Entry::TextStyle(input, &node.text_style));
+            if let Some(props) = &node.field_css {
+                entries.push(Entry::Record(LAYOUT_CSS_STYLE, props.clone(), input));
+            }
         }
         if let Some(event) = node.link {
             entries.push(Entry::OpaqueText(index));
@@ -12543,6 +12548,19 @@ pub(crate) fn translated_boxes_in_a_css_box() -> Vec<u8> {
     scenes.into_iter().next().expect("the scene imports")
 }
 
+/// Our layer (UNIV-7709): the bytes of [`css_scroll_view`] holding a CSS
+/// box "Input box", 180 by 40, whose single-line field "Field" (text
+/// "hi") is pressable by its own record: no listener anywhere.
+pub(crate) fn pressable_field_in_a_scroll_view() -> Vec<u8> {
+    let mut field = field_box(true, None, "hi");
+    field.single_line = true;
+    field.field_css = Some(vec![U(crate::css_layout::keys::PRESSABLE, 1)]);
+    let scenes = recording_scenes(|| {
+        css_scroll_view(None, field);
+    });
+    scenes.into_iter().next().expect("the scene imports")
+}
+
 /// A drag goes to the innermost drag handler under the pointer
 /// (docs/CSS_LAYOUT.md, 4.5). An unfocused field is not one: a tap focuses
 /// it on release and fires the clicks around it, while a drag that starts on
@@ -14060,6 +14078,44 @@ fn css_opaque_box_clears_the_hover_under_it() {
     };
     assert_eq!(moved(185.0), ["behind entered"], "beside the front box");
     assert_eq!(moved(90.0), ["behind left"], "onto the front box");
+    assert_eq!(moved(185.0), ["behind entered"], "back beside it");
+}
+
+/// A pressable box without the OPAQUE drawable flag still acts as an opaque
+/// cover on pointer moves: hover leaves a box behind it when the pointer
+/// moves onto it and comes back when the pointer moves off.
+#[test]
+fn css_pressable_box_clears_the_hover_under_it() {
+    use crate::source::math::vec2d::Vec2D;
+    let mut front = placed("Front", 0.0, 180.0);
+    front
+        .css
+        .as_mut()
+        .unwrap()
+        .push(U(crate::css_layout::keys::PRESSABLE, 1));
+    let f = scene(
+        (200.0, 200.0),
+        css(
+            "Row",
+            [[U(POSITION, 1)].as_slice(), &width(200.0), &height(100.0)].concat(),
+            vec![
+                B {
+                    enter_listener: Some("behind entered"),
+                    exit_listener: Some("behind left"),
+                    ..element(true, "Behind", 190.0)
+                },
+                front,
+            ],
+        ),
+    );
+    let machine = f.machine();
+    let moved = |x: f32| {
+        let before = reported(&machine);
+        machine.with_instance_mut(|machine| machine.pointer_move(Vec2D::new(x, 20.0), 0.0, 0));
+        fired_since(&machine, before)
+    };
+    assert_eq!(moved(185.0), ["behind entered"], "beside the front box");
+    assert_eq!(moved(90.0), ["behind left"], "onto the pressable box");
     assert_eq!(moved(185.0), ["behind entered"], "back beside it");
 }
 
@@ -28299,6 +28355,10 @@ pub(crate) const EVERY_TEST: &[(&str, fn())] = &[
     (
         "css_opaque_box_clears_the_hover_under_it",
         css_opaque_box_clears_the_hover_under_it,
+    ),
+    (
+        "css_pressable_box_clears_the_hover_under_it",
+        css_pressable_box_clears_the_hover_under_it,
     ),
     (
         "css_press_in_a_nested_artboard_survives_a_cover",

@@ -152,6 +152,11 @@ impl<const TYPE: u16> CssRecord<TYPE> {
             keys::LAYOUT_CSS_STYLE if key == keys::FADE_OUTSIDE || key == keys::ABOVE_RANK => {
                 mark_drawn_changed(&parent)
             }
+            // Only a bound state machine instance's press groups read
+            // `pressable`, derived again after the batch that set it
+            // (docs/CSS_LAYOUT.md, 4.8): nothing is laid out, drawn or
+            // sorted again.
+            keys::LAYOUT_CSS_STYLE if key == keys::PRESSABLE => {}
             // `visibility: hidden` is drawn, hit and read, never laid out: the
             // element and what inherits it resolve again (visibility.rs).
             keys::LAYOUT_CSS_STYLE if key == keys::VISIBILITY => {

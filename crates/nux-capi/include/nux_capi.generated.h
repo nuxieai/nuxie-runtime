@@ -119,6 +119,17 @@
 
 
 
+#define NUX_PLAYER_PRESS_CHANGE 1
+
+#define NUX_PLAYER_PRESS_SUBMIT 2
+
+/**
+ * Press kinds, in `NuxPlayerPress::kind`: a press that ended as a tap (or
+ * a screen reader's tap), a pressable field's edit, and Return in a
+ * pressable single-line field.
+ */
+#define NUX_PLAYER_PRESS_TAP 0
+
 #define NUX_PLAYER_STEP_MAX_FOCUS_INPUTS (4 * 1024)
 
 #define NUX_PLAYER_STEP_MAX_INPUTS (4 * 1024)
@@ -190,7 +201,7 @@
  * The schema digest this runtime reads command buffers by. A buffer that
  * carries another is refused whole.
  */
-#define NUX_SCENE_COMMAND_SCHEMA_DIGEST 1482227989157839790
+#define NUX_SCENE_COMMAND_SCHEMA_DIGEST 2155923050398727840
 
 /**
  * Command record tags.
@@ -1690,7 +1701,49 @@ typedef struct NuxPlayerStepInfo {
    * `struct_size` ends before this field does not receive it.
    */
   size_t taken_pointer_count;
+  /**
+   * How many presses pressable elements took in this step, read with
+   * `nux_player_step_result_press`, in the order they were taken
+   * (docs/page-player.md, Presses). Content made in Rive lists none. A
+   * caller whose `struct_size` ends before this field does not receive
+   * it.
+   */
+  size_t press_count;
 } NuxPlayerStepInfo;
+
+/**
+ * An object as a batch's receipt names it: `kind` is
+ * `NUX_SCENE_COMMAND_OBJECT_LOADED` with its table index in `value`, or
+ * `NUX_SCENE_COMMAND_OBJECT_ID` with the id its create gave it. A command
+ * id is 64 bits wide, as in a buffer: ids are never given twice, and a
+ * 32-bit counter at a sustained thousand creates a second runs out in
+ * about 49 days. `reserved` is zero. This record's layout is fixed.
+ */
+typedef struct NuxSceneCommandObject {
+  uint32_t kind;
+  uint32_t reserved;
+  uint64_t value;
+} NuxSceneCommandObject;
+
+/**
+ * One press a pressable element took in a step (docs/page-player.md,
+ * Presses). `object` names the element as a command names it: by its table
+ * index for an element the instance was loaded with, or by the id its
+ * create gave it. `text` holds a field's whole text for a change or a
+ * submit when `has_text` is set; it points into memory the step result
+ * owns and stays valid until the result is released. Fields may be
+ * appended; initialize `struct_size` to `sizeof(NuxPlayerPress)`.
+ */
+typedef struct NuxPlayerPress {
+  uint32_t struct_size;
+  /**
+   * One of the `NUX_PLAYER_PRESS_*` kinds.
+   */
+  uint32_t kind;
+  struct NuxSceneCommandObject object;
+  bool has_text;
+  struct NuxStringView text;
+} NuxPlayerPress;
 
 /**
  * One ordered after-value from an owned mutation or player-step result.
@@ -2202,20 +2255,6 @@ typedef struct NuxMetalRenderOperation {
   float layout_scale_factor;
 } NuxMetalRenderOperation;
 #endif
-
-/**
- * An object as a batch's receipt names it: `kind` is
- * `NUX_SCENE_COMMAND_OBJECT_LOADED` with its table index in `value`, or
- * `NUX_SCENE_COMMAND_OBJECT_ID` with the id its create gave it. A command
- * id is 64 bits wide, as in a buffer: ids are never given twice, and a
- * 32-bit counter at a sustained thousand creates a second runs out in
- * about 49 days. `reserved` is zero. This record's layout is fixed.
- */
-typedef struct NuxSceneCommandObject {
-  uint32_t kind;
-  uint32_t reserved;
-  uint64_t value;
-} NuxSceneCommandObject;
 
 /**
  * What `nux_scene_writer_apply_commands` answered. Fields may be appended;
@@ -3689,6 +3728,16 @@ NuxStatus nux_player_step_result_info(const struct NuxPlayerStepResult *result,
 NuxStatus nux_player_step_result_pointer(const struct NuxPlayerStepResult *result,
                                          size_t index,
                                          uint32_t *out_hit);
+
+/**
+ * Read the `index`th press a pressable element took in this step (see
+ * `NuxPlayerStepInfo::press_count`), with the same errors as
+ * `nux_player_step_result_taken_pointer`, and INVALID_STRUCT_SIZE for a
+ * `struct_size` smaller than `sizeof(NuxPlayerPress)`.
+ */
+NuxStatus nux_player_step_result_press(const struct NuxPlayerStepResult *result,
+                                       size_t index,
+                                       struct NuxPlayerPress *out_press);
 
 /**
  * Read a rule report from a successful step, in attempted-write order.

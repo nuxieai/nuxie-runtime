@@ -160,7 +160,9 @@ pub(crate) struct LocalBuild {
     /// The inputs they would be built from now.
     pub(crate) now: Vec<LocalPathInput>,
     pub(crate) local: Vec<crate::mechanical_port::source::math::vec2d::Vec2D>,
+    pub(crate) local_verbs: Vec<crate::mechanical_port::source::math::path_types::PathVerb>,
     pub(crate) clockwise: Vec<crate::mechanical_port::source::math::vec2d::Vec2D>,
+    pub(crate) clockwise_verbs: Vec<crate::mechanical_port::source::math::path_types::PathVerb>,
 }
 
 pub struct PathComposer {
@@ -289,7 +291,9 @@ impl PathComposer {
             built: self.has_local_inputs.then(|| self.local_inputs.clone()),
             now,
             local: self.local_path.raw_path().points().to_vec(),
+            local_verbs: self.local_path.raw_path().verbs().to_vec(),
             clockwise: self.local_clockwise_path.raw_path().points().to_vec(),
+            clockwise_verbs: self.local_clockwise_path.raw_path().verbs().to_vec(),
         }
     }
     pub fn shape(&self) -> CoreHandle {

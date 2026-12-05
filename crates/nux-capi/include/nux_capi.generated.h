@@ -191,7 +191,9 @@
  * The schema digest this runtime reads command buffers by. A buffer that
  * carries another is refused whole.
  */
-#define NUX_SCENE_COMMAND_SCHEMA_DIGEST 10479839472263267284
+#define NUX_SCENE_COMMAND_SCHEMA_DIGEST 10479839472263267284ull
+
+#define NUX_SCENE_COMMAND_TAG_BIND_SOURCE 8
 
 /**
  * Command record tags. A `Create` whose parent is
@@ -209,6 +211,8 @@
 #define NUX_SCENE_COMMAND_TAG_MOVE 4
 
 #define NUX_SCENE_COMMAND_TAG_PLAY 5
+
+#define NUX_SCENE_COMMAND_TAG_PLAY_FOLLOW 7
 
 #define NUX_SCENE_COMMAND_TAG_SET 2
 

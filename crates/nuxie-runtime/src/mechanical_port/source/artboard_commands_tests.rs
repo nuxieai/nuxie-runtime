@@ -18416,3 +18416,7 @@ fn refuses_moving_a_box_that_holds_a_nested_artboard() {
 // Stage 3b: linear motion by command.
 #[path = "artboard_motions_tests.rs"]
 mod motions;
+
+// Motion that follows a scroll (UNIV-7604).
+#[path = "artboard_follow_tests.rs"]
+mod follow_tests;

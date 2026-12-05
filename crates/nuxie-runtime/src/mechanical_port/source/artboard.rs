@@ -5191,7 +5191,7 @@ impl Artboard {
             let animation_instance = LinearAnimationInstance::new(animation, weak.clone(), 1.0);
             links.push(Rc::new(crate::animation_follow::SceneFollowLink {
                 record,
-                source,
+                source: RefCell::new(source),
                 instance: RefCell::new(animation_instance),
             }));
         }
@@ -5217,15 +5217,17 @@ impl Artboard {
                 if !link.record.is_alive() {
                     continue;
                 }
+                let source = link.source.borrow().clone();
                 if let Ok(mut instance) = link.instance.try_borrow_mut() {
                     crate::animation_follow::seek_and_apply_follow(
                         &mut instance,
                         &link.record,
-                        link.source.as_ref(),
+                        source.as_ref(),
                     );
                 }
             }
         }
+        Self::advance_command_follows_handle(root);
     }
 
     /// Kept as upstream's public no-op: nothing is consumed at frame end.

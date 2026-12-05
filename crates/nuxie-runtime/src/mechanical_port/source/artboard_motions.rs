@@ -50,6 +50,8 @@ pub(crate) enum Part {
     /// Takes a table slot, as at import, and is made with the tree's new
     /// objects; a key frame names it by that slot.
     Interpolator,
+    /// `AnimationFollow` part directly under a `LinearAnimation` definition.
+    Follow,
 }
 
 /// The part `kind` makes, if it makes one: the kinds a `Create` with no
@@ -62,6 +64,7 @@ pub(crate) fn definition_part(kind: u16) -> Option<Part> {
         ("KeyedProperty", Part::KeyedProperty),
         ("KeyFrame", Part::KeyFrame),
         ("KeyFrameInterpolator", Part::Interpolator),
+        ("AnimationFollow", Part::Follow),
     ]
     .into_iter()
     .find(|(name, _)| definition.is_a(name))
@@ -69,11 +72,11 @@ pub(crate) fn definition_part(kind: u16) -> Option<Part> {
 }
 
 /// The level of the part a part belongs to, as import's stack gives it: an
-/// animation's keyed object, a keyed object's property, a property's key
-/// frame.
+/// animation's keyed object or follow link, a keyed object's property, a
+/// property's key frame.
 fn owner_level(part: Part) -> Option<usize> {
     match part {
-        Part::KeyedObject => Some(0),
+        Part::KeyedObject | Part::Follow => Some(0),
         Part::KeyedProperty => Some(1),
         Part::KeyFrame => Some(2),
         Part::Animation | Part::Interpolator => None,
@@ -86,7 +89,7 @@ fn owner_level(part: Part) -> Option<usize> {
 fn level(part: Part) -> Option<usize> {
     match part {
         Part::Animation => Some(0),
-        Part::KeyedObject => Some(1),
+        Part::KeyedObject | Part::Follow => Some(1),
         Part::KeyedProperty => Some(2),
         Part::KeyFrame => Some(3),
         Part::Interpolator => None,
@@ -118,39 +121,55 @@ pub(super) struct Motion {
     instance: RefCell<LinearAnimationInstance>,
 }
 
+/// One playing follow motion started by `PlayFollow`: seeks its instance from
+/// `source` on each advance, never advances on time, and never marks owed time.
+pub(super) struct FollowMotion {
+    id: CommandId,
+    follow: CoreHandle,
+    source: RefCell<Option<CoreHandle>>,
+    instance: RefCell<LinearAnimationInstance>,
+}
+
 /// The motions playing on one instance and the record of every id played on
 /// it, kept by one owner: `Roster::change` is the only way either changes,
 /// and it changes both together, so the record and the list cannot
 /// disagree. The record is the only thing asked whether an id plays.
 mod roster {
-    use super::{CommandId, Motion};
+    use super::{CommandId, CoreHandle, FollowMotion, Motion};
     use std::{collections::HashMap, rc::Rc};
 
     /// Where a motion played on an instance is.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Phase {
         Playing,
+        PlayingFollow,
         /// Reached its end, or ended by command.
         Ended,
     }
 
     #[derive(Clone, Default)]
     pub(in super::super) struct Roster {
-        /// The motions playing, in the order they were played.
+        /// Clock-driven motions playing, in the order they were played.
         playing: Vec<Rc<Motion>>,
+        /// Follow motions playing, in the order they were played.
+        follows: Vec<Rc<FollowMotion>>,
         /// Every motion id ever played on this instance, and whether it
         /// still plays. An id is `Playing` here exactly while its motion is
-        /// in `playing`. Never pruned, as ids are never reused; a long-lived
+        /// in `playing`, and `PlayingFollow` exactly while it is in `follows`.
+        /// Never pruned, as ids are never reused; a long-lived
         /// instance keeps one entry per id it played (UNIV-7868).
         played: HashMap<CommandId, Phase>,
     }
 
     /// One change to the roster, made by `Roster::change`.
     pub(in super::super) enum Change<'a> {
-        /// A batch's `Play`s, in batch order, then its `End`s: each id
-        /// ended plays, either from before the batch or from `started`.
+        /// A batch's `Play`s and `PlayFollow`s, in batch order, then its
+        /// `BindSource` rebinds, then its `End`s: each id ended plays, either
+        /// from before the batch or from `started` / `started_follows`.
         Batch {
             started: Vec<Rc<Motion>>,
+            started_follows: Vec<Rc<FollowMotion>>,
+            rebinds: Vec<(CommandId, Option<CoreHandle>)>,
             ended: &'a [CommandId],
         },
         /// An advance walked `walked`, the playing list as it was, and
@@ -164,18 +183,29 @@ mod roster {
     }
 
     impl Roster {
-        /// The motions playing, in the order they were played.
+        /// The clock-driven motions playing, in the order they were played.
         pub(in super::super) fn playing(&self) -> &[Rc<Motion>] {
             &self.playing
         }
 
-        /// Whether the motion `id` plays.
+        /// The follow motions playing, in the order they were played.
+        pub(in super::super) fn follows(&self) -> &[Rc<FollowMotion>] {
+            &self.follows
+        }
+
+        /// Whether the motion `id` plays (clock-driven).
         pub(in super::super) fn is_playing(&self, id: CommandId) -> bool {
             self.played.get(&id) == Some(&Phase::Playing)
         }
 
-        /// What a batch's checks see as they read its `Play`s and `End`s in
-        /// order: the record, with the batch's own changes laid over it.
+        /// Whether the follow motion `id` plays.
+        pub(in super::super) fn is_playing_follow(&self, id: CommandId) -> bool {
+            self.played.get(&id) == Some(&Phase::PlayingFollow)
+        }
+
+        /// What a batch's checks see as they read its `Play`, `PlayFollow`,
+        /// `BindSource` and `End` commands in order: the record, with the
+        /// batch's own changes laid over it.
         pub(in super::super) fn forecast(&self) -> Forecast<'_> {
             Forecast {
                 roster: self,
@@ -183,22 +213,39 @@ mod roster {
             }
         }
 
-        /// The one change of the playing list and the record, together.
+        /// The one change of the playing lists and the record, together.
         /// Costs what it changes, and one pass of the list when a batch ends
         /// a motion.
         pub(in super::super) fn change(&mut self, change: Change<'_>) {
             match change {
-                Change::Batch { started, ended } => {
+                Change::Batch {
+                    started,
+                    started_follows,
+                    rebinds,
+                    ended,
+                } => {
                     for motion in &started {
                         let before = self.played.insert(motion.id, Phase::Playing);
                         debug_assert!(before.is_none(), "a motion id is played once");
                     }
                     self.playing.extend(started);
+                    for follow in &started_follows {
+                        let before = self.played.insert(follow.id, Phase::PlayingFollow);
+                        debug_assert!(before.is_none(), "a motion id is played once");
+                    }
+                    self.follows.extend(started_follows);
+                    for (motion, source) in rebinds {
+                        if let Some(follow) = self.follows.iter().find(|f| f.id == motion) {
+                            *follow.source.borrow_mut() = source;
+                        }
+                    }
                     self.end(ended);
                     if !ended.is_empty() {
                         let played = &self.played;
                         self.playing
                             .retain(|motion| played.get(&motion.id) == Some(&Phase::Playing));
+                        self.follows
+                            .retain(|follow| played.get(&follow.id) == Some(&Phase::PlayingFollow));
                     }
                 }
                 Change::Advanced {
@@ -227,16 +274,21 @@ mod roster {
         fn end(&mut self, ended: &[CommandId]) {
             for motion in ended {
                 let before = self.played.insert(*motion, Phase::Ended);
-                debug_assert_eq!(before, Some(Phase::Playing), "only a playing motion ends");
+                debug_assert!(
+                    matches!(before, Some(Phase::Playing | Phase::PlayingFollow)),
+                    "only a playing motion ends"
+                );
             }
         }
 
-        /// Whether the record and the playing list agree: each motion in
-        /// the list once, each `Playing` in the record, and no other id
-        /// `Playing`. Walks both; for assertions.
+        /// Whether the record and the playing lists agree: each motion in
+        /// its list once, each `Playing`/`PlayingFollow` in the record, and
+        /// no other id playing. Walks all three; for assertions.
         pub(in super::super) fn agrees(&self) -> bool {
-            let mut listed = std::collections::HashSet::with_capacity(self.playing.len());
-            self.playing
+            let mut listed =
+                std::collections::HashSet::with_capacity(self.playing.len() + self.follows.len());
+            let clock_ok = self
+                .playing
                 .iter()
                 .all(|motion| listed.insert(motion.id) && self.is_playing(motion.id))
                 && self
@@ -244,7 +296,18 @@ mod roster {
                     .values()
                     .filter(|phase| **phase == Phase::Playing)
                     .count()
-                    == self.playing.len()
+                    == self.playing.len();
+            let follow_ok = self
+                .follows
+                .iter()
+                .all(|follow| listed.insert(follow.id) && self.is_playing_follow(follow.id))
+                && self
+                    .played
+                    .values()
+                    .filter(|phase| **phase == Phase::PlayingFollow)
+                    .count()
+                    == self.follows.len();
+            clock_ok && follow_ok
         }
     }
 
@@ -268,17 +331,28 @@ mod roster {
             self.phase(id).is_some()
         }
 
+        /// Whether `id` is currently a live follow motion.
+        pub(in super::super) fn is_playing_follow(&self, id: CommandId) -> bool {
+            self.phase(id) == Some(Phase::PlayingFollow)
+        }
+
         /// The batch plays `id`, which was never played.
         pub(in super::super) fn play(&mut self, id: CommandId) {
             debug_assert!(!self.was_played(id), "a motion id is played once");
             self.batch.insert(id, Phase::Playing);
         }
 
+        /// The batch starts follow motion `id`, which was never played.
+        pub(in super::super) fn play_follow(&mut self, id: CommandId) {
+            debug_assert!(!self.was_played(id), "a motion id is played once");
+            self.batch.insert(id, Phase::PlayingFollow);
+        }
+
         /// The batch ends `id`: `None` if it was never played, else whether
         /// this ends it (`false` when it had ended already).
         pub(in super::super) fn end(&mut self, id: CommandId) -> Option<bool> {
             match self.phase(id)? {
-                Phase::Playing => {
+                Phase::Playing | Phase::PlayingFollow => {
                     self.batch.insert(id, Phase::Ended);
                     Some(true)
                 }
@@ -485,6 +559,9 @@ pub(super) struct Motions {
     /// Every definition part made by command, by id, for a later batch to
     /// play, and to refuse a `Set` on.
     definitions: HashMap<CommandId, CoreHandle>,
+    /// For each `LinearAnimation` definition created with a `Part::Follow`,
+    /// its `AnimationFollow` definition part handle.
+    follow_definitions: HashMap<CoreHandle, CoreHandle>,
     /// The motions playing and every id played, kept together.
     roster: Roster,
     /// One-shot motions that reached their end, in that order, until the
@@ -499,6 +576,7 @@ impl std::fmt::Debug for Motions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Motions")
             .field("definitions", &self.definitions.len())
+            .field("follow_definitions", &self.follow_definitions.len())
             .field(
                 "playing",
                 &self
@@ -508,6 +586,15 @@ impl std::fmt::Debug for Motions {
                     .map(|motion| motion.id)
                     .collect::<Vec<_>>(),
             )
+            .field(
+                "follows",
+                &self
+                    .roster
+                    .follows()
+                    .iter()
+                    .map(|follow| follow.id)
+                    .collect::<Vec<_>>(),
+            )
             .field("ended", &self.ended)
             .field("exits", &self.exits.names())
             .finish()
@@ -515,6 +602,16 @@ impl std::fmt::Debug for Motions {
 }
 
 impl Motions {
+    /// Unbind any playing follow motion whose source is in `gone`.
+    pub(super) fn unbind_follow_sources(&self, gone: &HashSet<CoreHandle>) {
+        for follow in self.roster.follows() {
+            let mut source = follow.source.borrow_mut();
+            if source.as_ref().is_some_and(|handle| gone.contains(handle)) {
+                *source = None;
+            }
+        }
+    }
+
     /// Whether the index of leaving roots is not empty: some box is leaving.
     pub(super) fn has_exits(&self) -> bool {
         self.exits.any()
@@ -532,6 +629,7 @@ impl Motions {
     fn snapshot(&self) -> Self {
         Self {
             definitions: self.definitions.clone(),
+            follow_definitions: self.follow_definitions.clone(),
             roster: self.roster.clone(),
             ended: VecDeque::new(),
             exits: Exits::default(),
@@ -716,6 +814,17 @@ enum Step {
         definition: Definition,
         targets: Vec<Option<Target>>,
     },
+    PlayFollow {
+        motion: CommandId,
+        definition: Definition,
+        follow_part: Definition,
+        targets: Vec<Option<Target>>,
+        source: Option<Target>,
+    },
+    BindSource {
+        motion: CommandId,
+        source: Option<Target>,
+    },
     End(CommandId),
     /// A box starts leaving and plays its exit.
     Exit {
@@ -829,10 +938,17 @@ impl MotionPlan {
             Some(level) => Some(self.latest[level].ok_or(BatchProblem::NoOwner { kind })?),
             None => None,
         };
+        if part == Part::Follow
+            && let Some(owner_index) = owner
+            && self.owned_by(owner_index, Part::Follow).next().is_some()
+        {
+            return Err(BatchProblem::DuplicateFollow);
+        }
         let index = self.parts.len();
         match part {
             Part::Animation => self.latest = [Some(index), None, None],
             Part::KeyedObject => self.latest = [self.latest[0], Some(index), None],
+            Part::Follow => self.latest = [self.latest[0], None, None],
             Part::KeyedProperty => self.latest[2] = Some(index),
             Part::KeyFrame | Part::Interpolator => {}
         }
@@ -849,6 +965,30 @@ impl MotionPlan {
         Ok(())
     }
 
+    /// Whether `property` cannot be set on part `id` (made earlier in this
+    /// batch): `parentId` on any component-extending part, and `animationId`
+    /// or `sourceId` on a `Part::Follow` definition part.
+    pub(in super::super) fn rejects_part_property(
+        &self,
+        id: CommandId,
+        property: u16,
+    ) -> Option<BatchProblem> {
+        let part = &self.parts[self.by_id[&id]];
+        if property == ComponentBase::PARENT_ID_PROPERTY_KEY {
+            return Some(BatchProblem::ParentIdNotSettable);
+        }
+        if part.part == Part::Follow
+            && matches!(
+                property,
+                crate::animation_follow::ANIMATION_ID_PROPERTY_KEY
+                    | crate::animation_follow::SOURCE_ID_PROPERTY_KEY
+            )
+        {
+            return Some(BatchProblem::FollowDefinitionPropertyNotSettable { property });
+        }
+        None
+    }
+
     /// A `Set` on part `id`, made earlier in this batch. `named` is the
     /// table slot and kind of the object an id value names.
     pub(in super::super) fn set(
@@ -858,6 +998,9 @@ impl MotionPlan {
         value: &CommandValue,
         named: Option<(u32, u16)>,
     ) -> Result<(), BatchProblem> {
+        if let Some(problem) = self.rejects_part_property(id, property) {
+            return Err(problem);
+        }
         let part = &mut self.parts[self.by_id[&id]];
         let kind = part.kind;
         let object = part.object.as_deref_mut().expect("made at check");
@@ -907,6 +1050,29 @@ impl MotionPlan {
             command: part.command,
             problem: BatchProblem::NoKeyFrames,
         })
+    }
+
+    /// Every `Part::Follow` the batch makes has finite, unequal `rangeStart`
+    /// and `rangeEnd`. Read after the batch's sets.
+    pub(in super::super) fn check_follows(&self) -> Option<BatchError> {
+        self.parts
+            .iter()
+            .filter(|part| part.part == Part::Follow)
+            .find_map(|part| {
+                let (start, end) = part
+                    .object
+                    .as_deref()
+                    .and_then(|boxed| {
+                        boxed
+                            .as_registry_any()
+                            .downcast_ref::<crate::animation_follow::AnimationFollow>()
+                    })
+                    .map(|follow| (follow.range_start(), follow.range_end()))?;
+                (!start.is_finite() || !end.is_finite() || start == end).then_some(BatchError {
+                    command: part.command,
+                    problem: BatchProblem::FollowRangeEmpty,
+                })
+            })
     }
 
     /// Every animation the batch makes has time: none that the reader would
@@ -1010,6 +1176,22 @@ impl MotionPlan {
         }
     }
 
+    /// The `AnimationFollow` part owned by `definition`, if any.
+    fn follow_of(&self, definition: &Definition) -> Option<Definition> {
+        match definition {
+            Definition::New(index) => self
+                .owned_by(*index, Part::Follow)
+                .next()
+                .map(Definition::New),
+            Definition::Existing(animation) => self
+                .before
+                .follow_definitions
+                .get(animation)
+                .cloned()
+                .map(Definition::Existing),
+        }
+    }
+
     /// Whether animation `definition` plays to an end: it is one shot.
     fn is_one_shot(&self, definition: &Definition) -> bool {
         let value = match definition {
@@ -1058,6 +1240,33 @@ impl MotionPlan {
         Ok(())
     }
 
+    /// Check that a follow source reference resolves to a live `ScrollConstraint`
+    /// that is not a definition part.
+    fn resolve_follow_source(
+        &self,
+        source_ref: ObjectRef,
+        position: usize,
+        target: &dyn Fn(ObjectRef, usize) -> Result<Target, BatchProblem>,
+        creates: &[NewObject],
+    ) -> Result<Target, BatchProblem> {
+        let found = target(source_ref, position);
+        if self.is_definition_part(source_ref, found.as_ref().ok(), creates) {
+            return Err(BatchProblem::DefinitionIsFixed(source_ref));
+        }
+        let resolved = found?;
+        let kind = match &resolved {
+            Target::Existing(handle, _) => handle.core_type().unwrap_or_default(),
+            Target::New(index) => creates[*index].kind,
+        };
+        if !crate::animation_follow::is_follow_source_kind(kind) {
+            return Err(BatchProblem::NotAFollowSource {
+                source: source_ref,
+                kind,
+            });
+        }
+        Ok(resolved)
+    }
+
     /// Check each `Play`, `End` and exit of `commands`, the commands before
     /// the first one refused, in batch order. A `Play`'s id was given before
     /// this, from the instance's one mark (`IdMark`), so it is above every
@@ -1074,6 +1283,9 @@ impl MotionPlan {
         exits: &HashMap<usize, Leaves>,
     ) -> Result<(), BatchError> {
         let mut forecast = self.before.roster.forecast();
+        let is_css_mode = root
+            .with_downcast::<Artboard, _>(|artboard| artboard.base.base.is_css_mode())
+            .unwrap_or(false);
         for (position, command) in commands.iter().enumerate() {
             let refuse = |problem| BatchError {
                 command: position,
@@ -1091,6 +1303,9 @@ impl MotionPlan {
                     let Some(found) = self.definition(definition, position) else {
                         return Err(refuse(BatchProblem::NotAMotionDefinition(*definition)));
                     };
+                    if self.follow_of(&found).is_some() {
+                        return Err(refuse(BatchProblem::FollowDefinitionRequiresPlayFollow));
+                    }
                     let resolved = targets
                         .iter()
                         .map(|named| {
@@ -1114,6 +1329,78 @@ impl MotionPlan {
                         motion: *motion,
                         definition: found,
                         targets: resolved,
+                    });
+                }
+                Command::PlayFollow {
+                    motion,
+                    definition,
+                    targets,
+                    source,
+                } => {
+                    if root.runtime_artboard_instance().is_none() {
+                        return Err(refuse(BatchProblem::NotAnInstance));
+                    }
+                    if !is_css_mode {
+                        return Err(refuse(BatchProblem::NotCssMode));
+                    }
+                    let Some(found) = self.definition(definition, position) else {
+                        return Err(refuse(BatchProblem::NotAMotionDefinition(*definition)));
+                    };
+                    let Some(follow_part) = self.follow_of(&found) else {
+                        return Err(refuse(BatchProblem::DefinitionHasNoFollow));
+                    };
+                    let resolved = targets
+                        .iter()
+                        .map(|named| {
+                            named
+                                .map(|named| {
+                                    let found = target(named, position);
+                                    if self.is_definition_part(named, found.as_ref().ok(), creates)
+                                    {
+                                        return Err(BatchProblem::DefinitionIsFixed(named));
+                                    }
+                                    found
+                                })
+                                .transpose()
+                        })
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(refuse)?;
+                    self.check_targets(&found, &resolved, creates)
+                        .map_err(refuse)?;
+                    let resolved_source = source
+                        .map(|source_ref| {
+                            self.resolve_follow_source(source_ref, position, target, creates)
+                        })
+                        .transpose()
+                        .map_err(refuse)?;
+                    forecast.play_follow(*motion);
+                    self.steps.push(Step::PlayFollow {
+                        motion: *motion,
+                        definition: found,
+                        follow_part,
+                        targets: resolved,
+                        source: resolved_source,
+                    });
+                }
+                Command::BindSource { motion, source } => {
+                    if root.runtime_artboard_instance().is_none() {
+                        return Err(refuse(BatchProblem::NotAnInstance));
+                    }
+                    if !is_css_mode {
+                        return Err(refuse(BatchProblem::NotCssMode));
+                    }
+                    if !forecast.is_playing_follow(*motion) {
+                        return Err(refuse(BatchProblem::NotAFollowMotion(*motion)));
+                    }
+                    let resolved_source = source
+                        .map(|source_ref| {
+                            self.resolve_follow_source(source_ref, position, target, creates)
+                        })
+                        .transpose()
+                        .map_err(refuse)?;
+                    self.steps.push(Step::BindSource {
+                        motion: *motion,
+                        source: resolved_source,
                     });
                 }
                 Command::End { motion } => {
@@ -1155,6 +1442,9 @@ impl MotionPlan {
                     let Some(found) = self.definition(definition, position) else {
                         return Err(refuse(BatchProblem::NotAMotionDefinition(*definition)));
                     };
+                    if self.follow_of(&found).is_some() {
+                        return Err(refuse(BatchProblem::FollowDefinitionRequiresPlayFollow));
+                    }
                     // A looping exit is refused rather than held at an end:
                     // it has none, and the same definition would mean one
                     // thing played and another as an exit.
@@ -1216,9 +1506,9 @@ impl Artboard {
         root: &CoreHandle,
         plan: &mut MotionPlan,
         creates: &[NewObject],
-    ) -> (Vec<CommandId>, Vec<CommandId>) {
+    ) -> (Vec<CommandId>, Vec<CommandId>, bool) {
         if plan.parts.is_empty() && plan.steps.is_empty() {
-            return (Vec::new(), Vec::new());
+            return (Vec::new(), Vec::new(), false);
         }
         let arena = root
             .with_downcast::<Artboard, _>(|artboard| artboard.core_arena.clone())
@@ -1228,6 +1518,7 @@ impl Artboard {
             part.handle = Some(arena.insert_boxed(object));
         }
         let handle = |index: usize| plan.parts[index].handle.clone().expect("inserted");
+        let mut new_follow_defs = Vec::new();
         // Import's steps, in import's order.
         for (index, part) in plan.parts.iter().enumerate() {
             let this = handle(index);
@@ -1279,6 +1570,10 @@ impl Artboard {
                         }
                     });
                 }
+                Part::Follow => {
+                    let animation = handle(part.owner.expect("checked"));
+                    new_follow_defs.push((animation, this));
+                }
                 Part::Interpolator => {}
             }
         }
@@ -1316,7 +1611,15 @@ impl Artboard {
             .flatten();
         let (mut played, mut ended) = (Vec::new(), Vec::new());
         let mut started = Vec::new();
+        let mut started_follows = Vec::new();
+        let mut rebinds = Vec::new();
         let mut leaving = Vec::new();
+        let resolve_target_handle = |target: &Target| -> CoreHandle {
+            match target {
+                Target::Existing(object, _) => object.clone(),
+                Target::New(index) => creates[*index].handle.clone().expect("inserted"),
+            }
+        };
         // A motion's start: the marks its keys write on its targets, then
         // its instance on those targets, from its start.
         let start = |definition: &Definition, targets: &[Option<Target>]| {
@@ -1326,12 +1629,7 @@ impl Artboard {
             };
             let slots: Vec<Option<CoreHandle>> = targets
                 .iter()
-                .map(|target| {
-                    target.as_ref().map(|target| match target {
-                        Target::Existing(object, _) => object.clone(),
-                        Target::New(index) => creates[*index].handle.clone().expect("inserted"),
-                    })
-                })
+                .map(|target| target.as_ref().map(resolve_target_handle))
                 .collect();
             for (slot, keys) in existing_shape(&definition) {
                 if let Some(Some(target)) = slots.get(slot as usize) {
@@ -1358,6 +1656,29 @@ impl Artboard {
                     }));
                     played.push(*motion);
                 }
+                Step::PlayFollow {
+                    motion,
+                    definition,
+                    follow_part,
+                    targets,
+                    source,
+                } => {
+                    let follow = match follow_part {
+                        Definition::New(index) => handle(*index),
+                        Definition::Existing(follow) => follow.clone(),
+                    };
+                    let source_handle = source.as_ref().map(resolve_target_handle);
+                    started_follows.push(Rc::new(FollowMotion {
+                        id: *motion,
+                        follow,
+                        source: RefCell::new(source_handle),
+                        instance: start(definition, targets),
+                    }));
+                    played.push(*motion);
+                }
+                Step::BindSource { motion, source } => {
+                    rebinds.push((*motion, source.as_ref().map(resolve_target_handle)));
+                }
                 Step::End(motion) => ended.push(*motion),
                 Step::Exit {
                     element,
@@ -1370,6 +1691,7 @@ impl Artboard {
             }
         }
 
+        let source_rebound = !rebinds.is_empty();
         let table_len = root
             .with_downcast::<Artboard, _>(|artboard| artboard.objects.len())
             .expect("a live artboard");
@@ -1387,6 +1709,9 @@ impl Artboard {
             for (index, part) in plan.parts.iter().enumerate() {
                 tree.motions.definitions.insert(part.id, handle(index));
             }
+            for (animation, follow) in new_follow_defs {
+                tree.motions.follow_definitions.insert(animation, follow);
+            }
             for (element, name, instance) in leaving {
                 tree.motions
                     .exits
@@ -1394,6 +1719,8 @@ impl Artboard {
             }
             tree.motions.roster.change(Change::Batch {
                 started,
+                started_follows,
+                rebinds,
                 ended: &ended,
             });
         });
@@ -1401,7 +1728,34 @@ impl Artboard {
             Self::leave_parent_layout(element);
         }
         Self::note_owed_time(root);
-        (played, ended)
+        (played, ended, source_rebound)
+    }
+
+    /// Our layer (UNIV-7604): seek and apply every playing command-route follow
+    /// motion on `root`, called from `Artboard::advance_follows_handle` after
+    /// advancing components and before the update pass.
+    pub(crate) fn advance_command_follows_handle(root: &CoreHandle) {
+        let follows = root
+            .with_downcast::<Artboard, _>(|artboard| {
+                artboard.command_tree.as_ref().and_then(|tree| {
+                    let follows = tree.motions.roster.follows();
+                    (!follows.is_empty()).then(|| follows.to_vec())
+                })
+            })
+            .flatten();
+        let Some(follows) = follows else {
+            return;
+        };
+        for follow in &follows {
+            let source = follow.source.borrow().clone();
+            if let Ok(mut instance) = follow.instance.try_borrow_mut() {
+                crate::animation_follow::seek_and_apply_follow(
+                    &mut instance,
+                    &follow.follow,
+                    source.as_ref(),
+                );
+            }
+        }
     }
 
     /// The motions' share of the artboard's one advance: each playing
@@ -1587,7 +1941,8 @@ impl Artboard {
             .cloned()
     }
 
-    /// The ids of the motions playing, in the order they were played.
+    /// The ids of the motions playing, in the order they were played (clock
+    /// motions, then follow motions).
     pub fn playing_motions(&self) -> Vec<CommandId> {
         self.command_tree.as_ref().map_or_else(Vec::new, |tree| {
             tree.motions
@@ -1595,6 +1950,7 @@ impl Artboard {
                 .playing()
                 .iter()
                 .map(|motion| motion.id)
+                .chain(tree.motions.roster.follows().iter().map(|follow| follow.id))
                 .collect()
         })
     }

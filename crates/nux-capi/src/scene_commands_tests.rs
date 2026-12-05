@@ -1445,3 +1445,112 @@ fn every_status_writes_the_outcome_as_the_header_says() {
     );
     assert!(unknown.reason.contains("UnknownObjectKind"), "{unknown:?}");
 }
+
+/// Follow motions (`Part::Follow`, `PlayFollow` tag 7, `BindSource` tag 8,
+/// `End`) and their refusals (codes 79..=86) work through
+/// `nux_scene_writer_apply_commands` and match the in-process values route.
+#[test]
+fn a_follow_batch_through_the_c_function_equals_the_batch_as_values() {
+    use nuxie_runtime::occurrence_fixture::page;
+    assert_eq!(NUX_SCENE_COMMAND_TAG_PLAY_FOLLOW, 7);
+    assert_eq!(NUX_SCENE_COMMAND_TAG_BIND_SOURCE, 8);
+    let first_card = ObjectRef::Loaded(u32::try_from(page::FIRST).unwrap());
+    let below = ObjectRef::Loaded(u32::try_from(page::BELOW).unwrap());
+
+    let mut start = fade(1000, 0);
+    start.extend([
+        part(1020, "AnimationFollow"),
+        set(
+            1020,
+            "AnimationFollow",
+            "rangeStart",
+            CommandValue::Number(0.0),
+        ),
+        set(
+            1020,
+            "AnimationFollow",
+            "rangeEnd",
+            CommandValue::Number(200.0),
+        ),
+        Command::PlayFollow {
+            motion: 5001,
+            definition: ObjectRef::Id(1000),
+            targets: vec![Some(first_card)],
+            source: None,
+        },
+    ]);
+    let steps: Vec<Vec<Vec<Command>>> = vec![
+        vec![start],
+        vec![
+            vec![Command::BindSource {
+                motion: 5001,
+                source: None,
+            }],
+            vec![Command::BindSource {
+                motion: 5001,
+                source: Some(below),
+            }],
+            vec![Command::BindSource {
+                motion: 9999,
+                source: None,
+            }],
+        ],
+        vec![vec![Command::End { motion: 5001 }]],
+    ];
+
+    let by_bytes = Twin::new();
+    let by_values = Twin::new();
+    let mut driver = Driver::default();
+    let table = NuxPlayerDriver {
+        struct_size: size_of_u32::<NuxPlayerDriver>(),
+        context: (&raw mut driver).cast(),
+        drive: Some(drive),
+        release: None,
+    };
+    let pending: Rc<RefCell<Vec<Vec<Command>>>> = Rc::default();
+    let answers: Rc<RefCell<Vec<Result<nuxie::page_player::BatchApplied, CommandRefusal>>>> =
+        Rc::default();
+    let values_driver = ValuesDriver {
+        pending: Rc::clone(&pending),
+        answers: Rc::clone(&answers),
+    };
+    unsafe {
+        assert_eq!(
+            nux_player_driver_set(by_bytes.player, &table),
+            NuxStatus::Ok
+        );
+        (*by_values.player)
+            .page_player
+            .set_driver(Some(Box::new(values_driver)))
+            .expect("the values driver is set");
+    }
+
+    let mut seen_problems = Vec::new();
+    for batches in steps {
+        driver.calls = batches
+            .iter()
+            .map(|batch| Call::Apply {
+                bytes: encode_commands(batch).expect("encodes"),
+                path: Vec::new(),
+            })
+            .collect();
+        *pending.borrow_mut() = batches;
+        let (b_ended, b_draw) = by_bytes.step(0.0);
+        let (v_ended, v_draw) = by_values.step(0.0);
+        assert!(b_ended.is_empty() && v_ended.is_empty());
+        assert_eq!(b_draw, v_draw);
+        let b_out: Vec<Answer> = driver.read.drain(..).map(|r| Answer::of(&r)).collect();
+        let v_out: Vec<Answer> = answers
+            .borrow_mut()
+            .drain(..)
+            .map(|a| Answer::in_process(&a))
+            .collect();
+        assert_eq!(b_out, v_out);
+        for answer in &b_out {
+            if answer.refusal != NUX_SCENE_COMMAND_REFUSAL_NONE {
+                seen_problems.push(answer.problem);
+            }
+        }
+    }
+    assert_eq!(seen_problems, vec![85, 86]);
+}

@@ -411,15 +411,98 @@ impl Drop for DrawVisitorScope {
     }
 }
 
+/// Which clips on an `ActiveRaster`'s artboard are installed on the renderer
+/// while that raster is being drawn.
+#[derive(Clone)]
+pub(crate) enum RasterClips {
+    /// Whole artboard (`BitmapCache`, `NestedArtboardMeshHost`,
+    /// `ArtboardPaintSource`): every clip on the artboard (its frame clip,
+    /// CSS overflow clip, layout box clips, and clipping shapes) runs on the
+    /// raster's renderer; nothing above its host does.
+    WholeArtboard,
+    /// A draw-list range on the artboard (`LayerMask` mask and content
+    /// canvases, drawn by `draw_drawable_range_handle`): only the
+    /// `ClippingShape`s whose `ClipStart` and the `LayoutComponent`s whose
+    /// `LayoutProxy` appear inside `[first .. end)` run on the raster's
+    /// renderer; the artboard's own frame/CSS clips do not.
+    Range {
+        first: Option<RuntimeDrawableOccurrence>,
+        end: Option<RuntimeDrawableOccurrence>,
+    },
+}
+
 /// One kept offscreen raster currently being drawn into on an artboard:
-/// `artboard` is the artboard whose drawing space `bounds` is in, and `stop`
-/// is the root node of the subtree drawn into that raster (clips strictly
-/// above `stop` are not in force inside that raster).
+/// `artboard` is the artboard whose drawing space `bounds` is in, and `clips`
+/// names which clips on `artboard` are installed on the raster's renderer.
 #[derive(Clone)]
 pub(crate) struct ActiveRaster {
     pub(crate) artboard: CoreHandle,
-    pub(crate) stop: CoreHandle,
     pub(crate) bounds: Aabb,
+    pub(crate) clips: RasterClips,
+}
+
+impl ActiveRaster {
+    /// Whether `clipping_shape` (on `self.artboard`) has its `ClipStart`
+    /// inside the draw range this raster executes.
+    pub(crate) fn includes_clipping_shape(&self, clipping_shape: &CoreHandle) -> bool {
+        match &self.clips {
+            RasterClips::WholeArtboard => true,
+            RasterClips::Range { first, end } => {
+                let mut current = first.clone();
+                while let Some(entry) = current {
+                    if end.as_ref() == Some(&entry) {
+                        break;
+                    }
+                    if entry.is_clip_start()
+                        && entry
+                            .with_proxy(
+                                crate::mechanical_port::source::drawable::DrawableProxy::owner_handle,
+                            )
+                            .as_ref()
+                            == Some(clipping_shape)
+                    {
+                        return true;
+                    }
+                    current = entry.with(Drawable::prev_drawable).flatten();
+                }
+                false
+            }
+        }
+    }
+
+    /// Whether `layout` (a `LayoutComponent` on `self.artboard`) has its
+    /// `LayoutProxy` clip inside the draw range this raster executes.
+    pub(crate) fn includes_layout_clip(&self, layout: &CoreHandle) -> bool {
+        match &self.clips {
+            RasterClips::WholeArtboard => true,
+            RasterClips::Range { first, end } => {
+                let mut current = first.clone();
+                while let Some(entry) = current {
+                    if end.as_ref() == Some(&entry) {
+                        break;
+                    }
+                    if entry
+                        .with_proxy(
+                            crate::mechanical_port::source::drawable::DrawableProxy::hittable_component,
+                        )
+                        .flatten()
+                        .as_ref()
+                        == Some(layout)
+                    {
+                        return true;
+                    }
+                    current = entry.with(Drawable::prev_drawable).flatten();
+                }
+                false
+            }
+        }
+    }
+
+    /// Whether `self.artboard`'s own frame clip and CSS artboard overflow
+    /// clip run on the renderer while this raster is being drawn.
+    pub(crate) fn includes_artboard_clips(&self) -> bool {
+        matches!(self.clips, RasterClips::WholeArtboard)
+    }
 }
 
 pub(crate) struct ActiveRasterGuard(CoreHandle);
@@ -3865,19 +3948,19 @@ impl Artboard {
         self.active_rasters.borrow().last().cloned()
     }
 
-    /// Records that `artboard` is drawing the subtree rooted at `stop` into a
-    /// kept offscreen raster covering `bounds` in `artboard`'s drawing space,
-    /// popped when the returned guard drops.
+    /// Records that `artboard` is drawing into a kept offscreen raster
+    /// covering `bounds` in `artboard`'s drawing space with `clips` on the
+    /// raster's renderer, popped when the returned guard drops.
     pub(crate) fn enter_raster(
         artboard: &CoreHandle,
-        stop: CoreHandle,
         bounds: Aabb,
+        clips: RasterClips,
     ) -> ActiveRasterGuard {
         artboard.with_downcast::<Artboard, _>(|a| {
             a.active_rasters.borrow_mut().push(ActiveRaster {
                 artboard: artboard.clone(),
-                stop,
                 bounds,
+                clips,
             });
         });
         ActiveRasterGuard(artboard.clone())
@@ -6551,24 +6634,23 @@ impl Artboard {
                 let mut scope =
                     offscreen::CanvasContentScope::new(Some(&host), Some(&coverage), &plan, 0);
                 if let Some(r) = scope.renderer() {
-                    let (source, source_start, source_end) = mask
+                    let (source_start, source_end) = mask
                         .with_downcast::<LayerMask, _>(|m| {
-                            (m.source(), m.source_start.clone(), m.source_end.clone())
+                            (m.source_start.clone(), m.source_end.clone())
                         })
                         .unwrap();
+                    let first = source_start
+                        .as_ref()
+                        .and_then(|s| s.with(Drawable::prev_drawable).flatten());
                     let _raster = Self::enter_raster(
                         root,
-                        source.unwrap_or_else(|| root.clone()),
                         plan.bounds,
+                        RasterClips::Range {
+                            first: first.clone(),
+                            end: source_end.clone(),
+                        },
                     );
-                    Self::draw_drawable_range_handle(
-                        root,
-                        r,
-                        source_start
-                            .as_ref()
-                            .and_then(|s| s.with(Drawable::prev_drawable).flatten()),
-                        source_end.clone(),
-                    );
+                    Self::draw_drawable_range_handle(root, r, first, source_end);
                 } else {
                     opened = false;
                 }
@@ -6581,17 +6663,17 @@ impl Artboard {
                 let mut scope =
                     offscreen::CanvasContentScope::new(Some(&host), Some(&content), &plan, 0);
                 if let Some(r) = scope.renderer() {
-                    let parent = mask
-                        .with_downcast::<LayerMask, _>(|m| m.parent_handle())
-                        .flatten()
-                        .unwrap_or_else(|| root.clone());
-                    let _raster = Self::enter_raster(root, parent, plan.bounds);
-                    Self::draw_drawable_range_handle(
+                    let first = start.with(Drawable::prev_drawable).flatten();
+                    let range_end = Some(end.clone());
+                    let _raster = Self::enter_raster(
                         root,
-                        r,
-                        start.with(Drawable::prev_drawable).flatten(),
-                        Some(end.clone()),
+                        plan.bounds,
+                        RasterClips::Range {
+                            first: first.clone(),
+                            end: range_end.clone(),
+                        },
                     );
+                    Self::draw_drawable_range_handle(root, r, first, range_end);
                     let coverage = mask
                         .with_downcast::<LayerMask, _>(|m| m.mask_canvas.clone())
                         .flatten()
@@ -6841,7 +6923,7 @@ impl Artboard {
                 }
             })
             .unwrap_or(plan.bounds);
-        let _raster = Self::enter_raster(root, root.clone(), drawing_bounds);
+        let _raster = Self::enter_raster(root, drawing_bounds, RasterClips::WholeArtboard);
         Self::draw_content_untransformed_handle(root, renderer);
         drop(_raster);
         drop(scope);

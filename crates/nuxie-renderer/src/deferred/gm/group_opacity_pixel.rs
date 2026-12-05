@@ -5152,3 +5152,135 @@ fn text_ink_past_line_box_is_not_cut_in_a_fading_box() {
         );
     }
 }
+
+/// UNIV-8027: a stroked horizontal line, vertical line, single-point round-cap
+/// path, or zero-scaled box with an unscaled stroke inside a non-clipping
+/// fading box is not cropped out of the box's picture.
+fn assert_fading_box_keeps_stroked_pixels(what: &str, child: Item) {
+    let scene = |opacity: f32| {
+        Scene {
+            root: Unit {
+                frame_clip: true,
+                items: vec![Item::Block(Block {
+                    name: Some("fading"),
+                    at: (10.0, 10.0),
+                    size: (50.0, 50.0),
+                    color: Some(WHITE),
+                    opacity: Some(opacity),
+                    items: vec![child.clone()],
+                    ..Block::default()
+                })],
+                ..Unit::css(300.0, 300.0)
+            },
+            units: Vec::new(),
+            photo: None,
+        }
+        .bytes()
+    };
+    let full = render(&scene(1.0), GREEN, FRAME, PLAIN);
+    let red_pixels = (90..230usize)
+        .flat_map(|y| (90..230usize).map(move |x| (x, y)))
+        .filter(|&(x, y)| {
+            let p = full.at(x, y);
+            p[0] > 200.0 && p[1] < 50.0 && p[2] < 50.0
+        })
+        .count();
+    assert!(
+        red_pixels >= 50,
+        "{what}: full-opacity frame must draw visible red stroke pixels past the 50x50 box (got {red_pixels})"
+    );
+
+    let half = render(&scene(0.5), GREEN, FRAME, PLAIN);
+    one_picture(&half, what);
+    assert_half(&half, &full, GREEN, ALL, what);
+}
+
+#[test]
+fn fading_box_stroked_horizontal_line_keeps_pixels() {
+    assert_fading_box_keeps_stroked_pixels(
+        "horizontal line",
+        Item::StrokedPath {
+            points: vec![(100.0, 100.0), (200.0, 100.0)],
+            thickness: 10.0,
+            color: RED,
+            cap: 0,
+            transform_affects_stroke: true,
+        },
+    );
+}
+
+#[test]
+fn fading_box_stroked_vertical_line_keeps_pixels() {
+    assert_fading_box_keeps_stroked_pixels(
+        "vertical line",
+        Item::StrokedPath {
+            points: vec![(100.0, 100.0), (100.0, 200.0)],
+            thickness: 10.0,
+            color: RED,
+            cap: 0,
+            transform_affects_stroke: true,
+        },
+    );
+}
+
+#[test]
+fn fading_box_stroked_single_point_round_cap_keeps_pixels() {
+    assert_fading_box_keeps_stroked_pixels(
+        "single-point round cap",
+        Item::StrokedPath {
+            points: vec![(150.0, 150.0), (150.0, 150.0)],
+            thickness: 20.0,
+            color: RED,
+            cap: 1,
+            transform_affects_stroke: true,
+        },
+    );
+}
+
+#[test]
+fn fading_box_stroked_zero_scaled_css_box_keeps_pixels() {
+    assert_fading_box_keeps_stroked_pixels(
+        "zero-scaled CSS box with unscaled stroke",
+        Item::Block(Block {
+            name: Some("collapsed_css"),
+            at: (100.0, 100.0),
+            size: (80.0, 40.0),
+            scale: Some((1.0, 0.0)),
+            stroke: Some((10.0, RED)),
+            stroke_transform_affects: Some(false),
+            ..Block::default()
+        }),
+    );
+}
+
+#[test]
+fn fading_box_stroked_zero_scaled_non_css_layout_box_keeps_pixels() {
+    assert_fading_box_keeps_stroked_pixels(
+        "zero-scaled non-CSS layout box with unscaled stroke",
+        Item::StrokedLayoutBox {
+            at: (100.0, 100.0),
+            size: (80.0, 40.0),
+            scale: (1.0, 0.0),
+            thickness: 10.0,
+            color: RED,
+            transform_affects_stroke: false,
+            foreground: false,
+        },
+    );
+}
+
+#[test]
+fn fading_box_stroked_zero_scaled_foreground_layout_keeps_pixels() {
+    assert_fading_box_keeps_stroked_pixels(
+        "zero-scaled layout box with unscaled foreground stroke",
+        Item::StrokedLayoutBox {
+            at: (100.0, 100.0),
+            size: (80.0, 40.0),
+            scale: (1.0, 0.0),
+            thickness: 10.0,
+            color: RED,
+            transform_affects_stroke: false,
+            foreground: true,
+        },
+    );
+}

@@ -56,6 +56,8 @@ pub struct Block {
     pub rotation: f32,
     pub scale: Option<(f32, f32)>,
     pub stroke: Option<(f32, u32)>,
+    /// `Stroke.transformAffectsStroke`, omitted (default true) when `None`.
+    pub stroke_transform_affects: Option<bool>,
     pub scroll: bool,
     pub overflow: Overflow,
     /// Its style's corner radius in points, linked on every corner.
@@ -151,6 +153,27 @@ pub enum Item {
     /// with no path and no paints.
     PaintlessShape {
         at: (f32, f32),
+    },
+    /// A Rive Shape with an open `PointsPath` through straight vertices in its
+    /// parent's space and one `Stroke`.
+    StrokedPath {
+        points: Vec<(f32, f32)>,
+        thickness: f32,
+        color: u32,
+        /// `StrokeCap`: 0 = butt, 1 = round, 2 = square.
+        cap: u64,
+        transform_affects_stroke: bool,
+    },
+    /// A non-CSS `LayoutComponent` with `scale` and one `Stroke`, placed either
+    /// directly on the box or on a child `ForegroundLayoutDrawable`.
+    StrokedLayoutBox {
+        at: (f32, f32),
+        size: (f32, f32),
+        scale: (f32, f32),
+        thickness: f32,
+        color: u32,
+        transform_affects_stroke: bool,
+        foreground: bool,
     },
     /// A video at its poster's natural size, its top left at `at`. It plays
     /// nothing, and its poster is the file's picture.
@@ -816,10 +839,11 @@ impl Board<'_> {
                 }
                 self.paints(id, block.shadow, block.color, None);
                 if let Some((thickness, color)) = block.stroke {
-                    let stroke = self.add(
-                        "Stroke",
-                        &[("parentId", U(id)), ("thickness", F(thickness))],
-                    );
+                    let mut stroke_props = vec![("parentId", U(id)), ("thickness", F(thickness))];
+                    if let Some(affects) = block.stroke_transform_affects {
+                        stroke_props.push(("transformAffectsStroke", B(affects)));
+                    }
+                    let stroke = self.add("Stroke", &stroke_props);
                     self.add(
                         "SolidColor",
                         &[("parentId", U(stroke)), ("colorValue", Color(color))],
@@ -1005,6 +1029,81 @@ impl Board<'_> {
                 self.add(
                     "Shape",
                     &[("parentId", U(parent)), ("x", F(at.0)), ("y", F(at.1))],
+                );
+            }
+            Item::StrokedPath {
+                points,
+                thickness,
+                color,
+                cap,
+                transform_affects_stroke,
+            } => {
+                let shape = self.add("Shape", &[("parentId", U(parent))]);
+                let path = self.add(
+                    "PointsPath",
+                    &[("parentId", U(shape)), ("isClosed", B(false))],
+                );
+                for &(x, y) in points {
+                    self.add(
+                        "StraightVertex",
+                        &[("parentId", U(path)), ("x", F(x)), ("y", F(y))],
+                    );
+                }
+                let stroke = self.add(
+                    "Stroke",
+                    &[
+                        ("parentId", U(shape)),
+                        ("thickness", F(*thickness)),
+                        ("cap", U(*cap)),
+                        ("transformAffectsStroke", B(*transform_affects_stroke)),
+                    ],
+                );
+                self.add(
+                    "SolidColor",
+                    &[("parentId", U(stroke)), ("colorValue", Color(*color))],
+                );
+            }
+            Item::StrokedLayoutBox {
+                at,
+                size,
+                scale,
+                thickness,
+                color,
+                transform_affects_stroke,
+                foreground,
+            } => {
+                let style = self.next + 1;
+                let id = self.add(
+                    "LayoutComponent",
+                    &[
+                        ("name", S("stroked_layout")),
+                        ("parentId", U(parent)),
+                        ("styleId", U(style)),
+                        ("x", F(at.0)),
+                        ("y", F(at.1)),
+                        ("width", F(size.0)),
+                        ("height", F(size.1)),
+                        ("scaleX", F(scale.0)),
+                        ("scaleY", F(scale.1)),
+                    ],
+                );
+                self.add("LayoutComponentStyle", &[("parentId", U(id))]);
+                let paint_parent = if *foreground {
+                    self.add("ForegroundLayoutDrawable", &[("parentId", U(id))])
+                } else {
+                    id
+                };
+                let stroke = self.add(
+                    "Stroke",
+                    &[
+                        ("parentId", U(paint_parent)),
+                        ("thickness", F(*thickness)),
+                        ("transformAffectsStroke", B(*transform_affects_stroke)),
+                    ],
+                );
+                self.add(
+                    "SolidColor",
+                    &[("parentId", U(stroke)), ("colorValue", Color(*color))],
                 );
             }
             Item::Group { opacity, items } => {

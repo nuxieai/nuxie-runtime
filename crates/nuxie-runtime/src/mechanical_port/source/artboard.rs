@@ -5940,9 +5940,6 @@ impl Artboard {
             *current = end;
             return true;
         }
-        if !crate::css_layout::group_opacity::entry_paints(current) {
-            return Self::draw_range_drawable(root, renderer, current, state);
-        }
         renderer.save();
         renderer.modulate_opacity(fade);
         let moved = Self::draw_range_drawable(root, renderer, current, state);

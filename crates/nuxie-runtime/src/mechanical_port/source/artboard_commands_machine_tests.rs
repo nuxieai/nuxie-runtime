@@ -1046,7 +1046,10 @@ fn a_scroll_dragged_from_a_new_viewport_after_a_move() {
     early.frame(0.0);
     let bound = bind(&early);
     run_frames(&early, &bound);
-    assert_eq!(hits(&early, &bound), ["drawable proxy of /1"]);
+    assert_eq!(
+        hits(&early, &bound),
+        ["drawable early_out false proxy of /1"]
+    );
     early.apply(&batch).expect("applies");
     run_frames(&early, &bound);
     let late = Live::load(&bytes).expect("loads");
@@ -1056,7 +1059,10 @@ fn a_scroll_dragged_from_a_new_viewport_after_a_move() {
     run_frames(&late, &fresh);
     assert_eq!(
         hits(&early, &bound),
-        ["drawable proxy of /1", "drawable proxy of "]
+        [
+            "drawable early_out false proxy of /1",
+            "drawable early_out false proxy of "
+        ]
     );
     assert_eq!(View::of(&early, &bound), View::of(&late, &fresh));
 }

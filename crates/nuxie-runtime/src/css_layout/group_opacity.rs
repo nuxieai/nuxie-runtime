@@ -345,14 +345,17 @@ fn box_takes_picture(layout: &LayoutComponent) -> bool {
 /// picture, and the area that picture takes, in its artboard's space: the
 /// draw reads it (`draw_box`). The box takes one when its rule gives it one
 /// (`box_takes_picture`) and its run has no flight in it and isn't a lone
-/// picture, nor the empty run of a box at `visibility: hidden`. A box that clips both axes takes its overflow clip and own paints
-/// (`clipped_box`). Any other takes what its run draws (`drawn_run`) inside
-/// the clip in force where it draws (`semantic_provider::clip_in_force`):
-/// the nearest clips above it, up through its hosts, which nothing outside
-/// draws past. When its run has no exact bound (a text, a host that doesn't
-/// clip, a list, a mesh, a video), it takes the clip in force alone. None
-/// when neither bounds it: no clip above it up to the surface, whose size a
-/// recording doesn't know, or a lift drawing it out of the clips above.
+/// picture, nor the empty run of a box at `visibility: hidden`. A box that
+/// clips both axes takes its overflow clip and own paints (`clipped_box`).
+/// Any other takes what its run draws (`drawn_run`). In the ordinary pass on
+/// the main surface (`may_borrow_crop`), that bound is cut to the clip in
+/// force above it (`semantic_provider::clip_in_force`), and when its run has
+/// no exact bound (a text, a host that doesn't clip, a list, a mesh, a
+/// video) it takes that clip in force alone. Inside any kept offscreen
+/// raster or lift pass, no crop is borrowed from above: an exact bound
+/// keeps its tight picture, and an unknown bound takes no picture and fades
+/// paint by paint. None also when the ordinary pass finds no clip bounding
+/// both axes up to the surface.
 fn box_picture(
     root: &CoreHandle,
     proxy: &RuntimeDrawableOccurrence,
@@ -381,26 +384,9 @@ fn box_picture(
     } else {
         // Read out of the box's borrow: its proxy's bound reads the box, and
         // the walk of the clips above it starts at the box.
-        let in_force = match canvas_boundary(owner) {
-            CanvasBoundary::None => None,
-            CanvasBoundary::Node(node) => {
-                crate::source::semantic::semantic_provider::clip_in_force(
-                    owner,
-                    Some(crate::source::semantic::semantic_provider::ClipStop::Node(
-                        &node,
-                    )),
-                )
-            }
-            CanvasBoundary::Raster(raster) => {
-                crate::source::semantic::semantic_provider::clip_in_force(
-                    owner,
-                    Some(crate::source::semantic::semantic_provider::ClipStop::Raster(&raster)),
-                )
-            }
-            CanvasBoundary::Surface => {
-                crate::source::semantic::semantic_provider::clip_in_force(owner, None)
-            }
-        };
+        let in_force = may_borrow_crop(owner)
+            .then(|| crate::source::semantic::semantic_provider::clip_in_force(owner))
+            .flatten();
         match (drawn_run(root, proxy, &run.end), in_force) {
             (Term::Area(area), Some(clip)) => Term::of(overlap(area, clip)),
             (Term::Unknown, Some(clip)) => Term::of(clip),
@@ -413,59 +399,34 @@ fn box_picture(
     Some((run.end, area))
 }
 
-/// Where the canvas `owner` is drawing into starts, found by climbing from
-/// `owner`'s artboard through its hosts.
-enum CanvasBoundary {
-    /// A cycle or missing artboard kept the climb from finishing.
-    None,
-    /// Drawing inside a lifted flight's copy (`Artboard::draw_lift_entries`):
-    /// stop after the copy root's clips so clips strictly above it on its
-    /// Screen are never applied, while clips inside the copy still apply.
-    Node(CoreHandle),
-    /// Drawing into a kept offscreen raster (`Artboard::active_raster`, used
-    /// by BitmapCache, mesh hosts, LayerMask content and mask canvases, and
-    /// ArtboardPaintSource): clips outside that raster's draw range are not in
-    /// force in that raster and the climb stops at its artboard.
-    Raster(crate::source::artboard::ActiveRaster),
-    /// Drawing onto the host surface; climb all the way to the root.
-    Surface,
-}
-
-fn canvas_boundary(owner: &CoreHandle) -> CanvasBoundary {
+/// Whether `owner` is drawing in the ordinary pass on the main surface and
+/// may borrow a crop from above (`semantic_provider::clip_in_force`). False
+/// when any artboard on `owner`'s host chain is drawing into a kept offscreen
+/// raster (`BitmapCache`, `NestedArtboardMeshHost`, `ArtboardPaintSource`, or
+/// a `LayerMask` content or source canvas) or executing a lift pass (any
+/// `ScreenPass` of a lifted Screen, or a flight via `drawing_lift`).
+fn may_borrow_crop(owner: &CoreHandle) -> bool {
     let mut board = owner
         .with(|object| object.component_artboard_handle())
         .flatten();
     let mut seen = std::collections::HashSet::new();
     while let Some(current) = board {
         if !seen.insert(current.clone()) {
-            return CanvasBoundary::None;
+            return false;
         }
-        let Some((lift, lift_depth, raster, host)) =
-            current.with_downcast::<Artboard, _>(|artboard| {
-                let lifts = artboard.active_lifts.borrow();
-                (
-                    lifts.last().cloned(),
-                    lifts.len(),
-                    artboard.active_raster(),
-                    artboard.host(),
-                )
-            })
-        else {
-            return CanvasBoundary::None;
+        let Some((blocked, host)) = current.with_downcast::<Artboard, _>(|artboard| {
+            (artboard.in_raster_or_lift_pass(), artboard.host())
+        }) else {
+            return false;
         };
-        if let Some(raster) = raster
-            && raster.lift_depth == lift_depth
-        {
-            return CanvasBoundary::Raster(raster);
-        }
-        if let Some(copy) = lift {
-            return CanvasBoundary::Node(copy);
+        if blocked {
+            return false;
         }
         board = host
             .and_then(|host| host.with(|object| object.component_artboard_handle()))
             .flatten();
     }
-    CanvasBoundary::Surface
+    true
 }
 
 /// Whether a CSS box's run in the sorted list, its proxy, its content and then
@@ -1695,9 +1656,7 @@ pub(crate) fn draw_lifted(rows: &[([f32; 6], Lifted)], renderer: &mut Renderer) 
                 lifted.list.clone(),
             )),
         );
-        let _above = Artboard::enter_above(&lifted.row);
         Artboard::draw_content_with_visitor_handle(&lifted.row, renderer, None);
-        drop(_above);
         set_screen_pass(&lifted.row, None);
         renderer.restore();
     }
@@ -2273,7 +2232,7 @@ fn drawn_run(
 ) -> Term {
     let skip = root
         .with_downcast::<Artboard, _>(|artboard| {
-            (!artboard.drawing_lift()).then(|| Rc::clone(&artboard.lifts.borrow().skip))
+            (artboard.drawing_lift == 0).then(|| Rc::clone(&artboard.lifts.borrow().skip))
         })
         .flatten();
     let mut term = Term::Empty;
@@ -2654,34 +2613,44 @@ mod tests {
         assert!(saw_bracket, "found fading box bracket in sorted draw list");
     }
 
-    /// UNIV-7958, round 4 table (`flight` x `LayerMask` on the copy's row):
-    /// a kept raster entered inside a flight (`lift_depth == lifts.len()`) is
-    /// the innermost boundary, so a fading text box inside that mask takes the
-    /// mask's raster bounds instead of losing its picture.
+    /// UNIV-7958, narrowed rule (`flight` x `LayerMask`): inside a kept raster
+    /// entered during a flight, a non-clipping fading box takes no crop from
+    /// above, so an unknown-bound text box falls back (`None`) while an
+    /// exact-bound box still takes its tight picture.
     #[test]
-    fn a_layer_mask_inside_a_flight_keeps_its_raster_boundary() {
+    fn a_layer_mask_inside_a_flight_takes_no_borrowed_crop() {
         use crate::group_opacity_fixture::{Block, Item, Overflow, Scene, Unit};
-        use crate::source::artboard::RasterClips;
         use crate::{File, RuntimeFactoryHandle};
         use nuxie_render_api::{PersistentFactory, RecordingFactory};
 
         let mut factory = PersistentFactory::new(RecordingFactory::new());
         let scene = Scene {
             root: Unit {
-                items: vec![Item::Block(Block {
-                    name: Some("fading"),
-                    at: (20.0, 20.0),
-                    size: (120.0, 120.0),
-                    opacity: Some(0.5),
-                    overflow: Overflow::Visible,
-                    items: vec![Item::Title {
-                        at: (10.0, 10.0),
-                        size: (100.0, 40.0),
-                        text: "Hello",
-                        color: 0xff_11_11_11,
-                    }],
-                    ..Block::default()
-                })],
+                items: vec![
+                    Item::Block(Block {
+                        name: Some("fading_text"),
+                        at: (20.0, 20.0),
+                        size: (120.0, 120.0),
+                        opacity: Some(0.5),
+                        overflow: Overflow::Visible,
+                        items: vec![Item::Title {
+                            at: (10.0, 10.0),
+                            size: (100.0, 40.0),
+                            text: "Hello",
+                            color: 0xff_11_11_11,
+                        }],
+                        ..Block::default()
+                    }),
+                    Item::Block(Block {
+                        name: Some("fading_exact"),
+                        at: (160.0, 20.0),
+                        size: (60.0, 60.0),
+                        color: Some(0xff_cc_22_22),
+                        opacity: Some(0.5),
+                        overflow: Overflow::Visible,
+                        ..Block::default()
+                    }),
+                ],
                 ..Unit::css(300.0, 300.0)
             },
             units: Vec::new(),
@@ -2700,42 +2669,50 @@ mod tests {
             root.advance_default(1.0 / 60.0);
         }
         let board = root.core_handle();
-        let fading = root
-            .with_artboard(|artboard| artboard.find_handle::<LayoutComponent>("fading"))
-            .expect("fading box");
-        let proxy = fading
-            .with(|object| {
-                object
-                    .as_layout_component()
-                    .and_then(LayoutComponent::existing_proxy)
-                    .cloned()
-                    .map(RuntimeDrawableOccurrence::runtime_proxy)
-            })
-            .flatten()
-            .expect("fading proxy");
-        let first = root.with_artboard(|artboard| artboard.first_drawable());
-        let mask_bounds = Aabb::from_ltwh(20.0, 20.0, 120.0, 120.0);
-        let mut area = None;
-        crate::css_layout::lift::drawing_lift(&board, &fading, None, || {
-            let _raster = Artboard::enter_raster(
-                &board,
-                mask_bounds,
-                RasterClips::Range { first, end: None },
-            );
-            area = box_picture(&board, &proxy, &fading).map(|(_, aabb)| aabb);
+        let find = |name: &str| {
+            root.with_artboard(|artboard| artboard.find_handle::<LayoutComponent>(name))
+                .expect(name)
+        };
+        let proxy_of = |handle: &CoreHandle| {
+            handle
+                .with(|object| {
+                    object
+                        .as_layout_component()
+                        .and_then(LayoutComponent::existing_proxy)
+                        .cloned()
+                        .map(RuntimeDrawableOccurrence::runtime_proxy)
+                })
+                .flatten()
+                .expect("proxy")
+        };
+        let fading_text = find("fading_text");
+        let proxy_text = proxy_of(&fading_text);
+        let fading_exact = find("fading_exact");
+        let proxy_exact = proxy_of(&fading_exact);
+        let mut text_area = None;
+        let mut exact_area = None;
+        crate::css_layout::lift::drawing_lift(&board, None, || {
+            let _raster = Artboard::enter_raster(&board);
+            text_area = box_picture(&board, &proxy_text, &fading_text).map(|(_, aabb)| aabb);
+            exact_area = box_picture(&board, &proxy_exact, &fading_exact).map(|(_, aabb)| aabb);
         });
         assert_eq!(
-            area,
-            Some(mask_bounds),
-            "mask raster entered inside a flight must bound its fading text box"
+            text_area, None,
+            "unknown-bound box inside a mask raster in a flight must not borrow a crop"
+        );
+        assert_eq!(
+            exact_area,
+            Some(Aabb::from_ltwh(160.0, 20.0, 60.0, 60.0)),
+            "exact-bound box inside a mask raster in a flight still takes its tight picture"
         );
     }
 
-    /// UNIV-7958, round 4 table (`flight` x `node`): inside a flight, a
-    /// clipping box inside the flying copy bounds a fading text descendant,
-    /// while a clipping ancestor strictly above the flying copy is never read.
+    /// UNIV-7958, narrowed rule (`flight`): inside a flight, a non-clipping
+    /// fading box takes no crop from above even when a clipping box sits
+    /// inside the flying copy, so an unknown-bound text box takes no picture
+    /// (`None`) while an exact-bound box still takes its tight picture.
     #[test]
-    fn a_clipping_box_inside_a_flight_bounds_its_fading_text_child() {
+    fn a_flight_takes_no_borrowed_crop_from_above() {
         use crate::group_opacity_fixture::{Block, Item, Overflow, Scene, Unit};
         use crate::{File, RuntimeFactoryHandle};
         use nuxie_render_api::{PersistentFactory, RecordingFactory};
@@ -2754,20 +2731,31 @@ mod tests {
                             at: (10.0, 10.0),
                             size: (120.0, 120.0),
                             overflow: Overflow::Hidden,
-                            items: vec![Item::Block(Block {
-                                name: Some("inner_clipped"),
-                                at: (0.0, 0.0),
-                                size: (120.0, 120.0),
-                                opacity: Some(0.5),
-                                overflow: Overflow::Visible,
-                                items: vec![Item::Title {
-                                    at: (10.0, 10.0),
-                                    size: (80.0, 40.0),
-                                    text: "Clipped",
-                                    color: 0xff_11_11_11,
-                                }],
-                                ..Block::default()
-                            })],
+                            items: vec![
+                                Item::Block(Block {
+                                    name: Some("inner_text"),
+                                    at: (0.0, 0.0),
+                                    size: (120.0, 120.0),
+                                    opacity: Some(0.5),
+                                    overflow: Overflow::Visible,
+                                    items: vec![Item::Title {
+                                        at: (10.0, 10.0),
+                                        size: (80.0, 40.0),
+                                        text: "Clipped",
+                                        color: 0xff_11_11_11,
+                                    }],
+                                    ..Block::default()
+                                }),
+                                Item::Block(Block {
+                                    name: Some("inner_exact"),
+                                    at: (5.0, 5.0),
+                                    size: (60.0, 60.0),
+                                    color: Some(0xff_22_aa_44),
+                                    opacity: Some(0.5),
+                                    overflow: Overflow::Visible,
+                                    ..Block::default()
+                                }),
+                            ],
                             ..Block::default()
                         })],
                         ..Block::default()
@@ -2835,28 +2823,32 @@ mod tests {
                 .flatten()
                 .expect("proxy")
         };
-        let copy_clip = find("copy_clip");
-        let inner_clipped = find("inner_clipped");
-        let proxy_clipped = proxy_of(&inner_clipped);
-        let mut clipped_area = None;
-        crate::css_layout::lift::drawing_lift(&board, &copy_clip, None, || {
-            clipped_area = box_picture(&board, &proxy_clipped, &inner_clipped).map(|(_, a)| a);
-        });
-        assert_eq!(
-            clipped_area,
-            Some(Aabb::from_ltwh(10.0, 10.0, 120.0, 120.0)),
-            "clipping copy root must bound its fading text child without reading outer_clip"
-        );
-        let copy_open = find("copy_open");
+        let inner_text = find("inner_text");
+        let proxy_text = proxy_of(&inner_text);
+        let inner_exact = find("inner_exact");
+        let proxy_exact = proxy_of(&inner_exact);
         let inner_open = find("inner_open");
         let proxy_open = proxy_of(&inner_open);
-        let mut open_area = None;
-        crate::css_layout::lift::drawing_lift(&board, &copy_open, None, || {
-            open_area = box_picture(&board, &proxy_open, &inner_open).map(|(_, a)| a);
+        let mut clipped_text_area = None;
+        let mut clipped_exact_area = None;
+        let mut open_text_area = None;
+        crate::css_layout::lift::drawing_lift(&board, None, || {
+            clipped_text_area = box_picture(&board, &proxy_text, &inner_text).map(|(_, a)| a);
+            clipped_exact_area = box_picture(&board, &proxy_exact, &inner_exact).map(|(_, a)| a);
+            open_text_area = box_picture(&board, &proxy_open, &inner_open).map(|(_, a)| a);
         });
         assert_eq!(
-            open_area, None,
-            "non-clipping copy root must not pick up outer_skipped above the flight"
+            clipped_text_area, None,
+            "unknown-bound box inside a flight must not borrow a crop from copy_clip"
+        );
+        assert_eq!(
+            clipped_exact_area,
+            Some(Aabb::from_ltwh(15.0, 15.0, 60.0, 60.0)),
+            "exact-bound box inside a flight still takes its tight uncropped picture"
+        );
+        assert_eq!(
+            open_text_area, None,
+            "unknown-bound box inside a flight must not borrow a crop from outer_skipped"
         );
     }
 }

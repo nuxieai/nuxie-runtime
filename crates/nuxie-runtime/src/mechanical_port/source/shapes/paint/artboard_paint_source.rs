@@ -188,27 +188,7 @@ impl ArtboardPaintSource {
         renderer.transform(nuxie_render_api::Mat2D(
             *Mat2D::from_translate(-bounds.left(), -bounds.top()).values(),
         ));
-        let handle = self.artboard.core_handle();
-        let drawing_bounds = self.artboard.with_artboard(|a| {
-            let raw = if a.frame_origin() {
-                let origin = a.content_origin();
-                bounds.offset(-origin.x, -origin.y)
-            } else {
-                bounds
-            };
-            if a.has_self_transform() {
-                let mut inv = Mat2D::default();
-                if a.self_transform().invert(&mut inv) {
-                    return inv.map_bounding_box(raw);
-                }
-            }
-            raw
-        });
-        let _raster = Artboard::enter_raster(
-            &handle,
-            drawing_bounds,
-            crate::source::artboard::RasterClips::WholeArtboard,
-        );
+        let _raster = Artboard::enter_raster(&self.artboard.core_handle());
         self.artboard.draw_content(renderer.as_mut());
         drop(_raster);
         renderer.restore();

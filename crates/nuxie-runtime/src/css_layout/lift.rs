@@ -131,27 +131,6 @@ pub(crate) fn lift_of(entry: &RuntimeDrawableOccurrence) -> Option<Lift> {
         .flatten()
 }
 
-/// Whether `handle` is `element` or sits under `element` below `root` (never
-/// borrowing `root`, so a sort holding `root`'s mutable borrow can ask).
-/// Shared by `draws_for` (which picks the entries a flight draws) and
-/// `walk_rendered_clips` (which filters `ClippingShape`s under
-/// `ClipStop::Node`).
-pub(crate) fn under_copy(handle: &CoreHandle, element: &CoreHandle, root: &CoreHandle) -> bool {
-    let mut node = Some(handle.clone());
-    while let Some(current) = node {
-        if current == *element {
-            return true;
-        }
-        if current == *root {
-            return false;
-        }
-        node = current
-            .with(|object| object.component_parent_handle())
-            .flatten();
-    }
-    false
-}
-
 /// Whether `entry` draws for `element`, an element of the artboard `root`:
 /// it is the element or a proxy it owns, or it sits under it. A lift entry
 /// draws for nothing. It reads no object but `entry`'s ancestors below
@@ -164,11 +143,22 @@ pub(crate) fn draws_for(
     if lift_of(entry).is_some() {
         return false;
     }
-    let handle = match entry {
-        RuntimeDrawableOccurrence::Authored(handle) => handle.clone(),
-        RuntimeDrawableOccurrence::RuntimeProxy(proxy) => proxy.borrow().owner_handle(),
+    let mut node = match entry {
+        RuntimeDrawableOccurrence::Authored(handle) => Some(handle.clone()),
+        RuntimeDrawableOccurrence::RuntimeProxy(proxy) => Some(proxy.borrow().owner_handle()),
     };
-    under_copy(&handle, element, root)
+    while let Some(current) = node {
+        if current == *element {
+            return true;
+        }
+        if current == *root {
+            return false;
+        }
+        node = current
+            .with(|object| object.component_parent_handle())
+            .flatten();
+    }
+    false
 }
 
 /// The lifts a Screen takes part in during a step: those it draws, whose
@@ -284,18 +274,16 @@ pub(crate) enum OpacityRoot {
     Nothing,
 }
 
-/// Runs `body` with `row`'s draw marked as a lift of `element`, so its ranges
-/// keep the entries its own draw leaves out and `canvas_boundary` stops at
-/// `element`, and with `visitor` as its draw visitor.
+/// Runs `body` with `row`'s draw marked as a lift's, so its ranges keep the
+/// entries its own draw leaves out, and with `visitor` as its draw visitor.
 pub(crate) fn drawing_lift(
     row: &CoreHandle,
-    element: &CoreHandle,
     visitor: Option<crate::source::artboard::RuntimeDrawVisitor>,
     body: impl FnOnce(),
 ) {
     let previous = row
         .with_downcast_mut::<Artboard, _>(|artboard| {
-            artboard.active_lifts.borrow_mut().push(element.clone());
+            artboard.drawing_lift += 1;
             std::mem::replace(&mut artboard.draw_visitor, visitor)
         })
         .flatten();
@@ -307,7 +295,7 @@ pub(crate) fn drawing_lift(
         fn drop(&mut self) {
             let previous = self.1.take();
             self.0.with_downcast_mut::<Artboard, _>(|artboard| {
-                artboard.active_lifts.borrow_mut().pop();
+                artboard.drawing_lift -= 1;
                 artboard.draw_visitor = previous;
             });
         }

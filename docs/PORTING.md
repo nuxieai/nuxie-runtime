@@ -3600,6 +3600,111 @@ style; an exit target that is a definition part refused; and a pooled row
 reused for a new item carrying no leaving state. The leaving boxes are part
 of the tree oracle's snapshot and of the rebuild oracle's lists.
 
+### Motion that follows a scroll
+
+Our layer (UNIV-7604; `animation_follow.rs`, `artboard.rs`, `artboard_motions.rs`,
+`artboard_commands.rs`, `page_player/command_buffer.rs`, `crates/nux-capi/src/player_driver.rs`).
+An `AnimationFollow` links a `LinearAnimation` to a `ScrollConstraint` so each
+advance seeks the animation to the time matching the source's scroll position
+instead of advancing on elapsed time. Active only on CSS-mode content
+(`Artboard::is_css_mode()`): a file not in CSS mode imports and keeps the record
+as inert data and never refuses it.
+
+Schema keys (`defs/nuxie/animation_follow.json`, `defs/nuxie/README.md`):
+`AnimationFollow` takes type key `60006` (extends `Component`) and property keys
+`animationId` (`60038`, `Id`, default `u32::MAX`), `sourceId` (`60039`, `Id`,
+default `u32::MAX`), `axis` (`60040`, `uint8`, `0` = y, `1` = x), `rangeUnit`
+(`60041`, `uint`, `0` = points, `1` = fraction), `rangeStart` (`60042`,
+`double`, default `0.0`), and `rangeEnd` (`60043`, `double`, default `0.0`).
+Type key `60007` is reserved for the future drag source record; nothing else is
+built for drag here.
+
+Source query and mapping (`animation_follow.rs`): a source answers
+`FollowSample::Absent`, `FollowSample::Unconstrained`, or
+`FollowSample::Sample { position, travel }` along `axis`. A `ScrollConstraint`
+reads as `Absent` when it is dead, collapsed (`Component::is_collapsed`, such as
+under `display: none`), or inside a leaving box
+(`LayoutComponent::is_within_leaving_in_artboard`); `visibility: hidden` does
+not collapse it, so it still answers. On an unconstrained axis it returns
+`Unconstrained`. Otherwise `position` is `-clamped_offset_x()` or
+`-clamped_offset_y()` and `travel` is `(-max_offset_x()).max(0.0)` or
+`(-max_offset_y()).max(0.0)` (both in points, increasing from `0` as content
+scrolls). For `points`, the value is `position`; for `fraction`, it is
+`position / travel` (or `0.0` progress when `travel <= 0.0`). Progress is
+`((value - rangeStart) / (rangeEnd - rangeStart)).clamp(0.0, 1.0)`. Any absent
+or unconstrained source, degenerate (`rangeStart == rangeEnd`) or non-finite
+range, or unknown axis/unit evaluates to progress `0.0` (the start of the
+animation's range) with no ease. Time maps linearly across
+`LinearAnimationInstance::follow_time_bounds()` (`[workStart / fps, workEnd / fps]`
+when `enableWorkArea` is set, else `[0, duration / fps]`), ignoring `loopValue`
+and `speed` sign, and applies at mix `1.0`.
+
+Scene-file route and frame order (`artboard.rs`): during
+`Artboard::initialize_handle`, a CSS-mode instance collects its `AnimationFollow`
+records (`init_follow_links_handle`), resolves `animationId` into the artboard's
+animation list (skipping links whose `animationId` does not resolve) and
+`sourceId` into the object table (keeping an absent or non-source `sourceId` as
+unconnected so the follower sits at progress `0.0`), and owns one
+`LinearAnimationInstance` per link. On every advance,
+`Artboard::advance_follows_handle` runs inside `Artboard::advance_internal_handle`
+after the advancing-component loop (so scroll physics and gestures have updated)
+and `drop_ended_exits`, and before the update pass. Follow links and follow
+motions do not advance on elapsed time, do not hold the host clock open
+(`Artboard::owes_time` and `Artboard::has_playing_motions` ignore them), and
+never queue `motion_ended`.
+
+Command route, buffer records, and C edge (`artboard_motions.rs`,
+`artboard_commands.rs`, `artboard_command_check.rs`, `command_buffer.rs`,
+`crates/nux-capi/src/player_driver.rs`):
+- `Part::Follow` is an `AnimationFollow` created with `parent: None, after: None`
+  directly under a `LinearAnimation` definition (at most one per definition,
+  refused with `DuplicateFollow` code `79`). `animationId` and `sourceId` are
+  not settable on a definition part (`FollowDefinitionPropertyNotSettable`, code
+  `80`); `parentId` is refused (`ParentIdNotSettable`, code `13`); `axis` and
+  `rangeUnit` must be `0..=1` (`ValueOutOfRange`, code `16`); `rangeStart` and
+  `rangeEnd` must be finite (`NotFinite`, code `17`) and unequal
+  (`FollowRangeEmpty`, code `81`). A follow definition cannot be played with
+  `Command::Play` or used as a `Drop` exit (`FollowDefinitionRequiresPlayFollow`,
+  code `82`), and a definition without `Part::Follow` cannot be played with
+  `Command::PlayFollow` (`DefinitionHasNoFollow`, code `83`).
+- `Command::PlayFollow { motion, definition, targets, source }` (buffer tag `7`,
+  `NUX_SCENE_COMMAND_TAG_PLAY_FOLLOW`) requires a CSS-mode artboard instance
+  (`NotCssMode`, code `84`), takes its motion id from the instance's `IdMark`,
+  validates targets as `Play` does, checks `source` (when `Some`) is a live,
+  non-leaving, non-definition `ScrollConstraint` (`NotAFollowSource`, code `85`,
+  or `DefinitionIsFixed` / `NoSuchObject` / `BeingDropped` / `Leaving`), and
+  records `motion` in `receipt.played`.
+- `Command::BindSource { motion, source }` (buffer tag `8`,
+  `NUX_SCENE_COMMAND_TAG_BIND_SOURCE`) requires CSS mode (`NotCssMode`, code `84`)
+  and a live follow motion (`NotAFollowMotion`, code `86`), rebinds or unbinds
+  (`None`) its source, and sets `BatchApplied::source_rebound` so a standalone
+  rebind settles in a page-player driver round.
+- `Drop` of a source (or an ancestor box holding it) is not refused and unbinds
+  every follow pointing at it (`Artboard::remove_objects` clears dead sources on
+  both scene-file links and command-route follow motions); when the drop carries
+  an exit, the source is leaving from the frame the drop applies and reads as
+  absent immediately. `Command::End` stops a live follow motion and reports it
+  in `receipt.ended`.
+
+Rive-made files: an artboard without `LayoutCssStyle` has `is_css_mode() == false`,
+empty `follow_links`, and `command_tree == None`, so `init_follow_links_handle`
+and `advance_follows_handle` return immediately with no allocations or draws.
+
+Left for later: drag source (`60007` reserved only).
+
+The proof is `animation_follow_tests.rs` (unit sampling/mapping, scene-file
+vertical/horizontal points/fraction, reversed range, work area, `loopValue`
+ignored, zero travel, unconnected, collapse vs `visibility: hidden`, multiple
+followers and multi-target animations, and non-CSS invariance),
+`artboard_follow_tests.rs` (command-route axes/units, unconnected, collapse,
+leaving box with exit, dropped then rebound with `BindSource`, standalone
+driver-round settle, scene-file against command-route oracle on recorded draw
+streams and layout frames, and every refusal by name and code),
+`artboard_commands_buffer_tests.rs` (byte layouts for tags `7` and `8`,
+malformations, refusal codes `79..=86`, round trip, and buffer fuzzing), and
+`crates/nux-capi/src/scene_commands_tests.rs` (C edge follow batch and refusal
+codes).
+
 ### Known: measured size arrives one advance late
 
 A box that measures shape content lays out before the update that computes

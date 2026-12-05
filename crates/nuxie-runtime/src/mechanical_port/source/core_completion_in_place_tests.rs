@@ -53,28 +53,45 @@ impl CoreRegistryObject for Probe {
     fn is_type_of(&self, key: u16) -> bool {
         key == 65000
     }
-    fn set_uint_with_completion(&mut self, _: CoreField, _: u32, _: &mut PropertySetterCompletion) {
+    fn set_uint_with_completion(
+        &mut self,
+        _: CoreField,
+        _: u32,
+        completion: &mut PropertySetterCompletion,
+    ) {
+        if let Some(write) = self.write.as_mut() {
+            write(&self.core, completion);
+        }
     }
     fn set_string_with_completion(
         &mut self,
         _: CoreField,
         _: String,
-        _: &mut PropertySetterCompletion,
+        completion: &mut PropertySetterCompletion,
     ) {
+        if let Some(write) = self.write.as_mut() {
+            write(&self.core, completion);
+        }
     }
     fn set_color_with_completion(
         &mut self,
         _: CoreField,
         _: i32,
-        _: &mut PropertySetterCompletion,
+        completion: &mut PropertySetterCompletion,
     ) {
+        if let Some(write) = self.write.as_mut() {
+            write(&self.core, completion);
+        }
     }
     fn set_bool_with_completion(
         &mut self,
         _: CoreField,
         _: bool,
-        _: &mut PropertySetterCompletion,
+        completion: &mut PropertySetterCompletion,
     ) {
+        if let Some(write) = self.write.as_mut() {
+            write(&self.core, completion);
+        }
     }
     fn set_double_with_completion(
         &mut self,
@@ -91,10 +108,22 @@ impl CoreRegistryObject for Probe {
         &mut self,
         _: CoreField,
         _: field_types::core_callback_type::CallbackData<'_>,
-        _: &mut PropertySetterCompletion,
+        completion: &mut PropertySetterCompletion,
     ) {
+        if let Some(write) = self.write.as_mut() {
+            write(&self.core, completion);
+        }
     }
-    fn set_int_with_completion(&mut self, _: CoreField, _: i32, _: &mut PropertySetterCompletion) {}
+    fn set_int_with_completion(
+        &mut self,
+        _: CoreField,
+        _: i32,
+        completion: &mut PropertySetterCompletion,
+    ) {
+        if let Some(write) = self.write.as_mut() {
+            write(&self.core, completion);
+        }
+    }
     fn get_uint(&mut self, _: CoreField) -> u32 {
         0
     }
@@ -364,4 +393,187 @@ fn last_arena_retirement_inside_callback_follows_released_double_setter() {
     assert!(CoreRegistry::set_double_handle(&owner, KEY.into(), 1.0));
     assert!(ran.get());
     assert!(!owner.is_alive() && !observed.is_alive());
+}
+
+#[test]
+fn every_borrowed_setter_and_keyframe_apply_marks_completion_as_borrowed() {
+    use crate::mechanical_port::source::{
+        animation::{
+            keyframe::KeyFrame, keyframe_bool::KeyFrameBool, keyframe_id::KeyFrameId,
+            keyframe_int::KeyFrameInt, keyframe_string::KeyFrameString,
+            keyframe_uint::KeyFrameUint,
+        },
+        core::field_types::core_callback_type::CallbackData,
+        generated::{
+            component_base::ComponentBase, event_base::EventBase,
+            layout::grid_item_placement_base::GridItemPlacementBase,
+            shapes::paint::fill_base::FillBase, shapes::paint::solid_color_base::SolidColorBase,
+            shapes::paint::stroke_base::StrokeBase, text::text_value_run_base::TextValueRunBase,
+        },
+    };
+    let seen = Rc::new(RefCell::new(Vec::<(&'static str, bool)>::new()));
+    let current_label = Rc::new(RefCell::new(""));
+    let seen_hook = Rc::clone(&seen);
+    let label_hook = Rc::clone(&current_label);
+    let mut probe = Probe {
+        write: Some(Box::new(move |_, completion| {
+            seen_hook
+                .borrow_mut()
+                .push((*label_hook.borrow(), completion.is_borrowed_setter()));
+        })),
+        ..Probe::default()
+    };
+    let mut record = |label: &'static str, f: &mut dyn FnMut(&mut Probe)| {
+        *current_label.borrow_mut() = label;
+        f(&mut probe);
+    };
+
+    record("CoreRegistry::set_id", &mut |p| {
+        CoreRegistry::set_id(p, TextValueRunBase::STYLE_ID_PROPERTY_KEY as i32, 1);
+    });
+    record("CoreRegistry::set_uint", &mut |p| {
+        CoreRegistry::set_uint(p, FillBase::FILL_RULE_PROPERTY_KEY as i32, 2);
+    });
+    record("CoreRegistry::set_string", &mut |p| {
+        CoreRegistry::set_string(p, ComponentBase::NAME_PROPERTY_KEY as i32, "a".to_owned());
+    });
+    record("CoreRegistry::set_color", &mut |p| {
+        CoreRegistry::set_color(p, SolidColorBase::COLOR_VALUE_PROPERTY_KEY as i32, 1);
+    });
+    record("CoreRegistry::set_bool", &mut |p| {
+        CoreRegistry::set_bool(
+            p,
+            StrokeBase::TRANSFORM_AFFECTS_STROKE_PROPERTY_KEY as i32,
+            false,
+        );
+    });
+    record("CoreRegistry::set_double", &mut |p| {
+        CoreRegistry::set_double(p, NodeBase::X_PROPERTY_KEY as i32, 1.0);
+    });
+    record("CoreRegistry::set_callback", &mut |p| {
+        CoreRegistry::set_callback(
+            p,
+            EventBase::TRIGGER_PROPERTY_KEY as i32,
+            CallbackData::new(None, 0.0),
+        );
+    });
+    record("CoreRegistry::set_int", &mut |p| {
+        CoreRegistry::set_int(p, GridItemPlacementBase::GRID_COLUMN_PROPERTY_KEY as i32, 1);
+    });
+
+    record("CoreRegistryObject::set_uint", &mut |p| {
+        CoreRegistryObject::set_uint(p, CoreField::FillFillRule, 2);
+    });
+    record("CoreRegistryObject::set_string", &mut |p| {
+        CoreRegistryObject::set_string(p, CoreField::ComponentName, "a".to_owned());
+    });
+    record("CoreRegistryObject::set_color", &mut |p| {
+        CoreRegistryObject::set_color(p, CoreField::SolidColorColorValue, 1);
+    });
+    record("CoreRegistryObject::set_bool", &mut |p| {
+        CoreRegistryObject::set_bool(p, CoreField::StrokeTransformAffectsStroke, false);
+    });
+    record("CoreRegistryObject::set_double", &mut |p| {
+        CoreRegistryObject::set_double(p, CoreField::NodeX, 1.0);
+    });
+    record("CoreRegistryObject::set_callback", &mut |p| {
+        CoreRegistryObject::set_callback(p, CoreField::EventTrigger, CallbackData::new(None, 0.0));
+    });
+    record("CoreRegistryObject::set_int", &mut |p| {
+        CoreRegistryObject::set_int(p, CoreField::GridItemPlacementGridColumn, 1);
+    });
+
+    let kf_uint = KeyFrameUint::default();
+    let kf_next = KeyFrame::default();
+    record("KeyFrameUint::apply", &mut |p| {
+        kf_uint.apply(p, FillBase::FILL_RULE_PROPERTY_KEY as i32, 1.0, None);
+    });
+    record("KeyFrameUint::apply_interpolation", &mut |p| {
+        kf_uint.apply_interpolation(
+            p,
+            FillBase::FILL_RULE_PROPERTY_KEY as i32,
+            0.0,
+            &kf_next,
+            1.0,
+            None,
+        );
+    });
+    let kf_int = KeyFrameInt::default();
+    record("KeyFrameInt::apply", &mut |p| {
+        kf_int.apply(
+            p,
+            GridItemPlacementBase::GRID_COLUMN_PROPERTY_KEY as i32,
+            1.0,
+            None,
+        );
+    });
+    record("KeyFrameInt::apply_interpolation", &mut |p| {
+        kf_int.apply_interpolation(
+            p,
+            GridItemPlacementBase::GRID_COLUMN_PROPERTY_KEY as i32,
+            0.0,
+            &kf_next,
+            1.0,
+            None,
+        );
+    });
+    let kf_bool = KeyFrameBool::default();
+    record("KeyFrameBool::apply", &mut |p| {
+        kf_bool.apply(
+            p,
+            StrokeBase::TRANSFORM_AFFECTS_STROKE_PROPERTY_KEY as i32,
+            1.0,
+            None,
+        );
+    });
+    record("KeyFrameBool::apply_interpolation", &mut |p| {
+        kf_bool.apply_interpolation(
+            p,
+            StrokeBase::TRANSFORM_AFFECTS_STROKE_PROPERTY_KEY as i32,
+            0.0,
+            &kf_bool,
+            1.0,
+            None,
+        );
+    });
+    let kf_string = KeyFrameString::default();
+    record("KeyFrameString::apply", &mut |p| {
+        kf_string.apply(p, ComponentBase::NAME_PROPERTY_KEY as i32, 1.0, None);
+    });
+    record("KeyFrameString::apply_interpolation", &mut |p| {
+        kf_string.apply_interpolation(
+            p,
+            ComponentBase::NAME_PROPERTY_KEY as i32,
+            0.0,
+            &kf_string,
+            1.0,
+            None,
+        );
+    });
+    let kf_id = KeyFrameId::default();
+    record("KeyFrameId::apply", &mut |p| {
+        kf_id.apply(p, TextValueRunBase::STYLE_ID_PROPERTY_KEY as i32, 1.0, None);
+    });
+    record("KeyFrameId::apply_interpolation", &mut |p| {
+        kf_id.apply_interpolation(
+            p,
+            TextValueRunBase::STYLE_ID_PROPERTY_KEY as i32,
+            0.0,
+            &kf_next,
+            1.0,
+            None,
+        );
+    });
+
+    let not_borrowed: Vec<&str> = seen
+        .borrow()
+        .iter()
+        .filter(|(_, borrowed)| !*borrowed)
+        .map(|(label, _)| *label)
+        .collect();
+    assert_eq!(seen.borrow().len(), 25, "all 25 borrowed routes exercised");
+    assert!(
+        not_borrowed.is_empty(),
+        "borrowed routes used non-borrowed completion: {not_borrowed:#?}"
+    );
 }

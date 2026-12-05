@@ -6964,6 +6964,343 @@ fn a_transform_flag_set_on_a_feathered_stroke_of_a_transparent_shape_draws() {
     }
 }
 
+/// Review round 2 on #1555 (Cause A, Finding 2): mutating `transformAffectsStroke`
+/// or `fillRule` on a feathered paint of a transparent, already-updated `Shape`
+/// through any borrowed route (`CoreRegistry::set_bool`, `CoreRegistry::set_uint`,
+/// `KeyFrameBool::apply` / `apply_interpolation`, `Stroke::transform_affects_stroke_changed`,
+/// `Fill::fill_rule_changed`) must not reborrow the paint, and the next draw must
+/// use the new path choice.
+#[test]
+fn borrowed_path_choice_set_on_feathered_transparent_shape_draws_new_path_choice() {
+    use crate::live_move_fixture::V::{B, F, U};
+    use crate::mechanical_port::source::{
+        animation::keyframe_bool::KeyFrameBool,
+        generated::{
+            core_registry::CoreRegistry, shapes::paint::fill_base::FillBase,
+            shapes::paint::stroke_base::StrokeBase,
+        },
+        shapes::paint::{fill::Fill, stroke::Stroke},
+    };
+    let feathered_stroke =
+        |props: &[(u64, &'static str, crate::live_move_fixture::V<'static>)]| {
+            let file = fixtures::constrained_and(
+                props,
+                &[("Feather", vec![("parentId", U(14)), ("strength", F(4.0))])],
+            );
+            let live = Live::load(&file).expect("the constrained scene");
+            live.frame(0.0);
+            live
+        };
+    let show_loaded = Command::Set {
+        object: ObjectRef::Loaded(12),
+        property: key("Shape", "opacity"),
+        value: CommandValue::Number(1.0),
+    };
+    let expected_stroke = feathered_stroke(&[
+        (12, "opacity", F(0.0)),
+        (14, "transformAffectsStroke", B(false)),
+    ]);
+    expected_stroke
+        .apply(std::slice::from_ref(&show_loaded))
+        .expect("shown");
+    expected_stroke.frame(0.0);
+    let expected_stroke_snaps = expected_stroke.snapshots();
+
+    let stroke_routes: &[(&str, fn(&CoreHandle))] = &[
+        ("CoreRegistry::set_bool", |stroke| {
+            stroke
+                .with_mut(|o| {
+                    CoreRegistry::set_bool(
+                        o,
+                        StrokeBase::TRANSFORM_AFFECTS_STROKE_PROPERTY_KEY as i32,
+                        false,
+                    );
+                })
+                .expect("stroke borrow");
+        }),
+        ("KeyFrameBool::apply", |stroke| {
+            let mut kf = KeyFrameBool::default();
+            kf.base.set_value_value(false);
+            stroke
+                .with_mut(|o| {
+                    kf.apply(
+                        o,
+                        StrokeBase::TRANSFORM_AFFECTS_STROKE_PROPERTY_KEY as i32,
+                        1.0,
+                        None,
+                    );
+                })
+                .expect("stroke borrow");
+        }),
+        ("KeyFrameBool::apply_interpolation", |stroke| {
+            let mut kf = KeyFrameBool::default();
+            kf.base.set_value_value(false);
+            stroke
+                .with_mut(|o| {
+                    kf.apply_interpolation(
+                        o,
+                        StrokeBase::TRANSFORM_AFFECTS_STROKE_PROPERTY_KEY as i32,
+                        0.0,
+                        &kf,
+                        1.0,
+                        None,
+                    );
+                })
+                .expect("stroke borrow");
+        }),
+        ("Stroke::transform_affects_stroke_changed", |stroke| {
+            stroke
+                .with_downcast_mut::<Stroke, _>(|s| {
+                    assert!(s.base.set_transform_affects_stroke_value(false));
+                    s.transform_affects_stroke_changed();
+                })
+                .expect("stroke borrow");
+        }),
+    ];
+    for (label, mutate) in stroke_routes {
+        let live = feathered_stroke(&[(12, "opacity", F(0.0))]);
+        let stroke = live.loaded(14);
+        mutate(&stroke);
+        live.frame(0.0);
+        live.apply(std::slice::from_ref(&show_loaded))
+            .expect("shown");
+        live.frame(0.0);
+        if let Some(diff) = first_difference(&expected_stroke_snaps, &live.snapshots()) {
+            panic!("stroke route {label}: {diff}");
+        }
+    }
+
+    // Transparent already-updated Shape (110) with feathered Fill (155) in painted_scene.
+    let mut base_fill_scene = painted_scene();
+    base_fill_scene.push(Command::Set {
+        object: ObjectRef::Id(110),
+        property: key("Shape", "opacity"),
+        value: CommandValue::Number(0.0),
+    });
+    let mut expected_fill_scene = base_fill_scene.clone();
+    expected_fill_scene.push(Command::Set {
+        object: ObjectRef::Id(155),
+        property: key("Fill", "fillRule"),
+        value: CommandValue::Unsigned(2),
+    });
+    let show_shape = Command::Set {
+        object: ObjectRef::Id(110),
+        property: key("Shape", "opacity"),
+        value: CommandValue::Number(1.0),
+    };
+    let expected_fill = made_by(&expected_fill_scene).expect("expected fill scene");
+    expected_fill
+        .apply(std::slice::from_ref(&show_shape))
+        .expect("shown");
+    expected_fill.frame(0.0);
+    let expected_fill_snaps = expected_fill.snapshots();
+
+    let fill_routes: &[(&str, fn(&CoreHandle))] = &[
+        ("CoreRegistry::set_uint", |fill| {
+            fill.with_mut(|o| {
+                CoreRegistry::set_uint(o, FillBase::FILL_RULE_PROPERTY_KEY as i32, 2);
+            })
+            .expect("fill borrow");
+        }),
+        ("Fill::fill_rule_changed", |fill| {
+            fill.with_downcast_mut::<Fill, _>(|f| {
+                assert!(f.base.set_fill_rule_value(2));
+                f.fill_rule_changed();
+            })
+            .expect("fill borrow");
+        }),
+    ];
+    for (label, mutate) in fill_routes {
+        let live = made_by(&base_fill_scene).expect("base fill scene");
+        let fill = live.object(155);
+        mutate(&fill);
+        live.frame(0.0);
+        live.apply(std::slice::from_ref(&show_shape))
+            .expect("shown");
+        live.frame(0.0);
+        if let Some(diff) = first_difference(&expected_fill_snaps, &live.snapshots()) {
+            panic!("fill route {label}: {diff}");
+        }
+    }
+}
+
+/// Review round 2 on #1555 (Cause A, Finding 3): `KeyFrameUint::apply` and
+/// `KeyFrameUint::apply_interpolation` called under `with_mut` on `Fill.fillRule`
+/// (40, including on a feathered transparent shape) and on constraint space keys
+/// (`sourceSpaceValue` 179, `destSpaceValue` 180, `minMaxSpaceValue` 195) must
+/// not panic and must draw the new value on the next frame.
+#[test]
+fn keyframe_uint_borrowed_apply_and_interpolation_on_fill_rule_and_spaces_draw_as_created() {
+    use crate::mechanical_port::source::animation::{
+        keyframe::KeyFrame, keyframe_uint::KeyFrameUint,
+    };
+    let base_scene = painted_scene();
+    let cases: &[(&str, CommandId, &str, &str, u32)] = &[
+        ("Fill.fillRule (155)", 155, "Fill", "fillRule", 2),
+        (
+            "TranslationConstraint.sourceSpaceValue (240)",
+            240,
+            "TranslationConstraint",
+            "sourceSpaceValue",
+            1,
+        ),
+        (
+            "TranslationConstraint.destSpaceValue (240)",
+            240,
+            "TranslationConstraint",
+            "destSpaceValue",
+            1,
+        ),
+        (
+            "TranslationConstraint.minMaxSpaceValue (240)",
+            240,
+            "TranslationConstraint",
+            "minMaxSpaceValue",
+            1,
+        ),
+    ];
+    for &(label, id, owner, prop, value) in cases {
+        let prop_key = key(owner, prop);
+        let mut expected_scene = base_scene.clone();
+        expected_scene.push(Command::Set {
+            object: ObjectRef::Id(id),
+            property: prop_key,
+            value: CommandValue::Unsigned(value),
+        });
+        let expected = made_by(&expected_scene).expect("expected scene");
+        let expected_snaps = expected.snapshots();
+
+        for interpolate in [false, true] {
+            let live = made_by(&base_scene).expect("base scene");
+            let handle = live.object(id);
+            let mut kf = KeyFrameUint::default();
+            kf.base.set_value_value(value);
+            let next = KeyFrame::default();
+            handle
+                .with_mut(|o| {
+                    if interpolate {
+                        kf.apply_interpolation(o, i32::from(prop_key), 0.0, &next, 1.0, None);
+                    } else {
+                        kf.apply(o, i32::from(prop_key), 1.0, None);
+                    }
+                })
+                .expect("target borrow");
+            if let Some(diff) = first_difference(&expected_snaps, &live.snapshots()) {
+                panic!("{label} (interpolate={interpolate}): {diff}");
+            }
+        }
+    }
+}
+
+/// Review round 2 on #1555 (Cause A sweep): borrowed setters on a constraint
+/// parented to a `Shape` (`CoreRegistry::set_uint`, `set_bool`, `set_double`,
+/// `KeyFrameBool::apply`) must not reborrow the constraint when dirtying the
+/// shape, and the next draw must match an instance created with the value.
+#[test]
+fn borrowed_constraint_set_on_shape_parent_draws_as_created() {
+    use crate::mechanical_port::source::{
+        animation::keyframe_bool::KeyFrameBool, generated::core_registry::CoreRegistry,
+    };
+    let base_scene = painted_scene();
+    let check = |label: &str,
+                 prop: &str,
+                 expected_value: CommandValue,
+                 mutate: &dyn Fn(&CoreHandle, i32)| {
+        let prop_key = key("TranslationConstraint", prop);
+        let mut expected_scene = base_scene.clone();
+        expected_scene.push(Command::Set {
+            object: ObjectRef::Id(240),
+            property: prop_key,
+            value: expected_value,
+        });
+        let expected = made_by(&expected_scene).expect("expected scene");
+        let live = made_by(&base_scene).expect("base scene");
+        let constraint = live.object(240);
+        mutate(&constraint, i32::from(prop_key));
+        if let Some(diff) = first_difference(&expected.snapshots(), &live.snapshots()) {
+            panic!("{label}: {diff}");
+        }
+    };
+    check(
+        "CoreRegistry::set_uint sourceSpaceValue",
+        "sourceSpaceValue",
+        CommandValue::Unsigned(1),
+        &|h, k| {
+            h.with_mut(|o| CoreRegistry::set_uint(o, k, 1))
+                .expect("constraint borrow");
+        },
+    );
+    check(
+        "CoreRegistry::set_bool doesCopy",
+        "doesCopy",
+        CommandValue::Bool(false),
+        &|h, k| {
+            h.with_mut(|o| CoreRegistry::set_bool(o, k, false))
+                .expect("constraint borrow");
+        },
+    );
+    check(
+        "KeyFrameBool::apply doesCopy",
+        "doesCopy",
+        CommandValue::Bool(false),
+        &|h, k| {
+            let mut kf = KeyFrameBool::default();
+            kf.base.set_value_value(false);
+            h.with_mut(|o| kf.apply(o, k, 1.0, None))
+                .expect("constraint borrow");
+        },
+    );
+    check(
+        "CoreRegistry::set_double strength",
+        "strength",
+        CommandValue::Number(0.25),
+        &|h, k| {
+            h.with_mut(|o| CoreRegistry::set_double(o, k, 0.25))
+                .expect("constraint borrow");
+        },
+    );
+    check(
+        "CoreRegistry::set_double copyFactor",
+        "copyFactor",
+        CommandValue::Number(0.25),
+        &|h, k| {
+            h.with_mut(|o| CoreRegistry::set_double(o, k, 0.25))
+                .expect("constraint borrow");
+        },
+    );
+}
+
+/// Review round 2 on #1555 (Cause A sweep): `CoreRegistry::set_id` and
+/// `KeyFrameId::apply` / `apply_interpolation` on `TextValueRun.styleId` (272)
+/// under `with_mut` must mark their completion as a borrowed setter so they do
+/// not run `TextValueRun::resolve_style_occurrence` while holding the run.
+#[test]
+fn borrowed_set_id_and_keyframe_id_on_text_value_run_style_id_do_not_panic() {
+    use crate::mechanical_port::source::{
+        animation::{keyframe::KeyFrame, keyframe_id::KeyFrameId},
+        core::CoreArena,
+        generated::{core_registry::CoreRegistry, text::text_value_run_base::TextValueRunBase},
+        text::text_value_run::TextValueRun,
+    };
+    let arena = CoreArena::default();
+    let run = arena.insert(TextValueRun::default());
+    let key = TextValueRunBase::STYLE_ID_PROPERTY_KEY as i32;
+    run.with_mut(|o| CoreRegistry::set_id(o, key, 1))
+        .expect("run borrow");
+    let mut kf = KeyFrameId::default();
+    kf.base.set_value_value(2);
+    run.with_mut(|o| kf.apply(o, key, 1.0, None))
+        .expect("run borrow");
+    kf.base.set_value_value(3);
+    let next = KeyFrame::default();
+    run.with_mut(|o| kf.apply_interpolation(o, key, 0.0, &next, 1.0, None))
+        .expect("run borrow");
+    assert_eq!(
+        run.with_downcast::<TextValueRun, _>(|r| r.base.style_id()),
+        Some(3)
+    );
+}
+
 /// A dropped box leaves its row, and the boxes after it move back.
 #[test]
 fn a_dropped_box_leaves_its_row() {

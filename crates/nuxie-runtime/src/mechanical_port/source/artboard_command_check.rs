@@ -744,28 +744,41 @@ impl Artboard {
         // Moves, plays and ends are checked against what the creates make,
         // so after every create is known; those after a refused command are
         // not reached, as the other commands after it are not.
-        let all_reached = result.is_ok();
         let reached = result
             .as_ref()
             .err()
             .map_or(commands.len(), |error| error.command);
+        // A check that reads the whole batch runs only when every command
+        // was read: that each keyed property has its frames, each animation
+        // its time, each machine what its instance needs, and, for a
+        // definition the batch makes, each target of a `Play` or exit the
+        // keys of what it plays and each input a command names one of its
+        // machine's (`check_steps`), and that a layout reaches each move's
+        // new parent. Over a batch the reader stopped at a refused command
+        // it would judge a definition or the tree by what that command kept
+        // the reader from reading, and could name an earlier command than
+        // the first problem. A command's checks against the commands before
+        // it run either way, up to the refused one.
+        let whole = result.is_ok();
         if let Err(error) = result {
             note(error, &mut first_error);
         }
-        if let Some(error) = motions.check_frames() {
-            note(error, &mut first_error);
-        }
-        if let Some(error) = motions.check_timing() {
-            note(error, &mut first_error);
-        }
-        // A new `AnimationFollow` defaults to an empty range (0..0) until its
-        // `Set` commands run, so check follow ranges only when every `Set` in
-        // the batch was reached.
-        if all_reached && let Some(error) = motions.check_follows() {
-            note(error, &mut first_error);
-        }
-        if let Some(error) = motions.check_machines() {
-            note(error, &mut first_error);
+        if whole {
+            if let Some(error) = motions.check_frames() {
+                note(error, &mut first_error);
+            }
+            if let Some(error) = motions.check_timing() {
+                note(error, &mut first_error);
+            }
+            // A new `AnimationFollow` defaults to an empty range (0..0) until its
+            // `Set` commands run, so check follow ranges only when every `Set` in
+            // the batch was reached.
+            if let Some(error) = motions.check_follows() {
+                note(error, &mut first_error);
+            }
+            if let Some(error) = motions.check_machines() {
+                note(error, &mut first_error);
+            }
         }
         let target_at = |reference: ObjectRef, position: usize| -> Result<Target, BatchProblem> {
             if let ObjectRef::Id(id) = reference
@@ -780,9 +793,14 @@ impl Artboard {
             let (handle, slot) = named(reference)?;
             Ok(Target::Existing(handle, slot))
         };
-        if let Err(error) =
-            motions.check_steps(root, &commands[..reached], &target_at, &creates, &exits)
-        {
+        if let Err(error) = motions.check_steps(
+            root,
+            &commands[..reached],
+            &target_at,
+            &creates,
+            &exits,
+            whole,
+        ) {
             note(error, &mut first_error);
         }
         let moves = match Self::check_moves(
@@ -794,6 +812,7 @@ impl Artboard {
             &creates,
             &new_by_id,
             &mut tree,
+            whole,
         ) {
             Ok(moves) => moves,
             Err(error) => {
@@ -823,8 +842,11 @@ impl Artboard {
     /// layout reaches a move's new parent is read last, from the tree the
     /// whole batch leaves (every move applied, every solo showing what the
     /// batch's sets show), as the layout pass, which runs once after the
-    /// batch, lays it out; a batch refused for anything else reports the
-    /// earliest refused command.
+    /// batch, lays it out. So it is read only when every command was read
+    /// (`whole`) and no move was refused: over a batch cut short, a set or
+    /// move after the refused command could change what a layout reaches.
+    /// A batch refused for anything else reports the earliest refused
+    /// command.
     #[allow(clippy::too_many_arguments)]
     fn check_moves(
         root: &CoreHandle,
@@ -835,6 +857,7 @@ impl Artboard {
         creates: &[NewObject],
         new_by_id: &HashMap<CommandId, usize>,
         tree: &mut TreeAfter,
+        whole: bool,
     ) -> Result<Vec<PlannedMove>, BatchError> {
         if !commands
             .iter()
@@ -947,10 +970,12 @@ impl Artboard {
             Ok(())
         })();
         // Every move whose new parent no layout reaches is refused, a move
-        // that changes nothing too; those before a refused command first.
-        if let Some((position, id, _)) = new_parents
-            .iter()
-            .find(|(_, _, parent)| !tree.layout_reaches(parent))
+        // that changes nothing too, once the whole batch is read.
+        if whole
+            && checked.is_ok()
+            && let Some((position, id, _)) = new_parents
+                .iter()
+                .find(|(_, _, parent)| !tree.layout_reaches(parent))
         {
             return Err(BatchError {
                 command: *position,

@@ -8,7 +8,7 @@ use crate::mechanical_port::source::{
         },
         blend_state_instance::BlendStateDefinition,
     },
-    artboard::RuntimeArtboardInstanceWeakHandle,
+    artboard::{MotionTargets, RuntimeArtboardInstanceWeakHandle},
     core::{Core, CoreHandle},
     generated::animation::{
         blend_state_1d_input_base::BlendState1DInputBase, state_machine_base::StateMachineBase,
@@ -17,6 +17,7 @@ use crate::mechanical_port::source::{
     importers::{import_stack::ImportStack, state_machine_importer::StateMachineImporter},
     status_code::StatusCode,
 };
+use std::rc::Rc;
 
 #[derive(Default)]
 pub struct BlendState1DInput {
@@ -69,6 +70,25 @@ impl BlendState1DInput {
             .handle()
             .expect("an imported BlendState1DInput has arena identity before instancing");
         BlendState1DInstance::new(state, instance, artboard)
+    }
+
+    /// Nuxie: `make_instance` for an animator, on its `targets`
+    /// (`BlendState1DInstance::new_on`).
+    pub(crate) fn make_animator_instance(
+        &self,
+        targets: &Rc<MotionTargets>,
+        artboard: RuntimeArtboardInstanceWeakHandle,
+    ) -> BlendState1DInstance<Self, BlendAnimation1D> {
+        let state = self
+            .base
+            .base
+            .base
+            .base
+            .base
+            .base
+            .handle()
+            .expect("an imported BlendState1DInput has arena identity before instancing");
+        BlendState1DInstance::new_on(state, targets, artboard)
     }
 }
 

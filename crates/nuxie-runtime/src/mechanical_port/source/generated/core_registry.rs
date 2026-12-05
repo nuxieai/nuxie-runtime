@@ -6632,6 +6632,22 @@ pub trait CoreCapabilities: Any {
     > {
         None
     }
+    /// Nuxie: `layer_state_make_instance` for an animator, whose keyed
+    /// objects name its `targets` by slot (`artboard_motions`): the state
+    /// plays on them. A state that writes a reset when made is made on them
+    /// instead, so it never reads the artboard's table, where a slot names
+    /// some other object.
+    fn layer_state_make_animator_instance(
+        &self,
+        artboard: crate::mechanical_port::source::artboard::RuntimeArtboardInstanceWeakHandle,
+        targets: &std::rc::Rc<crate::mechanical_port::source::artboard::MotionTargets>,
+    ) -> Option<
+        Box<dyn crate::mechanical_port::source::animation::state_instance::StateInstanceBehavior>,
+    > {
+        let mut instance = self.layer_state_make_instance(artboard)?;
+        instance.play_on(targets);
+        Some(instance)
+    }
     fn layer_state_add_transition(
         &mut self,
         _transition: crate::mechanical_port::source::core::CoreHandle,
@@ -69512,6 +69528,15 @@ impl CoreCapabilities
     > {
         artboard.clone().with_artboard_mut(|instance| Box::new(self.make_instance(instance, artboard)) as Box<dyn crate::mechanical_port::source::animation::state_instance::StateInstanceBehavior>)
     }
+    fn layer_state_make_animator_instance(
+        &self,
+        artboard: crate::mechanical_port::source::artboard::RuntimeArtboardInstanceWeakHandle,
+        targets: &std::rc::Rc<crate::mechanical_port::source::artboard::MotionTargets>,
+    ) -> Option<
+        Box<dyn crate::mechanical_port::source::animation::state_instance::StateInstanceBehavior>,
+    > {
+        Some(Box::new(self.make_animator_instance(targets, artboard)))
+    }
     fn lifecycle_on_added_dirty(
         &mut self,
         context: &mut dyn crate::mechanical_port::source::core_context::CoreContext,
@@ -71057,6 +71082,15 @@ impl CoreCapabilities
                     dyn crate::mechanical_port::source::animation::state_instance::StateInstanceBehavior,
                 >
         })
+    }
+    fn layer_state_make_animator_instance(
+        &self,
+        artboard: crate::mechanical_port::source::artboard::RuntimeArtboardInstanceWeakHandle,
+        targets: &std::rc::Rc<crate::mechanical_port::source::artboard::MotionTargets>,
+    ) -> Option<
+        Box<dyn crate::mechanical_port::source::animation::state_instance::StateInstanceBehavior>,
+    > {
+        Some(Box::new(self.make_animator_instance(targets, artboard)))
     }
     fn lifecycle_on_added_dirty(
         &mut self,

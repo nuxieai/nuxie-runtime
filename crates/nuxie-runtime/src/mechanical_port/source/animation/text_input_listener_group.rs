@@ -107,6 +107,9 @@ impl TextInputListenerGroup {
 }
 
 impl ListenerGroupBehavior for TextInputListenerGroup {
+    fn text_input_handle(&self) -> Option<CoreHandle> {
+        Some(self.text_input.clone())
+    }
     fn is_pointer_disabled(&self, id: i32) -> bool {
         self.base.is_pointer_disabled(id)
     }

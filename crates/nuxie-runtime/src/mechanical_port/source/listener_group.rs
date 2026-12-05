@@ -459,6 +459,17 @@ pub trait ListenerGroupBehavior {
     fn scroll_proxy(&self) -> Option<Rc<RefCell<Box<dyn crate::mechanical_port::source::constraints::draggable_constraint::DraggableProxy>>>>{
         None
     }
+    /// Our layer (UNIV-8074): the constraint owning a component-provided
+    /// draggable group, used to rebuild `TreeSources` lazily when the first
+    /// command batch arrives.
+    fn constraint_handle(&self) -> Option<CoreHandle> {
+        None
+    }
+    /// Our layer (UNIV-8074): the text input owning a text-input group, used
+    /// to rebuild `TreeSources` lazily when the first command batch arrives.
+    fn text_input_handle(&self) -> Option<CoreHandle> {
+        None
+    }
     /// This group's identity, as the owner of a pointer's drag.
     fn identity(&self) -> usize {
         self as *const Self as *const () as usize
@@ -640,6 +651,9 @@ impl ListenerGroupBehavior
     for crate::mechanical_port::source::constraints::draggable_constraint::DraggableConstraintListenerGroup
 {
     fn scroll_proxy(&self) -> Option<Rc<RefCell<Box<dyn crate::mechanical_port::source::constraints::draggable_constraint::DraggableProxy>>>> { Self::scroll_proxy(self) }
+    fn constraint_handle(&self) -> Option<CoreHandle> {
+        Some(Self::constraint_handle(self))
+    }
     fn mark_in_css(&self) {
         Self::mark_in_css(self);
     }

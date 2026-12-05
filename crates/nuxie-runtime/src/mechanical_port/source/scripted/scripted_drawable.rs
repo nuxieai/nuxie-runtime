@@ -505,6 +505,9 @@ impl HitScriptedDrawable {
 impl crate::mechanical_port::source::animation::state_machine_instance::HitComponent
     for HitScriptedDrawable
 {
+    fn is_scripted_drawable_hit(&self) -> bool {
+        true
+    }
     fn component(&self) -> crate::mechanical_port::source::drawable::RuntimeDrawableOccurrence {
         crate::mechanical_port::source::drawable::RuntimeDrawableOccurrence::Authored(
             self.drawable.clone(),

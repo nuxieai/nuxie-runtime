@@ -236,6 +236,9 @@ impl DraggableConstraintListenerGroup {
         }
     }
 
+    pub fn constraint_handle(&self) -> CoreHandle {
+        self.constraint.clone()
+    }
     pub fn enable(&self, _pointer_id: i32) {}
     pub fn tracked_pointer_ids(&self) -> Vec<i32> {
         self.base.tracked_pointer_ids()

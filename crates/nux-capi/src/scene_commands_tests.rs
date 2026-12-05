@@ -788,13 +788,15 @@ fn a_motion_batch_through_the_c_function_equals_the_batch_as_values() {
     let first_card = ObjectRef::Loaded(u32::try_from(page::FIRST).unwrap());
     let mut first = fade(1000, 0);
     first.extend(fade(2000, 1));
-    first.push(play(1, 1000, &[Some(first_card)]));
-    first.push(play(2, 2000, &[Some(below)]));
+    // Every id a batch gives rises above the instance's mark: the fades
+    // give 1000 to 2004, so the motions take 5001 and up.
+    first.push(play(5001, 1000, &[Some(first_card)]));
+    first.push(play(5002, 2000, &[Some(below)]));
     let refused = vec![
-        vec![part(3000, "KeyedObject")],
-        vec![play(3, 999, &[Some(below)])],
-        vec![play(3, 1000, &[])],
-        vec![play(3, 1000, &[None])],
+        vec![part(6000, "KeyedObject")],
+        vec![play(5003, 999, &[Some(below)])],
+        vec![play(5003, 1000, &[])],
+        vec![play(5003, 1000, &[None])],
         vec![Command::End { motion: 77 }],
         vec![Command::Drop {
             element: below,
@@ -805,7 +807,7 @@ fn a_motion_batch_through_the_c_function_equals_the_batch_as_values() {
         (vec![first], vec![1.0 / 60.0, 0.25, 0.0, 0.25]),
         (refused, vec![1.0 / 60.0]),
         (
-            vec![vec![Command::End { motion: 2 }]],
+            vec![vec![Command::End { motion: 5002 }]],
             vec![1.0 / 60.0, 0.3, 0.3],
         ),
         (
@@ -899,7 +901,10 @@ fn a_motion_batch_through_the_c_function_equals_the_batch_as_values() {
         );
     }
     assert!(kinds.contains(&(NUX_SCENE_COMMAND_REFUSAL_NONE, 0)));
-    assert!(ended.contains(&1), "the one-shot motion's end is reported");
+    assert!(
+        ended.contains(&5001),
+        "the one-shot motion's end is reported"
+    );
     assert!(fading.len() > 1, "the motion is drawn: {fading:?}");
 }
 
@@ -915,15 +920,15 @@ fn an_outcome_that_ends_at_moved_count_is_written_and_nothing_past_it() {
     let below = Some(ObjectRef::Loaded(u32::try_from(page::BELOW).unwrap()));
     let twin = Twin::new();
     let mut commands = fade(1000, 0);
-    commands.push(play(1, 1000, &[below]));
+    commands.push(play(5001, 1000, &[below]));
     let mut driver = Driver {
         calls: vec![
             Call::OldOutcome(vec![
                 encode_commands(&commands).expect("encodes"),
-                encode_commands(&[play(3, 1000, &[below])]).expect("encodes"),
+                encode_commands(&[play(5003, 1000, &[below])]).expect("encodes"),
             ]),
             Call::Apply {
-                bytes: encode_commands(&[play(2, 1000, &[below])]).expect("encodes"),
+                bytes: encode_commands(&[play(5004, 1000, &[below])]).expect("encodes"),
                 path: Vec::new(),
             },
         ],
@@ -953,7 +958,7 @@ fn an_outcome_that_ends_at_moved_count_is_written_and_nothing_past_it() {
         );
         assert!(read.played_untouched, "nothing is written past moved_count");
     }
-    assert_eq!(new.played, [2]);
+    assert_eq!(new.played, [5004]);
     assert_eq!(new.struct_size, size_of_u32::<NuxSceneCommandOutcome>());
     assert_eq!(
         NUX_SCENE_COMMAND_OUTCOME_MIN_SIZE,

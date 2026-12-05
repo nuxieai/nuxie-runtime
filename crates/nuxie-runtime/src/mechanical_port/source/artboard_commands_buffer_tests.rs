@@ -1188,7 +1188,7 @@ fn a_mutated_buffer_is_refused_whole_or_applied_whole() {
     // Stage 3e: one batch of every form, on flex_row.
     let mut motions = every_form_scenario().swap_remove(0).0;
     motions.extend([
-        Command::End { motion: 2 },
+        Command::End { motion: 5002 },
         Command::Move {
             id: ObjectRef::Loaded(16),
             parent: ObjectRef::Loaded(3),
@@ -1419,9 +1419,11 @@ fn every_form_scenario() -> Vec<(Vec<Command>, Vec<f32>)> {
     ));
     first.extend(fade(1000, 0, &[0]));
     first.extend(fade(2000, 1, &[0, 1]));
-    first.push(play(1, 1000, &[Some(ObjectRef::Id(100))]));
+    // Every id a batch gives rises above the instance's mark: the fades
+    // give 1000 to 2008, so the motions take 5001 and up.
+    first.push(play(5001, 1000, &[Some(ObjectRef::Id(100))]));
     first.push(play(
-        2,
+        5002,
         2000,
         &[Some(ObjectRef::Id(200)), Some(ObjectRef::Loaded(16))],
     ));
@@ -1429,8 +1431,8 @@ fn every_form_scenario() -> Vec<(Vec<Command>, Vec<f32>)> {
         (first, frames.clone()),
         (
             vec![
-                play(3, 1000, &[Some(ObjectRef::Id(200))]),
-                Command::End { motion: 2 },
+                play(5003, 1000, &[Some(ObjectRef::Id(200))]),
+                Command::End { motion: 5002 },
                 Command::Move {
                     id: ObjectRef::Loaded(16),
                     parent: ObjectRef::Loaded(3),

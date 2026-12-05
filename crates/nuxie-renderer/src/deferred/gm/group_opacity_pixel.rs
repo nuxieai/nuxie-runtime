@@ -2224,6 +2224,261 @@ fn nested_fading_boxes_multiply_once_each() {
     assert_eq!(faded.composites, 1, "the inner composites in the outer's");
 }
 
+/// UNIV-7958, round 1 finding 2: a zero-sized paintless child CSS box inside a
+/// fading non-clipping box with no outer clip does not drop the picture back
+/// to paint-by-paint fading.
+#[test]
+fn a_zero_sized_child_box_still_fades_as_one_picture() {
+    let mut items = red_over_blue_items();
+    items.push(Item::Block(Block {
+        at: (10.0, 10.0),
+        size: (80.0, 0.0),
+        ..Block::default()
+    }));
+    let full = render(
+        &box_of(1.0, Overflow::Visible, 160.0, items.clone()),
+        GREEN,
+        FRAME,
+        PLAIN,
+    );
+    let half = render(
+        &box_of(0.5, Overflow::Visible, 160.0, items),
+        GREEN,
+        FRAME,
+        PLAIN,
+    );
+    assert_one_picture_over_green(&half, 0.5, "with a 0-height child box");
+    assert_half(&half, &full, GREEN, ALL, "with a 0-height child box");
+    one_picture(&half, "with a 0-height child box");
+}
+
+/// UNIV-7958, round 1 finding 3: a clipping hosted artboard with a non-identity
+/// self_transform (scale, rotation, or CSS slot offset) inside a fading
+/// non-clipping CSS box must not be cut off by the parent box's picture.
+#[test]
+fn a_transformed_clipping_hosted_artboard_is_not_cut_by_its_fading_parent() {
+    let cases = [
+        (
+            "scaled hosted artboard",
+            Unit {
+                frame_clip: true,
+                background: Some(BLUE),
+                scale: (2.0, 1.5),
+                items: vec![block((40.0, 40.0), (50.0, 50.0), RED)],
+                ..Unit::css(100.0, 100.0)
+            },
+            (190, 130),
+        ),
+        (
+            "rotated hosted artboard",
+            Unit {
+                frame_clip: true,
+                background: Some(BLUE),
+                rotation: 0.6,
+                items: vec![block((10.0, 10.0), (80.0, 80.0), RED)],
+                ..Unit::css(100.0, 100.0)
+            },
+            (70, 140),
+        ),
+    ];
+    for (label, hosted, sample) in cases {
+        let scene = |opacity: f32| {
+            clipped_root_of(
+                vec![Item::Block(Block {
+                    at: (40.0, 40.0),
+                    size: (100.0, 100.0),
+                    opacity: Some(opacity),
+                    items: vec![Item::Host(Host::plain("host", 0, (40.0, 20.0), 1.0))],
+                    ..Block::default()
+                })],
+                vec![hosted.clone()],
+            )
+        };
+        let full = render(&scene(1.0), GREEN, FRAME, PLAIN);
+        assert!(
+            differs_from(full.at(sample.0, sample.1), GREEN),
+            "{label}: transformed hosted artboard draws at {sample:?}"
+        );
+        let half = render(&scene(0.5), GREEN, FRAME, PLAIN);
+        assert_half(&half, &full, GREEN, ALL, label);
+        one_picture(&half, label);
+    }
+
+    // CSS slot frame translated by x=60, y=0 (Artboard::self_transform).
+    let slot_scene = |opacity: f32| {
+        clipped_root_of(
+            vec![Item::Block(Block {
+                at: (20.0, 20.0),
+                size: (100.0, 100.0),
+                opacity: Some(opacity),
+                items: vec![Item::Host(Host {
+                    layout: Some((100.0, 100.0)),
+                    ..Host::plain("slot", 0, (0.0, 0.0), 1.0)
+                })],
+                ..Block::default()
+            })],
+            vec![Unit {
+                frame_clip: true,
+                background: Some(BLUE),
+                items: vec![block((40.0, 20.0), (50.0, 60.0), RED)],
+                ..Unit::css(100.0, 100.0)
+            }],
+        )
+    };
+    let draw_slot = |opacity: f32| {
+        let mut live = Live::new(
+            &slot_scene(opacity),
+            GREEN,
+            FRAME,
+            false,
+            RenderMode::RasterOrdering,
+            None,
+        );
+        let hosted = live
+            .root
+            .with_artboard(|root| {
+                root.find_handle::<nuxie_runtime::source::nested_artboard_layout::NestedArtboardLayout>("slot")
+                    .and_then(|slot| {
+                        slot.with(|object| {
+                            object
+                                .as_nested_artboard()?
+                                .artboard_instance_default()
+                                .map(|instance| instance.core_handle())
+                        })
+                        .flatten()
+                    })
+            })
+            .expect("hosted slot artboard");
+        assert!(CoreRegistry::set_double_handle(
+            &hosted,
+            i32::from(nuxie_runtime::source::generated::node_base::NodeBase::X_PROPERTY_KEY),
+            60.0,
+        ));
+        live.settled(PLAIN)
+    };
+    let full = draw_slot(1.0);
+    assert!(
+        differs_from(full.at(150, 70), GREEN),
+        "slot offset reaches x=150"
+    );
+    let half = draw_slot(0.5);
+    assert_half(&half, &full, GREEN, ALL, "CSS slot offset x=60");
+    one_picture(&half, "CSS slot offset x=60");
+}
+
+/// UNIV-7958, round 1 cause A: every Exact kind (shape, box paint with shadow
+/// and stroke, image) under a non-identity transform (rotation and scale)
+/// between the entry and the fading non-clipping box must never be cut by the
+/// picture.
+#[test]
+fn transformed_exact_entries_are_not_cut_by_their_fading_parent() {
+    // 1. Shape inside a rotated and scaled wrapper box.
+    let shape_scene = |opacity: f32| {
+        root_of(
+            vec![Item::Block(Block {
+                at: (80.0, 80.0),
+                size: (100.0, 100.0),
+                opacity: Some(opacity),
+                items: vec![Item::Block(Block {
+                    at: (10.0, 10.0),
+                    size: (60.0, 60.0),
+                    rotation: 0.5,
+                    scale: Some((1.8, 1.4)),
+                    items: vec![
+                        Item::Shape {
+                            at: (0.0, 0.0),
+                            size: (50.0, 50.0),
+                            color: BLUE,
+                        },
+                        Item::Shape {
+                            at: (20.0, 20.0),
+                            size: (50.0, 50.0),
+                            color: RED,
+                        },
+                    ],
+                    ..Block::default()
+                })],
+                ..Block::default()
+            })],
+            None,
+            None,
+        )
+    };
+    let full = render(&shape_scene(1.0), GREEN, FRAME, PLAIN);
+    let half = render(&shape_scene(0.5), GREEN, FRAME, PLAIN);
+    assert_half(&half, &full, GREEN, ALL, "rotated and scaled shapes");
+    one_picture(&half, "rotated and scaled shapes");
+
+    // 2. Box paint with shadow and stroke under rotation and non-uniform scale.
+    let box_paint_scene = |opacity: f32| {
+        root_of(
+            vec![Item::Block(Block {
+                at: (80.0, 80.0),
+                size: (100.0, 100.0),
+                opacity: Some(opacity),
+                items: vec![Item::Block(Block {
+                    at: (20.0, 20.0),
+                    size: (60.0, 60.0),
+                    rotation: 0.45,
+                    scale: Some((1.6, 1.3)),
+                    color: Some(WHITE),
+                    stroke: Some((10.0, BLUE)),
+                    shadow: Some(BoxShadow {
+                        color: BLACK,
+                        blur: 6.0,
+                        spread: 12.0,
+                    }),
+                    items: vec![block((15.0, 15.0), (30.0, 30.0), RED)],
+                    ..Block::default()
+                })],
+                ..Block::default()
+            })],
+            None,
+            None,
+        )
+    };
+    let full = render(&box_paint_scene(1.0), GREEN, FRAME, PLAIN);
+    let half = render(&box_paint_scene(0.5), GREEN, FRAME, PLAIN);
+    assert_half(
+        &half,
+        &full,
+        GREEN,
+        ALL,
+        "rotated and scaled box paint with shadow and stroke",
+    );
+    one_picture(&half, "rotated and scaled box paint with shadow and stroke");
+
+    // 3. Image under rotation and scale (with a second painted box so it is not
+    //    a lone picture and takes a canvas).
+    let image_scene = |opacity: f32| {
+        root_of(
+            vec![Item::Block(Block {
+                at: (70.0, 70.0),
+                size: (100.0, 100.0),
+                opacity: Some(opacity),
+                items: vec![
+                    block((0.0, 0.0), (50.0, 50.0), BLUE),
+                    Item::Block(Block {
+                        at: (20.0, 20.0),
+                        size: (64.0, 64.0),
+                        rotation: 0.4,
+                        scale: Some((1.5, 1.5)),
+                        items: vec![Item::Photo { at: (0.0, 0.0) }],
+                        ..Block::default()
+                    }),
+                ],
+                ..Block::default()
+            })],
+            None,
+            Some(photo()),
+        )
+    };
+    let full = render(&image_scene(1.0), GREEN, FRAME, PLAIN);
+    let half = render(&image_scene(0.5), GREEN, FRAME, PLAIN);
+    assert_half(&half, &full, GREEN, ALL, "rotated and scaled image");
+    one_picture(&half, "rotated and scaled image");
+}
+
 /// UNIV-7958, a guard: a Rive-made node, with no CSS record, keeps upstream's
 /// per-paint fade at 0.5 (transform_component.cpp:110-116 multiplies a node's
 /// opacity down to each paint): in the overlap red at 0.5 over blue at 0.5

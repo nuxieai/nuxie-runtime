@@ -1019,7 +1019,93 @@ fn a_box_holding_text_with_no_clip_above_fades_through_a_scope() {
     let mut stage = Stage::new(&root_holding(box_holding_text()), BIG_LIMIT);
     let frame = stage.frame(IDENTITY);
     assert_eq!(canvas_sizes(&frame), [], "no clip in force");
+    assert_eq!(scopes(&frame), [0.5], "paintless box: content scope only");
+
+    let mut painted = box_holding_text();
+    if let Item::Block(ref mut b) = painted {
+        b.color = Some(0xffcc_cccc);
+    }
+    let mut stage = Stage::new(&root_holding(painted), BIG_LIMIT);
+    let frame = stage.frame(IDENTITY);
+    assert_eq!(canvas_sizes(&frame), [], "no clip in force");
     assert_eq!(scopes(&frame), [0.5, 0.5], "its own paints, its content");
+}
+
+/// UNIV-7958, round 1 finding 2: a zero-sized paintless child CSS box draws
+/// nothing, so its closing LayoutComponent entry must not turn the parent's
+/// exact run into Unknown. Without an outer clip the parent still takes its
+/// tight picture, and inside a larger clip it takes its tight picture rather
+/// than the outer clip's size.
+#[test]
+fn a_zero_sized_child_box_does_not_discard_exact_bounds() {
+    let fading = || {
+        Item::Block(Block {
+            at: (20.0, 20.0),
+            size: (160.0, 160.0),
+            opacity: Some(0.5),
+            items: vec![
+                block((0.0, 0.0), (100.0, 100.0), 0xff00_00ff),
+                Item::Block(Block {
+                    at: (10.0, 10.0),
+                    size: (80.0, 0.0),
+                    ..Block::default()
+                }),
+            ],
+            ..Block::default()
+        })
+    };
+    let mut stage = Stage::new(&root_holding(fading()), BIG_LIMIT);
+    let frame = stage.frame(IDENTITY);
+    assert_eq!(canvas_sizes(&frame), [(128, 128)], "no outer clip");
+    assert_eq!(composites(&frame), [0.5], "no outer clip");
+
+    let clipped = Scene {
+        root: Unit {
+            frame_clip: true,
+            items: vec![fading()],
+            ..Unit::css(300.0, 300.0)
+        },
+        units: Vec::new(),
+        photo: None,
+    }
+    .bytes();
+    let mut stage = Stage::new(&clipped, BIG_LIMIT);
+    let frame = stage.frame(IDENTITY);
+    assert_eq!(
+        canvas_sizes(&frame),
+        [(128, 128)],
+        "tight bounds inside a 300x300 outer clip"
+    );
+    assert_eq!(composites(&frame), [0.5]);
+}
+
+/// UNIV-7958, round 1 finding 2: a large paintless child CSS box draws
+/// nothing, so its closing LayoutComponent entry must not inflate the parent's
+/// picture bounds past what actually paints.
+#[test]
+fn a_large_paintless_child_box_does_not_inflate_the_picture() {
+    let fading = Item::Block(Block {
+        at: (20.0, 20.0),
+        size: (160.0, 160.0),
+        opacity: Some(0.5),
+        items: vec![Item::Block(Block {
+            size: (5000.0, 5000.0),
+            items: vec![
+                block((0.0, 0.0), (50.0, 50.0), 0xff00_00ff),
+                block((20.0, 20.0), (50.0, 50.0), 0xffff_0000),
+            ],
+            ..Block::default()
+        })],
+        ..Block::default()
+    });
+    let mut stage = Stage::new(&root_holding(fading), 1024);
+    let frame = stage.frame(IDENTITY);
+    assert_eq!(
+        canvas_sizes(&frame),
+        [(128, 128)],
+        "tight bounds of the 70x70 painted children, not the 5000px wrapper"
+    );
+    assert_eq!(composites(&frame), [0.5]);
 }
 
 /// A Screen's backing, which the null device doesn't read.

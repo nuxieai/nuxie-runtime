@@ -3202,7 +3202,9 @@ impl LayoutComponent {
         // (`keeps_scope_hidden`). Every caller comes here: its proxy, its
         // picture and a Screen's passes.
         let paints = paints.filter(|_| !self.keeps_scope_hidden());
-        if let Some(paints) = paints {
+        if let Some(paints) = paints
+            && self.has_shape_paints()
+        {
             let scope = paints * held;
             let scoped = scope < 1.0;
             if scoped {

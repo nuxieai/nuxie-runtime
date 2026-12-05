@@ -2501,34 +2501,34 @@ removed no host leaves them. A C host reads the receipt in
 `NuxSceneCommandOutcome` (below, "A batch through a driver round").
 
 A state machine instance bound to the instance follows each batch (stage 2,
-UNIV-7709, UNIV-8074, UNIV-8082). At bind time, every instance runs the
-pre-#1557 single-pass initialization and the zero-allocation in-place hit sort
-(`sort_hit_components_in_place`), keeping `StateMachineInstance` at its exact
-pre-#1557 size and registering the exact pre-#1557 `Weak<dyn Any>` anchor on
-`LayerSettling` with `ArtboardDirtyState::bound_machines` so dropping a machine
-releases the `StateMachineInstance` block immediately. One gate
-(`StateMachineInstance::follows_tree`) guards every command-following path. A
-Rive-made file that receives no command batch never allocates `CommandTree` or
-`TreeSources` and never runs the allocating mapped hit sort.
+UNIV-7709, UNIV-8074, UNIV-8082, UNIV-8096). At bind time, every instance runs
+the pre-#1557 single-pass initialization and the zero-allocation in-place hit
+sort (`sort_hit_components_in_place`), keeping `StateMachineInstance` at 512
+bytes and registering a typed `Weak<RefCell<StateMachineInstance>>` (8 bytes)
+on `ArtboardDirtyState::bound_machines`. Dead entries are pruned at bind and on
+each batch. One gate (`StateMachineInstance::follows_tree`) guards every
+command-following path; a Rive-made file that receives no command batch never
+allocates `CommandTree` or `TreeSources` and never runs the allocating mapped
+hit sort.
 
-`CommandTree::following_machines` (absent until the first batch) is the one
-owner of the machines a batch must notify and each machine's `TreeSources`.
-`SceneWriter::apply_commands` passes `self.machines_on(occurrence)` into
-`Artboard::apply_commands` (as `SceneWriter::reset` does), `Artboard::apply_batch`
-also collects hosted machines via `ArtboardDirtyState::host` and verifies every
-live settling anchor is covered, and `StateMachineInstance::new` registers in
-`CommandTree` only when a batch has already created one. When the first batch
-that needs a derive (`needs_tree_part_derived`) reaches a machine,
-`ensure_tree_sources` populates `TreeSources` lazily in `CommandTree` from the
-machine's live listener groups, hit components and any pre-batch served text
-styles recorded in `CommandTree::served_styles` (for CSS-mode or command-built
-artboards only). From that point on, the instance has a once part (inputs,
-layers, data binds, view model watchers, a listener group for each pointer
-listener, nested event links and script instances) and a tree part derived in
-one place (`derive_tree_part`: hit components, focus, keyboard, semantic and
-gamepad groups, component-provided groups, scripted drawable hits, text inputs'
-groups and capture hits, sorted by the one-walk mapped sort). Each live machine
-is told in two paired halves:
+`ArtboardDirtyState::bound_machines` is the one owner of every live state
+machine bound to an artboard instance, whether owned by a `PagePlayer`, a
+standalone handle, a `NestedArtboard`, or an `ArtboardComponentList` row.
+`Artboard::apply_batch` reads `live_bound_machines()` directly from that list
+(pruning dead entries), without caller-supplied machine lists or list walks.
+`CommandTree::following_machines` (absent until the first batch) holds each
+following machine's `TreeSources`. When the first batch that needs a derive
+(`needs_tree_part_derived`) reaches a machine, `ensure_tree_sources` populates
+`TreeSources` lazily in `CommandTree` from the machine's live listener groups,
+hit components and any pre-batch served text styles recorded in
+`CommandTree::served_styles` (for CSS-mode or command-built artboards only).
+From that point on, the instance has a once part (inputs, layers, data binds,
+view model watchers, a listener group for each pointer listener, nested event
+links and script instances) and a tree part derived in one place
+(`derive_tree_part`: hit components, focus, keyboard, semantic and gamepad
+groups, component-provided groups, scripted drawable hits, text inputs' groups
+and capture hits, sorted by the one-walk mapped sort). Each live machine is
+told in two paired halves:
 
 - Before the tree changes (`before_batch_changes`), after `apply_creates`
   succeeds and before `apply_drops` removes anything from the arena, once

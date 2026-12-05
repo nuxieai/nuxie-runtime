@@ -2055,13 +2055,7 @@ fn a_page_is_not_settled_while_ended_motions_wait_to_be_reported() {
                 .iter()
                 .map(|motion| play(*motion, 1000, &[Some(ObjectRef::Loaded(6))])),
         );
-        let machines: Vec<_> = match &playback {
-            crate::page_player::Playback::StateMachine(m) => vec![m.native_handle()],
-            _ => Vec::new(),
-        };
-        live.instance
-            .apply_commands_with_machines(&machines, &commands)
-            .expect(label);
+        live.apply(&commands).expect(label);
         let mut reported = Vec::new();
         // Each motion is a second long: a step of two seconds ends them
         // all, and quarter-second steps follow.
@@ -2381,13 +2375,7 @@ fn a_motion_in_flight_leaves_every_page_unsettled_at_a_zero_time_step() {
 
         let mut commands = fade(1000, 0, &[0]);
         commands.push(play(5001, 1000, &[Some(ObjectRef::Loaded(6))]));
-        let machines: Vec<_> = match &playback {
-            crate::page_player::Playback::StateMachine(m) => vec![m.native_handle()],
-            _ => Vec::new(),
-        };
-        live.instance
-            .apply_commands_with_machines(&machines, &commands)
-            .expect(label);
+        live.apply(&commands).expect(label);
         let moving = player_step(&player, &mut board, &mut playback, 0.25);
         assert!(!moving.settled, "{label}: settled while the motion moves");
         let zero = player_step(&player, &mut board, &mut playback, 0.0);

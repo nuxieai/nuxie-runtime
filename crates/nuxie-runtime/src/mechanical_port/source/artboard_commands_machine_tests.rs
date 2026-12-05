@@ -36,15 +36,13 @@ const FRAME: f32 = 1.0 / 60.0;
 /// A machine bound to `live`: the file's first state machine, or a machine
 /// with no listeners and no layers where the file has none.
 pub(super) fn bind(live: &Live) -> RuntimeStateMachineInstanceHandle {
-    let machine = live.instance.state_machine_at(0).unwrap_or_else(|| {
+    live.instance.state_machine_at(0).unwrap_or_else(|| {
         let definition = live
             .root
             .insert_sibling(StateMachine::default())
             .expect("the artboard's arena");
         StateMachineInstance::new(definition, live.instance.downgrade())
-    });
-    live.track_machine(&machine);
-    machine
+    })
 }
 
 /// Two frames, each advancing the machine and then the artboard.
@@ -906,7 +904,6 @@ fn opacity_of_a(key_b: bool, motion: Motion) -> Vec<String> {
         .instance
         .state_machine_at(0)
         .expect("a state machine instance");
-    live.track_machine(&machine);
     let a = live.loaded(6);
     let opacity = i32::from(key("LayoutComponent", "opacity"));
     (0..30)

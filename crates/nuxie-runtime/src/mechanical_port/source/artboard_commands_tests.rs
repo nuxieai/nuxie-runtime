@@ -37,13 +37,6 @@ pub(super) struct Live {
     root: CoreHandle,
     /// The ids this instance's batches gave a translation's records.
     ids: std::cell::RefCell<Ids>,
-    /// Machines bound through the test harness, mirrored from how
-    /// `PagePlayer` passes its machine into `SceneWriter::apply_commands`.
-    machines: std::cell::RefCell<
-        Vec<
-            crate::mechanical_port::source::animation::state_machine_instance::RuntimeStateMachineInstanceWeakHandle,
-        >,
-    >,
 }
 
 /// The ids one instance's batches give a translation's records
@@ -95,7 +88,6 @@ impl Live {
             instance,
             root,
             ids: std::cell::RefCell::default(),
-            machines: std::cell::RefCell::default(),
         })
     }
 
@@ -109,29 +101,7 @@ impl Live {
             instance,
             root,
             ids: std::cell::RefCell::default(),
-            machines: std::cell::RefCell::default(),
         }
-    }
-
-    pub(super) fn track_machine(
-        &self,
-        machine: &crate::mechanical_port::source::animation::state_machine_instance::RuntimeStateMachineInstanceHandle,
-    ) {
-        let mut machines = self.machines.borrow_mut();
-        machines.retain(|known| known.upgrade().is_some());
-        machines.push(machine.downgrade());
-    }
-
-    fn live_machines(
-        &self,
-    ) -> Vec<
-        crate::mechanical_port::source::animation::state_machine_instance::RuntimeStateMachineInstanceHandle,
-    >{
-        self.machines
-            .borrow()
-            .iter()
-            .filter_map(|known| known.upgrade())
-            .collect()
     }
 
     /// The ids this instance's batches gave a translation's records.
@@ -166,16 +136,12 @@ impl Live {
             bytes,
             "the buffer decodes to the batch"
         );
-        let machines = self.live_machines();
-        self.instance
-            .apply_commands_with_machines(&machines, &decoded)
+        self.instance.apply_commands(&decoded)
     }
 
     /// Apply `commands` as Rust values, the in-process route.
     pub(super) fn apply_values(&self, commands: &[Command]) -> Result<BatchApplied, BatchError> {
-        let machines = self.live_machines();
-        self.instance
-            .apply_commands_with_machines(&machines, commands)
+        self.instance.apply_commands(commands)
     }
 
     pub(super) fn object(&self, id: CommandId) -> CoreHandle {
@@ -9929,8 +9895,8 @@ fn refuses_a_source_artboard() {
         ._file
         .with_file(File::artboard)
         .expect("a source artboard");
-    let error = Artboard::apply_commands(&source, &[], &[], WriteRoute::default())
-        .expect_err("not an instance");
+    let error =
+        Artboard::apply_commands(&source, &[], WriteRoute::default()).expect_err("not an instance");
     assert_eq!(error.problem, BatchProblem::NotAnInstance);
 }
 
@@ -17027,7 +16993,6 @@ fn a_drop_applies_while_a_state_machine_instance_is_bound() {
         .instance
         .state_machine_at(0)
         .expect("a state machine instance");
-    live.track_machine(&machine);
     let drop_b = [Command::Drop {
         exit: None,
         element: ObjectRef::Loaded(11),
@@ -18465,7 +18430,6 @@ fn a_move_applies_while_a_state_machine_instance_is_bound() {
         .instance
         .state_machine_at(0)
         .expect("a state machine instance");
-    live.track_machine(&machine);
     let move_a = [
         Command::Set {
             object: ObjectRef::Loaded(10),

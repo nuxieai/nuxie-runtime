@@ -899,21 +899,21 @@ fn rive_made_scene_holds_no_tree_sources_and_keeps_thin_bound_handle() {
     use nuxie_render_api::{PersistentFactory, RecordingFactory};
     use std::path::PathBuf;
 
-    let pre_1557_entry_size = std::mem::size_of::<std::rc::Weak<dyn std::any::Any>>();
+    let typed_entry_size = std::mem::size_of::<std::rc::Weak<RefCell<StateMachineInstance>>>();
     let entry_size = RuntimeArtboardDirtyHandle::bound_machine_entry_size();
     assert_eq!(
-        entry_size, pre_1557_entry_size,
-        "bound_machines entry must match pre-#1557 Weak<dyn Any> ({entry_size} bytes != {pre_1557_entry_size} bytes)"
+        entry_size, typed_entry_size,
+        "bound_machines entry must be a typed Weak<RefCell<StateMachineInstance>> ({entry_size} bytes != {typed_entry_size} bytes)"
     );
     assert_eq!(
         std::mem::size_of::<StateMachineInstance>(),
         512,
-        "StateMachineInstance must keep its exact 64684e2ffa size (512 bytes)"
+        "StateMachineInstance must keep its 512-byte size"
     );
     assert_eq!(
         std::mem::size_of::<LayerSettling>(),
         48,
-        "LayerSettling must keep its exact 64684e2ffa size (48 bytes)"
+        "LayerSettling must keep its 48-byte size"
     );
 
     let upstream = PathBuf::from(
@@ -1000,25 +1000,22 @@ fn dropping_a_bound_machine_releases_its_instance_block_while_artboard_lives() {
         .expect("click_event.riv state machine");
     assert!(dirty.has_bound_state_machine());
 
-    // At 64684e2ffa, `bound_machines` held a `Weak<dyn Any>` to the small
-    // `LayerSettling` allocation rather than to `StateMachineInstance`:
-    // every weak ref on `StateMachineInstance` belongs to fields inside the
-    // instance itself (occurrence + data_bind_container owner + one per input),
-    // while `LayerSettling` holds one extra weak ref from `bound_machines`.
-    // Dropping `machine` drops all internal weak refs and releases the
-    // `StateMachineInstance` block immediately while `artboard` stays alive.
+    // `bound_machines` holds a typed `Weak<RefCell<StateMachineInstance>>`
+    // (one extra weak ref on the machine; none on `LayerSettling`). Dropping
+    // `machine` drops all fields immediately; pruning at the next bind or
+    // batch drops the dead weak entry and releases the 512-byte control block.
     let live_inputs =
         machine.with_instance(|m| m.input_instances.iter().filter(|i| i.is_some()).count());
-    let expected_pre_1557_instance_weaks = 2 + live_inputs;
+    let internal_weaks = 2 + live_inputs;
     assert_eq!(
         machine.instance_weak_count(),
-        expected_pre_1557_instance_weaks,
-        "bound_machines must not hold a Weak to StateMachineInstance"
+        internal_weaks + 1,
+        "bound_machines holds one typed Weak<RefCell<StateMachineInstance>>"
     );
     assert_eq!(
         machine.settling_weak_count(),
-        expected_pre_1557_instance_weaks + 1,
-        "bound_machines must hold its Weak anchor on LayerSettling, matching 64684e2ffa"
+        internal_weaks,
+        "bound_machines holds no extra Weak on LayerSettling"
     );
 
     let weak = machine.weak_instance();
@@ -1031,5 +1028,11 @@ fn dropping_a_bound_machine_releases_its_instance_block_while_artboard_lives() {
     assert!(
         !dirty.has_bound_state_machine(),
         "dropped machine must no longer report as bound"
+    );
+    dirty.prune_bound_machines();
+    assert_eq!(
+        dirty.bound_machine_slot_count(),
+        0,
+        "pruning removes the dead weak entry so the instance block is released"
     );
 }

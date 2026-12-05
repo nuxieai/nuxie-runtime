@@ -99,9 +99,11 @@ pub enum FollowSample {
 }
 
 /// One resolved scene-file follow link owned by a CSS-mode artboard instance.
+/// Its `sourceId` is resolved from the artboard's object table at each advance
+/// so dropping the source leaves the link unconnected without caching a stale
+/// handle.
 pub(crate) struct SceneFollowLink {
     pub(crate) record: CoreHandle,
-    pub(crate) source: RefCell<Option<CoreHandle>>,
     pub(crate) instance: RefCell<LinearAnimationInstance>,
 }
 

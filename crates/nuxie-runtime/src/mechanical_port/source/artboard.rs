@@ -5167,22 +5167,18 @@ impl Artboard {
         let weak = instance_handle.downgrade();
         let mut links = Vec::with_capacity(records.len());
         for record in records {
-            let Some((animation_id, source_id)) = record
+            let Some(animation_id) = record
                 .with_downcast::<crate::animation_follow::AnimationFollow, _>(|follow| {
-                    (follow.animation_id(), follow.source_id())
+                    follow.animation_id()
                 })
             else {
                 continue;
             };
-            let Some((animation, source)) = root
+            let Some(animation) = root
                 .with_downcast::<Artboard, _>(|artboard| {
-                    let animation = usize::try_from(animation_id)
+                    usize::try_from(animation_id)
                         .ok()
-                        .and_then(|index| artboard.animation_handle_at(index))?;
-                    let source = artboard
-                        .resolve_handle(source_id)
-                        .filter(crate::animation_follow::is_follow_source);
-                    Some((animation, source))
+                        .and_then(|index| artboard.animation_handle_at(index))
                 })
                 .flatten()
             else {
@@ -5191,7 +5187,6 @@ impl Artboard {
             let animation_instance = LinearAnimationInstance::new(animation, weak.clone(), 1.0);
             links.push(Rc::new(crate::animation_follow::SceneFollowLink {
                 record,
-                source: RefCell::new(source),
                 instance: RefCell::new(animation_instance),
             }));
         }
@@ -5217,7 +5212,19 @@ impl Artboard {
                 if !link.record.is_alive() {
                     continue;
                 }
-                let source = link.source.borrow().clone();
+                let source = link
+                    .record
+                    .with_downcast::<crate::animation_follow::AnimationFollow, _>(|follow| {
+                        follow.source_id()
+                    })
+                    .and_then(|source_id| {
+                        root.with_downcast::<Artboard, _>(|artboard| {
+                            artboard
+                                .resolve_handle(source_id)
+                                .filter(crate::animation_follow::is_follow_source)
+                        })
+                        .flatten()
+                    });
                 if let Ok(mut instance) = link.instance.try_borrow_mut() {
                     crate::animation_follow::seek_and_apply_follow(
                         &mut instance,

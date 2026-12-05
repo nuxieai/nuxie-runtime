@@ -688,6 +688,23 @@ pub(super) enum IdRead {
     /// Resolved again by the property's change callback; between changes
     /// the object keeps the handle it resolved.
     WhenSet,
+    /// Resolved from the stored id at each use, so a drop of the named object
+    /// leaves the link unconnected; not settable on an existing object.
+    AtEachUseReadOnly,
+}
+
+impl IdRead {
+    /// Whether a drop of the named object may cut this reference without
+    /// refusing the batch (the holder reads the emptied slot as absent at each
+    /// use).
+    pub(super) fn may_be_cut_by_drop(self) -> bool {
+        matches!(self, Self::AtEachUse | Self::AtEachUseReadOnly)
+    }
+
+    /// Whether a `Set` on an existing object may write this property.
+    pub(super) fn settable_when_attached(self) -> bool {
+        matches!(self, Self::AtEachUse | Self::WhenSet)
+    }
 }
 
 /// The table-id properties a kind reads again after its object is
@@ -708,6 +725,10 @@ const IDS_READ_AGAIN: &[(&str, &str, IdRead)] = &[
     // TextValueRun::style_id_changed resolves it again (resolve_style) and
     // marks its text's shape dirty.
     ("TextValueRun", "styleId", IdRead::WhenSet),
+    // Artboard::advance_follows_handle resolves AnimationFollow.sourceId from
+    // the object table at each advance, so dropping the source leaves the link
+    // unconnected; existing scene-file records do not take Set writes.
+    ("AnimationFollow", "sourceId", IdRead::AtEachUseReadOnly),
 ];
 
 /// Table-id properties whose kind, when attached, registers itself on the
@@ -924,7 +945,8 @@ pub(super) fn listed(list: &[(&str, &str)], kind: u16, property: u16) -> bool {
 /// refused: a property its kind reads only when attached, a table id it
 /// resolves then or one in `READ_WHEN_ATTACHED`.
 pub(super) fn resolved_only_at_attach(kind: u16, property: u16) -> bool {
-    (is_table_id(kind, property) && id_read_again(kind, property).is_none())
+    (is_table_id(kind, property)
+        && !id_read_again(kind, property).is_some_and(IdRead::settable_when_attached))
         || listed(READ_WHEN_ATTACHED, kind, property)
 }
 
@@ -2941,12 +2963,6 @@ impl Artboard {
                 artboard
                     .scripted_objects
                     .erase_if(|object| gone.contains(object));
-                for link in &artboard.follow_links {
-                    let mut source = link.source.borrow_mut();
-                    if source.as_ref().is_some_and(|handle| gone.contains(handle)) {
-                        *source = None;
-                    }
-                }
                 if let Some(tree) = artboard.command_tree.as_ref() {
                     tree.motions.unbind_follow_sources(gone);
                 }

@@ -190,6 +190,11 @@ impl crate::mechanical_port::source::generated::node_base::NodeBaseCallbacks for
 }
 
 impl DrawableBaseCallbacks for Drawable {
+    fn blend_mode_value_changed(&mut self) {
+        if self.has_blend_mode() {
+            self.mark_layer_masks_dirty();
+        }
+    }
     fn notify_property_changed(&mut self, property_key: u16) {
         self.base
             .base
@@ -320,6 +325,90 @@ impl Drawable {
     }
     pub fn source_of_layer_masks(&self) -> &[CoreHandle] {
         &self.source_of_layer_masks
+    }
+    /// Our layer (UNIV-7695): mark every `LayerMask` whose content or coverage
+    /// canvas holds this drawable dirty, after active Core borrows end.
+    /// `LayerMask::invalidate` reads `Artboard::all_layer_masks` and walks
+    /// ancestor parents via `LayerMask::encloses`, so running it while this
+    /// drawable or an ancestor is mutably borrowed would panic.
+    pub(crate) fn mark_layer_masks_dirty(&self) {
+        if self.layer_masks.is_empty() && self.source_of_layer_masks.is_empty() {
+            return;
+        }
+        let masks: Vec<CoreHandle> = self
+            .layer_masks
+            .iter()
+            .chain(self.source_of_layer_masks.iter())
+            .cloned()
+            .collect();
+        crate::source::layout::picture_layout_mode::after_core_borrows(move || {
+            for mask in masks {
+                mask.with_downcast_mut::<crate::mechanical_port::source::layer_mask::LayerMask, _>(
+                    crate::mechanical_port::source::layer_mask::LayerMask::mark_raster_dirty,
+                );
+            }
+        });
+    }
+    /// Our layer (UNIV-7695): mark every `LayerMask` holding the nearest
+    /// enclosing `Drawable` of `start` (starting at `start` itself), after
+    /// active Core borrows end. Shared by paints and paint mutators whose drawn
+    /// values change without a dependency-graph dirt cascade reaching the mask.
+    pub(crate) fn mark_owning_layer_masks_dirty(start: &CoreHandle) {
+        let start = start.clone();
+        crate::source::layout::picture_layout_mode::after_core_borrows(move || {
+            let mut current = Some(start);
+            while let Some(node) = current {
+                let masks = node
+                    .with(|object| {
+                        object.as_drawable().map(|drawable| {
+                            if drawable.layer_masks().is_empty()
+                                && drawable.source_of_layer_masks().is_empty()
+                            {
+                                Vec::new()
+                            } else {
+                                drawable
+                                    .layer_masks()
+                                    .iter()
+                                    .chain(drawable.source_of_layer_masks().iter())
+                                    .cloned()
+                                    .collect()
+                            }
+                        })
+                    })
+                    .flatten();
+                if let Some(masks) = masks {
+                    for mask in masks {
+                        mask.with_downcast_mut::<crate::mechanical_port::source::layer_mask::LayerMask, _>(
+                            crate::mechanical_port::source::layer_mask::LayerMask::mark_raster_dirty,
+                        );
+                    }
+                    break;
+                }
+                current = node
+                    .with(|object| object.component_parent_handle())
+                    .flatten();
+            }
+        });
+    }
+    /// Our layer (UNIV-7695): one dispatch for every `Drawable` kind's
+    /// `blendModeValue` change callback. `Shape` and `LayoutComponent` push the
+    /// blend into their child paints and mark their masks; every other
+    /// `Drawable` (such as `Image`, `Text`, `ForegroundLayoutDrawable`) reads
+    /// its blend fresh at draw and only needs its masks marked.
+    pub(crate) fn blend_mode_value_changed_for<
+        T: crate::mechanical_port::source::generated::core_registry::CoreCapabilities + ?Sized,
+    >(
+        object: &mut T,
+    ) {
+        if let Some(shape) = object.as_shape_mut() {
+            shape.blend_mode_value_changed();
+        } else if let Some(layout) = object.as_layout_component_mut() {
+            layout.blend_mode_value_changed();
+        } else if let Some(drawable) = object.as_drawable()
+            && drawable.has_blend_mode()
+        {
+            drawable.mark_layer_masks_dirty();
+        }
     }
     pub fn painted_bounds_from_local(
         local: &crate::mechanical_port::source::math::aabb::Aabb,

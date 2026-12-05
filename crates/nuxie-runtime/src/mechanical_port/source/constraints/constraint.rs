@@ -88,13 +88,20 @@ impl Constraint {
         result
     }
 
+    /// Marks this constraint's parent transform dirty once any enclosing Core
+    /// borrow ends: dirtying the parent cascades back to this constraint, so
+    /// cross-object work must not run while `&mut self` is held.
     pub fn mark_constraint_dirty(&mut self) {
-        let parent = self
-            .base
-            .base
-            .parent_handle()
-            .expect("Constraint parent was validated");
-        TransformComponent::mark_transform_dirty_occurrence(&parent);
+        let Some(parent) = self.base.base.parent_handle() else {
+            return;
+        };
+        if let Some(owner) = self.handle() {
+            crate::source::layout::picture_layout_mode::after_core_borrows(move || {
+                Self::mark_constraint_dirty_occurrence(&owner);
+            });
+        } else {
+            TransformComponent::mark_transform_dirty_occurrence(&parent);
+        }
     }
 
     pub fn strength_changed(&mut self) {

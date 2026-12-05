@@ -26,7 +26,7 @@ impl KeyFrameString {
         _mix: f32,
         context: Option<&dyn KeyFrameValueContext>,
     ) {
-        let mut completion = crate::source::core::PropertySetterCompletion::default();
+        let mut completion = crate::source::core::PropertySetterCompletion::borrowed_setter();
         self.apply_with_completion(object, key, _mix, context, &mut completion);
         completion.finish();
     }
@@ -54,7 +54,7 @@ impl KeyFrameString {
         _mix: f32,
         context: Option<&dyn KeyFrameValueContext>,
     ) {
-        let mut completion = crate::source::core::PropertySetterCompletion::default();
+        let mut completion = crate::source::core::PropertySetterCompletion::borrowed_setter();
         self.apply_interpolation_with_completion(
             object,
             key,

@@ -383,14 +383,15 @@ impl ShapePaint {
     ///   `LayoutComponent` builds its local and world paths together and needs
     ///   only the steps above.
     ///
-    /// For a setter that still holds the paint.
+    /// For a setter that still holds the paint: marks only this paint's own
+    /// state and queues the cross-object work (`path_choice_changed_occurrence`)
+    /// through `after_core_borrows` so it runs once the borrow ends.
     pub(crate) fn path_choice_changed(&mut self) {
-        let shape = self.mark_path_choice();
-        self.invalidate_effects_from(None);
-        if let Some(shape) = shape {
-            crate::mechanical_port::source::shapes::shape::Shape::compose_paths_again_occurrence(
-                &shape,
-            );
+        self.base.add_dirt(ComponentDirt::PAINT, false);
+        if let Some(paint) = self.base.handle() {
+            crate::source::layout::picture_layout_mode::after_core_borrows(move || {
+                Self::path_choice_changed_occurrence(&paint);
+            });
         }
     }
 

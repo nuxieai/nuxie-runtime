@@ -19,7 +19,7 @@ impl KeyFrameInt {
         _mix: f32,
         _context: Option<&dyn KeyFrameValueContext>,
     ) {
-        let mut completion = crate::source::core::PropertySetterCompletion::default();
+        let mut completion = crate::source::core::PropertySetterCompletion::borrowed_setter();
         self.apply_with_completion(object, property_key, _mix, _context, &mut completion);
         completion.finish();
     }
@@ -43,7 +43,7 @@ impl KeyFrameInt {
         _mix: f32,
         _context: Option<&dyn KeyFrameValueContext>,
     ) {
-        let mut completion = crate::source::core::PropertySetterCompletion::default();
+        let mut completion = crate::source::core::PropertySetterCompletion::borrowed_setter();
         self.apply_interpolation_with_completion(
             object,
             property_key,

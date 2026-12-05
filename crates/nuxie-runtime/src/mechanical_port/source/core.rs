@@ -1403,6 +1403,10 @@ impl PropertySetterCompletion {
     }
     pub(crate) fn before_notification(&mut self, owner: CoreHandle, callback: fn(&CoreHandle)) {
         debug_assert!(self.before_notification.is_none());
+        debug_assert!(
+            !self.borrowed_setter,
+            "before_notification queued on a borrowed setter completion"
+        );
         self.before_notification = Some((owner, callback));
     }
     pub(crate) fn record(&mut self, core: &Core, property_key: u16) {

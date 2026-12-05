@@ -247,12 +247,7 @@ impl DraggableConstraintListenerGroup {
             .is_some_and(|pointer| pointer.phase.get() == GestureClickPhase::Down);
         let mut was_dragging = self.base.cancel_pointer(id, position, timestamp);
         if was_down {
-            // Our layer (UNIV-7709): a batch can drop the constraint while a
-            // press is down on it. A gone constraint ends no drag; its
-            // pointer is still let go.
-            if self.constraint.is_alive() {
-                self.draggable.borrow_mut().end_drag(position, timestamp);
-            }
+            self.draggable.borrow_mut().end_drag(position, timestamp);
             if self.scrolling_pointer_id.get() == id {
                 self.scrolling_pointer_id.set(-1);
                 was_dragging = true;

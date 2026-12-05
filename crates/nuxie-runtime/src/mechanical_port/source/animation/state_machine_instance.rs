@@ -4121,6 +4121,13 @@ impl RuntimeStateMachineInstanceHandle {
     /// borrowed while a batch applies. A host's driver round applies its
     /// batch after the frame's advance, holding the machine's handle but no
     /// borrow of it.
+    fn prepare_for_batch(&self, gone: &std::collections::HashSet<CoreHandle>) {
+        self.0
+            .try_borrow_mut()
+            .expect("no bound state machine instance is borrowed while a batch applies")
+            .prepare_for_batch(gone);
+    }
+
     fn rederive_tree_part(&self) {
         self.0
             .try_borrow_mut()
@@ -4351,6 +4358,10 @@ struct TreeSources {
     hosted: Vec<(CoreHandle, Rc<dyn HitComponent>)>,
     /// Kept by source: each text input's group, which holds its gesture.
     text_inputs: Vec<(CoreHandle, RuntimeListenerGroupHandle)>,
+    /// Pointer claims taken out before a batch changed the tree
+    /// (`before_batch_changes`), waiting to return fitted in
+    /// `fit_held_pointers`.
+    pending_batch_claims: Vec<PointerClaim>,
 }
 
 /// The groups and hits a component provides: a scroll's drag groups, each
@@ -4978,6 +4989,28 @@ impl StateMachineInstance {
         self.sort_hit_components();
     }
 
+    /// Our layer (UNIV-7709): the "before the tree changes" half of following
+    /// a batch (`Artboard::apply_batch`), paired with [`Self::follow_batch`].
+    /// Runs after the batch's creates succeed and before its drops remove
+    /// anything from the arena, once failure is impossible, so a refused or
+    /// failed batch ends no gesture.
+    ///
+    /// Rule: when a batch removes an object that holds or is covered by a
+    /// held gesture, the gesture is ended as a cancel while every object it
+    /// touches is still alive, and every effect it had on an object that
+    /// survives is undone; nothing is called on an object that is gone.
+    pub(crate) fn before_batch_changes(
+        root: &CoreHandle,
+        gone: &std::collections::HashSet<CoreHandle>,
+    ) {
+        let Some(row) = root.artboard_dirty_handle() else {
+            return;
+        };
+        for machine in row.bound_state_machines() {
+            machine.prepare_for_batch(gone);
+        }
+    }
+
     /// Our layer (UNIV-7709): every state machine instance bound to the
     /// instance whose artboard is `root` derives its tree part again, after
     /// a batch of commands edited that tree (`Artboard::apply_commands`).
@@ -4990,21 +5023,19 @@ impl StateMachineInstance {
         }
     }
 
-    /// Derive the tree part again (`derive_tree_part`), keeping by source
-    /// what holds state, so that the machine equals one bound to the edited
-    /// tree, but for the gestures and focus it holds. What it holds across
-    /// the batch is then fitted to the part derived again
-    /// (`fit_held_pointers`).
-    fn rederive_tree_part(&mut self) {
-        let had_capture_hits = self
-            .input_extras()
-            .is_some_and(|extras| !extras.capture_hits.is_empty());
+    /// Undo pointer claims and end every held gesture on objects in `gone`
+    /// while those objects and everything they name are still alive
+    /// (`before_batch_changes`). Paired with `rederive_tree_part`.
+    fn prepare_for_batch(&mut self, gone: &std::collections::HashSet<CoreHandle>) {
+        debug_assert!(
+            self.tree_sources.pending_batch_claims.is_empty(),
+            "before_batch_changes pairs with follow_batch"
+        );
         // A claim turned off the pointer in the hits and capture groups in
-        // its scope. Turn them on again. The claims are of the old tree:
-        // they leave the machine for the whole derive, so no step before
-        // `fit_held_pointers` applies them (ending a gone target's drag
-        // applies the machine's claims), and come back there only as
-        // fitted to the part derived again.
+        // its scope. Turn them on again while every object in the old tree is
+        // still alive, and keep the claims out of the machine until
+        // `fit_held_pointers` returns the surviving ones fitted to the new
+        // tree, so ending a gone target's drag does not apply stale claims.
         let claims =
             std::cell::RefMut::filter_map(self.input_extras.borrow_mut(), Sidecar::get_mut)
                 .map(|mut extras| std::mem::take(&mut extras.pointer_claims))
@@ -5017,6 +5048,211 @@ impl StateMachineInstance {
                 group.with_group(|group| group.enable(claim.pointer_id));
             }
         }
+        self.tree_sources.pending_batch_claims = claims;
+        if gone.is_empty() {
+            return;
+        }
+        if let Some(latch) = self.scroll_latch.clone() {
+            if hierarchy_component(latch.as_ref())
+                .is_some_and(|component| gone.contains(&component))
+            {
+                latch.cancel_scroll();
+                self.scroll_latch = None;
+            } else if let Some(hit) = latch.as_hit_drawable() {
+                let mut cancelled = false;
+                for group in hit.listeners.borrow().iter() {
+                    let is_gone_provider = self.tree_sources.provided.iter().any(|source| {
+                        gone.contains(&source.provider)
+                            && source
+                                .groups
+                                .iter()
+                                .any(|(provided, _)| provided.ptr_eq(group))
+                    });
+                    if is_gone_provider
+                        && let Some(proxy) = group.with_group(|group| group.scroll_proxy())
+                    {
+                        proxy.borrow_mut().cancel_scroll();
+                        cancelled = true;
+                    }
+                }
+                if cancelled && !latch.scroll_gesture_active() {
+                    self.scroll_latch = None;
+                }
+            }
+        }
+        let mut to_cancel: Vec<RuntimeListenerGroupHandle> = Vec::new();
+        let push_unique = |list: &mut Vec<RuntimeListenerGroupHandle>,
+                           group: &RuntimeListenerGroupHandle| {
+            if !list.iter().any(|known| known.ptr_eq(group)) {
+                list.push(group.clone());
+            }
+        };
+        for source in &self.tree_sources.provided {
+            if gone.contains(&source.provider) {
+                for (group, _) in &source.groups {
+                    push_unique(&mut to_cancel, group);
+                }
+            }
+        }
+        let mut gone_text_inputs: Vec<RuntimeListenerGroupHandle> = Vec::new();
+        for (text_input, group) in &self.tree_sources.text_inputs {
+            if gone.contains(text_input) {
+                push_unique(&mut gone_text_inputs, group);
+                push_unique(&mut to_cancel, group);
+            }
+        }
+        let captures = self
+            .input_extras()
+            .map(|extras| extras.capture_hits.clone())
+            .unwrap_or_default();
+        let mut surviving_hit_groups: Vec<RuntimeListenerGroupHandle> = Vec::new();
+        for hit in &self.hit_components {
+            if hierarchy_component(hit.as_ref()).is_some_and(|component| gone.contains(&component))
+            {
+                continue;
+            }
+            if let Some(drawable) = hit.as_hit_drawable() {
+                for group in drawable.listeners.borrow().iter() {
+                    if !to_cancel.iter().any(|known| known.ptr_eq(group)) {
+                        push_unique(&mut surviving_hit_groups, group);
+                    }
+                }
+            }
+        }
+        for capture in &captures {
+            let capture_gone = gone.contains(&capture.target)
+                || hierarchy_component(capture.hit.as_ref())
+                    .is_some_and(|component| gone.contains(&component));
+            if !capture_gone && !to_cancel.iter().any(|known| known.ptr_eq(&capture.group)) {
+                push_unique(&mut surviving_hit_groups, &capture.group);
+            }
+        }
+        for hit in &self.hit_components {
+            if !hierarchy_component(hit.as_ref()).is_some_and(|component| gone.contains(&component))
+            {
+                continue;
+            }
+            if let Some(drawable) = hit.as_hit_drawable() {
+                for group in drawable.listeners.borrow().iter() {
+                    if !surviving_hit_groups.iter().any(|kept| kept.ptr_eq(group)) {
+                        push_unique(&mut to_cancel, group);
+                    }
+                }
+            }
+        }
+        for capture in &captures {
+            let capture_gone = gone.contains(&capture.target)
+                || hierarchy_component(capture.hit.as_ref())
+                    .is_some_and(|component| gone.contains(&component));
+            if capture_gone
+                && !surviving_hit_groups
+                    .iter()
+                    .any(|kept| kept.ptr_eq(&capture.group))
+            {
+                push_unique(&mut to_cancel, &capture.group);
+            }
+        }
+        let mut drag_ended = Vec::new();
+        for group in &to_cancel {
+            let group_id = group.identity();
+            let tracked = group.with_group(|group| group.tracked_pointer_ids());
+            let is_text_input = gone_text_inputs.iter().any(|known| known.ptr_eq(group));
+            group.with_group(|group| group.cancel_pointers(Vec2D::default(), 0.0, &mut drag_ended));
+            for id in tracked {
+                let owned = self
+                    .css_drag_owners
+                    .iter()
+                    .any(|&(pid, owner)| pid == id && owner == group_id);
+                if owned {
+                    self.css_drag_owners
+                        .retain(|&(pid, owner)| !(pid == id && owner == group_id));
+                    self.drag_holders.retain(|&pid| pid != id);
+                } else if is_text_input {
+                    self.drag_holders.retain(|&pid| pid != id);
+                }
+            }
+        }
+        for (pointer_id, _) in &drag_ended {
+            self.drag_holders.retain(|&pid| pid != *pointer_id);
+            self.enable_pointer_events(*pointer_id);
+        }
+        for group in &to_cancel {
+            group.with_group(|group| group.release_all_pointers());
+        }
+        // Unregister focus, keyboard, semantic and gamepad groups whose
+        // records are being dropped, while those records are still alive.
+        let gone_records = if let Ok(mut extras) =
+            std::cell::RefMut::filter_map(self.input_extras.borrow_mut(), Sidecar::get_mut)
+        {
+            let extras = &mut *extras;
+            let mut take_focus = Vec::new();
+            let mut keep_focus = Vec::new();
+            for group in std::mem::take(&mut extras.focus_listener_groups) {
+                if gone.contains(&group.with_group(|group| group.focus_data())) {
+                    take_focus.push(group);
+                } else {
+                    keep_focus.push(group);
+                }
+            }
+            extras.focus_listener_groups = keep_focus;
+            let mut take_keyboard = Vec::new();
+            let mut keep_keyboard = Vec::new();
+            for group in std::mem::take(&mut extras.keyboard_listener_groups) {
+                if gone.contains(&group.with_group_mut(|group| group.focus_data())) {
+                    take_keyboard.push(group);
+                } else {
+                    keep_keyboard.push(group);
+                }
+            }
+            extras.keyboard_listener_groups = keep_keyboard;
+            let mut take_semantic = Vec::new();
+            let mut keep_semantic = Vec::new();
+            for group in std::mem::take(&mut extras.semantic_listener_groups) {
+                if gone.contains(&group.with_group(|group| group.semantic_data())) {
+                    take_semantic.push(group);
+                } else {
+                    keep_semantic.push(group);
+                }
+            }
+            extras.semantic_listener_groups = keep_semantic;
+            let mut take_gamepad = Vec::new();
+            let mut keep_gamepad = Vec::new();
+            for group in std::mem::take(&mut extras.gamepad_listener_groups) {
+                if gone.contains(&group.with_group_mut(|group| group.focus_data())) {
+                    take_gamepad.push(group);
+                } else {
+                    keep_gamepad.push(group);
+                }
+            }
+            extras.gamepad_listener_groups = keep_gamepad;
+            let focus = &extras.focus_listener_groups;
+            extras
+                .queued_focus_events
+                .retain(|event| focus.iter().any(|group| group.ptr_eq(&event.group)));
+            let semantic = &extras.semantic_listener_groups;
+            extras
+                .queued_semantic_events
+                .retain(|event| semantic.iter().any(|group| group.ptr_eq(&event.group)));
+            Some((take_focus, take_keyboard, take_semantic, take_gamepad))
+        } else {
+            None
+        };
+        drop(gone_records);
+    }
+
+    /// Derive the tree part again (`derive_tree_part`), keeping by source
+    /// what holds state, so that the machine equals one bound to the edited
+    /// tree, but for the gestures and focus it holds. What it holds across
+    /// the batch is then fitted to the part derived again
+    /// (`fit_held_pointers`).
+    fn rederive_tree_part(&mut self) {
+        let had_capture_hits = self
+            .input_extras()
+            .is_some_and(|extras| !extras.capture_hits.is_empty());
+        // Claims were taken out and undone before the drops in
+        // `prepare_for_batch`; `fit_held_pointers` puts the surviving ones
+        // back fitted to the new tree.
+        let claims = std::mem::take(&mut self.tree_sources.pending_batch_claims);
         let old_hits = std::mem::take(&mut self.hit_components);
         let old_groups = std::mem::take(&mut self.listener_groups);
         let mut previous = PreviousTreePart {
@@ -5110,12 +5346,26 @@ impl StateMachineInstance {
         let mut drag_ended = Vec::new();
         for group in groups_on(old_hits, old_capture_hits) {
             if !still_on.iter().any(|kept| kept.ptr_eq(&group)) {
+                let group_id = group.identity();
+                let tracked = group.with_group(|group| group.tracked_pointer_ids());
                 group.with_group(|group| {
                     group.cancel_pointers(Vec2D::default(), 0.0, &mut drag_ended)
                 });
+                for id in tracked {
+                    let owned = self
+                        .css_drag_owners
+                        .iter()
+                        .any(|&(pid, owner)| pid == id && owner == group_id);
+                    if owned {
+                        self.css_drag_owners
+                            .retain(|&(pid, owner)| !(pid == id && owner == group_id));
+                        self.drag_holders.retain(|&pid| pid != id);
+                    }
+                }
             }
         }
         for (pointer_id, _) in drag_ended {
+            self.drag_holders.retain(|&pid| pid != pointer_id);
             self.enable_pointer_events(pointer_id);
         }
     }
@@ -5146,9 +5396,16 @@ impl StateMachineInstance {
         }
         const HOST: usize = usize::MAX;
         let mut owners: std::collections::HashSet<usize> = self
-            .listener_groups
+            .hit_components
             .iter()
-            .map(RuntimeListenerGroupHandle::identity)
+            .filter_map(|hit| hit.as_hit_drawable())
+            .flat_map(|hit| {
+                hit.listeners
+                    .borrow()
+                    .iter()
+                    .map(RuntimeListenerGroupHandle::identity)
+                    .collect::<Vec<_>>()
+            })
             .chain(
                 self.hit_components
                     .iter()
@@ -5158,9 +5415,9 @@ impl StateMachineInstance {
         if let Some(extras) = self.input_extras() {
             owners.extend(
                 extras
-                    .capture_groups
+                    .capture_hits
                     .iter()
-                    .map(RuntimeListenerGroupHandle::identity),
+                    .map(|capture| capture.group.identity()),
             );
         }
         self.css_drag_owners

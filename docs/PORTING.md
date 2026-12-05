@@ -2496,8 +2496,28 @@ part is derived from the tree in one place (`derive_tree_part`): the hit
 components, the focus, keyboard, semantic and gamepad groups, the groups a
 scroll provides, a scripted drawable's hit, the text inputs' groups and the
 capture hits, sorted to draw order. Each instance registers a weak handle
-with its artboard instance when it is made. When a batch rebuilt
-(`needs_tree_part_derived`), each live one derives its tree part again,
+with its artboard instance when it is made. When a batch will rebuild
+(`needs_tree_part_derived`), each live machine is told in two paired halves:
+
+- Before the tree changes (`before_batch_changes`), after `apply_creates`
+  succeeds and before `apply_drops` removes anything from the arena, once
+  failure is impossible so a refused or failed batch ends no gesture. Rule:
+  when a batch removes an object that holds or is covered by a held gesture,
+  the gesture is ended as a cancel while every object it touches is still
+  alive, and every effect it had on an object that survives is undone;
+  nothing is called on an object that is gone. Pointer claims leave the
+  machine and turn their pointers back on across every old hit and capture
+  group while every host is still alive; any scroll latch on a dropped hit
+  or dropped scroll constraint cancels; every group whose provider, text
+  input or all hits are being dropped cancels its pointers (re-enabling
+  pointers disabled by a drag, clearing `is_scroll_bar_dragging` on a
+  surviving scroll constraint, and clearing CSS drag ownership) and releases
+  them; and focus, keyboard, semantic and gamepad groups on dropped records
+  unregister while those records are still alive. An exit's ending drop
+  (`apply_exit_ends`) goes through the same `apply_batch` and runs the same
+  step.
+- After the batch applies (`follow_batch`), each live machine derives its
+  tree part again,
 keeping groups by source: a focus, keyboard, semantic or gamepad group by
 its listener and the data it is on (a keyboard group also while it
 registered for what a group made now would register for, from one
@@ -2526,13 +2546,12 @@ comes back to it through its styles, which panicked for an instance bound
 after a frame. The scroll latch, the CSS
 drag owners, the pointer claims and the pointers turned off are fitted to the
 part derived again, and focus and semantic events queued for a group that
-went are dropped. The claims are of the old tree: they leave the machine for
-the whole derive and come back only fitted, in one place
-(`fit_held_pointers`), so ending a gone target's drag does not apply them to
-groups a move took out of their scope. The derive sorts the hits to a draw
+went are dropped. The claims taken out before the drops come back only fitted,
+in one place (`fit_held_pointers`), so ending a gone target's drag does not
+apply them to groups a move took out of their scope. The derive sorts the hits to a draw
 order the batch has not sorted yet, so it leaves them owed a sort
 (`hits_sorted_at` is none) and the next advance sorts them whatever the
-artboard's draw order count, which can wrap to the value they last saw. A group whose targets a batch dropped cancels the pointers
+artboard's draw order count, which can wrap to the value they last saw. A group whose targets a batch dropped or moved out of reach cancels the pointers
 it tracks, as collapsed content does: its press reports nothing. A target
 that moved keeps its gesture and is judged in its new place. An animation
 reset skips a target that has gone, in its writes and in the seeds of a blend

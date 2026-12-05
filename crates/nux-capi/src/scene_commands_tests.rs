@@ -792,7 +792,10 @@ fn a_motion_batch_through_the_c_function_equals_the_batch_as_values() {
         vec![part(6000, "KeyedObject")],
         vec![play(5003, 999, &[Some(below)])],
         vec![play(5003, 1000, &[])],
-        vec![play(5003, 1000, &[None])],
+        vec![Command::Drop {
+            element: below,
+            exit: Some((ObjectRef::Id(1000), vec![None])),
+        }],
         vec![Command::End { motion: 77 }],
         vec![Command::Drop {
             element: below,

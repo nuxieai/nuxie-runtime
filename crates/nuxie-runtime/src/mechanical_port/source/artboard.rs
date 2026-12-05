@@ -113,11 +113,10 @@ struct ArtboardDirtyState {
     draw_order_change_counter: Cell<u8>,
     host: RefCell<Option<ArtboardHostAttachment>>,
     quiet_host_row: Cell<u32>,
-    // Our layer (UNIV-7604, UNIV-7709, UNIV-8074): the state machine instances
-    // bound to this artboard instance, each by a thin weak handle (one pointer,
-    // half of pre-#1557's `Weak<dyn Any>`). A batch that edits the tree has
-    // each live one derive its tree part again.
-    bound_machines: RefCell<Vec<Weak<RefCell<StateMachineInstance>>>>,
+    // Our layer (UNIV-7604): the state machine instances bound to this
+    // artboard instance, each by a weak anchor that dies with it. A batch
+    // refuses drops while one is alive (`DropWhileStateMachineBound`).
+    bound_machines: RefCell<Vec<std::rc::Weak<dyn std::any::Any>>>,
     // Our layer (UNIV-7710): whether this instance owes time: a motion by
     // command plays on it, or a box of it is leaving
     // (`RuntimeArtboardDirtyHandle::owes_time`).
@@ -167,21 +166,11 @@ impl Default for RuntimeArtboardDirtyHandle {
 }
 impl RuntimeArtboardDirtyHandle {
     /// Our layer (UNIV-7604): a state machine instance bound to this
-    /// artboard instance.
-    pub(crate) fn bind_state_machine(&self, machine: Weak<RefCell<StateMachineInstance>>) {
+    /// artboard instance, by an anchor that lives exactly as long as it.
+    pub(crate) fn bind_state_machine(&self, anchor: std::rc::Weak<dyn std::any::Any>) {
         let mut machines = self.0.bound_machines.borrow_mut();
-        machines.retain(|machine| machine.upgrade().is_some());
-        machines.push(machine);
-    }
-    /// Our layer (UNIV-7709): the live state machine instances bound to this
-    /// artboard instance, in the order they were bound.
-    pub(crate) fn bound_state_machines(&self) -> Vec<Rc<RefCell<StateMachineInstance>>> {
-        self.0
-            .bound_machines
-            .borrow()
-            .iter()
-            .filter_map(Weak::upgrade)
-            .collect()
+        machines.retain(|machine| machine.strong_count() > 0);
+        machines.push(anchor);
     }
     /// Our layer (UNIV-7604): whether a state machine instance is bound to
     /// this artboard instance and still alive.
@@ -190,11 +179,22 @@ impl RuntimeArtboardDirtyHandle {
             .bound_machines
             .borrow()
             .iter()
-            .any(|machine| machine.upgrade().is_some())
+            .any(|machine| machine.strong_count() > 0)
+    }
+    /// Our layer (UNIV-8082): live settling anchors currently bound to this
+    /// artboard instance, read only on the command-batch path to confirm no
+    /// live bound machine was omitted from the batch's machine list.
+    pub(crate) fn live_bound_machine_anchors(&self) -> Vec<Rc<dyn std::any::Any>> {
+        self.0
+            .bound_machines
+            .borrow()
+            .iter()
+            .filter_map(std::rc::Weak::upgrade)
+            .collect()
     }
     #[cfg(test)]
     pub(crate) fn bound_machine_entry_size() -> usize {
-        std::mem::size_of::<Weak<RefCell<StateMachineInstance>>>()
+        std::mem::size_of::<std::rc::Weak<dyn std::any::Any>>()
     }
     /// Our layer (UNIV-7710): this instance's own motions and exits began or
     /// stopped owing time (`Artboard::note_owed_time`, their one caller).

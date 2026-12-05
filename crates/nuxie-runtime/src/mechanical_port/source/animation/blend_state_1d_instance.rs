@@ -29,20 +29,33 @@ where
     }
 
     fn apply(&mut self, artboard: &RuntimeArtboardInstanceWeakHandle, mix: f32) {
-        if let Some(targets) = self.targets.clone() {
-            let mut targets: &MotionTargets = &targets;
-            BlendState1DInstance::apply(self, &mut targets, mix);
-        } else if let Some(mut artboard) = artboard.upgrade() {
+        if let Some(mut artboard) = artboard.upgrade() {
             BlendState1DInstance::apply(self, &mut artboard, mix);
         }
     }
 
+    fn advance_on(
+        &mut self,
+        seconds: f32,
+        machine: &mut StateMachineInstance,
+        targets: &MotionTargets,
+    ) {
+        Self::advance_on(self, seconds, machine, targets);
+    }
+
+    fn apply_on(
+        &mut self,
+        _artboard: &RuntimeArtboardInstanceWeakHandle,
+        targets: &MotionTargets,
+        mix: f32,
+    ) {
+        let mut targets = targets;
+        BlendState1DInstance::apply(self, &mut targets, mix);
+    }
+
     /// Its reset, written from its targets when made (`new_on`), is
     /// written again with `slot` read now (`AnimationResetFactory::rebound`).
-    fn targets_changed(&mut self, slot: u32) {
-        let Some(targets) = self.targets.clone() else {
-            return;
-        };
+    fn targets_changed(&mut self, targets: &MotionTargets, slot: u32) {
         let Some(old) = self.animation_reset.take() else {
             return;
         };
@@ -50,7 +63,7 @@ where
         self.animation_reset = Some(AnimationResetFactory::rebound(
             old,
             &Self::reset_animations(&blend_animations),
-            &*targets,
+            targets,
             true,
             slot,
         ));
@@ -94,8 +107,6 @@ where
     from: Option<usize>,
     to: Option<usize>,
     animation_reset: Option<AnimationReset>,
-    /// Nuxie: an animator's targets, when it plays on them (`play_on`).
-    targets: Option<Rc<MotionTargets>>,
 }
 
 impl<K, T> BlendState1DInstance<K, T>
@@ -105,7 +116,7 @@ where
 {
     pub fn new<R>(
         state: CoreHandle,
-        instance: &R,
+        instance: &mut R,
         artboard: RuntimeArtboardInstanceWeakHandle,
     ) -> Self
     where
@@ -114,36 +125,59 @@ where
         let (flags, blend_animations) = state
             .with_downcast::<K, _>(|state| (state.flags(), state.animations()))
             .expect("BlendState1DInstance retains its typed BlendState");
-        let animation_reset = (flags & LayerStateFlags::RESET.0 != 0).then(|| {
-            AnimationResetFactory::from_animation_handles(
-                &Self::reset_animations(&blend_animations),
+        let animation_reset = if flags & LayerStateFlags::RESET.0 != 0 {
+            let animations: Vec<CoreHandle> = blend_animations
+                .iter()
+                .filter_map(|blend_animation| {
+                    blend_animation
+                        .with_downcast::<T, _>(BlendAnimationDefinition::animation)
+                        .flatten()
+                })
+                .collect();
+            Some(AnimationResetFactory::from_animation_handles(
+                &animations,
                 instance,
                 true,
-            )
-        });
+            ))
+        } else {
+            None
+        };
 
         Self {
             base: BlendStateInstance::new(state, artboard),
             from: None,
             to: None,
             animation_reset,
-            targets: None,
         }
     }
 
     /// Nuxie: the state made for an animator, on its `targets` by slot
     /// (`artboard_motions`): its reset reads them, never the artboard's
     /// table, where a slot names some other object; its animations play on
-    /// them; and its reset seeds through them.
+    /// them; and its reset seeds through them at `apply_on`.
     pub(crate) fn new_on(
         state: CoreHandle,
         targets: &Rc<MotionTargets>,
         artboard: RuntimeArtboardInstanceWeakHandle,
     ) -> Self {
-        let mut instance = Self::new(state, &**targets, artboard);
-        instance.base.play_on(targets);
-        instance.targets = Some(Rc::clone(targets));
-        instance
+        let (flags, blend_animations) = state
+            .with_downcast::<K, _>(|state| (state.flags(), state.animations()))
+            .expect("BlendState1DInstance retains its typed BlendState");
+        let animation_reset = (flags & LayerStateFlags::RESET.0 != 0).then(|| {
+            AnimationResetFactory::from_animation_handles(
+                &Self::reset_animations(&blend_animations),
+                &**targets,
+                true,
+            )
+        });
+        let mut base = BlendStateInstance::new(state, artboard);
+        base.play_on(targets);
+        Self {
+            base,
+            from: None,
+            to: None,
+            animation_reset,
+        }
     }
 
     /// The animations a reset of this state covers: each blended one's.
@@ -181,6 +215,70 @@ where
 
     pub fn advance(&mut self, seconds: f32, machine: &mut StateMachineInstance) {
         self.base.advance(seconds, machine);
+
+        let value_source = self
+            .base
+            .with_blend_state(BlendState1DDefinition::value_source);
+        let value = match value_source {
+            BlendState1DValueSource::Default => 0.0,
+            BlendState1DValueSource::Input(input_id) if input_id != u32::MAX => machine
+                .number_input_value(input_id)
+                .expect("validated one-dimensional blend input remains numeric"),
+            BlendState1DValueSource::Input(_) => 0.0,
+            BlendState1DValueSource::ViewModel(property) => machine
+                .bindable_property_number_value(&property)
+                .unwrap_or(0.0),
+        };
+
+        let index = self.animation_index(value);
+        self.to = (index < self.base.animation_instances.len()).then_some(index);
+        self.from = index
+            .checked_sub(1)
+            .filter(|candidate| *candidate < self.base.animation_instances.len());
+
+        let to_value = self
+            .to
+            .map(|slot| {
+                self.base.animation_instances[slot]
+                    .with_blend_animation(BlendAnimation1DDefinition::value)
+            })
+            .unwrap_or(0.0);
+        let from_value = self
+            .from
+            .map(|slot| {
+                self.base.animation_instances[slot]
+                    .with_blend_animation(BlendAnimation1DDefinition::value)
+            })
+            .unwrap_or(0.0);
+        let (to_mix, from_mix) =
+            if self.to.is_none() || self.from.is_none() || to_value == from_value {
+                (1.0, 1.0)
+            } else {
+                let to_mix = (value - from_value) / (to_value - from_value);
+                (to_mix, 1.0 - to_mix)
+            };
+
+        for animation in &mut self.base.animation_instances {
+            let animation_value = animation.with_blend_animation(BlendAnimation1DDefinition::value);
+            if self.to.is_some() && animation_value == to_value {
+                animation.mix(to_mix);
+            } else if self.from.is_some() && animation_value == from_value {
+                animation.mix(from_mix);
+            } else {
+                animation.mix(0.0);
+            }
+        }
+    }
+
+    /// Nuxie: `advance` for an animator, resolving keyed callbacks through
+    /// `targets` by slot.
+    pub(crate) fn advance_on(
+        &mut self,
+        seconds: f32,
+        machine: &mut StateMachineInstance,
+        targets: &MotionTargets,
+    ) {
+        self.base.advance_on(seconds, machine, targets);
 
         let value_source = self
             .base

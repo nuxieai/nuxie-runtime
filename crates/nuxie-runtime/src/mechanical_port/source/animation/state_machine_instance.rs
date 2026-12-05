@@ -483,14 +483,10 @@ impl StateMachineLayerInstance {
 
     fn make_state_instance(
         state: CoreHandle,
-        machine: &StateMachineInstance,
+        artboard: &RuntimeArtboardInstanceWeakHandle,
     ) -> RuntimeStateInstanceHandle {
-        let artboard = machine.artboard_instance.clone();
         let behavior = state
-            .with(|state| match &machine.targets {
-                Some(targets) => state.layer_state_make_animator_instance(artboard, targets),
-                None => state.layer_state_make_instance(artboard),
-            })
+            .with(|state| state.layer_state_make_instance(artboard.clone()))
             .flatten()
             .expect("an imported LayerState must provide makeInstance");
         RuntimeStateInstanceHandle::new(state, behavior)
@@ -732,7 +728,7 @@ impl StateMachineLayerInstance {
                     let (object_id, properties) = keyed_object.with_downcast::<KeyedObject, _>(|object| {
                         (object.base.object_id(), object.keyed_properties().to_vec())
                     }).expect("keyed object");
-                    let Some(object) = machine.resolve_keyed_object(object_id) else {
+                    let Some(object) = machine.resolve_artboard_object(object_id) else {
                         continue;
                     };
                     for property in properties {
@@ -948,7 +944,10 @@ impl StateMachineLayerInstance {
         }
         // Recheck on every update until needed, including transitions added
         // after construction. The layer definition itself remains pinned.
-        self.any_state_instance = Some(Self::make_state_instance(any_state, machine));
+        self.any_state_instance = Some(Self::make_state_instance(
+            any_state,
+            &machine.artboard_instance,
+        ));
     }
 
     fn update_state(&mut self, machine: &mut StateMachineInstance) -> bool {
@@ -1137,7 +1136,7 @@ impl StateMachineLayerInstance {
             self.current_state = None;
             return;
         };
-        let current = Self::make_state_instance(state_to, machine);
+        let current = Self::make_state_instance(state_to, &machine.artboard_instance);
         self.current_state = Some(current.clone());
         let state = current.definition();
         let events = Self::layer_component_events(&state);
@@ -1313,10 +1312,8 @@ impl StateMachineLayerInstance {
         }
     }
 
-    /// The animations a transition's reset covers: the state it leaves's,
-    /// then the state it enters's.
-    fn transition_animations(&self) -> Vec<CoreHandle> {
-        [self.state_from.as_ref(), self.current_state.as_ref()]
+    fn build_animation_reset_for_transition(&mut self, machine: &StateMachineInstance) {
+        let animations = [self.state_from.as_ref(), self.current_state.as_ref()]
             .into_iter()
             .flatten()
             .filter_map(|state| {
@@ -1325,50 +1322,16 @@ impl StateMachineLayerInstance {
                     .with_downcast::<AnimationState, _>(AnimationState::animation)
                     .flatten()
             })
-            .collect()
-    }
-
-    /// Nuxie (`RuntimeStateMachineInstanceHandle::targets_changed`): slot
-    /// `slot` of `targets` was bound. The transition's reset, written at
-    /// its start from what each slot held, is written again with `slot`
-    /// read now (`AnimationResetFactory::rebound`), and each state this
-    /// layer holds is told.
-    fn targets_changed(&mut self, targets: &MotionTargets, slot: u32) {
-        if let Some(old) = self.animation_reset.take() {
-            self.animation_reset = Some(AnimationResetFactory::rebound(
-                old,
-                &self.transition_animations(),
-                targets,
-                false,
-                slot,
-            ));
-        }
-        for state in [
-            &self.any_state_instance,
-            &self.state_from,
-            &self.current_state,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            state.with_state_mut(|state| state.targets_changed(slot));
-        }
-    }
-
-    fn build_animation_reset_for_transition(&mut self, machine: &StateMachineInstance) {
-        let animations = self.transition_animations();
-        self.animation_reset = Some(match &machine.targets {
-            Some(targets) => {
-                AnimationResetFactory::from_animation_handles(&animations, &**targets, false)
-            }
-            None => {
-                let artboard = machine
-                    .artboard_instance
-                    .upgrade()
-                    .expect("a state-machine layer retains its artboard instance");
-                AnimationResetFactory::from_animation_handles(&animations, &artboard, false)
-            }
-        });
+            .collect::<Vec<_>>();
+        let artboard = machine
+            .artboard_instance
+            .upgrade()
+            .expect("a state-machine layer retains its artboard instance");
+        self.animation_reset = Some(AnimationResetFactory::from_animation_handles(
+            &animations,
+            &artboard,
+            false,
+        ));
     }
 
     fn profile_state_name(instance: Option<&RuntimeStateInstanceHandle>) -> String {
@@ -1583,34 +1546,20 @@ impl StateMachineLayerInstance {
         // The only place a layer's owed pose is paid.
         self.pose_owed = false;
         if let Some(animation_reset) = self.animation_reset.as_ref() {
-            if let Some(targets) = &machine.targets {
-                animation_reset.apply(&mut &**targets);
-            } else {
-                let mut artboard = machine
-                    .artboard_instance
-                    .upgrade()
-                    .expect("a state-machine layer retains its artboard instance");
-                animation_reset.apply(&mut artboard);
-            }
+            let mut artboard = machine
+                .artboard_instance
+                .upgrade()
+                .expect("a state-machine layer retains its artboard instance");
+            animation_reset.apply(&mut artboard);
         }
         if let Some(hold_animation) = self.hold_animation.clone() {
             let artboard = machine
                 .artboard_instance
                 .upgrade()
                 .expect("a state-machine layer retains its artboard instance");
-            if let Some(targets) = &machine.targets {
-                targets.apply(
-                    &artboard,
-                    &LinearAnimationOwner::Authored(hold_animation),
-                    self.hold_time,
-                    self.mix_from,
-                    None,
-                );
-            } else {
-                hold_animation.with_downcast_mut::<LinearAnimation, _>(|animation| {
-                    artboard.apply_linear_animation(animation, self.hold_time, self.mix_from, None)
-                });
-            }
+            hold_animation.with_downcast_mut::<LinearAnimation, _>(|animation| {
+                artboard.apply_linear_animation(animation, self.hold_time, self.mix_from, None)
+            });
             self.hold_animation = None;
         }
         let interpolator = self.transition.as_ref().and_then(|transition| {
@@ -1657,6 +1606,613 @@ impl StateMachineLayerInstance {
                 .flatten()
                 .is_some()
         })
+    }
+
+    /// Nuxie: `init` for an animator, whose keyed objects name `targets` by
+    /// slot (`artboard_motions`). The file path (`init`) stays untouched.
+    fn init_on(
+        &mut self,
+        state_machine_instance: &mut StateMachineInstance,
+        layer: CoreHandle,
+        targets: &Rc<MotionTargets>,
+    ) {
+        debug_assert!(self.layer.is_none());
+        let entry = layer
+            .with_downcast::<StateMachineLayer, _>(StateMachineLayer::entry_state)
+            .flatten()
+            .expect("an imported state-machine layer has EntryState");
+        self.has_state_holds = layer
+            .with_downcast::<StateMachineLayer, _>(StateMachineLayer::has_state_holds)
+            .expect("a state-machine layer instance retains its StateMachineLayer");
+        self.layer = Some(layer);
+        self.change_state_on(state_machine_instance, Some(entry), targets);
+    }
+
+    fn make_animator_state_instance(
+        state: CoreHandle,
+        artboard: &RuntimeArtboardInstanceWeakHandle,
+        targets: &Rc<MotionTargets>,
+    ) -> RuntimeStateInstanceHandle {
+        let behavior = state
+            .with(|state| state.layer_state_make_animator_instance(artboard.clone(), targets))
+            .flatten()
+            .expect("an imported LayerState must provide makeInstance");
+        RuntimeStateInstanceHandle::new(state, behavior)
+    }
+
+    #[cfg(feature = "testing")]
+    fn verify_frozen_pose_on(&self, machine: &StateMachineInstance, targets: &MotionTargets) {
+        use crate::mechanical_port::source::animation::{
+            keyed_object::KeyedObject, keyed_property::KeyedProperty, keyframe_bool::KeyFrameBool,
+            keyframe_color::KeyFrameColor, keyframe_double::KeyFrameDouble,
+            keyframe_id::KeyFrameId, keyframe_int::KeyFrameInt, keyframe_string::KeyFrameString,
+            keyframe_uint::KeyFrameUint,
+        };
+        use crate::mechanical_port::source::generated::animation::animation_state_base::AnimationStateBase;
+        let Some(current) = &self.current_state else {
+            return;
+        };
+        if current.definition().core_type() != Some(AnimationStateBase::TYPE_KEY) {
+            return;
+        }
+        current.first_animation(|instance| {
+            instance.with_animation(|animation| {
+                if animation.num_keyed_objects() == 0 {
+                    return;
+                }
+                FROZEN_POSE_ADVANCES.with(|count| count.set(count.get().wrapping_add(1)));
+                let seconds = animation.base.cells().quantized(instance.time());
+                for o in 0..animation.num_keyed_objects() {
+                    let keyed_object = animation.get_object(o).expect("keyed object");
+                    let (object_id, properties) = keyed_object.with_downcast::<KeyedObject, _>(|object| {
+                        (object.base.object_id(), object.keyed_properties().to_vec())
+                    }).expect("keyed object");
+                    let Some(object) = targets.resolve(object_id) else {
+                        continue;
+                    };
+                    for property in properties {
+                        let (key, frames) = property.with_downcast::<KeyedProperty, _>(|property| {
+                            (property.base.property_key(), property.keyframes().to_vec())
+                        }).expect("keyed property");
+                        if frames.is_empty() || CoreRegistry::is_callback(key) {
+                            continue;
+                        }
+                        let frame_seconds = |frame: &CoreHandle| frame.with(|frame| frame.keyframe_seconds()).flatten().expect("keyframe seconds");
+                        let frame = if frames.len() == 1 || seconds <= frame_seconds(&frames[0]) {
+                            &frames[0]
+                        } else {
+                            frames.last().unwrap()
+                        };
+                        if frames.len() > 1 && frame == frames.last().unwrap() && seconds < frame_seconds(frame) {
+                            eprintln!("Frozen animation {} is between keyframes of property {} at {}", animation.base.name(), key, seconds);
+                            std::process::abort();
+                        }
+                        let key = key as i32;
+                        let in_place = if let Some(value) = frame.with_downcast::<KeyFrameDouble, _>(|frame| frame.base.value()) {
+                            CoreRegistry::get_double_handle(&object, key) == Some(value)
+                        } else if let Some(value) = frame.with_downcast::<KeyFrameColor, _>(|frame| frame.base.value()) {
+                            CoreRegistry::get_color_handle(&object, key) == Some(value)
+                        } else if let Some(value) = frame.with_downcast::<KeyFrameId, _>(|frame| frame.base.value()) {
+                            CoreRegistry::get_uint_handle(&object, key) == Some(value)
+                        } else if let Some(value) = frame.with_downcast::<KeyFrameUint, _>(|frame| frame.base.value()) {
+                            CoreRegistry::get_uint_handle(&object, key) == Some(value)
+                        } else if let Some(value) = frame.with_downcast::<KeyFrameInt, _>(|frame| frame.base.value()) {
+                            CoreRegistry::get_int_handle(&object, key) == Some(value)
+                        } else if let Some(value) = frame.with_downcast::<KeyFrameBool, _>(|frame| frame.base.value()) {
+                            CoreRegistry::get_bool_handle(&object, key) == Some(value)
+                        } else if let Some(value) = frame.with_downcast::<KeyFrameString, _>(|frame| frame.base.value().to_owned()) {
+                            CoreRegistry::get_string_handle(&object, key) == Some(value)
+                        } else {
+                            eprintln!("Frozen animation {} keys property {} with an unverifiable keyframe type {:?}", animation.base.name(), key, frame.core_type());
+                            std::process::abort();
+                        };
+                        if !in_place {
+                            let layer_name = self.layer.as_ref().and_then(|layer| layer.with(|layer| layer.state_machine_component_name())).flatten().unwrap_or_default();
+                            let artboard_name = machine.artboard_instance.with_artboard(|artboard| artboard.name().to_owned()).unwrap_or_default();
+                            eprintln!("Frozen animation {} in layer {} on artboard {} would have changed property {} of object {}", animation.base.name(), layer_name, artboard_name, key, object_id);
+                            std::process::abort();
+                        }
+                    }
+                }
+            });
+        }).expect("AnimationState instance");
+    }
+
+    /// Nuxie: `advance` for an animator, passing `targets` from the command
+    /// layer without storing it on `StateMachineInstance`.
+    fn advance_on(
+        &mut self,
+        machine: &mut StateMachineInstance,
+        targets: &Rc<MotionTargets>,
+        seconds: f32,
+        new_frame: bool,
+        pose_since: u32,
+    ) -> bool {
+        #[cfg(feature = "tools")]
+        let _write_source = super::super::viewmodel::write_attribution::WriteAttributionScope::new(
+            super::super::viewmodel::write_attribution::WriteSourceKind::layer,
+            self.layer.as_ref().map_or(0, CoreHandle::slot_address),
+            Some(machine as *const StateMachineInstance as usize),
+        );
+        if new_frame {
+            self.state_machine_changed_on_advance = false;
+        }
+        self.state_held = self.has_state_holds && self.is_state_held(machine);
+        if self.state_held {
+            return self.advance_held_on(machine, targets);
+        }
+        if self.is_frozen(machine, pose_since) {
+            machine.mark_frozen_layer_searched(&self.occurrence);
+            #[cfg(feature = "testing")]
+            FROZEN_LAYER_ADVANCES.with(|count| count.set(count.get() + 1));
+            #[cfg(feature = "testing")]
+            self.verify_frozen_pose_on(machine, targets);
+            return false;
+        }
+        if let Some(current) = self.current_state.clone() {
+            let seconds = seconds + std::mem::take(&mut self.held_spill);
+            current.with_state_mut(|state| state.advance_on(seconds, machine, targets));
+        }
+        self.update_mix(machine, seconds);
+        if let Some(from) = self.state_from.clone()
+            && self.mix < 1.0
+            && !self.hold_animation_from
+        {
+            from.with_state_mut(|state| state.advance_on(seconds, machine, targets));
+        }
+        self.apply_on(machine, targets);
+        let mut changed = false;
+        for iteration in 0.. {
+            if !self.update_state_on(machine, targets) {
+                break;
+            }
+            changed = true;
+            if !self.pose_owed {
+                self.apply_on(machine, targets);
+            }
+            if iteration == Self::MAX_ITERATIONS {
+                self.report_max_iterations(machine);
+                return false;
+            }
+        }
+        if let Some(current) = self.current_state.clone() {
+            current.with_state_mut(|state| state.clear_spilled_time());
+        }
+        changed
+            || self.mix != 1.0
+            || self.waiting_for_exit
+            || self
+                .current_state
+                .as_ref()
+                .is_some_and(|current| current.with_state(|state| state.keep_going()))
+    }
+
+    fn advance_held_on(
+        &mut self,
+        machine: &mut StateMachineInstance,
+        targets: &Rc<MotionTargets>,
+    ) -> bool {
+        self.settled.set(false);
+        self.pose_owed = true;
+        #[cfg(feature = "testing")]
+        HELD_LAYER_ADVANCES.with(|count| count.set(count.get() + 1));
+        for iteration in 0.. {
+            if !self.update_state_on(machine, targets) {
+                break;
+            }
+            if iteration == Self::MAX_ITERATIONS {
+                self.report_max_iterations(machine);
+                return false;
+            }
+        }
+        if let Some(current) = self.current_state.clone() {
+            current.with_state_mut(|state| state.clear_spilled_time());
+        }
+        true
+    }
+
+    fn ensure_any_state_instance_on(
+        &mut self,
+        machine: &StateMachineInstance,
+        targets: &Rc<MotionTargets>,
+    ) {
+        if self.any_state_instance.is_some() {
+            return;
+        }
+        let Some(any_state) = self.layer.as_ref().and_then(|layer| {
+            layer
+                .with_downcast::<StateMachineLayer, _>(StateMachineLayer::any_state)
+                .flatten()
+        }) else {
+            return;
+        };
+        if any_state
+            .with(|state| state.layer_state_transition_count())
+            .flatten()
+            .expect("an authored LayerState must expose transition count")
+            == 0
+        {
+            return;
+        }
+        self.any_state_instance = Some(Self::make_animator_state_instance(
+            any_state,
+            &machine.artboard_instance,
+            targets,
+        ));
+    }
+
+    fn update_state_on(
+        &mut self,
+        machine: &mut StateMachineInstance,
+        targets: &Rc<MotionTargets>,
+    ) -> bool {
+        if !self.state_held
+            && self.is_transitioning()
+            && !self
+                .transition
+                .as_ref()
+                .expect("active transition")
+                .with(|transition| transition.state_transition_enable_early_exit())
+                .flatten()
+                .expect("an authored StateTransition must expose early-exit enablement")
+        {
+            machine.mark_view_model_changes_searched(&self.occurrence);
+            return false;
+        }
+        self.waiting_for_exit = false;
+        self.ensure_any_state_instance_on(machine, targets);
+        if self.settled.get() {
+            machine.mark_view_model_changes_searched(&self.occurrence);
+            #[cfg(feature = "testing")]
+            {
+                self.verify_settled(machine);
+                SETTLED_LAYER_SKIPS.with(|count| count.set(count.get() + 1));
+            }
+            return false;
+        }
+        machine.mark_view_model_changes_searched(&self.occurrence);
+        if let Some(any_state) = self.any_state_instance.clone() {
+            if self.try_change_state_from_on(machine, targets, Some(any_state)) {
+                return true;
+            }
+        }
+        if let Some(current_state) = self.current_state.clone() {
+            if self.try_change_state_from_on(machine, targets, Some(current_state)) {
+                return true;
+            }
+        }
+        if !self.waiting_for_exit
+            && !machine.settling.binds_pending.get()
+            && Self::is_settle_safe(self.any_state_instance.as_ref())
+            && Self::is_settle_safe(self.current_state.as_ref())
+            && !self.pose_owed
+        {
+            self.settled.set(true);
+            machine.settling.any_settled.set(true);
+        }
+        false
+    }
+
+    fn change_state_on(
+        &mut self,
+        machine: &mut StateMachineInstance,
+        state_to: Option<CoreHandle>,
+        targets: &Rc<MotionTargets>,
+    ) {
+        if self
+            .current_state
+            .as_ref()
+            .map(RuntimeStateInstanceHandle::definition_ref)
+            == state_to.as_ref()
+        {
+            return;
+        }
+        self.settled.set(false);
+        if self.has_state_holds {
+            self.current_state_holds = match (&state_to, &self.layer) {
+                (Some(state), Some(layer)) => layer
+                    .with_downcast::<StateMachineLayer, _>(|layer| layer.state_holds_of(state))
+                    .expect("a state-machine layer instance retains its StateMachineLayer"),
+                _ => Vec::new(),
+            };
+            self.held_spill = 0.0;
+        }
+        if let Some(current) = self.current_state.clone() {
+            let state = current.definition();
+            let events = Self::layer_component_events(&state);
+            self.fire_events(machine, 1, &events);
+            let actions = Self::layer_component_listener_actions(&state);
+            self.perform_listener_actions(machine, 1, &actions);
+        }
+        let Some(state_to) = state_to else {
+            self.current_state = None;
+            return;
+        };
+        let current =
+            Self::make_animator_state_instance(state_to, &machine.artboard_instance, targets);
+        self.current_state = Some(current.clone());
+        let state = current.definition();
+        let events = Self::layer_component_events(&state);
+        self.fire_events(machine, 0, &events);
+        let actions = Self::layer_component_listener_actions(&state);
+        self.perform_listener_actions(machine, 0, &actions);
+    }
+
+    /// The animations a transition's reset covers: the state it leaves's,
+    /// then the state it enters's.
+    fn transition_animations(&self) -> Vec<CoreHandle> {
+        [self.state_from.as_ref(), self.current_state.as_ref()]
+            .into_iter()
+            .flatten()
+            .filter_map(|state| {
+                state
+                    .definition()
+                    .with_downcast::<AnimationState, _>(AnimationState::animation)
+                    .flatten()
+            })
+            .collect()
+    }
+
+    /// Nuxie (`RuntimeStateMachineInstanceHandle::targets_changed`): slot
+    /// `slot` of `targets` was bound. The transition's reset, written at
+    /// its start from what each slot held, is written again with `slot`
+    /// read now (`AnimationResetFactory::rebound`), and each state this
+    /// layer holds is told.
+    fn targets_changed(&mut self, targets: &MotionTargets, slot: u32) {
+        if let Some(old) = self.animation_reset.take() {
+            self.animation_reset = Some(AnimationResetFactory::rebound(
+                old,
+                &self.transition_animations(),
+                targets,
+                false,
+                slot,
+            ));
+        }
+        for state in [
+            &self.any_state_instance,
+            &self.state_from,
+            &self.current_state,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            state.with_state_mut(|state| state.targets_changed(targets, slot));
+        }
+    }
+
+    fn build_animation_reset_for_transition_on(&mut self, targets: &MotionTargets) {
+        let animations = self.transition_animations();
+        self.animation_reset = Some(AnimationResetFactory::from_animation_handles(
+            &animations,
+            targets,
+            false,
+        ));
+    }
+
+    fn try_change_state_from_on(
+        &mut self,
+        machine: &mut StateMachineInstance,
+        targets: &Rc<MotionTargets>,
+        from_instance: Option<RuntimeStateInstanceHandle>,
+    ) -> bool {
+        let Some(from_instance) = from_instance else {
+            return false;
+        };
+        let out_state = self.current_state.clone();
+        let Some(transition) = self.find_allowed_transition(machine, from_instance) else {
+            return false;
+        };
+        self.clear_animation_reset();
+        let state_to = transition
+            .with(|transition| transition.state_transition_state_to())
+            .flatten();
+        let out_state_holds = std::mem::take(&mut self.current_state_holds);
+        self.change_state_on(machine, state_to, targets);
+        self.state_machine_changed_on_advance = true;
+        {
+            use crate::mechanical_port::source::profiler::rive_profile;
+            if rive_profile::global_transition_enabled() {
+                let artboard = machine
+                    .artboard_instance
+                    .upgrade()
+                    .expect("live layer Artboard");
+                let artboard_name =
+                    artboard.with_artboard(|artboard| artboard.base.name().to_owned());
+                let layer_name = self
+                    .layer
+                    .as_ref()
+                    .expect("layer definition")
+                    .with_downcast::<StateMachineLayer, _>(|layer| layer.base.name().to_owned())
+                    .expect("live StateMachineLayer");
+                rive_profile::record_global_transition(
+                    &artboard_name,
+                    &machine.name(),
+                    &layer_name,
+                    &Self::profile_state_name(out_state.as_ref()),
+                    &Self::profile_state_name(self.current_state.as_ref()),
+                    &rive_profile::artboard_path(&artboard.core_handle()),
+                );
+            }
+        }
+        self.transition = Some(transition.clone());
+        self.transition_duration_property = machine.find_transition_property_instance(
+            &transition,
+            StateTransitionBase::DURATION_PROPERTY_KEY as u32,
+        );
+        let events = Self::layer_component_events(&transition);
+        self.fire_events(machine, 0, &events);
+        let actions = Self::layer_component_listener_actions(&transition);
+        self.perform_listener_actions(machine, 0, &actions);
+        self.transition_completed = self.resolved_duration() == 0;
+        if self.transition_completed {
+            let events = Self::layer_component_events(&transition);
+            self.fire_events(machine, 1, &events);
+            let actions = Self::layer_component_listener_actions(&transition);
+            self.perform_listener_actions(machine, 1, &actions);
+        }
+        self.state_from = out_state;
+        self.from_state_holds = out_state_holds;
+        if !self.transition_completed {
+            self.build_animation_reset_for_transition_on(targets);
+        }
+        if let Some(out_state) = self.state_from.clone() {
+            let hold_animation = out_state
+                .definition()
+                .with_downcast::<AnimationState, _>(AnimationState::animation)
+                .flatten();
+            let use_exit = transition
+                .with(|transition| {
+                    transition
+                        .as_state_transition()
+                        .map(|transition| transition.enable_exit_time())
+                })
+                .flatten()
+                .expect("an authored StateTransition must expose exit-time enablement")
+                && hold_animation.is_some();
+            let pause_on_exit = transition
+                .with(|transition| transition.state_transition_pause_on_exit())
+                .flatten()
+                .expect("an authored StateTransition must expose pause-on-exit");
+            let applied = if pause_on_exit && use_exit {
+                let exit_time_is_percentage = transition
+                    .with(|transition| {
+                        transition
+                            .as_state_transition()
+                            .map(|transition| transition.exit_time_is_percentage())
+                    })
+                    .flatten()
+                    .expect("an authored StateTransition must expose exit-time units");
+                let authored_exit_time = transition
+                    .with(|transition| {
+                        transition
+                            .as_state_transition()
+                            .map(|transition| transition.base.exit_time())
+                    })
+                    .flatten()
+                    .expect("an authored StateTransition must expose exit time");
+                let exit_time = if exit_time_is_percentage {
+                    let exit_animation = transition
+                        .with_downcast::<crate::mechanical_port::source::animation::blend_state_transition::BlendStateTransition, _>(|transition| transition.exit_time_animation(Some(&out_state)))
+                        .unwrap_or_else(|| hold_animation.clone());
+                    let (start, duration) = exit_animation
+                        .and_then(|animation| {
+                            animation.with_downcast::<LinearAnimation, _>(|animation| {
+                                (animation.start_time(), animation.duration_seconds())
+                            })
+                        })
+                        .unwrap_or((0.0, 0.0));
+                    start + authored_exit_time as f32 / 100.0 * duration
+                } else {
+                    authored_exit_time as f32 / 1000.0
+                };
+                out_state.first_animation(|animation| animation.set_time(exit_time));
+                true
+            } else {
+                use_exit
+            };
+            if applied {
+                self.hold_animation = hold_animation;
+                self.hold_time = out_state
+                    .first_animation(|animation| animation.time())
+                    .unwrap_or(0.0);
+            }
+        }
+        self.mix_from = self.mix;
+        if self.mix != 0.0 {
+            self.hold_animation_from = transition
+                .with(|transition| transition.state_transition_pause_on_exit())
+                .flatten()
+                .expect("an authored StateTransition must expose pause-on-exit");
+        }
+        if self.has_state_holds {
+            #[cfg(feature = "testing")]
+            HOLD_CHECKS.with(|count| count.set(count.get() + 1));
+            self.state_held =
+                Self::any_hold_passes(&self.current_state_holds, machine, &self.occurrence)
+                    || (self.resolved_mix_time() > 0.0
+                        && Self::any_hold_passes(
+                            &self.from_state_holds,
+                            machine,
+                            &self.occurrence,
+                        ));
+            if self.state_held {
+                self.settled.set(false);
+                self.pose_owed = true;
+            }
+        }
+        if let Some(current) = self.current_state.clone() {
+            let advance_time = self
+                .state_from
+                .as_ref()
+                .filter(|from| {
+                    from.definition()
+                        .is_type_of(crate::mechanical_port::source::generated::animation::animation_state_base::AnimationStateBase::TYPE_KEY)
+                })
+                .and_then(|from| from.first_animation(|animation| animation.spilled_time()))
+                .unwrap_or(0.0);
+            if self.state_held {
+                self.held_spill = advance_time;
+            } else {
+                current.with_state_mut(|state| state.advance_on(advance_time, machine, targets));
+            }
+        }
+        self.mix = 0.0;
+        self.update_mix(machine, 0.0);
+        self.waiting_for_exit = false;
+        true
+    }
+
+    fn apply_on(&mut self, machine: &StateMachineInstance, targets: &MotionTargets) {
+        self.pose_owed = false;
+        if let Some(animation_reset) = self.animation_reset.as_ref() {
+            let mut targets = targets;
+            animation_reset.apply(&mut targets);
+        }
+        if let Some(hold_animation) = self.hold_animation.clone() {
+            let artboard = machine
+                .artboard_instance
+                .upgrade()
+                .expect("a state-machine layer retains its artboard instance");
+            targets.apply(
+                &artboard,
+                &LinearAnimationOwner::Authored(hold_animation),
+                self.hold_time,
+                self.mix_from,
+                None,
+            );
+            self.hold_animation = None;
+        }
+        let interpolator = self.transition.as_ref().and_then(|transition| {
+            transition
+                .with(|transition| transition.state_transition_interpolator())
+                .flatten()
+        }).map(|interpolator| {
+            if interpolator.is_type_of(crate::source::generated::scripted::scripted_interpolator_base::ScriptedInterpolatorBase::TYPE_KEY) {
+                machine.scripted_object(&interpolator).unwrap_or(interpolator)
+            } else {
+                interpolator
+            }
+        });
+        if let Some(state_from) = self.state_from.clone().filter(|_| self.mix < 1.0) {
+            let mix = interpolator
+                .as_ref()
+                .and_then(|interpolator| {
+                    crate::mechanical_port::source::animation::keyframe_interpolator::transform_occurrence(interpolator, self.mix_from)
+                })
+                .unwrap_or(self.mix_from);
+            state_from
+                .with_state_mut(|state| state.apply_on(&machine.artboard_instance, targets, mix));
+        }
+        if let Some(current_state) = self.current_state.clone() {
+            let mix = interpolator
+                .as_ref()
+                .and_then(|interpolator| {
+                    crate::mechanical_port::source::animation::keyframe_interpolator::transform_occurrence(interpolator, self.mix)
+                })
+                .unwrap_or(self.mix);
+            current_state
+                .with_state_mut(|state| state.apply_on(&machine.artboard_instance, targets, mix));
+        }
     }
 }
 
@@ -1757,8 +2313,32 @@ impl crate::mechanical_port::source::animation::keyed_callback_reporter::KeyedCa
     for StateMachineInstance
 {
     fn report_keyed_callback(&mut self, object_id: u32, property_key: u32, elapsed_seconds: f32) {
-        if let Some(target) = self.resolve_keyed_object(object_id) {
+        if let Some(target) = self.resolve_artboard_object(object_id) {
             let data = crate::mechanical_port::source::core::field_types::core_callback_type::CallbackData::new(Some(self), elapsed_seconds);
+            CoreRegistry::set_callback_handle(&target, property_key as i32, data);
+        }
+    }
+}
+
+/// Nuxie: keyed callback reporter for an animator, resolving keyed object ids
+/// through its `MotionTargets` by slot instead of the artboard's table.
+pub(crate) struct AnimatorCallbackReporter<'a> {
+    machine: &'a mut StateMachineInstance,
+    targets: &'a MotionTargets,
+}
+
+impl<'a> AnimatorCallbackReporter<'a> {
+    pub(crate) fn new(machine: &'a mut StateMachineInstance, targets: &'a MotionTargets) -> Self {
+        Self { machine, targets }
+    }
+}
+
+impl crate::mechanical_port::source::animation::keyed_callback_reporter::KeyedCallbackReporter
+    for AnimatorCallbackReporter<'_>
+{
+    fn report_keyed_callback(&mut self, object_id: u32, property_key: u32, elapsed_seconds: f32) {
+        if let Some(target) = self.targets.resolve(object_id) {
+            let data = crate::mechanical_port::source::core::field_types::core_callback_type::CallbackData::new(Some(self.machine), elapsed_seconds);
             CoreRegistry::set_callback_handle(&target, property_key as i32, data);
         }
     }
@@ -4185,18 +4765,25 @@ impl RuntimeStateMachineInstanceHandle {
     /// Nuxie: an animator's step in its instance's advance (UNIV-7604): the
     /// machine's advance, then the state changes it settles into, as a host's
     /// `advance_and_apply` takes them, each followed by an advance of no time.
-    /// Whether it wants another frame. A machine already advancing (a step
-    /// that reached its instance's advance again) is left as it is.
-    pub(crate) fn advance_animator(&self, seconds: f32, new_frame: bool) -> bool {
+    /// Its target table comes from the command layer (`artboard_motions`), so
+    /// `StateMachineInstance` keeps no field for it. Whether it wants another
+    /// frame. A machine already advancing (a step that reached its instance's
+    /// advance again) is left as it is.
+    pub(crate) fn advance_animator(
+        &self,
+        seconds: f32,
+        new_frame: bool,
+        targets: &Rc<MotionTargets>,
+    ) -> bool {
         let Ok(mut machine) = self.0.try_borrow_mut() else {
             return false;
         };
-        let mut keep_going = machine.advance(seconds, new_frame);
+        let mut keep_going = machine.advance_on(seconds, new_frame, targets);
         for _ in 0..Self::ANIMATOR_STATE_CHANGES {
-            if !machine.try_change_state() {
+            if !machine.try_change_state_on(targets) {
                 break;
             }
-            machine.advance(0.0, false);
+            machine.advance_on(0.0, false, targets);
             keep_going = true;
         }
         keep_going
@@ -4214,12 +4801,10 @@ impl RuntimeStateMachineInstanceHandle {
     /// one-dimensional blend's) is written again with `slot` read now; its
     /// animations resolve their targets at each apply and keep nothing.
     /// Then a settled layer applies again.
-    pub(crate) fn targets_changed(&self, slot: u32) {
+    pub(crate) fn targets_changed(&self, targets: &MotionTargets, slot: u32) {
         self.with_instance(|machine| {
-            if let Some(targets) = &machine.targets {
-                for layer in &machine.layers {
-                    layer.with_layer_mut(|layer| layer.targets_changed(targets, slot));
-                }
+            for layer in &machine.layers {
+                layer.with_layer_mut(|layer| layer.targets_changed(targets, slot));
             }
             machine.settling.unsettle();
         });
@@ -4506,9 +5091,6 @@ pub struct StateMachineInstance {
     // Nuxie: transfer host event references with live playback.
     nested_event_listener: NestedEventListener,
     nested_event_notifier: NestedEventNotifier,
-    /// Nuxie: an animator's targets (`new_animator`). Its keyed objects name
-    /// these by slot, and its states, resets and holds apply through them.
-    targets: Option<Rc<MotionTargets>>,
     #[cfg(feature = "tools")]
     input_changed_callback:
         crate::mechanical_port::source::animation::state_machine_input_instance::InputChangedCallbackSlot,
@@ -4720,7 +5302,6 @@ impl StateMachineInstance {
             scripting: Sidecar::default(),
             nested_event_listener: NestedEventListener::default(),
             nested_event_notifier: NestedEventNotifier::default(),
-            targets: None,
             #[cfg(feature = "tools")]
             input_changed_callback: Default::default(),
         };
@@ -4798,15 +5379,17 @@ impl StateMachineInstance {
 
     /// Nuxie: an animator, a machine made by command and played by
     /// `artboard_motions` (UNIV-7604). Its keyed objects name `targets` by
-    /// slot. It has its inputs and layers and nothing else: no listeners, no
-    /// hit tests, no data binds and no scripts. It derives no tree part and
-    /// does not bind itself to the artboard instance, so a batch has nothing
-    /// of it to follow (`follow_batch`) and it never holds back the drop
-    /// that starts an exit (`DropWhileStateMachineBound`).
+    /// slot; the command layer owns `targets` and passes it to `new_animator`,
+    /// `advance_animator` and `targets_changed`. It has its inputs and layers
+    /// and nothing else: no listeners, no hit tests, no data binds and no
+    /// scripts. It derives no tree part and does not bind itself to the
+    /// artboard instance, so a batch has nothing of it to follow
+    /// (`follow_batch`) and it never holds back the drop that starts an exit
+    /// (`DropWhileStateMachineBound`).
     pub(crate) fn new_animator(
         machine: CoreHandle,
         artboard_instance: RuntimeArtboardInstanceWeakHandle,
-        targets: Rc<MotionTargets>,
+        targets: &Rc<MotionTargets>,
     ) -> RuntimeStateMachineInstanceHandle {
         let settling = Rc::new(LayerSettling {
             row: artboard_instance
@@ -4834,7 +5417,6 @@ impl StateMachineInstance {
             scroll_taken: Vec::new(),
             scroll_taken_presses: Vec::new(),
             listener_groups: Vec::new(),
-            tree_sources: TreeSources::default(),
             host_dispatching: Rc::new(Cell::new(false)),
             capture_run_by_host: false,
             in_pointer_miss: false,
@@ -4843,14 +5425,15 @@ impl StateMachineInstance {
             parent_state_machine_instance: RuntimeStateMachineInstanceWeakHandle::default(),
             parent_nested_artboard: None,
             data_bind_container: DataBindContainer::default(),
-            hits_sorted_at: Some(0),
+            draw_order_change_counter: 0,
+            follows_tree: false,
+            hit_sort_owed: false,
             reporting: Sidecar::default(),
             bindables: Sidecar::default(),
             input_extras: Rc::new(RefCell::new(Sidecar::default())),
             scripting: Sidecar::default(),
             nested_event_listener: NestedEventListener::default(),
             nested_event_notifier: NestedEventNotifier::default(),
-            targets: Some(targets),
             #[cfg(feature = "tools")]
             input_changed_callback: Default::default(),
         };
@@ -4889,9 +5472,78 @@ impl StateMachineInstance {
             // Upstream seeds once per machine, even when there are no layers.
             let deterministic = DETERMINISTIC_MODE.load(Ordering::Relaxed);
             RandomProvider::seed(RandomProvider::layer_seed(deterministic));
-            instance.push_layers();
+            instance.push_layers_on(targets);
         });
         handle
+    }
+
+    /// Nuxie: `push_layers` for an animator, entering each layer on `targets`.
+    fn push_layers_on(&mut self, targets: &Rc<MotionTargets>) {
+        let layer_count = self
+            .machine
+            .with_downcast::<StateMachine, _>(StateMachine::layer_count)
+            .unwrap_or(0);
+        debug_assert!(layer_count <= u16::MAX as usize);
+        let layer_count = layer_count.min(u16::MAX as usize);
+        for index in 0..layer_count {
+            let Some(layer) = self
+                .machine
+                .with_downcast::<StateMachine, _>(|machine| machine.layer(index))
+                .flatten()
+            else {
+                continue;
+            };
+            let layer_instance =
+                RuntimeStateMachineLayerInstanceHandle::new(StateMachineLayerInstance::default());
+            layer_instance.with_layer_mut(|layer_instance| {
+                layer_instance.init_on(self, layer, targets);
+                self.settling
+                    .layers
+                    .borrow_mut()
+                    .push(layer_instance.settled.clone());
+            });
+            self.layers.push(layer_instance);
+        }
+    }
+
+    /// Nuxie: `advance` for an animator, resolving targets through `targets`.
+    fn advance_on(&mut self, seconds: f32, new_frame: bool, targets: &Rc<MotionTargets>) -> bool {
+        if new_frame {
+            self.needs_advance.set(false);
+        }
+        let pose_since = self.advance_change_serial;
+        self.advance_change_serial = match &self.settling.row {
+            Some(dirty) => dirty.change_serial(),
+            None => self
+                .artboard_instance
+                .with_artboard(|artboard| artboard.change_serial())
+                .expect("a state machine retains its ArtboardInstance"),
+        };
+        let layer_count = self.layers.len();
+        for index in 0..layer_count {
+            let layer = self.layers[index].clone();
+            if layer.with_layer_mut(|layer| {
+                layer.advance_on(self, targets, seconds, new_frame, pose_since)
+            }) {
+                self.needs_advance.set(true);
+            }
+        }
+        for input in self.input_instances.iter_mut().flatten() {
+            input.advanced();
+        }
+        self.needs_advance.get()
+    }
+
+    /// Nuxie: `try_change_state` for an animator, resolving targets through
+    /// `targets`.
+    fn try_change_state_on(&mut self, targets: &Rc<MotionTargets>) -> bool {
+        let mut changed = false;
+        let layer_count = self.layers.len();
+        for index in 0..layer_count {
+            let layer = self.layers[index].clone();
+            changed |= layer.with_layer_mut(|layer| layer.update_state_on(self, targets));
+        }
+        changed
     }
 
     pub fn listener_has(&self, listener: &CoreHandle, listener_type: ListenerType) -> bool {
@@ -8367,8 +9019,6 @@ impl StateMachineInstance {
             parent_nested_artboard: _,
             nested_event_listener: _,
             nested_event_notifier: _,
-            // An animator's targets, which its commands fill.
-            targets: _,
             // Made from the file with the machine, holding no state a reset
             // returns: the binds (their values come from the data context),
             // the CSS boxes it hit tests, and its script instances.
@@ -8515,15 +9165,6 @@ impl StateMachineInstance {
         self.artboard_instance
             .with_artboard(|artboard| artboard.base.resolve_handle(id))
             .flatten()
-    }
-
-    /// The object a keyed object's id names: in an animator, the object in
-    /// that slot of its targets; otherwise the artboard's object at that id.
-    pub(crate) fn resolve_keyed_object(&self, id: u32) -> Option<CoreHandle> {
-        match &self.targets {
-            Some(targets) => targets.resolve(id),
-            None => self.resolve_artboard_object(id),
-        }
     }
 
     pub fn resolve_event(&self, id: u32) -> Option<CoreHandle> {

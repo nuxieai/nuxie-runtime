@@ -6,7 +6,7 @@ use crate::mechanical_port::source::{
         linear_animation::LinearAnimation,
         linear_animation_instance::LinearAnimationInstance,
         state_instance::{StateInstance, StateInstanceBehavior},
-        state_machine_instance::StateMachineInstance,
+        state_machine_instance::{AnimatorCallbackReporter, StateMachineInstance},
     },
     artboard::{MotionTargets, RuntimeArtboardInstanceWeakHandle},
     core::CoreHandle,
@@ -43,6 +43,22 @@ impl StateInstanceBehavior for AnimationStateInstance {
 
     fn play_on(&mut self, targets: &Rc<MotionTargets>) {
         self.animation_instance.set_targets(Rc::clone(targets));
+    }
+
+    fn advance_on(
+        &mut self,
+        seconds: f32,
+        machine: &mut StateMachineInstance,
+        targets: &MotionTargets,
+    ) {
+        let speed = self
+            .state
+            .with_downcast::<AnimationState, _>(AnimationState::speed)
+            .expect("AnimationStateInstance retains an AnimationState");
+        let mut reporter = AnimatorCallbackReporter::new(machine, targets);
+        self.keep_going = self
+            .animation_instance
+            .advance(seconds * speed, Some(&mut reporter));
     }
 }
 

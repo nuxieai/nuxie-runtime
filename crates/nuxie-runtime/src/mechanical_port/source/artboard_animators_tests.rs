@@ -2174,3 +2174,61 @@ fn a_bind_mid_play_equals_a_slot_filled_at_play() {
         "a plain state"
     );
 }
+
+/// Every struct made for a Rive-made file that this PR's diff touches (plus
+/// `LinearAnimationInstance`) keeps its exact `origin/main` (`4d8fcc6d46`)
+/// size: no field is added to any instance or definition struct.
+#[test]
+fn rive_file_structs_match_main_sizes() {
+    use crate::mechanical_port::source::animation::{
+        animation_reset::AnimationReset,
+        animation_state_instance::AnimationStateInstance,
+        blend_animation::BlendAnimation,
+        blend_animation_1d::BlendAnimation1D,
+        blend_animation_direct::BlendAnimationDirect,
+        blend_state_1d_input::BlendState1DInput,
+        blend_state_1d_instance::BlendState1DInstance,
+        blend_state_1d_viewmodel::BlendState1DViewModel,
+        blend_state_direct::BlendStateDirect,
+        blend_state_direct_instance::BlendStateDirectInstance,
+        blend_state_instance::{BlendStateAnimationInstance, BlendStateInstance},
+        linear_animation_instance::LinearAnimationInstance,
+        state_instance::{RuntimeStateInstanceHandle, StateInstance},
+        state_machine_instance::{StateMachineInstance, StateMachineLayerInstance},
+    };
+    use crate::mechanical_port::source::artboard::{Artboard, ArtboardInstance};
+    use std::mem::size_of;
+
+    assert_eq!(size_of::<StateMachineInstance>(), 512);
+    assert_eq!(size_of::<StateMachineLayerInstance>(), 200);
+    assert_eq!(
+        size_of::<BlendState1DInstance<BlendState1DInput, BlendAnimation1D>>(),
+        120
+    );
+    assert_eq!(
+        size_of::<BlendState1DInstance<BlendState1DViewModel, BlendAnimation1D>>(),
+        120
+    );
+    assert_eq!(
+        size_of::<BlendStateDirectInstance<BlendStateDirect, BlendAnimationDirect>>(),
+        56
+    );
+    assert_eq!(
+        size_of::<BlendStateInstance<BlendState1DInput, BlendAnimation1D>>(),
+        56
+    );
+    assert_eq!(
+        size_of::<BlendStateAnimationInstance<BlendAnimation1D>>(),
+        128
+    );
+    assert_eq!(size_of::<AnimationStateInstance>(), 144);
+    assert_eq!(size_of::<LinearAnimationInstance>(), 112);
+    assert_eq!(size_of::<AnimationReset>(), 32);
+    assert_eq!(size_of::<BlendAnimation>(), 48);
+    assert_eq!(size_of::<BlendState1DInput>(), 152);
+    assert_eq!(size_of::<BlendState1DViewModel>(), 152);
+    assert_eq!(size_of::<StateInstance>(), 8);
+    assert_eq!(size_of::<RuntimeStateInstanceHandle>(), 16);
+    assert_eq!(size_of::<Artboard>(), 2136);
+    assert_eq!(size_of::<ArtboardInstance>(), 2160);
+}

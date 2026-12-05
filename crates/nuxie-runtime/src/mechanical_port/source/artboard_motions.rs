@@ -2656,7 +2656,7 @@ impl Artboard {
                         Playing::Animator(StateMachineInstance::new_animator(
                             definition,
                             instance.downgrade(),
-                            Rc::clone(&targets),
+                            &targets,
                         ))
                     } else {
                         let mut animation =
@@ -2731,7 +2731,7 @@ impl Artboard {
                     }
                     motion.targets.bind(*slot, object);
                     if let Playing::Animator(machine) = &motion.playing {
-                        machine.targets_changed(*slot);
+                        machine.targets_changed(&motion.targets, *slot);
                     }
                     bound = true;
                 }
@@ -2922,7 +2922,8 @@ impl Artboard {
                 }
                 Playing::Animator(machine) => {
                     if new_frame || elapsed_seconds != 0.0 {
-                        keep_going |= machine.advance_animator(elapsed_seconds, new_frame);
+                        keep_going |=
+                            machine.advance_animator(elapsed_seconds, new_frame, &motion.targets);
                     }
                     still.push(motion.clone());
                 }

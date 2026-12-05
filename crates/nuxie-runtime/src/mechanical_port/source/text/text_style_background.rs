@@ -101,6 +101,26 @@ impl TextStyleBackground {
         self.paints.propagate_opacity(opacity);
     }
 
+    /// Expand `accumulated` by the exact world-space ink drawn by this
+    /// background's paints under `world`.
+    pub(super) fn world_bounds(
+        &self,
+        world: &Mat2D,
+        accumulated: &mut Aabb,
+        trustworthy: &mut bool,
+    ) {
+        if self.rects.is_empty() {
+            return;
+        }
+        super::text_style_paint::add_paint_bounds(
+            &self.paints,
+            self.path.path.raw_path(),
+            world,
+            accumulated,
+            trustworthy,
+        );
+    }
+
     pub fn draw(
         &mut self,
         renderer: &mut dyn Renderer,

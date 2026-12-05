@@ -1041,11 +1041,10 @@ fn box_holding_text() -> Item {
     })
 }
 
-/// UNIV-7958: a box that doesn't clip and holds text takes the clip in force
-/// where it draws, since a text's bound is its line boxes, not its ink. Inside
-/// a box at (20, 20), 100 points square, that clips both axes, its canvas is
-/// that clip, 18 to 122 in device pixels with the guard, rounded up to 64: 128
-/// by 128, never larger than what can show. Main takes no canvas for it.
+/// UNIV-7958 + UNIV-7977: a box that doesn't clip and holds text takes no
+/// more than the clip in force where it draws. Its exact ink + background
+/// bound (160x160) is cut to the clipping box at (20, 20), 100 points square:
+/// 18 to 122 in device pixels with the guard, rounded up to 64: 128 by 128.
 #[test]
 fn a_box_holding_text_takes_no_more_than_the_clip_in_force() {
     let clipping = Item::Block(Block {
@@ -1061,23 +1060,55 @@ fn a_box_holding_text_takes_no_more_than_the_clip_in_force() {
     assert_eq!(composites(&frame), [0.5]);
 }
 
-/// UNIV-7958, the case left for later: with no clip above it up to the
-/// surface, whose size a recording doesn't know, a box holding text has no
-/// area for a picture and fades through a scope, one draw at a time.
+/// UNIV-7958 + UNIV-7977: with no clip above it up to the surface, a box
+/// holding text now takes its tight exact picture (192x192), while an
+/// unknown-bound box (hosting an unclipped CSS unit) still has no area for a
+/// picture and fades through a scope, one draw at a time.
 #[test]
 fn a_box_holding_text_with_no_clip_above_fades_through_a_scope() {
     let mut stage = Stage::new(&root_holding(box_holding_text()), BIG_LIMIT);
     let frame = stage.frame(IDENTITY);
-    assert_eq!(canvas_sizes(&frame), [], "no clip in force");
+    assert_eq!(
+        canvas_sizes(&frame),
+        [(192, 192)],
+        "exact text ink bounds take a tight picture even with no clip above"
+    );
+    assert_eq!(composites(&frame), [0.5]);
+    assert!(scopes(&frame).is_empty());
+
+    let unknown_box = |color: Option<u32>| {
+        Scene {
+            root: Unit {
+                items: vec![Item::Block(Block {
+                    size: (160.0, 160.0),
+                    color,
+                    opacity: Some(0.5),
+                    items: vec![Item::Host(Host::plain("unclipped", 0, (0.0, 0.0), 1.0))],
+                    ..Block::default()
+                })],
+                ..Unit::css(300.0, 300.0)
+            },
+            units: vec![unclipped_unknown_unit()],
+            photo: None,
+        }
+        .bytes()
+    };
+    let mut stage = Stage::new(&unknown_box(None), BIG_LIMIT);
+    let frame = stage.frame(IDENTITY);
+    assert_eq!(
+        canvas_sizes(&frame),
+        [],
+        "unknown bound with no clip in force"
+    );
     assert_eq!(scopes(&frame), [0.5], "paintless box: content scope only");
 
-    let mut painted = box_holding_text();
-    if let Item::Block(ref mut b) = painted {
-        b.color = Some(0xffcc_cccc);
-    }
-    let mut stage = Stage::new(&root_holding(painted), BIG_LIMIT);
+    let mut stage = Stage::new(&unknown_box(Some(0xffcc_cccc)), BIG_LIMIT);
     let frame = stage.frame(IDENTITY);
-    assert_eq!(canvas_sizes(&frame), [], "no clip in force");
+    assert_eq!(
+        canvas_sizes(&frame),
+        [],
+        "unknown bound with no clip in force"
+    );
     assert_eq!(scopes(&frame), [0.5, 0.5], "its own paints, its content");
 }
 
@@ -1287,9 +1318,47 @@ fn a_fading_box_holding_a_layer_mask_bounds_the_masked_group() {
     .bytes();
     let mut stage = Stage::new(&masked_text, BIG_LIMIT);
     let frame = stage.frame(IDENTITY);
+    let text_sizes = canvas_sizes(&frame);
+    assert_eq!(
+        text_sizes.len(),
+        3,
+        "masked text: mask, content, and tight text picture: {text_sizes:?}"
+    );
+    assert!(
+        !text_sizes.contains(&(320, 320)),
+        "masked text now takes exact ink bounds rather than the 300x300 outer clip: {text_sizes:?}"
+    );
+    assert!(
+        composites(&frame).contains(&0.5),
+        "fading box composites its tight masked text picture at 0.5: {:?}",
+        composites(&frame)
+    );
+
+    let masked_unknown = Scene {
+        root: Unit {
+            frame_clip: true,
+            items: vec![Item::Block(Block {
+                at: (20.0, 20.0),
+                size: (160.0, 160.0),
+                opacity: Some(0.5),
+                items: vec![Item::Masked {
+                    at: (20.0, 20.0),
+                    size: (160.0, 160.0),
+                    items: vec![Item::Host(Host::plain("unclipped", 0, (0.0, 0.0), 1.0))],
+                }],
+                ..Block::default()
+            })],
+            ..Unit::css(300.0, 300.0)
+        },
+        units: vec![unclipped_unknown_unit()],
+        photo: None,
+    }
+    .bytes();
+    let mut stage = Stage::new(&masked_unknown, BIG_LIMIT);
+    let frame = stage.frame(IDENTITY);
     assert!(
         canvas_sizes(&frame).contains(&(320, 320)),
-        "masked text has unknown bounds and takes the outer frame clip: {:?}",
+        "masked unknown host takes the outer frame clip: {:?}",
         canvas_sizes(&frame)
     );
     assert!(
@@ -1425,6 +1494,12 @@ fn unclipped_unknown_unit() -> Unit {
 /// A 120x120 clipping box holding a non-clipping painted fading box at 0.5
 /// whose unclipped hosted CSS unit leaves `drawn_run` unknown.
 fn fading_unclipped_host_in_clip() -> Item {
+    fading_unclipped_host_in_clip_at(0, None)
+}
+
+/// Same as [`fading_unclipped_host_in_clip`], addressing `unit` with optional
+/// lifted-screen `mark`.
+fn fading_unclipped_host_in_clip_at(unit: usize, mark: Option<f32>) -> Item {
     Item::Block(Block {
         name: Some("outer_clip"),
         at: (10.0, 10.0),
@@ -1437,7 +1512,8 @@ fn fading_unclipped_host_in_clip() -> Item {
             color: Some(0xffcc_cccc),
             opacity: Some(0.5),
             overflow: Overflow::Visible,
-            items: vec![Item::Host(Host::plain("unclipped", 0, (0.0, 0.0), 1.0))],
+            mark,
+            items: vec![Item::Host(Host::plain("unclipped", unit, (0.0, 0.0), 1.0))],
             ..Block::default()
         })],
         ..Block::default()
@@ -1451,19 +1527,32 @@ fn fading_unclipped_host_in_clip() -> Item {
 /// picture.
 #[test]
 fn a_bitmap_cache_takes_no_borrowed_crop_from_above() {
-    let run = |item: Item| {
+    let run = |item: Item, extra: Vec<Unit>| {
         let cached_unit = Unit {
             cached: true,
             frame_clip: true,
             items: vec![item],
             ..Unit::css(200.0, 200.0)
         };
-        let scene = Scene::hosted((300.0, 300.0), cached_unit, (0.0, 0.0), 1.0).bytes();
+        let mut units = vec![cached_unit];
+        units.extend(extra);
+        let scene = Scene {
+            root: Unit {
+                items: vec![Item::Host(Host::plain("host", 0, (0.0, 0.0), 1.0))],
+                ..Unit::css(300.0, 300.0)
+            },
+            units,
+            photo: None,
+        }
+        .bytes();
         let mut stage = Stage::new(&scene, BIG_LIMIT);
         stage.frame(IDENTITY)
     };
 
-    let unknown = run(fading_text_in_clip(None));
+    let unknown = run(
+        fading_unclipped_host_in_clip_at(1, None),
+        vec![unclipped_unknown_unit()],
+    );
     assert_eq!(
         canvas_sizes(&unknown).len(),
         1,
@@ -1481,7 +1570,7 @@ fn a_bitmap_cache_takes_no_borrowed_crop_from_above() {
         "unknown bound inside BitmapCache fades paint by paint through scopes"
     );
 
-    let exact = run(fading_exact_in_clip(None));
+    let exact = run(fading_exact_in_clip(None), Vec::new());
     let exact_sizes = canvas_sizes(&exact);
     assert_eq!(
         exact_sizes.len(),
@@ -1525,7 +1614,7 @@ fn a_nested_artboard_mesh_host_takes_no_borrowed_crop_from_above() {
         status_code::StatusCode,
     };
 
-    let run = |item: Item| {
+    let run = |item: Item, units: Vec<Unit>| {
         let (context, _, _) = observing_factory(1, 1);
         context
             .borrow()
@@ -1541,7 +1630,7 @@ fn a_nested_artboard_mesh_host_takes_no_borrowed_crop_from_above() {
                 items: vec![item],
                 ..Unit::css(256.0, 256.0)
             },
-            units: Vec::new(),
+            units,
             photo: None,
         }
         .bytes();
@@ -1653,7 +1742,10 @@ fn a_nested_artboard_mesh_host_takes_no_borrowed_crop_from_above() {
         frame
     };
 
-    let unknown = run(fading_text_in_clip(None));
+    let unknown = run(
+        fading_unclipped_host_in_clip(),
+        vec![unclipped_unknown_unit()],
+    );
     assert_eq!(
         canvas_sizes(&unknown).len(),
         1,
@@ -1671,7 +1763,7 @@ fn a_nested_artboard_mesh_host_takes_no_borrowed_crop_from_above() {
         "unknown bound inside NestedArtboardMeshHost fades paint by paint through scopes"
     );
 
-    let exact = run(fading_exact_in_clip(None));
+    let exact = run(fading_exact_in_clip(None), Vec::new());
     let exact_sizes = canvas_sizes(&exact);
     assert_eq!(
         exact_sizes.len(),
@@ -1721,7 +1813,7 @@ fn an_artboard_paint_source_takes_no_borrowed_crop_from_above() {
         status_code::StatusCode,
     };
 
-    let run = |item: Item| {
+    let run = |item: Item, units: Vec<Unit>| {
         let (context, _, _) = observing_factory(1, 1);
         context
             .borrow()
@@ -1737,7 +1829,7 @@ fn an_artboard_paint_source_takes_no_borrowed_crop_from_above() {
                 items: vec![item],
                 ..Unit::css(256.0, 256.0)
             },
-            units: Vec::new(),
+            units,
             photo: None,
         }
         .bytes();
@@ -1835,7 +1927,10 @@ fn an_artboard_paint_source_takes_no_borrowed_crop_from_above() {
         record(&mut session, &instance, IDENTITY)
     };
 
-    let unknown = run(fading_text_in_clip(None));
+    let unknown = run(
+        fading_unclipped_host_in_clip(),
+        vec![unclipped_unknown_unit()],
+    );
     assert_eq!(
         canvas_sizes(&unknown).len(),
         1,
@@ -1853,7 +1948,7 @@ fn an_artboard_paint_source_takes_no_borrowed_crop_from_above() {
         "unknown bound inside ArtboardPaintSource fades paint by paint through scopes"
     );
 
-    let exact = run(fading_exact_in_clip(None));
+    let exact = run(fading_exact_in_clip(None), Vec::new());
     let exact_sizes = canvas_sizes(&exact);
     assert_eq!(
         exact_sizes.len(),
@@ -2044,9 +2139,9 @@ fn a_layer_mask_source_canvas_takes_no_borrowed_crop_from_above() {
 /// while an exact-bound box still takes its tight (64, 64) picture.
 #[test]
 fn a_lifted_screen_pass_takes_no_borrowed_crop_from_above() {
-    let run = |item: Item, limit: u32| {
+    let run = |item: Item, units: Vec<Unit>, limit: u32| {
         use nuxie_runtime::group_opacity_fixture::MARKS;
-        let mut stage = Stage::page(&screen_holding(item), limit);
+        let mut stage = Stage::page(&screen_holding_with_units(item, units), limit);
         stage.set_screen("Screen", 0.5);
         let row = screen_row(&stage.root, "Screen");
         if let Some(anim) = row.animation_named(MARKS) {
@@ -2057,7 +2152,11 @@ fn a_lifted_screen_pass_takes_no_borrowed_crop_from_above() {
 
     // 1. ScreenPassKind::Hold(ScreenLayer::Picture): unmarked box inside the
     // Screen's own picture.
-    let hold_unknown = run(fading_text_in_clip(None), BIG_LIMIT);
+    let hold_unknown = run(
+        fading_unclipped_host_in_clip_at(1, None),
+        vec![unclipped_unknown_unit()],
+        BIG_LIMIT,
+    );
     assert_eq!(
         canvas_sizes(&hold_unknown),
         [(320, 320)],
@@ -2074,7 +2173,7 @@ fn a_lifted_screen_pass_takes_no_borrowed_crop_from_above() {
         "Hold(Picture) unknown bound fades paint by paint inside the Screen picture"
     );
 
-    let hold_exact = run(fading_exact_in_clip(None), BIG_LIMIT);
+    let hold_exact = run(fading_exact_in_clip(None), Vec::new(), BIG_LIMIT);
     let hold_exact_sizes = canvas_sizes(&hold_exact);
     assert_eq!(hold_exact_sizes.len(), 2, "{hold_exact_sizes:?}");
     assert!(
@@ -2088,7 +2187,11 @@ fn a_lifted_screen_pass_takes_no_borrowed_crop_from_above() {
     // 3. ScreenPassKind::Above (mark 3): both draw onto the main surface in a
     // ScreenPass after the Screen's picture.
     for (label, mark) in [("Outside (mark 2)", 2.0), ("Above (mark 3)", 3.0)] {
-        let unknown = run(fading_text_in_clip(Some(mark)), BIG_LIMIT);
+        let unknown = run(
+            fading_unclipped_host_in_clip_at(1, Some(mark)),
+            vec![unclipped_unknown_unit()],
+            BIG_LIMIT,
+        );
         assert_eq!(
             canvas_sizes(&unknown),
             [(320, 320)],
@@ -2105,7 +2208,7 @@ fn a_lifted_screen_pass_takes_no_borrowed_crop_from_above() {
             "{label} unknown bound fades paint by paint through scopes"
         );
 
-        let exact = run(fading_exact_in_clip(Some(mark)), BIG_LIMIT);
+        let exact = run(fading_exact_in_clip(Some(mark)), Vec::new(), BIG_LIMIT);
         let exact_sizes = canvas_sizes(&exact);
         assert_eq!(exact_sizes.len(), 2, "{label} exact: {exact_sizes:?}");
         assert!(
@@ -2131,11 +2234,15 @@ fn a_lifted_screen_pass_takes_no_borrowed_crop_from_above() {
     // Fallback's scope; inside it, the unknown-bound fading box takes no
     // picture and fades through canvas scopes [0.5, 0.5], while the
     // exact-bound box takes its tight (64, 64) picture.
-    let fb_unknown = run(fading_text_in_clip(None), 200);
+    let fb_unknown = run(
+        fading_unclipped_host_in_clip_at(1, None),
+        vec![unclipped_unknown_unit()],
+        200,
+    );
     assert_eq!(
         canvas_sizes(&fb_unknown),
         [(128, 128)],
-        "Fallback unknown bound: only outer_clip's own picture, no picture for fading_text"
+        "Fallback unknown bound: only outer_clip's own picture, no picture for fading_host"
     );
     assert!(
         canvas_composites(&fb_unknown).is_empty(),
@@ -2148,7 +2255,7 @@ fn a_lifted_screen_pass_takes_no_borrowed_crop_from_above() {
         "Fallback unknown bound fades paint by paint inside outer_clip"
     );
 
-    let fb_exact = run(fading_exact_in_clip(None), 200);
+    let fb_exact = run(fading_exact_in_clip(None), Vec::new(), 200);
     let fb_exact_sizes = canvas_sizes(&fb_exact);
     assert_eq!(fb_exact_sizes.len(), 2, "{fb_exact_sizes:?}");
     assert!(
@@ -2169,8 +2276,8 @@ fn a_lifted_screen_pass_takes_no_borrowed_crop_from_above() {
 fn a_real_flight_takes_no_borrowed_crop_from_above() {
     use nuxie_runtime::live_move_fixture::{css_paint_fixture_in_place, PaintCase};
 
-    // Part A: unknown-bound fading box ("E" holding real Text) in a real
-    // flight on a page whose root clips its 400x300 frame.
+    // Part A: unknown-bound fading box ("E" hosting an unclipped CSS unit) in
+    // a real flight on a page whose root clips its 400x300 frame.
     let (context, _, _) = observing_factory(1, 1);
     context
         .borrow()
@@ -2180,13 +2287,13 @@ fn a_real_flight_takes_no_borrowed_crop_from_above() {
         .borrow_mut()
         .bind_render_context(context.persistent_context());
     let file = nuxie_runtime::File::import(
-        &css_paint_fixture_in_place(PaintCase::TextRefill { a: 160 }).unwrap(),
+        &css_paint_fixture_in_place(PaintCase::FlightUnclippedHost).unwrap(),
         nuxie_runtime::RuntimeFactoryHandle::from_factory(&mut session).unwrap(),
         None,
         None,
         None,
     )
-    .expect("text flight page imports");
+    .expect("unclipped host flight page imports");
     let root = file.with_file(|f| f.artboard_named("Page")).unwrap();
     assert!(CoreRegistry::set_bool_handle(
         &root.core_handle(),
@@ -2204,9 +2311,9 @@ fn a_real_flight_takes_no_borrowed_crop_from_above() {
     let mut moves = LiveMoves::default();
     moves.prepare(&root).unwrap();
 
-    let box_e = screen_row(&root, "A")
+    let box_e = screen_row(&root, "B")
         .with_artboard(|a| a.find_handle::<LayoutComponent>("E"))
-        .expect("box E on A");
+        .expect("box E on B");
     assert!(CoreRegistry::set_double_handle(
         &box_e,
         i32::from(WorldTransformComponentBase::OPACITY_PROPERTY_KEY),
@@ -2367,14 +2474,21 @@ fn full_screen(width: f32, height: f32) -> Vec<u8> {
 
 /// A 300 by 300 page holding one Screen that paints `BACKING` under `item`.
 fn screen_holding(item: Item) -> Vec<u8> {
-    Page::one(
-        (300.0, 300.0),
-        Unit {
-            background: Some(BACKING),
-            items: vec![item],
-            ..Unit::css(300.0, 300.0)
-        },
-    )
+    screen_holding_with_units(item, Vec::new())
+}
+
+fn screen_holding_with_units(item: Item, units: Vec<Unit>) -> Vec<u8> {
+    Page {
+        units,
+        ..Page::one(
+            (300.0, 300.0),
+            Unit {
+                background: Some(BACKING),
+                items: vec![item],
+                ..Unit::css(300.0, 300.0)
+            },
+        )
+    }
     .bytes()
 }
 
@@ -2864,9 +2978,9 @@ fn a_fading_box_holding_text_takes_a_tight_picture_in_kept_rasters_and_lift_pass
     machine.advance_and_apply(0.0);
     let mut moves = LiveMoves::default();
     moves.prepare(&root).unwrap();
-    let box_e = screen_row(&root, "A")
+    let box_e = screen_row(&root, "B")
         .with_artboard(|a| a.find_handle::<LayoutComponent>("E"))
-        .expect("box E on A");
+        .expect("box E on B");
     assert!(CoreRegistry::set_double_handle(
         &box_e,
         i32::from(WorldTransformComponentBase::OPACITY_PROPERTY_KEY),

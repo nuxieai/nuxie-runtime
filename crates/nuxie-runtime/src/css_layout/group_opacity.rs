@@ -2265,7 +2265,15 @@ fn drawn_run(
             continue;
         }
         let mut painted = Aabb::default();
-        term = term.joined(match entry.painted_world_bounds(&mut painted) {
+        let fidelity = match &entry {
+            RuntimeDrawableOccurrence::Authored(handle) => handle
+                .with_downcast_mut::<crate::source::text::text::Text, _>(|text| {
+                    text.ink_world_bounds(&mut painted)
+                })
+                .unwrap_or_else(|| entry.painted_world_bounds(&mut painted)),
+            RuntimeDrawableOccurrence::RuntimeProxy(_) => entry.painted_world_bounds(&mut painted),
+        };
+        term = term.joined(match fidelity {
             BoundsFidelity::Exact => Term::of(painted),
             BoundsFidelity::Approximate | BoundsFidelity::None => return Term::Unknown,
         });
@@ -2615,18 +2623,45 @@ mod tests {
 
     /// UNIV-7958, narrowed rule (`flight` x `LayerMask`): inside a kept raster
     /// entered during a flight, a non-clipping fading box takes no crop from
-    /// above, so an unknown-bound text box falls back (`None`) while an
-    /// exact-bound box still takes its tight picture.
+    /// above, so an unknown-bound box (hosting an unclipped CSS unit) falls
+    /// back (`None`), while an exact-bound box and a box holding exact-ink
+    /// Text both take their tight pictures.
     #[test]
     fn a_layer_mask_inside_a_flight_takes_no_borrowed_crop() {
-        use crate::group_opacity_fixture::{Block, Item, Overflow, Scene, Unit};
+        use crate::group_opacity_fixture::{Block, Host, Item, Overflow, Scene, Unit};
         use crate::{File, RuntimeFactoryHandle};
         use nuxie_render_api::{PersistentFactory, RecordingFactory};
 
         let mut factory = PersistentFactory::new(RecordingFactory::new());
+        let unknown_unit = Unit {
+            items: vec![
+                Item::Block(Block {
+                    at: (0.0, 0.0),
+                    size: (40.0, 40.0),
+                    color: Some(0xff_22_22_cc),
+                    ..Block::default()
+                }),
+                Item::Block(Block {
+                    at: (20.0, 20.0),
+                    size: (40.0, 40.0),
+                    color: Some(0xff_cc_22_22),
+                    ..Block::default()
+                }),
+            ],
+            ..Unit::css(80.0, 80.0)
+        };
         let scene = Scene {
             root: Unit {
                 items: vec![
+                    Item::Block(Block {
+                        name: Some("fading_unknown"),
+                        at: (20.0, 20.0),
+                        size: (120.0, 120.0),
+                        opacity: Some(0.5),
+                        overflow: Overflow::Visible,
+                        items: vec![Item::Host(Host::plain("unclipped", 0, (0.0, 0.0), 1.0))],
+                        ..Block::default()
+                    }),
                     Item::Block(Block {
                         name: Some("fading_text"),
                         at: (20.0, 20.0),
@@ -2653,7 +2688,7 @@ mod tests {
                 ],
                 ..Unit::css(300.0, 300.0)
             },
-            units: Vec::new(),
+            units: vec![unknown_unit],
             photo: None,
         };
         let file = File::import(
@@ -2685,20 +2720,28 @@ mod tests {
                 .flatten()
                 .expect("proxy")
         };
+        let fading_unknown = find("fading_unknown");
+        let proxy_unknown = proxy_of(&fading_unknown);
         let fading_text = find("fading_text");
         let proxy_text = proxy_of(&fading_text);
         let fading_exact = find("fading_exact");
         let proxy_exact = proxy_of(&fading_exact);
+        let mut unknown_area = None;
         let mut text_area = None;
         let mut exact_area = None;
         crate::css_layout::lift::drawing_lift(&board, None, || {
             let _raster = Artboard::enter_raster(&board);
+            unknown_area = box_picture(&board, &proxy_unknown, &fading_unknown).map(|(_, a)| a);
             text_area = box_picture(&board, &proxy_text, &fading_text).map(|(_, aabb)| aabb);
             exact_area = box_picture(&board, &proxy_exact, &fading_exact).map(|(_, aabb)| aabb);
         });
         assert_eq!(
-            text_area, None,
+            unknown_area, None,
             "unknown-bound box inside a mask raster in a flight must not borrow a crop"
+        );
+        assert!(
+            text_area.is_some(),
+            "exact-ink text box inside a mask raster in a flight takes its tight picture"
         );
         assert_eq!(
             exact_area,
@@ -2709,15 +2752,33 @@ mod tests {
 
     /// UNIV-7958, narrowed rule (`flight`): inside a flight, a non-clipping
     /// fading box takes no crop from above even when a clipping box sits
-    /// inside the flying copy, so an unknown-bound text box takes no picture
-    /// (`None`) while an exact-bound box still takes its tight picture.
+    /// inside the flying copy, so an unknown-bound box (hosting an unclipped
+    /// CSS unit) takes no picture (`None`) while an exact-bound box and a box
+    /// holding exact-ink Text still take their tight pictures.
     #[test]
     fn a_flight_takes_no_borrowed_crop_from_above() {
-        use crate::group_opacity_fixture::{Block, Item, Overflow, Scene, Unit};
+        use crate::group_opacity_fixture::{Block, Host, Item, Overflow, Scene, Unit};
         use crate::{File, RuntimeFactoryHandle};
         use nuxie_render_api::{PersistentFactory, RecordingFactory};
 
         let mut factory = PersistentFactory::new(RecordingFactory::new());
+        let unknown_unit = Unit {
+            items: vec![
+                Item::Block(Block {
+                    at: (0.0, 0.0),
+                    size: (40.0, 40.0),
+                    color: Some(0xff_22_22_cc),
+                    ..Block::default()
+                }),
+                Item::Block(Block {
+                    at: (20.0, 20.0),
+                    size: (40.0, 40.0),
+                    color: Some(0xff_cc_22_22),
+                    ..Block::default()
+                }),
+            ],
+            ..Unit::css(80.0, 80.0)
+        };
         let scene = Scene {
             root: Unit {
                 items: vec![
@@ -2732,6 +2793,20 @@ mod tests {
                             size: (120.0, 120.0),
                             overflow: Overflow::Hidden,
                             items: vec![
+                                Item::Block(Block {
+                                    name: Some("inner_unknown"),
+                                    at: (0.0, 0.0),
+                                    size: (120.0, 120.0),
+                                    opacity: Some(0.5),
+                                    overflow: Overflow::Visible,
+                                    items: vec![Item::Host(Host::plain(
+                                        "unclipped_a",
+                                        0,
+                                        (0.0, 0.0),
+                                        1.0,
+                                    ))],
+                                    ..Block::default()
+                                }),
                                 Item::Block(Block {
                                     name: Some("inner_text"),
                                     at: (0.0, 0.0),
@@ -2776,12 +2851,12 @@ mod tests {
                                 size: (120.0, 120.0),
                                 opacity: Some(0.5),
                                 overflow: Overflow::Visible,
-                                items: vec![Item::Title {
-                                    at: (10.0, 10.0),
-                                    size: (80.0, 40.0),
-                                    text: "Open",
-                                    color: 0xff_11_11_11,
-                                }],
+                                items: vec![Item::Host(Host::plain(
+                                    "unclipped_b",
+                                    0,
+                                    (0.0, 0.0),
+                                    1.0,
+                                ))],
                                 ..Block::default()
                             })],
                             ..Block::default()
@@ -2791,7 +2866,7 @@ mod tests {
                 ],
                 ..Unit::css(300.0, 300.0)
             },
-            units: Vec::new(),
+            units: vec![unknown_unit],
             photo: None,
         };
         let file = File::import(
@@ -2823,23 +2898,32 @@ mod tests {
                 .flatten()
                 .expect("proxy")
         };
+        let inner_unknown = find("inner_unknown");
+        let proxy_unknown = proxy_of(&inner_unknown);
         let inner_text = find("inner_text");
         let proxy_text = proxy_of(&inner_text);
         let inner_exact = find("inner_exact");
         let proxy_exact = proxy_of(&inner_exact);
         let inner_open = find("inner_open");
         let proxy_open = proxy_of(&inner_open);
+        let mut clipped_unknown_area = None;
         let mut clipped_text_area = None;
         let mut clipped_exact_area = None;
-        let mut open_text_area = None;
+        let mut open_unknown_area = None;
         crate::css_layout::lift::drawing_lift(&board, None, || {
+            clipped_unknown_area =
+                box_picture(&board, &proxy_unknown, &inner_unknown).map(|(_, a)| a);
             clipped_text_area = box_picture(&board, &proxy_text, &inner_text).map(|(_, a)| a);
             clipped_exact_area = box_picture(&board, &proxy_exact, &inner_exact).map(|(_, a)| a);
-            open_text_area = box_picture(&board, &proxy_open, &inner_open).map(|(_, a)| a);
+            open_unknown_area = box_picture(&board, &proxy_open, &inner_open).map(|(_, a)| a);
         });
         assert_eq!(
-            clipped_text_area, None,
+            clipped_unknown_area, None,
             "unknown-bound box inside a flight must not borrow a crop from copy_clip"
+        );
+        assert!(
+            clipped_text_area.is_some(),
+            "exact-ink text box inside a flight takes its tight uncropped picture"
         );
         assert_eq!(
             clipped_exact_area,
@@ -2847,7 +2931,7 @@ mod tests {
             "exact-bound box inside a flight still takes its tight uncropped picture"
         );
         assert_eq!(
-            open_text_area, None,
+            open_unknown_area, None,
             "unknown-bound box inside a flight must not borrow a crop from outer_skipped"
         );
     }

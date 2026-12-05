@@ -1249,6 +1249,79 @@ fn a_fading_box_holding_a_layer_mask_bounds_the_masked_group() {
     );
 }
 
+/// UNIV-7958, round 3: a ClippingShape whose ClippingShapeStart..End truly
+/// sits inside a LayerMask's MaskStart..MaskEnd range is in force on the mask
+/// canvas renderer and must still crop a fading box's picture inside it.
+#[test]
+fn a_clip_truly_inside_a_layer_mask_range_still_crops_the_picture() {
+    let scene = Scene {
+        root: Unit {
+            items: vec![Item::Masked {
+                at: (0.0, 0.0),
+                size: (200.0, 200.0),
+                items: vec![
+                    Item::Clipped {
+                        at: (0.0, 0.0),
+                        size: (100.0, 50.0),
+                        items: vec![Item::Block(Block {
+                            name: Some("fading"),
+                            at: (0.0, 0.0),
+                            size: (200.0, 200.0),
+                            opacity: Some(0.5),
+                            items: vec![block((0.0, 0.0), (200.0, 200.0), 0xffff_0000)],
+                            ..Block::default()
+                        })],
+                    },
+                    // Rive child order draws the last child first, placing
+                    // this sibling before ClipStart so MaskStart encloses
+                    // ClipStart..ClipEnd inside the mask range.
+                    Item::Shape {
+                        at: (0.0, 0.0),
+                        size: (10.0, 10.0),
+                        color: 0xff00_00ff,
+                    },
+                ],
+            }],
+            ..Unit::css(200.0, 200.0)
+        },
+        units: Vec::new(),
+        photo: None,
+    }
+    .bytes();
+    let mut stage = Stage::new(&scene, BIG_LIMIT);
+    let frame = stage.frame(IDENTITY);
+    // LayerMask allocates two 256x256 canvases; the fading box inside the
+    // 100x50 inner ClippingShape must take a cropped (128, 64) canvas, not
+    // (256, 256), and composite at 0.5 into the LayerMask's content canvas.
+    let sizes = canvas_sizes(&frame);
+    assert!(
+        sizes.contains(&(128, 64)),
+        "inner ClippingShape inside MaskStart..MaskEnd must crop the fading box's picture to (128, 64): {sizes:?}"
+    );
+    let mut canvas_composites = Vec::new();
+    for segment in &frame.segments {
+        if !matches!(segment.target, SegmentTarget::Canvas) {
+            continue;
+        }
+        let commands = &frame.commands[segment.begin as usize..segment.end as usize];
+        let mut reader = CommandReader::new(commands, &frame.blobs);
+        while let Some(command) = reader.next_u8().and_then(RenderCmd::from_byte) {
+            if matches!(command, RenderCmd::DrawImage) {
+                let draw: DrawImagePod = reader.read();
+                if draw.image & CANVAS_HANDLE_FLAG != 0 {
+                    canvas_composites.push(draw.opacity);
+                }
+            } else {
+                reader.skip(payload_size_of(command));
+            }
+        }
+    }
+    assert!(
+        canvas_composites.contains(&0.5),
+        "fading box composites at 0.5 into the mask's content canvas: {canvas_composites:?}"
+    );
+}
+
 /// UNIV-7958, round 1 finding 1: a visible Rive ClippingShape covering a
 /// non-clipping fading CSS box with a translated (non-CSS) LayoutComponent
 /// child must not splice ClippingShapeEnd inside the box's picture canvas

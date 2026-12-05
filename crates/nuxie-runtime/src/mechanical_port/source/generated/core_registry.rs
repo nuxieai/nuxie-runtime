@@ -18085,7 +18085,7 @@ impl CoreRegistryObject
         match field {
             CoreField::ConstraintStrength => {
                 if self.base.base.base.base.base.set_strength_value(value) {
-                    <crate::mechanical_port::source::constraints::distance_constraint::DistanceConstraint as crate::mechanical_port::source::generated::constraints::constraint_base::ConstraintBaseCallbacks>::strength_changed(self);
+                    released_constraint_value_changed(self, completion);
                     completion.record(crate::mechanical_port::source::core::CoreObject::core(self), crate::mechanical_port::source::generated::constraints::constraint_base::ConstraintBase::STRENGTH_PROPERTY_KEY);
                 }
             }
@@ -19008,7 +19008,7 @@ impl CoreRegistryObject
                     .base
                     .set_strength_value(value)
                 {
-                    <crate::mechanical_port::source::constraints::translation_constraint::TranslationConstraint as crate::mechanical_port::source::generated::constraints::constraint_base::ConstraintBaseCallbacks>::strength_changed(self);
+                    released_constraint_value_changed(self, completion);
                     completion.record(crate::mechanical_port::source::core::CoreObject::core(self), crate::mechanical_port::source::generated::constraints::constraint_base::ConstraintBase::STRENGTH_PROPERTY_KEY);
                 }
             }
@@ -20010,7 +20010,7 @@ impl CoreRegistryObject
                     .base
                     .set_strength_value(value)
                 {
-                    <crate::mechanical_port::source::constraints::transform_constraint::TransformConstraint as crate::mechanical_port::source::generated::constraints::constraint_base::ConstraintBaseCallbacks>::strength_changed(self);
+                    released_constraint_value_changed(self, completion);
                     completion.record(crate::mechanical_port::source::core::CoreObject::core(self), crate::mechanical_port::source::generated::constraints::constraint_base::ConstraintBase::STRENGTH_PROPERTY_KEY);
                 }
             }
@@ -20356,7 +20356,7 @@ impl CoreRegistryObject
                     .base
                     .set_strength_value(value)
                 {
-                    <crate::mechanical_port::source::constraints::scale_constraint::ScaleConstraint as crate::mechanical_port::source::generated::constraints::constraint_base::ConstraintBaseCallbacks>::strength_changed(self);
+                    released_constraint_value_changed(self, completion);
                     completion.record(crate::mechanical_port::source::core::CoreObject::core(self), crate::mechanical_port::source::generated::constraints::constraint_base::ConstraintBase::STRENGTH_PROPERTY_KEY);
                 }
             }
@@ -20769,7 +20769,7 @@ impl CoreRegistryObject
                     .base
                     .set_strength_value(value)
                 {
-                    <crate::mechanical_port::source::constraints::rotation_constraint::RotationConstraint as crate::mechanical_port::source::generated::constraints::constraint_base::ConstraintBaseCallbacks>::strength_changed(self);
+                    released_constraint_value_changed(self, completion);
                     completion.record(crate::mechanical_port::source::core::CoreObject::core(self), crate::mechanical_port::source::generated::constraints::constraint_base::ConstraintBase::STRENGTH_PROPERTY_KEY);
                 }
             }

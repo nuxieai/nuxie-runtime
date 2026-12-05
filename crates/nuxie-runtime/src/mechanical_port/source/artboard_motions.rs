@@ -53,14 +53,14 @@ use crate::mechanical_port::source::{
         keyed_property_importer::add_key_frame_to,
         layer_state_importer::LayerStateImporter,
         linear_animation_importer::{note_keyed_property, reset_keyed_callbacks},
-        state_machine_importer::StateMachineImporter,
+        state_machine_importer::{MAX_LAYERS, StateMachineImporter, layer_count_fits},
         state_machine_layer_importer::{StateMachineLayerImporter, state_hold_rule},
         state_transition_importer::StateTransitionImporter,
     },
 };
 use std::{
     cell::{Cell, RefCell},
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     rc::Rc,
 };
 
@@ -1045,6 +1045,9 @@ pub(in super::super) struct MotionPlan {
     /// The animation each state or blend animation made in the batch plays
     /// (`ANIMATION_LINKS`), by its position among `parts`.
     links: HashMap<usize, Definition>,
+    /// The motion ids the batch's `Play`s give, as the reader reaches them
+    /// (`note_play`): taken from there on (`id_refused`).
+    played: HashSet<CommandId>,
     steps: Vec<Step>,
     /// What an earlier batch left, read when the batch is checked.
     before: Motions,
@@ -1073,6 +1076,30 @@ impl MotionPlan {
     /// earlier batch or earlier in this one, or playing.
     pub(in super::super) fn names(&self, id: CommandId) -> bool {
         self.by_id.contains_key(&id) || self.before.names(id)
+    }
+
+    /// A `Play` of motion `motion`, read: its id is taken from here on.
+    pub(in super::super) fn note_play(&mut self, motion: CommandId) {
+        self.played.insert(motion);
+    }
+
+    /// Why `id` cannot be given to what a `Create` makes, read now, if it
+    /// cannot: taken by a definition part or a motion (`names`), by a `Play`
+    /// read so far, or by the tree, which `tree` answers (an object before
+    /// the batch or one the batch has made, `IdInUse`; one an earlier batch
+    /// dropped, `IdDropped`). The one answer to whether an id can still be
+    /// made: a `Create` asks it, and so does every check that waits on what
+    /// a later `Create` could make (`input_may_come`), so the two never
+    /// disagree.
+    pub(in super::super) fn id_refused(
+        &self,
+        id: CommandId,
+        tree: &dyn Fn(CommandId) -> Option<BatchProblem>,
+    ) -> Option<BatchProblem> {
+        if self.names(id) || self.played.contains(&id) {
+            return Some(BatchProblem::IdInUse(id));
+        }
+        tree(id)
     }
 
     /// Whether `object`, as a batch's command names it and resolves it
@@ -1232,21 +1259,23 @@ impl MotionPlan {
     /// Whether `input`, named by an `Input` or `Fire` to `motion`, could
     /// still become one of its machine's inputs after a refused command
     /// (`whole` false): the motion plays a machine this batch makes, still
-    /// open (`is_open`), and `input` names no part yet, so a `Create` after
-    /// the refused command could make it there. A part already made has
-    /// its owner and its kind, so whether it is one, and of which kind, is
-    /// decided.
+    /// open (`is_open`), and a `Create` after the refused command could be
+    /// given `input` (`id_refused`, what that `Create` would be told; `tree`
+    /// answers for the tree's ids), so it could make it there. An id taken
+    /// or dropped never becomes an input; a part already made has its owner
+    /// and its kind, so whether it is one, and of which kind, is decided.
     fn input_may_come(
         &self,
         played_new: &HashMap<CommandId, usize>,
         motion: CommandId,
         input: CommandId,
         whole: bool,
+        tree: &dyn Fn(CommandId) -> Option<BatchProblem>,
     ) -> bool {
         !whole
-            && played_new
-                .get(&motion)
-                .is_some_and(|&machine| self.part_ref(input).is_none() && self.is_open(machine))
+            && played_new.get(&motion).is_some_and(|&machine| {
+                self.id_refused(input, tree).is_none() && self.is_open(machine)
+            })
     }
 
     /// Every keyed property the batch makes has a key frame: applying one
@@ -1355,14 +1384,16 @@ impl MotionPlan {
         CoreRegistry::get_uint(object, property.into())
     }
 
-    /// Every machine the batch makes is one its instance can run: each layer
+    /// Every machine the batch makes is one its instance can run: it has no
+    /// more layers than its instance counts (`layer_past_bound`), each layer
     /// has an entry state, each transition leads to a state of its layer and
     /// keeps the rules of a hold, and each input read is one of the
     /// machine's, of the kind read. A file that breaks one is refused at
     /// import; so is a batch. Read after the batch's sets. Over a batch cut
-    /// short (`whole` false), only a closed layer's entry state is judged
-    /// (`is_open`): a state made later is the open layer's, and an input
-    /// id, a transition's state and a hold's flags can each be set later.
+    /// short (`whole` false), the layer bound and a closed layer's entry
+    /// state are judged (`is_open`): a later command only adds layers, and
+    /// a state made later is the open layer's; an input id, a transition's
+    /// state and a hold's flags can each be set later.
     pub(in super::super) fn check_machines(&mut self, whole: bool) -> Option<BatchError> {
         let mut first: Option<BatchError> = None;
         let mut note = |index: usize, problem: BatchProblem, parts: &[NewPart]| {
@@ -1387,6 +1418,9 @@ impl MotionPlan {
                 Some(_) => None,
             };
             let layers: Vec<usize> = self.owned_by(machine, Part::Layer).collect();
+            if let Some(over) = layer_past_bound(&layers) {
+                note(over, BatchProblem::TooManyLayers, &self.parts);
+            }
             for layer in layers {
                 let states: Vec<usize> = self.owned_by(layer, Part::State).collect();
                 if (whole || !self.is_open(layer))
@@ -1669,17 +1703,22 @@ impl MotionPlan {
 
     /// Check each `Play`, `End`, exit, `Bind`, `Input` and `Fire` of
     /// `commands`, the commands before the first one refused, in batch
-    /// order. `taken` answers why a motion id cannot be given because of the
-    /// tree's ids, if it cannot; `target` resolves a tree object a command at
-    /// a position names. `exits` holds the boxes the batch's drops start
-    /// leaving, by command, with their targets, checked with the drops; a
-    /// drop refused there is not here. What a step reads of a definition
-    /// the batch makes is read after the batch's sets. Over a batch cut
-    /// short (`whole` false), what a set or create after the refused
-    /// command could change is not judged: a target's keys, whether an
-    /// exit loops, and an input not made yet (`input_may_come`). What is
-    /// decided by the commands read is: whether the motion is an animator,
-    /// whether a part made is one of its inputs, its kind, and the value.
+    /// order. `taken` is the tree's half of `id_refused`, as the commands
+    /// read leave the tree: an id taken by an object before the batch or one
+    /// the batch made, or dropped by an earlier batch. A `Play` asks it of
+    /// its motion id; since a `Create` of an id a `Play` gave is refused
+    /// (`note_play`), what it finds was made before the `Play`, and a
+    /// command the reader never reached takes nothing. `target` resolves a
+    /// tree object a command at a position names. `exits` holds the boxes
+    /// the batch's drops start leaving, by command, with their targets,
+    /// checked with the drops; a drop refused there is not here. What a step
+    /// reads of a definition the batch makes is read after the batch's sets.
+    /// Over a batch cut short (`whole` false), what a set or create after
+    /// the refused command could change is not judged: a target's keys,
+    /// whether an exit loops, and an input a later create could still make
+    /// (`input_may_come`). What is decided by the commands read is: whether
+    /// the motion is an animator, whether an id is one of its inputs or can
+    /// no longer be one, the input's kind, and the value.
     #[allow(clippy::too_many_arguments)]
     pub(in super::super) fn check_steps(
         &mut self,
@@ -1899,7 +1938,7 @@ impl MotionPlan {
                     value,
                 } => {
                     let playable = live(*motion, &forecast, &facts).map_err(refuse)?;
-                    let undecided = self.input_may_come(&played_new, *motion, *input, whole);
+                    let undecided = self.input_may_come(&played_new, *motion, *input, whole, taken);
                     let (index, kind) = match input_at(self, *motion, &playable, *input) {
                         Err(BatchProblem::NotAnInput(_)) if undecided => continue,
                         found => found.map_err(refuse)?,
@@ -1924,7 +1963,7 @@ impl MotionPlan {
                 }
                 Command::Fire { motion, input } => {
                     let playable = live(*motion, &forecast, &facts).map_err(refuse)?;
-                    let undecided = self.input_may_come(&played_new, *motion, *input, whole);
+                    let undecided = self.input_may_come(&played_new, *motion, *input, whole, taken);
                     let (index, kind) = match input_at(self, *motion, &playable, *input) {
                         Err(BatchProblem::NotAnInput(_)) if undecided => continue,
                         found => found.map_err(refuse)?,
@@ -1945,6 +1984,14 @@ impl MotionPlan {
         }
         Ok(())
     }
+}
+
+/// The first of a machine's `layers` (parts, in batch order) past the bound
+/// a file's machine is held to at import (`layer_count_fits`, the one
+/// judge), if the machine has more: the layer a batch is refused at
+/// (`TooManyLayers`).
+pub(in super::super) fn layer_past_bound(layers: &[usize]) -> Option<usize> {
+    (!layer_count_fits(layers.len())).then(|| layers[MAX_LAYERS])
 }
 
 /// The first of `keys` that `target` lacks, if it lacks one.

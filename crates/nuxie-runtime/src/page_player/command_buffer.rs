@@ -856,6 +856,7 @@ pub fn batch_problem_code(problem: &BatchProblem) -> u32 {
         BatchProblem::NotAnInput(_) => 75,
         BatchProblem::WrongInputKind(_) => 76,
         BatchProblem::InputNotFinite(_) => 77,
+        BatchProblem::TooManyLayers => 78,
     }
 }
 

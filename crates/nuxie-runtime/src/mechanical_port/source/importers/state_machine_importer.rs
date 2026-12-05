@@ -6,6 +6,17 @@ use crate::mechanical_port::source::{
 
 use super::import_stack::ImportStackObject;
 
+/// The most layers a state machine has: its instance counts them in 16 bits
+/// (`StateMachineInstance::push_layers`).
+pub(crate) const MAX_LAYERS: usize = u16::MAX as usize;
+
+/// Whether a state machine with `count` layers is within `MAX_LAYERS`: the
+/// one judge. A file's machine past it is refused when it resolves; so is
+/// a batch's (`artboard_motions`, `TooManyLayers`).
+pub(crate) fn layer_count_fits(count: usize) -> bool {
+    count <= MAX_LAYERS
+}
+
 pub struct StateMachineImporter {
     state_machine: CoreHandle,
 }
@@ -44,10 +55,10 @@ impl ImportStackObject for StateMachineImporter {
     fn resolve(&mut self) -> StatusCode {
         self.state_machine
             .with_downcast::<StateMachine, _>(|machine| {
-                if machine.layer_count() > u16::MAX as usize {
-                    StatusCode::InvalidObject
-                } else {
+                if layer_count_fits(machine.layer_count()) {
                     StatusCode::Ok
+                } else {
+                    StatusCode::InvalidObject
                 }
             })
             .expect("StateMachineImporter retains a StateMachine")
@@ -79,5 +90,13 @@ mod tests {
         assert_eq!(importer.resolve(), StatusCode::Ok);
         importer.add_layer(layer);
         assert_eq!(importer.resolve(), StatusCode::InvalidObject);
+    }
+
+    #[test]
+    fn the_layer_bound_is_sixteen_bits() {
+        assert_eq!(MAX_LAYERS, 65_535);
+        assert!(layer_count_fits(0));
+        assert!(layer_count_fits(MAX_LAYERS));
+        assert!(!layer_count_fits(MAX_LAYERS + 1));
     }
 }

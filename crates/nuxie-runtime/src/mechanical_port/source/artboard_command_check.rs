@@ -251,6 +251,22 @@ impl Artboard {
             Ok((handle, slot))
         };
 
+        // The tree's half of whether an id can be given
+        // (`MotionPlan::id_refused`, which a `Create` asks, and so does every
+        // check that waits on what a later `Create` could make): taken by an
+        // object before the batch or one the batch has made (`new_by_id`, as
+        // far as the reader has read), or dropped by an earlier batch.
+        let tree_refuses =
+            |id: CommandId, new_by_id: &HashMap<CommandId, usize>| -> Option<BatchProblem> {
+                if ids.contains_key(&id) || new_by_id.contains_key(&id) {
+                    Some(BatchProblem::IdInUse(id))
+                } else if given.contains(&id) {
+                    Some(BatchProblem::IdDropped(id))
+                } else {
+                    None
+                }
+            };
+
         // Then every command in order.
         let mut creates: Vec<NewObject> = Vec::new();
         let mut new_by_id: HashMap<CommandId, usize> = HashMap::new();
@@ -286,12 +302,10 @@ impl Artboard {
                         parent,
                         after,
                     } => {
-                        if ids.contains_key(id) || new_by_id.contains_key(id) || motions.names(*id)
+                        if let Some(problem) =
+                            motions.id_refused(*id, &|id| tree_refuses(id, &new_by_id))
                         {
-                            return Err(refuse(BatchProblem::IdInUse(*id)));
-                        }
-                        if given.contains(id) {
-                            return Err(refuse(BatchProblem::IdDropped(*id)));
+                            return Err(refuse(problem));
                         }
                         let Some(mut object) = crate::make_core((*kind).into()) else {
                             return Err(refuse(BatchProblem::UnknownKind(*kind)));
@@ -638,9 +652,11 @@ impl Artboard {
                             }
                         }
                     }
+                    // Its motion id is taken from here on: a `Create` of it
+                    // later in the batch is refused.
+                    Command::Play { motion, .. } => motions.note_play(*motion),
                     Command::Drop { .. }
                     | Command::Move { .. }
-                    | Command::Play { .. }
                     | Command::End { .. }
                     | Command::Bind { .. }
                     | Command::Input { .. }
@@ -664,10 +680,11 @@ impl Artboard {
         // animation's time, which a later set can change; a keyed property
         // or layer still open, which a later create can fill
         // (`MotionPlan::is_open`); an input id, a transition's state and a
-        // hold's flags; a played definition's keys and loop, and an input
-        // not made yet (`MotionPlan::check_steps`); and where a layout
-        // reaches (`check_moves`). A closed keyed property's frames and a
-        // closed layer's entry state are judged.
+        // hold's flags; a played definition's keys and loop, and an input id
+        // a later create could still be given (`MotionPlan::id_refused`, what
+        // that create would be told; `MotionPlan::check_steps`); and where a
+        // layout reaches (`check_moves`). A closed keyed property's frames, a
+        // closed layer's entry state and a machine's layer bound are judged.
         let whole = result.is_ok();
         if let Err(error) = result {
             note(error, &mut first_error);
@@ -681,15 +698,8 @@ impl Artboard {
         if let Some(error) = motions.check_machines(whole) {
             note(error, &mut first_error);
         }
-        let taken = |motion: CommandId| {
-            if ids.contains_key(&motion) || created_ids.contains(&motion) {
-                Some(BatchProblem::IdInUse(motion))
-            } else if given.contains(&motion) {
-                Some(BatchProblem::IdDropped(motion))
-            } else {
-                None
-            }
-        };
+        // As far as the reader read: a command it never reached takes no id.
+        let taken = |id: CommandId| tree_refuses(id, &new_by_id);
         let target_at = |reference: ObjectRef, position: usize| -> Result<Target, BatchProblem> {
             if let ObjectRef::Id(id) = reference
                 && let Some(&index) = new_by_id.get(&id)

@@ -2114,10 +2114,15 @@ when a command after the refused one could change its answer: an animation's
 time, an input id, a transition's state, a hold's flags, a played
 definition's keys or loop, and where a layout reaches can each be set later,
 and a keyed property, layer or machine that is still the latest of its level
-can gain frames, states or inputs. Every check the commands read decide runs,
-so the first problem in command order is the one named: whether a motion is
-an animator, an input's kind and value, a closed keyed property's frames and
-a closed layer's entry state. A checked batch applies creates, then
+can gain frames, states or inputs. Whether a later `Create` could make an id
+is what that `Create` would be told (`MotionPlan::id_refused`, the one answer
+a `Create` asks too): an id taken by a tree object, an interpolator, a
+definition part or a motion, or dropped by an earlier batch, can never be
+made, so an input it names is judged. Every check the commands read decide
+runs, so the first problem in command order is the one named: whether a
+motion is an animator, an input's kind and value, a closed keyed property's
+frames, a closed layer's entry state and a machine's layer bound. A checked
+batch applies creates, then
 drops, then moves, then the `Set`s on objects that existed before the batch, then one
 `rebuild_derived_lists` if it created, dropped, moved or set anything, then
 marks what the moves need marked through the rebuilt graph, then, if it
@@ -3117,6 +3122,9 @@ written before the batch's one rebuild, which a `Play` asks for, so the draw
 list reads them; the definition is not touched. `End { motion }` stops a
 playing motion where it is; ending one that ended already changes nothing,
 and one never played is refused (`NoSuchMotion`). A motion id is given once.
+Of a `Play` and a `Create` in one batch that give the same id, the later is
+refused (`IdInUse`): each is judged against the commands before it, and a
+`Create` of an id a `Play` gave is refused as a `Create` of any taken id is.
 The receipt lists the definition parts among `created`, in batch order, and
 the motions in `played` and `ended`. The tree revision moves only for creates,
 drops and moves.
@@ -3178,7 +3186,9 @@ any other value is refused (`ValueDoesNotFit`, `NotAMotionDefinition`).
 transition's `interpolatorId` names an interpolator in the table, as a key
 frame's does. A condition's `opValue` takes 0 to 5, and a direct blend's
 `blendSource` 0 or 1 (its data-bind source needs a data bind). Read after the
-batch's sets, a machine is refused where import refuses a file: a layer with
+batch's sets, a machine is refused where import refuses a file: more layers
+than its instance counts (`TooManyLayers`, at the first layer past
+65,535; one judge with import, `layer_count_fits`), a layer with
 no entry state (`NoEntryState`), a transition to no state of its layer
 (`StateOutOfRange`), a hold that breaks a hold rule (`InvalidHold`; one owner
 with import, `state_hold_rule`), and an input read (by a condition, a
@@ -3256,7 +3266,8 @@ a leaving box, is refused (`Leaving`), as a `Set` is.
 Stage 3c's refusals have their codes (`batch_problem_code`):
 `OwnerOfWrongKind` 67, `NoEntryState` 68, `StateOutOfRange` 69, `InvalidHold`
 70, `NoSuchInput` 71, `InputOfWrongKind` 72, `NotAnAnimator` 73, `NotPlaying`
-74, `NotAnInput` 75, `WrongInputKind` 76, `InputNotFinite` 77; 65 and 66 are
+74, `NotAnInput` 75, `WrongInputKind` 76, `InputNotFinite` 77, `TooManyLayers`
+78; 65 and 66 are
 taken by the change that creates objects by id. `SlotEmpty` (56)
 is an exit's only: a `Play` may leave a slot empty for a later `Bind`.
 

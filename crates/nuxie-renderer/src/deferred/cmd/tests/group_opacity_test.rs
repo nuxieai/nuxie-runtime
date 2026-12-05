@@ -196,6 +196,56 @@ fn scopes(frame: &DeferredFrame) -> Vec<f32> {
     opacities
 }
 
+/// Reads the frame's content-canvas segments, command by command.
+fn read_canvases(frame: &DeferredFrame, mut read: impl FnMut(RenderCmd, &mut CommandReader<'_>)) {
+    for segment in &frame.segments {
+        if segment.target != SegmentTarget::Canvas {
+            continue;
+        }
+        let commands = &frame.commands[segment.begin as usize..segment.end as usize];
+        let mut reader = CommandReader::new(commands, &frame.blobs);
+        while let Some(command) = reader.next_u8().and_then(RenderCmd::from_byte) {
+            read(command, &mut reader);
+        }
+    }
+}
+
+/// The opacity of each `DrawImage` inside a canvas segment that names one of
+/// the frame's content canvases.
+fn canvas_composites(frame: &DeferredFrame) -> Vec<f32> {
+    let mut opacities = Vec::new();
+    read_canvases(frame, |command, reader| {
+        if matches!(command, RenderCmd::DrawImage) {
+            let draw: DrawImagePod = reader.read();
+            let image = draw.image;
+            if image & CANVAS_HANDLE_FLAG != 0
+                && frame
+                    .content_canvases
+                    .contains_key(&(image & CANVAS_HANDLE_MASK))
+            {
+                opacities.push(draw.opacity);
+            }
+        } else {
+            reader.skip(payload_size_of(command));
+        }
+    });
+    opacities
+}
+
+/// Every opacity scope the frame opens inside a content-canvas segment.
+fn canvas_scopes(frame: &DeferredFrame) -> Vec<f32> {
+    let mut opacities = Vec::new();
+    read_canvases(frame, |command, reader| {
+        if matches!(command, RenderCmd::ModulateOpacity) {
+            let scope: OpacityPod = reader.read();
+            opacities.push(scope.opacity);
+        } else {
+            reader.skip(payload_size_of(command));
+        }
+    });
+    opacities
+}
+
 fn block(at: (f32, f32), size: (f32, f32), color: u32) -> Item {
     Item::Block(Block {
         at,
@@ -1249,11 +1299,13 @@ fn a_fading_box_holding_a_layer_mask_bounds_the_masked_group() {
     );
 }
 
-/// UNIV-7958, round 3: a ClippingShape whose ClippingShapeStart..End truly
-/// sits inside a LayerMask's MaskStart..MaskEnd range is in force on the mask
-/// canvas renderer and must still crop a fading box's picture inside it.
+/// UNIV-7958, narrowed rule (rewritten from round 3): inside a LayerMask's
+/// content canvas (a kept offscreen raster), a non-clipping fading box takes
+/// no crop from above, even from a ClippingShape whose ClipStart..ClipEnd
+/// sits inside MaskStart..MaskEnd. Its exact 200x200 bound takes an uncropped
+/// (256, 256) picture and still composites at 0.5 into content_canvas.
 #[test]
-fn a_clip_truly_inside_a_layer_mask_range_still_crops_the_picture() {
+fn a_clip_inside_a_layer_mask_range_does_not_crop_the_picture() {
     let scene = Scene {
         root: Unit {
             items: vec![Item::Masked {
@@ -1290,35 +1342,937 @@ fn a_clip_truly_inside_a_layer_mask_range_still_crops_the_picture() {
     .bytes();
     let mut stage = Stage::new(&scene, BIG_LIMIT);
     let frame = stage.frame(IDENTITY);
-    // LayerMask allocates two 256x256 canvases; the fading box inside the
-    // 100x50 inner ClippingShape must take a cropped (128, 64) canvas, not
-    // (256, 256), and composite at 0.5 into the LayerMask's content canvas.
     let sizes = canvas_sizes(&frame);
     assert!(
-        sizes.contains(&(128, 64)),
-        "inner ClippingShape inside MaskStart..MaskEnd must crop the fading box's picture to (128, 64): {sizes:?}"
+        !sizes.contains(&(128, 64)),
+        "inside a LayerMask raster, a fading box must not borrow the 100x50 ClippingShape crop: {sizes:?}"
     );
-    let mut canvas_composites = Vec::new();
-    for segment in &frame.segments {
-        if !matches!(segment.target, SegmentTarget::Canvas) {
-            continue;
-        }
-        let commands = &frame.commands[segment.begin as usize..segment.end as usize];
-        let mut reader = CommandReader::new(commands, &frame.blobs);
-        while let Some(command) = reader.next_u8().and_then(RenderCmd::from_byte) {
-            if matches!(command, RenderCmd::DrawImage) {
-                let draw: DrawImagePod = reader.read();
-                if draw.image & CANVAS_HANDLE_FLAG != 0 {
-                    canvas_composites.push(draw.opacity);
-                }
-            } else {
-                reader.skip(payload_size_of(command));
-            }
-        }
-    }
+    assert_eq!(
+        sizes,
+        [(256, 256), (256, 256), (256, 256)],
+        "mask canvas, content canvas, and uncropped 200x200 exact fading box picture"
+    );
+    let inner_composites = canvas_composites(&frame);
     assert!(
-        canvas_composites.contains(&0.5),
-        "fading box composites at 0.5 into the mask's content canvas: {canvas_composites:?}"
+        inner_composites.contains(&0.5),
+        "fading box still composites at 0.5 into the mask's content canvas: {inner_composites:?}"
+    );
+}
+
+/// A 120x120 clipping box holding a non-clipping painted fading box at 0.5
+/// with an exact 60x60 bound (takes a tight (64, 64) canvas when pictured).
+fn fading_exact_in_clip(mark: Option<f32>) -> Item {
+    Item::Block(Block {
+        name: Some("outer_clip"),
+        at: (10.0, 10.0),
+        size: (120.0, 120.0),
+        overflow: Overflow::Hidden,
+        items: vec![Item::Block(Block {
+            name: Some("fading_exact"),
+            at: (10.0, 10.0),
+            size: (60.0, 60.0),
+            color: Some(0xffcc_cccc),
+            opacity: Some(0.5),
+            overflow: Overflow::Visible,
+            mark,
+            items: vec![block((0.0, 0.0), (40.0, 40.0), 0xff00_00ff)],
+            ..Block::default()
+        })],
+        ..Block::default()
+    })
+}
+
+/// A 120x120 clipping box holding a non-clipping painted fading box at 0.5
+/// whose text child leaves `drawn_run` unknown.
+fn fading_text_in_clip(mark: Option<f32>) -> Item {
+    Item::Block(Block {
+        name: Some("outer_clip"),
+        at: (10.0, 10.0),
+        size: (120.0, 120.0),
+        overflow: Overflow::Hidden,
+        items: vec![Item::Block(Block {
+            name: Some("fading_text"),
+            at: (10.0, 10.0),
+            size: (100.0, 100.0),
+            color: Some(0xffcc_cccc),
+            opacity: Some(0.5),
+            overflow: Overflow::Visible,
+            mark,
+            items: vec![Item::Title {
+                at: (5.0, 5.0),
+                size: (80.0, 40.0),
+                text: "Title",
+                color: 0xff00_0000,
+            }],
+            ..Block::default()
+        })],
+        ..Block::default()
+    })
+}
+
+/// An unclipped CSS unit with two child blocks, whose `hosted_bound` is
+/// `Unknown` without needing a font asset (for LayerMask fixture scenes).
+fn unclipped_unknown_unit() -> Unit {
+    Unit {
+        items: vec![
+            block((0.0, 0.0), (40.0, 40.0), 0xff00_00ff),
+            block((20.0, 20.0), (40.0, 40.0), 0xffff_0000),
+        ],
+        ..Unit::css(80.0, 80.0)
+    }
+}
+
+/// A 120x120 clipping box holding a non-clipping painted fading box at 0.5
+/// whose unclipped hosted CSS unit leaves `drawn_run` unknown.
+fn fading_unclipped_host_in_clip() -> Item {
+    Item::Block(Block {
+        name: Some("outer_clip"),
+        at: (10.0, 10.0),
+        size: (120.0, 120.0),
+        overflow: Overflow::Hidden,
+        items: vec![Item::Block(Block {
+            name: Some("fading_host"),
+            at: (10.0, 10.0),
+            size: (100.0, 100.0),
+            color: Some(0xffcc_cccc),
+            opacity: Some(0.5),
+            overflow: Overflow::Visible,
+            items: vec![Item::Host(Host::plain("unclipped", 0, (0.0, 0.0), 1.0))],
+            ..Block::default()
+        })],
+        ..Block::default()
+    })
+}
+
+/// UNIV-7958, narrowed rule (surface 1 of 7, BitmapCache): inside a hosted
+/// artboard's enabled BitmapCache, a non-clipping fading box takes no crop
+/// from above. An unknown-bound box takes no picture and fades paint by paint
+/// through scopes, while an exact-bound box still takes its tight (64, 64)
+/// picture.
+#[test]
+fn a_bitmap_cache_takes_no_borrowed_crop_from_above() {
+    let run = |item: Item| {
+        let cached_unit = Unit {
+            cached: true,
+            frame_clip: true,
+            items: vec![item],
+            ..Unit::css(200.0, 200.0)
+        };
+        let scene = Scene::hosted((300.0, 300.0), cached_unit, (0.0, 0.0), 1.0).bytes();
+        let mut stage = Stage::new(&scene, BIG_LIMIT);
+        stage.frame(IDENTITY)
+    };
+
+    let unknown = run(fading_text_in_clip(None));
+    assert_eq!(
+        canvas_sizes(&unknown).len(),
+        1,
+        "unknown bound inside BitmapCache: only the BitmapCache canvas, no box picture: {:?}",
+        canvas_sizes(&unknown)
+    );
+    assert!(
+        !canvas_composites(&unknown).contains(&0.5),
+        "unknown bound inside BitmapCache must not composite a 0.5 picture: {:?}",
+        canvas_composites(&unknown)
+    );
+    assert_eq!(
+        canvas_scopes(&unknown),
+        [0.5, 0.5],
+        "unknown bound inside BitmapCache fades paint by paint through scopes"
+    );
+
+    let exact = run(fading_exact_in_clip(None));
+    let exact_sizes = canvas_sizes(&exact);
+    assert_eq!(
+        exact_sizes.len(),
+        2,
+        "exact bound inside BitmapCache: BitmapCache canvas plus tight box picture: {exact_sizes:?}"
+    );
+    assert!(
+        exact_sizes.contains(&(64, 64)),
+        "exact bound inside BitmapCache takes a tight (64, 64) picture: {exact_sizes:?}"
+    );
+    assert!(
+        canvas_composites(&exact).contains(&0.5),
+        "exact bound inside BitmapCache composites its picture at 0.5: {:?}",
+        canvas_composites(&exact)
+    );
+    assert!(
+        canvas_scopes(&exact).is_empty(),
+        "exact bound inside BitmapCache uses no fallback scope: {:?}",
+        canvas_scopes(&exact)
+    );
+}
+
+/// UNIV-7958, narrowed rule (surface 2 of 7, NestedArtboardMeshHost): inside
+/// a mesh-hosted nested artboard's kept raster, a non-clipping fading box
+/// takes no crop from above. An unknown-bound box fades paint by paint
+/// through scopes, while an exact-bound box still takes its tight (64, 64)
+/// picture.
+#[test]
+fn a_nested_artboard_mesh_host_takes_no_borrowed_crop_from_above() {
+    use nuxie_runtime::source::{
+        advance_flags::AdvanceFlags,
+        artboard::Artboard,
+        core::CoreArena,
+        generated::{
+            component_base::ComponentBase,
+            layout_component_base::LayoutComponentBase,
+            node_base::NodeBase,
+            shapes::{mesh_vertex_base::MeshVertexBase, vertex_base::VertexBase},
+        },
+        shapes::{mesh::Mesh, mesh_vertex::MeshVertex},
+        status_code::StatusCode,
+    };
+
+    let run = |item: Item| {
+        let (context, _, _) = observing_factory(1, 1);
+        context
+            .borrow()
+            .with_backend_mut_for_test(|backend| backend.set_max_texture_size(BIG_LIMIT));
+        let mut session = PersistentFactory::new(DeferredSession::with_caps(Default::default()));
+        session
+            .borrow_mut()
+            .bind_render_context(context.persistent_context());
+        let factory = nuxie_runtime::RuntimeFactoryHandle::from_factory(&mut session).unwrap();
+        let source_bytes = Scene {
+            root: Unit {
+                frame_clip: true,
+                items: vec![item],
+                ..Unit::css(256.0, 256.0)
+            },
+            units: Vec::new(),
+            photo: None,
+        }
+        .bytes();
+        let file = nuxie_runtime::File::import(&source_bytes, factory.clone(), None, None, None)
+            .expect("source unit imports");
+        let source_instance = file
+            .with_file(nuxie_runtime::File::artboard_default)
+            .expect("source instance");
+
+        let arena = CoreArena::default();
+        let outer = arena.insert(Artboard::with_factory(factory));
+        outer
+            .with_downcast_mut::<Artboard, _>(|a| {
+                a.set_core_arena(arena.clone());
+                a.add_object(Some(outer.clone()));
+            })
+            .unwrap();
+        let add = |child: &CoreHandle, parent: &CoreHandle| {
+            let id = outer
+                .with_downcast::<Artboard, _>(|a| a.id_of(parent))
+                .unwrap();
+            assert!(CoreRegistry::set_uint_handle(
+                child,
+                i32::from(ComponentBase::PARENT_ID_PROPERTY_KEY),
+                id,
+            ));
+            outer
+                .with_downcast_mut::<Artboard, _>(|a| a.add_object(Some(child.clone())))
+                .unwrap();
+        };
+        let nested = arena.insert(NestedArtboard::new());
+        add(&nested, &outer);
+        assert!(CoreRegistry::set_double_handle(
+            &nested,
+            i32::from(NodeBase::X_PROPERTY_KEY),
+            150.0,
+        ));
+        assert!(CoreRegistry::set_double_handle(
+            &nested,
+            i32::from(NodeBase::Y_PROPERTY_KEY),
+            150.0,
+        ));
+        let mesh = arena.insert(Mesh::default());
+        add(&mesh, &nested);
+        let mut vertices = Vec::new();
+        for (u, v) in [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] {
+            let vertex = arena.insert(MeshVertex::default());
+            assert!(CoreRegistry::set_double_handle(
+                &vertex,
+                i32::from(MeshVertexBase::U_PROPERTY_KEY),
+                u,
+            ));
+            assert!(CoreRegistry::set_double_handle(
+                &vertex,
+                i32::from(MeshVertexBase::V_PROPERTY_KEY),
+                v,
+            ));
+            add(&vertex, &mesh);
+            vertices.push((vertex, u, v));
+        }
+        mesh.with_downcast_mut::<Mesh, _>(|m| m.decode_triangle_index_bytes(&[0, 1, 2, 0, 2, 3]))
+            .unwrap();
+        assert_eq!(Artboard::initialize_handle(&outer), StatusCode::Ok);
+        assert!(CoreRegistry::set_double_handle(
+            &outer,
+            i32::from(LayoutComponentBase::WIDTH_PROPERTY_KEY),
+            300.0,
+        ));
+        assert!(CoreRegistry::set_double_handle(
+            &outer,
+            i32::from(LayoutComponentBase::HEIGHT_PROPERTY_KEY),
+            300.0,
+        ));
+        for (vertex, u, v) in &vertices {
+            assert!(CoreRegistry::set_double_handle(
+                vertex,
+                i32::from(VertexBase::X_PROPERTY_KEY),
+                (*u - 0.5) * 200.0,
+            ));
+            assert!(CoreRegistry::set_double_handle(
+                vertex,
+                i32::from(VertexBase::Y_PROPERTY_KEY),
+                (*v - 0.5) * 200.0,
+            ));
+        }
+        nested
+            .with_mut(|n| {
+                n.as_nested_artboard_mut()
+                    .unwrap()
+                    .referenced_artboard_instance(source_instance)
+            })
+            .unwrap();
+        for _ in 0..3 {
+            Artboard::advance_handle(
+                &outer,
+                1.0 / 60.0,
+                AdvanceFlags::ADVANCE_NESTED | AdvanceFlags::ANIMATE | AdvanceFlags::NEW_FRAME,
+            );
+        }
+        let screen = session.borrow().screen_renderer(0);
+        {
+            let mut screen = screen.borrow_mut();
+            screen.save();
+            Artboard::draw_handle(&outer, screen.as_mut());
+            screen.restore();
+        }
+        let frame = snapshot_frame(&mut session.borrow_mut());
+        session.borrow_mut().reset_frame();
+        frame
+    };
+
+    let unknown = run(fading_text_in_clip(None));
+    assert_eq!(
+        canvas_sizes(&unknown).len(),
+        1,
+        "unknown bound inside NestedArtboardMeshHost: only the mesh raster, no box picture: {:?}",
+        canvas_sizes(&unknown)
+    );
+    assert!(
+        !canvas_composites(&unknown).contains(&0.5),
+        "unknown bound inside NestedArtboardMeshHost must not composite a 0.5 picture: {:?}",
+        canvas_composites(&unknown)
+    );
+    assert_eq!(
+        canvas_scopes(&unknown),
+        [0.5, 0.5],
+        "unknown bound inside NestedArtboardMeshHost fades paint by paint through scopes"
+    );
+
+    let exact = run(fading_exact_in_clip(None));
+    let exact_sizes = canvas_sizes(&exact);
+    assert_eq!(
+        exact_sizes.len(),
+        2,
+        "exact bound inside NestedArtboardMeshHost: mesh raster plus tight box picture: {exact_sizes:?}"
+    );
+    assert!(
+        exact_sizes.contains(&(64, 64)),
+        "exact bound inside NestedArtboardMeshHost takes a tight (64, 64) picture: {exact_sizes:?}"
+    );
+    assert!(
+        canvas_composites(&exact).contains(&0.5),
+        "exact bound inside NestedArtboardMeshHost composites its picture at 0.5: {:?}",
+        canvas_composites(&exact)
+    );
+    assert!(
+        canvas_scopes(&exact).is_empty(),
+        "exact bound inside NestedArtboardMeshHost uses no fallback scope: {:?}",
+        canvas_scopes(&exact)
+    );
+}
+
+/// UNIV-7958, narrowed rule (surface 3 of 7, ArtboardPaintSource): inside an
+/// artboard rasterized as a PaintImage source, a non-clipping fading box takes
+/// no crop from above. An unknown-bound box fades paint by paint through
+/// scopes, while an exact-bound box still takes its tight (64, 64) picture.
+#[test]
+fn an_artboard_paint_source_takes_no_borrowed_crop_from_above() {
+    use nuxie_runtime::source::{
+        advance_flags::AdvanceFlags,
+        artboard::Artboard,
+        core::CoreArena,
+        generated::{
+            component_base::ComponentBase,
+            layout_component_base::LayoutComponentBase,
+            node_base::NodeBase,
+            shapes::{
+                paint::{paint_image_base::PaintImageBase, solid_color_base::SolidColorBase},
+                parametric_path_base::ParametricPathBase,
+            },
+        },
+        shapes::{
+            paint::{fill::Fill, paint_image::PaintImage, solid_color::SolidColor},
+            rectangle::Rectangle,
+            shape::Shape,
+        },
+        status_code::StatusCode,
+    };
+
+    let run = |item: Item| {
+        let (context, _, _) = observing_factory(1, 1);
+        context
+            .borrow()
+            .with_backend_mut_for_test(|backend| backend.set_max_texture_size(BIG_LIMIT));
+        let mut session = PersistentFactory::new(DeferredSession::with_caps(Default::default()));
+        session
+            .borrow_mut()
+            .bind_render_context(context.persistent_context());
+        let factory = nuxie_runtime::RuntimeFactoryHandle::from_factory(&mut session).unwrap();
+        let source_bytes = Scene {
+            root: Unit {
+                frame_clip: true,
+                items: vec![item],
+                ..Unit::css(256.0, 256.0)
+            },
+            units: Vec::new(),
+            photo: None,
+        }
+        .bytes();
+        let file = nuxie_runtime::File::import(&source_bytes, factory.clone(), None, None, None)
+            .expect("source unit imports");
+        let source_def = file
+            .with_file(nuxie_runtime::File::artboard)
+            .expect("source definition");
+
+        let arena = CoreArena::default();
+        let host_board = arena.insert(Artboard::with_factory(factory));
+        host_board
+            .with_downcast_mut::<Artboard, _>(|a| {
+                a.set_core_arena(arena.clone());
+                a.add_object(Some(host_board.clone()));
+            })
+            .unwrap();
+        let add = |child: &CoreHandle, parent: &CoreHandle| {
+            let id = host_board
+                .with_downcast::<Artboard, _>(|a| a.id_of(parent))
+                .unwrap();
+            assert!(CoreRegistry::set_uint_handle(
+                child,
+                i32::from(ComponentBase::PARENT_ID_PROPERTY_KEY),
+                id,
+            ));
+            host_board
+                .with_downcast_mut::<Artboard, _>(|a| a.add_object(Some(child.clone())))
+                .unwrap();
+        };
+        let shape = arena.insert(Shape::default());
+        add(&shape, &host_board);
+        let rect = arena.insert(Rectangle::default());
+        assert!(CoreRegistry::set_double_handle(
+            &rect,
+            i32::from(ParametricPathBase::WIDTH_PROPERTY_KEY),
+            256.0,
+        ));
+        assert!(CoreRegistry::set_double_handle(
+            &rect,
+            i32::from(ParametricPathBase::HEIGHT_PROPERTY_KEY),
+            256.0,
+        ));
+        add(&rect, &shape);
+        let fill = arena.insert(Fill::default());
+        add(&fill, &shape);
+        let color = arena.insert(SolidColor::default());
+        assert!(CoreRegistry::set_color_handle(
+            &color,
+            i32::from(SolidColorBase::COLOR_VALUE_PROPERTY_KEY),
+            0xffff_ffffu32 as i32,
+        ));
+        add(&color, &fill);
+        let paint = arena.insert(PaintImage::default());
+        assert!(CoreRegistry::set_uint_handle(
+            &paint,
+            i32::from(PaintImageBase::IMAGE_SIZE_MODE_PROPERTY_KEY),
+            0,
+        ));
+        add(&paint, &fill);
+        assert_eq!(Artboard::initialize_handle(&host_board), StatusCode::Ok);
+        paint
+            .with_downcast_mut::<PaintImage, _>(|p| {
+                p.artboard_referencer
+                    .set_referenced_artboard(Some(source_def))
+            })
+            .unwrap();
+        assert!(CoreRegistry::set_double_handle(
+            &host_board,
+            i32::from(LayoutComponentBase::WIDTH_PROPERTY_KEY),
+            256.0,
+        ));
+        assert!(CoreRegistry::set_double_handle(
+            &host_board,
+            i32::from(LayoutComponentBase::HEIGHT_PROPERTY_KEY),
+            256.0,
+        ));
+        assert!(CoreRegistry::set_double_handle(
+            &shape,
+            i32::from(NodeBase::X_PROPERTY_KEY),
+            128.0,
+        ));
+        assert!(CoreRegistry::set_double_handle(
+            &shape,
+            i32::from(NodeBase::Y_PROPERTY_KEY),
+            128.0,
+        ));
+        let instance = Artboard::instance_from_handle(&host_board).unwrap();
+        for _ in 0..3 {
+            instance.advance(
+                1.0 / 60.0,
+                AdvanceFlags::ADVANCE_NESTED | AdvanceFlags::ANIMATE | AdvanceFlags::NEW_FRAME,
+            );
+        }
+        record(&mut session, &instance, IDENTITY)
+    };
+
+    let unknown = run(fading_text_in_clip(None));
+    assert_eq!(
+        canvas_sizes(&unknown).len(),
+        1,
+        "unknown bound inside ArtboardPaintSource: only the paint source raster, no box picture: {:?}",
+        canvas_sizes(&unknown)
+    );
+    assert!(
+        !canvas_composites(&unknown).contains(&0.5),
+        "unknown bound inside ArtboardPaintSource must not composite a 0.5 picture: {:?}",
+        canvas_composites(&unknown)
+    );
+    assert_eq!(
+        canvas_scopes(&unknown),
+        [0.5, 0.5],
+        "unknown bound inside ArtboardPaintSource fades paint by paint through scopes"
+    );
+
+    let exact = run(fading_exact_in_clip(None));
+    let exact_sizes = canvas_sizes(&exact);
+    assert_eq!(
+        exact_sizes.len(),
+        2,
+        "exact bound inside ArtboardPaintSource: paint source raster plus tight box picture: {exact_sizes:?}"
+    );
+    assert!(
+        exact_sizes.contains(&(64, 64)),
+        "exact bound inside ArtboardPaintSource takes a tight (64, 64) picture: {exact_sizes:?}"
+    );
+    assert!(
+        canvas_composites(&exact).contains(&0.5),
+        "exact bound inside ArtboardPaintSource composites its picture at 0.5: {:?}",
+        canvas_composites(&exact)
+    );
+    assert!(
+        canvas_scopes(&exact).is_empty(),
+        "exact bound inside ArtboardPaintSource uses no fallback scope: {:?}",
+        canvas_scopes(&exact)
+    );
+}
+
+/// UNIV-7958, narrowed rule (surface 4 of 7, LayerMask content canvas): inside
+/// a LayerMask's content canvas, a non-clipping fading box takes no crop from
+/// above. An unknown-bound box takes no picture and fades paint by paint
+/// through scopes, while an exact-bound box still takes its tight (64, 64)
+/// picture.
+#[test]
+fn a_layer_mask_content_canvas_takes_no_borrowed_crop_from_above() {
+    let run = |item: Item, units: Vec<Unit>| {
+        let scene = Scene {
+            root: Unit {
+                frame_clip: true,
+                items: vec![Item::Masked {
+                    at: (0.0, 0.0),
+                    size: (200.0, 200.0),
+                    items: vec![
+                        item,
+                        // Sibling drawn first inside MaskStart..MaskEnd.
+                        Item::Shape {
+                            at: (0.0, 0.0),
+                            size: (10.0, 10.0),
+                            color: 0xff00_ff00,
+                        },
+                    ],
+                }],
+                ..Unit::css(200.0, 200.0)
+            },
+            units,
+            photo: None,
+        }
+        .bytes();
+        let mut stage = Stage::new(&scene, BIG_LIMIT);
+        stage.frame(IDENTITY)
+    };
+
+    let unknown = run(
+        fading_unclipped_host_in_clip(),
+        vec![unclipped_unknown_unit()],
+    );
+    assert_eq!(
+        canvas_sizes(&unknown).len(),
+        2,
+        "unknown bound inside LayerMask content_canvas: only mask and content canvases: {:?}",
+        canvas_sizes(&unknown)
+    );
+    assert!(
+        !canvas_composites(&unknown).contains(&0.5),
+        "unknown bound inside LayerMask content_canvas must not composite a 0.5 picture: {:?}",
+        canvas_composites(&unknown)
+    );
+    assert_eq!(
+        canvas_scopes(&unknown),
+        [0.5, 0.5],
+        "unknown bound inside LayerMask content_canvas fades paint by paint through scopes"
+    );
+
+    let exact = run(fading_exact_in_clip(None), Vec::new());
+    let exact_sizes = canvas_sizes(&exact);
+    assert_eq!(
+        exact_sizes.len(),
+        3,
+        "exact bound inside LayerMask content_canvas: mask, content, and tight box picture: {exact_sizes:?}"
+    );
+    assert!(
+        exact_sizes.contains(&(64, 64)),
+        "exact bound inside LayerMask content_canvas takes a tight (64, 64) picture: {exact_sizes:?}"
+    );
+    assert!(
+        canvas_composites(&exact).contains(&0.5),
+        "exact bound inside LayerMask content_canvas composites its picture at 0.5: {:?}",
+        canvas_composites(&exact)
+    );
+    assert!(
+        canvas_scopes(&exact).is_empty(),
+        "exact bound inside LayerMask content_canvas uses no fallback scope: {:?}",
+        canvas_scopes(&exact)
+    );
+}
+
+/// UNIV-7958, narrowed rule (surface 5 of 7, LayerMask source canvas): inside
+/// a LayerMask's source (mask) canvas, a non-clipping fading box takes no crop
+/// from above. An unknown-bound box takes no picture and fades paint by paint
+/// through scopes, while an exact-bound box still takes its tight (64, 64)
+/// picture.
+#[test]
+fn a_layer_mask_source_canvas_takes_no_borrowed_crop_from_above() {
+    let run = |item: Item, units: Vec<Unit>| {
+        let scene = Scene {
+            root: Unit {
+                frame_clip: true,
+                items: vec![Item::MaskedClipped {
+                    clip_at: (0.0, 0.0),
+                    clip_size: (200.0, 200.0),
+                    clip_on_source: true,
+                    source_items: vec![
+                        item,
+                        Item::Shape {
+                            at: (0.0, 0.0),
+                            size: (10.0, 10.0),
+                            color: 0xffff_ffff,
+                        },
+                    ],
+                    items: vec![Item::Shape {
+                        at: (0.0, 0.0),
+                        size: (200.0, 200.0),
+                        color: 0xffff_0000,
+                    }],
+                }],
+                ..Unit::css(200.0, 200.0)
+            },
+            units,
+            photo: None,
+        }
+        .bytes();
+        let mut stage = Stage::new(&scene, BIG_LIMIT);
+        stage.frame(IDENTITY)
+    };
+
+    let unknown = run(
+        fading_unclipped_host_in_clip(),
+        vec![unclipped_unknown_unit()],
+    );
+    assert_eq!(
+        canvas_sizes(&unknown).len(),
+        2,
+        "unknown bound inside LayerMask source canvas: only mask and content canvases: {:?}",
+        canvas_sizes(&unknown)
+    );
+    assert!(
+        !canvas_composites(&unknown).contains(&0.5),
+        "unknown bound inside LayerMask source canvas must not composite a 0.5 picture: {:?}",
+        canvas_composites(&unknown)
+    );
+    assert_eq!(
+        canvas_scopes(&unknown),
+        [0.5, 0.5],
+        "unknown bound inside LayerMask source canvas fades paint by paint through scopes"
+    );
+
+    let exact = run(fading_exact_in_clip(None), Vec::new());
+    let exact_sizes = canvas_sizes(&exact);
+    assert_eq!(
+        exact_sizes.len(),
+        3,
+        "exact bound inside LayerMask source canvas: mask, content, and tight box picture: {exact_sizes:?}"
+    );
+    assert!(
+        exact_sizes.contains(&(64, 64)),
+        "exact bound inside LayerMask source canvas takes a tight (64, 64) picture: {exact_sizes:?}"
+    );
+    assert!(
+        canvas_composites(&exact).contains(&0.5),
+        "exact bound inside LayerMask source canvas composites its picture at 0.5: {:?}",
+        canvas_composites(&exact)
+    );
+    assert!(
+        canvas_scopes(&exact).is_empty(),
+        "exact bound inside LayerMask source canvas uses no fallback scope: {:?}",
+        canvas_scopes(&exact)
+    );
+}
+
+/// UNIV-7958, narrowed rule (surface 6 of 7, lifted Screen passes): inside
+/// every pass of a lifted Screen (Hold(Picture), Outside, Above, and
+/// Fallback), a non-clipping fading box takes no crop from above. An
+/// unknown-bound box fades paint by paint through scopes with no box picture,
+/// while an exact-bound box still takes its tight (64, 64) picture.
+#[test]
+fn a_lifted_screen_pass_takes_no_borrowed_crop_from_above() {
+    let run = |item: Item, limit: u32| {
+        use nuxie_runtime::group_opacity_fixture::MARKS;
+        let mut stage = Stage::page(&screen_holding(item), limit);
+        stage.set_screen("Screen", 0.5);
+        let row = screen_row(&stage.root, "Screen");
+        if let Some(anim) = row.animation_named(MARKS) {
+            anim.apply(1.0);
+        }
+        stage.frame(IDENTITY)
+    };
+
+    // 1. ScreenPassKind::Hold(ScreenLayer::Picture): unmarked box inside the
+    // Screen's own picture.
+    let hold_unknown = run(fading_text_in_clip(None), BIG_LIMIT);
+    assert_eq!(
+        canvas_sizes(&hold_unknown),
+        [(320, 320)],
+        "Hold(Picture) unknown bound: only the Screen's picture"
+    );
+    assert!(
+        !canvas_composites(&hold_unknown).contains(&0.5),
+        "Hold(Picture) unknown bound must not composite a 0.5 box picture: {:?}",
+        canvas_composites(&hold_unknown)
+    );
+    assert_eq!(
+        canvas_scopes(&hold_unknown),
+        [0.5, 0.5],
+        "Hold(Picture) unknown bound fades paint by paint inside the Screen picture"
+    );
+
+    let hold_exact = run(fading_exact_in_clip(None), BIG_LIMIT);
+    let hold_exact_sizes = canvas_sizes(&hold_exact);
+    assert_eq!(hold_exact_sizes.len(), 2, "{hold_exact_sizes:?}");
+    assert!(
+        hold_exact_sizes.contains(&(64, 64)),
+        "Hold(Picture) exact bound takes a tight (64, 64) picture: {hold_exact_sizes:?}"
+    );
+    assert_eq!(canvas_composites(&hold_exact), [0.5]);
+    assert!(canvas_scopes(&hold_exact).is_empty());
+
+    // 2. ScreenPassKind::Outside (mark 2 = OwnStrength) and
+    // 3. ScreenPassKind::Above (mark 3): both draw onto the main surface in a
+    // ScreenPass after the Screen's picture.
+    for (label, mark) in [("Outside (mark 2)", 2.0), ("Above (mark 3)", 3.0)] {
+        let unknown = run(fading_text_in_clip(Some(mark)), BIG_LIMIT);
+        assert_eq!(
+            canvas_sizes(&unknown),
+            [(320, 320)],
+            "{label} unknown bound: only the Screen's picture"
+        );
+        assert_eq!(
+            composites(&unknown),
+            [0.5],
+            "{label} unknown bound: only the Screen's composite"
+        );
+        assert_eq!(
+            scopes(&unknown),
+            [0.5, 0.5],
+            "{label} unknown bound fades paint by paint through scopes"
+        );
+
+        let exact = run(fading_exact_in_clip(Some(mark)), BIG_LIMIT);
+        let exact_sizes = canvas_sizes(&exact);
+        assert_eq!(exact_sizes.len(), 2, "{label} exact: {exact_sizes:?}");
+        assert!(
+            exact_sizes.contains(&(64, 64)),
+            "{label} exact bound takes a tight (64, 64) picture: {exact_sizes:?}"
+        );
+        assert_eq!(
+            composites(&exact),
+            [0.5, 0.5],
+            "{label} exact bound composites both Screen and box pictures at 0.5"
+        );
+        assert!(
+            scopes(&exact).is_empty(),
+            "{label} exact bound opens no fallback scope: {:?}",
+            scopes(&exact)
+        );
+    }
+
+    // 4. ScreenPassKind::Fallback: limit 200 refuses the 300x300 Screen
+    // picture so the Screen runs Fallback, while outer_clip (120x120 -> 128)
+    // and the 60x60 exact box (64) still fit under limit 200. Because
+    // outer_clip clips both axes, it keeps its own (128, 128) picture under
+    // Fallback's scope; inside it, the unknown-bound fading box takes no
+    // picture and fades through canvas scopes [0.5, 0.5], while the
+    // exact-bound box takes its tight (64, 64) picture.
+    let fb_unknown = run(fading_text_in_clip(None), 200);
+    assert_eq!(
+        canvas_sizes(&fb_unknown),
+        [(128, 128)],
+        "Fallback unknown bound: only outer_clip's own picture, no picture for fading_text"
+    );
+    assert!(
+        canvas_composites(&fb_unknown).is_empty(),
+        "Fallback unknown bound must not composite a box picture inside outer_clip: {:?}",
+        canvas_composites(&fb_unknown)
+    );
+    assert_eq!(
+        canvas_scopes(&fb_unknown),
+        [0.5, 0.5],
+        "Fallback unknown bound fades paint by paint inside outer_clip"
+    );
+
+    let fb_exact = run(fading_exact_in_clip(None), 200);
+    let fb_exact_sizes = canvas_sizes(&fb_exact);
+    assert_eq!(fb_exact_sizes.len(), 2, "{fb_exact_sizes:?}");
+    assert!(
+        fb_exact_sizes.contains(&(64, 64)),
+        "Fallback exact bound still takes its tight (64, 64) picture: {fb_exact_sizes:?}"
+    );
+    assert_eq!(canvas_composites(&fb_exact), [0.5]);
+    assert!(canvas_scopes(&fb_exact).is_empty());
+}
+
+/// UNIV-7958, narrowed rule (surface 7 of 7, flight): inside a real flight
+/// (`Artboard::draw_lift`), a non-clipping fading box takes no crop from
+/// above. An unknown-bound box (holding Text inside a clipping page) fades
+/// paint by paint through scopes during the flight while borrowing the page
+/// clip at rest before the flight; an exact-bound box inside a flying copy
+/// still takes its tight (64, 64) picture.
+#[test]
+fn a_real_flight_takes_no_borrowed_crop_from_above() {
+    use nuxie_runtime::live_move_fixture::{css_paint_fixture_in_place, PaintCase};
+
+    // Part A: unknown-bound fading box ("E" holding real Text) in a real
+    // flight on a page whose root clips its 400x300 frame.
+    let (context, _, _) = observing_factory(1, 1);
+    context
+        .borrow()
+        .with_backend_mut_for_test(|backend| backend.set_max_texture_size(BIG_LIMIT));
+    let mut session = PersistentFactory::new(DeferredSession::with_caps(Default::default()));
+    session
+        .borrow_mut()
+        .bind_render_context(context.persistent_context());
+    let file = nuxie_runtime::File::import(
+        &css_paint_fixture_in_place(PaintCase::TextRefill { a: 160 }).unwrap(),
+        nuxie_runtime::RuntimeFactoryHandle::from_factory(&mut session).unwrap(),
+        None,
+        None,
+        None,
+    )
+    .expect("text flight page imports");
+    let root = file.with_file(|f| f.artboard_named("Page")).unwrap();
+    assert!(CoreRegistry::set_bool_handle(
+        &root.core_handle(),
+        i32::from(
+            nuxie_runtime::source::generated::layout_component_base::LayoutComponentBase::CLIP_PROPERTY_KEY
+        ),
+        true,
+    ));
+    let model = file
+        .with_file(|f| f.create_default_view_model_instance_for_artboard(root.core_handle()))
+        .unwrap();
+    let machine = root.default_state_machine_handle().unwrap();
+    machine.with_instance_mut(|m| m.bind_view_model_instance(model));
+    machine.advance_and_apply(0.0);
+    let mut moves = LiveMoves::default();
+    moves.prepare(&root).unwrap();
+
+    let box_e = screen_row(&root, "A")
+        .with_artboard(|a| a.find_handle::<LayoutComponent>("E"))
+        .expect("box E on A");
+    assert!(CoreRegistry::set_double_handle(
+        &box_e,
+        i32::from(WorldTransformComponentBase::OPACITY_PROPERTY_KEY),
+        0.5,
+    ));
+    machine.advance_and_apply(0.0);
+    moves.after_advance(&root).unwrap();
+
+    // Control at rest (ordinary pass on the main surface): borrows the page's
+    // 400x300 frame clip and takes one (448, 320) picture composited at 0.5.
+    let at_rest = record(&mut session, &root, IDENTITY);
+    assert_eq!(
+        canvas_sizes(&at_rest),
+        [(448, 320)],
+        "at rest in ordinary pass, box E borrows the 400x300 page clip"
+    );
+    assert_eq!(composites(&at_rest), [0.5]);
+
+    // Begin flight "go" at FADE = 1.0 on both versions so the flights take no
+    // outer picture and draw E's entries directly under drawing_lift.
+    moves.step_begin(&root, "B", Some("go")).unwrap();
+    for control in moves.flight_controls(&root) {
+        assert!(CoreRegistry::set_double_handle(&control, PROGRESS, 0.5));
+        assert!(CoreRegistry::set_double_handle(&control, FADE, 1.0));
+    }
+    machine.advance_and_apply(0.0);
+    moves.after_advance(&root).unwrap();
+    let in_flight = record(&mut session, &root, IDENTITY);
+    assert_eq!(
+        canvas_sizes(&in_flight),
+        [],
+        "in a flight, unknown-bound box E must take no picture"
+    );
+    assert!(composites(&in_flight).is_empty());
+    assert_eq!(
+        scopes(&in_flight),
+        [0.5, 0.5],
+        "in a flight, unknown-bound box E fades paint by paint through scopes"
+    );
+
+    // Part B: exact-bound non-clipping child box ("child") inside a flying
+    // clipping copy ("b") takes its tight (64, 64) picture during the flight.
+    let mut exact_stage = BoxStage::halfway();
+    for control in exact_stage.moves.flight_controls(&exact_stage.root) {
+        assert!(CoreRegistry::set_double_handle(&control, FADE, 1.0));
+    }
+    let child = screen_row(&exact_stage.root, "B")
+        .with_artboard(|b| b.find_handle::<LayoutComponent>("child"))
+        .expect("child box in b");
+    assert!(CoreRegistry::set_double_handle(
+        &child,
+        i32::from(WorldTransformComponentBase::OPACITY_PROPERTY_KEY),
+        0.5,
+    ));
+    exact_stage.advance();
+    let exact_flight = record(&mut exact_stage.session, &exact_stage.root, IDENTITY);
+    assert_eq!(
+        canvas_sizes(&exact_flight),
+        [(64, 64)],
+        "in a flight, exact-bound child box still takes its tight (64, 64) picture"
+    );
+    assert_eq!(composites(&exact_flight), [0.5]);
+    assert!(
+        scopes(&exact_flight).is_empty(),
+        "in a flight, exact-bound child box opens no fallback scope: {:?}",
+        scopes(&exact_flight)
     );
 }
 

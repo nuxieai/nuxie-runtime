@@ -5149,18 +5149,17 @@ impl Artboard {
     /// Our layer (UNIV-7604): resolve scene-file `AnimationFollow` records on
     /// CSS-mode instances. Non-CSS instances keep the records and do nothing.
     fn init_follow_links_handle(root: &CoreHandle) {
-        let Some((is_instance, is_css, records)) = root.with_downcast::<Artboard, _>(|artboard| {
-            (
-                artboard.is_instance,
-                artboard.base.base.is_css_mode(),
-                artboard.animation_follows.clone(),
-            )
-        }) else {
+        let Some(records) = root
+            .with_downcast::<Artboard, _>(|artboard| {
+                (artboard.is_instance
+                    && artboard.base.base.is_css_mode()
+                    && !artboard.animation_follows.is_empty())
+                .then(|| artboard.animation_follows.clone())
+            })
+            .flatten()
+        else {
             return;
         };
-        if !is_instance || !is_css || records.is_empty() {
-            return;
-        }
         let Some(instance_handle) = root.runtime_artboard_instance() else {
             return;
         };

@@ -3642,16 +3642,30 @@ and `speed` sign, and applies at mix `1.0`.
 Scene-file route and frame order (`artboard.rs`): during
 `Artboard::initialize_handle`, a CSS-mode instance collects its `AnimationFollow`
 records (`init_follow_links_handle`), resolves `animationId` into the artboard's
-animation list (skipping links whose `animationId` does not resolve) and
-`sourceId` into the object table (keeping an absent or non-source `sourceId` as
-unconnected so the follower sits at progress `0.0`), and owns one
-`LinearAnimationInstance` per link. On every advance,
+animation list (skipping links whose `animationId` does not resolve), and owns
+one `LinearAnimationInstance` per link. `AnimationFollow.sourceId` is resolved
+from the artboard's object table at each advance (classified as
+`IdRead::AtEachUseReadOnly` in `IDS_READ_AGAIN` in `artboard_commands.rs`), so an
+absent, non-source, or dropped `sourceId` reads as unconnected (progress `0.0`,
+no ease), `check_cut_references` allows dropping the source or an ancestor box
+with or without an exit, and `Set` on an existing scene-file record remains
+refused (`resolved_only_at_attach`). On every advance,
 `Artboard::advance_follows_handle` runs inside `Artboard::advance_internal_handle`
 after the advancing-component loop (so scroll physics and gestures have updated)
 and `drop_ended_exits`, and before the update pass. Follow links and follow
 motions do not advance on elapsed time, do not hold the host clock open
 (`Artboard::owes_time` and `Artboard::has_playing_motions` ignore them), and
 never queue `motion_ended`.
+
+Leaving targets (UNIV-8055, working choice for Levi): while a box is leaving
+with an exit, the exit owns every property the exit keys and follow links and
+follow motions do not write those properties; followed properties that the exit
+does not key keep following during the exit, and boxes that are not leaving are
+unaffected. One function (`Artboard::exit_owned_properties` in
+`artboard_motions.rs`) answers which property keys active exits own for a target,
+read by `LinearAnimationInstance::apply_follow` via `apply_skipping` and
+`KeyedObject::apply_cells_skipping` only when the instance has active exits.
+Regular `LinearAnimationInstance::apply` is unchanged.
 
 Command route, buffer records, and C edge (`artboard_motions.rs`,
 `artboard_commands.rs`, `artboard_command_check.rs`, `command_buffer.rs`,
@@ -3679,16 +3693,25 @@ Command route, buffer records, and C edge (`artboard_motions.rs`,
   and a live follow motion (`NotAFollowMotion`, code `86`), rebinds or unbinds
   (`None`) its source, and sets `BatchApplied::source_rebound` so a standalone
   rebind settles in a page-player driver round.
-- `Drop` of a source (or an ancestor box holding it) is not refused and unbinds
-  every follow pointing at it (`Artboard::remove_objects` clears dead sources on
-  both scene-file links and command-route follow motions); when the drop carries
+- `Drop` of a source (or an ancestor box holding it) is not refused on either
+  route: scene-file `AnimationFollow.sourceId` is `IdRead::AtEachUseReadOnly`
+  and resolves the emptied slot as absent, while `Artboard::remove_objects`
+  unbinds dead sources on command-route follow motions. When the drop carries
   an exit, the source is leaving from the frame the drop applies and reads as
   absent immediately. `Command::End` stops a live follow motion and reports it
   in `receipt.ended`.
 
-Rive-made files: an artboard without `LayoutCssStyle` has `is_css_mode() == false`,
-empty `follow_links`, and `command_tree == None`, so `init_follow_links_handle`
-and `advance_follows_handle` return immediately with no allocations or draws.
+Rive-made and non-CSS files: a Rive-made file writes no Nuxie keys and carries
+no `AnimationFollow` records, so `Artboard::animation_follows` and
+`Artboard::follow_links` remain empty `Vec`s (zero heap allocation),
+`command_tree` is `None`, and `init_follow_links_handle` and
+`advance_follows_handle` return immediately with no allocations or draws. A
+hand-made non-CSS file that carries `AnimationFollow` records allocates those
+core objects in the arena and lists their handles in `Artboard::animation_follows`
+during setup, while `init_follow_links_handle` sees `!is_css_mode()`, does not
+clone `animation_follows`, allocates no `SceneFollowLink` or
+`LinearAnimationInstance`, leaves `follow_links` empty, and does nothing on
+advance.
 
 Left for later: drag source (`60007` reserved only).
 
@@ -3698,12 +3721,14 @@ ignored, zero travel, unconnected, collapse vs `visibility: hidden`, multiple
 followers and multi-target animations, and non-CSS invariance),
 `artboard_follow_tests.rs` (command-route axes/units, unconnected, collapse,
 leaving box with exit, dropped then rebound with `BindSource`, standalone
-driver-round settle, scene-file against command-route oracle on recorded draw
-streams and layout frames, and every refusal by name and code),
-`artboard_commands_buffer_tests.rs` (byte layouts for tags `7` and `8`,
-malformations, refusal codes `79..=86`, round trip, and buffer fuzzing), and
-`crates/nux-capi/src/scene_commands_tests.rs` (C edge follow batch and refusal
-codes).
+driver-round settle, scene-file source drop with and without an exit matching
+the command route, leaving target yielding exit-keyed properties while keeping
+other followed properties on both routes, scene-file against command-route
+oracle on recorded draw streams and layout frames, and every refusal by name
+and code), `artboard_commands_buffer_tests.rs` (byte layouts for tags `7` and
+`8`, malformations, refusal codes `79..=86`, round trip, and buffer fuzzing),
+and `crates/nux-capi/src/scene_commands_tests.rs` (C edge follow batch and
+refusal codes).
 
 ### Known: measured size arrives one advance late
 

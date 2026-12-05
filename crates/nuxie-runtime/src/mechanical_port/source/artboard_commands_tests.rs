@@ -12100,6 +12100,233 @@ fn within_composer_judgment(
     Ok(drawn.into_iter().collect())
 }
 
+/// Build a `(created_with, set_later)` pair from `scene` where rotating
+/// `Shape 110` to `1.0` leaves `Shape 110`'s composer keeping its local paths
+/// within its 16-ULP judgment, and assert the unmodified pair passes
+/// `within_composer_judgment`.
+fn kept_shape_rotation_pair(scene: &[Command]) -> (Live, Live, [Snapshot; 2], [Snapshot; 2]) {
+    let rotate = Command::Set {
+        object: ObjectRef::Id(110),
+        property: key("Shape", "rotation"),
+        value: CommandValue::Number(1.0),
+    };
+    let a = Live::load(&fixtures::flex_row()).expect("flex row");
+    a.frame(0.0);
+    let mut with_rotate = scene.to_vec();
+    with_rotate.push(rotate.clone());
+    a.apply(&with_rotate).expect("created with rotation");
+    a.frame(0.0);
+    let a_frames = a.snapshots();
+
+    let b = made_by(scene).expect("scene made");
+    b.apply(&[rotate]).expect("rotated later");
+    let b_frames = b.snapshots();
+
+    assert!(
+        within_composer_judgment(&a, &b, &a_frames, &b_frames).is_ok(),
+        "baseline kept-shape rotation pair should pass within_composer_judgment"
+    );
+    (a, b, a_frames, b_frames)
+}
+
+/// Translate a cached `ShapePaintPath` in place, keeping its exact verbs,
+/// vertex count, locality, and fill rule, so the next draw records those
+/// stale points without dirtying the owning component.
+fn shift_cached_paint_path(
+    path: &mut crate::mechanical_port::source::shapes::paint::shape_paint_path::ShapePaintPath,
+    dx: f32,
+    dy: f32,
+) {
+    use crate::mechanical_port::source::math::{mat2d::Mat2D, vec2d::Vec2D};
+    let old = path.raw_path().clone();
+    let is_local = path.is_local();
+    let fill_rule = path.fill_rule();
+    let shift = Mat2D::from_translation(Vec2D::new(dx, dy));
+    path.rewind_as(is_local, fill_rule);
+    path.add_path(&old, Some(&shift));
+}
+
+#[test]
+fn within_composer_judgment_refuses_stale_clip_path_with_same_verb_count() {
+    use crate::mechanical_port::source::shapes::clipping_shape::ClippingShape;
+    let scene = painted_scene();
+    let (a, b, a_frames, _) = kept_shape_rotation_pair(&scene);
+    let clip = b.object(225);
+    let (verbs_before, verbs_after) = clip
+        .with_downcast_mut::<ClippingShape, _>(|clip| {
+            let path = clip.path().expect("ClippingShape 225 path");
+            let before = path.raw_path().verbs_u8().to_vec();
+            shift_cached_paint_path(path, 10.0, 0.0);
+            let after = path.raw_path().verbs_u8().to_vec();
+            (before, after)
+        })
+        .expect("ClippingShape 225");
+    assert_eq!(verbs_before, verbs_after);
+    let b_frames = b.snapshots();
+    assert!(
+        within_composer_judgment(&a, &b, &a_frames, &b_frames).is_err(),
+        "a clip path left 10 px stale with the same verb count must be refused"
+    );
+}
+
+#[test]
+fn within_composer_judgment_refuses_stale_local_stroke_effect_path() {
+    use crate::mechanical_port::source::shapes::paint::effects_container::EffectsContainer;
+    let scene = painted_scene();
+    let (a, b, a_frames, _) = kept_shape_rotation_pair(&scene);
+    let stroke = b.object(163);
+    let effect = stroke
+        .with_mut(|object| {
+            let paint = object.as_shape_paint_mut().expect("Stroke 163");
+            let provider = *paint.path_provider();
+            paint.last_effect_path(&provider).expect("DashPath effect")
+        })
+        .expect("live Stroke 163");
+    shift_cached_paint_path(&mut effect.borrow_mut(), 10.0, 0.0);
+    let b_frames = b.snapshots();
+    assert!(
+        within_composer_judgment(&a, &b, &a_frames, &b_frames).is_err(),
+        "a local stroke effect path left 10 px stale must be refused"
+    );
+}
+
+#[test]
+fn within_composer_judgment_refuses_stale_world_stroke_effect_path() {
+    use crate::mechanical_port::source::shapes::paint::effects_container::EffectsContainer;
+    // World-space TrimPath stroke effect (Stroke 158 with transformAffectsStroke
+    // false) reads world_path, not a kept local path, so any difference must be
+    // refused.
+    let mut world_scene = painted_scene();
+    world_scene.push(Command::Set {
+        object: ObjectRef::Id(158),
+        property: key("Stroke", "transformAffectsStroke"),
+        value: CommandValue::Bool(false),
+    });
+    let (a, b, a_frames, _) = kept_shape_rotation_pair(&world_scene);
+    let stroke = b.object(158);
+    let effect = stroke
+        .with_mut(|object| {
+            let paint = object.as_shape_paint_mut().expect("Stroke 158");
+            let provider = *paint.path_provider();
+            paint.last_effect_path(&provider).expect("TrimPath effect")
+        })
+        .expect("live Stroke 158");
+    shift_cached_paint_path(&mut effect.borrow_mut(), 0.01, 0.0);
+    let b_frames = b.snapshots();
+    assert!(
+        within_composer_judgment(&a, &b, &a_frames, &b_frames).is_err(),
+        "a world-space stroke effect path that differs must be refused"
+    );
+}
+
+#[test]
+fn within_composer_judgment_refuses_stale_inner_feather_path() {
+    use crate::mechanical_port::source::shapes::paint::feather::Feather;
+    let scene = painted_scene();
+    let (a, b, a_frames, _) = kept_shape_rotation_pair(&scene);
+    let feather = b.object(157);
+    let inner = feather
+        .with_downcast::<Feather, _>(|feather| feather.inner_path())
+        .expect("Feather 157");
+    shift_cached_paint_path(&mut inner.borrow_mut(), 10.0, 0.0);
+    let b_frames = b.snapshots();
+    assert!(
+        within_composer_judgment(&a, &b, &a_frames, &b_frames).is_err(),
+        "an inner feather path left 10 px stale must be refused"
+    );
+}
+
+/// Minimal kept-shape scene for testing derived path length and label
+/// mismatches: Shape 110 has one visible trimmed fill (150) and two invisible
+/// feathered fills (155 with inner=true, 160 with inner=false).
+fn derived_mismatch_scene() -> Vec<Command> {
+    let make =
+        |id: CommandId, name: &str, parent: CommandId, after: Option<CommandId>| Command::Create {
+            id,
+            kind: kind(name),
+            parent: Some(ObjectRef::Id(parent)),
+            after: after.map(ObjectRef::Id),
+        };
+    let set = |id: CommandId, owner: &str, name: &str, value: CommandValue| Command::Set {
+        object: ObjectRef::Id(id),
+        property: key(owner, name),
+        value,
+    };
+    let number = CommandValue::Number;
+    let mut scene = box_commands(
+        100,
+        ObjectRef::Loaded(3),
+        Some(ObjectRef::Loaded(6)),
+        fixtures::BLUE,
+    );
+    scene.extend([
+        make(110, "Shape", 100, Some(103)),
+        set(110, "Shape", "x", number(5.0)),
+        set(110, "Shape", "scaleX", number(2.0)),
+        make(111, "Rectangle", 110, None),
+        set(111, "Rectangle", "width", number(30.0)),
+        set(111, "Rectangle", "height", number(30.0)),
+        make(150, "Fill", 110, Some(111)),
+        make(151, "SolidColor", 150, None),
+        set(
+            151,
+            "SolidColor",
+            "colorValue",
+            CommandValue::Color(fixtures::RED),
+        ),
+        make(154, "TrimPath", 150, Some(151)),
+        set(154, "TrimPath", "end", number(0.5)),
+        set(154, "TrimPath", "modeValue", CommandValue::Unsigned(2)),
+        make(155, "Fill", 110, Some(150)),
+        set(155, "Fill", "isVisible", CommandValue::Bool(false)),
+        make(156, "SolidColor", 155, None),
+        make(157, "Feather", 155, Some(156)),
+        set(157, "Feather", "strength", number(4.0)),
+        set(157, "Feather", "inner", CommandValue::Bool(true)),
+        make(160, "Fill", 110, Some(155)),
+        set(160, "Fill", "isVisible", CommandValue::Bool(false)),
+        make(161, "SolidColor", 160, None),
+        make(162, "Feather", 160, Some(161)),
+        set(162, "Feather", "strength", number(4.0)),
+        set(162, "Feather", "inner", CommandValue::Bool(false)),
+    ]);
+    scene
+}
+
+#[test]
+fn within_composer_judgment_refuses_derived_length_mismatch() {
+    use crate::mechanical_port::source::shapes::paint::feather::Feather;
+    let scene = derived_mismatch_scene();
+    // Length mismatch: b drops the trailing inner feather while a still has it.
+    let (a, b, a_frames, b_frames) = kept_shape_rotation_pair(&scene);
+    b.object(157).with_downcast_mut::<Feather, _>(|feather| {
+        feather.base.set_inner_value(false);
+    });
+    assert!(
+        within_composer_judgment(&a, &b, &a_frames, &b_frames).is_err(),
+        "a derived path list length mismatch must be refused"
+    );
+}
+
+#[test]
+fn within_composer_judgment_refuses_derived_label_mismatch() {
+    use crate::mechanical_port::source::shapes::paint::feather::Feather;
+    let scene = derived_mismatch_scene();
+    // Label mismatch: same derived list length, but b's inner feather lives on
+    // Fill 160 instead of Fill 155.
+    let (a, b, a_frames, b_frames) = kept_shape_rotation_pair(&scene);
+    b.object(157).with_downcast_mut::<Feather, _>(|feather| {
+        feather.base.set_inner_value(false);
+    });
+    b.object(162).with_downcast_mut::<Feather, _>(|feather| {
+        feather.base.set_inner_value(true);
+    });
+    assert!(
+        within_composer_judgment(&a, &b, &a_frames, &b_frames).is_err(),
+        "a derived path label mismatch must be refused"
+    );
+}
+
 /// A scene in which bones, a skin, its tendon, weights and an IK chain each
 /// show in the drawn frame. A root bone (105) at 20, 20 holds a bone (106,
 /// 30 long) holding a bone (107, 20 long) whose IK constraint (108) aims at

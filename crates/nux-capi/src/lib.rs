@@ -859,8 +859,10 @@ unsafe fn write_caller_struct<T>(
 /// is: fields past the stride read as their defaults, and a stride past this
 /// runtime's struct is taken with its tail left alone (`struct_size_supports`).
 /// Every C entry point that takes a host's array of sized structs steps
-/// through it with this stride. A stride that would misalign the next
-/// element's size is refused.
+/// through it with this stride. A header's size of a struct is a multiple of
+/// the struct's alignment, so a stride that is not (one that ends inside the
+/// struct's trailing padding, say) is a size no header gave and would
+/// misalign the next element: it is refused.
 pub(crate) unsafe fn sized_array_stride<T>(
     items: *const T,
     count: usize,
@@ -871,7 +873,7 @@ pub(crate) unsafe fn sized_array_stride<T>(
     let first = size_at(0);
     let stride = usize::try_from(first).map_err(|_| NuxStatus::InvalidStructSize)?;
     if !struct_size_supports(first, minimum_size)
-        || !stride.is_multiple_of(std::mem::align_of::<u32>())
+        || !stride.is_multiple_of(std::mem::align_of::<T>())
     {
         return Err(NuxStatus::InvalidStructSize);
     }

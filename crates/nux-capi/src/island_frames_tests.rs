@@ -2870,3 +2870,8 @@ fn arguments_are_checked_in_order() {
     );
     assert_eq!(call(scene.player, capture.0, &object), (NuxStatus::Ok, 1));
 }
+
+// Our layer (UNIV-7709): presses through the C edge, on pages written by
+// the builders above.
+#[path = "press_tests.rs"]
+mod press_tests;

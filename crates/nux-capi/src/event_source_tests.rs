@@ -267,7 +267,8 @@ fn event_context_storage_counts_toward_owned_result_budget() {
         motion_ended: None,
     }];
     let before =
-        player_step_owned_result_bytes(&[], &[], &[], &[], &[], &events, &[], &[], &[]).unwrap();
+        player_step_owned_result_bytes(&[], &[], &[], &[], &[], &[], &events, &[], &[], &[])
+            .unwrap();
     events[0].context = Some(StateMachineEventContext::new(
         vec![
             RuntimeGeometryHitPathSegment {
@@ -287,7 +288,8 @@ fn event_context_storage_counts_toward_owned_result_budget() {
         ],
     ));
     let after =
-        player_step_owned_result_bytes(&[], &[], &[], &[], &[], &events, &[], &[], &[]).unwrap();
+        player_step_owned_result_bytes(&[], &[], &[], &[], &[], &[], &events, &[], &[], &[])
+            .unwrap();
     assert_eq!(
         after - before,
         17 * std::mem::size_of::<RuntimeGeometryHitPathSegment>()

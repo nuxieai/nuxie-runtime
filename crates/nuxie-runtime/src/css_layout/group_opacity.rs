@@ -446,6 +446,16 @@ pub(crate) fn fades_as_context(layout: &LayoutComponent) -> bool {
     layout.opacity() < 1.0 && layout.is_css_mode() && !layout.is_artboard()
 }
 
+/// Whether `layout` opens a save/restore bracket (or picture) in the draw
+/// list: any clipping box, or a CSS box that fades as its own stacking context
+/// when the artboard has no draw rules. Read by `sort_draw_order` (for CSS
+/// boxes, to keep Rive clipping shapes outside the bracket),
+/// `paint_order::spans` (for flight escapes), and
+/// `LayoutComponent::draw_proxy_scoped` (for fade-only saves).
+pub(crate) fn box_opens_bracket(layout: &LayoutComponent, has_draw_rules: bool) -> bool {
+    layout.clips() || (!has_draw_rules && fades_as_context(layout))
+}
+
 /// Whether a CSS box's run, its proxy, its content and then the box, holds
 /// its subtree. The CSS sort keeps it whole, and runs only where the box's
 /// artboard has no draw rules. Draw rules keep Rive's order, which can move
@@ -2514,5 +2524,82 @@ mod tests {
             message.contains("with no report"),
             "the check fails the draw, not something else: {message:?}"
         );
+    }
+
+    /// UNIV-7958, round 1 finding 1: a visible Rive ClippingShape covering a
+    /// non-clipping fading CSS box must stay outside the box's bracket in the
+    /// sorted draw list even when a translated (non-CSS) LayoutComponent child
+    /// has an empty clipping_shapes list on its proxy.
+    #[test]
+    fn a_clipping_shape_stays_outside_a_fading_non_clipping_box_bracket() {
+        use crate::group_opacity_fixture::{Block, Item, Scene, Unit};
+        use crate::{File, RuntimeFactoryHandle};
+        use nuxie_render_api::{PersistentFactory, RecordingFactory};
+
+        let mut factory = PersistentFactory::new(RecordingFactory::new());
+        let scene = Scene {
+            root: Unit {
+                items: vec![Item::Clipped {
+                    at: (0.0, 0.0),
+                    size: (250.0, 250.0),
+                    items: vec![Item::Block(Block {
+                        name: Some("fading"),
+                        at: (20.0, 20.0),
+                        size: (160.0, 160.0),
+                        opacity: Some(0.5),
+                        items: vec![Item::TranslatedBox {
+                            at: (10.0, 10.0),
+                            size: (80.0, 80.0),
+                            clip: true,
+                            items: vec![Item::Shape {
+                                at: (0.0, 0.0),
+                                size: (60.0, 60.0),
+                                color: 0xffff_0000,
+                            }],
+                        }],
+                        ..Block::default()
+                    })],
+                }],
+                ..Unit::css(300.0, 300.0)
+            },
+            units: Vec::new(),
+            photo: None,
+        };
+        let file = File::import(
+            &scene.bytes(),
+            RuntimeFactoryHandle::from_factory(&mut factory).unwrap(),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let root = file.with_file(File::artboard_default).unwrap();
+        for _ in 0..3 {
+            root.advance_default(1.0 / 60.0);
+        }
+        let fading = root
+            .with_artboard(|artboard| artboard.find_handle::<LayoutComponent>("fading"))
+            .expect("fading box");
+        let mut current = root.with_artboard(|artboard| artboard.first_drawable());
+        let mut inside_fading = false;
+        let mut saw_bracket = false;
+        while let Some(entry) = current {
+            let is_start = box_of(&entry).as_ref() == Some(&fading);
+            let is_end = entry.authored_handle().as_ref() == Some(&fading);
+            if is_start {
+                inside_fading = true;
+            } else if is_end {
+                assert!(inside_fading, "Authored(fading) closes Proxy(fading)");
+                inside_fading = false;
+                saw_bracket = true;
+            } else if inside_fading {
+                assert!(
+                    !entry.is_clip_start() && !entry.is_clip_end(),
+                    "clipping shape marker spliced inside fading box's bracket"
+                );
+            }
+            current = entry.with(Drawable::prev_drawable).flatten();
+        }
+        assert!(saw_bracket, "found fading box bracket in sorted draw list");
     }
 }

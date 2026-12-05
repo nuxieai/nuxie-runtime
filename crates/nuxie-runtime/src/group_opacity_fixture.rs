@@ -135,6 +135,20 @@ pub enum Item {
         opacity: f32,
         items: Vec<Item>,
     },
+    /// A translated (non-CSS) LayoutComponent holding `items`.
+    TranslatedBox {
+        at: (f32, f32),
+        size: (f32, f32),
+        clip: bool,
+        items: Vec<Item>,
+    },
+    /// A Rive Node with a visible ClippingShape over `at`/`size` (in artboard
+    /// space) covering `items`.
+    Clipped {
+        at: (f32, f32),
+        size: (f32, f32),
+        items: Vec<Item>,
+    },
 }
 
 /// An artboard: the root, or a unit a host names.
@@ -220,7 +234,9 @@ impl Scene {
         fn within(items: &[Item], wanted: fn(&Item) -> bool) -> bool {
             items.iter().any(|item| match item {
                 Item::Block(block) => within(&block.items, wanted),
-                Item::Group { items, .. } => within(items, wanted),
+                Item::Group { items, .. }
+                | Item::TranslatedBox { items, .. }
+                | Item::Clipped { items, .. } => within(items, wanted),
                 item => wanted(item),
             })
         }
@@ -766,6 +782,58 @@ impl Board<'_> {
                 let id = self.add("Node", &[("parentId", U(parent)), ("opacity", F(*opacity))]);
                 for child in items {
                     self.item(id, false, child);
+                }
+            }
+            Item::TranslatedBox {
+                at,
+                size,
+                clip,
+                items,
+            } => {
+                let style = self.next + 1;
+                let id = self.add(
+                    "LayoutComponent",
+                    &[
+                        ("name", S("translated")),
+                        ("parentId", U(parent)),
+                        ("styleId", U(style)),
+                        ("x", F(at.0)),
+                        ("y", F(at.1)),
+                        ("width", F(size.0)),
+                        ("height", F(size.1)),
+                        ("clip", B(*clip)),
+                    ],
+                );
+                self.add("LayoutComponentStyle", &[("parentId", U(id))]);
+                for child in items {
+                    self.item(id, false, child);
+                }
+            }
+            Item::Clipped { at, size, items } => {
+                let source = self.add("Node", &[("name", S("clip source")), ("parentId", U(0))]);
+                let shape = self.add(
+                    "Shape",
+                    &[
+                        ("parentId", U(source)),
+                        ("x", F(at.0 + size.0 / 2.0)),
+                        ("y", F(at.1 + size.1 / 2.0)),
+                    ],
+                );
+                self.add(
+                    "Rectangle",
+                    &[
+                        ("parentId", U(shape)),
+                        ("width", F(size.0)),
+                        ("height", F(size.1)),
+                    ],
+                );
+                let content = self.add("Node", &[("name", S("clipped")), ("parentId", U(parent))]);
+                self.add(
+                    "ClippingShape",
+                    &[("parentId", U(content)), ("sourceId", U(source))],
+                );
+                for child in items {
+                    self.item(content, css_parent, child);
                 }
             }
             Item::Video { at } => {

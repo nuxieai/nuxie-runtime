@@ -354,17 +354,17 @@ fn spans(root: &CoreHandle, list: &[RuntimeDrawableOccurrence]) -> Vec<Span> {
         if layout == root {
             continue;
         }
-        let Some((clips, fades)) = layout
+        let Some((clips, opens)) = layout
             .with(|object| {
                 object
                     .as_layout_component()
-                    .map(|l| (l.clips(), super::group_opacity::fades_as_context(l)))
+                    .map(|l| (l.clips(), super::group_opacity::box_opens_bracket(l, false)))
             })
             .flatten()
         else {
             continue;
         };
-        if !clips && !fades {
+        if !opens {
             continue;
         }
         let proxy = list.iter().position(|item| {

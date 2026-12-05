@@ -3191,9 +3191,12 @@ impl LayoutComponent {
         // clips only the content: the box paints first (docs/CSS_LAYOUT.md,
         // 4.2).
         let css = self.is_css_mode();
-        // Our layer: the held fade's scope over the content of a box with no
-        // clip, which `draw` closes as it closes a clip's save.
-        let save_for_fade = css && !save_for_clip && held < 1.0;
+        // Our layer: a CSS box opens a bracket when it clips or fades
+        // (`box_opens_bracket`); without a clip, its held fade opens a
+        // save-only bracket that `draw` closes as it closes a clip.
+        let save_for_fade = !save_for_clip
+            && held < 1.0
+            && crate::css_layout::group_opacity::box_opens_bracket(self, false);
         if save_for_clip && !css {
             self.save_clip(renderer);
         }

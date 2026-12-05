@@ -56,43 +56,6 @@ impl RuntimeKeyboardListenerGroupHandle {
         handle
     }
 
-    /// Our layer (UNIV-7709): a keyboard group for a pressable text input
-    /// (no authored listener). Registers with `PressableField` handles so
-    /// `FocusData` only checks edit diffs when a pressable field is attached.
-    pub fn new_pressable_field(
-        focus_data: CoreHandle,
-        machine: RuntimeStateMachineInstanceWeakHandle,
-    ) -> Self {
-        let registration = KeyboardRegistration::of(None, &focus_data);
-        let handle = Self(Rc::new(RefCell::new(KeyboardListenerGroup {
-            occurrence: RuntimeKeyboardListenerGroupWeakHandle::default(),
-            focus_data,
-            listener: None,
-            machine,
-            registration,
-        })));
-        let occurrence = handle.downgrade();
-        handle.0.borrow_mut().occurrence = occurrence.clone();
-        let focus_data = handle.0.borrow().focus_data.clone();
-        focus_data.with_downcast_mut::<FocusData, _>(|focus_data| {
-            if registration.keyboard {
-                let listener =
-                    RuntimeKeyboardListenerHandle::new_pressable_field(occurrence.clone());
-                if registration.capture {
-                    focus_data.add_capture_keyboard_listener(listener);
-                } else {
-                    focus_data.add_keyboard_listener(listener);
-                }
-            }
-            if registration.text {
-                focus_data.add_text_input_listener(
-                    RuntimeKeyboardListenerHandle::new_pressable_field(occurrence),
-                );
-            }
-        });
-        handle
-    }
-
     pub fn downgrade(&self) -> RuntimeKeyboardListenerGroupWeakHandle {
         RuntimeKeyboardListenerGroupWeakHandle(Rc::downgrade(&self.0))
     }
@@ -227,6 +190,9 @@ impl KeyboardListenerGroup {
                     &parent, key, modifiers, pressed, repeat,
                 );
             }
+            if self.listener.is_none() && is_pressable_field(&parent) {
+                return self.field_key(&parent, key, modifiers, pressed);
+            }
         }
         let Some(listener) = self.listener.as_ref() else {
             return false;
@@ -267,23 +233,30 @@ impl KeyboardListenerGroup {
         false
     }
 
+    /// Our layer (UNIV-7709): whether this group is a pressable text input's
+    /// own keyboard group (no authored listener, on a pressable field).
+    pub fn is_pressable_field_group(&self) -> bool {
+        self.listener.is_none()
+            && focus_parent(&self.focus_data).is_some_and(|parent| is_pressable_field(&parent))
+    }
+
     /// Our layer (UNIV-7709): a pressable field's key, after the field took
     /// it. Return pressed with no modifier in a single-line field is a submit,
     /// which this group claims. Text changes are reported at the edit site in
     /// `FocusData`.
-    pub fn field_key_input(&self, key: Key, modifiers: KeyModifiers, pressed: bool) -> bool {
-        let Some(field) = focus_parent(&self.focus_data) else {
-            return false;
-        };
-        if !is_pressable_field(&field) {
-            return false;
-        }
+    fn field_key(
+        &self,
+        field: &CoreHandle,
+        key: Key,
+        modifiers: KeyModifiers,
+        pressed: bool,
+    ) -> bool {
         let single_line = field
             .with(|field| field.as_text_input().map(|field| !field.base.multiline()))
             .flatten()
             .unwrap_or(false);
         if pressed && key == Key::ENTER && modifiers.bits() == 0 && single_line {
-            self.report_field(&field, PressKind::Submit);
+            self.report_field(field, PressKind::Submit);
             return true;
         }
         false

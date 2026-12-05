@@ -1566,6 +1566,172 @@ fn a_batch_cut_short_is_refused_where_it_was_cut() {
     }
 }
 
+/// On a batch cut short, every check the commands already read decide still
+/// runs, so an earlier command that is already wrong is the one named:
+/// whether the motion is an animator, an input's kind and value, whether a
+/// part made is an input, a keyed property closed with no frames, and a
+/// layer closed with no entry state. An input the batch has not made yet,
+/// of a machine still open, waits: a later create could make it.
+#[test]
+fn a_batch_cut_short_names_an_earlier_command_already_wrong() {
+    let bytes = Animator {
+        records: Vec::new(),
+    }
+    .bytes();
+    const D: CommandId = 9000;
+    const MOTION: CommandId = D + 10;
+    let refused = || Command::Set {
+        object: ObjectRef::Loaded(9_999),
+        property: OPACITY,
+        value: CommandValue::Number(1.0),
+    };
+    let no_such = Live::load(&bytes)
+        .expect("the fixture loads")
+        .apply(&[refused()])
+        .expect_err("refused alone")
+        .problem;
+    let play = Command::Play {
+        motion: MOTION,
+        definition: ObjectRef::Id(D),
+        targets: Vec::new(),
+    };
+    let input = |input: CommandId, value: CommandValue| Command::Input {
+        motion: MOTION,
+        input,
+        value,
+    };
+    let fire = |input: CommandId| Command::Fire {
+        motion: MOTION,
+        input,
+    };
+    // A machine with one input of `kind`, a layer and its entry, played.
+    let machine = |kind: &str| {
+        vec![
+            part(D, "StateMachine"),
+            part(D + 1, kind),
+            part(D + 2, "StateMachineLayer"),
+            part(D + 3, "EntryState"),
+            play.clone(),
+        ]
+    };
+    let with = |mut batch: Vec<Command>, more: Vec<Command>| {
+        batch.extend(more);
+        batch.push(refused());
+        batch
+    };
+    let linear = vec![part(D, "LinearAnimation"), play.clone()];
+    let cases: Vec<(&str, Vec<Command>, usize, BatchProblem)> = vec![
+        (
+            "an input to a linear motion",
+            with(linear.clone(), vec![input(D, CommandValue::Bool(true))]),
+            2,
+            BatchProblem::NotAnAnimator(MOTION),
+        ),
+        (
+            "a fire to a linear motion",
+            with(linear, vec![fire(D)]),
+            2,
+            BatchProblem::NotAnAnimator(MOTION),
+        ),
+        (
+            "a number to a bool",
+            with(
+                machine("StateMachineBool"),
+                vec![input(D + 1, CommandValue::Number(1.0))],
+            ),
+            5,
+            BatchProblem::WrongInputKind(D + 1),
+        ),
+        (
+            "a fire of a bool",
+            with(machine("StateMachineBool"), vec![fire(D + 1)]),
+            5,
+            BatchProblem::WrongInputKind(D + 1),
+        ),
+        (
+            "a number that is not finite",
+            with(
+                machine("StateMachineNumber"),
+                vec![input(D + 1, CommandValue::Number(f32::NAN))],
+            ),
+            5,
+            BatchProblem::InputNotFinite(D + 1),
+        ),
+        (
+            "a part made that is no input",
+            with(
+                machine("StateMachineBool"),
+                vec![input(D + 2, CommandValue::Bool(true))],
+            ),
+            5,
+            BatchProblem::NotAnInput(D + 2),
+        ),
+        (
+            "a keyed property closed with no frames",
+            with(
+                vec![
+                    part(D, "LinearAnimation"),
+                    part(D + 1, "KeyedObject"),
+                    part(D + 2, "KeyedProperty"),
+                    part(D + 3, "KeyedObject"),
+                ],
+                Vec::new(),
+            ),
+            2,
+            BatchProblem::NoKeyFrames,
+        ),
+        (
+            "a layer closed with no entry state",
+            with(
+                vec![
+                    part(D, "StateMachine"),
+                    part(D + 1, "StateMachineLayer"),
+                    part(D + 2, "StateMachineLayer"),
+                    part(D + 3, "EntryState"),
+                ],
+                Vec::new(),
+            ),
+            1,
+            BatchProblem::NoEntryState,
+        ),
+        (
+            "an input not made, of a machine a later machine closed",
+            with(
+                machine("StateMachineBool"),
+                vec![
+                    part(D + 20, "StateMachine"),
+                    input(D + 21, CommandValue::Bool(true)),
+                ],
+            ),
+            6,
+            BatchProblem::NotAnInput(D + 21),
+        ),
+        (
+            "an input not made yet, of a machine still open",
+            with(
+                machine("StateMachineBool"),
+                vec![input(D + 21, CommandValue::Bool(true))],
+            ),
+            6,
+            no_such,
+        ),
+    ];
+    let wrong: Vec<String> = cases
+        .into_iter()
+        .filter_map(|(label, batch, at, wanted)| {
+            let live = Live::load(&bytes).expect("the fixture loads");
+            let error = live.apply(&batch).expect_err("refused");
+            ((error.command, &error.problem) != (at, &wanted)).then(|| {
+                format!(
+                    "{label}: command {} {:?}, wanted command {at} {wanted:?}",
+                    error.command, error.problem
+                )
+            })
+        })
+        .collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// A key frame belongs to the keyed property `create` gives it: the latest
 /// made before it in the animation's stack. A machine made between the two
 /// is of the other stack and ends nothing there, so the keyed property has

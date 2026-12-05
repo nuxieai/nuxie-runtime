@@ -748,37 +748,36 @@ impl Artboard {
             .as_ref()
             .err()
             .map_or(commands.len(), |error| error.command);
-        // A check that reads the whole batch runs only when every command
-        // was read: that each keyed property has its frames, each animation
-        // its time, each machine what its instance needs, and, for a
-        // definition the batch makes, each target of a `Play` or exit the
-        // keys of what it plays and each input a command names one of its
-        // machine's (`check_steps`), and that a layout reaches each move's
-        // new parent. Over a batch the reader stopped at a refused command
-        // it would judge a definition or the tree by what that command kept
-        // the reader from reading, and could name an earlier command than
-        // the first problem. A command's checks against the commands before
-        // it run either way, up to the refused one.
+        // On a batch the reader stopped at a refused command (`whole`
+        // false), a check on an earlier command is skipped only when a
+        // command after the refused one could change its answer; every
+        // check the commands read so far decide runs, so the first problem
+        // in command order is the one reported. Skipped then: an
+        // animation's time, which a later set can change; a keyed property
+        // or layer still open, which a later create can fill
+        // (`MotionPlan::is_open`); an input id, a transition's state and a
+        // hold's flags; a played definition's keys and loop, and an input
+        // not made yet (`MotionPlan::check_steps`); and where a layout
+        // reaches (`check_moves`). A closed keyed property's frames and a
+        // closed layer's entry state are judged.
         let whole = result.is_ok();
         if let Err(error) = result {
             note(error, &mut first_error);
         }
-        if whole {
-            if let Some(error) = motions.check_frames() {
-                note(error, &mut first_error);
-            }
-            if let Some(error) = motions.check_timing() {
-                note(error, &mut first_error);
-            }
-            // A new `AnimationFollow` defaults to an empty range (0..0) until its
-            // `Set` commands run, so check follow ranges only when every `Set` in
-            // the batch was reached.
-            if let Some(error) = motions.check_follows() {
-                note(error, &mut first_error);
-            }
-            if let Some(error) = motions.check_machines() {
-                note(error, &mut first_error);
-            }
+        if let Some(error) = motions.check_frames(whole) {
+            note(error, &mut first_error);
+        }
+        if whole && let Some(error) = motions.check_timing() {
+            note(error, &mut first_error);
+        }
+        // A new `AnimationFollow` defaults to an empty range (0..0) until its
+        // `Set` commands run, so check follow ranges only when every `Set` in
+        // the batch was reached.
+        if whole && let Some(error) = motions.check_follows() {
+            note(error, &mut first_error);
+        }
+        if let Some(error) = motions.check_machines(whole) {
+            note(error, &mut first_error);
         }
         let target_at = |reference: ObjectRef, position: usize| -> Result<Target, BatchProblem> {
             if let ObjectRef::Id(id) = reference

@@ -2108,15 +2108,19 @@ Our layer (UNIV-7604, `artboard_commands.rs`). `Artboard::apply_commands` (and
 `RuntimeArtboardInstanceHandle::apply_commands`) takes a batch of `Create`,
 `Set`, `Drop` and `Move` commands for one live, set-up instance. The batch is
 checked whole; a refused batch changes nothing and names the first refused
-command by its position. The reader stops at the first command it refuses. A
-check that reads what the whole batch leaves (a definition's parts and sets,
-or where a layout reaches) runs only when every command was read: over a
-batch cut short it would judge by what the refused command kept the reader
-from reading, and could name an earlier command. A command's checks against
-the commands before it run either way. A checked batch applies creates, then
-drops, then moves, then the `Set`s on objects that existed before the batch,
-then one `rebuild_derived_lists` if it created, dropped or moved anything, or
-set a property of the `Tree` class (under "What a `Set` costs"), then
+command by its position. The reader stops at the first command it refuses.
+On a batch cut short there, a check on an earlier command is skipped only
+when a command after the refused one could change its answer: an animation's
+time, an input id, a transition's state, a hold's flags, a played
+definition's keys or loop, and where a layout reaches can each be set later,
+and a keyed property, layer or machine that is still the latest of its level
+can gain frames, states or inputs. Every check the commands read decide runs,
+so the first problem in command order is the one named: whether a motion is
+an animator, an input's kind and value, a closed keyed property's frames and
+a closed layer's entry state. A checked batch applies creates, then drops,
+then moves, then the `Set`s on objects that existed before the batch, then one
+`rebuild_derived_lists` if it created, dropped or moved anything, or set a
+property of the `Tree` class (under "What a `Set` costs"), then
 marks what the moves need marked through the rebuilt graph, then, if it
 created or moved anything, fits the focus and semantic trees to its final
 tree once (`reconcile_focus_and_semantics`, under "Moving a box"). Loading a

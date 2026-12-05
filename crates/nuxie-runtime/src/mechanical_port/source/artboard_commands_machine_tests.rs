@@ -613,14 +613,19 @@ pub(super) fn tapped_row() -> Vec<u8> {
     b
 }
 
-fn press(machine: &RuntimeStateMachineInstanceHandle, x: f32, y: f32, id: i32) {
+pub(super) fn press(machine: &RuntimeStateMachineInstanceHandle, x: f32, y: f32, id: i32) {
     machine.with_instance_mut(|machine| {
         machine.pointer_down(Vec2D::new(x, y), id, PointerButton::Primary);
     });
 }
 
 /// Lifts pointer `id` at a point: the events the lift reported.
-fn lift(machine: &RuntimeStateMachineInstanceHandle, x: f32, y: f32, id: i32) -> Vec<String> {
+pub(super) fn lift(
+    machine: &RuntimeStateMachineInstanceHandle,
+    x: f32,
+    y: f32,
+    id: i32,
+) -> Vec<String> {
     let before = reported(machine);
     machine.with_instance_mut(|machine| {
         machine.pointer_up(Vec2D::new(x, y), id, PointerButton::Primary);
@@ -1422,4 +1427,1291 @@ fn a_scripted_drawable_that_came_to_want_text_takes_it_at_a_batch() {
     let expected = keyboard_registrations(&late);
     assert_eq!(expected, (1, 0, 1), "a fresh machine takes keys and text");
     assert_eq!(keyboard_registrations(&early), expected);
+}
+
+// ---- Round 2: a batch drops what a held gesture touches ----
+
+/// A CSS artboard 300 by 100 holding a flex row (id 3): a 40 by 40 box "s"
+/// (id 6, capture Down listener claiming the press) holding a 40 by 40 box
+/// "b" (id 9) with a NestedArtboard (or ArtboardComponentList when `list`)
+/// showing a 40 by 40 artboard "inner" with its own state machine, then a
+/// red 40 by 40 box "plain".
+fn claimed_hosted_box(list: bool) -> Vec<u8> {
+    use crate::live_move_fixture::paint_header;
+    use V::*;
+    let mut b = paint_header();
+    obj(&mut b, "Backboard", &[]);
+    obj(
+        &mut b,
+        "Artboard",
+        &[
+            ("name", S("claims")),
+            ("width", F(300.0)),
+            ("height", F(100.0)),
+            ("styleId", U(2)),
+        ],
+    ); // 0
+    obj(&mut b, "LayoutCssStyle", &[("parentId", U(0))]); // 1
+    obj(&mut b, "LayoutComponentStyle", &[("parentId", U(0))]); // 2
+    let mut next = 3u64;
+    let box_of = |b: &mut Vec<u8>,
+                  next: &mut u64,
+                  parent: u64,
+                  name: &str,
+                  w: f32,
+                  h: f32,
+                  extra: &[(&str, V<'_>)],
+                  color: Option<u32>| {
+        let id = *next;
+        obj(
+            b,
+            "LayoutComponent",
+            &[
+                ("name", S(name)),
+                ("parentId", U(parent)),
+                ("styleId", U(id + 1)),
+            ],
+        );
+        obj(b, "LayoutComponentStyle", &[("parentId", U(id))]);
+        let mut css = vec![
+            ("parentId", U(id)),
+            ("widthKind", U(1)),
+            ("width", F(w)),
+            ("heightKind", U(1)),
+            ("height", F(h)),
+        ];
+        css.extend_from_slice(extra);
+        obj(b, "LayoutCssStyle", &css);
+        *next += 3;
+        if let Some(color) = color {
+            obj(b, "Fill", &[("parentId", U(id))]);
+            obj(
+                b,
+                "SolidColor",
+                &[("parentId", U(*next)), ("colorValue", Color(color))],
+            );
+            *next += 2;
+        }
+        id
+    };
+    let row = box_of(
+        &mut b,
+        &mut next,
+        0,
+        "row",
+        300.0,
+        100.0,
+        &[("display", U(1))],
+        None,
+    );
+    let s = box_of(&mut b, &mut next, row, "s", 40.0, 40.0, &[], None);
+    let inner_box = box_of(&mut b, &mut next, s, "b", 40.0, 40.0, &[], None);
+    assert_eq!((row, s, inner_box, next), (3, 6, 9, 12));
+    if list {
+        obj(
+            &mut b,
+            "ArtboardComponentList",
+            &[
+                ("name", S("rows")),
+                ("parentId", U(inner_box)),
+                ("rowArtboardId", U(1)),
+            ],
+        );
+        next += 1;
+    } else {
+        let host = next;
+        obj(
+            &mut b,
+            "NestedArtboard",
+            &[
+                ("name", S("host")),
+                ("parentId", U(inner_box)),
+                ("artboardId", U(1)),
+            ],
+        );
+        next += 1;
+        obj(
+            &mut b,
+            "NestedStateMachine",
+            &[("parentId", U(host)), ("animationId", U(0))],
+        );
+        next += 1;
+    }
+    let _plain = box_of(
+        &mut b,
+        &mut next,
+        row,
+        "plain",
+        40.0,
+        40.0,
+        &[],
+        Some(fixtures::RED),
+    );
+    let event = next;
+    obj(&mut b, "Event", &[("name", S("s")), ("parentId", U(0))]);
+    obj(&mut b, "StateMachine", &[("name", S("claims"))]);
+    obj(
+        &mut b,
+        "StateMachineListener",
+        &[("targetId", U(s)), ("phaseValue", U(1))],
+    );
+    obj(
+        &mut b,
+        "ListenerInputType",
+        &[("listenerTypeValue", U(ListenerType::Down as u64))],
+    );
+    obj(&mut b, "ListenerFireEvent", &[("eventId", U(event))]);
+    obj(&mut b, "StateMachineLayer", &[]);
+    for state in ["EntryState", "AnyState", "ExitState"] {
+        obj(&mut b, state, &[]);
+    }
+    // Artboard 1: inner artboard with its own state machine.
+    obj(
+        &mut b,
+        "Artboard",
+        &[
+            ("name", S("inner")),
+            ("width", F(40.0)),
+            ("height", F(40.0)),
+        ],
+    );
+    obj(
+        &mut b,
+        "Shape",
+        &[("parentId", U(0)), ("x", F(20.0)), ("y", F(20.0))],
+    );
+    obj(
+        &mut b,
+        "Rectangle",
+        &[("parentId", U(1)), ("width", F(30.0)), ("height", F(30.0))],
+    );
+    obj(&mut b, "Fill", &[("parentId", U(1))]);
+    obj(
+        &mut b,
+        "SolidColor",
+        &[("parentId", U(3)), ("colorValue", Color(fixtures::GREEN))],
+    );
+    obj(&mut b, "StateMachine", &[("name", S("inner_sm"))]);
+    obj(&mut b, "StateMachineLayer", &[]);
+    for state in ["EntryState", "AnyState", "ExitState"] {
+        obj(&mut b, state, &[]);
+    }
+    b
+}
+
+/// A 200 by 100 CSS artboard with ElasticScrollPhysics (0): a flex row
+/// (id 3) holding a 100 by 100 scroll viewport "view" (id 6) with content
+/// "content" (id 9) and ScrollConstraint (id 12, vertical, physics 0) and
+/// four 100 by 40 items, beside a 20 by 100 track "track" (id 33) holding
+/// a 20 by 40 thumb "thumb" (id 36) with ScrollBarConstraint (id 41)
+/// naming ScrollConstraint 12.
+pub(super) fn scroller_with_thumb() -> Vec<u8> {
+    use crate::live_move_fixture::paint_header;
+    use V::*;
+    let mut b = paint_header();
+    obj(&mut b, "Backboard", &[]);
+    obj(&mut b, "ElasticScrollPhysics", &[]);
+    obj(
+        &mut b,
+        "Artboard",
+        &[
+            ("name", S("scroll_bar")),
+            ("width", F(200.0)),
+            ("height", F(100.0)),
+            ("styleId", U(2)),
+        ],
+    ); // 0
+    obj(&mut b, "LayoutCssStyle", &[("parentId", U(0))]); // 1
+    obj(&mut b, "LayoutComponentStyle", &[("parentId", U(0))]); // 2
+    let mut next = 3u64;
+    let box_of = |b: &mut Vec<u8>,
+                  next: &mut u64,
+                  parent: u64,
+                  name: &str,
+                  css: &[(&str, V<'_>)],
+                  color: Option<u32>| {
+        let id = *next;
+        obj(
+            b,
+            "LayoutComponent",
+            &[
+                ("name", S(name)),
+                ("parentId", U(parent)),
+                ("styleId", U(id + 1)),
+            ],
+        );
+        obj(b, "LayoutComponentStyle", &[("parentId", U(id))]);
+        let mut record = vec![("parentId", U(id))];
+        record.extend_from_slice(css);
+        obj(b, "LayoutCssStyle", &record);
+        *next += 3;
+        if let Some(color) = color {
+            obj(b, "Fill", &[("parentId", U(id))]);
+            obj(
+                b,
+                "SolidColor",
+                &[("parentId", U(*next)), ("colorValue", Color(color))],
+            );
+            *next += 2;
+        }
+        id
+    };
+    let row = box_of(
+        &mut b,
+        &mut next,
+        0,
+        "row",
+        &[
+            ("display", U(1)),
+            ("widthKind", U(1)),
+            ("width", F(200.0)),
+            ("heightKind", U(1)),
+            ("height", F(100.0)),
+        ],
+        None,
+    );
+    let view = box_of(
+        &mut b,
+        &mut next,
+        row,
+        "view",
+        &[
+            ("widthKind", U(1)),
+            ("width", F(100.0)),
+            ("heightKind", U(1)),
+            ("height", F(100.0)),
+            ("overflowY", U(2)),
+        ],
+        None,
+    );
+    let content = box_of(
+        &mut b,
+        &mut next,
+        view,
+        "content",
+        &[
+            ("display", U(1)),
+            ("flexDirection", U(2)),
+            ("widthKind", U(1)),
+            ("width", F(100.0)),
+        ],
+        None,
+    );
+    let scroll = next;
+    obj(
+        &mut b,
+        "ScrollConstraint",
+        &[
+            ("parentId", U(content)),
+            ("directionValue", U(1)),
+            ("physicsId", U(0)),
+        ],
+    );
+    next += 1;
+    assert_eq!((row, view, content, scroll), (3, 6, 9, 12));
+    for color in [
+        fixtures::RED,
+        fixtures::GREEN,
+        fixtures::BLUE,
+        fixtures::YELLOW,
+    ] {
+        box_of(
+            &mut b,
+            &mut next,
+            content,
+            "item",
+            &[
+                ("widthKind", U(1)),
+                ("width", F(100.0)),
+                ("heightKind", U(1)),
+                ("height", F(40.0)),
+            ],
+            Some(color),
+        );
+    }
+    let track = box_of(
+        &mut b,
+        &mut next,
+        row,
+        "track",
+        &[
+            ("widthKind", U(1)),
+            ("width", F(20.0)),
+            ("heightKind", U(1)),
+            ("height", F(100.0)),
+        ],
+        None,
+    );
+    let thumb = box_of(
+        &mut b,
+        &mut next,
+        track,
+        "thumb",
+        &[
+            ("widthKind", U(1)),
+            ("width", F(20.0)),
+            ("heightKind", U(1)),
+            ("height", F(40.0)),
+        ],
+        Some(fixtures::BLUE),
+    );
+    let bar = next;
+    obj(
+        &mut b,
+        "ScrollBarConstraint",
+        &[
+            ("parentId", U(thumb)),
+            ("directionValue", U(1)),
+            ("scrollConstraintId", U(scroll)),
+            ("autoSize", B(false)),
+        ],
+    );
+    assert_eq!((track, thumb, bar), (33, 36, 41));
+    b
+}
+
+/// Finding 1 (nested artboard): a box with a capture Down listener claims
+/// the press over a child box holding a NestedArtboard; while held, a batch
+/// drops the child box (and in a second run, the claiming box itself). No
+/// panic, and from the next frame on the bound machine equals one bound
+/// after the drop.
+#[test]
+fn dropping_a_nested_artboard_under_a_held_claim_does_not_panic() {
+    let bytes = claimed_hosted_box(false);
+    for dropped in [9u32, 6u32] {
+        let batch = [Command::Drop {
+            element: ObjectRef::Loaded(dropped),
+            exit: None,
+        }];
+        let early = Live::load(&bytes).expect("the scene loads");
+        early.frame(0.0);
+        let bound = bind(&early);
+        run_frames(&early, &bound);
+        press(&bound, 20.0, 20.0, 1);
+        early.apply(&batch).expect("the drop applies");
+        lift(&bound, 20.0, 20.0, 1);
+        run_frames(&early, &bound);
+
+        let late = Live::load(&bytes).expect("the scene loads");
+        late.frame(0.0);
+        late.apply(&batch).expect("the drop applies");
+        let fresh = bind(&late);
+        run_frames(&late, &fresh);
+        let expected = View::of(&late, &fresh);
+        assert_eq!(
+            View::of(&early, &bound).difference(&expected),
+            None,
+            "dropped {dropped}"
+        );
+    }
+}
+
+/// Finding 1 (component list and its rows): an ArtboardComponentList with a
+/// live row inside a dropped child box under an active capture claim, and a
+/// box dropped inside a row's own artboard instance mid-press. No panic,
+/// and from the next frame on the bound machine equals one bound after the
+/// drop.
+#[test]
+fn dropping_a_component_list_under_a_held_claim_does_not_panic() {
+    use crate::mechanical_port::source::artboard_component_list::ArtboardComponentList;
+    let bytes = claimed_hosted_box(true);
+    let batch = [Command::Drop {
+        element: ObjectRef::Loaded(9),
+        exit: None,
+    }];
+    let early = Live::load(&bytes).expect("the scene loads");
+    let list = early.loaded(12);
+    ArtboardComponentList::mount_keyed_row_occurrence(&list, b"row", 1).expect("a row");
+    ArtboardComponentList::commit_keyed_rows_occurrence(&list);
+    early.frame(0.0);
+    let bound = bind(&early);
+    run_frames(&early, &bound);
+    press(&bound, 20.0, 20.0, 1);
+    early.apply(&batch).expect("the drop applies");
+    lift(&bound, 20.0, 20.0, 1);
+    run_frames(&early, &bound);
+
+    let late = Live::load(&bytes).expect("the scene loads");
+    let late_list = late.loaded(12);
+    ArtboardComponentList::mount_keyed_row_occurrence(&late_list, b"row", 1).expect("a row");
+    ArtboardComponentList::commit_keyed_rows_occurrence(&late_list);
+    late.frame(0.0);
+    late.apply(&batch).expect("the drop applies");
+    let fresh = bind(&late);
+    run_frames(&late, &fresh);
+    let expected = View::of(&late, &fresh);
+    assert_eq!(View::of(&early, &bound).difference(&expected), None);
+}
+
+/// Component list row: dropping a pressed box inside a mounted row's own
+/// artboard instance cancels the press cleanly before the drop; no panic,
+/// and the row's bound machine equals one bound after the drop.
+#[test]
+fn dropping_a_box_inside_a_component_list_row_mid_gesture() {
+    use crate::live_move_fixture::paint_header;
+    use crate::mechanical_port::source::artboard_component_list::ArtboardComponentList;
+    use V::*;
+    let mut b = paint_header();
+    obj(&mut b, "Backboard", &[]);
+    obj(
+        &mut b,
+        "Artboard",
+        &[
+            ("name", S("outer")),
+            ("width", F(120.0)),
+            ("height", F(40.0)),
+            ("styleId", U(2)),
+        ],
+    ); // 0
+    obj(&mut b, "LayoutCssStyle", &[("parentId", U(0))]); // 1
+    obj(&mut b, "LayoutComponentStyle", &[("parentId", U(0))]); // 2
+    obj(
+        &mut b,
+        "LayoutComponent",
+        &[("name", S("holder")), ("parentId", U(0)), ("styleId", U(4))],
+    ); // 3
+    obj(&mut b, "LayoutComponentStyle", &[("parentId", U(3))]); // 4
+    obj(
+        &mut b,
+        "LayoutCssStyle",
+        &[
+            ("parentId", U(3)),
+            ("widthKind", U(1)),
+            ("width", F(120.0)),
+            ("heightKind", U(1)),
+            ("height", F(40.0)),
+        ],
+    ); // 5
+    obj(
+        &mut b,
+        "ArtboardComponentList",
+        &[
+            ("name", S("rows")),
+            ("parentId", U(3)),
+            ("rowArtboardId", U(1)),
+        ],
+    ); // 6
+    obj(&mut b, "StateMachine", &[("name", S("outer_sm"))]);
+    obj(&mut b, "StateMachineLayer", &[]);
+    for state in ["EntryState", "AnyState", "ExitState"] {
+        obj(&mut b, state, &[]);
+    }
+    // Artboard 1: row artboard with two clickable boxes "a" (id 6) and "b" (id 11).
+    obj(
+        &mut b,
+        "Artboard",
+        &[
+            ("name", S("row_board")),
+            ("width", F(120.0)),
+            ("height", F(40.0)),
+            ("styleId", U(2)),
+        ],
+    ); // 0
+    obj(&mut b, "LayoutCssStyle", &[("parentId", U(0))]); // 1
+    obj(&mut b, "LayoutComponentStyle", &[("parentId", U(0))]); // 2
+    let mut next = 3u64;
+    let box_of = |b: &mut Vec<u8>,
+                  next: &mut u64,
+                  parent: u64,
+                  name: &str,
+                  w: f32,
+                  h: f32,
+                  extra: &[(&str, V<'_>)],
+                  color: Option<u32>| {
+        let id = *next;
+        obj(
+            b,
+            "LayoutComponent",
+            &[
+                ("name", S(name)),
+                ("parentId", U(parent)),
+                ("styleId", U(id + 1)),
+            ],
+        );
+        obj(b, "LayoutComponentStyle", &[("parentId", U(id))]);
+        let mut css = vec![
+            ("parentId", U(id)),
+            ("widthKind", U(1)),
+            ("width", F(w)),
+            ("heightKind", U(1)),
+            ("height", F(h)),
+        ];
+        css.extend_from_slice(extra);
+        obj(b, "LayoutCssStyle", &css);
+        *next += 3;
+        if let Some(color) = color {
+            obj(b, "Fill", &[("parentId", U(id))]);
+            obj(
+                b,
+                "SolidColor",
+                &[("parentId", U(*next)), ("colorValue", Color(color))],
+            );
+            *next += 2;
+        }
+        id
+    };
+    let row = box_of(
+        &mut b,
+        &mut next,
+        0,
+        "row",
+        120.0,
+        40.0,
+        &[("display", U(1))],
+        None,
+    );
+    let a = box_of(
+        &mut b,
+        &mut next,
+        row,
+        "a",
+        40.0,
+        40.0,
+        &[],
+        Some(fixtures::RED),
+    );
+    let b_box = box_of(
+        &mut b,
+        &mut next,
+        row,
+        "b",
+        40.0,
+        40.0,
+        &[],
+        Some(fixtures::GREEN),
+    );
+    assert_eq!((row, a, b_box, next), (3, 6, 11, 16));
+    obj(&mut b, "Event", &[("name", S("a")), ("parentId", U(0))]); // 16
+    obj(&mut b, "Event", &[("name", S("b")), ("parentId", U(0))]); // 17
+    obj(&mut b, "StateMachine", &[("name", S("row_sm"))]);
+    for (target, event) in [(a, 16u64), (b_box, 17u64)] {
+        obj(&mut b, "StateMachineListener", &[("targetId", U(target))]);
+        obj(
+            &mut b,
+            "ListenerInputType",
+            &[("listenerTypeValue", U(ListenerType::Click as u64))],
+        );
+        obj(&mut b, "ListenerFireEvent", &[("eventId", U(event))]);
+    }
+    obj(&mut b, "StateMachineLayer", &[]);
+    for state in ["EntryState", "AnyState", "ExitState"] {
+        obj(&mut b, state, &[]);
+    }
+
+    let load_with_row = || {
+        let live = Live::load(&b).expect("outer loads");
+        let list = live.loaded(6);
+        ArtboardComponentList::mount_keyed_row_occurrence(&list, b"r0", 1).expect("row");
+        ArtboardComponentList::commit_keyed_rows_occurrence(&list);
+        live.frame(0.0);
+        let row_instance = list
+            .with_downcast::<ArtboardComponentList, _>(|list| list.artboard_instance(0))
+            .flatten()
+            .expect("row instance");
+        let row_machine = list
+            .with_downcast::<ArtboardComponentList, _>(|list| list.state_machine_instance(0))
+            .flatten()
+            .expect("row machine");
+        (live, row_instance, row_machine)
+    };
+    let batch = [Command::Drop {
+        element: ObjectRef::Loaded(6),
+        exit: None,
+    }];
+    let (early, early_row, early_row_sm) = load_with_row();
+    let outer_sm = bind(&early);
+    run_frames(&early, &outer_sm);
+    press(&outer_sm, 20.0, 20.0, 1);
+    early_row.apply_commands(&batch).expect("row box drops");
+    lift(&outer_sm, 20.0, 20.0, 1);
+    run_frames(&early, &outer_sm);
+    assert_eq!(tap(&early_row_sm, 20.0, 20.0), ["b"], "b took a's place");
+
+    let (late, late_row, _) = load_with_row();
+    late_row.apply_commands(&batch).expect("row box drops");
+    late.frame(0.0);
+    let fresh_outer_sm = bind(&late);
+    let fresh_row_sm = late_row.state_machine_at(0).expect("fresh row sm");
+    fresh_row_sm.with_instance_mut(|sm| sm.advance_seconds(0.0));
+    run_frames(&late, &fresh_outer_sm);
+    assert_eq!(tap(&fresh_row_sm, 20.0, 20.0), ["b"]);
+    assert_eq!(
+        early_row_sm.with_instance(|sm| sm.hit_components_count()),
+        fresh_row_sm.with_instance(|sm| sm.hit_components_count())
+    );
+    let expected = View::of(&late, &fresh_outer_sm);
+    assert_eq!(View::of(&early, &outer_sm).difference(&expected), None);
+}
+
+/// Finding 2: a scroll bar thumb (and in a second run, its track) is
+/// dropped while held; its ScrollBarConstraint ends the thumb drag before
+/// it leaves the arena, clearing `is_scroll_bar_dragging` on the surviving
+/// ScrollConstraint so the scroll settles and from the next frame on the
+/// bound machine equals one bound after the drop.
+#[test]
+fn dropping_a_scroll_bar_thumb_mid_drag_settles_its_scroll() {
+    use crate::mechanical_port::source::advance_flags::AdvanceFlags;
+    let bytes = scroller_with_thumb();
+    for dropped in [36u32, 33u32] {
+        let batch = [Command::Drop {
+            element: ObjectRef::Loaded(dropped),
+            exit: None,
+        }];
+        let early = Live::load(&bytes).expect("the scene loads");
+        early.frame(0.0);
+        let bound = bind(&early);
+        run_frames(&early, &bound);
+        // Press on the thumb (x 100..120, y 0..40) to start a thumb drag.
+        press(&bound, 110.0, 20.0, 1);
+        let scroll = early.loaded(12);
+        assert!(
+            scroll
+                .with_downcast::<ScrollConstraint, _>(ScrollConstraint::scroll_active)
+                .expect("live scroll"),
+            "the thumb press starts a scroll bar drag on S"
+        );
+        early.apply(&batch).expect("the drop applies");
+        lift(&bound, 110.0, 20.0, 1);
+        run_frames(&early, &bound);
+        assert!(
+            !scroll
+                .with_downcast::<ScrollConstraint, _>(ScrollConstraint::scroll_active)
+                .expect("live scroll"),
+            "S is no longer scroll-bar dragging after {dropped} drops"
+        );
+        let active_after = scroll
+            .with_downcast_mut::<ScrollConstraint, _>(|s| {
+                s.advance_component(
+                    FRAME,
+                    AdvanceFlags::ANIMATE | AdvanceFlags::ADVANCE_NESTED | AdvanceFlags::NEW_FRAME,
+                )
+            })
+            .expect("live scroll");
+        assert!(
+            !active_after,
+            "S settles and stops asking for frames after {dropped} drops"
+        );
+
+        let late = Live::load(&bytes).expect("the scene loads");
+        late.frame(0.0);
+        late.apply(&batch).expect("the drop applies");
+        let fresh = bind(&late);
+        run_frames(&late, &fresh);
+        let expected = View::of(&late, &fresh);
+        assert_eq!(
+            View::of(&early, &bound).difference(&expected),
+            None,
+            "dropped {dropped}"
+        );
+    }
+}
+
+/// A batch refused at check (`check_commands`) or failing during attach
+/// (`apply_creates`, the last step in `apply_batch` that can fail) must
+/// have ended no held gesture: a held scroll bar thumb drag stays active
+/// and continues scrolling, and a capture claim stays active.
+#[test]
+fn a_refused_or_failed_batch_ends_no_held_gesture() {
+    // 1. Refused at check (DropRoot alongside dropping the held thumb, and
+    //    DropCutsReference trying to drop the scroll while its bar survives).
+    let bytes = scroller_with_thumb();
+    let live = Live::load(&bytes).expect("the scene loads");
+    live.frame(0.0);
+    let machine = bind(&live);
+    run_frames(&live, &machine);
+    press(&machine, 110.0, 20.0, 1);
+    let scroll = live.loaded(12);
+    assert!(
+        scroll
+            .with_downcast::<ScrollConstraint, _>(ScrollConstraint::scroll_active)
+            .expect("live scroll"),
+        "thumb drag active"
+    );
+    let err = live
+        .apply(&[
+            Command::Drop {
+                element: ObjectRef::Loaded(36),
+                exit: None,
+            },
+            Command::Drop {
+                element: ObjectRef::Loaded(0),
+                exit: None,
+            },
+        ])
+        .expect_err("refused at check");
+    assert!(matches!(err.problem, BatchProblem::DropRoot), "{err}");
+    assert!(
+        scroll
+            .with_downcast::<ScrollConstraint, _>(ScrollConstraint::scroll_active)
+            .expect("live scroll"),
+        "check refusal ended no thumb drag"
+    );
+    let cut = live
+        .apply(&[Command::Drop {
+            element: ObjectRef::Loaded(6),
+            exit: None,
+        }])
+        .expect_err("dropping scroll while bar survives is refused");
+    assert!(
+        matches!(cut.problem, BatchProblem::DropCutsReference { .. }),
+        "{cut}"
+    );
+    assert!(
+        scroll
+            .with_downcast::<ScrollConstraint, _>(ScrollConstraint::scroll_active)
+            .expect("live scroll"),
+        "DropCutsReference ended no thumb drag"
+    );
+
+    // 2. Fails during `apply_creates` (`BatchProblem::Lifecycle`), the last
+    //    step that can fail before `before_batch_changes` runs.
+    let mut failing = box_commands(200, ObjectRef::Loaded(3), None, fixtures::RED);
+    failing.extend([
+        Command::Create {
+            id: 205,
+            kind: LAYOUT_COMPONENT,
+            parent: Some(ObjectRef::Loaded(3)),
+            after: Some(ObjectRef::Id(200)),
+        },
+        Command::Set {
+            object: ObjectRef::Id(205),
+            property: key("LayoutComponent", "styleId"),
+            value: CommandValue::Id(ObjectRef::Id(203)),
+        },
+        Command::Drop {
+            element: ObjectRef::Loaded(36),
+            exit: None,
+        },
+    ]);
+    let lifecycle = live.apply(&failing).expect_err("attach fails");
+    assert!(
+        matches!(lifecycle.problem, BatchProblem::Lifecycle { .. }),
+        "{lifecycle}"
+    );
+    assert!(
+        scroll
+            .with_downcast::<ScrollConstraint, _>(ScrollConstraint::scroll_active)
+            .expect("live scroll"),
+        "attach failure ended no thumb drag"
+    );
+    // The held thumb drag still moves the scroll.
+    machine.with_instance_mut(|machine| {
+        machine.pointer_move(Vec2D::new(110.0, 50.0), 0.1, 1);
+    });
+    run_frames(&live, &machine);
+    let offset_y = scroll
+        .with_downcast::<ScrollConstraint, _>(ScrollConstraint::offset_y)
+        .expect("live scroll");
+    assert!(
+        offset_y < 0.0,
+        "held thumb drag still scrolls after refused and failed batches: {offset_y}"
+    );
+    lift(&machine, 110.0, 50.0, 1);
+
+    // 3. Same for a held capture claim over a NestedArtboard.
+    let host_bytes = claimed_hosted_box(false);
+    let host_live = Live::load(&host_bytes).expect("the scene loads");
+    host_live.frame(0.0);
+    let host_machine = bind(&host_live);
+    run_frames(&host_live, &host_machine);
+    press(&host_machine, 20.0, 20.0, 1);
+    host_live
+        .apply(&[
+            Command::Drop {
+                element: ObjectRef::Loaded(9),
+                exit: None,
+            },
+            Command::Drop {
+                element: ObjectRef::Loaded(0),
+                exit: None,
+            },
+        ])
+        .expect_err("refused at check");
+    let mut host_failing = box_commands(300, ObjectRef::Loaded(3), None, fixtures::RED);
+    host_failing.extend([
+        Command::Create {
+            id: 305,
+            kind: LAYOUT_COMPONENT,
+            parent: Some(ObjectRef::Loaded(3)),
+            after: Some(ObjectRef::Id(300)),
+        },
+        Command::Set {
+            object: ObjectRef::Id(305),
+            property: key("LayoutComponent", "styleId"),
+            value: CommandValue::Id(ObjectRef::Id(303)),
+        },
+        Command::Drop {
+            element: ObjectRef::Loaded(9),
+            exit: None,
+        },
+    ]);
+    let host_err = host_live.apply(&host_failing).expect_err("attach fails");
+    assert!(
+        matches!(host_err.problem, BatchProblem::Lifecycle { .. }),
+        "{host_err}"
+    );
+    lift(&host_machine, 20.0, 20.0, 1);
+    run_frames(&host_live, &host_machine);
+}
+
+// ---- Sweep: one test per hit kind and group kind ----
+
+/// Scroll constraint (ViewportDraggableProxy): dropping the scroll's
+/// content box while its viewport survives (both mid-drag and mid-wheel
+/// scroll with an active scroll latch), and dropping the whole viewport
+/// mid-drag. No panic, pointers re-enabled, and before equals after.
+#[test]
+fn dropping_a_scroll_constraint_mid_drag_and_scroll() {
+    // 1. Drop content box (id 6, holding ScrollConstraint 9) mid-drag while
+    //    viewport (id 3) survives.
+    let bytes = fixtures::scroller();
+    for (label, dropped, wheel) in [
+        ("content mid-drag", 6u32, false),
+        ("content mid-wheel-scroll", 6u32, true),
+        ("viewport mid-drag", 3u32, false),
+    ] {
+        let batch = [Command::Drop {
+            element: ObjectRef::Loaded(dropped),
+            exit: None,
+        }];
+        let early = Live::load(&bytes).expect("the scroller loads");
+        early.frame(0.0);
+        let bound = bind(&early);
+        run_frames(&early, &bound);
+        if wheel {
+            bound.with_instance_mut(|machine| {
+                machine.pointer_scroll(
+                    Vec2D::new(50.0, 50.0),
+                    &ScrollEvent {
+                        delta: Vec2D::new(0.0, -20.0),
+                        phase: ScrollPhase::Begin,
+                        precise: true,
+                    },
+                    0.0,
+                    1,
+                );
+            });
+            assert!(
+                bound.with_instance_mut(StateMachineInstance::has_scroll_latch),
+                "{label}: scroll latch active"
+            );
+        } else {
+            press(&bound, 50.0, 80.0, 1);
+            bound.with_instance_mut(|machine| {
+                machine.pointer_move(Vec2D::new(50.0, 40.0), 0.1, 1);
+            });
+        }
+        early.apply(&batch).expect("the drop applies");
+        if wheel {
+            assert!(
+                !bound.with_instance_mut(StateMachineInstance::has_scroll_latch),
+                "{label}: scroll latch cleared"
+            );
+        } else {
+            assert!(
+                !bound.with_instance(|machine| machine.is_pointer_disabled(1)),
+                "{label}: pointer re-enabled after dropped scroll drag"
+            );
+            lift(&bound, 50.0, 40.0, 1);
+        }
+        run_frames(&early, &bound);
+
+        let late = Live::load(&bytes).expect("the scroller loads");
+        late.frame(0.0);
+        late.apply(&batch).expect("the drop applies");
+        let fresh = bind(&late);
+        run_frames(&late, &fresh);
+        let expected = View::of(&late, &fresh);
+        assert_eq!(
+            View::of(&early, &bound).difference(&expected),
+            None,
+            "{label}"
+        );
+    }
+}
+
+/// Draggable (authored `ListenerType::Drag` ListenerGroup): dropping a box
+/// mid-drag in CSS content clears its drag ownership even though its
+/// ListenerGroup stays in the once part; no panic, and before equals after.
+#[test]
+fn dropping_a_draggable_box_mid_drag() {
+    let bytes = claimed_box_over_a_drag();
+    let batch = [Command::Drop {
+        element: ObjectRef::Loaded(6),
+        exit: None,
+    }];
+    let early = Live::load(&bytes).expect("the scene loads");
+    early.frame(0.0);
+    let bound = bind(&early);
+    run_frames(&early, &bound);
+    let before = reported(&bound);
+    press(&bound, 20.0, 20.0, 1);
+    bound.with_instance_mut(|machine| {
+        machine.pointer_move(Vec2D::new(25.0, 20.0), 0.0, 1);
+        machine.pointer_move(Vec2D::new(30.0, 20.0), 0.0, 1);
+    });
+    assert!(
+        fired_since(&bound, before).contains(&"d".to_owned()),
+        "d is dragging"
+    );
+    early.apply(&batch).expect("d drops");
+    lift(&bound, 30.0, 20.0, 1);
+    run_frames(&early, &bound);
+
+    let late = Live::load(&bytes).expect("the scene loads");
+    late.frame(0.0);
+    late.apply(&batch).expect("d drops");
+    let fresh = bind(&late);
+    run_frames(&late, &fresh);
+    let expected = View::of(&late, &fresh);
+    assert_eq!(View::of(&early, &bound).difference(&expected), None);
+}
+
+/// Text input mid-selection (`TextInputListenerGroup`): a focused field
+/// being dragged to select text is dropped mid-drag. `end_drag` runs while
+/// the TextInput is alive, focus clears, no panic, and before equals after.
+#[test]
+fn dropping_a_text_input_mid_selection() {
+    use crate::mechanical_port::source::layout_component::layout_css_mode_tests as css;
+    let bytes = css::translated_boxes_in_a_css_box();
+    let early = Live::load(&bytes).expect("the scene loads");
+    let input_box_slot = early
+        .table()
+        .iter()
+        .position(|object| {
+            object.as_ref().is_some_and(|object| {
+                object
+                    .with(|object| {
+                        object
+                            .as_component()
+                            .is_some_and(|component| component.base.name() == "Input box")
+                    })
+                    .unwrap_or(false)
+            })
+        })
+        .expect("Input box") as u32;
+    let text_input = early
+        .table()
+        .iter()
+        .flatten()
+        .find(|object| {
+            object
+                .with(|o| o.as_text_input().is_some())
+                .unwrap_or(false)
+        })
+        .cloned()
+        .expect("TextInput");
+    let batch = [Command::Drop {
+        element: ObjectRef::Loaded(input_box_slot),
+        exit: None,
+    }];
+    early.frame(0.0);
+    let bound = bind(&early);
+    run_frames(&early, &bound);
+    // Tap once to focus the CSS field, then press and drag to select text.
+    press(&bound, 40.0, 20.0, 1);
+    lift(&bound, 40.0, 20.0, 1);
+    run_frames(&early, &bound);
+    assert_eq!(focused(&early).len(), 1, "field is focused");
+    press(&bound, 30.0, 20.0, 2);
+    bound.with_instance_mut(|machine| {
+        machine.pointer_move(Vec2D::new(80.0, 20.0), 0.1, 2);
+    });
+    assert!(
+        text_input
+            .with_downcast::<TextInput, _>(TextInput::is_dragging)
+            .expect("live text input"),
+        "field is mid-selection drag"
+    );
+    early.apply(&batch).expect("Input box drops");
+    lift(&bound, 80.0, 20.0, 2);
+    run_frames(&early, &bound);
+    assert!(
+        focused(&early).is_empty(),
+        "focus cleared when field dropped"
+    );
+
+    let late = Live::load(&bytes).expect("the scene loads");
+    late.frame(0.0);
+    late.apply(&batch).expect("Input box drops");
+    let fresh = bind(&late);
+    run_frames(&late, &fresh);
+    let expected = View::of(&late, &fresh);
+    assert_eq!(View::of(&early, &bound).difference(&expected), None);
+}
+
+/// Focus holder (`FocusData`, `FocusListenerGroup`, `KeyboardListenerGroup`,
+/// `SemanticListenerGroup`, `GamepadListenerGroup`): a focused box carrying
+/// focus, blur, keyboard, semantic and gamepad listeners is dropped while
+/// holding focus. Groups unregister while their records are alive, focus
+/// clears cleanly, surviving siblings remain focusable, and before equals
+/// after.
+#[test]
+fn dropping_a_focus_holder_clears_focus_and_unregisters_groups() {
+    use crate::mechanical_port::source::{
+        focus_data::FocusData,
+        semantic::semantic_manager::{RuntimeSemanticManagerHandle, SemanticManager},
+    };
+    use V::*;
+    let mut b = fixtures::focus_nest([true, true, false], [true, true, false]);
+    // focus_nest([true, true, false], [true, true, false]):
+    // row=3, a=6 (FocusData=11, SemanticData=12), b=13 (FocusData=18, SemanticData=19),
+    // c=20, d=25 (FocusData=30, SemanticData=31).
+    let event = 32u64;
+    obj(&mut b, "Event", &[("name", S("ev")), ("parentId", U(0))]);
+    obj(&mut b, "StateMachine", &[("name", S("focus_sm"))]);
+    for target in [6u64, 13u64, 25u64] {
+        for kind in [
+            ListenerType::Focus,
+            ListenerType::Blur,
+            ListenerType::Keyboard,
+            ListenerType::SemanticAction,
+            ListenerType::Gamepad,
+        ] {
+            obj(&mut b, "StateMachineListener", &[("targetId", U(target))]);
+            obj(
+                &mut b,
+                "ListenerInputType",
+                &[("listenerTypeValue", U(kind as u64))],
+            );
+            obj(&mut b, "ListenerFireEvent", &[("eventId", U(event))]);
+        }
+    }
+    obj(&mut b, "StateMachineLayer", &[]);
+    for state in ["EntryState", "AnyState", "ExitState"] {
+        obj(&mut b, state, &[]);
+    }
+    let setup = || {
+        let live = Live::load(&b).expect("focus nest loads");
+        let manager = live
+            .root
+            .with_downcast_mut::<Artboard, _>(Artboard::ensure_focus_manager)
+            .expect("live artboard");
+        Artboard::build_focus_tree_handle(&live.root, Some(manager.clone()), None);
+        let semantics = RuntimeSemanticManagerHandle::new(SemanticManager::new());
+        live.instance.build_semantic_tree(Some(semantics), None);
+        live.frame(0.0);
+        (live, manager)
+    };
+    let batch = [Command::Drop {
+        element: ObjectRef::Loaded(13),
+        exit: None,
+    }];
+    let (early, manager) = setup();
+    let bound = bind(&early);
+    run_frames(&early, &bound);
+    let focus_b = early
+        .loaded(18)
+        .with_downcast_mut::<FocusData, _>(FocusData::focus_node)
+        .expect("b's focus node");
+    manager.with_focus_manager_mut(|m| m.set_focus(focus_b));
+    assert!(
+        manager.with_focus_manager(|m| m.primary_focus().is_some()),
+        "b holds focus"
+    );
+    early.apply(&batch).expect("b drops");
+    run_frames(&early, &bound);
+    assert!(
+        manager.with_focus_manager(|m| m.primary_focus().is_none()),
+        "focus cleared when b dropped"
+    );
+    assert!(
+        bound.with_instance_mut(StateMachineInstance::focus_next),
+        "surviving focus nodes remain traversable"
+    );
+    bound.with_instance_mut(StateMachineInstance::clear_focus);
+    run_frames(&early, &bound);
+
+    let (late, _) = setup();
+    late.apply(&batch).expect("b drops");
+    let fresh = bind(&late);
+    run_frames(&late, &fresh);
+    let expected = View::of(&late, &fresh);
+    assert_eq!(View::of(&early, &bound).difference(&expected), None);
+}
+
+/// Scripted drawable (`HitScriptedDrawable` + keyboard/gamepad groups):
+/// dropping a box holding a scripted drawable with an active scroll latch,
+/// capture claim and keyboard/gamepad registrations clears everything while
+/// alive, does not panic, and before equals after.
+#[test]
+fn dropping_a_scripted_drawable_mid_gesture() {
+    use crate::mechanical_port::source::scripted::scripted_object::{
+        WANTS_GAMEPAD_EVENT_BIT, WANTS_KEYBOARD_INPUT_BIT, WANTS_POINTER_DOWN_BIT,
+        WANTS_POINTER_SCROLL_BIT,
+    };
+    use V::*;
+    let mut b = scripted_drawable_with_focus_data();
+    // row=3, a=6, b=11, c=16, ScriptedDrawable=21 (in b), FocusData=22 (in 21).
+    let event = 23u64;
+    obj(&mut b, "Event", &[("name", S("cap")), ("parentId", U(0))]);
+    obj(&mut b, "StateMachine", &[("name", S("scripted_sm"))]);
+    obj(
+        &mut b,
+        "StateMachineListener",
+        &[("targetId", U(3)), ("phaseValue", U(1))],
+    );
+    obj(
+        &mut b,
+        "ListenerInputType",
+        &[("listenerTypeValue", U(ListenerType::Down as u64))],
+    );
+    obj(&mut b, "ListenerFireEvent", &[("eventId", U(event))]);
+    obj(&mut b, "StateMachineLayer", &[]);
+    for state in ["EntryState", "AnyState", "ExitState"] {
+        obj(&mut b, state, &[]);
+    }
+    let methods = WANTS_POINTER_DOWN_BIT
+        | WANTS_POINTER_SCROLL_BIT
+        | WANTS_KEYBOARD_INPUT_BIT
+        | WANTS_GAMEPAD_EVENT_BIT;
+    let batch = [Command::Drop {
+        element: ObjectRef::Loaded(11),
+        exit: None,
+    }];
+    let early = Live::load(&b).expect("scene loads");
+    script_wants(&early, methods);
+    early.frame(0.0);
+    let bound = bind(&early);
+    run_frames(&early, &bound);
+    // Mark scroll_latched and hold a capture claim over row (covering the scripted drawable).
+    early
+        .loaded(21)
+        .with_mut(|object| {
+            object
+                .as_scripted_drawable_mut()
+                .expect("ScriptedDrawable")
+                .set_scroll_latched(true);
+        })
+        .expect("live drawable");
+    press(&bound, 60.0, 20.0, 1);
+    early.apply(&batch).expect("b with scripted drawable drops");
+    lift(&bound, 60.0, 20.0, 1);
+    run_frames(&early, &bound);
+
+    let late = Live::load(&b).expect("scene loads");
+    script_wants(&late, methods);
+    late.frame(0.0);
+    late.apply(&batch).expect("b drops");
+    let fresh = bind(&late);
+    run_frames(&late, &fresh);
+    let expected = View::of(&late, &fresh);
+    assert_eq!(View::of(&early, &bound).difference(&expected), None);
+}
+
+/// A listener whose target was dropped while its own box (and outer
+/// container) survives: box "s" (with its own click listener) holds box
+/// "b" (with a capture Down listener and a bubble Click listener targeting
+/// "b"), plus a Node group whose child box is dropped while the group and
+/// outer box survive. Dropping "b" mid-press cancels its listeners and
+/// undoes its claim without touching dead objects; surviving "s" hears the
+/// next tap, and before equals after.
+#[test]
+fn dropping_a_listener_target_while_its_host_box_survives() {
+    use V::*;
+    // box_in_a_box_over_another: row=3, d=6, s=11, b=14 (inside s).
+    let mut b = fixtures::box_in_a_box_over_another();
+    for name in ["s_click", "b_click", "b_cap"] {
+        obj(&mut b, "Event", &[("name", S(name)), ("parentId", U(0))]);
+    }
+    obj(&mut b, "StateMachine", &[("name", S("targets"))]);
+    for (target, kind, event, phase) in [
+        (11, ListenerType::Click, 19, 0),
+        (14, ListenerType::Click, 20, 0),
+        (14, ListenerType::Down, 21, 1),
+    ] {
+        obj(
+            &mut b,
+            "StateMachineListener",
+            &[("targetId", U(target)), ("phaseValue", U(phase))],
+        );
+        obj(
+            &mut b,
+            "ListenerInputType",
+            &[("listenerTypeValue", U(kind as u64))],
+        );
+        obj(&mut b, "ListenerFireEvent", &[("eventId", U(event))]);
+    }
+    obj(&mut b, "StateMachineLayer", &[]);
+    for state in ["EntryState", "AnyState", "ExitState"] {
+        obj(&mut b, state, &[]);
+    }
+    let batch = [Command::Drop {
+        element: ObjectRef::Loaded(14),
+        exit: None,
+    }];
+    let early = Live::load(&b).expect("scene loads");
+    early.frame(0.0);
+    let bound = bind(&early);
+    run_frames(&early, &bound);
+    press(&bound, 20.0, 20.0, 1);
+    early.apply(&batch).expect("b drops while s survives");
+    assert_eq!(
+        lift(&bound, 20.0, 20.0, 1),
+        ["s_click"],
+        "dropped target b reports nothing; surviving box s's press lands"
+    );
+    run_frames(&early, &bound);
+    assert_eq!(
+        tap(&bound, 20.0, 20.0),
+        ["s_click"],
+        "surviving box s hears the next tap"
+    );
+
+    let late = Live::load(&b).expect("scene loads");
+    late.frame(0.0);
+    late.apply(&batch).expect("b drops");
+    let fresh = bind(&late);
+    run_frames(&late, &fresh);
+    let expected = View::of(&late, &fresh);
+    assert_eq!(View::of(&early, &bound).difference(&expected), None);
+}
+
+/// Text run hit (`HitDrawable` on a `TextValueRun` under a `Text`) and
+/// `HitTextStyleRuns`: dropping the box holding the text mid-press cancels
+/// the run's listener group while the text and run are alive, with no
+/// panic, and before equals after.
+#[test]
+fn dropping_a_text_run_box_mid_press() {
+    use V::*;
+    // named_assets(true): picture=6, words=12, Text=17, TextStylePaint=18,
+    // Fill=19, SolidColor=20, TextValueRun=21.
+    let mut b = fixtures::named_assets(true);
+    obj(&mut b, "Event", &[("name", S("run")), ("parentId", U(0))]); // 22
+    obj(&mut b, "StateMachine", &[("name", S("text_sm"))]);
+    obj(&mut b, "StateMachineListener", &[("targetId", U(21))]);
+    obj(
+        &mut b,
+        "ListenerInputType",
+        &[("listenerTypeValue", U(ListenerType::Click as u64))],
+    );
+    obj(&mut b, "ListenerFireEvent", &[("eventId", U(22))]);
+    obj(&mut b, "StateMachineLayer", &[]);
+    for state in ["EntryState", "AnyState", "ExitState"] {
+        obj(&mut b, state, &[]);
+    }
+    let batch = [Command::Drop {
+        element: ObjectRef::Loaded(12),
+        exit: None,
+    }];
+    let early = Live::load(&b).expect("named_assets loads");
+    early.frame(0.0);
+    let bound = bind(&early);
+    run_frames(&early, &bound);
+    press(&bound, 48.0, 10.0, 1);
+    early.apply(&batch).expect("words box drops");
+    assert_eq!(
+        lift(&bound, 48.0, 10.0, 1),
+        Vec::<String>::new(),
+        "dropped text run reports nothing"
+    );
+    run_frames(&early, &bound);
+
+    let late = Live::load(&b).expect("named_assets loads");
+    late.frame(0.0);
+    late.apply(&batch).expect("words box drops");
+    let fresh = bind(&late);
+    run_frames(&late, &fresh);
+    let expected = View::of(&late, &fresh);
+    assert_eq!(View::of(&early, &bound).difference(&expected), None);
 }

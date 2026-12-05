@@ -1064,6 +1064,76 @@ fn an_ended_exit_drops_under_a_machine_bound_since_which_follows() {
     assert_eq!(View::of(&live, &machine), View::of(&gone, &fresh));
 }
 
+/// An exit's ending drop (`apply_exit_ends`) goes through `apply_batch` and
+/// runs `before_batch_changes` before removing the box: a held scroll bar
+/// thumb drag on a leaving thumb ends cleanly when the exit finishes,
+/// clearing `is_scroll_bar_dragging` on the surviving ScrollConstraint so
+/// it settles and equals a machine bound after an outright drop.
+#[test]
+fn an_ended_exit_ends_a_held_gesture_before_its_drop() {
+    use super::super::machine_tests::{View, bind, lift, press, run_frames, scroller_with_thumb};
+    use crate::mechanical_port::source::{
+        advance_flags::AdvanceFlags, constraints::scrolling::scroll_constraint::ScrollConstraint,
+    };
+    let bytes = scroller_with_thumb();
+    let live = Live::load(&bytes).expect("the scroll bar scene");
+    // Lay out once before starting the exit so the leaving thumb holds its
+    // solved bounds while it leaves.
+    live.frame(0.0);
+    let mut commands = fade(1000, 0, &[0]);
+    commands.push(exit(
+        ObjectRef::Loaded(36),
+        1000,
+        &[Some(ObjectRef::Loaded(36))],
+    ));
+    live.apply(&commands).expect("thumb starts leaving");
+    let machine = bind(&live);
+    run_frames(&live, &machine);
+    press(&machine, 110.0, 20.0, 1);
+    let scroll = live.loaded(12);
+    assert!(
+        scroll
+            .with_downcast::<ScrollConstraint, _>(ScrollConstraint::scroll_active)
+            .expect("live scroll"),
+        "thumb press marks S scroll-bar dragging"
+    );
+    // Advance past the 1s exit so `apply_exit_ends` drops the thumb.
+    live.frame(1.0);
+    assert!(
+        live.root
+            .with_downcast::<Artboard, _>(|artboard| artboard.objects[36].is_none())
+            .expect("live artboard"),
+        "thumb dropped at exit end"
+    );
+    lift(&machine, 110.0, 20.0, 1);
+    run_frames(&live, &machine);
+    assert!(
+        !scroll
+            .with_downcast::<ScrollConstraint, _>(ScrollConstraint::scroll_active)
+            .expect("live scroll"),
+        "S cleared is_scroll_bar_dragging before the exit drop removed the thumb"
+    );
+    let active_after = scroll
+        .with_downcast_mut::<ScrollConstraint, _>(|s| {
+            s.advance_component(
+                1.0 / 60.0,
+                AdvanceFlags::ANIMATE | AdvanceFlags::ADVANCE_NESTED | AdvanceFlags::NEW_FRAME,
+            )
+        })
+        .expect("live scroll");
+    assert!(!active_after, "S settles after exit drop");
+
+    let gone = Live::load(&bytes).expect("the scroll bar scene");
+    gone.frame(0.0);
+    gone.apply(&fade(1000, 0, &[0]))
+        .expect("the same definition");
+    gone.apply(&[plain_drop(ObjectRef::Loaded(36))])
+        .expect("thumb dropped outright");
+    let fresh = bind(&gone);
+    run_frames(&gone, &fresh);
+    assert_eq!(View::of(&live, &machine), View::of(&gone, &fresh));
+}
+
 // ---- An exit holds its last pose until its box is dropped ----
 
 /// `nested` with a half-second fade at 3000 and a looping fade at 4000,

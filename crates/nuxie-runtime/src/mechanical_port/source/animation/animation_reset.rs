@@ -124,6 +124,18 @@ impl AnimationReset {
         });
     }
 
+    /// Our layer (UNIV-7710): the value written for `property_key` of
+    /// `object_id`, if one was (`AnimationResetFactory::rebound`).
+    pub(crate) fn value_of(&self, object_id: u32, property_key: u32) -> Option<f32> {
+        let mut found = None;
+        self.for_each_value(|id, key, value| {
+            if found.is_none() && (id, key) == (object_id, property_key) {
+                found = Some(value);
+            }
+        });
+        found
+    }
+
     pub fn seed<T: AnimationResetTarget>(&self, artboard: &T, accumulator: &mut BlendAccumulator) {
         self.for_each_value(|object_id, property_key, value| {
             if !Self::applies_to(artboard, object_id) {

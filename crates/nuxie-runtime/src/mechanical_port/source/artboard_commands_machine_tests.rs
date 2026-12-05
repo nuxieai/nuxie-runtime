@@ -80,22 +80,34 @@ fn place(places: &HashMap<CoreHandle, String>, occurrence: &RuntimeDrawableOccur
     }
 }
 
-/// The machine's hits in order, each as its kind (with whether a drawable hit
-/// early-outs on pointer moves) and its tree place.
+/// The machine's hits in order, each as its kind and its tree place.
 fn hits(live: &Live, machine: &RuntimeStateMachineInstanceHandle) -> Vec<String> {
     let places = places(live);
     machine.with_instance(|machine| {
         (0..machine.hit_components_count())
             .map(|index| {
                 let hit = machine.hit_component(index).expect("a hit");
-                let kind = match hit.as_hit_drawable() {
-                    Some(drawable) => format!(
-                        "drawable early_out {}",
-                        drawable.early_outs(ListenerType::Move)
-                    ),
-                    None => "other".to_owned(),
+                let kind = if hit.as_hit_drawable().is_some() {
+                    "drawable"
+                } else {
+                    "other"
                 };
                 format!("{kind} {}", place(&places, &hit.component()))
+            })
+            .collect()
+    })
+}
+
+/// Each hit's `can_early_out` flag in hit order (`HitDrawable`s carry `bool`;
+/// other hit kinds carry `none`).
+fn early_outs(machine: &RuntimeStateMachineInstanceHandle) -> Vec<String> {
+    machine.with_instance(|machine| {
+        machine
+            .hit_components_can_early_out()
+            .into_iter()
+            .map(|flag| match flag {
+                Some(flag) => format!("early_out {flag}"),
+                None => "other".to_owned(),
             })
             .collect()
     })
@@ -248,6 +260,7 @@ fn groups(machine: &RuntimeStateMachineInstanceHandle) -> Vec<String> {
 #[derive(Debug, PartialEq)]
 pub(super) struct View {
     hits: Vec<String>,
+    early_outs: Vec<String>,
     groups: Vec<String>,
     grid: Vec<String>,
     script: Vec<String>,
@@ -257,6 +270,7 @@ impl View {
     pub(super) fn of(live: &Live, machine: &RuntimeStateMachineInstanceHandle) -> Self {
         Self {
             hits: hits(live, machine),
+            early_outs: early_outs(machine),
             groups: groups(machine),
             grid: grid(live, machine),
             script: script(live, machine),
@@ -280,6 +294,7 @@ impl View {
             })
         };
         first("hits", &self.hits, &expected.hits)
+            .or_else(|| first("early_outs", &self.early_outs, &expected.early_outs))
             .or_else(|| first("groups", &self.groups, &expected.groups))
             .or_else(|| first("grid", &self.grid, &expected.grid))
             .or_else(|| first("script", &self.script, &expected.script))
@@ -1046,10 +1061,7 @@ fn a_scroll_dragged_from_a_new_viewport_after_a_move() {
     early.frame(0.0);
     let bound = bind(&early);
     run_frames(&early, &bound);
-    assert_eq!(
-        hits(&early, &bound),
-        ["drawable early_out false proxy of /1"]
-    );
+    assert_eq!(hits(&early, &bound), ["drawable proxy of /1"]);
     early.apply(&batch).expect("applies");
     run_frames(&early, &bound);
     let late = Live::load(&bytes).expect("loads");
@@ -1059,10 +1071,7 @@ fn a_scroll_dragged_from_a_new_viewport_after_a_move() {
     run_frames(&late, &fresh);
     assert_eq!(
         hits(&early, &bound),
-        [
-            "drawable early_out true proxy of /1",
-            "drawable early_out false proxy of "
-        ]
+        ["drawable proxy of /1", "drawable proxy of "]
     );
     assert_eq!(View::of(&early, &bound), View::of(&late, &fresh));
 }
@@ -2954,4 +2963,59 @@ fn clearing_opaque_on_a_click_box_lets_moves_early_out_and_reach_behind_it() {
     run_frames(&late, &fresh);
     let expected = View::of(&late, &fresh);
     assert_eq!(View::of(&early, &bound).difference(&expected), None);
+}
+
+/// An ordinary `SetClass::Value` batch (such as `WorldTransformComponent.opacity`,
+/// not in `DERIVE_KEPT_VALUE_KEYS`) must not re-derive a bound machine, while
+/// setting `Drawable.drawableFlags` (which is in `DERIVE_KEPT_VALUE_KEYS`) does.
+#[test]
+fn a_value_set_not_kept_by_derive_does_not_rederive_the_machine() {
+    let bytes = overlapping_click_over_hover(0, true);
+    let opacity_batch = [Command::Set {
+        object: ObjectRef::Loaded(6),
+        property: key("WorldTransformComponent", "opacity"),
+        value: CommandValue::Number(0.5),
+    }];
+
+    let live = Live::load(&bytes).expect("scene loads");
+    live.frame(0.0);
+    let bound = bind(&live);
+    run_frames(&live, &bound);
+
+    let derives_before = StateMachineInstance::rederive_count();
+    let hit_ptr_before = bound.with_instance(|machine| {
+        machine
+            .hit_component(0)
+            .map(|hit| hit as *const _ as *const ())
+            .expect("a hit")
+    });
+
+    let receipt = live.apply(&opacity_batch).expect("opacity set applies");
+    assert!(!receipt.rebuilt, "opacity is SetClass::Value");
+    assert_eq!(
+        StateMachineInstance::rederive_count(),
+        derives_before,
+        "an ordinary Value set must not re-derive the bound machine"
+    );
+    let hit_ptr_after = bound.with_instance(|machine| {
+        machine
+            .hit_component(0)
+            .map(|hit| hit as *const _ as *const ())
+            .expect("a hit")
+    });
+    assert_eq!(
+        hit_ptr_after, hit_ptr_before,
+        "hit components stay intact across an ordinary Value set"
+    );
+
+    // Setting a Value key the derive keeps (`Drawable.drawableFlags`) does re-derive.
+    let opaque_receipt = live
+        .apply(&[made_opaque(ObjectRef::Loaded(6))])
+        .expect("drawableFlags set applies");
+    assert!(!opaque_receipt.rebuilt, "drawableFlags is SetClass::Value");
+    assert_eq!(
+        StateMachineInstance::rederive_count(),
+        derives_before + 1,
+        "a Value set in DERIVE_KEPT_VALUE_KEYS re-derives the bound machine once"
+    );
 }

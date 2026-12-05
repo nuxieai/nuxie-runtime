@@ -157,6 +157,11 @@ thread_local! {
     static HOLD_CHECKS: Cell<u64> = const { Cell::new(0) };
 }
 
+#[cfg(test)]
+thread_local! {
+    static REDERIVE_COUNT: Cell<u64> = const { Cell::new(0) };
+}
+
 #[derive(Default)]
 struct LayerSettling {
     binds_pending: Cell<bool>,
@@ -2213,6 +2218,7 @@ impl HitDrawable {
         hit_path: bool,
         hit_clip: bool,
     ) -> Self {
+        let can_early_out = !drawable.is_target_opaque();
         let css_box = crate::css_layout::pointer::css_box_of(&component);
         let css_boxes_around = crate::css_layout::pointer::css_boxes_around(&component);
         let in_css = css_box.is_some() || !css_boxes_around.is_empty();
@@ -2222,10 +2228,7 @@ impl HitDrawable {
             hit_radius: 2.0,
             text_style: None,
             is_hovered: Cell::new(false),
-            // Listener-derived only; `early_outs` reads `drawable.is_target_opaque()`
-            // live at each hit so a `Value` set of `Drawable.drawableFlags` takes
-            // effect without re-deriving the tree part (UNIV-7709).
-            can_early_out: Cell::new(true),
+            can_early_out: Cell::new(can_early_out),
             has_down_listener: Cell::new(false),
             has_up_listener: Cell::new(false),
             is_opaque: Cell::new(is_opaque),
@@ -2285,12 +2288,9 @@ impl HitDrawable {
         })
     }
 
-    /// Whether this hit skips `hit_type`: none of its listeners hears it and
-    /// its drawable is not target-opaque (read live from `drawableFlags`, as
-    /// `process_listeners`, `occludes_pointer` and `occludes_scroll` do).
-    pub(crate) fn early_outs(&self, hit_type: ListenerType) -> bool {
+    /// Whether this hit skips `hit_type`: none of its listeners hears it.
+    fn early_outs(&self, hit_type: ListenerType) -> bool {
         self.can_early_out.get()
-            && !self.drawable.is_target_opaque()
             && (hit_type != ListenerType::Down || !self.has_down_listener.get())
             && (hit_type != ListenerType::Up || !self.has_up_listener.get())
     }
@@ -2519,7 +2519,10 @@ impl HitComponent for HitDrawable {
     }
 
     fn prepare_event(&self, position: Vec2D, hit_type: ListenerType, pointer_id: i32) {
-        if self.early_outs(hit_type) {
+        if self.can_early_out.get()
+            && (hit_type != ListenerType::Down || !self.has_down_listener.get())
+            && (hit_type != ListenerType::Up || !self.has_up_listener.get())
+        {
             #[cfg(any(test, feature = "tools"))]
             {
                 self.early_out_count.set(self.early_out_count.get() + 1);
@@ -5248,6 +5251,8 @@ impl StateMachineInstance {
     /// the batch is then fitted to the part derived again
     /// (`fit_held_pointers`).
     fn rederive_tree_part(&mut self) {
+        #[cfg(test)]
+        REDERIVE_COUNT.with(|count| count.set(count.get() + 1));
         let had_capture_hits = self
             .input_extras()
             .is_some_and(|extras| !extras.capture_hits.is_empty());
@@ -9348,6 +9353,25 @@ impl StateMachineInstance {
             .iter()
             .map(|group| group.with_group(|group| group.in_css()))
             .collect()
+    }
+
+    /// Each hit component's `can_early_out` (`Some(flag)` for a `HitDrawable`,
+    /// `None` for other hit kinds), in hit order (tests).
+    #[cfg(test)]
+    pub(crate) fn hit_components_can_early_out(&self) -> Vec<Option<bool>> {
+        self.hit_components
+            .iter()
+            .map(|hit| {
+                hit.as_hit_drawable()
+                    .map(|drawable| drawable.can_early_out.get())
+            })
+            .collect()
+    }
+
+    /// Number of `rederive_tree_part` runs on this thread (tests).
+    #[cfg(test)]
+    pub(crate) fn rederive_count() -> u64 {
+        REDERIVE_COUNT.with(Cell::get)
     }
 
     #[cfg(any(test, feature = "tools"))]

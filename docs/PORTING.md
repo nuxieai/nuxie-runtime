@@ -2533,16 +2533,20 @@ tree: before the derive, each listener group it may keep forgets its mark
 of CSS content (`ListenerGroupBehavior::forget_tree_facts`), which the
 derive gives it again where it gives a new group one
 (`HitDrawable::add_listener`); a box moved out of its last CSS box is
-translated content at once. The hits are made again. The derive keeps only structure (which
+translated content at once. The hits are made again. The derive keeps structure (which
 objects a group targets, the boxes a hit reads its CSS box from, a scroll's
-viewport and thumb) and reads every `SetClass::Value` property it hits by (opacity, display,
-overflow, the drawable flags in `HitDrawable::early_outs`, scroll offsets) at each hit.
-Only a batch that rebuilds derives the tree part again (`needs_tree_part_derived(rebuilt)`):
-a `Value` set never forces a bound machine to re-derive, and draw-order `Value` sets re-sort
-hits on the next advance or pointer event through `draw_order_change_counter`. Any future
-property whose value the derive does keep must be `SetClass::Tree` or be named in
-`needs_tree_part_derived`, or a bound machine keeps the old value; the `pressable` flag of
-stage 2's press groups is the first such property. A
+viewport and thumb) and reads almost every value it hits by (opacity, display,
+overflow, scroll offsets) at each hit; draw-order `Value` sets re-sort hits
+through `draw_order_change_counter`. One `SetClass::Value` property is kept at
+derive time (`Drawable.drawableFlags`, which `HitDrawable::new` reads into
+`can_early_out`, matching upstream). `needs_tree_part_derived(rebuilt, &plan.sets)`
+therefore derives bound machines again when the batch rebuilt or when it sets a
+`Value` key listed in `DERIVE_KEPT_VALUE_KEYS` (currently `Drawable.drawableFlags`);
+an ordinary `Value` set (such as opacity, position or color) does not derive bound
+machines again. Any future property whose value the derive keeps must be
+`SetClass::Tree` or be listed in `DERIVE_KEPT_VALUE_KEYS`, or a bound machine
+keeps the old value; the `pressable` flag of stage 2's press groups is the next
+such property. A
 text link's hit marks its text dirty
 through the component graph, not a borrow of the text: a clean text's dirt
 comes back to it through its styles, which panicked for an instance bound

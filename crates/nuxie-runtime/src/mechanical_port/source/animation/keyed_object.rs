@@ -312,6 +312,43 @@ impl KeyedObject {
         }
     }
 
+    /// Our layer (UNIV-8055): apply `cells` like `apply_cells`, skipping any
+    /// property key reported by `skip_properties` for the resolved target.
+    /// Used only by CSS-mode follow links/motions so exits own the properties
+    /// they key on leaving boxes.
+    pub(crate) fn apply_cells_skipping(
+        cells: &KeyedObjectCells,
+        artboard: &mut dyn KeyedObjectContext,
+        time: f32,
+        mix: f32,
+        context: Option<&dyn KeyFrameValueContext>,
+        skip_properties: &dyn Fn(&CoreHandle) -> Vec<u32>,
+    ) {
+        let Some(object) = artboard.resolve_object(cells.object_id()) else {
+            return;
+        };
+        let skipped = skip_properties(&object);
+        let interpolator_host = KeyFrameInterpolator::host_of(&object);
+        let properties = cells.properties();
+        for property in properties.iter() {
+            let key = property.cells.property_key();
+            if !crate::mechanical_port::source::generated::core_registry::CoreRegistry::is_callback(
+                key,
+            ) && !skipped.contains(&key)
+            {
+                KeyedProperty::apply_cells(
+                    &property.cells,
+                    &object,
+                    time,
+                    mix,
+                    context,
+                    artboard,
+                    interpolator_host.as_ref(),
+                );
+            }
+        }
+    }
+
     pub fn import(&mut self, stack: &mut ImportStack) -> StatusCode {
         let Some(importer) = stack.latest::<LinearAnimationImporter>(LinearAnimationBase::TYPE_KEY)
         else {

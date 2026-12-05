@@ -9449,6 +9449,25 @@ impl RuntimeArtboardInstanceHandle {
         };
         animation.apply(&mut target, time, mix, context);
     }
+    pub(crate) fn apply_linear_animation_owner_skipping(
+        &self,
+        animation: &crate::mechanical_port::source::animation::linear_animation::LinearAnimationOwner,
+        time: f32,
+        mix: f32,
+        context: Option<&dyn crate::mechanical_port::source::animation::interpolating_keyframe::KeyFrameValueContext>,
+        skip_properties: &dyn Fn(&CoreHandle) -> Vec<u32>,
+    ) {
+        let root = self.core_handle();
+        let arena = root
+            .retain_arena()
+            .expect("live Artboard animation retains its object arena");
+        let mut target = RuntimeArtboardObjectContext {
+            arena,
+            root,
+            instance: Some(self),
+        };
+        animation.apply_skipping(&mut target, time, mix, context, skip_properties);
+    }
     pub fn state_machine_instance_handle(
         &self,
         index: usize,

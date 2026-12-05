@@ -233,6 +233,53 @@ impl LinearAnimationInstance {
             }
         }
     }
+
+    /// Our layer (UNIV-8055): apply a CSS-mode follow animation, skipping any
+    /// property owned by an active exit on a leaving box. Falls straight
+    /// through to `apply` when no box on the instance is leaving.
+    pub(crate) fn apply_follow(&self, mix: f32) {
+        let Some(artboard) = self.scene.artboard_instance_ref().upgrade() else {
+            return;
+        };
+        let root = artboard.core_handle();
+        if !Artboard::has_exits_handle(&root) {
+            self.apply(mix);
+            return;
+        }
+        let skip = |object: &CoreHandle| Artboard::exit_owned_properties(&root, object);
+        match &self.targets {
+            Some(targets) => targets.apply_skipping(
+                &artboard,
+                &self.animation,
+                self.time,
+                mix,
+                Some(self),
+                &skip,
+            ),
+            None => artboard.apply_linear_animation_owner_skipping(
+                &self.animation,
+                self.time,
+                mix,
+                Some(self),
+                &skip,
+            ),
+        }
+    }
+
+    /// Collect every non-callback property key this instance keys on `target`.
+    pub(crate) fn collect_keyed_properties_for(&self, target: &CoreHandle, out: &mut Vec<u32>) {
+        if let Some(targets) = &self.targets {
+            self.animation
+                .collect_keyed_properties_for(&|slot| targets.resolve(slot), target, out);
+        } else if let Some(artboard) = self.scene.artboard_instance_ref().upgrade() {
+            let root = artboard.core_handle();
+            self.animation.collect_keyed_properties_for(
+                &|id| root.with_artboard(|a| a.resolve_handle(id)).flatten(),
+                target,
+                out,
+            );
+        }
+    }
     pub fn did_loop(&self) -> bool {
         self.did_loop
     }

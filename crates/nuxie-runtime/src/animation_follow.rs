@@ -371,7 +371,7 @@ pub(crate) fn seek_and_apply_follow(
     let (start, end) = instance.follow_time_bounds();
     let time = start + (end - start) * progress;
     instance.set_time(time);
-    instance.apply(1.0);
+    instance.apply_follow(1.0);
 }
 
 impl CoreType for AnimationFollow {

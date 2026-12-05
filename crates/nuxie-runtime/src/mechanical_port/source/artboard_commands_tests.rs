@@ -11707,9 +11707,9 @@ fn clipped_scene() -> Vec<Command> {
 /// A box (100, fill 103) has a semantic record (105, a button labelled
 /// "box") and a focus record (106), and holds a red shape (110) with a 20 by
 /// 20 rectangle (111), a fill (112, color 113) and a semantic record (114,
-/// an image labelled "shape"), and a green shape loaded hidden (130, 20
-/// right, a 10 by 10 rectangle 131, fill 132, color 133, semantic record
-/// 134). A box after it (120, fill 123), loaded hidden, has a semantic
+/// an image labelled "shape"), and a green shape loaded hidden (115, 20
+/// right, a 10 by 10 rectangle 116, fill 117, color 118, semantic record
+/// 119). A box after it (120, fill 123), loaded hidden, has a semantic
 /// record (125, labelled "hidden") and a focus record (126).
 fn semantic_scene() -> Vec<Command> {
     let make =
@@ -11758,22 +11758,22 @@ fn semantic_scene() -> Vec<Command> {
         make(114, "SemanticData", 110, Some(112)),
         set(114, "SemanticData", "role", CommandValue::Unsigned(2)),
         label(114, "shape"),
-        make(130, "Shape", 100, Some(110)),
-        set(130, "Drawable", "drawableFlags", CommandValue::Unsigned(1)),
-        set(130, "Shape", "x", CommandValue::Number(20.0)),
-        make(131, "Rectangle", 130, None),
-        set(131, "Rectangle", "width", CommandValue::Number(10.0)),
-        set(131, "Rectangle", "height", CommandValue::Number(10.0)),
-        make(132, "Fill", 130, Some(131)),
-        make(133, "SolidColor", 132, None),
+        make(115, "Shape", 100, Some(110)),
+        set(115, "Drawable", "drawableFlags", CommandValue::Unsigned(1)),
+        set(115, "Shape", "x", CommandValue::Number(20.0)),
+        make(116, "Rectangle", 115, None),
+        set(116, "Rectangle", "width", CommandValue::Number(10.0)),
+        set(116, "Rectangle", "height", CommandValue::Number(10.0)),
+        make(117, "Fill", 115, Some(116)),
+        make(118, "SolidColor", 117, None),
         set(
-            133,
+            118,
             "SolidColor",
             "colorValue",
             CommandValue::Color(fixtures::GREEN),
         ),
-        make(134, "SemanticData", 130, Some(132)),
-        label(134, "hidden shape"),
+        make(119, "SemanticData", 115, Some(117)),
+        label(119, "hidden shape"),
     ]);
     scene.extend(box_commands(
         120,

@@ -2152,3 +2152,43 @@ fn a_rebuild_mid_exit_changes_nothing() {
         assert!(!any_leaving(&live));
     }
 }
+
+// ---- A leaving box takes no press ----
+
+/// Our layer (UNIV-7709): a pressable box that is leaving takes no press,
+/// as the artboard's hit walk skips it (`Artboard::hit_test`): under a
+/// machine bound since its exit began, a tap where it stands reports
+/// nothing, where the same tap on the box at rest reports its tap.
+#[test]
+fn a_leaving_pressable_box_takes_no_press() {
+    use super::super::machine_tests::{bind, presses, run_frames, tap};
+    let at_rest = Live::load(&fixtures::pressable_row(false)).expect("the row");
+    let machine = bind(&at_rest);
+    run_frames(&at_rest, &machine);
+    assert!(tap(&machine, 60.0, 20.0).is_empty());
+    assert_eq!(presses(&machine), ["Loaded(11) Tap None"]);
+
+    let live = Live::load(&fixtures::pressable_row(false)).expect("the row");
+    let mut commands = fade(1000, 0, &[0]);
+    commands.push(exit(
+        ObjectRef::Loaded(11),
+        1000,
+        &[Some(ObjectRef::Loaded(11))],
+    ));
+    live.apply(&commands).expect("b leaves");
+    let machine = bind(&live);
+    run_frames(&live, &machine);
+    assert!(
+        is_leaving_loaded(&live, 11),
+        "b leaves while the machine is bound"
+    );
+    assert!(tap(&machine, 60.0, 20.0).is_empty());
+    assert_eq!(presses(&machine), Vec::<String>::new());
+}
+
+/// Whether the loaded box at `slot` is leaving.
+fn is_leaving_loaded(live: &Live, slot: usize) -> bool {
+    live.loaded(slot)
+        .with_downcast::<LayoutComponent, _>(LayoutComponent::is_leaving)
+        .expect("a box")
+}

@@ -9498,6 +9498,28 @@ impl RuntimeArtboardInstanceHandle {
         }
         Some(instance)
     }
+    /// Our layer (UNIV-7709): whether this CSS-mode instance's tree holds a
+    /// pressable element (animation/press_group.rs). Non-CSS instances return
+    /// false without walking the object table.
+    pub(crate) fn holds_pressable(&self) -> bool {
+        self.with_artboard(|artboard| {
+            artboard.base.base.is_css_mode()
+                && artboard.objects.iter().flatten().any(|object| {
+                    crate::mechanical_port::source::animation::press_group::pressable_element(
+                        object,
+                    )
+                    .is_some()
+                })
+        })
+    }
+    /// Our layer (UNIV-7709): an empty state machine instance the engine
+    /// makes and binds to this instance, for a page whose playback has no
+    /// machine: with no layers, inputs or listeners, it routes presses to the
+    /// pressable elements and the tree's own kinds (scrolls, fields) only.
+    pub(crate) fn router_state_machine_handle(&self) -> Option<RuntimeStateMachineInstanceHandle> {
+        let definition = self.core_handle().insert_sibling(StateMachine::default())?;
+        Some(StateMachineInstance::new(definition, self.downgrade()))
+    }
     pub fn default_state_machine_handle(&self) -> Option<RuntimeStateMachineInstanceHandle> {
         let index = self.with_artboard(|artboard| artboard.base.default_state_machine_index());
         if index < 0 {

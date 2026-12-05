@@ -1,0 +1,272 @@
+//! Our layer (UNIV-7709): presses without listeners. A box whose
+//! `LayoutCssStyle` says `pressable` (css_layout/keys.rs, `PRESSABLE`) takes
+//! presses with no listener object: a bound state machine instance derives a
+//! press group for it with its tree part (`derive_presses`), on the hit a
+//! listener on the box would have, so it bubbles and blocks by today's rules
+//! (docs/CSS_LAYOUT.md, 4.8). The machine reports what the box took by its
+//! name (`PressReport`): a tap when a press ends as a tap, a screen reader's
+//! tap as the same tap, and for a pressable `TextInput` a change with its
+//! whole text on each edit and a submit on Return.
+
+use crate::mechanical_port::source::{
+    animation::state_machine_instance::{
+        FieldText, RuntimeStateMachineInstanceWeakHandle, StateMachineInstance,
+    },
+    artboard::ObjectRef,
+    component::Component,
+    core::CoreHandle,
+    drawable::RuntimeDrawableOccurrence,
+    gesture_click_phase::GestureClickPhase,
+    listener_group::{ListenerGroup, ListenerGroupBehavior},
+    listener_type::ListenerType,
+    math::vec2d::Vec2D,
+    pointer_button::PointerButton,
+    process_event_result::ProcessEventResult,
+    semantic::{
+        semantic_data::{SemanticData, SemanticListenerRef},
+        semantic_listener::SemanticListener,
+    },
+};
+use std::{cell::RefCell, fmt, rc::Rc};
+
+/// What a pressable element took.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum PressKind {
+    /// A press that ended as a tap, or a screen reader's tap.
+    Tap = 0,
+    /// A pressable field's text was edited.
+    Change = 1,
+    /// Return in a pressable single-line field.
+    Submit = 2,
+}
+
+/// One press a pressable element took, named as a command names it: by the
+/// id its `Create` gave it, or by its index in the loaded file's table.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PressReport {
+    pub object: ObjectRef,
+    pub kind: PressKind,
+    /// A field's whole text as it stood when it reported, for a change or a
+    /// submit; `None` for a tap, or past its step's field text bound
+    /// (`FieldTextWindow`).
+    pub text: Option<FieldText>,
+}
+
+/// The element a `LayoutCssStyle` record makes pressable: its parent, when
+/// the record says `pressable`.
+pub(crate) fn pressable_element(record: &CoreHandle) -> Option<CoreHandle> {
+    if !says_pressable(record) {
+        return None;
+    }
+    record
+        .with(|record| record.as_component()?.parent_handle())
+        .flatten()
+}
+
+/// Whether `field` is a text input made pressable by its own record.
+pub(crate) fn is_pressable_field(field: &CoreHandle) -> bool {
+    let record = field
+        .with(|field| {
+            field.as_text_input()?;
+            let children = field.as_container_component()?.children();
+            crate::css_layout::record::find_in(children)
+        })
+        .flatten();
+    record.is_some_and(|record| says_pressable(&record))
+}
+
+/// Whether `record` is a `LayoutCssStyle` that says `pressable`: the one
+/// reading of the property.
+fn says_pressable(record: &CoreHandle) -> bool {
+    use crate::css_layout::{keys, record::with_values};
+    record.is_type_of(keys::LAYOUT_CSS_STYLE)
+        && with_values(record, |values| values.pressable()).unwrap_or(false)
+}
+
+/// One pressable element's group: the gesture of each pointer pressing it,
+/// and nothing it learned of the tree, so a machine following a batch keeps
+/// it by its element (`rederive_tree_part`). It has no listener object.
+pub struct PressGroup {
+    gesture: ListenerGroup,
+    element: CoreHandle,
+}
+
+impl PressGroup {
+    pub(crate) fn new(element: CoreHandle) -> Self {
+        Self {
+            gesture: ListenerGroup::new_optional(None),
+            element,
+        }
+    }
+}
+
+impl ListenerGroupBehavior for PressGroup {
+    fn is_pointer_disabled(&self, id: i32) -> bool {
+        self.gesture.is_pointer_disabled(id)
+    }
+    fn is_pointer_hovered(&self, id: i32) -> bool {
+        self.gesture.is_pointer_hovered(id)
+    }
+    fn pointer_button(&self, id: i32) -> PointerButton {
+        self.gesture.pointer_data(id).button.get()
+    }
+    fn press_element(&self) -> Option<CoreHandle> {
+        Some(self.element.clone())
+    }
+    fn tracked_pointer_ids(&self) -> Vec<i32> {
+        self.gesture.tracked_pointer_ids()
+    }
+    fn cancel_pointer(&self, id: i32, position: Vec2D, timestamp: f32) -> bool {
+        self.gesture.cancel_pointer(id, position, timestamp)
+    }
+    fn reset(&self, pointer_id: i32) {
+        self.gesture.reset(pointer_id);
+    }
+    fn release_event(&self, pointer_id: i32) {
+        self.gesture.release_event(pointer_id);
+    }
+    fn hover(&self, pointer_id: i32) {
+        self.gesture.hover(pointer_id);
+    }
+    fn enable(&self, pointer_id: i32) {
+        self.gesture.enable(pointer_id);
+    }
+    fn disable(&self, pointer_id: i32) {
+        self.gesture.disable(pointer_id);
+    }
+    fn is_consumed(&self) -> bool {
+        self.gesture.is_consumed()
+    }
+    /// A press group hears presses only: a move skips its hit.
+    fn can_early_out(&self, _drawable: &Component) -> bool {
+        true
+    }
+    fn needs_down_listener(&self, _drawable: &Component) -> bool {
+        true
+    }
+    fn needs_up_listener(&self, _drawable: &Component) -> bool {
+        true
+    }
+    /// A primary press that ends over the element, by the click rule a
+    /// listener group's click follows (`ListenerGroup::process_event`), is a
+    /// tap, unless a scroll took the press; the machine reports it
+    /// (`StateMachineInstance::press_tapped`). The group then counts as
+    /// consumed for this event, so an element hit through several shapes
+    /// reports one tap.
+    fn process_event(
+        &self,
+        _component: &RuntimeDrawableOccurrence,
+        _position: Vec2D,
+        pointer_id: i32,
+        hit_event: ListenerType,
+        button: PointerButton,
+        can_hit: bool,
+        _time_stamp: f32,
+        state_machine_instance: &mut StateMachineInstance,
+    ) -> ProcessEventResult {
+        let pointer = self.gesture.pointer_data(pointer_id);
+        if !can_hit {
+            pointer.is_hovered.set(false);
+        }
+        let hovered = pointer.is_hovered.get();
+        if hovered {
+            if hit_event == ListenerType::Down {
+                if pointer.phase.get() != GestureClickPhase::Down {
+                    pointer.phase.set(GestureClickPhase::Down);
+                    pointer.button.set(button);
+                }
+            } else if hit_event == ListenerType::Up
+                && pointer.phase.get() == GestureClickPhase::Down
+                && pointer.button.get() == button
+            {
+                pointer.phase.set(GestureClickPhase::Clicked);
+            }
+        } else if (hit_event == ListenerType::Down || hit_event == ListenerType::Up)
+            && (pointer.phase.get() != GestureClickPhase::Down || pointer.button.get() == button)
+        {
+            pointer.phase.set(GestureClickPhase::Out);
+        }
+        if pointer.phase.get() == GestureClickPhase::Clicked
+            && pointer.button.get() == PointerButton::Primary
+        {
+            self.gesture.consume();
+            state_machine_instance.press_tapped(&self.element, pointer_id);
+        }
+        ProcessEventResult::Pointer
+    }
+}
+
+/// A pressable element's registration on its `SemanticData`: a screen
+/// reader's tap there is the element's tap. Made with each tree part, as
+/// the data it is on is the tree's; it takes itself back as it drops.
+pub(crate) struct PressSemantic {
+    semantic_data: CoreHandle,
+    registration: SemanticListenerRef,
+}
+
+impl PressSemantic {
+    pub(crate) fn new(
+        semantic_data: CoreHandle,
+        element: CoreHandle,
+        queued: Rc<RefCell<Vec<CoreHandle>>>,
+        machine: RuntimeStateMachineInstanceWeakHandle,
+    ) -> Self {
+        let registration: SemanticListenerRef = Rc::new(PressSemanticListener {
+            element,
+            queued,
+            machine,
+        });
+        semantic_data.with_downcast_mut::<SemanticData, _>(|data| {
+            data.add_semantic_listener(registration.clone());
+        });
+        Self {
+            semantic_data,
+            registration,
+        }
+    }
+
+    pub(crate) fn semantic_data(&self) -> &CoreHandle {
+        &self.semantic_data
+    }
+}
+
+impl Drop for PressSemantic {
+    fn drop(&mut self) {
+        self.semantic_data
+            .with_downcast_mut::<SemanticData, _>(|data| {
+                data.remove_semantic_listener(&self.registration);
+            });
+    }
+}
+
+struct PressSemanticListener {
+    element: CoreHandle,
+    queued: Rc<RefCell<Vec<CoreHandle>>>,
+    machine: RuntimeStateMachineInstanceWeakHandle,
+}
+
+impl fmt::Debug for PressSemanticListener {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("PressSemanticListener")
+    }
+}
+
+impl SemanticListener for PressSemanticListener {
+    fn supports_semantic_action(&self, action: u8) -> bool {
+        action == crate::mechanical_port::source::animation::semantic_listener_group::SemanticActionType::Tap
+            as u8
+    }
+
+    /// Queued without a borrow of the machine or of the data that fires it:
+    /// the machine reports it when its presses are next read
+    /// (`StateMachineInstance::take_presses`).
+    fn on_semantic_tap(&self) {
+        self.queued.borrow_mut().push(self.element.clone());
+        self.machine.wake_for_semantic_press();
+    }
+
+    fn on_semantic_increase(&self) {}
+
+    fn on_semantic_decrease(&self) {}
+}

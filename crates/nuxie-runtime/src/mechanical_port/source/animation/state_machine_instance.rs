@@ -20,6 +20,7 @@ use crate::mechanical_port::source::{
         nested_bool::NestedBool,
         nested_number::NestedNumber,
         nested_trigger::NestedTrigger,
+        press_group::{PressGroup, PressKind, PressReport, PressSemantic},
         semantic_listener_group::{RuntimeSemanticListenerGroupHandle, SemanticActionType},
         state_instance::RuntimeStateInstanceHandle,
         state_machine::StateMachine,
@@ -276,7 +277,7 @@ impl FieldTextWindow {
     }
 
     /// A copy of `text` for a report, charged to the open window.
-    fn copy(text: &str) -> Option<FieldText> {
+    pub(crate) fn copy(text: &str) -> Option<FieldText> {
         FIELD_TEXT_ALLOWANCE.with(|cell| {
             let Some(mut allowance) = cell.get() else {
                 return Some(FieldText::new(text));
@@ -2287,14 +2288,18 @@ impl HitDrawable {
             return false;
         }
         self.listeners.borrow().iter().any(|group| {
-            group
-                .with_group(|group| group.listener_handle())
-                .is_some_and(|listener| {
-                    listener
-                        .with(|listener| listener.state_machine_listener_listens_to_button(button))
-                        .flatten()
-                        .unwrap_or(false)
-                })
+            group.with_group(|group| match group.listener_handle() {
+                Some(listener) => listener
+                    .with(|listener| listener.state_machine_listener_listens_to_button(button))
+                    .flatten()
+                    .unwrap_or(false),
+                // A press group hears the primary button (press_group.rs);
+                // gated on `self.in_css` so non-CSS hits skip the vtable call.
+                None if self.in_css => {
+                    button == PointerButton::Primary && group.press_element().is_some()
+                }
+                None => false,
+            })
         })
     }
 
@@ -4250,6 +4255,17 @@ impl RuntimeStateMachineInstanceWeakHandle {
         machine.1.data_bind_context()
     }
 
+    /// Our layer (UNIV-7709): wake the machine after a screen reader tapped a
+    /// pressable element (`PressSemanticListener::on_semantic_tap`), without
+    /// borrowing the machine or touching `input_extras`.
+    pub(crate) fn wake_for_semantic_press(&self) {
+        let Some(machine) = self.upgrade() else {
+            return;
+        };
+        machine.4.set(true);
+        machine.5.wake_row();
+    }
+
     pub(crate) fn queue_focus_event(&self, group: RuntimeFocusListenerGroupHandle, is_focus: bool) {
         let Some(machine) = self.upgrade() else {
             return;
@@ -4379,6 +4395,18 @@ pub(crate) struct TreeSources {
     /// (`before_batch_changes`), waiting to return fitted in
     /// `fit_held_pointers`.
     pending_batch_claims: Vec<PointerClaim>,
+    /// Kept by source: each pressable element's press group, which holds
+    /// its gesture (animation/press_group.rs).
+    presses: Vec<(CoreHandle, RuntimeListenerGroupHandle)>,
+    /// What the pressable elements took since the host last read it
+    /// (`take_presses`), in the order they took it.
+    pub(crate) press_reports: Vec<PressReport>,
+    /// The pressable elements' registrations on their semantic data, made
+    /// with the tree part.
+    press_semantics: Vec<PressSemantic>,
+    /// The pressable elements a screen reader tapped, queued without
+    /// borrowing the machine and reported when `take_presses` runs.
+    pub(crate) queued_semantic_presses: Rc<RefCell<Vec<CoreHandle>>>,
 }
 
 /// The groups and hits a component provides: a scroll's drag groups, each
@@ -4423,6 +4451,10 @@ struct PreviousTreePart {
     provided: Vec<ProvidedSource>,
     hosted: Vec<(CoreHandle, Rc<dyn HitComponent>)>,
     text_inputs: Vec<(CoreHandle, RuntimeListenerGroupHandle)>,
+    presses: Vec<(CoreHandle, RuntimeListenerGroupHandle)>,
+    /// The pressable elements' registrations on their semantic data, never
+    /// kept: each derive makes its own, and these go with the old part.
+    press_semantics: Vec<PressSemantic>,
 }
 
 /// Takes the first item of `items` that `matches`.
@@ -4619,6 +4651,7 @@ impl StateMachineInstance {
             instance.initialize_text_style_runs();
             instance.initialize_text_inputs();
             instance.initialize_scripted_objects_direct();
+            instance.initialize_presses(&mut hit_lookup);
             instance.sort_hit_components();
             if instance
                 .input_extras()
@@ -4678,7 +4711,13 @@ impl StateMachineInstance {
     }
 
     fn pointer_activation_allowed(&self, listener: &CoreHandle) -> bool {
-        let mut target = self.resolve_artboard_object(Self::listener_target_id(listener));
+        Self::activation_allowed(self.resolve_artboard_object(Self::listener_target_id(listener)))
+    }
+
+    /// Whether a press on `target` may act: no semantic data on it or above
+    /// it, across the artboards it is mounted in, is disabled or hidden. A
+    /// listener's press and a pressable element's tap ask it alike.
+    fn activation_allowed(mut target: Option<CoreHandle>) -> bool {
         let mut visited = std::collections::HashSet::new();
         while let Some(current) = target {
             if !visited.insert(current.clone()) {
@@ -5436,8 +5475,9 @@ impl StateMachineInstance {
         self.derive_provided_listeners(&objects, &mut hit_lookup, previous, sources);
         self.derive_hosted_hit_components(previous, sources);
         self.derive_text_style_runs(&objects);
-        self.derive_text_inputs(&objects, previous, sources);
+        let text_input_hits = self.derive_text_inputs(&objects, previous, sources);
         self.derive_scripted_input_groups(&objects, previous);
+        self.derive_presses(&objects, &mut hit_lookup, &text_input_hits, previous, sources);
         for (text, style) in sources.served.clone() {
             if text.is_alive() {
                 self.push_served_hit(&text, &style);
@@ -5718,6 +5758,26 @@ impl StateMachineInstance {
             None
         };
         drop(gone_records);
+        let gone_press_semantics = if let Some(sources) = sources_slot.as_mut() {
+            let mut take_press_semantics = Vec::new();
+            let mut keep_press_semantics = Vec::new();
+            for registration in std::mem::take(&mut sources.press_semantics) {
+                if gone.contains(registration.semantic_data()) {
+                    take_press_semantics.push(registration);
+                } else {
+                    keep_press_semantics.push(registration);
+                }
+            }
+            sources.press_semantics = keep_press_semantics;
+            sources
+                .queued_semantic_presses
+                .borrow_mut()
+                .retain(|element| !gone.contains(element));
+            take_press_semantics
+        } else {
+            Vec::new()
+        };
+        drop(gone_press_semantics);
     }
 
     /// Derive the tree part again (`derive_tree_part`), keeping by source
@@ -5740,6 +5800,8 @@ impl StateMachineInstance {
             provided: std::mem::take(&mut sources.provided),
             hosted: std::mem::take(&mut sources.hosted),
             text_inputs: std::mem::take(&mut sources.text_inputs),
+            presses: std::mem::take(&mut sources.presses),
+            press_semantics: std::mem::take(&mut sources.press_semantics),
             ..PreviousTreePart::default()
         };
         let old_hits = std::mem::take(&mut self.hit_components);
@@ -5757,9 +5819,10 @@ impl StateMachineInstance {
             Vec::new()
         };
         // Every listener group the part may keep (each pointer listener's,
-        // what a component provided, each text input's) forgets what it
-        // learned of the old tree; deriving the part teaches it again, as it
-        // teaches a group made for the edited tree.
+        // what a component provided, each text input's, each pressable
+        // element's) forgets what it learned of the old tree; deriving the
+        // part teaches it again, as it teaches a group made for the edited
+        // tree.
         let kept_groups = sources
             .pointer_listeners
             .iter()
@@ -5770,7 +5833,8 @@ impl StateMachineInstance {
                     .iter()
                     .flat_map(|source| source.groups.iter().map(|(group, _)| group)),
             )
-            .chain(previous.text_inputs.iter().map(|(_, group)| group));
+            .chain(previous.text_inputs.iter().map(|(_, group)| group))
+            .chain(previous.presses.iter().map(|(_, group)| group));
         for group in kept_groups {
             group.with_group(|group| group.forget_tree_facts());
         }
@@ -6071,21 +6135,7 @@ impl StateMachineInstance {
         {
             let target = self.resolve_artboard_object(Self::listener_target_id(&listener));
             if let Some(target) = target.as_ref() {
-                let is_layout = target
-                    .with(|target| target.as_layout_component().is_some())
-                    .unwrap_or(false);
-                let hit_target = if is_layout {
-                    target
-                        .with_mut(|target| {
-                            target
-                                .as_layout_component_mut()
-                                .and_then(|layout| layout.proxy())
-                        })
-                        .flatten()
-                } else {
-                    Some(RuntimeDrawableOccurrence::Authored(target.clone()))
-                };
-                if let Some(hit_target) = hit_target {
+                if let Some((hit_target, is_layout)) = Self::hit_target_of(target) {
                     if capture {
                         let mut hits = Vec::new();
                         self.add_to_hit_lookup_capture(
@@ -6126,6 +6176,27 @@ impl StateMachineInstance {
                 self.listener_groups.push(group);
             }
         }
+    }
+
+    /// What a pointer listener's target, or a pressable element, is hit
+    /// through: a box through its hit proxy (and whether it is a box), any
+    /// other component through itself, which `add_to_hit_lookup` walks to
+    /// the shapes, text runs and images under it.
+    fn hit_target_of(target: &CoreHandle) -> Option<(RuntimeDrawableOccurrence, bool)> {
+        let is_layout = target
+            .with(|target| target.as_layout_component().is_some())
+            .unwrap_or(false);
+        if !is_layout {
+            return Some((RuntimeDrawableOccurrence::Authored(target.clone()), false));
+        }
+        target
+            .with_mut(|target| {
+                target
+                    .as_layout_component_mut()
+                    .and_then(|layout| layout.proxy())
+            })
+            .flatten()
+            .map(|proxy| (proxy, true))
     }
 
     /// What each component that provides listeners provides: its groups on
@@ -6302,12 +6373,16 @@ impl StateMachineInstance {
         }
     }
 
+    /// Each text input's group on a hit of its own. Answers each text
+    /// input with the place of its hit, where a pressable one's press group
+    /// goes too (`derive_presses`).
     fn derive_text_inputs(
         &mut self,
         objects: &[CoreHandle],
         previous: &mut PreviousTreePart,
         sources: &mut TreeSources,
-    ) {
+    ) -> Vec<(CoreHandle, usize)> {
+        let mut hits = Vec::new();
         for text_input in objects
             .iter()
             .filter(|object| {
@@ -6327,15 +6402,17 @@ impl StateMachineInstance {
                 .push((text_input.clone(), group.clone()));
             let mut hit = HitDrawable::new(
                 RuntimeDrawableOccurrence::Authored(text_input.clone()),
-                RuntimeDrawableOccurrence::Authored(text_input),
+                RuntimeDrawableOccurrence::Authored(text_input.clone()),
                 true,
                 true,
                 true,
             );
             hit.add_listener(group.clone());
+            hits.push((text_input, self.hit_components.len()));
             self.hit_components.push(Rc::new(hit));
             self.listener_groups.push(group);
         }
+        hits
     }
 
     /// Pre-#1557 scripted object and scripted input initialization run by `new`.
@@ -6472,6 +6549,187 @@ impl StateMachineInstance {
                     .push(object);
             }
         }
+    }
+
+    /// Our layer (UNIV-7709, UNIV-8082): derive press groups at bind time only
+    /// when the loaded tree already holds a `pressable` record, storing the
+    /// machine's `TreeSources` on `Artboard::command_tree`. Files with no
+    /// pressable records return immediately without allocating `CommandTree`
+    /// or `TreeSources`.
+    fn initialize_presses(&mut self, hit_lookup: &mut HashMap<RuntimeDrawableOccurrence, usize>) {
+        let Some(artboard) = self.artboard_instance.upgrade() else {
+            return;
+        };
+        let holds_pressable = artboard.with_artboard(|artboard| {
+            artboard.base.base.is_css_mode()
+                && artboard.objects().iter().flatten().any(|object| {
+                    crate::mechanical_port::source::animation::press_group::pressable_element(
+                        object,
+                    )
+                    .is_some()
+                })
+        });
+        if !holds_pressable {
+            return;
+        }
+        let mut sources_slot = None;
+        let sources = self.ensure_tree_sources(&mut sources_slot);
+        let objects: Vec<CoreHandle> =
+            artboard.with_artboard(|artboard| artboard.objects().iter().flatten().cloned().collect());
+        let text_input_hits: Vec<(CoreHandle, usize)> = self
+            .hit_components
+            .iter()
+            .enumerate()
+            .filter_map(|(index, hit)| {
+                let handle = hit.component().authored_handle()?;
+                let is_text_input = handle
+                    .with(|object| object.as_text_input().is_some())
+                    .unwrap_or(false);
+                is_text_input.then_some((handle, index))
+            })
+            .collect();
+        let mut previous = PreviousTreePart::default();
+        self.derive_presses(&objects, hit_lookup, &text_input_hits, &mut previous, sources);
+        artboard.store_following_machine_sources(
+            self.occurrence.weak_instance(),
+            sources_slot.expect("ensure_tree_sources allocated"),
+        );
+    }
+
+    /// Our layer (UNIV-7709): each pressable element's press group
+    /// (animation/press_group.rs), in table order, kept by its element. It
+    /// goes on the hit a pointer listener on the element has, opaque, as the
+    /// compiler makes every press target, so it bubbles and blocks by
+    /// today's rules (docs/CSS_LAYOUT.md, 4.8); a pressable text input's goes
+    /// on its field's own hit. The element's semantic data, if it has one,
+    /// takes a registration for a screen reader's tap, and a pressable text
+    /// input's focus data a keyboard group for its change and submit.
+    fn derive_presses(
+        &mut self,
+        objects: &[CoreHandle],
+        hit_lookup: &mut HashMap<RuntimeDrawableOccurrence, usize>,
+        text_input_hits: &[(CoreHandle, usize)],
+        previous: &mut PreviousTreePart,
+        sources: &mut TreeSources,
+    ) {
+        let queued_semantic_presses = sources.queued_semantic_presses.clone();
+        for record in objects {
+            let Some(element) =
+                crate::mechanical_port::source::animation::press_group::pressable_element(record)
+            else {
+                continue;
+            };
+            let group = take_kept(&mut previous.presses, |(kept, _)| *kept == element)
+                .map(|(_, group)| group)
+                .unwrap_or_else(|| {
+                    RuntimeListenerGroupHandle::new(Box::new(PressGroup::new(element.clone())))
+                });
+            let field_hit = text_input_hits
+                .iter()
+                .find(|(field, _)| *field == element)
+                .map(|(_, index)| *index);
+            if let Some(index) = field_hit {
+                if let Some(hit) = self.hit_components[index].as_hit_drawable() {
+                    hit.add_listener(group.clone());
+                }
+            } else if let Some((hit_target, is_layout)) = Self::hit_target_of(&element) {
+                self.add_to_hit_lookup(hit_target, is_layout, hit_lookup, group.clone(), true);
+            }
+            self.listener_groups.push(group.clone());
+            sources.presses.push((element.clone(), group));
+            if let Some(semantic_data) = Self::semantic_data_child(&element) {
+                let registration = PressSemantic::new(
+                    semantic_data,
+                    element.clone(),
+                    queued_semantic_presses.clone(),
+                    self.occurrence.clone(),
+                );
+                sources.press_semantics.push(registration);
+            }
+            if field_hit.is_some()
+                && let Some(focus_data) = Self::focus_data_child(&element)
+            {
+                let group =
+                    Self::kept_keyboard_group(previous, None, &focus_data).unwrap_or_else(|| {
+                        RuntimeKeyboardListenerGroupHandle::new_pressable_field(
+                            focus_data,
+                            self.occurrence.clone(),
+                        )
+                    });
+                self.ensure_input_extras()
+                    .keyboard_listener_groups
+                    .push(group);
+            }
+        }
+    }
+
+    /// Our layer (UNIV-7709): a press group's press ended as a tap
+    /// (`PressGroup::process_event`). Reported unless a scroll took the
+    /// press (`record_scroll_taken`): it is then no tap.
+    pub(crate) fn press_tapped(&mut self, element: &CoreHandle, pointer_id: i32) {
+        if self.scroll_taken_presses.contains(&pointer_id) {
+            return;
+        }
+        self.report_tap(element);
+    }
+
+    /// A pressable element's tap, from a finger or a screen reader alike:
+    /// none for a leaving element, which takes no press as the artboard's
+    /// hit walk skips it (`Artboard::hit_test`), or while its semantic data
+    /// or an ancestor's is disabled or hidden (`activation_allowed`).
+    fn report_tap(&mut self, element: &CoreHandle) {
+        if !element.is_alive()
+            || crate::mechanical_port::source::layout_component::LayoutComponent::is_within_leaving_in_artboard(element)
+            || !Self::activation_allowed(Some(element.clone()))
+        {
+            return;
+        }
+        self.report_press(element, PressKind::Tap, None);
+    }
+
+    /// Our layer (UNIV-7709): a pressable text input's change or submit,
+    /// with its whole text as it stands now; the player step's
+    /// `FieldTextWindow` bounds the copy, as for an event's field text.
+    pub(crate) fn report_field_press(&mut self, field: &CoreHandle, kind: PressKind) {
+        let text = field
+            .with(|field| {
+                field
+                    .as_text_input()
+                    .map(|field| FieldTextWindow::copy(field.base.text()))
+            })
+            .flatten()
+            .flatten();
+        self.report_press(field, kind, text);
+    }
+
+    /// One press, named as a command names `element` in this machine's
+    /// artboard instance; none for an element no longer in its table.
+    fn report_press(&mut self, element: &CoreHandle, kind: PressKind, text: Option<FieldText>) {
+        if !self.follows_tree {
+            return;
+        }
+        let Some(artboard) = self.artboard_instance.upgrade() else {
+            return;
+        };
+        artboard.push_machine_press_report(&self.occurrence.weak_instance(), element, kind, text);
+    }
+
+    /// Our layer (UNIV-7709): what the pressable elements took since the
+    /// last read, in the order they took it; a screen reader's taps queued
+    /// since then are reported now, after the pointers'.
+    pub fn take_presses(&mut self) -> Vec<PressReport> {
+        if !self.follows_tree {
+            return Vec::new();
+        }
+        let Some(artboard) = self.artboard_instance.upgrade() else {
+            return Vec::new();
+        };
+        let weak = self.occurrence.weak_instance();
+        let queued = artboard.take_machine_queued_semantic_presses(&weak);
+        for element in queued {
+            self.report_tap(&element);
+        }
+        artboard.take_machine_press_reports(&weak)
     }
 
     fn add_to_hit_lookup(
@@ -8058,6 +8316,11 @@ impl StateMachineInstance {
         if let Some(extras) = self.input_extras.borrow_mut().get_mut() {
             extras.queued_focus_events.clear();
             extras.queued_semantic_events.clear();
+        }
+        if self.follows_tree
+            && let Some(artboard) = self.artboard_instance.upgrade()
+        {
+            artboard.clear_machine_queued_semantic_presses(&self.occurrence.weak_instance());
         }
         self.layers.clear();
         self.settling.layers.borrow_mut().clear();

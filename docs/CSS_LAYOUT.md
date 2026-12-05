@@ -78,6 +78,7 @@ Doubles are bindable and animate. Enums are bindable and do not animate.
 | `overflow-y` | 61004 `overflowY` | uint8 | as overflow-x | visible |
 | `direction` | 61005 `direction` | uint8 | 0 inherit, 1 ltr, 2 rtl | inherited (ltr at the root) |
 | `visibility` | 61109 `visibility` | uint8 | 0 visible, 1 hidden; it animates, every key holding its value (4.7) | inherited (visible at the root) |
+| none: Nuxie's own | 61110 `pressable` | uint8 | 0 no, 1 yes: the element takes presses with no listener (4.8); not keyable or bindable | 0, not pressable |
 | `flex-direction` | 61006 `flexDirection` | uint8 | 0 row, 1 row-reverse, 2 column, 3 column-reverse | row |
 | `flex-wrap` | 61007 `flexWrap` | uint8 | 0 nowrap, 1 wrap, 2 wrap-reverse | nowrap |
 | `flex-grow` | 61008 `flexGrow` | double | number | 0 |
@@ -461,6 +462,18 @@ A key on `visibility` always holds: `KeyFrameUint` interpolates only the keys up
 A box at `visibility: hidden` keeps its scope for what it holds, as CSS's `overflow` and `opacity` apply to an element's visible descendants whatever its own visibility. Its proxy still draws: it saves the box's clip and puts on the fade the box holds (4.4), with none of the box's own paints, and the box's own entry restores them. A box that fades as a picture draws one holding its content and none of its paints. The box keeps its paths up to date while hidden, so the clip follows it, and the host's geometry and a flight's clips count that clip. This is the only thing that tells a box at `visibility: hidden` apart from one hidden otherwise; hits, bounds, covering a flight and the reading order ask `is_hidden`. A visible descendant is hit only inside the clip, and drawn only inside it too.
 
 The island's and semantic provider's ancestor walk still counts a hidden ancestor box as hiding a visible child, and a nested artboard or list at `visibility: hidden` is skipped whole, so a visible element inside it is not drawn ([UNIV-7298](https://universe.basis.dev/issue/UNIV-7298)). A scroller at `visibility: hidden` is not dragged through a visible child ([UNIV-7904](https://universe.basis.dev/issue/UNIV-7904)). Translated (Rive-made) layout boxes have no such field; keeping their place while hidden is parked as [UNIV-7881](https://universe.basis.dev/issue/UNIV-7881).
+
+### 4.8 A pressable element
+
+`pressable` (61110) makes an element take presses with no listener object. It is Nuxie's, with no CSS property behind it: the record of an element whose presses its host handles says 1. It is not keyable or bindable, unlike the record's other enums, and layout never reads it. A host writes it by a batch `Set`, never by a driver's direct write.
+
+A state machine instance bound to the element's artboard derives a press group for each element whose record says pressable, with its tree part, and keeps it by its element when it follows a batch (docs/PORTING.md, "Building an instance's tree by command"). The group sits on the hit a pointer listener on the element would have, opaque as the compiler makes every press target, so a press reaches it, bubbles from it and is blocked by the rules of 4.5, and its hit is the listener's: a hidden element (4.7) is not hit, and a leaving one (4.6) takes no press. A pressable text input's group sits on the field's own hit. The machine reports, by the element's name as a command names it:
+
+- a tap, when a primary press ends over the element as a tap: a press lifted elsewhere, or one a scroll took (4.5), is no tap. A pressable element nested in another reports its tap and then the outer one's, deepest first, as a listener's click bubbles;
+- a screen reader's tap on the element's `SemanticData`, as the same tap. A disabled or hidden semantic node, on the element or above it, takes neither, as it takes a listener's press;
+- for a pressable text input, a change with its whole text whenever an edit leaves the text other than it last reported, and a submit with its text on Return pressed with no modifier in a single-line field, which the submit claims.
+
+A page with no state machine of its own routes its pointers, keys and text through an empty instance the engine binds to its artboard the first time its tree holds a pressable element, and from then on refuses a drop that would start an exit (4.6) as a machine's page does; a page whose tree never holds one makes none and takes its pointers as it always has. Files made in Rive carry no `pressable`, so nothing in them changes.
 
 ## 5. Leaf measurement
 

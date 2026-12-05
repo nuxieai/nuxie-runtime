@@ -238,6 +238,8 @@ struct B {
     image_participants: Vec<(&'static str, Vec<P>)>,
     /// An empty Text (named "Note") hosting a LayoutParticipant.
     text_participant: bool,
+    /// A LayoutCssStyle of these properties on the text input itself.
+    field_css: Option<Vec<P>>,
 }
 
 /// A paint on a box, with its CSS additions (docs/CSS_LAYOUT.md, 4).
@@ -691,6 +693,9 @@ fn try_scene_spec(size: (f32, f32), spec: ArtboardSpec, root: Option<B>) -> Opti
             let input = slots(entries);
             entries.push(Entry::FocusData(input));
             entries.push(Entry::TextStyle(input, &node.text_style));
+            if let Some(props) = &node.field_css {
+                entries.push(Entry::Record(LAYOUT_CSS_STYLE, props.clone(), input));
+            }
         }
         if let Some(event) = node.link {
             entries.push(Entry::OpaqueText(index));
@@ -12562,6 +12567,19 @@ pub(crate) fn translated_boxes_in_a_css_box() -> Vec<u8> {
                 ],
             ),
         );
+    });
+    scenes.into_iter().next().expect("the scene imports")
+}
+
+/// Our layer (UNIV-7709): the bytes of [`css_scroll_view`] holding a CSS
+/// box "Input box", 180 by 40, whose single-line field "Field" (text
+/// "hi") is pressable by its own record: no listener anywhere.
+pub(crate) fn pressable_field_in_a_scroll_view() -> Vec<u8> {
+    let mut field = field_box(true, None, "hi");
+    field.single_line = true;
+    field.field_css = Some(vec![U(crate::css_layout::keys::PRESSABLE, 1)]);
+    let scenes = recording_scenes(|| {
+        css_scroll_view(None, field);
     });
     scenes.into_iter().next().expect("the scene imports")
 }

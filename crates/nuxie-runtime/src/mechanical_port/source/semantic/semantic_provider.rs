@@ -808,8 +808,8 @@ pub(crate) fn rendered_geometry_contains_point(
 enum ClipStop<'a> {
     /// Stop after this node's clips (a lifted flight's copy root).
     Node(&'a CoreHandle),
-    /// Stop at the active kept raster's subtree root (or its artboard),
-    /// skipping clipping shapes attached strictly outside that subtree.
+    /// Stop at the active kept raster's artboard, including only the clips on
+    /// that artboard that actually run on the raster's renderer.
     Raster(&'a crate::source::artboard::ActiveRaster),
 }
 
@@ -852,39 +852,55 @@ fn walk_rendered_clips(
         // its entries with no Screen pass (`Artboard::draw_lift_entries`),
         // so the `Above` pass's skip doesn't apply below the copy.
         let lifted_past = stop.is_none()
-            && on.is_some_and(|artboard| {
-                if lift.as_ref().is_none_or(|(seen, _)| *seen != artboard) {
-                    let lifted = lifted_on(&artboard, &owner);
-                    lift = Some((artboard, lifted));
+            && on.as_ref().is_some_and(|artboard| {
+                if lift.as_ref().is_none_or(|(seen, _)| seen != artboard) {
+                    let lifted = lifted_on(artboard, &owner);
+                    lift = Some((artboard.clone(), lifted));
                 }
                 lift.as_ref().is_some_and(|&(_, lifted)| lifted) && !marked_above(&owner)
             });
+        let outside_raster_artboard_clips = matches!(
+            stop,
+            Some(ClipStop::Raster(raster))
+                if raster.artboard == owner && !raster.includes_artboard_clips()
+        );
+        let outside_raster_layout_clip = matches!(
+            stop,
+            Some(ClipStop::Raster(raster))
+                if on.as_ref() == Some(&raster.artboard) && !raster.includes_layout_clip(&owner)
+        );
         let Some((clip, parent, css_artboard_clip)) = owner.with_mut(|object| {
             let is_artboard = object.as_artboard().is_some();
             // A CSS artboard's record clips its content at its padding box,
             // inside its own clip (docs/CSS_LAYOUT.md, 4.2).
-            let css_artboard_clip = object
-                .as_artboard()
-                .filter(|artboard| artboard.css_clips())
-                .and_then(|artboard| {
-                    let paths = artboard.base.base.render_paths_handle()?;
-                    let paths = paths.borrow();
-                    let shape =
-                        shapes.then(
-                            || match artboard.artboard_clip_shapes().css_clip.flatten() {
-                                Some((rect, radii, bounded)) => {
-                                    ClipShape::Layer(layer(Mat2D::identity(), rect, bounded, radii))
+            let css_artboard_clip = (!outside_raster_artboard_clips)
+                .then(|| {
+                    object
+                        .as_artboard()
+                        .filter(|artboard| artboard.css_clips())
+                        .and_then(|artboard| {
+                            let paths = artboard.base.base.render_paths_handle()?;
+                            let paths = paths.borrow();
+                            let shape = shapes.then(|| {
+                                match artboard.artboard_clip_shapes().css_clip.flatten() {
+                                    Some((rect, radii, bounded)) => ClipShape::Layer(layer(
+                                        Mat2D::identity(),
+                                        rect,
+                                        bounded,
+                                        radii,
+                                    )),
+                                    None => ClipShape::Other,
                                 }
-                                None => ClipShape::Other,
-                            },
-                        );
-                    Some((paths.clip.raw_path().clone(), paths.clip.fill_rule(), shape))
-                });
+                            });
+                            Some((paths.clip.raw_path().clone(), paths.clip.fill_rule(), shape))
+                        })
+                })
+                .flatten();
             let parent = object
                 .component_parent_handle()
                 .or_else(|| object.as_artboard().and_then(Artboard::host));
             let fallback = if let Some(artboard) = object.as_artboard() {
-                artboard.clip().then(|| {
+                (!outside_raster_artboard_clips && artboard.clip()).then(|| {
                     let origin = artboard.content_origin();
                     let bounds = Aabb::from_ltwh(
                         -origin.x,
@@ -908,6 +924,7 @@ fn walk_rendered_clips(
                 })
             } else if skip_own
                 || lifted_past
+                || outside_raster_layout_clip
                 || (object.as_drawable().is_some()
                     && object.drawable_is_hidden()
                     && !object.as_layout_component().is_some_and(
@@ -982,23 +999,19 @@ fn walk_rendered_clips(
                     return None;
                 }
                 let artboard = shape.base.artboard_handle();
-                let parent = shape.base.parent_handle();
                 let path = shape
                     .path()
                     .map(|path| (path.raw_path().clone(), path.fill_rule()));
-                Some((artboard, parent, path))
+                Some((artboard, path))
             }) else {
                 return false;
             };
-            let Some((artboard, shape_parent, path)) = clip else {
+            let Some((artboard, path)) = clip else {
                 continue;
             };
             if let Some(ClipStop::Raster(raster)) = stop
                 && artboard.as_ref() == Some(&raster.artboard)
-                && !crate::source::layer_mask::LayerMask::encloses(
-                    Some(&raster.stop),
-                    shape_parent.as_ref(),
-                )
+                && !raster.includes_clipping_shape(&shape)
             {
                 continue;
             }
@@ -1037,7 +1050,7 @@ fn walk_rendered_clips(
         }
         if match stop {
             Some(ClipStop::Node(node)) => node == &owner,
-            Some(ClipStop::Raster(raster)) => raster.stop == owner || raster.artboard == owner,
+            Some(ClipStop::Raster(raster)) => raster.artboard == owner,
             None => false,
         } {
             return true;

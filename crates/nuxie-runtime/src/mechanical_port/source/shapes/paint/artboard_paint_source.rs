@@ -204,7 +204,11 @@ impl ArtboardPaintSource {
             }
             raw
         });
-        let _raster = Artboard::enter_raster(&handle, handle.clone(), drawing_bounds);
+        let _raster = Artboard::enter_raster(
+            &handle,
+            drawing_bounds,
+            crate::source::artboard::RasterClips::WholeArtboard,
+        );
         self.artboard.draw_content(renderer.as_mut());
         drop(_raster);
         renderer.restore();

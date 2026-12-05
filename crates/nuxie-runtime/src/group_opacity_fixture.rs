@@ -97,6 +97,30 @@ impl Host {
     }
 }
 
+/// A styled text title in the file's font, for tests exercising stroke,
+/// feather, overflow, alignment, and glyph overshoot past the line box.
+#[derive(Clone, Debug)]
+pub struct StyledTitle {
+    pub at: (f32, f32),
+    pub size: (f32, f32),
+    pub text: &'static str,
+    pub color: u32,
+    pub font_size: f32,
+    pub line_height: f32,
+    /// Optional stroke on the TextStylePaint: `(thickness, color, join)`.
+    /// Join: 0 = miter, 1 = round, 2 = bevel.
+    pub stroke: Option<(f32, u32, u64)>,
+    /// Optional outer feather on the fill: `(strength, offset_x, offset_y)`.
+    pub feather: Option<(f32, f32, f32)>,
+    /// `TextOverflow` raw enum value: 0 = visible, 1 = hidden, 2 = clipped,
+    /// 3 = ellipsis, 4 = fit.
+    pub overflow: u64,
+    /// `TextAlign` raw enum value: 0 = left, 1 = right, 2 = center.
+    pub align: u64,
+    /// Optional `TextSizing` raw enum value: 0 = autoWidth, 1 = autoHeight, 2 = fixed.
+    pub sizing: u64,
+}
+
 /// One entry of a draw list, in file order.
 #[derive(Clone, Debug)]
 pub enum Item {
@@ -112,6 +136,8 @@ pub enum Item {
         text: &'static str,
         color: u32,
     },
+    /// A text title with configurable size, stroke, feather, overflow and alignment.
+    StyledTitle(StyledTitle),
     Host(Host),
     /// A Rive rectangle, with no CSS of its own. In a Rive artboard the first
     /// one written draws on top.
@@ -275,7 +301,7 @@ impl Scene {
             assets.photo = next;
             next += 1;
         }
-        if self.holds(|item| matches!(item, Item::Title { .. })) {
+        if self.holds(|item| matches!(item, Item::Title { .. } | Item::StyledTitle(_))) {
             obj(&mut b, "FontAsset", &[("assetId", U(next))]);
             obj(&mut b, "FileAssetContents", &[("bytes", Bytes(FONT))]);
             assets.font = next;
@@ -335,6 +361,9 @@ pub struct Page {
     /// is a white rectangle at `(at, size)`.
     pub mask: Option<((f32, f32), (f32, f32))>,
     pub screens: Vec<(&'static str, Unit)>,
+    /// Extra unit artboards written after `screens`, addressable by `Item::Host`
+    /// with `unit = screens.len() + index`.
+    pub units: Vec<Unit>,
 }
 
 /// A keyed Screen's animations, each a single key at frame 0: its `clip` on
@@ -362,12 +391,36 @@ impl Page {
             virtualized: false,
             mask: None,
             screens: vec![("Screen", screen)],
+            units: Vec::new(),
         }
+    }
+    fn holds_title(&self) -> bool {
+        fn within(items: &[Item]) -> bool {
+            items.iter().any(|item| match item {
+                Item::Block(block) => within(&block.items),
+                Item::Group { items, .. }
+                | Item::TranslatedBox { items, .. }
+                | Item::Clipped { items, .. } => within(items),
+                Item::Title { .. } | Item::StyledTitle(_) => true,
+                _ => false,
+            })
+        }
+        self.screens
+            .iter()
+            .map(|(_, unit)| unit)
+            .chain(&self.units)
+            .any(|unit| within(&unit.items))
     }
     pub fn bytes(&self) -> Vec<u8> {
         use V::*;
         let mut b = paint_header();
         obj(&mut b, "Backboard", &[]);
+        let mut assets = Assets::default();
+        if self.holds_title() {
+            obj(&mut b, "FontAsset", &[("assetId", U(0))]);
+            obj(&mut b, "FileAssetContents", &[("bytes", Bytes(FONT))]);
+            assets.font = 0;
+        }
         let page_model = self.screens.len() as u64;
         for (index, (name, _)) in self.screens.iter().enumerate() {
             obj(&mut b, "ViewModel", &[("name", S(name))]);
@@ -512,13 +565,17 @@ impl Page {
             bind(&mut b, 800, &[page_model as u8, 0]);
         }
         for (index, (name, screen)) in self.screens.iter().enumerate() {
-            let marks = write_artboard(&mut b, name, screen, Assets::default(), Some(index as u64));
+            let marks = write_artboard(&mut b, name, screen, assets, Some(index as u64));
             if !marks.is_empty() {
                 write_marks(&mut b, &marks);
             }
             if self.keyed {
                 write_screen_keys(&mut b);
             }
+        }
+        for (index, unit) in self.units.iter().enumerate() {
+            let marks = write_artboard(&mut b, &format!("unit {index}"), unit, assets, None);
+            assert!(marks.is_empty(), "a mark is read on a Screen");
         }
         b
     }
@@ -813,6 +870,72 @@ impl Board<'_> {
                         ("parentId", U(id)),
                         ("styleId", U(style)),
                         ("text", S(text)),
+                    ],
+                );
+            }
+            Item::StyledTitle(spec) => {
+                let font = self.assets.font;
+                let id = self.add(
+                    "Text",
+                    &[
+                        ("parentId", U(parent)),
+                        ("x", F(spec.at.0)),
+                        ("y", F(spec.at.1)),
+                        ("sizingValue", U(spec.sizing)),
+                        ("width", F(spec.size.0)),
+                        ("height", F(spec.size.1)),
+                        ("overflowValue", U(spec.overflow)),
+                        ("alignValue", U(spec.align)),
+                        ("wrapValue", U(1)),
+                    ],
+                );
+                let style = self.add(
+                    "TextStylePaint",
+                    &[
+                        ("parentId", U(id)),
+                        ("fontSize", F(spec.font_size)),
+                        ("fontAssetId", U(font)),
+                        ("lineHeight", F(spec.line_height)),
+                    ],
+                );
+                let fill = self.add("Fill", &[("parentId", U(style))]);
+                self.add(
+                    "SolidColor",
+                    &[("parentId", U(fill)), ("colorValue", Color(spec.color))],
+                );
+                if let Some((strength, ox, oy)) = spec.feather {
+                    self.add(
+                        "Feather",
+                        &[
+                            ("parentId", U(fill)),
+                            ("spaceValue", U(1)),
+                            ("strength", F(strength)),
+                            ("offsetX", F(ox)),
+                            ("offsetY", F(oy)),
+                        ],
+                    );
+                }
+                if let Some((thickness, stroke_color, join)) = spec.stroke {
+                    let stroke = self.add(
+                        "Stroke",
+                        &[
+                            ("parentId", U(style)),
+                            ("thickness", F(thickness)),
+                            ("join", U(join)),
+                            ("cap", U(1)),
+                        ],
+                    );
+                    self.add(
+                        "SolidColor",
+                        &[("parentId", U(stroke)), ("colorValue", Color(stroke_color))],
+                    );
+                }
+                self.add(
+                    "TextValueRun",
+                    &[
+                        ("parentId", U(id)),
+                        ("styleId", U(style)),
+                        ("text", S(spec.text)),
                     ],
                 );
             }

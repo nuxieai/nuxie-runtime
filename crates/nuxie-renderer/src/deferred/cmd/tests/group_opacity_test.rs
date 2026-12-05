@@ -2654,3 +2654,256 @@ fn zoom_draws_a_version_fading_as_one_picture_on_the_box() {
         }
     }
 }
+
+/// UNIV-7977: because Text reports exact ink bounds, a non-clipping fading
+/// box holding real Text now takes its tight picture inside kept rasters
+/// (BitmapCache, LayerMask content/source) and lift passes (lifted Screen
+/// Hold/Outside/Above/Fallback and a real flight) instead of falling back
+/// to per-paint scopes.
+#[test]
+fn a_fading_box_holding_text_takes_a_tight_picture_in_kept_rasters_and_lift_passes() {
+    use nuxie_runtime::group_opacity_fixture::MARKS;
+    use nuxie_runtime::live_move_fixture::{css_paint_fixture_in_place, PaintCase};
+
+    // 1. BitmapCache.
+    let cached_unit = Unit {
+        cached: true,
+        frame_clip: true,
+        items: vec![fading_text_in_clip(None)],
+        ..Unit::css(200.0, 200.0)
+    };
+    let scene = Scene::hosted((300.0, 300.0), cached_unit, (0.0, 0.0), 1.0).bytes();
+    let mut stage = Stage::new(&scene, BIG_LIMIT);
+    let frame = stage.frame(IDENTITY);
+    assert_eq!(
+        canvas_sizes(&frame).len(),
+        2,
+        "BitmapCache + tight text box picture: {:?}",
+        canvas_sizes(&frame)
+    );
+    assert!(
+        canvas_composites(&frame).contains(&0.5),
+        "BitmapCache composites the text box picture at 0.5: {:?}",
+        canvas_composites(&frame)
+    );
+    assert!(
+        canvas_scopes(&frame).is_empty(),
+        "BitmapCache opens no fallback scope for fading text: {:?}",
+        canvas_scopes(&frame)
+    );
+
+    // 2. LayerMask content canvas.
+    let masked_content = Scene {
+        root: Unit {
+            frame_clip: true,
+            items: vec![Item::Masked {
+                at: (0.0, 0.0),
+                size: (200.0, 200.0),
+                items: vec![
+                    fading_text_in_clip(None),
+                    Item::Shape {
+                        at: (0.0, 0.0),
+                        size: (10.0, 10.0),
+                        color: 0xff00_ff00,
+                    },
+                ],
+            }],
+            ..Unit::css(200.0, 200.0)
+        },
+        units: Vec::new(),
+        photo: None,
+    }
+    .bytes();
+    let mut stage = Stage::new(&masked_content, BIG_LIMIT);
+    let frame = stage.frame(IDENTITY);
+    assert_eq!(
+        canvas_sizes(&frame).len(),
+        3,
+        "LayerMask content: mask + content + tight text box picture: {:?}",
+        canvas_sizes(&frame)
+    );
+    assert!(
+        canvas_composites(&frame).contains(&0.5),
+        "LayerMask content composites the text box picture at 0.5: {:?}",
+        canvas_composites(&frame)
+    );
+    assert!(
+        canvas_scopes(&frame).is_empty(),
+        "LayerMask content opens no fallback scope for fading text: {:?}",
+        canvas_scopes(&frame)
+    );
+
+    // 3. LayerMask source canvas.
+    let masked_source = Scene {
+        root: Unit {
+            frame_clip: true,
+            items: vec![Item::MaskedClipped {
+                clip_at: (0.0, 0.0),
+                clip_size: (200.0, 200.0),
+                clip_on_source: true,
+                source_items: vec![
+                    fading_text_in_clip(None),
+                    Item::Shape {
+                        at: (0.0, 0.0),
+                        size: (10.0, 10.0),
+                        color: 0xffff_ffff,
+                    },
+                ],
+                items: vec![Item::Shape {
+                    at: (0.0, 0.0),
+                    size: (200.0, 200.0),
+                    color: 0xffff_0000,
+                }],
+            }],
+            ..Unit::css(200.0, 200.0)
+        },
+        units: Vec::new(),
+        photo: None,
+    }
+    .bytes();
+    let mut stage = Stage::new(&masked_source, BIG_LIMIT);
+    let frame = stage.frame(IDENTITY);
+    assert_eq!(
+        canvas_sizes(&frame).len(),
+        3,
+        "LayerMask source: mask + content + tight text box picture: {:?}",
+        canvas_sizes(&frame)
+    );
+    assert!(
+        canvas_composites(&frame).contains(&0.5),
+        "LayerMask source composites the text box picture at 0.5: {:?}",
+        canvas_composites(&frame)
+    );
+    assert!(
+        canvas_scopes(&frame).is_empty(),
+        "LayerMask source opens no fallback scope for fading text: {:?}",
+        canvas_scopes(&frame)
+    );
+
+    // 4. Lifted Screen passes: Hold, Outside, Above, Fallback.
+    let run_screen = |mark: Option<f32>, limit: u32| {
+        let mut stage = Stage::page(&screen_holding(fading_text_in_clip(mark)), limit);
+        stage.set_screen("Screen", 0.5);
+        let row = screen_row(&stage.root, "Screen");
+        if let Some(anim) = row.animation_named(MARKS) {
+            anim.apply(1.0);
+        }
+        stage.frame(IDENTITY)
+    };
+    let hold = run_screen(None, BIG_LIMIT);
+    assert_eq!(
+        canvas_sizes(&hold).len(),
+        2,
+        "Hold(Picture) + tight text box picture: {:?}",
+        canvas_sizes(&hold)
+    );
+    assert!(
+        canvas_composites(&hold).contains(&0.5),
+        "Hold(Picture) composites text box picture at 0.5: {:?}",
+        canvas_composites(&hold)
+    );
+    assert!(canvas_scopes(&hold).is_empty());
+
+    for (label, mark) in [("Outside", 2.0), ("Above", 3.0)] {
+        let frame = run_screen(Some(mark), BIG_LIMIT);
+        assert_eq!(
+            canvas_sizes(&frame).len(),
+            2,
+            "{label} + tight text box picture: {:?}",
+            canvas_sizes(&frame)
+        );
+        assert_eq!(composites(&frame), [0.5, 0.5], "{label} composites");
+        assert!(scopes(&frame).is_empty(), "{label} no fallback scope");
+    }
+
+    let fallback = run_screen(None, 200);
+    assert_eq!(
+        canvas_sizes(&fallback).len(),
+        2,
+        "Fallback outer_clip + tight text box picture: {:?}",
+        canvas_sizes(&fallback)
+    );
+    assert!(
+        canvas_composites(&fallback).contains(&0.5),
+        "Fallback composites text box picture at 0.5: {:?}",
+        canvas_composites(&fallback)
+    );
+    assert!(canvas_scopes(&fallback).is_empty());
+
+    // 5. Real flight (TextRefill): box E holding real Text takes a tight
+    // picture both at rest and during flight.
+    let (context, _, _) = observing_factory(1, 1);
+    context
+        .borrow()
+        .with_backend_mut_for_test(|backend| backend.set_max_texture_size(BIG_LIMIT));
+    let mut session = PersistentFactory::new(DeferredSession::with_caps(Default::default()));
+    session
+        .borrow_mut()
+        .bind_render_context(context.persistent_context());
+    let file = nuxie_runtime::File::import(
+        &css_paint_fixture_in_place(PaintCase::TextRefill { a: 160 }).unwrap(),
+        nuxie_runtime::RuntimeFactoryHandle::from_factory(&mut session).unwrap(),
+        None,
+        None,
+        None,
+    )
+    .expect("text flight page imports");
+    let root = file.with_file(|f| f.artboard_named("Page")).unwrap();
+    assert!(CoreRegistry::set_bool_handle(
+        &root.core_handle(),
+        i32::from(
+            nuxie_runtime::source::generated::layout_component_base::LayoutComponentBase::CLIP_PROPERTY_KEY
+        ),
+        true,
+    ));
+    let model = file
+        .with_file(|f| f.create_default_view_model_instance_for_artboard(root.core_handle()))
+        .unwrap();
+    let machine = root.default_state_machine_handle().unwrap();
+    machine.with_instance_mut(|m| m.bind_view_model_instance(model));
+    machine.advance_and_apply(0.0);
+    let mut moves = LiveMoves::default();
+    moves.prepare(&root).unwrap();
+    let box_e = screen_row(&root, "A")
+        .with_artboard(|a| a.find_handle::<LayoutComponent>("E"))
+        .expect("box E on A");
+    assert!(CoreRegistry::set_double_handle(
+        &box_e,
+        i32::from(WorldTransformComponentBase::OPACITY_PROPERTY_KEY),
+        0.5,
+    ));
+    machine.advance_and_apply(0.0);
+    moves.after_advance(&root).unwrap();
+
+    let at_rest = record(&mut session, &root, IDENTITY);
+    assert_eq!(at_rest.content_canvases.len(), 1);
+    assert_ne!(
+        canvas_sizes(&at_rest),
+        [(448, 320)],
+        "at rest box E takes a tight text picture, not the 400x300 page clip"
+    );
+    assert_eq!(composites(&at_rest), [0.5]);
+
+    moves.step_begin(&root, "B", Some("go")).unwrap();
+    for control in moves.flight_controls(&root) {
+        assert!(CoreRegistry::set_double_handle(&control, PROGRESS, 0.5));
+        assert!(CoreRegistry::set_double_handle(&control, FADE, 1.0));
+    }
+    machine.advance_and_apply(0.0);
+    moves.after_advance(&root).unwrap();
+    let flying = record(&mut session, &root, IDENTITY);
+    assert!(
+        !canvas_sizes(&flying).is_empty(),
+        "during flight box E holding text takes a tight picture"
+    );
+    assert!(
+        composites(&flying).contains(&0.5),
+        "during flight box E composites its picture at 0.5: {:?}",
+        composites(&flying)
+    );
+    assert!(
+        scopes(&flying).is_empty(),
+        "during flight box E uses no fallback scope: {:?}",
+        scopes(&flying)
+    );
+}

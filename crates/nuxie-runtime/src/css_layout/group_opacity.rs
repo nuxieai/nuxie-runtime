@@ -2220,13 +2220,15 @@ fn box_clip(layout: &LayoutComponent) -> Term {
 /// also leaves out what our layer draws elsewhere or not at all: an entry of
 /// `root`'s copy flying in place, which its lift draws (css_layout/lift.rs),
 /// and a box proxy that draws no own paints (`LayoutComponent::proxy_paints`).
-/// Only an exact bound counts, since a picture cuts off anything its box
-/// misses: `Text` supplies its exact ink bound via `Text::ink_world_bounds`
+/// Only an exact, non-empty bound counts, since a picture cuts off anything its
+/// box misses: `Text` supplies its exact ink bound via `Text::ink_world_bounds`
 /// (leaving paints with path effects or non-finite bounds `Approximate`),
 /// while one an entry pads (`TextInput`, a nested artboard that doesn't clip)
-/// or can't give (a mesh's), and a list's, which covers only the list's own
-/// box (`is_list`), answers `Unknown`, and the box takes the clip in force
-/// instead (`box_picture`).
+/// or can't give (a mesh's), a list's (which covers only the list's own box,
+/// `is_list`), or an empty `Exact` bound on a painting entry (which
+/// `painted_world_bounds` returns before adding paint outsets when geometry
+/// collapses to zero width or height) answers `Unknown`, and the box takes the
+/// clip in force instead (`box_picture`).
 fn drawn_run(
     root: &CoreHandle,
     proxy: &RuntimeDrawableOccurrence,
@@ -2275,9 +2277,15 @@ fn drawn_run(
                 .unwrap_or_else(|| entry.painted_world_bounds(&mut painted)),
             RuntimeDrawableOccurrence::RuntimeProxy(_) => entry.painted_world_bounds(&mut painted),
         };
+        // An entry that paints and answers Exact with an empty box has an
+        // unknown bound, because painted_world_bounds returns empty Exact
+        // before adding paint outsets whenever geometry collapses to zero
+        // width or height.
         term = term.joined(match fidelity {
-            BoundsFidelity::Exact => Term::of(painted),
-            BoundsFidelity::Approximate | BoundsFidelity::None => return Term::Unknown,
+            BoundsFidelity::Exact if !painted.is_empty_or_nan() => Term::Area(painted),
+            BoundsFidelity::Exact | BoundsFidelity::Approximate | BoundsFidelity::None => {
+                return Term::Unknown;
+            }
         });
     }
     term

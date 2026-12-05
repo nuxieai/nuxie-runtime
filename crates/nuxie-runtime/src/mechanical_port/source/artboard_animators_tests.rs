@@ -1338,3 +1338,83 @@ fn a_machine_bound_before_an_animator_batch_equals_one_bound_after_it() {
         }
     }
 }
+
+/// `StateTransition.isHold` (60023) is accepted only on the command route
+/// (`part_supports_property`), leaving `CoreRegistry::object_supports_property`
+/// unchanged for Rive-made files. A file's key frame on 60023 is dropped at
+/// import, and `CoreRegistry::object_supports_property` reports false for both
+/// `StateTransition` and objects in the artboard table.
+#[test]
+fn a_files_key_on_is_hold_is_dropped_at_import() {
+    use crate::mechanical_port::source::{
+        animation::{
+            keyed_object::KeyedObject, linear_animation::LinearAnimation,
+            state_transition::StateTransition,
+        },
+        generated::animation::state_transition_base::StateTransitionBase,
+    };
+    use V::*;
+    let mut animator = two_states();
+    let at = animator
+        .records
+        .iter()
+        .position(|(kind, _)| *kind == "StateMachine")
+        .expect("a machine");
+    animator.records.splice(
+        at..at,
+        [
+            animation("hold key", 60, 60, 0),
+            keyed_object(BOX_A),
+            keyed_property(StateTransition::IS_HOLD_PROPERTY_KEY),
+            record(
+                "KeyFrameBool",
+                &[
+                    ("frame", U(30)),
+                    ("value", B(true)),
+                    ("interpolationType", U(0)),
+                ],
+            ),
+        ],
+    );
+    let live = Live::load(&animator.bytes()).expect("the fixture loads");
+
+    let table = live.table();
+    assert!(
+        table
+            .iter()
+            .flatten()
+            .all(|object| !object.is_type_of(StateTransitionBase::TYPE_KEY)),
+        "a transition took a place in the object table"
+    );
+    let key = u32::from(StateTransition::IS_HOLD_PROPERTY_KEY);
+    assert!(
+        !CoreRegistry::object_supports_property(&StateTransition::default(), key),
+        "CoreRegistry::object_supports_property stays unchanged for isHold"
+    );
+    assert!(
+        !live
+            .loaded(BOX_A as usize)
+            .with(|object| CoreRegistry::object_supports_property(object, key))
+            .expect("box a")
+    );
+
+    let animation = live
+        .root
+        .with_downcast::<Artboard, _>(|artboard| artboard.animation_named("hold key"))
+        .flatten()
+        .expect("the keyed animation");
+    let kept: Vec<usize> = animation
+        .with_downcast::<LinearAnimation, _>(|animation| {
+            animation
+                .keyed_objects()
+                .iter()
+                .map(|keyed| {
+                    keyed
+                        .with_downcast::<KeyedObject, _>(KeyedObject::num_keyed_properties)
+                        .expect("a keyed object")
+                })
+                .collect()
+        })
+        .expect("a linear animation");
+    assert_eq!(kept, vec![0], "the isHold key is dropped at import");
+}

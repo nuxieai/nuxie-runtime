@@ -2954,9 +2954,11 @@ factors and limit values, a follow-path constraint's offset), where a bound
 value shows on the next frame while the pin shows it when something else
 next moves the constraint, and a translation, scale or rotation constraint's
 copy and limit switches, its limit space, its source and destination spaces
-and its offset. A stroke's `transformAffectsStroke` gives its shape's
-composer path dirt once the stroke is released, so the composer builds the
-other path. The check borrows the instance's object table for a batch of
+and its offset. A stroke's `transformAffectsStroke` and a fill's `fillRule`
+run `ShapePaint::path_choice_changed` once the paint is released: it marks
+the paint and its mutator dirty, invalidates its effects, inner feather and
+rendering, and gives a shape parent's composer path dirt so the other path
+builds. The check borrows the instance's object table for a batch of
 only `Set`s instead of copying it, so a batch of value sets copies nothing
 the size of the artboard. The tree revision does not move for a batch of
 sets.

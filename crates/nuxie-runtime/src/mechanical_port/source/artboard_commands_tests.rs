@@ -11606,6 +11606,7 @@ fn within_composer_judgment(
         return Err("the instances have different shapes".to_owned());
     }
     let mut kept: Vec<(String, Points, Points)> = Vec::new();
+    let mut kept_places: BTreeSet<String> = BTreeSet::new();
     for ((place, kind, a_build), (_, _, b_build)) in a_builds.iter().zip(&b_builds) {
         let paths = [
             ("local path", &a_build.local, &b_build.local),
@@ -11634,9 +11635,91 @@ fn within_composer_judgment(
                  from other inputs"
             ));
         }
+        kept_places.insert(place.clone());
         for (which, a, b) in paths {
             if bits(a) != bits(b) {
                 kept.push((format!("{shape} {which}"), bits(a), bits(b)));
+            }
+        }
+    }
+    // Paint effects, inner feathers, and clips sourcing a shape whose composer
+    // kept its local path inherit those exact point bits from it.
+    if !kept_places.is_empty() {
+        use crate::mechanical_port::source::shapes::{
+            clipping_shape::ClippingShape,
+            paint::{effects_container::EffectsContainer, feather::Feather},
+        };
+        let derived = |root: &CoreHandle| -> Vec<(String, Points)> {
+            let (_, order) = tree_paths(root);
+            let places: HashMap<CoreHandle, String> = order.iter().cloned().collect();
+            let mut out = Vec::new();
+            for (handle, place) in &order {
+                if kept_places.contains(place) {
+                    let paints = handle
+                        .with(|object| {
+                            object
+                                .as_shape()
+                                .map(|shape| shape.paint_container.shape_paints().to_vec())
+                        })
+                        .flatten()
+                        .unwrap_or_default();
+                    for paint in paints {
+                        let paint_place =
+                            places.get(&paint).cloned().unwrap_or_else(|| place.clone());
+                        if let Some(effect) = paint
+                            .with_mut(|object| {
+                                let paint = object.as_shape_paint_mut()?;
+                                if !paint.has_effects() {
+                                    return None;
+                                }
+                                let provider = *paint.path_provider();
+                                paint.last_effect_path(&provider)
+                            })
+                            .flatten()
+                        {
+                            out.push((
+                                format!("{paint_place} effect path"),
+                                bits(effect.borrow().raw_path().points()),
+                            ));
+                        }
+                        if let Some(feather) = paint
+                            .with(|object| object.as_shape_paint().and_then(|p| p.feather()))
+                            .flatten()
+                            && let Some(inner) = feather
+                                .with_downcast::<Feather, _>(|feather| {
+                                    feather.base.inner().then(|| feather.inner_path())
+                                })
+                                .flatten()
+                        {
+                            out.push((
+                                format!("{paint_place} inner feather"),
+                                bits(inner.borrow().raw_path().points()),
+                            ));
+                        }
+                    }
+                }
+                if let Some(clip_points) = handle
+                    .with_downcast_mut::<ClippingShape, _>(|clip| {
+                        let reads_kept = clip.shapes().iter().any(|shape| {
+                            places
+                                .get(shape)
+                                .is_some_and(|shape_place| kept_places.contains(shape_place))
+                        });
+                        if !reads_kept {
+                            return None;
+                        }
+                        clip.path().map(|path| bits(path.raw_path().points()))
+                    })
+                    .flatten()
+                {
+                    out.push((format!("{place} clip path"), clip_points));
+                }
+            }
+            out
+        };
+        for ((label, a_pts), (_, b_pts)) in derived(&a.root).into_iter().zip(derived(&b.root)) {
+            if a_pts != b_pts {
+                kept.push((label, a_pts, b_pts));
             }
         }
     }
@@ -11933,7 +12016,10 @@ fn semantic_scene() -> Vec<Command> {
 /// `SemanticData::is_drawable_hidden` (`semantic_data.rs:431`) reborrows the
 /// parent.
 #[test]
-#[ignore = "fails on origin/main too: Artboard::attach_created holds a mutable RefCell borrow on LayoutComponent during on_added_clean, and collapse propagation reborrows the parent at semantic_data.rs:431"]
+#[cfg_attr(
+    not(nuxie_oracle_tests),
+    ignore = "fails on origin/main too: Artboard::attach_created holds a mutable RefCell borrow on LayoutComponent during on_added_clean, and collapse propagation reborrows the parent at semantic_data.rs:431"
+)]
 fn creating_a_display_none_box_with_a_semantic_record_in_one_batch_does_not_panic() {
     let commands = vec![
         Command::Create {
@@ -11987,7 +12073,8 @@ fn creating_a_display_none_box_with_a_semantic_record_in_one_batch_does_not_pani
 /// gradient and a synchronized trim path, a stroke with an angular gradient
 /// and a dash path of two dashes, and a plain stroke with a linear
 /// gradient. A box after those (220, fill 223) is clipped (225) by the
-/// shape and holds target node 230.
+/// shape, and target node 230 sits beside the shape under box 100 so no
+/// constraint forms a dependency cycle with the clip.
 fn painted_scene() -> Vec<Command> {
     let make =
         |id: CommandId, name: &str, parent: CommandId, after: Option<CommandId>| Command::Create {
@@ -12049,6 +12136,11 @@ fn painted_scene() -> Vec<Command> {
         fixtures::GREEN,
     ));
     scene.push(set(140, "LayoutComponent", "scaleX", number(2.0)));
+    // Match LayoutComponent::update_render_path's initial FillRule::Clockwise (2)
+    // on paths.local so toggling Fill 143's isVisible does not trip upstream's
+    // in-place RenderPath::fillRule mutation (src/shapes/paint/shape_paint.cpp:223,251)
+    // before Fill 175's inner feather clips to paths.local.
+    scene.push(set(143, "Fill", "fillRule", CommandValue::Unsigned(2)));
     let stops = |gradient: CommandId, owner: &str| {
         let mut commands = Vec::new();
         for (end, x) in [("start", 0.0), ("end", 30.0)] {
@@ -12119,7 +12211,10 @@ fn painted_scene() -> Vec<Command> {
             make(dashed + 5, "Dash", dashed + 4, None),
             set(dashed + 5, "Dash", "length", number(5.0)),
             make(dashed + 6, "Dash", dashed + 4, Some(dashed + 5)),
-            set(dashed + 6, "Dash", "length", number(3.0)),
+            // Period 8.5 avoids evenly dividing the 120-unit rectangle and
+            // 160-unit box perimeters, where 16-ULP composer float noise can
+            // toggle an extra dash verb at the end of a contour.
+            set(dashed + 6, "Dash", "length", number(3.5)),
             make(plain_stroke, "Stroke", owner, Some(dashed)),
             set(plain_stroke, "Stroke", "thickness", number(4.0)),
             make(plain_stroke + 1, "LinearGradient", plain_stroke, None),
@@ -12140,7 +12235,7 @@ fn painted_scene() -> Vec<Command> {
             "sourceId",
             CommandValue::Id(ObjectRef::Id(110)),
         ),
-        make(230, "Node", 220, Some(225)),
+        make(230, "Node", 100, Some(110)),
         set(230, "Node", "x", number(3.0)),
         set(230, "Node", "y", number(4.0)),
     ]);

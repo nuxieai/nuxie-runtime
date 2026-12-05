@@ -2488,25 +2488,34 @@ removed no host leaves them. A C host reads the receipt in
 `NuxSceneCommandOutcome` (below, "A batch through a driver round").
 
 A state machine instance bound to the instance follows each batch (stage 2,
-UNIV-7709, UNIV-8074). At bind time, every instance runs the pre-#1557
-single-pass initialization and the zero-allocation in-place hit sort
-(`sort_hit_components_in_place`), allocating no `TreeSources` sidecar and
-registering a thin weak handle (`Weak<RefCell<StateMachineInstance>>`, one
-pointer) with its artboard instance. One gate (`StateMachineInstance::follows_tree`,
-true iff the `TreeSources` sidecar is present) guards every command-following
-path. A Rive-made file that receives no command batch never allocates
+UNIV-7709, UNIV-8074, UNIV-8082). At bind time, every instance runs the
+pre-#1557 single-pass initialization and the zero-allocation in-place hit sort
+(`sort_hit_components_in_place`), keeping `StateMachineInstance` at its exact
+pre-#1557 size and registering the exact pre-#1557 `Weak<dyn Any>` anchor on
+`LayerSettling` with `ArtboardDirtyState::bound_machines` so dropping a machine
+releases the `StateMachineInstance` block immediately. One gate
+(`StateMachineInstance::follows_tree`) guards every command-following path. A
+Rive-made file that receives no command batch never allocates `CommandTree` or
 `TreeSources` and never runs the allocating mapped hit sort.
 
-When the first command batch that needs a derive (`needs_tree_part_derived`)
-reaches a live bound machine, `ensure_tree_sources` populates the `TreeSources`
-sidecar lazily from the machine's live listener groups and hit components
-before the batch changes the tree. From that point on, the instance has a once
-part (inputs, layers, data binds, view model watchers, a listener group for
-each pointer listener, nested event links and script instances) and a tree part
-derived in one place (`derive_tree_part`: hit components, focus, keyboard,
-semantic and gamepad groups, component-provided groups, scripted drawable hits,
-text inputs' groups and capture hits, sorted by the one-walk mapped sort).
-Each live machine is told in two paired halves:
+`CommandTree::following_machines` (absent until the first batch) is the one
+owner of the machines a batch must notify and each machine's `TreeSources`.
+`SceneWriter::apply_commands` passes `self.machines_on(occurrence)` into
+`Artboard::apply_commands` (as `SceneWriter::reset` does), `Artboard::apply_batch`
+also collects hosted machines via `ArtboardDirtyState::host` and verifies every
+live settling anchor is covered, and `StateMachineInstance::new` registers in
+`CommandTree` only when a batch has already created one. When the first batch
+that needs a derive (`needs_tree_part_derived`) reaches a machine,
+`ensure_tree_sources` populates `TreeSources` lazily in `CommandTree` from the
+machine's live listener groups, hit components and any pre-batch served text
+styles recorded in `CommandTree::served_styles` (for CSS-mode or command-built
+artboards only). From that point on, the instance has a once part (inputs,
+layers, data binds, view model watchers, a listener group for each pointer
+listener, nested event links and script instances) and a tree part derived in
+one place (`derive_tree_part`: hit components, focus, keyboard, semantic and
+gamepad groups, component-provided groups, scripted drawable hits, text inputs'
+groups and capture hits, sorted by the one-walk mapped sort). Each live machine
+is told in two paired halves:
 
 - Before the tree changes (`before_batch_changes`), after `apply_creates`
   succeeds and before `apply_drops` removes anything from the arena, once
@@ -2566,7 +2575,7 @@ went are dropped. The claims taken out before the drops come back only fitted,
 in one place (`fit_held_pointers`), so ending a gone target's drag does not
 apply them to groups a move took out of their scope. The derive sorts the hits to a draw
 order the batch has not sorted yet, so it leaves them owed a sort
-(`hits_sorted_at` is none) and the next advance sorts them whatever the
+(`hit_sort_owed` is set) and the next advance sorts them whatever the
 artboard's draw order count, which can wrap to the value they last saw. A group whose targets a batch dropped or moved out of reach cancels the pointers
 it tracks, as collapsed content does: its press reports nothing. A target
 that moved keeps its gesture and is judged in its new place. An animation

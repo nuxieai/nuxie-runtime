@@ -749,7 +749,12 @@ fn a_record_a_batch_adds_is_found_and_its_first_write_lands() {
             value: CommandValue::Number(1.0),
         },
     ];
-    root.apply_commands(&commands).expect("the batch applies");
+    let machines: Vec<_> = match &p.playback {
+        Playback::StateMachine(m) => vec![m.native_handle()],
+        _ => Vec::new(),
+    };
+    root.apply_commands_with_machines(&machines, &commands)
+        .expect("the batch applies");
     let css = root.command_object(3).expect("the new CSS record");
     let mut transitions = p.player.transitions.borrow_mut();
     assert_eq!(

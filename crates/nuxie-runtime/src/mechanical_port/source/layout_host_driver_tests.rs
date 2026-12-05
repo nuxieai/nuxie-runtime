@@ -1369,10 +1369,14 @@ fn play_one_shots(played: &Played, motions: &[crate::source::artboard::CommandId
         definition: ObjectRef::Id(1000),
         targets: vec![Some(ObjectRef::Loaded(1))],
     }));
+    let machines: Vec<_> = match &played.playback {
+        Playback::StateMachine(m) => vec![m.native_handle()],
+        _ => Vec::new(),
+    };
     played
         .f
         .artboard
-        .apply_commands(&commands)
+        .apply_commands_with_machines(&machines, &commands)
         .expect("the motions play");
 }
 

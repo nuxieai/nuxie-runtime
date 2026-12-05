@@ -905,6 +905,16 @@ fn rive_made_scene_holds_no_tree_sources_and_keeps_thin_bound_handle() {
         entry_size, pre_1557_entry_size,
         "bound_machines entry must match pre-#1557 Weak<dyn Any> ({entry_size} bytes != {pre_1557_entry_size} bytes)"
     );
+    assert_eq!(
+        std::mem::size_of::<StateMachineInstance>(),
+        512,
+        "StateMachineInstance must keep its exact 64684e2ffa size (512 bytes)"
+    );
+    assert_eq!(
+        std::mem::size_of::<LayerSettling>(),
+        48,
+        "LayerSettling must keep its exact 64684e2ffa size (48 bytes)"
+    );
 
     let upstream = PathBuf::from(
         std::env::var("RIVE_RUNTIME_DIR")

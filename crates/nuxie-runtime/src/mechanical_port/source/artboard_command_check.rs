@@ -1108,7 +1108,7 @@ impl Artboard {
                 };
                 let cut = (holder_goes.is_some() && registers_on_named(kind, key))
                     || (named_goes.is_some()
-                        && id_read_again(kind, key) != Some(IdRead::AtEachUse));
+                        && !id_read_again(kind, key).is_some_and(IdRead::may_be_cut_by_drop));
                 if !cut {
                     continue;
                 }

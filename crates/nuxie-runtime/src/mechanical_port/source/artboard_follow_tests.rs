@@ -2001,9 +2001,11 @@ fn scene_file_follow_source_drop_matches_command_route() {
         };
 
         // Initial layout then scroll both to midpoint (50%: opacity 0.6, x 50.0).
+        let f_scroll = by_file.loaded(SCROLL_ID as usize);
+        let c_scroll = by_cmd.loaded(SCROLL_ID as usize);
         assert_same("initial", 0.0, 0.2, 0.0);
-        set_scroll(&by_file, &by_file.loaded(SCROLL_ID as usize), 0.0, -100.0);
-        set_scroll(&by_cmd, &by_cmd.loaded(SCROLL_ID as usize), 0.0, -100.0);
+        set_scroll(&by_file, &f_scroll, 0.0, -100.0);
+        set_scroll(&by_cmd, &c_scroll, 0.0, -100.0);
         assert_same("midpoint before drop", 0.0, 0.6, 50.0);
 
         let drop_batch = if with_exit {
@@ -2031,22 +2033,19 @@ fn scene_file_follow_source_drop_matches_command_route() {
         assert_same("frame drop applies", 0.0, 0.2, 0.0);
         if with_exit {
             assert!(
-                by_file.loaded(SCROLL_ID as usize).is_alive()
-                    && by_cmd.loaded(SCROLL_ID as usize).is_alive(),
+                f_scroll.is_alive() && c_scroll.is_alive(),
                 "{name}: scroll stays alive during exit while reading as absent"
             );
             assert_same("mid exit", 0.5, 0.2, 0.0);
             assert_same("exit ends", 0.6, 0.2, 0.0);
             assert_same("after exit drops source", 0.0, 0.2, 0.0);
             assert!(
-                !by_file.loaded(SCROLL_ID as usize).is_alive()
-                    && !by_cmd.loaded(SCROLL_ID as usize).is_alive(),
+                !f_scroll.is_alive() && !c_scroll.is_alive(),
                 "{name}: scroll dropped after exit ended"
             );
         } else {
             assert!(
-                !by_file.loaded(SCROLL_ID as usize).is_alive()
-                    && !by_cmd.loaded(SCROLL_ID as usize).is_alive(),
+                !f_scroll.is_alive() && !c_scroll.is_alive(),
                 "{name}: scroll dropped immediately"
             );
             assert_same("next advance after drop", 1.0 / 60.0, 0.2, 0.0);

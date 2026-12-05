@@ -14104,6 +14104,44 @@ fn css_opaque_box_clears_the_hover_under_it() {
     assert_eq!(moved(185.0), ["behind entered"], "back beside it");
 }
 
+/// A pressable box without the OPAQUE drawable flag still acts as an opaque
+/// cover on pointer moves: hover leaves a box behind it when the pointer
+/// moves onto it and comes back when the pointer moves off.
+#[test]
+fn css_pressable_box_clears_the_hover_under_it() {
+    use crate::source::math::vec2d::Vec2D;
+    let mut front = placed("Front", 0.0, 180.0);
+    front
+        .css
+        .as_mut()
+        .unwrap()
+        .push(U(crate::css_layout::keys::PRESSABLE, 1));
+    let f = scene(
+        (200.0, 200.0),
+        css(
+            "Row",
+            [[U(POSITION, 1)].as_slice(), &width(200.0), &height(100.0)].concat(),
+            vec![
+                B {
+                    enter_listener: Some("behind entered"),
+                    exit_listener: Some("behind left"),
+                    ..element(true, "Behind", 190.0)
+                },
+                front,
+            ],
+        ),
+    );
+    let machine = f.machine();
+    let moved = |x: f32| {
+        let before = reported(&machine);
+        machine.with_instance_mut(|machine| machine.pointer_move(Vec2D::new(x, 20.0), 0.0, 0));
+        fired_since(&machine, before)
+    };
+    assert_eq!(moved(185.0), ["behind entered"], "beside the front box");
+    assert_eq!(moved(90.0), ["behind left"], "onto the pressable box");
+    assert_eq!(moved(185.0), ["behind entered"], "back beside it");
+}
+
 /// A cover takes hover and new presses, never a gesture already held
 /// (docs/CSS_LAYOUT.md, 4.5): press a control in a nested artboard, slide
 /// onto an opaque box drawn above it, slide back and lift, and it clicks, as
@@ -28609,6 +28647,10 @@ pub(crate) const EVERY_TEST: &[(&str, fn())] = &[
     (
         "css_opaque_box_clears_the_hover_under_it",
         css_opaque_box_clears_the_hover_under_it,
+    ),
+    (
+        "css_pressable_box_clears_the_hover_under_it",
+        css_pressable_box_clears_the_hover_under_it,
     ),
     (
         "css_press_in_a_nested_artboard_survives_a_cover",

@@ -661,7 +661,7 @@ impl<'a> SceneWriter<'a> {
         let (instance, occurrence) = scene_instance(self.artboard, host)?;
         let handle = object_in(&instance, host.object)?;
         let machines = self.machines_on(occurrence.as_ref())?;
-        super::renew::renew_hosted_instance(&instance, &machines, &handle)
+        super::renew::renew_hosted_instance(&machines, &handle)
             .map_err(|_| SceneWriteError::NotReplaceable)?;
         self.changes += 1;
         Ok(true)

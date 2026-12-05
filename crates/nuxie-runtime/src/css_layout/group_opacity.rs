@@ -490,7 +490,7 @@ pub(crate) fn draw_box(
     let Some(owner) = proxy.with_proxy(DrawableProxy::owner_handle) else {
         return BoxDrawn::Entries;
     };
-    let Some((whole, own, held, has_canvas)) = owner
+    let Some((whole, own, held, has_canvas, paints_hidden)) = owner
         .with(|object| {
             let layout = object.as_layout_component()?;
             (layout.is_css_mode() && !layout.is_artboard()).then(|| {
@@ -499,6 +499,7 @@ pub(crate) fn draw_box(
                     layout.opacity(),
                     held_box_fade(layout),
                     layout.group_picture.holds_canvas(),
+                    layout.keeps_scope_hidden(),
                 )
             })
         })
@@ -509,10 +510,12 @@ pub(crate) fn draw_box(
     let effective = effective_fade(own, renderer);
     let layer = pass.map(|pass| pass.list.layer(proxy));
     let hold = pass.zip(layer).map(|(pass, layer)| pass.hold(layer));
+    // A box at `visibility: hidden` whose content draws nothing draws
+    // nothing at all, so it takes no picture.
     let drew = (whole && plain && effective > 0.0 && effective < 1.0)
         .then(|| box_run(proxy, &owner))
         .flatten()
-        .filter(|run| !run.lone)
+        .filter(|run| !run.lone && !(paints_hidden && run.empty))
         .and_then(|run| draw_box_picture(root, renderer, proxy, &owner, run.end, held, hold));
     if drew.is_none() && has_canvas {
         owner.with_mut(|object| {
@@ -566,6 +569,8 @@ struct BoxRun {
     /// Its content is one image and nothing else, so it keeps its per-paint
     /// fade. A drawable that won't draw is nothing, and so is a paintless Shape.
     lone: bool,
+    /// Nothing in its content draws, by the same count.
+    empty: bool,
 }
 
 fn box_run(proxy: &RuntimeDrawableOccurrence, owner: &CoreHandle) -> Option<BoxRun> {
@@ -577,6 +582,7 @@ fn box_run(proxy: &RuntimeDrawableOccurrence, owner: &CoreHandle) -> Option<BoxR
             return Some(BoxRun {
                 end: drawable,
                 lone: content.is_lone_picture(),
+                empty: content.drawn == 0,
             });
         }
         // A flight in the run draws out of the box's clip, which its picture
@@ -1949,18 +1955,27 @@ fn one_root_box(list: &DrawList, has_rules: bool) -> Option<Term> {
         return None;
     }
     let holds_nothing = list.count == 2;
+    // Whether anything between the proxy and the box draws, read before the
+    // box is borrowed, since the walk reads it too.
+    let draws_nothing = holds_nothing
+        || list
+            .first
+            .as_ref()
+            .and_then(|proxy| box_run(proxy, &root))
+            .is_some_and(|run| run.empty);
     root.with_mut(|object| {
         let layout = object.as_layout_component_mut()?;
         if !layout.is_css_mode() || layout.is_hidden_except_in_place() {
             return None;
         }
         let paints_hidden = layout.keeps_scope_hidden();
+        // A box at `visibility: hidden` whose content draws nothing draws
+        // nothing at all.
+        if paints_hidden && draws_nothing {
+            return Some(Term::Empty);
+        }
         if holds_nothing {
-            return Some(if paints_hidden {
-                Term::Empty
-            } else {
-                box_paints(layout)
-            });
+            return Some(box_paints(layout));
         }
         (layout.clipped_axes() == (true, true)).then(|| clipped_box(layout))
     })

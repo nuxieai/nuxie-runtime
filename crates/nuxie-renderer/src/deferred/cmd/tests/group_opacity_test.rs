@@ -792,6 +792,67 @@ fn an_empty_hidden_clipping_box_allocates_no_picture() {
     assert!(composites(&frame).is_empty());
 }
 
+/// A hidden box at `opacity` that clips both axes, holding a box whose
+/// record says hidden too (a record that says nothing reads as visible).
+fn hidden_clipping_box_of_hidden(opacity: f32) -> Item {
+    hidden_clipping_box_of_hidden_at(opacity, (20.0, 20.0))
+}
+
+/// As `hidden_clipping_box_of_hidden`, placed at `at`.
+fn hidden_clipping_box_of_hidden_at(opacity: f32, at: (f32, f32)) -> Item {
+    Item::Block(Block {
+        at,
+        size: (160.0, 160.0),
+        color: Some(0xffff_ffff),
+        opacity: Some(opacity),
+        overflow: Overflow::Hidden,
+        visibility_hidden: Some(true),
+        items: vec![Item::Block(Block {
+            at: (20.0, 20.0),
+            size: (90.0, 90.0),
+            color: Some(0xff00_00ff),
+            visibility_hidden: Some(true),
+            ..Block::default()
+        })],
+        ..Block::default()
+    })
+}
+
+/// UNIV-7882, agy round 2: a hidden box at 0.5 that clips both axes and
+/// holds only hidden boxes draws nothing, so it takes no picture and
+/// composites nothing.
+#[test]
+fn a_hidden_clipping_box_holding_nothing_visible_takes_no_picture() {
+    let mut stage = Stage::new(&root_holding(hidden_clipping_box_of_hidden(0.5)), BIG_LIMIT);
+    let frame = stage.frame(IDENTITY);
+    assert_eq!(canvas_sizes(&frame), []);
+    assert!(composites(&frame).is_empty());
+}
+
+/// UNIV-7882, agy round 2: a hosted unit at 0.5 whose one root box is hidden
+/// and holds only hidden boxes adds nothing to the unit's picture, though the
+/// box sits past the unit's frame: the picture is the size an empty unit's
+/// is, not grown to the hidden box's clip.
+#[test]
+fn a_hosted_units_root_box_that_shows_nothing_adds_nothing_to_its_picture() {
+    let sizes = |items: Vec<Item>| {
+        let unit = Unit {
+            items,
+            ..Unit::css(200.0, 200.0)
+        };
+        let scene = Scene::hosted((600.0, 600.0), unit, (0.0, 0.0), 0.5);
+        let mut stage = Stage::new(&scene.bytes(), BIG_LIMIT);
+        let frame = stage.frame(IDENTITY);
+        canvas_sizes(&frame)
+    };
+    let empty = sizes(Vec::new());
+    assert_eq!(empty.len(), 1, "{empty:?}");
+    assert_eq!(
+        sizes(vec![hidden_clipping_box_of_hidden_at(1.0, (300.0, 300.0))]),
+        empty
+    );
+}
+
 /// Design T16, a guard: at an effective fade of 1 a box takes no picture, at
 /// own 1 with no scope, and at own 1 inside a hosted element's picture at
 /// 0.5, whose canvas's renderer reads 1. A build that read the host's fade as

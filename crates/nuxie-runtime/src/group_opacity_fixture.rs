@@ -150,6 +150,13 @@ pub enum Item {
         size: (f32, f32),
         items: Vec<Item>,
     },
+    /// A Rive Node with a visible alpha LayerMask whose source is a white
+    /// rectangle at `at`/`size` (in artboard space) covering `items`.
+    Masked {
+        at: (f32, f32),
+        size: (f32, f32),
+        items: Vec<Item>,
+    },
 }
 
 /// An artboard: the root, or a unit a host names.
@@ -841,6 +848,38 @@ impl Board<'_> {
                 let content = self.add("Node", &[("name", S("clipped")), ("parentId", U(parent))]);
                 self.add(
                     "ClippingShape",
+                    &[("parentId", U(content)), ("sourceId", U(source))],
+                );
+                for child in items {
+                    self.item(content, css_parent, child);
+                }
+            }
+            Item::Masked { at, size, items } => {
+                let source = self.add("Node", &[("name", S("mask source")), ("parentId", U(0))]);
+                let shape = self.add(
+                    "Shape",
+                    &[
+                        ("parentId", U(source)),
+                        ("x", F(at.0 + size.0 / 2.0)),
+                        ("y", F(at.1 + size.1 / 2.0)),
+                    ],
+                );
+                self.add(
+                    "Rectangle",
+                    &[
+                        ("parentId", U(shape)),
+                        ("width", F(size.0)),
+                        ("height", F(size.1)),
+                    ],
+                );
+                let fill = self.add("Fill", &[("parentId", U(shape))]);
+                self.add(
+                    "SolidColor",
+                    &[("parentId", U(fill)), ("colorValue", Color(0xffff_ffff))],
+                );
+                let content = self.add("Node", &[("name", S("masked")), ("parentId", U(parent))]);
+                self.add(
+                    "LayerMask",
                     &[("parentId", U(content)), ("sourceId", U(source))],
                 );
                 for child in items {

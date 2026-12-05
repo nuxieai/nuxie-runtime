@@ -1019,3 +1019,424 @@ fn a_caller_struct_keeps_the_size_its_caller_stated() {
     );
     assert!(later.appended.iter().all(|byte| *byte == GUARD));
 }
+
+/// One way to call `nux_scene_writer_apply_commands` in a sweep of every
+/// status it answers: `call` makes the call with the writer and an outcome
+/// whose bytes are all `GUARD` but its `struct_size`, `outcome_size`.
+struct StatusCase {
+    name: &'static str,
+    outcome_size: u32,
+    call: Box<dyn Fn(*mut NuxSceneWriter, *mut NuxSceneCommandOutcome) -> NuxStatus>,
+}
+
+/// What a sweep call left in its outcome.
+#[derive(Debug)]
+struct StatusAnswer {
+    name: &'static str,
+    status: NuxStatus,
+    /// Whether any byte after `struct_size` changed.
+    written: bool,
+    struct_size: u32,
+    refusal: Option<u32>,
+    reason: String,
+}
+
+/// Run `case` with a fresh guarded outcome.
+fn status_answer(case: &StatusCase, writer: *mut NuxSceneWriter) -> StatusAnswer {
+    let size = std::mem::size_of::<NuxSceneCommandOutcome>();
+    let mut buffer = vec![0_u64; size.div_ceil(8)];
+    let outcome = buffer.as_mut_ptr().cast::<NuxSceneCommandOutcome>();
+    // SAFETY: the buffer holds a whole outcome, aligned for it.
+    unsafe {
+        std::ptr::write_bytes(outcome.cast::<u8>(), GUARD, size);
+        outcome.cast::<u32>().write(case.outcome_size);
+    }
+    let status = (case.call)(writer, outcome);
+    // SAFETY: as above. The bytes are read as bytes, and as an outcome only
+    // when the call wrote it whole.
+    let bytes = unsafe { std::slice::from_raw_parts(outcome.cast::<u8>(), size) };
+    let written = bytes[4..].iter().any(|byte| *byte != GUARD);
+    let struct_size = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+    let (refusal, reason) = if written && case.outcome_size as usize == size {
+        let outcome = unsafe { outcome.read() };
+        let reason = unsafe { view(outcome.reason.data.cast::<u8>(), outcome.reason.len) };
+        (Some(outcome.refusal), String::from_utf8(reason).unwrap())
+    } else {
+        (None, String::new())
+    };
+    StatusAnswer {
+        name: case.name,
+        status,
+        written,
+        struct_size,
+        refusal,
+        reason,
+    }
+}
+
+#[derive(Default)]
+struct StatusSweep {
+    cases: Vec<StatusCase>,
+    answers: Vec<StatusAnswer>,
+    writer: Option<usize>,
+}
+
+unsafe extern "C" fn sweep_drive(
+    context: *mut c_void,
+    round: *const NuxPlayerDriverRound,
+    writer: *mut NuxSceneWriter,
+) -> NuxStatus {
+    let sweep = unsafe { &mut *context.cast::<StatusSweep>() };
+    sweep.writer = Some(writer as usize);
+    if unsafe { (*round).index } != 0 {
+        return NuxStatus::Ok;
+    }
+    for case in std::mem::take(&mut sweep.cases) {
+        sweep.answers.push(status_answer(&case, writer));
+    }
+    NuxStatus::Ok
+}
+
+/// The player's own artboard, as a scene object of `struct_size` and
+/// `object_kind`, with `path` and `rows`.
+fn root_target(
+    struct_size: u32,
+    object_kind: u32,
+    path: &[NuxScenePathSegment],
+    rows: &[NuxSceneRowKey],
+) -> NuxSceneObject {
+    NuxSceneObject {
+        struct_size,
+        local_id: 0,
+        path: path.as_ptr(),
+        path_len: path.len(),
+        row_keys: rows.as_ptr(),
+        row_key_count: rows.len(),
+        object_kind,
+        created_id: 0,
+    }
+}
+
+/// Every status `nux_scene_writer_apply_commands` answers, each by every
+/// way to reach it, called with an outcome filled with guard bytes. OK,
+/// INVALID_ARGUMENT and NOT_FOUND always write the outcome, its
+/// `struct_size` then reading the smaller of the caller's size and this
+/// runtime's. No other status writes a byte of it or changes its
+/// `struct_size`. A target whose `object_kind` is unknown is refused with
+/// the outcome written, naming the target. REENTRANT_CALL and
+/// RUNTIME_ERROR come from the writer's handle check, the first thing the
+/// call does, as WRONG_THREAD does, and are not reached here.
+#[test]
+fn every_status_writes_the_outcome_as_the_header_says() {
+    use nuxie_runtime::occurrence_fixture::{PageMachine, page, two_uses_fixture};
+    let fixture = two_uses_fixture(PageMachine::OneLayer);
+    let (mut file, mut instance, mut player) = (
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+    );
+    unsafe {
+        assert_eq!(
+            crate::nux_file_import(
+                fixture.as_ptr(),
+                fixture.len(),
+                &crate::NuxRenderCallbacks::default(),
+                &mut file
+            ),
+            NuxStatus::Ok
+        );
+        assert_eq!(
+            crate::nux_artboard_instance_new(file, 0, &mut instance),
+            NuxStatus::Ok
+        );
+        assert_eq!(
+            crate::nux_player_new_default(instance, &mut player),
+            NuxStatus::Ok
+        );
+        step(player);
+    }
+    let whole = size_of_u32::<NuxSceneCommandOutcome>();
+    let first_size = u32::try_from(NUX_SCENE_COMMAND_OUTCOME_MIN_SIZE).unwrap();
+    // Each batch gives ids above every earlier one's, so only the case
+    // decides the answer.
+    let id = std::cell::Cell::new(100_u64);
+    let next_box = || {
+        id.set(id.get() + 10);
+        a_box(id.get())
+    };
+    type Sweeping = Box<dyn Fn(*mut NuxSceneWriter, *mut NuxSceneCommandOutcome) -> NuxStatus>;
+    type Writer = *mut NuxSceneWriter;
+    type Out = *mut NuxSceneCommandOutcome;
+    fn apply(bytes: Vec<u8>, target: NuxSceneObject) -> Sweeping {
+        Box::new(move |writer: Writer, out: Out| unsafe {
+            nux_scene_writer_apply_commands(writer, &target, bytes.as_ptr(), bytes.len(), out)
+        })
+    }
+    let loaded = NUX_SCENE_COMMAND_OBJECT_LOADED;
+    let current = size_of_u32::<NuxSceneObject>();
+    let nowhere = [NuxScenePathSegment {
+        artboard_global_id: 0,
+        local_id: 999,
+    }];
+    let a_row = [NuxSceneRowKey {
+        artboard_global_id: 0,
+        host_local_id: 0,
+        key: NuxByteView {
+            data: b"row".as_ptr(),
+            len: 3,
+        },
+    }];
+    let a_row_without_bytes = [NuxSceneRowKey {
+        artboard_global_id: 0,
+        host_local_id: 0,
+        key: NuxByteView {
+            data: std::ptr::null(),
+            len: 3,
+        },
+    }];
+    let root = || root_target(current, loaded, &[], &[]);
+    let mut bad_magic = next_box();
+    bad_magic[0] = b'X';
+    let mut other_schema = next_box();
+    other_schema[16] ^= 0xff;
+    let drop_below = encode_commands(&[Command::Drop {
+        element: ObjectRef::Loaded(u32::try_from(page::BELOW).unwrap()),
+        exit: None,
+    }])
+    .unwrap();
+    let mut no_path = root();
+    no_path.path = std::ptr::null();
+    no_path.path_len = 1;
+    fn case(name: &'static str, outcome_size: u32, call: Sweeping) -> StatusCase {
+        StatusCase {
+            name,
+            outcome_size,
+            call,
+        }
+    }
+    let cases = vec![
+        case("a batch that applies", whole, apply(next_box(), root())),
+        case(
+            "a batch that applies, to an outcome of its first size",
+            first_size,
+            apply(next_box(), root()),
+        ),
+        case(
+            "a batch the engine refuses",
+            whole,
+            apply(drop_below, root()),
+        ),
+        case("a malformed buffer", whole, apply(bad_magic, root())),
+        case(
+            "a buffer of another schema",
+            whole,
+            apply(other_schema, root()),
+        ),
+        case(
+            "a target of an unknown object kind",
+            whole,
+            apply(next_box(), root_target(current, 3, &[], &[])),
+        ),
+        case(
+            "a target path that leads nowhere",
+            whole,
+            apply(next_box(), root_target(current, loaded, &nowhere, &[])),
+        ),
+        case(
+            "list rows named with no path",
+            whole,
+            apply(next_box(), root_target(current, loaded, &[], &a_row)),
+        ),
+        case("a NULL writer", whole, {
+            let (bytes, target) = (next_box(), root());
+            Box::new(move |_: Writer, out: Out| unsafe {
+                nux_scene_writer_apply_commands(
+                    std::ptr::null_mut(),
+                    &target,
+                    bytes.as_ptr(),
+                    bytes.len(),
+                    out,
+                )
+            })
+        }),
+        case("a NULL target", whole, {
+            let bytes = next_box();
+            Box::new(move |writer: Writer, out: Out| unsafe {
+                nux_scene_writer_apply_commands(
+                    writer,
+                    std::ptr::null(),
+                    bytes.as_ptr(),
+                    bytes.len(),
+                    out,
+                )
+            })
+        }),
+        case(
+            "a target with a NULL path and a length",
+            whole,
+            apply(next_box(), no_path),
+        ),
+        case(
+            "a target row key with NULL bytes and a length",
+            whole,
+            apply(
+                next_box(),
+                root_target(current, loaded, &nowhere, &a_row_without_bytes),
+            ),
+        ),
+        case("NULL commands with a length", whole, {
+            let target = root();
+            Box::new(move |writer: Writer, out: Out| unsafe {
+                nux_scene_writer_apply_commands(writer, &target, std::ptr::null(), 24, out)
+            })
+        }),
+        case("an outcome too small", 8, apply(next_box(), root())),
+        case(
+            "a target of a size no header gave",
+            whole,
+            apply(next_box(), root_target(20, loaded, &[], &[])),
+        ),
+        case("a writer called from another thread", whole, {
+            let bytes = next_box();
+            Box::new(move |writer: Writer, out: Out| {
+                let (writer, out, bytes) = (writer as usize, out as usize, bytes.clone());
+                std::thread::spawn(move || {
+                    let target = root_target(current, loaded, &[], &[]);
+                    unsafe {
+                        nux_scene_writer_apply_commands(
+                            writer as *mut NuxSceneWriter,
+                            &target,
+                            bytes.as_ptr(),
+                            bytes.len(),
+                            out as *mut NuxSceneCommandOutcome,
+                        )
+                    }
+                })
+                .join()
+                .expect("the thread returns")
+            })
+        }),
+    ];
+    let mut sweep = StatusSweep {
+        cases,
+        ..StatusSweep::default()
+    };
+    let table = NuxPlayerDriver {
+        struct_size: size_of_u32::<NuxPlayerDriver>(),
+        context: (&raw mut sweep).cast(),
+        drive: Some(sweep_drive),
+        release: None,
+    };
+    unsafe {
+        assert_eq!(nux_player_driver_set(player, &table), NuxStatus::Ok);
+        step(player);
+    }
+    // The writer ended with its turn.
+    let stale = case(
+        "a writer whose turn has ended",
+        whole,
+        apply(next_box(), root()),
+    );
+    let writer = sweep.writer.expect("the driver ran") as *mut NuxSceneWriter;
+    sweep.answers.push(status_answer(&stale, writer));
+    unsafe {
+        assert_eq!(nux_player_driver_clear(player), NuxStatus::Ok);
+        assert_eq!(crate::nux_player_free(player), NuxStatus::Ok);
+        assert_eq!(crate::nux_artboard_instance_free(instance), NuxStatus::Ok);
+        assert_eq!(crate::nux_file_free(file), NuxStatus::Ok);
+    }
+
+    let wanted = [
+        ("a batch that applies", NuxStatus::Ok, whole),
+        (
+            "a batch that applies, to an outcome of its first size",
+            NuxStatus::Ok,
+            first_size,
+        ),
+        (
+            "a batch the engine refuses",
+            NuxStatus::InvalidArgument,
+            whole,
+        ),
+        ("a malformed buffer", NuxStatus::InvalidArgument, whole),
+        (
+            "a buffer of another schema",
+            NuxStatus::InvalidArgument,
+            whole,
+        ),
+        (
+            "a target of an unknown object kind",
+            NuxStatus::InvalidArgument,
+            whole,
+        ),
+        (
+            "a target path that leads nowhere",
+            NuxStatus::NotFound,
+            whole,
+        ),
+        ("list rows named with no path", NuxStatus::NotFound, whole),
+        ("a NULL writer", NuxStatus::NullArgument, whole),
+        ("a NULL target", NuxStatus::NullArgument, whole),
+        (
+            "a target with a NULL path and a length",
+            NuxStatus::NullArgument,
+            whole,
+        ),
+        (
+            "a target row key with NULL bytes and a length",
+            NuxStatus::NullArgument,
+            whole,
+        ),
+        (
+            "NULL commands with a length",
+            NuxStatus::NullArgument,
+            whole,
+        ),
+        ("an outcome too small", NuxStatus::InvalidStructSize, 8),
+        (
+            "a target of a size no header gave",
+            NuxStatus::InvalidStructSize,
+            whole,
+        ),
+        (
+            "a writer called from another thread",
+            NuxStatus::WrongThread,
+            whole,
+        ),
+        (
+            "a writer whose turn has ended",
+            NuxStatus::HandleMismatch,
+            whole,
+        ),
+    ];
+    // Written or not, `struct_size` reads what the caller stated, since no
+    // caller here states more than this runtime's size.
+    assert_eq!(
+        sweep
+            .answers
+            .iter()
+            .map(|answer| (answer.name, answer.status, answer.struct_size))
+            .collect::<Vec<_>>(),
+        wanted,
+        "{:#?}",
+        sweep.answers
+    );
+    for answer in &sweep.answers {
+        let writes = matches!(
+            answer.status,
+            NuxStatus::Ok | NuxStatus::InvalidArgument | NuxStatus::NotFound
+        );
+        assert_eq!(answer.written, writes, "{answer:?}");
+    }
+    let unknown = sweep
+        .answers
+        .iter()
+        .find(|answer| answer.name == "a target of an unknown object kind")
+        .expect("answered");
+    assert_eq!(
+        unknown.refusal,
+        Some(NUX_SCENE_COMMAND_REFUSAL_TARGET),
+        "{unknown:?}"
+    );
+    assert!(unknown.reason.contains("UnknownObjectKind"), "{unknown:?}");
+}

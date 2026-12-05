@@ -1449,6 +1449,12 @@ pub struct NuxPlayerStepInfo {
     /// lifted. Content without `DragSource` lists none. A caller whose
     /// `struct_size` ends before this field does not receive it.
     pub swipe_count: usize,
+    /// How many presses pressable elements took in this step, read with
+    /// `nux_player_step_result_press`, in the order they were taken
+    /// (docs/page-player.md, Presses). Content made in Rive lists none. A
+    /// caller whose `struct_size` ends before this field does not receive
+    /// it.
+    pub press_count: usize,
 }
 
 pub const NUX_PLAYER_STEP_INFO_V3_MIN_SIZE: usize =
@@ -1468,6 +1474,7 @@ impl Default for NuxPlayerStepInfo {
             rule_report_count: 0,
             taken_pointer_count: 0,
             swipe_count: 0,
+            press_count: 0,
         }
     }
 }
@@ -1743,8 +1750,8 @@ impl Default for NuxPlayerEventView {
 }
 
 use nuxie::page_player::{
-    OwnedPlayerEvent, OwnedPlayerEventProperty, OwnedPlayerEventPropertyValue, SwipeDirection,
-    SwipeReport,
+    OwnedPlayerEvent, OwnedPlayerEventProperty, OwnedPlayerEventPropertyValue, PressKind,
+    PressReport, SwipeDirection, SwipeReport,
 };
 
 #[derive(Debug)]
@@ -1786,6 +1793,7 @@ pub struct NuxPlayerStepResult {
     pointer_results: Vec<NuxPlayerPointerHit>,
     taken_pointers: Vec<i32>,
     swipes: Vec<SwipeReport>,
+    presses: Vec<PressReport>,
     focus_input_results: Vec<u32>,
     state_changes: Vec<OwnedPlayerStateChange>,
     events: Vec<OwnedPlayerEvent>,
@@ -3498,6 +3506,7 @@ fn player_step_failure(status: NuxStatus, message: impl AsRef<[u8]>) -> NuxPlaye
         pointer_results: Vec::new(),
         taken_pointers: Vec::new(),
         swipes: Vec::new(),
+        presses: Vec::new(),
         focus_input_results: Vec::new(),
         state_changes: Vec::new(),
         events: Vec::new(),
@@ -3870,6 +3879,7 @@ fn player_step_owned_result_bytes(
     pointer_results: &[NuxPlayerPointerHit],
     taken_pointers: &[i32],
     swipes: &[SwipeReport],
+    presses: &[PressReport],
     focus_input_results: &[u32],
     state_changes: &[OwnedPlayerStateChange],
     events: &[OwnedPlayerEvent],
@@ -3881,6 +3891,13 @@ fn player_step_owned_result_bytes(
     checked_owned_items::<NuxPlayerPointerHit>(&mut total, pointer_results.len())?;
     checked_owned_items::<i32>(&mut total, taken_pointers.len())?;
     checked_owned_items::<SwipeReport>(&mut total, swipes.len())?;
+    checked_owned_items::<PressReport>(&mut total, presses.len())?;
+    for press in presses {
+        checked_owned_bytes(
+            &mut total,
+            press.text.as_ref().map_or(0, |text| text.as_bytes().len()),
+        )?;
+    }
     checked_owned_items::<u32>(&mut total, focus_input_results.len())?;
     checked_owned_items::<OwnedPlayerStateChange>(&mut total, state_changes.len())?;
     checked_owned_items::<OwnedPlayerEvent>(&mut total, events.len())?;
@@ -4210,6 +4227,7 @@ fn player_operation_body(
         .collect::<Vec<_>>();
     let taken_pointers = output.taken_pointers;
     let swipes = output.swipes;
+    let presses = output.presses;
     let focus_input_results = output.focus;
     let state_changes = output
         .states
@@ -4251,6 +4269,7 @@ fn player_operation_body(
         &pointer_results,
         &taken_pointers,
         &swipes,
+        &presses,
         &focus_input_results,
         &state_changes,
         &events,
@@ -4305,6 +4324,7 @@ fn player_operation_body(
             pointer_results,
             taken_pointers,
             swipes,
+            presses,
             focus_input_results,
             state_changes,
             events,
@@ -4443,6 +4463,7 @@ pub unsafe extern "C" fn nux_player_step_result_info(
             rule_report_count: result.rule_reports.len(),
             taken_pointer_count: result.taken_pointers.len(),
             swipe_count: result.swipes.len(),
+            press_count: result.presses.len(),
         };
         unsafe { write_caller_struct(out_info, &value, NUX_PLAYER_STEP_INFO_V3_MIN_SIZE) }
             .map_or_else(|status| status, |()| NuxStatus::Ok)
@@ -4776,6 +4797,72 @@ pub unsafe extern "C" fn nux_player_step_result_swipe(
             object: player_driver::command_object(&swipe.object),
         };
         unsafe { write_caller_struct(out_swipe, &value, NUX_PLAYER_SWIPE_MIN_SIZE) }
+            .map_or_else(|status| status, |()| NuxStatus::Ok)
+    })
+}
+
+/// Press kinds, in `NuxPlayerPress::kind`: a press that ended as a tap (or
+/// a screen reader's tap), a pressable field's edit, and Return in a
+/// pressable single-line field.
+pub const NUX_PLAYER_PRESS_TAP: u32 = 0;
+pub const NUX_PLAYER_PRESS_CHANGE: u32 = 1;
+pub const NUX_PLAYER_PRESS_SUBMIT: u32 = 2;
+
+const _: () = {
+    assert!(NUX_PLAYER_PRESS_TAP == PressKind::Tap as u32);
+    assert!(NUX_PLAYER_PRESS_CHANGE == PressKind::Change as u32);
+    assert!(NUX_PLAYER_PRESS_SUBMIT == PressKind::Submit as u32);
+};
+
+/// One press a pressable element took in a step (docs/page-player.md,
+/// Presses). `object` names the element as a command names it: by its table
+/// index for an element the instance was loaded with, or by the id its
+/// create gave it. `text` holds a field's whole text for a change or a
+/// submit when `has_text` is set; it points into memory the step result
+/// owns and stays valid until the result is released. Fields may be
+/// appended; initialize `struct_size` to `sizeof(NuxPlayerPress)`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct NuxPlayerPress {
+    pub struct_size: u32,
+    /// One of the `NUX_PLAYER_PRESS_*` kinds.
+    pub kind: u32,
+    pub object: NuxSceneCommandObject,
+    pub has_text: bool,
+    pub text: NuxStringView,
+}
+
+pub const NUX_PLAYER_PRESS_MIN_SIZE: usize = std::mem::size_of::<NuxPlayerPress>();
+
+/// Read the `index`th press a pressable element took in this step (see
+/// `NuxPlayerStepInfo::press_count`), with the same errors as
+/// `nux_player_step_result_taken_pointer`, and INVALID_STRUCT_SIZE for a
+/// `struct_size` smaller than `sizeof(NuxPlayerPress)`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nux_player_step_result_press(
+    result: *const NuxPlayerStepResult,
+    index: usize,
+    out_press: *mut NuxPlayerPress,
+) -> NuxStatus {
+    ffi_guard(NuxStatus::RuntimeError, || {
+        if out_press.is_null() {
+            return NuxStatus::NullArgument;
+        }
+        let _result_call = enter_status_handle!(result, HandleKind::PlayerStepResult);
+        let Some(result) = (unsafe { result.as_ref() }) else {
+            return NuxStatus::NullArgument;
+        };
+        let Some(press) = result.presses.get(index) else {
+            return NuxStatus::NotFound;
+        };
+        let value = NuxPlayerPress {
+            struct_size: u32::try_from(std::mem::size_of::<NuxPlayerPress>()).unwrap_or(u32::MAX),
+            kind: press.kind as u32,
+            object: player_driver::command_object(&press.object),
+            has_text: press.text.is_some(),
+            text: optional_byte_view(press.text.as_ref().map(|text| text.as_bytes())),
+        };
+        unsafe { write_caller_struct(out_press, &value, NUX_PLAYER_PRESS_MIN_SIZE) }
             .map_or_else(|status| status, |()| NuxStatus::Ok)
     })
 }
@@ -5779,17 +5866,18 @@ mod firewall_tests {
             )
         };
         let empty = make_changes(0);
-        let fixed = player_step_owned_result_bytes(&[], &[], &[], &[], &[], &[], &[], &[], &empty)
-            .expect("fixed result size");
+        let fixed =
+            player_step_owned_result_bytes(&[], &[], &[], &[], &[], &[], &[], &[], &[], &empty)
+                .expect("fixed result size");
         assert!(fixed < MAX_PLAYER_STEP_RESULT_BYTES);
         let exact = make_changes(MAX_PLAYER_STEP_RESULT_BYTES - fixed);
         assert_eq!(
-            player_step_owned_result_bytes(&[], &[], &[], &[], &[], &[], &[], &[], &exact),
+            player_step_owned_result_bytes(&[], &[], &[], &[], &[], &[], &[], &[], &[], &exact),
             Some(MAX_PLAYER_STEP_RESULT_BYTES)
         );
         let one_over = make_changes(MAX_PLAYER_STEP_RESULT_BYTES - fixed + 1);
         assert_eq!(
-            player_step_owned_result_bytes(&[], &[], &[], &[], &[], &[], &[], &[], &one_over),
+            player_step_owned_result_bytes(&[], &[], &[], &[], &[], &[], &[], &[], &[], &one_over),
             Some(MAX_PLAYER_STEP_RESULT_BYTES + 1)
         );
     }

@@ -2479,6 +2479,71 @@ fn transformed_exact_entries_are_not_cut_by_their_fading_parent() {
     one_picture(&half, "rotated and scaled image");
 }
 
+/// UNIV-7958, round 1 finding 1: a visible Rive ClippingShape covering a
+/// non-clipping fading CSS box that falls back to a fade-only scope (under a
+/// draw visitor) and contains a translated (non-CSS) LayoutComponent must keep
+/// ClippingShapeEnd outside the box's bracket so the box's 0.5 opacity save is
+/// not popped early.
+#[test]
+fn a_fading_box_under_a_clipping_shape_keeps_its_fallback_scope_balanced() {
+    let scene = |opacity: f32| {
+        root_of(
+            vec![Item::Clipped {
+                at: (0.0, 0.0),
+                size: (250.0, 250.0),
+                items: vec![Item::Block(Block {
+                    name: Some("fading"),
+                    at: (20.0, 20.0),
+                    size: (180.0, 180.0),
+                    opacity: Some(opacity),
+                    items: vec![Item::TranslatedBox {
+                        at: (20.0, 20.0),
+                        size: (80.0, 80.0),
+                        clip: true,
+                        items: vec![Item::Shape {
+                            at: (0.0, 0.0),
+                            size: (80.0, 80.0),
+                            color: RED,
+                        }],
+                    }],
+                    ..Block::default()
+                })],
+            }],
+            None,
+            None,
+        )
+    };
+    let mut live_full = Live::new(
+        &scene(1.0),
+        GREEN,
+        FRAME,
+        false,
+        RenderMode::RasterOrdering,
+        None,
+    );
+    settle(&live_full.root);
+    let full = live_full.draw_visited(PLAIN);
+    assert_reads(full.at(80, 80), [255.0, 0.0, 0.0], 1.0, "red at full");
+
+    let mut live_half = Live::new(
+        &scene(0.5),
+        GREEN,
+        FRAME,
+        false,
+        RenderMode::RasterOrdering,
+        None,
+    );
+    settle(&live_half.root);
+    let half = live_half.draw_visited(PLAIN);
+    no_picture(&half, "draw visitor uses fallback scope");
+    assert_reads(
+        half.at(80, 80),
+        [127.5, 127.5, 0.0],
+        1.0,
+        "red inside translated child stays faded at 0.5, not popped to 1.0",
+    );
+}
+
 /// UNIV-7958, a guard: a Rive-made node, with no CSS record, keeps upstream's
 /// per-paint fade at 0.5 (transform_component.cpp:110-116 multiplies a node's
 /// opacity down to each paint): in the overlap red at 0.5 over blue at 0.5

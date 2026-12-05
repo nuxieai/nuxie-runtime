@@ -1108,6 +1108,81 @@ fn a_large_paintless_child_box_does_not_inflate_the_picture() {
     assert_eq!(composites(&frame), [0.5]);
 }
 
+/// UNIV-7958, round 1 finding 1: a visible Rive ClippingShape covering a
+/// non-clipping fading CSS box with a translated (non-CSS) LayoutComponent
+/// child must not splice ClippingShapeEnd inside the box's picture canvas
+/// (unbalancing save/restore in the canvas segment).
+#[test]
+fn a_fading_box_under_a_clipping_shape_keeps_its_picture_saves_balanced() {
+    let scene = root_holding(Item::Clipped {
+        at: (0.0, 0.0),
+        size: (250.0, 250.0),
+        items: vec![Item::Block(Block {
+            name: Some("fading"),
+            at: (20.0, 20.0),
+            size: (160.0, 160.0),
+            opacity: Some(0.5),
+            items: vec![Item::TranslatedBox {
+                at: (10.0, 10.0),
+                size: (80.0, 80.0),
+                clip: true,
+                items: vec![
+                    Item::Shape {
+                        at: (0.0, 0.0),
+                        size: (60.0, 60.0),
+                        color: 0xff00_00ff,
+                    },
+                    Item::Shape {
+                        at: (20.0, 20.0),
+                        size: (60.0, 60.0),
+                        color: 0xffff_0000,
+                    },
+                ],
+            }],
+            ..Block::default()
+        })],
+    });
+    let mut stage = Stage::new(&scene, BIG_LIMIT);
+    let frame = stage.frame(IDENTITY);
+    assert_eq!(canvas_sizes(&frame).len(), 1, "takes one picture canvas");
+    assert_eq!(composites(&frame), [0.5], "composited once at 0.5");
+    let mut depths: Vec<(SegmentTarget, i32)> = Vec::new();
+    for segment in &frame.segments {
+        let commands = &frame.commands[segment.begin as usize..segment.end as usize];
+        let mut reader = CommandReader::new(commands, &frame.blobs);
+        let depth = match depths
+            .iter_mut()
+            .find(|(target, _)| *target == segment.target)
+        {
+            Some((_, depth)) => depth,
+            None => {
+                depths.push((segment.target, 0));
+                &mut depths.last_mut().unwrap().1
+            }
+        };
+        while let Some(command) = reader.next_u8().and_then(RenderCmd::from_byte) {
+            match command {
+                RenderCmd::Save => *depth += 1,
+                RenderCmd::Restore => {
+                    *depth -= 1;
+                    assert!(
+                        *depth >= 0,
+                        "target {:?} underflowed save stack (depth {depth})",
+                        segment.target
+                    );
+                }
+                _ => reader.skip(payload_size_of(command)),
+            }
+        }
+    }
+    for (target, depth) in depths {
+        assert_eq!(
+            depth, 0,
+            "target {target:?} ended with unmatched saves (depth {depth})"
+        );
+    }
+}
+
 /// A Screen's backing, which the null device doesn't read.
 const BACKING: u32 = 0xff3c_3c3c;
 

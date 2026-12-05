@@ -2929,21 +2929,26 @@ impl Artboard {
         let mut next_drawable = None::<RuntimeDrawableOccurrence>;
         let mut clipping_stack = Vec::<CoreHandle>::new();
         let mut css_clip_scopes = Vec::<(CoreHandle, Vec<CoreHandle>)>::new();
+        let has_draw_rules = self.has_draw_rules();
         // Owners whose layout drawable this backward walk has passed. A draw
         // rule can move it past its proxy, and a scope opened then would
         // never close.
         let mut passed_owners = HashSet::<CoreHandle>::new();
         while let Some(current) = current_drawable {
             current.with_mut(|current| current.set_needs_save_operation(true));
-            // A CSS proxy's shape clips open before its overflow save. Keep
-            // them outside that save until the matching layout draw restores
-            // it, even when a translated descendant's proxy has no clips.
+            // A CSS proxy's shape clips open before its clip or fade bracket.
+            // Keep them outside that bracket until the matching layout draw
+            // closes it, even when a translated descendant's proxy has no clips.
             if let Some(owner) = current.with_proxy(|proxy| proxy.owner_handle())
                 && owner
                     .with(|object| {
-                        object
-                            .as_layout_component()
-                            .is_some_and(|layout| layout.is_css_mode() && layout.clips())
+                        object.as_layout_component().is_some_and(|layout| {
+                            layout.is_css_mode()
+                                && crate::css_layout::group_opacity::box_opens_bracket(
+                                    layout,
+                                    has_draw_rules,
+                                )
+                        })
                     })
                     .unwrap_or(false)
             {
@@ -3054,9 +3059,13 @@ impl Artboard {
                     passed_owners.insert(owner);
                 } else if owner
                     .with(|object| {
-                        object
-                            .as_layout_component()
-                            .is_some_and(|layout| layout.is_css_mode() && layout.clips())
+                        object.as_layout_component().is_some_and(|layout| {
+                            layout.is_css_mode()
+                                && crate::css_layout::group_opacity::box_opens_bracket(
+                                    layout,
+                                    has_draw_rules,
+                                )
+                        })
                     })
                     .unwrap_or(false)
                 {

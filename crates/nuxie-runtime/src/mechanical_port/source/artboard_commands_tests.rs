@@ -14161,7 +14161,10 @@ fn a_value_neither_animated_nor_bound_set_later_reaches_layer_masks() {
 /// `SolidColor.colorValue` and `Node.x` pass). Kept ignored here so PR #1555
 /// does not widen into pre-existing `#1554` / upstream-animatable behavior.
 #[test]
-#[ignore = "pre-existing on main b0f6a37a3f: #1554's drawableFlags, isVisible, additiveAmount and upstream Stroke.thickness do not mark LayerMask canvases dirty"]
+#[cfg_attr(
+    not(nuxie_oracle_tests),
+    ignore = "pre-existing on main b0f6a37a3f: #1554's drawableFlags, isVisible, additiveAmount and upstream Stroke.thickness do not mark LayerMask canvases dirty"
+)]
 fn a_part1_drawable_or_paint_value_set_later_reaches_layer_masks() {
     use CommandValue::{Bool, Color, Number, Unsigned};
     let bytes = fixtures::named_assets(false);
@@ -14505,7 +14508,10 @@ fn borrowed_value_write_under_nested_layer_masks_does_not_panic_and_dirties_oute
 /// `KeyFrameUint` marks the artboard changed, so this is not a regression
 /// introduced by #1555.
 #[test]
-#[ignore = "pre-existing on main b0f6a37a3f: driver and animation writes to blendModeValue do not advance Artboard did_change or content_revision"]
+#[cfg_attr(
+    not(nuxie_oracle_tests),
+    ignore = "pre-existing on main b0f6a37a3f: driver and animation writes to blendModeValue do not advance Artboard did_change or content_revision"
+)]
 fn a_driver_or_animation_blend_write_advances_artboard_change_and_bitmap_cache() {
     use crate::mechanical_port::source::artboard::Artboard;
     let mut stale = Vec::new();

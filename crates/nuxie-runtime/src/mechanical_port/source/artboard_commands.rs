@@ -1757,7 +1757,8 @@ impl Artboard {
                 }
             }
         }
-        let (played, ended) = Self::apply_motions(root, &mut plan.motions, &plan.creates);
+        let (played, ended, source_rebound) =
+            Self::apply_motions(root, &mut plan.motions, &plan.creates);
         debug_assert_eq!(!played.is_empty(), plays_motions);
         if rebuilt {
             let status = Self::rebuild_derived_lists(root);

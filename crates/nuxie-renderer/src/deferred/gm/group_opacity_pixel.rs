@@ -3324,12 +3324,12 @@ fn labeled(opacity: f32, over: Item) -> Item {
     })
 }
 
-/// UNIV-7958: a box that doesn't clip and holds text over an opaque
-/// background fades as one picture. A text's bound is its line boxes, not its
-/// ink, so the box takes the clip in force where it draws, here the root's
-/// frame, and every pixel reads one source-over of its full frame at 0.5.
-/// Paint by paint the text's ink lets the white show through: inside a glyph
-/// it reads 0.5·0 + 0.5·(0.5·255 + 0.5·K) where one picture reads 0.5·K.
+/// UNIV-7958 + UNIV-7977: a box that doesn't clip and holds text over an
+/// opaque background fades as one picture sized to what it draws (the 160x160
+/// box plus exact text ink, 192x192 with guard and 64-pixel alignment), and
+/// every pixel reads one source-over of its full frame at 0.5. Paint by paint
+/// the text's ink lets the white show through: inside a glyph it reads
+/// 0.5·0 + 0.5·(0.5·255 + 0.5·K) where one picture reads 0.5·K.
 #[test]
 fn a_box_holding_text_fades_as_one_picture() {
     let title = || title_item((10.0, 60.0), 140.0);
@@ -3347,7 +3347,7 @@ fn a_box_holding_text_fades_as_one_picture() {
     );
     assert_half(&half, &full, GREEN, ALL, "a box holding text at 0.5");
     one_picture(&half, "a box holding text at 0.5");
-    assert_eq!(half.canvases, [ROOT_CLIP_CANVAS], "the clip in force");
+    assert_eq!(half.canvases, [(192, 192)], "tight to the box and text ink");
 }
 
 /// UNIV-7958: a box that doesn't clip and holds a CSS artboard hosted with no

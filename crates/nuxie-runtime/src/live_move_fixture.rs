@@ -10434,7 +10434,7 @@ fn paint_spec(case: PaintCase) -> PaintSpec {
             let mut spec = PaintSpec::new(
                 vec![
                     unit("E", 160.0, 100.0).hosts(3),
-                    unit("inner", 40.0, 30.0).with_child(),
+                    unit("inner", 40.0, 30.0).with_child_of(ChildKind::Shape),
                 ],
                 vec![at_rest("E", 1, 36.0, 20.0, 160.0, 100.0)],
                 vec![at_rest("E", 1, 120.0, 60.0, 160.0, 100.0), fly("E", 1, 11)],

@@ -925,6 +925,23 @@ impl SelectionState {
         }
         !p.rects.is_empty()
     }
+    /// Exact world-space bounds of the selection highlight drawn for `text`,
+    /// or `None` when nothing is drawn. Shares `update_rects` with `draw`.
+    pub(super) fn world_bounds(&mut self, text: &Text) -> Option<Aabb> {
+        if self.anchor.is_some() && !self.valid_selection(Some(text)) {
+            self.clear();
+        }
+        let i = text.base.handle().and_then(|h| self.find(&h))?;
+        if !self.update_rects(i, text) {
+            return None;
+        }
+        let raw = self.participants[i].path.path.raw_path();
+        if raw.empty() {
+            return None;
+        }
+        let bounds = raw.precise_bounds_with_transform(text.shape_world_transform());
+        (!bounds.is_empty_or_nan()).then_some(bounds)
+    }
     pub(super) fn draw(&mut self, text: &Text, renderer: &mut Renderer) {
         if self.anchor.is_some() && !self.valid_selection(Some(text)) {
             self.clear();

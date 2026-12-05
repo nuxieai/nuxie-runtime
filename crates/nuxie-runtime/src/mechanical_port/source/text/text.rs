@@ -956,6 +956,178 @@ crate::mechanical_port::source::transform_component::impl_transform_update!(
 );
 
 impl Text {
+    /// Exact world-space ink bounds of what [`Text::draw`] draws, derived from
+    /// the same backgrounds, selection highlight, draw commands, color glyph
+    /// layers, paints, and overflow clip that [`Text::draw`] consumes.
+    ///
+    /// Returns [`BoundsFidelity::Approximate`] when any drawing paint carries
+    /// path effects (`TrimPath`, `DashPath`) or produces non-finite bounds.
+    pub(crate) fn ink_world_bounds(
+        &mut self,
+        out: &mut crate::mechanical_port::source::math::aabb::Aabb,
+    ) -> crate::mechanical_port::source::drawable::BoundsFidelity {
+        use crate::mechanical_port::source::{
+            drawable::BoundsFidelity, text_engine::ColorGlyphPaintType,
+        };
+        let world_transform = self.shape_world_transform();
+        let mut accumulated = Aabb::for_expansion();
+        let mut trustworthy = true;
+        if !world_transform.values().iter().all(|v| v.is_finite()) {
+            *out = Aabb::default();
+            return BoundsFidelity::Approximate;
+        }
+
+        // 1. Style and global backgrounds (same order as Text::draw).
+        for style in &self.text_style_paints {
+            if let Some(background) = style
+                .with_downcast::<TextStylePaint, _>(TextStylePaint::background)
+                .flatten()
+            {
+                background.with_downcast::<TextStyleBackground, _>(|background| {
+                    background.world_bounds(&world_transform, &mut accumulated, &mut trustworthy);
+                });
+            }
+        }
+        for background in &self.global_backgrounds {
+            background.with_downcast::<TextStyleBackground, _>(|background| {
+                background.world_bounds(&world_transform, &mut accumulated, &mut trustworthy);
+            });
+        }
+
+        // 2. Selection highlight when drawn.
+        if let Some(controller) = self.selection_controller.upgrade()
+            && let Some(bounds) = controller.borrow_mut().world_bounds(self)
+        {
+            accumulated.expand(bounds);
+        }
+
+        // 3. Glyph outline, decoration, and color glyph draw commands.
+        for command in &self.draw_commands {
+            match command {
+                TextDrawCommand::SharedStyle(style, geometry) => {
+                    style.with_downcast::<TextStylePaint, _>(|paint| {
+                        paint.geometry_world_bounds(
+                            &geometry.borrow(),
+                            &world_transform,
+                            &mut accumulated,
+                            &mut trustworthy,
+                        );
+                    });
+                }
+                TextDrawCommand::Style(style) => {
+                    style.with_downcast::<TextStylePaint, _>(|paint| {
+                        paint.world_bounds(&world_transform, &mut accumulated, &mut trustworthy);
+                    });
+                }
+                TextDrawCommand::ColorGlyph {
+                    font,
+                    glyph_id,
+                    cluster_text,
+                    transform,
+                    foreground_color,
+                    opacity,
+                } => {
+                    if *opacity <= 0.0 {
+                        continue;
+                    }
+                    let glyph_world = world_transform * *transform;
+                    if !glyph_world.values().iter().all(|v| v.is_finite()) {
+                        trustworthy = false;
+                        continue;
+                    }
+                    if let Some(cached) = self
+                        .emoji_image_cache
+                        .iter()
+                        .find(|entry| entry.matches(font, *glyph_id, cluster_text))
+                    {
+                        for (image, placement) in &cached.images {
+                            let Some(image) = image else { continue };
+                            let placed = glyph_world * *placement;
+                            if !placed.values().iter().all(|v| v.is_finite()) {
+                                trustworthy = false;
+                                continue;
+                            }
+                            let rect = Aabb::from_ltwh(
+                                0.0,
+                                0.0,
+                                image.width() as f32,
+                                image.height() as f32,
+                            );
+                            let bounds = placed.map_bounding_box(rect);
+                            if !bounds.is_empty_or_nan() {
+                                accumulated.expand(bounds);
+                            }
+                        }
+                        continue;
+                    }
+                    let mut layers = Vec::new();
+                    if font.get_color_layers_with_text(
+                        *glyph_id,
+                        cluster_text,
+                        &mut layers,
+                        *foreground_color,
+                    ) == 0
+                    {
+                        continue;
+                    }
+                    for layer in &layers {
+                        if layer.paint_type == ColorGlyphPaintType::Image {
+                            if layer.image_width == 0 || layer.image_height == 0 {
+                                continue;
+                            }
+                            let x0 = layer.image_bearing_x;
+                            let y0 = layer.image_bearing_y;
+                            let x1 = x0 + layer.image_extent_x;
+                            let y1 = y0 + layer.image_extent_y;
+                            if !x0.is_finite()
+                                || !y0.is_finite()
+                                || !x1.is_finite()
+                                || !y1.is_finite()
+                            {
+                                trustworthy = false;
+                                continue;
+                            }
+                            let rect = Aabb::new(x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1));
+                            let bounds = glyph_world.map_bounding_box(rect);
+                            if !bounds.is_empty_or_nan() {
+                                accumulated.expand(bounds);
+                            }
+                        } else if !layer.path.empty() {
+                            let bounds = layer.path.precise_bounds_with_transform(glyph_world);
+                            if !bounds.is_empty_or_nan() {
+                                accumulated.expand(bounds);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Overflow clip (self.clip_path is already in world space).
+        if self.overflow() == TextOverflow::Clipped && !self.clip_path.empty() {
+            let clip = self.clip_path.raw_path().bounds();
+            if !accumulated.is_empty_or_nan() {
+                accumulated = Aabb::new(
+                    accumulated.min_x.max(clip.min_x),
+                    accumulated.min_y.max(clip.min_y),
+                    accumulated.max_x.min(clip.max_x),
+                    accumulated.max_y.min(clip.max_y),
+                );
+            }
+        }
+
+        if accumulated.is_empty_or_nan() {
+            *out = Aabb::default();
+        } else {
+            *out = accumulated;
+        }
+        if trustworthy {
+            BoundsFidelity::Exact
+        } else {
+            BoundsFidelity::Approximate
+        }
+    }
+
     pub fn painted_world_bounds(
         &mut self,
         out: &mut crate::mechanical_port::source::math::aabb::Aabb,

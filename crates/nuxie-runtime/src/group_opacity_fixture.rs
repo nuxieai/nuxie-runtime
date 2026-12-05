@@ -281,7 +281,13 @@ impl Scene {
                 Item::Block(block) => within(&block.items, wanted),
                 Item::Group { items, .. }
                 | Item::TranslatedBox { items, .. }
-                | Item::Clipped { items, .. } => within(items, wanted),
+                | Item::Clipped { items, .. }
+                | Item::Masked { items, .. } => within(items, wanted),
+                Item::MaskedClipped {
+                    source_items,
+                    items,
+                    ..
+                } => within(source_items, wanted) || within(items, wanted),
                 item => wanted(item),
             })
         }
@@ -400,7 +406,13 @@ impl Page {
                 Item::Block(block) => within(&block.items),
                 Item::Group { items, .. }
                 | Item::TranslatedBox { items, .. }
-                | Item::Clipped { items, .. } => within(items),
+                | Item::Clipped { items, .. }
+                | Item::Masked { items, .. } => within(items),
+                Item::MaskedClipped {
+                    source_items,
+                    items,
+                    ..
+                } => within(source_items) || within(items),
                 Item::Title { .. } | Item::StyledTitle(_) => true,
                 _ => false,
             })

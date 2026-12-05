@@ -2,15 +2,17 @@ use super::text_style_geometry::{Opacity, TextStyleGeometry};
 use crate::mechanical_port::source::{
     core::CoreHandle,
     generated::text::text_style_paint_base::TextStylePaintBase,
-    math::{mat2d::Mat2D, raw_path::RawPath},
+    math::{aabb::Aabb, mat2d::Mat2D, raw_path::RawPath, vec2d::Vec2D},
     shapes::{
         paint::{
             color::ColorInt, effects_container::EffectsContainer, feather::Feather, fill::Fill,
             shape_paint::ShapePaintBehavior, shape_paint_path::ShapePaintPath,
-            solid_color::SolidColor,
+            solid_color::SolidColor, stroke::Stroke, stroke_cap::StrokeCap,
+            stroke_join::StrokeJoin,
         },
         shape_paint_container::ShapePaintContainer,
     },
+    transform_space::TransformSpace,
 };
 use nuxie_render_api::Renderer;
 pub struct TextStylePaint {
@@ -64,6 +66,36 @@ impl TextStylePaint {
     }
     pub fn add_path(&mut self, raw: &RawPath, opacity: f32, transform: Option<&Mat2D>) -> bool {
         self.geometry.add_path(raw, opacity, transform)
+    }
+
+    /// Expand `accumulated` by the exact world-space ink drawn by this style's
+    /// owned geometry under `world`. Sets `*trustworthy = false` when any
+    /// drawing paint uses path effects or has non-finite geometry.
+    pub(super) fn world_bounds(
+        &self,
+        world: &Mat2D,
+        accumulated: &mut Aabb,
+        trustworthy: &mut bool,
+    ) {
+        self.geometry_world_bounds(&self.geometry, world, accumulated, trustworthy);
+    }
+
+    /// Expand `accumulated` by the exact world-space ink drawn by `geometry`
+    /// with this style's paints under `world`.
+    pub(super) fn geometry_world_bounds(
+        &self,
+        geometry: &TextStyleGeometry,
+        world: &Mat2D,
+        accumulated: &mut Aabb,
+        trustworthy: &mut bool,
+    ) {
+        add_paint_bounds(
+            &self.paints,
+            geometry.path.raw_path(),
+            world,
+            accumulated,
+            trustworthy,
+        );
     }
     pub fn draw(
         &mut self,
@@ -356,5 +388,106 @@ impl std::ops::Deref for TextStylePaint {
 impl std::ops::DerefMut for TextStylePaint {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.base
+    }
+}
+
+/// Expand `accumulated` by the exact world-space ink drawn when `raw` (a local
+/// path transformed by `world`) is painted by every drawing paint in `paints`.
+/// Sets `*trustworthy = false` when a drawing paint uses path effects or has
+/// non-finite geometry.
+pub(super) fn add_paint_bounds(
+    paints: &ShapePaintContainer,
+    raw: &RawPath,
+    world: &Mat2D,
+    accumulated: &mut Aabb,
+    trustworthy: &mut bool,
+) {
+    if raw.empty() {
+        return;
+    }
+    let base = raw.precise_bounds_with_transform(*world);
+    if base.min_x > base.max_x || base.min_y > base.max_y {
+        return;
+    }
+    let world_scale = world.find_max_scale();
+    if !base.min_x.is_finite()
+        || !base.min_y.is_finite()
+        || !base.max_x.is_finite()
+        || !base.max_y.is_finite()
+        || !world_scale.is_finite()
+    {
+        *trustworthy = false;
+        return;
+    }
+    for handle in paints.shape_paints() {
+        handle
+            .with(|object| {
+                let Some(behavior) = object.as_shape_paint_behavior() else {
+                    return;
+                };
+                if !behavior.should_draw() {
+                    return;
+                }
+                let shape_paint = behavior.shape_paint();
+                if shape_paint.effects_container.has_effects() {
+                    *trustworthy = false;
+                }
+                let stroke = object
+                    .as_registry_any()
+                    .downcast_ref::<Stroke>()
+                    .map(|stroke| nuxie_render_api::StrokeParams {
+                        thickness: stroke.base.thickness(),
+                        join: StrokeJoin::from(u32::from(stroke.base.join())).into(),
+                        cap: StrokeCap::from(u32::from(stroke.base.cap())).into(),
+                        position: stroke.stroke_position(),
+                    });
+                let mut feather_strength = 0.0f32;
+                let mut shift = Vec2D::new(0.0, 0.0);
+                let mut is_inner_feather = false;
+                if let Some(feather) = shape_paint.feather() {
+                    feather
+                        .with(|f| {
+                            let f = f
+                                .as_registry_any()
+                                .downcast_ref::<Feather>()
+                                .expect("paint feather");
+                            if f.base.inner() {
+                                is_inner_feather = true;
+                            } else {
+                                feather_strength = f.base.strength().max(0.0);
+                                let offset = Vec2D::new(f.base.offset_x(), f.base.offset_y());
+                                shift = if f.space() == TransformSpace::World {
+                                    offset
+                                } else {
+                                    Vec2D::transform_dir(offset, world)
+                                };
+                            }
+                        })
+                        .expect("live paint feather");
+                }
+                // Inner feather clips to shape_paint_path itself (shape_paint.rs:676),
+                // so neither feather radius nor stroke outset escapes `base`.
+                // Text and background paths are always local (`is_local == true`),
+                // so `world` always scales stroke thickness and outer feather radius.
+                let world_outset = if is_inner_feather {
+                    0.0
+                } else {
+                    nuxie_render_api::paint_outset::paint_bounds_outset(
+                        stroke.as_ref(),
+                        feather_strength,
+                    ) * world_scale
+                };
+                if !world_outset.is_finite() || !shift.x.is_finite() || !shift.y.is_finite() {
+                    *trustworthy = false;
+                    return;
+                }
+                let drawn = base
+                    .offset(shift.x, shift.y)
+                    .outset(world_outset, world_outset);
+                if !drawn.is_empty_or_nan() {
+                    accumulated.expand(drawn);
+                }
+            })
+            .expect("live shape paint");
     }
 }

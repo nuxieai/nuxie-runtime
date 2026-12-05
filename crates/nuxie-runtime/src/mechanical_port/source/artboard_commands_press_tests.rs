@@ -356,3 +356,6 @@ fn timing_of_a_page_of_twenty_thousand_objects() {
         );
     }
 }
+
+#[path = "artboard_commands_router_tests.rs"]
+mod router_tests;

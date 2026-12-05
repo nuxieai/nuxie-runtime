@@ -80,6 +80,7 @@ pub mod nested_remap_animation;
 pub mod nested_simple_animation;
 pub mod nested_state_machine;
 pub mod nested_trigger;
+pub mod press_group;
 pub mod property_recorder;
 pub mod scripted_listener_action;
 pub mod scripted_transition_condition;

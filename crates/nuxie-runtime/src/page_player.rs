@@ -10,6 +10,7 @@ pub(crate) mod transition;
 mod transition_tests;
 pub use crate::FieldText;
 pub use crate::drag_source::{SwipeDirection, SwipeReport};
+pub use crate::mechanical_port::source::animation::press_group::{PressKind, PressReport};
 pub use driver::*;
 #[cfg(feature = "test-support")]
 pub use island::island_drawn_clips;
@@ -110,6 +111,16 @@ pub struct PagePlayer {
     /// The CSS transitions the driver's writes started that are running
     /// (transition.rs), and whether the host asks for reduced motion.
     transitions: RefCell<transition::Transitions>,
+    /// Our layer (UNIV-7709): a static page's router, an empty state machine
+    /// instance the engine binds to the page's artboard once its tree holds
+    /// a pressable element, so the page's pointers and keys reach it
+    /// (`PagePlayer::route_presses`). A page whose tree never holds one has
+    /// none, and takes its pointers as it always has: no hit.
+    router: RefCell<Option<StateMachineInstance>>,
+    /// Whether the tree was looked at for a pressable element since it last
+    /// changed: false at the first step, and after a step whose driver
+    /// changed the page.
+    router_looked: Cell<bool>,
 }
 #[derive(Debug)]
 pub struct StateChange {
@@ -129,6 +140,12 @@ pub struct Output {
     /// The swipes committed on CSS `DragSource` elements in this step, in the
     /// order their pointers lifted. Content without `DragSource` lists none.
     pub swipes: Vec<SwipeReport>,
+    /// What the pressable elements took in this step, in the order they took
+    /// it: a tap, a screen reader's tap, or a pressable field's change or
+    /// submit, each naming its element as a command does
+    /// (docs/CSS_LAYOUT.md, 4.8). Content with no pressable element lists
+    /// none.
+    pub presses: Vec<PressReport>,
     pub focus: Vec<u32>,
     pub states: Vec<StateChange>,
     pub events: Vec<OwnedPlayerEvent>,
@@ -380,7 +397,8 @@ impl PagePlayer {
         if !prepared.elapsed_seconds.is_finite() || prepared.elapsed_seconds < 0.0 {
             return failure(ErrorKind::InvalidArgument, "invalid elapsed time");
         }
-        validate_step(artboard, playback, &prepared)?;
+        let routed = self.route_presses(artboard, playback);
+        validate_step(artboard, playback, routed, &prepared)?;
         let advances = live_operation.is_none();
         let has_value_policy =
             policy.is_some_and(|p| p.has_markers() || p.has_rules() || p.has_groups());
@@ -500,6 +518,7 @@ impl PagePlayer {
         let mut pointer_results = Vec::with_capacity(prepared.pointers.len());
         let mut taken_pointers = Vec::new();
         let mut swipes = Vec::new();
+        let mut presses = Vec::new();
         let mut focus_input_results = Vec::with_capacity(prepared.focus_inputs.len());
         let mut state_changes = Vec::new();
         let mut reported_events = Vec::new();
@@ -624,6 +643,7 @@ impl PagePlayer {
                         // advance starts a new frame.
                         taken_pointers = machine.take_scroll_taken();
                         swipes = machine.take_swipes();
+                        presses = machine.take_presses();
                         let advance = match artboard.advance_state_machine_instances(
                             std::slice::from_mut(&mut **machine),
                             prepared.elapsed_seconds,
@@ -646,6 +666,7 @@ impl PagePlayer {
                             }
                         };
                         reported_events.extend(machine.take_reported_events());
+                        presses.extend(machine.take_presses());
                         // A changed advance keeps going (host_state_machine.rs).
                         let keep_going = advance.keep_going || flushed;
                         (
@@ -674,6 +695,24 @@ impl PagePlayer {
                         (keep_going, flushed || advance.changed, !keep_going)
                     }
                     Playback::StaticArtboard => {
+                        // A page with a router takes its pointers and keys
+                        // through it, before the advance, as a machine's page
+                        // does; it advances nothing of its own.
+                        let Ok(mut router) = self.router.try_borrow_mut() else {
+                            boundary.poisoned.set(true);
+                            return failure(ErrorKind::ReentrantCall, "player router is active");
+                        };
+                        if let Some(router) = router.as_mut() {
+                            for pointer in prepared.pointers.iter().copied() {
+                                pointer_results.push(apply_player_pointer(router, pointer));
+                            }
+                            for input in &prepared.focus_inputs {
+                                focus_input_results.push(apply_focus_input(router, input));
+                            }
+                            taken_pointers = router.take_scroll_taken();
+                            presses = router.take_presses();
+                        }
+                        drop(router);
                         pointer_results.resize(prepared.pointers.len(), RuntimeHitResult::None);
                         // A static scene has no clock and advances by zero
                         // (upstream static_scene.cpp:22-28 ignores the
@@ -801,6 +840,11 @@ impl PagePlayer {
                     Ok(drive) => {
                         driver_rounds = drive.rounds;
                         runtime_dirty |= drive.changed;
+                        // A round that changed the page may have made an
+                        // element pressable: the next step looks again.
+                        if drive.changed {
+                            self.router_looked.set(false);
+                        }
                         // A driver cut off at the bound changed the scene too.
                         if drive.changed {
                             runtime_settled = false;
@@ -1116,6 +1160,7 @@ impl PagePlayer {
                 pointers: pointer_results,
                 taken_pointers,
                 swipes,
+                presses,
                 focus: focus_input_results,
                 states: state_changes,
                 events,
@@ -1242,6 +1287,7 @@ pub fn is_poisoned(root: &RuntimeArtboardInstanceHandle) -> bool {
 fn validate_step(
     artboard: &ArtboardInstance,
     playback: &Playback,
+    routed: bool,
     step: &Step,
 ) -> Result<(), Error> {
     if step.inputs.len() > 4096 || step.pointers.len() > 4096 || step.focus_inputs.len() > 4096 {
@@ -1282,6 +1328,8 @@ fn validate_step(
                 }
             }
         }
+        // A static page with a router takes keys and text through it.
+        Playback::StaticArtboard if routed && step.inputs.is_empty() => {}
         _ if !step.inputs.is_empty() || !step.focus_inputs.is_empty() => {
             return failure(ErrorKind::NotFound, "inputs require a state-machine player");
         }
@@ -1307,6 +1355,42 @@ fn validate_step(
     }
     Ok(())
 }
+impl PagePlayer {
+    /// Our layer (UNIV-7709): a static page makes its router the first time
+    /// its tree holds a pressable element (one walk of its table, at its
+    /// first step and after a step whose driver changed it); a page played
+    /// by a machine needs none. The router stays for the page's life, bound
+    /// to its artboard, and follows each batch as any bound machine does.
+    /// Answers whether the page has a router.
+    fn route_presses(&self, artboard: &ArtboardInstance, playback: &Playback) -> bool {
+        if !matches!(playback, Playback::StaticArtboard) {
+            return false;
+        }
+        let Ok(mut router) = self.router.try_borrow_mut() else {
+            return false;
+        };
+        let root = artboard.native_handle();
+        if router
+            .as_ref()
+            .is_some_and(|router| router.native_artboard().core_handle() != root.core_handle())
+        {
+            *router = None;
+            self.router_looked.set(false);
+        }
+        if router.is_none() && !self.router_looked.replace(true) && root.holds_pressable() {
+            *router = root.router_state_machine_handle().map(|native| {
+                StateMachineInstance::from_native_handle(
+                    artboard.native_file(),
+                    root.clone(),
+                    usize::MAX,
+                    native,
+                )
+            });
+        }
+        router.is_some()
+    }
+}
+
 struct Drive {
     rounds: usize,
     changed: bool,

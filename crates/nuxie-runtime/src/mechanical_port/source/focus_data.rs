@@ -65,6 +65,21 @@ impl RuntimeFocusListenerHandle {
     }
 }
 
+/// Our layer (UNIV-7709): text of `target` when it is a pressable text input
+/// (called only when a `PressableField` listener is registered on `FocusData`).
+fn pressable_field_text(target: &CoreHandle) -> Option<String> {
+    if !crate::mechanical_port::source::animation::press_group::is_pressable_field(target) {
+        return None;
+    }
+    target
+        .with(|target| {
+            target
+                .as_text_input()
+                .map(|field| field.base.text().to_owned())
+        })
+        .flatten()
+}
+
 #[derive(Clone)]
 pub struct RuntimeKeyboardListenerHandle {
     target: RuntimeKeyboardListenerTarget,
@@ -73,6 +88,7 @@ pub struct RuntimeKeyboardListenerHandle {
 #[derive(Clone)]
 enum RuntimeKeyboardListenerTarget {
     Group(RuntimeKeyboardListenerGroupWeakHandle),
+    PressableField(RuntimeKeyboardListenerGroupWeakHandle),
     Listener(Weak<RefCell<dyn KeyboardListener<Key, KeyModifiers>>>),
 }
 
@@ -83,24 +99,49 @@ impl RuntimeKeyboardListenerHandle {
         }
     }
 
+    pub fn new_pressable_field(group: RuntimeKeyboardListenerGroupWeakHandle) -> Self {
+        Self {
+            target: RuntimeKeyboardListenerTarget::PressableField(group),
+        }
+    }
+
     pub fn from_listener(listener: &Rc<RefCell<dyn KeyboardListener<Key, KeyModifiers>>>) -> Self {
         Self {
             target: RuntimeKeyboardListenerTarget::Listener(Rc::downgrade(listener)),
         }
     }
 
+    fn is_pressable_field(&self) -> bool {
+        matches!(
+            self.target,
+            RuntimeKeyboardListenerTarget::PressableField(_)
+        )
+    }
+
+    fn field_edited(&self, field: &CoreHandle) {
+        if let RuntimeKeyboardListenerTarget::PressableField(group) = &self.target
+            && let Some(group) = group.upgrade()
+        {
+            group.with_group_mut(|group| group.field_edited(field));
+        }
+    }
+
     fn is_alive(&self) -> bool {
         match &self.target {
-            RuntimeKeyboardListenerTarget::Group(group) => group.upgrade().is_some(),
+            RuntimeKeyboardListenerTarget::Group(group)
+            | RuntimeKeyboardListenerTarget::PressableField(group) => group.upgrade().is_some(),
             RuntimeKeyboardListenerTarget::Listener(listener) => listener.upgrade().is_some(),
         }
     }
 
     fn ptr_eq(&self, other: &Self) -> bool {
         match (&self.target, &other.target) {
-            (RuntimeKeyboardListenerTarget::Group(a), RuntimeKeyboardListenerTarget::Group(b)) => {
-                a.ptr_eq(b)
-            }
+            (
+                RuntimeKeyboardListenerTarget::Group(a)
+                | RuntimeKeyboardListenerTarget::PressableField(a),
+                RuntimeKeyboardListenerTarget::Group(b)
+                | RuntimeKeyboardListenerTarget::PressableField(b),
+            ) => a.ptr_eq(b),
             (
                 RuntimeKeyboardListenerTarget::Listener(a),
                 RuntimeKeyboardListenerTarget::Listener(b),
@@ -123,6 +164,12 @@ impl RuntimeKeyboardListenerHandle {
                     group.with_group_mut(|group| {
                         group.key_input(key, modifiers, is_pressed, is_repeat)
                     })
+                })
+                .unwrap_or(false),
+            RuntimeKeyboardListenerTarget::PressableField(group) => group
+                .upgrade()
+                .map(|group| {
+                    group.with_group_mut(|group| group.field_key_input(key, modifiers, is_pressed))
                 })
                 .unwrap_or(false),
             RuntimeKeyboardListenerTarget::Listener(listener) => listener
@@ -152,6 +199,7 @@ impl RuntimeKeyboardListenerHandle {
                     })
                 })
                 .unwrap_or(false),
+            RuntimeKeyboardListenerTarget::PressableField(_) => false,
             RuntimeKeyboardListenerTarget::Listener(listener) => listener
                 .upgrade()
                 .map(|listener| {
@@ -169,6 +217,7 @@ impl RuntimeKeyboardListenerHandle {
                 .upgrade()
                 .map(|group| group.with_group_mut(|group| group.text_input(text)))
                 .unwrap_or(false),
+            RuntimeKeyboardListenerTarget::PressableField(_) => false,
             RuntimeKeyboardListenerTarget::Listener(listener) => listener
                 .upgrade()
                 .map(|listener| listener.borrow_mut().text_input(text))
@@ -805,7 +854,16 @@ impl FocusData {
             .expect("live FocusData");
         // A claim stops ancestor bubbling, not dispatch to peers on this node.
         // TextInput edits once before all normal listeners, with FocusData released.
+        let track_pressable = listeners
+            .iter()
+            .any(RuntimeKeyboardListenerHandle::is_pressable_field);
+        let before = if track_pressable {
+            text_target.as_ref().and_then(pressable_field_text)
+        } else {
+            None
+        };
         let mut claimed = text_target
+            .as_ref()
             .and_then(|target| {
                 target
                     .with_mut(|target| {
@@ -816,7 +874,18 @@ impl FocusData {
                     .flatten()
             })
             .unwrap_or(false);
+        let edited = match (text_target.as_ref(), before) {
+            (Some(target), Some(before))
+                if pressable_field_text(target).as_ref() != Some(&before) =>
+            {
+                Some(target)
+            }
+            _ => None,
+        };
         for listener in listeners {
+            if let Some(target) = edited {
+                listener.field_edited(target);
+            }
             if listener.key_input(value, modifiers, is_pressed, is_repeat) {
                 claimed = true;
             }
@@ -881,7 +950,16 @@ impl FocusData {
         // when a text listener opted it into text. Then every listener runs its
         // actions, as peers; a claim stops ancestor bubbling, not dispatch to
         // peers on this node.
+        let track_pressable = listeners
+            .iter()
+            .any(RuntimeKeyboardListenerHandle::is_pressable_field);
+        let before = if track_pressable {
+            text_target.as_ref().and_then(pressable_field_text)
+        } else {
+            None
+        };
         let mut claimed = text_target
+            .as_ref()
             .and_then(|target| {
                 target
                     .with_mut(|target| {
@@ -892,7 +970,18 @@ impl FocusData {
                     .flatten()
             })
             .unwrap_or(false);
+        let edited = match (text_target.as_ref(), before) {
+            (Some(target), Some(before))
+                if pressable_field_text(target).as_ref() != Some(&before) =>
+            {
+                Some(target)
+            }
+            _ => None,
+        };
         for listener in listeners {
+            if let Some(target) = edited {
+                listener.field_edited(target);
+            }
             if listener.text_input(text) {
                 claimed = true;
             }

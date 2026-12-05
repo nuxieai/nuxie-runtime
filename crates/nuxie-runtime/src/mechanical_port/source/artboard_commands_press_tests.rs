@@ -278,6 +278,77 @@ fn a_pressable_field_reports_its_change_and_submit() {
     assert_eq!(presses(&machine), [with_text("Submit", "h!")]);
 }
 
+/// A programmatic write of a pressable field's text reports no change, and
+/// later user input compares against what the write left: typing the
+/// pre-clear text again reports a change, a non-editing key or key-up reports
+/// nothing, and an edit that keeps the same length reports a change.
+#[test]
+fn a_programmatic_write_of_a_pressable_field_reports_no_change_and_resets_the_baseline() {
+    use crate::mechanical_port::source::generated::text::text_input_base::TextInputBase;
+    let (live, machine) = bound(&pressable_field_in_a_scroll_view());
+    let field = field_of(&live);
+    let with_text = |kind: &str, text: &str| format!("{field:?} {kind} Some({text:?})");
+    let clear = || {
+        live.apply(&[Command::Set {
+            object: field,
+            property: TextInputBase::TEXT_PROPERTY_KEY,
+            value: CommandValue::Text(String::new()),
+        }])
+        .expect("clearing field text applies");
+        run_frames(&live, &machine);
+    };
+
+    assert_eq!(tapped(&machine, 90.0, 20.0), [tap_of(field)]);
+    key(&machine, Key::BACKSPACE);
+    key(&machine, Key::BACKSPACE);
+    let _ = presses(&machine);
+
+    machine.text_input("1");
+    assert_eq!(presses(&machine), [with_text("Change", "1")]);
+    key(&machine, Key::ENTER);
+    assert_eq!(presses(&machine), [with_text("Submit", "1")]);
+
+    // Cycle 1: clear programmatically, then type "1" again.
+    clear();
+    assert_eq!(
+        presses(&machine),
+        Vec::<String>::new(),
+        "programmatic clear"
+    );
+    machine.text_input("1");
+    assert_eq!(
+        presses(&machine),
+        [with_text("Change", "1")],
+        "typing the pre-clear text again must report Change"
+    );
+    key(&machine, Key::ENTER);
+    assert_eq!(presses(&machine), [with_text("Submit", "1")]);
+
+    // Cycle 2: clear programmatically, then press a non-editing key (down + up).
+    clear();
+    assert_eq!(presses(&machine), Vec::<String>::new(), "second clear");
+    key(&machine, Key::LEFT);
+    assert_eq!(
+        presses(&machine),
+        Vec::<String>::new(),
+        "non-editing key after clear must report nothing"
+    );
+
+    // Cycle 3: same-length user edit ("1" -> "2" by selecting all on focus_next).
+    machine.text_input("1");
+    assert_eq!(presses(&machine), [with_text("Change", "1")]);
+    machine.with_instance_mut(|machine| {
+        machine.clear_focus();
+        assert!(machine.focus_next());
+    });
+    machine.text_input("2");
+    assert_eq!(
+        presses(&machine),
+        [with_text("Change", "2")],
+        "same-length user edit must report Change"
+    );
+}
+
 /// A press on a pressable field that moves less than the scroll around it
 /// needs is still a tap. One that the scroll takes is no tap: the scroll
 /// lists its pointer, and its release reports nothing.

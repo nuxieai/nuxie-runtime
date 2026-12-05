@@ -30,18 +30,12 @@ impl RuntimeKeyboardListenerGroupHandle {
         machine: RuntimeStateMachineInstanceWeakHandle,
     ) -> Self {
         let registration = KeyboardRegistration::of(listener.as_ref(), &focus_data);
-        let field_text_seen = listener
-            .is_none()
-            .then(|| focus_parent(&focus_data))
-            .flatten()
-            .and_then(|field| field_text(&field));
         let handle = Self(Rc::new(RefCell::new(KeyboardListenerGroup {
             occurrence: RuntimeKeyboardListenerGroupWeakHandle::default(),
             focus_data,
             listener,
             machine,
             registration,
-            field_text_seen,
         })));
         let occurrence = handle.downgrade();
         handle.0.borrow_mut().occurrence = occurrence.clone();
@@ -91,17 +85,6 @@ fn listener_has(listener: &CoreHandle, kind: ListenerType) -> bool {
 fn focus_parent(focus_data: &CoreHandle) -> Option<CoreHandle> {
     focus_data
         .with(|focus_data| focus_data.as_component()?.parent_handle())
-        .flatten()
-}
-
-/// A text input's text, as it stands now.
-fn field_text(field: &CoreHandle) -> Option<String> {
-    field
-        .with(|field| {
-            field
-                .as_text_input()
-                .map(|field| field.base.text().to_owned())
-        })
         .flatten()
 }
 
@@ -174,11 +157,6 @@ pub struct KeyboardListenerGroup {
     listener: Option<CoreHandle>,
     machine: RuntimeStateMachineInstanceWeakHandle,
     registration: KeyboardRegistration,
-    /// Our layer (UNIV-7709): a pressable text input's group (no listener,
-    /// on a field) holds the field's text as it last reported it, or as it
-    /// stood when the group was made: an edit is a key or text that leaves
-    /// the text otherwise. Session state, kept with the group.
-    field_text_seen: Option<String>,
 }
 
 impl KeyboardListenerGroup {
@@ -212,7 +190,7 @@ impl KeyboardListenerGroup {
                     &parent, key, modifiers, pressed, repeat,
                 );
             }
-            if self.listener.is_none() && self.field_text_seen.is_some() {
+            if self.listener.is_none() && is_pressable_field(&parent) {
                 return self.field_key(&parent, key, modifiers, pressed);
             }
         }
@@ -257,9 +235,10 @@ impl KeyboardListenerGroup {
 
     /// A pressable field's key, after the field took it: Return pressed
     /// with no modifier in a single-line field is a submit, which this
-    /// group claims; any key that edited the text is a change.
+    /// group claims. Text changes are reported at the edit site in
+    /// `FocusData`.
     fn field_key(
-        &mut self,
+        &self,
         field: &CoreHandle,
         key: Key,
         modifiers: KeyModifiers,
@@ -270,20 +249,17 @@ impl KeyboardListenerGroup {
             .flatten()
             .unwrap_or(false);
         if pressed && key == Key::ENTER && modifiers.bits() == 0 && single_line {
-            self.field_text_seen = field_text(field);
             self.report_field(field, PressKind::Submit);
             return true;
         }
-        self.field_edited(field);
         false
     }
 
-    /// A pressable field reports a change when its text is no longer the
-    /// text it last saw.
-    fn field_edited(&mut self, field: &CoreHandle) {
-        let text = field_text(field);
-        if text != self.field_text_seen {
-            self.field_text_seen = text;
+    /// Our layer (UNIV-7709): called from `FocusData` right after a user edit
+    /// changed a pressable field's text. Only a pressable field's own group
+    /// (no authored listener) reports the change.
+    pub fn field_edited(&self, field: &CoreHandle) {
+        if self.listener.is_none() && is_pressable_field(field) {
             self.report_field(field, PressKind::Change);
         }
     }
@@ -356,13 +332,6 @@ impl KeyboardListenerGroup {
                 .unwrap_or(false)
         {
             return ScriptedDrawable::text_input_occurrence(&parent, text);
-        }
-        if self.listener.is_none()
-            && self.field_text_seen.is_some()
-            && let Some(field) = focus_parent(&self.focus_data)
-        {
-            self.field_edited(&field);
-            return false;
         }
         if let Some(listener) = self.listener.as_ref() {
             self.machine.with_instance_mut(|machine| {

@@ -2505,19 +2505,24 @@ UNIV-7709, UNIV-8074, UNIV-8082, UNIV-8096). At bind time, every instance runs
 the pre-#1557 single-pass initialization and the zero-allocation in-place hit
 sort (`sort_hit_components_in_place`), keeping `StateMachineInstance` at 512
 bytes and registering a typed `Weak<RefCell<StateMachineInstance>>` (8 bytes)
-on `ArtboardDirtyState::bound_machines`. Dead entries are pruned at bind and on
-each batch. One gate (`StateMachineInstance::follows_tree`) guards every
-command-following path; a Rive-made file that receives no command batch never
-allocates `CommandTree` or `TreeSources` and never runs the allocating mapped
-hit sort.
+on `ArtboardDirtyState::bound_machines`; only an instance whose loaded tree
+already holds a `pressable` `LayoutCssStyle` record allocates `TreeSources` in
+`CommandTree` at bind time to derive its press groups. Dead entries are pruned
+at bind and on each batch. One gate (`StateMachineInstance::follows_tree`)
+guards every command-following and press-group path; a Rive-made file that
+receives no command batch never allocates `CommandTree` or `TreeSources` and
+never runs the allocating mapped hit sort.
 
 `ArtboardDirtyState::bound_machines` is the one owner of every live state
 machine bound to an artboard instance, whether owned by a `PagePlayer`, a
 standalone handle, a `NestedArtboard`, or an `ArtboardComponentList` row.
 `Artboard::apply_batch` reads `live_bound_machines()` directly from that list
 (pruning dead entries), without caller-supplied machine lists or list walks.
-`CommandTree::following_machines` (absent until the first batch) holds each
-following machine's `TreeSources`. When the first batch that needs a derive
+`CommandTree::following_machines` (absent until the first batch or until bind
+on a tree that holds a `pressable` record) holds each following machine's
+`TreeSources` (including press groups, press reports, semantic press
+registrations and queued semantic taps). When the first batch that needs a
+derive
 (`needs_tree_part_derived`) reaches a machine, `ensure_tree_sources` populates
 `TreeSources` lazily in `CommandTree` from the machine's live listener groups,
 hit components and any pre-batch served text styles recorded in
@@ -2526,9 +2531,11 @@ From that point on, the instance has a once part (inputs, layers, data binds,
 view model watchers, a listener group for each pointer listener, nested event
 links and script instances) and a tree part derived in one place
 (`derive_tree_part`: hit components, focus, keyboard, semantic and gamepad
-groups, component-provided groups, scripted drawable hits, text inputs' groups
-and capture hits, sorted by the one-walk mapped sort). Each live machine is
-told in two paired halves:
+groups, component-provided groups, scripted drawable hits, text inputs' groups,
+pressable elements' press groups with their semantic registrations and
+pressable-field keyboard groups (docs/CSS_LAYOUT.md, 4.8), and capture hits,
+sorted by the one-walk mapped sort). Each live machine is told in two paired
+halves:
 
 - Before the tree changes (`before_batch_changes`), after `apply_creates`
   succeeds and before `apply_drops` removes anything from the arena, once
@@ -2543,10 +2550,10 @@ told in two paired halves:
   input or all hits are being dropped cancels its pointers (re-enabling
   pointers disabled by a drag, clearing `is_scroll_bar_dragging` on a
   surviving scroll constraint, and clearing CSS drag ownership) and releases
-  them; and focus, keyboard, semantic and gamepad groups on dropped records
-  unregister while those records are still alive. An exit's ending drop
-  (`apply_exit_ends`) goes through the same `apply_batch` and runs the same
-  step.
+  them; and focus, keyboard, semantic, gamepad and press-semantic groups on
+  dropped records unregister while those records are still alive. An exit's
+  ending drop (`apply_exit_ends`) goes through the same `apply_batch` and
+  runs the same step.
 - After the batch applies (`follow_batch`), each live machine derives its
   tree part again,
 keeping groups by source: a focus, keyboard, semantic or gamepad group by
@@ -2558,8 +2565,8 @@ component while it targets what it did (a scroll whose content box moved to
 another parent drags a new viewport, so its groups are made again) and
 listens to what it did (a scripted drawable's pointer methods, which decide
 whether it has a hit; `ListenerGroupProvider::listening`), a nested
-artboard's or list's hit by its host and a text input's group by the text
-input. A kept group holds its gesture, and nothing it learned of the old
+artboard's or list's hit by its host, a text input's group by the text
+input and a press group by its element. A kept group holds its gesture, and nothing it learned of the old
 tree: before the derive, each listener group it may keep forgets its mark
 of CSS content (`ListenerGroupBehavior::forget_tree_facts`), which the
 derive gives it again where it gives a new group one
@@ -2574,10 +2581,13 @@ derive time (`Drawable.drawableFlags`, which `HitDrawable::new` reads into
 therefore derives bound machines again when the batch rebuilt or when it sets a
 `Value` key listed in `DERIVE_KEPT_VALUE_KEYS` (currently `Drawable.drawableFlags`);
 an ordinary `Value` set (such as opacity, position or color) does not derive bound
-machines again. Any future property whose value the derive keeps must be
+machines again. Any property whose value the derive keeps must be
 `SetClass::Tree` or be listed in `DERIVE_KEPT_VALUE_KEYS`, or a bound machine
-keeps the old value; the `pressable` flag of stage 2's press groups is the next
-such property. A
+keeps the old value. The derive keeps whether an element is pressable
+(`pressable`, 61110), so it is `SetClass::Tree`: every batch `Set` rebuilds so
+bound machines derive again, a driver's direct write of it is refused
+(`UnknownProperty`), and it is neither keyable nor bindable, so nothing else
+writes it. A
 text link's hit marks its text dirty
 through the component graph, not a borrow of the text: a clean text's dirt
 comes back to it through its styles, which panicked for an instance bound

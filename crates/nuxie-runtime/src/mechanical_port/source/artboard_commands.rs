@@ -741,11 +741,69 @@ impl CommandTree {
         taken
     }
 
-    pub(super) fn forget_machine(&mut self, machine: &FollowingMachineWeak) {
-        self.following_machines
-            .retain(|known| known.machine.strong_count() > 0 && !known.machine.ptr_eq(machine));
+    pub(super) fn forget_machine(
+        &mut self,
+        machine: &FollowingMachineWeak,
+    ) -> Option<crate::mechanical_port::source::animation::state_machine_instance::TreeSources>
+    {
+        let mut removed = None;
+        let mut keep = Vec::with_capacity(self.following_machines.len());
+        for mut known in std::mem::take(&mut self.following_machines) {
+            if known.machine.ptr_eq(machine) {
+                removed = known.sources.take();
+            } else if known.machine.strong_count() > 0 {
+                keep.push(known);
+            }
+        }
+        self.following_machines = keep;
         self.served_styles
             .retain(|(known, _, _)| known.strong_count() > 0 && !known.ptr_eq(machine));
+        removed
+    }
+
+    pub(super) fn set_machine_sources(
+        &mut self,
+        machine: FollowingMachineWeak,
+        sources: Option<
+            crate::mechanical_port::source::animation::state_machine_instance::TreeSources,
+        >,
+    ) {
+        self.following_machines
+            .retain(|known| known.machine.strong_count() > 0);
+        if let Some(entry) = self
+            .following_machines
+            .iter_mut()
+            .find(|known| known.machine.ptr_eq(&machine))
+        {
+            entry.sources = sources;
+        } else if sources.is_some() {
+            self.following_machines.push(FollowingMachine {
+                machine,
+                sources,
+            });
+        }
+    }
+
+    pub(super) fn machine_sources(
+        &self,
+        machine: &FollowingMachineWeak,
+    ) -> Option<&crate::mechanical_port::source::animation::state_machine_instance::TreeSources>
+    {
+        self.following_machines
+            .iter()
+            .find(|known| known.machine.ptr_eq(machine))
+            .and_then(|known| known.sources.as_ref())
+    }
+
+    pub(super) fn machine_sources_mut(
+        &mut self,
+        machine: &FollowingMachineWeak,
+    ) -> Option<&mut crate::mechanical_port::source::animation::state_machine_instance::TreeSources>
+    {
+        self.following_machines
+            .iter_mut()
+            .find(|known| known.machine.ptr_eq(machine))
+            .and_then(|known| known.sources.as_mut())
     }
 
     pub(super) fn take_machine_sources(
@@ -839,6 +897,22 @@ impl IdMark {
     /// The highest id given, if any was.
     pub(super) fn highest(self) -> Option<CommandId> {
         self.0
+    }
+}
+
+/// The name a command gives the object at table `slot`: its index while the
+/// slot is the loaded file's (below `loaded_len`), otherwise the id its
+/// `Create` gave it (`id`). The one rule a drop's receipt and a press report
+/// name an object by.
+fn command_name(
+    slot: usize,
+    loaded_len: usize,
+    id: impl FnOnce() -> Option<CommandId>,
+) -> Option<ObjectRef> {
+    if slot < loaded_len {
+        Some(ObjectRef::Loaded(slot as u32))
+    } else {
+        id().map(ObjectRef::Id)
     }
 }
 
@@ -2168,6 +2242,25 @@ impl Artboard {
         tree.ids.get(&id).map(|(_, slot)| *slot)
     }
 
+    /// Our layer (UNIV-7709): the name a command gives `object`, while it is
+    /// in this instance's table: what a press report names it by
+    /// (`command_name`). With no batch yet, every object is the file's.
+    pub(crate) fn command_name_of(&self, object: &CoreHandle) -> Option<ObjectRef> {
+        let slot = self
+            .objects
+            .iter()
+            .position(|held| held.as_ref() == Some(object))?;
+        match self.command_tree.as_deref() {
+            Some(tree) => command_name(slot, tree.loaded_len, || {
+                tree.ids
+                    .iter()
+                    .find(|(_, (_, held))| *held == slot)
+                    .map(|(id, _)| *id)
+            }),
+            None => command_name(slot, self.objects.len(), || None),
+        }
+    }
+
     // ---- Check ----
     // `check_commands` is in the sibling module `artboard_command_check`.
 
@@ -3219,11 +3312,7 @@ impl Artboard {
             .iter()
             .filter_map(|slot| {
                 let object = before.get(*slot).cloned().flatten()?;
-                let name = if *slot < loaded_len {
-                    ObjectRef::Loaded(*slot as u32)
-                } else {
-                    ObjectRef::Id(*names.get(slot)?)
-                };
+                let name = command_name(*slot, loaded_len, || names.get(slot).copied())?;
                 Some((name, object))
             })
             .collect();
@@ -3626,11 +3715,111 @@ impl RuntimeArtboardInstanceHandle {
     }
 
     /// Release `TreeSources` stored in `CommandTree` when a following machine
-    /// drops. Never called for a file no batch has reached.
+    /// drops. Never called for a file no batch has reached. Drops the removed
+    /// `TreeSources` after releasing the artboard borrow so any
+    /// `PressSemantic` listener unregistration cannot re-enter the artboard.
     pub(crate) fn forget_following_machine(&self, machine: &FollowingMachineWeak) {
+        let removed = self.with_artboard_mut(|artboard| {
+            artboard
+                .command_tree
+                .as_mut()
+                .and_then(|tree| tree.forget_machine(machine))
+        });
+        drop(removed);
+    }
+
+    /// Our layer (UNIV-7709, UNIV-8082): store a machine's `TreeSources`
+    /// (including press groups and semantic press registrations) on
+    /// `Artboard::command_tree` at bind time when the loaded tree already
+    /// holds a `pressable` `LayoutCssStyle` record. Never called for a file
+    /// with no pressable records.
+    pub(crate) fn store_following_machine_sources(
+        &self,
+        machine: FollowingMachineWeak,
+        sources: crate::mechanical_port::source::animation::state_machine_instance::TreeSources,
+    ) {
         self.with_artboard_mut(|artboard| {
-            if let Some(tree) = artboard.command_tree.as_mut() {
-                tree.forget_machine(machine);
+            let objects_len = artboard.objects.len();
+            let tree = artboard.command_tree.get_or_insert_with(|| {
+                Box::new(CommandTree {
+                    loaded_len: objects_len,
+                    ..CommandTree::default()
+                })
+            });
+            tree.set_machine_sources(machine, Some(sources));
+        });
+    }
+
+    /// Our layer (UNIV-7709, UNIV-8082): record one press on `element` in
+    /// `machine`'s `TreeSources` inside `CommandTree`, naming it as a command
+    /// does.
+    pub(crate) fn push_machine_press_report(
+        &self,
+        machine: &FollowingMachineWeak,
+        element: &CoreHandle,
+        kind: crate::mechanical_port::source::animation::press_group::PressKind,
+        text: Option<crate::mechanical_port::source::animation::state_machine_instance::FieldText>,
+    ) {
+        self.with_artboard_mut(|artboard| {
+            let Some(object) = artboard.command_name_of(element) else {
+                return;
+            };
+            if let Some(tree) = artboard.command_tree.as_deref_mut()
+                && let Some(sources) = tree.machine_sources_mut(machine)
+            {
+                sources.press_reports.push(
+                    crate::mechanical_port::source::animation::press_group::PressReport {
+                        object,
+                        kind,
+                        text,
+                    },
+                );
+            }
+        });
+    }
+
+    /// Our layer (UNIV-7709, UNIV-8082): drain any screen-reader press taps
+    /// queued for `machine` in `CommandTree`.
+    pub(crate) fn take_machine_queued_semantic_presses(
+        &self,
+        machine: &FollowingMachineWeak,
+    ) -> Vec<CoreHandle> {
+        self.with_artboard(|artboard| {
+            artboard
+                .command_tree
+                .as_deref()
+                .and_then(|tree| tree.machine_sources(machine))
+                .map(|sources| std::mem::take(&mut *sources.queued_semantic_presses.borrow_mut()))
+                .unwrap_or_default()
+        })
+    }
+
+    /// Our layer (UNIV-7709, UNIV-8082): drain `machine`'s recorded press
+    /// reports from `CommandTree`.
+    pub(crate) fn take_machine_press_reports(
+        &self,
+        machine: &FollowingMachineWeak,
+    ) -> Vec<crate::mechanical_port::source::animation::press_group::PressReport> {
+        self.with_artboard_mut(|artboard| {
+            artboard
+                .command_tree
+                .as_deref_mut()
+                .and_then(|tree| tree.machine_sources_mut(machine))
+                .map(|sources| std::mem::take(&mut sources.press_reports))
+                .unwrap_or_default()
+        })
+    }
+
+    /// Our layer (UNIV-7709, UNIV-8082): clear any screen-reader press taps
+    /// queued for `machine` in `CommandTree` when resetting the machine.
+    pub(crate) fn clear_machine_queued_semantic_presses(&self, machine: &FollowingMachineWeak) {
+        self.with_artboard(|artboard| {
+            if let Some(sources) = artboard
+                .command_tree
+                .as_deref()
+                .and_then(|tree| tree.machine_sources(machine))
+            {
+                sources.queued_semantic_presses.borrow_mut().clear();
             }
         });
     }

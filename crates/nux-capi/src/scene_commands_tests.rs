@@ -1552,3 +1552,136 @@ fn a_follow_batch_through_the_c_function_equals_the_batch_as_values() {
     }
     assert_eq!(seen_problems, vec![85, 86]);
 }
+
+/// Animator commands (`Bind` tag 9, `Input` tag 10, `Fire` tag 11) and their
+/// refusals work through `nux_scene_writer_apply_commands` and match the
+/// in-process values route.
+#[test]
+fn an_animator_batch_through_the_c_function_equals_the_batch_as_values() {
+    use nuxie_runtime::occurrence_fixture::page;
+    assert_eq!(NUX_SCENE_COMMAND_TAG_BIND, 9);
+    assert_eq!(NUX_SCENE_COMMAND_TAG_INPUT, 10);
+    assert_eq!(NUX_SCENE_COMMAND_TAG_FIRE, 11);
+    let first_card = ObjectRef::Loaded(u32::try_from(page::FIRST).unwrap());
+
+    let mut start = fade(1000, 0);
+    start.extend([
+        part(2000, "StateMachine"),
+        part(2001, "StateMachineBool"),
+        part(2002, "StateMachineTrigger"),
+        part(2003, "StateMachineLayer"),
+        part(2004, "EntryState"),
+        part(2005, "StateTransition"),
+        set(
+            2005,
+            "StateTransition",
+            "stateToId",
+            CommandValue::Unsigned(1),
+        ),
+        part(2006, "AnimationState"),
+        set(
+            2006,
+            "AnimationState",
+            "animationId",
+            CommandValue::Id(ObjectRef::Id(1000)),
+        ),
+        Command::Play {
+            motion: 5001,
+            definition: ObjectRef::Id(2000),
+            targets: vec![None],
+        },
+    ]);
+    let steps: Vec<Vec<Vec<Command>>> = vec![
+        vec![start],
+        vec![
+            vec![
+                Command::Bind {
+                    motion: 5001,
+                    slot: 0,
+                    object: first_card,
+                },
+                Command::Input {
+                    motion: 5001,
+                    input: 2001,
+                    value: CommandValue::Bool(true),
+                },
+                Command::Fire {
+                    motion: 5001,
+                    input: 2002,
+                },
+            ],
+            vec![Command::Input {
+                motion: 5001,
+                input: 2001,
+                value: CommandValue::Number(1.0),
+            }],
+            vec![Command::Fire {
+                motion: 5001,
+                input: 2000,
+            }],
+        ],
+        vec![
+            vec![Command::End { motion: 5001 }],
+            vec![Command::Fire {
+                motion: 5001,
+                input: 2002,
+            }],
+        ],
+    ];
+
+    let by_bytes = Twin::new();
+    let by_values = Twin::new();
+    let mut driver = Driver::default();
+    let table = NuxPlayerDriver {
+        struct_size: size_of_u32::<NuxPlayerDriver>(),
+        context: (&raw mut driver).cast(),
+        drive: Some(drive),
+        release: None,
+    };
+    let pending: Rc<RefCell<Vec<Vec<Command>>>> = Rc::default();
+    let answers: Rc<RefCell<Vec<Result<nuxie::page_player::BatchApplied, CommandRefusal>>>> =
+        Rc::default();
+    let values_driver = ValuesDriver {
+        pending: Rc::clone(&pending),
+        answers: Rc::clone(&answers),
+    };
+    unsafe {
+        assert_eq!(
+            nux_player_driver_set(by_bytes.player, &table),
+            NuxStatus::Ok
+        );
+        (*by_values.player)
+            .page_player
+            .set_driver(Some(Box::new(values_driver)))
+            .expect("the values driver is set");
+    }
+
+    let mut seen_problems = Vec::new();
+    for batches in steps {
+        driver.calls = batches
+            .iter()
+            .map(|batch| Call::Apply {
+                bytes: encode_commands(batch).expect("encodes"),
+                path: Vec::new(),
+            })
+            .collect();
+        *pending.borrow_mut() = batches;
+        let (b_ended, b_draw) = by_bytes.step(1.0 / 60.0);
+        let (v_ended, v_draw) = by_values.step(1.0 / 60.0);
+        assert!(b_ended.is_empty() && v_ended.is_empty());
+        assert_eq!(b_draw, v_draw);
+        let b_out: Vec<Answer> = driver.read.drain(..).map(|r| Answer::of(&r)).collect();
+        let v_out: Vec<Answer> = answers
+            .borrow_mut()
+            .drain(..)
+            .map(|a| Answer::in_process(&a))
+            .collect();
+        assert_eq!(b_out, v_out);
+        for answer in &b_out {
+            if answer.refusal != NUX_SCENE_COMMAND_REFUSAL_NONE {
+                seen_problems.push(answer.problem);
+            }
+        }
+    }
+    assert_eq!(seen_problems, vec![76, 75, 74]);
+}

@@ -8,7 +8,7 @@ use crate::mechanical_port::source::{
         state_instance::StateInstanceBehavior,
         state_machine_instance::StateMachineInstance,
     },
-    artboard::RuntimeArtboardInstanceWeakHandle,
+    artboard::{MotionTargets, RuntimeArtboardInstanceWeakHandle},
     core::CoreHandle,
 };
 
@@ -47,6 +47,10 @@ where
     ) {
         self.base
             .with_animation_instance_mut(blend_animation, callback);
+    }
+
+    fn play_on(&mut self, targets: &std::rc::Rc<MotionTargets>) {
+        self.base.play_on(targets);
     }
 }
 pub struct BlendStateDirectInstance<K, T>

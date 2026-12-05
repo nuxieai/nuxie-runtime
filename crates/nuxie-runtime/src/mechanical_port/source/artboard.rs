@@ -5147,7 +5147,7 @@ impl Artboard {
             .expect("live Artboard advance");
         // Our layer (UNIV-7604): motions played by command advance and
         // apply first, as a file's animations apply before the components.
-        let mut did_update = Self::advance_motions_handle(root, elapsed_seconds);
+        let mut did_update = Self::advance_motions_handle(root, elapsed_seconds, flags);
         for component in advancing.iter() {
             did_update |= component.advance(elapsed_seconds, flags);
         }

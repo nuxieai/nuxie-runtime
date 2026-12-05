@@ -1418,11 +1418,6 @@ pub(super) fn motion_refusal_cases() -> Vec<RefusalCase> {
         ),
         (
             Vec::new(),
-            with(vec![play(5001, 1000, &[None])]),
-            BatchProblem::SlotEmpty { slot: 0 },
-        ),
-        (
-            Vec::new(),
             with(vec![play(5001, 1000, &[Some(ObjectRef::Loaded(7))])]),
             BatchProblem::TargetLacksProperty {
                 slot: 0,
@@ -1509,9 +1504,10 @@ pub(super) fn motion_refusal_cases() -> Vec<RefusalCase> {
 
 /// Every definition kind a batch makes (every kind of animation, keyed
 /// object, keyed property, key frame and interpolator but the scripted one,
-/// which is refused), with each property its schema gives: a `Set` in the
-/// batch that makes it is refused by name, or its getter reads the value
-/// back. None is accepted and ignored.
+/// which is refused, and every kind of a state machine's parts), with each
+/// property its schema gives: a `Set` in the batch that makes it is refused
+/// by name, or its getter reads the value back. None is accepted and
+/// ignored.
 #[test]
 fn a_set_on_a_new_definition_part_is_refused_or_read_back() {
     let base = |kind: u16, part_of: Part| -> (Vec<Command>, CommandId) {
@@ -1522,7 +1518,62 @@ fn a_set_on_a_new_definition_part_is_refused_or_read_back() {
             after: None,
         };
         let frame = || part(10, "KeyFrameDouble");
+        let name = nuxie_schema::definition_by_type_key(kind)
+            .expect("a kind")
+            .name;
+        // A machine with a layer and its entry state: what a machine's
+        // state, transition, condition or blend animation needs to run.
+        let machine = |input: Option<&str>| {
+            let mut commands = vec![part(1, "StateMachine")];
+            commands.extend(input.map(|input| part(2, input)));
+            commands.extend([part(3, "StateMachineLayer"), part(4, "EntryState")]);
+            commands
+        };
+        let first = || CommandValue::Unsigned(0);
+        let to_entry = |id: CommandId| set(id, "StateTransition", "stateToId", first());
         match part_of {
+            Part::Machine => (vec![made], 9),
+            Part::Input => (vec![part(1, "StateMachine"), made], 9),
+            Part::Layer => (
+                vec![part(1, "StateMachine"), made, part(10, "EntryState")],
+                9,
+            ),
+            Part::State => {
+                let mut commands = machine(None);
+                commands.push(made);
+                (commands, 9)
+            }
+            Part::Transition => {
+                let mut commands = machine(None);
+                commands.extend([made, to_entry(9)]);
+                (commands, 9)
+            }
+            Part::Condition => {
+                let input = name.replace("TransitionBoolCondition", "StateMachineBool");
+                let input = input.replace("TransitionNumberCondition", "StateMachineNumber");
+                let input = input.replace("TransitionTriggerCondition", "StateMachineTrigger");
+                let mut commands = machine(Some(&input));
+                commands.extend([
+                    part(5, "StateTransition"),
+                    to_entry(5),
+                    made,
+                    set(9, "TransitionInputCondition", "inputId", first()),
+                ]);
+                (commands, 9)
+            }
+            Part::BlendAnimation => {
+                let owner = if name == "BlendAnimation1D" {
+                    "BlendState1DInput"
+                } else {
+                    "BlendStateDirect"
+                };
+                let mut commands = machine(Some("StateMachineNumber"));
+                commands.extend([part(5, owner), made]);
+                if name == "BlendAnimationDirect" {
+                    commands.push(set(9, name, "inputId", first()));
+                }
+                (commands, 9)
+            }
             Part::Animation | Part::Interpolator => (vec![made], 9),
             Part::KeyedObject => (vec![part(1, "LinearAnimation"), made], 9),
             Part::Follow => (
@@ -1625,6 +1676,29 @@ fn a_set_on_a_new_definition_part_is_refused_or_read_back() {
     );
     assert!(refused_kinds.contains(&"ScriptedInterpolator"));
     assert!(kinds.len() >= 15, "{kinds:?}");
+    let machine_kinds = [
+        "StateMachine",
+        "StateMachineBool",
+        "StateMachineNumber",
+        "StateMachineTrigger",
+        "StateMachineLayer",
+        "AnimationState",
+        "AnyState",
+        "EntryState",
+        "ExitState",
+        "BlendState1DInput",
+        "BlendStateDirect",
+        "StateTransition",
+        "BlendStateTransition",
+        "TransitionBoolCondition",
+        "TransitionNumberCondition",
+        "TransitionTriggerCondition",
+        "BlendAnimation1D",
+        "BlendAnimationDirect",
+    ];
+    for name in machine_kinds {
+        assert!(kinds.contains(&name), "{name} is made: {kinds:?}");
+    }
     assert!(ignored.is_empty(), "{ignored:#?}");
 }
 
@@ -2903,3 +2977,7 @@ fn degenerate_timing_in_the_corpus() {
 
 #[path = "artboard_exits_tests.rs"]
 pub(super) mod exits;
+
+// Stage 3c: animators by command.
+#[path = "artboard_animators_tests.rs"]
+mod animators;

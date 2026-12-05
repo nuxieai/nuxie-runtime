@@ -411,120 +411,24 @@ impl Drop for DrawVisitorScope {
     }
 }
 
-/// Which clips on an `ActiveRaster`'s artboard are installed on the renderer
-/// while that raster is being drawn.
-#[derive(Clone)]
-pub(crate) enum RasterClips {
-    /// Whole artboard (`BitmapCache`, `NestedArtboardMeshHost`,
-    /// `ArtboardPaintSource`): every clip on the artboard (its frame clip,
-    /// CSS overflow clip, layout box clips, and clipping shapes) runs on the
-    /// raster's renderer; nothing above its host does.
-    WholeArtboard,
-    /// A draw-list range on the artboard (`LayerMask` mask and content
-    /// canvases, drawn by `draw_drawable_range_handle`): only the
-    /// `ClippingShape`s whose `ClipStart` and the `LayoutComponent`s whose
-    /// `LayoutProxy` appear inside `[first .. end)` run on the raster's
-    /// renderer; the artboard's own frame/CSS clips do not.
-    Range {
-        first: Option<RuntimeDrawableOccurrence>,
-        end: Option<RuntimeDrawableOccurrence>,
-    },
-}
-
-/// One kept offscreen raster currently being drawn into on an artboard:
-/// `artboard` is the artboard whose drawing space `bounds` is in, `clips`
-/// names which clips on `artboard` are installed on the raster's renderer, and
-/// `lift_depth` is `artboard.active_lifts.len()` when this raster was entered
-/// (so an inner raster entered during a flight is distinguished from an outer
-/// raster entered before the flight).
-#[derive(Clone)]
-pub(crate) struct ActiveRaster {
-    pub(crate) artboard: CoreHandle,
-    pub(crate) bounds: Aabb,
-    pub(crate) clips: RasterClips,
-    pub(crate) lift_depth: usize,
-}
-
-impl ActiveRaster {
-    /// Whether `clipping_shape` (on `self.artboard`) has its `ClipStart`
-    /// inside the draw range this raster executes.
-    pub(crate) fn includes_clipping_shape(&self, clipping_shape: &CoreHandle) -> bool {
-        match &self.clips {
-            RasterClips::WholeArtboard => true,
-            RasterClips::Range { first, end } => {
-                let mut current = first.clone();
-                while let Some(entry) = current {
-                    if end.as_ref() == Some(&entry) {
-                        break;
-                    }
-                    if entry.is_clip_start()
-                        && entry
-                            .with_proxy(
-                                crate::mechanical_port::source::drawable::DrawableProxy::owner_handle,
-                            )
-                            .as_ref()
-                            == Some(clipping_shape)
-                    {
-                        return true;
-                    }
-                    current = entry.with(Drawable::prev_drawable).flatten();
-                }
-                false
-            }
-        }
-    }
-
-    /// Whether `layout` (a `LayoutComponent` on `self.artboard`) has its
-    /// `LayoutProxy` clip inside the draw range this raster executes.
-    pub(crate) fn includes_layout_clip(&self, layout: &CoreHandle) -> bool {
-        match &self.clips {
-            RasterClips::WholeArtboard => true,
-            RasterClips::Range { first, end } => {
-                let mut current = first.clone();
-                while let Some(entry) = current {
-                    if end.as_ref() == Some(&entry) {
-                        break;
-                    }
-                    if entry
-                        .with_proxy(
-                            crate::mechanical_port::source::drawable::DrawableProxy::hittable_component,
-                        )
-                        .flatten()
-                        .as_ref()
-                        == Some(layout)
-                    {
-                        return true;
-                    }
-                    current = entry.with(Drawable::prev_drawable).flatten();
-                }
-                false
-            }
-        }
-    }
-
-    /// Whether `self.artboard`'s own frame clip and CSS artboard overflow
-    /// clip run on the renderer while this raster is being drawn.
-    pub(crate) fn includes_artboard_clips(&self) -> bool {
-        matches!(self.clips, RasterClips::WholeArtboard)
-    }
-}
-
 pub(crate) struct ActiveRasterGuard(CoreHandle);
 impl Drop for ActiveRasterGuard {
     fn drop(&mut self) {
         self.0.with_downcast::<Artboard, _>(|artboard| {
-            artboard.active_rasters.borrow_mut().pop();
+            artboard
+                .drawing_raster
+                .set(artboard.drawing_raster.get().saturating_sub(1));
         });
     }
 }
 
-pub(crate) struct ActiveAboveGuard(CoreHandle);
-impl Drop for ActiveAboveGuard {
+pub(crate) struct ActiveScreenPassGuard(CoreHandle);
+impl Drop for ActiveScreenPassGuard {
     fn drop(&mut self) {
         self.0.with_downcast::<Artboard, _>(|artboard| {
             artboard
-                .drawing_above
-                .set(artboard.drawing_above.get().saturating_sub(1));
+                .drawing_screen_pass
+                .set(artboard.drawing_screen_pass.get().saturating_sub(1));
         });
     }
 }
@@ -560,7 +464,7 @@ impl DrawRangeState {
         let runtime_receiver = root.runtime_artboard_instance();
         let (skip, escapes) = Artboard::with_root(root, runtime_receiver.as_ref(), |artboard| {
             (
-                (!artboard.drawing_lift())
+                (artboard.drawing_lift == 0)
                     .then(|| Rc::clone(&artboard.lifts.borrow().skip))
                     .filter(|skip| !skip.is_empty()),
                 (!artboard.flight_escapes.is_empty()).then(|| Rc::clone(&artboard.flight_escapes)),
@@ -736,19 +640,16 @@ pub struct Artboard {
     // brackets, which draw out of those clips (css_layout/paint_order.rs,
     // `Escape`). Empty outside a step.
     pub(crate) flight_escapes: Rc<Vec<crate::css_layout::paint_order::Escape>>,
-    // Our layer: copy roots of active lift draws on this Screen; while
-    // non-empty, its ranges keep what its own draw leaves out and
-    // `canvas_boundary` stops at the innermost active copy root.
-    pub(crate) active_lifts: RefCell<Vec<CoreHandle>>,
-    // Our layer: how many `ScreenPassKind::Above` passes (`draw_lifted`) are
-    // currently running on this Screen. Read directly by `walk_rendered_clips`
-    // during live draws (`clip_in_force`).
-    drawing_above: Cell<u32>,
-    // Our layer: stack of kept offscreen rasters currently being drawn into on
-    // this artboard (BitmapCache, NestedArtboardMeshHost, LayerMask content
-    // and mask canvases, and ArtboardPaintSource). Read by `canvas_boundary`
-    // and `semantic_provider::clip_in_force`.
-    active_rasters: RefCell<Vec<ActiveRaster>>,
+    // Our layer: how many lift draws of this Screen are running; while one
+    // is, its ranges keep what its own draw leaves out.
+    pub(crate) drawing_lift: u32,
+    // Our layer: how many kept offscreen rasters are currently being drawn
+    // into on this artboard (BitmapCache, NestedArtboardMeshHost, LayerMask
+    // content and source canvases, and ArtboardPaintSource).
+    drawing_raster: Cell<u32>,
+    // Our layer: how many lifted Screen passes (`ScreenPass`) are currently
+    // running on this artboard.
+    drawing_screen_pass: Cell<u32>,
     // Our layer, test builds: what a Screen's last draw read of its split, and
     // the content revision after it (css_layout/group_opacity.rs).
     #[cfg(any(test, feature = "testing"))]
@@ -880,9 +781,9 @@ impl Default for Artboard {
             lifted: Default::default(),
             lifts: RefCell::default(),
             flight_escapes: Rc::default(),
-            active_lifts: RefCell::new(Vec::new()),
-            drawing_above: Cell::new(0),
-            active_rasters: RefCell::new(Vec::new()),
+            drawing_lift: 0,
+            drawing_raster: Cell::new(0),
+            drawing_screen_pass: Cell::new(0),
             #[cfg(any(test, feature = "testing"))]
             split_seen: Cell::default(),
             scripted_objects: LazyVector::default(),
@@ -1694,9 +1595,9 @@ impl Artboard {
             lifted: _,
             lifts: _,
             flight_escapes: _,
-            active_lifts: _,
-            drawing_above: _,
-            active_rasters: _,
+            drawing_lift: _,
+            drawing_raster: _,
+            drawing_screen_pass: _,
             #[cfg(feature = "tools")]
                 seen_image_reveal_generation: _,
             #[cfg(feature = "tools")]
@@ -3961,54 +3862,30 @@ impl Artboard {
         root.with_downcast_mut::<Artboard, _>(|a| a.skip_self_transform = previous);
     }
 
-    /// Whether this artboard is currently drawing a lifted copy's entries
-    /// (`Artboard::draw_lift`).
-    pub(crate) fn drawing_lift(&self) -> bool {
-        !self.active_lifts.borrow().is_empty()
+    /// Whether this artboard is currently drawing into a kept offscreen raster
+    /// (`BitmapCache`, `NestedArtboardMeshHost`, `ArtboardPaintSource`, or a
+    /// `LayerMask` content or source canvas) or executing a lift pass (any
+    /// `ScreenPass` of a lifted Screen, or a flight via `drawing_lift`).
+    pub(crate) fn in_raster_or_lift_pass(&self) -> bool {
+        self.drawing_raster.get() > 0 || self.drawing_screen_pass.get() > 0 || self.drawing_lift > 0
     }
 
-    /// Whether `draw_lifted` is currently executing `ScreenPassKind::Above` on
-    /// this artboard.
-    pub(crate) fn drawing_above(&self) -> bool {
-        self.drawing_above.get() > 0
-    }
-
-    /// Records that `draw_lifted` is executing `ScreenPassKind::Above` on
-    /// `artboard`, cleared when the returned guard drops.
-    pub(crate) fn enter_above(artboard: &CoreHandle) -> ActiveAboveGuard {
+    /// Records that `artboard` is drawing into a kept offscreen raster,
+    /// cleared when the returned guard drops.
+    pub(crate) fn enter_raster(artboard: &CoreHandle) -> ActiveRasterGuard {
         artboard.with_downcast::<Artboard, _>(|a| {
-            a.drawing_above.set(a.drawing_above.get() + 1);
-        });
-        ActiveAboveGuard(artboard.clone())
-    }
-
-    /// The innermost kept offscreen raster currently being drawn into on this
-    /// artboard, if any (`render_into_canvas_handle` for `BitmapCache` and
-    /// `NestedArtboardMeshHost`, `draw_masked_handle` for `LayerMask` content
-    /// and mask canvases, and `ArtboardPaintSource::rasterize`). Read by
-    /// `canvas_boundary` and `semantic_provider::clip_in_force`.
-    pub(crate) fn active_raster(&self) -> Option<ActiveRaster> {
-        self.active_rasters.borrow().last().cloned()
-    }
-
-    /// Records that `artboard` is drawing into a kept offscreen raster
-    /// covering `bounds` in `artboard`'s drawing space with `clips` on the
-    /// raster's renderer, popped when the returned guard drops.
-    pub(crate) fn enter_raster(
-        artboard: &CoreHandle,
-        bounds: Aabb,
-        clips: RasterClips,
-    ) -> ActiveRasterGuard {
-        artboard.with_downcast::<Artboard, _>(|a| {
-            let lift_depth = a.active_lifts.borrow().len();
-            a.active_rasters.borrow_mut().push(ActiveRaster {
-                artboard: artboard.clone(),
-                bounds,
-                clips,
-                lift_depth,
-            });
+            a.drawing_raster.set(a.drawing_raster.get() + 1);
         });
         ActiveRasterGuard(artboard.clone())
+    }
+
+    /// Records that `artboard` is executing a `ScreenPass`, cleared when the
+    /// returned guard drops.
+    fn enter_screen_pass(artboard: &CoreHandle) -> ActiveScreenPassGuard {
+        artboard.with_downcast::<Artboard, _>(|a| {
+            a.drawing_screen_pass.set(a.drawing_screen_pass.get() + 1);
+        });
+        ActiveScreenPassGuard(artboard.clone())
     }
 
     /// Our layer: whether this artboard's draw draws anything. A draw of its
@@ -5858,6 +5735,7 @@ impl Artboard {
             }
             // A Screen's draw reads each entry, so it takes the range path.
             (Some(pass), _) => {
+                let _screen_pass = Self::enter_screen_pass(root);
                 let mut state = DrawRangeState::new(root);
                 state.screen = Some(pass);
                 Self::draw_range_from(root, renderer, first_drawable, None, &mut state);
@@ -6040,7 +5918,7 @@ impl Artboard {
             if let Some(clip) = clip {
                 crate::css_layout::lift::apply_clip(renderer, &element, &row, clip, clip_space);
             }
-            crate::css_layout::lift::drawing_lift(&row, &element, visitor.clone(), || {
+            crate::css_layout::lift::drawing_lift(&row, visitor.clone(), || {
                 Self::draw_lift_entries(&row, renderer, &entries);
             });
             renderer.restore();
@@ -6684,18 +6562,15 @@ impl Artboard {
                             (m.source_start.clone(), m.source_end.clone())
                         })
                         .unwrap();
-                    let first = source_start
-                        .as_ref()
-                        .and_then(|s| s.with(Drawable::prev_drawable).flatten());
-                    let _raster = Self::enter_raster(
+                    let _raster = Self::enter_raster(root);
+                    Self::draw_drawable_range_handle(
                         root,
-                        plan.bounds,
-                        RasterClips::Range {
-                            first: first.clone(),
-                            end: source_end.clone(),
-                        },
+                        r,
+                        source_start
+                            .as_ref()
+                            .and_then(|s| s.with(Drawable::prev_drawable).flatten()),
+                        source_end.clone(),
                     );
-                    Self::draw_drawable_range_handle(root, r, first, source_end);
                 } else {
                     opened = false;
                 }
@@ -6708,17 +6583,13 @@ impl Artboard {
                 let mut scope =
                     offscreen::CanvasContentScope::new(Some(&host), Some(&content), &plan, 0);
                 if let Some(r) = scope.renderer() {
-                    let first = start.with(Drawable::prev_drawable).flatten();
-                    let range_end = Some(end.clone());
-                    let _raster = Self::enter_raster(
+                    let _raster = Self::enter_raster(root);
+                    Self::draw_drawable_range_handle(
                         root,
-                        plan.bounds,
-                        RasterClips::Range {
-                            first: first.clone(),
-                            end: range_end.clone(),
-                        },
+                        r,
+                        start.with(Drawable::prev_drawable).flatten(),
+                        Some(end.clone()),
                     );
-                    Self::draw_drawable_range_handle(root, r, first, range_end);
                     let coverage = mask
                         .with_downcast::<LayerMask, _>(|m| m.mask_canvas.clone())
                         .flatten()
@@ -6958,17 +6829,7 @@ impl Artboard {
         let revision = root
             .with_downcast::<Artboard, _>(|a| a.dirty_state.0.content_revision.get())
             .unwrap();
-        let drawing_bounds = root
-            .with_downcast::<Artboard, _>(|a| {
-                if a.frame_origin() {
-                    let origin = a.content_origin();
-                    plan.bounds.offset(-origin.x, -origin.y)
-                } else {
-                    plan.bounds
-                }
-            })
-            .unwrap_or(plan.bounds);
-        let _raster = Self::enter_raster(root, drawing_bounds, RasterClips::WholeArtboard);
+        let _raster = Self::enter_raster(root);
         Self::draw_content_untransformed_handle(root, renderer);
         drop(_raster);
         drop(scope);

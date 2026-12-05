@@ -5251,20 +5251,13 @@ impl StateMachineInstance {
         machine: CoreHandle,
         artboard_instance: RuntimeArtboardInstanceWeakHandle,
     ) -> RuntimeStateMachineInstanceHandle {
-        let artboard = artboard_instance.upgrade();
+        let row = artboard_instance
+            .upgrade()
+            .and_then(|artboard| artboard.core_handle().artboard_dirty_handle());
         let settling = Rc::new(LayerSettling {
-            row: artboard
-                .as_ref()
-                .and_then(|artboard| artboard.core_handle().artboard_dirty_handle()),
+            row: row.clone(),
             ..LayerSettling::default()
         });
-        // Our layer (UNIV-7604): the artboard instance knows a state machine
-        // instance is bound to it while this settling state lives, which is
-        // as long as the machine does.
-        if let Some(row) = &settling.row {
-            let anchor: Rc<dyn std::any::Any> = settling.clone();
-            row.bind_state_machine(Rc::downgrade(&anchor));
-        }
         let instance = Self {
             occurrence: RuntimeStateMachineInstanceWeakHandle::default(),
             machine,
@@ -5306,13 +5299,11 @@ impl StateMachineInstance {
             input_changed_callback: Default::default(),
         };
         let handle = RuntimeStateMachineInstanceHandle::new(instance);
-        // Our layer (UNIV-8082): only when a command batch has already reached
-        // this artboard does `CommandTree` record newly bound machines. A file
-        // no batch has reached never enters this branch.
-        if let Some(artboard) = artboard
-            && artboard.has_command_tree()
-        {
-            artboard.register_machine_if_command_tree(handle.weak_instance());
+        // Our layer (UNIV-7604, UNIV-8096): register this machine on the
+        // artboard's own bound-machine list so every batch applied to the
+        // artboard reaches every live machine bound to it.
+        if let Some(row) = row {
+            row.bind_state_machine(handle.weak_instance());
         }
         handle.with_instance_mut(|instance| {
             instance.occurrence = handle.downgrade();
@@ -6371,12 +6362,6 @@ impl StateMachineInstance {
     /// held gesture, the gesture is ended as a cancel while every object it
     /// touches is still alive, and every effect it had on an object that
     /// survives is undone; nothing is called on an object that is gone.
-    /// Identity of this machine's `LayerSettling` allocation, read only on the
-    /// command-batch path to match against `ArtboardDirtyState::bound_machines`.
-    pub(crate) fn settling_ptr(&self) -> *const () {
-        Rc::as_ptr(&self.settling) as *const ()
-    }
-
     pub(crate) fn before_batch_changes(
         machines: &[Rc<RefCell<StateMachineInstance>>],
         sources: &mut [Option<TreeSources>],

@@ -680,11 +680,9 @@ pub(super) struct CommandTree {
     /// The motion definitions made by command, the motions playing and the
     /// exits.
     motions: artboard_motions::Motions,
-    /// Our layer (UNIV-8082): the one owner for the state machine instances
-    /// that batches on this artboard must tell, together with each machine's
-    /// `TreeSources`. Populated only on the batch path (and on bind after a
-    /// batch has already created `CommandTree`), never for a file no batch
-    /// has reached.
+    /// Our layer (UNIV-8082, UNIV-8096): per-machine `TreeSources` for state
+    /// machine instances that have followed a batch on this artboard. Machine
+    /// discovery itself comes from `ArtboardDirtyState::bound_machines`.
     following_machines: Vec<FollowingMachine>,
     /// Our layer (UNIV-8082): text styles served to a machine before its first
     /// command batch on a CSS-mode or command-built artboard, where
@@ -743,21 +741,6 @@ impl CommandTree {
         taken
     }
 
-    pub(super) fn register_machine(&mut self, machine: FollowingMachineWeak) {
-        self.following_machines
-            .retain(|known| known.machine.strong_count() > 0);
-        if !self
-            .following_machines
-            .iter()
-            .any(|known| known.machine.ptr_eq(&machine))
-        {
-            self.following_machines.push(FollowingMachine {
-                machine,
-                sources: None,
-            });
-        }
-    }
-
     pub(super) fn forget_machine(&mut self, machine: &FollowingMachineWeak) {
         self.following_machines
             .retain(|known| known.machine.strong_count() > 0 && !known.machine.ptr_eq(machine));
@@ -774,6 +757,8 @@ impl CommandTree {
         >,
     ) -> Option<crate::mechanical_port::source::animation::state_machine_instance::TreeSources>
     {
+        self.following_machines
+            .retain(|known| known.machine.strong_count() > 0);
         let weak = std::rc::Rc::downgrade(machine);
         self.following_machines
             .iter_mut()
@@ -792,6 +777,8 @@ impl CommandTree {
             crate::mechanical_port::source::animation::state_machine_instance::TreeSources,
         >,
     ) {
+        self.following_machines
+            .retain(|known| known.machine.strong_count() > 0);
         let weak = std::rc::Rc::downgrade(machine);
         if let Some(entry) = self
             .following_machines
@@ -799,22 +786,12 @@ impl CommandTree {
             .find(|known| known.machine.ptr_eq(&weak))
         {
             entry.sources = sources;
+        } else if sources.is_some() {
+            self.following_machines.push(FollowingMachine {
+                machine: weak,
+                sources,
+            });
         }
-    }
-
-    pub(super) fn live_machines(
-        &self,
-    ) -> Vec<
-        std::rc::Rc<
-            std::cell::RefCell<
-                crate::mechanical_port::source::animation::state_machine_instance::StateMachineInstance,
-            >,
-        >,
-    >{
-        self.following_machines
-            .iter()
-            .filter_map(|known| known.machine.upgrade())
-            .collect()
     }
     /// Whether the exit owner's index of leaving roots is not empty: some
     /// box of this instance is leaving. A gate; whether a given box is
@@ -1915,11 +1892,10 @@ impl Artboard {
     /// (`page_player::SceneWriter::apply_commands`).
     pub(crate) fn apply_commands(
         root: &CoreHandle,
-        machines: &[crate::mechanical_port::source::animation::state_machine_instance::RuntimeStateMachineInstanceHandle],
         commands: &[Command],
         route: WriteRoute<'_>,
     ) -> Result<BatchApplied, BatchError> {
-        Self::apply_batch(root, machines, commands, Origin::Producer, route)
+        Self::apply_batch(root, commands, Origin::Producer, route)
     }
 
     /// Our layer (UNIV-7710): the engine's own batch that drops the boxes
@@ -1929,113 +1905,11 @@ impl Artboard {
         root: &CoreHandle,
         drops: &[Command],
     ) -> Result<BatchApplied, BatchError> {
-        Self::apply_batch(root, &[], drops, Origin::ExitEnds, WriteRoute::default())
-    }
-
-    /// Our layer (UNIV-8082): machines mounted by this artboard's host
-    /// (`NestedArtboard` or `ArtboardComponentList`), read from the host
-    /// attachment `64684e2ffa` already kept on `ArtboardDirtyState`.
-    fn hosted_machines_for_artboard(
-        root: &CoreHandle,
-    ) -> Vec<
-        std::rc::Rc<
-            std::cell::RefCell<
-                crate::mechanical_port::source::animation::state_machine_instance::StateMachineInstance,
-            >,
-        >,
-    >{
-        let Some(host) = root.artboard_dirty_handle().and_then(|row| row.host()) else {
-            return Vec::new();
-        };
-        if let Some(nested_animations) = host
-            .with(|host| {
-                host.as_nested_artboard()
-                    .map(|nested| nested.nested_animations().to_vec())
-            })
-            .flatten()
-        {
-            return nested_animations
-                .iter()
-                .filter_map(|animation| {
-                    animation
-                        .with_downcast::<NestedStateMachine, _>(
-                            NestedStateMachine::state_machine_instance,
-                        )
-                        .flatten()
-                        .and_then(|handle| handle.weak_instance().upgrade())
-                })
-                .collect();
-        }
-        host.with_downcast::<ArtboardComponentList, _>(|list| {
-            let mut found = Vec::new();
-            let count = list.item_count();
-            for index in 0..count {
-                if list
-                    .artboard_instance(index)
-                    .is_some_and(|instance| instance.core_handle() == *root)
-                    && let Some(handle) = list.state_machine_instance(index)
-                    && let Some(machine) = handle.weak_instance().upgrade()
-                {
-                    found.push(machine);
-                }
-            }
-            found
-        })
-        .unwrap_or_default()
-    }
-
-    /// Collect all live machines that a batch on `root` knows how to reach:
-    /// those passed by the caller (`SceneWriter::machines_on`), those mounted
-    /// by `root`'s host, and those already tracked in `CommandTree`.
-    fn reachable_machines(
-        root: &CoreHandle,
-        machines: &[crate::mechanical_port::source::animation::state_machine_instance::RuntimeStateMachineInstanceHandle],
-    ) -> Vec<
-        std::rc::Rc<
-            std::cell::RefCell<
-                crate::mechanical_port::source::animation::state_machine_instance::StateMachineInstance,
-            >,
-        >,
-    >{
-        let mut combined = Vec::new();
-        let mut push_unique =
-            |machine: std::rc::Rc<
-                std::cell::RefCell<
-                    crate::mechanical_port::source::animation::state_machine_instance::StateMachineInstance,
-                >,
-            >| {
-                if !combined
-                    .iter()
-                    .any(|known| std::rc::Rc::ptr_eq(known, &machine))
-                {
-                    combined.push(machine);
-                }
-            };
-        for handle in machines {
-            if let Some(machine) = handle.weak_instance().upgrade() {
-                push_unique(machine);
-            }
-        }
-        for machine in Self::hosted_machines_for_artboard(root) {
-            push_unique(machine);
-        }
-        if let Some(tracked) = root.with_downcast::<Artboard, _>(|artboard| {
-            artboard
-                .command_tree
-                .as_deref()
-                .map(CommandTree::live_machines)
-                .unwrap_or_default()
-        }) {
-            for machine in tracked {
-                push_unique(machine);
-            }
-        }
-        combined
+        Self::apply_batch(root, drops, Origin::ExitEnds, WriteRoute::default())
     }
 
     fn apply_batch(
         root: &CoreHandle,
-        machines: &[crate::mechanical_port::source::animation::state_machine_instance::RuntimeStateMachineInstanceHandle],
         commands: &[Command],
         origin: Origin,
         route: WriteRoute<'_>,
@@ -2068,51 +1942,35 @@ impl Artboard {
             || plays_motions
             || binds_targets;
         let follows = Self::needs_tree_part_derived(rebuilt, &plan.sets);
-        let batch_machines = Self::reachable_machines(root, machines);
-        if follows && let Some(row) = root.artboard_dirty_handle() {
-            let anchors = row.live_bound_machine_anchors();
-            let covered_all = anchors.iter().all(|anchor| {
-                let anchor_ptr = std::rc::Rc::as_ptr(anchor) as *const ();
-                batch_machines
-                    .iter()
-                    .any(|machine| machine.borrow().settling_ptr() == anchor_ptr)
-            });
-            if !covered_all {
-                return Err(BatchError {
-                    command: 0,
-                    problem: BatchProblem::DropWhileStateMachineBound,
-                });
-            }
-        }
         if !plan.creates.is_empty() {
             Self::apply_creates(root, &mut plan)?;
         }
-        // Nothing after `apply_creates` can fail. Record reachable machines
-        // into `CommandTree` (the one batch-path owner) and tell each before
-        // the drops remove anything from the arena, paired with
-        // `follow_batch` below.
+        // Nothing after `apply_creates` can fail. Every live machine bound to
+        // this artboard comes from its one owner (`ArtboardDirtyState::bound_machines`),
+        // pruning any dropped entries on every batch. Tell each before drops
+        // remove anything from the arena, paired with `follow_batch` below.
+        let batch_machines = if follows {
+            root.artboard_dirty_handle()
+                .map(|row| row.live_bound_machines())
+                .unwrap_or_default()
+        } else {
+            if let Some(row) = root.artboard_dirty_handle() {
+                row.prune_bound_machines();
+            }
+            Vec::new()
+        };
         let mut batch_sources = Vec::new();
-        if !batch_machines.is_empty() {
+        if follows && !batch_machines.is_empty() {
             root.with_downcast_mut::<Artboard, _>(|artboard| {
-                let objects_len = artboard.objects.len();
-                let tree = artboard.command_tree.get_or_insert_with(|| {
-                    Box::new(CommandTree {
-                        loaded_len: objects_len,
-                        ..CommandTree::default()
-                    })
-                });
-                for machine in &batch_machines {
-                    tree.register_machine(std::rc::Rc::downgrade(machine));
-                }
-                if follows {
-                    batch_sources = batch_machines
+                batch_sources = if let Some(tree) = artboard.command_tree.as_deref_mut() {
+                    batch_machines
                         .iter()
                         .map(|machine| tree.take_machine_sources(machine))
-                        .collect();
-                }
+                        .collect()
+                } else {
+                    (0..batch_machines.len()).map(|_| None).collect()
+                };
             });
-        }
-        if follows {
             crate::mechanical_port::source::animation::state_machine_instance::StateMachineInstance::before_batch_changes(
                 &batch_machines,
                 &mut batch_sources,
@@ -2204,7 +2062,7 @@ impl Artboard {
             source_rebound,
         };
         crate::hosted_scene::batch_applied(root, &receipt);
-        if follows {
+        if follows && !batch_machines.is_empty() {
             crate::mechanical_port::source::animation::state_machine_instance::StateMachineInstance::follow_batch(
                 &batch_machines,
                 &mut batch_sources,
@@ -3731,20 +3589,9 @@ impl Artboard {
 
 impl RuntimeArtboardInstanceHandle {
     /// Whether any command batch has allocated `CommandTree` on this instance.
+    #[cfg(test)]
     pub(crate) fn has_command_tree(&self) -> bool {
         self.with_artboard(|artboard| artboard.command_tree.is_some())
-    }
-
-    /// Our layer (UNIV-8082): if a batch has already created `CommandTree` on
-    /// this artboard, register a newly bound state machine so subsequent
-    /// batches (including `apply_exit_ends`) reach it. Does nothing for a
-    /// file no batch has reached (`command_tree` is `None`).
-    pub(crate) fn register_machine_if_command_tree(&self, machine: FollowingMachineWeak) {
-        self.with_artboard_mut(|artboard| {
-            if let Some(tree) = artboard.command_tree.as_mut() {
-                tree.register_machine(machine);
-            }
-        });
     }
 
     /// Release `TreeSources` stored in `CommandTree` when a following machine
@@ -3822,21 +3669,7 @@ impl RuntimeArtboardInstanceHandle {
     /// batch arrives through a driver round.
     #[cfg(test)]
     pub(crate) fn apply_commands(&self, commands: &[Command]) -> Result<BatchApplied, BatchError> {
-        Artboard::apply_commands(&self.core_handle(), &[], commands, WriteRoute::default())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn apply_commands_with_machines(
-        &self,
-        machines: &[crate::mechanical_port::source::animation::state_machine_instance::RuntimeStateMachineInstanceHandle],
-        commands: &[Command],
-    ) -> Result<BatchApplied, BatchError> {
-        Artboard::apply_commands(
-            &self.core_handle(),
-            machines,
-            commands,
-            WriteRoute::default(),
-        )
+        Artboard::apply_commands(&self.core_handle(), commands, WriteRoute::default())
     }
 
     /// The object a command id names, while it is live.

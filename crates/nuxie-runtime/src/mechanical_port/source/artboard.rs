@@ -113,10 +113,19 @@ struct ArtboardDirtyState {
     draw_order_change_counter: Cell<u8>,
     host: RefCell<Option<ArtboardHostAttachment>>,
     quiet_host_row: Cell<u32>,
-    // Our layer (UNIV-7604): the state machine instances bound to this
-    // artboard instance, each by a weak anchor that dies with it. A batch
-    // refuses drops while one is alive (`DropWhileStateMachineBound`).
-    bound_machines: RefCell<Vec<std::rc::Weak<dyn std::any::Any>>>,
+    // Our layer (UNIV-7604, UNIV-8096): the one owner of every state machine
+    // instance bound to this artboard instance, held as typed weak pointers so
+    // any batch applied to the artboard reaches every live machine without
+    // caller-supplied lists. Dead entries are pruned on bind and on each batch.
+    bound_machines: RefCell<
+        Vec<
+            std::rc::Weak<
+                RefCell<
+                    crate::mechanical_port::source::animation::state_machine_instance::StateMachineInstance,
+                >,
+            >,
+        >,
+    >,
     // Our layer (UNIV-7710): whether this instance owes time: a motion by
     // command plays on it, or a box of it is leaving
     // (`RuntimeArtboardDirtyHandle::owes_time`).
@@ -165,12 +174,19 @@ impl Default for RuntimeArtboardDirtyHandle {
     }
 }
 impl RuntimeArtboardDirtyHandle {
-    /// Our layer (UNIV-7604): a state machine instance bound to this
-    /// artboard instance, by an anchor that lives exactly as long as it.
-    pub(crate) fn bind_state_machine(&self, anchor: std::rc::Weak<dyn std::any::Any>) {
+    /// Our layer (UNIV-7604, UNIV-8096): register a state machine instance
+    /// bound to this artboard instance and prune any dropped entries.
+    pub(crate) fn bind_state_machine(
+        &self,
+        machine: std::rc::Weak<
+            RefCell<
+                crate::mechanical_port::source::animation::state_machine_instance::StateMachineInstance,
+            >,
+        >,
+    ) {
         let mut machines = self.0.bound_machines.borrow_mut();
-        machines.retain(|machine| machine.strong_count() > 0);
-        machines.push(anchor);
+        machines.retain(|known| known.strong_count() > 0);
+        machines.push(machine);
     }
     /// Our layer (UNIV-7604): whether a state machine instance is bound to
     /// this artboard instance and still alive.
@@ -181,20 +197,42 @@ impl RuntimeArtboardDirtyHandle {
             .iter()
             .any(|machine| machine.strong_count() > 0)
     }
-    /// Our layer (UNIV-8082): live settling anchors currently bound to this
-    /// artboard instance, read only on the command-batch path to confirm no
-    /// live bound machine was omitted from the batch's machine list.
-    pub(crate) fn live_bound_machine_anchors(&self) -> Vec<Rc<dyn std::any::Any>> {
+    /// Our layer (UNIV-8096): prune dropped entries from the bound-machine list
+    /// so dead weak pointers release their `StateMachineInstance` blocks.
+    pub(crate) fn prune_bound_machines(&self) {
         self.0
             .bound_machines
-            .borrow()
-            .iter()
-            .filter_map(std::rc::Weak::upgrade)
-            .collect()
+            .borrow_mut()
+            .retain(|machine| machine.strong_count() > 0);
+    }
+    /// Our layer (UNIV-8096): prune dropped entries and return every live state
+    /// machine instance bound to this artboard instance.
+    pub(crate) fn live_bound_machines(
+        &self,
+    ) -> Vec<
+        Rc<
+            RefCell<
+                crate::mechanical_port::source::animation::state_machine_instance::StateMachineInstance,
+            >,
+        >,
+    >{
+        let mut machines = self.0.bound_machines.borrow_mut();
+        machines.retain(|machine| machine.strong_count() > 0);
+        machines.iter().filter_map(std::rc::Weak::upgrade).collect()
     }
     #[cfg(test)]
     pub(crate) fn bound_machine_entry_size() -> usize {
-        std::mem::size_of::<std::rc::Weak<dyn std::any::Any>>()
+        std::mem::size_of::<
+            std::rc::Weak<
+                RefCell<
+                    crate::mechanical_port::source::animation::state_machine_instance::StateMachineInstance,
+                >,
+            >,
+        >()
+    }
+    #[cfg(test)]
+    pub(crate) fn bound_machine_slot_count(&self) -> usize {
+        self.0.bound_machines.borrow().len()
     }
     /// Our layer (UNIV-7710): this instance's own motions and exits began or
     /// stopped owing time (`Artboard::note_owed_time`, their one caller).

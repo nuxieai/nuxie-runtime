@@ -600,12 +600,7 @@ impl<'a> SceneWriter<'a> {
         target: &SceneObject,
         commands: &[Command],
     ) -> Result<BatchApplied, CommandRefusal> {
-        let (instance, occurrence) =
-            scene_instance(self.artboard, target).map_err(CommandRefusal::Target)?;
-        let root = object_in(&instance, target.object).map_err(CommandRefusal::Target)?;
-        let machines = self
-            .machines_on(occurrence.as_ref())
-            .map_err(CommandRefusal::Target)?;
+        let root = scene_object_handle(self.artboard, target).map_err(CommandRefusal::Target)?;
         let page = self.artboard.native_handle();
         // A batch's sets land by the page's live moves, and never start a
         // transition: only the driver's own value writes do (transition.rs).
@@ -613,8 +608,8 @@ impl<'a> SceneWriter<'a> {
             page: Some(&page),
             transitions: None,
         };
-        let receipt = Artboard::apply_commands(&root, &machines, commands, route)
-            .map_err(CommandRefusal::Batch)?;
+        let receipt =
+            Artboard::apply_commands(&root, commands, route).map_err(CommandRefusal::Batch)?;
         if receipt.rebuilt || receipt.written > 0 || receipt.source_rebound {
             self.changes += 1;
         }

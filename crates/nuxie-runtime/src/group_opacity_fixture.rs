@@ -331,6 +331,9 @@ pub struct Page {
     pub fade_size: (f32, f32),
     pub fade_color: Option<u32>,
     pub virtualized: bool,
+    /// When set, wraps "screens" in a Node with an alpha LayerMask whose source
+    /// is a white rectangle at `(at, size)`.
+    pub mask: Option<((f32, f32), (f32, f32))>,
     pub screens: Vec<(&'static str, Unit)>,
 }
 
@@ -357,6 +360,7 @@ impl Page {
             fade_size: size,
             fade_color: None,
             virtualized: false,
+            mask: None,
             screens: vec![("Screen", screen)],
         }
     }
@@ -403,40 +407,101 @@ impl Page {
                 ("clip", B(self.clips)),
             ],
         );
+        let mut next = 1u64;
         let mut list_parent = 0;
         if let Some(fade) = self.fade {
+            let fade_id = next;
+            next += 1;
             obj(
                 &mut b,
                 "LayoutComponent",
                 &[
                     ("name", S("Fade")),
                     ("parentId", U(0)),
-                    ("styleId", U(2)),
+                    ("styleId", U(next)),
                     ("opacity", F(fade)),
                 ],
             );
-            obj(&mut b, "LayoutComponentStyle", &[("parentId", U(1))]);
-            let mut record = vec![("parentId", U(1))];
+            obj(&mut b, "LayoutComponentStyle", &[("parentId", U(fade_id))]);
+            next += 1;
+            let mut record = vec![("parentId", U(fade_id))];
             record.extend(css_at(0.0, 0.0, self.fade_size.0, self.fade_size.1));
             record.extend(overflow(self.fade_overflow));
             obj(&mut b, "LayoutCssStyle", &record);
+            next += 1;
             if self.virtualized {
                 obj(
                     &mut b,
                     "ScrollConstraint",
-                    &[("parentId", U(1)), ("virtualize", B(true))],
+                    &[("parentId", U(fade_id)), ("virtualize", B(true))],
                 );
+                next += 1;
             }
             if let Some(color) = self.fade_color {
-                let fill = 4 + u64::from(self.virtualized);
-                obj(&mut b, "Fill", &[("parentId", U(1))]);
+                let fill = next;
+                next += 1;
+                obj(&mut b, "Fill", &[("parentId", U(fade_id))]);
                 obj(
                     &mut b,
                     "SolidColor",
                     &[("parentId", U(fill)), ("colorValue", Color(color))],
                 );
+                next += 1;
             }
-            list_parent = 1;
+            list_parent = fade_id;
+        }
+        if let Some((at, size)) = self.mask {
+            let source = next;
+            next += 1;
+            obj(
+                &mut b,
+                "Node",
+                &[("name", S("mask source")), ("parentId", U(0))],
+            );
+            let shape = next;
+            next += 1;
+            obj(
+                &mut b,
+                "Shape",
+                &[
+                    ("parentId", U(source)),
+                    ("x", F(at.0 + size.0 / 2.0)),
+                    ("y", F(at.1 + size.1 / 2.0)),
+                ],
+            );
+            obj(
+                &mut b,
+                "Rectangle",
+                &[
+                    ("parentId", U(shape)),
+                    ("width", F(size.0)),
+                    ("height", F(size.1)),
+                ],
+            );
+            next += 1;
+            let fill = next;
+            next += 1;
+            obj(&mut b, "Fill", &[("parentId", U(shape))]);
+            obj(
+                &mut b,
+                "SolidColor",
+                &[("parentId", U(fill)), ("colorValue", Color(0xffff_ffff))],
+            );
+            next += 1;
+            let content = next;
+            next += 1;
+            obj(
+                &mut b,
+                "Node",
+                &[("name", S("masked")), ("parentId", U(list_parent))],
+            );
+            obj(
+                &mut b,
+                "LayerMask",
+                &[("parentId", U(content)), ("sourceId", U(source))],
+            );
+            let _ = next;
+            list_parent = content;
         }
         obj(
             &mut b,

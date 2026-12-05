@@ -2632,4 +2632,208 @@ mod tests {
         }
         assert!(saw_bracket, "found fading box bracket in sorted draw list");
     }
+
+    /// UNIV-7958, round 4 table (`flight` x `LayerMask` on the copy's row):
+    /// a kept raster entered inside a flight (`lift_depth == lifts.len()`) is
+    /// the innermost boundary, so a fading text box inside that mask takes the
+    /// mask's raster bounds instead of losing its picture.
+    #[test]
+    fn a_layer_mask_inside_a_flight_keeps_its_raster_boundary() {
+        use crate::group_opacity_fixture::{Block, Item, Overflow, Scene, Unit};
+        use crate::source::artboard::RasterClips;
+        use crate::{File, RuntimeFactoryHandle};
+        use nuxie_render_api::{PersistentFactory, RecordingFactory};
+
+        let mut factory = PersistentFactory::new(RecordingFactory::new());
+        let scene = Scene {
+            root: Unit {
+                items: vec![Item::Block(Block {
+                    name: Some("fading"),
+                    at: (20.0, 20.0),
+                    size: (120.0, 120.0),
+                    opacity: Some(0.5),
+                    overflow: Overflow::Visible,
+                    items: vec![Item::Title {
+                        at: (10.0, 10.0),
+                        size: (100.0, 40.0),
+                        text: "Hello",
+                        color: 0xff_11_11_11,
+                    }],
+                    ..Block::default()
+                })],
+                ..Unit::css(300.0, 300.0)
+            },
+            units: Vec::new(),
+            photo: None,
+        };
+        let file = File::import(
+            &scene.bytes(),
+            RuntimeFactoryHandle::from_factory(&mut factory).unwrap(),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let root = file.with_file(File::artboard_default).unwrap();
+        for _ in 0..3 {
+            root.advance_default(1.0 / 60.0);
+        }
+        let board = root.core_handle();
+        let fading = root
+            .with_artboard(|artboard| artboard.find_handle::<LayoutComponent>("fading"))
+            .expect("fading box");
+        let proxy = fading
+            .with(|object| {
+                object
+                    .as_layout_component()
+                    .and_then(LayoutComponent::existing_proxy)
+                    .cloned()
+                    .map(RuntimeDrawableOccurrence::runtime_proxy)
+            })
+            .flatten()
+            .expect("fading proxy");
+        let first = root.with_artboard(|artboard| artboard.first_drawable());
+        let mask_bounds = Aabb::from_ltwh(20.0, 20.0, 120.0, 120.0);
+        let mut area = None;
+        crate::css_layout::lift::drawing_lift(&board, None, || {
+            let _raster = Artboard::enter_raster(
+                &board,
+                mask_bounds,
+                RasterClips::Range { first, end: None },
+            );
+            area = box_picture(&board, &proxy, &fading).map(|(_, aabb)| aabb);
+        });
+        assert_eq!(
+            area,
+            Some(mask_bounds),
+            "mask raster entered inside a flight must bound its fading text box"
+        );
+    }
+
+    /// UNIV-7958, round 4 table (`flight` x `node`): inside a flight, a
+    /// clipping box inside the flying copy bounds a fading text descendant,
+    /// while a clipping ancestor strictly above the flying copy is never read.
+    #[test]
+    fn a_clipping_box_inside_a_flight_bounds_its_fading_text_child() {
+        use crate::group_opacity_fixture::{Block, Item, Overflow, Scene, Unit};
+        use crate::{File, RuntimeFactoryHandle};
+        use nuxie_render_api::{PersistentFactory, RecordingFactory};
+
+        let mut factory = PersistentFactory::new(RecordingFactory::new());
+        let scene = Scene {
+            root: Unit {
+                items: vec![
+                    Item::Block(Block {
+                        name: Some("outer_clip"),
+                        at: (0.0, 0.0),
+                        size: (40.0, 40.0),
+                        overflow: Overflow::Hidden,
+                        items: vec![Item::Block(Block {
+                            name: Some("copy_clip"),
+                            at: (10.0, 10.0),
+                            size: (120.0, 120.0),
+                            overflow: Overflow::Hidden,
+                            items: vec![Item::Block(Block {
+                                name: Some("inner_clipped"),
+                                at: (0.0, 0.0),
+                                size: (120.0, 120.0),
+                                opacity: Some(0.5),
+                                overflow: Overflow::Visible,
+                                items: vec![Item::Title {
+                                    at: (10.0, 10.0),
+                                    size: (80.0, 40.0),
+                                    text: "Clipped",
+                                    color: 0xff_11_11_11,
+                                }],
+                                ..Block::default()
+                            })],
+                            ..Block::default()
+                        })],
+                        ..Block::default()
+                    }),
+                    Item::Block(Block {
+                        name: Some("outer_skipped"),
+                        at: (0.0, 0.0),
+                        size: (40.0, 40.0),
+                        overflow: Overflow::Hidden,
+                        items: vec![Item::Block(Block {
+                            name: Some("copy_open"),
+                            at: (10.0, 10.0),
+                            size: (120.0, 120.0),
+                            overflow: Overflow::Visible,
+                            items: vec![Item::Block(Block {
+                                name: Some("inner_open"),
+                                at: (0.0, 0.0),
+                                size: (120.0, 120.0),
+                                opacity: Some(0.5),
+                                overflow: Overflow::Visible,
+                                items: vec![Item::Title {
+                                    at: (10.0, 10.0),
+                                    size: (80.0, 40.0),
+                                    text: "Open",
+                                    color: 0xff_11_11_11,
+                                }],
+                                ..Block::default()
+                            })],
+                            ..Block::default()
+                        })],
+                        ..Block::default()
+                    }),
+                ],
+                ..Unit::css(300.0, 300.0)
+            },
+            units: Vec::new(),
+            photo: None,
+        };
+        let file = File::import(
+            &scene.bytes(),
+            RuntimeFactoryHandle::from_factory(&mut factory).unwrap(),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let root = file.with_file(File::artboard_default).unwrap();
+        for _ in 0..3 {
+            root.advance_default(1.0 / 60.0);
+        }
+        let board = root.core_handle();
+        let find = |name: &str| {
+            root.with_artboard(|artboard| artboard.find_handle::<LayoutComponent>(name))
+                .expect(name)
+        };
+        let proxy_of = |handle: &CoreHandle| {
+            handle
+                .with(|object| {
+                    object
+                        .as_layout_component()
+                        .and_then(LayoutComponent::existing_proxy)
+                        .cloned()
+                        .map(RuntimeDrawableOccurrence::runtime_proxy)
+                })
+                .flatten()
+                .expect("proxy")
+        };
+        let inner_clipped = find("inner_clipped");
+        let proxy_clipped = proxy_of(&inner_clipped);
+        let mut clipped_area = None;
+        crate::css_layout::lift::drawing_lift(&board, None, || {
+            clipped_area = box_picture(&board, &proxy_clipped, &inner_clipped).map(|(_, a)| a);
+        });
+        assert_eq!(
+            clipped_area,
+            Some(Aabb::from_ltwh(10.0, 10.0, 120.0, 120.0)),
+            "clipping copy root must bound its fading text child without reading outer_clip"
+        );
+        let inner_open = find("inner_open");
+        let proxy_open = proxy_of(&inner_open);
+        let mut open_area = None;
+        crate::css_layout::lift::drawing_lift(&board, None, || {
+            open_area = box_picture(&board, &proxy_open, &inner_open).map(|(_, a)| a);
+        });
+        assert_eq!(
+            open_area, None,
+            "non-clipping copy root must not pick up outer_skipped above the flight"
+        );
+    }
 }

@@ -3,7 +3,8 @@
 //! dropped (`PagePlayer::fit_router`).
 use super::*;
 use crate::page_player::{
-    DriverFault, DriverRound, HostDriver, PagePlayer, Playback, SceneWriter, Step,
+    DriverFault, DriverRound, HostDriver, PagePlayer, Playback, Pointer, PointerKind, SceneObject,
+    SceneWriter, Step,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -148,4 +149,94 @@ fn a_driver_on_a_routed_static_page_receives_the_router() {
         vec![true],
         "SceneWriter on a routed static page must receive the router"
     );
+}
+
+struct QueuedReset {
+    target: Rc<RefCell<Option<SceneObject>>>,
+}
+
+impl HostDriver for QueuedReset {
+    fn drive(
+        &mut self,
+        round: DriverRound<'_>,
+        scene: &mut SceneWriter<'_>,
+    ) -> Result<(), DriverFault> {
+        if round.index == 0
+            && let Some(target) = self.target.borrow_mut().take()
+        {
+            scene
+                .reset(&target)
+                .map_err(|error| DriverFault(format!("reset failed: {error:?}")))?;
+        }
+        Ok(())
+    }
+}
+
+/// Resetting a pressable box or an ancestor while a press is held drops the
+/// held press so the following lift reports no tap, on both a state-machine
+/// page and a routed static page.
+#[test]
+fn a_reset_drops_a_held_press_on_both_a_played_and_a_static_page() {
+    let pointer = |kind| Pointer {
+        kind,
+        x: 60.0,
+        y: 20.0,
+        pointer_id: 7,
+        timestamp_seconds: 0.0,
+    };
+    for is_static in [false, true] {
+        for reset_target in [B, ROW] {
+            let live = Live::load(&fixtures::pressable_row(false)).expect("scene loads");
+            live.frame(0.0);
+            let mut board = board_of(&live);
+            let mut playback = if is_static {
+                Playback::StaticArtboard
+            } else {
+                played_machine(&live)
+            };
+            let player = PagePlayer::default();
+            let pending_reset = Rc::new(RefCell::new(None));
+            player
+                .set_driver(Some(Box::new(QueuedReset {
+                    target: pending_reset.clone(),
+                })))
+                .expect("set driver");
+
+            player
+                .step(
+                    &mut board,
+                    &mut playback,
+                    Step {
+                        pointers: vec![pointer(PointerKind::Down)],
+                        ..Step::default()
+                    },
+                    &[],
+                    None,
+                )
+                .expect("down step");
+
+            *pending_reset.borrow_mut() = Some(SceneObject::root(reset_target as usize));
+            player
+                .step(&mut board, &mut playback, Step::default(), &[], None)
+                .expect("reset step");
+
+            let up = player
+                .step(
+                    &mut board,
+                    &mut playback,
+                    Step {
+                        pointers: vec![pointer(PointerKind::Up)],
+                        ..Step::default()
+                    },
+                    &[],
+                    None,
+                )
+                .expect("up step");
+            assert!(
+                up.presses.is_empty(),
+                "reset of {reset_target} (static={is_static}) must drop the held press, got {:?}",
+                up.presses
+            );
+        }
+    }
 }

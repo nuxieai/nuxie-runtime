@@ -458,6 +458,12 @@ pub trait ListenerGroupBehavior {
     fn press_element(&self) -> Option<CoreHandle> {
         None
     }
+    /// Our layer (UNIV-7709): the tree element this group sits on: a listener
+    /// group resolves its target id through `resolve`, and a press group
+    /// returns its element directly.
+    fn target_element(&self, _resolve: &dyn Fn(u32) -> Option<CoreHandle>) -> Option<CoreHandle> {
+        None
+    }
     fn pointer_button(&self, _id: i32) -> PointerButton {
         PointerButton::Primary
     }
@@ -577,6 +583,18 @@ impl ListenerGroupBehavior for ListenerGroup {
     }
     fn listener_handle(&self) -> Option<CoreHandle> {
         self.listener.clone()
+    }
+    fn target_element(&self, resolve: &dyn Fn(u32) -> Option<CoreHandle>) -> Option<CoreHandle> {
+        let target_id = self
+            .listener
+            .as_ref()?
+            .with(|listener| {
+                listener
+                    .as_state_machine_listener()
+                    .map(|listener| listener.target_id())
+            })
+            .flatten()?;
+        resolve(target_id)
     }
     fn mark_in_css(&self) {
         self.in_css.set(true);

@@ -114,6 +114,9 @@ impl ListenerGroupBehavior for PressGroup {
     fn press_element(&self) -> Option<CoreHandle> {
         Some(self.element.clone())
     }
+    fn target_element(&self, _resolve: &dyn Fn(u32) -> Option<CoreHandle>) -> Option<CoreHandle> {
+        Some(self.element.clone())
+    }
     fn tracked_pointer_ids(&self) -> Vec<i32> {
         self.gesture.tracked_pointer_ids()
     }
@@ -138,7 +141,8 @@ impl ListenerGroupBehavior for PressGroup {
     fn is_consumed(&self) -> bool {
         self.gesture.is_consumed()
     }
-    /// A press group hears presses only: a move skips its hit.
+    /// A press group does not hear hover; its cover clears move early-out via
+    /// `HitDrawable::add_press_group` without marking the hit as hover-listening.
     fn can_early_out(&self, _drawable: &Component) -> bool {
         true
     }

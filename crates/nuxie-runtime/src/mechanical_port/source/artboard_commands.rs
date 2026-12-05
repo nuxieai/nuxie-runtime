@@ -575,6 +575,17 @@ pub struct BatchApplied {
 }
 
 /// What commands applied to one instance keep.
+type FollowingMachineWeak = std::rc::Weak<
+    std::cell::RefCell<
+        crate::mechanical_port::source::animation::state_machine_instance::StateMachineInstance,
+    >,
+>;
+
+struct FollowingMachine {
+    machine: FollowingMachineWeak,
+    sources: Option<crate::mechanical_port::source::animation::state_machine_instance::TreeSources>,
+}
+
 #[derive(Default)]
 pub(super) struct CommandTree {
     /// Each live object created by command: its handle and table slot.
@@ -593,26 +604,17 @@ pub(super) struct CommandTree {
     /// exits.
     motions: artboard_motions::Motions,
     /// Our layer (UNIV-8082): the one owner for the state machine instances
-    /// that batches on this artboard must tell. Populated only on the batch
-    /// path (and on bind after a batch has already created `CommandTree`),
-    /// never for a file no batch has reached.
-    following_machines: Vec<
-        std::rc::Weak<
-            std::cell::RefCell<
-                crate::mechanical_port::source::animation::state_machine_instance::StateMachineInstance,
-            >,
-        >,
-    >,
+    /// that batches on this artboard must tell, together with each machine's
+    /// `TreeSources`. Populated only on the batch path (and on bind after a
+    /// batch has already created `CommandTree`), never for a file no batch
+    /// has reached.
+    following_machines: Vec<FollowingMachine>,
     /// Our layer (UNIV-8082): text styles served to a machine before its first
     /// command batch on a CSS-mode or command-built artboard, where
     /// `push_served_hit` may not have created a hit yet. Never populated for a
     /// non-CSS Rive-made file with no command batch.
     served_styles: Vec<(
-        std::rc::Weak<
-            std::cell::RefCell<
-                crate::mechanical_port::source::animation::state_machine_instance::StateMachineInstance,
-            >,
-        >,
+        FollowingMachineWeak,
         CoreHandle,
         crate::mechanical_port::source::text::text_style_reference::TextStyleReferenceWeak,
     )>,
@@ -621,14 +623,21 @@ pub(super) struct CommandTree {
 impl CommandTree {
     pub(super) fn record_served_style(
         &mut self,
-        machine: std::rc::Weak<
-            std::cell::RefCell<
-                crate::mechanical_port::source::animation::state_machine_instance::StateMachineInstance,
-            >,
-        >,
+        machine: FollowingMachineWeak,
         text: CoreHandle,
         style: crate::mechanical_port::source::text::text_style_reference::TextStyleReferenceWeak,
     ) {
+        self.following_machines
+            .retain(|known| known.machine.strong_count() > 0);
+        if let Some(entry) = self
+            .following_machines
+            .iter_mut()
+            .find(|known| known.machine.ptr_eq(&machine))
+            && let Some(sources) = entry.sources.as_mut()
+        {
+            sources.served.push((text, style));
+            return;
+        }
         self.served_styles
             .retain(|(known, _, _)| known.strong_count() > 0);
         self.served_styles.push((machine, text, style));
@@ -636,11 +645,7 @@ impl CommandTree {
 
     pub(super) fn take_served_styles(
         &mut self,
-        machine: &std::rc::Weak<
-            std::cell::RefCell<
-                crate::mechanical_port::source::animation::state_machine_instance::StateMachineInstance,
-            >,
-        >,
+        machine: &FollowingMachineWeak,
     ) -> Vec<(
         CoreHandle,
         crate::mechanical_port::source::text::text_style_reference::TextStyleReferenceWeak,
@@ -660,22 +665,63 @@ impl CommandTree {
         self.served_styles = keep;
         taken
     }
-    pub(super) fn register_machine(
+
+    pub(super) fn register_machine(&mut self, machine: FollowingMachineWeak) {
+        self.following_machines
+            .retain(|known| known.machine.strong_count() > 0);
+        if !self
+            .following_machines
+            .iter()
+            .any(|known| known.machine.ptr_eq(&machine))
+        {
+            self.following_machines.push(FollowingMachine {
+                machine,
+                sources: None,
+            });
+        }
+    }
+
+    pub(super) fn forget_machine(&mut self, machine: &FollowingMachineWeak) {
+        self.following_machines
+            .retain(|known| known.machine.strong_count() > 0 && !known.machine.ptr_eq(machine));
+        self.served_styles
+            .retain(|(known, _, _)| known.strong_count() > 0 && !known.ptr_eq(machine));
+    }
+
+    pub(super) fn take_machine_sources(
         &mut self,
-        machine: std::rc::Weak<
+        machine: &std::rc::Rc<
             std::cell::RefCell<
                 crate::mechanical_port::source::animation::state_machine_instance::StateMachineInstance,
             >,
         >,
-    ) {
+    ) -> Option<crate::mechanical_port::source::animation::state_machine_instance::TreeSources>
+    {
+        let weak = std::rc::Rc::downgrade(machine);
         self.following_machines
-            .retain(|known| known.strong_count() > 0);
-        if !self
+            .iter_mut()
+            .find(|known| known.machine.ptr_eq(&weak))
+            .and_then(|known| known.sources.take())
+    }
+
+    pub(super) fn put_machine_sources(
+        &mut self,
+        machine: &std::rc::Rc<
+            std::cell::RefCell<
+                crate::mechanical_port::source::animation::state_machine_instance::StateMachineInstance,
+            >,
+        >,
+        sources: Option<
+            crate::mechanical_port::source::animation::state_machine_instance::TreeSources,
+        >,
+    ) {
+        let weak = std::rc::Rc::downgrade(machine);
+        if let Some(entry) = self
             .following_machines
-            .iter()
-            .any(|known| known.ptr_eq(&machine))
+            .iter_mut()
+            .find(|known| known.machine.ptr_eq(&weak))
         {
-            self.following_machines.push(machine);
+            entry.sources = sources;
         }
     }
 
@@ -690,7 +736,7 @@ impl CommandTree {
     >{
         self.following_machines
             .iter()
-            .filter_map(std::rc::Weak::upgrade)
+            .filter_map(|known| known.machine.upgrade())
             .collect()
     }
     /// Whether the exit owner's index of leaving roots is not empty: some
@@ -1949,6 +1995,7 @@ impl Artboard {
         // into `CommandTree` (the one batch-path owner) and tell each before
         // the drops remove anything from the arena, paired with
         // `follow_batch` below.
+        let mut batch_sources = Vec::new();
         if !batch_machines.is_empty() {
             root.with_downcast_mut::<Artboard, _>(|artboard| {
                 let objects_len = artboard.objects.len();
@@ -1961,11 +2008,18 @@ impl Artboard {
                 for machine in &batch_machines {
                     tree.register_machine(std::rc::Rc::downgrade(machine));
                 }
+                if follows {
+                    batch_sources = batch_machines
+                        .iter()
+                        .map(|machine| tree.take_machine_sources(machine))
+                        .collect();
+                }
             });
         }
         if follows {
             crate::mechanical_port::source::animation::state_machine_instance::StateMachineInstance::before_batch_changes(
                 &batch_machines,
+                &mut batch_sources,
                 &plan.dropped,
             );
         }
@@ -2054,7 +2108,17 @@ impl Artboard {
         };
         crate::hosted_scene::batch_applied(root, &receipt);
         if follows {
-            crate::mechanical_port::source::animation::state_machine_instance::StateMachineInstance::follow_batch(&batch_machines);
+            crate::mechanical_port::source::animation::state_machine_instance::StateMachineInstance::follow_batch(
+                &batch_machines,
+                &mut batch_sources,
+            );
+            root.with_downcast_mut::<Artboard, _>(|artboard| {
+                if let Some(tree) = artboard.command_tree.as_deref_mut() {
+                    for (machine, sources) in batch_machines.iter().zip(batch_sources) {
+                        tree.put_machine_sources(machine, sources);
+                    }
+                }
+            });
         }
         Ok(receipt)
     }
@@ -3578,17 +3642,20 @@ impl RuntimeArtboardInstanceHandle {
     /// this artboard, register a newly bound state machine so subsequent
     /// batches (including `apply_exit_ends`) reach it. Does nothing for a
     /// file no batch has reached (`command_tree` is `None`).
-    pub(crate) fn register_machine_if_command_tree(
-        &self,
-        machine: std::rc::Weak<
-            std::cell::RefCell<
-                crate::mechanical_port::source::animation::state_machine_instance::StateMachineInstance,
-            >,
-        >,
-    ) {
+    pub(crate) fn register_machine_if_command_tree(&self, machine: FollowingMachineWeak) {
         self.with_artboard_mut(|artboard| {
             if let Some(tree) = artboard.command_tree.as_mut() {
                 tree.register_machine(machine);
+            }
+        });
+    }
+
+    /// Release `TreeSources` stored in `CommandTree` when a following machine
+    /// drops. Never called for a file no batch has reached.
+    pub(crate) fn forget_following_machine(&self, machine: &FollowingMachineWeak) {
+        self.with_artboard_mut(|artboard| {
+            if let Some(tree) = artboard.command_tree.as_mut() {
+                tree.forget_machine(machine);
             }
         });
     }

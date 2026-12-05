@@ -4316,10 +4316,6 @@ pub struct StateMachineInstance {
     /// second finger on the same scroll restarts it).
     scroll_taken_presses: Vec<i32>,
     listener_groups: Vec<RuntimeListenerGroupHandle>,
-    /// What the tree part is derived from when this machine follows a command
-    /// tree (UNIV-7709, UNIV-8074). Absent until the first command batch
-    /// reaches the machine; `follows_tree()` reads its presence.
-    tree_sources: Sidecar<TreeSources>,
     host_dispatching: Rc<Cell<bool>>,
     capture_run_by_host: bool,
     in_pointer_miss: bool,
@@ -4330,12 +4326,15 @@ pub struct StateMachineInstance {
     parent_state_machine_instance: RuntimeStateMachineInstanceWeakHandle,
     parent_nested_artboard: Option<CoreHandle>,
     pub(crate) data_bind_container: DataBindContainer,
-    /// The artboard's draw order count the hits were last sorted against,
-    /// as upstream's `m_drawOrderChangeCounter` (0 when the machine is
-    /// made). Our layer (UNIV-7709): none after a batch derived the tree
-    /// part again, against a draw order the batch had not sorted yet; the
-    /// hits are owed a sort whatever the count then.
-    hits_sorted_at: Option<u8>,
+    draw_order_change_counter: u8,
+    /// Our layer (UNIV-8074, UNIV-8082): true once a command batch has reached
+    /// this machine (`TreeSources` lives on `Artboard::command_tree`); false
+    /// for every Rive-made file with no command batch. Fits in struct padding.
+    follows_tree: bool,
+    /// Our layer (UNIV-8082): set when a batch re-derives hits against an
+    /// unsorted draw order so the next advance sorts them even if the counter
+    /// wrapped. Fits in struct padding.
+    hit_sort_owed: bool,
     reporting: Sidecar<SMIReporting>,
     bindables: Sidecar<SMIBindables>,
     // Shared cell preserves synchronous focus enqueue while the SMI is borrowed.
@@ -4363,11 +4362,11 @@ pub struct StateMachineInstance {
 /// (`rederive_tree_part`), and what the tree part made that holds state is
 /// kept by its source.
 #[derive(Default)]
-struct TreeSources {
+pub(crate) struct TreeSources {
     /// Each pointer listener's group, in listener order.
     pointer_listeners: Vec<PointerListener>,
     /// The text styles a host served (`serve_text_style_weak`), in order.
-    served: Vec<(CoreHandle, TextStyleReferenceWeak)>,
+    pub(crate) served: Vec<(CoreHandle, TextStyleReferenceWeak)>,
     /// Kept by source: what each component that provides listeners
     /// provided, in table order.
     provided: Vec<ProvidedSource>,
@@ -4540,7 +4539,6 @@ impl StateMachineInstance {
             scroll_taken: Vec::new(),
             scroll_taken_presses: Vec::new(),
             listener_groups: Vec::new(),
-            tree_sources: Sidecar::default(),
             host_dispatching: Rc::new(Cell::new(false)),
             capture_run_by_host: false,
             in_pointer_miss: false,
@@ -4549,7 +4547,9 @@ impl StateMachineInstance {
             parent_state_machine_instance: RuntimeStateMachineInstanceWeakHandle::default(),
             parent_nested_artboard: None,
             data_bind_container: DataBindContainer::default(),
-            hits_sorted_at: Some(0),
+            draw_order_change_counter: 0,
+            follows_tree: false,
+            hit_sort_owed: false,
             reporting: Sidecar::default(),
             bindables: Sidecar::default(),
             input_extras: Rc::new(RefCell::new(Sidecar::default())),
@@ -5262,14 +5262,18 @@ impl StateMachineInstance {
         }
     }
 
-    /// Our layer (UNIV-8074): populate `tree_sources` lazily when the first
-    /// command batch reaches this machine, from the live lists built by `new`
-    /// and any `serve_text_style_weak` calls. A machine that never receives a
-    /// command batch keeps `tree_sources` absent (`follows_tree()` is false)
-    /// and allocates nothing for it.
-    fn ensure_tree_sources(&mut self) -> &mut TreeSources {
-        if self.tree_sources.get().is_some() {
-            return self.tree_sources.get_mut().expect("allocated tree sources");
+    /// Our layer (UNIV-8074, UNIV-8082): populate `TreeSources` (owned by
+    /// `Artboard::command_tree`) lazily when the first command batch reaches
+    /// this machine, from the live lists built by `new` and any recorded
+    /// `serve_text_style_weak` calls. A machine that never receives a command
+    /// batch keeps `follows_tree` false and allocates nothing for it.
+    fn ensure_tree_sources<'a>(
+        &mut self,
+        slot: &'a mut Option<TreeSources>,
+    ) -> &'a mut TreeSources {
+        self.follows_tree = true;
+        if slot.is_some() {
+            return slot.as_mut().expect("allocated tree sources");
         }
         let mut sources = TreeSources::default();
         let capture_groups = self
@@ -5401,9 +5405,7 @@ impl StateMachineInstance {
                 }
             }
         }
-        let slot = self.tree_sources.ensure_allocated();
-        *slot = sources;
-        slot
+        slot.insert(sources)
     }
 
     /// Our layer (UNIV-7709): the machine's tree part, derived from the
@@ -5423,26 +5425,20 @@ impl StateMachineInstance {
     /// input's group by the text input. Everything else is made again, as
     /// `new` makes it. A kept group holds its gesture and nothing it learned
     /// of the old tree (`rederive_tree_part`).
-    fn derive_tree_part(&mut self, previous: &mut PreviousTreePart) {
+    fn derive_tree_part(&mut self, previous: &mut PreviousTreePart, sources: &mut TreeSources) {
         let objects: Vec<CoreHandle> = self
             .artboard_instance
             .with_artboard(|artboard| artboard.objects().iter().flatten().cloned().collect())
             .expect("a state machine retains its ArtboardInstance");
         self.derive_listener_groups(previous);
         let mut hit_lookup = HashMap::new();
-        self.derive_pointer_hits(&mut hit_lookup);
-        self.derive_provided_listeners(&objects, &mut hit_lookup, previous);
-        self.derive_hosted_hit_components(previous);
+        self.derive_pointer_hits(&mut hit_lookup, sources);
+        self.derive_provided_listeners(&objects, &mut hit_lookup, previous, sources);
+        self.derive_hosted_hit_components(previous, sources);
         self.derive_text_style_runs(&objects);
-        self.derive_text_inputs(&objects, previous);
+        self.derive_text_inputs(&objects, previous, sources);
         self.derive_scripted_input_groups(&objects, previous);
-        let served = self
-            .tree_sources
-            .get()
-            .expect("derive_tree_part runs only when following a tree")
-            .served
-            .clone();
-        for (text, style) in served {
+        for (text, style) in sources.served.clone() {
             if text.is_alive() {
                 self.push_served_hit(&text, &style);
             }
@@ -5468,41 +5464,51 @@ impl StateMachineInstance {
 
     pub(crate) fn before_batch_changes(
         machines: &[Rc<RefCell<StateMachineInstance>>],
+        sources: &mut [Option<TreeSources>],
         gone: &std::collections::HashSet<CoreHandle>,
     ) {
-        for machine in machines {
+        for (machine, machine_sources) in machines.iter().zip(sources.iter_mut()) {
             machine
                 .try_borrow_mut()
                 .expect("no bound state machine instance is borrowed while a batch applies")
-                .prepare_for_batch(gone);
+                .prepare_for_batch(machine_sources, gone);
         }
     }
 
     /// Our layer (UNIV-7709): every state machine instance bound to the
     /// instance derives its tree part again, after a batch of commands edited
     /// that tree (`Artboard::apply_commands`).
-    pub(crate) fn follow_batch(machines: &[Rc<RefCell<StateMachineInstance>>]) {
-        for machine in machines {
+    pub(crate) fn follow_batch(
+        machines: &[Rc<RefCell<StateMachineInstance>>],
+        sources: &mut [Option<TreeSources>],
+    ) {
+        for (machine, machine_sources) in machines.iter().zip(sources.iter_mut()) {
             machine
                 .try_borrow_mut()
                 .expect("no bound state machine instance is borrowed while a batch applies")
-                .rederive_tree_part();
+                .rederive_tree_part(machine_sources);
         }
     }
 
-    /// Our layer (UNIV-8074): the one gate read by every command-following
-    /// path on `StateMachineInstance`. False for every Rive-made file with no
-    /// command batch; true once a command batch allocates `tree_sources`.
+    /// Our layer (UNIV-8074, UNIV-8082): the one gate read by every
+    /// command-following path on `StateMachineInstance`. False for every
+    /// Rive-made file with no command batch; true once a command batch
+    /// reaches this machine.
     fn follows_tree(&self) -> bool {
-        self.tree_sources.get().is_some()
+        self.follows_tree
     }
 
     /// Undo pointer claims and end every held gesture on objects in `gone`
     /// while those objects and everything they name are still alive
     /// (`before_batch_changes`). Paired with `rederive_tree_part`.
-    fn prepare_for_batch(&mut self, gone: &std::collections::HashSet<CoreHandle>) {
+    fn prepare_for_batch(
+        &mut self,
+        sources_slot: &mut Option<TreeSources>,
+        gone: &std::collections::HashSet<CoreHandle>,
+    ) {
+        let sources = self.ensure_tree_sources(sources_slot);
         debug_assert!(
-            self.ensure_tree_sources().pending_batch_claims.is_empty(),
+            sources.pending_batch_claims.is_empty(),
             "before_batch_changes pairs with follow_batch"
         );
         // A claim turned off the pointer in the hits and capture groups in
@@ -5522,7 +5528,7 @@ impl StateMachineInstance {
                 group.with_group(|group| group.enable(claim.pointer_id));
             }
         }
-        self.ensure_tree_sources().pending_batch_claims = claims;
+        sources.pending_batch_claims = claims;
         if gone.is_empty() {
             return;
         }
@@ -5534,10 +5540,6 @@ impl StateMachineInstance {
                 self.scroll_latch = None;
             } else if let Some(hit) = latch.as_hit_drawable() {
                 let mut cancelled = false;
-                let sources = self
-                    .tree_sources
-                    .get()
-                    .expect("ensure_tree_sources allocated above");
                 for group in hit.listeners.borrow().iter() {
                     let is_gone_provider = sources.provided.iter().any(|source| {
                         gone.contains(&source.provider)
@@ -5565,10 +5567,6 @@ impl StateMachineInstance {
                 list.push(group.clone());
             }
         };
-        let sources = self
-            .tree_sources
-            .get()
-            .expect("ensure_tree_sources allocated above");
         for source in &sources.provided {
             if gone.contains(&source.provider) {
                 for (group, _) in &source.groups {
@@ -5727,8 +5725,8 @@ impl StateMachineInstance {
     /// tree, but for the gestures and focus it holds. What it holds across
     /// the batch is then fitted to the part derived again
     /// (`fit_held_pointers`).
-    fn rederive_tree_part(&mut self) {
-        self.ensure_tree_sources();
+    fn rederive_tree_part(&mut self, sources_slot: &mut Option<TreeSources>) {
+        let sources = self.ensure_tree_sources(sources_slot);
         #[cfg(test)]
         REDERIVE_COUNT.with(|count| count.set(count.get() + 1));
         let had_capture_hits = self
@@ -5737,19 +5735,12 @@ impl StateMachineInstance {
         // Claims were taken out and undone before the drops in
         // `prepare_for_batch`; `fit_held_pointers` puts the surviving ones
         // back fitted to the new tree.
-        let (claims, mut previous) = {
-            let sources = self
-                .tree_sources
-                .get_mut()
-                .expect("ensure_tree_sources allocated above");
-            let claims = std::mem::take(&mut sources.pending_batch_claims);
-            let previous = PreviousTreePart {
-                provided: std::mem::take(&mut sources.provided),
-                hosted: std::mem::take(&mut sources.hosted),
-                text_inputs: std::mem::take(&mut sources.text_inputs),
-                ..PreviousTreePart::default()
-            };
-            (claims, previous)
+        let claims = std::mem::take(&mut sources.pending_batch_claims);
+        let mut previous = PreviousTreePart {
+            provided: std::mem::take(&mut sources.provided),
+            hosted: std::mem::take(&mut sources.hosted),
+            text_inputs: std::mem::take(&mut sources.text_inputs),
+            ..PreviousTreePart::default()
         };
         let old_hits = std::mem::take(&mut self.hit_components);
         let old_groups = std::mem::take(&mut self.listener_groups);
@@ -5769,10 +5760,7 @@ impl StateMachineInstance {
         // what a component provided, each text input's) forgets what it
         // learned of the old tree; deriving the part teaches it again, as it
         // teaches a group made for the edited tree.
-        let kept_groups = self
-            .tree_sources
-            .get()
-            .expect("ensure_tree_sources allocated above")
+        let kept_groups = sources
             .pointer_listeners
             .iter()
             .map(|pointer| &pointer.group)
@@ -5786,11 +5774,11 @@ impl StateMachineInstance {
         for group in kept_groups {
             group.with_group(|group| group.forget_tree_facts());
         }
-        self.derive_tree_part(&mut previous);
+        self.derive_tree_part(&mut previous, sources);
         // The derive sorted the hits to a draw order the batch has not
         // sorted yet: they are owed a sort at the next advance, whatever
         // the artboard's count then.
-        self.hits_sorted_at = None;
+        self.hit_sort_owed = true;
         self.cancel_gone_targets(&old_hits, &old_capture_hits);
         self.fit_held_pointers(&claims);
         let has_capture_hits = self
@@ -6070,18 +6058,16 @@ impl StateMachineInstance {
 
     /// The pointer listeners' hits, each listener's group (made once) on
     /// the hits of the target it names, where that target is in the tree.
-    fn derive_pointer_hits(&mut self, hit_lookup: &mut HashMap<RuntimeDrawableOccurrence, usize>) {
-        let pointer_listeners = self
-            .tree_sources
-            .get()
-            .expect("derive_pointer_hits runs only when following a tree")
-            .pointer_listeners
-            .clone();
+    fn derive_pointer_hits(
+        &mut self,
+        hit_lookup: &mut HashMap<RuntimeDrawableOccurrence, usize>,
+        sources: &TreeSources,
+    ) {
         for PointerListener {
             listener,
             group,
             capture,
-        } in pointer_listeners
+        } in sources.pointer_listeners.clone()
         {
             let target = self.resolve_artboard_object(Self::listener_target_id(&listener));
             if let Some(target) = target.as_ref() {
@@ -6149,6 +6135,7 @@ impl StateMachineInstance {
         objects: &[CoreHandle],
         hit_lookup: &mut HashMap<RuntimeDrawableOccurrence, usize>,
         previous: &mut PreviousTreePart,
+        sources: &mut TreeSources,
     ) {
         for object in objects {
             let Some(provider) = ListenerGroupProvider::from(object) else {
@@ -6173,11 +6160,7 @@ impl StateMachineInstance {
                 self.listener_groups.push(group.clone());
             }
             self.hit_components.extend(source.hits.iter().cloned());
-            self.tree_sources
-                .get_mut()
-                .expect("derive_provided_listeners runs only when following a tree")
-                .provided
-                .push(source);
+            sources.provided.push(source);
         }
     }
 
@@ -6215,7 +6198,11 @@ impl StateMachineInstance {
     }
 
     /// A hit for each nested artboard, then for each component list.
-    fn derive_hosted_hit_components(&mut self, previous: &mut PreviousTreePart) {
+    fn derive_hosted_hit_components(
+        &mut self,
+        previous: &mut PreviousTreePart,
+        sources: &mut TreeSources,
+    ) {
         let (nested_artboards, lists) = self
             .artboard_instance
             .with_artboard(|artboard| {
@@ -6241,11 +6228,7 @@ impl StateMachineInstance {
                     pointers_off: HostedPointersOff::default(),
                 }),
             };
-            self.tree_sources
-                .get_mut()
-                .expect("derive_hosted_hit_components runs only when following a tree")
-                .hosted
-                .push((host, hit.clone()));
+            sources.hosted.push((host, hit.clone()));
             self.hit_components.push(hit);
         }
     }
@@ -6255,10 +6238,8 @@ impl StateMachineInstance {
     }
 
     pub fn serve_text_style_weak(&mut self, text: &CoreHandle, style: &TextStyleReferenceWeak) {
-        if let Some(sources) = self.tree_sources.get_mut() {
-            sources.served.push((text.clone(), style.clone()));
-        } else if let Some(artboard) = self.artboard_instance.upgrade()
-            && artboard.records_served_text_styles()
+        if let Some(artboard) = self.artboard_instance.upgrade()
+            && (self.follows_tree || artboard.records_served_text_styles())
         {
             artboard.record_served_text_style(
                 self.occurrence.weak_instance(),
@@ -6321,7 +6302,12 @@ impl StateMachineInstance {
         }
     }
 
-    fn derive_text_inputs(&mut self, objects: &[CoreHandle], previous: &mut PreviousTreePart) {
+    fn derive_text_inputs(
+        &mut self,
+        objects: &[CoreHandle],
+        previous: &mut PreviousTreePart,
+        sources: &mut TreeSources,
+    ) {
         for text_input in objects
             .iter()
             .filter(|object| {
@@ -6336,9 +6322,7 @@ impl StateMachineInstance {
                 Some((_, group)) => group,
                 None => RuntimeListenerGroupHandle::new(Box::new(crate::mechanical_port::source::animation::text_input_listener_group::TextInputListenerGroup::new(text_input.clone()))),
             };
-            self.tree_sources
-                .get_mut()
-                .expect("derive_text_inputs runs only when following a tree")
+            sources
                 .text_inputs
                 .push((text_input.clone(), group.clone()));
             let mut hit = HitDrawable::new(
@@ -7822,13 +7806,14 @@ impl StateMachineInstance {
 
     /// Put the hits back in paint order when the artboard's draw order
     /// changed since they were last sorted, as upstream's advance does, or
-    /// when a batch's derive left them owed a sort (`hits_sorted_at`).
+    /// when a batch's derive left them owed a sort (`hit_sort_owed`).
     fn sort_hits_to_draw_order(&mut self) {
         let counter = self
             .artboard_draw_order_change_counter()
             .expect("a state machine retains its ArtboardInstance");
-        if self.hits_sorted_at != Some(counter) {
-            self.hits_sorted_at = Some(counter);
+        if self.hit_sort_owed || self.draw_order_change_counter != counter {
+            self.draw_order_change_counter = counter;
+            self.hit_sort_owed = false;
             self.sort_hit_components();
         }
     }
@@ -7972,7 +7957,8 @@ impl StateMachineInstance {
         if self.needs_advance.get()
             || self.settling.binds_pending.get()
             || self.data_bind_container.has_data_bind_work()
-            || self.artboard_draw_order_change_counter() != self.hits_sorted_at
+            || self.hit_sort_owed
+            || self.artboard_draw_order_change_counter() != Some(self.draw_order_change_counter)
         {
             return QuietState::Busy;
         }
@@ -8094,9 +8080,6 @@ impl StateMachineInstance {
             listener_groups: _,
             input_extras: _,
             bindables: _,
-            // The pointer listeners' groups, each also in `listener_groups`
-            // or the capture groups: they are reset with those lists.
-            tree_sources: _,
             // Left as they are: the values of the machine's inputs, which its
             // listeners and its host set.
             input_instances: _,
@@ -8141,9 +8124,11 @@ impl StateMachineInstance {
             performing_listener_target: _,
             reporting: _,
             // The artboard's draw order count the hits were last sorted
-            // against, or none while a derive leaves them owed a sort; each
-            // advance compares it with the artboard's.
-            hits_sorted_at: _,
+            // against, and the batch-following flags; each advance compares
+            // them with the artboard's count.
+            draw_order_change_counter: _,
+            follows_tree: _,
+            hit_sort_owed: _,
         } = self;
     }
 
@@ -10069,7 +10054,11 @@ impl Drop for StateMachineInstance {
         self.unbind();
         self.input_instances.clear();
         self.listener_groups.clear();
-        self.tree_sources = Sidecar::default();
+        if self.follows_tree
+            && let Some(artboard) = self.artboard_instance.upgrade()
+        {
+            artboard.forget_following_machine(&self.occurrence.weak_instance());
+        }
         let data_binds = self.data_bind_container.data_binds().to_vec();
         self.data_bind_container.delete_data_binds();
         for data_bind in data_binds {

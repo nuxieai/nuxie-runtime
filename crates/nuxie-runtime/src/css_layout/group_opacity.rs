@@ -381,9 +381,18 @@ fn box_picture(
     } else {
         // Read out of the box's borrow: its proxy's bound reads the box, and
         // the walk of the clips above it starts at the box.
-        let in_force = (!drawn_by_lift(owner))
-            .then(|| crate::source::semantic::semantic_provider::clip_in_force(owner))
-            .flatten();
+        let in_force = match canvas_boundary(owner) {
+            CanvasBoundary::Lifted => None,
+            CanvasBoundary::OwnRaster(raster_board) => {
+                crate::source::semantic::semantic_provider::clip_in_force(
+                    owner,
+                    Some(&raster_board),
+                )
+            }
+            CanvasBoundary::Surface => {
+                crate::source::semantic::semantic_provider::clip_in_force(owner, None)
+            }
+        };
         match (drawn_run(root, proxy, &run.end), in_force) {
             (Term::Area(area), Some(clip)) => Term::of(overlap(area, clip)),
             (Term::Unknown, Some(clip)) => Term::of(clip),
@@ -396,32 +405,51 @@ fn box_picture(
     Some((run.end, area))
 }
 
-/// Whether a lift is drawing on `owner`'s artboard or an artboard that hosts
-/// it: a flight's copy draws out of the clips above its element
-/// (`leave_box_clips`), so the clips the host geometry reads above it are not
-/// all in force there.
-fn drawn_by_lift(owner: &CoreHandle) -> bool {
+/// Where the canvas `owner` is drawing into starts, found by climbing from
+/// `owner`'s artboard through its hosts.
+enum CanvasBoundary {
+    /// A lift is drawing on an artboard below any own-raster boundary: a
+    /// flight's copy draws out of the clips above its element
+    /// (`leave_box_clips`), so those clips are not in force there.
+    Lifted,
+    /// This artboard is drawing into its own offscreen raster
+    /// (`Artboard::drawing_own_raster`, used by BitmapCache and mesh hosts),
+    /// so clips above its host are not in force in that raster and the climb
+    /// stops at it.
+    OwnRaster(CoreHandle),
+    /// Drawing onto the host surface; climb all the way to the root.
+    Surface,
+}
+
+fn canvas_boundary(owner: &CoreHandle) -> CanvasBoundary {
     let mut board = owner
         .with(|object| object.component_artboard_handle())
         .flatten();
     let mut seen = std::collections::HashSet::new();
     while let Some(current) = board {
         if !seen.insert(current.clone()) {
-            return true;
+            return CanvasBoundary::Lifted;
         }
-        let Some((lifting, host)) = current
-            .with_downcast::<Artboard, _>(|artboard| (artboard.drawing_lift > 0, artboard.host()))
-        else {
-            return true;
+        let Some((lifting, own_raster, host)) = current.with_downcast::<Artboard, _>(|artboard| {
+            (
+                artboard.drawing_lift > 0,
+                artboard.drawing_own_raster(),
+                artboard.host(),
+            )
+        }) else {
+            return CanvasBoundary::Lifted;
         };
         if lifting {
-            return true;
+            return CanvasBoundary::Lifted;
+        }
+        if own_raster {
+            return CanvasBoundary::OwnRaster(current);
         }
         board = host
             .and_then(|host| host.with(|object| object.component_artboard_handle()))
             .flatten();
     }
-    false
+    CanvasBoundary::Surface
 }
 
 /// Whether a CSS box's run in the sorted list, its proxy, its content and then

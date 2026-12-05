@@ -56,6 +56,7 @@ pub struct Block {
     pub rotation: f32,
     pub scale: Option<(f32, f32)>,
     pub stroke: Option<(f32, u32)>,
+    pub scroll: bool,
     pub overflow: Overflow,
     /// Its style's corner radius in points, linked on every corner.
     pub radius: Option<f32>,
@@ -650,6 +651,16 @@ impl Board<'_> {
                 let record = self.add("LayoutCssStyle", &record);
                 if let Some(mark) = block.mark {
                     self.marks.push((record, mark));
+                }
+                if block.scroll {
+                    self.add(
+                        "ScrollConstraint",
+                        &[
+                            ("parentId", U(id)),
+                            ("directionValue", U(2)),
+                            ("infinite", B(true)),
+                        ],
+                    );
                 }
                 self.paints(id, block.shadow, block.color, None);
                 if let Some((thickness, color)) = block.stroke {

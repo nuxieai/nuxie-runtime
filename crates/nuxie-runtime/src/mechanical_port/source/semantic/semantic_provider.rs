@@ -604,10 +604,19 @@ impl RenderedClip {
 fn walk_geometry_clips(
     component: &CoreHandle,
     spaces: &[(CoreHandle, Mat2D)],
+    visit: impl FnMut(RenderedClip) -> bool,
+) -> bool {
+    walk_geometry_clips_to(component, spaces, None, visit)
+}
+
+fn walk_geometry_clips_to(
+    component: &CoreHandle,
+    spaces: &[(CoreHandle, Mat2D)],
+    stop: Option<&CoreHandle>,
     mut visit: impl FnMut(RenderedClip) -> bool,
 ) -> bool {
     let mut hosts = None;
-    walk_rendered_clips(component, false, None, false, |artboard, clip, _| {
+    walk_rendered_clips(component, false, stop, false, |artboard, clip, _| {
         let clip = if let Some(artboard) = artboard {
             let find = |spaces: &[(CoreHandle, Mat2D)]| {
                 spaces
@@ -642,6 +651,9 @@ fn host_spaces(spaces: &[(CoreHandle, Mat2D)]) -> Vec<(CoreHandle, Mat2D)> {
         let Some((host, frame, weak)) = child
             .with(|object| {
                 let artboard = object.as_artboard()?;
+                if artboard.drawing_own_raster() {
+                    return None;
+                }
                 let frame_offset = if artboard.frame_origin() {
                     artboard.content_origin()
                 } else {
@@ -711,43 +723,46 @@ pub(crate) fn rendered_geometry_visible_bounds(
 /// The clip in force where `component` draws, as a bound in its artboard's
 /// drawing space: the clips the host geometry reads above it
 /// (`walk_rendered_clips`, its own content clip left out, an artboard's frame
-/// kept, crossing hosts), each by the bound of its path or polygon, and those
-/// bounds joined where they overlap. A bound holds every pixel its clip lets
-/// through, so nothing outside it draws. None when the walk can't finish or
-/// nothing bounds both axes: an axis a clip leaves open reaches
-/// `clip_local_bounds`'s far edge.
-pub(crate) fn clip_in_force(component: &CoreHandle) -> Option<Aabb> {
+/// kept, crossing hosts up to `stop`), each by the bound of its path or
+/// polygon, and those bounds joined where they overlap. With `stop` naming an
+/// artboard drawing into its own raster (`Artboard::drawing_own_raster`), the
+/// walk stops there and includes that raster's own bounds, never climbing into
+/// its host. A bound holds every pixel its clip lets through, so nothing
+/// outside it draws. None when the walk can't finish or nothing bounds both
+/// axes: an axis a clip leaves open reaches `clip_local_bounds`'s far edge.
+pub(crate) fn clip_in_force(component: &CoreHandle, stop: Option<&CoreHandle>) -> Option<Aabb> {
     const OPEN: f32 = 1.0e6;
     let artboard = component
         .with(|object| object.component_artboard_handle())
         .flatten()?;
     let mut bound: Option<Aabb> = None;
-    let complete = walk_geometry_clips(component, &[(artboard, Mat2D::identity())], |clip| {
-        let next = match &clip {
-            RenderedClip::Path(path, _) => path.bounds(),
-            RenderedClip::Polygon(corners) => {
-                let mut bound = Aabb::new(f32::MAX, f32::MAX, f32::MIN, f32::MIN);
-                for corner in corners {
-                    bound = Aabb::new(
-                        bound.left().min(corner.x),
-                        bound.top().min(corner.y),
-                        bound.right().max(corner.x),
-                        bound.bottom().max(corner.y),
-                    );
+    let complete =
+        walk_geometry_clips_to(component, &[(artboard, Mat2D::identity())], stop, |clip| {
+            let next = match &clip {
+                RenderedClip::Path(path, _) => path.bounds(),
+                RenderedClip::Polygon(corners) => {
+                    let mut bound = Aabb::new(f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+                    for corner in corners {
+                        bound = Aabb::new(
+                            bound.left().min(corner.x),
+                            bound.top().min(corner.y),
+                            bound.right().max(corner.x),
+                            bound.bottom().max(corner.y),
+                        );
+                    }
+                    bound
                 }
-                bound
-            }
-        };
-        bound = Some(bound.map_or(next, |bound| {
-            Aabb::new(
-                bound.left().max(next.left()),
-                bound.top().max(next.top()),
-                bound.right().min(next.right()),
-                bound.bottom().min(next.bottom()),
-            )
-        }));
-        true
-    });
+            };
+            bound = Some(bound.map_or(next, |bound| {
+                Aabb::new(
+                    bound.left().max(next.left()),
+                    bound.top().max(next.top()),
+                    bound.right().min(next.right()),
+                    bound.bottom().min(next.bottom()),
+                )
+            }));
+            true
+        });
     let bound = bound.filter(|_| complete)?;
     (bound.left() > -OPEN && bound.top() > -OPEN && bound.right() < OPEN && bound.bottom() < OPEN)
         .then_some(bound)
@@ -832,7 +847,8 @@ fn walk_rendered_clips(
                 .component_parent_handle()
                 .or_else(|| object.as_artboard().and_then(Artboard::host));
             let fallback = if let Some(artboard) = object.as_artboard() {
-                artboard.clip().then(|| {
+                let own_raster = stop == Some(&owner) && artboard.drawing_own_raster();
+                (artboard.clip() || own_raster).then(|| {
                     let origin = artboard.content_origin();
                     let bounds = Aabb::from_ltwh(
                         -origin.x,
@@ -852,7 +868,12 @@ fn walk_rendered_clips(
                             )),
                         )
                     });
-                    (bounds_corners(bounds), Some(owner.clone()), shapes)
+                    (
+                        bounds_corners(bounds),
+                        Some(owner.clone()),
+                        shapes,
+                        artboard.clip(),
+                    )
                 })
             } else if skip_own
                 || lifted_past
@@ -879,12 +900,15 @@ fn walk_rendered_clips(
                             bounds_corners(layout.clip_local_bounds()).map(|point| world * point),
                             layout.artboard_handle(),
                             shapes.then(|| box_clip_shapes(layout, world)),
+                            true,
                         )
                     })
             };
-            let clip = fallback.map(|(corners, artboard, shapes)| {
+            let clip = fallback.map(|(corners, artboard, shapes, use_path)| {
                 let layout = object.as_layout_component_mut().expect("layout clip owner");
-                let path = if is_artboard {
+                let path = if !use_path {
+                    None
+                } else if is_artboard {
                     layout.frame_clip_path()
                 } else {
                     layout.clip_world_path()

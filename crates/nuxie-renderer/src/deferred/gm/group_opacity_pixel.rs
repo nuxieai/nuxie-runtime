@@ -2544,6 +2544,189 @@ fn a_fading_box_under_a_clipping_shape_keeps_its_fallback_scope_balanced() {
     );
 }
 
+/// UNIV-7958, round 1 finding 4 (scroll): a hosted artboard with BitmapCache
+/// enabled sits inside a parent scroll viewport clipping [0, 0, 200, 200].
+/// On frame 1, the artboard sits at y=150 so the viewport clips y>50. On
+/// frame 2, the viewport scrolls the artboard to y=0 (fully visible), reusing
+/// its cached bitmap. The fading box inside the cached artboard must not have
+/// had the frame-1 scroll clip baked into the cached bitmap.
+#[test]
+fn a_cached_hosted_artboard_under_a_moving_scroll_does_not_bake_the_scroll_clip() {
+    use nuxie_runtime::mechanical_port::source::constraints::scrolling::scroll_constraint::ScrollConstraint;
+    use nuxie_runtime::mechanical_port::source::generated::constraints::scrolling::scroll_constraint_base::ScrollConstraintBase;
+
+    let cached_unit = Unit {
+        cached: true,
+        items: vec![Item::Block(Block {
+            name: Some("fading"),
+            at: (0.0, 0.0),
+            size: (200.0, 200.0),
+            opacity: Some(0.5),
+            items: vec![
+                block((0.0, 0.0), (200.0, 200.0), BLUE),
+                block((20.0, 20.0), (160.0, 160.0), RED),
+            ],
+            ..Block::default()
+        })],
+        ..Unit::css(200.0, 200.0)
+    };
+    let scene = Scene {
+        root: Unit {
+            items: vec![Item::Block(Block {
+                name: Some("viewport"),
+                at: (0.0, 0.0),
+                size: (200.0, 200.0),
+                overflow: Overflow::Hidden,
+                items: vec![Item::Block(Block {
+                    name: Some("content"),
+                    at: (0.0, 0.0),
+                    size: (200.0, 350.0),
+                    scroll: true,
+                    items: vec![Item::Block(Block {
+                        name: Some("row"),
+                        at: (0.0, 150.0),
+                        size: (200.0, 200.0),
+                        items: vec![Item::Host(Host::plain("host", 0, (0.0, 0.0), 1.0))],
+                        ..Block::default()
+                    })],
+                    ..Block::default()
+                })],
+                ..Block::default()
+            })],
+            ..Unit::css(200.0, 200.0)
+        },
+        units: vec![cached_unit],
+        photo: None,
+    }
+    .bytes();
+
+    let mut live = Live::new(
+        &scene,
+        GREEN,
+        (200, 200),
+        false,
+        RenderMode::RasterOrdering,
+        None,
+    );
+    // Frame 1: host is at y=150 in viewport, so only top 50px are visible.
+    let frame1 = live.settled(PLAIN);
+    assert_reads(
+        frame1.at(100, 180),
+        [127.5, 127.5, 0.0],
+        1.0,
+        "frame 1 top visible band of faded red",
+    );
+    assert_reads(
+        frame1.at(100, 20),
+        [0.0, 255.0, 0.0],
+        1.0,
+        "frame 1 above scrolled host",
+    );
+
+    // Frame 2: scroll viewport down 150px so the hosted artboard moves to y=0.
+    let scroller = live
+        .root
+        .with_artboard(|root| {
+            root.find_all_handles::<ScrollConstraint>()
+                .into_iter()
+                .next()
+        })
+        .expect("scroll constraint");
+    assert!(CoreRegistry::set_double_handle(
+        &scroller,
+        i32::from(ScrollConstraintBase::SCROLL_OFFSET_Y_PROPERTY_KEY),
+        -150.0,
+    ));
+    let frame2 = live.settled(PLAIN);
+    assert_reads(
+        frame2.at(100, 30),
+        [127.5, 127.5, 0.0],
+        1.0,
+        "frame 2 top band after scrolling into view",
+    );
+    assert_reads(
+        frame2.at(100, 120),
+        [127.5, 127.5, 0.0],
+        1.0,
+        "frame 2 bottom band must not be baked away by frame 1 scroll clip",
+    );
+}
+
+/// UNIV-7958, round 1 finding 4 (content transform): a hosted artboard with
+/// BitmapCache enabled and a non-identity self_transform (scale 2x) inside a
+/// clipping parent must not project the parent's clip into the cached raster
+/// through self_transform. When the host later pans so the rest of the scaled
+/// artboard enters the parent clip, the cached bitmap is reused and must still
+/// contain the full fading box.
+#[test]
+fn a_cached_hosted_artboard_with_a_content_transform_is_not_clipped_in_cached_raster() {
+    use nuxie_runtime::mechanical_port::source::nested_artboard::NestedArtboard;
+
+    let cached_unit = Unit {
+        cached: true,
+        scale: (2.0, 2.0),
+        items: vec![Item::Block(Block {
+            name: Some("fading"),
+            at: (0.0, 0.0),
+            size: (200.0, 200.0),
+            opacity: Some(0.5),
+            items: vec![
+                block((0.0, 0.0), (200.0, 200.0), BLUE),
+                block((20.0, 20.0), (160.0, 160.0), RED),
+            ],
+            ..Block::default()
+        })],
+        ..Unit::css(200.0, 200.0)
+    };
+    let scene = Scene {
+        root: Unit {
+            frame_clip: true,
+            items: vec![Item::Host(Host::plain("host", 0, (0.0, 0.0), 1.0))],
+            ..Unit::css(200.0, 200.0)
+        },
+        units: vec![cached_unit],
+        photo: None,
+    }
+    .bytes();
+
+    let mut live = Live::new(
+        &scene,
+        GREEN,
+        (200, 200),
+        false,
+        RenderMode::RasterOrdering,
+        None,
+    );
+    // Frame 1: host at (0, 0), hosted artboard scaled 2x -> root clips x>100
+    // in hosted artboard space. BitmapCache rasterizes the untransformed
+    // artboard.
+    let frame1 = live.settled(PLAIN);
+    assert_reads(
+        frame1.at(100, 100),
+        [127.5, 127.5, 0.0],
+        1.0,
+        "frame 1 visible left quadrant of scaled cached artboard",
+    );
+    // Frame 2: pan host to x=-200 (no change to hosted content_revision or
+    // raster dimensions), bringing hosted x=100..200 into view.
+    let host = live
+        .root
+        .with_artboard(|root| root.find_handle::<NestedArtboard>("host"))
+        .expect("host");
+    assert!(CoreRegistry::set_double_handle(
+        &host,
+        i32::from(nuxie_runtime::source::generated::node_base::NodeBase::X_PROPERTY_KEY),
+        -200.0,
+    ));
+    let frame2 = live.settled(PLAIN);
+    assert_reads(
+        frame2.at(100, 100),
+        [127.5, 127.5, 0.0],
+        1.0,
+        "frame 2 right quadrant must not be baked away by frame 1 self_transform clip",
+    );
+}
+
 /// UNIV-7958, a guard: a Rive-made node, with no CSS record, keeps upstream's
 /// per-paint fade at 0.5 (transform_component.cpp:110-116 multiplies a node's
 /// opacity down to each paint): in the overlap red at 0.5 over blue at 0.5

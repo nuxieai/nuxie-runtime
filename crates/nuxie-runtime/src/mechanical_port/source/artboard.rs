@@ -3829,6 +3829,14 @@ impl Artboard {
         root.with_downcast_mut::<Artboard, _>(|a| a.skip_self_transform = previous);
     }
 
+    /// Whether this artboard is currently drawing into its own offscreen
+    /// raster (`render_into_canvas_handle` -> `draw_content_untransformed_handle`,
+    /// used by both `BitmapCache` and `NestedArtboardMeshHost`). Clips above
+    /// this artboard's host are not in force in that raster.
+    pub(crate) fn drawing_own_raster(&self) -> bool {
+        self.skip_self_transform
+    }
+
     /// Our layer: whether this artboard's draw draws anything. A draw of its
     /// content returns at once when it doesn't, and so does what it hosts,
     /// lifts included (css_layout/lift.rs); the island read asks the same

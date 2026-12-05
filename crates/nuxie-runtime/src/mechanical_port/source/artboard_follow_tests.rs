@@ -20,6 +20,7 @@ const VISIBILITY_KEY: u16 = 61109;
 // Fixed indices in `build_scroll_scene`.
 const VIEW_ID: u32 = 3;
 const VIEW_CSS_ID: u32 = 5;
+const CONTENT_ID: u32 = 6;
 const SCROLL_ID: u32 = 9;
 const TARGET_A_ID: u32 = 10;
 const TARGET_B_ID: u32 = 17;
@@ -1907,4 +1908,148 @@ fn every_follow_refusal_by_name_and_code() {
             .difference(&seen_codes)
             .collect::<Vec<_>>()
     );
+}
+
+/// Finding 1 (UNIV-8055): dropping the scroll box or a box above it, with or
+/// without an exit, is allowed while a scene-file `AnimationFollow` survives;
+/// the follower jumps straight to the start of its range on that frame (no
+/// ease), and the scene-file route matches the command route at every frame.
+#[test]
+fn scene_file_follow_source_drop_matches_command_route() {
+    let spec = ScrollSceneSpec::default();
+    let file_bytes = build_scroll_scene(
+        &spec,
+        &[SceneFollowRecord {
+            animation_id: 0,
+            source_id: SCROLL_ID,
+            axis: 0,
+            range_unit: 0,
+            range_start: 0.0,
+            range_end: 200.0,
+        }],
+        false,
+    );
+    let cmd_bytes = build_scroll_scene(&spec, &[], false);
+
+    let cases = [
+        ("drop scroll box without exit", CONTENT_ID, false),
+        ("drop scroll box with exit", CONTENT_ID, true),
+        ("drop ancestor box without exit", VIEW_ID, false),
+        ("drop ancestor box with exit", VIEW_ID, true),
+    ];
+
+    for (name, drop_id, with_exit) in cases {
+        let by_file = Live::load(&file_bytes).expect("file scene loads");
+        let by_cmd = Live::load(&cmd_bytes).expect("command scene loads");
+
+        let mut start_cmd = follow_definition(
+            1000,
+            &[(0, OPACITY_KEY, 0.2, 1.0), (1, X_KEY, 0.0, 100.0)],
+            &FollowDefOpts {
+                axis: 0,
+                range_unit: 0,
+                range_start: 0.0,
+                range_end: 200.0,
+                loop_value: 0,
+                work_area: None,
+            },
+        );
+        start_cmd.push(Command::PlayFollow {
+            motion: 2000,
+            definition: ObjectRef::Id(1000),
+            targets: vec![
+                Some(ObjectRef::Loaded(TARGET_A_ID)),
+                Some(ObjectRef::Loaded(TARGET_B_ID)),
+            ],
+            source: Some(ObjectRef::Loaded(SCROLL_ID)),
+        });
+        by_cmd.apply(&start_cmd).expect("command follow starts");
+
+        let assert_same = |step: &str, elapsed: f32, expected_opacity: f32, expected_x: f32| {
+            let f_snap = Snapshot::of(&by_file.root, by_file.frame(elapsed));
+            let c_snap = Snapshot::of(&by_cmd.root, by_cmd.frame(elapsed));
+            assert!(
+                f_snap.stale.is_empty() && c_snap.stale.is_empty(),
+                "{name} / {step}: stale facts"
+            );
+            assert_eq!(
+                f_snap.draw_list, c_snap.draw_list,
+                "{name} / {step}: draw_list"
+            );
+            assert_eq!(f_snap.frames, c_snap.frames, "{name} / {step}: frames");
+            assert_eq!(f_snap.stream, c_snap.stream, "{name} / {step}: stream");
+            approx(
+                read_double(&by_file.loaded(TARGET_A_ID as usize), OPACITY_KEY),
+                expected_opacity,
+                &format!("{name} / {step}: file target_a opacity"),
+            );
+            approx(
+                read_double(&by_cmd.loaded(TARGET_A_ID as usize), OPACITY_KEY),
+                expected_opacity,
+                &format!("{name} / {step}: cmd target_a opacity"),
+            );
+            approx(
+                read_double(&by_file.loaded(TARGET_B_ID as usize), X_KEY),
+                expected_x,
+                &format!("{name} / {step}: file target_b x"),
+            );
+            approx(
+                read_double(&by_cmd.loaded(TARGET_B_ID as usize), X_KEY),
+                expected_x,
+                &format!("{name} / {step}: cmd target_b x"),
+            );
+        };
+
+        // Initial layout then scroll both to midpoint (50%: opacity 0.6, x 50.0).
+        assert_same("initial", 0.0, 0.2, 0.0);
+        set_scroll(&by_file, &by_file.loaded(SCROLL_ID as usize), 0.0, -100.0);
+        set_scroll(&by_cmd, &by_cmd.loaded(SCROLL_ID as usize), 0.0, -100.0);
+        assert_same("midpoint before drop", 0.0, 0.6, 50.0);
+
+        let drop_batch = if with_exit {
+            let mut batch = super::motions::fade(3000, 0, &[0]);
+            batch.push(Command::Drop {
+                element: ObjectRef::Loaded(drop_id),
+                exit: Some((ObjectRef::Id(3000), vec![Some(ObjectRef::Loaded(drop_id))])),
+            });
+            batch
+        } else {
+            vec![Command::Drop {
+                element: ObjectRef::Loaded(drop_id),
+                exit: None,
+            }]
+        };
+
+        by_file
+            .apply(&drop_batch)
+            .unwrap_or_else(|e| panic!("{name}: scene-file drop refused: {e}"));
+        by_cmd
+            .apply(&drop_batch)
+            .unwrap_or_else(|e| panic!("{name}: command drop refused: {e}"));
+
+        // Immediately on the drop frame, both jump to start of range (no ease).
+        assert_same("frame drop applies", 0.0, 0.2, 0.0);
+        if with_exit {
+            assert!(
+                by_file.loaded(SCROLL_ID as usize).is_alive()
+                    && by_cmd.loaded(SCROLL_ID as usize).is_alive(),
+                "{name}: scroll stays alive during exit while reading as absent"
+            );
+            assert_same("mid exit", 0.5, 0.2, 0.0);
+            assert_same("exit ends", 0.6, 0.2, 0.0);
+            assert_same("after exit drops source", 0.0, 0.2, 0.0);
+            assert!(
+                !by_file.loaded(SCROLL_ID as usize).is_alive()
+                    && !by_cmd.loaded(SCROLL_ID as usize).is_alive(),
+                "{name}: scroll dropped after exit ended"
+            );
+        } else {
+            assert!(
+                !by_file.loaded(SCROLL_ID as usize).is_alive()
+                    && !by_cmd.loaded(SCROLL_ID as usize).is_alive(),
+                "{name}: scroll dropped immediately"
+            );
+            assert_same("next advance after drop", 1.0 / 60.0, 0.2, 0.0);
+        }
+    }
 }

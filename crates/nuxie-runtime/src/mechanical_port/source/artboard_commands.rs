@@ -1730,7 +1730,7 @@ impl Artboard {
         // Nothing after `apply_creates` can fail. Tell each bound state
         // machine before the drops remove anything from the arena, paired
         // with `follow_batch` below.
-        let follows = Self::needs_tree_part_derived(rebuilt);
+        let follows = Self::needs_tree_part_derived(rebuilt, &plan.sets);
         if follows {
             crate::mechanical_port::source::animation::state_machine_instance::StateMachineInstance::before_batch_changes(
                 root,
@@ -1826,17 +1826,30 @@ impl Artboard {
         Ok(receipt)
     }
 
+    /// Our layer (UNIV-7709): `SetClass::Value` property keys whose values
+    /// `StateMachineInstance::derive_tree_part` keeps. A `Value` set rebuilds
+    /// nothing, so a batch that sets one of these still derives every bound
+    /// machine's tree part again (`needs_tree_part_derived`). Every other
+    /// `Value` key is either read live at each hit or updates hit sort order
+    /// through `draw_order_change_counter`.
+    const DERIVE_KEPT_VALUE_KEYS: &[u16] = &[
+        // `HitDrawable::new` caches `!drawable.is_target_opaque()` in `can_early_out`.
+        crate::mechanical_port::source::generated::drawable_base::DrawableBase::DRAWABLE_FLAGS_PROPERTY_KEY,
+    ];
+
     /// Our layer (UNIV-7709): whether a batch needs the state machine
     /// instances bound to the instance to prepare before the drops
     /// (`before_batch_changes`) and derive their tree part again after
     /// (`follow_batch`). A machine derives its tree part from the lists a
-    /// rebuild makes again, and reads every `SetClass::Value` property it
-    /// hits by (including `Drawable.drawableFlags` in `HitDrawable::early_outs`)
-    /// at each hit, so only a batch that rebuilds derives again. Any future
-    /// property whose value the derive keeps must be `SetClass::Tree` or be
-    /// named here (docs/PORTING.md).
-    fn needs_tree_part_derived(rebuilt: bool) -> bool {
+    /// rebuild makes again, so every batch that rebuilds does, and also any
+    /// batch that sets a `Value` key in [`Self::DERIVE_KEPT_VALUE_KEYS`]. An
+    /// ordinary `Value` set (such as opacity, position or color) does not
+    /// derive bound machines again (docs/PORTING.md).
+    fn needs_tree_part_derived(rebuilt: bool, sets: &[ExistingSet]) -> bool {
         rebuilt
+            || sets
+                .iter()
+                .any(|set| Self::DERIVE_KEPT_VALUE_KEYS.contains(&set.property))
     }
 
     /// Our layer (UNIV-7604): whether this artboard can be copied. A copy

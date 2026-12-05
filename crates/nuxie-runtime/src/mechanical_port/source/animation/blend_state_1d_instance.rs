@@ -10,9 +10,10 @@ use crate::mechanical_port::source::{
         state_instance::StateInstanceBehavior,
         state_machine_instance::StateMachineInstance,
     },
-    artboard::RuntimeArtboardInstanceWeakHandle,
+    artboard::{MotionTargets, RuntimeArtboardInstanceWeakHandle},
     core::CoreHandle,
 };
+use std::rc::Rc;
 
 pub trait BlendAnimation1DDefinition: BlendAnimationDefinition {
     fn value(&self) -> f32;
@@ -28,9 +29,31 @@ where
     }
 
     fn apply(&mut self, artboard: &RuntimeArtboardInstanceWeakHandle, mix: f32) {
-        if let Some(mut artboard) = artboard.upgrade() {
+        if let Some(targets) = self.targets.clone() {
+            let mut targets: &MotionTargets = &targets;
+            BlendState1DInstance::apply(self, &mut targets, mix);
+        } else if let Some(mut artboard) = artboard.upgrade() {
             BlendState1DInstance::apply(self, &mut artboard, mix);
         }
+    }
+
+    /// Its reset, written from its targets when made (`new_on`), is
+    /// written again with `slot` read now (`AnimationResetFactory::rebound`).
+    fn targets_changed(&mut self, slot: u32) {
+        let Some(targets) = self.targets.clone() else {
+            return;
+        };
+        let Some(old) = self.animation_reset.take() else {
+            return;
+        };
+        let blend_animations = self.base.with_blend_state(|state| state.animations());
+        self.animation_reset = Some(AnimationResetFactory::rebound(
+            old,
+            &Self::reset_animations(&blend_animations),
+            &*targets,
+            true,
+            slot,
+        ));
     }
 
     fn keep_going(&self) -> bool {
@@ -71,6 +94,8 @@ where
     from: Option<usize>,
     to: Option<usize>,
     animation_reset: Option<AnimationReset>,
+    /// Nuxie: an animator's targets, when it plays on them (`play_on`).
+    targets: Option<Rc<MotionTargets>>,
 }
 
 impl<K, T> BlendState1DInstance<K, T>
@@ -80,7 +105,7 @@ where
 {
     pub fn new<R>(
         state: CoreHandle,
-        instance: &mut R,
+        instance: &R,
         artboard: RuntimeArtboardInstanceWeakHandle,
     ) -> Self
     where
@@ -89,30 +114,48 @@ where
         let (flags, blend_animations) = state
             .with_downcast::<K, _>(|state| (state.flags(), state.animations()))
             .expect("BlendState1DInstance retains its typed BlendState");
-        let animation_reset = if flags & LayerStateFlags::RESET.0 != 0 {
-            let animations: Vec<CoreHandle> = blend_animations
-                .iter()
-                .filter_map(|blend_animation| {
-                    blend_animation
-                        .with_downcast::<T, _>(BlendAnimationDefinition::animation)
-                        .flatten()
-                })
-                .collect();
-            Some(AnimationResetFactory::from_animation_handles(
-                &animations,
+        let animation_reset = (flags & LayerStateFlags::RESET.0 != 0).then(|| {
+            AnimationResetFactory::from_animation_handles(
+                &Self::reset_animations(&blend_animations),
                 instance,
                 true,
-            ))
-        } else {
-            None
-        };
+            )
+        });
 
         Self {
             base: BlendStateInstance::new(state, artboard),
             from: None,
             to: None,
             animation_reset,
+            targets: None,
         }
+    }
+
+    /// Nuxie: the state made for an animator, on its `targets` by slot
+    /// (`artboard_motions`): its reset reads them, never the artboard's
+    /// table, where a slot names some other object; its animations play on
+    /// them; and its reset seeds through them.
+    pub(crate) fn new_on(
+        state: CoreHandle,
+        targets: &Rc<MotionTargets>,
+        artboard: RuntimeArtboardInstanceWeakHandle,
+    ) -> Self {
+        let mut instance = Self::new(state, &**targets, artboard);
+        instance.base.play_on(targets);
+        instance.targets = Some(Rc::clone(targets));
+        instance
+    }
+
+    /// The animations a reset of this state covers: each blended one's.
+    fn reset_animations(blend_animations: &[CoreHandle]) -> Vec<CoreHandle> {
+        blend_animations
+            .iter()
+            .filter_map(|blend_animation| {
+                blend_animation
+                    .with_downcast::<T, _>(BlendAnimationDefinition::animation)
+                    .flatten()
+            })
+            .collect()
     }
 
     fn animation_index(&self, value: f32) -> usize {

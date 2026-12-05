@@ -51,20 +51,13 @@ impl StateMachineLayerImporter {
         else {
             return StatusCode::Ok;
         };
-        let rule = if state_to_id != state_index {
-            Some("its target is another state")
-        } else if matches!(
-            state.core_type(),
-            Some(AnyStateBase::TYPE_KEY | EntryStateBase::TYPE_KEY | ExitStateBase::TYPE_KEY)
-        ) {
-            Some("it is on an Any, Entry or Exit state")
-        } else if enables_exit_time {
-            Some("it enables exit time")
-        } else if condition_count == 0 {
-            Some("it has no condition")
-        } else {
-            None
-        };
+        let rule = state_hold_rule(
+            state_index,
+            state.core_type().unwrap_or_default(),
+            state_to_id,
+            enables_exit_time,
+            condition_count,
+        );
         if let Some(rule) = rule {
             let layer_name = self
                 .layer
@@ -79,6 +72,33 @@ impl StateMachineLayerImporter {
             })
             .expect("StateMachineLayerImporter retains a live StateMachineLayer");
         StatusCode::Ok
+    }
+}
+
+/// The rule a state hold breaks, if it breaks one: a hold on the state at
+/// `state_index` of its layer, of kind `state_kind`, leading to the state at
+/// `state_to_id`. A file whose hold breaks one is refused; so is a batch
+/// (`artboard_motions`).
+pub(crate) fn state_hold_rule(
+    state_index: usize,
+    state_kind: u16,
+    state_to_id: usize,
+    enables_exit_time: bool,
+    condition_count: usize,
+) -> Option<&'static str> {
+    if state_to_id != state_index {
+        Some("its target is another state")
+    } else if matches!(
+        state_kind,
+        AnyStateBase::TYPE_KEY | EntryStateBase::TYPE_KEY | ExitStateBase::TYPE_KEY
+    ) {
+        Some("it is on an Any, Entry or Exit state")
+    } else if enables_exit_time {
+        Some("it enables exit time")
+    } else if condition_count == 0 {
+        Some("it has no condition")
+    } else {
+        None
     }
 }
 

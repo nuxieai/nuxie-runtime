@@ -8,7 +8,7 @@ use crate::mechanical_port::source::{
         state_instance::{StateInstance, StateInstanceBehavior},
         state_machine_instance::StateMachineInstance,
     },
-    artboard::RuntimeArtboardInstanceWeakHandle,
+    artboard::{MotionTargets, RuntimeArtboardInstanceWeakHandle},
     core::CoreHandle,
 };
 
@@ -39,6 +39,10 @@ impl StateInstanceBehavior for AnimationStateInstance {
 
     fn with_animation_instance(&mut self, callback: &mut dyn FnMut(&mut LinearAnimationInstance)) {
         callback(&mut self.animation_instance);
+    }
+
+    fn play_on(&mut self, targets: &Rc<MotionTargets>) {
+        self.animation_instance.set_targets(Rc::clone(targets));
     }
 }
 

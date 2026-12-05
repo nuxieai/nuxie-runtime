@@ -582,8 +582,8 @@ fn a_refusal_that_names_an_alternative_carries_its_code_and_the_alternative() {
 
 /// Revision 1 has records for a `Create` with a parent, `Set`, `Drop` and
 /// `Move` only: a batch with a definition part (a `Create` with no parent),
-/// a `Play` or an `End` is not encoded, naming that command, and nothing
-/// the encoder writes decodes to one.
+/// a `Play`, an `End`, a `Bind`, an `Input` or a `Fire` is not encoded,
+/// naming that command, and nothing the encoder writes decodes to one.
 #[test]
 fn a_motion_command_has_no_record_in_revision_one() {
     use crate::page_player::command_buffer::EncodeError;
@@ -606,6 +606,20 @@ fn a_motion_command_has_no_record_in_revision_one() {
             targets: vec![Some(ObjectRef::Id(1))],
         },
         Command::End { motion: 3 },
+        Command::Bind {
+            motion: 3,
+            slot: 0,
+            object: ObjectRef::Id(1),
+        },
+        Command::Input {
+            motion: 3,
+            input: 4,
+            value: CommandValue::Bool(true),
+        },
+        Command::Fire {
+            motion: 3,
+            input: 4,
+        },
     ] {
         assert_eq!(
             encode_commands(&[tree.clone(), motion.clone()]),
@@ -661,6 +675,30 @@ fn each_exit_refusal_has_the_next_code() {
             },
             64,
         ),
+    ] {
+        assert_eq!(batch_problem_code(&problem), code, "{problem:?}");
+    }
+}
+
+/// Our layer (UNIV-7710): stage 3c's refusals take the codes after 66, in
+/// the order they are declared. 65 and 66 are taken by the change that
+/// creates objects by id; a code is never reused.
+#[test]
+fn each_animator_refusal_has_its_code() {
+    use crate::page_player::command_buffer::batch_problem_code;
+    for (problem, code) in [
+        (BatchProblem::OwnerOfWrongKind { kind: 0, owner: 0 }, 67),
+        (BatchProblem::NoEntryState, 68),
+        (BatchProblem::StateOutOfRange { state: 0 }, 69),
+        (BatchProblem::InvalidHold { rule: "" }, 70),
+        (BatchProblem::NoSuchInput { input: 0 }, 71),
+        (BatchProblem::InputOfWrongKind { input: 0 }, 72),
+        (BatchProblem::NotAnAnimator(1), 73),
+        (BatchProblem::NotPlaying(1), 74),
+        (BatchProblem::NotAnInput(1), 75),
+        (BatchProblem::WrongInputKind(1), 76),
+        (BatchProblem::InputNotFinite(1), 77),
+        (BatchProblem::TooManyLayers, 78),
     ] {
         assert_eq!(batch_problem_code(&problem), code, "{problem:?}");
     }

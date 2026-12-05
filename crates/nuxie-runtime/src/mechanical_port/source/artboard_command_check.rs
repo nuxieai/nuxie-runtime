@@ -251,6 +251,22 @@ impl Artboard {
             Ok((handle, slot))
         };
 
+        // The tree's half of whether an id can be given
+        // (`MotionPlan::id_refused`, which a `Create` asks, and so does every
+        // check that waits on what a later `Create` could make): taken by an
+        // object before the batch or one the batch has made (`new_by_id`, as
+        // far as the reader has read), or dropped by an earlier batch.
+        let tree_refuses =
+            |id: CommandId, new_by_id: &HashMap<CommandId, usize>| -> Option<BatchProblem> {
+                if ids.contains_key(&id) || new_by_id.contains_key(&id) {
+                    Some(BatchProblem::IdInUse(id))
+                } else if given.contains(&id) {
+                    Some(BatchProblem::IdDropped(id))
+                } else {
+                    None
+                }
+            };
+
         // Then every command in order.
         let mut creates: Vec<NewObject> = Vec::new();
         let mut new_by_id: HashMap<CommandId, usize> = HashMap::new();
@@ -286,12 +302,10 @@ impl Artboard {
                         parent,
                         after,
                     } => {
-                        if ids.contains_key(id) || new_by_id.contains_key(id) || motions.names(*id)
+                        if let Some(problem) =
+                            motions.id_refused(*id, &|id| tree_refuses(id, &new_by_id))
                         {
-                            return Err(refuse(BatchProblem::IdInUse(*id)));
-                        }
-                        if given.contains(id) {
-                            return Err(refuse(BatchProblem::IdDropped(*id)));
+                            return Err(refuse(problem));
                         }
                         let Some(mut object) = crate::make_core((*kind).into()) else {
                             return Err(refuse(BatchProblem::UnknownKind(*kind)));
@@ -451,6 +465,14 @@ impl Artboard {
                     } => {
                         if let ObjectRef::Id(id) = object {
                             if motions.is_new_part(*id) {
+                                // A state's or a blend animation's animation
+                                // is a motion definition, named by its id.
+                                if motions.links_an_animation(*id, *property) {
+                                    motions
+                                        .link_animation(*id, *property, value)
+                                        .map_err(refuse)?;
+                                    continue;
+                                }
                                 // An id value names a tree object or an
                                 // interpolator, by its table slot.
                                 let named = match value {
@@ -630,10 +652,15 @@ impl Artboard {
                             }
                         }
                     }
+                    // Its motion id is taken from here on: a `Create` of it
+                    // later in the batch is refused.
+                    Command::Play { motion, .. } => motions.note_play(*motion),
                     Command::Drop { .. }
                     | Command::Move { .. }
-                    | Command::Play { .. }
-                    | Command::End { .. } => {}
+                    | Command::End { .. }
+                    | Command::Bind { .. }
+                    | Command::Input { .. }
+                    | Command::Fire { .. } => {}
                 }
             }
             Ok(())
@@ -645,24 +672,34 @@ impl Artboard {
             .as_ref()
             .err()
             .map_or(commands.len(), |error| error.command);
+        // On a batch the reader stopped at a refused command (`whole`
+        // false), a check on an earlier command is skipped only when a
+        // command after the refused one could change its answer; every
+        // check the commands read so far decide runs, so the first problem
+        // in command order is the one reported. Skipped then: an
+        // animation's time, which a later set can change; a keyed property
+        // or layer still open, which a later create can fill
+        // (`MotionPlan::is_open`); an input id, a transition's state and a
+        // hold's flags; a played definition's keys and loop, and an input id
+        // a later create could still be given (`MotionPlan::id_refused`, what
+        // that create would be told; `MotionPlan::check_steps`); and where a
+        // layout reaches (`check_moves`). A closed keyed property's frames, a
+        // closed layer's entry state and a machine's layer bound are judged.
+        let whole = result.is_ok();
         if let Err(error) = result {
             note(error, &mut first_error);
         }
-        if let Some(error) = motions.check_frames() {
+        if let Some(error) = motions.check_frames(whole) {
             note(error, &mut first_error);
         }
-        if let Some(error) = motions.check_timing() {
+        if whole && let Some(error) = motions.check_timing() {
             note(error, &mut first_error);
         }
-        let taken = |motion: CommandId| {
-            if ids.contains_key(&motion) || created_ids.contains(&motion) {
-                Some(BatchProblem::IdInUse(motion))
-            } else if given.contains(&motion) {
-                Some(BatchProblem::IdDropped(motion))
-            } else {
-                None
-            }
-        };
+        if let Some(error) = motions.check_machines(whole) {
+            note(error, &mut first_error);
+        }
+        // As far as the reader read: a command it never reached takes no id.
+        let taken = |id: CommandId| tree_refuses(id, &new_by_id);
         let target_at = |reference: ObjectRef, position: usize| -> Result<Target, BatchProblem> {
             if let ObjectRef::Id(id) = reference
                 && let Some(&index) = new_by_id.get(&id)
@@ -683,6 +720,7 @@ impl Artboard {
             &target_at,
             &creates,
             &exits,
+            whole,
         ) {
             note(error, &mut first_error);
         }
@@ -695,6 +733,7 @@ impl Artboard {
             &creates,
             &new_by_id,
             &mut tree,
+            whole,
         ) {
             Ok(moves) => moves,
             Err(error) => {
@@ -723,8 +762,11 @@ impl Artboard {
     /// layout reaches a move's new parent is read last, from the tree the
     /// whole batch leaves (every move applied, every solo showing what the
     /// batch's sets show), as the layout pass, which runs once after the
-    /// batch, lays it out; a batch refused for anything else reports the
-    /// earliest refused command.
+    /// batch, lays it out. So it is read only when every command was read
+    /// (`whole`) and no move was refused: over a batch cut short, a set or
+    /// move after the refused command could change what a layout reaches.
+    /// A batch refused for anything else reports the earliest refused
+    /// command.
     #[allow(clippy::too_many_arguments)]
     fn check_moves(
         root: &CoreHandle,
@@ -735,6 +777,7 @@ impl Artboard {
         creates: &[NewObject],
         new_by_id: &HashMap<CommandId, usize>,
         tree: &mut TreeAfter,
+        whole: bool,
     ) -> Result<Vec<PlannedMove>, BatchError> {
         if !commands
             .iter()
@@ -847,10 +890,12 @@ impl Artboard {
             Ok(())
         })();
         // Every move whose new parent no layout reaches is refused, a move
-        // that changes nothing too; those before a refused command first.
-        if let Some((position, id, _)) = new_parents
-            .iter()
-            .find(|(_, _, parent)| !tree.layout_reaches(parent))
+        // that changes nothing too, once the whole batch is read.
+        if whole
+            && checked.is_ok()
+            && let Some((position, id, _)) = new_parents
+                .iter()
+                .find(|(_, _, parent)| !tree.layout_reaches(parent))
         {
             return Err(BatchError {
                 command: *position,

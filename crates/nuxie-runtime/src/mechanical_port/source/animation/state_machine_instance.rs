@@ -12,7 +12,7 @@ use crate::mechanical_port::source::{
         gamepad_listener_group::RuntimeGamepadListenerGroupHandle,
         keyboard_listener_group::{KeyboardRegistration, RuntimeKeyboardListenerGroupHandle},
         layer_state::LayerState,
-        linear_animation::LinearAnimation,
+        linear_animation::{LinearAnimation, LinearAnimationOwner},
         linear_animation_instance::LinearAnimationInstance,
         listener_invocation::{ListenerInvocation, ListenerInvocationKind},
         listener_types::listener_input_type_semantic::ListenerInputTypeSemantic,
@@ -38,7 +38,9 @@ use crate::mechanical_port::source::{
         state_machine_trigger::StateMachineTrigger,
         state_transition::{AllowTransition, TransitionRuntime},
     },
-    artboard::{Artboard, RuntimeArtboardInstanceHandle, RuntimeArtboardInstanceWeakHandle},
+    artboard::{
+        Artboard, MotionTargets, RuntimeArtboardInstanceHandle, RuntimeArtboardInstanceWeakHandle,
+    },
     artboard_component_list::ArtboardComponentList,
     audio_event::AudioEvent,
     component_dirt::ComponentDirt,
@@ -474,10 +476,14 @@ impl StateMachineLayerInstance {
 
     fn make_state_instance(
         state: CoreHandle,
-        artboard: &RuntimeArtboardInstanceWeakHandle,
+        machine: &StateMachineInstance,
     ) -> RuntimeStateInstanceHandle {
+        let artboard = machine.artboard_instance.clone();
         let behavior = state
-            .with(|state| state.layer_state_make_instance(artboard.clone()))
+            .with(|state| match &machine.targets {
+                Some(targets) => state.layer_state_make_animator_instance(artboard, targets),
+                None => state.layer_state_make_instance(artboard),
+            })
             .flatten()
             .expect("an imported LayerState must provide makeInstance");
         RuntimeStateInstanceHandle::new(state, behavior)
@@ -719,7 +725,7 @@ impl StateMachineLayerInstance {
                     let (object_id, properties) = keyed_object.with_downcast::<KeyedObject, _>(|object| {
                         (object.base.object_id(), object.keyed_properties().to_vec())
                     }).expect("keyed object");
-                    let Some(object) = machine.resolve_artboard_object(object_id) else {
+                    let Some(object) = machine.resolve_keyed_object(object_id) else {
                         continue;
                     };
                     for property in properties {
@@ -935,10 +941,7 @@ impl StateMachineLayerInstance {
         }
         // Recheck on every update until needed, including transitions added
         // after construction. The layer definition itself remains pinned.
-        self.any_state_instance = Some(Self::make_state_instance(
-            any_state,
-            &machine.artboard_instance,
-        ));
+        self.any_state_instance = Some(Self::make_state_instance(any_state, machine));
     }
 
     fn update_state(&mut self, machine: &mut StateMachineInstance) -> bool {
@@ -1127,7 +1130,7 @@ impl StateMachineLayerInstance {
             self.current_state = None;
             return;
         };
-        let current = Self::make_state_instance(state_to, &machine.artboard_instance);
+        let current = Self::make_state_instance(state_to, machine);
         self.current_state = Some(current.clone());
         let state = current.definition();
         let events = Self::layer_component_events(&state);
@@ -1303,8 +1306,10 @@ impl StateMachineLayerInstance {
         }
     }
 
-    fn build_animation_reset_for_transition(&mut self, machine: &StateMachineInstance) {
-        let animations = [self.state_from.as_ref(), self.current_state.as_ref()]
+    /// The animations a transition's reset covers: the state it leaves's,
+    /// then the state it enters's.
+    fn transition_animations(&self) -> Vec<CoreHandle> {
+        [self.state_from.as_ref(), self.current_state.as_ref()]
             .into_iter()
             .flatten()
             .filter_map(|state| {
@@ -1313,16 +1318,50 @@ impl StateMachineLayerInstance {
                     .with_downcast::<AnimationState, _>(AnimationState::animation)
                     .flatten()
             })
-            .collect::<Vec<_>>();
-        let artboard = machine
-            .artboard_instance
-            .upgrade()
-            .expect("a state-machine layer retains its artboard instance");
-        self.animation_reset = Some(AnimationResetFactory::from_animation_handles(
-            &animations,
-            &artboard,
-            false,
-        ));
+            .collect()
+    }
+
+    /// Nuxie (`RuntimeStateMachineInstanceHandle::targets_changed`): slot
+    /// `slot` of `targets` was bound. The transition's reset, written at
+    /// its start from what each slot held, is written again with `slot`
+    /// read now (`AnimationResetFactory::rebound`), and each state this
+    /// layer holds is told.
+    fn targets_changed(&mut self, targets: &MotionTargets, slot: u32) {
+        if let Some(old) = self.animation_reset.take() {
+            self.animation_reset = Some(AnimationResetFactory::rebound(
+                old,
+                &self.transition_animations(),
+                targets,
+                false,
+                slot,
+            ));
+        }
+        for state in [
+            &self.any_state_instance,
+            &self.state_from,
+            &self.current_state,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            state.with_state_mut(|state| state.targets_changed(slot));
+        }
+    }
+
+    fn build_animation_reset_for_transition(&mut self, machine: &StateMachineInstance) {
+        let animations = self.transition_animations();
+        self.animation_reset = Some(match &machine.targets {
+            Some(targets) => {
+                AnimationResetFactory::from_animation_handles(&animations, &**targets, false)
+            }
+            None => {
+                let artboard = machine
+                    .artboard_instance
+                    .upgrade()
+                    .expect("a state-machine layer retains its artboard instance");
+                AnimationResetFactory::from_animation_handles(&animations, &artboard, false)
+            }
+        });
     }
 
     fn profile_state_name(instance: Option<&RuntimeStateInstanceHandle>) -> String {
@@ -1537,20 +1576,34 @@ impl StateMachineLayerInstance {
         // The only place a layer's owed pose is paid.
         self.pose_owed = false;
         if let Some(animation_reset) = self.animation_reset.as_ref() {
-            let mut artboard = machine
-                .artboard_instance
-                .upgrade()
-                .expect("a state-machine layer retains its artboard instance");
-            animation_reset.apply(&mut artboard);
+            if let Some(targets) = &machine.targets {
+                animation_reset.apply(&mut &**targets);
+            } else {
+                let mut artboard = machine
+                    .artboard_instance
+                    .upgrade()
+                    .expect("a state-machine layer retains its artboard instance");
+                animation_reset.apply(&mut artboard);
+            }
         }
         if let Some(hold_animation) = self.hold_animation.clone() {
             let artboard = machine
                 .artboard_instance
                 .upgrade()
                 .expect("a state-machine layer retains its artboard instance");
-            hold_animation.with_downcast_mut::<LinearAnimation, _>(|animation| {
-                artboard.apply_linear_animation(animation, self.hold_time, self.mix_from, None)
-            });
+            if let Some(targets) = &machine.targets {
+                targets.apply(
+                    &artboard,
+                    &LinearAnimationOwner::Authored(hold_animation),
+                    self.hold_time,
+                    self.mix_from,
+                    None,
+                );
+            } else {
+                hold_animation.with_downcast_mut::<LinearAnimation, _>(|animation| {
+                    artboard.apply_linear_animation(animation, self.hold_time, self.mix_from, None)
+                });
+            }
             self.hold_animation = None;
         }
         let interpolator = self.transition.as_ref().and_then(|transition| {
@@ -1697,7 +1750,7 @@ impl crate::mechanical_port::source::animation::keyed_callback_reporter::KeyedCa
     for StateMachineInstance
 {
     fn report_keyed_callback(&mut self, object_id: u32, property_key: u32, elapsed_seconds: f32) {
-        if let Some(target) = self.resolve_artboard_object(object_id) {
+        if let Some(target) = self.resolve_keyed_object(object_id) {
             let data = crate::mechanical_port::source::core::field_types::core_callback_type::CallbackData::new(Some(self), elapsed_seconds);
             CoreRegistry::set_callback_handle(&target, property_key as i32, data);
         }
@@ -4072,6 +4125,114 @@ impl RuntimeStateMachineInstanceHandle {
         Some(changed)
     }
 
+    /// As [`Self::set_bool_named`], for the bool input at `index`. None when
+    /// the input there is not a bool.
+    pub(crate) fn set_bool_at(&self, index: u32, value: bool) -> Option<bool> {
+        let notification = self.with_instance_mut(|instance| {
+            instance
+                .bool_input_mut(index)
+                .map(|input| input.set_value_capture_notification(value))
+        })?;
+        let changed = notification.is_some();
+        if let Some(notification) = notification {
+            notification.notify();
+        }
+        Some(changed)
+    }
+
+    /// As [`Self::set_number_named`], for the number input at `index`. None
+    /// when the input there is not a number.
+    pub(crate) fn set_number_at(&self, index: u32, value: f32) -> Option<bool> {
+        let notification = self.with_instance_mut(|instance| {
+            instance
+                .number_input_mut(index)
+                .map(|input| input.set_value_capture_notification(value))
+        })?;
+        let changed = notification.is_some();
+        if let Some(notification) = notification {
+            notification.notify();
+        }
+        Some(changed)
+    }
+
+    /// Fire the trigger input at `index`. None when the input there is not a
+    /// trigger.
+    pub(crate) fn fire_at(&self, index: u32) -> Option<()> {
+        self.with_instance_mut(|instance| instance.trigger_input_mut(index).map(SMITrigger::fire))
+    }
+
+    /// Nuxie: an animator's step in its instance's advance (UNIV-7604): the
+    /// machine's advance, then the state changes it settles into, as a host's
+    /// `advance_and_apply` takes them, each followed by an advance of no time.
+    /// Whether it wants another frame. A machine already advancing (a step
+    /// that reached its instance's advance again) is left as it is.
+    pub(crate) fn advance_animator(&self, seconds: f32, new_frame: bool) -> bool {
+        let Ok(mut machine) = self.0.try_borrow_mut() else {
+            return false;
+        };
+        let mut keep_going = machine.advance(seconds, new_frame);
+        for _ in 0..Self::ANIMATOR_STATE_CHANGES {
+            if !machine.try_change_state() {
+                break;
+            }
+            machine.advance(0.0, false);
+            keep_going = true;
+        }
+        keep_going
+    }
+
+    /// The state changes an animator takes after its advance in one frame: as
+    /// many as `advance_and_apply_view_models` takes.
+    const ANIMATOR_STATE_CHANGES: usize = 5;
+
+    /// Nuxie: slot `slot` of an animator's targets was bound (a `Bind`).
+    /// Upstream has no bind, so there is no hook of its to match. The one
+    /// place that rebuilds what an animator built from its targets: a reset
+    /// reads each slot's value when written and skips a slot with no
+    /// object, so each layer's transition reset and each state's own (a
+    /// one-dimensional blend's) is written again with `slot` read now; its
+    /// animations resolve their targets at each apply and keep nothing.
+    /// Then a settled layer applies again.
+    pub(crate) fn targets_changed(&self, slot: u32) {
+        self.with_instance(|machine| {
+            if let Some(targets) = &machine.targets {
+                for layer in &machine.layers {
+                    layer.with_layer_mut(|layer| layer.targets_changed(targets, slot));
+                }
+            }
+            machine.settling.unsettle();
+        });
+    }
+
+    /// Each layer's current state and the state it transitions from, by
+    /// position among its layer's states.
+    #[cfg(test)]
+    pub(crate) fn current_states(&self) -> Vec<(Option<usize>, Option<usize>)> {
+        self.with_instance(|machine| {
+            machine
+                .layers
+                .iter()
+                .map(|layer| {
+                    layer.with_layer(|layer| {
+                        let position = |state: Option<&RuntimeStateInstanceHandle>| {
+                            let state = state?.definition();
+                            layer
+                                .layer
+                                .as_ref()?
+                                .with_downcast::<StateMachineLayer, _>(|definition| {
+                                    definition.states().iter().position(|each| *each == state)
+                                })?
+                        };
+                        (
+                            position(layer.current_state.as_ref()),
+                            position(layer.state_from.as_ref()),
+                        )
+                    })
+                })
+                .collect()
+        })
+    }
+
     pub(crate) fn borrow_instance_mut(&self) -> std::cell::RefMut<'_, StateMachineInstance> {
         self.0.borrow_mut()
     }
@@ -4321,6 +4482,9 @@ pub struct StateMachineInstance {
     // Nuxie: transfer host event references with live playback.
     nested_event_listener: NestedEventListener,
     nested_event_notifier: NestedEventNotifier,
+    /// Nuxie: an animator's targets (`new_animator`). Its keyed objects name
+    /// these by slot, and its states, resets and holds apply through them.
+    targets: Option<Rc<MotionTargets>>,
     #[cfg(feature = "tools")]
     input_changed_callback:
         crate::mechanical_port::source::animation::state_machine_input_instance::InputChangedCallbackSlot,
@@ -4477,13 +4641,63 @@ impl StateMachineInstance {
         machine: CoreHandle,
         artboard_instance: RuntimeArtboardInstanceWeakHandle,
     ) -> RuntimeStateMachineInstanceHandle {
+        let handle = Self::make(machine, artboard_instance, None);
+        handle.with_instance_mut(|instance| {
+            if instance
+                .machine
+                .with_downcast::<StateMachine, _>(StateMachine::reads_component_triggers)
+                .unwrap_or(false)
+            {
+                instance.ensure_bindables();
+            }
+            instance.initialize_data_binds();
+            instance.initialize_listeners();
+            instance.initialize_nested_event_listeners();
+            instance.derive_tree_part(&mut PreviousTreePart::default());
+            instance.initialize_scripted_objects();
+            if instance
+                .input_extras()
+                .is_some_and(|extras| !extras.capture_hits.is_empty())
+            {
+                LIVE_CAPTURE_MACHINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Self::capture_topology_changed();
+            }
+        });
+        handle
+    }
+
+    /// Nuxie: an animator, a machine made by command and played by
+    /// `artboard_motions` (UNIV-7604). Its keyed objects name `targets` by
+    /// slot. It has its inputs and layers and nothing else: no listeners, no
+    /// hit tests, no data binds and no scripts. It derives no tree part and
+    /// does not bind itself to the artboard instance, so a batch has nothing
+    /// of it to follow (`follow_batch`) and it never holds back the drop
+    /// that starts an exit (`DropWhileStateMachineBound`).
+    pub(crate) fn new_animator(
+        machine: CoreHandle,
+        artboard_instance: RuntimeArtboardInstanceWeakHandle,
+        targets: Rc<MotionTargets>,
+    ) -> RuntimeStateMachineInstanceHandle {
+        Self::make(machine, artboard_instance, Some(targets))
+    }
+
+    /// A machine with its inputs and its layers, each at its entry state:
+    /// what `new` and `new_animator` share.
+    fn make(
+        machine: CoreHandle,
+        artboard_instance: RuntimeArtboardInstanceWeakHandle,
+        targets: Option<Rc<MotionTargets>>,
+    ) -> RuntimeStateMachineInstanceHandle {
         let settling = Rc::new(LayerSettling {
             row: artboard_instance
                 .upgrade()
                 .and_then(|artboard| artboard.core_handle().artboard_dirty_handle()),
             ..LayerSettling::default()
         });
-        let row = settling.row.clone();
+        // An animator names its objects by slot (`targets`) and is not
+        // bound to the artboard instance: it derives no tree part, so a
+        // batch has nothing of it to follow (`follow_batch`).
+        let row = settling.row.clone().filter(|_| targets.is_none());
         let instance = Self {
             occurrence: RuntimeStateMachineInstanceWeakHandle::default(),
             machine,
@@ -4520,6 +4734,7 @@ impl StateMachineInstance {
             scripting: Sidecar::default(),
             nested_event_listener: NestedEventListener::default(),
             nested_event_notifier: NestedEventNotifier::default(),
+            targets,
             #[cfg(feature = "tools")]
             input_changed_callback: Default::default(),
         };
@@ -4565,26 +4780,6 @@ impl StateMachineInstance {
             let deterministic = DETERMINISTIC_MODE.load(Ordering::Relaxed);
             RandomProvider::seed(RandomProvider::layer_seed(deterministic));
             instance.push_layers();
-
-            if instance
-                .machine
-                .with_downcast::<StateMachine, _>(StateMachine::reads_component_triggers)
-                .unwrap_or(false)
-            {
-                instance.ensure_bindables();
-            }
-            instance.initialize_data_binds();
-            instance.initialize_listeners();
-            instance.initialize_nested_event_listeners();
-            instance.derive_tree_part(&mut PreviousTreePart::default());
-            instance.initialize_scripted_objects();
-            if instance
-                .input_extras()
-                .is_some_and(|extras| !extras.capture_hits.is_empty())
-            {
-                LIVE_CAPTURE_MACHINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                Self::capture_topology_changed();
-            }
         });
         handle
     }
@@ -7238,6 +7433,8 @@ impl StateMachineInstance {
             parent_nested_artboard: _,
             nested_event_listener: _,
             nested_event_notifier: _,
+            // An animator's targets, which its commands fill.
+            targets: _,
             // Made from the file with the machine, holding no state a reset
             // returns: the binds (their values come from the data context),
             // the CSS boxes it hit tests, and its script instances.
@@ -7382,6 +7579,15 @@ impl StateMachineInstance {
         self.artboard_instance
             .with_artboard(|artboard| artboard.base.resolve_handle(id))
             .flatten()
+    }
+
+    /// The object a keyed object's id names: in an animator, the object in
+    /// that slot of its targets; otherwise the artboard's object at that id.
+    pub(crate) fn resolve_keyed_object(&self, id: u32) -> Option<CoreHandle> {
+        match &self.targets {
+            Some(targets) => targets.resolve(id),
+            None => self.resolve_artboard_object(id),
+        }
     }
 
     pub fn resolve_event(&self, id: u32) -> Option<CoreHandle> {

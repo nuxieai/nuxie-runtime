@@ -319,6 +319,62 @@ impl AnimationResetFactory {
         animation_reset
     }
 
+    /// Our layer (UNIV-7710): `old`, a reset written over `animations` on an
+    /// animator's targets (`artboard_motions::MotionTargets`, whose object
+    /// ids are slots), written again once slot `slot` is bound. Upstream
+    /// has no bind, so there is no hook of its to match. What `old` read of
+    /// every other slot is kept: those objects have not changed, and have
+    /// been animated since. The object in `slot` is read now, as it would
+    /// have been read had it been there when `old` was written: the
+    /// animator has written nothing to it. A first animation's baseline
+    /// reads no object, so it is the same either way. `old` is released.
+    pub(crate) fn rebound(
+        old: AnimationReset,
+        animations: &[CoreHandle],
+        targets: &dyn ResetArtboard,
+        use_first_as_baseline: bool,
+        slot: u32,
+    ) -> AnimationReset {
+        struct Kept<'a> {
+            old: &'a AnimationReset,
+            targets: &'a dyn ResetArtboard,
+            slot: u32,
+        }
+        impl Kept<'_> {
+            fn kept(&self, slot: u32, property_key: u32) -> Option<f32> {
+                (slot != self.slot)
+                    .then(|| self.old.value_of(slot, property_key))
+                    .flatten()
+            }
+        }
+        impl ResetArtboard for Kept<'_> {
+            fn resolves(&self, slot: u32) -> bool {
+                self.targets.resolves(slot)
+            }
+
+            fn double_value(&self, slot: u32, property_key: u32) -> f32 {
+                self.kept(slot, property_key)
+                    .unwrap_or_else(|| self.targets.double_value(slot, property_key))
+            }
+
+            fn color_value(&self, slot: u32, property_key: u32) -> u32 {
+                // Kept as written: the signed color as a float.
+                self.kept(slot, property_key).map_or_else(
+                    || self.targets.color_value(slot, property_key),
+                    |value| value as i32 as u32,
+                )
+            }
+        }
+        let kept = Kept {
+            old: &old,
+            targets,
+            slot,
+        };
+        let reset = Self::from_animation_handles(animations, &kept, use_first_as_baseline);
+        Self::release(old);
+        reset
+    }
+
     pub fn release(mut value: AnimationReset) {
         value.clear();
         resources().lock().unwrap().push(value);

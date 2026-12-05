@@ -3,7 +3,7 @@ use crate::mechanical_port::source::{
         linear_animation_instance::LinearAnimationInstance,
         state_machine_instance::StateMachineInstance,
     },
-    artboard::RuntimeArtboardInstanceWeakHandle,
+    artboard::{MotionTargets, RuntimeArtboardInstanceWeakHandle},
     core::CoreHandle,
 };
 use std::{cell::RefCell, hash::Hash, rc::Rc};
@@ -138,4 +138,17 @@ pub trait StateInstanceBehavior {
         _callback: &mut dyn FnMut(&mut LinearAnimationInstance),
     ) {
     }
+    /// Nuxie: play this state on `targets`, an animator's targets by slot
+    /// (`artboard_motions`): its animations resolve their keyed objects
+    /// through them, not the artboard's table. A state with no animation
+    /// has nothing to point. A state that writes a reset when made is made
+    /// on the targets instead
+    /// (`CoreCapabilities::layer_state_make_animator_instance`).
+    fn play_on(&mut self, _targets: &Rc<MotionTargets>) {}
+    /// Nuxie: slot `slot` of the targets this state plays on was bound
+    /// (`RuntimeStateMachineInstanceHandle::targets_changed`, the one place
+    /// that asks). A state that wrote anything from its targets when made
+    /// writes it again; one that resolves them at each apply has nothing to
+    /// do.
+    fn targets_changed(&mut self, _slot: u32) {}
 }

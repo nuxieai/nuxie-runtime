@@ -10847,6 +10847,15 @@ impl CoreRegistry {
         {
             return crate::source::viewmodel::viewmodel_instance_trigger::ViewModelInstanceTrigger::set_property_value_handle(handle, value);
         }
+        use crate::source::generated::{
+            custom_property_trigger_base::CustomPropertyTriggerBase,
+            script_input_trigger_base::ScriptInputTriggerBase,
+        };
+        if property_key == i32::from(CustomPropertyTriggerBase::PROPERTY_VALUE_PROPERTY_KEY)
+            && handle.is_type_of(ScriptInputTriggerBase::TYPE_KEY)
+        {
+            return crate::source::script_input_trigger::ScriptInputTrigger::set_property_value_handle(handle, value);
+        }
         let mut completion = crate::source::core::PropertySetterCompletion::default();
         let setter = crate::source::core::SetterInProgress::new(
             handle,

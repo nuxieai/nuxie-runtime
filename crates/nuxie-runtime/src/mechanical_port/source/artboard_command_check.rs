@@ -14,13 +14,14 @@
 use super::artboard_commands::{
     CommandTree, ExistingSet, IdMark, IdRead, NewObject, Origin, Plan, PlannedMove, READ_AT_LOAD,
     SetClass, Target, artboard_motions, asset_named, asset_taken_at_attach, id_read_again,
-    is_file_property, is_layout_kind, listed, names_an_asset, no_change_callback, physics_named,
-    refused_kind, registers_on_named, resolved_only_at_attach, set_class, table_id_keys,
-    value_accepted, value_fits, write_field,
+    is_file_property, is_layout_kind, is_script_input_kind, listed, names_an_asset,
+    no_change_callback, physics_named, refused_kind, registers_on_named, resolved_only_at_attach,
+    set_class, table_id_keys, value_accepted, value_fits, write_field,
 };
 use super::*;
 use crate::mechanical_port::source::generated::{
-    component_base::ComponentBase, solo_base::SoloBase,
+    component_base::ComponentBase, scripted::scripted_drawable_base::ScriptedDrawableBase,
+    solo_base::SoloBase,
 };
 
 #[path = "artboard_command_tree.rs"]
@@ -435,6 +436,20 @@ impl Artboard {
                             if !parent_is_box {
                                 return Err(refuse(BatchProblem::ParentNotLayoutBox(*parent)));
                             }
+                        } else if is_script_input_kind(*kind) {
+                            let parent_is_scripted_drawable = match &parent_target {
+                                Target::Existing(handle, _) => {
+                                    handle.core_type() == Some(ScriptedDrawableBase::TYPE_KEY)
+                                }
+                                Target::New(index) => {
+                                    creates[*index].kind == ScriptedDrawableBase::TYPE_KEY
+                                }
+                            };
+                            if !parent_is_scripted_drawable {
+                                return Err(refuse(BatchProblem::ParentNotScriptedDrawable(
+                                    *parent,
+                                )));
+                            }
                         } else if matches!(parent_target, Target::Existing(..)) {
                             return Err(refuse(BatchProblem::ParentNotNew(*parent)));
                         } else if *kind == crate::drag_source::DragSource::TYPE_KEY {
@@ -763,6 +778,22 @@ impl Artboard {
         // the batch was reached.
         if whole && let Some(error) = motions.check_follows() {
             note(error, &mut first_error);
+        }
+        // A new `ScriptedDrawable` takes its script asset from a `Set` of
+        // `scriptAssetId` in the same batch, so check for a missing asset only
+        // once every `Set` in the batch has been read.
+        if whole
+            && let Some(created) = creates.iter().find(|created| {
+                created.kind == ScriptedDrawableBase::TYPE_KEY && created.asset.is_none()
+            })
+        {
+            note(
+                BatchError {
+                    command: created.command,
+                    problem: BatchProblem::MissingScriptAsset,
+                },
+                &mut first_error,
+            );
         }
         if let Some(error) = motions.check_machines(whole) {
             note(error, &mut first_error);

@@ -3222,12 +3222,12 @@ fn state_hold_rule(
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 thread_local! {
     static REBUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 impl Artboard {
     /// Test support: count one rebuild of the derived lists on this thread.
     pub(crate) fn count_rebuild() {
@@ -3235,10 +3235,13 @@ impl Artboard {
     }
 
     /// Test support: the rebuilds counted on this thread.
-    pub(crate) fn rebuilds() -> u64 {
+    pub fn rebuilds() -> u64 {
         REBUILDS.with(std::cell::Cell::get)
     }
+}
 
+#[cfg(test)]
+impl Artboard {
     /// Test support: whether the record of motions played and the playing
     /// list agree.
     pub(crate) fn motions_agree(&self) -> bool {

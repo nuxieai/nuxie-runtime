@@ -2423,7 +2423,7 @@ impl Artboard {
         if !rebuildable {
             return StatusCode::InvalidObject;
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "testing"))]
         Self::count_rebuild();
         let context = RuntimeArtboardObjectContext {
             arena,
@@ -3920,9 +3920,6 @@ impl Artboard {
     }
 
     pub(crate) fn init_scripted_objects_handle(root: &CoreHandle) {
-        use crate::mechanical_port::source::scripted::scripted_object::{
-            ScriptUpdateRequestHost, ScriptedObject,
-        };
         let Some(objects) = root
             .with_downcast::<Artboard, _>(|artboard| {
                 artboard
@@ -3934,25 +3931,32 @@ impl Artboard {
             return;
         };
         for object in objects {
-            let Some(needs_init) = object
-                .with(|owner| {
-                    let scripted = owner.as_scripted_object()?;
-                    scripted.script_asset()?;
-                    Some(!scripted.user_lua_init_done())
-                })
-                .flatten()
-            else {
-                continue;
-            };
-            let properties = ScriptedObject::custom_properties(&object);
-            let mut host = ScriptUpdateRequestHost::default();
-            if needs_init {
-                ScriptedObject::initialize_occurrence(&object, &properties, &mut host);
-            }
-            ScriptedObject::hydrate_occurrence(&object, &properties, &mut host);
-            if host.take_requested() {
-                ScriptedObject::apply_update_request(&object);
-            }
+            Self::init_one_scripted_object(&object);
+        }
+    }
+
+    pub(crate) fn init_one_scripted_object(object: &CoreHandle) {
+        use crate::mechanical_port::source::scripted::scripted_object::{
+            ScriptUpdateRequestHost, ScriptedObject,
+        };
+        let Some(needs_init) = object
+            .with(|owner| {
+                let scripted = owner.as_scripted_object()?;
+                scripted.script_asset()?;
+                Some(!scripted.user_lua_init_done())
+            })
+            .flatten()
+        else {
+            return;
+        };
+        let properties = ScriptedObject::custom_properties(object);
+        let mut host = ScriptUpdateRequestHost::default();
+        if needs_init {
+            ScriptedObject::initialize_occurrence(object, &properties, &mut host);
+        }
+        ScriptedObject::hydrate_occurrence(object, &properties, &mut host);
+        if host.take_requested() {
+            ScriptedObject::apply_update_request(object);
         }
     }
 

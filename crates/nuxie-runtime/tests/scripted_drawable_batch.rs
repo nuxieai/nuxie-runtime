@@ -249,7 +249,7 @@ mod scripted_by_command {
     use nuxie_runtime::page_player::command_buffer::{
         batch_problem_code, decode_commands, encode_commands,
     };
-    use nuxie_runtime::source::artboard::{BatchApplied, BatchProblem};
+    use nuxie_runtime::source::artboard::{Artboard, BatchApplied, BatchProblem};
     use nuxie_schema::definition_by_name;
 
     const CANVAS_2D_SCRIPT: &str = r#"
@@ -750,6 +750,7 @@ end
             .expect("create applies");
         let before = page.draw_stream();
 
+        let rebuilds_before = Artboard::rebuilds();
         let receipt = page
             .apply(vec![Command::Set {
                 object: ObjectRef::Id(5),
@@ -759,6 +760,11 @@ end
             .expect("number Set applies");
         assert!(!receipt.rebuilt, "input value Set must not rebuild");
         assert_eq!(receipt.written, 1);
+        assert_eq!(
+            Artboard::rebuilds(),
+            rebuilds_before,
+            "rebuild count must not advance for input value Set"
+        );
 
         let after_number = page.draw_stream();
         assert_ne!(after_number, before);
@@ -818,6 +824,7 @@ end
             "later-batch inputs must hydrate onto live script: {after_later}"
         );
 
+        let rebuilds_before = Artboard::rebuilds();
         let receipt = page
             .apply(vec![
                 Command::Set {
@@ -839,6 +846,7 @@ end
             .expect("bool/string/color Sets apply");
         assert!(!receipt.rebuilt);
         assert_eq!(receipt.written, 3);
+        assert_eq!(Artboard::rebuilds(), rebuilds_before);
         let after_all = page.draw_stream();
         assert!(after_all.contains("(36,18)"), "{after_all}");
         assert!(after_all.contains("ff44aa11"), "{after_all}");
@@ -870,6 +878,7 @@ end
             "creating trigger must not fire it: {before}"
         );
 
+        let rebuilds_before = Artboard::rebuilds();
         let fired = page
             .apply(vec![Command::Set {
                 object: ObjectRef::Id(7),
@@ -879,6 +888,7 @@ end
             .expect("trigger Set applies");
         assert!(!fired.rebuilt);
         assert_eq!(fired.written, 1);
+        assert_eq!(Artboard::rebuilds(), rebuilds_before);
         let after_one = page.draw_stream();
         // updateCount=2, triggerCount=1 -> mw=40 -> x=42.
         assert!(

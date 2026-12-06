@@ -27,6 +27,12 @@ use crate::mechanical_port::source::{
             layout_sizing_style_base::LayoutSizingStyleBase,
         },
         nested_artboard_leaf_base::NestedArtboardLeafBase,
+        script_input_boolean_base::ScriptInputBooleanBase,
+        script_input_color_base::ScriptInputColorBase,
+        script_input_number_base::ScriptInputNumberBase,
+        script_input_string_base::ScriptInputStringBase,
+        script_input_trigger_base::ScriptInputTriggerBase,
+        scripted::scripted_drawable_base::ScriptedDrawableBase,
         semantic::semantic_data_base::SemanticDataBase,
         shapes::{
             clipping_shape_base::ClippingShapeBase,
@@ -580,6 +586,12 @@ pub enum BatchProblem {
     /// (`state_machine_importer::MAX_LAYERS`), as a file's is refused at
     /// import. Named at the first layer past the bound.
     TooManyLayers,
+    /// A script input is created under something other than a
+    /// `ScriptedDrawable`.
+    ParentNotScriptedDrawable(ObjectRef),
+    /// A `ScriptedDrawable` is created in a batch without a `Set` of
+    /// `scriptAssetId` naming a `ScriptAsset` in the file.
+    MissingScriptAsset,
 }
 
 /// What a caller does instead of a batch refused as `ExitSplitsReference`.
@@ -1656,12 +1668,20 @@ const REFUSED_KINDS: &[(&str, &str)] = &[
         "LiveFlight",
         "live moves are read from the file when it loads",
     ),
-    ("ScriptedDrawable", "runs a script asset, tied at import"),
     ("ScriptedLayout", "runs a script asset, tied at import"),
+    ("ScriptedTransition", "runs a script asset, tied at import"),
     ("ScriptedPathEffect", "runs a script asset, tied at import"),
     (
         "ScriptedInterpolator",
         "runs a script asset, tied at import",
+    ),
+    (
+        "ScriptInputArtboard",
+        "names a file artboard, tied at import",
+    ),
+    (
+        "ScriptInputViewModelProperty",
+        "names a view model property, tied at import",
     ),
     (
         "ScrollPhysics",
@@ -1680,16 +1700,10 @@ const REFUSED_KINDS: &[(&str, &str)] = &[
 ];
 
 /// Kind name prefixes refused as whole families.
-const REFUSED_FAMILIES: &[(&str, &str)] = &[
-    (
-        "ScriptInput",
-        "an input of a script, which needs a script asset",
-    ),
-    (
-        "ViewModel",
-        "data binding belongs to the file's view models",
-    ),
-];
+const REFUSED_FAMILIES: &[(&str, &str)] = &[(
+    "ViewModel",
+    "data binding belongs to the file's view models",
+)];
 
 /// Why `kind` is refused, if it is.
 pub(super) fn refused_kind(kind: u16) -> Option<&'static str> {
@@ -1711,6 +1725,17 @@ pub(super) fn is_layout_kind(kind: u16) -> bool {
             kind,
             LayoutComponentBase::TYPE_KEY,
         )
+}
+
+pub(super) fn is_script_input_kind(kind: u16) -> bool {
+    matches!(
+        kind,
+        ScriptInputNumberBase::TYPE_KEY
+            | ScriptInputBooleanBase::TYPE_KEY
+            | ScriptInputStringBase::TYPE_KEY
+            | ScriptInputColorBase::TYPE_KEY
+            | ScriptInputTriggerBase::TYPE_KEY
+    )
 }
 
 /// Where a child goes among `siblings`: right after `after`, or first after a
@@ -2113,6 +2138,9 @@ impl Artboard {
             let status = Self::rebuild_derived_lists(root);
             debug_assert_eq!(status, StatusCode::Ok, "a checked instance rebuilds");
         }
+        if !plan.creates.is_empty() {
+            Self::init_created_scripted_objects(&plan.creates);
+        }
         // A `Value` set that changed a value marks the artboard changed, as
         // `Artboard::changed` does (src/artboard.cpp:5104-5120): its content
         // revision and change serial move, and its parents are told. What
@@ -2434,6 +2462,57 @@ impl Artboard {
             });
         }
         Ok(())
+    }
+
+    /// Initialize newly created `ScriptedDrawable`s and hydrate newly created
+    /// `ScriptInput*`s attached to existing `ScriptedDrawable`s.
+    ///
+    /// Runs after `apply_creates` (which attached the script asset and wired
+    /// every created input onto its drawable in `on_added_clean`) and
+    /// `rebuild_derived_lists` (which wired dependencies and advancing
+    /// components), matching `Artboard::initialize_handle`: for a new drawable,
+    /// `ScriptedObject::initialize_occurrence` creates the script table, then
+    /// `ScriptedObject::hydrate_occurrence` writes every input value before
+    /// calling `init(self)`.
+    fn init_created_scripted_objects(creates: &[NewObject]) {
+        use crate::mechanical_port::source::scripted::scripted_object::with_script_input;
+        let mut hydrated_existing: Vec<CoreHandle> = Vec::new();
+        for created in creates {
+            let Some(handle) = created.handle.as_ref() else {
+                continue;
+            };
+            if created.kind == ScriptedDrawableBase::TYPE_KEY {
+                Self::init_one_scripted_object(handle);
+            } else if is_script_input_kind(created.kind)
+                && let Some(Target::Existing(drawable, _)) = created.parent.as_ref()
+            {
+                let initialized = drawable
+                    .with(|owner| {
+                        owner
+                            .as_scripted_object()
+                            .is_some_and(|scripted| scripted.self_ref() != 0)
+                    })
+                    .unwrap_or(false);
+                if !initialized {
+                    if !hydrated_existing.contains(drawable) {
+                        Self::init_one_scripted_object(drawable);
+                        hydrated_existing.push(drawable.clone());
+                    }
+                } else {
+                    let _ = with_script_input(handle, |input| input.hydrate_script_input());
+                    if !hydrated_existing.contains(drawable) {
+                        hydrated_existing.push(drawable.clone());
+                    }
+                }
+            }
+        }
+        for drawable in hydrated_existing {
+            drawable.with_mut(|owner| {
+                if let Some(drawable) = owner.as_scripted_drawable_mut() {
+                    drawable.did_hydrate_script_inputs();
+                }
+            });
+        }
     }
 
     /// Path flags a new object may set on objects that existed before the

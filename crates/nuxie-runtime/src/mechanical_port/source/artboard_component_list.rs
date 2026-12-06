@@ -872,6 +872,32 @@ impl ArtboardComponentList {
         self.artboard_instances_map.values().cloned().collect()
     }
 
+    /// Whether this list will advance its hosted rows when its parent artboard
+    /// advances. Shared by `advance_component_occurrence` and the static-page
+    /// owed-time walk (`Artboard::has_springing_drag_sources`) so they cannot
+    /// drift (UNIV-8132).
+    pub(crate) fn advances_hosted_rows(&self) -> bool {
+        self.artboard_count() > 0 && !self.component().is_collapsed()
+    }
+
+    /// Hosted row artboards that `advance_component_occurrence` will advance
+    /// on this step (empty when collapsed or empty; skips quiet and collapsed
+    /// rows via `next_awake_row`).
+    pub(crate) fn advancing_row_artboards(&self) -> Vec<RuntimeArtboardInstanceHandle> {
+        if !self.advances_hosted_rows() {
+            return Vec::new();
+        }
+        let mut rows = Vec::new();
+        let mut index = self.next_awake_row(0);
+        while index < self.artboard_count() {
+            if let Some(artboard) = self.artboard_instance(index as i32) {
+                rows.push(artboard);
+            }
+            index = self.next_awake_row(index + 1);
+        }
+        rows
+    }
+
     /// Our layer (UNIV-7944): give any live row that has no state machine of
     /// its own a pointer router when its subtree needs one.
     pub(crate) fn ensure_row_pointer_routers_occurrence(owner: &CoreHandle) {
@@ -1802,11 +1828,10 @@ impl ArtboardComponentList {
                 // Nuxie: the change a row that sleeps through this advance
                 // misses; it is marked on that row when it wakes.
                 owner.live_move_note_advance();
-                if owner.artboard_count() == 0 {
-                    return true;
-                }
-                if owner.component().is_collapsed() {
-                    owner.inactive_change_sequence.mark_latest();
+                if !owner.advances_hosted_rows() {
+                    if owner.artboard_count() > 0 {
+                        owner.inactive_change_sequence.mark_latest();
+                    }
                     return true;
                 }
                 false

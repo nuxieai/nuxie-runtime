@@ -2142,6 +2142,16 @@ impl NestedArtboard {
         local_elapsed_seconds
     }
 
+    /// Whether this host will advance its mounted instance when its parent
+    /// artboard advances. Shared by `advance_component_occurrence` and the
+    /// static-page owed-time walk (`Artboard::has_springing_drag_sources`) so
+    /// they cannot drift (UNIV-8132).
+    pub(crate) fn advances_hosted_instance(&self) -> bool {
+        self.artboard_referencer.referenced_artboard().is_some()
+            && !self.is_collapsed()
+            && !self.base.is_paused()
+    }
+
     pub fn advance_component_occurrence(
         owner: &CoreHandle,
         elapsed_seconds: f32,
@@ -2155,11 +2165,10 @@ impl NestedArtboard {
                 let owner = owner
                     .as_nested_artboard_mut()
                     .expect("NestedArtboard owner");
-                if owner.artboard_referencer.referenced_artboard().is_none() {
-                    return None;
-                }
-                if owner.is_collapsed() || owner.base.is_paused() {
-                    owner.inactive_change_sequence.mark_latest();
+                if !owner.advances_hosted_instance() {
+                    if owner.artboard_referencer.referenced_artboard().is_some() {
+                        owner.inactive_change_sequence.mark_latest();
+                    }
                     return None;
                 }
                 Some(

@@ -1503,9 +1503,11 @@ impl Artboard {
         for nested in nested_artboards {
             let child = nested
                 .with(|object| {
-                    object
-                        .as_nested_artboard()
-                        .and_then(|nested| nested.artboard_instance_default())
+                    let nested = object.as_nested_artboard()?;
+                    nested
+                        .advances_hosted_instance()
+                        .then(|| nested.artboard_instance_default())
+                        .flatten()
                 })
                 .flatten();
             if let Some(child) = child
@@ -1517,7 +1519,7 @@ impl Artboard {
         for list in component_lists {
             let children = list
                 .with_downcast::<ArtboardComponentList, _>(
-                    ArtboardComponentList::live_row_artboards,
+                    ArtboardComponentList::advancing_row_artboards,
                 )
                 .unwrap_or_default();
             for child in children {

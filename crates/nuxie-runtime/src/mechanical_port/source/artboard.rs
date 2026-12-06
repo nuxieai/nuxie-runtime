@@ -5205,23 +5205,58 @@ impl Artboard {
     }
 
     /// The one solve and commit of an artboard's layout. Our layer
-    /// (UNIV-7710): an artboard mounted in a leaving box solves and commits
-    /// nothing for as long as the box leaves, so its boxes keep the frames
-    /// they are drawn at (docs/CSS_LAYOUT.md 4.6); its styles still sync.
+    /// (UNIV-7710, UNIV-7799): an artboard mounted in a leaving box solves
+    /// and commits nothing for as long as the box leaves, so its boxes keep
+    /// the frames they are drawn at (docs/CSS_LAYOUT.md 4.6); its styles
+    /// still sync. After the main solve, any outermost leaving root of this
+    /// artboard whose subtree had a layout change is laid out on its own at
+    /// its frozen position and its bounds committed immediately.
     pub fn sync_style_changes_with_update_handle(root: &CoreHandle, force_update: bool) {
-        if Self::sync_style_changes_handle(root)
-            && (force_update
-                || root
-                    .with_downcast::<Artboard, _>(Artboard::updates_own_layout)
-                    .unwrap_or(false))
-            && !LayoutComponent::is_within_leaving(root)
-        {
+        let (main_updated, dirty_leaving) = if Self::has_exits_handle(root) {
+            Self::sync_dirty_layouts_handle(root, None, true)
+        } else {
+            (Self::sync_style_changes_handle(root), HashSet::new())
+        };
+        let can_solve = (force_update
+            || root
+                .with_downcast::<Artboard, _>(Artboard::updates_own_layout)
+                .unwrap_or(false))
+            && !LayoutComponent::is_within_leaving(root);
+        if !can_solve {
+            return;
+        }
+        if main_updated {
             // This is the translated Artboard::calculateLayout entry, before
             // calculateLayoutInternal delegates to the approved Taffy backend.
             #[cfg(any(test, feature = "test-support"))]
             LAYOUT_PASS_COUNT.with(|count| count.set(count.get().wrapping_add(1)));
             LayoutComponent::calculate_layout_occurrence(root, f32::NAN, f32::NAN);
             LayoutComponent::update_layout_bounds_occurrence(root, true);
+        }
+        if !dirty_leaving.is_empty() {
+            Self::layout_dirty_leaving_roots_handle(root, &dirty_leaving);
+        }
+    }
+
+    /// Our layer (UNIV-7799): after the main solve, lay out each outermost
+    /// leaving root whose subtree had a layout change on its own at its
+    /// frozen origin and parent content-box available space, then commit its
+    /// subtree's bounds without layout-transition interpolation.
+    fn layout_dirty_leaving_roots_handle(root: &CoreHandle, dirty_leaving: &HashSet<CoreHandle>) {
+        let roots = root
+            .with_downcast::<Artboard, _>(|artboard| {
+                artboard
+                    .command_tree
+                    .as_ref()
+                    .map(|tree| tree.leaving_layout_roots(dirty_leaving))
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default();
+        for (leaving_root, origin, available) in roots {
+            #[cfg(any(test, feature = "test-support"))]
+            LAYOUT_PASS_COUNT.with(|count| count.set(count.get().wrapping_add(1)));
+            LayoutComponent::calculate_leaving_layout_occurrence(&leaving_root, origin, available);
+            LayoutComponent::update_layout_bounds_occurrence(&leaving_root, false);
         }
     }
 
@@ -5233,17 +5268,32 @@ impl Artboard {
         root: &CoreHandle,
         parent_style: Option<&LayoutParentStyleSnapshot>,
     ) -> bool {
+        Self::sync_dirty_layouts_handle(root, parent_style, false).0
+    }
+
+    fn sync_dirty_layouts_handle(
+        root: &CoreHandle,
+        parent_style: Option<&LayoutParentStyleSnapshot>,
+        partition_leaving: bool,
+    ) -> (bool, HashSet<CoreHandle>) {
+        use crate::mechanical_port::source::layout_component::LeavingMembership;
         let dirty = root
             .with_downcast_mut::<Artboard, _>(|artboard| {
                 artboard.is_cleaning_dirty_layouts = true;
                 artboard.dirty_layout.iter().cloned().collect::<Vec<_>>()
             })
             .expect("live Artboard style pass");
-        let updated = !dirty.is_empty();
+        let mut main_updated = !partition_leaving && !dirty.is_empty();
+        let mut dirty_leaving = HashSet::new();
         for layout in dirty {
             if &layout == root {
                 LayoutComponent::sync_style_with_parent_style_occurrence(root, parent_style);
-            } else if let Some(updates_own) =
+                if partition_leaving {
+                    main_updated = true;
+                }
+                continue;
+            }
+            if let Some(updates_own) =
                 layout.with_downcast::<Artboard, _>(Artboard::updates_own_layout)
             {
                 if !updates_own {
@@ -5252,12 +5302,21 @@ impl Artboard {
             } else {
                 LayoutComponent::sync_style_with_parent_style_occurrence(&layout, parent_style);
             }
+            if partition_leaving {
+                match LayoutComponent::leaving_membership_in_artboard(&layout, root) {
+                    LeavingMembership::NotLeaving => main_updated = true,
+                    LeavingMembership::Outermost(leaving_root) => {
+                        dirty_leaving.insert(leaving_root);
+                    }
+                    LeavingMembership::NestedLeaving => {}
+                }
+            }
         }
         root.with_downcast_mut::<Artboard, _>(|artboard| {
             artboard.dirty_layout.clear();
             artboard.is_cleaning_dirty_layouts = false;
         });
-        updated
+        (main_updated, dirty_leaving)
     }
 
     #[cfg(feature = "tools")]

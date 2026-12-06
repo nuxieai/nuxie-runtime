@@ -43,6 +43,19 @@ use crate::mechanical_port::source::{
 };
 use taffy::prelude::{Dimension, Style};
 
+/// Our layer (UNIV-7799): how a dirty layout object relates to leaving boxes
+/// owned by its root artboard.
+pub(crate) enum LeavingMembership {
+    /// Not inside any leaving box of the root artboard.
+    NotLeaving,
+    /// Is an outermost leaving box of the root artboard, or sits inside one
+    /// with no inner leaving box between them.
+    Outermost(CoreHandle),
+    /// Is or sits inside a leaving box that is itself inside another leaving
+    /// box: goes as part of the outer leaving box with no separate solve.
+    NestedLeaving,
+}
+
 /// Only plain groups and Solos are transparent to layout collection.
 pub fn is_transparent_layout_container(component: &CoreHandle) -> bool {
     component.core_type()
@@ -1316,6 +1329,88 @@ impl LayoutComponent {
                         .is_some_and(LayoutComponent::is_leaving)
                 })
                 .unwrap_or(false)
+    }
+    /// Our layer (UNIV-7799): classify `object` with respect to leaving boxes
+    /// owned by `root`. A box inside an inner leaving box under an outer
+    /// leaving box reports `NestedLeaving`, so only outermost leaving roots
+    /// run a standalone solve.
+    pub(crate) fn leaving_membership_in_artboard(
+        object: &CoreHandle,
+        root: &CoreHandle,
+    ) -> LeavingMembership {
+        let mut current = Some(object.clone());
+        let mut first_leaving: Option<CoreHandle> = None;
+        while let Some(node) = current {
+            if &node == root {
+                break;
+            }
+            if node.is_type_of(
+                crate::mechanical_port::source::generated::artboard_base::ArtboardBase::TYPE_KEY,
+            ) {
+                current = node.artboard_dirty_handle().and_then(|state| state.host());
+                continue;
+            }
+            let (leaving, parent) = node
+                .with(|object| {
+                    (
+                        object
+                            .as_layout_component()
+                            .is_some_and(LayoutComponent::is_leaving),
+                        object.component_parent_handle(),
+                    )
+                })
+                .unwrap_or((false, None));
+            if leaving {
+                if first_leaving.is_some() {
+                    return LeavingMembership::NestedLeaving;
+                }
+                first_leaving = Some(node);
+            }
+            current = parent;
+        }
+        match first_leaving {
+            Some(leaving_root) => LeavingMembership::Outermost(leaving_root),
+            None => LeavingMembership::NotLeaving,
+        }
+    }
+    /// Our layer (UNIV-7799): snapshot `element`'s drawn origin in its parent
+    /// and its layout parent's content box from the last frame in layout,
+    /// before `element` leaves parent layout.
+    pub(crate) fn leaving_layout_snapshot(element: &CoreHandle) -> (Vec2D, Vec2D) {
+        let (origin, parent) = element
+            .with(|object| {
+                let layout = object.as_layout_component()?;
+                Some((
+                    Vec2D::new(layout.layout.left(), layout.layout.top()),
+                    layout.layout_parent_handle(),
+                ))
+            })
+            .flatten()
+            .unwrap_or((Vec2D::default(), None));
+        let available = parent
+            .and_then(|parent| {
+                parent
+                    .with(|object| {
+                        let layout = object.as_layout_component()?;
+                        let solved = layout.layout_data.solved_layout;
+                        let content = layout.css_content_box();
+                        Some(Vec2D::new(
+                            if solved.width().is_finite() {
+                                content.width()
+                            } else {
+                                f32::NAN
+                            },
+                            if solved.height().is_finite() {
+                                content.height()
+                            } else {
+                                f32::NAN
+                            },
+                        ))
+                    })
+                    .flatten()
+            })
+            .unwrap_or_else(|| Vec2D::new(f32::NAN, f32::NAN));
+        (origin, available)
     }
     pub(crate) fn has_layout_flag(&self, flag: LayoutComponentFlags) -> bool {
         self.layout_flags.get() & flag as u16 != 0
@@ -5460,6 +5555,27 @@ impl LayoutComponent {
         available_width: f32,
         available_height: f32,
     ) {
+        Self::calculate_layout_with_mode_occurrence(owner, available_width, available_height, None);
+    }
+
+    /// Our layer (UNIV-7799): solve an outermost leaving root on its own in
+    /// `available` (its parent's content box from the last frame in layout)
+    /// and publish the leaving root at its frozen `origin`.
+    pub(crate) fn calculate_leaving_layout_occurrence(
+        owner: &CoreHandle,
+        origin: Vec2D,
+        available: Vec2D,
+    ) {
+        Self::calculate_layout_with_mode_occurrence(owner, available.x, available.y, Some(origin));
+    }
+
+    fn calculate_layout_with_mode_occurrence(
+        owner: &CoreHandle,
+        available_width: f32,
+        available_height: f32,
+        leaving_origin: Option<Vec2D>,
+    ) {
+        let leaving = leaving_origin.is_some();
         let Some((size, tree)) = owner
             .with_mut(|object| {
                 let layout = object
@@ -5471,10 +5587,12 @@ impl LayoutComponent {
                     return None;
                 }
                 layout.layout_solving = true;
-                Some((
-                    layout.layout_solve_available_size(available_width, available_height),
-                    layout.layout_tree.take(),
-                ))
+                let size = if leaving {
+                    Vec2D::new(available_width, available_height)
+                } else {
+                    layout.layout_solve_available_size(available_width, available_height)
+                };
+                Some((size, layout.layout_tree.take()))
             })
             .expect("layout calculation owner")
         else {
@@ -5483,13 +5601,17 @@ impl LayoutComponent {
         let mut touched = Vec::new();
         let mut removed = Vec::new();
         let mut tree = match tree {
-            Some(mut tree) if Self::layout_tree_root_is_current(owner, &tree) => {
+            Some(mut tree) if Self::layout_tree_root_is_current(owner, &tree, leaving) => {
                 let root = tree.root;
                 Self::reconcile_layout_node(&mut tree, owner, root, &mut touched, &mut removed);
                 tree
             }
             _ => {
-                let mut tree = Box::new(LayoutTree::new(owner.clone(), LayoutNodeKind::Layout));
+                let mut tree = Box::new(if leaving {
+                    LayoutTree::new_leaving(owner.clone(), LayoutNodeKind::Layout)
+                } else {
+                    LayoutTree::new(owner.clone(), LayoutNodeKind::Layout)
+                });
                 let root = tree.root;
                 Self::adopt_layout_node(&mut tree, owner, root, &mut touched, &mut removed);
                 Self::sync_layout_root_style(&mut tree, owner, (size.x, size.y), &mut touched);
@@ -5529,9 +5651,9 @@ impl LayoutComponent {
             .expect("valid layout calculation");
         let flights = Self::fly_held_elements(&mut tree, &mut touched);
         tree.intrinsic_height = None;
-        Self::publish_layout_tree(&tree, &touched, &flights);
+        Self::publish_layout_tree(&tree, &touched, &flights, leaving_origin);
         #[cfg(debug_assertions)]
-        Self::verify_layout_against_fresh_solve(owner, (size.x, size.y));
+        Self::verify_layout_against_fresh_solve(owner, (size.x, size.y), leaving_origin);
         owner.with_mut(|object| {
             let layout = object
                 .as_layout_component_mut()
@@ -5732,9 +5854,13 @@ impl LayoutComponent {
     /// a mismatch is a stale style, topology, cache or publish bug, never a
     /// CSS-versus-Yoga difference.
     #[cfg(debug_assertions)]
-    fn verify_layout_against_fresh_solve(owner: &CoreHandle, available: (f32, f32)) {
+    fn verify_layout_against_fresh_solve(
+        owner: &CoreHandle,
+        available: (f32, f32),
+        leaving_origin: Option<Vec2D>,
+    ) {
         use crate::mechanical_port::source::layout::layout_tree::{
-            content_item_style, root_style, virtual_item_styles,
+            content_item_style, leaving_root_style, root_style, virtual_item_styles,
         };
         use taffy::prelude::{NodeId, Size, TaffyTree};
         type Context = (CoreHandle, LayoutNodeKind, bool, [bool; 2]);
@@ -5847,8 +5973,13 @@ impl LayoutComponent {
             return;
         };
         let style = taffy.style(root).expect("fresh root").clone();
+        let resolved_root_style = if leaving_origin.is_some() {
+            leaving_root_style(&style)
+        } else {
+            root_style(&style, available)
+        };
         taffy
-            .set_style(root, root_style(&style, available))
+            .set_style(root, resolved_root_style)
             .expect("fresh root");
         let space = |value: f32| {
             if value.is_nan() {
@@ -5945,6 +6076,11 @@ impl LayoutComponent {
                 .map(|(_, flight)| crate::css_layout::flight_hold::flight_layout(&slot, flight));
             let hoisted = Self::hoisted_offset_in(&taffy, id);
             let placed = |layout: &taffy::Layout| {
+                if id == root
+                    && let Some(origin) = leaving_origin
+                {
+                    return Layout::new(origin.x, origin.y, layout.size.width, layout.size.height);
+                }
                 Layout::new(
                     layout.location.x - hoisted.x,
                     layout.location.y - hoisted.y,
@@ -6074,15 +6210,16 @@ impl LayoutComponent {
             .native_layout_data_mut()
     }
 
-    fn layout_tree_root_is_current(owner: &CoreHandle, tree: &LayoutTree) -> bool {
-        owner
-            .with(|object| {
-                object
-                    .as_layout_component()
-                    .and_then(|layout| layout.layout_data.node().cloned())
-            })
-            .flatten()
-            .is_some_and(|link| link.id() == tree.root && tree.owns(&link, owner))
+    fn layout_tree_root_is_current(owner: &CoreHandle, tree: &LayoutTree, leaving: bool) -> bool {
+        tree.leaving_root == leaving
+            && owner
+                .with(|object| {
+                    object
+                        .as_layout_component()
+                        .and_then(|layout| layout.layout_data.node().cloned())
+                })
+                .flatten()
+                .is_some_and(|link| link.id() == tree.root && tree.owns(&link, owner))
     }
 
     /// The node `owner` holds in `tree`, adopting it (and its subtree) if it
@@ -6297,7 +6434,6 @@ impl LayoutComponent {
     /// Copy queued style changes into the tree and drop the cached results of
     /// changed nodes; every queued node is republished.
     fn flush_layout_queue(tree: &mut LayoutTree, touched: &mut Vec<taffy::prelude::NodeId>) {
-        use crate::mechanical_port::source::layout::layout_tree::root_style;
         for id in tree.take_queue() {
             let Some(context) = tree.taffy.get_node_context(id) else {
                 continue;
@@ -6305,7 +6441,6 @@ impl LayoutComponent {
             let owner = context.owner.clone();
             let link = tree.link(id);
             let is_root = id == tree.root;
-            let root_available = tree.root_available;
             // Solo leaf traversal can revisit this artboard; release its
             // shared borrow before consuming mutable queued layout updates.
             let measured = owner
@@ -6335,7 +6470,8 @@ impl LayoutComponent {
                 let mut invalidate = update.invalidated;
                 if let Some(style) = update.style {
                     invalidate |= if is_root {
-                        tree.sync_style(id, &root_style(style, root_available))
+                        let resolved = tree.root_style_for(style);
+                        tree.sync_style(id, &resolved)
                     } else {
                         tree.sync_style(id, style)
                     };
@@ -6567,7 +6703,6 @@ impl LayoutComponent {
             touched: &mut Vec<taffy::prelude::NodeId>,
         ) {
             use crate::source::layout::layout_participant::LayoutParticipant;
-            use crate::source::layout::layout_tree::root_style;
             let Some(context) = tree.taffy.get_node_context(id) else {
                 return;
             };
@@ -6628,7 +6763,7 @@ impl LayoutComponent {
             if changed || zero != old_zero || parent_dependent {
                 let mut style = authored_style();
                 if id == tree.root {
-                    style = root_style(&style, tree.root_available);
+                    style = tree.root_style_for(&style);
                 }
                 let parent_style = tree
                     .taffy
@@ -6688,13 +6823,12 @@ impl LayoutComponent {
         available: (f32, f32),
         touched: &mut Vec<taffy::prelude::NodeId>,
     ) {
-        use crate::mechanical_port::source::layout::layout_tree::root_style;
         tree.root_available = available;
         let style = owner
             .with(|object| {
                 object
                     .as_layout_component()
-                    .map(|layout| root_style(layout.layout_data.style(), available))
+                    .map(|layout| tree.root_style_for(layout.layout_data.style()))
             })
             .flatten();
         if let Some(style) = style {
@@ -7115,6 +7249,7 @@ impl LayoutComponent {
         tree: &LayoutTree,
         touched: &[taffy::prelude::NodeId],
         flights: &[(taffy::prelude::NodeId, taffy::tree::LayoutOutput)],
+        leaving_origin: Option<Vec2D>,
     ) {
         use crate::mechanical_port::source::layout::layout_tree::{
             grid_lines, is_grid, resolve_gap,
@@ -7189,12 +7324,18 @@ impl LayoutComponent {
                         })
                 });
             let hoisted = Self::hoisted_offset(tree, id);
-            let next = Layout::new(
-                output.location.x - hoisted.x,
-                output.location.y - hoisted.y,
-                output.size.width,
-                output.size.height,
-            );
+            let next = if id == tree.root
+                && let Some(origin) = leaving_origin
+            {
+                Layout::new(origin.x, origin.y, output.size.width, output.size.height)
+            } else {
+                Layout::new(
+                    output.location.x - hoisted.x,
+                    output.location.y - hoisted.y,
+                    output.size.width,
+                    output.size.height,
+                )
+            };
             let rest = flight.is_some().then(|| {
                 Layout::new(
                     slot.location.x - hoisted.x,

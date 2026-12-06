@@ -614,6 +614,12 @@ mod exits {
         /// with the leaving box it is in. Until then the exit holds its
         /// last pose.
         ended: Cell<bool>,
+        /// Frozen origin (left, top) in the box's parent when it began
+        /// leaving (UNIV-7799).
+        frozen_origin: crate::mechanical_port::source::math::vec2d::Vec2D,
+        /// Parent content-box available space from the last frame the box was
+        /// in layout, or NaN when unbounded (UNIV-7799).
+        frozen_available: crate::mechanical_port::source::math::vec2d::Vec2D,
     }
 
     impl Exit {
@@ -695,6 +701,8 @@ mod exits {
             element: CoreHandle,
             name: ObjectRef,
             instance: RefCell<LinearAnimationInstance>,
+            frozen_origin: crate::mechanical_port::source::math::vec2d::Vec2D,
+            frozen_available: crate::mechanical_port::source::math::vec2d::Vec2D,
         ) {
             element.with_mut(|object| {
                 if let Some(layout) = object.as_layout_component_mut() {
@@ -706,6 +714,8 @@ mod exits {
                 name,
                 instance,
                 ended: Cell::new(false),
+                frozen_origin,
+                frozen_available,
             }));
             debug_assert!(
                 self.agrees(objects),
@@ -736,6 +746,30 @@ mod exits {
         /// them.
         pub(in super::super) fn roots(&self) -> Vec<CoreHandle> {
             self.list.iter().map(|exit| exit.element.clone()).collect()
+        }
+
+        /// The outermost leaving roots in `dirty`, in the order their boxes
+        /// started leaving, with each box's frozen origin and parent
+        /// content-box available space (UNIV-7799).
+        pub(in super::super) fn leaving_layout_roots(
+            &self,
+            dirty: &HashSet<CoreHandle>,
+        ) -> Vec<(
+            CoreHandle,
+            crate::mechanical_port::source::math::vec2d::Vec2D,
+            crate::mechanical_port::source::math::vec2d::Vec2D,
+        )> {
+            self.list
+                .iter()
+                .filter(|exit| dirty.contains(&exit.element) && exit.drops_its_box())
+                .map(|exit| {
+                    (
+                        exit.element.clone(),
+                        exit.frozen_origin,
+                        exit.frozen_available,
+                    )
+                })
+                .collect()
         }
 
         /// The exits, in the order their boxes started leaving, to advance,
@@ -851,6 +885,19 @@ impl Motions {
     /// leaving, outermost or not, until it is dropped.
     pub(super) fn leaving_roots(&self) -> Vec<CoreHandle> {
         self.exits.roots()
+    }
+
+    /// Outermost leaving roots in `dirty` with their frozen layout state
+    /// (UNIV-7799).
+    pub(super) fn leaving_layout_roots(
+        &self,
+        dirty: &HashSet<CoreHandle>,
+    ) -> Vec<(
+        CoreHandle,
+        crate::mechanical_port::source::math::vec2d::Vec2D,
+        crate::mechanical_port::source::math::vec2d::Vec2D,
+    )> {
+        self.exits.leaving_layout_roots(dirty)
     }
 
     /// What a batch's check reads of what earlier batches left: the
@@ -2765,6 +2812,13 @@ impl Artboard {
             .iter()
             .map(|(element, _, _)| element.clone())
             .collect();
+        // Capture each leaving box's frozen origin and parent content box
+        // before borrowing `root` mutably (its parent may be `root` itself)
+        // and before `leave_parent_layout` detaches it.
+        let leaving_snapshots: Vec<_> = leaving
+            .iter()
+            .map(|(element, _, _)| LayoutComponent::leaving_layout_snapshot(element))
+            .collect();
         root.with_downcast_mut::<Artboard, _>(|artboard| {
             let tree = artboard.command_tree.get_or_insert_with(|| {
                 Box::new(CommandTree {
@@ -2778,10 +2832,17 @@ impl Artboard {
             for (animation, follow) in new_follow_defs {
                 tree.motions.follow_definitions.insert(animation, follow);
             }
-            for (element, name, instance) in leaving {
-                tree.motions
-                    .exits
-                    .start(&artboard.objects, element, name, instance);
+            for ((element, name, instance), (frozen_origin, frozen_available)) in
+                leaving.into_iter().zip(leaving_snapshots)
+            {
+                tree.motions.exits.start(
+                    &artboard.objects,
+                    element,
+                    name,
+                    instance,
+                    frozen_origin,
+                    frozen_available,
+                );
             }
             tree.motions.roster.change(Change::Batch {
                 started,

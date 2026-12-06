@@ -90,10 +90,21 @@ pub(crate) struct LayoutTree {
     /// Elements flying in place (css_layout/flight_hold.rs) and how each
     /// flies: each solve lays their insides out again so.
     pub(crate) held: Vec<(NodeId, Flying)>,
+    /// True when this tree solves an outermost leaving box on its own rather
+    /// than a normal artboard layout root (UNIV-7799).
+    pub(crate) leaving_root: bool,
 }
 
 impl LayoutTree {
     pub(crate) fn new(root_owner: CoreHandle, kind: LayoutNodeKind) -> Self {
+        Self::new_with_mode(root_owner, kind, false)
+    }
+
+    pub(crate) fn new_leaving(root_owner: CoreHandle, kind: LayoutNodeKind) -> Self {
+        Self::new_with_mode(root_owner, kind, true)
+    }
+
+    fn new_with_mode(root_owner: CoreHandle, kind: LayoutNodeKind, leaving_root: bool) -> Self {
         let mut taffy = TaffyTree::new();
         taffy.disable_rounding();
         let root = taffy
@@ -118,8 +129,19 @@ impl LayoutTree {
             }),
             intrinsic_height: None,
             held: Vec::new(),
+            leaving_root,
             root,
             root_available: (f32::NAN, f32::NAN),
+        }
+    }
+
+    /// Resolve this tree's root style according to whether it is a normal
+    /// layout root or a standalone leaving root.
+    pub(crate) fn root_style_for(&self, style: &Style) -> Style {
+        if self.leaving_root {
+            leaving_root_style(style)
+        } else {
+            root_style(style, self.root_available)
         }
     }
 
@@ -568,6 +590,31 @@ pub fn root_style(style: &Style, available: (f32, f32)) -> Style {
     root
 }
 
+/// The style a leaving root solves with on its own (UNIV-7799): keep its
+/// authored sizing (unlike `root_style`, auto axes do not stretch to fill the
+/// offered space), and strip parent-placement keys (margin, insets, out-of-flow
+/// positioning, flex item properties, self alignment, and grid placement) so
+/// keys that only place the box among its siblings have no effect on its
+/// standalone solve.
+pub fn leaving_root_style(style: &Style) -> Style {
+    use taffy::prelude::{TaffyAuto, TaffyZero};
+    let mut root = style.clone();
+    root.margin = taffy::geometry::Rect::zero();
+    root.inset = taffy::geometry::Rect::auto();
+    if root.position != taffy::style::Position::Static {
+        root.position = taffy::style::Position::Relative;
+    }
+    root.flex_grow = 0.0;
+    root.flex_shrink = 1.0;
+    root.flex_basis = Dimension::auto();
+    root.align_self = None;
+    root.justify_self = None;
+    root.grid_row = Line::auto();
+    root.grid_column = Line::auto();
+    root.scroll_content = false;
+    root
+}
+
 /// Solved grid lines (each track start, then the last track's end) and the
 /// realized gap between adjacent tracks, relative to the container's border
 /// box. With fewer than two tracks the authored gap is reported.
@@ -715,6 +762,63 @@ mod tests {
             ..Style::default()
         };
         assert_eq!(root_style(&sized, (200.0, 100.0)), sized);
+    }
+
+    #[test]
+    fn leaving_root_style_keeps_authored_size_and_strips_parent_placement() {
+        use taffy::prelude::{AlignSelf, Position, TaffyAuto, TaffyZero};
+        let style = Style {
+            position: Position::Absolute,
+            inset: Rect {
+                left: LengthPercentageAuto::length(12.0),
+                right: LengthPercentageAuto::length(8.0),
+                top: LengthPercentageAuto::length(4.0),
+                bottom: LengthPercentageAuto::auto(),
+            },
+            margin: Rect {
+                left: LengthPercentageAuto::length(15.0),
+                right: LengthPercentageAuto::length(10.0),
+                top: LengthPercentageAuto::length(5.0),
+                bottom: LengthPercentageAuto::length(5.0),
+            },
+            size: Size {
+                width: Dimension::length(80.0),
+                height: Dimension::auto(),
+            },
+            padding: Rect {
+                left: length(6.0),
+                right: length(6.0),
+                top: length(4.0),
+                bottom: length(4.0),
+            },
+            flex_grow: 2.0,
+            flex_shrink: 0.0,
+            flex_basis: Dimension::length(50.0),
+            align_self: Some(AlignSelf::CENTER),
+            justify_self: Some(AlignSelf::END),
+            grid_row: Line {
+                start: GridPlacement::from_line_index(2),
+                end: GridPlacement::Auto,
+            },
+            grid_column: Line {
+                start: GridPlacement::from_line_index(3),
+                end: GridPlacement::Auto,
+            },
+            ..Style::default()
+        };
+        let leaving = leaving_root_style(&style);
+        assert_eq!(leaving.size, style.size);
+        assert_eq!(leaving.padding, style.padding);
+        assert_eq!(leaving.position, Position::Relative);
+        assert_eq!(leaving.margin, Rect::zero());
+        assert_eq!(leaving.inset, Rect::auto());
+        assert_eq!(leaving.flex_grow, 0.0);
+        assert_eq!(leaving.flex_shrink, 1.0);
+        assert_eq!(leaving.flex_basis, Dimension::auto());
+        assert_eq!(leaving.align_self, None);
+        assert_eq!(leaving.justify_self, None);
+        assert_eq!(leaving.grid_row, Line::auto());
+        assert_eq!(leaving.grid_column, Line::auto());
     }
 
     fn grid_with_virtual_items(rows: &[f32], realized: &[(i16, f32)]) -> (TaffyTree<()>, NodeId) {

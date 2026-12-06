@@ -2523,7 +2523,7 @@ fn an_exit_keying_height_and_inner_box_width_lays_out_the_leaving_subtree() {
             ));
             if with_outer_sibling {
                 commands.extend(box_commands(
-                    200,
+                    500,
                     ObjectRef::Loaded(3),
                     Some(ObjectRef::Id(100)),
                     fixtures::RED,
@@ -2539,7 +2539,7 @@ fn an_exit_keying_height_and_inner_box_width_lays_out_the_leaving_subtree() {
         let absent = Live::load(&fixtures::flex_row()).expect("flex row");
         absent
             .apply(&box_commands(
-                200,
+                500,
                 ObjectRef::Loaded(3),
                 Some(ObjectRef::Loaded(6)),
                 fixtures::RED,
@@ -2572,8 +2572,8 @@ fn an_exit_keying_height_and_inner_box_width_lays_out_the_leaving_subtree() {
                 sibling.0
             );
             assert_eq!(
-                placed_boxes(&leaving, &[200]),
-                placed_boxes(&absent, &[200]),
+                placed_boxes(&leaving, &[500]),
+                placed_boxes(&absent, &[500]),
                 "outer siblings match absent"
             );
         }
@@ -2659,6 +2659,14 @@ fn text_inside_a_leaving_box_wraps_to_the_keyed_width() {
                 None,
                 fixtures::BLUE,
             ));
+            // Do not let the flex row stretch height to 100 so auto height
+            // tracks the wrapped text height in both leaving and staying trees.
+            commands.push(set(
+                102,
+                "LayoutCssStyle",
+                "alignSelf",
+                CommandValue::Unsigned(4),
+            ));
             let create =
                 |id: CommandId, name: &str, parent: CommandId, after: Option<CommandId>| {
                     Command::Create {
@@ -2712,6 +2720,7 @@ fn text_inside_a_leaving_box_wraps_to_the_keyed_width() {
             &[(0, 200.0), (60, 40.0)],
         ));
         live.apply(&commands).expect("text setup");
+        live.frame(0.0);
         live.frame(0.0);
         live
     };

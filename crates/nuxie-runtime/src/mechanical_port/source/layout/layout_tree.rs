@@ -81,7 +81,7 @@ pub(crate) struct LayoutNodeContext {
 }
 
 /// Snapshot of a leaving box's last layout state captured before it leaves
-/// its parent's layout (UNIV-7799).
+/// its parent's layout (UNIV-7799, UNIV-8157).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct LeavingLayoutState {
     /// Frozen origin (left, top) in the box's parent.
@@ -90,10 +90,10 @@ pub(crate) struct LeavingLayoutState {
     pub(crate) size: Vec2D,
     /// Parent content-box available space (width, height; NaN when unbounded).
     pub(crate) available: Vec2D,
-    /// Authored Taffy size style when the exit started: an axis whose current
-    /// authored size still equals this value was not keyed by the exit and
-    /// takes `size` as a definite size.
-    pub(crate) initial_size: Size<Dimension>,
+    /// Whether the exit's animation keys the leaving root's width axis.
+    pub(crate) width_keyed: bool,
+    /// Whether the exit's animation keys the leaving root's height axis.
+    pub(crate) height_keyed: bool,
 }
 
 pub(crate) struct LayoutTree {
@@ -167,7 +167,8 @@ impl LayoutTree {
                 style,
                 self.root_available,
                 (state.size.x, state.size.y),
-                state.initial_size,
+                state.width_keyed,
+                state.height_keyed,
             )
         } else {
             root_style(style, self.root_available)
@@ -619,22 +620,23 @@ pub fn root_style(style: &Style, available: (f32, f32)) -> Style {
     root
 }
 
-/// The style a leaving root solves with on its own (UNIV-7799):
+/// The style a leaving root solves with on its own (UNIV-7799, UNIV-8157):
 /// - Strip parent-placement keys (margin, insets, out-of-flow positioning,
 ///   flex item properties, self alignment, and grid placement) so keys that
 ///   only place the box among its siblings have no effect on its standalone
 ///   solve.
-/// - On each axis, if the authored size style is still what it was when the
-///   exit started (`initial_size`), take `last_size` (the box's border-box
-///   size from its last frame in layout) as a definite size, adjusted for
-///   padding and border when `box_sizing` is `ContentBox`.
-/// - If the exit changed the axis's authored size style, keep the keyed value.
+/// - On each axis, if the exit's definition does not key that axis
+///   (`!width_keyed` / `!height_keyed`), take `last_size` (the box's
+///   border-box size from its last frame in layout) as a definite size,
+///   adjusted for padding and border when `box_sizing` is `ContentBox`.
+/// - If the exit keys that axis, keep the authored/keyed value from `style`.
 ///   `min_size` and `max_size` are kept from `style`.
 pub fn leaving_root_style(
     style: &Style,
     available: (f32, f32),
     last_size: (f32, f32),
-    initial_size: Size<Dimension>,
+    width_keyed: bool,
+    height_keyed: bool,
 ) -> Style {
     use taffy::prelude::{BoxSizing, TaffyAuto, TaffyZero};
     use taffy::util::ResolveOrZero;
@@ -663,10 +665,10 @@ pub fn leaving_root_style(
     } else {
         (0.0, 0.0)
     };
-    if root.size.width == initial_size.width && last_size.0.is_finite() {
+    if !width_keyed && last_size.0.is_finite() {
         root.size.width = Dimension::length((last_size.0 - inset_x).max(0.0));
     }
-    if root.size.height == initial_size.height && last_size.1.is_finite() {
+    if !height_keyed && last_size.1.is_finite() {
         root.size.height = Dimension::length((last_size.1 - inset_y).max(0.0));
     }
     root
@@ -824,10 +826,6 @@ mod tests {
     #[test]
     fn leaving_root_style_keeps_authored_size_and_strips_parent_placement() {
         use taffy::prelude::{AlignSelf, BoxSizing, Position, TaffyAuto, TaffyZero};
-        let initial_size = Size {
-            width: Dimension::auto(),
-            height: Dimension::length(100.0),
-        };
         let style = Style {
             box_sizing: BoxSizing::ContentBox,
             position: Position::Absolute,
@@ -876,10 +874,10 @@ mod tests {
             },
             ..Style::default()
         };
-        // Width is unkeyed (auto == initial auto): pinned to last border-box
-        // width 180 minus horizontal padding 12 = 168 content-box width.
-        // Height is keyed (40 != initial 100): keeps the keyed 40.
-        let leaving = leaving_root_style(&style, (300.0, 200.0), (180.0, 108.0), initial_size);
+        // Width is unkeyed: pinned to last border-box width 180 minus
+        // horizontal padding 12 = 168 content-box width.
+        // Height is keyed: keeps the keyed 40 regardless of authored size.
+        let leaving = leaving_root_style(&style, (300.0, 200.0), (180.0, 108.0), false, true);
         assert_eq!(leaving.size.width, Dimension::length(168.0));
         assert_eq!(leaving.size.height, Dimension::length(40.0));
         assert_eq!(leaving.min_size, style.min_size);

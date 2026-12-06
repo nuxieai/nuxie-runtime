@@ -1373,12 +1373,16 @@ impl LayoutComponent {
             None => LeavingMembership::NotLeaving,
         }
     }
-    /// Our layer (UNIV-7799): snapshot `element`'s drawn origin, last
-    /// border-box size, authored size style, and its layout parent's content
-    /// box from the last frame in layout, before `element` leaves parent
-    /// layout.
-    pub(crate) fn leaving_layout_snapshot(element: &CoreHandle) -> LeavingLayoutState {
-        let (origin, size, initial_size, parent) = element
+    /// Our layer (UNIV-7799, UNIV-8157): snapshot `element`'s drawn origin,
+    /// last border-box size, and its layout parent's content box from the last
+    /// frame in layout, paired with which size axes the exit's definition
+    /// keys, before `element` leaves parent layout.
+    pub(crate) fn leaving_layout_snapshot(
+        element: &CoreHandle,
+        width_keyed: bool,
+        height_keyed: bool,
+    ) -> LeavingLayoutState {
+        let (origin, size, parent) = element
             .with(|object| {
                 let layout = object.as_layout_component()?;
                 let solved = layout.layout_data.solved_layout;
@@ -1396,20 +1400,11 @@ impl LayoutComponent {
                             f32::NAN
                         },
                     ),
-                    layout.layout_data.style().size,
                     layout.layout_parent_handle(),
                 ))
             })
             .flatten()
-            .unwrap_or((
-                Vec2D::default(),
-                Vec2D::new(f32::NAN, f32::NAN),
-                taffy::prelude::Size {
-                    width: Dimension::auto(),
-                    height: Dimension::auto(),
-                },
-                None,
-            ));
+            .unwrap_or((Vec2D::default(), Vec2D::new(f32::NAN, f32::NAN), None));
         let available = parent
             .and_then(|parent| {
                 parent
@@ -1437,7 +1432,8 @@ impl LayoutComponent {
             origin,
             size,
             available,
-            initial_size,
+            width_keyed,
+            height_keyed,
         }
     }
     pub(crate) fn has_layout_flag(&self, flag: LayoutComponentFlags) -> bool {
@@ -6017,7 +6013,8 @@ impl LayoutComponent {
                 &style,
                 available,
                 (state.size.x, state.size.y),
-                state.initial_size,
+                state.width_keyed,
+                state.height_keyed,
             )
         } else {
             root_style(&style, available)

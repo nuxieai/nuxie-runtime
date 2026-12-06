@@ -3259,4 +3259,235 @@ mod tests {
             "row 17: zero-sized non-CSS Artboard directly must answer Term::Unknown"
         );
     }
+
+    /// UNIV-8133 record: on `RecordingFactory` (which has no
+    /// `canvas_content_host`, matching browser-host's `RecordingSurface`),
+    /// an unclipped CSS box with `0 < opacity < 1` holds its fade out of
+    /// `render_opacity` (`box_holds_fade`, UNIV-7958) and draws its full
+    /// paint color inside a `save` / `modulateOpacity opacity=<v>` / `restore`
+    /// scope (`LayoutComponent::draw_proxy_scoped`), while taking a group
+    /// picture (`box_picture`) on a canvas host.
+    ///
+    /// Pins both scene shapes from browser-host's three tests:
+    /// 1. `visual_snapshot(0.25)` -> `0.75` draft -> `0.25` cancel
+    ///    (`#112233` card over white artboard background).
+    /// 2. `agent_cursor_places_streamed_rows_then_leaves_and_the_canvas_idles`
+    ///    (`#445566` card holding `#778899` title at `PLACING_HIDDEN_OPACITY`
+    ///    `0.001`, then revealed at `1.0`).
+    #[test]
+    fn unclipped_fading_css_box_records_full_color_under_modulate_opacity_scope() {
+        use crate::group_opacity_fixture::{Block, Item, Overflow, Scene, Unit};
+        use crate::source::generated::core_registry::CoreRegistry;
+        use crate::source::generated::world_transform_component_base::WorldTransformComponentBase;
+        use crate::{File, RuntimeFactoryHandle};
+        use nuxie_render_api::{PersistentFactory, RecordingFactory};
+
+        // Effective opacity at each `drawPath` matching `color_hex` (as
+        // `browser-host`'s `placed_draws` computes it from `save`, `restore`,
+        // and `modulateOpacity opacity=...`).
+        let draw_opacities_for = |stream: &str, color_needle: &str| -> Vec<(usize, f32)> {
+            let mut scopes = vec![1.0_f32];
+            let mut out = Vec::new();
+            for (line_no, line) in stream.lines().enumerate() {
+                if line == "save" {
+                    scopes.push(*scopes.last().expect("scope"));
+                } else if line == "restore" {
+                    scopes.pop().expect("balanced restore");
+                } else if let Some(val) = line.strip_prefix("modulateOpacity opacity=") {
+                    *scopes.last_mut().expect("scope") *= val.parse::<f32>().expect("opacity");
+                } else if line.starts_with("drawPath ") && line.contains(color_needle) {
+                    out.push((line_no, *scopes.last().expect("scope")));
+                }
+            }
+            out
+        };
+
+        let draw_stream = |factory: &mut PersistentFactory<RecordingFactory>,
+                           root: &crate::RuntimeArtboardInstanceHandle|
+         -> String {
+            factory.borrow_mut().clear();
+            let mut renderer = factory.borrow_mut().make_renderer();
+            root.draw(&mut renderer);
+            factory.borrow().stream()
+        };
+
+        let proxy_of = |handle: &CoreHandle| {
+            handle
+                .with(|object| {
+                    object
+                        .as_layout_component()
+                        .and_then(LayoutComponent::existing_proxy)
+                        .cloned()
+                        .map(RuntimeDrawableOccurrence::runtime_proxy)
+                })
+                .flatten()
+                .expect("box proxy")
+        };
+
+        // Scene 1: quarter-opacity card (`0xff112233` at 0.25) -> 0.75 draft -> 0.25 cancel.
+        let mut factory = PersistentFactory::new(RecordingFactory::new());
+        let card_scene = Scene {
+            root: Unit {
+                background: Some(0xffff_ffff),
+                overflow: Overflow::Visible,
+                items: vec![Item::Block(Block {
+                    name: Some("view_a"),
+                    at: (10.0, 20.0),
+                    size: (80.0, 40.0),
+                    color: Some(0xff11_2233),
+                    opacity: Some(0.25),
+                    overflow: Overflow::Visible,
+                    ..Block::default()
+                })],
+                ..Unit::css(320.0, 640.0)
+            },
+            units: Vec::new(),
+            photo: None,
+        };
+        let file = File::import(
+            &card_scene.bytes(),
+            RuntimeFactoryHandle::from_factory(&mut factory).unwrap(),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let root = file.with_file(File::artboard_default).unwrap();
+        root.advance_default(1.0 / 60.0);
+
+        let board = root.core_handle();
+        let view_a = root
+            .with_artboard(|ab| ab.find_handle::<LayoutComponent>("view_a"))
+            .expect("view_a");
+        let view_a_proxy = proxy_of(&view_a);
+        assert!(
+            box_picture(&board, &view_a_proxy, &view_a).is_some(),
+            "on a canvas host, view_a at 0.25 takes a group picture"
+        );
+
+        let base_stream = draw_stream(&mut factory, &root);
+        let base_hash = factory.borrow().canonical_recording().fnv1a64();
+        assert!(
+            !base_stream.contains("color=0x40112233"),
+            "alpha is held out of the paint color:\n{base_stream}"
+        );
+        let bg_draws = draw_opacities_for(&base_stream, "color=0xffffffff");
+        let card_draws = draw_opacities_for(&base_stream, "color=0xff112233");
+        assert_eq!(bg_draws.len(), 1);
+        assert_eq!(bg_draws[0].1, 1.0);
+        assert_eq!(card_draws.len(), 1);
+        assert_eq!(card_draws[0].1, 0.25);
+        assert!(
+            bg_draws[0].0 < card_draws[0].0,
+            "artboard background draws before card"
+        );
+        assert!(base_stream.contains("modulateOpacity opacity=0.25"));
+
+        // Draft: opacity 0.25 -> 0.75.
+        let opacity_key = i32::from(WorldTransformComponentBase::OPACITY_PROPERTY_KEY);
+        view_a.with_mut(|o| CoreRegistry::set_double(o, opacity_key, 0.75));
+        root.advance_default(1.0 / 60.0);
+        let draft_stream = draw_stream(&mut factory, &root);
+        let draft_hash = factory.borrow().canonical_recording().fnv1a64();
+        assert_ne!(draft_hash, base_hash);
+        assert!(
+            !draft_stream.contains("color=0xbf112233"),
+            "draft alpha is held out of the paint color:\n{draft_stream}"
+        );
+        let draft_draws = draw_opacities_for(&draft_stream, "color=0xff112233");
+        assert_eq!(draft_draws.len(), 1);
+        assert_eq!(draft_draws[0].1, 0.75);
+        assert!(draft_stream.contains("modulateOpacity opacity=0.75"));
+
+        // Cancel: opacity 0.75 -> 0.25 restores baseline stream and hash.
+        view_a.with_mut(|o| CoreRegistry::set_double(o, opacity_key, 0.25));
+        root.advance_default(1.0 / 60.0);
+        let cancel_stream = draw_stream(&mut factory, &root);
+        let cancel_hash = factory.borrow().canonical_recording().fnv1a64();
+        assert_eq!(cancel_hash, base_hash);
+        let cancel_draws = draw_opacities_for(&cancel_stream, "color=0xff112233");
+        assert_eq!(cancel_draws.len(), 1);
+        assert_eq!(cancel_draws[0].1, 0.25);
+        assert!(!cancel_stream.contains("modulateOpacity opacity=0.75"));
+
+        // Scene 2: streamed card (`0xff445566`) holding streamed title (`0xff778899`),
+        // both held at `PLACING_HIDDEN_OPACITY = 0.001`, then revealed at `1.0`.
+        let mut stream_factory = PersistentFactory::new(RecordingFactory::new());
+        let streamed_scene = Scene {
+            root: Unit {
+                background: Some(0xffff_ffff),
+                overflow: Overflow::Visible,
+                items: vec![Item::Block(Block {
+                    name: Some("streamed_card"),
+                    at: (0.0, 0.0),
+                    size: (60.0, 20.0),
+                    color: Some(0xff44_5566),
+                    opacity: Some(0.001),
+                    overflow: Overflow::Visible,
+                    items: vec![Item::Block(Block {
+                        name: Some("streamed_title"),
+                        at: (0.0, 0.0),
+                        size: (60.0, 20.0),
+                        color: Some(0xff77_8899),
+                        opacity: Some(0.001),
+                        overflow: Overflow::Visible,
+                        ..Block::default()
+                    })],
+                    ..Block::default()
+                })],
+                ..Unit::css(320.0, 640.0)
+            },
+            units: Vec::new(),
+            photo: None,
+        };
+        let streamed_file = File::import(
+            &streamed_scene.bytes(),
+            RuntimeFactoryHandle::from_factory(&mut stream_factory).unwrap(),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let streamed_root = streamed_file.with_file(File::artboard_default).unwrap();
+        streamed_root.advance_default(1.0 / 60.0);
+
+        let streamed_board = streamed_root.core_handle();
+        let streamed_card = streamed_root
+            .with_artboard(|ab| ab.find_handle::<LayoutComponent>("streamed_card"))
+            .expect("streamed_card");
+        let streamed_title = streamed_root
+            .with_artboard(|ab| ab.find_handle::<LayoutComponent>("streamed_title"))
+            .expect("streamed_title");
+        let card_proxy = proxy_of(&streamed_card);
+        assert!(
+            box_picture(&streamed_board, &card_proxy, &streamed_card).is_some(),
+            "on a canvas host, streamed_card at 0.001 takes a group picture"
+        );
+
+        let hidden_stream = draw_stream(&mut stream_factory, &streamed_root);
+        assert!(
+            !hidden_stream.contains("color=0x00445566"),
+            "0.001 fade is held out of the paint color:\n{hidden_stream}"
+        );
+        let hidden_card = draw_opacities_for(&hidden_stream, "color=0xff445566");
+        let hidden_title = draw_opacities_for(&hidden_stream, "color=0xff778899");
+        assert_eq!(hidden_card.len(), 1);
+        assert!((hidden_card[0].1 - 0.001).abs() < 1e-6);
+        assert_eq!(hidden_title.len(), 1);
+        assert!((hidden_title[0].1 - 1e-6).abs() < 1e-9);
+        assert!(hidden_stream.contains("modulateOpacity opacity=0.001"));
+
+        // Revealed at opacity 1.0: both draw at full strength with no modulateOpacity.
+        streamed_card.with_mut(|o| CoreRegistry::set_double(o, opacity_key, 1.0));
+        streamed_title.with_mut(|o| CoreRegistry::set_double(o, opacity_key, 1.0));
+        streamed_root.advance_default(1.0 / 60.0);
+        let shown_stream = draw_stream(&mut stream_factory, &streamed_root);
+        let shown_card = draw_opacities_for(&shown_stream, "color=0xff445566");
+        let shown_title = draw_opacities_for(&shown_stream, "color=0xff778899");
+        assert_eq!(shown_card.len(), 1);
+        assert_eq!(shown_card[0].1, 1.0);
+        assert_eq!(shown_title.len(), 1);
+        assert_eq!(shown_title[0].1, 1.0);
+        assert!(!shown_stream.contains("modulateOpacity"));
+    }
 }

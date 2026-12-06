@@ -614,12 +614,10 @@ mod exits {
         /// with the leaving box it is in. Until then the exit holds its
         /// last pose.
         ended: Cell<bool>,
-        /// Frozen origin (left, top) in the box's parent when it began
-        /// leaving (UNIV-7799).
-        frozen_origin: crate::mechanical_port::source::math::vec2d::Vec2D,
-        /// Parent content-box available space from the last frame the box was
-        /// in layout, or NaN when unbounded (UNIV-7799).
-        frozen_available: crate::mechanical_port::source::math::vec2d::Vec2D,
+        /// Frozen origin, last border-box size, parent content-box available
+        /// space, and initial authored size style captured before leaving
+        /// parent layout (UNIV-7799).
+        layout_state: crate::mechanical_port::source::layout::layout_tree::LeavingLayoutState,
     }
 
     impl Exit {
@@ -701,8 +699,7 @@ mod exits {
             element: CoreHandle,
             name: ObjectRef,
             instance: RefCell<LinearAnimationInstance>,
-            frozen_origin: crate::mechanical_port::source::math::vec2d::Vec2D,
-            frozen_available: crate::mechanical_port::source::math::vec2d::Vec2D,
+            layout_state: crate::mechanical_port::source::layout::layout_tree::LeavingLayoutState,
         ) {
             element.with_mut(|object| {
                 if let Some(layout) = object.as_layout_component_mut() {
@@ -714,8 +711,7 @@ mod exits {
                 name,
                 instance,
                 ended: Cell::new(false),
-                frozen_origin,
-                frozen_available,
+                layout_state,
             }));
             debug_assert!(
                 self.agrees(objects),
@@ -749,26 +745,18 @@ mod exits {
         }
 
         /// The outermost leaving roots in `dirty`, in the order their boxes
-        /// started leaving, with each box's frozen origin and parent
-        /// content-box available space (UNIV-7799).
+        /// started leaving, with each box's frozen layout state (UNIV-7799).
         pub(in super::super) fn leaving_layout_roots(
             &self,
             dirty: &HashSet<CoreHandle>,
         ) -> Vec<(
             CoreHandle,
-            crate::mechanical_port::source::math::vec2d::Vec2D,
-            crate::mechanical_port::source::math::vec2d::Vec2D,
+            crate::mechanical_port::source::layout::layout_tree::LeavingLayoutState,
         )> {
             self.list
                 .iter()
                 .filter(|exit| dirty.contains(&exit.element) && exit.drops_its_box())
-                .map(|exit| {
-                    (
-                        exit.element.clone(),
-                        exit.frozen_origin,
-                        exit.frozen_available,
-                    )
-                })
+                .map(|exit| (exit.element.clone(), exit.layout_state))
                 .collect()
         }
 
@@ -894,8 +882,7 @@ impl Motions {
         dirty: &HashSet<CoreHandle>,
     ) -> Vec<(
         CoreHandle,
-        crate::mechanical_port::source::math::vec2d::Vec2D,
-        crate::mechanical_port::source::math::vec2d::Vec2D,
+        crate::mechanical_port::source::layout::layout_tree::LeavingLayoutState,
     )> {
         self.exits.leaving_layout_roots(dirty)
     }
@@ -2832,17 +2819,12 @@ impl Artboard {
             for (animation, follow) in new_follow_defs {
                 tree.motions.follow_definitions.insert(animation, follow);
             }
-            for ((element, name, instance), (frozen_origin, frozen_available)) in
+            for ((element, name, instance), layout_state) in
                 leaving.into_iter().zip(leaving_snapshots)
             {
-                tree.motions.exits.start(
-                    &artboard.objects,
-                    element,
-                    name,
-                    instance,
-                    frozen_origin,
-                    frozen_available,
-                );
+                tree.motions
+                    .exits
+                    .start(&artboard.objects, element, name, instance, layout_state);
             }
             tree.motions.roster.change(Change::Batch {
                 started,

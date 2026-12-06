@@ -2641,79 +2641,77 @@ fn an_exit_keying_height_and_inner_box_width_lays_out_the_leaving_subtree() {
 }
 
 /// Test 3 (UNIV-7799): a text inside a leaving box whose width is keyed down
-/// wraps to the new width, increasing its line count and auto height while
-/// matching the same animation played on a staying box.
+/// wraps to the new width (line count and text bounds height grow as width
+/// narrows), while the leaving box's unkeyed height keeps its last frame
+/// height and matches a staying box of that height narrowing to the same width.
 #[test]
 fn text_inside_a_leaving_box_wraps_to_the_keyed_width() {
     use crate::mechanical_port::source::text::text::Text;
     let width_key = key("LayoutCssStyle", "width");
-    let build = |with_text_box: bool| {
+    let build = |height: Option<f32>| {
         let live = Live::load(&fixtures::named_assets(false)).expect("named assets");
         let mut commands = Vec::new();
-        if with_text_box {
-            commands.extend(sized_box_commands(
-                100,
-                ObjectRef::Loaded(3),
-                None,
-                Some(200.0),
-                None,
-                fixtures::BLUE,
-            ));
-            // Do not let the flex row stretch height to 100 so auto height
-            // tracks the wrapped text height in both leaving and staying trees.
-            commands.push(set(
-                102,
-                "LayoutCssStyle",
-                "alignSelf",
-                CommandValue::Unsigned(4),
-            ));
-            let create =
-                |id: CommandId, name: &str, parent: CommandId, after: Option<CommandId>| {
-                    Command::Create {
-                        id,
-                        kind: kind(name),
-                        parent: Some(ObjectRef::Id(parent)),
-                        after: after.map(ObjectRef::Id),
-                    }
-                };
-            commands.extend([
-                create(105, "Text", 100, Some(103)),
-                create(106, "TextStylePaint", 105, None),
-                set(
-                    106,
-                    "TextStylePaint",
-                    "fontAssetId",
-                    CommandValue::Asset("face".to_owned()),
-                ),
-                set(
-                    106,
-                    "TextStylePaint",
-                    "fontSize",
-                    CommandValue::Number(16.0),
-                ),
-                create(107, "Fill", 106, None),
-                create(108, "SolidColor", 107, None),
-                set(
-                    108,
-                    "SolidColor",
-                    "colorValue",
-                    CommandValue::Color(fixtures::RED),
-                ),
-                create(109, "TextValueRun", 105, Some(106)),
-                set(
-                    109,
-                    "TextValueRun",
-                    "styleId",
-                    CommandValue::Id(ObjectRef::Id(106)),
-                ),
-                set(
-                    109,
-                    "TextValueRun",
-                    "text",
-                    CommandValue::Text("one two three four five six seven eight".into()),
-                ),
-            ]);
-        }
+        commands.extend(sized_box_commands(
+            100,
+            ObjectRef::Loaded(3),
+            None,
+            Some(200.0),
+            height,
+            fixtures::BLUE,
+        ));
+        // Do not let the flex row stretch height to 100 so auto height starts
+        // at the initial wrapped text height.
+        commands.push(set(
+            102,
+            "LayoutCssStyle",
+            "alignSelf",
+            CommandValue::Unsigned(4),
+        ));
+        let create = |id: CommandId, name: &str, parent: CommandId, after: Option<CommandId>| {
+            Command::Create {
+                id,
+                kind: kind(name),
+                parent: Some(ObjectRef::Id(parent)),
+                after: after.map(ObjectRef::Id),
+            }
+        };
+        commands.extend([
+            create(105, "Text", 100, Some(103)),
+            create(106, "TextStylePaint", 105, None),
+            set(
+                106,
+                "TextStylePaint",
+                "fontAssetId",
+                CommandValue::Asset("face".to_owned()),
+            ),
+            set(
+                106,
+                "TextStylePaint",
+                "fontSize",
+                CommandValue::Number(16.0),
+            ),
+            create(107, "Fill", 106, None),
+            create(108, "SolidColor", 107, None),
+            set(
+                108,
+                "SolidColor",
+                "colorValue",
+                CommandValue::Color(fixtures::RED),
+            ),
+            create(109, "TextValueRun", 105, Some(106)),
+            set(
+                109,
+                "TextValueRun",
+                "styleId",
+                CommandValue::Id(ObjectRef::Id(106)),
+            ),
+            set(
+                109,
+                "TextValueRun",
+                "text",
+                CommandValue::Text("one two three four five six seven eight".into()),
+            ),
+        ]);
         commands.extend(keyed_double_frames(
             1000,
             width_key,
@@ -2725,15 +2723,21 @@ fn text_inside_a_leaving_box_wraps_to_the_keyed_width() {
         live
     };
 
-    let leaving = build(true);
-    let staying = build(true);
+    let leaving = build(None);
     let lines = |live: &Live| {
         live.object(105)
             .with_downcast::<Text, _>(|text| text.ordered_lines().len())
             .expect("live text")
     };
+    let text_height = |live: &Live| {
+        live.object(105)
+            .with_downcast::<Text, _>(|text| text.local_bounds().height())
+            .expect("live text")
+    };
     let initial_lines = lines(&leaving);
     let initial_height = frame_of(&leaving.object(100)).3;
+    let initial_text_height = text_height(&leaving);
+    let staying = build(Some(initial_height));
     let origin = (
         frame_of(&leaving.object(100)).0,
         frame_of(&leaving.object(100)).1,
@@ -2746,17 +2750,23 @@ fn text_inside_a_leaving_box_wraps_to_the_keyed_width() {
         .apply(&[play(5001, 1000, &[Some(ObjectRef::Id(102))])])
         .expect("text box narrows");
 
-    let mut prev_height = initial_height;
+    let mut prev_text_height = initial_text_height;
     let mut prev_lines = initial_lines;
     for (dt, expected_width) in [(0.0, 200.0), (0.5, 120.0), (0.4, 56.0)] {
         let a = leaving.frame(dt);
         let b = staying.frame(dt);
         let frame = frame_of(&leaving.object(100));
         let current_lines = lines(&leaving);
+        let current_text_height = text_height(&leaving);
         assert!(
             (frame.2 - expected_width).abs() < 1e-3,
             "width at dt={dt}: got {}, expected {expected_width}",
             frame.2
+        );
+        assert!(
+            (frame.3 - initial_height).abs() < 1e-3,
+            "unkeyed height stays at last frame height {initial_height}, got {}",
+            frame.3
         );
         assert_eq!((frame.0, frame.1), origin, "text box origin unchanged");
         assert_eq!(
@@ -2769,12 +2779,11 @@ fn text_inside_a_leaving_box_wraps_to_the_keyed_width() {
                 "lines should grow as width narrows to {expected_width}: {prev_lines} -> {current_lines}"
             );
             assert!(
-                frame.3 > prev_height,
-                "auto height should grow as text wraps at {expected_width}: {prev_height} -> {}",
-                frame.3
+                current_text_height > prev_text_height,
+                "wrapped text bounds height should grow at {expected_width}: {prev_text_height} -> {current_text_height}"
             );
             prev_lines = current_lines;
-            prev_height = frame.3;
+            prev_text_height = current_text_height;
         }
     }
     leaving.frame(0.5);

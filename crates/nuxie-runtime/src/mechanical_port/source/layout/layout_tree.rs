@@ -80,6 +80,22 @@ pub(crate) struct LayoutNodeContext {
     pub(crate) content_item: Option<NodeId>,
 }
 
+/// Snapshot of a leaving box's last layout state captured before it leaves
+/// its parent's layout (UNIV-7799).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct LeavingLayoutState {
+    /// Frozen origin (left, top) in the box's parent.
+    pub(crate) origin: Vec2D,
+    /// Last border-box size (width, height; NaN on an axis never laid out).
+    pub(crate) size: Vec2D,
+    /// Parent content-box available space (width, height; NaN when unbounded).
+    pub(crate) available: Vec2D,
+    /// Authored Taffy size style when the exit started: an axis whose current
+    /// authored size still equals this value was not keyed by the exit and
+    /// takes `size` as a definite size.
+    pub(crate) initial_size: Size<Dimension>,
+}
+
 pub(crate) struct LayoutTree {
     pub(crate) taffy: TaffyTree<LayoutNodeContext>,
     queue: Rc<DirtyQueue>,
@@ -90,21 +106,29 @@ pub(crate) struct LayoutTree {
     /// Elements flying in place (css_layout/flight_hold.rs) and how each
     /// flies: each solve lays their insides out again so.
     pub(crate) held: Vec<(NodeId, Flying)>,
-    /// True when this tree solves an outermost leaving box on its own rather
+    /// Present when this tree solves an outermost leaving box on its own rather
     /// than a normal artboard layout root (UNIV-7799).
-    pub(crate) leaving_root: bool,
+    pub(crate) leaving_state: Option<LeavingLayoutState>,
 }
 
 impl LayoutTree {
     pub(crate) fn new(root_owner: CoreHandle, kind: LayoutNodeKind) -> Self {
-        Self::new_with_mode(root_owner, kind, false)
+        Self::new_with_mode(root_owner, kind, None)
     }
 
-    pub(crate) fn new_leaving(root_owner: CoreHandle, kind: LayoutNodeKind) -> Self {
-        Self::new_with_mode(root_owner, kind, true)
+    pub(crate) fn new_leaving(
+        root_owner: CoreHandle,
+        kind: LayoutNodeKind,
+        state: LeavingLayoutState,
+    ) -> Self {
+        Self::new_with_mode(root_owner, kind, Some(state))
     }
 
-    fn new_with_mode(root_owner: CoreHandle, kind: LayoutNodeKind, leaving_root: bool) -> Self {
+    fn new_with_mode(
+        root_owner: CoreHandle,
+        kind: LayoutNodeKind,
+        leaving_state: Option<LeavingLayoutState>,
+    ) -> Self {
         let mut taffy = TaffyTree::new();
         taffy.disable_rounding();
         let root = taffy
@@ -129,7 +153,7 @@ impl LayoutTree {
             }),
             intrinsic_height: None,
             held: Vec::new(),
-            leaving_root,
+            leaving_state,
             root,
             root_available: (f32::NAN, f32::NAN),
         }
@@ -138,8 +162,13 @@ impl LayoutTree {
     /// Resolve this tree's root style according to whether it is a normal
     /// layout root or a standalone leaving root.
     pub(crate) fn root_style_for(&self, style: &Style) -> Style {
-        if self.leaving_root {
-            leaving_root_style(style)
+        if let Some(state) = self.leaving_state {
+            leaving_root_style(
+                style,
+                self.root_available,
+                (state.size.x, state.size.y),
+                state.initial_size,
+            )
         } else {
             root_style(style, self.root_available)
         }
@@ -590,14 +619,25 @@ pub fn root_style(style: &Style, available: (f32, f32)) -> Style {
     root
 }
 
-/// The style a leaving root solves with on its own (UNIV-7799): keep its
-/// authored sizing (unlike `root_style`, auto axes do not stretch to fill the
-/// offered space), and strip parent-placement keys (margin, insets, out-of-flow
-/// positioning, flex item properties, self alignment, and grid placement) so
-/// keys that only place the box among its siblings have no effect on its
-/// standalone solve.
-pub fn leaving_root_style(style: &Style) -> Style {
-    use taffy::prelude::{TaffyAuto, TaffyZero};
+/// The style a leaving root solves with on its own (UNIV-7799):
+/// - Strip parent-placement keys (margin, insets, out-of-flow positioning,
+///   flex item properties, self alignment, and grid placement) so keys that
+///   only place the box among its siblings have no effect on its standalone
+///   solve.
+/// - On each axis, if the authored size style is still what it was when the
+///   exit started (`initial_size`), take `last_size` (the box's border-box
+///   size from its last frame in layout) as a definite size, adjusted for
+///   padding and border when `box_sizing` is `ContentBox`.
+/// - If the exit changed the axis's authored size style, keep the keyed value.
+///   `min_size` and `max_size` are kept from `style`.
+pub fn leaving_root_style(
+    style: &Style,
+    available: (f32, f32),
+    last_size: (f32, f32),
+    initial_size: Size<Dimension>,
+) -> Style {
+    use taffy::prelude::{BoxSizing, TaffyAuto, TaffyZero};
+    use taffy::util::ResolveOrZero;
     let mut root = style.clone();
     root.margin = taffy::geometry::Rect::zero();
     root.inset = taffy::geometry::Rect::auto();
@@ -612,6 +652,23 @@ pub fn leaving_root_style(style: &Style) -> Style {
     root.grid_row = Line::auto();
     root.grid_column = Line::auto();
     root.scroll_content = false;
+    let parent_width = (!available.0.is_nan()).then_some(available.0);
+    let (inset_x, inset_y) = if root.box_sizing == BoxSizing::ContentBox {
+        let padding_border = root.padding.resolve_or_zero(parent_width, |_, _| 0.0)
+            + root.border.resolve_or_zero(parent_width, |_, _| 0.0);
+        (
+            padding_border.left + padding_border.right,
+            padding_border.top + padding_border.bottom,
+        )
+    } else {
+        (0.0, 0.0)
+    };
+    if root.size.width == initial_size.width && last_size.0.is_finite() {
+        root.size.width = Dimension::length((last_size.0 - inset_x).max(0.0));
+    }
+    if root.size.height == initial_size.height && last_size.1.is_finite() {
+        root.size.height = Dimension::length((last_size.1 - inset_y).max(0.0));
+    }
     root
 }
 
@@ -766,8 +823,13 @@ mod tests {
 
     #[test]
     fn leaving_root_style_keeps_authored_size_and_strips_parent_placement() {
-        use taffy::prelude::{AlignSelf, Position, TaffyAuto, TaffyZero};
+        use taffy::prelude::{AlignSelf, BoxSizing, Position, TaffyAuto, TaffyZero};
+        let initial_size = Size {
+            width: Dimension::auto(),
+            height: Dimension::length(100.0),
+        };
         let style = Style {
+            box_sizing: BoxSizing::ContentBox,
             position: Position::Absolute,
             inset: Rect {
                 left: LengthPercentageAuto::length(12.0),
@@ -782,8 +844,16 @@ mod tests {
                 bottom: LengthPercentageAuto::length(5.0),
             },
             size: Size {
-                width: Dimension::length(80.0),
-                height: Dimension::auto(),
+                width: Dimension::auto(),
+                height: Dimension::length(40.0),
+            },
+            min_size: Size {
+                width: LengthPercentageAuto::length(20.0),
+                height: LengthPercentageAuto::length(10.0),
+            },
+            max_size: Size {
+                width: LengthPercentageAuto::length(300.0),
+                height: LengthPercentageAuto::length(200.0),
             },
             padding: Rect {
                 left: length(6.0),
@@ -806,8 +876,14 @@ mod tests {
             },
             ..Style::default()
         };
-        let leaving = leaving_root_style(&style);
-        assert_eq!(leaving.size, style.size);
+        // Width is unkeyed (auto == initial auto): pinned to last border-box
+        // width 180 minus horizontal padding 12 = 168 content-box width.
+        // Height is keyed (40 != initial 100): keeps the keyed 40.
+        let leaving = leaving_root_style(&style, (300.0, 200.0), (180.0, 108.0), initial_size);
+        assert_eq!(leaving.size.width, Dimension::length(168.0));
+        assert_eq!(leaving.size.height, Dimension::length(40.0));
+        assert_eq!(leaving.min_size, style.min_size);
+        assert_eq!(leaving.max_size, style.max_size);
         assert_eq!(leaving.padding, style.padding);
         assert_eq!(leaving.position, Position::Relative);
         assert_eq!(leaving.margin, Rect::zero());

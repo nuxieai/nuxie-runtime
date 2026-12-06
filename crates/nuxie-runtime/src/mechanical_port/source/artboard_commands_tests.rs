@@ -1957,6 +1957,279 @@ fn a_tree_built_by_command_equals_the_file() {
     assert!(mismatches.is_empty(), "{} mismatches", mismatches.len());
 }
 
+/// Build an arrangement for `translation` that shuffles the direct children of
+/// every parent created in the batch (when it has at least two non-style
+/// children) using both `after: None` and `after: Some(earlier_sibling)`, so
+/// the final seated tree equals the file. Returns `None` if no new parent in
+/// `translation` has at least two non-style children to shuffle.
+fn shuffled_new_parent_arrangement(translation: &Translation) -> Option<Arrangement> {
+    let mut sequence = Vec::with_capacity(translation.table.len());
+    let mut placed = HashMap::new();
+    let mut any_shuffled = false;
+
+    fn visit(
+        translation: &Translation,
+        node: usize,
+        sequence: &mut Vec<usize>,
+        placed: &mut HashMap<usize, Option<usize>>,
+        any_shuffled: &mut bool,
+    ) {
+        sequence.push(node);
+        let children = translation.children(node);
+        if translation.in_prelude[node].is_some() {
+            for child in children {
+                visit(translation, child, sequence, placed, any_shuffled);
+            }
+            return;
+        }
+        let is_style = |index: usize| translation.table[index].is_a("LayoutComponentStyle");
+        let mut leading_style = None;
+        let mut trailing_styles = Vec::new();
+        let mut body = Vec::new();
+        for (pos, child) in children.into_iter().enumerate() {
+            if is_style(child) {
+                if pos == 0 {
+                    leading_style = Some(child);
+                } else {
+                    trailing_styles.push(child);
+                }
+            } else {
+                body.push(child);
+            }
+        }
+        if let Some(style) = leading_style {
+            placed.insert(style, None);
+            visit(translation, style, sequence, placed, any_shuffled);
+        }
+        if body.len() >= 2 {
+            *any_shuffled = true;
+            // Create the last child first, then the first child with `after: None`
+            // (placing it before the last), then each middle child after its
+            // immediate predecessor (placing it between earlier siblings).
+            let last = *body.last().expect("at least two");
+            placed.insert(last, None);
+            visit(translation, last, sequence, placed, any_shuffled);
+
+            let first = body[0];
+            placed.insert(first, None);
+            visit(translation, first, sequence, placed, any_shuffled);
+
+            for pair in body[..body.len() - 1].windows(2) {
+                let (prev, curr) = (pair[0], pair[1]);
+                placed.insert(curr, Some(prev));
+                visit(translation, curr, sequence, placed, any_shuffled);
+            }
+        } else {
+            for child in &body {
+                placed.insert(*child, None);
+                visit(translation, *child, sequence, placed, any_shuffled);
+            }
+        }
+        let mut prev_tail = body.last().copied().or(leading_style);
+        for style in trailing_styles {
+            placed.insert(style, prev_tail);
+            visit(translation, style, sequence, placed, any_shuffled);
+            prev_tail = Some(style);
+        }
+    }
+
+    visit(
+        translation,
+        0,
+        &mut sequence,
+        &mut placed,
+        &mut any_shuffled,
+    );
+    any_shuffled.then(|| Arrangement {
+        parents: translation.parents.clone(),
+        sequence,
+        placed,
+    })
+}
+
+/// UNIV-7604 (stage 5 cut 0, E1): for qualifying CSS scenes whose new parents
+/// have multiple children, building the tree by command with each new parent's
+/// children created in a shuffled order and placed by `after` equals the file
+/// loaded whole across draw stream, layout, hit order, focus order, and
+/// semantics.
+#[test]
+#[ignore = "oracle: runs in nuxie-runtime__oracle_test"]
+fn a_tree_built_with_shuffled_new_parent_children_equals_the_file() {
+    let bytes_by_name: HashMap<&str, &[u8]> = sources()
+        .iter()
+        .filter(|(family, _, _)| family == "css scenes")
+        .map(|(_, name, bytes)| (name.as_str(), bytes.as_slice()))
+        .collect();
+    let mut tallies = std::collections::BTreeMap::new();
+    let mut shuffled_matched = 0usize;
+    let mut with_focus = 0usize;
+    let mut with_semantics = 0usize;
+    let mut with_hits = 0usize;
+    let read_trees = |live: &Live, trees: &Trees| -> Vec<String> {
+        move_extras(live, trees)
+            .into_iter()
+            .filter(|line| {
+                ["focus", "semantic", "emitted"]
+                    .iter()
+                    .any(|kind| line.starts_with(kind))
+            })
+            .collect()
+    };
+
+    for (family, name, translation, reference) in qualifying(&mut tallies) {
+        if family != "css scenes" {
+            continue;
+        }
+        let Some(arrangement) = shuffled_new_parent_arrangement(&translation) else {
+            continue;
+        };
+        let bytes = *bytes_by_name
+            .get(name.as_str())
+            .expect("qualifying css scene bytes");
+        let tally = tallies.get_mut(&family).expect("tallied");
+        let none = vec![false; translation.table.len()];
+        let check = catch_unwind(AssertUnwindSafe(
+            || -> Result<(bool, bool, bool), String> {
+                // 1. Draw stream, layout, tree, draw list, dependencies.
+                let built = build_arranged(&translation, &arrangement, &none)
+                    .map_err(|error| format!("{error:?}"))?;
+                let built_snaps = built.snapshots();
+                if let Some(difference) = first_difference(&reference.fresh, &built_snaps) {
+                    return Err(format!("snapshot: {difference}"));
+                }
+
+                // 2. Focus order and semantics against the file loaded whole.
+                let semantic = SemanticTree::for_source(&translation, true);
+                let file_trees_live = Live::load(bytes).ok_or_else(|| "file loads".to_owned())?;
+                let file_trees = with_trees(&file_trees_live, semantic);
+                file_trees_live.snapshots();
+                let expected_trees = read_trees(&file_trees_live, &file_trees);
+
+                let built_trees_live = build_arranged(&translation, &arrangement, &none)
+                    .map_err(|error| format!("{error:?}"))?;
+                let built_trees = with_trees(&built_trees_live, semantic);
+                built_trees_live.snapshots();
+                let actual_trees = read_trees(&built_trees_live, &built_trees);
+                if actual_trees != expected_trees {
+                    let at = actual_trees
+                        .iter()
+                        .zip(&expected_trees)
+                        .position(|(a, b)| a != b)
+                        .unwrap_or(actual_trees.len().min(expected_trees.len()));
+                    return Err(format!(
+                        "trees [{at}]: expected {:?}, got {:?}",
+                        expected_trees.get(at),
+                        actual_trees.get(at)
+                    ));
+                }
+                let has_focus = expected_trees.iter().any(|l| l.starts_with("focus "));
+                let has_semantics = expected_trees.iter().any(|l| l.starts_with("semantic "));
+
+                // 3. Hit order and pointer interaction against the file loaded whole.
+                let file_hit_live = Live::load(bytes).ok_or_else(|| "file loads".to_owned())?;
+                file_hit_live.frame(0.0);
+                let file_sm = machine_tests::bind(&file_hit_live);
+                machine_tests::run_frames(&file_hit_live, &file_sm);
+                let has_hits = file_sm.with_instance(|m| m.hit_components_count()) > 0;
+                let expected_view = machine_tests::View::of(&file_hit_live, &file_sm);
+
+                let built_hit_live = build_arranged(&translation, &arrangement, &none)
+                    .map_err(|error| format!("{error:?}"))?;
+                built_hit_live.frame(0.0);
+                let built_sm = machine_tests::bind(&built_hit_live);
+                machine_tests::run_frames(&built_hit_live, &built_sm);
+                let actual_view = machine_tests::View::of(&built_hit_live, &built_sm);
+                if actual_view != expected_view {
+                    return Err(format!(
+                        "hits/machine differs: expected {expected_view:?}, got {actual_view:?}"
+                    ));
+                }
+                Ok((has_focus, has_semantics, has_hits))
+            },
+        ));
+        match check {
+            Ok(Ok((has_focus, has_semantics, has_hits))) => {
+                tally.matched += 1;
+                shuffled_matched += 1;
+                with_focus += usize::from(has_focus);
+                with_semantics += usize::from(has_semantics);
+                with_hits += usize::from(has_hits);
+            }
+            Ok(Err(error)) => tally.mismatches.push(format!("{name}: {error}")),
+            Err(_) => tally.mismatches.push(format!("{name}: panics")),
+        }
+    }
+    // Also cover CSS scenes with FocusData and SemanticData records directly.
+    let extra_css: Vec<(String, Vec<u8>)> = vec![
+        ("focus_row".to_owned(), fixtures::focus_row(true)),
+        (
+            "focus_nest_all".to_owned(),
+            fixtures::focus_nest([true, true, true], [true, true, true]),
+        ),
+        (
+            "focus_nest_mixed".to_owned(),
+            fixtures::focus_nest([true, false, true], [false, true, true]),
+        ),
+    ];
+    for (name, bytes) in &extra_css {
+        let translation = translate(bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let reference = steady_reference(bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let arrangement = shuffled_new_parent_arrangement(&translation)
+            .unwrap_or_else(|| panic!("{name}: expected new parent with >= 2 children"));
+        let none = vec![false; translation.table.len()];
+        let built = build_arranged(&translation, &arrangement, &none)
+            .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let built_snaps = built.snapshots();
+        assert_eq!(
+            first_difference(&reference.fresh, &built_snaps),
+            None,
+            "{name}: snapshot differs"
+        );
+        let semantic = SemanticTree::for_source(&translation, true);
+        let file_trees_live = Live::load(bytes).expect("file loads");
+        let file_trees = with_trees(&file_trees_live, semantic);
+        file_trees_live.snapshots();
+        let expected_trees = read_trees(&file_trees_live, &file_trees);
+
+        let built_trees_live = build_arranged(&translation, &arrangement, &none)
+            .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let built_trees = with_trees(&built_trees_live, semantic);
+        built_trees_live.snapshots();
+        let actual_trees = read_trees(&built_trees_live, &built_trees);
+        assert_eq!(
+            actual_trees, expected_trees,
+            "{name}: focus/semantics differ"
+        );
+        with_focus += usize::from(expected_trees.iter().any(|l| l.starts_with("focus ")));
+        with_semantics += usize::from(expected_trees.iter().any(|l| l.starts_with("semantic ")));
+
+        let file_hit_live = Live::load(bytes).expect("file loads");
+        file_hit_live.frame(0.0);
+        let file_sm = machine_tests::bind(&file_hit_live);
+        machine_tests::run_frames(&file_hit_live, &file_sm);
+        let expected_view = machine_tests::View::of(&file_hit_live, &file_sm);
+
+        let built_hit_live = build_arranged(&translation, &arrangement, &none)
+            .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        built_hit_live.frame(0.0);
+        let built_sm = machine_tests::bind(&built_hit_live);
+        machine_tests::run_frames(&built_hit_live, &built_sm);
+        let actual_view = machine_tests::View::of(&built_hit_live, &built_sm);
+        assert_eq!(actual_view, expected_view, "{name}: hits/machine differ");
+        shuffled_matched += 1;
+    }
+
+    eprintln!(
+        "[commands] shuffled new-parent CSS oracle: matched {shuffled_matched} (focus {with_focus}, semantics {with_semantics}, hits {with_hits})"
+    );
+    let mismatches = report("shuffled new-parent CSS build", &tallies);
+    assert!(mismatches.is_empty(), "{} mismatches", mismatches.len());
+    assert!(
+        shuffled_matched >= 10 && with_focus > 0 && with_semantics > 0 && with_hits > 0,
+        "expected coverage across all axes: matched {shuffled_matched}, focus {with_focus}, semantics {with_semantics}, hits {with_hits}"
+    );
+}
+
 /// Elements per source for the late create and drop oracles.
 const ELEMENTS_PER_SOURCE: usize = 12;
 

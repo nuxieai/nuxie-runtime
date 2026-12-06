@@ -534,3 +534,82 @@ fn a_keyed_list_row_press_reports_path_and_row_keys_through_capi() {
         assert_eq!(nux_file_free(file), NuxStatus::Ok);
     }
 }
+
+/// A routed static page with a pressable text field answers
+/// `nux_player_focus_state` from its input machine after a tap so the host
+/// knows to raise the keyboard, while an unrouted static page still returns
+/// `NotFound` (UNIV-8121 item 1).
+#[test]
+fn routed_static_page_answers_focus_state_for_pressable_field() {
+    let field = item(
+        "FieldInput",
+        Kind::Input("hi"),
+        vec![("pressable", V::U(1))],
+        Vec::new(),
+    );
+    let played = Played::new(&[page(vec![field_box(
+        at(16.0, 100.0, 200.0, 44.0),
+        vec![field],
+    )])]);
+    played.settle().present(played.player);
+
+    // Before tapping the field, focus_state succeeds with no focus yet.
+    let mut before = NuxPlayerFocusState::default();
+    assert_eq!(
+        unsafe { nux_player_focus_state(played.player, &mut before) },
+        NuxStatus::Ok,
+        "routed static page must answer nux_player_focus_state"
+    );
+    assert_eq!(before.has_focus, 0);
+    assert_eq!(before.expects_keyboard_input, 0);
+
+    // Tap the pressable field to focus it; focus_state must now report keyboard expectation.
+    let _ = tap_step(&played, 100.0, 120.0);
+    let mut after = NuxPlayerFocusState::default();
+    assert_eq!(
+        unsafe { nux_player_focus_state(played.player, &mut after) },
+        NuxStatus::Ok,
+        "routed static page must answer nux_player_focus_state after tap"
+    );
+    assert_eq!(after.has_focus, 1);
+    assert_eq!(after.expects_keyboard_input, 1);
+
+    // An unrouted static page (no pressable or DragSource) still returns NotFound.
+    let plain = Played::new(&[page(vec![boxed(
+        "Plain",
+        at(16.0, 100.0, 200.0, 44.0),
+        Vec::new(),
+    )])]);
+    plain.settle().present(plain.player);
+    let mut refused = NuxPlayerFocusState::default();
+    assert_eq!(
+        unsafe { nux_player_focus_state(plain.player, &mut refused) },
+        NuxStatus::NotFound
+    );
+}
+
+/// A routed static page accepts `nux_player_trust_pointer_times` through its
+/// input machine, while an unrouted static page still returns `NotFound`
+/// (UNIV-8121 item 1 sweep).
+#[test]
+fn routed_static_page_accepts_trust_pointer_times() {
+    let played = pressable_page();
+    played.settle().present(played.player);
+    assert_eq!(
+        unsafe { nux_player_trust_pointer_times(played.player) },
+        NuxStatus::Ok,
+        "routed static page must accept nux_player_trust_pointer_times"
+    );
+
+    // An unrouted static page still returns NotFound.
+    let plain = Played::new(&[page(vec![boxed(
+        "Plain",
+        at(16.0, 100.0, 200.0, 44.0),
+        Vec::new(),
+    )])]);
+    plain.settle().present(plain.player);
+    assert_eq!(
+        unsafe { nux_player_trust_pointer_times(plain.player) },
+        NuxStatus::NotFound
+    );
+}

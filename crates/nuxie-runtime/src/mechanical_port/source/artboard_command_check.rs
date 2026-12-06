@@ -329,8 +329,9 @@ impl Artboard {
 
         // Then every command in order.
         let mut creates: Vec<NewObject> = Vec::new();
+        // Seat a child right after `after`, or first after a leading
+        // `LayoutComponentStyle` when `after` is none.
         let mut new_by_id: HashMap<CommandId, usize> = HashMap::new();
-        let mut last_child: HashMap<usize, usize> = HashMap::new();
         let mut sets = Vec::new();
         let mut next_slot = objects.len();
         let mut motions = artboard_motions::MotionPlan::new(root);
@@ -447,38 +448,17 @@ impl Artboard {
                                 return Err(refuse(BatchProblem::ParentNotLayoutBox(*parent)));
                             }
                         }
-                        let after_target = match (&parent_target, after) {
-                            (_, None) => None,
-                            (_, Some(after)) => Some(resolve(*after, &new_by_id)?),
+                        let after_target = match after {
+                            None => None,
+                            Some(after) => Some(resolve(*after, &new_by_id)?),
                         };
-                        match &parent_target {
-                            Target::Existing(..) => {
-                                if let Some(after_target) = &after_target
-                                    && !tree.is_child(
-                                        &Place::of(&parent_target),
-                                        &Place::of(after_target),
-                                    )
-                                {
-                                    return Err(refuse(BatchProblem::AfterNotChild {
-                                        after: after.expect("after is given"),
-                                        parent: *parent,
-                                    }));
-                                }
-                            }
-                            Target::New(parent_index) => {
-                                let last = last_child.get(parent_index).copied();
-                                let fits = match (&after_target, last) {
-                                    (None, None) => true,
-                                    (Some(Target::New(index)), Some(last)) => *index == last,
-                                    _ => false,
-                                };
-                                if !fits {
-                                    return Err(refuse(BatchProblem::AfterNotLast {
-                                        after: *after,
-                                        parent: *parent,
-                                    }));
-                                }
-                            }
+                        if let Some(after_target) = &after_target
+                            && !tree.is_child(&Place::of(&parent_target), &Place::of(after_target))
+                        {
+                            return Err(refuse(BatchProblem::AfterNotChild {
+                                after: after.expect("after is given"),
+                                parent: *parent,
+                            }));
                         }
                         let parent_slot = slot_of(&parent_target, &creates) as u32;
                         let written = write_field(
@@ -504,9 +484,6 @@ impl Artboard {
                         let slot = next_slot;
                         next_slot += 1;
                         let index = creates.len();
-                        if let Target::New(parent_index) = parent_target {
-                            last_child.insert(parent_index, index);
-                        }
                         new_by_id.insert(*id, index);
                         tree.place_create(
                             *kind,

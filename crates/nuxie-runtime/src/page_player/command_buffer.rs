@@ -1059,7 +1059,8 @@ pub fn batch_problem_code(problem: &BatchProblem) -> u32 {
         BatchProblem::ParentNotLayoutBox(_) => 9,
         BatchProblem::ParentNotNew(_) => 10,
         BatchProblem::AfterNotChild { .. } => 11,
-        BatchProblem::AfterNotLast { .. } => 12,
+        // 12 was `AfterNotLast`, lifted when `Create` under a new parent took
+        // any earlier child or none as `after` (UNIV-7604); it is retired.
         BatchProblem::ParentIdNotSettable => 13,
         BatchProblem::PropertyNotOnKind { .. } => 14,
         BatchProblem::ValueDoesNotFit { .. } => 15,

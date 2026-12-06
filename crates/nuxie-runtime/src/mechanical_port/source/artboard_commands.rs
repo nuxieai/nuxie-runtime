@@ -228,12 +228,6 @@ pub enum BatchProblem {
         after: ObjectRef,
         parent: ObjectRef,
     },
-    /// Under an object created in this batch, children go in batch order:
-    /// `after` must be the last object created under it so far.
-    AfterNotLast {
-        after: Option<ObjectRef>,
-        parent: ObjectRef,
-    },
     /// The parent is given by `Create` only.
     ParentIdNotSettable,
     /// The object's kind has no such property.
@@ -1707,6 +1701,23 @@ pub(super) fn is_layout_kind(kind: u16) -> bool {
         )
 }
 
+/// Where a child goes among `siblings`: right after `after`, or first after a
+/// leading `LayoutComponentStyle` when `after` is none. Shared by `TreeAfter`,
+/// `Artboard::place_element`, and `Artboard::attach_order`.
+pub(super) fn sibling_seat_index<T: PartialEq>(
+    siblings: &[T],
+    after: Option<&T>,
+    is_leading_style: impl FnOnce(&T) -> bool,
+) -> usize {
+    match after {
+        Some(after) => siblings
+            .iter()
+            .rposition(|child| child == after)
+            .map_or(siblings.len(), |at| at + 1),
+        None => usize::from(siblings.first().is_some_and(is_leading_style)),
+    }
+}
+
 /// The property's schema entry, if the schema knows it for this kind.
 fn schema_property(kind: u16, property: u16) -> Option<&'static nuxie_schema::Property> {
     nuxie_schema::property_by_key_in_hierarchy(kind, property).map(|(_, property)| property)
@@ -2317,10 +2328,10 @@ impl Artboard {
                 debug_assert!(set.is_some(), "only a scroll constraint names physics");
             }
         }
-        let handles: Vec<(usize, u16, CoreHandle)> = plan
-            .creates
-            .iter()
-            .map(|created| {
+        let handles: Vec<(usize, u16, CoreHandle)> = Self::attach_order(plan)
+            .into_iter()
+            .map(|index| {
+                let created = &plan.creates[index];
                 (
                     created.command,
                     created.kind,
@@ -2588,20 +2599,58 @@ impl Artboard {
         Ok(())
     }
 
+    /// Our layer (UNIV-7604): the order in which `attach_created` attaches
+    /// `plan.creates` and `seat_block` seats each new subtree into
+    /// `object_order`: roots (under an existing parent or placeless) in batch
+    /// order, and under every parent created in the same batch, children
+    /// seated by `sibling_seat_index` walked parent-before-children. Every
+    /// parent attaches before its children and every typed child list
+    /// (`children`, layout children, paints, paths, stops, text runs) receives
+    /// children in their final `after` order.
+    fn attach_order(plan: &Plan) -> Vec<usize> {
+        let mut new_children: Vec<Vec<usize>> = vec![Vec::new(); plan.creates.len()];
+        let mut roots: Vec<usize> = Vec::new();
+        for (index, created) in plan.creates.iter().enumerate() {
+            match created.parent {
+                Some(Target::New(parent)) => {
+                    let after = match created.after {
+                        Some(Target::New(after)) => Some(after),
+                        _ => None,
+                    };
+                    let children = &mut new_children[parent];
+                    let at = sibling_seat_index(children, after.as_ref(), |&first| {
+                        let kind = plan.creates[first].kind;
+                        kind == LayoutComponentStyleBase::TYPE_KEY
+                            || crate::mechanical_port::source::core::Core::has_ancestor(
+                                kind,
+                                LayoutComponentStyleBase::TYPE_KEY,
+                            )
+                    });
+                    children.insert(at, index);
+                }
+                Some(Target::Existing(..)) | None => roots.push(index),
+            }
+        }
+        let mut order = Vec::with_capacity(plan.creates.len());
+        let mut stack: Vec<usize> = roots.into_iter().rev().collect();
+        while let Some(index) = stack.pop() {
+            order.push(index);
+            for &child in new_children[index].iter().rev() {
+                stack.push(child);
+            }
+        }
+        debug_assert_eq!(order.len(), plan.creates.len());
+        order
+    }
+
     /// `element` was appended to its parent's children (by attach, or by a
     /// move); move it to where `after` asks. With no `after` it goes first,
     /// after the parent's own style, which a box holds as its first child.
     fn place_element(parent: &CoreHandle, element: &CoreHandle, after: Option<&CoreHandle>) {
         let children = children_of(parent);
-        let index = match after {
-            Some(after) => children
-                .iter()
-                .rposition(|child| child == after)
-                .map_or(children.len(), |at| at + 1),
-            None => usize::from(children.first().is_some_and(|first| {
-                first != element && first.is_type_of(LayoutComponentStyleBase::TYPE_KEY)
-            })),
-        };
+        let index = sibling_seat_index(&children, after, |first| {
+            first != element && first.is_type_of(LayoutComponentStyleBase::TYPE_KEY)
+        });
         parent.with_mut(|object| {
             if let Some(container) = object.as_container_component_mut() {
                 container.place_child(element, index);

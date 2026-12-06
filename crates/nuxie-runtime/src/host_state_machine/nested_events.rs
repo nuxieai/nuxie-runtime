@@ -144,3 +144,137 @@ pub(super) fn collect(
     }
     events
 }
+
+/// Walk every state machine instance played under `root` — `root_machine` on
+/// `root`, every `NestedArtboard`'s nested state machines, and every active
+/// `ArtboardComponentList` row's machine — draining sequenced reports via
+/// `drain`, tagging each report with the `path` and keyed `rows` leading from
+/// `root` to its artboard, and returning them in monotonic commit order.
+///
+/// Shared shape for step-level reports gathered from hosted machines (swipes
+/// here, and presses alongside them), using the same path and keyed-row naming
+/// as `collect` and `SceneObject`.
+pub(crate) fn gather_page_reports<T>(
+    root: &RuntimeArtboardInstanceHandle,
+    root_machine: Option<&RuntimeStateMachineInstanceHandle>,
+    mut drain: impl FnMut(
+        &mut crate::mechanical_port::source::animation::state_machine_instance::StateMachineInstance,
+    ) -> Vec<(u64, T)>,
+    mut attach_location: impl FnMut(&mut T, &[RuntimeGeometryHitPathSegment], &[RuntimeListRowKey]),
+) -> Vec<T> {
+    type Node = (
+        RuntimeArtboardInstanceHandle,
+        Vec<RuntimeStateMachineInstanceHandle>,
+        Vec<RuntimeGeometryHitPathSegment>,
+        Vec<RuntimeListRowKey>,
+    );
+    let mut collected: Vec<(u64, T)> = Vec::new();
+    let mut pending: Vec<Node> = vec![(
+        root.clone(),
+        root_machine.into_iter().cloned().collect(),
+        Vec::new(),
+        Vec::new(),
+    )];
+    let mut visited = HashSet::new();
+    while let Some((artboard, machines, path, rows)) = pending.pop() {
+        if !visited.insert(artboard.core_handle().identity_key()) {
+            continue;
+        }
+        for machine in machines {
+            let drained = machine.with_instance_mut(&mut drain);
+            for (sequence, mut report) in drained {
+                attach_location(&mut report, &path, &rows);
+                collected.push((sequence, report));
+            }
+        }
+        let Some(artboard_global_id) = source_artboard_global_id(&artboard) else {
+            continue;
+        };
+        let objects = artboard.with_artboard(|artboard| artboard.base.objects().to_vec());
+        for (local_id, object) in objects.into_iter().enumerate() {
+            let Some(object) = object else {
+                continue;
+            };
+            if let Some((child, machines)) = object
+                .with(|object| {
+                    let nested = object.as_nested_artboard()?;
+                    let child = nested.artboard_instance_default()?;
+                    let machines = nested
+                        .nested_animations()
+                        .iter()
+                        .filter_map(|animation| {
+                            animation
+                                .with_downcast::<NestedStateMachine, _>(
+                                    NestedStateMachine::state_machine_instance,
+                                )
+                                .flatten()
+                        })
+                        .collect();
+                    Some((child, machines))
+                })
+                .flatten()
+            {
+                let mut child_path = path.clone();
+                child_path.push(RuntimeGeometryHitPathSegment {
+                    artboard_global_id,
+                    local_id,
+                });
+                pending.push((child, machines, child_path, rows.clone()));
+                continue;
+            }
+            object.with_downcast::<ArtboardComponentList, _>(|list| {
+                let mut child_path = path.clone();
+                child_path.push(RuntimeGeometryHitPathSegment {
+                    artboard_global_id,
+                    local_id,
+                });
+                for &item_index in list.live_move_frame_indices() {
+                    let (Some(child), Some(item)) = (
+                        list.artboard_instance(item_index),
+                        list.list_item(item_index),
+                    ) else {
+                        continue;
+                    };
+                    let mut child_rows = rows.clone();
+                    if let Some(key) = list.key_of_row(&item) {
+                        child_rows.push(RuntimeListRowKey {
+                            artboard_global_id,
+                            host_local_id: local_id,
+                            key: key.into(),
+                        });
+                    }
+                    pending.push((
+                        child,
+                        list.state_machine_instance(item_index)
+                            .into_iter()
+                            .collect(),
+                        child_path.clone(),
+                        child_rows,
+                    ));
+                }
+            });
+        }
+    }
+    if collected.len() > 1 {
+        collected.sort_by_key(|(sequence, _)| *sequence);
+    }
+    collected.into_iter().map(|(_, report)| report).collect()
+}
+
+/// Gather committed swipes from the root machine, every hosted artboard's
+/// state machine, and every active component-list row's state machine, in
+/// lift order, each naming its element with its path and keyed list rows.
+pub(super) fn collect_swipes(
+    root: &RuntimeArtboardInstanceHandle,
+    root_machine: &RuntimeStateMachineInstanceHandle,
+) -> Vec<crate::drag_source::SwipeReport> {
+    gather_page_reports(
+        root,
+        Some(root_machine),
+        |machine| machine.take_sequenced_swipes(),
+        |swipe, path, rows| {
+            swipe.path = path.to_vec();
+            swipe.rows = rows.to_vec();
+        },
+    )
+}

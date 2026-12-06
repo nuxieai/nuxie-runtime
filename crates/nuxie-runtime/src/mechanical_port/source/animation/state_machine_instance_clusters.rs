@@ -156,7 +156,7 @@ pub(super) struct SMIInputExtras {
     pub external_semantic_manager: Option<RuntimeSemanticManagerHandle>,
     pub queued_focus_events: Vec<QueuedFocusEvent>,
     pub queued_semantic_events: Vec<QueuedSemanticEvent>,
-    pub swipes: Vec<crate::drag_source::SwipeReport>,
+    pub swipes: Vec<(u64, crate::drag_source::SwipeReport)>,
 }
 
 #[derive(Default)]

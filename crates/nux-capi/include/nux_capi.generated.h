@@ -1894,7 +1894,12 @@ typedef struct NuxPlayerStateChangeView {
  * One swipe a CSS `DragSource` element committed in a step. `object` names
  * the dragged `LayoutComponent` as a command names it: by its table index for
  * an element the instance was loaded with, or by the id its create gave it.
- * Fields may be appended; initialize `struct_size` to `sizeof(NuxPlayerSwipe)`.
+ * `path` and `row_keys` name the nested artboard and keyed list row hosts
+ * leading from the player's artboard to the instance holding `object` (NULL
+ * and 0 for the player's own artboard), matching `NuxSceneObject` and
+ * `NuxPlayerDriverReport`. Both arrays and each row key's bytes borrow the
+ * owning step result and remain valid until it is freed. Fields may be
+ * appended; initialize `struct_size` to `sizeof(NuxPlayerSwipe)`.
  */
 typedef struct NuxPlayerSwipe {
   uint32_t struct_size;
@@ -1903,6 +1908,10 @@ typedef struct NuxPlayerSwipe {
    */
   uint32_t direction;
   struct NuxSceneCommandObject object;
+  const struct NuxScenePathSegment *path;
+  size_t path_len;
+  const struct NuxSceneRowKey *row_keys;
+  size_t row_key_count;
 } NuxPlayerSwipe;
 
 /**
@@ -3887,7 +3896,7 @@ NuxStatus nux_player_step_result_status(const struct NuxPlayerStepResult *result
  * Read the `index`th swipe committed in this step (see
  * `NuxPlayerStepInfo::swipe_count`), with the same errors as
  * `nux_player_step_result_taken_pointer`, and INVALID_STRUCT_SIZE for a
- * `struct_size` smaller than `sizeof(NuxPlayerSwipe)`.
+ * `struct_size` smaller than the prefix ending at `object`.
  */
 NuxStatus nux_player_step_result_swipe(const struct NuxPlayerStepResult *result,
                                        size_t index,

@@ -8056,19 +8056,32 @@ impl StateMachineInstance {
         taken.append(&mut self.scroll_taken);
     }
 
-    /// Record a committed swipe from a CSS `DragSource` on pointer lift.
+    /// Record a committed swipe from a CSS `DragSource` on pointer lift,
+    /// stamped with a monotonic sequence number so swipes gathered across
+    /// root, nested artboard, and list-row machines stay in lift order.
     pub(crate) fn record_swipe(&mut self, report: crate::drag_source::SwipeReport) {
-        self.ensure_input_extras().swipes.push(report);
+        static NEXT_HOST_SWIPE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let sequence = NEXT_HOST_SWIPE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.ensure_input_extras().swipes.push((sequence, report));
     }
 
-    /// The swipes committed since the last read, in the order they committed.
-    /// Kept until the next new frame's advance so an unread frame does not grow.
-    pub fn take_swipes(&mut self) -> Vec<crate::drag_source::SwipeReport> {
+    /// Drain swipes committed on this machine with their commit sequence.
+    pub(crate) fn take_sequenced_swipes(&mut self) -> Vec<(u64, crate::drag_source::SwipeReport)> {
         self.input_extras
             .borrow_mut()
             .get_mut()
             .map(|extras| std::mem::take(&mut extras.swipes))
             .unwrap_or_default()
+    }
+
+    /// The swipes committed on this machine since the last read, in the order
+    /// they committed. Kept until the next new frame's advance so an unread
+    /// frame does not grow.
+    pub fn take_swipes(&mut self) -> Vec<crate::drag_source::SwipeReport> {
+        self.take_sequenced_swipes()
+            .into_iter()
+            .map(|(_, report)| report)
+            .collect()
     }
 
     /// Whether a drag handler other than `owner` owns `pointer_id`'s drag in

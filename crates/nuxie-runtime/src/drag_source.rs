@@ -71,12 +71,27 @@ pub enum SwipeDirection {
 }
 
 /// One swipe committed when the pointer lifted at or past 64 points in an
-/// armed direction. `object` names the dragged element (`LayoutComponent`) as
-/// a command names it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// armed direction. `object` names the dragged element (`LayoutComponent`)
+/// within the artboard instance reached by `path` and `rows` (both empty for
+/// the player's own artboard), matching `SceneObject`.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SwipeReport {
     pub object: ObjectRef,
+    pub path: Vec<crate::RuntimeGeometryHitPathSegment>,
+    pub rows: Vec<crate::RuntimeListRowKey>,
     pub direction: SwipeDirection,
+}
+
+impl SwipeReport {
+    /// Name the swiped element as a `SceneObject` so a host or driver can
+    /// resolve it inside the player's artboard tree.
+    pub fn scene_object(&self) -> crate::page_player::SceneObject {
+        crate::page_player::SceneObject {
+            object: self.object,
+            path: self.path.clone(),
+            rows: self.rows.clone(),
+        }
+    }
 }
 
 /// Presented displacement in points for a raw finger delta `delta` along the
@@ -679,7 +694,12 @@ impl DraggableProxy for DragSourceProxy {
                     let object = artboard
                         .with_downcast::<Artboard, _>(|artboard| artboard.command_name_of(&parent))
                         .flatten()?;
-                    Some(SwipeReport { object, direction })
+                    Some(SwipeReport {
+                        object,
+                        path: Vec::new(),
+                        rows: Vec::new(),
+                        direction,
+                    })
                 })
                 .flatten();
             self.pending_swipe = swipe;

@@ -20,6 +20,9 @@ pub struct RecordingGpu {
     pub pipeline_entries: Rc<RefCell<Vec<(String, String)>>>,
     pub draw_vertices: Rc<RefCell<Vec<u32>>>,
     pub canvas_sizes: Rc<RefCell<Vec<(u32, u32)>>>,
+    pub foreign_image_views: Rc<RefCell<Vec<(usize, u32, u32)>>>,
+    pub bind_group_textures: Rc<RefCell<Vec<Vec<(u32, u32, u32)>>>>,
+    pub bound_groups: Rc<RefCell<Vec<(u32, usize)>>>,
     ids: Rc<RefCell<BTreeMap<usize, u64>>>,
 }
 impl RecordingGpu {
@@ -30,6 +33,9 @@ impl RecordingGpu {
         let pipeline_entries = Rc::new(RefCell::new(Vec::new()));
         let draw_vertices = Rc::new(RefCell::new(Vec::new()));
         let canvas_sizes = Rc::new(RefCell::new(Vec::new()));
+        let foreign_image_views = Rc::new(RefCell::new(Vec::new()));
+        let bind_group_textures = Rc::new(RefCell::new(Vec::new()));
+        let bound_groups = Rc::new(RefCell::new(Vec::new()));
         let mut inner = DeferredOreContext::fromReal(None);
         let mut canvases: Vec<nuxie_render_api::RenderCanvasHandle> = Vec::new();
         inner.setCanvasIdProvider(Some(Box::new(move |canvas| {
@@ -54,6 +60,9 @@ impl RecordingGpu {
             pipeline_entries: pipeline_entries.clone(),
             draw_vertices: draw_vertices.clone(),
             canvas_sizes: canvas_sizes.clone(),
+            foreign_image_views: foreign_image_views.clone(),
+            bind_group_textures: bind_group_textures.clone(),
+            bound_groups: bound_groups.clone(),
         }));
         Self {
             context,
@@ -63,6 +72,9 @@ impl RecordingGpu {
             pipeline_entries,
             draw_vertices,
             canvas_sizes,
+            foreign_image_views,
+            bind_group_textures,
+            bound_groups,
         }
     }
     pub fn shader(&self, id: u64, shader: &GpuCanvasShader) -> AnyResourceHandle {
@@ -99,6 +111,9 @@ struct ObservedContext {
     pipeline_entries: Rc<RefCell<Vec<(String, String)>>>,
     draw_vertices: Rc<RefCell<Vec<u32>>>,
     canvas_sizes: Rc<RefCell<Vec<(u32, u32)>>>,
+    foreign_image_views: Rc<RefCell<Vec<(usize, u32, u32)>>>,
+    bind_group_textures: Rc<RefCell<Vec<Vec<(u32, u32, u32)>>>>,
+    bound_groups: Rc<RefCell<Vec<(u32, usize)>>>,
 }
 impl ContextApi for ObservedContext {
     fn contextBase(&self) -> &Context {
@@ -169,7 +184,29 @@ impl ContextApi for ObservedContext {
         value
     }
     fn makeBindGroup(&mut self, desc: &BindGroupDesc<'_>) -> Option<AnyResourceHandle> {
-        self.inner.makeBindGroup(desc)
+        let value = self.inner.makeBindGroup(desc);
+        if value.is_some() {
+            let textures = desc
+                .textures
+                .iter()
+                .take(desc.textureCount as usize)
+                .map(|entry| {
+                    let (w, h) = entry
+                        .view
+                        .and_then(|v| v.textureViewBase())
+                        .map(|view| {
+                            (
+                                view.texture().width().unwrap_or(0),
+                                view.texture().height().unwrap_or(0),
+                            )
+                        })
+                        .unwrap_or((0, 0));
+                    (entry.slot, w, h)
+                })
+                .collect();
+            self.bind_group_textures.borrow_mut().push(textures);
+        }
+        value
     }
     fn beginRenderPass(
         &mut self,
@@ -181,6 +218,7 @@ impl ContextApi for ObservedContext {
                 inner,
                 draws: self.draws.clone(),
                 draw_vertices: self.draw_vertices.clone(),
+                bound_groups: self.bound_groups.clone(),
             }) as Box<dyn RenderPassApi>
         })
     }
@@ -226,6 +264,9 @@ impl ContextApi for ObservedContext {
         self.inner.recordWrapCanvasImage(value)
     }
     fn recordWrapForeignImageView(&mut self, value: CanvasImageInfo) -> Option<AnyResourceHandle> {
+        self.foreign_image_views
+            .borrow_mut()
+            .push((value.identity, value.width, value.height));
         self.inner.recordWrapForeignImageView(value)
     }
     fn recordWrapImageView(&mut self, id: u32, w: u32, h: u32) -> Option<AnyResourceHandle> {
@@ -241,6 +282,7 @@ struct ObservedPass {
     inner: Box<dyn RenderPassApi>,
     draws: Rc<Cell<u32>>,
     draw_vertices: Rc<RefCell<Vec<u32>>>,
+    bound_groups: Rc<RefCell<Vec<(u32, usize)>>>,
 }
 impl RenderPassApi for ObservedPass {
     fn asAny(&self) -> &dyn std::any::Any {
@@ -279,6 +321,11 @@ impl RenderPassApi for ObservedPass {
         offsets: Option<&[u32]>,
         count: u32,
     ) {
+        if let Some(group) = value {
+            self.bound_groups
+                .borrow_mut()
+                .push((index, group.allocation_identity()));
+        }
         self.inner.setBindGroup(index, value, offsets, count)
     }
     fn setViewport(&mut self, x: f32, y: f32, w: f32, h: f32, min: f32, max: f32) {

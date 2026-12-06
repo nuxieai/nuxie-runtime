@@ -634,6 +634,13 @@ impl Factory for GpuRecordingFactory {
         self.inner.decode_image(data)
     }
 
+    fn make_gpu_canvas_image_view(
+        &mut self,
+        image: Rc<dyn RenderImage>,
+    ) -> Result<Rc<dyn RenderImage>, GpuCanvasError> {
+        Ok(image)
+    }
+
     fn make_gpu_canvas_shader(
         &mut self,
         shader: &GpuCanvasShader,
@@ -1141,4 +1148,361 @@ fn command_built_scripted_drawable_loads_two_shaders_by_name() {
     assert_eq!(imported_ref.shader_occurrences.borrow().len(), 2);
     assert_eq!(imported_ref.gpu.pipelines.borrow().len(), 2);
     assert_eq!(imported_ref.gpu.draws.get(), 2);
+}
+
+const SCRIPT_INPUT_VIDEO_KIND: u16 = 60009;
+const SCRIPT_INPUT_VIDEO_ASSET_ID: u16 = 60049;
+
+const VIDEO_TEXTURE_SHADER_SCRIPT: &[u8] = br#"
+return function(context)
+    local canvas = context:gpuCanvas()
+    local shader = context:shader("video_fx")
+    if shader == nil then
+        error("video_fx shader must resolve")
+    end
+    local layout = GPUBindGroupLayout.new {
+        groupIndex = 0,
+        shader = { module = shader, entryPoint = "chosen_vertex" },
+        fragment = { module = shader, entryPoint = "chosen_fragment" },
+    }
+    local pipeline = GPUPipeline.new {
+        vertex = { module = shader, entryPoint = "chosen_vertex" },
+        fragment = { module = shader, entryPoint = "chosen_fragment" },
+        vertexLayout = {},
+        colorTargets = { { format = "rgba8unorm" } },
+    }
+    local sampler = ImageSampler("clamp", "clamp", "nearest")
+    canvas:resize(32, 24)
+    return {
+        clip = nil,
+        picture = nil,
+        bindGroup = nil,
+        init = function(self)
+            if self.clip == nil then
+                error("video input must be hydrated before init")
+            end
+            self.picture = self.clip:image()
+            return true
+        end,
+        draw = function(self, renderer)
+            if self.picture == nil or self.picture.width == 0 then
+                return
+            end
+            if self.bindGroup == nil then
+                self.bindGroup = GPUBindGroup.new {
+                    layout = layout,
+                    textures = { { slot = 0, view = self.picture:view() } },
+                }
+            end
+            local pass = canvas:beginRenderPass {
+                color = { { loadOp = "clear", storeOp = "store", clearColor = { 0, 0, 0, 1 } } },
+            }
+            pass:setPipeline(pipeline)
+            pass:setBindGroup(0, self.bindGroup)
+            pass:draw(3)
+            pass:finish()
+            renderer:drawImage(canvas.image, sampler, "srcOver", 1.0)
+        end,
+    }
+end
+"#;
+
+fn textured_shader_payload() -> Vec<u8> {
+    const WGSL: &str = r#"
+@group(0) @binding(0) var video_tex: texture_2d<f32>;
+
+@vertex
+fn physical_vertex_0(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
+    let x = f32(i32(index) - 1);
+    let y = f32(i32(index & 1u) * 2 - 1);
+    return vec4<f32>(x, y, 0.0, 1.0);
+}
+
+@fragment
+fn physical_fragment_0() -> @location(0) vec4<f32> {
+    return vec4<f32>(0.0, 1.0, 0.0, 1.0);
+}
+"#;
+    // Fragment stage sampling one 2D texture at group 0, binding 0.
+    const TEXTURE_BINDING_MAP: &[u8] = &[
+        3, 2, 14, 0, 1, 0, 0, 0, 9, 0, 0, 0, 0, 0, 3, 2, 0, 255, 255, 0, 0, 255, 255, 2, 1, 0,
+    ];
+    let entries = [
+        (0, "chosen_vertex", "physical_vertex_0"),
+        (1, "chosen_fragment", "physical_fragment_0"),
+    ];
+    let mut source = vec![entries.len() as u8];
+    for (stage, logical, physical) in entries {
+        source.push(stage);
+        put_string(&mut source, logical);
+        put_string(&mut source, physical);
+    }
+    put_u32(&mut source, WGSL.len() as u32);
+    source.extend_from_slice(WGSL.as_bytes());
+
+    let mut payload = vec![0];
+    put_u32(&mut payload, 0x5253_5442);
+    put_u16(&mut payload, 4);
+    payload.extend_from_slice(&[2, 0]);
+    payload.push(0);
+    put_u32(&mut payload, 0);
+    put_u32(&mut payload, source.len() as u32);
+    payload.push(16);
+    put_u32(&mut payload, source.len() as u32);
+    put_u32(&mut payload, TEXTURE_BINDING_MAP.len() as u32);
+    payload.extend(source);
+    payload.extend_from_slice(TEXTURE_BINDING_MAP);
+    payload
+}
+
+fn video_texture_shader_file(with_imported_drawable: bool) -> Vec<u8> {
+    let mut script_payload = vec![0];
+    script_payload.extend(compile_luau(VIDEO_TEXTURE_SHADER_SCRIPT));
+    let mut bytes = b"RIVE".to_vec();
+    push_var_uint(&mut bytes, 7);
+    push_var_uint(&mut bytes, 0);
+    push_var_uint(&mut bytes, 991);
+    push_var_uint(&mut bytes, 0);
+    push_object(&mut bytes, "Backboard", |_| {});
+    push_object(&mut bytes, "ShaderAsset", |bytes| {
+        push_uint(bytes, "ShaderAsset", "assetId", 0);
+        push_string(bytes, "ShaderAsset", "name", "video_fx");
+    });
+    push_object(&mut bytes, "FileAssetContents", |bytes| {
+        push_blob(
+            bytes,
+            "FileAssetContents",
+            "bytes",
+            &textured_shader_payload(),
+        );
+    });
+    push_object(&mut bytes, "VideoAsset", |bytes| {
+        push_uint(bytes, "VideoAsset", "assetId", 1);
+        push_string(bytes, "VideoAsset", "name", "reel");
+        push_f32(bytes, "VideoAsset", "width", 16.0);
+        push_f32(bytes, "VideoAsset", "height", 12.0);
+        push_string(bytes, "VideoAsset", "sourceKey", "assets/reel.mp4");
+    });
+    push_object(&mut bytes, "FileAssetContents", |bytes| {
+        push_blob(bytes, "FileAssetContents", "bytes", b"ftyp");
+    });
+    push_object(&mut bytes, "ScriptAsset", |bytes| {
+        push_uint(bytes, "ScriptAsset", "assetId", 2);
+        push_string(bytes, "ScriptAsset", "name", "VideoShader");
+    });
+    push_object(&mut bytes, "FileAssetContents", |bytes| {
+        push_blob(bytes, "FileAssetContents", "bytes", &script_payload);
+    });
+    push_object(&mut bytes, "Artboard", |bytes| {
+        push_f32(bytes, "Artboard", "width", 32.0);
+        push_f32(bytes, "Artboard", "height", 24.0);
+    });
+    if with_imported_drawable {
+        push_object(&mut bytes, "ScriptedDrawable", |bytes| {
+            push_uint(bytes, "ScriptedDrawable", "parentId", 0);
+            push_uint(bytes, "ScriptedDrawable", "scriptAssetId", 2);
+        });
+        push_var_uint(&mut bytes, u64::from(SCRIPT_INPUT_VIDEO_KIND));
+        push_uint(&mut bytes, "Component", "parentId", 1);
+        push_string(&mut bytes, "Component", "name", "clip");
+        push_var_uint(&mut bytes, u64::from(SCRIPT_INPUT_VIDEO_ASSET_ID));
+        push_var_uint(&mut bytes, 1);
+        push_var_uint(&mut bytes, 0);
+    }
+    bytes
+}
+
+fn find_video_occurrences(
+    board: &RuntimeArtboardInstanceHandle,
+) -> Vec<nuxie_runtime::source::core::CoreHandle> {
+    board.with_artboard(|artboard| {
+        artboard
+            .objects()
+            .iter()
+            .flatten()
+            .filter(|object| object.is_type_of(nuxie_runtime::video::Video::TYPE_KEY))
+            .cloned()
+            .collect()
+    })
+}
+
+/// E2 test 4: a video frame supplied through ScriptInputVideo reaches a GPU
+/// canvas shader as a bound texture on both the imported and command routes,
+/// and follows when a second frame is presented.
+#[test]
+fn video_input_frame_reaches_shader_as_texture_on_imported_and_command_routes() {
+    use nuxie_runtime::ArtboardInstance;
+    use nuxie_runtime::page_player::{
+        DriverFault, DriverRound, HostDriver, PagePlayer, Playback, SceneObject, SceneWriter, Step,
+    };
+    use nuxie_runtime::source::artboard::{Command, CommandValue, ObjectRef};
+    use nuxie_runtime::video::Video;
+
+    let run_route = |by_command: bool| {
+        let mut factory = PersistentFactory::new(GpuRecordingFactory::new());
+        let scripted = import_unsigned_scripted(
+            &video_texture_shader_file(!by_command),
+            &mut factory,
+            None,
+            FileImportLimits::new().with_video_playback(true),
+            ScriptExecutionLimits::new(),
+        )
+        .expect("video shader file imports");
+        let mut board = ArtboardInstance::from_native(scripted.native_file().clone(), 0)
+            .expect("default artboard");
+        if by_command {
+            let mut playback = Playback::StaticArtboard;
+            let player = PagePlayer::default();
+            let type_key = |name: &str| definition_by_name(name).expect("schema type").type_key.int;
+            let commands = vec![
+                Command::Create {
+                    id: 1,
+                    kind: type_key("LayoutComponent"),
+                    parent: Some(ObjectRef::Loaded(0)),
+                    after: None,
+                },
+                Command::Create {
+                    id: 2,
+                    kind: type_key("LayoutComponentStyle"),
+                    parent: Some(ObjectRef::Id(1)),
+                    after: None,
+                },
+                Command::Set {
+                    object: ObjectRef::Id(1),
+                    property: property_key("LayoutComponent", "styleId"),
+                    value: CommandValue::Id(ObjectRef::Id(2)),
+                },
+                Command::Create {
+                    id: 3,
+                    kind: type_key("ScriptedDrawable"),
+                    parent: Some(ObjectRef::Id(1)),
+                    after: Some(ObjectRef::Id(2)),
+                },
+                Command::Set {
+                    object: ObjectRef::Id(3),
+                    property: property_key("ScriptedDrawable", "scriptAssetId"),
+                    value: CommandValue::Asset("VideoShader".into()),
+                },
+                Command::Create {
+                    id: 4,
+                    kind: SCRIPT_INPUT_VIDEO_KIND,
+                    parent: Some(ObjectRef::Id(3)),
+                    after: None,
+                },
+                Command::Set {
+                    object: ObjectRef::Id(4),
+                    property: property_key("Component", "name"),
+                    value: CommandValue::Text("clip".into()),
+                },
+                Command::Set {
+                    object: ObjectRef::Id(4),
+                    property: SCRIPT_INPUT_VIDEO_ASSET_ID,
+                    value: CommandValue::Asset("reel".into()),
+                },
+            ];
+            struct ApplyOnce(RefCell<Option<Vec<Command>>>);
+            impl HostDriver for ApplyOnce {
+                fn drive(
+                    &mut self,
+                    round: DriverRound<'_>,
+                    scene: &mut SceneWriter<'_>,
+                ) -> Result<(), DriverFault> {
+                    if round.index == 0
+                        && let Some(commands) = self.0.borrow_mut().take()
+                    {
+                        let receipt = scene
+                            .apply_commands(&SceneObject::root(0), &commands)
+                            .expect("video shader commands apply");
+                        assert!(receipt.rebuilt);
+                    }
+                    Ok(())
+                }
+            }
+            player
+                .set_driver(Some(Box::new(ApplyOnce(RefCell::new(Some(commands))))))
+                .expect("driver");
+            player
+                .step(&mut board, &mut playback, Step::default(), &[], None)
+                .expect("step");
+            player.set_driver(None).expect("clear driver");
+        }
+
+        let videos = find_video_occurrences(&board.native_handle());
+        assert_eq!(videos.len(), 1, "one video occurrence expected");
+        let frame_1: Rc<dyn RenderImage> = Rc::new(TestImage {
+            size_state: Default::default(),
+            identity: Rc::new(()),
+            width: 16,
+            height: 12,
+        });
+        let frame_1_id = frame_1.image_identity();
+        videos[0]
+            .with_downcast_mut::<Video, _>(|video| {
+                video.playback.opened(0, 5.0);
+                assert!(video.present(0, frame_1, 0.0));
+            })
+            .expect("live video");
+
+        let mut renderer = factory.borrow().inner.make_renderer();
+        board.native_handle().advance_default(0.0);
+        board.native_handle().draw(&mut renderer);
+
+        {
+            let factory_ref = factory.borrow();
+            assert_eq!(
+                &*factory_ref.gpu.foreign_image_views.borrow(),
+                &[(frame_1_id, 16, 12)],
+                "frame 1 must be wrapped as a GPU texture view"
+            );
+            assert_eq!(
+                &*factory_ref.gpu.bind_group_textures.borrow(),
+                &[vec![(0, 16, 12)]],
+                "frame 1 must be bound at texture slot 0"
+            );
+            assert_eq!(factory_ref.gpu.bound_groups.borrow().len(), 1);
+            assert_eq!(factory_ref.gpu.bound_groups.borrow()[0].0, 0);
+            assert_eq!(factory_ref.gpu.draws.get(), 1);
+            let stream = factory_ref.inner.stream();
+            assert!(stream.contains("drawImage image=0"), "{stream}");
+        }
+
+        // Present frame 2 and confirm the shader bind group updates to frame 2's texture.
+        let frame_2: Rc<dyn RenderImage> = Rc::new(TestImage {
+            size_state: Default::default(),
+            identity: Rc::new(()),
+            width: 24,
+            height: 18,
+        });
+        let frame_2_id = frame_2.image_identity();
+        videos[0]
+            .with_downcast_mut::<Video, _>(|video| {
+                assert!(video.present(0, frame_2, 0.5));
+            })
+            .expect("live video");
+
+        board.native_handle().advance_default(0.016);
+        board.native_handle().draw(&mut renderer);
+
+        let factory_ref = factory.borrow();
+        assert_eq!(
+            &*factory_ref.gpu.foreign_image_views.borrow(),
+            &[(frame_1_id, 16, 12), (frame_2_id, 24, 18)],
+            "frame 2 must be wrapped as a new GPU texture view"
+        );
+        assert_eq!(
+            &*factory_ref.gpu.bind_group_textures.borrow(),
+            &[vec![(0, 16, 12)], vec![(0, 24, 18)]],
+            "bind group must update to frame 2's texture"
+        );
+        let bound = factory_ref.gpu.bound_groups.borrow();
+        assert_eq!(bound.len(), 2);
+        assert_ne!(
+            bound[0].1, bound[1].1,
+            "second draw must bind the refreshed bind group"
+        );
+        assert_eq!(factory_ref.gpu.draws.get(), 2);
+    };
+
+    run_route(false);
+    run_route(true);
 }

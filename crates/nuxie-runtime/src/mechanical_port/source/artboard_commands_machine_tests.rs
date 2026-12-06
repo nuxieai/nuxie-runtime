@@ -184,7 +184,8 @@ fn fired_since(machine: &RuntimeStateMachineInstanceHandle, before: usize) -> Ve
 /// Every scroll constraint's offsets, by tree place.
 fn offsets(live: &Live) -> Vec<String> {
     let places = places(live);
-    live.table()
+    let mut lines: Vec<String> = live
+        .table()
         .into_iter()
         .flatten()
         .filter_map(|object| {
@@ -196,13 +197,16 @@ fn offsets(live: &Live) -> Vec<String> {
                 places.get(&object).cloned().unwrap_or_default()
             ))
         })
-        .collect()
+        .collect();
+    lines.sort();
+    lines
 }
 
 /// The text inputs that have focus, by tree place.
 fn focused(live: &Live) -> Vec<String> {
     let places = places(live);
-    live.table()
+    let mut lines: Vec<String> = live
+        .table()
         .into_iter()
         .flatten()
         .filter(|object| {
@@ -211,7 +215,9 @@ fn focused(live: &Live) -> Vec<String> {
                 .unwrap_or(false)
         })
         .map(|object| places.get(&object).cloned().unwrap_or_default())
-        .collect()
+        .collect();
+    lines.sort();
+    lines
 }
 
 /// A press at a point, a drag up past any scroll's threshold and a lift,

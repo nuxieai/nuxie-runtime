@@ -1688,3 +1688,162 @@ fn an_animator_batch_through_the_c_function_equals_the_batch_as_values() {
     }
     assert_eq!(seen_problems, vec![76, 75, 74]);
 }
+
+/// Creating a `DragSource` by command buffer, dragging its box past 64 points,
+/// and lifting reports the swipe through `NuxPlayerStepInfo::swipe_count` and
+/// `nux_player_step_result_swipe`, and enforces CAPI argument checks.
+#[test]
+fn a_drag_source_swipe_reports_through_nux_player_step_result_swipe() {
+    let twin = Twin::new();
+    let mut driver = Driver::default();
+    let table = NuxPlayerDriver {
+        struct_size: size_of_u32::<NuxPlayerDriver>(),
+        context: (&raw mut driver).cast(),
+        drive: Some(drive),
+        release: None,
+    };
+    unsafe {
+        assert_eq!(nux_player_driver_set(twin.player, &table), NuxStatus::Ok);
+    }
+
+    let create_batch = vec![
+        Command::Create {
+            id: 500,
+            kind: kind_key("LayoutComponent"),
+            parent: Some(ObjectRef::Loaded(0)),
+            after: None,
+        },
+        Command::Create {
+            id: 501,
+            kind: kind_key("LayoutComponentStyle"),
+            parent: Some(ObjectRef::Id(500)),
+            after: None,
+        },
+        set(
+            500,
+            "LayoutComponent",
+            "styleId",
+            CommandValue::Id(ObjectRef::Id(501)),
+        ),
+        Command::Create {
+            id: 502,
+            kind: kind_key("LayoutCssStyle"),
+            parent: Some(ObjectRef::Id(500)),
+            after: Some(ObjectRef::Id(501)),
+        },
+        set(
+            502,
+            "LayoutCssStyle",
+            "flexShrink",
+            CommandValue::Number(0.0),
+        ),
+        set(
+            502,
+            "LayoutCssStyle",
+            "widthKind",
+            CommandValue::Unsigned(1),
+        ),
+        set(502, "LayoutCssStyle", "width", CommandValue::Number(120.0)),
+        set(
+            502,
+            "LayoutCssStyle",
+            "heightKind",
+            CommandValue::Unsigned(1),
+        ),
+        set(502, "LayoutCssStyle", "height", CommandValue::Number(120.0)),
+        Command::Create {
+            id: 503,
+            kind: kind_key("DragSource"),
+            parent: Some(ObjectRef::Id(500)),
+            after: Some(ObjectRef::Id(502)),
+        },
+        set(503, "DragSource", "axis", CommandValue::Unsigned(1)),
+        set(503, "DragSource", "armedPositive", CommandValue::Bool(true)),
+        set(503, "DragSource", "travel", CommandValue::Number(100.0)),
+    ];
+    driver.calls = vec![Call::Apply {
+        bytes: encode_commands(&create_batch).expect("encodes drag create"),
+        path: Vec::new(),
+    }];
+    twin.step(0.0);
+    assert_eq!(driver.read.len(), 1);
+    assert_eq!(driver.read[0].refusal, NUX_SCENE_COMMAND_REFUSAL_NONE);
+
+    // Drag right by 80 points and lift in one C player step.
+    let pointers = [
+        NuxPlayerPointerEvent {
+            kind: NUX_PLAYER_POINTER_KIND_DOWN,
+            x: 20.0,
+            y: 20.0,
+            pointer_id: 7,
+            timestamp_seconds: 0.0,
+        },
+        NuxPlayerPointerEvent {
+            kind: NUX_PLAYER_POINTER_KIND_MOVE,
+            x: 100.0,
+            y: 20.0,
+            pointer_id: 7,
+            timestamp_seconds: 0.05,
+        },
+        NuxPlayerPointerEvent {
+            kind: NUX_PLAYER_POINTER_KIND_UP,
+            x: 100.0,
+            y: 20.0,
+            pointer_id: 7,
+            timestamp_seconds: 0.1,
+        },
+    ];
+    let step = NuxPlayerStep {
+        struct_size: size_of_u32::<NuxPlayerStep>(),
+        elapsed_seconds: 0.016,
+        pointers: pointers.as_ptr(),
+        pointer_count: pointers.len(),
+        ..NuxPlayerStep::default()
+    };
+    let mut result = std::ptr::null_mut();
+    unsafe {
+        assert_eq!(
+            nux_player_step(twin.player, &step, &mut result),
+            NuxStatus::Ok
+        );
+        let mut info = NuxPlayerStepInfo::default();
+        assert_eq!(
+            nux_player_step_result_info(result, &mut info),
+            NuxStatus::Ok
+        );
+        assert_eq!(info.swipe_count, 1);
+
+        let mut swipe = NuxPlayerSwipe {
+            struct_size: size_of_u32::<NuxPlayerSwipe>(),
+            direction: u32::MAX,
+            object: NuxSceneCommandObject {
+                kind: 0,
+                reserved: 0,
+                value: 0,
+            },
+        };
+        assert_eq!(
+            nux_player_step_result_swipe(result, 0, &mut swipe),
+            NuxStatus::Ok
+        );
+        assert_eq!(swipe.direction, NUX_PLAYER_SWIPE_DIRECTION_RIGHT);
+        assert_eq!(swipe.object.kind, NUX_SCENE_COMMAND_OBJECT_ID);
+        assert_eq!(swipe.object.value, 500);
+
+        // Out-of-bounds index -> NotFound; null output -> NullArgument; short struct_size -> InvalidStructSize.
+        assert_eq!(
+            nux_player_step_result_swipe(result, 1, &mut swipe),
+            NuxStatus::NotFound
+        );
+        assert_eq!(
+            nux_player_step_result_swipe(result, 0, std::ptr::null_mut()),
+            NuxStatus::NullArgument
+        );
+        swipe.struct_size = 4;
+        assert_eq!(
+            nux_player_step_result_swipe(result, 0, &mut swipe),
+            NuxStatus::InvalidStructSize
+        );
+        nux_player_step_result_free(result);
+    }
+}

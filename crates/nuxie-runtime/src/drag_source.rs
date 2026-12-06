@@ -810,3 +810,7 @@ impl CoreCapabilities for DragSource {
         self.quiet_state()
     }
 }
+
+#[cfg(test)]
+#[path = "drag_source_tests.rs"]
+mod tests;

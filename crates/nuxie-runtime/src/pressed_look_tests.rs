@@ -1844,3 +1844,538 @@ fn pages_without_pressed_look_draw_byte_identical_across_scenes() {
         assert_eq!(fx.draw_stream(), before);
     }
 }
+
+/// UNIV-8142 finding 1: a settled, quiet keyed list row must wake when a
+/// pressed look starts or ends, ease over 120 ms while drawing each frame,
+/// stop asking for frames and go quiet again once held at rest, and do the
+/// same on release.
+#[test]
+fn settled_quiet_keyed_list_row_wakes_for_pressed_look_and_returns_quiet() {
+    use crate::mechanical_port::source::artboard::Artboard;
+    use V::{Color, F, S, U};
+
+    let bytes = {
+        let mut b = paint_header();
+        obj(&mut b, "Backboard", &[]);
+        // Artboard 0: static page holding a keyed ArtboardComponentList of row artboard 1.
+        obj(
+            &mut b,
+            "Artboard",
+            &[
+                ("name", S("quiet_row_press_page")),
+                ("width", F(300.0)),
+                ("height", F(300.0)),
+                ("styleId", U(2)),
+            ],
+        ); // 0
+        obj(
+            &mut b,
+            "LayoutCssStyle",
+            &[("parentId", U(0)), ("display", U(1))],
+        ); // 1
+        obj(&mut b, "LayoutComponentStyle", &[("parentId", U(0))]); // 2
+        obj(
+            &mut b,
+            "ArtboardComponentList",
+            &[
+                ("name", S("rows")),
+                ("parentId", U(0)),
+                ("rowArtboardId", U(1)),
+            ],
+        ); // 3
+
+        // Artboard 1: plain CSS row with a pressable box that has a pressed look
+        // (no ScrollConstraint or script, so the row settles into QuietState::Quiet).
+        obj(
+            &mut b,
+            "Artboard",
+            &[
+                ("name", S("quiet_press_row")),
+                ("width", F(200.0)),
+                ("height", F(80.0)),
+                ("styleId", U(2)),
+            ],
+        ); // 0
+        obj(
+            &mut b,
+            "LayoutCssStyle",
+            &[
+                ("parentId", U(0)),
+                ("display", U(1)),
+                ("widthKind", U(1)),
+                ("width", F(200.0)),
+                ("heightKind", U(1)),
+                ("height", F(80.0)),
+            ],
+        ); // 1
+        obj(&mut b, "LayoutComponentStyle", &[("parentId", U(0))]); // 2
+        obj(
+            &mut b,
+            "LayoutComponent",
+            &[
+                ("name", S("button")),
+                ("parentId", U(0)),
+                ("styleId", U(4)),
+                ("drawableFlags", U(u64::from(DrawableFlag::OPAQUE.0))),
+            ],
+        ); // 3
+        obj(&mut b, "LayoutComponentStyle", &[("parentId", U(3))]); // 4
+        obj(
+            &mut b,
+            "LayoutCssStyle",
+            &[
+                ("parentId", U(3)),
+                ("widthKind", U(1)),
+                ("width", F(120.0)),
+                ("heightKind", U(1)),
+                ("height", F(60.0)),
+                ("pressable", U(1)),
+                ("pressBackgroundColor", Color(PRESSED_RED)),
+                ("pressOpacity", F(0.5)),
+            ],
+        ); // 5
+        b
+    };
+
+    const LIST_ID: usize = 3;
+    const ROW_BUTTON_ID: usize = 3;
+
+    let mut fx = PressedFixture::from_bytes(&bytes, true);
+    fx.step_with(0.0, &[]);
+    let page_global_id = source_artboard_global_id(&fx.artboard.native_handle()).expect("page id");
+    let list_path = vec![RuntimeGeometryHitPathSegment {
+        artboard_global_id: page_global_id,
+        local_id: LIST_ID,
+    }];
+    let alpha_row = vec![RuntimeListRowKey {
+        artboard_global_id: page_global_id,
+        host_local_id: LIST_ID,
+        key: b"alpha".as_slice().into(),
+    }];
+    let beta_row = vec![RuntimeListRowKey {
+        artboard_global_id: page_global_id,
+        host_local_id: LIST_ID,
+        key: b"beta".as_slice().into(),
+    }];
+    fx.run_driver_once(move |scene| {
+        let rows = SceneObject::root(LIST_ID);
+        scene.mount_row(&rows, b"alpha").expect("mount alpha");
+        scene.mount_row(&rows, b"beta").expect("mount beta");
+    });
+
+    let beta_btn = fx.resolve(&SceneObject::in_rows(
+        list_path.clone(),
+        beta_row,
+        ROW_BUTTON_ID,
+    ));
+    let alpha_btn = fx.resolve(&SceneObject::in_rows(list_path, alpha_row, ROW_BUTTON_ID));
+    let list = fx.object_at(LIST_ID);
+    let beta_artboard = list
+        .with_downcast::<ArtboardComponentList, _>(|list| list.artboard_instance(1))
+        .flatten()
+        .expect("beta row artboard");
+    let row_is_quiet =
+        || beta_artboard.with_artboard(|ab| ab.quiet_host_row() != Artboard::NO_QUIET_ROW);
+
+    // Settle the rows completely so beta goes quiet.
+    for _ in 0..10 {
+        let out = fx.step_with(0.016, &[]);
+        if !out.keep_going && !out.dirty && out.settled && row_is_quiet() {
+            break;
+        }
+    }
+    let settled = fx.step_with(0.016, &[]);
+    assert!(
+        !settled.keep_going && !settled.dirty && settled.settled,
+        "page must be settled before pressing quiet row: keep_going={} dirty={} settled={}",
+        settled.keep_going,
+        settled.dirty,
+        settled.settled
+    );
+    assert!(row_is_quiet(), "beta row must be quiet before pressing it");
+
+    let center = list_row_box_page_center(&list, 1, &beta_btn);
+    let rest_stream = fx.draw_stream();
+
+    // Press down on the quiet row: must wake it, ease on the first frame, and draw the look.
+    let down = fx.step_with(0.040, &[ptr(PointerKind::Down, center.x, center.y, 0)]);
+    let down_amount = box_pressed_amount(&beta_btn);
+    assert!(
+        down_amount > 0.0 && down_amount < 1.0,
+        "quiet row must wake and ease pressed look on down; got amount={down_amount}"
+    );
+    assert!(down.keep_going && !down.settled);
+    assert!(
+        !row_is_quiet(),
+        "row must stay awake while pressed look eases"
+    );
+    let down_stream = fx.draw_stream();
+    assert_ne!(
+        down_stream, rest_stream,
+        "pressed look must be drawn on the next frame"
+    );
+    assert!(
+        !modulate_opacities(&down_stream).is_empty(),
+        "blended pressOpacity must be drawn mid-ease"
+    );
+
+    // Mid-ease step (80 ms total): advances further and draws a new frame.
+    let mid = fx.step_with(0.040, &[]);
+    let mid_amount = box_pressed_amount(&beta_btn);
+    assert!(
+        mid_amount > down_amount && mid_amount < 1.0,
+        "pressed look must keep easing at 80 ms: down={down_amount} mid={mid_amount}"
+    );
+    assert!(mid.keep_going && !mid.settled);
+    assert!(!row_is_quiet(), "row must remain awake at 80 ms");
+    let mid_stream = fx.draw_stream();
+    assert_ne!(mid_stream, down_stream);
+
+    // Finish the 120 ms ease (140 ms total): lands at 1.0 and draws full pressed look.
+    let _land = fx.step_with(0.060, &[]);
+    assert_eq!(box_pressed_amount(&beta_btn), 1.0);
+    assert_eq!(box_pressed_amount(&alpha_btn), 0.0);
+    assert!(draw_path_colors(&fx.draw_stream()).contains(&PRESSED_RED));
+    assert!((box_held_fade(&beta_btn) - 0.5).abs() < 1e-4);
+
+    // Once landed while still held, the page stops asking for frames and the row goes quiet again.
+    let mut held_settled = None;
+    for _ in 0..4 {
+        let out = fx.step_with(0.016, &[]);
+        if !out.keep_going && !out.dirty && out.settled && row_is_quiet() {
+            held_settled = Some(out);
+            break;
+        }
+    }
+    assert!(
+        held_settled.is_some(),
+        "page must rest and beta row must go quiet again once pressed look lands"
+    );
+
+    // Release on the quiet held row: must wake again, ease back over 120 ms, and draw each frame.
+    let held_stream = fx.draw_stream();
+    let up = fx.step_with(0.040, &[ptr(PointerKind::Up, center.x, center.y, 0)]);
+    let up_amount = box_pressed_amount(&beta_btn);
+    assert!(
+        up_amount > 0.0 && up_amount < 1.0,
+        "quiet held row must wake and ease back on release; got amount={up_amount}"
+    );
+    assert!(up.keep_going && !up.settled);
+    assert!(!row_is_quiet(), "row must stay awake while release eases");
+    let up_stream = fx.draw_stream();
+    assert_ne!(
+        up_stream, held_stream,
+        "release ease must be drawn on the next frame"
+    );
+
+    let up_mid = fx.step_with(0.040, &[]);
+    let up_mid_amount = box_pressed_amount(&beta_btn);
+    assert!(
+        up_mid_amount > 0.0 && up_mid_amount < up_amount,
+        "release ease must move toward 0 at 80 ms: up={up_amount} mid={up_mid_amount}"
+    );
+    assert!(up_mid.keep_going && !up_mid.settled);
+    assert!(!row_is_quiet(), "row must remain awake at 80 ms of release");
+    let up_mid_stream = fx.draw_stream();
+    assert_ne!(up_mid_stream, up_stream);
+
+    // Finish release ease: lands at 0.0, then page rests and row returns to quiet.
+    let _up_land = fx.step_with(0.060, &[]);
+    assert_eq!(box_pressed_amount(&beta_btn), 0.0);
+    assert!(!draw_path_colors(&fx.draw_stream()).contains(&PRESSED_RED));
+
+    let mut final_settled = None;
+    for _ in 0..4 {
+        let out = fx.step_with(0.016, &[]);
+        if !out.keep_going && !out.dirty && out.settled && row_is_quiet() {
+            final_settled = Some(out);
+            break;
+        }
+    }
+    assert!(
+        final_settled.is_some(),
+        "page must rest and beta row must return to quiet after release lands"
+    );
+}
+
+/// UNIV-8142 finding 2: a pressed look easing in a hosted child must not keep
+/// a static page owing time while the host is paused or collapsed; when the
+/// host resumes, the page owes time again and the ease lands.
+#[test]
+fn static_page_nested_host_pressed_look_respects_pause_and_collapse() {
+    use crate::css_layout::keys::DISPLAY;
+    use V::{Color, F, S, U};
+
+    const DISPLAY_NONE: u32 = 3;
+
+    let bytes = {
+        let mut b = paint_header();
+        obj(&mut b, "Backboard", &[]);
+        // Artboard 0: static page holding wrapper -> NestedArtboardLayout -> Artboard 1.
+        obj(
+            &mut b,
+            "Artboard",
+            &[
+                ("name", S("static_nested_press_page")),
+                ("width", F(300.0)),
+                ("height", F(200.0)),
+                ("styleId", U(2)),
+            ],
+        ); // 0
+        obj(
+            &mut b,
+            "LayoutCssStyle",
+            &[("parentId", U(0)), ("display", U(1))],
+        ); // 1
+        obj(&mut b, "LayoutComponentStyle", &[("parentId", U(0))]); // 2
+        obj(
+            &mut b,
+            "LayoutComponent",
+            &[
+                ("name", S("wrapper")),
+                ("parentId", U(0)),
+                ("styleId", U(4)),
+            ],
+        ); // 3
+        obj(&mut b, "LayoutComponentStyle", &[("parentId", U(3))]); // 4
+        obj(
+            &mut b,
+            "LayoutCssStyle",
+            &[
+                ("parentId", U(3)),
+                ("display", U(1)),
+                ("widthKind", U(1)),
+                ("width", F(200.0)),
+                ("heightKind", U(1)),
+                ("height", F(120.0)),
+            ],
+        ); // 5
+        obj(
+            &mut b,
+            "NestedArtboardLayout",
+            &[
+                ("name", S("host")),
+                ("parentId", U(3)),
+                ("artboardId", U(1)),
+            ],
+        ); // 6
+        obj(
+            &mut b,
+            "LayoutCssStyle",
+            &[
+                ("parentId", U(6)),
+                ("display", U(1)),
+                ("widthKind", U(1)),
+                ("width", F(200.0)),
+                ("heightKind", U(1)),
+                ("height", F(120.0)),
+            ],
+        ); // 7
+
+        // Artboard 1: hosted card with a pressable box that has a pressed look.
+        obj(
+            &mut b,
+            "Artboard",
+            &[
+                ("name", S("nested_press_card")),
+                ("width", F(200.0)),
+                ("height", F(120.0)),
+                ("styleId", U(2)),
+            ],
+        ); // 0
+        obj(
+            &mut b,
+            "LayoutCssStyle",
+            &[("parentId", U(0)), ("display", U(1))],
+        ); // 1
+        obj(&mut b, "LayoutComponentStyle", &[("parentId", U(0))]); // 2
+        obj(
+            &mut b,
+            "LayoutComponent",
+            &[
+                ("name", S("button")),
+                ("parentId", U(0)),
+                ("styleId", U(4)),
+                ("drawableFlags", U(u64::from(DrawableFlag::OPAQUE.0))),
+            ],
+        ); // 3
+        obj(&mut b, "LayoutComponentStyle", &[("parentId", U(3))]); // 4
+        obj(
+            &mut b,
+            "LayoutCssStyle",
+            &[
+                ("parentId", U(3)),
+                ("widthKind", U(1)),
+                ("width", F(100.0)),
+                ("heightKind", U(1)),
+                ("height", F(80.0)),
+                ("pressable", U(1)),
+                ("pressBackgroundColor", Color(PRESSED_RED)),
+                ("pressOpacity", F(0.5)),
+            ],
+        ); // 5
+        b
+    };
+
+    let mut fx = PressedFixture::from_bytes(&bytes, true);
+    fx.step_with(0.016, &[]);
+    let quiet = fx.step_with(0.016, &[]);
+    assert!(!quiet.keep_going && !quiet.dirty && quiet.settled);
+
+    let host = fx.object_at(6);
+    let child_ab = host
+        .with(|o| o.as_nested_artboard()?.artboard_instance_default())
+        .flatten()
+        .expect("hosted child artboard");
+    let button = child_ab
+        .with_artboard(|ab| ab.base.objects()[3].clone())
+        .expect("nested button");
+    let center = nested_box_page_center(&host, &button);
+
+    let set_host_paused = |paused: bool| {
+        host.with_mut(|o| {
+            o.as_nested_artboard_mut()
+                .expect("nested artboard")
+                .base
+                .set_is_paused_value(paused);
+        });
+    };
+    let host_collapsed = || {
+        host.with(|o| o.as_component().expect("component").is_collapsed())
+            .unwrap()
+    };
+
+    // 1. Host paused mid-ease: keep_going becomes false and stays false;
+    // resuming owes time again and lands the pressed look.
+    let down = fx.step_with(0.040, &[ptr(PointerKind::Down, center.x, center.y, 1)]);
+    let paused_amount = box_pressed_amount(&button);
+    assert!(
+        paused_amount > 0.0 && paused_amount < 1.0,
+        "mid-ease amount before pause: {paused_amount}"
+    );
+    assert!(down.keep_going && !down.settled);
+
+    set_host_paused(true);
+    let paused_1 = fx.step_with(0.040, &[]);
+    assert!(
+        !paused_1.keep_going && paused_1.settled,
+        "paused host must not owe time on step 1: keep_going={} settled={}",
+        paused_1.keep_going,
+        paused_1.settled
+    );
+    let paused_2 = fx.step_with(0.040, &[]);
+    assert!(
+        !paused_2.keep_going && !paused_2.dirty && paused_2.settled,
+        "paused host must keep resting: keep_going={} dirty={} settled={}",
+        paused_2.keep_going,
+        paused_2.dirty,
+        paused_2.settled
+    );
+    assert_eq!(
+        box_pressed_amount(&button),
+        paused_amount,
+        "paused host must hold the pressed look without advancing it"
+    );
+
+    set_host_paused(false);
+    let resumed_mid = fx.step_with(0.040, &[]);
+    let resumed_amount = box_pressed_amount(&button);
+    assert!(
+        resumed_mid.keep_going && !resumed_mid.settled,
+        "resumed host must owe time again"
+    );
+    assert!(
+        resumed_amount > paused_amount && resumed_amount < 1.0,
+        "resumed pressed look must advance from {paused_amount}, got {resumed_amount}"
+    );
+    let _resumed_land = fx.step_with(0.100, &[]);
+    assert_eq!(box_pressed_amount(&button), 1.0);
+    assert!(draw_path_colors(&fx.draw_stream()).contains(&PRESSED_RED));
+    let after_resume = fx.step_with(0.016, &[]);
+    assert!(!after_resume.keep_going && !after_resume.dirty && after_resume.settled);
+
+    // Release and return to rest before collapse subcase.
+    fx.step_with(0.150, &[ptr(PointerKind::Up, center.x, center.y, 1)]);
+    assert_eq!(box_pressed_amount(&button), 0.0);
+    let rest = fx.step_with(0.016, &[]);
+    assert!(!rest.keep_going && !rest.dirty && rest.settled);
+
+    // 2. Host collapsed mid-ease (display: none on wrapper): keep_going becomes
+    // false and stays false; uncollapsing owes time again and lands the look.
+    let down2 = fx.step_with(0.040, &[ptr(PointerKind::Down, center.x, center.y, 2)]);
+    let collapsed_amount = box_pressed_amount(&button);
+    assert!(
+        collapsed_amount > 0.0 && collapsed_amount < 1.0,
+        "mid-ease amount before collapse: {collapsed_amount}"
+    );
+    assert!(down2.keep_going && !down2.settled);
+
+    fx.run_driver_once(|scene| {
+        scene
+            .apply_commands(
+                &SceneObject::root(0),
+                &[Command::Set {
+                    object: ObjectRef::Loaded(5),
+                    property: DISPLAY,
+                    value: CommandValue::Unsigned(DISPLAY_NONE),
+                }],
+            )
+            .expect("collapse wrapper");
+    });
+    assert!(host_collapsed(), "display: none must collapse nested host");
+    let frozen_amount = box_pressed_amount(&button);
+
+    let collapsed_1 = fx.step_with(0.040, &[]);
+    assert!(
+        !collapsed_1.keep_going && collapsed_1.settled,
+        "collapsed host must not owe time on step 1: keep_going={} settled={}",
+        collapsed_1.keep_going,
+        collapsed_1.settled
+    );
+    let collapsed_2 = fx.step_with(0.040, &[]);
+    assert!(
+        !collapsed_2.keep_going && !collapsed_2.dirty && collapsed_2.settled,
+        "collapsed host must keep resting: keep_going={} dirty={} settled={}",
+        collapsed_2.keep_going,
+        collapsed_2.dirty,
+        collapsed_2.settled
+    );
+    assert_eq!(
+        box_pressed_amount(&button),
+        frozen_amount,
+        "collapsed host must hold the pressed look without advancing it"
+    );
+
+    fx.run_driver_once(|scene| {
+        scene
+            .apply_commands(
+                &SceneObject::root(0),
+                &[Command::Set {
+                    object: ObjectRef::Loaded(5),
+                    property: DISPLAY,
+                    value: CommandValue::Unsigned(1),
+                }],
+            )
+            .expect("uncollapse wrapper");
+    });
+    assert!(
+        !host_collapsed(),
+        "display: block must uncollapse nested host"
+    );
+
+    let uncollapsed_mid = fx.step_with(0.040, &[]);
+    let uncollapsed_amount = box_pressed_amount(&button);
+    assert!(
+        uncollapsed_mid.keep_going && !uncollapsed_mid.settled,
+        "uncollapsed host must owe time again"
+    );
+    assert!(
+        uncollapsed_amount > frozen_amount && uncollapsed_amount < 1.0,
+        "uncollapsed pressed look must advance from {frozen_amount}, got {uncollapsed_amount}"
+    );
+    let _uncollapsed_land = fx.step_with(0.100, &[]);
+    assert_eq!(box_pressed_amount(&button), 1.0);
+    assert!(draw_path_colors(&fx.draw_stream()).contains(&PRESSED_RED));
+    let after_uncollapse = fx.step_with(0.016, &[]);
+    assert!(!after_uncollapse.keep_going && !after_uncollapse.dirty && after_uncollapse.settled);
+}

@@ -3381,3 +3381,237 @@ fn a_static_page_with_a_drag_source_takes_a_swipe() {
         }]
     );
 }
+
+/// On a routed static page, a released drag with a `PropertyTransition`
+/// advances its spring-back over real elapsed time (both short of 64 points
+/// and past 64 points), returns to rest (`drag_offset == 0`), and then
+/// settles (`!keep_going && !dirty && settled`) without advancing endlessly
+/// (UNIV-8121 item 2).
+#[test]
+fn static_page_drag_source_springs_back_and_settles() {
+    use V::{B, F, S, U};
+    let static_drag_page = {
+        let mut b = paint_header();
+        obj(&mut b, "Backboard", &[]);
+        obj(
+            &mut b,
+            "Artboard",
+            &[
+                ("name", S("static_drag_spring")),
+                ("width", F(300.0)),
+                ("height", F(200.0)),
+                ("styleId", U(2)),
+            ],
+        ); // 0
+        obj(
+            &mut b,
+            "LayoutCssStyle",
+            &[("parentId", U(0)), ("display", U(1))],
+        ); // 1
+        obj(&mut b, "LayoutComponentStyle", &[("parentId", U(0))]); // 2
+        obj(
+            &mut b,
+            "LayoutComponent",
+            &[("name", S("card")), ("parentId", U(0)), ("styleId", U(4))],
+        ); // 3
+        obj(&mut b, "LayoutComponentStyle", &[("parentId", U(3))]); // 4
+        obj(
+            &mut b,
+            "LayoutCssStyle",
+            &[
+                ("parentId", U(3)),
+                ("widthKind", U(1)),
+                ("width", F(100.0)),
+                ("heightKind", U(1)),
+                ("height", F(100.0)),
+            ],
+        ); // 5
+        obj(
+            &mut b,
+            "DragSource",
+            &[
+                ("parentId", U(3)),
+                ("axis", U(1)),
+                ("armedPositive", B(true)),
+                ("armedNegative", B(false)),
+            ],
+        ); // 6
+        obj(
+            &mut b,
+            "PropertyTransition",
+            &[
+                ("parentId", U(3)),
+                ("propertyKey", U(u64::from(X_KEY))),
+                ("duration", F(0.3)),
+            ],
+        ); // 7
+        b
+    };
+
+    let mut factory = PersistentFactory::new(RecordingFactory::new());
+    let file = File::import(
+        &static_drag_page,
+        RuntimeFactoryHandle::from_factory(&mut factory).expect("factory"),
+        None,
+        None,
+        None,
+    )
+    .expect("import static drag spring fixture");
+    let native_ab = file
+        .with_file(File::artboard_default)
+        .expect("default artboard");
+    let mut artboard = ArtboardInstance::from_native_handle(file.clone(), 0, native_ab);
+    let mut playback = Playback::StaticArtboard;
+    let player = PagePlayer::default();
+
+    let step = |player: &PagePlayer,
+                artboard: &mut ArtboardInstance,
+                playback: &mut Playback,
+                elapsed_seconds: f32,
+                pointers: &[Pointer]| {
+        let mut pending = player
+            .operation(
+                artboard,
+                playback,
+                Step {
+                    elapsed_seconds,
+                    pointers: pointers.to_vec(),
+                    ..Step::default()
+                },
+                None,
+                &[],
+                None,
+                None,
+                false,
+                None,
+                |_| (),
+            )
+            .expect("static drag step succeeds");
+        let output = pending.output.take().expect("step output");
+        pending.commit();
+        output
+    };
+
+    let card = artboard
+        .native_handle()
+        .with_artboard(|ab| ab.base.objects()[3].clone())
+        .expect("card");
+    let drag = artboard
+        .native_handle()
+        .with_artboard(|ab| ab.base.objects()[6].clone())
+        .expect("drag");
+    let displacement = |drag: &CoreHandle| {
+        drag.with_downcast::<DragSource, _>(DragSource::displacement)
+            .unwrap()
+    };
+    let springing = |drag: &CoreHandle| {
+        drag.with_downcast::<DragSource, _>(DragSource::is_springing_back)
+            .unwrap()
+    };
+    let drag_offset_x = |card: &CoreHandle| {
+        card.with(|o| o.as_layout_component().expect("layout").drag_offset().x)
+            .unwrap()
+    };
+
+    // Settle initial frame and verify idle static page is settled.
+    step(&player, &mut artboard, &mut playback, 0.016, &[]);
+    let quiet = step(&player, &mut artboard, &mut playback, 0.016, &[]);
+    assert!(!quiet.keep_going && !quiet.dirty && quiet.settled);
+
+    // 1. Drag short of 64 points (+30pt, past 10pt slop), lift, spring back and settle.
+    let drag_short = step(
+        &player,
+        &mut artboard,
+        &mut playback,
+        0.016,
+        &[
+            ptr(PointerKind::Down, 50.0, 50.0, 1, 0.0),
+            ptr(PointerKind::Move, 80.0, 50.0, 1, 0.05),
+        ],
+    );
+    assert!(drag_short.swipes.is_empty());
+    let held_short = held_displacement(30.0);
+    approx(displacement(&drag), held_short);
+    approx(drag_offset_x(&card), held_short);
+
+    let lift_short = step(
+        &player,
+        &mut artboard,
+        &mut playback,
+        0.016,
+        &[ptr(PointerKind::Up, 80.0, 50.0, 1, 0.1)],
+    );
+    assert!(lift_short.swipes.is_empty());
+    assert!(
+        springing(&drag),
+        "short drag must enter spring-back on lift"
+    );
+    assert!(
+        lift_short.keep_going && !lift_short.settled,
+        "static page must owe time while spring-back is in flight"
+    );
+
+    let mid_short = step(&player, &mut artboard, &mut playback, 0.1, &[]);
+    let mid_disp = displacement(&drag);
+    assert!(
+        mid_disp > 0.0 && mid_disp < held_short,
+        "short spring-back must move toward 0 over elapsed time; got {mid_disp} (start {held_short})"
+    );
+    assert!(mid_short.keep_going && !mid_short.settled);
+
+    let land_short = step(&player, &mut artboard, &mut playback, 0.3, &[]);
+    approx(displacement(&drag), 0.0);
+    approx(drag_offset_x(&card), 0.0);
+    assert!(!springing(&drag));
+    assert!(land_short.settled);
+    let after_short = step(&player, &mut artboard, &mut playback, 0.016, &[]);
+    assert!(
+        !after_short.keep_going && !after_short.dirty && after_short.settled,
+        "static page must settle once short spring-back finishes"
+    );
+
+    // 2. Drag past 64 points (+100pt), lift (commits Right swipe), spring back and settle.
+    let _drag_past = step(
+        &player,
+        &mut artboard,
+        &mut playback,
+        0.016,
+        &[
+            ptr(PointerKind::Down, 50.0, 50.0, 2, 1.0),
+            ptr(PointerKind::Move, 150.0, 50.0, 2, 1.05),
+        ],
+    );
+    let held_past = held_displacement(100.0);
+    approx(displacement(&drag), held_past);
+
+    let lift_past = step(
+        &player,
+        &mut artboard,
+        &mut playback,
+        0.016,
+        &[ptr(PointerKind::Up, 150.0, 50.0, 2, 1.1)],
+    );
+    assert_eq!(lift_past.swipes.len(), 1);
+    assert_eq!(lift_past.swipes[0].direction, SwipeDirection::Right);
+    assert!(springing(&drag), "committed swipe must spring back on lift");
+    assert!(lift_past.keep_going && !lift_past.settled);
+
+    let mid_past = step(&player, &mut artboard, &mut playback, 0.1, &[]);
+    let mid_past_disp = displacement(&drag);
+    assert!(
+        mid_past_disp > 0.0 && mid_past_disp < held_past,
+        "past-64 spring-back must move toward 0 over elapsed time; got {mid_past_disp} (start {held_past})"
+    );
+    assert!(mid_past.keep_going && !mid_past.settled);
+
+    let land_past = step(&player, &mut artboard, &mut playback, 0.3, &[]);
+    approx(displacement(&drag), 0.0);
+    approx(drag_offset_x(&card), 0.0);
+    assert!(!springing(&drag));
+    assert!(land_past.settled);
+    let after_past = step(&player, &mut artboard, &mut playback, 0.016, &[]);
+    assert!(
+        !after_past.keep_going && !after_past.dirty && after_past.settled,
+        "static page must settle once past-64 spring-back finishes"
+    );
+}

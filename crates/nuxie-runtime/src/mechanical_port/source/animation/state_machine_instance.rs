@@ -5079,7 +5079,6 @@ pub struct StateMachineInstance {
     // Re-picking on each event would hand a flick's tail to an outer view.
     scroll_latch: Option<Rc<dyn HitComponent>>,
     pointer_scroll_clock: bool,
-    drag_start_distance: f32,
     host_space_pointers: bool,
     /// Each pointer's drag owner in CSS content (docs/CSS_LAYOUT.md, 4.5).
     css_drag_owners: Vec<(i32, usize)>,
@@ -5328,7 +5327,6 @@ impl StateMachineInstance {
             hit_components: Vec::new(),
             scroll_latch: None,
             pointer_scroll_clock: false,
-            drag_start_distance: crate::drag_source::DEFAULT_DRAG_START_DISTANCE_POINTS,
             host_space_pointers: false,
             css_drag_owners: Vec::new(),
             css_hover_boxes: Vec::new(),
@@ -5461,7 +5459,6 @@ impl StateMachineInstance {
             hit_components: Vec::new(),
             scroll_latch: None,
             pointer_scroll_clock: false,
-            drag_start_distance: crate::drag_source::DEFAULT_DRAG_START_DISTANCE_POINTS,
             host_space_pointers: false,
             css_drag_owners: Vec::new(),
             css_hover_boxes: Vec::new(),
@@ -8462,15 +8459,26 @@ impl StateMachineInstance {
 
     /// Set the pointer travel distance in points before a `DragSource` press
     /// becomes a drag. Non-finite or negative values are ignored; public
-    /// setters validate before calling.
+    /// setters validate before calling. Stored in the lazy `input_extras`
+    /// sidecar so `StateMachineInstance` keeps its 512-byte size and allocates
+    /// nothing while the default 4-point distance holds.
     pub fn set_drag_start_distance(&mut self, distance_points: f32) {
-        if distance_points.is_finite() && distance_points >= 0.0 {
-            self.drag_start_distance = distance_points;
+        if !distance_points.is_finite() || distance_points < 0.0 {
+            return;
         }
+        if distance_points == crate::drag_source::DEFAULT_DRAG_START_DISTANCE_POINTS {
+            if let Some(extras) = self.input_extras.borrow_mut().get_mut() {
+                extras.drag_start_distance = None;
+            }
+            return;
+        }
+        self.ensure_input_extras().drag_start_distance = Some(distance_points);
     }
 
     pub fn drag_start_distance(&self) -> f32 {
-        self.drag_start_distance
+        self.input_extras()
+            .and_then(|extras| extras.drag_start_distance)
+            .unwrap_or(crate::drag_source::DEFAULT_DRAG_START_DISTANCE_POINTS)
     }
 
     pub fn pointer_down_at(
@@ -9448,7 +9456,6 @@ impl StateMachineInstance {
             scripting: _,
             // Set by the host: kept.
             pointer_scroll_clock: _,
-            drag_start_distance: _,
             host_space_pointers: _,
             capture_run_by_host: _,
             #[cfg(feature = "tools")]

@@ -77,6 +77,42 @@ impl ScriptInputTrigger {
         StatusCode::Ok
     }
 
+    /// Property mutation split before entering Lua so no Core receiver is
+    /// mutably lent when `trigger_occurrence` invokes the script callback.
+    pub fn set_property_value_handle(
+        owner: &crate::mechanical_port::source::core::CoreHandle,
+        value: u32,
+    ) -> bool {
+        let _retained = owner.retain_arena();
+        let Some(pending) = owner.with_downcast_mut::<Self, _>(|trigger| {
+            if !trigger.base.base.base.set_property_value_value(value) {
+                return None;
+            }
+            trigger.base.base.property_value_changed();
+            let fire = (value != 0).then(|| {
+                let name = trigger.name().to_owned();
+                let object = trigger
+                    .script_input
+                    .scripted_object()
+                    .expect("a changed script trigger has a scripted object");
+                (object, name)
+            });
+            Some(fire)
+        }) else {
+            return false;
+        };
+        let Some(fire) = pending else {
+            return true;
+        };
+        if let Some((object, name)) = fire {
+            crate::mechanical_port::source::scripted::scripted_object::ScriptedObject::trigger_occurrence(&object, name);
+        }
+        owner.notify_property_changed(
+            crate::mechanical_port::source::generated::custom_property_trigger_base::CustomPropertyTriggerBase::PROPERTY_VALUE_PROPERTY_KEY,
+        );
+        true
+    }
+
     pub fn property_value_changed(&mut self) {
         self.base.base.property_value_changed();
         if self.property_value() != 0 {

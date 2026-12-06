@@ -444,6 +444,7 @@ fn scripted_drawable_and_input_refusals_report_expected_codes() {
         .apply(&omitted_asset)
         .expect_err("missing scriptAssetId refused");
     assert_eq!(err.command, 1);
+    assert_eq!(err.problem, BatchProblem::MissingScriptAsset);
     assert_eq!(batch_problem_code(&err.problem), 88);
     assert_eq!(
         apply_refused_via_buffer(&file_bytes, omitted_asset).problem_code(),
@@ -479,6 +480,11 @@ fn scripted_drawable_and_input_refusals_report_expected_codes() {
             .apply(&under_new_box)
             .expect_err("input under layout box refused");
         assert_eq!(err.command, 1, "{input_kind}");
+        assert_eq!(
+            err.problem,
+            BatchProblem::ParentNotScriptedDrawable(ObjectRef::Id(1)),
+            "{input_kind}"
+        );
         assert_eq!(batch_problem_code(&err.problem), 87, "{input_kind}");
         assert_eq!(
             apply_refused_via_buffer(&file_bytes, under_new_box).problem_code(),
@@ -496,6 +502,11 @@ fn scripted_drawable_and_input_refusals_report_expected_codes() {
             .expect("loads")
             .apply(&under_existing_artboard)
             .expect_err("input under existing artboard refused");
+        assert_eq!(
+            err.problem,
+            BatchProblem::ParentNotScriptedDrawable(ObjectRef::Loaded(0)),
+            "{input_kind}"
+        );
         assert_eq!(batch_problem_code(&err.problem), 87, "{input_kind}");
     }
 

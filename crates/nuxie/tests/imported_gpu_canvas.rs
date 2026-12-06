@@ -1055,12 +1055,23 @@ fn command_built_scripted_drawable_loads_two_shaders_by_name() {
         },
         Command::Create {
             id: 2,
-            kind: type_key("ScriptedDrawable"),
+            kind: type_key("LayoutComponentStyle"),
             parent: Some(ObjectRef::Id(1)),
             after: None,
         },
         Command::Set {
-            object: ObjectRef::Id(2),
+            object: ObjectRef::Id(1),
+            property: property_key("LayoutComponent", "styleId"),
+            value: CommandValue::Id(ObjectRef::Id(2)),
+        },
+        Command::Create {
+            id: 3,
+            kind: type_key("ScriptedDrawable"),
+            parent: Some(ObjectRef::Id(1)),
+            after: Some(ObjectRef::Id(2)),
+        },
+        Command::Set {
+            object: ObjectRef::Id(3),
             property: property_key("ScriptedDrawable", "scriptAssetId"),
             value: CommandValue::Asset("TwoShaders".into()),
         },

@@ -9954,8 +9954,12 @@ fn refuses_kinds_tied_at_import() {
         "ArtboardComponentList",
         "KeyedRowArtboard",
         "LiveStep",
-        "ScriptedDrawable",
-        "ScriptInputNumber",
+        "ScriptedLayout",
+        "ScriptedTransition",
+        "ScriptedPathEffect",
+        "ScriptedInterpolator",
+        "ScriptInputArtboard",
+        "ScriptInputViewModelProperty",
         "ViewModelInstance",
         "ElasticScrollPhysics",
         "AudioEvent",
@@ -17507,8 +17511,7 @@ fn a_dropped_objects_data_bind_goes_with_it() {
 }
 
 /// A scripted object goes with its box: dropping the box takes it out of
-/// the artboard's scripted objects. (A scripted kind cannot be created by
-/// command: `refuses_kinds_tied_at_import`.)
+/// the artboard's scripted objects.
 #[test]
 fn a_dropped_scripted_object_leaves_the_artboard_list() {
     let live = Live::load(&fixtures::flex_row_with_a_scripted_drawable()).expect("flex row");

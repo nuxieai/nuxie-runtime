@@ -3860,8 +3860,7 @@ Schema keys (`defs/nuxie/animation_follow.json`, `defs/nuxie/README.md`):
 default `u32::MAX`), `axis` (`60040`, `uint8`, `0` = y, `1` = x), `rangeUnit`
 (`60041`, `uint`, `0` = points, `1` = fraction), `rangeStart` (`60042`,
 `double`, default `0.0`), and `rangeEnd` (`60043`, `double`, default `0.0`).
-Type key `60007` is reserved for the future drag source record; nothing else is
-built for drag here.
+Type key `60007` is `DragSource` (see "Motion that follows a drag" below).
 
 Source query and mapping (`animation_follow.rs`): a source answers
 `FollowSample::Absent`, `FollowSample::Unconstrained`, or
@@ -3957,7 +3956,7 @@ clone `animation_follows`, allocates no `SceneFollowLink` or
 `LinearAnimationInstance`, leaves `follow_links` empty, and does nothing on
 advance.
 
-Left for later: drag source (`60007` reserved only).
+Left for later: see "Motion that follows a drag" below for `DragSource` (`60007`).
 
 The proof is `animation_follow_tests.rs` (unit sampling/mapping, scene-file
 vertical/horizontal points/fraction, reversed range, work area, `loopValue`
@@ -3973,6 +3972,111 @@ and code), `artboard_commands_buffer_tests.rs` (byte layouts for tags `7` and
 `8`, malformations, refusal codes `79..=86`, round trip, and buffer fuzzing),
 and `crates/nux-capi/src/scene_commands_tests.rs` (C edge follow batch and
 refusal codes).
+
+### Motion that follows a drag
+
+Our layer (UNIV-7983, tracker UNIV-7604; `drag_source.rs`, `animation_follow.rs`,
+`page_player/transition.rs`, `mechanical_port/source/layout_component.rs`,
+`mechanical_port/source/constraints/draggable_constraint.rs`,
+`mechanical_port/source/listener_group.rs`, `page_player.rs`,
+`crates/nux-capi/src/lib.rs`). A `DragSource` is a Nuxie-owned component attached
+as a child of the dragged `LayoutComponent`. It recognizes a swipe gesture on its
+declared axis, applies a held translate at draw without mutating the element's
+authored `x` or `y`, reports committed swipes on the player step result, springs
+back to rest on release, cancel, or exit, and serves as a live follow source for
+`AnimationFollow`, `PlayFollow`, and `BindSource`. Active only on CSS-mode
+content: a file not in CSS mode imports and keeps the record as inert data and
+never refuses it.
+
+Schema keys (`defs/nuxie/drag_source.json`, `defs/nuxie/README.md`):
+`DragSource` takes type key `60007` (extends `Component`) and property keys
+`axis` (`60044`, `uint8`, `0` = y, `1` = x, default `0`), `armedPositive`
+(`60045`, `bool`, `+x` right on `x` and `+y` down on `y`, default `false`),
+`armedNegative` (`60046`, `bool`, `-x` left on `x` and `-y` up on `y`, default
+`false`), and `travel` (`60047`, `double`, declared travel in points for
+fraction-unit follow ranges, default `0.0`). On the command route, creating a
+`DragSource` requires a new `LayoutComponent` parent (`ParentNotNew` or
+`ParentNotLayoutBox`), `axis` accepts `0..=1` (`ValueOutOfRange`), `travel`
+requires a finite non-negative number (`NotFinite` or `ValueOutOfRange`), and
+all four properties are `SetClass::Value` (changing `axis` clears any active
+drag or spring-back and zeroes the old axis offset on the parent box). No new
+command tags or refusal codes were added; `NUX_SCENE_COMMAND_SCHEMA_DIGEST`
+updated to `0x2c44e83a48c03a93`.
+
+Swipe gesture, held translate, and spring-back (`drag_source.rs`,
+`layout_component.rs`, `page_player/transition.rs`):
+- `ListenerGroupProvider::DragSource` registers CSS-mode `DragSource` records
+  through `DraggableConstraintListenerGroup` with `claims_on_press() = false`
+  and `is_opaque() = false`, so drags arbitrate against taps and scrolls using
+  the existing CSS drag-owner rules. A press moving under `10.0` points on the
+  drag axis stays a tap; moving at or past `10.0` points claims the drag
+  (recording the pointer in `taken_pointers`), except a diagonal move whose
+  perpendicular component is larger defers when an enclosing CSS scroll starts
+  on that delta (`css_scroll_around_starts`). On the same axis inside a scroll,
+  the innermost `DragSource` wins.
+- While held, presented displacement follows the finger 1:1 up to `64.0` points
+  and `0.2x` past `64.0` (`sign * (64 + 0.2 * (|d| - 64))`). The offset is
+  stored in `LayoutComponent::drag_offset` and composed outermost in
+  `build_own_transform` and `own_transform_sized` (excluded from
+  `own_transform_at_rest` and `own_transform_at_rest_sized`), never writing
+  authored `x` or `y`.
+- On pointer lift (`Up`) at or past `64.0` points in an armed direction, the
+  machine records one `SwipeReport { object, direction }` (where `object` names
+  the parent `LayoutComponent` as a command names it and `direction` is
+  `Right`, `Left`, `Down`, or `Up`). Release speed plays no part. Unarmed
+  directions move visually while held and never report.
+- On lift, cancel, or pointer exit, `DragSource` springs back to `0.0` via the
+  parent box's `PropertyTransition` on `x` (`13`) or `y` (`14`), sharing
+  `page_player::transition::NumberTransition` (delay, linear, cubic, and spring
+  curves). With no matching transition (or non-positive duration + delay), it
+  returns to `0.0` at once. Spring-back runs in `Artboard::advance_internal_handle`
+  via `AdvancingComponent` before `advance_follows_handle`, keeping
+  `keep_going` true until it settles at `0.0`.
+- Dropping a `DragSource` clears its axis offset on the parent box in
+  `Artboard::remove_objects`.
+
+Host report (`page_player.rs`, `crates/nux-capi/src/lib.rs`): `PagePlayer::Output`
+adds `swipes: Vec<SwipeReport>`, drained from `StateMachineInstance::take_swipes`
+beside `taken_pointers`. The C interface appends `swipe_count: usize` to
+`NuxPlayerStepInfo` (backward compatible via `NUX_PLAYER_STEP_INFO_V3_MIN_SIZE`)
+and exports `NuxPlayerSwipe`, `NUX_PLAYER_SWIPE_DIRECTION_{RIGHT,LEFT,DOWN,UP}`,
+and `nux_player_step_result_swipe`.
+
+Follow source (`animation_follow.rs`): `is_follow_source_kind`,
+`is_follow_source`, and `sample_follow_source` accept `DragSource` (`60007`)
+beside `ScrollConstraint`. On its active axis it returns
+`FollowSample::Sample { position: displacement(), travel: travel() }` live
+during both drag and spring-back; on the other axis it returns `Unconstrained`;
+when dead, collapsed (`display: none`), within a leaving box (`Drop` with exit),
+or on a non-CSS artboard it returns `Absent` (`visibility: hidden` is not
+collapse and still answers).
+
+Working choices:
+- `DragSource` uses `armedPositive` and `armedNegative` booleans plus `axis`
+  (`0` = y, `1` = x) and `travel` (`double`), rather than a bitmask, and reports
+  explicit physical directions (`Right`, `Left`, `Down`, `Up`) on `SwipeReport`.
+- Drag recognition starts at `>= 10.0` points on the drag axis (under 10 points
+  stays a tap), with `d` measured from the press point so 10, 64, 100, and 200
+  points of finger travel map to 10.0, 64.0, 71.2, and 91.2 points.
+- Unarmed directions still move visually with resistance while held and spring
+  back on lift without reporting.
+- Static pages (`Playback::StaticArtboard`) do not instantiate a pointer router
+  here; PR #1559's `fit_router` adds `DragSource` to `holds_pressable` when it
+  merges.
+
+Left for later: pan gesture (release speed carry and free travel) and the
+compiler side (`swiperight=`, `swipeleft=`, `-nux-drag-timeline`).
+
+The proof is `drag_source_tests.rs` (exact held translate at 10, 64, 100, and
+200 points in both directions and axes, slop, lift below/at/past 64, speed
+independence, unarmed directions, spring-back with linear and spring
+`PropertyTransition` and immediate return without one, cancel and exit,
+cross-axis and same-axis scroll arbitration, drag-driven `AnimationFollow` in
+points and fraction during drag and spring-back, collapse vs `visibility: hidden`,
+leaving box, drop, `BindSource`, scene-file vs command-route parity, non-CSS
+isolation, command refusals, buffer round trip, and pages without `DragSource`)
+and `crates/nux-capi/src/scene_commands_tests.rs`
+(`a_drag_source_swipe_reports_through_nux_player_step_result_swipe`).
 
 ### Known: measured size arrives one advance late
 

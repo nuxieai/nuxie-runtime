@@ -1376,105 +1376,58 @@ impl Artboard {
     /// artboards or component lists are present; non-CSS artboards skip the
     /// advancing-component scan.
     pub(crate) fn has_springing_drag_sources(root: &CoreHandle) -> bool {
-        let mut visited: Option<Vec<(usize, usize, u64)>> = None;
-        Self::has_springing_drag_sources_walk(root, &mut visited)
-    }
-
-    /// Our layer (UNIV-7604): whether any CSS-mode box on `root` or any hosted
-    /// nested artboard or live component-list row beneath it has a pressed look
-    /// easing in or out. Zero allocation when no hosted artboards or component
-    /// lists are present; non-CSS artboards skip the advancing-component scan.
-    pub(crate) fn has_easing_pressed_looks(root: &CoreHandle) -> bool {
-        let mut visited: Option<Vec<(usize, usize, u64)>> = None;
-        Self::has_easing_pressed_looks_walk(root, &mut visited)
-    }
-
-    fn has_easing_pressed_looks_walk(
-        root: &CoreHandle,
-        visited: &mut Option<Vec<(usize, usize, u64)>>,
-    ) -> bool {
-        let (own, has_hosts) = root
-            .with_downcast::<Artboard, _>(|artboard| {
-                let own = artboard.base.base.is_css_mode()
-                    && artboard.advancing_components.iter().any(|component| {
-                        component
-                            .owner()
-                            .with(|object| {
-                                object
-                                    .as_layout_component()
-                                    .is_some_and(LayoutComponent::is_easing_pressed_look)
-                            })
-                            .unwrap_or(false)
-                    });
-                let has_hosts = !artboard.nested_artboards().is_empty()
-                    || !artboard.artboard_component_lists().is_empty();
-                (own, has_hosts)
-            })
-            .unwrap_or((false, false));
-        if own {
-            return true;
-        }
-        if !has_hosts {
-            return false;
-        }
-        let seen = visited.get_or_insert_with(Vec::new);
-        let key = root.identity_key();
-        if seen.contains(&key) {
-            return false;
-        }
-        seen.push(key);
-        let (nested_artboards, component_lists) = root
-            .with_downcast::<Artboard, _>(|artboard| {
-                (
-                    artboard.nested_artboards().to_vec(),
-                    artboard.artboard_component_lists().to_vec(),
-                )
-            })
-            .unwrap_or_default();
-        for nested in nested_artboards {
-            let child = nested
-                .with(|object| {
-                    object
-                        .as_nested_artboard()
-                        .and_then(|nested| nested.artboard_instance_default())
+        Self::any_advancing_artboard(root, &|artboard| {
+            artboard.base.base.is_css_mode()
+                && artboard.advancing_components.iter().any(|component| {
+                    component
+                        .owner()
+                        .with_downcast::<crate::drag_source::DragSource, _>(
+                            crate::drag_source::DragSource::is_springing_back,
+                        )
+                        .unwrap_or(false)
                 })
-                .flatten();
-            if let Some(child) = child
-                && Self::has_easing_pressed_looks_walk(&child.core_handle(), visited)
-            {
-                return true;
-            }
-        }
-        for list in component_lists {
-            let children = list
-                .with_downcast::<ArtboardComponentList, _>(
-                    ArtboardComponentList::live_row_artboards,
-                )
-                .unwrap_or_default();
-            for child in children {
-                if Self::has_easing_pressed_looks_walk(&child.core_handle(), visited) {
-                    return true;
-                }
-            }
-        }
-        false
+        })
     }
 
-    fn has_springing_drag_sources_walk(
+    /// Our layer (UNIV-7604, UNIV-8142): whether any CSS-mode box on `root` or
+    /// any advancing hosted nested artboard or live component-list row beneath
+    /// it has a pressed look easing in or out. Zero allocation when no hosted
+    /// artboards or component lists are present; non-CSS artboards skip the
+    /// advancing-component scan.
+    pub(crate) fn has_easing_pressed_looks(root: &CoreHandle) -> bool {
+        Self::any_advancing_artboard(root, &|artboard| {
+            artboard.base.base.is_css_mode()
+                && artboard.advancing_components.iter().any(|component| {
+                    component
+                        .owner()
+                        .with(|object| {
+                            object
+                                .as_layout_component()
+                                .is_some_and(LayoutComponent::is_easing_pressed_look)
+                        })
+                        .unwrap_or(false)
+                })
+        })
+    }
+
+    /// Our layer (UNIV-8132, UNIV-8142): whether `predicate` holds on `root`
+    /// or any hosted artboard instance that its parent host will advance
+    /// (`NestedArtboard::advances_hosted_instance`,
+    /// `ArtboardComponentList::advancing_row_artboards`). Zero allocation when
+    /// no hosted artboards or component lists are present.
+    fn any_advancing_artboard(root: &CoreHandle, predicate: &impl Fn(&Artboard) -> bool) -> bool {
+        let mut visited: Option<Vec<(usize, usize, u64)>> = None;
+        Self::any_advancing_artboard_walk(root, predicate, &mut visited)
+    }
+
+    fn any_advancing_artboard_walk(
         root: &CoreHandle,
+        predicate: &impl Fn(&Artboard) -> bool,
         visited: &mut Option<Vec<(usize, usize, u64)>>,
     ) -> bool {
         let (own, has_hosts) = root
             .with_downcast::<Artboard, _>(|artboard| {
-                let own = artboard.base.base.is_css_mode()
-                    && artboard.advancing_components.iter().any(|component| {
-                        component
-                            .owner()
-                            .with_downcast::<crate::drag_source::DragSource, _>(
-                                crate::drag_source::DragSource::is_springing_back,
-                            )
-                            .unwrap_or(false)
-                    });
+                let own = predicate(artboard);
                 let has_hosts = !artboard.nested_artboards().is_empty()
                     || !artboard.artboard_component_lists().is_empty();
                 (own, has_hosts)
@@ -1511,7 +1464,7 @@ impl Artboard {
                 })
                 .flatten();
             if let Some(child) = child
-                && Self::has_springing_drag_sources_walk(&child.core_handle(), visited)
+                && Self::any_advancing_artboard_walk(&child.core_handle(), predicate, visited)
             {
                 return true;
             }
@@ -1523,7 +1476,7 @@ impl Artboard {
                 )
                 .unwrap_or_default();
             for child in children {
-                if Self::has_springing_drag_sources_walk(&child.core_handle(), visited) {
+                if Self::any_advancing_artboard_walk(&child.core_handle(), predicate, visited) {
                     return true;
                 }
             }

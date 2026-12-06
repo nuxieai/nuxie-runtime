@@ -4064,3 +4064,556 @@ fn static_page_nested_host_spring_back_respects_pause_and_collapse() {
     let after_uncollapse = step(&player, &mut artboard, &mut playback, 0.016, &[]);
     assert!(!after_uncollapse.keep_going && !after_uncollapse.dirty && after_uncollapse.settled);
 }
+
+// ============================================================================
+// Drag start distance and direction acceptance tests
+// ============================================================================
+
+fn build_pressable_drag_scene(armed_positive: bool, armed_negative: bool) -> Vec<u8> {
+    use V::*;
+    let mut b = paint_header();
+    obj(&mut b, "Backboard", &[]);
+    obj(
+        &mut b,
+        "Artboard",
+        &[
+            ("name", S("pressable_drag")),
+            ("width", F(400.0)),
+            ("height", F(400.0)),
+            ("styleId", U(2)),
+        ],
+    ); // 0
+    obj(
+        &mut b,
+        "LayoutCssStyle",
+        &[("parentId", U(0)), ("display", U(1))],
+    ); // 1
+    obj(&mut b, "LayoutComponentStyle", &[("parentId", U(0))]); // 2
+
+    // Card (3..=6): pressable with pressScale + DragSource on X.
+    obj(
+        &mut b,
+        "LayoutComponent",
+        &[
+            ("name", S("card")),
+            ("parentId", U(0)),
+            ("styleId", U(4)),
+            ("width", F(100.0)),
+            ("height", F(100.0)),
+        ],
+    ); // 3
+    obj(&mut b, "LayoutComponentStyle", &[("parentId", U(3))]); // 4
+    obj(
+        &mut b,
+        "LayoutCssStyle",
+        &[
+            ("parentId", U(3)),
+            ("flexShrink", F(0.0)),
+            ("widthKind", U(1)),
+            ("width", F(100.0)),
+            ("heightKind", U(1)),
+            ("height", F(100.0)),
+            ("pressable", U(1)),
+            ("pressScale", F(0.9)),
+        ],
+    ); // 5
+    obj(
+        &mut b,
+        "DragSource",
+        &[
+            ("parentId", U(3)),
+            ("axis", U(1)),
+            ("armedPositive", B(armed_positive)),
+            ("armedNegative", B(armed_negative)),
+            ("travel", F(100.0)),
+        ],
+    ); // 6
+
+    obj(&mut b, "StateMachine", &[("name", S("main"))]);
+    obj(&mut b, "StateMachineLayer", &[("name", S("layer"))]);
+    obj(&mut b, "EntryState", &[]);
+    obj(&mut b, "ExitState", &[]);
+    obj(&mut b, "AnyState", &[]);
+    b
+}
+
+fn build_directional_drag_in_scroll_scene(
+    scroll_direction: u32,
+    drag_axis: u32,
+    armed_positive: bool,
+    armed_negative: bool,
+) -> Vec<u8> {
+    use V::*;
+    let mut b = paint_header();
+    obj(&mut b, "Backboard", &[]);
+    obj(
+        &mut b,
+        "Artboard",
+        &[
+            ("name", S("dir_drag_in_scroll")),
+            ("width", F(300.0)),
+            ("height", F(300.0)),
+            ("styleId", U(2)),
+        ],
+    ); // 0
+    obj(
+        &mut b,
+        "LayoutCssStyle",
+        &[("parentId", U(0)), ("display", U(1))],
+    ); // 1
+    obj(&mut b, "LayoutComponentStyle", &[("parentId", U(0))]); // 2
+
+    // Viewport 3..=5 (200x200)
+    obj(
+        &mut b,
+        "LayoutComponent",
+        &[
+            ("name", S("viewport")),
+            ("parentId", U(0)),
+            ("styleId", U(4)),
+        ],
+    ); // 3
+    obj(&mut b, "LayoutComponentStyle", &[("parentId", U(3))]); // 4
+    obj(
+        &mut b,
+        "LayoutCssStyle",
+        &[
+            ("parentId", U(3)),
+            ("widthKind", U(1)),
+            ("width", F(200.0)),
+            ("heightKind", U(1)),
+            ("height", F(200.0)),
+            ("overflowX", U(2)),
+            ("overflowY", U(2)),
+        ],
+    ); // 5
+
+    // Content 6..=8 (600x600 so both directions can scroll after initial offset) + ScrollConstraint 9
+    obj(
+        &mut b,
+        "LayoutComponent",
+        &[
+            ("name", S("content")),
+            ("parentId", U(3)),
+            ("styleId", U(7)),
+        ],
+    ); // 6
+    obj(&mut b, "LayoutComponentStyle", &[("parentId", U(6))]); // 7
+    obj(
+        &mut b,
+        "LayoutCssStyle",
+        &[
+            ("parentId", U(6)),
+            ("flexShrink", F(0.0)),
+            ("widthKind", U(1)),
+            ("width", F(600.0)),
+            ("heightKind", U(1)),
+            ("height", F(600.0)),
+        ],
+    ); // 8
+    obj(
+        &mut b,
+        "ScrollConstraint",
+        &[
+            ("parentId", U(6)),
+            ("directionValue", U(u64::from(scroll_direction))),
+            ("threshold", F(10.0)),
+            ("interactive", B(true)),
+        ],
+    ); // 9
+
+    // Draggable row inside scroll content: 10..=13 (500x100)
+    obj(
+        &mut b,
+        "LayoutComponent",
+        &[("name", S("row")), ("parentId", U(6)), ("styleId", U(11))],
+    ); // 10
+    obj(&mut b, "LayoutComponentStyle", &[("parentId", U(10))]); // 11
+    obj(
+        &mut b,
+        "LayoutCssStyle",
+        &[
+            ("parentId", U(10)),
+            ("flexShrink", F(0.0)),
+            ("widthKind", U(1)),
+            ("width", F(500.0)),
+            ("heightKind", U(1)),
+            ("height", F(100.0)),
+        ],
+    ); // 12
+    obj(
+        &mut b,
+        "DragSource",
+        &[
+            ("parentId", U(10)),
+            ("axis", U(u64::from(drag_axis))),
+            ("armedPositive", B(armed_positive)),
+            ("armedNegative", B(armed_negative)),
+        ],
+    ); // 13
+
+    obj(&mut b, "StateMachine", &[("name", S("main"))]);
+    obj(&mut b, "StateMachineLayer", &[("name", S("layer"))]);
+    obj(&mut b, "EntryState", &[]);
+    obj(&mut b, "ExitState", &[]);
+    obj(&mut b, "AnyState", &[]);
+    b
+}
+
+#[test]
+fn default_start_distance_4_keeps_tap_at_3_9_and_starts_drag_at_4_1() {
+    use crate::mechanical_port::source::animation::press_group::PressKind;
+
+    let mut fx = DragFixture::from_bytes(&build_pressable_drag_scene(true, true));
+    let card = fx.object_at(CARD_IDX);
+    let drag = fx.object_at(DRAG_IDX);
+    let pressed_amount = |card: &CoreHandle| {
+        card.with(|o| o.as_layout_component().unwrap().pressed_amount())
+            .unwrap()
+    };
+
+    // Move of 3.9 points along X stays a tap: press look reaches full press,
+    // pointer is not taken, displacement stays 0, and lift reports a tap.
+    fx.step(0.0, &[ptr(PointerKind::Down, 50.0, 50.0, 1, 0.0)]);
+    let below = fx.step(0.15, &[ptr(PointerKind::Move, 53.9, 50.0, 1, 0.15)]);
+    assert!(
+        below.taken_pointers.is_empty(),
+        "3.9 points must not start drag"
+    );
+    approx(fx.displacement(&drag), 0.0);
+    approx(pressed_amount(&card), 1.0);
+    let tap_up = fx.step(0.016, &[ptr(PointerKind::Up, 53.9, 50.0, 1, 0.166)]);
+    assert_eq!(tap_up.presses.len(), 1, "3.9-point move must report a tap");
+    assert_eq!(tap_up.presses[0].kind, PressKind::Tap);
+    assert_eq!(tap_up.presses[0].object, ObjectRef::Loaded(CARD_IDX as u32));
+    // Let press look settle back to rest.
+    fx.step(0.2, &[]);
+    approx(pressed_amount(&card), 0.0);
+
+    // Move of 4.1 points along X starts the drag: pointer is taken, box moves
+    // by 4.1, press look is cancelled, and lift reports no tap.
+    fx.step(0.0, &[ptr(PointerKind::Down, 50.0, 50.0, 2, 0.5)]);
+    fx.step(0.15, &[]);
+    approx(pressed_amount(&card), 1.0);
+    let past = fx.step(0.016, &[ptr(PointerKind::Move, 54.1, 50.0, 2, 0.666)]);
+    assert_eq!(past.taken_pointers, vec![2], "4.1 points must start drag");
+    approx(fx.displacement(&drag), 4.1);
+    let drag_up = fx.step(0.2, &[ptr(PointerKind::Up, 54.1, 50.0, 2, 0.866)]);
+    assert!(
+        drag_up.presses.is_empty(),
+        "4.1-point drag must cancel the tap"
+    );
+    approx(pressed_amount(&card), 0.0);
+}
+
+#[test]
+fn unarmed_direction_does_not_move_and_passes_drag_to_sideways_scroll() {
+    const SCROLL_IDX: usize = 9;
+    const ROW_DRAG_IDX: usize = 13;
+
+    // 1. swipeleft-only box alone: dragged right does not move or report; dragged left moves.
+    {
+        let mut fx = DragFixture::from_bytes(&build_drag_scene(DragSceneConfig {
+            axis: 1,
+            armed_positive: false,
+            armed_negative: true,
+            ..Default::default()
+        }));
+        let drag = fx.object_at(DRAG_IDX);
+
+        let right = fx.step(
+            0.0,
+            &[
+                ptr(PointerKind::Down, 50.0, 50.0, 1, 0.0),
+                ptr(PointerKind::Move, 130.0, 50.0, 1, 0.05),
+            ],
+        );
+        assert!(
+            right.taken_pointers.is_empty(),
+            "swipeleft-only box must not take a rightward drag"
+        );
+        approx(fx.displacement(&drag), 0.0);
+        // Reversing leftward after the start was already rejected does not hijack.
+        let rev = fx.step(0.016, &[ptr(PointerKind::Move, 10.0, 50.0, 1, 0.07)]);
+        assert!(rev.taken_pointers.is_empty());
+        approx(fx.displacement(&drag), 0.0);
+        let up = fx.step(0.016, &[ptr(PointerKind::Up, 10.0, 50.0, 1, 0.09)]);
+        assert!(up.swipes.is_empty());
+
+        // Fresh leftward drag moves as today and reports Left.
+        let left = fx.step(
+            0.0,
+            &[
+                ptr(PointerKind::Down, 80.0, 50.0, 2, 0.2),
+                ptr(PointerKind::Move, 10.0, 50.0, 2, 0.25),
+            ],
+        );
+        assert_eq!(left.taken_pointers, vec![2]);
+        approx(fx.displacement(&drag), held_displacement(-70.0));
+        let left_up = fx.step(0.016, &[ptr(PointerKind::Up, 10.0, 50.0, 2, 0.3)]);
+        assert_eq!(left_up.swipes.len(), 1);
+        assert_eq!(left_up.swipes[0].direction, SwipeDirection::Left);
+    }
+
+    // 2. swipeleft-only box inside a horizontal scroll (direction = 0):
+    //    First scroll content to -100 so dragging right (+40) has room to scroll toward 0.
+    {
+        let mut fx =
+            DragFixture::from_bytes(&build_directional_drag_in_scroll_scene(0, 1, false, true));
+        let scroll = fx.object_at(SCROLL_IDX);
+        let drag = fx.object_at(ROW_DRAG_IDX);
+        scroll
+            .with_downcast_mut::<ScrollConstraint, _>(|s| {
+                s.set_offset_x(-100.0);
+            })
+            .unwrap();
+        fx.step(0.0, &[]);
+
+        // Dragging right passes through the swipeleft-only box and scrolls the horizontal scroll.
+        fx.step(
+            0.0,
+            &[
+                ptr(PointerKind::Down, 50.0, 50.0, 1, 0.0),
+                ptr(PointerKind::Move, 90.0, 50.0, 1, 0.05),
+            ],
+        );
+        approx(fx.displacement(&drag), 0.0);
+        let sx = scroll
+            .with_downcast::<ScrollConstraint, _>(ScrollConstraint::clamped_offset_x)
+            .unwrap();
+        approx(sx, -60.0);
+        fx.step(0.0, &[ptr(PointerKind::Up, 90.0, 50.0, 1, 0.1)]);
+
+        // Dragging left is taken by the swipeleft-only box; scroll stays at -60.
+        fx.step(
+            0.0,
+            &[
+                ptr(PointerKind::Down, 80.0, 50.0, 2, 0.2),
+                ptr(PointerKind::Move, 40.0, 50.0, 2, 0.25),
+            ],
+        );
+        approx(fx.displacement(&drag), -40.0);
+        let sx_after = scroll
+            .with_downcast::<ScrollConstraint, _>(ScrollConstraint::clamped_offset_x)
+            .unwrap();
+        approx(sx_after, -60.0);
+        fx.step(0.0, &[ptr(PointerKind::Up, 40.0, 50.0, 2, 0.3)]);
+    }
+
+    // 3. Mirrored for swiperight-only box inside a horizontal scroll:
+    //    dragging left does not move the box and scrolls the horizontal scroll;
+    //    dragging right moves the box and reports Right.
+    {
+        let mut fx =
+            DragFixture::from_bytes(&build_directional_drag_in_scroll_scene(0, 1, true, false));
+        let scroll = fx.object_at(SCROLL_IDX);
+        let drag = fx.object_at(ROW_DRAG_IDX);
+
+        // Dragging left passes through the swiperight-only box and scrolls the horizontal scroll.
+        fx.step(
+            0.0,
+            &[
+                ptr(PointerKind::Down, 90.0, 50.0, 1, 0.0),
+                ptr(PointerKind::Move, 40.0, 50.0, 1, 0.05),
+            ],
+        );
+        approx(fx.displacement(&drag), 0.0);
+        let sx = scroll
+            .with_downcast::<ScrollConstraint, _>(ScrollConstraint::clamped_offset_x)
+            .unwrap();
+        approx(sx, -50.0);
+        let left_up = fx.step(0.0, &[ptr(PointerKind::Up, 40.0, 50.0, 1, 0.1)]);
+        assert!(left_up.swipes.is_empty());
+
+        // Dragging right is taken by the swiperight-only box; scroll stays at -50.
+        fx.step(
+            0.0,
+            &[
+                ptr(PointerKind::Down, 20.0, 50.0, 2, 0.2),
+                ptr(PointerKind::Move, 90.0, 50.0, 2, 0.25),
+            ],
+        );
+        approx(fx.displacement(&drag), held_displacement(70.0));
+        let sx_after = scroll
+            .with_downcast::<ScrollConstraint, _>(ScrollConstraint::clamped_offset_x)
+            .unwrap();
+        approx(sx_after, -50.0);
+        let right_up = fx.step(0.0, &[ptr(PointerKind::Up, 90.0, 50.0, 2, 0.3)]);
+        assert_eq!(right_up.swipes.len(), 1);
+        assert_eq!(right_up.swipes[0].direction, SwipeDirection::Right);
+    }
+}
+
+#[test]
+fn swipeleft_only_caught_while_springing_back_accepts_rightward_drag_past_rest() {
+    // swipeleft-only box with linear 0.6s PropertyTransition on X.
+    let mut fx = DragFixture::from_bytes(&build_drag_scene(DragSceneConfig {
+        axis: 1,
+        armed_positive: false,
+        armed_negative: true,
+        transition_duration: Some(0.6),
+        ..Default::default()
+    }));
+    let drag = fx.object_at(DRAG_IDX);
+
+    // Drag left to -30 and lift so it starts springing back toward 0.
+    fx.step(
+        0.0,
+        &[
+            ptr(PointerKind::Down, 80.0, 50.0, 1, 0.0),
+            ptr(PointerKind::Move, 50.0, 50.0, 1, 0.05),
+        ],
+    );
+    approx(fx.displacement(&drag), -30.0);
+    let lift = fx.step(0.0, &[ptr(PointerKind::Up, 50.0, 50.0, 1, 0.1)]);
+    assert!(lift.swipes.is_empty());
+    assert!(lift.keep_going);
+
+    // Advance 0.1s (1/6 of 0.6s): box is springing back at -25.0 (more than 0.5pt from rest).
+    fx.step(0.1, &[]);
+    approx(fx.displacement(&drag), -25.0);
+
+    // Catch with pointer 2 and drag right: taken, moves back toward rest (-15, 0)
+    // and on past rest (+20, then past 64pt with resistance).
+    let toward_rest = fx.step(
+        0.0,
+        &[
+            ptr(PointerKind::Down, 50.0, 50.0, 2, 0.2),
+            ptr(PointerKind::Move, 60.0, 50.0, 2, 0.22), // +10 from press -> -25 + 10 = -15
+        ],
+    );
+    assert_eq!(
+        toward_rest.taken_pointers,
+        vec![2],
+        "rightward drag must be taken while caught on heard left side"
+    );
+    approx(fx.displacement(&drag), -15.0);
+
+    // Continue right through rest (0.0) and on past rest (+20.0).
+    fx.step(0.016, &[ptr(PointerKind::Move, 75.0, 50.0, 2, 0.24)]);
+    approx(fx.displacement(&drag), 0.0);
+    fx.step(0.016, &[ptr(PointerKind::Move, 95.0, 50.0, 2, 0.26)]);
+    approx(fx.displacement(&drag), 20.0);
+    // Past 64 points on the positive side follows the same 64pt resistance curve.
+    fx.step(0.016, &[ptr(PointerKind::Move, 175.0, 50.0, 2, 0.28)]); // -25 + 125 = +100 -> 71.2
+    approx(fx.displacement(&drag), 71.2);
+    // Lifting on the unarmed positive side reports nothing and springs back to rest.
+    let up = fx.step(0.0, &[ptr(PointerKind::Up, 175.0, 50.0, 2, 0.3)]);
+    assert!(up.swipes.is_empty());
+    fx.step(0.6, &[]);
+    approx(fx.displacement(&drag), 0.0);
+
+    // When within 0.5 points of rest during spring-back, a rightward drag is NOT taken.
+    fx.step(
+        0.0,
+        &[
+            ptr(PointerKind::Down, 80.0, 50.0, 3, 1.0),
+            ptr(PointerKind::Move, 50.0, 50.0, 3, 1.05),
+            ptr(PointerKind::Up, 50.0, 50.0, 3, 1.1),
+        ],
+    );
+    // Advance 0.594s of 0.6s: 0.006 / 0.6 * -30 = -0.3 (within 0.5 points of rest).
+    fx.step(0.594, &[]);
+    approx(fx.displacement(&drag), -0.3);
+    let near_rest = fx.step(
+        0.0,
+        &[
+            ptr(PointerKind::Down, 50.0, 50.0, 4, 1.7),
+            ptr(PointerKind::Move, 70.0, 50.0, 4, 1.75),
+        ],
+    );
+    assert!(
+        near_rest.taken_pointers.is_empty(),
+        "rightward drag must not be taken when within 0.5pt of rest"
+    );
+    fx.step(0.01, &[ptr(PointerKind::Up, 70.0, 50.0, 4, 1.8)]);
+    approx(fx.displacement(&drag), 0.0);
+}
+
+#[test]
+fn both_directions_armed_behaves_unchanged_in_both_directions() {
+    let mut fx = DragFixture::from_bytes(&build_drag_scene(DragSceneConfig {
+        axis: 1,
+        armed_positive: true,
+        armed_negative: true,
+        ..Default::default()
+    }));
+    let drag = fx.object_at(DRAG_IDX);
+
+    // Drag right past 64pt: held translate and Right swipe.
+    let right = fx.step(
+        0.0,
+        &[
+            ptr(PointerKind::Down, 50.0, 50.0, 1, 0.0),
+            ptr(PointerKind::Move, 150.0, 50.0, 1, 0.05),
+        ],
+    );
+    assert_eq!(right.taken_pointers, vec![1]);
+    approx(fx.displacement(&drag), 71.2);
+    let right_up = fx.step(0.0, &[ptr(PointerKind::Up, 150.0, 50.0, 1, 0.1)]);
+    assert_eq!(right_up.swipes.len(), 1);
+    assert_eq!(right_up.swipes[0].direction, SwipeDirection::Right);
+    approx(fx.displacement(&drag), 0.0);
+
+    // Drag left past 64pt: held translate and Left swipe.
+    let left = fx.step(
+        0.0,
+        &[
+            ptr(PointerKind::Down, 80.0, 50.0, 2, 0.2),
+            ptr(PointerKind::Move, -20.0, 50.0, 2, 0.25),
+        ],
+    );
+    assert_eq!(left.taken_pointers, vec![2]);
+    approx(fx.displacement(&drag), -71.2);
+    let left_up = fx.step(0.0, &[ptr(PointerKind::Up, -20.0, 50.0, 2, 0.3)]);
+    assert_eq!(left_up.swipes.len(), 1);
+    assert_eq!(left_up.swipes[0].direction, SwipeDirection::Left);
+    approx(fx.displacement(&drag), 0.0);
+}
+
+#[test]
+fn mostly_across_motion_is_not_taken() {
+    // Horizontal DragSource with NO scroll behind it.
+    let mut fx = DragFixture::from_bytes(&build_drag_scene(DragSceneConfig {
+        axis: 1,
+        armed_positive: true,
+        armed_negative: true,
+        ..Default::default()
+    }));
+    let drag = fx.object_at(DRAG_IDX);
+
+    // 1. Strictly more across than along (+12 along X, +30 across Y): not taken.
+    let across = fx.step(
+        0.0,
+        &[
+            ptr(PointerKind::Down, 50.0, 50.0, 1, 0.0),
+            ptr(PointerKind::Move, 62.0, 80.0, 1, 0.05),
+        ],
+    );
+    assert!(
+        across.taken_pointers.is_empty(),
+        "mostly-across motion must not be taken"
+    );
+    approx(fx.displacement(&drag), 0.0);
+    // Continuing sideways after the start decision rejected the pointer does not hijack.
+    let curve = fx.step(0.016, &[ptr(PointerKind::Move, 140.0, 80.0, 1, 0.1)]);
+    assert!(curve.taken_pointers.is_empty());
+    approx(fx.displacement(&drag), 0.0);
+    let up = fx.step(0.016, &[ptr(PointerKind::Up, 140.0, 80.0, 1, 0.12)]);
+    assert!(up.swipes.is_empty());
+
+    // 2. Equal along and across (+10, +10): not strictly more along than across, not taken.
+    let diag = fx.step(
+        0.0,
+        &[
+            ptr(PointerKind::Down, 50.0, 50.0, 2, 0.2),
+            ptr(PointerKind::Move, 60.0, 60.0, 2, 0.25),
+        ],
+    );
+    assert!(
+        diag.taken_pointers.is_empty(),
+        "equal along and across motion must not be taken"
+    );
+    approx(fx.displacement(&drag), 0.0);
+    fx.step(0.016, &[ptr(PointerKind::Up, 60.0, 60.0, 2, 0.3)]);
+}

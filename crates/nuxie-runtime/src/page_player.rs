@@ -1403,14 +1403,14 @@ impl PagePlayer {
         }
     }
 
-    /// Our layer (UNIV-7709): align the router with the page's real playback
-    /// before an ordinary step (`live_operation.is_none()`). A static page
-    /// makes its router the first time its tree holds a pressable element
-    /// (one walk of its table, at its first step and after a step whose
-    /// driver changed it), and drops it if the artboard changes. Any other
-    /// playback needs no router: if one was bound for an earlier static
-    /// playback, dropping it unbinds it from the artboard and clears the look
-    /// flag.
+    /// Our layer (UNIV-7709, UNIV-7983): align the router with the page's real
+    /// playback before an ordinary step (`live_operation.is_none()`). A static
+    /// page makes its router the first time its tree needs one (a pressable
+    /// element or a CSS-mode `DragSource`: one walk of its table, at its first
+    /// step and after a step whose driver changed it), and drops it if the
+    /// artboard changes. Any other playback needs no router: if one was bound
+    /// for an earlier static playback, dropping it unbinds it from the
+    /// artboard and clears the look flag.
     fn fit_router(&self, artboard: &ArtboardInstance, playback: &Playback) -> Result<(), Error> {
         let Ok(mut router) = self.router.try_borrow_mut() else {
             return failure(ErrorKind::ReentrantCall, "player router is active");
@@ -1428,7 +1428,7 @@ impl PagePlayer {
             *router = None;
             self.router_looked.set(false);
         }
-        if router.is_none() && !self.router_looked.replace(true) && root.holds_pressable() {
+        if router.is_none() && !self.router_looked.replace(true) && root.needs_pointer_router() {
             *router = root.router_state_machine_handle().map(|native| {
                 StateMachineInstance::from_native_handle(
                     artboard.native_file(),

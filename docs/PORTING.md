@@ -4070,9 +4070,10 @@ Working choices:
   points of finger travel map to 10.0, 64.0, 71.2, and 91.2 points.
 - Unarmed directions still move visually with resistance while held and spring
   back on lift without reporting.
-- Static pages (`Playback::StaticArtboard`) do not instantiate a pointer router
-  here; PR #1559's `fit_router` adds `DragSource` to `holds_pressable` when it
-  merges.
+- Static pages (`Playback::StaticArtboard`) bind the engine's pointer router
+  through `PagePlayer::fit_router` (`Artboard::needs_pointer_router`), so a
+  static page with a CSS-mode `DragSource` takes drags and reports swipes
+  without an authored state machine.
 
 Left for later: pan gesture (release speed carry and free travel) and the
 compiler side (`swiperight=`, `swipeleft=`, `-nux-drag-timeline`).

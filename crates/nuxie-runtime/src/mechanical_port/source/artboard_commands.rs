@@ -777,10 +777,8 @@ impl CommandTree {
         {
             entry.sources = sources;
         } else if sources.is_some() {
-            self.following_machines.push(FollowingMachine {
-                machine,
-                sources,
-            });
+            self.following_machines
+                .push(FollowingMachine { machine, sources });
         }
     }
 

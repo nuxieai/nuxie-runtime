@@ -700,6 +700,9 @@ impl ListenerGroupBehavior
     fn release_event(&self, pointer_id: i32) {
         Self::release_event(self, pointer_id);
     }
+    fn release_all_pointers(&self) {
+        Self::release_all_pointers(self);
+    }
     fn hover(&self, pointer_id: i32) {
         Self::hover(self, pointer_id);
     }

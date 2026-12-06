@@ -86,6 +86,48 @@ pub trait DraggableProxy {
     fn cancels_on_exit(&self) -> bool {
         false
     }
+    /// Whether this proxy tracks one owning pointer at a time and ignores
+    /// presses, moves, lifts, and cancels from other pointers while held.
+    fn single_pointer_owner(&self) -> bool {
+        false
+    }
+    fn start_drag_for_pointer(
+        &mut self,
+        _pointer_id: i32,
+        mouse_position: Vec2D,
+        time_stamp: f32,
+    ) -> bool {
+        self.start_drag(mouse_position, time_stamp)
+    }
+    fn drag_for_pointer(
+        &mut self,
+        _pointer_id: i32,
+        mouse_position: Vec2D,
+        time_stamp: f32,
+    ) -> bool {
+        self.drag(mouse_position, time_stamp)
+    }
+    fn end_drag_for_pointer(
+        &mut self,
+        _pointer_id: i32,
+        mouse_position: Vec2D,
+        time_stamp: f32,
+    ) -> bool {
+        self.end_drag(mouse_position, time_stamp)
+    }
+    fn cancel_drag_for_pointer(
+        &mut self,
+        _pointer_id: i32,
+        mouse_position: Vec2D,
+        time_stamp: f32,
+    ) -> bool {
+        self.cancel_drag(mouse_position, time_stamp)
+    }
+    /// Cancel whichever pointer currently owns an active drag on this proxy
+    /// (used when all pointers are released without a specific pointer id).
+    fn cancel_active_drag(&mut self) -> bool {
+        false
+    }
     /// Take the swipe report produced by the preceding `end_drag`, if any.
     fn take_swipe(&mut self) -> Option<crate::drag_source::SwipeReport> {
         None
@@ -264,8 +306,10 @@ impl DraggableConstraintListenerGroup {
             .find_pointer_data(id)
             .is_some_and(|pointer| pointer.phase.get() == GestureClickPhase::Down);
         let mut was_dragging = self.base.cancel_pointer(id, position, timestamp);
-        if was_down {
-            self.draggable.borrow_mut().cancel_drag(position, timestamp);
+        if was_down || self.scrolling_pointer_id.get() == id {
+            self.draggable
+                .borrow_mut()
+                .cancel_drag_for_pointer(id, position, timestamp);
             if self.scrolling_pointer_id.get() == id {
                 self.scrolling_pointer_id.set(-1);
                 was_dragging = true;
@@ -284,15 +328,26 @@ impl DraggableConstraintListenerGroup {
                 .find_pointer_data(pointer_id)
                 .is_some_and(|pointer| pointer.phase.get() == GestureClickPhase::Down);
             if was_down || self.scrolling_pointer_id.get() == pointer_id {
-                self.draggable
-                    .borrow_mut()
-                    .cancel_drag(Vec2D::default(), 0.0);
+                self.draggable.borrow_mut().cancel_drag_for_pointer(
+                    pointer_id,
+                    Vec2D::default(),
+                    0.0,
+                );
                 if self.scrolling_pointer_id.get() == pointer_id {
                     self.scrolling_pointer_id.set(-1);
                 }
             }
         }
         self.base.release_event(pointer_id);
+    }
+    pub fn release_all_pointers(&self) {
+        for pointer_id in self.tracked_pointer_ids() {
+            self.release_event(pointer_id);
+        }
+        if self.draggable.borrow().cancels_on_exit() {
+            self.draggable.borrow_mut().cancel_active_drag();
+            self.scrolling_pointer_id.set(-1);
+        }
     }
     pub fn hover(&self, pointer_id: i32) {
         self.base.hover(pointer_id);
@@ -361,18 +416,21 @@ impl DraggableConstraintListenerGroup {
             state_machine_instance,
         );
         let phase = pointer.phase.get();
+        let single_owner = self.draggable.borrow().single_pointer_owner();
         if previous_phase == GestureClickPhase::Down
             && matches!(phase, GestureClickPhase::Clicked | GestureClickPhase::Out)
         {
             if hit_event == ListenerType::Up {
-                self.draggable.borrow_mut().end_drag(position, time_stamp);
+                self.draggable
+                    .borrow_mut()
+                    .end_drag_for_pointer(pointer_id, position, time_stamp);
                 if let Some(swipe) = self.draggable.borrow_mut().take_swipe() {
                     state_machine_instance.record_swipe(swipe);
                 }
             } else {
                 self.draggable
                     .borrow_mut()
-                    .cancel_drag(position, time_stamp);
+                    .cancel_drag_for_pointer(pointer_id, position, time_stamp);
             }
             if self.scrolling_pointer_id.get() == pointer_id {
                 state_machine_instance.drag_end(
@@ -384,13 +442,39 @@ impl DraggableConstraintListenerGroup {
                 self.scrolling_pointer_id.set(-1);
                 return ProcessEventResult::Scroll;
             }
+        } else if single_owner
+            && previous_phase == GestureClickPhase::Down
+            && phase == GestureClickPhase::Down
+            && hit_event == ListenerType::Down
+        {
+            // A fresh Down from a pointer already in Down phase (for example
+            // after a dropped Up) ends any drag that pointer held into
+            // spring-back without reporting a swipe, then starts a fresh press.
+            self.draggable
+                .borrow_mut()
+                .cancel_drag_for_pointer(pointer_id, position, time_stamp);
+            if self.scrolling_pointer_id.get() == pointer_id {
+                state_machine_instance.drag_end(
+                    position,
+                    time_stamp,
+                    pointer_id,
+                    PointerButton::Primary,
+                );
+                self.scrolling_pointer_id.set(-1);
+            }
+            self.draggable
+                .borrow_mut()
+                .start_drag_for_pointer(pointer_id, position, time_stamp);
         } else if previous_phase != GestureClickPhase::Down && phase == GestureClickPhase::Down {
             if self.in_css.get() && self.draggable.borrow().claims_on_press() {
                 use crate::mechanical_port::source::listener_group::ListenerGroupBehavior;
                 let me = ListenerGroupBehavior::identity(self);
                 state_machine_instance.claim_css_drag(pointer_id, me, position, time_stamp);
             }
-            self.draggable.borrow_mut().start_drag(position, time_stamp);
+            let started = self
+                .draggable
+                .borrow_mut()
+                .start_drag_for_pointer(pointer_id, position, time_stamp);
             self.constraint.with_downcast_mut::<
                 crate::mechanical_port::source::constraints::scrolling::scroll_constraint::ScrollConstraint,
                 _,
@@ -404,7 +488,9 @@ impl DraggableConstraintListenerGroup {
                     });
                 }
             });
-            self.scrolling_pointer_id.set(-1);
+            if !single_owner || started {
+                self.scrolling_pointer_id.set(-1);
+            }
         } else if hit_event == ListenerType::Move && phase == GestureClickPhase::Down {
             use crate::mechanical_port::source::listener_group::ListenerGroupBehavior;
             let me = ListenerGroupBehavior::identity(self);
@@ -412,7 +498,10 @@ impl DraggableConstraintListenerGroup {
             if in_css && state_machine_instance.css_drag_owned_by_other(pointer_id, me) {
                 return ProcessEventResult::None;
             }
-            let has_dragged = self.draggable.borrow_mut().drag(position, time_stamp);
+            let has_dragged = self
+                .draggable
+                .borrow_mut()
+                .drag_for_pointer(pointer_id, position, time_stamp);
             if has_dragged {
                 if self.scrolling_pointer_id.get() != pointer_id {
                     // In CSS content the innermost drag handler to start

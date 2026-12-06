@@ -4812,6 +4812,28 @@ pub unsafe extern "C" fn nux_player_set_reduce_motion(player: *mut NuxPlayer, on
     })
 }
 
+/// Set the distance in points a pointer must travel before a press on a
+/// `DragSource` element becomes a drag. Shorter moves stay a tap. When
+/// never set, a player defaults to 4 points (used on the web and in Play).
+/// Phone hosts pass their platform's pan start distance. Does not change
+/// any `ScrollConstraint`'s own threshold. Any kind of player takes it.
+/// Returns INVALID_ARGUMENT if `distance_points` is negative or not finite,
+/// keeping the previous value.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nux_player_set_drag_start_distance(
+    player: *mut NuxPlayer,
+    distance_points: f32,
+) -> NuxStatus {
+    ffi_guard(NuxStatus::RuntimeError, || {
+        let _call = enter_status_handle!(player, HandleKind::Player);
+        let player = unsafe { &*player };
+        match player.page_player.set_drag_start_distance(distance_points) {
+            Ok(()) => NuxStatus::Ok,
+            Err(error) => page_status(error.kind),
+        }
+    })
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nux_player_step_result_pointer(
     result: *const NuxPlayerStepResult,

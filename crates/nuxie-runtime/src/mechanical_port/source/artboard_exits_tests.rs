@@ -3834,3 +3834,114 @@ fn setting_a_paint_only_css_key_on_a_staying_box_does_not_solve_layout() {
         "setting zIndex on a staying box must not solve layout"
     );
 }
+
+/// UNIV-8157 Finding 3: "keyed" on a leaving root axis is decided from the
+/// exit's definition when the exit starts, not by comparing values against the
+/// authored size. A flex-grown box authored width 100 and drawn 200 wide whose
+/// exit keys width from 100 to 0 (or 100 -> 50 -> 100) must draw 100 on the
+/// first frame (and on the return to 100), never 200.
+#[test]
+fn a_flex_grown_box_whose_exit_keys_its_authored_width_draws_the_keyed_width_from_frame_zero() {
+    use crate::css_layout::keys;
+
+    for (label, frames, samples) in [
+        (
+            "100 to 0",
+            &[(0u32, 100.0f32), (48, 0.0), (60, 0.0)][..],
+            &[
+                (
+                    0.0f32,
+                    100.0f32,
+                    "points=[(0,0),(100,0),(100,40),(0,40),(0,0)]",
+                ),
+                (0.4, 50.0, "points=[(0,0),(50,0),(50,40),(0,40),(0,0)]"),
+                (0.4, 0.0, "points=[(0,0),(0,40),(0,0)]"),
+            ][..],
+        ),
+        (
+            "100 to 50 to 100",
+            &[(0, 100.0), (24, 50.0), (48, 100.0), (60, 100.0)][..],
+            &[
+                (0.0, 100.0, "points=[(0,0),(100,0),(100,40),(0,40),(0,0)]"),
+                (0.4, 50.0, "points=[(0,0),(50,0),(50,40),(0,40),(0,0)]"),
+                (0.4, 100.0, "points=[(0,0),(100,0),(100,40),(0,40),(0,0)]"),
+            ][..],
+        ),
+    ] {
+        let live = Live::load(&fixtures::flex_row()).expect("flex row");
+        // Drop flex_row's loaded boxes so container 10 sits cleanly at (0, 0).
+        let mut commands = vec![
+            plain_drop(ObjectRef::Loaded(6)),
+            plain_drop(ObjectRef::Loaded(11)),
+            plain_drop(ObjectRef::Loaded(16)),
+        ];
+        // Container 10: 200 by 40 flex row.
+        commands.extend(sized_box_commands(
+            10,
+            ObjectRef::Loaded(3),
+            None,
+            Some(200.0),
+            Some(40.0),
+            fixtures::GREEN,
+        ));
+        commands.push(set(
+            12,
+            "LayoutCssStyle",
+            "display",
+            CommandValue::Unsigned(1),
+        ));
+        // Box 100: authored width 100, flex-grow 1, height 40 -> grows to 200.
+        commands.extend(sized_box_commands(
+            100,
+            ObjectRef::Id(10),
+            None,
+            Some(100.0),
+            Some(40.0),
+            fixtures::RED,
+        ));
+        commands.push(set(
+            102,
+            "LayoutCssStyle",
+            "flexGrow",
+            CommandValue::Number(1.0),
+        ));
+        commands.extend(keyed_double_frames(1000, keys::WIDTH_KIND + 1, frames));
+        live.apply(&commands).expect("setup");
+        live.frame(0.0);
+
+        let before = frame_of(&live.object(100));
+        assert!(
+            (before.2 - 200.0).abs() < 1e-3 && (before.3 - 40.0).abs() < 1e-3,
+            "{label}: expected flex-grown size (200, 40) before leaving, got {before:?}"
+        );
+
+        live.apply(&[exit(ObjectRef::Id(100), 1000, &[Some(ObjectRef::Id(102))])])
+            .expect("100 leaves");
+
+        for &(dt, expected_w, points) in samples {
+            let drawn = live.frame(dt);
+            let got = frame_of(&live.object(100));
+            assert!(
+                (got.0 - before.0).abs() < 1e-3
+                    && (got.1 - before.1).abs() < 1e-3
+                    && (got.2 - expected_w).abs() < 1e-3
+                    && (got.3 - 40.0).abs() < 1e-3,
+                "{label} at dt={dt}: expected width {expected_w} (height 40), got {got:?}"
+            );
+            let red_line = drawn
+                .lines()
+                .find(|line| line.contains("color=0xffff0000"))
+                .unwrap_or("");
+            assert!(
+                red_line.contains(points),
+                "{label} at dt={dt}: expected red path {points}, got `{red_line}`"
+            );
+        }
+
+        live.frame(0.3);
+        assert!(
+            live.instance.command_object(100).is_none(),
+            "{label}: dropped after exit ends"
+        );
+    }
+}

@@ -9717,6 +9717,312 @@ fn refuses_an_after_out_of_batch_order_under_a_new_parent() {
     );
 }
 
+fn new_flex_row_commands(id: CommandId, parent: ObjectRef) -> Vec<Command> {
+    vec![
+        Command::Create {
+            id,
+            kind: LAYOUT_COMPONENT,
+            parent: Some(parent),
+            after: None,
+        },
+        Command::Create {
+            id: id + 1,
+            kind: kind("LayoutComponentStyle"),
+            parent: Some(ObjectRef::Id(id)),
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(id),
+            property: key("LayoutComponent", "styleId"),
+            value: CommandValue::Id(ObjectRef::Id(id + 1)),
+        },
+        Command::Create {
+            id: id + 2,
+            kind: kind("LayoutCssStyle"),
+            parent: Some(ObjectRef::Id(id)),
+            after: Some(ObjectRef::Id(id + 1)),
+        },
+        Command::Set {
+            object: ObjectRef::Id(id + 2),
+            property: key("LayoutCssStyle", "display"),
+            value: CommandValue::Unsigned(1),
+        },
+        Command::Set {
+            object: ObjectRef::Id(id + 2),
+            property: key("LayoutCssStyle", "widthKind"),
+            value: CommandValue::Unsigned(1),
+        },
+        Command::Set {
+            object: ObjectRef::Id(id + 2),
+            property: key("LayoutCssStyle", "width"),
+            value: CommandValue::Number(200.0),
+        },
+        Command::Set {
+            object: ObjectRef::Id(id + 2),
+            property: key("LayoutCssStyle", "heightKind"),
+            value: CommandValue::Unsigned(1),
+        },
+        Command::Set {
+            object: ObjectRef::Id(id + 2),
+            property: key("LayoutCssStyle", "height"),
+            value: CommandValue::Number(40.0),
+        },
+    ]
+}
+
+#[test]
+fn create_under_new_parent_after_none_places_child_first() {
+    // Parent P (10), child A (20), then child B (30) with after: None (B before A).
+    let mut shuffled = new_flex_row_commands(10, ObjectRef::Loaded(3));
+    shuffled.extend(box_commands(
+        20,
+        ObjectRef::Id(10),
+        Some(ObjectRef::Id(12)),
+        fixtures::RED,
+    ));
+    shuffled.extend(box_commands(30, ObjectRef::Id(10), None, fixtures::GREEN));
+
+    let live = Live::load(&fixtures::flex_row()).expect("flex_row loads");
+    live.apply(&shuffled)
+        .expect("Create under new parent with after: None applies");
+    let live_snaps = live.snapshots();
+
+    let mut ordered = new_flex_row_commands(10, ObjectRef::Loaded(3));
+    ordered.extend(box_commands(
+        20,
+        ObjectRef::Id(10),
+        Some(ObjectRef::Id(12)),
+        fixtures::GREEN,
+    ));
+    ordered.extend(box_commands(
+        30,
+        ObjectRef::Id(10),
+        Some(ObjectRef::Id(20)),
+        fixtures::RED,
+    ));
+    let reference = Live::load(&fixtures::flex_row()).expect("flex_row loads");
+    reference.apply(&ordered).expect("ordered batch applies");
+    let ref_snaps = reference.snapshots();
+
+    // B (green) sits before A (red) in layout and draw stream.
+    assert_eq!(live_snaps[0].stream, ref_snaps[0].stream);
+    assert_eq!(live_snaps[1].stream, ref_snaps[1].stream);
+    let b_frame = frame_of(&live.object(30));
+    let a_frame = frame_of(&live.object(20));
+    assert!(
+        b_frame.0 < a_frame.0,
+        "B ({b_frame:?}) must lay out before A ({a_frame:?})"
+    );
+}
+
+#[test]
+fn create_under_new_parent_after_earlier_sibling_places_child_between() {
+    // Parent P (10), child A (20), child B (30, after A), then child C (40, after A).
+    let mut shuffled = new_flex_row_commands(10, ObjectRef::Loaded(3));
+    shuffled.extend(box_commands(
+        20,
+        ObjectRef::Id(10),
+        Some(ObjectRef::Id(12)),
+        fixtures::RED,
+    ));
+    shuffled.extend(box_commands(
+        30,
+        ObjectRef::Id(10),
+        Some(ObjectRef::Id(20)),
+        fixtures::GREEN,
+    ));
+    shuffled.extend(box_commands(
+        40,
+        ObjectRef::Id(10),
+        Some(ObjectRef::Id(20)),
+        fixtures::BLUE,
+    ));
+
+    let live = Live::load(&fixtures::flex_row()).expect("flex_row loads");
+    live.apply(&shuffled)
+        .expect("Create under new parent after earlier sibling applies");
+    let live_snaps = live.snapshots();
+
+    // Reference built in final order: P, A (red), C (blue), B (green).
+    let mut ordered = new_flex_row_commands(10, ObjectRef::Loaded(3));
+    ordered.extend(box_commands(
+        20,
+        ObjectRef::Id(10),
+        Some(ObjectRef::Id(12)),
+        fixtures::RED,
+    ));
+    ordered.extend(box_commands(
+        30,
+        ObjectRef::Id(10),
+        Some(ObjectRef::Id(20)),
+        fixtures::BLUE,
+    ));
+    ordered.extend(box_commands(
+        40,
+        ObjectRef::Id(10),
+        Some(ObjectRef::Id(30)),
+        fixtures::GREEN,
+    ));
+    let reference = Live::load(&fixtures::flex_row()).expect("flex_row loads");
+    reference.apply(&ordered).expect("ordered batch applies");
+    let ref_snaps = reference.snapshots();
+
+    assert_eq!(first_difference(&ref_snaps, &live_snaps), None);
+}
+
+#[test]
+fn create_non_box_children_out_of_order_under_new_parent() {
+    // New box (10) with Fill1 (red, after style/css), then Fill2 (green, after: None)
+    // so Fill2 paints before Fill1 (red paints over green).
+    let mut shuffled = new_flex_row_commands(10, ObjectRef::Loaded(3));
+    shuffled.extend([
+        Command::Create {
+            id: 20,
+            kind: kind("Fill"),
+            parent: Some(ObjectRef::Id(10)),
+            after: Some(ObjectRef::Id(12)),
+        },
+        Command::Create {
+            id: 21,
+            kind: kind("SolidColor"),
+            parent: Some(ObjectRef::Id(20)),
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(21),
+            property: key("SolidColor", "colorValue"),
+            value: CommandValue::Color(fixtures::RED),
+        },
+        Command::Create {
+            id: 30,
+            kind: kind("Fill"),
+            parent: Some(ObjectRef::Id(10)),
+            after: None,
+        },
+        Command::Create {
+            id: 31,
+            kind: kind("SolidColor"),
+            parent: Some(ObjectRef::Id(30)),
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(31),
+            property: key("SolidColor", "colorValue"),
+            value: CommandValue::Color(fixtures::GREEN),
+        },
+    ]);
+
+    let live = Live::load(&fixtures::flex_row()).expect("flex_row loads");
+    live.apply(&shuffled)
+        .expect("non-box Create under new parent with after: None applies");
+    let live_snaps = live.snapshots();
+
+    let mut ordered = new_flex_row_commands(10, ObjectRef::Loaded(3));
+    ordered.extend([
+        Command::Create {
+            id: 20,
+            kind: kind("Fill"),
+            parent: Some(ObjectRef::Id(10)),
+            after: Some(ObjectRef::Id(12)),
+        },
+        Command::Create {
+            id: 21,
+            kind: kind("SolidColor"),
+            parent: Some(ObjectRef::Id(20)),
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(21),
+            property: key("SolidColor", "colorValue"),
+            value: CommandValue::Color(fixtures::GREEN),
+        },
+        Command::Create {
+            id: 30,
+            kind: kind("Fill"),
+            parent: Some(ObjectRef::Id(10)),
+            after: Some(ObjectRef::Id(20)),
+        },
+        Command::Create {
+            id: 31,
+            kind: kind("SolidColor"),
+            parent: Some(ObjectRef::Id(30)),
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(31),
+            property: key("SolidColor", "colorValue"),
+            value: CommandValue::Color(fixtures::RED),
+        },
+    ]);
+    let reference = Live::load(&fixtures::flex_row()).expect("flex_row loads");
+    reference.apply(&ordered).expect("ordered batch applies");
+    let ref_snaps = reference.snapshots();
+
+    assert_eq!(live_snaps[0].stream, ref_snaps[0].stream);
+    assert_eq!(live_snaps[1].stream, ref_snaps[1].stream);
+}
+
+#[test]
+fn refuses_invalid_after_under_new_parent() {
+    // 1. `after` names a child created earlier in the batch under a DIFFERENT parent.
+    let mut different_parent = new_flex_row_commands(10, ObjectRef::Loaded(3));
+    different_parent.extend(new_flex_row_commands(20, ObjectRef::Loaded(3)));
+    different_parent.extend(box_commands(
+        30,
+        ObjectRef::Id(20),
+        Some(ObjectRef::Id(22)),
+        fixtures::RED,
+    ));
+    different_parent.push(Command::Create {
+        id: 40,
+        kind: LAYOUT_COMPONENT,
+        parent: Some(ObjectRef::Id(10)),
+        after: Some(ObjectRef::Id(30)),
+    });
+    assert_eq!(
+        refused(&different_parent).problem,
+        BatchProblem::AfterNotChild {
+            after: ObjectRef::Id(30),
+            parent: ObjectRef::Id(10),
+        }
+    );
+
+    // 2. `after` names the parent itself.
+    let mut self_parent = new_flex_row_commands(10, ObjectRef::Loaded(3));
+    self_parent.push(Command::Create {
+        id: 20,
+        kind: LAYOUT_COMPONENT,
+        parent: Some(ObjectRef::Id(10)),
+        after: Some(ObjectRef::Id(10)),
+    });
+    assert_eq!(
+        refused(&self_parent).problem,
+        BatchProblem::AfterNotChild {
+            after: ObjectRef::Id(10),
+            parent: ObjectRef::Id(10),
+        }
+    );
+
+    // 3. `after` names a child created LATER in the same batch.
+    let mut later_child = new_flex_row_commands(10, ObjectRef::Loaded(3));
+    later_child.push(Command::Create {
+        id: 20,
+        kind: LAYOUT_COMPONENT,
+        parent: Some(ObjectRef::Id(10)),
+        after: Some(ObjectRef::Id(30)),
+    });
+    later_child.extend(box_commands(
+        30,
+        ObjectRef::Id(10),
+        Some(ObjectRef::Id(12)),
+        fixtures::RED,
+    ));
+    assert_eq!(
+        refused(&later_child).problem,
+        BatchProblem::NoSuchObject(ObjectRef::Id(30))
+    );
+}
+
 #[test]
 fn refuses_a_set_before_its_create() {
     let mut commands = vec![Command::Set {

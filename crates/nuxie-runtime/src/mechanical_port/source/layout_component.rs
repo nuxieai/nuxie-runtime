@@ -682,6 +682,10 @@ pub struct LayoutComponent {
     /// out, so it keeps its last frames; it stays in the tree until the
     /// engine drops it. Runtime only, set once, never cleared.
     leaving: bool,
+    /// Our layer (UNIV-7983): held translate from a `DragSource` child during
+    /// active drag and spring-back. Composed into own transform at draw
+    /// without mutating authored `x` or `y`, and excluded from rest transforms.
+    drag_offset: Vec2D,
     /// Our layer (css_layout/group_opacity.rs): the picture a CSS box that
     /// clips both axes fades as. It belongs to one instance, so it's never
     /// copied.
@@ -772,6 +776,7 @@ impl Default for LayoutComponent {
             flight_corners: None,
             flight_shadow: None,
             leaving: false,
+            drag_offset: Vec2D::default(),
             group_picture: Default::default(),
             hosted_css_item: None,
             css_slot_frame: false,
@@ -2121,12 +2126,36 @@ impl LayoutComponent {
             self.layout_translation()
         }
     }
+    /// Our layer (UNIV-7983): held translate from a `DragSource` child.
+    pub(crate) fn drag_offset(&self) -> Vec2D {
+        self.drag_offset
+    }
+
+    /// Our layer (UNIV-7983): set one axis of the held drag translate without
+    /// touching authored `x` or `y`. Returns whether the value changed.
+    pub(crate) fn set_drag_offset_axis(
+        &mut self,
+        axis: crate::animation_follow::FollowAxis,
+        value: f32,
+    ) -> bool {
+        let slot = match axis {
+            crate::animation_follow::FollowAxis::X => &mut self.drag_offset.x,
+            crate::animation_follow::FollowAxis::Y => &mut self.drag_offset.y,
+        };
+        if slot.to_bits() == value.to_bits() {
+            return false;
+        }
+        *slot = value;
+        true
+    }
+
     pub fn build_own_transform(&self) -> Mat2D {
         self.build_own_transform_with(
             self.own_transform_values(),
             self.composes_layout_offset(),
             self.pivot_origin_x(),
             self.pivot_origin_y(),
+            self.drag_offset,
         )
     }
     /// Nuxie: this box's own transform at its resting place: only its keyed
@@ -2137,6 +2166,7 @@ impl LayoutComponent {
             self.composes_layout_offset(),
             self.pivot_origin_x(),
             self.pivot_origin_y(),
+            Vec2D::default(),
         )
     }
     fn own_transform_values(&self) -> OwnTransformValues {
@@ -2171,6 +2201,7 @@ impl LayoutComponent {
                 self.pivot_origin_x() * size.x,
                 self.pivot_origin_y() * size.y,
             ),
+            Vec2D::default(),
         )
     }
     /// Nuxie: `build_own_transform` with its pivot taken from `size`, as a
@@ -2184,6 +2215,7 @@ impl LayoutComponent {
                 self.pivot_origin_x() * size.x,
                 self.pivot_origin_y() * size.y,
             ),
+            self.drag_offset,
         )
     }
     fn build_own_transform_with(
@@ -2192,11 +2224,13 @@ impl LayoutComponent {
         composes_layout_offset: bool,
         origin_x: f32,
         origin_y: f32,
+        drag_offset: Vec2D,
     ) -> Mat2D {
         self.build_own_transform_sized(
             values,
             composes_layout_offset,
             self.origin_offset_with(origin_x, origin_y),
+            drag_offset,
         )
     }
     fn build_own_transform_sized(
@@ -2204,6 +2238,7 @@ impl LayoutComponent {
         values: OwnTransformValues,
         composes_layout_offset: bool,
         pivot: Vec2D,
+        drag_offset: Vec2D,
     ) -> Mat2D {
         // Outermost, matching TransformComponent's T * R * S, so the offset is
         // not rotated or scaled by our own transform.
@@ -2212,6 +2247,9 @@ impl LayoutComponent {
         } else {
             Mat2D::identity()
         };
+        if drag_offset.x != 0.0 || drag_offset.y != 0.0 {
+            own = Mat2D::from_translation(drag_offset) * own;
+        }
 
         // Pivot about the origin. The box stays put, so wrap rather than fold
         // into the frame.
@@ -2244,8 +2282,13 @@ impl LayoutComponent {
             .with_transform_mut(|local| *local = transform);
     }
     pub(crate) fn update_transform_for_artboard(&mut self, origin_x: f32, origin_y: f32) {
-        let transform =
-            self.build_own_transform_with(self.own_transform_values(), false, origin_x, origin_y);
+        let transform = self.build_own_transform_with(
+            self.own_transform_values(),
+            false,
+            origin_x,
+            origin_y,
+            Vec2D::default(),
+        );
         self.base
             .base
             .base
@@ -7513,6 +7556,8 @@ impl LayoutComponent {
             shown_at: _,
             // Left as it is: an exit, which ends with the box's drop.
             leaving: _,
+            // Held translate belongs to a live DragSource child.
+            drag_offset: _,
         } = self;
         in_flight
     }

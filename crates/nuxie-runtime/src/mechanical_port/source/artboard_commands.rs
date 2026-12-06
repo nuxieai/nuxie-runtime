@@ -3282,6 +3282,9 @@ impl Artboard {
         // An image or a text style is listed on the file asset it shows; it
         // leaves that list as it leaves the instance.
         for object in gone {
+            if object.is_type_of(crate::drag_source::DragSource::TYPE_KEY) {
+                crate::drag_source::DragSource::clear_parent_offset_occurrence(object);
+            }
             object.with_mut(|core| {
                 if let Some(referencer) = core.as_file_asset_referencer_mut() {
                     referencer.detach(object.clone());

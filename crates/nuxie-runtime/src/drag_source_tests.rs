@@ -3647,13 +3647,14 @@ fn static_page_nested_host_spring_back_respects_pause_and_collapse() {
         obj(&mut b, "LayoutComponentStyle", &[("parentId", U(0))]); // 2
         obj(
             &mut b,
-            "NestedArtboardLayout",
+            "LayoutComponent",
             &[
-                ("name", S("host")),
+                ("name", S("wrapper")),
                 ("parentId", U(0)),
-                ("artboardId", U(1)),
+                ("styleId", U(4)),
             ],
         ); // 3
+        obj(&mut b, "LayoutComponentStyle", &[("parentId", U(3))]); // 4
         obj(
             &mut b,
             "LayoutCssStyle",
@@ -3665,7 +3666,28 @@ fn static_page_nested_host_spring_back_respects_pause_and_collapse() {
                 ("heightKind", U(1)),
                 ("height", F(120.0)),
             ],
-        ); // 4
+        ); // 5
+        obj(
+            &mut b,
+            "NestedArtboardLayout",
+            &[
+                ("name", S("host")),
+                ("parentId", U(3)),
+                ("artboardId", U(1)),
+            ],
+        ); // 6
+        obj(
+            &mut b,
+            "LayoutCssStyle",
+            &[
+                ("parentId", U(6)),
+                ("display", U(1)),
+                ("widthKind", U(1)),
+                ("width", F(200.0)),
+                ("heightKind", U(1)),
+                ("height", F(120.0)),
+            ],
+        ); // 7
 
         // Artboard 1: child artboard with a draggable box and spring-back transition.
         obj(
@@ -3792,12 +3814,12 @@ fn static_page_nested_host_spring_back_respects_pause_and_collapse() {
                         .apply_commands(
                             &SceneObject::root(0),
                             &[Command::Set {
-                                object: ObjectRef::Loaded(4),
+                                object: ObjectRef::Loaded(5),
                                 property: DISPLAY_KEY,
                                 value: CommandValue::Unsigned(display),
                             }],
                         )
-                        .expect("set host display");
+                        .expect("set wrapper display");
                 },
             )))))
             .expect("install driver");
@@ -3808,7 +3830,7 @@ fn static_page_nested_host_spring_back_respects_pause_and_collapse() {
 
     let host = artboard
         .native_handle()
-        .with_artboard(|ab| ab.base.objects()[3].clone())
+        .with_artboard(|ab| ab.base.objects()[6].clone())
         .expect("nested host");
     let child_ab = host
         .with(|o| o.as_nested_artboard()?.artboard_instance_default())

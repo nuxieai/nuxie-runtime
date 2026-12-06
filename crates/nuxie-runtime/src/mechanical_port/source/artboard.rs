@@ -1296,6 +1296,19 @@ impl Artboard {
         })
     }
 
+    /// Our layer (UNIV-7709, UNIV-7983): whether a static page on this
+    /// instance needs the engine's pointer router: true when the object table
+    /// holds a `LayoutCssStyle` marked `pressable`, or a `DragSource` on a
+    /// CSS-mode artboard. Zero allocation.
+    pub(crate) fn needs_pointer_router(&self) -> bool {
+        let css_mode = self.base.base.is_css_mode();
+        self.objects.iter().flatten().any(|object| {
+            crate::mechanical_port::source::animation::press_group::pressable_element(object)
+                .is_some()
+                || (css_mode && object.is_type_of(crate::drag_source::DragSource::TYPE_KEY))
+        })
+    }
+
     /// Every drawable in the artboard, including layout proxies. This is much
     /// smaller than objects() and preserves relative Text order.
     pub fn drawables(&self) -> &[RuntimeDrawableOccurrence] {
@@ -9553,10 +9566,17 @@ impl RuntimeArtboardInstanceHandle {
     pub(crate) fn holds_pressable(&self) -> bool {
         self.with_artboard(|artboard| artboard.holds_pressable())
     }
-    /// Our layer (UNIV-7709): an empty state machine instance the engine
-    /// makes and binds to this instance, for a page whose playback has no
-    /// machine: with no layers, inputs or listeners, it routes presses to the
-    /// pressable elements and the tree's own kinds (scrolls, fields) only.
+    /// Our layer (UNIV-7709, UNIV-7983): whether a static page on this
+    /// instance needs the engine's pointer router (a pressable record, or a
+    /// `DragSource` on a CSS-mode artboard). Zero allocation.
+    pub(crate) fn needs_pointer_router(&self) -> bool {
+        self.with_artboard(|artboard| artboard.needs_pointer_router())
+    }
+    /// Our layer (UNIV-7709, UNIV-7983): an empty state machine instance the
+    /// engine makes and binds to this instance, for a page whose playback has
+    /// no machine: with no layers, inputs or listeners, it routes pointers and
+    /// keys to pressable elements, `DragSource` gestures and the tree's own
+    /// kinds (scrolls, fields) only.
     pub(crate) fn router_state_machine_handle(&self) -> Option<RuntimeStateMachineInstanceHandle> {
         let definition = self.core_handle().insert_sibling(StateMachine::default())?;
         Some(StateMachineInstance::new(definition, self.downgrade()))

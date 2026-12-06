@@ -856,6 +856,19 @@ impl CommandTree {
     pub(super) fn leaving_roots(&self) -> Vec<CoreHandle> {
         self.motions.leaving_roots()
     }
+
+    /// Outermost leaving roots in `dirty`, from the exit owner, with their
+    /// frozen origin and parent content-box available space (UNIV-7799).
+    pub(super) fn leaving_layout_roots(
+        &self,
+        dirty: &HashSet<CoreHandle>,
+    ) -> Vec<(
+        CoreHandle,
+        crate::mechanical_port::source::math::vec2d::Vec2D,
+        crate::mechanical_port::source::math::vec2d::Vec2D,
+    )> {
+        self.motions.leaving_layout_roots(dirty)
+    }
 }
 
 /// The highest id given on one instance, by a `Create` (an object or a part

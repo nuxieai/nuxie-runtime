@@ -5252,10 +5252,10 @@ impl Artboard {
                     .unwrap_or_default()
             })
             .unwrap_or_default();
-        for (leaving_root, origin, available) in roots {
+        for (leaving_root, layout_state) in roots {
             #[cfg(any(test, feature = "test-support"))]
             LAYOUT_PASS_COUNT.with(|count| count.set(count.get().wrapping_add(1)));
-            LayoutComponent::calculate_leaving_layout_occurrence(&leaving_root, origin, available);
+            LayoutComponent::calculate_leaving_layout_occurrence(&leaving_root, layout_state);
             LayoutComponent::update_layout_bounds_occurrence(&leaving_root, false);
         }
     }

@@ -3619,8 +3619,7 @@ impl LayoutComponent {
         paint: &CoreHandle,
     ) -> Option<(bool, u32, f32, nuxie_render_api::BlendMode, Option<u32>)> {
         use crate::mechanical_port::source::shapes::paint::{
-            shape_paint::{ShapePaintType, blend_mode_for_value},
-            shape_paint_mutator::ShapePaintMutator,
+            shape_paint::ShapePaintType, shape_paint_mutator::ShapePaintMutator,
             solid_color::SolidColor,
         };
         let (visible, mutator, blend_mode, fill_rule) = paint
@@ -3633,7 +3632,7 @@ impl LayoutComponent {
                 Some((
                     shape_paint.base.is_visible(),
                     shape_paint.paint()?,
-                    blend_mode_for_value(shape_paint.base.blend_mode_value()),
+                    shape_paint.resolved_blend_mode(),
                     behavior.fill_rule(),
                 ))
             })

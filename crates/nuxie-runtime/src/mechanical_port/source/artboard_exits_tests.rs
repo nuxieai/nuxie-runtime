@@ -3091,3 +3091,371 @@ fn a_leaving_box_inside_a_leaving_box_uses_one_solve_for_the_outer_root() {
     assert!(live.instance.command_object(300).is_none());
     assert!(!any_leaving(&live));
 }
+
+/// Follow-up test 1 (UNIV-7799): a box with auto width stretched across a
+/// column parent keeps its last width on every frame when its exit keys only
+/// height.
+#[test]
+fn a_column_stretched_auto_width_box_keeps_its_width_when_exit_keys_height() {
+    let height_key = key("LayoutCssStyle", "height");
+    let live = Live::load(&fixtures::flex_row()).expect("flex row");
+    let mut commands = sized_box_commands(
+        100,
+        ObjectRef::Loaded(3),
+        Some(ObjectRef::Loaded(16)),
+        Some(180.0),
+        Some(200.0),
+        fixtures::BLUE,
+    );
+    // Column parent (display: flex, flexDirection: column); default align-items
+    // stretches auto-width children to 180.
+    commands.push(set(
+        102,
+        "LayoutCssStyle",
+        "display",
+        CommandValue::Unsigned(1),
+    ));
+    commands.push(set(
+        102,
+        "LayoutCssStyle",
+        "flexDirection",
+        CommandValue::Unsigned(2),
+    ));
+    commands.extend(sized_box_commands(
+        200,
+        ObjectRef::Id(100),
+        Some(ObjectRef::Id(103)),
+        None,
+        Some(80.0),
+        fixtures::YELLOW,
+    ));
+    commands.push(set(
+        202,
+        "LayoutCssStyle",
+        "display",
+        CommandValue::Unsigned(1),
+    ));
+    commands.extend(sized_box_commands(
+        250,
+        ObjectRef::Id(200),
+        Some(ObjectRef::Id(203)),
+        Some(30.0),
+        Some(20.0),
+        fixtures::GREEN,
+    ));
+    commands.extend(sized_box_commands(
+        300,
+        ObjectRef::Id(100),
+        Some(ObjectRef::Id(200)),
+        None,
+        Some(40.0),
+        fixtures::RED,
+    ));
+    commands.extend(keyed_double_frames(
+        1000,
+        height_key,
+        &[(0, 80.0), (48, 0.0), (60, 0.0)],
+    ));
+    live.apply(&commands).expect("column setup");
+    live.frame(0.0);
+
+    let before = frame_of(&live.object(200));
+    assert!(
+        (before.2 - 180.0).abs() < 1e-3 && (before.3 - 80.0).abs() < 1e-3,
+        "200 stretched to 180x80 before leaving, got {before:?}"
+    );
+    let origin = (before.0, before.1);
+
+    live.apply(&[exit(ObjectRef::Id(200), 1000, &[Some(ObjectRef::Id(202))])])
+        .expect("200 leaves");
+
+    for (dt, expected_height) in [(0.0, 80.0), (0.4, 40.0), (0.45, 0.0)] {
+        live.frame(dt);
+        let frame = frame_of(&live.object(200));
+        assert!(
+            (frame.2 - 180.0).abs() < 1e-3,
+            "width at dt={dt}: got {}, expected 180",
+            frame.2
+        );
+        assert!(
+            (frame.3 - expected_height).abs() < 1e-3,
+            "height at dt={dt}: got {}, expected {expected_height}",
+            frame.3
+        );
+        assert_eq!((frame.0, frame.1), origin, "origin unchanged");
+        assert!(
+            frame_of(&live.object(300)).1.abs() < 1e-3,
+            "sibling 300 moved up to y=0 immediately"
+        );
+    }
+
+    live.frame(0.5);
+    assert!(live.instance.command_object(200).is_none());
+}
+
+/// Follow-up test 2 (UNIV-7799): a box with flex-grow 1 in a row (grown wider
+/// than its content) keeps its grown width when its exit keys only height.
+#[test]
+fn a_flex_grow_box_keeps_its_grown_width_when_exit_keys_height() {
+    let height_key = key("LayoutCssStyle", "height");
+    let live = Live::load(&fixtures::flex_row()).expect("flex row");
+    // flex_row is 300 wide with three 40px loaded boxes (120px), leaving 180px
+    // for box 100 with flex-grow: 1.
+    let mut commands = sized_box_commands(
+        100,
+        ObjectRef::Loaded(3),
+        Some(ObjectRef::Loaded(16)),
+        None,
+        Some(80.0),
+        fixtures::YELLOW,
+    );
+    commands.push(set(
+        102,
+        "LayoutCssStyle",
+        "display",
+        CommandValue::Unsigned(1),
+    ));
+    commands.push(set(
+        102,
+        "LayoutCssStyle",
+        "flexGrow",
+        CommandValue::Number(1.0),
+    ));
+    commands.extend(sized_box_commands(
+        150,
+        ObjectRef::Id(100),
+        Some(ObjectRef::Id(103)),
+        Some(40.0),
+        Some(20.0),
+        fixtures::BLUE,
+    ));
+    commands.extend(keyed_double_frames(
+        1000,
+        height_key,
+        &[(0, 80.0), (48, 0.0), (60, 0.0)],
+    ));
+    live.apply(&commands).expect("flex-grow setup");
+    live.frame(0.0);
+
+    let before = frame_of(&live.object(100));
+    assert!(
+        (before.2 - 180.0).abs() < 1e-3 && (before.3 - 80.0).abs() < 1e-3,
+        "100 grew to 180x80 before leaving, got {before:?}"
+    );
+    let origin = (before.0, before.1);
+
+    live.apply(&[exit(ObjectRef::Id(100), 1000, &[Some(ObjectRef::Id(102))])])
+        .expect("100 leaves");
+
+    for (dt, expected_height) in [(0.0, 80.0), (0.4, 40.0), (0.45, 0.0)] {
+        live.frame(dt);
+        let frame = frame_of(&live.object(100));
+        assert!(
+            (frame.2 - 180.0).abs() < 1e-3,
+            "grown width at dt={dt}: got {}, expected 180",
+            frame.2
+        );
+        assert!(
+            (frame.3 - expected_height).abs() < 1e-3,
+            "height at dt={dt}: got {}, expected {expected_height}",
+            frame.3
+        );
+        assert_eq!((frame.0, frame.1), origin, "origin unchanged");
+    }
+
+    live.frame(0.5);
+    assert!(live.instance.command_object(100).is_none());
+}
+
+/// Follow-up test 3 (UNIV-7799): a box with width 50% whose exit keys only
+/// opacity and its child's width keeps its last width in layout (both unshrunk
+/// at 150px and shrunk by row siblings below 150px); the child's key changes
+/// only the child and its inner sibling.
+#[test]
+fn a_percent_width_box_keeps_its_last_width_when_exit_keys_opacity_and_child_width() {
+    let width_key = key("LayoutCssStyle", "width");
+    for (label, tight_row) in [("unshrunk", false), ("shrunk-by-siblings", true)] {
+        let live = Live::load(&fixtures::flex_row()).expect("flex row");
+        let mut commands = sized_box_commands(
+            100,
+            ObjectRef::Loaded(3),
+            Some(ObjectRef::Loaded(16)),
+            None,
+            Some(40.0),
+            fixtures::YELLOW,
+        );
+        commands.push(set(
+            102,
+            "LayoutCssStyle",
+            "display",
+            CommandValue::Unsigned(1),
+        ));
+        commands.push(set(
+            102,
+            "LayoutCssStyle",
+            "widthKind",
+            CommandValue::Unsigned(7),
+        ));
+        commands.push(set(
+            102,
+            "LayoutCssStyle",
+            "widthPercent",
+            CommandValue::Number(50.0),
+        ));
+        commands.extend(sized_box_commands(
+            300,
+            ObjectRef::Id(100),
+            Some(ObjectRef::Id(103)),
+            Some(60.0),
+            Some(20.0),
+            fixtures::BLUE,
+        ));
+        commands.extend(sized_box_commands(
+            400,
+            ObjectRef::Id(100),
+            Some(ObjectRef::Id(300)),
+            Some(30.0),
+            Some(20.0),
+            fixtures::GREEN,
+        ));
+        if tight_row {
+            // Loaded boxes (120px) + 50% box (150px) + 500 (120px) = 390px in a
+            // 300px row, so flex-shrink shrinks 100 below 150px.
+            commands.extend(sized_box_commands(
+                500,
+                ObjectRef::Loaded(3),
+                Some(ObjectRef::Id(100)),
+                Some(120.0),
+                Some(40.0),
+                fixtures::RED,
+            ));
+        }
+        // Two-slot exit: slot 0 fades opacity 1 -> 0, slot 1 narrows child
+        // 300's width 60 -> 20.
+        commands.extend([
+            part(1000, "LinearAnimation"),
+            set(1000, "LinearAnimation", "fps", CommandValue::Unsigned(60)),
+            set(
+                1000,
+                "LinearAnimation",
+                "duration",
+                CommandValue::Unsigned(60),
+            ),
+            part(1001, "KeyedObject"),
+            set(1001, "KeyedObject", "objectId", CommandValue::Unsigned(0)),
+            part(1002, "KeyedProperty"),
+            set(
+                1002,
+                "KeyedProperty",
+                "propertyKey",
+                CommandValue::Unsigned(OPACITY.into()),
+            ),
+            part(1003, "KeyFrameDouble"),
+            set(1003, "KeyFrameDouble", "frame", CommandValue::Unsigned(0)),
+            set(
+                1003,
+                "KeyFrameDouble",
+                "interpolationType",
+                CommandValue::Unsigned(1),
+            ),
+            set(1003, "KeyFrameDouble", "value", CommandValue::Number(1.0)),
+            part(1004, "KeyFrameDouble"),
+            set(1004, "KeyFrameDouble", "frame", CommandValue::Unsigned(60)),
+            set(
+                1004,
+                "KeyFrameDouble",
+                "interpolationType",
+                CommandValue::Unsigned(1),
+            ),
+            set(1004, "KeyFrameDouble", "value", CommandValue::Number(0.0)),
+            part(1005, "KeyedObject"),
+            set(1005, "KeyedObject", "objectId", CommandValue::Unsigned(1)),
+            part(1006, "KeyedProperty"),
+            set(
+                1006,
+                "KeyedProperty",
+                "propertyKey",
+                CommandValue::Unsigned(width_key.into()),
+            ),
+            part(1007, "KeyFrameDouble"),
+            set(1007, "KeyFrameDouble", "frame", CommandValue::Unsigned(0)),
+            set(
+                1007,
+                "KeyFrameDouble",
+                "interpolationType",
+                CommandValue::Unsigned(1),
+            ),
+            set(1007, "KeyFrameDouble", "value", CommandValue::Number(60.0)),
+            part(1008, "KeyFrameDouble"),
+            set(1008, "KeyFrameDouble", "frame", CommandValue::Unsigned(60)),
+            set(
+                1008,
+                "KeyFrameDouble",
+                "interpolationType",
+                CommandValue::Unsigned(1),
+            ),
+            set(1008, "KeyFrameDouble", "value", CommandValue::Number(20.0)),
+        ]);
+        live.apply(&commands).expect("percent setup");
+        live.frame(0.0);
+
+        let before = frame_of(&live.object(100));
+        if tight_row {
+            assert!(
+                before.2 < 149.0 && before.2 > 0.0,
+                "{label}: expected shrunk width < 150, got {}",
+                before.2
+            );
+        } else {
+            assert!(
+                (before.2 - 150.0).abs() < 1e-3,
+                "{label}: expected 150, got {}",
+                before.2
+            );
+        }
+
+        live.apply(&[exit(
+            ObjectRef::Id(100),
+            1000,
+            &[Some(ObjectRef::Id(100)), Some(ObjectRef::Id(302))],
+        )])
+        .expect("100 leaves");
+
+        for (dt, expected_opacity, expected_child_width) in
+            [(0.0, 1.0, 60.0), (0.5, 0.5, 40.0), (0.4, 0.1, 24.0)]
+        {
+            live.frame(dt);
+            let outer = frame_of(&live.object(100));
+            let inner = frame_of(&live.object(300));
+            let inner_sibling = frame_of(&live.object(400));
+            assert!(
+                (outer.2 - before.2).abs() < 1e-3 && (outer.3 - before.3).abs() < 1e-3,
+                "{label} at dt={dt}: outer kept last size {:?}, got {:?}",
+                (before.2, before.3),
+                (outer.2, outer.3)
+            );
+            assert_eq!(
+                (outer.0, outer.1),
+                (before.0, before.1),
+                "{label}: origin unchanged"
+            );
+            assert!(
+                (opacity(&live.object(100)) - expected_opacity).abs() < 1e-3,
+                "{label}: opacity"
+            );
+            assert!(
+                (inner.2 - expected_child_width).abs() < 1e-3,
+                "{label}: inner width got {}, expected {expected_child_width}",
+                inner.2
+            );
+            assert!(
+                (inner_sibling.0 - expected_child_width).abs() < 1e-3,
+                "{label}: inner sibling x got {}, expected {expected_child_width}",
+                inner_sibling.0
+            );
+        }
+
+        live.frame(0.5);
+        assert!(live.instance.command_object(100).is_none());
+    }
+}

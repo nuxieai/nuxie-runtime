@@ -224,6 +224,7 @@ class AbiAndElfContractTests(unittest.TestCase):
         self.assertIn("nux_player_set_global_view_model", partitions["portable"])
         self.assertIn("nux_player_trust_pointer_times", partitions["portable"])
         self.assertIn("nux_player_set_reduce_motion", partitions["portable"])
+        self.assertIn("nux_player_set_drag_start_distance", partitions["portable"])
         self.assertIn("nux_file_set_value_markers", partitions["portable"])
         self.assertIn("nux_file_set_value_rules", partitions["portable"])
         self.assertIn("nux_file_set_rule_groups", partitions["portable"])

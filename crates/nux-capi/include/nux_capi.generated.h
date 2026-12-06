@@ -3665,6 +3665,17 @@ NuxStatus nux_player_semantic_snapshot(const struct NuxPlayer *player,
                                        struct NuxSemanticSnapshot **out_snapshot);
 
 /**
+ * Set the distance in points a pointer must travel before a press on a
+ * `DragSource` element becomes a drag. Shorter moves stay a tap. When
+ * never set, a player defaults to 4 points (used on the web and in Play).
+ * Phone hosts pass their platform's pan start distance. Does not change
+ * any `ScrollConstraint`'s own threshold. Any kind of player takes it.
+ * Returns INVALID_ARGUMENT if `distance_points` is negative or not finite,
+ * keeping the previous value.
+ */
+NuxStatus nux_player_set_drag_start_distance(struct NuxPlayer *player, float distance_points);
+
+/**
  * Set a named global on a state-machine player. The player retains the shared
  * instance; NULL clears the override and binds a fresh file-authored default.
  * Bindings observe the instance from the next step, including nested copies

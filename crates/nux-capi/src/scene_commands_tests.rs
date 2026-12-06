@@ -2215,3 +2215,221 @@ fn a_nested_and_list_row_swipe_reports_path_and_row_keys_through_capi() {
         assert_eq!(nux_file_free(file), NuxStatus::Ok);
     }
 }
+
+/// `nux_player_set_drag_start_distance` defaults to 4 points, accepts a
+/// host-configured distance such as 10 points (9.9 stays a tap, 10.1 starts
+/// the drag), and refuses negative or non-finite values while keeping the
+/// previous value.
+#[test]
+fn nux_player_set_drag_start_distance_controls_threshold_and_refuses_bad_input() {
+    use crate::{
+        NUX_PLAYER_POINTER_KIND_DOWN, NUX_PLAYER_POINTER_KIND_MOVE, NUX_PLAYER_POINTER_KIND_UP,
+        NuxPlayerPointerEvent, NuxPlayerStep, NuxPlayerStepInfo, nux_artboard_instance_free,
+        nux_artboard_instance_new, nux_file_free, nux_file_import, nux_player_free,
+        nux_player_new_default, nux_player_new_static, nux_player_set_drag_start_distance,
+        nux_player_step, nux_player_step_result_free, nux_player_step_result_info,
+    };
+    use nuxie_runtime::occurrence_fixture::{PageMachine, two_uses_fixture};
+
+    let bytes = two_uses_fixture(PageMachine::OneLayer);
+    let mut file = std::ptr::null_mut();
+    let mut instance = std::ptr::null_mut();
+    let mut player = std::ptr::null_mut();
+    unsafe {
+        assert_eq!(
+            nux_file_import(
+                bytes.as_ptr(),
+                bytes.len(),
+                &crate::NuxRenderCallbacks::default(),
+                &mut file
+            ),
+            NuxStatus::Ok
+        );
+        assert_eq!(
+            nux_artboard_instance_new(file, 0, &mut instance),
+            NuxStatus::Ok
+        );
+        assert_eq!(nux_player_new_default(instance, &mut player), NuxStatus::Ok);
+    }
+
+    let mut driver = Driver::default();
+    let table = NuxPlayerDriver {
+        struct_size: size_of_u32::<NuxPlayerDriver>(),
+        context: (&raw mut driver).cast(),
+        drive: Some(drive),
+        release: None,
+    };
+    unsafe {
+        assert_eq!(nux_player_driver_set(player, &table), NuxStatus::Ok);
+    }
+
+    let create_batch = vec![
+        Command::Create {
+            id: 500,
+            kind: kind("LayoutComponent"),
+            parent: Some(ObjectRef::Loaded(0)),
+            after: None,
+        },
+        Command::Create {
+            id: 501,
+            kind: kind("LayoutComponentStyle"),
+            parent: Some(ObjectRef::Id(500)),
+            after: None,
+        },
+        set(
+            500,
+            "LayoutComponent",
+            "styleId",
+            CommandValue::Id(ObjectRef::Id(501)),
+        ),
+        Command::Create {
+            id: 502,
+            kind: kind("LayoutCssStyle"),
+            parent: Some(ObjectRef::Id(500)),
+            after: Some(ObjectRef::Id(501)),
+        },
+        set(
+            502,
+            "LayoutCssStyle",
+            "flexShrink",
+            CommandValue::Number(0.0),
+        ),
+        set(
+            502,
+            "LayoutCssStyle",
+            "widthKind",
+            CommandValue::Unsigned(1),
+        ),
+        set(502, "LayoutCssStyle", "width", CommandValue::Number(120.0)),
+        set(
+            502,
+            "LayoutCssStyle",
+            "heightKind",
+            CommandValue::Unsigned(1),
+        ),
+        set(502, "LayoutCssStyle", "height", CommandValue::Number(120.0)),
+        set(
+            502,
+            "LayoutCssStyle",
+            "pressable",
+            CommandValue::Unsigned(1),
+        ),
+        Command::Create {
+            id: 503,
+            kind: kind("DragSource"),
+            parent: Some(ObjectRef::Id(500)),
+            after: Some(ObjectRef::Id(502)),
+        },
+        set(503, "DragSource", "axis", CommandValue::Unsigned(1)),
+        set(503, "DragSource", "armedPositive", CommandValue::Bool(true)),
+        set(503, "DragSource", "armedNegative", CommandValue::Bool(true)),
+    ];
+    driver.calls = vec![Call::Apply {
+        bytes: encode_commands(&create_batch).expect("encodes pressable drag create"),
+        path: Vec::new(),
+    }];
+    unsafe {
+        step(player);
+    }
+    assert_eq!(driver.read.len(), 1);
+    assert_eq!(driver.read[0].refusal, NUX_SCENE_COMMAND_REFUSAL_NONE);
+
+    let run_gesture = |pointer_id: i32, dx: f32| -> (usize, usize) {
+        let pointers = [
+            NuxPlayerPointerEvent {
+                kind: NUX_PLAYER_POINTER_KIND_DOWN,
+                x: 20.0,
+                y: 20.0,
+                pointer_id,
+                timestamp_seconds: 0.0,
+            },
+            NuxPlayerPointerEvent {
+                kind: NUX_PLAYER_POINTER_KIND_MOVE,
+                x: 20.0 + dx,
+                y: 20.0,
+                pointer_id,
+                timestamp_seconds: 0.05,
+            },
+            NuxPlayerPointerEvent {
+                kind: NUX_PLAYER_POINTER_KIND_UP,
+                x: 20.0 + dx,
+                y: 20.0,
+                pointer_id,
+                timestamp_seconds: 0.1,
+            },
+        ];
+        let step_input = NuxPlayerStep {
+            struct_size: size_of_u32::<NuxPlayerStep>(),
+            elapsed_seconds: 0.016,
+            pointers: pointers.as_ptr(),
+            pointer_count: pointers.len(),
+            ..NuxPlayerStep::default()
+        };
+        let mut result = std::ptr::null_mut();
+        unsafe {
+            assert_eq!(
+                nux_player_step(player, &step_input, &mut result),
+                NuxStatus::Ok
+            );
+            let mut info = NuxPlayerStepInfo::default();
+            assert_eq!(
+                nux_player_step_result_info(result, &mut info),
+                NuxStatus::Ok
+            );
+            let counts = (info.taken_pointer_count, info.press_count);
+            nux_player_step_result_free(result);
+            counts
+        }
+    };
+
+    // Default 4 points: 3.9 stays a tap, 4.1 starts drag.
+    assert_eq!(run_gesture(1, 3.9), (0, 1));
+    assert_eq!(run_gesture(2, 4.1), (1, 0));
+
+    // Set distance to 10 points; refuse bad inputs and verify 10 points is kept.
+    unsafe {
+        assert_eq!(
+            nux_player_set_drag_start_distance(std::ptr::null_mut(), 10.0),
+            NuxStatus::NullArgument
+        );
+        assert_eq!(
+            nux_player_set_drag_start_distance(player, 10.0),
+            NuxStatus::Ok
+        );
+        for bad in [-0.1f32, -10.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(
+                nux_player_set_drag_start_distance(player, bad),
+                NuxStatus::InvalidArgument
+            );
+        }
+    }
+
+    // 9.9 stays a tap, 10.1 starts drag.
+    assert_eq!(run_gesture(3, 9.9), (0, 1));
+    assert_eq!(run_gesture(4, 10.1), (1, 0));
+
+    // Static player also accepts the setter.
+    unsafe {
+        let mut static_instance = std::ptr::null_mut();
+        let mut static_player = std::ptr::null_mut();
+        assert_eq!(
+            nux_artboard_instance_new(file, 0, &mut static_instance),
+            NuxStatus::Ok
+        );
+        assert_eq!(
+            nux_player_new_static(static_instance, &mut static_player),
+            NuxStatus::Ok
+        );
+        assert_eq!(
+            nux_player_set_drag_start_distance(static_player, 10.0),
+            NuxStatus::Ok
+        );
+        assert_eq!(nux_player_free(static_player), NuxStatus::Ok);
+        assert_eq!(nux_artboard_instance_free(static_instance), NuxStatus::Ok);
+
+        assert_eq!(nux_player_driver_clear(player), NuxStatus::Ok);
+        assert_eq!(nux_player_free(player), NuxStatus::Ok);
+        assert_eq!(nux_artboard_instance_free(instance), NuxStatus::Ok);
+        assert_eq!(nux_file_free(file), NuxStatus::Ok);
+    }
+}

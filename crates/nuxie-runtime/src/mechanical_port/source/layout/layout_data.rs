@@ -8,6 +8,97 @@ use crate::mechanical_port::source::{
 };
 use taffy::prelude::Style;
 
+/// Built-in pressed-look ease duration in seconds (120 ms down, 120 ms back).
+pub(crate) const PRESS_LOOK_DURATION_SECONDS: f32 = 0.120;
+
+/// Our layer (UNIV-7604): per-box pressed-look hold and 120 ms ease state.
+/// `amount` runs from 0 (rest) to 1 (fully pressed) using the CSS ease-out
+/// curve `cubic-bezier(0, 0, 0.58, 1)` and retargets smoothly from the current
+/// `amount` without jumping.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct PressLookState {
+    pub(crate) held: bool,
+    pub(crate) easing: bool,
+    pub(crate) amount: f32,
+    pub(crate) from: f32,
+    pub(crate) to: f32,
+    pub(crate) elapsed: f32,
+}
+
+impl PressLookState {
+    /// Update whether a press group holds this box. Returns whether `held`
+    /// changed.
+    pub(crate) fn set_held(&mut self, held: bool) -> bool {
+        if self.held == held {
+            return false;
+        }
+        self.held = held;
+        let target = if held { 1.0 } else { 0.0 };
+        if (self.amount - target).abs() <= f32::EPSILON {
+            self.amount = target;
+            self.from = target;
+            self.to = target;
+            self.elapsed = PRESS_LOOK_DURATION_SECONDS;
+            self.easing = false;
+        } else {
+            self.from = self.amount;
+            self.to = target;
+            self.elapsed = 0.0;
+            self.easing = true;
+        }
+        true
+    }
+
+    /// Advance the 120 ms ease by `dt` seconds. Returns whether `amount`
+    /// changed.
+    pub(crate) fn advance(&mut self, dt: f32) -> bool {
+        if !self.easing || !dt.is_finite() || dt <= 0.0 {
+            return false;
+        }
+        self.elapsed += dt;
+        let prev = self.amount;
+        if self.elapsed >= PRESS_LOOK_DURATION_SECONDS {
+            self.elapsed = PRESS_LOOK_DURATION_SECONDS;
+            self.amount = self.to;
+            self.from = self.to;
+            self.easing = false;
+        } else {
+            let progress = (self.elapsed / PRESS_LOOK_DURATION_SECONDS).clamp(0.0, 1.0);
+            let eased = press_look_ease_out(progress);
+            self.amount = (self.from + (self.to - self.from) * eased).clamp(0.0, 1.0);
+        }
+        self.amount.to_bits() != prev.to_bits()
+    }
+
+    /// Snap back to rest on `SceneWriter::reset`. Returns whether any state
+    /// was active.
+    pub(crate) fn reset(&mut self) -> bool {
+        let was_active = self.held || self.easing || self.amount != 0.0;
+        *self = Self::default();
+        was_active
+    }
+}
+
+/// Evaluate CSS `ease-out` (`cubic-bezier(0, 0, 0.58, 1)`) through the
+/// engine's cubic interpolator solver.
+pub(crate) fn press_look_ease_out(progress: f32) -> f32 {
+    let progress = progress.clamp(0.0, 1.0);
+    if progress <= 0.0 {
+        return 0.0;
+    }
+    if progress >= 1.0 {
+        return 1.0;
+    }
+    let mut solver =
+        crate::mechanical_port::source::animation::cubic_interpolator_solver::CubicInterpolatorSolver::default();
+    solver.build(0.0, 0.58);
+    crate::mechanical_port::source::animation::cubic_interpolator_solver::CubicInterpolatorSolver::calc_bezier(
+        solver.get_t(progress),
+        0.0,
+        1.0,
+    )
+}
+
 pub struct LayoutData {
     #[cfg(feature = "tools")]
     pub children: Vec<CoreHandle>,
@@ -34,6 +125,9 @@ pub struct LayoutData {
     /// active drag and spring-back. Composed into own transform at draw
     /// without mutating authored `x` or `y`, and excluded from rest transforms.
     pub(crate) drag_offset: crate::mechanical_port::source::math::vec2d::Vec2D,
+    /// Our layer (UNIV-7604): held pressed-look amount and 120 ms ease state.
+    /// Applied at draw without mutating the element's own properties.
+    pub(crate) press_look: PressLookState,
     /// The owner's next bounds update takes its layout at once, not through
     /// its own interpolation. Set only with a new layout or a solve that
     /// makes one, so it never outlives the flight's last layout.
@@ -65,6 +159,7 @@ impl Default for LayoutData {
             node: None,
             flight_hold: None,
             drag_offset: crate::mechanical_port::source::math::vec2d::Vec2D::default(),
+            press_look: PressLookState::default(),
             snap_bounds: false,
             created_in_round: false,
         }

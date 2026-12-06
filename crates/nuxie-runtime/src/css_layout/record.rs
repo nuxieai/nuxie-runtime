@@ -289,7 +289,11 @@ impl Change {
                     keys::PRESS_BACKGROUND_COLOR | keys::PRESS_OPACITY | keys::PRESS_SCALE
                 ) =>
             {
-                mark_drawn_changed(&parent);
+                if parent.is_type_of(LayoutComponentBase::TYPE_KEY) {
+                    LayoutComponent::press_look_property_changed_occurrence(&parent, key);
+                } else {
+                    mark_drawn_changed(&parent);
+                }
             }
             // `visibility: hidden` is drawn, hit and read, never laid out: the
             // element and what inherits it resolve again (visibility.rs).

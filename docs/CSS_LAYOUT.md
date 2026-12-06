@@ -79,6 +79,9 @@ Doubles are bindable and animate. Enums are bindable and do not animate.
 | `direction` | 61005 `direction` | uint8 | 0 inherit, 1 ltr, 2 rtl | inherited (ltr at the root) |
 | `visibility` | 61109 `visibility` | uint8 | 0 visible, 1 hidden; it animates, every key holding its value (4.7) | inherited (visible at the root) |
 | none: Nuxie's own | 61110 `pressable` | uint8 | 0 no, 1 yes: the element takes presses with no listener (4.8); not keyable or bindable | 0, not pressable |
+| none: Nuxie's own | 61111 `pressBackgroundColor` | Color | ARGB color mixed over the box's background while pressed (4.8); not keyable or bindable | unset |
+| none: Nuxie's own | 61112 `pressOpacity` | double | 0 to 1, multiplies the box's fade while pressed (4.8); -1 unset; not keyable or bindable | -1, unset |
+| none: Nuxie's own | 61113 `pressScale` | double | above 0, multiplies the box's drawn scale about its center while pressed (4.8); -1 unset; not keyable or bindable | -1, unset |
 | `flex-direction` | 61006 `flexDirection` | uint8 | 0 row, 1 row-reverse, 2 column, 3 column-reverse | row |
 | `flex-wrap` | 61007 `flexWrap` | uint8 | 0 nowrap, 1 wrap, 2 wrap-reverse | nowrap |
 | `flex-grow` | 61008 `flexGrow` | double | number | 0 |
@@ -474,6 +477,8 @@ A state machine instance bound to the element's artboard derives a press group f
 - for a pressable text input, a change with its whole text whenever an edit leaves the text other than it last reported, and a submit with its text on Return pressed with no modifier in a single-line field, which the submit claims.
 
 A page with no state machine of its own routes its pointers, keys and text through an empty instance the engine binds to its artboard the first time its tree holds a pressable element, and from then on refuses a drop that would start an exit (4.6) as a machine's page does; a page whose tree never holds one makes none and takes its pointers as it always has. Files made in Rive carry no `pressable`, so nothing in them changes.
+
+A pressable CSS box may also carry `pressBackgroundColor` (61111), `pressOpacity` (61112) and `pressScale` (61113) on its `LayoutCssStyle` record for its pressed look (`:active`). Each property is unset by default, and an unset property leaves that part of the draw unchanged. While the box's press group holds a primary pointer (the innermost pressable that took the press, until pointer up, cancel, exit, reset or a scroll taking the pointer), the box eases a held amount from 0 to 1 over 120 ms with `cubic-bezier(0, 0, 0.58, 1)` and back over 120 ms on release, regardless of Reduce Motion. Nothing is written to the element's own properties: `pressBackgroundColor` mixes in the engine's color-transition space with the box's background fill (or transparent when it has none), `pressOpacity` multiplies the box's fade through CSS group opacity, and `pressScale` multiplies the drawn scale about the box's center without changing layout. Static pages advance while any pressed look is easing and settle once it finishes.
 
 ## 5. Leaf measurement
 

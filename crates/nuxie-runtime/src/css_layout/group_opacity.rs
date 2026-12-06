@@ -322,7 +322,7 @@ pub(crate) fn holds_fade(element: &dyn CoreObject) -> bool {
 }
 
 fn box_holds_fade(layout: &LayoutComponent) -> bool {
-    let own = layout.opacity();
+    let own = layout.effective_own_opacity();
     // A zoomed copy flying in place leaves its own opacity out.
     use crate::mechanical_port::source::generated::core_registry::CoreCapabilities;
     let skips_own = layout
@@ -448,7 +448,7 @@ fn box_run_is_whole(layout: &LayoutComponent) -> bool {
 /// The sort reads it while it holds the artboard's borrow, so it reads
 /// nothing of the artboard: it runs only where there are no draw rules.
 pub(crate) fn fades_as_context(layout: &LayoutComponent) -> bool {
-    layout.opacity() < 1.0 && layout.is_css_mode() && !layout.is_artboard()
+    layout.effective_own_opacity() < 1.0 && layout.is_css_mode() && !layout.is_artboard()
 }
 
 /// Whether `layout` opens a save/restore bracket (or picture) in the draw
@@ -478,7 +478,7 @@ fn run_holds_subtree(layout: &LayoutComponent) -> bool {
 /// when its children carry it.
 pub(crate) fn held_box_fade(layout: &LayoutComponent) -> f32 {
     if box_holds_fade(layout) {
-        layout.opacity()
+        layout.effective_own_opacity()
     } else {
         1.0
     }
@@ -623,7 +623,7 @@ pub(crate) fn draw_box(
             let layout = object.as_layout_component()?;
             (layout.is_css_mode() && !layout.is_artboard()).then(|| {
                 (
-                    layout.opacity(),
+                    layout.effective_own_opacity(),
                     held_box_fade(layout),
                     layout.group_picture.holds_canvas(),
                 )

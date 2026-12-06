@@ -123,10 +123,13 @@ pub(crate) fn update_render_opacity_super<T: TransformUpdate>(
             // Our layer: a CSS box or a Screen that fades as one picture
             // applies its own fade at its draw (css_layout/group_opacity.rs).
             let holds_fade = crate::css_layout::group_opacity::holds_fade(&*object);
+            let own_opacity = object
+                .as_layout_component()
+                .map(|layout| layout.effective_own_opacity());
             object
                 .as_transform_component_mut()
                 .expect("transform receiver")
-                .update_render_opacity_holding(opacity, holds_fade);
+                .update_render_opacity_holding_own(opacity, holds_fade, own_opacity);
         });
     }
 }
@@ -509,6 +512,18 @@ impl TransformComponent {
         parent_child_opacity: Option<f32>,
         holds_fade: bool,
     ) {
+        self.update_render_opacity_holding_own(parent_child_opacity, holds_fade, None);
+    }
+
+    /// `update_render_opacity_holding` with an optional effective own opacity
+    /// (e.g. a CSS box's pressed-look opacity multiplier) used when the element
+    /// does not hold its fade out of render opacity.
+    pub(crate) fn update_render_opacity_holding_own(
+        &mut self,
+        parent_child_opacity: Option<f32>,
+        holds_fade: bool,
+        own_opacity: Option<f32>,
+    ) {
         use crate::css_layout::lift::OpacityRoot;
         // A lifted copy leaves its ancestors' opacity out, and in a zoom its
         // own too: its lift applies the flight's.
@@ -520,7 +535,7 @@ impl TransformComponent {
         let mut opacity = if holds_fade {
             1.0
         } else {
-            self.base.base.base.opacity()
+            own_opacity.unwrap_or_else(|| self.base.base.base.opacity())
         };
         if let Some(parent_child_opacity) = parent_child_opacity {
             opacity *= parent_child_opacity;

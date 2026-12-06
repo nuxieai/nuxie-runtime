@@ -1503,6 +1503,10 @@ struct Owed {
     /// hosted instance: a static page takes elapsed time and keeps going until
     /// it lands.
     drag_spring_back: bool,
+    /// A box's pressed look is easing down or back on this page or a hosted
+    /// instance: a static page takes elapsed time and keeps going until it
+    /// settles.
+    pressed_look_easing: bool,
     /// A `PropertyTransition` is in flight on `PagePlayer::transitions`: a
     /// static page takes elapsed time and stays unsettled until it lands.
     transition_running: bool,
@@ -1516,17 +1520,21 @@ struct Owed {
 impl Owed {
     /// Whether a static page needs elapsed time on this step's advance.
     fn needs_time(&self) -> bool {
-        self.motion_playing || self.drag_spring_back || self.transition_running
+        self.motion_playing
+            || self.drag_spring_back
+            || self.pressed_look_easing
+            || self.transition_running
     }
 
     /// Whether the page keeps going because only time moves it on.
     fn keeps_going(&self) -> bool {
-        self.motion_playing || self.drag_spring_back
+        self.motion_playing || self.drag_spring_back || self.pressed_look_easing
     }
 
     fn any(&self) -> bool {
         self.motion_playing
             || self.drag_spring_back
+            || self.pressed_look_easing
             || self.transition_running
             || self.completion_queued
             || self.report_carried
@@ -1601,6 +1609,7 @@ impl PagePlayer {
         Owed {
             motion_playing: crate::Artboard::has_playing_motions(&root),
             drag_spring_back: crate::Artboard::has_springing_drag_sources(&root),
+            pressed_look_easing: crate::Artboard::has_easing_pressed_looks(&root),
             transition_running: self
                 .transitions
                 .try_borrow()

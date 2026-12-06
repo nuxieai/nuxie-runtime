@@ -1277,15 +1277,7 @@ end
     }
 
     fn artboard_video_handles(board: &RuntimeArtboardInstanceHandle) -> Vec<CoreHandle> {
-        board.with_artboard(|artboard| {
-            artboard
-                .objects()
-                .iter()
-                .flatten()
-                .filter(|object| object.is_type_of(nuxie_runtime::video::Video::TYPE_KEY))
-                .cloned()
-                .collect()
-        })
+        nuxie_runtime::video::artboard_videos(&board.core_handle())
     }
 
     /// E2 test 1 (image): imported scene file and command-built scene carrying
@@ -1304,7 +1296,7 @@ end
         ));
         let imported_stream = imported.draw_stream();
         assert!(
-            imported_stream.contains("drawImage image=0"),
+            imported_stream.contains("drawImage image={id=1,width=8,height=6"),
             "imported image input must draw ImageAsset 0: {imported_stream}"
         );
         assert!(
@@ -1342,7 +1334,10 @@ end
         ))
         .expect("create image input applies");
         let before = page.draw_stream();
-        assert!(before.contains("drawImage image=0"), "{before}");
+        assert!(
+            before.contains("drawImage image={id=1,width=8,height=6"),
+            "{before}"
+        );
         assert!(before.contains("(8,6)"), "{before}");
         // initWidth=8, updateCount=1 -> (8,1).
         assert!(before.contains("(8,1)"), "{before}");
@@ -1366,7 +1361,7 @@ end
         let after = page.draw_stream();
         assert_ne!(after, before);
         assert!(
-            after.contains("drawImage image=1"),
+            after.contains("drawImage image={id=1,width=16,height=10"),
             "next draw must show the new ImageAsset: {after}"
         );
         assert!(
@@ -1421,7 +1416,7 @@ end
             .expect("live imported video");
         let imported_stream = imported.draw_stream();
         assert!(
-            imported_stream.contains("drawImage image=2"),
+            imported_stream.contains("drawImage image={id=1,width=12,height=8"),
             "imported video input must draw the current frame: {imported_stream}"
         );
         assert!(
@@ -1463,8 +1458,13 @@ end
             .with_downcast_mut::<Video, _>(|video| {
                 assert!(video.drawn_by_script);
                 assert!(video.script_readers().contains(&drawable));
-                assert!(video.playback.wants_play());
                 video.playback.opened(0, 5.0);
+                let actions = video.playback.drain_actions();
+                assert!(
+                    actions.contains(&nuxie_runtime::video::playback::DecoderAction::Play),
+                    "self.clip:play() in init must enqueue DecoderAction::Play: {actions:?}"
+                );
+                assert!(video.playback.wants_play());
                 assert!(video.present(0, command_frame_1, 0.0));
             })
             .expect("live command video");
@@ -1489,7 +1489,7 @@ end
             .expect("live video");
         let after_frame_2 = by_command.draw_stream();
         assert!(
-            after_frame_2.contains("drawImage image=3"),
+            after_frame_2.contains("drawImage image={id=1,width=20,height=14"),
             "{after_frame_2}"
         );
         assert!(after_frame_2.contains("(20,14)"), "{after_frame_2}");

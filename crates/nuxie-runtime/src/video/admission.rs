@@ -39,7 +39,8 @@ impl ImportAdmission for VideoAdmission {
         self.accept(
             (self.playback_available
                 || !(object.is_type_of(Video::TYPE_KEY)
-                    || object.is_type_of(VideoAsset::TYPE_KEY)))
+                    || object.is_type_of(VideoAsset::TYPE_KEY)
+                    || object.is_type_of(crate::script_input_media::ScriptInputVideo::TYPE_KEY)))
                 && self.parent.as_ref().is_none_or(|p| p.admit_object(object)),
         )
     }

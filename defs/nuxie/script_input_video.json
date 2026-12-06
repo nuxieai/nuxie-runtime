@@ -1,0 +1,20 @@
+{
+  "name": "ScriptInputVideo",
+  "key": {
+    "int": 60009,
+    "string": "scriptinputvideo"
+  },
+  "extends": "custom_property.json",
+  "properties": {
+    "assetId": {
+      "type": "Id",
+      "typeRuntime": "uint",
+      "initialValue": "Core.missingId",
+      "initialValueRuntime": "-1",
+      "key": {
+        "int": 60049
+      },
+      "description": "Index of the file's VideoAsset supplied to the owning scripted object as a video userdata on self[name], with the scripted object counted as a reader."
+    }
+  }
+}

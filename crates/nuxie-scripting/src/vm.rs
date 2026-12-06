@@ -4353,6 +4353,116 @@ impl ScriptInstance for LuaScriptInstance {
             .map_err(|error| self.script_error(error))?;
         Ok(())
     }
+
+    fn set_image_input(
+        &mut self,
+        name: &str,
+        image: Option<std::rc::Rc<dyn nuxie_render_api::RenderImage>>,
+    ) -> std::result::Result<(), ScriptError> {
+        self.reset_execution_budget();
+        if self.table.is_none() {
+            return Ok(());
+        }
+        let table = self.live_table()?;
+        let lua = table.lua();
+        let value = match image {
+            Some(image) => Value::UserData(
+                lua.create_userdata(lua_image::ScriptedImage::from_render_image_rc(image))
+                    .map_err(|error| self.script_error(error))?,
+            ),
+            None => Value::Nil,
+        };
+        table
+            .set(name, value)
+            .map_err(|error| self.script_error(error))
+    }
+
+    fn set_image_input_core(
+        &mut self,
+        name: &ScriptCoreString,
+        image: Option<std::rc::Rc<dyn nuxie_render_api::RenderImage>>,
+    ) -> std::result::Result<(), ScriptError> {
+        self.reset_execution_budget();
+        if self.table.is_none() {
+            return Ok(());
+        }
+        let table = self.live_table()?;
+        let lua = table.lua();
+        let key = lua.create_string(name.as_c_str_bytes());
+        let value = match image {
+            Some(image) => Value::UserData(
+                lua.create_userdata(lua_image::ScriptedImage::from_render_image_rc(image))
+                    .map_err(|error| self.script_error(error))?,
+            ),
+            None => Value::Nil,
+        };
+        table
+            .set(key, value)
+            .map_err(|error| self.script_error(error))
+    }
+
+    fn set_video_input(
+        &mut self,
+        name: &str,
+        video: Option<nuxie_runtime::source::core::CoreHandle>,
+    ) -> std::result::Result<(), ScriptError> {
+        self.reset_execution_budget();
+        if self.table.is_none() {
+            return Ok(());
+        }
+        let table = self.live_table()?;
+        let lua = table.lua();
+        let alive = self
+            .context_alive
+            .clone()
+            .unwrap_or_else(|| Rc::new(Cell::new(true)));
+        let value = match video {
+            Some(handle) => Value::UserData(
+                lua.create_userdata(lua_video::ScriptVideo::new(
+                    handle,
+                    alive,
+                    Rc::clone(&self.context_mark_needs_update_requested),
+                ))
+                .map_err(|error| self.script_error(error))?,
+            ),
+            None => Value::Nil,
+        };
+        table
+            .set(name, value)
+            .map_err(|error| self.script_error(error))
+    }
+
+    fn set_video_input_core(
+        &mut self,
+        name: &ScriptCoreString,
+        video: Option<nuxie_runtime::source::core::CoreHandle>,
+    ) -> std::result::Result<(), ScriptError> {
+        self.reset_execution_budget();
+        if self.table.is_none() {
+            return Ok(());
+        }
+        let table = self.live_table()?;
+        let lua = table.lua();
+        let key = lua.create_string(name.as_c_str_bytes());
+        let alive = self
+            .context_alive
+            .clone()
+            .unwrap_or_else(|| Rc::new(Cell::new(true)));
+        let value = match video {
+            Some(handle) => Value::UserData(
+                lua.create_userdata(lua_video::ScriptVideo::new(
+                    handle,
+                    alive,
+                    Rc::clone(&self.context_mark_needs_update_requested),
+                ))
+                .map_err(|error| self.script_error(error))?,
+            ),
+            None => Value::Nil,
+        };
+        table
+            .set(key, value)
+            .map_err(|error| self.script_error(error))
+    }
 }
 
 fn tracked_script_error(

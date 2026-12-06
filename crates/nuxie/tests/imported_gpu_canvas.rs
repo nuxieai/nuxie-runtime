@@ -1162,8 +1162,7 @@ return function(context)
     end
     local layout = GPUBindGroupLayout.new {
         groupIndex = 0,
-        shader = { module = shader, entryPoint = "chosen_vertex" },
-        fragment = { module = shader, entryPoint = "chosen_fragment" },
+        shader = shader,
     }
     local pipeline = GPUPipeline.new {
         vertex = { module = shader, entryPoint = "chosen_vertex" },
@@ -1315,15 +1314,7 @@ fn video_texture_shader_file(with_imported_drawable: bool) -> Vec<u8> {
 fn find_video_occurrences(
     board: &RuntimeArtboardInstanceHandle,
 ) -> Vec<nuxie_runtime::source::core::CoreHandle> {
-    board.with_artboard(|artboard| {
-        artboard
-            .objects()
-            .iter()
-            .flatten()
-            .filter(|object| object.is_type_of(nuxie_runtime::video::Video::TYPE_KEY))
-            .cloned()
-            .collect()
-    })
+    nuxie_runtime::video::artboard_videos(&board.core_handle())
 }
 
 /// E2 test 4: a video frame supplied through ScriptInputVideo reaches a GPU

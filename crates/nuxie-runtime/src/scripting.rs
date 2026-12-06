@@ -2749,6 +2749,50 @@ pub trait ScriptInstance {
         })?;
         self.set_view_model_input(name, view_model)
     }
+
+    fn set_image_input(
+        &mut self,
+        name: &str,
+        image: Option<std::rc::Rc<dyn nuxie_render_api::RenderImage>>,
+    ) -> Result<(), ScriptError> {
+        let _ = (name, image);
+        Err(ScriptError::new(
+            "script image inputs require backend userdata support",
+        ))
+    }
+
+    fn set_image_input_core(
+        &mut self,
+        name: &ScriptCoreString,
+        image: Option<std::rc::Rc<dyn nuxie_render_api::RenderImage>>,
+    ) -> Result<(), ScriptError> {
+        let name = std::str::from_utf8(name.as_c_str_bytes()).map_err(|_| {
+            ScriptError::new("script backend does not support non-UTF-8 authored input names")
+        })?;
+        self.set_image_input(name, image)
+    }
+
+    fn set_video_input(
+        &mut self,
+        name: &str,
+        video: Option<crate::source::core::CoreHandle>,
+    ) -> Result<(), ScriptError> {
+        let _ = (name, video);
+        Err(ScriptError::new(
+            "script video inputs require backend userdata support",
+        ))
+    }
+
+    fn set_video_input_core(
+        &mut self,
+        name: &ScriptCoreString,
+        video: Option<crate::source::core::CoreHandle>,
+    ) -> Result<(), ScriptError> {
+        let name = std::str::from_utf8(name.as_c_str_bytes()).map_err(|_| {
+            ScriptError::new("script backend does not support non-UTF-8 authored input names")
+        })?;
+        self.set_video_input(name, video)
+    }
 }
 
 #[derive(Clone)]

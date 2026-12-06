@@ -137,6 +137,28 @@ impl LegacyVideoOccurrences {
                         source_component_id,
                         handle: handle.clone(),
                     });
+                } else if let Some(video) = nuxie::video::script_input_video_playback(&handle) {
+                    let identity = video.identity_key();
+                    live.insert(identity);
+                    let id = if let Some(id) =
+                        self.ids.get(&identity).or_else(|| new_ids.get(&identity))
+                    {
+                        *id
+                    } else {
+                        let id = self.next_id;
+                        self.next_id = id
+                            .checked_add(1)
+                            .filter(|next| *next <= i64::MAX as usize)
+                            .ok_or(NuxStatus::LimitExceeded)?;
+                        new_ids.insert(identity, id);
+                        id
+                    };
+                    output.push(LiveVideo {
+                        id,
+                        source_artboard_index,
+                        source_component_id,
+                        handle: video,
+                    });
                 }
                 let children = handle
                     .with(|object| {
@@ -270,12 +292,16 @@ impl LiveVideoOccurrences {
                 .enumerate()
                 .filter_map(|(i, h)| h.map(|h| (i, h)))
             {
-                if !handle.is_type_of(Video::TYPE_KEY) {
+                let (video_handle, use_root_slot) = if handle.is_type_of(Video::TYPE_KEY) {
+                    (handle, *board == root.native_handle().core_handle())
+                } else if let Some(video) = nuxie::video::script_input_video_playback(&handle) {
+                    (video, false)
+                } else {
                     continue;
-                }
-                let id = if *board == root.native_handle().core_handle() {
+                };
+                let id = if use_root_slot {
                     source_component_id
-                } else if let Some(id) = self.ids.get(&handle) {
+                } else if let Some(id) = self.ids.get(&video_handle) {
                     *id
                 } else {
                     let id = self.next_id;
@@ -283,14 +309,14 @@ impl LiveVideoOccurrences {
                         .checked_add(1)
                         .filter(|v| *v <= i64::MAX as usize)
                         .ok_or(NuxStatus::LimitExceeded)?;
-                    self.ids.insert(handle.clone(), id);
+                    self.ids.insert(video_handle.clone(), id);
                     id
                 };
                 output.push(LiveVideo {
                     id,
                     source_artboard_index,
                     source_component_id,
-                    handle,
+                    handle: video_handle,
                 });
             }
         }
@@ -1397,6 +1423,130 @@ mod occurrence_tests {
                 .unwrap(),
                 NuxStatus::Ok
             );
+            nux_player_free(player);
+            nux_artboard_instance_free(artboard);
+            nux_file_free(file);
+        }
+    }
+
+    #[test]
+    fn script_input_video_is_enumerated_and_visible_where_its_drawable_is() {
+        let records = vec![
+            R {
+                type_key: 23,
+                properties: vec![],
+            },
+            R {
+                type_key: 60000,
+                properties: vec![P {
+                    key: 60000,
+                    value: V::String("asset:clip".into()),
+                }],
+            },
+            R {
+                type_key: 1,
+                properties: vec![
+                    P {
+                        key: 7,
+                        value: V::Double(200.0),
+                    },
+                    P {
+                        key: 8,
+                        value: V::Double(120.0),
+                    },
+                ],
+            },
+            R {
+                type_key: 603,
+                properties: vec![P {
+                    key: 5,
+                    value: V::Uint(0),
+                }],
+            },
+            R {
+                type_key: 60009,
+                properties: vec![
+                    P {
+                        key: 5,
+                        value: V::Uint(1),
+                    },
+                    P {
+                        key: 4,
+                        value: V::String("clip".into()),
+                    },
+                    P {
+                        key: 60049,
+                        value: V::Uint(0),
+                    },
+                ],
+            },
+        ];
+        let bytes = nuxie_binary::encode_runtime_file(
+            &nuxie_binary::RuntimeFile::from_fixture_records(records).unwrap(),
+        )
+        .unwrap();
+        unsafe extern "C" fn collect(data: *mut c_void, info: *const NuxVideoInfo) {
+            unsafe { &mut *data.cast::<Vec<usize>>() }.push(unsafe { (*info).component_id });
+        }
+        let (mut file, mut artboard, mut player, mut result) = (
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+        );
+        let capabilities = NuxVideoPlaybackCapabilities {
+            playback_available: 1,
+            ..Default::default()
+        };
+        unsafe {
+            assert_eq!(
+                nux_file_import_with_video_capabilities(
+                    bytes.as_ptr(),
+                    bytes.len(),
+                    &NuxRenderCallbacks::default(),
+                    &capabilities,
+                    &mut file,
+                    &mut result
+                ),
+                NuxStatus::Ok
+            );
+            nux_capi_result_free(result);
+            assert_eq!(
+                nux_artboard_instance_new(file, 0, &mut artboard),
+                NuxStatus::Ok
+            );
+            assert_eq!(nux_player_new_static(artboard, &mut player), NuxStatus::Ok);
+            (&*player)
+                .artboard
+                .instance
+                .borrow()
+                .native_handle()
+                .advance_default(0.0);
+            let mut ids = Vec::new();
+            assert_eq!(
+                nux_player_visit_videos(player, Some(collect), ptr::from_mut(&mut ids).cast()),
+                NuxStatus::Ok
+            );
+            assert_eq!(ids.len(), 1);
+            let mut visible = 0u32;
+            assert_eq!(
+                nux_player_video_is_visible(player, ids[0], 0.0, 0.0, 200.0, 120.0, &mut visible),
+                NuxStatus::Ok
+            );
+            assert_eq!(visible, 1);
+            assert_eq!(
+                nux_player_video_is_visible(
+                    player,
+                    ids[0],
+                    300.0,
+                    300.0,
+                    400.0,
+                    400.0,
+                    &mut visible
+                ),
+                NuxStatus::Ok
+            );
+            assert_eq!(visible, 0);
             nux_player_free(player);
             nux_artboard_instance_free(artboard);
             nux_file_free(file);

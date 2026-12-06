@@ -1140,6 +1140,8 @@ pub fn batch_problem_code(problem: &BatchProblem) -> u32 {
         BatchProblem::NotAFollowMotion(_) => 86,
         BatchProblem::ParentNotScriptedDrawable(_) => 87,
         BatchProblem::MissingScriptAsset => 88,
+        BatchProblem::AssetNotImage { .. } => 89,
+        BatchProblem::AssetNotVideo { .. } => 90,
     }
 }
 

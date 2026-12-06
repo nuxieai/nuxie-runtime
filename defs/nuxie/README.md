@@ -21,6 +21,8 @@ resolved explicitly.
 - PropertyTransition: type 60005; properties 60033–60037.
 - AnimationFollow: type 60006; properties 60038–60043.
 - DragSource: type 60007; properties 60044–60047.
+- ScriptInputImage: type 60008; property 60048.
+- ScriptInputVideo: type 60009; property 60049.
 - StateTransition (upstream type 65, augmented by `state_transition_hold.json`): property 60023.
 - ArtboardComponentList (upstream type 559, augmented by `artboard_component_list_rows.json`): properties 60024 and 60026.
 - LayoutCssStyle: type 61000; properties 61000–61082, 61099–61100 and 61106–61113.
@@ -186,6 +188,21 @@ source, `DragSource` reports its live presented displacement on its active
 axis during both drag and spring-back, `Unconstrained` on the other axis, and
 `Absent` when collapsed, leaving or dropped. Readers without the type skip the
 record.
+
+ScriptInputImage (60008), from `script_input_image.json`, and ScriptInputVideo
+(60009), from `script_input_video.json`, extend `CustomProperty` and attach as
+children of a scripted object like the upstream `ScriptInput*` kinds.
+ScriptInputImage's `assetId` (60048) names an `ImageAsset` of the file; hydration
+writes the same picture userdata `context:image` returns into `self[name]` (or
+`nil` when unset or undecoded). ScriptInputVideo's `assetId` (60049) names a
+`VideoAsset` of the file; while live on an artboard instance, the input owns a
+hidden `Video` occurrence (`drawnByScript = true`, bound to the asset, with the
+owning scripted object registered as its script reader) and writes the same video
+userdata `context:video` returns into `self[name]`. On the command route, both
+are created under a `ScriptedDrawable` with `assetId` given by asset name, and a
+mid-life `Set` of `assetId` swaps the image or replaces the hidden `Video` as a
+`SetClass::Value` write with no rebuild. Readers without the types skip the
+records.
 
 The CSS layout, box paint and text records (LayoutCssStyle, BoxBorder,
 BoxGradient, BoxShadow, BoxPaint, TextStyleCssText)

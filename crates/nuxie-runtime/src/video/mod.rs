@@ -9,3 +9,36 @@ pub mod resources;
 pub mod sync;
 pub mod visibility;
 pub use objects::{Video, VideoAsset};
+
+/// The hidden `Video` occurrence owned by `handle` when `handle` is a live
+/// `ScriptInputVideo`, or `None` otherwise.
+pub fn script_input_video_playback(
+    handle: &crate::source::core::CoreHandle,
+) -> Option<crate::source::core::CoreHandle> {
+    handle
+        .with_downcast::<crate::script_input_media::ScriptInputVideo, _>(|input| {
+            input.playback_video()
+        })
+        .flatten()
+}
+
+/// Every live `Video` occurrence in `artboard`: authored `Video` scene objects
+/// and hidden `Video` occurrences owned by live `ScriptInputVideo` inputs.
+pub fn artboard_videos(
+    artboard: &crate::source::core::CoreHandle,
+) -> Vec<crate::source::core::CoreHandle> {
+    let Some(objects) =
+        artboard.with_downcast::<crate::source::artboard::Artboard, _>(|b| b.objects().to_vec())
+    else {
+        return Vec::new();
+    };
+    let mut videos = Vec::new();
+    for handle in objects.into_iter().flatten() {
+        if handle.is_type_of(Video::TYPE_KEY) {
+            videos.push(handle);
+        } else if let Some(hidden) = script_input_video_playback(&handle) {
+            videos.push(hidden);
+        }
+    }
+    videos
+}

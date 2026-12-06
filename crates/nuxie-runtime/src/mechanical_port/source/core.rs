@@ -203,6 +203,18 @@ pub trait CoreObject: CoreRegistryObject + Any {
             script_input_viewmodel_property,
             ScriptInputViewModelProperty
         );
+        if let Some(input) = self
+            .as_any()
+            .downcast_ref::<crate::script_input_media::ScriptInputImage>()
+        {
+            return input.claims_artboard_slot(import_stack);
+        }
+        if let Some(input) = self
+            .as_any()
+            .downcast_ref::<crate::script_input_media::ScriptInputVideo>()
+        {
+            return input.claims_artboard_slot(import_stack);
+        }
         if let Some(component) = self.as_component() {
             return component.claims_artboard_slot(import_stack);
         }

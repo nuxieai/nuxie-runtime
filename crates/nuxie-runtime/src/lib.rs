@@ -65,6 +65,7 @@ pub mod page_player;
 pub mod property_transition;
 #[doc(hidden)]
 pub mod script_borrow_check;
+pub mod script_input_media;
 pub mod spring_interpolator;
 pub mod text_decoration;
 pub mod utils;
@@ -84,6 +85,8 @@ pub(crate) fn make_core(type_key: i32) -> Option<Box<dyn source::core::CoreObjec
         60005 => Some(Box::new(property_transition::PropertyTransition::default())),
         60006 => Some(Box::new(animation_follow::AnimationFollow::default())),
         60007 => Some(Box::new(drag_source::DragSource::default())),
+        60008 => Some(Box::new(script_input_media::ScriptInputImage::default())),
+        60009 => Some(Box::new(script_input_media::ScriptInputVideo::default())),
         62001 => Some(Box::new(live_move::records::LiveStep::default())),
         62002 => Some(Box::new(live_move::records::LiveStepUnit::default())),
         62003 => Some(Box::new(live_move::records::LiveFlight::default())),

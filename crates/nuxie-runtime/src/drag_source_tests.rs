@@ -2048,4 +2048,360 @@ fn a_static_page_with_a_drag_source_takes_a_swipe() {
             direction: SwipeDirection::Right,
         }]
     );
+// ============================================================================
+// UNIV-8119 Finding 1: single pointer ownership and sweep of all drag ends
+// ============================================================================
+
+/// A second pointer pressing the same box during an active drag is ignored
+/// while the first pointer owns the gesture, and neither pointer lifting
+/// without another move can strand the held displacement without spring-back.
+#[test]
+fn second_pointer_during_drag_is_ignored_and_never_strands_offset() {
+    let bytes = build_drag_scene(DragSceneConfig {
+        axis: 1,
+        armed_positive: true,
+        armed_negative: true,
+        transition_duration: Some(0.4),
+        ..Default::default()
+    });
+    let mut fx = DragFixture::from_bytes(&bytes);
+    let card = fx.object_at(CARD_IDX);
+    let drag = fx.object_at(DRAG_IDX);
+    let expected_70 = held_displacement(70.0);
+
+    // 1. Pointer 1 drags card to +70.
+    fx.step(
+        0.016,
+        &[
+            ptr(PointerKind::Down, 50.0, 50.0, 1, 0.0),
+            ptr(PointerKind::Move, 120.0, 50.0, 1, 0.05),
+        ],
+    );
+    approx(fx.displacement(&drag), expected_70);
+    approx(fx.drag_offset(&card).x, expected_70);
+
+    // 2. Pointer 2 presses, moves, and lifts on the same box (which is drawn at
+    //    x = [65.2..165.2] while held): ignored while pointer 1 holds the drag.
+    let p2_out = fx.step(
+        0.016,
+        &[
+            ptr(PointerKind::Down, 90.0, 50.0, 2, 0.06),
+            ptr(PointerKind::Move, 180.0, 50.0, 2, 0.08),
+            ptr(PointerKind::Up, 180.0, 50.0, 2, 0.10),
+        ],
+    );
+    assert!(
+        p2_out.swipes.is_empty(),
+        "second pointer lift must not commit a swipe"
+    );
+    approx(fx.displacement(&drag), expected_70);
+    approx(fx.drag_offset(&card).x, expected_70);
+
+    // 3. Pointer 1 lifts without another move: commits swipe and springs back.
+    let p1_lift = fx.step(0.016, &[ptr(PointerKind::Up, 120.0, 50.0, 1, 0.12)]);
+    assert_eq!(p1_lift.swipes.len(), 1);
+    assert_eq!(p1_lift.swipes[0].direction, SwipeDirection::Right);
+    assert_eq!(p1_lift.swipes[0].object, ObjectRef::Loaded(CARD_IDX as u32));
+    assert!(
+        drag.with_downcast::<DragSource, _>(DragSource::is_springing_back)
+            .unwrap(),
+        "box must spring back after owner lifts"
+    );
+    for _ in 0..35 {
+        fx.step(0.016, &[]);
+    }
+    approx(fx.displacement(&drag), 0.0);
+    approx(fx.drag_offset(&card).x, 0.0);
+
+    // 4. Exact repro from UNIV-8119 Finding 1: pointer 1 drags to +50, pointer
+    //    2 presses on the same box, then pointer 1 lifts without another move
+    //    and pointer 2 lifts without another move. Offset must spring back to 0.
+    fx.step(
+        0.016,
+        &[
+            ptr(PointerKind::Down, 50.0, 50.0, 1, 1.0),
+            ptr(PointerKind::Move, 100.0, 50.0, 1, 1.05),
+            ptr(PointerKind::Down, 60.0, 50.0, 2, 1.06),
+        ],
+    );
+    approx(fx.displacement(&drag), 50.0);
+    let out_both_up = fx.step(
+        0.016,
+        &[
+            ptr(PointerKind::Up, 100.0, 50.0, 1, 1.08),
+            ptr(PointerKind::Up, 60.0, 50.0, 2, 1.09),
+        ],
+    );
+    assert!(out_both_up.swipes.is_empty());
+    assert!(
+        drag.with_downcast::<DragSource, _>(DragSource::is_springing_back)
+            .unwrap(),
+        "owner lift after second press must start spring-back, not strand offset"
+    );
+    for _ in 0..35 {
+        fx.step(0.016, &[]);
+    }
+    approx(fx.displacement(&drag), 0.0);
+    approx(fx.drag_offset(&card).x, 0.0);
+
+    // 5. Second pointer exiting while pointer 1 holds the drag leaves pointer 1
+    //    in control until pointer 1 lifts.
+    fx.step(
+        0.016,
+        &[
+            ptr(PointerKind::Down, 50.0, 50.0, 1, 2.0),
+            ptr(PointerKind::Move, 90.0, 50.0, 1, 2.05),
+            ptr(PointerKind::Down, 55.0, 50.0, 2, 2.06),
+            ptr(PointerKind::Exit, 55.0, 50.0, 2, 2.07),
+        ],
+    );
+    approx(fx.displacement(&drag), 40.0);
+    let p1_after_p2_exit = fx.step(
+        0.016,
+        &[
+            ptr(PointerKind::Move, 130.0, 50.0, 1, 2.10),
+            ptr(PointerKind::Up, 130.0, 50.0, 1, 2.12),
+        ],
+    );
+    assert_eq!(p1_after_p2_exit.swipes.len(), 1);
+    for _ in 0..35 {
+        fx.step(0.016, &[]);
+    }
+    approx(fx.displacement(&drag), 0.0);
+    approx(fx.drag_offset(&card).x, 0.0);
+
+    // 6. Second pointer pressing before pointer 1 crosses slop: pointer 1 lifts
+    //    (tap) and releases ownership so a later fresh drag by pointer 2 works.
+    fx.step(
+        0.016,
+        &[
+            ptr(PointerKind::Down, 50.0, 50.0, 1, 3.0),
+            ptr(PointerKind::Down, 55.0, 50.0, 2, 3.01),
+            ptr(PointerKind::Up, 50.0, 50.0, 1, 3.02),
+            ptr(PointerKind::Move, 130.0, 50.0, 2, 3.03),
+            ptr(PointerKind::Up, 130.0, 50.0, 2, 3.04),
+        ],
+    );
+    approx(fx.displacement(&drag), 0.0);
+    let fresh_p2 = fx.step(
+        0.016,
+        &[
+            ptr(PointerKind::Down, 50.0, 50.0, 2, 3.10),
+            ptr(PointerKind::Move, 130.0, 50.0, 2, 3.15),
+            ptr(PointerKind::Up, 130.0, 50.0, 2, 3.18),
+        ],
+    );
+    assert_eq!(fresh_p2.swipes.len(), 1);
+    for _ in 0..35 {
+        fx.step(0.016, &[]);
+    }
+    approx(fx.displacement(&drag), 0.0);
+}
+
+/// Sweep every way a drag can end: lift on box, lift off box, pointer exit,
+/// duplicate press from owner off box, duplicate press from owner on box,
+/// machine pointer release (`reset_state`), collapse mid-drag, and a new press
+/// during spring-back (both tap and drag). None may ever strand the offset.
+#[test]
+fn every_drag_end_leaves_box_held_by_owner_or_springing_back() {
+    let bytes = build_drag_scene(DragSceneConfig {
+        axis: 1,
+        armed_positive: true,
+        armed_negative: true,
+        transition_duration: Some(0.3),
+        ..Default::default()
+    });
+    let mut fx = DragFixture::from_bytes(&bytes);
+    let card = fx.object_at(CARD_IDX);
+    let drag = fx.object_at(DRAG_IDX);
+
+    let settle = |fx: &mut DragFixture, card: &CoreHandle, drag: &CoreHandle| {
+        for _ in 0..30 {
+            fx.step(0.016, &[]);
+        }
+        approx(fx.displacement(drag), 0.0);
+        approx(fx.drag_offset(card).x, 0.0);
+        assert!(
+            !drag
+                .with_downcast::<DragSource, _>(DragSource::is_springing_back)
+                .unwrap()
+        );
+    };
+
+    // (a) Lift over the box.
+    let out = fx.step(
+        0.016,
+        &[
+            ptr(PointerKind::Down, 20.0, 50.0, 1, 0.0),
+            ptr(PointerKind::Move, 90.0, 50.0, 1, 0.05),
+            ptr(PointerKind::Up, 90.0, 50.0, 1, 0.1),
+        ],
+    );
+    assert_eq!(out.swipes.len(), 1);
+    settle(&mut fx, &card, &drag);
+
+    // (b) Lift outside the box bounds.
+    let out = fx.step(
+        0.016,
+        &[
+            ptr(PointerKind::Down, 50.0, 50.0, 1, 1.0),
+            ptr(PointerKind::Move, 130.0, 50.0, 1, 1.05),
+            ptr(PointerKind::Up, 250.0, 250.0, 1, 1.1),
+        ],
+    );
+    assert_eq!(out.swipes.len(), 1);
+    settle(&mut fx, &card, &drag);
+
+    // (c) Pointer exit mid-drag.
+    let out = fx.step(
+        0.016,
+        &[
+            ptr(PointerKind::Down, 50.0, 50.0, 1, 2.0),
+            ptr(PointerKind::Move, 130.0, 50.0, 1, 2.05),
+            ptr(PointerKind::Exit, 130.0, 50.0, 1, 2.1),
+        ],
+    );
+    assert!(out.swipes.is_empty());
+    assert!(
+        drag.with_downcast::<DragSource, _>(DragSource::is_springing_back)
+            .unwrap()
+    );
+    settle(&mut fx, &card, &drag);
+
+    // (d) Duplicate press from the same owner pointer OFF the box (dropped Up).
+    fx.step(
+        0.016,
+        &[
+            ptr(PointerKind::Down, 50.0, 50.0, 1, 3.0),
+            ptr(PointerKind::Move, 120.0, 50.0, 1, 3.05),
+        ],
+    );
+    approx(fx.displacement(&drag), held_displacement(70.0));
+    let out = fx.step(0.016, &[ptr(PointerKind::Down, 300.0, 300.0, 1, 3.1)]);
+    assert!(out.swipes.is_empty());
+    assert!(
+        drag.with_downcast::<DragSource, _>(DragSource::is_springing_back)
+            .unwrap()
+    );
+    settle(&mut fx, &card, &drag);
+
+    // (e) Duplicate press from the same owner pointer ON the box (drawn at
+    //     x = [65.2..165.2] while held), followed by lift without moving: must
+    //     spring back cleanly, no false swipe.
+    fx.step(
+        0.016,
+        &[
+            ptr(PointerKind::Down, 50.0, 50.0, 1, 4.0),
+            ptr(PointerKind::Move, 120.0, 50.0, 1, 4.05),
+        ],
+    );
+    approx(fx.displacement(&drag), held_displacement(70.0));
+    let out = fx.step(
+        0.016,
+        &[
+            ptr(PointerKind::Down, 90.0, 50.0, 1, 4.1),
+            ptr(PointerKind::Up, 90.0, 50.0, 1, 4.15),
+        ],
+    );
+    assert!(
+        out.swipes.is_empty(),
+        "duplicate Down on box must cancel abandoned drag without reporting a swipe"
+    );
+    assert!(
+        drag.with_downcast::<DragSource, _>(DragSource::is_springing_back)
+            .unwrap(),
+        "abandoned drag must spring back to rest after duplicate Down on box"
+    );
+    settle(&mut fx, &card, &drag);
+
+    // (f) Owner pointer going away via machine `reset_state` (release_all_pointers).
+    fx.step(
+        0.016,
+        &[
+            ptr(PointerKind::Down, 50.0, 50.0, 1, 5.0),
+            ptr(PointerKind::Move, 100.0, 50.0, 1, 5.05),
+        ],
+    );
+    approx(fx.displacement(&drag), 50.0);
+    if let Playback::StateMachine(machine) = &mut fx.playback {
+        machine
+            .native_handle()
+            .with_instance_mut(|sm| sm.reset_state());
+    }
+    assert!(
+        drag.with_downcast::<DragSource, _>(DragSource::is_springing_back)
+            .unwrap(),
+        "reset_state releasing pointers must start spring-back"
+    );
+    settle(&mut fx, &card, &drag);
+
+    // (g) Collapse (display: none) mid-drag clears offset and releases ownership.
+    fx.step(
+        0.016,
+        &[
+            ptr(PointerKind::Down, 50.0, 50.0, 1, 6.0),
+            ptr(PointerKind::Move, 100.0, 50.0, 1, 6.05),
+        ],
+    );
+    approx(fx.displacement(&drag), 50.0);
+    fx.apply_commands(&[Command::Set {
+        object: ObjectRef::Loaded(CARD_CSS_IDX as u32),
+        property: DISPLAY_KEY,
+        value: CommandValue::Unsigned(DISPLAY_NONE),
+    }])
+    .expect("collapse card");
+    let out = fx.step(0.016, &[ptr(PointerKind::Up, 100.0, 50.0, 1, 6.1)]);
+    assert!(out.swipes.is_empty());
+    approx(fx.displacement(&drag), 0.0);
+    approx(fx.drag_offset(&card).x, 0.0);
+    // Restore display so subsequent test cases run.
+    fx.apply_commands(&[Command::Set {
+        object: ObjectRef::Loaded(CARD_CSS_IDX as u32),
+        property: DISPLAY_KEY,
+        value: CommandValue::Unsigned(1),
+    }])
+    .expect("show card");
+    fx.step(0.016, &[]);
+
+    // (h) Tap (press + lift without crossing slop) during spring-back lets
+    //     spring-back finish cleanly to 0; dragging during spring-back takes over
+    //     and springs back on lift.
+    fx.step(
+        0.016,
+        &[
+            ptr(PointerKind::Down, 50.0, 50.0, 1, 7.0),
+            ptr(PointerKind::Move, 100.0, 50.0, 1, 7.05),
+            ptr(PointerKind::Up, 100.0, 50.0, 1, 7.08),
+        ],
+    );
+    fx.step(0.05, &[]);
+    assert!(fx.displacement(&drag) > 5.0);
+    fx.step(
+        0.016,
+        &[
+            ptr(PointerKind::Down, 50.0, 50.0, 2, 7.15),
+            ptr(PointerKind::Up, 50.0, 50.0, 2, 7.16),
+        ],
+    );
+    settle(&mut fx, &card, &drag);
+
+    fx.step(
+        0.016,
+        &[
+            ptr(PointerKind::Down, 50.0, 50.0, 1, 8.0),
+            ptr(PointerKind::Move, 100.0, 50.0, 1, 8.05),
+            ptr(PointerKind::Up, 100.0, 50.0, 1, 8.08),
+        ],
+    );
+    fx.step(0.05, &[]);
+    fx.step(
+        0.016,
+        &[
+            ptr(PointerKind::Down, 50.0, 50.0, 2, 8.15),
+            ptr(PointerKind::Move, 80.0, 50.0, 2, 8.20),
+        ],
+    );
+    approx(fx.displacement(&drag), 30.0);
+    fx.step(0.016, &[ptr(PointerKind::Up, 80.0, 50.0, 2, 8.22)]);
+    settle(&mut fx, &card, &drag);
 }

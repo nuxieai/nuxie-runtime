@@ -1936,6 +1936,7 @@ fn a_static_page_with_a_drag_source_takes_a_swipe() {
     use V::{B, F, S, U};
     let static_drag_page = {
         let mut b = paint_header();
+        obj(&mut b, "Backboard", &[]);
         obj(
             &mut b,
             "Artboard",

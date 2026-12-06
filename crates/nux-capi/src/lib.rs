@@ -1444,6 +1444,11 @@ pub struct NuxPlayerStepInfo {
     /// the scroll. Content made in Rive lists none. A caller whose
     /// `struct_size` ends before this field does not receive it.
     pub taken_pointer_count: usize,
+    /// How many swipes CSS `DragSource` elements committed in this step, read
+    /// with `nux_player_step_result_swipe`, in the order their pointers
+    /// lifted. Content without `DragSource` lists none. A caller whose
+    /// `struct_size` ends before this field does not receive it.
+    pub swipe_count: usize,
 }
 
 pub const NUX_PLAYER_STEP_INFO_V3_MIN_SIZE: usize =
@@ -1462,6 +1467,7 @@ impl Default for NuxPlayerStepInfo {
             focus_input_result_count: 0,
             rule_report_count: 0,
             taken_pointer_count: 0,
+            swipe_count: 0,
         }
     }
 }
@@ -1737,7 +1743,8 @@ impl Default for NuxPlayerEventView {
 }
 
 use nuxie::page_player::{
-    OwnedPlayerEvent, OwnedPlayerEventProperty, OwnedPlayerEventPropertyValue,
+    OwnedPlayerEvent, OwnedPlayerEventProperty, OwnedPlayerEventPropertyValue, SwipeDirection,
+    SwipeReport,
 };
 
 #[derive(Debug)]
@@ -1778,6 +1785,7 @@ pub struct NuxPlayerStepResult {
     scheduling: NuxPlayerSchedulingInfo,
     pointer_results: Vec<NuxPlayerPointerHit>,
     taken_pointers: Vec<i32>,
+    swipes: Vec<SwipeReport>,
     focus_input_results: Vec<u32>,
     state_changes: Vec<OwnedPlayerStateChange>,
     events: Vec<OwnedPlayerEvent>,
@@ -3489,6 +3497,7 @@ fn player_step_failure(status: NuxStatus, message: impl AsRef<[u8]>) -> NuxPlaye
         scheduling: NuxPlayerSchedulingInfo::default(),
         pointer_results: Vec::new(),
         taken_pointers: Vec::new(),
+        swipes: Vec::new(),
         focus_input_results: Vec::new(),
         state_changes: Vec::new(),
         events: Vec::new(),
@@ -3860,6 +3869,7 @@ fn checked_owned_bytes(total: &mut usize, count: usize) -> Option<()> {
 fn player_step_owned_result_bytes(
     pointer_results: &[NuxPlayerPointerHit],
     taken_pointers: &[i32],
+    swipes: &[SwipeReport],
     focus_input_results: &[u32],
     state_changes: &[OwnedPlayerStateChange],
     events: &[OwnedPlayerEvent],
@@ -3870,6 +3880,7 @@ fn player_step_owned_result_bytes(
     let mut total = std::mem::size_of::<NuxPlayerStepResult>();
     checked_owned_items::<NuxPlayerPointerHit>(&mut total, pointer_results.len())?;
     checked_owned_items::<i32>(&mut total, taken_pointers.len())?;
+    checked_owned_items::<SwipeReport>(&mut total, swipes.len())?;
     checked_owned_items::<u32>(&mut total, focus_input_results.len())?;
     checked_owned_items::<OwnedPlayerStateChange>(&mut total, state_changes.len())?;
     checked_owned_items::<OwnedPlayerEvent>(&mut total, events.len())?;
@@ -4198,6 +4209,7 @@ fn player_operation_body(
         .map(pointer_hit)
         .collect::<Vec<_>>();
     let taken_pointers = output.taken_pointers;
+    let swipes = output.swipes;
     let focus_input_results = output.focus;
     let state_changes = output
         .states
@@ -4238,6 +4250,7 @@ fn player_operation_body(
     let Some(owned_result_bytes) = player_step_owned_result_bytes(
         &pointer_results,
         &taken_pointers,
+        &swipes,
         &focus_input_results,
         &state_changes,
         &events,
@@ -4291,6 +4304,7 @@ fn player_operation_body(
             },
             pointer_results,
             taken_pointers,
+            swipes,
             focus_input_results,
             state_changes,
             events,
@@ -4428,6 +4442,7 @@ pub unsafe extern "C" fn nux_player_step_result_info(
             focus_input_result_count: result.focus_input_results.len(),
             rule_report_count: result.rule_reports.len(),
             taken_pointer_count: result.taken_pointers.len(),
+            swipe_count: result.swipes.len(),
         };
         unsafe { write_caller_struct(out_info, &value, NUX_PLAYER_STEP_INFO_V3_MIN_SIZE) }
             .map_or_else(|status| status, |()| NuxStatus::Ok)
@@ -4702,6 +4717,66 @@ pub unsafe extern "C" fn nux_player_step_result_taken_pointer(
         };
         unsafe { *out_pointer_id = pointer_id };
         NuxStatus::Ok
+    })
+}
+
+/// Swipe directions in `NuxPlayerSwipe::direction`: right (+x), left (-x),
+/// down (+y), and up (-y).
+pub const NUX_PLAYER_SWIPE_DIRECTION_RIGHT: u32 = 0;
+pub const NUX_PLAYER_SWIPE_DIRECTION_LEFT: u32 = 1;
+pub const NUX_PLAYER_SWIPE_DIRECTION_DOWN: u32 = 2;
+pub const NUX_PLAYER_SWIPE_DIRECTION_UP: u32 = 3;
+
+const _: () = {
+    assert!(NUX_PLAYER_SWIPE_DIRECTION_RIGHT == SwipeDirection::Right as u32);
+    assert!(NUX_PLAYER_SWIPE_DIRECTION_LEFT == SwipeDirection::Left as u32);
+    assert!(NUX_PLAYER_SWIPE_DIRECTION_DOWN == SwipeDirection::Down as u32);
+    assert!(NUX_PLAYER_SWIPE_DIRECTION_UP == SwipeDirection::Up as u32);
+};
+
+/// One swipe a CSS `DragSource` element committed in a step. `object` names
+/// the dragged `LayoutComponent` as a command names it: by its table index for
+/// an element the instance was loaded with, or by the id its create gave it.
+/// Fields may be appended; initialize `struct_size` to `sizeof(NuxPlayerSwipe)`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct NuxPlayerSwipe {
+    pub struct_size: u32,
+    /// One of the `NUX_PLAYER_SWIPE_DIRECTION_*` values.
+    pub direction: u32,
+    pub object: NuxSceneCommandObject,
+}
+
+pub const NUX_PLAYER_SWIPE_MIN_SIZE: usize = std::mem::size_of::<NuxPlayerSwipe>();
+
+/// Read the `index`th swipe committed in this step (see
+/// `NuxPlayerStepInfo::swipe_count`), with the same errors as
+/// `nux_player_step_result_taken_pointer`, and INVALID_STRUCT_SIZE for a
+/// `struct_size` smaller than `sizeof(NuxPlayerSwipe)`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nux_player_step_result_swipe(
+    result: *const NuxPlayerStepResult,
+    index: usize,
+    out_swipe: *mut NuxPlayerSwipe,
+) -> NuxStatus {
+    ffi_guard(NuxStatus::RuntimeError, || {
+        if out_swipe.is_null() {
+            return NuxStatus::NullArgument;
+        }
+        let _result_call = enter_status_handle!(result, HandleKind::PlayerStepResult);
+        let Some(result) = (unsafe { result.as_ref() }) else {
+            return NuxStatus::NullArgument;
+        };
+        let Some(swipe) = result.swipes.get(index) else {
+            return NuxStatus::NotFound;
+        };
+        let value = NuxPlayerSwipe {
+            struct_size: u32::try_from(std::mem::size_of::<NuxPlayerSwipe>()).unwrap_or(u32::MAX),
+            direction: swipe.direction as u32,
+            object: player_driver::command_object(&swipe.object),
+        };
+        unsafe { write_caller_struct(out_swipe, &value, NUX_PLAYER_SWIPE_MIN_SIZE) }
+            .map_or_else(|status| status, |()| NuxStatus::Ok)
     })
 }
 
@@ -5704,17 +5779,17 @@ mod firewall_tests {
             )
         };
         let empty = make_changes(0);
-        let fixed = player_step_owned_result_bytes(&[], &[], &[], &[], &[], &[], &[], &empty)
+        let fixed = player_step_owned_result_bytes(&[], &[], &[], &[], &[], &[], &[], &[], &empty)
             .expect("fixed result size");
         assert!(fixed < MAX_PLAYER_STEP_RESULT_BYTES);
         let exact = make_changes(MAX_PLAYER_STEP_RESULT_BYTES - fixed);
         assert_eq!(
-            player_step_owned_result_bytes(&[], &[], &[], &[], &[], &[], &[], &exact),
+            player_step_owned_result_bytes(&[], &[], &[], &[], &[], &[], &[], &[], &exact),
             Some(MAX_PLAYER_STEP_RESULT_BYTES)
         );
         let one_over = make_changes(MAX_PLAYER_STEP_RESULT_BYTES - fixed + 1);
         assert_eq!(
-            player_step_owned_result_bytes(&[], &[], &[], &[], &[], &[], &[], &one_over),
+            player_step_owned_result_bytes(&[], &[], &[], &[], &[], &[], &[], &[], &one_over),
             Some(MAX_PLAYER_STEP_RESULT_BYTES + 1)
         );
     }

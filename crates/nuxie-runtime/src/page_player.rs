@@ -9,6 +9,7 @@ pub(crate) mod transition;
 #[cfg(test)]
 mod transition_tests;
 pub use crate::FieldText;
+pub use crate::drag_source::{SwipeDirection, SwipeReport};
 pub use driver::*;
 #[cfg(feature = "test-support")]
 pub use island::island_drawn_clips;
@@ -125,6 +126,9 @@ pub struct Output {
     /// whose move started the scroll: those presses are no longer taps
     /// (docs/CSS_LAYOUT.md, 4.5). Translated content lists none.
     pub taken_pointers: Vec<i32>,
+    /// The swipes committed on CSS `DragSource` elements in this step, in the
+    /// order their pointers lifted. Content without `DragSource` lists none.
+    pub swipes: Vec<SwipeReport>,
     pub focus: Vec<u32>,
     pub states: Vec<StateChange>,
     pub events: Vec<OwnedPlayerEvent>,
@@ -495,6 +499,7 @@ impl PagePlayer {
         let mut rule_reports = Vec::new();
         let mut pointer_results = Vec::with_capacity(prepared.pointers.len());
         let mut taken_pointers = Vec::new();
+        let mut swipes = Vec::new();
         let mut focus_input_results = Vec::with_capacity(prepared.focus_inputs.len());
         let mut state_changes = Vec::new();
         let mut reported_events = Vec::new();
@@ -618,6 +623,7 @@ impl PagePlayer {
                         // step's taken pointers are all known here, before the
                         // advance starts a new frame.
                         taken_pointers = machine.take_scroll_taken();
+                        swipes = machine.take_swipes();
                         let advance = match artboard.advance_state_machine_instances(
                             std::slice::from_mut(&mut **machine),
                             prepared.elapsed_seconds,
@@ -1109,6 +1115,7 @@ impl PagePlayer {
                 settled: runtime_settled,
                 pointers: pointer_results,
                 taken_pointers,
+                swipes,
                 focus: focus_input_results,
                 states: state_changes,
                 events,

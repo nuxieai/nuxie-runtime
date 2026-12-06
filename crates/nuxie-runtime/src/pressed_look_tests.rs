@@ -14,7 +14,7 @@ use crate::mechanical_port::source::artboard_component_list::ArtboardComponentLi
 use crate::mechanical_port::source::core::CoreHandle;
 use crate::mechanical_port::source::drawable_flag::DrawableFlag;
 use crate::mechanical_port::source::layout::layout_data::{
-    PRESS_LOOK_DURATION_SECONDS, PressLookState, press_look_ease_out,
+    PRESS_LOOK_DURATION_SECONDS, PressLookState, press_look_ease,
 };
 use crate::mechanical_port::source::math::mat2d::Mat2D;
 use crate::mechanical_port::source::math::vec2d::Vec2D;
@@ -382,7 +382,7 @@ const PRESSED_RED: u32 = 0xffc0_3020;
 #[test]
 fn each_property_alone_and_together_draws_exact_color_opacity_and_matrix_at_0_mid_and_1() {
     use V::*;
-    let mid = press_look_ease_out(0.5);
+    let mid = press_look_ease(0.5);
 
     // 1. pressBackgroundColor alone.
     {
@@ -675,13 +675,13 @@ fn timing_120ms_down_120ms_back_30ms_tap_and_reduce_motion() {
         0.030,
         &[ptr(PointerKind::Down, BOX_CENTER.0, BOX_CENTER.1, 0)],
     );
-    let q1 = press_look_ease_out(0.25);
+    let q1 = press_look_ease(0.25);
     assert!(
         (box_pressed_amount(&button) - q1).abs() < 1e-4,
         "30 ms under reduce motion must still ease to {q1}"
     );
     fx.step_with(0.030, &[]);
-    assert!((box_pressed_amount(&button) - press_look_ease_out(0.5)).abs() < 1e-4);
+    assert!((box_pressed_amount(&button) - press_look_ease(0.5)).abs() < 1e-4);
     fx.step_with(0.060, &[]);
     assert_eq!(box_pressed_amount(&button), 1.0);
 
@@ -691,7 +691,7 @@ fn timing_120ms_down_120ms_back_30ms_tap_and_reduce_motion() {
     assert_eq!(up.presses[0].kind, PressKind::Tap);
     assert_eq!(box_pressed_amount(&button), 1.0, "no jump at release");
     fx.step_with(0.060, &[]);
-    let back_mid = 1.0 - press_look_ease_out(0.5);
+    let back_mid = 1.0 - press_look_ease(0.5);
     assert!((box_pressed_amount(&button) - back_mid).abs() < 1e-4);
     fx.step_with(0.060, &[]);
     assert_eq!(box_pressed_amount(&button), 0.0);
@@ -711,7 +711,7 @@ fn timing_120ms_down_120ms_back_30ms_tap_and_reduce_motion() {
         "30 ms tap release must not jump from peak {peak}"
     );
     fx.step_with(0.060, &[]);
-    let expected_half_fall = peak * (1.0 - press_look_ease_out(0.5));
+    let expected_half_fall = peak * (1.0 - press_look_ease(0.5));
     assert!((box_pressed_amount(&button) - expected_half_fall).abs() < 1e-4);
     fx.step_with(0.060, &[]);
     assert_eq!(box_pressed_amount(&button), 0.0);
@@ -863,7 +863,7 @@ fn set_own_background_mid_press_is_kept_after_release() {
     );
     let mut fx = PressedFixture::from_bytes(&bytes, false);
     fx.step_with(0.0, &[]);
-    let mid = press_look_ease_out(0.5);
+    let mid = press_look_ease(0.5);
 
     // Press halfway down, then write SolidColor.colorValue (key 37) on local id 7.
     fx.step_with(
@@ -1165,7 +1165,7 @@ fn static_page_advances_while_easing_and_settles() {
         &[ptr(PointerKind::Down, BOX_CENTER.0, BOX_CENTER.1, 0)],
     );
     assert!(down.keep_going && !down.settled);
-    assert!((box_pressed_amount(&button) - press_look_ease_out(0.5)).abs() < 1e-4);
+    assert!((box_pressed_amount(&button) - press_look_ease(0.5)).abs() < 1e-4);
 
     // Finish the down ease: reaches 1.0 and settles while still held.
     let landed = fx.step_with(0.060, &[]);
@@ -1743,10 +1743,10 @@ fn scroll_taking_pointer_releases_pressed_look_with_ease() {
     fx.step_with(0.0, &[]);
     let item = fx.object_at(10);
 
-    // Press down on Item for 60 ms -> amount rises to ease_out(0.5).
+    // Press down on Item for 60 ms -> amount rises to press_look_ease(0.5).
     fx.step_with(0.060, &[ptr_at(PointerKind::Down, 100.0, 40.0, 0, 0.0)]);
     let peak = box_pressed_amount(&item);
-    assert!((peak - press_look_ease_out(0.5)).abs() < 1e-4);
+    assert!((peak - press_look_ease(0.5)).abs() < 1e-4);
 
     // Drag vertically past scroll threshold -> scroll takes pointer and releases look with ease.
     let drag = fx.step_with(
@@ -2404,11 +2404,11 @@ fn reference_press_curve(progress: f64) -> f64 {
 
 #[test]
 fn press_look_curve_is_cubic_bezier_016_1_03_1() {
-    assert_eq!(press_look_ease_out(0.0), 0.0);
-    assert_eq!(press_look_ease_out(1.0), 1.0);
+    assert_eq!(press_look_ease(0.0), 0.0);
+    assert_eq!(press_look_ease(1.0), 1.0);
     for progress in [0.1_f32, 0.25, 0.5, 0.75] {
         let expected = reference_press_curve(f64::from(progress));
-        let actual = f64::from(press_look_ease_out(progress));
+        let actual = f64::from(press_look_ease(progress));
         assert!(
             (actual - expected).abs() < 1e-4,
             "press curve at {progress}: got {actual}, expected {expected}"
@@ -2416,7 +2416,7 @@ fn press_look_curve_is_cubic_bezier_016_1_03_1() {
     }
     let mut prev = 0.0_f32;
     for i in 0..=100 {
-        let value = press_look_ease_out(i as f32 / 100.0);
+        let value = press_look_ease(i as f32 / 100.0);
         assert!(
             value >= prev,
             "press curve must not fall at sample {i}: {prev} -> {value}"

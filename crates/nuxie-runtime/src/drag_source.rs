@@ -7,11 +7,16 @@
 //! its box or any ancestor becomes `display: none`. Active only on CSS-mode
 //! content: a file not in CSS mode keeps the record and it does nothing.
 use crate::animation_follow::FollowAxis;
+use crate::page_player::transition::NumberTransition;
 use crate::source::{
     advance_flags::AdvanceFlags,
     advancing_component::{AdvancingComponent, QuietState},
     artboard::{Artboard, ObjectRef},
     component::Component,
+    constraints::{
+        draggable_constraint::DraggableProxy,
+        scrolling::scroll_constraint_proxy::css_scroll_around_starts,
+    },
     core::{
         Core, CoreHandle, CoreObject, CoreType, PropertySetterCompletion,
         binary_reader::BinaryReader,
@@ -21,14 +26,18 @@ use crate::source::{
         },
     },
     core_context::CoreContext,
+    drawable::RuntimeDrawableOccurrence,
     generated::{
         component_base::ComponentBase,
         core_registry::{CoreCapabilities, CoreField, CoreRegistryObject},
         layout_component_base::LayoutComponentBase,
+        node_base::NodeBase,
     },
     importers::import_stack::ImportStack,
     layout_component::LayoutComponent,
+    math::vec2d::Vec2D,
     status_code::StatusCode,
+    transform_component::TransformComponent,
 };
 use std::any::Any;
 
@@ -92,6 +101,11 @@ pub struct DragSource {
     /// Live presented displacement in points along `axis` (positive right/down,
     /// negative left/up), live during both active drag and spring-back.
     displacement: f32,
+    /// Whether a pointer drag is currently holding this source.
+    is_dragging: bool,
+    /// Running return-to-rest transition driven by the parent box's
+    /// `PropertyTransition` on `x` (13) or `y` (14).
+    spring_back: Option<NumberTransition>,
 }
 
 impl Default for DragSource {
@@ -103,6 +117,8 @@ impl Default for DragSource {
             armed_negative: false,
             travel: 0.0,
             displacement: 0.0,
+            is_dragging: false,
+            spring_back: None,
         }
     }
 }
@@ -143,6 +159,11 @@ impl DragSource {
         self.displacement
     }
 
+    /// Whether a spring-back transition is currently running on this source.
+    pub fn is_springing_back(&self) -> bool {
+        self.spring_back.is_some()
+    }
+
     /// The `LayoutComponent` this drag source moves, if its parent is one.
     pub fn parent_layout_box(&self) -> Option<CoreHandle> {
         self.component
@@ -172,6 +193,112 @@ impl DragSource {
             return false;
         };
         !LayoutComponent::is_within_leaving_in_artboard(&parent)
+    }
+
+    /// Draggable proxy registered with the state machine's listener provider.
+    pub(crate) fn draggables(&self, owner: &CoreHandle) -> Vec<Box<dyn DraggableProxy>> {
+        if !self.is_css_mode() {
+            return Vec::new();
+        }
+        let Some(parent) = self.parent_layout_box() else {
+            return Vec::new();
+        };
+        vec![Box::new(DragSourceProxy::new(
+            owner.clone(),
+            RuntimeDrawableOccurrence::Authored(parent),
+        ))]
+    }
+
+    /// Write the live presented displacement on `owner` and push it to the
+    /// parent `LayoutComponent`'s held drag offset without touching `x`/`y`.
+    fn set_displacement_occurrence(owner: &CoreHandle, value: f32) {
+        let update = owner
+            .with_downcast_mut::<Self, _>(|drag| {
+                let axis = drag.follow_axis()?;
+                let parent = drag.parent_layout_box()?;
+                if drag.displacement.to_bits() == value.to_bits() {
+                    return None;
+                }
+                drag.displacement = value;
+                Some((parent, axis))
+            })
+            .flatten();
+        if let Some((parent, axis)) = update {
+            Self::write_parent_offset(&parent, axis, value);
+        }
+    }
+
+    fn write_parent_offset(parent: &CoreHandle, axis: FollowAxis, value: f32) {
+        let changed = parent
+            .with_mut(|object| {
+                object
+                    .as_layout_component_mut()
+                    .is_some_and(|layout| layout.set_drag_offset_axis(axis, value))
+            })
+            .unwrap_or(false);
+        if changed {
+            TransformComponent::mark_transform_dirty_occurrence(parent);
+        }
+    }
+
+    /// End an active drag and spring back to rest (`0.0`) using the parent
+    /// box's `PropertyTransition` on `x` (13) or `y` (14), or return at once
+    /// if none is attached.
+    fn begin_spring_back_occurrence(owner: &CoreHandle) {
+        let state = owner
+            .with_downcast_mut::<Self, _>(|drag| {
+                drag.is_dragging = false;
+                let axis = drag.follow_axis()?;
+                let parent = drag.parent_layout_box()?;
+                let start = drag.displacement;
+                if start == 0.0 {
+                    drag.spring_back = None;
+                    return Some((parent, axis, None, 0.0));
+                }
+                Some((parent, axis, Some(start), start))
+            })
+            .flatten();
+        let Some((parent, axis, start, _)) = state else {
+            return;
+        };
+        let Some(start) = start else {
+            Self::write_parent_offset(&parent, axis, 0.0);
+            return;
+        };
+        let property_key = match axis {
+            FollowAxis::X => NodeBase::X_PROPERTY_KEY,
+            FollowAxis::Y => NodeBase::Y_PROPERTY_KEY,
+        };
+        if let Some(transition) = NumberTransition::start(&parent, property_key, start, 0.0) {
+            let initial = transition.value();
+            owner.with_downcast_mut::<Self, _>(|drag| {
+                drag.spring_back = Some(transition);
+                drag.displacement = initial;
+            });
+            Self::write_parent_offset(&parent, axis, initial);
+        } else {
+            owner.with_downcast_mut::<Self, _>(|drag| {
+                drag.spring_back = None;
+                drag.displacement = 0.0;
+            });
+            Self::write_parent_offset(&parent, axis, 0.0);
+        }
+    }
+
+    /// Clear any active drag, spring-back, and held offset on the parent box
+    /// (called on drop, collapse, leaving, or axis change).
+    pub(crate) fn clear_parent_offset_occurrence(owner: &CoreHandle) {
+        let cleared = owner
+            .with_downcast_mut::<Self, _>(|drag| {
+                drag.is_dragging = false;
+                drag.spring_back = None;
+                drag.displacement = 0.0;
+                Some((drag.parent_layout_box()?, drag.follow_axis()?))
+            })
+            .flatten();
+        if let Some((parent, axis)) = cleared {
+            Self::write_parent_offset(&parent, axis, 0.0);
+        }
     }
 
     fn on_added_dirty(&mut self, context: &mut dyn CoreContext) -> StatusCode {
@@ -210,7 +337,15 @@ impl DragSource {
         if let Some(record) = object.downcast_mut::<Self>()
             && record.axis != value
         {
+            let old_axis = record.follow_axis();
+            let parent = record.parent_layout_box();
             record.axis = value;
+            record.is_dragging = false;
+            record.spring_back = None;
+            record.displacement = 0.0;
+            if let (Some(parent), Some(axis)) = (parent, old_axis) {
+                Self::write_parent_offset(&parent, axis, 0.0);
+            }
             completion.record(CoreObject::core(record), property_key as u16);
         }
         true
@@ -281,19 +416,214 @@ impl DragSource {
         elapsed_seconds: f32,
         flags: AdvanceFlags,
     ) -> bool {
-        owner
-            .with_downcast_mut::<Self, _>(|drag| drag.advance_component(elapsed_seconds, flags))
+        let active = owner
+            .with_downcast::<Self, _>(Self::is_active)
+            .unwrap_or(false);
+        if !active {
+            let needs_clear = owner
+                .with_downcast::<Self, _>(|drag| {
+                    drag.displacement != 0.0 || drag.is_dragging || drag.spring_back.is_some()
+                })
+                .unwrap_or(false);
+            if needs_clear {
+                Self::clear_parent_offset_occurrence(owner);
+            }
+            return false;
+        }
+        if !flags.contains(AdvanceFlags::ADVANCE_NESTED) {
+            return false;
+        }
+        let step = owner
+            .with_downcast_mut::<Self, _>(|drag| {
+                let transition = drag.spring_back.as_mut()?;
+                let (value, done) = transition.advance(elapsed_seconds);
+                drag.displacement = value;
+                if done {
+                    drag.spring_back = None;
+                }
+                Some((drag.parent_layout_box(), drag.follow_axis(), value, !done))
+            })
+            .flatten();
+        let Some((parent, axis, value, still_running)) = step else {
+            return false;
+        };
+        if let (Some(parent), Some(axis)) = (parent, axis) {
+            Self::write_parent_offset(&parent, axis, value);
+        }
+        still_running
+    }
+}
+
+struct DragSourceProxy {
+    source: CoreHandle,
+    hittable: RuntimeDrawableOccurrence,
+    press_position: Vec2D,
+    is_dragging: bool,
+    finger_delta: f32,
+    pending_swipe: Option<SwipeReport>,
+}
+
+impl DragSourceProxy {
+    fn new(source: CoreHandle, hittable: RuntimeDrawableOccurrence) -> Self {
+        Self {
+            source,
+            hittable,
+            press_position: Vec2D::default(),
+            is_dragging: false,
+            finger_delta: 0.0,
+            pending_swipe: None,
+        }
+    }
+}
+
+impl DraggableProxy for DragSourceProxy {
+    fn is_opaque(&self) -> bool {
+        false
+    }
+
+    fn claims_on_press(&self) -> bool {
+        false
+    }
+
+    fn takes_drag(&self) -> bool {
+        self.source
+            .with_downcast::<DragSource, _>(DragSource::is_active)
             .unwrap_or(false)
+    }
+
+    fn cancels_on_exit(&self) -> bool {
+        true
+    }
+
+    fn take_swipe(&mut self) -> Option<SwipeReport> {
+        self.pending_swipe.take()
+    }
+
+    fn hittable(&self) -> Option<RuntimeDrawableOccurrence> {
+        Some(self.hittable.clone())
+    }
+
+    fn start_drag(&mut self, mouse_position: Vec2D, _time_stamp: f32) -> bool {
+        if !self.takes_drag() {
+            return false;
+        }
+        self.press_position = mouse_position;
+        self.is_dragging = false;
+        self.finger_delta = 0.0;
+        self.pending_swipe = None;
+        true
+    }
+
+    fn drag(&mut self, mouse_position: Vec2D, _time_stamp: f32) -> bool {
+        let info = self
+            .source
+            .with_downcast::<DragSource, _>(|drag| {
+                if !drag.is_active() {
+                    return None;
+                }
+                Some((drag.follow_axis()?, drag.parent_layout_box()?))
+            })
+            .flatten();
+        let Some((axis, parent)) = info else {
+            if self.is_dragging {
+                self.is_dragging = false;
+                self.finger_delta = 0.0;
+                DragSource::clear_parent_offset_occurrence(&self.source);
+            }
+            return false;
+        };
+        let delta = mouse_position - self.press_position;
+        let (axis_delta, other_delta) = match axis {
+            FollowAxis::X => (delta.x, delta.y),
+            FollowAxis::Y => (delta.y, delta.x),
+        };
+        if !self.is_dragging {
+            if axis_delta.abs() < DRAG_SLOP_POINTS {
+                return false;
+            }
+            if other_delta.abs() > axis_delta.abs()
+                && css_scroll_around_starts(&parent, &self.source, delta)
+            {
+                return false;
+            }
+            self.is_dragging = true;
+            self.source.with_downcast_mut::<DragSource, _>(|drag| {
+                drag.is_dragging = true;
+                drag.spring_back = None;
+            });
+        }
+        self.finger_delta = axis_delta;
+        DragSource::set_displacement_occurrence(&self.source, held_displacement(axis_delta));
+        true
+    }
+
+    fn end_drag(&mut self, _mouse_position: Vec2D, _time_stamp: f32) -> bool {
+        if !self.is_dragging {
+            return false;
+        }
+        self.is_dragging = false;
+        let finger_delta = self.finger_delta;
+        self.finger_delta = 0.0;
+        if finger_delta.abs() >= SWIPE_THRESHOLD_POINTS {
+            let swipe = self
+                .source
+                .with_downcast::<DragSource, _>(|drag| {
+                    if !drag.is_active() {
+                        return None;
+                    }
+                    let axis = drag.follow_axis()?;
+                    let positive = finger_delta > 0.0;
+                    let armed = if positive {
+                        drag.armed_positive()
+                    } else {
+                        drag.armed_negative()
+                    };
+                    if !armed {
+                        return None;
+                    }
+                    let direction = match (axis, positive) {
+                        (FollowAxis::X, true) => SwipeDirection::Right,
+                        (FollowAxis::X, false) => SwipeDirection::Left,
+                        (FollowAxis::Y, true) => SwipeDirection::Down,
+                        (FollowAxis::Y, false) => SwipeDirection::Up,
+                    };
+                    let parent = drag.parent_layout_box()?;
+                    let artboard = drag.component.artboard_handle()?;
+                    let object = artboard
+                        .with_downcast::<Artboard, _>(|artboard| artboard.command_name_of(&parent))
+                        .flatten()?;
+                    Some(SwipeReport { object, direction })
+                })
+                .flatten();
+            self.pending_swipe = swipe;
+        }
+        DragSource::begin_spring_back_occurrence(&self.source);
+        true
+    }
+
+    fn cancel_drag(&mut self, _mouse_position: Vec2D, _time_stamp: f32) -> bool {
+        self.pending_swipe = None;
+        if !self.is_dragging {
+            return false;
+        }
+        self.is_dragging = false;
+        self.finger_delta = 0.0;
+        DragSource::begin_spring_back_occurrence(&self.source);
+        true
     }
 }
 
 impl AdvancingComponent for DragSource {
     fn advance_component(&mut self, _elapsed_seconds: f32, _flags: AdvanceFlags) -> bool {
-        false
+        self.spring_back.is_some()
     }
 
     fn quiet_state(&self) -> QuietState {
-        QuietState::Quiet
+        if self.spring_back.is_some() {
+            QuietState::Busy
+        } else {
+            QuietState::Quiet
+        }
     }
 }
 

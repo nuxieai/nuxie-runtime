@@ -75,6 +75,21 @@ pub trait DraggableProxy {
     fn start_drag(&mut self, mouse_position: Vec2D, time_stamp: f32) -> bool;
     fn drag(&mut self, mouse_position: Vec2D, time_stamp: f32) -> bool;
     fn end_drag(&mut self, mouse_position: Vec2D, time_stamp: f32) -> bool;
+    /// End a drag by cancel or pointer exit rather than a user lift. Defaults
+    /// to `end_drag` for scroll constraints; `DragSource` returns to rest
+    /// without reporting a swipe.
+    fn cancel_drag(&mut self, mouse_position: Vec2D, time_stamp: f32) -> bool {
+        self.end_drag(mouse_position, time_stamp)
+    }
+    /// Whether `ListenerGroup::release_event` (pointer exit) should cancel an
+    /// active drag on this proxy.
+    fn cancels_on_exit(&self) -> bool {
+        false
+    }
+    /// Take the swipe report produced by the preceding `end_drag`, if any.
+    fn take_swipe(&mut self) -> Option<crate::drag_source::SwipeReport> {
+        None
+    }
     fn wants_scroll(&mut self, _event: &ScrollEvent) -> bool {
         false
     }
@@ -250,7 +265,7 @@ impl DraggableConstraintListenerGroup {
             .is_some_and(|pointer| pointer.phase.get() == GestureClickPhase::Down);
         let mut was_dragging = self.base.cancel_pointer(id, position, timestamp);
         if was_down {
-            self.draggable.borrow_mut().end_drag(position, timestamp);
+            self.draggable.borrow_mut().cancel_drag(position, timestamp);
             if self.scrolling_pointer_id.get() == id {
                 self.scrolling_pointer_id.set(-1);
                 was_dragging = true;
@@ -263,6 +278,20 @@ impl DraggableConstraintListenerGroup {
         self.base.reset(pointer_id);
     }
     pub fn release_event(&self, pointer_id: i32) {
+        if self.draggable.borrow().cancels_on_exit() {
+            let was_down = self
+                .base
+                .find_pointer_data(pointer_id)
+                .is_some_and(|pointer| pointer.phase.get() == GestureClickPhase::Down);
+            if was_down || self.scrolling_pointer_id.get() == pointer_id {
+                self.draggable
+                    .borrow_mut()
+                    .cancel_drag(Vec2D::default(), 0.0);
+                if self.scrolling_pointer_id.get() == pointer_id {
+                    self.scrolling_pointer_id.set(-1);
+                }
+            }
+        }
         self.base.release_event(pointer_id);
     }
     pub fn hover(&self, pointer_id: i32) {
@@ -335,7 +364,16 @@ impl DraggableConstraintListenerGroup {
         if previous_phase == GestureClickPhase::Down
             && matches!(phase, GestureClickPhase::Clicked | GestureClickPhase::Out)
         {
-            self.draggable.borrow_mut().end_drag(position, time_stamp);
+            if hit_event == ListenerType::Up {
+                self.draggable.borrow_mut().end_drag(position, time_stamp);
+                if let Some(swipe) = self.draggable.borrow_mut().take_swipe() {
+                    state_machine_instance.record_swipe(swipe);
+                }
+            } else {
+                self.draggable
+                    .borrow_mut()
+                    .cancel_drag(position, time_stamp);
+            }
             if self.scrolling_pointer_id.get() == pointer_id {
                 state_machine_instance.drag_end(
                     position,

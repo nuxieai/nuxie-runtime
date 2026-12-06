@@ -65,7 +65,11 @@ fn crosses_threshold(constraint: &ScrollConstraint, delta: Vec2D) -> Option<bool
 /// hosting it (docs/CSS_LAYOUT.md, 3). Each scroll is asked with the drag as
 /// its own state machine sees it: every scroll in one artboard hears the
 /// same pointer, and a host hears it in its own space ([`drag_in_host`]).
-fn css_scroll_around_starts(viewport: &CoreHandle, own: &CoreHandle, delta: Vec2D) -> bool {
+pub(crate) fn css_scroll_around_starts(
+    viewport: &CoreHandle,
+    own: &CoreHandle,
+    delta: Vec2D,
+) -> bool {
     let starts = |scroll: &CoreHandle, delta: Vec2D| {
         scroll
             .with(|object| {

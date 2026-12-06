@@ -750,6 +750,7 @@ impl ListenerGroupWithTargets {
 pub enum ListenerGroupProvider {
     ScrollConstraint(CoreHandle),
     ScrollBarConstraint(CoreHandle),
+    DragSource(CoreHandle),
     ScriptedDrawable(CoreHandle),
 }
 
@@ -758,6 +759,14 @@ impl ListenerGroupProvider {
         match component.with(|component| component.core_type())? {
             crate::mechanical_port::source::generated::constraints::scrolling::scroll_constraint_base::ScrollConstraintBase::TYPE_KEY => Some(Self::ScrollConstraint(component.clone())),
             crate::mechanical_port::source::generated::constraints::scrolling::scroll_bar_constraint_base::ScrollBarConstraintBase::TYPE_KEY => Some(Self::ScrollBarConstraint(component.clone())),
+            crate::drag_source::DragSource::TYPE_KEY => {
+                let active = component
+                    .with_downcast::<crate::drag_source::DragSource, _>(|drag| {
+                        drag.is_css_mode() && drag.parent_layout_box().is_some()
+                    })
+                    .unwrap_or(false);
+                active.then(|| Self::DragSource(component.clone()))
+            }
             crate::mechanical_port::source::generated::scripted::scripted_layout_base::ScriptedLayoutBase::TYPE_KEY |
             crate::mechanical_port::source::generated::scripted::scripted_transition_base::ScriptedTransitionBase::TYPE_KEY |
             crate::mechanical_port::source::generated::scripted::scripted_drawable_base::ScriptedDrawableBase::TYPE_KEY => Some(Self::ScriptedDrawable(component.clone())),
@@ -783,6 +792,14 @@ impl ListenerGroupProvider {
                 owner
                     .with_downcast_mut::<ScrollBarConstraint, _>(ScrollBarConstraint::draggables)
                     .expect("a scroll-bar listener provider remains alive"),
+            )),
+            Self::DragSource(owner) => Some((
+                owner,
+                owner
+                    .with_downcast::<crate::drag_source::DragSource, _>(|drag| {
+                        drag.draggables(owner)
+                    })
+                    .expect("a drag source listener provider remains alive"),
             )),
             Self::ScriptedDrawable(_) => None,
         }

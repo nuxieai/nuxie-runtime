@@ -681,6 +681,55 @@ fn show_now(running: &Running, shown: Driven) {
     }
 }
 
+/// A standalone number transition driven by a `PropertyTransition` record on
+/// `target`'s `key` (used by `DragSource` spring-back so it shares timing,
+/// delay, cubic, and spring evaluation with CSS property transitions).
+pub(crate) struct NumberTransition {
+    running: Running,
+    end: f32,
+}
+
+impl NumberTransition {
+    /// Start a number transition from `from` to `to` using the first
+    /// `PropertyTransition` record under `target` for `key`. Returns `None`
+    /// when no matching record exists or its combined duration and delay is
+    /// not above zero.
+    pub(crate) fn start(target: &CoreHandle, key: u16, from: f32, to: f32) -> Option<Self> {
+        let record = record_for(target, key)?;
+        let timing = Timing::of(&record)?;
+        if timing.duration + timing.delay <= 0.0 {
+            return None;
+        }
+        let running = Running::new(
+            target,
+            key,
+            (Driven::Number(from), Driven::Number(to)),
+            (Driven::Number(from), 1.0),
+            &timing,
+        );
+        Some(Self { running, end: to })
+    }
+
+    /// The current eased value at `elapsed`.
+    pub(crate) fn value(&self) -> f32 {
+        match self.running.value() {
+            Driven::Number(v) => v,
+            _ => self.end,
+        }
+    }
+
+    /// Advance by `elapsed_seconds` and return `(value, done)`. When `done` is
+    /// true, `value` is the exact `end`.
+    pub(crate) fn advance(&mut self, elapsed_seconds: f32) -> (f32, bool) {
+        self.running.elapsed += elapsed_seconds.max(0.0);
+        if self.running.done_at(self.running.elapsed) {
+            (self.end, true)
+        } else {
+            (self.value(), false)
+        }
+    }
+}
+
 /// The `PropertyTransition` record of `target`'s `key`: the first in its
 /// artboard's list whose parent is `target`.
 fn record_for(target: &CoreHandle, key: u16) -> Option<CoreHandle> {

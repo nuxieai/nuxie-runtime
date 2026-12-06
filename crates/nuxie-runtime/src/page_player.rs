@@ -1381,6 +1381,39 @@ fn validate_step(
     Ok(())
 }
 impl PagePlayer {
+    /// Our layer (UNIV-7709, UNIV-8121): read focus state from the machine
+    /// that takes this page's inputs (the played machine, or a static page's
+    /// bound router), without mutating the player.
+    pub fn focus_state(&self, playback: &Playback) -> Result<Option<crate::FocusState>, Error> {
+        match playback {
+            Playback::StateMachine(machine) => Ok(Some(machine.focus_state())),
+            Playback::LinearAnimation(_) => Ok(None),
+            Playback::StaticArtboard => {
+                let Ok(router) = self.router.try_borrow() else {
+                    return failure(ErrorKind::ReentrantCall, "player router is active");
+                };
+                Ok(router.as_ref().map(StateMachineInstance::focus_state))
+            }
+        }
+    }
+
+    /// Our layer (UNIV-8121): set the pointer scroll clock on the machine
+    /// that takes this page's inputs (fitting the static page's router first
+    /// when its tree needs one). Returns whether an input machine took it.
+    pub fn set_pointer_scroll_clock(
+        &self,
+        artboard: &ArtboardInstance,
+        playback: &mut Playback,
+        on: bool,
+    ) -> Result<bool, Error> {
+        self.fit_router(artboard, playback)?;
+        let Some(mut machine) = self.input_machine(playback)? else {
+            return Ok(false);
+        };
+        machine.set_pointer_scroll_clock(on);
+        Ok(true)
+    }
+
     /// Our layer (UNIV-7709): the machine that takes this page's pointers,
     /// keys and text: the played machine, or a static page's router, or none.
     /// Call only with the page's real playback, never with the placeholder a

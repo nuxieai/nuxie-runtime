@@ -541,38 +541,193 @@ fn a_keyed_list_row_press_reports_path_and_row_keys_through_capi() {
 /// `NotFound` (UNIV-8121 item 1).
 #[test]
 fn routed_static_page_answers_focus_state_for_pressable_field() {
-    let field = item(
-        "FieldInput",
-        Kind::Input("hi"),
-        vec![("pressable", V::U(1))],
-        Vec::new(),
-    );
-    let played = Played::new(&[page(vec![field_box(
-        at(16.0, 100.0, 200.0, 44.0),
-        vec![field],
-    )])]);
-    played.settle().present(played.player);
+    let bytes = {
+        let mut b = b"RIVE".to_vec();
+        for n in [7, 3, 0, 0] {
+            var(&mut b, n);
+        }
+        obj(&mut b, "Backboard", &[]);
+        obj(
+            &mut b,
+            "FontAsset",
+            &[("assetId", V::U(0)), ("name", V::S("Roboto"))],
+        );
+        // FileAssetContents with embedded Roboto font bytes.
+        let fac_type = definition_by_name("FileAssetContents")
+            .expect("FileAssetContents")
+            .type_key
+            .int;
+        var(&mut b, fac_type.into());
+        var(&mut b, key("FileAssetContents", "bytes").into());
+        let font_bytes = include_bytes!("../../../fixtures/fonts/roboto-input.ttf");
+        var(&mut b, font_bytes.len() as u64);
+        b.extend_from_slice(font_bytes);
+        var(&mut b, 0);
 
-    // Before tapping the field, focus_state succeeds with no focus yet.
-    let mut before = NuxPlayerFocusState::default();
-    assert_eq!(
-        unsafe { nux_player_focus_state(played.player, &mut before) },
-        NuxStatus::Ok,
-        "routed static page must answer nux_player_focus_state"
-    );
-    assert_eq!(before.has_focus, 0);
-    assert_eq!(before.expects_keyboard_input, 0);
+        // Static Artboard (no StateMachine) with a pressable TextInput at (0, 0, 200, 44).
+        obj(
+            &mut b,
+            "Artboard",
+            &[
+                ("name", V::S("StaticField")),
+                ("width", V::F(300.0)),
+                ("height", V::F(200.0)),
+                ("styleId", V::U(11)),
+            ],
+        ); // 0
+        obj(
+            &mut b,
+            "LayoutCssStyle",
+            &[("parentId", V::U(0)), ("display", V::U(1))],
+        ); // 1
+        obj(
+            &mut b,
+            "LayoutComponent",
+            &[
+                ("name", V::S("FieldBox")),
+                ("parentId", V::U(0)),
+                ("styleId", V::U(12)),
+            ],
+        ); // 2
+        obj(
+            &mut b,
+            "LayoutCssStyle",
+            &[
+                ("parentId", V::U(2)),
+                ("widthKind", V::U(1)),
+                ("width", V::F(200.0)),
+                ("heightKind", V::U(1)),
+                ("height", V::F(44.0)),
+            ],
+        ); // 3
+        obj(
+            &mut b,
+            "TextInput",
+            &[
+                ("name", V::S("Field")),
+                ("parentId", V::U(2)),
+                ("text", V::S("hi")),
+                ("multiline", V::U(0)),
+            ],
+        ); // 4
+        obj(
+            &mut b,
+            "LayoutCssStyle",
+            &[("parentId", V::U(4)), ("pressable", V::U(1))],
+        ); // 5
+        obj(&mut b, "FocusData", &[("parentId", V::U(4))]); // 6
+        obj(
+            &mut b,
+            "TextStylePaint",
+            &[
+                ("parentId", V::U(4)),
+                ("fontAssetId", V::U(0)),
+                ("fontSize", V::F(16.0)),
+            ],
+        ); // 7
+        obj(&mut b, "Fill", &[("parentId", V::U(7))]); // 8
+        let sc_type = definition_by_name("SolidColor")
+            .expect("SolidColor")
+            .type_key
+            .int;
+        var(&mut b, sc_type.into());
+        var(&mut b, key("SolidColor", "parentId").into());
+        var(&mut b, 8);
+        var(&mut b, key("SolidColor", "colorValue").into());
+        b.extend_from_slice(&0xff00_0000u32.to_le_bytes());
+        var(&mut b, 0); // 9
+        obj(&mut b, "TextInputCursor", &[("parentId", V::U(4))]); // 10
+        for parent in [0u64, 2] {
+            obj(
+                &mut b,
+                "LayoutComponentStyle",
+                &[("parentId", V::U(parent))],
+            ); // 11, 12
+        }
+        b
+    };
 
-    // Tap the pressable field to focus it; focus_state must now report keyboard expectation.
-    let _ = tap_step(&played, 100.0, 120.0);
-    let mut after = NuxPlayerFocusState::default();
-    assert_eq!(
-        unsafe { nux_player_focus_state(played.player, &mut after) },
-        NuxStatus::Ok,
-        "routed static page must answer nux_player_focus_state after tap"
-    );
-    assert_eq!(after.has_focus, 1);
-    assert_eq!(after.expects_keyboard_input, 1);
+    let mut file = ptr::null_mut();
+    let mut instance = ptr::null_mut();
+    let mut player = ptr::null_mut();
+    unsafe {
+        assert_eq!(
+            nux_file_import(
+                bytes.as_ptr(),
+                bytes.len(),
+                &NuxRenderCallbacks::default(),
+                &mut file
+            ),
+            NuxStatus::Ok
+        );
+        assert_eq!(
+            nux_artboard_instance_new(file, 0, &mut instance),
+            NuxStatus::Ok
+        );
+        assert_eq!(nux_player_new_static(instance, &mut player), NuxStatus::Ok);
+
+        // First settle binds the router and lays out the field at (0, 0, 200, 44).
+        let settle_step = NuxPlayerStep {
+            elapsed_seconds: 1.0 / 60.0,
+            ..NuxPlayerStep::default()
+        };
+        let mut res = ptr::null_mut();
+        assert_eq!(
+            nux_player_step(player, &settle_step, &mut res),
+            NuxStatus::Ok
+        );
+        Step(res).present(player);
+
+        // Before tapping the field, focus_state succeeds with no focus yet.
+        let mut before = NuxPlayerFocusState::default();
+        assert_eq!(
+            nux_player_focus_state(player, &mut before),
+            NuxStatus::Ok,
+            "routed static page must answer nux_player_focus_state"
+        );
+        assert_eq!(before.has_focus, 0);
+        assert_eq!(before.expects_keyboard_input, 0);
+
+        // Tap the pressable field to focus it; focus_state must now report keyboard expectation.
+        let pointers = [
+            NuxPlayerPointerEvent {
+                kind: NUX_PLAYER_POINTER_KIND_DOWN,
+                x: 100.0,
+                y: 22.0,
+                pointer_id: 1,
+                timestamp_seconds: 0.0,
+            },
+            NuxPlayerPointerEvent {
+                kind: NUX_PLAYER_POINTER_KIND_UP,
+                x: 100.0,
+                y: 22.0,
+                pointer_id: 1,
+                timestamp_seconds: 0.01,
+            },
+        ];
+        let tap = NuxPlayerStep {
+            pointers: pointers.as_ptr(),
+            pointer_count: pointers.len(),
+            elapsed_seconds: 1.0 / 60.0,
+            ..NuxPlayerStep::default()
+        };
+        let mut tap_res = ptr::null_mut();
+        assert_eq!(nux_player_step(player, &tap, &mut tap_res), NuxStatus::Ok);
+        Step(tap_res).present(player);
+
+        let mut after = NuxPlayerFocusState::default();
+        assert_eq!(
+            nux_player_focus_state(player, &mut after),
+            NuxStatus::Ok,
+            "routed static page must answer nux_player_focus_state after tap"
+        );
+        assert_eq!(after.has_focus, 1);
+        assert_eq!(after.expects_keyboard_input, 1);
+
+        assert_eq!(nux_player_free(player), NuxStatus::Ok);
+        assert_eq!(nux_artboard_instance_free(instance), NuxStatus::Ok);
+        assert_eq!(nux_file_free(file), NuxStatus::Ok);
+    }
 
     // An unrouted static page (no pressable or DragSource) still returns NotFound.
     let plain = Played::new(&[page(vec![boxed(
@@ -589,16 +744,21 @@ fn routed_static_page_answers_focus_state_for_pressable_field() {
 }
 
 /// A routed static page accepts `nux_player_trust_pointer_times` through its
-/// input machine, while an unrouted static page still returns `NotFound`
-/// (UNIV-8121 item 1 sweep).
+/// input machine (even before its first step), while an unrouted static page
+/// still returns `NotFound` (UNIV-8121 item 1 sweep).
 #[test]
 fn routed_static_page_accepts_trust_pointer_times() {
     let played = pressable_page();
+    assert_eq!(
+        unsafe { nux_player_trust_pointer_times(played.player) },
+        NuxStatus::Ok,
+        "routed static page must accept nux_player_trust_pointer_times before first step"
+    );
     played.settle().present(played.player);
     assert_eq!(
         unsafe { nux_player_trust_pointer_times(played.player) },
         NuxStatus::Ok,
-        "routed static page must accept nux_player_trust_pointer_times"
+        "routed static page must accept nux_player_trust_pointer_times after settle"
     );
 
     // An unrouted static page still returns NotFound.

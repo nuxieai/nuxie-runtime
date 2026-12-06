@@ -3615,3 +3615,430 @@ fn static_page_drag_source_springs_back_and_settles() {
         "static page must settle once past-64 spring-back finishes"
     );
 }
+
+/// On a routed static page, a springing drag source inside a nested host owes
+/// time while the host advances its child, stops owing time (without
+/// cancelling the spring-back) when the host is paused or collapsed mid-spring,
+/// and owes time again until the spring-back lands once the host resumes
+/// (UNIV-8132 finding 1).
+#[test]
+fn static_page_nested_host_spring_back_respects_pause_and_collapse() {
+    use V::{B, F, S, U};
+
+    let bytes = {
+        let mut b = paint_header();
+        obj(&mut b, "Backboard", &[]);
+        // Artboard 0: static page hosting Artboard 1 in a NestedArtboardLayout.
+        obj(
+            &mut b,
+            "Artboard",
+            &[
+                ("name", S("static_nested_drag_page")),
+                ("width", F(300.0)),
+                ("height", F(200.0)),
+                ("styleId", U(2)),
+            ],
+        ); // 0
+        obj(
+            &mut b,
+            "LayoutCssStyle",
+            &[("parentId", U(0)), ("display", U(1))],
+        ); // 1
+        obj(&mut b, "LayoutComponentStyle", &[("parentId", U(0))]); // 2
+        obj(
+            &mut b,
+            "NestedArtboardLayout",
+            &[
+                ("name", S("host")),
+                ("parentId", U(0)),
+                ("artboardId", U(1)),
+            ],
+        ); // 3
+        obj(
+            &mut b,
+            "LayoutCssStyle",
+            &[
+                ("parentId", U(3)),
+                ("display", U(1)),
+                ("widthKind", U(1)),
+                ("width", F(200.0)),
+                ("heightKind", U(1)),
+                ("height", F(120.0)),
+            ],
+        ); // 4
+
+        // Artboard 1: child artboard with a draggable box and spring-back transition.
+        obj(
+            &mut b,
+            "Artboard",
+            &[
+                ("name", S("nested_drag_card")),
+                ("width", F(200.0)),
+                ("height", F(120.0)),
+                ("styleId", U(2)),
+            ],
+        ); // 0
+        obj(
+            &mut b,
+            "LayoutCssStyle",
+            &[("parentId", U(0)), ("display", U(1))],
+        ); // 1
+        obj(&mut b, "LayoutComponentStyle", &[("parentId", U(0))]); // 2
+        obj(
+            &mut b,
+            "LayoutComponent",
+            &[("name", S("card")), ("parentId", U(0)), ("styleId", U(4))],
+        ); // 3
+        obj(&mut b, "LayoutComponentStyle", &[("parentId", U(3))]); // 4
+        obj(
+            &mut b,
+            "LayoutCssStyle",
+            &[
+                ("parentId", U(3)),
+                ("widthKind", U(1)),
+                ("width", F(100.0)),
+                ("heightKind", U(1)),
+                ("height", F(100.0)),
+            ],
+        ); // 5
+        obj(
+            &mut b,
+            "DragSource",
+            &[
+                ("parentId", U(3)),
+                ("axis", U(1)),
+                ("armedPositive", B(true)),
+                ("armedNegative", B(false)),
+            ],
+        ); // 6
+        obj(
+            &mut b,
+            "PropertyTransition",
+            &[
+                ("parentId", U(3)),
+                ("propertyKey", U(u64::from(X_KEY))),
+                ("duration", F(0.3)),
+            ],
+        ); // 7
+        b
+    };
+
+    let mut factory = PersistentFactory::new(RecordingFactory::new());
+    let file = File::import(
+        &bytes,
+        RuntimeFactoryHandle::from_factory(&mut factory).expect("factory"),
+        None,
+        None,
+        None,
+    )
+    .expect("import static nested drag fixture");
+    let native_ab = file
+        .with_file(File::artboard_default)
+        .expect("default artboard");
+    let mut artboard = ArtboardInstance::from_native_handle(file.clone(), 0, native_ab);
+    let mut playback = Playback::StaticArtboard;
+    let player = PagePlayer::default();
+
+    struct OneShot<F: FnOnce(&mut SceneWriter<'_>)>(Option<F>);
+    impl<F: FnOnce(&mut SceneWriter<'_>)> HostDriver for OneShot<F> {
+        fn drive(
+            &mut self,
+            _round: DriverRound<'_>,
+            scene: &mut SceneWriter<'_>,
+        ) -> Result<(), DriverFault> {
+            if let Some(run) = self.0.take() {
+                run(scene);
+            }
+            Ok(())
+        }
+    }
+
+    let step = |player: &PagePlayer,
+                artboard: &mut ArtboardInstance,
+                playback: &mut Playback,
+                elapsed_seconds: f32,
+                pointers: &[Pointer]| {
+        let mut pending = player
+            .operation(
+                artboard,
+                playback,
+                Step {
+                    elapsed_seconds,
+                    pointers: pointers.to_vec(),
+                    ..Step::default()
+                },
+                None,
+                &[],
+                None,
+                None,
+                false,
+                None,
+                |_| (),
+            )
+            .expect("static nested drag step succeeds");
+        let output = pending.output.take().expect("step output");
+        pending.commit();
+        output
+    };
+
+    let set_host_display = |player: &PagePlayer,
+                            artboard: &mut ArtboardInstance,
+                            playback: &mut Playback,
+                            display: u32| {
+        player
+            .set_driver(Some(Box::new(OneShot(Some(
+                move |scene: &mut SceneWriter<'_>| {
+                    scene
+                        .apply_commands(
+                            &SceneObject::root(0),
+                            &[Command::Set {
+                                object: ObjectRef::Loaded(4),
+                                property: DISPLAY_KEY,
+                                value: CommandValue::Unsigned(display),
+                            }],
+                        )
+                        .expect("set host display");
+                },
+            )))))
+            .expect("install driver");
+        let out = step(player, artboard, playback, 0.016, &[]);
+        player.set_driver(None).expect("clear driver");
+        out
+    };
+
+    let host = artboard
+        .native_handle()
+        .with_artboard(|ab| ab.base.objects()[3].clone())
+        .expect("nested host");
+    let child_ab = host
+        .with(|o| o.as_nested_artboard()?.artboard_instance_default())
+        .flatten()
+        .expect("hosted child artboard");
+    let card = child_ab
+        .with_artboard(|ab| ab.base.objects()[3].clone())
+        .expect("nested card");
+    let drag = child_ab
+        .with_artboard(|ab| ab.base.objects()[6].clone())
+        .expect("nested drag");
+
+    let displacement = |drag: &CoreHandle| {
+        drag.with_downcast::<DragSource, _>(DragSource::displacement)
+            .unwrap()
+    };
+    let springing = |drag: &CoreHandle| {
+        drag.with_downcast::<DragSource, _>(DragSource::is_springing_back)
+            .unwrap()
+    };
+    let drag_offset_x = |card: &CoreHandle| {
+        card.with(|o| o.as_layout_component().expect("layout").drag_offset().x)
+            .unwrap()
+    };
+    let host_collapsed = |host: &CoreHandle| {
+        host.with(|o| o.as_component().expect("component").is_collapsed())
+            .unwrap()
+    };
+    let set_host_paused = |host: &CoreHandle, paused: bool| {
+        host.with_mut(|o| {
+            o.as_nested_artboard_mut()
+                .expect("nested artboard")
+                .base
+                .set_is_paused_value(paused);
+        });
+    };
+
+    // Settle initial frame.
+    step(&player, &mut artboard, &mut playback, 0.016, &[]);
+    let quiet = step(&player, &mut artboard, &mut playback, 0.016, &[]);
+    assert!(!quiet.keep_going && !quiet.dirty && quiet.settled);
+
+    let start = nested_box_page_center(&host, &card);
+    let held_30 = held_displacement(30.0);
+
+    // 1. Existing unpaused and uncollapsed case: spring-back runs to 0 and settles.
+    step(
+        &player,
+        &mut artboard,
+        &mut playback,
+        0.016,
+        &[
+            ptr(PointerKind::Down, start.x, start.y, 1, 0.0),
+            ptr(PointerKind::Move, start.x + 30.0, start.y, 1, 0.05),
+        ],
+    );
+    approx(displacement(&drag), held_30);
+    let lift_unpaused = step(
+        &player,
+        &mut artboard,
+        &mut playback,
+        0.016,
+        &[ptr(PointerKind::Up, start.x + 30.0, start.y, 1, 0.1)],
+    );
+    assert!(springing(&drag));
+    assert!(lift_unpaused.keep_going && !lift_unpaused.settled);
+    let mid_unpaused = step(&player, &mut artboard, &mut playback, 0.1, &[]);
+    let mid_unpaused_disp = displacement(&drag);
+    assert!(
+        mid_unpaused_disp > 0.0 && mid_unpaused_disp < held_30,
+        "unpaused nested spring-back advances: {mid_unpaused_disp}"
+    );
+    assert!(mid_unpaused.keep_going && !mid_unpaused.settled);
+    let land_unpaused = step(&player, &mut artboard, &mut playback, 0.3, &[]);
+    approx(displacement(&drag), 0.0);
+    approx(drag_offset_x(&card), 0.0);
+    assert!(!springing(&drag));
+    assert!(land_unpaused.settled);
+    let after_unpaused = step(&player, &mut artboard, &mut playback, 0.016, &[]);
+    assert!(!after_unpaused.keep_going && !after_unpaused.dirty && after_unpaused.settled);
+
+    // 2. Host paused mid-spring: keep_going becomes false and stays false without
+    // cancelling the spring-back; resuming owes time again and lands the spring-back.
+    step(
+        &player,
+        &mut artboard,
+        &mut playback,
+        0.016,
+        &[
+            ptr(PointerKind::Down, start.x, start.y, 2, 1.0),
+            ptr(PointerKind::Move, start.x + 30.0, start.y, 2, 1.05),
+        ],
+    );
+    step(
+        &player,
+        &mut artboard,
+        &mut playback,
+        0.016,
+        &[ptr(PointerKind::Up, start.x + 30.0, start.y, 2, 1.1)],
+    );
+    let mid_before_pause = step(&player, &mut artboard, &mut playback, 0.05, &[]);
+    let paused_disp = displacement(&drag);
+    assert!(
+        paused_disp > 0.0 && paused_disp < held_30,
+        "mid-spring displacement before pause: {paused_disp}"
+    );
+    assert!(mid_before_pause.keep_going && !mid_before_pause.settled);
+
+    set_host_paused(&host, true);
+    let paused_1 = step(&player, &mut artboard, &mut playback, 0.1, &[]);
+    assert!(
+        !paused_1.keep_going && paused_1.settled,
+        "paused host must not owe time on step 1: keep_going={} settled={}",
+        paused_1.keep_going,
+        paused_1.settled
+    );
+    let paused_2 = step(&player, &mut artboard, &mut playback, 0.1, &[]);
+    assert!(
+        !paused_2.keep_going && !paused_2.dirty && paused_2.settled,
+        "paused host must keep resting: keep_going={} dirty={} settled={}",
+        paused_2.keep_going,
+        paused_2.dirty,
+        paused_2.settled
+    );
+    assert!(
+        springing(&drag),
+        "pausing the host must not cancel the spring-back"
+    );
+    approx(displacement(&drag), paused_disp);
+
+    set_host_paused(&host, false);
+    let resumed_mid = step(&player, &mut artboard, &mut playback, 0.05, &[]);
+    let resumed_disp = displacement(&drag);
+    assert!(
+        resumed_mid.keep_going && !resumed_mid.settled,
+        "resuming the host must owe time again"
+    );
+    assert!(
+        resumed_disp > 0.0 && resumed_disp < paused_disp,
+        "resumed spring-back must advance from {paused_disp}, got {resumed_disp}"
+    );
+    let resumed_land = step(&player, &mut artboard, &mut playback, 0.3, &[]);
+    approx(displacement(&drag), 0.0);
+    approx(drag_offset_x(&card), 0.0);
+    assert!(!springing(&drag));
+    assert!(resumed_land.settled);
+    let after_resume = step(&player, &mut artboard, &mut playback, 0.016, &[]);
+    assert!(!after_resume.keep_going && !after_resume.dirty && after_resume.settled);
+
+    // 3. Host collapsed mid-spring (display: none): keep_going becomes false and
+    // stays false without cancelling the spring-back; uncollapsing owes time again
+    // and lands the spring-back.
+    step(
+        &player,
+        &mut artboard,
+        &mut playback,
+        0.016,
+        &[
+            ptr(PointerKind::Down, start.x, start.y, 3, 2.0),
+            ptr(PointerKind::Move, start.x + 30.0, start.y, 3, 2.05),
+        ],
+    );
+    step(
+        &player,
+        &mut artboard,
+        &mut playback,
+        0.016,
+        &[ptr(PointerKind::Up, start.x + 30.0, start.y, 3, 2.1)],
+    );
+    let mid_before_collapse = step(&player, &mut artboard, &mut playback, 0.05, &[]);
+    let collapsed_disp = displacement(&drag);
+    assert!(
+        collapsed_disp > 0.0 && collapsed_disp < held_30,
+        "mid-spring displacement before collapse: {collapsed_disp}"
+    );
+    assert!(mid_before_collapse.keep_going && !mid_before_collapse.settled);
+
+    set_host_display(&player, &mut artboard, &mut playback, DISPLAY_NONE);
+    assert!(host_collapsed(&host), "display: none must collapse host");
+    let collapsed_after_write = displacement(&drag);
+    assert!(
+        springing(&drag) && collapsed_after_write > 0.0,
+        "collapsing the host must not cancel the spring-back"
+    );
+
+    let collapsed_1 = step(&player, &mut artboard, &mut playback, 0.1, &[]);
+    assert!(
+        !collapsed_1.keep_going && collapsed_1.settled,
+        "collapsed host must not owe time on step 1: keep_going={} settled={}",
+        collapsed_1.keep_going,
+        collapsed_1.settled
+    );
+    let collapsed_2 = step(&player, &mut artboard, &mut playback, 0.1, &[]);
+    assert!(
+        !collapsed_2.keep_going && !collapsed_2.dirty && collapsed_2.settled,
+        "collapsed host must keep resting: keep_going={} dirty={} settled={}",
+        collapsed_2.keep_going,
+        collapsed_2.dirty,
+        collapsed_2.settled
+    );
+    assert!(
+        springing(&drag),
+        "collapsed host must still hold the spring-back"
+    );
+    approx(displacement(&drag), collapsed_after_write);
+
+    let uncollapsed = set_host_display(&player, &mut artboard, &mut playback, 1);
+    assert!(
+        !host_collapsed(&host),
+        "display: block must uncollapse host"
+    );
+    assert!(
+        uncollapsed.keep_going && !uncollapsed.settled,
+        "uncollapsing the host must owe time again"
+    );
+    let uncollapsed_mid = step(&player, &mut artboard, &mut playback, 0.05, &[]);
+    let uncollapsed_disp = displacement(&drag);
+    assert!(
+        uncollapsed_mid.keep_going && !uncollapsed_mid.settled,
+        "spring-back must keep going after uncollapse"
+    );
+    assert!(
+        uncollapsed_disp > 0.0 && uncollapsed_disp < collapsed_after_write,
+        "uncollapsed spring-back must advance from {collapsed_after_write}, got {uncollapsed_disp}"
+    );
+    let uncollapsed_land = step(&player, &mut artboard, &mut playback, 0.3, &[]);
+    approx(displacement(&drag), 0.0);
+    approx(drag_offset_x(&card), 0.0);
+    assert!(!springing(&drag));
+    assert!(uncollapsed_land.settled);
+    let after_uncollapse = step(&player, &mut artboard, &mut playback, 0.016, &[]);
+    assert!(!after_uncollapse.keep_going && !after_uncollapse.dirty && after_uncollapse.settled);
+}

@@ -1783,8 +1783,8 @@ struct OwnedHostCommand {
 }
 
 fn own_scene_location(
-    path: Vec<nuxie_runtime::RuntimeGeometryHitPathSegment>,
-    rows: Vec<nuxie_runtime::RuntimeListRowKey>,
+    path: Vec<nuxie::page_player::RuntimeGeometryHitPathSegment>,
+    rows: Vec<nuxie::page_player::RuntimeListRowKey>,
 ) -> (
     Box<[NuxScenePathSegment]>,
     Box<[NuxSceneRowKey]>,

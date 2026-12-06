@@ -1694,7 +1694,36 @@ fn an_animator_batch_through_the_c_function_equals_the_batch_as_values() {
 /// `nux_player_step_result_swipe`, and enforces CAPI argument checks.
 #[test]
 fn a_drag_source_swipe_reports_through_nux_player_step_result_swipe() {
-    let twin = Twin::new();
+    use crate::{
+        NUX_PLAYER_POINTER_KIND_DOWN, NUX_PLAYER_POINTER_KIND_MOVE, NUX_PLAYER_POINTER_KIND_UP,
+        NUX_PLAYER_SWIPE_DIRECTION_RIGHT, NuxPlayerPointerEvent, NuxPlayerStep, NuxPlayerStepInfo,
+        NuxPlayerSwipe, nux_artboard_instance_free, nux_artboard_instance_new, nux_file_free,
+        nux_file_import, nux_player_free, nux_player_new_default, nux_player_step,
+        nux_player_step_result_free, nux_player_step_result_info, nux_player_step_result_swipe,
+    };
+    use nuxie_runtime::occurrence_fixture::{PageMachine, two_uses_fixture};
+
+    let bytes = two_uses_fixture(PageMachine::OneLayer);
+    let mut file = std::ptr::null_mut();
+    let mut instance = std::ptr::null_mut();
+    let mut player = std::ptr::null_mut();
+    unsafe {
+        assert_eq!(
+            nux_file_import(
+                bytes.as_ptr(),
+                bytes.len(),
+                &crate::NuxRenderCallbacks::default(),
+                &mut file
+            ),
+            NuxStatus::Ok
+        );
+        assert_eq!(
+            nux_artboard_instance_new(file, 0, &mut instance),
+            NuxStatus::Ok
+        );
+        assert_eq!(nux_player_new_default(instance, &mut player), NuxStatus::Ok);
+    }
+
     let mut driver = Driver::default();
     let table = NuxPlayerDriver {
         struct_size: size_of_u32::<NuxPlayerDriver>(),
@@ -1703,19 +1732,19 @@ fn a_drag_source_swipe_reports_through_nux_player_step_result_swipe() {
         release: None,
     };
     unsafe {
-        assert_eq!(nux_player_driver_set(twin.player, &table), NuxStatus::Ok);
+        assert_eq!(nux_player_driver_set(player, &table), NuxStatus::Ok);
     }
 
     let create_batch = vec![
         Command::Create {
             id: 500,
-            kind: kind_key("LayoutComponent"),
+            kind: kind("LayoutComponent"),
             parent: Some(ObjectRef::Loaded(0)),
             after: None,
         },
         Command::Create {
             id: 501,
-            kind: kind_key("LayoutComponentStyle"),
+            kind: kind("LayoutComponentStyle"),
             parent: Some(ObjectRef::Id(500)),
             after: None,
         },
@@ -1727,7 +1756,7 @@ fn a_drag_source_swipe_reports_through_nux_player_step_result_swipe() {
         ),
         Command::Create {
             id: 502,
-            kind: kind_key("LayoutCssStyle"),
+            kind: kind("LayoutCssStyle"),
             parent: Some(ObjectRef::Id(500)),
             after: Some(ObjectRef::Id(501)),
         },
@@ -1753,7 +1782,7 @@ fn a_drag_source_swipe_reports_through_nux_player_step_result_swipe() {
         set(502, "LayoutCssStyle", "height", CommandValue::Number(120.0)),
         Command::Create {
             id: 503,
-            kind: kind_key("DragSource"),
+            kind: kind("DragSource"),
             parent: Some(ObjectRef::Id(500)),
             after: Some(ObjectRef::Id(502)),
         },
@@ -1765,7 +1794,9 @@ fn a_drag_source_swipe_reports_through_nux_player_step_result_swipe() {
         bytes: encode_commands(&create_batch).expect("encodes drag create"),
         path: Vec::new(),
     }];
-    twin.step(0.0);
+    unsafe {
+        step(player);
+    }
     assert_eq!(driver.read.len(), 1);
     assert_eq!(driver.read[0].refusal, NUX_SCENE_COMMAND_REFUSAL_NONE);
 
@@ -1793,7 +1824,7 @@ fn a_drag_source_swipe_reports_through_nux_player_step_result_swipe() {
             timestamp_seconds: 0.1,
         },
     ];
-    let step = NuxPlayerStep {
+    let step_input = NuxPlayerStep {
         struct_size: size_of_u32::<NuxPlayerStep>(),
         elapsed_seconds: 0.016,
         pointers: pointers.as_ptr(),
@@ -1803,7 +1834,7 @@ fn a_drag_source_swipe_reports_through_nux_player_step_result_swipe() {
     let mut result = std::ptr::null_mut();
     unsafe {
         assert_eq!(
-            nux_player_step(twin.player, &step, &mut result),
+            nux_player_step(player, &step_input, &mut result),
             NuxStatus::Ok
         );
         let mut info = NuxPlayerStepInfo::default();
@@ -1845,5 +1876,9 @@ fn a_drag_source_swipe_reports_through_nux_player_step_result_swipe() {
             NuxStatus::InvalidStructSize
         );
         nux_player_step_result_free(result);
+        assert_eq!(nux_player_driver_clear(player), NuxStatus::Ok);
+        assert_eq!(nux_player_free(player), NuxStatus::Ok);
+        assert_eq!(nux_artboard_instance_free(instance), NuxStatus::Ok);
+        assert_eq!(nux_file_free(file), NuxStatus::Ok);
     }
 }

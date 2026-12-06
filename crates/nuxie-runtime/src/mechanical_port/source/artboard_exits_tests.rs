@@ -3589,3 +3589,248 @@ fn a_leaving_box_in_a_nested_artboard_layout_draws_at_keyed_width() {
 fn a_leaving_box_in_a_keyed_list_row_draws_at_keyed_width() {
     shared_layout_hosted_exit_draws_keyed_width(true, "keyed list row");
 }
+
+/// UNIV-8157 Finding 2: an exit keying only a paint-only CSS record key
+/// (`radiusTopLeftPercent`) causes no leaving layout solve, draws
+/// byte-identical to a staying box playing the same radius animation (and
+/// runs only 1 solve beside a resizing sibling), and does not snap a
+/// descendant held mid-transition.
+#[test]
+fn an_exit_keying_only_a_paint_css_key_runs_no_leaving_solve_and_draws_identically() {
+    use crate::css_layout::keys;
+
+    // Part A: radiusTopLeftPercent exit vs staying box playing the same
+    // animation (box 400 is last in flex_row so removing it does not shift
+    // earlier boxes, allowing byte-identical draw comparison).
+    let build = || {
+        let live = Live::load(&fixtures::flex_row()).expect("flex row");
+        let mut commands = sized_box_commands(
+            400,
+            ObjectRef::Loaded(3),
+            Some(ObjectRef::Loaded(16)),
+            Some(60.0),
+            Some(40.0),
+            fixtures::RED,
+        );
+        commands.extend(keyed_double(1000, keys::RADIUS_TOP_LEFT_PERCENT, 0.0, 50.0));
+        live.apply(&commands).expect("box 400 and radius animation");
+        live.frame(0.0);
+        live
+    };
+    let leaving = build();
+    let staying = build();
+
+    leaving
+        .apply(&[exit(ObjectRef::Id(400), 1000, &[Some(ObjectRef::Id(402))])])
+        .expect("400 leaves with radius");
+    staying
+        .apply(&[play(5001, 1000, &[Some(ObjectRef::Id(402))])])
+        .expect("400 animates radius");
+
+    let before = Artboard::layout_pass_count();
+    let a0 = leaving.frame(0.0);
+    let drop_solves = Artboard::layout_pass_count() - before;
+    let b0 = staying.frame(0.0);
+    assert_eq!(drop_solves, 1, "only the main solve on the drop frame");
+    assert_eq!(a0, b0, "byte-identical on drop frame");
+
+    for elapsed in [0.25, 0.25, 0.25] {
+        let before = Artboard::layout_pass_count();
+        let a = leaving.frame(elapsed);
+        let leaving_solves = Artboard::layout_pass_count() - before;
+        let before = Artboard::layout_pass_count();
+        let b = staying.frame(elapsed);
+        let staying_solves = Artboard::layout_pass_count() - before;
+        assert_eq!(
+            leaving_solves, 0,
+            "no leaving solve when exit keys only radiusTopLeftPercent"
+        );
+        assert_eq!(
+            staying_solves, 0,
+            "no layout solve when staying box animates only radiusTopLeftPercent"
+        );
+        assert_eq!(
+            a, b,
+            "byte-identical draw while radiusTopLeftPercent animates"
+        );
+    }
+    assert_ne!(
+        a0,
+        leaving.frame(0.1),
+        "radius animation visibly updates drawing"
+    );
+
+    // Part B: beside a resizing sibling, each frame runs only 1 solve (the
+    // main solve for the sibling), never a second solve for the leaving box.
+    let live = Live::load(&fixtures::flex_row()).expect("flex row");
+    let mut commands = sized_box_commands(
+        100,
+        ObjectRef::Loaded(3),
+        Some(ObjectRef::Loaded(16)),
+        Some(60.0),
+        Some(40.0),
+        fixtures::RED,
+    );
+    commands.extend(sized_box_commands(
+        200,
+        ObjectRef::Loaded(3),
+        Some(ObjectRef::Id(100)),
+        Some(60.0),
+        Some(40.0),
+        fixtures::BLUE,
+    ));
+    commands.extend(keyed_double(1000, keys::RADIUS_TOP_LEFT_PERCENT, 0.0, 50.0));
+    commands.extend(keyed_double(2000, keys::WIDTH_KIND + 1, 60.0, 20.0));
+    live.apply(&commands).expect("leaving + resizing sibling");
+    live.frame(0.0);
+    live.apply(&[
+        exit(ObjectRef::Id(100), 1000, &[Some(ObjectRef::Id(102))]),
+        play(5002, 2000, &[Some(ObjectRef::Id(202))]),
+    ])
+    .expect("100 leaves with radius while 200 resizes");
+    live.frame(0.0);
+    for elapsed in [0.25, 0.25] {
+        let before = Artboard::layout_pass_count();
+        live.frame(elapsed);
+        assert_eq!(
+            Artboard::layout_pass_count() - before,
+            1,
+            "only the main solve for resizing sibling, no extra leaving solve"
+        );
+    }
+
+    // Part C: a descendant held mid-transition inside a leaving box whose exit
+    // keys only radiusTopLeftPercent keeps holding its frame (not snapped).
+    let animated = Live::load(&fixtures::animated_row()).expect("animated row");
+    animated
+        .apply(&keyed_double(
+            1000,
+            keys::RADIUS_TOP_LEFT_PERCENT,
+            0.0,
+            50.0,
+        ))
+        .expect("radius exit def");
+    settle(&animated);
+    // Move box a (6) into box c (16), settle, then move b (11) before a so a
+    // glides mid-transition inside c.
+    animated
+        .apply(&[move_to(ObjectRef::Loaded(6), ObjectRef::Loaded(16), None)])
+        .expect("a into c");
+    settle(&animated);
+    animated
+        .apply(&[move_to(ObjectRef::Loaded(11), ObjectRef::Loaded(16), None)])
+        .expect("b into c before a");
+    animated.frame(0.0);
+    for _ in 0..3 {
+        animated.frame(0.1);
+    }
+    assert!(
+        glides(&animated, &animated.loaded(6)),
+        "a is mid-transition inside c"
+    );
+    // Loaded 18 is c's LayoutCssStyle (c=16, style=17, css=18).
+    let c_css = ObjectRef::Loaded(18);
+    assert!(animated.loaded(18).is_type_of(keys::LAYOUT_CSS_STYLE));
+    animated
+        .apply(&[exit(ObjectRef::Loaded(16), 1000, &[Some(c_css)])])
+        .expect("c leaves with radius exit");
+    let held_c = frame_of(&animated.loaded(16));
+    let held_a = frame_of(&animated.loaded(6));
+    animated.frame(0.0);
+    for elapsed in [0.2, 0.2, 0.2] {
+        let before = Artboard::layout_pass_count();
+        animated.frame(elapsed);
+        assert_eq!(
+            Artboard::layout_pass_count() - before,
+            0,
+            "no leaving solve on radius exit"
+        );
+        assert_eq!(frame_of(&animated.loaded(16)), held_c, "c keeps frame");
+        assert_eq!(
+            frame_of(&animated.loaded(6)),
+            held_a,
+            "mid-transition descendant a is not snapped"
+        );
+    }
+}
+
+/// UNIV-8157 Finding 2: changing a paint-only or draw-order-only CSS record
+/// key (`radiusTopLeftPercent`, `zIndex`) on a staying box by `Set` does not
+/// re-solve layout, while still repainting the box to match a fresh build.
+#[test]
+fn setting_a_paint_only_css_key_on_a_staying_box_does_not_solve_layout() {
+    let live = Live::load(&fixtures::flex_row()).expect("flex row");
+    let commands = sized_box_commands(
+        100,
+        ObjectRef::Loaded(3),
+        Some(ObjectRef::Loaded(16)),
+        Some(60.0),
+        Some(40.0),
+        fixtures::RED,
+    );
+    live.apply(&commands).expect("box 100");
+    let before_draw = live.frame(0.0);
+
+    // Changing radiusTopLeftPercent via Set must not trigger a layout solve,
+    // and must still repaint the rounded corner.
+    live.apply(&[set(
+        102,
+        "LayoutCssStyle",
+        "radiusTopLeftPercent",
+        CommandValue::Number(50.0),
+    )])
+    .expect("set radiusTopLeftPercent");
+    let before = Artboard::layout_pass_count();
+    let after_draw = live.frame(0.0);
+    assert_eq!(
+        Artboard::layout_pass_count() - before,
+        0,
+        "setting radiusTopLeftPercent on a staying box must not solve layout"
+    );
+    assert_ne!(
+        before_draw, after_draw,
+        "radiusTopLeftPercent change visibly updates drawn path"
+    );
+
+    // Compare against a freshly built tree with radiusTopLeftPercent = 50.
+    let fresh = Live::load(&fixtures::flex_row()).expect("flex row");
+    let mut fresh_commands = sized_box_commands(
+        100,
+        ObjectRef::Loaded(3),
+        Some(ObjectRef::Loaded(16)),
+        Some(60.0),
+        Some(40.0),
+        fixtures::RED,
+    );
+    fresh_commands.push(set(
+        102,
+        "LayoutCssStyle",
+        "radiusTopLeftPercent",
+        CommandValue::Number(50.0),
+    ));
+    fresh.apply(&fresh_commands).expect("fresh box 100");
+    assert_eq!(
+        after_draw,
+        fresh.frame(0.0),
+        "staying box draws identical to a fresh build without re-solving layout"
+    );
+
+    // Changing zIndex via Set also does not re-solve layout.
+    live.apply(&[
+        set(
+            102,
+            "LayoutCssStyle",
+            "zIndexKind",
+            CommandValue::Unsigned(1),
+        ),
+        set(102, "LayoutCssStyle", "zIndex", CommandValue::Number(5.0)),
+    ])
+    .expect("set zIndex");
+    let before = Artboard::layout_pass_count();
+    live.frame(0.0);
+    assert_eq!(
+        Artboard::layout_pass_count() - before,
+        0,
+        "setting zIndex on a staying box must not solve layout"
+    );
+}

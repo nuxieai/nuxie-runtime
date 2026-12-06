@@ -2192,3 +2192,893 @@ fn is_leaving_loaded(live: &Live, slot: usize) -> bool {
         .with_downcast::<LayoutComponent, _>(LayoutComponent::is_leaving)
         .expect("a box")
 }
+
+// ---- Exits that key size and layout (UNIV-7799) ----
+
+/// A CSS box like `box_commands` with explicit width and height (`None` for
+/// auto on that axis).
+fn sized_box_commands(
+    id: CommandId,
+    parent: ObjectRef,
+    after: Option<ObjectRef>,
+    width: Option<f32>,
+    height: Option<f32>,
+    color: u32,
+) -> Vec<Command> {
+    let mut commands = box_commands(id, parent, after, color);
+    let set_axis =
+        |commands: &mut Vec<Command>, kind_name: &str, value_name: &str, size: Option<f32>| {
+            match size {
+                Some(value) => {
+                    commands.push(set(
+                        id + 2,
+                        "LayoutCssStyle",
+                        kind_name,
+                        CommandValue::Unsigned(1),
+                    ));
+                    commands.push(set(
+                        id + 2,
+                        "LayoutCssStyle",
+                        value_name,
+                        CommandValue::Number(value),
+                    ));
+                }
+                None => {
+                    commands.push(set(
+                        id + 2,
+                        "LayoutCssStyle",
+                        kind_name,
+                        CommandValue::Unsigned(0),
+                    ));
+                }
+            }
+        };
+    set_axis(&mut commands, "widthKind", "width", width);
+    set_axis(&mut commands, "heightKind", "height", height);
+    commands
+}
+
+/// A 1-second 60 fps linear animation definition at `id` keying `property` on
+/// slot 0 through `keys` (sorted `(frame, value)` pairs).
+fn keyed_double_frames(id: CommandId, property: u16, keys: &[(u32, f32)]) -> Vec<Command> {
+    let mut commands = vec![
+        part(id, "LinearAnimation"),
+        set(id, "LinearAnimation", "fps", CommandValue::Unsigned(60)),
+        set(
+            id,
+            "LinearAnimation",
+            "duration",
+            CommandValue::Unsigned(60),
+        ),
+        part(id + 1, "KeyedObject"),
+        set(id + 1, "KeyedObject", "objectId", CommandValue::Unsigned(0)),
+        part(id + 2, "KeyedProperty"),
+        set(
+            id + 2,
+            "KeyedProperty",
+            "propertyKey",
+            CommandValue::Unsigned(property.into()),
+        ),
+    ];
+    for (index, &(frame, value)) in keys.iter().enumerate() {
+        let at = id + 3 + index as CommandId;
+        commands.extend([
+            part(at, "KeyFrameDouble"),
+            set(at, "KeyFrameDouble", "frame", CommandValue::Unsigned(frame)),
+            set(
+                at,
+                "KeyFrameDouble",
+                "interpolationType",
+                CommandValue::Unsigned(1),
+            ),
+            set(at, "KeyFrameDouble", "value", CommandValue::Number(value)),
+        ]);
+    }
+    commands
+}
+
+/// Test 1 (UNIV-7799): an exit that keys the leaving box's width from 100 to 0
+/// draws the leaving box at the keyed width at start, middle and end while its
+/// origin stays unchanged and its siblings' frames equal the same tree built
+/// without the box. When the exit ends the engine drops the box as before.
+#[test]
+fn an_exit_keying_width_draws_at_the_keyed_width_while_siblings_reflow() {
+    let width_key = key("LayoutCssStyle", "width");
+    // Hold 0.0 from frame 48 to 60 so the end width 0.0 is also observed drawn
+    // before the drop at 1.0 s.
+    let samples: [(&str, &[(u32, f32)], &[(f32, f32)]); 2] = [
+        (
+            "linear",
+            &[(0, 100.0), (60, 0.0)],
+            &[(0.0, 100.0), (0.5, 50.0), (0.4, 10.0)],
+        ),
+        (
+            "end-held",
+            &[(0, 100.0), (48, 0.0), (60, 0.0)],
+            &[(0.0, 100.0), (0.4, 50.0), (0.45, 0.0)],
+        ),
+    ];
+    for (label, keys, steps) in samples {
+        // Middle of row: check siblings against a separately built tree without 100.
+        let leaving = Live::load(&fixtures::flex_row()).expect("flex row");
+        let mut setup = sized_box_commands(
+            100,
+            ObjectRef::Loaded(3),
+            Some(ObjectRef::Loaded(6)),
+            Some(100.0),
+            Some(40.0),
+            fixtures::YELLOW,
+        );
+        setup.extend(box_commands(
+            200,
+            ObjectRef::Loaded(3),
+            Some(ObjectRef::Id(100)),
+            fixtures::RED,
+        ));
+        setup.extend(keyed_double_frames(1000, width_key, keys));
+        leaving.apply(&setup).expect("setup leaving");
+        leaving.frame(0.0);
+
+        let absent = Live::load(&fixtures::flex_row()).expect("flex row");
+        let mut absent_setup = box_commands(
+            200,
+            ObjectRef::Loaded(3),
+            Some(ObjectRef::Loaded(6)),
+            fixtures::RED,
+        );
+        absent_setup.extend(keyed_double_frames(1000, width_key, keys));
+        absent.apply(&absent_setup).expect("setup absent");
+        absent.frame(0.0);
+
+        let origin = (
+            frame_of(&leaving.object(100)).0,
+            frame_of(&leaving.object(100)).1,
+        );
+        let at = world(&leaving.object(100));
+        leaving
+            .apply(&[exit(ObjectRef::Id(100), 1000, &[Some(ObjectRef::Id(102))])])
+            .expect("100 leaves");
+
+        let mut streams = Vec::new();
+        for &(dt, expected_width) in steps {
+            let stream = leaving.frame(dt);
+            absent.frame(dt);
+            let frame = frame_of(&leaving.object(100));
+            assert!(
+                (frame.2 - expected_width).abs() < 1e-3,
+                "{label}: width at dt={dt}: got {}, expected {expected_width}",
+                frame.2
+            );
+            assert_eq!((frame.0, frame.1), origin, "{label}: origin unchanged");
+            assert_eq!(world(&leaving.object(100)), at, "{label}: world unchanged");
+            assert_eq!(
+                placed_boxes(&leaving, &[200]),
+                placed_boxes(&absent, &[200]),
+                "{label}: siblings equal tree without box"
+            );
+            streams.push(stream);
+        }
+        assert_ne!(
+            streams[0], streams[1],
+            "{label}: drawn stream reflects keyed width change"
+        );
+        assert_ne!(
+            streams[1], streams[2],
+            "{label}: drawn stream reflects keyed width at end"
+        );
+
+        // Advance past 1.0 s: the leaving box drops and the frame matches absent.
+        let end_leaving = leaving.frame(0.5);
+        let end_absent = absent.frame(0.5);
+        assert!(leaving.instance.command_object(100).is_none());
+        assert!(!any_leaving(&leaving));
+        assert_eq!(
+            Snapshot::of(&leaving.root, end_leaving)
+                .difference(&Snapshot::of(&absent.root, end_absent)),
+            None,
+            "{label}: after exit ends"
+        );
+
+        // Last in row: drawn stream matches the same width animation played on
+        // a box that stays.
+        let last_leaving = Live::load(&fixtures::flex_row()).expect("flex row");
+        let last_staying = Live::load(&fixtures::flex_row()).expect("flex row");
+        let mut last_setup = sized_box_commands(
+            100,
+            ObjectRef::Loaded(3),
+            Some(ObjectRef::Loaded(16)),
+            Some(100.0),
+            Some(40.0),
+            fixtures::YELLOW,
+        );
+        last_setup.extend(keyed_double_frames(1000, width_key, keys));
+        for live in [&last_leaving, &last_staying] {
+            live.apply(&last_setup).expect("last setup");
+            live.frame(0.0);
+        }
+        last_leaving
+            .apply(&[exit(ObjectRef::Id(100), 1000, &[Some(ObjectRef::Id(102))])])
+            .expect("last leaves");
+        last_staying
+            .apply(&[play(5001, 1000, &[Some(ObjectRef::Id(102))])])
+            .expect("last plays");
+        for &(dt, expected_width) in steps {
+            let a = last_leaving.frame(dt);
+            let b = last_staying.frame(dt);
+            assert!(
+                (frame_of(&last_leaving.object(100)).2 - expected_width).abs() < 1e-3,
+                "{label} last: width {expected_width}"
+            );
+            assert_eq!(
+                a, b,
+                "{label} last: drawn stream matches staying at {expected_width}"
+            );
+        }
+    }
+}
+
+/// Test 2 (UNIV-7799): an exit keying height on the leaving box, an exit
+/// keying width on a box inside the leaving box (whose sibling inside the
+/// leaving box lays out around it), and a percentage width resolving against
+/// the parent's content box from the last frame in layout.
+#[test]
+fn an_exit_keying_height_and_inner_box_width_lays_out_the_leaving_subtree() {
+    // Part A: height from 100 to 0 on the leaving box.
+    {
+        let height_key = key("LayoutCssStyle", "height");
+        let keys = [(0, 100.0), (48, 0.0), (60, 0.0)];
+        let leaving = Live::load(&fixtures::flex_row()).expect("flex row");
+        let absent = Live::load(&fixtures::flex_row()).expect("flex row");
+        let mut setup = sized_box_commands(
+            100,
+            ObjectRef::Loaded(3),
+            Some(ObjectRef::Loaded(6)),
+            Some(60.0),
+            Some(100.0),
+            fixtures::YELLOW,
+        );
+        setup.extend(box_commands(
+            200,
+            ObjectRef::Loaded(3),
+            Some(ObjectRef::Id(100)),
+            fixtures::RED,
+        ));
+        setup.extend(keyed_double_frames(1000, height_key, &keys));
+        leaving.apply(&setup).expect("height setup");
+        leaving.frame(0.0);
+
+        let mut absent_setup = box_commands(
+            200,
+            ObjectRef::Loaded(3),
+            Some(ObjectRef::Loaded(6)),
+            fixtures::RED,
+        );
+        absent_setup.extend(keyed_double_frames(1000, height_key, &keys));
+        absent.apply(&absent_setup).expect("absent setup");
+        absent.frame(0.0);
+
+        let origin = (
+            frame_of(&leaving.object(100)).0,
+            frame_of(&leaving.object(100)).1,
+        );
+        leaving
+            .apply(&[exit(ObjectRef::Id(100), 1000, &[Some(ObjectRef::Id(102))])])
+            .expect("100 leaves");
+        for (dt, expected_height) in [(0.0, 100.0), (0.4, 50.0), (0.45, 0.0)] {
+            leaving.frame(dt);
+            absent.frame(dt);
+            let frame = frame_of(&leaving.object(100));
+            assert!(
+                (frame.3 - expected_height).abs() < 1e-3,
+                "height at dt={dt}: got {}, expected {expected_height}",
+                frame.3
+            );
+            assert_eq!((frame.0, frame.1), origin, "height: origin unchanged");
+            assert_eq!(
+                placed_boxes(&leaving, &[200]),
+                placed_boxes(&absent, &[200]),
+                "height: siblings equal tree without box"
+            );
+        }
+        leaving.frame(0.5);
+        assert!(leaving.instance.command_object(100).is_none());
+    }
+
+    // Part B: inner box width keyed from 60 to 10; inner sibling lays out around it.
+    {
+        let width_key = key("LayoutCssStyle", "width");
+        let keys = [(0, 60.0), (60, 10.0)];
+        let make_tree = |after: ObjectRef, with_outer_sibling: bool| {
+            let live = Live::load(&fixtures::flex_row()).expect("flex row");
+            let mut commands = sized_box_commands(
+                100,
+                ObjectRef::Loaded(3),
+                Some(after),
+                Some(120.0),
+                Some(40.0),
+                fixtures::YELLOW,
+            );
+            // Make 100 a flex row so 300 and 400 sit side by side.
+            commands.push(set(
+                102,
+                "LayoutCssStyle",
+                "display",
+                CommandValue::Unsigned(1),
+            ));
+            commands.extend(sized_box_commands(
+                300,
+                ObjectRef::Id(100),
+                Some(ObjectRef::Id(103)),
+                Some(60.0),
+                Some(40.0),
+                fixtures::BLUE,
+            ));
+            commands.extend(sized_box_commands(
+                400,
+                ObjectRef::Id(100),
+                Some(ObjectRef::Id(300)),
+                Some(40.0),
+                Some(40.0),
+                fixtures::GREEN,
+            ));
+            if with_outer_sibling {
+                commands.extend(box_commands(
+                    200,
+                    ObjectRef::Loaded(3),
+                    Some(ObjectRef::Id(100)),
+                    fixtures::RED,
+                ));
+            }
+            commands.extend(keyed_double_frames(1000, width_key, &keys));
+            live.apply(&commands).expect("inner setup");
+            live.frame(0.0);
+            live
+        };
+
+        let leaving = make_tree(ObjectRef::Loaded(6), true);
+        let absent = Live::load(&fixtures::flex_row()).expect("flex row");
+        absent
+            .apply(&box_commands(
+                200,
+                ObjectRef::Loaded(3),
+                Some(ObjectRef::Loaded(6)),
+                fixtures::RED,
+            ))
+            .expect("absent");
+        absent.frame(0.0);
+
+        let outer_origin = (
+            frame_of(&leaving.object(100)).0,
+            frame_of(&leaving.object(100)).1,
+        );
+        leaving
+            .apply(&[exit(ObjectRef::Id(100), 1000, &[Some(ObjectRef::Id(302))])])
+            .expect("100 leaves with inner width exit");
+        for (dt, expected) in [(0.0, 60.0), (0.5, 35.0), (0.4, 15.0)] {
+            leaving.frame(dt);
+            absent.frame(dt);
+            let outer = frame_of(&leaving.object(100));
+            let inner = frame_of(&leaving.object(300));
+            let sibling = frame_of(&leaving.object(400));
+            assert_eq!((outer.0, outer.1), outer_origin, "outer origin unchanged");
+            assert!(
+                (inner.2 - expected).abs() < 1e-3,
+                "inner width got {}, expected {expected}",
+                inner.2
+            );
+            assert!(
+                (sibling.0 - expected).abs() < 1e-3,
+                "inner sibling x got {}, expected {expected}",
+                sibling.0
+            );
+            assert_eq!(
+                placed_boxes(&leaving, &[200]),
+                placed_boxes(&absent, &[200]),
+                "outer siblings match absent"
+            );
+        }
+
+        // Last in row: full drawn stream equals the same inner animation on a staying box.
+        let last_leaving = make_tree(ObjectRef::Loaded(16), false);
+        let last_staying = make_tree(ObjectRef::Loaded(16), false);
+        last_leaving
+            .apply(&[exit(ObjectRef::Id(100), 1000, &[Some(ObjectRef::Id(302))])])
+            .expect("last inner leaves");
+        last_staying
+            .apply(&[play(5001, 1000, &[Some(ObjectRef::Id(302))])])
+            .expect("last inner plays");
+        for dt in [0.0, 0.5, 0.4] {
+            assert_eq!(
+                last_leaving.frame(dt),
+                last_staying.frame(dt),
+                "inner width drawn stream matches staying at dt={dt}"
+            );
+        }
+    }
+
+    // Part C: percentage width resolves against parent's content box from the
+    // last frame in layout (flex_row's row container is 300 wide).
+    {
+        let width_pct_key = key("LayoutCssStyle", "widthPercent");
+        let live = Live::load(&fixtures::flex_row()).expect("flex row");
+        let mut commands = sized_box_commands(
+            100,
+            ObjectRef::Loaded(3),
+            Some(ObjectRef::Loaded(16)),
+            None,
+            Some(40.0),
+            fixtures::YELLOW,
+        );
+        commands.push(set(
+            102,
+            "LayoutCssStyle",
+            "widthKind",
+            CommandValue::Unsigned(7),
+        ));
+        commands.push(set(
+            102,
+            "LayoutCssStyle",
+            "widthPercent",
+            CommandValue::Number(50.0),
+        ));
+        commands.extend(keyed_double_frames(
+            1000,
+            width_pct_key,
+            &[(0, 50.0), (60, 10.0)],
+        ));
+        live.apply(&commands).expect("percent setup");
+        live.frame(0.0);
+        assert!((frame_of(&live.object(100)).2 - 150.0).abs() < 1e-3);
+        live.apply(&[exit(ObjectRef::Id(100), 1000, &[Some(ObjectRef::Id(102))])])
+            .expect("percent box leaves");
+        live.frame(0.5);
+        assert!(
+            (frame_of(&live.object(100)).2 - 90.0).abs() < 1e-3,
+            "30% of 300 parent content box = 90, got {}",
+            frame_of(&live.object(100)).2
+        );
+    }
+}
+
+/// Test 3 (UNIV-7799): a text inside a leaving box whose width is keyed down
+/// wraps to the new width, increasing its line count and auto height while
+/// matching the same animation played on a staying box.
+#[test]
+fn text_inside_a_leaving_box_wraps_to_the_keyed_width() {
+    use crate::mechanical_port::source::text::text::Text;
+    let width_key = key("LayoutCssStyle", "width");
+    let build = |with_text_box: bool| {
+        let live = Live::load(&fixtures::named_assets(false)).expect("named assets");
+        let mut commands = Vec::new();
+        if with_text_box {
+            commands.extend(sized_box_commands(
+                100,
+                ObjectRef::Loaded(3),
+                None,
+                Some(200.0),
+                None,
+                fixtures::BLUE,
+            ));
+            let create =
+                |id: CommandId, name: &str, parent: CommandId, after: Option<CommandId>| {
+                    Command::Create {
+                        id,
+                        kind: kind(name),
+                        parent: Some(ObjectRef::Id(parent)),
+                        after: after.map(ObjectRef::Id),
+                    }
+                };
+            commands.extend([
+                create(105, "Text", 100, Some(103)),
+                create(106, "TextStylePaint", 105, None),
+                set(
+                    106,
+                    "TextStylePaint",
+                    "fontAssetId",
+                    CommandValue::Asset("face".to_owned()),
+                ),
+                set(
+                    106,
+                    "TextStylePaint",
+                    "fontSize",
+                    CommandValue::Number(16.0),
+                ),
+                create(107, "Fill", 106, None),
+                create(108, "SolidColor", 107, None),
+                set(
+                    108,
+                    "SolidColor",
+                    "colorValue",
+                    CommandValue::Color(fixtures::RED),
+                ),
+                create(109, "TextValueRun", 105, Some(106)),
+                set(
+                    109,
+                    "TextValueRun",
+                    "styleId",
+                    CommandValue::Id(ObjectRef::Id(106)),
+                ),
+                set(
+                    109,
+                    "TextValueRun",
+                    "text",
+                    CommandValue::Text("one two three four five six seven eight".into()),
+                ),
+            ]);
+        }
+        commands.extend(keyed_double_frames(
+            1000,
+            width_key,
+            &[(0, 200.0), (60, 40.0)],
+        ));
+        live.apply(&commands).expect("text setup");
+        live.frame(0.0);
+        live
+    };
+
+    let leaving = build(true);
+    let staying = build(true);
+    let lines = |live: &Live| {
+        live.object(105)
+            .with_downcast::<Text, _>(|text| text.ordered_lines().len())
+            .expect("live text")
+    };
+    let initial_lines = lines(&leaving);
+    let initial_height = frame_of(&leaving.object(100)).3;
+    let origin = (
+        frame_of(&leaving.object(100)).0,
+        frame_of(&leaving.object(100)).1,
+    );
+
+    leaving
+        .apply(&[exit(ObjectRef::Id(100), 1000, &[Some(ObjectRef::Id(102))])])
+        .expect("text box leaves");
+    staying
+        .apply(&[play(5001, 1000, &[Some(ObjectRef::Id(102))])])
+        .expect("text box narrows");
+
+    let mut prev_height = initial_height;
+    let mut prev_lines = initial_lines;
+    for (dt, expected_width) in [(0.0, 200.0), (0.5, 120.0), (0.4, 56.0)] {
+        let a = leaving.frame(dt);
+        let b = staying.frame(dt);
+        let frame = frame_of(&leaving.object(100));
+        let current_lines = lines(&leaving);
+        assert!(
+            (frame.2 - expected_width).abs() < 1e-3,
+            "width at dt={dt}: got {}, expected {expected_width}",
+            frame.2
+        );
+        assert_eq!((frame.0, frame.1), origin, "text box origin unchanged");
+        assert_eq!(
+            a, b,
+            "wrapped text drawn stream matches staying at width {expected_width}"
+        );
+        if dt > 0.0 {
+            assert!(
+                current_lines > prev_lines,
+                "lines should grow as width narrows to {expected_width}: {prev_lines} -> {current_lines}"
+            );
+            assert!(
+                frame.3 > prev_height,
+                "auto height should grow as text wraps at {expected_width}: {prev_height} -> {}",
+                frame.3
+            );
+            prev_lines = current_lines;
+            prev_height = frame.3;
+        }
+    }
+    leaving.frame(0.5);
+    assert!(leaving.instance.command_object(100).is_none());
+}
+
+/// Test 4 (UNIV-7799): a leaving box whose exit keys only opacity draws
+/// byte-identical for every frame and incurs no extra layout solve, both when
+/// the rest of the tree is quiet and when a sibling changes layout mid-exit.
+#[test]
+fn an_opacity_only_exit_costs_no_extra_solve_and_draws_identically() {
+    let leaving = row_with(&[(400, ObjectRef::Loaded(16))]);
+    let staying = row_with(&[(400, ObjectRef::Loaded(16))]);
+    leaving
+        .apply(&[fade_out(400, 1000)])
+        .expect("400 leaves with opacity");
+    staying
+        .apply(&[play(5001, 1000, &[Some(ObjectRef::Id(400))])])
+        .expect("400 fades");
+
+    // First frame after Drop: leaving runs only the main solve (1) to remove
+    // 400 from its parent, never a second solve for 400.
+    let before = Artboard::layout_pass_count();
+    let a = leaving.frame(0.0);
+    let drop_solves = Artboard::layout_pass_count() - before;
+    let b = staying.frame(0.0);
+    assert_eq!(drop_solves, 1, "only the main solve on the drop frame");
+    assert_eq!(a, b, "byte-identical on drop frame");
+
+    // Subsequent frames while fading: 0 layout solves and byte-identical draw.
+    let mut elapsed_total = 0.0;
+    for elapsed in &TO_THE_END[1..] {
+        elapsed_total += *elapsed;
+        if elapsed_total >= 1.0 {
+            break;
+        }
+        let before = Artboard::layout_pass_count();
+        let a = leaving.frame(*elapsed);
+        let leaving_solves = Artboard::layout_pass_count() - before;
+        let before = Artboard::layout_pass_count();
+        let b = staying.frame(*elapsed);
+        let staying_solves = Artboard::layout_pass_count() - before;
+        assert_eq!(
+            leaving_solves, 0,
+            "no solve while opacity-only box leaves at {elapsed_total}"
+        );
+        assert_eq!(leaving_solves, staying_solves);
+        assert_eq!(a, b, "byte-identical at {elapsed_total}");
+    }
+
+    // Sibling layout change while an opacity-only box is leaving: still only
+    // 1 solve (the main solve), no extra solve for the opacity-only leaving box.
+    let mid = row_with(&[(100, ObjectRef::Loaded(6)), (200, ObjectRef::Id(100))]);
+    let kept_frame = frame_of(&mid.object(100));
+    mid.apply(&[fade_out(100, 1000)]).expect("100 leaves");
+    mid.frame(0.25);
+    mid.apply(&[set(
+        202,
+        "LayoutCssStyle",
+        "width",
+        CommandValue::Number(70.0),
+    )])
+    .expect("sibling 200 resizes");
+    let before = Artboard::layout_pass_count();
+    mid.frame(0.25);
+    assert_eq!(
+        Artboard::layout_pass_count() - before,
+        1,
+        "sibling resize costs only the main solve, no extra solve for opacity-only leaving box"
+    );
+    assert_eq!(frame_of(&mid.object(100)), kept_frame);
+}
+
+/// Test 5 (UNIV-7799): a leaving box whose exit keys size moves with its
+/// parent when the parent scrolls during the exit, at the keyed size, while
+/// scroll metrics and siblings match the tree without it.
+#[test]
+fn a_leaving_box_with_keyed_size_scrolls_with_its_parent() {
+    use crate::mechanical_port::source::constraints::scrolling::scroll_constraint::ScrollConstraint;
+    let offset = key("ScrollConstraint", "scrollOffsetY");
+    let width_key = key("LayoutCssStyle", "width");
+
+    let leaving = Live::load(&fixtures::scroller()).expect("scroller");
+    let absent = Live::load(&fixtures::scroller()).expect("scroller");
+    let mut setup = sized_box_commands(
+        100,
+        ObjectRef::Loaded(6),
+        Some(ObjectRef::Loaded(10)),
+        Some(100.0),
+        Some(40.0),
+        fixtures::YELLOW,
+    );
+    setup.extend(keyed_double_frames(
+        1000,
+        width_key,
+        &[(0, 100.0), (60, 20.0)],
+    ));
+    leaving.apply(&setup).expect("box in scroller");
+    leaving.frame(0.0);
+    absent.frame(0.0);
+
+    let read_scroll = |live: &Live| {
+        let items = live
+            .loaded(9)
+            .with_downcast::<ScrollConstraint, _>(|scroll| {
+                format!(
+                    "items {} max {} min {} offset {} index {}",
+                    scroll.scroll_item_count(),
+                    scroll.max_offset_y(),
+                    scroll.min_offset_y(),
+                    scroll.clamped_offset_y(),
+                    scroll.scroll_index()
+                )
+            })
+            .expect("the scroll");
+        let others: Vec<String> = [10, 15, 20, 25]
+            .map(|index| format!("{:?}", world(&live.loaded(index))))
+            .into();
+        (items, others)
+    };
+
+    let local_origin = (
+        frame_of(&leaving.object(100)).0,
+        frame_of(&leaving.object(100)).1,
+    );
+    let gap = |live: &Live| world(&live.object(100)).ty() - world(&live.loaded(10)).ty();
+    let kept_gap = gap(&leaving);
+    let start_y = world(&leaving.loaded(10)).ty();
+
+    leaving
+        .apply(&[exit(ObjectRef::Id(100), 1000, &[Some(ObjectRef::Id(102))])])
+        .expect("100 leaves with keyed width");
+
+    for (dt, scroll_y, expected_width) in [
+        (0.0, -10.0, 100.0),
+        (0.25, -15.0, 80.0),
+        (0.25, -20.0, 60.0),
+        (0.25, -25.0, 40.0),
+    ] {
+        for live in [&leaving, &absent] {
+            assert!(CoreRegistry::set_double_handle(
+                &live.loaded(9),
+                offset.into(),
+                scroll_y
+            ));
+        }
+        leaving.frame(dt);
+        absent.frame(dt);
+        let frame = frame_of(&leaving.object(100));
+        assert!(
+            (frame.2 - expected_width).abs() < 1e-3,
+            "width at scroll {scroll_y}: got {}, expected {expected_width}",
+            frame.2
+        );
+        assert_eq!((frame.0, frame.1), local_origin, "local origin unchanged");
+        assert!(
+            (gap(&leaving) - kept_gap).abs() < 1e-4,
+            "moves with scrolled parent: gap {} vs {kept_gap}",
+            gap(&leaving)
+        );
+        assert_eq!(read_scroll(&leaving), read_scroll(&absent));
+    }
+    assert_ne!(world(&leaving.loaded(10)).ty(), start_y, "parent scrolled");
+    leaving.frame(0.5);
+    assert!(leaving.instance.command_object(100).is_none());
+}
+
+/// Test 6 (UNIV-7799): a leaving box whose exit keys margin or flex-grow does
+/// not move its siblings (siblings equal the tree built without the box).
+/// What is drawn for the leaving box: parent-placement keys (margin, insets,
+/// out-of-flow positioning, flex-grow, flex-shrink, flex-basis, align-self,
+/// justify-self, grid placement) are stripped on a leaving root's standalone
+/// solve and its origin stays frozen, so the leaving box continues to draw at
+/// its frozen origin and authored 40 by 40 size.
+#[test]
+fn a_leaving_box_with_keyed_margin_or_flex_grow_does_not_move_siblings() {
+    let cases = [
+        ("marginLeft", key("LayoutCssStyle", "marginLeft"), 0.0, 50.0),
+        ("flexGrow", key("LayoutCssStyle", "flexGrow"), 0.0, 3.0),
+    ];
+    for (name, property, from, to) in cases {
+        let leaving = two_boxes();
+        let absent = row_with(&[(200, ObjectRef::Loaded(6))]);
+        leaving
+            .apply(&keyed_double_frames(1000, property, &[(0, from), (60, to)]))
+            .expect("exit definition");
+        let before_frame = frame_of(&leaving.object(100));
+        let before_world = world(&leaving.object(100));
+        leaving
+            .apply(&[exit(ObjectRef::Id(100), 1000, &[Some(ObjectRef::Id(102))])])
+            .expect("100 leaves");
+        for dt in [0.0, 0.25, 0.5] {
+            leaving.frame(dt);
+            absent.frame(dt);
+            assert_eq!(
+                placed_boxes(&leaving, &[200]),
+                placed_boxes(&absent, &[200]),
+                "{name}: siblings do not move at dt={dt}"
+            );
+            assert_eq!(
+                frame_of(&leaving.object(100)),
+                before_frame,
+                "{name}: leaving box stays at frozen origin and authored 40x40 size"
+            );
+            assert_eq!(
+                world(&leaving.object(100)),
+                before_world,
+                "{name}: leaving box world unchanged"
+            );
+        }
+        let a = leaving.frame(0.5);
+        let b = absent.frame(0.5);
+        assert!(leaving.instance.command_object(100).is_none());
+        assert_eq!(
+            Snapshot::of(&leaving.root, a).difference(&Snapshot::of(&absent.root, b)),
+            None,
+            "{name}: drops cleanly at exit end"
+        );
+    }
+}
+
+/// Nested leaving boxes (UNIV-7799): a leaving box inside a leaving box goes
+/// as part of the outer one (one layout solve for the outer root, none for the
+/// inner leaving box).
+#[test]
+fn a_leaving_box_inside_a_leaving_box_uses_one_solve_for_the_outer_root() {
+    let width_key = key("LayoutCssStyle", "width");
+    let live = Live::load(&fixtures::flex_row()).expect("flex row");
+    let mut commands = sized_box_commands(
+        100,
+        ObjectRef::Loaded(3),
+        Some(ObjectRef::Loaded(6)),
+        Some(120.0),
+        Some(40.0),
+        fixtures::YELLOW,
+    );
+    commands.push(set(
+        102,
+        "LayoutCssStyle",
+        "display",
+        CommandValue::Unsigned(1),
+    ));
+    commands.extend(sized_box_commands(
+        300,
+        ObjectRef::Id(100),
+        Some(ObjectRef::Id(103)),
+        Some(40.0),
+        Some(40.0),
+        fixtures::BLUE,
+    ));
+    commands.extend(sized_box_commands(
+        400,
+        ObjectRef::Id(100),
+        Some(ObjectRef::Id(300)),
+        Some(30.0),
+        Some(40.0),
+        fixtures::GREEN,
+    ));
+    // Inner exit: 1 s, width 40 -> 10.
+    commands.extend(keyed_double_frames(
+        1000,
+        width_key,
+        &[(0, 40.0), (60, 10.0)],
+    ));
+    // Outer exit: 0.5 s, width 120 -> 60.
+    let mut outer_def = keyed_double_frames(2000, width_key, &[(0, 120.0), (30, 60.0)]);
+    outer_def.push(set(
+        2000,
+        "LinearAnimation",
+        "duration",
+        CommandValue::Unsigned(30),
+    ));
+    commands.extend(outer_def);
+    live.apply(&commands).expect("nested setup");
+    live.frame(0.0);
+
+    // Child 300 starts leaving first and narrows to 32.5 at 0.25 s.
+    live.apply(&[exit(ObjectRef::Id(300), 1000, &[Some(ObjectRef::Id(302))])])
+        .expect("300 leaves");
+    live.frame(0.25);
+    let inner_before_outer = frame_of(&live.object(300));
+    assert!(
+        (inner_before_outer.2 - 32.5).abs() < 1e-3,
+        "300 narrowed to 32.5 before 100 left, got {}",
+        inner_before_outer.2
+    );
+
+    // Outer 100 starts leaving: 300 now goes as part of 100.
+    live.apply(&[exit(ObjectRef::Id(100), 2000, &[Some(ObjectRef::Id(102))])])
+        .expect("100 leaves");
+    live.frame(0.0);
+
+    let before = Artboard::layout_pass_count();
+    live.frame(0.25);
+    let solves = Artboard::layout_pass_count() - before;
+    assert_eq!(
+        solves, 1,
+        "one layout solve for the outer leaving root only"
+    );
+    assert!(
+        (frame_of(&live.object(100)).2 - 90.0).abs() < 1e-3,
+        "outer 100 narrowed to 90.0, got {}",
+        frame_of(&live.object(100)).2
+    );
+    assert_eq!(
+        frame_of(&live.object(300)),
+        inner_before_outer,
+        "inner leaving box holds its frame as part of the outer leaving box"
+    );
+
+    // Outer ends at 0.5 s: both drop together.
+    live.frame(0.25);
+    assert!(live.instance.command_object(100).is_none());
+    assert!(live.instance.command_object(300).is_none());
+    assert!(!any_leaving(&live));
+}

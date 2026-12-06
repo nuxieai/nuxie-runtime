@@ -13,8 +13,10 @@ use crate::mechanical_port::source::{
     generated::{core_registry::CoreRegistry, node_base::NodeBase},
 };
 use crate::page_player::{
-    Output, PagePlayer, Playback, Pointer, PointerKind, Step,
+    DriverFault, DriverRound, HostDriver, Output, PagePlayer, Playback, Pointer, PointerKind,
+    SceneObject, SceneWriter, Step,
     command_buffer::{decode_commands, encode_commands},
+    scene_object_handle,
 };
 use crate::{ArtboardInstance, File, RuntimeFactoryHandle, RuntimeFileHandle};
 use nuxie_render_api::{PersistentFactory, RecordingFactory};
@@ -115,6 +117,28 @@ impl DragFixture {
             .apply_commands(commands)
             .map(|_| ())
             .map_err(|err| err.problem)
+    }
+
+    fn run_driver_once<F: FnOnce(&mut SceneWriter<'_>) + 'static>(&mut self, action: F) -> Output {
+        struct OnceDriver<F>(Option<F>);
+        impl<F: FnOnce(&mut SceneWriter<'_>)> HostDriver for OnceDriver<F> {
+            fn drive(
+                &mut self,
+                _round: DriverRound<'_>,
+                scene: &mut SceneWriter<'_>,
+            ) -> Result<(), DriverFault> {
+                if let Some(f) = self.0.take() {
+                    f(scene);
+                }
+                Ok(())
+            }
+        }
+        self.player
+            .set_driver(Some(Box::new(OnceDriver(Some(action)))))
+            .expect("set driver");
+        let out = self.step(0.0, &[]);
+        self.player.set_driver(None).expect("clear driver");
+        out
     }
 
     fn object_at(&self, index: usize) -> CoreHandle {
@@ -2404,4 +2428,408 @@ fn every_drag_end_leaves_box_held_by_owner_or_springing_back() {
     approx(fx.displacement(&drag), 30.0);
     fx.step(0.016, &[ptr(PointerKind::Up, 80.0, 50.0, 2, 8.22)]);
     settle(&mut fx, &card, &drag);
+}
+
+// ============================================================================
+// UNIV-8119 Finding 2: drag, swipe reporting, spring-back, and follow inside
+// nested artboards and keyed list rows
+// ============================================================================
+
+fn attach_drag_and_follow_commands(box_id: u64, follower_local: Option<u32>) -> Vec<Command> {
+    let style_id = box_id + 1;
+    let css_id = box_id + 2;
+    let drag_id = box_id + 3;
+    let transition_id = box_id + 4;
+    let follow_def_id = box_id + 10;
+    let follow_motion_id = box_id + 20;
+    let mut cmds = vec![
+        Command::Create {
+            id: box_id,
+            kind: kind_key("LayoutComponent"),
+            parent: Some(ObjectRef::Loaded(0)),
+            after: None,
+        },
+        Command::Create {
+            id: style_id,
+            kind: kind_key("LayoutComponentStyle"),
+            parent: Some(ObjectRef::Id(box_id)),
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(box_id),
+            property: prop_key("LayoutComponent", "styleId"),
+            value: CommandValue::Id(ObjectRef::Id(style_id)),
+        },
+        Command::Create {
+            id: css_id,
+            kind: kind_key("LayoutCssStyle"),
+            parent: Some(ObjectRef::Id(box_id)),
+            after: Some(ObjectRef::Id(style_id)),
+        },
+        Command::Set {
+            object: ObjectRef::Id(css_id),
+            property: prop_key("LayoutCssStyle", "flexShrink"),
+            value: CommandValue::Number(0.0),
+        },
+        Command::Set {
+            object: ObjectRef::Id(css_id),
+            property: prop_key("LayoutCssStyle", "widthKind"),
+            value: CommandValue::Unsigned(1),
+        },
+        Command::Set {
+            object: ObjectRef::Id(css_id),
+            property: prop_key("LayoutCssStyle", "width"),
+            value: CommandValue::Number(100.0),
+        },
+        Command::Set {
+            object: ObjectRef::Id(css_id),
+            property: prop_key("LayoutCssStyle", "heightKind"),
+            value: CommandValue::Unsigned(1),
+        },
+        Command::Set {
+            object: ObjectRef::Id(css_id),
+            property: prop_key("LayoutCssStyle", "height"),
+            value: CommandValue::Number(40.0),
+        },
+        Command::Create {
+            id: drag_id,
+            kind: kind_key("DragSource"),
+            parent: Some(ObjectRef::Id(box_id)),
+            after: Some(ObjectRef::Id(css_id)),
+        },
+        Command::Set {
+            object: ObjectRef::Id(drag_id),
+            property: AXIS_PROPERTY_KEY,
+            value: CommandValue::Unsigned(1), // X
+        },
+        Command::Set {
+            object: ObjectRef::Id(drag_id),
+            property: ARMED_POSITIVE_PROPERTY_KEY,
+            value: CommandValue::Bool(true),
+        },
+        Command::Set {
+            object: ObjectRef::Id(drag_id),
+            property: ARMED_NEGATIVE_PROPERTY_KEY,
+            value: CommandValue::Bool(true),
+        },
+        Command::Set {
+            object: ObjectRef::Id(drag_id),
+            property: TRAVEL_PROPERTY_KEY,
+            value: CommandValue::Number(100.0),
+        },
+        Command::Create {
+            id: transition_id,
+            kind: kind_key("PropertyTransition"),
+            parent: Some(ObjectRef::Id(box_id)),
+            after: Some(ObjectRef::Id(drag_id)),
+        },
+        Command::Set {
+            object: ObjectRef::Id(transition_id),
+            property: prop_key("PropertyTransition", "propertyKey"),
+            value: CommandValue::Unsigned(u32::from(X_KEY)),
+        },
+        Command::Set {
+            object: ObjectRef::Id(transition_id),
+            property: prop_key("PropertyTransition", "duration"),
+            value: CommandValue::Number(0.3),
+        },
+    ];
+    if let Some(follower_local) = follower_local {
+        cmds.extend(follow_definition(follow_def_id, 1, 0, 0.0, 100.0));
+        cmds.push(Command::PlayFollow {
+            motion: follow_motion_id,
+            definition: ObjectRef::Id(follow_def_id),
+            targets: vec![Some(ObjectRef::Loaded(follower_local))],
+            source: Some(ObjectRef::Id(drag_id)),
+        });
+    }
+    cmds
+}
+
+fn nested_box_page_center(host: &CoreHandle, child_box: &CoreHandle) -> Vec2D {
+    use crate::mechanical_port::source::nested_artboard_layout::NestedArtboardLayout;
+    let host_bounds = host
+        .with_downcast::<NestedArtboardLayout, _>(NestedArtboardLayout::layout_bounds)
+        .expect("NestedArtboardLayout");
+    let box_bounds = child_box
+        .with(|o| {
+            o.as_layout_component()
+                .expect("LayoutComponent")
+                .layout_bounds()
+        })
+        .expect("live box");
+    Vec2D::new(
+        host_bounds.left() + (box_bounds.left() + box_bounds.right()) * 0.5,
+        host_bounds.top() + (box_bounds.top() + box_bounds.bottom()) * 0.5,
+    )
+}
+
+fn list_row_box_page_center(list: &CoreHandle, row_index: i32, child_box: &CoreHandle) -> Vec2D {
+    use crate::mechanical_port::source::artboard_component_list::ArtboardComponentList;
+    let box_bounds = child_box
+        .with(|o| {
+            o.as_layout_component()
+                .expect("LayoutComponent")
+                .layout_bounds()
+        })
+        .expect("live box");
+    let local_center = Vec2D::new(
+        (box_bounds.left() + box_bounds.right()) * 0.5,
+        (box_bounds.top() + box_bounds.bottom()) * 0.5,
+    );
+    let wt = list
+        .with_downcast::<ArtboardComponentList, _>(|list| {
+            let row_ab = list.artboard_instance(row_index).expect("row artboard");
+            list.world_transform_for_artboard(&row_ab)
+        })
+        .expect("ArtboardComponentList");
+    wt * local_center
+}
+
+/// A drag source inside a nested artboard instance must accept pointers,
+/// draw its held translate, drive a follow source, spring back on lift, and
+/// report its committed swipe on `PagePlayer::Output::swipes`.
+#[test]
+fn drag_swipe_spring_back_and_follow_inside_nested_artboard() {
+    use crate::RuntimeGeometryHitPathSegment;
+    use crate::occurrence_fixture::{PageMachine, card, page, two_uses_fixture};
+
+    let bytes = two_uses_fixture(PageMachine::OneLayer);
+    let mut fx = DragFixture::from_bytes(&bytes);
+    fx.step(0.016, &[]);
+
+    let page_global_id =
+        crate::host_semantics::source_artboard_global_id(&fx.artboard.native_handle())
+            .expect("page global id");
+    let first_path = vec![RuntimeGeometryHitPathSegment {
+        artboard_global_id: page_global_id,
+        local_id: page::FIRST,
+    }];
+    let second_path = vec![RuntimeGeometryHitPathSegment {
+        artboard_global_id: page_global_id,
+        local_id: page::SECOND,
+    }];
+
+    // Create a draggable box + PropertyTransition inside both nested uses,
+    // plus a PlayFollow opacity follower on card::BUTTON in SECOND.
+    let first_target = SceneObject::nested(first_path.clone(), 0);
+    let second_target = SceneObject::nested(second_path.clone(), 0);
+    fx.run_driver_once(move |scene| {
+        scene
+            .apply_commands(&first_target, &attach_drag_and_follow_commands(500, None))
+            .expect("attach drag in FIRST");
+        scene
+            .apply_commands(
+                &second_target,
+                &attach_drag_and_follow_commands(600, Some(card::BUTTON as u32)),
+            )
+            .expect("attach drag + follow in SECOND");
+    });
+    fx.step(0.016, &[]);
+
+    let first_box = scene_object_handle(
+        &fx.artboard,
+        &SceneObject::created(first_path.clone(), Vec::new(), 500),
+    )
+    .expect("FIRST draggable box");
+    let second_box = scene_object_handle(
+        &fx.artboard,
+        &SceneObject::created(second_path.clone(), Vec::new(), 600),
+    )
+    .expect("SECOND draggable box");
+    let second_drag = scene_object_handle(
+        &fx.artboard,
+        &SceneObject::created(second_path.clone(), Vec::new(), 603),
+    )
+    .expect("SECOND drag");
+    let second_button = scene_object_handle(
+        &fx.artboard,
+        &SceneObject::nested(second_path.clone(), card::BUTTON),
+    )
+    .expect("SECOND button");
+
+    let second_host = fx.object_at(page::SECOND);
+    let start = nested_box_page_center(&second_host, &second_box);
+    let rest_world = fx.world_translation(&second_box);
+    let rest_xy = fx.authored_xy(&second_box);
+
+    // Drag SECOND's box right by 80 points.
+    let drag_out = fx.step(
+        0.016,
+        &[
+            ptr(PointerKind::Down, start.x, start.y, 1, 0.0),
+            ptr(PointerKind::Move, start.x + 80.0, start.y, 1, 0.05),
+        ],
+    );
+    let expected = held_displacement(80.0);
+    approx(fx.displacement(&second_drag), expected);
+    approx(fx.drag_offset(&second_box).x, expected);
+    approx(fx.world_translation(&second_box).x, rest_world.x + expected);
+    assert_eq!(fx.authored_xy(&second_box), rest_xy);
+    assert_eq!(fx.drag_offset(&first_box), Vec2D::default());
+    assert!(
+        drag_out.taken_pointers.contains(&1),
+        "nested drag must mark pointer taken"
+    );
+    approx(fx.opacity(&second_button), expected / 100.0);
+
+    // Lift at +80 points: must report swipe on PagePlayer::Output and spring back.
+    let lift_out = fx.step(
+        0.016,
+        &[ptr(PointerKind::Up, start.x + 80.0, start.y, 1, 0.1)],
+    );
+    assert_eq!(
+        lift_out.swipes.len(),
+        1,
+        "swipe inside nested artboard must be reported on PagePlayer::Output"
+    );
+    assert_eq!(lift_out.swipes[0].direction, SwipeDirection::Right);
+    assert_eq!(lift_out.swipes[0].object, ObjectRef::Id(600));
+    assert!(
+        second_drag
+            .with_downcast::<DragSource, _>(DragSource::is_springing_back)
+            .unwrap(),
+        "nested drag source must spring back after lift"
+    );
+
+    // Mid-flight spring-back updates displacement and follow target; settles to 0.
+    fx.step(0.1, &[]);
+    let mid = fx.displacement(&second_drag);
+    assert!(mid > 0.0 && mid < expected, "mid spring-back was {mid}");
+    approx(fx.opacity(&second_button), mid / 100.0);
+    for _ in 0..30 {
+        fx.step(0.016, &[]);
+    }
+    approx(fx.displacement(&second_drag), 0.0);
+    approx(fx.drag_offset(&second_box).x, 0.0);
+    approx(fx.world_translation(&second_box).x, rest_world.x);
+    approx(fx.opacity(&second_button), 0.0);
+}
+
+/// A drag source inside a keyed list row must accept pointers, draw its held
+/// translate, drive a follow source, spring back on lift, and report its
+/// committed swipe on `PagePlayer::Output::swipes`.
+#[test]
+fn drag_swipe_spring_back_and_follow_inside_keyed_list_row() {
+    use crate::keyed_rows_fixture::{Cards, card, keyed_plans_fixture, page};
+    use crate::{RuntimeGeometryHitPathSegment, RuntimeListRowKey};
+
+    let bytes = keyed_plans_fixture(Cards::Keyed);
+    let mut fx = DragFixture::from_bytes(&bytes);
+    fx.step(0.016, &[]);
+
+    let page_global_id =
+        crate::host_semantics::source_artboard_global_id(&fx.artboard.native_handle())
+            .expect("page global id");
+    let list_path = vec![RuntimeGeometryHitPathSegment {
+        artboard_global_id: page_global_id,
+        local_id: page::CARDS,
+    }];
+    let alpha_row = vec![RuntimeListRowKey {
+        artboard_global_id: page_global_id,
+        host_local_id: page::CARDS,
+        key: b"alpha".as_slice().into(),
+    }];
+    let beta_row = vec![RuntimeListRowKey {
+        artboard_global_id: page_global_id,
+        host_local_id: page::CARDS,
+        key: b"beta".as_slice().into(),
+    }];
+
+    // Mount two keyed rows and create a draggable box + PropertyTransition
+    // (+ follow on beta) in both rows.
+    let alpha_target = SceneObject::in_rows(list_path.clone(), alpha_row.clone(), 0);
+    let beta_target = SceneObject::in_rows(list_path.clone(), beta_row.clone(), 0);
+    fx.run_driver_once(move |scene| {
+        let cards = SceneObject::root(page::CARDS);
+        scene.mount_row(&cards, b"alpha").expect("mount alpha");
+        scene.mount_row(&cards, b"beta").expect("mount beta");
+        scene
+            .apply_commands(&alpha_target, &attach_drag_and_follow_commands(700, None))
+            .expect("attach drag in alpha");
+        scene
+            .apply_commands(
+                &beta_target,
+                &attach_drag_and_follow_commands(800, Some(card::BUTTON as u32)),
+            )
+            .expect("attach drag + follow in beta");
+    });
+    fx.step(0.016, &[]);
+
+    let alpha_box = scene_object_handle(
+        &fx.artboard,
+        &SceneObject::created(list_path.clone(), alpha_row.clone(), 700),
+    )
+    .expect("alpha draggable box");
+    let beta_box = scene_object_handle(
+        &fx.artboard,
+        &SceneObject::created(list_path.clone(), beta_row.clone(), 800),
+    )
+    .expect("beta draggable box");
+    let beta_drag = scene_object_handle(
+        &fx.artboard,
+        &SceneObject::created(list_path.clone(), beta_row.clone(), 803),
+    )
+    .expect("beta drag");
+    let beta_button = scene_object_handle(
+        &fx.artboard,
+        &SceneObject::in_rows(list_path.clone(), beta_row.clone(), card::BUTTON),
+    )
+    .expect("beta button");
+
+    let list = fx.object_at(page::CARDS);
+    let start = list_row_box_page_center(&list, 1, &beta_box);
+    let rest_world = fx.world_translation(&beta_box);
+    let rest_xy = fx.authored_xy(&beta_box);
+
+    // Drag beta's box right by 80 points.
+    let drag_out = fx.step(
+        0.016,
+        &[
+            ptr(PointerKind::Down, start.x, start.y, 1, 0.0),
+            ptr(PointerKind::Move, start.x + 80.0, start.y, 1, 0.05),
+        ],
+    );
+    let expected = held_displacement(80.0);
+    approx(fx.displacement(&beta_drag), expected);
+    approx(fx.drag_offset(&beta_box).x, expected);
+    approx(fx.world_translation(&beta_box).x, rest_world.x + expected);
+    assert_eq!(fx.authored_xy(&beta_box), rest_xy);
+    assert_eq!(fx.drag_offset(&alpha_box), Vec2D::default());
+    assert!(
+        drag_out.taken_pointers.contains(&1),
+        "list row drag must mark pointer taken"
+    );
+    approx(fx.opacity(&beta_button), expected / 100.0);
+
+    // Lift at +80 points: must report swipe on PagePlayer::Output and spring back.
+    let lift_out = fx.step(
+        0.016,
+        &[ptr(PointerKind::Up, start.x + 80.0, start.y, 1, 0.1)],
+    );
+    assert_eq!(
+        lift_out.swipes.len(),
+        1,
+        "swipe inside keyed list row must be reported on PagePlayer::Output"
+    );
+    assert_eq!(lift_out.swipes[0].direction, SwipeDirection::Right);
+    assert_eq!(lift_out.swipes[0].object, ObjectRef::Id(800));
+    assert!(
+        beta_drag
+            .with_downcast::<DragSource, _>(DragSource::is_springing_back)
+            .unwrap(),
+        "list row drag source must spring back after lift"
+    );
+
+    fx.step(0.1, &[]);
+    let mid = fx.displacement(&beta_drag);
+    assert!(mid > 0.0 && mid < expected, "mid spring-back was {mid}");
+    approx(fx.opacity(&beta_button), mid / 100.0);
+    for _ in 0..30 {
+        fx.step(0.016, &[]);
+    }
+    approx(fx.displacement(&beta_drag), 0.0);
+    approx(fx.drag_offset(&beta_box).x, 0.0);
+    approx(fx.world_translation(&beta_box).x, rest_world.x);
+    approx(fx.opacity(&beta_button), 0.0);
 }

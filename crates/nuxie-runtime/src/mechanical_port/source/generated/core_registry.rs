@@ -9446,7 +9446,7 @@ impl CoreRegistry {
             }
             return;
         }
-        if crate::css_layout::keys::field_id(property_key) == Some(0) {
+        if matches!(crate::css_layout::keys::field_id(property_key), Some(0 | 2)) {
             crate::css_layout::record::set_property(
                 object.as_registry_any_mut(),
                 property_key as u16,
@@ -10052,7 +10052,7 @@ impl CoreRegistry {
             );
             return;
         }
-        if crate::css_layout::keys::field_id(property_key) == Some(2) {
+        if matches!(crate::css_layout::keys::field_id(property_key), Some(0 | 2)) {
             crate::css_layout::record::set_property(
                 object.as_registry_any_mut(),
                 property_key as u16,
@@ -10253,7 +10253,7 @@ impl CoreRegistry {
         {
             return decoration.line();
         }
-        if crate::css_layout::keys::field_id(property_key) == Some(0) {
+        if matches!(crate::css_layout::keys::field_id(property_key), Some(0 | 2)) {
             return crate::css_layout::record::get_property(
                 object.as_registry_any(),
                 property_key as u16,
@@ -10758,7 +10758,7 @@ impl CoreRegistry {
         if crate::live_move::records::field_id(property_key) == Some(2) {
             return crate::live_move::records::get_double(object.as_registry_any(), property_key);
         }
-        if crate::css_layout::keys::field_id(property_key) == Some(2) {
+        if matches!(crate::css_layout::keys::field_id(property_key), Some(0 | 2)) {
             return crate::css_layout::record::get_property(
                 object.as_registry_any(),
                 property_key as u16,

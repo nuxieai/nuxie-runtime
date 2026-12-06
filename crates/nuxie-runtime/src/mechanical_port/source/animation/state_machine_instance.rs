@@ -5061,9 +5061,6 @@ pub struct StateMachineInstance {
     /// a press is reported once, however often its drag starts again (a
     /// second finger on the same scroll restarts it).
     scroll_taken_presses: Vec<i32>,
-    /// The swipes committed on CSS `DragSource` elements since the host last
-    /// read them, in the order their pointers lifted.
-    swipes: Vec<crate::drag_source::SwipeReport>,
     listener_groups: Vec<RuntimeListenerGroupHandle>,
     host_dispatching: Rc<Cell<bool>>,
     capture_run_by_host: bool,
@@ -5280,7 +5277,6 @@ impl StateMachineInstance {
             drag_holders: Vec::new(),
             scroll_taken: Vec::new(),
             scroll_taken_presses: Vec::new(),
-            swipes: Vec::new(),
             listener_groups: Vec::new(),
             host_dispatching: Rc::new(Cell::new(false)),
             capture_run_by_host: false,
@@ -5411,7 +5407,6 @@ impl StateMachineInstance {
             drag_holders: Vec::new(),
             scroll_taken: Vec::new(),
             scroll_taken_presses: Vec::new(),
-            swipes: Vec::new(),
             listener_groups: Vec::new(),
             host_dispatching: Rc::new(Cell::new(false)),
             capture_run_by_host: false,
@@ -7780,13 +7775,17 @@ impl StateMachineInstance {
 
     /// Record a committed swipe from a CSS `DragSource` on pointer lift.
     pub(crate) fn record_swipe(&mut self, report: crate::drag_source::SwipeReport) {
-        self.swipes.push(report);
+        self.ensure_input_extras().swipes.push(report);
     }
 
     /// The swipes committed since the last read, in the order they committed.
     /// Kept until the next new frame's advance so an unread frame does not grow.
     pub fn take_swipes(&mut self) -> Vec<crate::drag_source::SwipeReport> {
-        std::mem::take(&mut self.swipes)
+        self.input_extras
+            .borrow_mut()
+            .get_mut()
+            .map(|extras| std::mem::take(&mut extras.swipes))
+            .unwrap_or_default()
     }
 
     /// Whether a drag handler other than `owner` owns `pointer_id`'s drag in
@@ -8740,7 +8739,9 @@ impl StateMachineInstance {
         if new_frame {
             // A frame's taken pointers and swipes are read before its advance.
             self.scroll_taken.clear();
-            self.swipes.clear();
+            if let Some(extras) = self.input_extras.borrow_mut().get_mut() {
+                extras.swipes.clear();
+            }
             if let Some(bindables) = self.bindables.get_mut() {
                 if let Some(windows) = &mut bindables.layer_changes {
                     let mut earliest = u64::MAX;
@@ -9010,7 +9011,6 @@ impl StateMachineInstance {
             // and the host has yet to read that.
             scroll_taken: _,
             scroll_taken_presses: _,
-            swipes: _,
             disabled_pointer_ids: _,
             hit_components: _,
             // What the machine is, where it lives and what links to it: its

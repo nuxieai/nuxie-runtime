@@ -6308,6 +6308,96 @@ mod fixtures {
         b
     }
 
+    /// A CSS page 300 by 100 whose flex row (id 3) hosts a shared-layout
+    /// `NestedArtboardLayout` (id 6) and a keyed `ArtboardComponentList`
+    /// (id 7), followed by an outer sibling box "outer_sib" (id 8), each
+    /// hosting component artboard #1 ("item", a CSS flex row with a 50 by 40
+    /// sibling box "sib" at slot 3).
+    pub(super) fn shared_layout_hosts() -> Vec<u8> {
+        use V::*;
+        let mut b = header(300.0, 100.0);
+        let mut next = 3;
+        let mut row = sized(300.0, 100.0);
+        row.push(("display", U(1)));
+        let row = css_box(&mut b, &mut next, 0, "row", &row, None);
+        assert_eq!(row, 3);
+        let nested = next;
+        obj(
+            &mut b,
+            "NestedArtboardLayout",
+            &[
+                ("name", S("nested")),
+                ("parentId", U(row)),
+                ("artboardId", U(1)),
+            ],
+        );
+        assert_eq!(nested, 6);
+        next += 1;
+        let list = next;
+        obj(
+            &mut b,
+            "ArtboardComponentList",
+            &[
+                ("name", S("rows")),
+                ("parentId", U(row)),
+                ("rowArtboardId", U(1)),
+            ],
+        );
+        assert_eq!(list, 7);
+        next += 1;
+        let outer_sib = css_box(
+            &mut b,
+            &mut next,
+            row,
+            "outer_sib",
+            &sized(40.0, 40.0),
+            Some(BLUE),
+        );
+        assert_eq!(outer_sib, 8);
+
+        // Component artboard #1: CSS flex row hosting loaded sibling "sib" (slot 3).
+        obj(
+            &mut b,
+            "Artboard",
+            &[
+                ("name", S("item")),
+                ("width", F(200.0)),
+                ("height", F(40.0)),
+                ("styleId", U(2)),
+            ],
+        );
+        obj(
+            &mut b,
+            "LayoutCssStyle",
+            &[
+                ("parentId", U(0)),
+                ("display", U(1)),
+                ("heightKind", U(1)),
+                ("height", F(40.0)),
+            ],
+        );
+        obj(&mut b, "LayoutComponentStyle", &[("parentId", U(0))]);
+        let mut item_next = 3;
+        let sib = css_box(
+            &mut b,
+            &mut item_next,
+            0,
+            "sib",
+            &sized(50.0, 40.0),
+            Some(GREEN),
+        );
+        assert_eq!(sib, 3);
+        // Include one animation so Rive does not synthesize an auto-generated
+        // StateMachine on the component artboard (which would refuse an exit
+        // drop on a mounted list row with DropWhileStateMachineBound).
+        obj(
+            &mut b,
+            "LinearAnimation",
+            &[("name", S("idle")), ("fps", U(60)), ("duration", U(60))],
+        );
+        b
+    }
+
     /// A CSS artboard 300 by 100 holding a 200 by 100 box "padded" (id 3),
     /// padded 10 above and below and 30 at either side, that fits the 100
     /// by 50 artboard "inner" into its content box: a nested artboard leaf

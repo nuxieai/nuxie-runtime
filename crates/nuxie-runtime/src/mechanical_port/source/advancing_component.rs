@@ -74,6 +74,11 @@ impl AdvancingComponentHandle {
     pub(crate) fn advance(&self, elapsed_seconds: f32, flags: AdvanceFlags) -> bool {
         (self.advance)(&self.owner, elapsed_seconds, flags)
     }
+
+    #[inline]
+    pub(crate) fn owner(&self) -> &CoreHandle {
+        &self.owner
+    }
 }
 
 impl AdvancingComponent for AdvancingComponentHandle {

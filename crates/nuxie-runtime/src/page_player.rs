@@ -740,11 +740,12 @@ impl PagePlayer {
                     Playback::StaticArtboard => {
                         // A static scene has no clock and advances by zero
                         // (upstream static_scene.cpp:22-28 ignores the
-                        // seconds, as the scene is not animated). A motion
-                        // played by command animates it: while one plays,
-                        // the page advances by the step's elapsed time and
-                        // keeps going (docs/PORTING.md "Motion by command").
-                        let elapsed = if self.owed(artboard).motion_playing {
+                        // seconds, as the scene is not animated). When the
+                        // page owes time (a motion played by command, a
+                        // `DragSource` spring-back, or a `PropertyTransition`
+                        // in flight), it advances by the step's elapsed time
+                        // (docs/PORTING.md "Motion by command", UNIV-8121).
+                        let elapsed = if self.owed(artboard).needs_time() {
                             prepared.elapsed_seconds
                         } else {
                             0.0
@@ -921,31 +922,26 @@ impl PagePlayer {
         }
         events.extend(completions);
         // What the page owes, whatever plays it and whatever its driver did:
-        // a motion in flight, a completion waiting for room, or a report
-        // waiting for the driver each leave the step unsettled. A motion in
-        // flight also keeps the step going, since only time moves it, and a
-        // zero-time step moves it by nothing, so the advance alone does not
-        // say so. Whether the step changed anything (`dirty`) is the
-        // advance's and the rounds' answer, not this one.
+        // a motion in flight, a `DragSource` spring-back, a `PropertyTransition`
+        // in flight, a completion waiting for room, or a report waiting for
+        // the driver each leave the step unsettled. A command motion or
+        // `DragSource` spring-back also keeps the step going, since only time
+        // moves it, and a zero-time step moves it by nothing, so the advance
+        // alone does not say so. A running `PropertyTransition` leaves
+        // `keep_going` to the advance's own answer, the pinned C++
+        // `advanceAndApply()` result (docs/player-scheduling-contract.md).
         let owed = self.owed(artboard);
-        if owed.motion_playing {
+        if owed.keeps_going() {
             keep_going = true;
         }
         if owed.any() {
             runtime_settled = false;
         }
-        // A running transition is work still to do: the step is not
-        // settled, which is how a step asks for the next frame.
-        // `keep_going` stays the advance's own answer, the pinned C++
-        // `advanceAndApply()` result (docs/player-scheduling-contract.md).
         if advances {
             let Ok(mut transitions) = self.transitions.try_borrow_mut() else {
                 boundary.poisoned.set(true);
                 return failure(ErrorKind::ReentrantCall, "player transitions are active");
             };
-            if transitions.is_running() {
-                runtime_settled = false;
-            }
             transitions.presented();
         }
         let commands = match script_transaction {
@@ -1503,6 +1499,13 @@ struct Owed {
     /// A motion played by command is in flight: the page also keeps going,
     /// as a playing animation does, since only time moves it on.
     motion_playing: bool,
+    /// A `DragSource` spring-back transition is in flight on this page or a
+    /// hosted instance: a static page takes elapsed time and keeps going until
+    /// it lands.
+    drag_spring_back: bool,
+    /// A `PropertyTransition` is in flight on `PagePlayer::transitions`: a
+    /// static page takes elapsed time and stays unsettled until it lands.
+    transition_running: bool,
     /// A one-shot motion ended and waits for a step with room to report it.
     completion_queued: bool,
     /// A report waits to be handed to the driver: carried from a round cut
@@ -1511,8 +1514,22 @@ struct Owed {
 }
 
 impl Owed {
+    /// Whether a static page needs elapsed time on this step's advance.
+    fn needs_time(&self) -> bool {
+        self.motion_playing || self.drag_spring_back || self.transition_running
+    }
+
+    /// Whether the page keeps going because only time moves it on.
+    fn keeps_going(&self) -> bool {
+        self.motion_playing || self.drag_spring_back
+    }
+
     fn any(&self) -> bool {
-        self.motion_playing || self.completion_queued || self.report_carried
+        self.motion_playing
+            || self.drag_spring_back
+            || self.transition_running
+            || self.completion_queued
+            || self.report_carried
     }
 }
 
@@ -1583,6 +1600,11 @@ impl PagePlayer {
         let root = artboard.native_handle().core_handle();
         Owed {
             motion_playing: crate::Artboard::has_playing_motions(&root),
+            drag_spring_back: crate::Artboard::has_springing_drag_sources(&root),
+            transition_running: self
+                .transitions
+                .try_borrow()
+                .map_or(true, |transitions| transitions.is_running()),
             completion_queued: crate::Artboard::ended_motion_count(&root) > 0,
             report_carried: self
                 .undelivered_reports

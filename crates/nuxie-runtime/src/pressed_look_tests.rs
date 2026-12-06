@@ -13,7 +13,9 @@ use crate::mechanical_port::source::artboard::{Command, CommandValue, ObjectRef}
 use crate::mechanical_port::source::artboard_component_list::ArtboardComponentList;
 use crate::mechanical_port::source::core::CoreHandle;
 use crate::mechanical_port::source::drawable_flag::DrawableFlag;
-use crate::mechanical_port::source::layout::layout_data::press_look_ease_out;
+use crate::mechanical_port::source::layout::layout_data::{
+    PRESS_LOOK_DURATION_SECONDS, PressLookState, press_look_ease_out,
+};
 use crate::mechanical_port::source::math::mat2d::Mat2D;
 use crate::mechanical_port::source::math::vec2d::Vec2D;
 use crate::mechanical_port::source::nested_artboard_layout::NestedArtboardLayout;
@@ -2378,4 +2380,122 @@ fn static_page_nested_host_pressed_look_respects_pause_and_collapse() {
     assert!(draw_path_colors(&fx.draw_stream()).contains(&PRESSED_RED));
     let after_uncollapse = fx.step_with(0.016, &[]);
     assert!(!after_uncollapse.keep_going && !after_uncollapse.dirty && after_uncollapse.settled);
+}
+
+/// Independent `cubic-bezier(0.16, 1, 0.3, 1)`: solve x(t) = progress by
+/// bisection on the bezier with P1 = (0.16, 1) and P2 = (0.3, 1), then
+/// return y(t).
+fn reference_press_curve(progress: f64) -> f64 {
+    fn bezier(t: f64, p1: f64, p2: f64) -> f64 {
+        let u = 1.0 - t;
+        3.0 * u * u * t * p1 + 3.0 * u * t * t * p2 + t * t * t
+    }
+    let (mut lo, mut hi) = (0.0_f64, 1.0_f64);
+    for _ in 0..200 {
+        let mid = 0.5 * (lo + hi);
+        if bezier(mid, 0.16, 0.3) < progress {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    bezier(0.5 * (lo + hi), 1.0, 1.0)
+}
+
+#[test]
+fn press_look_curve_is_cubic_bezier_016_1_03_1() {
+    assert_eq!(press_look_ease_out(0.0), 0.0);
+    assert_eq!(press_look_ease_out(1.0), 1.0);
+    for progress in [0.1_f32, 0.25, 0.5, 0.75] {
+        let expected = reference_press_curve(f64::from(progress));
+        let actual = f64::from(press_look_ease_out(progress));
+        assert!(
+            (actual - expected).abs() < 1e-4,
+            "press curve at {progress}: got {actual}, expected {expected}"
+        );
+    }
+    let mut prev = 0.0_f32;
+    for i in 0..=100 {
+        let value = press_look_ease_out(i as f32 / 100.0);
+        assert!(
+            value >= prev,
+            "press curve must not fall at sample {i}: {prev} -> {value}"
+        );
+        assert!(
+            value <= 1.0,
+            "press curve must not pass 1 at sample {i}: {value}"
+        );
+        prev = value;
+    }
+}
+
+/// A step size whose 24 steps reach the 120 ms ease end in f32.
+const PRESS_STEP_SECONDS: f32 = 0.005;
+const PRESS_STEPS_PER_EASE: usize = 24;
+
+/// Advance in small steps after a retarget toward `target`, checking that the
+/// amount only moves toward `target`, never passes it, and lands on it at
+/// 120 ms.
+fn assert_eases_toward(state: &mut PressLookState, target: f32, context: &str) {
+    let start = state.amount;
+    let mut prev = start;
+    for step in 1..=PRESS_STEPS_PER_EASE {
+        state.advance(PRESS_STEP_SECONDS);
+        let amount = state.amount;
+        let toward = (target - amount).abs() <= (target - prev).abs();
+        let not_past = if target > start {
+            amount <= target
+        } else {
+            amount >= target
+        };
+        assert!(
+            toward && not_past,
+            "{context}: step {step} moved from {prev} to {amount}, target {target}"
+        );
+        if step == 1 {
+            assert_ne!(amount, prev, "{context}: the first step must move");
+        }
+        if step < PRESS_STEPS_PER_EASE {
+            assert!(state.easing, "{context}: must still ease at step {step}");
+        }
+        prev = amount;
+    }
+    assert_eq!(
+        state.amount, target,
+        "{context}: must land on {target} at 120 ms"
+    );
+    assert!(!state.easing, "{context}: must stop easing at 120 ms");
+}
+
+#[test]
+fn release_mid_ease_retargets_from_current_amount_without_jump() {
+    let mut state = PressLookState::default();
+    assert!(state.set_held(true));
+    state.advance(0.040);
+    let before = state.amount;
+    assert!(
+        before > 0.0 && before < 1.0,
+        "40 ms in must be mid-ease: {before}"
+    );
+    assert!(state.set_held(false));
+    assert_eq!(state.amount, before, "release must not jump");
+    assert_eases_toward(&mut state, 0.0, "release mid-ease");
+}
+
+#[test]
+fn press_again_mid_release_retargets_from_current_amount_without_jump() {
+    let mut state = PressLookState::default();
+    assert!(state.set_held(true));
+    state.advance(PRESS_LOOK_DURATION_SECONDS);
+    assert_eq!(state.amount, 1.0);
+    assert!(state.set_held(false));
+    state.advance(0.040);
+    let before = state.amount;
+    assert!(
+        before > 0.0 && before < 1.0,
+        "40 ms into release must be mid-ease: {before}"
+    );
+    assert!(state.set_held(true));
+    assert_eq!(state.amount, before, "press again must not jump");
+    assert_eases_toward(&mut state, 1.0, "press again mid-release");
 }

@@ -982,6 +982,12 @@ impl StateMachineInstance {
         self.native
             .with_instance(|machine| machine.pointer_scroll_clock())
     }
+    /// Set the pointer travel distance in points before a `DragSource` press
+    /// becomes a drag on this machine.
+    pub(crate) fn set_drag_start_distance(&mut self, distance_points: f32) {
+        self.native
+            .with_instance_mut(|machine| machine.set_drag_start_distance(distance_points));
+    }
     pub fn pointer_down_at(
         &mut self,
         x: f32,

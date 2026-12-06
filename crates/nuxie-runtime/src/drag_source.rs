@@ -13,10 +13,7 @@ use crate::source::{
     advancing_component::{AdvancingComponent, QuietState},
     artboard::{Artboard, ObjectRef},
     component::Component,
-    constraints::{
-        draggable_constraint::DraggableProxy,
-        scrolling::scroll_constraint_proxy::css_scroll_around_starts,
-    },
+    constraints::draggable_constraint::DraggableProxy,
     core::{
         Core, CoreHandle, CoreObject, CoreType, PropertySetterCompletion,
         binary_reader::BinaryReader,
@@ -53,8 +50,12 @@ pub const ARMED_NEGATIVE_PROPERTY_KEY: u16 = 60046;
 /// when none is declared).
 pub const TRAVEL_PROPERTY_KEY: u16 = 60047;
 
-/// Minimum pointer movement on the drag axis before a press becomes a drag.
-pub const DRAG_SLOP_POINTS: f32 = 10.0;
+/// Default distance in points a pointer must travel before a press becomes a
+/// drag on a `DragSource` when the host has not set its own distance.
+pub const DEFAULT_DRAG_START_DISTANCE_POINTS: f32 = 4.0;
+/// Presented displacement from rest in points beyond which a box is still
+/// out on a heard side and accepts a drag back toward rest.
+const CATCH_RETURN_THRESHOLD_POINTS: f32 = 0.5;
 /// Distance in points at which resistance begins and a lift commits a swipe.
 pub const SWIPE_THRESHOLD_POINTS: f32 = 64.0;
 /// Fraction of finger movement applied past `SWIPE_THRESHOLD_POINTS`.
@@ -105,6 +106,43 @@ pub fn held_displacement(delta: f32) -> f32 {
             * (SWIPE_THRESHOLD_POINTS
                 + SWIPE_PAST_RESISTANCE * (magnitude - SWIPE_THRESHOLD_POINTS))
     }
+}
+
+/// Invert [`held_displacement`] so catching a box mid-spring-back continues
+/// smoothly from its presented displacement without jumping, even past 64
+/// points.
+fn invert_held_displacement(presented: f32) -> f32 {
+    let magnitude = presented.abs();
+    if magnitude <= SWIPE_THRESHOLD_POINTS {
+        presented
+    } else {
+        presented.signum()
+            * (SWIPE_THRESHOLD_POINTS
+                + (magnitude - SWIPE_THRESHOLD_POINTS) / SWIPE_PAST_RESISTANCE)
+    }
+}
+
+/// Decide once, when pointer movement crosses the start distance, whether a
+/// `DragSource` takes the drag: motion must be strictly more along its axis
+/// than across, and either go toward a heard side or return toward rest from
+/// a heard side more than 0.5 points away.
+fn accepts_drag_start(
+    axis_delta: f32,
+    other_delta: f32,
+    presented: f32,
+    armed_positive: bool,
+    armed_negative: bool,
+) -> bool {
+    if axis_delta.abs() <= other_delta.abs() {
+        return false;
+    }
+    let toward_positive = axis_delta > 0.0;
+    let toward_negative = axis_delta < 0.0;
+    let positive_ok = armed_positive
+        && (toward_positive || (presented > CATCH_RETURN_THRESHOLD_POINTS && toward_negative));
+    let negative_ok = armed_negative
+        && (toward_negative || (presented < -CATCH_RETURN_THRESHOLD_POINTS && toward_positive));
+    positive_ok || negative_ok
 }
 
 pub struct DragSource {
@@ -512,6 +550,9 @@ struct DragSourceProxy {
     owner_pointer: Option<i32>,
     press_position: Vec2D,
     is_dragging: bool,
+    /// Raw finger offset matching the box's presented displacement when this
+    /// drag started (0 when starting from rest).
+    catch_origin: f32,
     finger_delta: f32,
     pending_swipe: Option<SwipeReport>,
 }
@@ -524,9 +565,80 @@ impl DragSourceProxy {
             owner_pointer: None,
             press_position: Vec2D::default(),
             is_dragging: false,
+            catch_origin: 0.0,
             finger_delta: 0.0,
             pending_swipe: None,
         }
+    }
+
+    fn drag_with_start_distance(
+        &mut self,
+        mouse_position: Vec2D,
+        _time_stamp: f32,
+        start_distance: f32,
+    ) -> bool {
+        let info = self
+            .source
+            .with_downcast::<DragSource, _>(|drag| {
+                if !drag.is_active() {
+                    return None;
+                }
+                Some((
+                    drag.follow_axis()?,
+                    drag.armed_positive(),
+                    drag.armed_negative(),
+                    drag.displacement(),
+                ))
+            })
+            .flatten();
+        let Some((axis, armed_positive, armed_negative, presented)) = info else {
+            if self.is_dragging {
+                self.is_dragging = false;
+                self.catch_origin = 0.0;
+                self.finger_delta = 0.0;
+                DragSource::clear_parent_offset_occurrence(&self.source);
+            }
+            self.owner_pointer = None;
+            return false;
+        };
+        let delta = mouse_position - self.press_position;
+        let (axis_delta, other_delta) = match axis {
+            FollowAxis::X => (delta.x, delta.y),
+            FollowAxis::Y => (delta.y, delta.x),
+        };
+        if !self.is_dragging {
+            let travel = axis_delta.abs().max(other_delta.abs());
+            let threshold = if start_distance.is_finite() && start_distance >= 0.0 {
+                start_distance
+            } else {
+                DEFAULT_DRAG_START_DISTANCE_POINTS
+            };
+            if travel == 0.0 || travel < threshold {
+                return false;
+            }
+            if !accepts_drag_start(
+                axis_delta,
+                other_delta,
+                presented,
+                armed_positive,
+                armed_negative,
+            ) {
+                // Decide once at the start distance: drop ownership so anything
+                // behind this box receives the pointer instead.
+                self.owner_pointer = None;
+                return false;
+            }
+            self.is_dragging = true;
+            self.catch_origin = invert_held_displacement(presented);
+            self.source.with_downcast_mut::<DragSource, _>(|drag| {
+                drag.is_dragging = true;
+                drag.spring_back = None;
+            });
+        }
+        let finger_position = self.catch_origin + axis_delta;
+        self.finger_delta = finger_position;
+        DragSource::set_displacement_occurrence(&self.source, held_displacement(finger_position));
+        true
     }
 }
 
@@ -586,6 +698,7 @@ impl DraggableProxy for DragSourceProxy {
         self.owner_pointer = Some(pointer_id);
         self.press_position = mouse_position;
         self.is_dragging = false;
+        self.catch_origin = 0.0;
         self.finger_delta = 0.0;
         self.pending_swipe = None;
         true
@@ -596,11 +709,12 @@ impl DraggableProxy for DragSourceProxy {
         pointer_id: i32,
         mouse_position: Vec2D,
         time_stamp: f32,
+        drag_start_distance: f32,
     ) -> bool {
         if self.owner_pointer != Some(pointer_id) {
             return false;
         }
-        self.drag(mouse_position, time_stamp)
+        self.drag_with_start_distance(mouse_position, time_stamp, drag_start_distance)
     }
 
     fn end_drag_for_pointer(
@@ -639,6 +753,7 @@ impl DraggableProxy for DragSourceProxy {
     fn start_drag(&mut self, mouse_position: Vec2D, _time_stamp: f32) -> bool {
         if self.is_dragging {
             self.is_dragging = false;
+            self.catch_origin = 0.0;
             self.finger_delta = 0.0;
             self.pending_swipe = None;
             DragSource::begin_spring_back_occurrence(&self.source);
@@ -648,53 +763,18 @@ impl DraggableProxy for DragSourceProxy {
         }
         self.press_position = mouse_position;
         self.is_dragging = false;
+        self.catch_origin = 0.0;
         self.finger_delta = 0.0;
         self.pending_swipe = None;
         true
     }
 
-    fn drag(&mut self, mouse_position: Vec2D, _time_stamp: f32) -> bool {
-        let info = self
-            .source
-            .with_downcast::<DragSource, _>(|drag| {
-                if !drag.is_active() {
-                    return None;
-                }
-                Some((drag.follow_axis()?, drag.parent_layout_box()?))
-            })
-            .flatten();
-        let Some((axis, parent)) = info else {
-            if self.is_dragging {
-                self.is_dragging = false;
-                self.finger_delta = 0.0;
-                DragSource::clear_parent_offset_occurrence(&self.source);
-            }
-            self.owner_pointer = None;
-            return false;
-        };
-        let delta = mouse_position - self.press_position;
-        let (axis_delta, other_delta) = match axis {
-            FollowAxis::X => (delta.x, delta.y),
-            FollowAxis::Y => (delta.y, delta.x),
-        };
-        if !self.is_dragging {
-            if axis_delta.abs() < DRAG_SLOP_POINTS {
-                return false;
-            }
-            if other_delta.abs() > axis_delta.abs()
-                && css_scroll_around_starts(&parent, &self.source, delta)
-            {
-                return false;
-            }
-            self.is_dragging = true;
-            self.source.with_downcast_mut::<DragSource, _>(|drag| {
-                drag.is_dragging = true;
-                drag.spring_back = None;
-            });
-        }
-        self.finger_delta = axis_delta;
-        DragSource::set_displacement_occurrence(&self.source, held_displacement(axis_delta));
-        true
+    fn drag(&mut self, mouse_position: Vec2D, time_stamp: f32) -> bool {
+        self.drag_with_start_distance(
+            mouse_position,
+            time_stamp,
+            DEFAULT_DRAG_START_DISTANCE_POINTS,
+        )
     }
 
     fn end_drag(&mut self, _mouse_position: Vec2D, _time_stamp: f32) -> bool {
@@ -702,6 +782,7 @@ impl DraggableProxy for DragSourceProxy {
             return false;
         }
         self.is_dragging = false;
+        self.catch_origin = 0.0;
         let finger_delta = self.finger_delta;
         self.finger_delta = 0.0;
         if finger_delta.abs() >= SWIPE_THRESHOLD_POINTS {
@@ -752,6 +833,7 @@ impl DraggableProxy for DragSourceProxy {
             return false;
         }
         self.is_dragging = false;
+        self.catch_origin = 0.0;
         self.finger_delta = 0.0;
         DragSource::begin_spring_back_occurrence(&self.source);
         true

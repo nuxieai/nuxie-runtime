@@ -2163,10 +2163,13 @@ The parent rule. A layout box may go under any live layout box; any other
 object goes under an object created earlier in the same batch. So an element
 (a layout box with everything under it that is not another element) is made
 in one batch, and objects that read their children once when attached (a
-text's style paints, a shape's paths) see all of them. Under an object that
-existed before, `after` names the sibling the new element follows; under an
-object created in the batch, children come in batch order and `after` must be
-the last one made there so far.
+text's style paints, a shape's paths) see all of them. Under any parent,
+existing or created earlier in the same batch, `after` names any live earlier
+child of that parent, or none to place the new object first (after a leading
+`LayoutComponentStyle`). An `after` naming a non-child (including a child of
+another parent or the parent itself) is refused with `AfterNotChild`; one
+created later in the batch is refused with `NoSuchObject`. Code 12
+(`AfterNotLast`) is retired.
 
 A `Set` on an object created in the batch is written by the object's file
 decoder (`deserialize`) before the object is attached, as a file's value
@@ -2331,16 +2334,19 @@ rules above.
     batch (`RegistersOnExisting`).
 
 A created object is attached by the steps of `initialize_handle`, on the new
-objects only and in batch order: `validate`, every `on_added_dirty`, the
-picture mode cache, every `on_added_clean` (with the layout participant's own
-path). Any status other than `Ok` fails the batch, and the objects it made are
-taken out again by the drop's own code. A created object also reads what
-import reads from the file header for the current format version
-(`read_format_version` on Text and LayoutComponent). Its dependency edges are
-not wired at attach: the rebuild wires them with everyone else's.
+objects only, in seated tree order (`attach_order`: roots under existing
+parents in batch order, and under every parent created in the batch, children
+ordered by `after` via `sibling_seat_index` walked parent-before-children):
+`validate`, every `on_added_dirty`, the picture mode cache, every
+`on_added_clean` (with the layout participant's own path). Any status other
+than `Ok` fails the batch, and the objects it made are taken out again by the
+drop's own code. A created object also reads what import reads from the file
+header for the current format version (`read_format_version` on Text and
+LayoutComponent). Its dependency edges are not wired at attach: the rebuild
+wires them with everyone else's.
 
-Each element made under an existing box is then seated the way a file would
-have placed it:
+Each element made under an existing box is then seated (with its subtree block
+in `attach_order`) the way a file would have placed it:
 
 - among the box's children, after its `after` sibling;
 - in the order list, after the run of entries within the `after` sibling (or

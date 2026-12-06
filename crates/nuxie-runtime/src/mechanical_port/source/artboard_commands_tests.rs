@@ -9699,24 +9699,6 @@ fn refuses_an_after_being_dropped() {
     );
 }
 
-#[test]
-fn refuses_an_after_out_of_batch_order_under_a_new_parent() {
-    let mut commands = box_commands(1, ObjectRef::Loaded(3), None, fixtures::RED);
-    commands.push(Command::Create {
-        id: 20,
-        kind: kind("Fill"),
-        parent: Some(ObjectRef::Id(1)),
-        after: Some(ObjectRef::Id(2)),
-    });
-    assert_eq!(
-        refused(&commands).problem,
-        BatchProblem::AfterNotLast {
-            after: Some(ObjectRef::Id(2)),
-            parent: ObjectRef::Id(1)
-        }
-    );
-}
-
 fn new_flex_row_commands(id: CommandId, parent: ObjectRef) -> Vec<Command> {
     vec![
         Command::Create {

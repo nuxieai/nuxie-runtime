@@ -10,7 +10,7 @@
 //! it reads the live tree: its live reads are private here, and the check
 //! is a sibling of the module that applies a batch, so the apply side's
 //! live helpers are not in its reach either.
-use super::super::artboard_commands::{Target, is_layout_kind};
+use super::super::artboard_commands::{Target, is_layout_kind, sibling_seat_index};
 use crate::keyed_row_artboard::KeyedRowArtboard;
 use crate::mechanical_port::source::{
     artboard_component_list::ArtboardComponentList,
@@ -109,17 +109,9 @@ impl TreeAfter {
     /// Where `place_element` puts a child: right after `after`, or first
     /// after a leading style.
     fn place_index(&self, children: &[Place], after: Option<&Place>) -> usize {
-        match after {
-            Some(after) => children
-                .iter()
-                .rposition(|child| child == after)
-                .map_or(children.len(), |at| at + 1),
-            None => usize::from(
-                children
-                    .first()
-                    .is_some_and(|first| self.is_kind(first, LayoutComponentStyleBase::TYPE_KEY)),
-            ),
-        }
+        sibling_seat_index(children, after, |first| {
+            self.is_kind(first, LayoutComponentStyleBase::TYPE_KEY)
+        })
     }
 
     fn children(&mut self, parent: &Place) -> &mut Vec<Place> {
@@ -136,10 +128,7 @@ impl TreeAfter {
                 if created.parent.as_ref() != Some(parent) {
                     continue;
                 }
-                let at = match parent {
-                    Place::Old(_) => self.place_index(&children, created.after.as_ref()),
-                    Place::New(_) => children.len(),
-                };
+                let at = self.place_index(&children, created.after.as_ref());
                 children.insert(at, Place::New(index));
             }
             self.children.insert(parent.clone(), children);
@@ -265,10 +254,7 @@ impl TreeAfter {
     pub(super) fn place_create(&mut self, kind: u16, parent: Place, after: Option<Place>) {
         let index = self.creates.len();
         if let Some(children) = self.children.get(&parent) {
-            let at = match parent {
-                Place::Old(_) => self.place_index(children, after.as_ref()),
-                Place::New(_) => children.len(),
-            };
+            let at = self.place_index(children, after.as_ref());
             self.children
                 .get_mut(&parent)
                 .expect("just read")

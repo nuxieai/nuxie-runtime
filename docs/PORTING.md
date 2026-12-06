@@ -2334,16 +2334,17 @@ rules above.
     batch (`RegistersOnExisting`).
 
 A created object is attached by the steps of `initialize_handle`, on the new
-objects only, in seated tree order (`attach_order`: roots under existing
-parents in batch order, and under every parent created in the batch, children
-ordered by `after` via `sibling_seat_index` walked parent-before-children):
-`validate`, every `on_added_dirty`, the picture mode cache, every
-`on_added_clean` (with the layout participant's own path). Any status other
-than `Ok` fails the batch, and the objects it made are taken out again by the
-drop's own code. A created object also reads what import reads from the file
-header for the current format version (`read_format_version` on Text and
-LayoutComponent). Its dependency edges are not wired at attach: the rebuild
-wires them with everyone else's.
+objects only, in seated order (`attach_order`: batch order when every child of
+every new parent arrives in batch order, preserving interleaved file layouts
+such as rigs or trailing CSS records; when a child under a new parent is placed
+before an earlier sibling via `sibling_seat_index`, it and its descendants are
+seated before that sibling): `validate`, every `on_added_dirty`, the picture
+mode cache, every `on_added_clean` (with the layout participant's own path).
+Any status other than `Ok` fails the batch, and the objects it made are taken
+out again by the drop's own code. A created object also reads what import reads
+from the file header for the current format version (`read_format_version` on
+Text and LayoutComponent). Its dependency edges are not wired at attach: the
+rebuild wires them with everyone else's.
 
 Each element made under an existing box is then seated (with its subtree block
 in `attach_order`) the way a file would have placed it:

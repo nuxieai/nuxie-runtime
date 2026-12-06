@@ -2601,45 +2601,79 @@ impl Artboard {
 
     /// Our layer (UNIV-7604): the order in which `attach_created` attaches
     /// `plan.creates` and `seat_block` seats each new subtree into
-    /// `object_order`: roots (under an existing parent or placeless) in batch
-    /// order, and under every parent created in the same batch, children
-    /// seated by `sibling_seat_index` walked parent-before-children. Every
-    /// parent attaches before its children and every typed child list
-    /// (`children`, layout children, paints, paths, stops, text runs) receives
-    /// children in their final `after` order.
+    /// `object_order`. When every child of every new parent arrives in batch
+    /// order, this is exact batch order (preserving interleaved file layouts
+    /// such as rigs or trailing CSS records). When a child under a new parent
+    /// is seated before an earlier sibling via `sibling_seat_index`, it (and
+    /// any descendants later created under it) is placed right before that
+    /// sibling so every parent still attaches before its children and every
+    /// typed child list (`children`, layout children, paints, paths, stops,
+    /// text runs) and `object_order` match the final `after` order.
     fn attach_order(plan: &Plan) -> Vec<usize> {
-        let mut new_children: Vec<Vec<usize>> = vec![Vec::new(); plan.creates.len()];
-        let mut roots: Vec<usize> = Vec::new();
+        let len = plan.creates.len();
+        let mut new_children: Vec<Vec<usize>> = vec![Vec::new(); len];
+        let mut reordered = vec![false; len];
+        let mut order = Vec::with_capacity(len);
         for (index, created) in plan.creates.iter().enumerate() {
-            match created.parent {
-                Some(Target::New(parent)) => {
-                    let after = match created.after {
-                        Some(Target::New(after)) => Some(after),
-                        _ => None,
-                    };
-                    let children = &mut new_children[parent];
-                    let at = sibling_seat_index(children, after.as_ref(), |&first| {
-                        let kind = plan.creates[first].kind;
-                        kind == LayoutComponentStyleBase::TYPE_KEY
-                            || crate::mechanical_port::source::core::Core::has_ancestor(
-                                kind,
-                                LayoutComponentStyleBase::TYPE_KEY,
-                            )
-                    });
-                    children.insert(at, index);
+            let Some(Target::New(parent)) = created.parent else {
+                order.push(index);
+                continue;
+            };
+            let after = match created.after {
+                Some(Target::New(after)) => Some(after),
+                _ => None,
+            };
+            let children = &mut new_children[parent];
+            let at = sibling_seat_index(children, after.as_ref(), |&first| {
+                let kind = plan.creates[first].kind;
+                kind == LayoutComponentStyleBase::TYPE_KEY
+                    || crate::mechanical_port::source::core::Core::has_ancestor(
+                        kind,
+                        LayoutComponentStyleBase::TYPE_KEY,
+                    )
+            });
+            children.insert(at, index);
+            if at + 1 < children.len() {
+                reordered[index] = true;
+                let next_sibling = children[at + 1];
+                let pos = order
+                    .iter()
+                    .position(|&entry| entry == next_sibling)
+                    .unwrap_or(order.len());
+                order.insert(pos, index);
+                continue;
+            }
+            // Appended to its own parent: if an ancestor was seated before a
+            // later sibling, seat this descendant before that sibling too;
+            // otherwise keep exact batch order.
+            let mut ancestor = parent;
+            let mut before_sibling = None;
+            loop {
+                if reordered[ancestor] {
+                    if let Some(Target::New(anc_parent)) = plan.creates[ancestor].parent {
+                        let siblings = &new_children[anc_parent];
+                        if let Some(pos) = siblings.iter().position(|&child| child == ancestor)
+                            && let Some(&next_sibling) = siblings.get(pos + 1)
+                        {
+                            before_sibling = Some(next_sibling);
+                        }
+                    }
+                    break;
                 }
-                Some(Target::Existing(..)) | None => roots.push(index),
+                match plan.creates[ancestor].parent {
+                    Some(Target::New(above)) => ancestor = above,
+                    _ => break,
+                }
+            }
+            if let Some(next_sibling) = before_sibling
+                && let Some(pos) = order.iter().position(|&entry| entry == next_sibling)
+            {
+                order.insert(pos, index);
+            } else {
+                order.push(index);
             }
         }
-        let mut order = Vec::with_capacity(plan.creates.len());
-        let mut stack: Vec<usize> = roots.into_iter().rev().collect();
-        while let Some(index) = stack.pop() {
-            order.push(index);
-            for &child in new_children[index].iter().rev() {
-                stack.push(child);
-            }
-        }
-        debug_assert_eq!(order.len(), plan.creates.len());
+        debug_assert_eq!(order.len(), len);
         order
     }
 

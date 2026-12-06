@@ -19,8 +19,8 @@ fn generated_schema_exposes_current_runtime_definition_set() {
     // Live-move records add LiveStep, LiveStepUnit and LiveFlight
     // (62001–62003). Keyed lists add KeyedRowArtboard (60003), and spring
     // easings SpringInterpolator (60004), and transitions PropertyTransition
-    // (60005).
-    assert_eq!(DEFINITIONS.len(), 378);
+    // (60005), AnimationFollow (60006) and DragSource (60007).
+    assert_eq!(DEFINITIONS.len(), 380);
     assert!(definition_by_name("Folder").is_none());
     assert!(definition_by_type_key(102).is_none());
     assert_eq!(
@@ -61,10 +61,11 @@ fn generated_schema_exposes_current_runtime_definition_set() {
     // stored but not read by CSS-mode layout.
     // StateTransition's isHold (60023) and ArtboardComponentList's
     // rowArtboardId (60024) and isPageRows (60026) are Nuxie augmentations,
-    // and KeyedRowArtboard adds its artboardId (60025). SpringInterpolator
-    // adds its bounce, stiffness, damping and mass (60029 to 60032), and
-    // PropertyTransition its five (60033 to 60037).
-    assert_eq!(runtime_property_count, 847);
+    // SpringInterpolator adds its bounce, stiffness, damping and mass
+    // (60029 to 60032), PropertyTransition its five (60033 to 60037),
+    // AnimationFollow its six (60038 to 60043) and DragSource its four
+    // (60044 to 60047).
+    assert_eq!(runtime_property_count, 857);
 
     let animatable_property_count = DEFINITIONS
         .iter()
@@ -111,8 +112,9 @@ fn generated_schema_exposes_current_runtime_definition_set() {
     // upstream 515eb61d's aspectRatioAxisValue (546), KeyedRowArtboard's
     // artboardId (60025) and ArtboardComponentList's isPageRows (60026), and
     // SpringInterpolator's bounce, stiffness, damping and mass (60029 to 60032),
-    // and PropertyTransition's five (60033 to 60037).
-    assert_eq!(described_property_count, 603);
+    // PropertyTransition's five (60033 to 60037), AnimationFollow's six
+    // (60038 to 60043) and DragSource's four (60044 to 60047).
+    assert_eq!(described_property_count, 613);
 }
 
 #[test]
@@ -1321,4 +1323,41 @@ fn css_text_definition_has_bindable_non_animating_uint8_properties() {
             Some(CoreRegistryFieldKind::Uint)
         );
     }
+}
+
+#[test]
+fn drag_source_definition_matches_schema() {
+    let definition = definition_by_type_key(60007).expect("DragSource");
+    assert_eq!(definition.name, "DragSource");
+    assert_eq!(definition.runtime_parent, Some("Component"));
+    let axis = definition.property_by_key(60044).expect("axis");
+    assert_eq!(axis.name, "axis");
+    assert_eq!(axis.uint_storage(), Some(UintStorage::Uint8));
+    assert_eq!(
+        axis.stored_field_initializer(),
+        Some(StoredFieldInitializer::Uint(0))
+    );
+    assert!(object_supports_property(60007, 60044));
+    assert_eq!(
+        core_registry_field_kind_by_property_key(60044),
+        Some(CoreRegistryFieldKind::Uint)
+    );
+    for (key, name) in [(60045, "armedPositive"), (60046, "armedNegative")] {
+        let property = definition.property_by_key(key).expect(name);
+        assert_eq!(property.name, name);
+        assert_eq!(property.runtime_type, FieldKind::Bool);
+        assert!(object_supports_property(60007, key));
+        assert_eq!(
+            core_registry_field_kind_by_property_key(key),
+            Some(CoreRegistryFieldKind::Bool)
+        );
+    }
+    let travel = definition.property_by_key(60047).expect("travel");
+    assert_eq!(travel.name, "travel");
+    assert_eq!(travel.runtime_type, FieldKind::Double);
+    assert!(object_supports_property(60007, 60047));
+    assert_eq!(
+        core_registry_field_kind_by_property_key(60047),
+        Some(CoreRegistryFieldKind::Double)
+    );
 }

@@ -3468,3 +3468,118 @@ fn a_percent_width_box_keeps_its_last_width_when_exit_keys_opacity_and_child_wid
         assert!(live.instance.command_object(100).is_none());
     }
 }
+
+/// UNIV-8157 Finding 1: a leaving box inside a hosted artboard that shares
+/// its host's layout (`NestedArtboardLayout` or a keyed list row) solves on
+/// its own when its exit keys width from 100 to 0, while siblings inside the
+/// hosted artboard and outside in the host take the freed space at once.
+fn shared_layout_hosted_exit_draws_keyed_width(mount_list_row: bool, label: &str) {
+    use crate::css_layout::keys;
+    use crate::mechanical_port::source::artboard_component_list::ArtboardComponentList;
+
+    let setup = |with_leaving_box: bool| {
+        let live = Live::load(&fixtures::shared_layout_hosts()).expect("shared layout hosts");
+        let list = live.loaded(7);
+        if mount_list_row {
+            ArtboardComponentList::mount_keyed_row_occurrence(&list, b"row", 1).expect("a row");
+            ArtboardComponentList::commit_keyed_rows_occurrence(&list);
+        }
+        let hosted = if mount_list_row {
+            mounted(&live, 7)
+        } else {
+            mounted(&live, 6)
+        };
+        if with_leaving_box {
+            let commands = css_box_commands(
+                100,
+                ObjectRef::Loaded(0),
+                None,
+                &fixtures::sized(100.0, 40.0),
+                Some(fixtures::RED),
+            );
+            hosted.apply_commands(&commands).expect("box 100 in hosted");
+        }
+        live.frame(0.0);
+        (live, hosted)
+    };
+
+    let (live, hosted) = setup(true);
+    assert!(
+        !hosted.with_artboard(|ab| ab.base.updates_own_layout()),
+        "{label}: hosted artboard must share its host's layout"
+    );
+    let box_100 = hosted.command_object(100).expect("box 100");
+    let sib = hosted
+        .with_artboard(|ab| ab.find_handle::<LayoutComponent>("sib"))
+        .expect("sib");
+    let outer_sib = live.loaded(8);
+
+    assert_eq!(
+        frame_of(&box_100),
+        (0.0, 0.0, 100.0, 40.0),
+        "{label}: before"
+    );
+    assert_eq!(frame_of(&sib).0, 100.0, "{label}: sib before");
+
+    // Host itself has no exits; only the hosted artboard runs the width exit.
+    assert!(!any_leaving(&live), "{label}: host has no exits");
+    let mut leave = keyed_double(1000, keys::WIDTH_KIND + 1, 100.0, 0.0);
+    leave.push(exit(ObjectRef::Id(100), 1000, &[Some(ObjectRef::Id(102))]));
+    hosted.apply_commands(&leave).expect("box 100 leaves");
+
+    let (without, without_hosted) = setup(false);
+    let without_sib = without_hosted
+        .with_artboard(|ab| ab.find_handle::<LayoutComponent>("sib"))
+        .expect("without sib");
+    let without_outer_sib = without.loaded(8);
+
+    for (dt, expected_w, points) in [
+        (0.0, 100.0, "points=[(0,0),(100,0),(100,40),(0,40),(0,0)]"),
+        (0.5, 50.0, "points=[(0,0),(50,0),(50,40),(0,40),(0,0)]"),
+        (0.5, 0.0, "points=[(0,0),(0,0),(0,40),(0,40),(0,0)]"),
+    ] {
+        let drawn = live.frame(dt);
+        let got = frame_of(&box_100);
+        assert!(
+            (got.0 - 0.0).abs() < 1e-3
+                && (got.1 - 0.0).abs() < 1e-3
+                && (got.2 - expected_w).abs() < 1e-3
+                && (got.3 - 40.0).abs() < 1e-3,
+            "{label} at dt={dt}: expected (0, 0, {expected_w}, 40), got {got:?}"
+        );
+        assert_eq!(
+            frame_of(&sib),
+            frame_of(&without_sib),
+            "{label} at dt={dt}: hosted sibling took freed space"
+        );
+        assert_eq!(
+            frame_of(&outer_sib),
+            frame_of(&without_outer_sib),
+            "{label} at dt={dt}: outer host sibling took freed space"
+        );
+        let red_line = drawn
+            .lines()
+            .find(|line| line.contains("color=0xffff0000"))
+            .unwrap_or("");
+        assert!(
+            red_line.contains(points),
+            "{label} at dt={dt}: expected red box path {points}, got `{red_line}`"
+        );
+    }
+
+    live.frame(0.1);
+    assert!(
+        hosted.command_object(100).is_none(),
+        "{label}: dropped after exit ends"
+    );
+}
+
+#[test]
+fn a_leaving_box_in_a_nested_artboard_layout_draws_at_keyed_width() {
+    shared_layout_hosted_exit_draws_keyed_width(false, "NestedArtboardLayout");
+}
+
+#[test]
+fn a_leaving_box_in_a_keyed_list_row_draws_at_keyed_width() {
+    shared_layout_hosted_exit_draws_keyed_width(true, "keyed list row");
+}

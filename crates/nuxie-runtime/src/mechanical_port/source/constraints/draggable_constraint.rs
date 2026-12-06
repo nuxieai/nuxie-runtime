@@ -128,6 +128,10 @@ pub trait DraggableProxy {
     fn cancel_active_drag(&mut self) -> bool {
         false
     }
+    /// Whether this proxy currently holds an active press or drag gesture.
+    fn has_active_drag(&self) -> bool {
+        false
+    }
     /// Take the swipe report produced by the preceding `end_drag`, if any.
     fn take_swipe(&mut self) -> Option<crate::drag_source::SwipeReport> {
         None
@@ -348,6 +352,12 @@ impl DraggableConstraintListenerGroup {
             self.draggable.borrow_mut().cancel_active_drag();
             self.scrolling_pointer_id.set(-1);
         }
+    }
+    pub fn has_active_drag(&self) -> bool {
+        self.draggable.borrow().has_active_drag()
+    }
+    pub fn resets_with_subtree(&self) -> bool {
+        self.draggable.borrow().cancels_on_exit()
     }
     pub fn hover(&self, pointer_id: i32) {
         self.base.hover(pointer_id);

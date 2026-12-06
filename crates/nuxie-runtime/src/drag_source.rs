@@ -243,7 +243,7 @@ impl DragSource {
         }
     }
 
-    fn write_parent_offset(parent: &CoreHandle, axis: FollowAxis, value: f32) {
+    fn write_parent_offset(parent: &CoreHandle, axis: FollowAxis, value: f32) -> bool {
         let changed = parent
             .with_mut(|object| {
                 object
@@ -254,6 +254,7 @@ impl DragSource {
         if changed {
             TransformComponent::mark_transform_dirty_occurrence(parent);
         }
+        changed
     }
 
     /// End an active drag and spring back to rest (`0.0`) using the parent
@@ -314,6 +315,39 @@ impl DragSource {
         if let Some((parent, axis)) = cleared {
             Self::write_parent_offset(&parent, axis, 0.0);
         }
+    }
+
+    /// Return this drag source's live drag displacement and spring-back to
+    /// rest for `SceneWriter::reset`, leaving authored properties untouched.
+    /// Every field is named below so a field added later fails to compile
+    /// until its reset behavior is decided. Returns whether any live state or
+    /// held offset was cleared.
+    pub(crate) fn reset_in_place_occurrence(owner: &CoreHandle) -> bool {
+        let update = owner.with_downcast_mut::<Self, _>(|drag| {
+            let Self {
+                component: _,
+                axis: _,
+                armed_positive: _,
+                armed_negative: _,
+                travel: _,
+                displacement,
+                is_dragging,
+                spring_back,
+            } = drag;
+            let changed = *displacement != 0.0 || *is_dragging || spring_back.is_some();
+            *displacement = 0.0;
+            *is_dragging = false;
+            *spring_back = None;
+            (changed, drag.parent_layout_box(), drag.follow_axis())
+        });
+        let Some((changed, parent, axis)) = update else {
+            return false;
+        };
+        let mut offset_changed = false;
+        if let (Some(parent), Some(axis)) = (parent, axis) {
+            offset_changed = Self::write_parent_offset(&parent, axis, 0.0);
+        }
+        changed || offset_changed
     }
 
     fn on_added_dirty(&mut self, context: &mut dyn CoreContext) -> StatusCode {
@@ -517,6 +551,10 @@ impl DraggableProxy for DragSourceProxy {
 
     fn single_pointer_owner(&self) -> bool {
         true
+    }
+
+    fn has_active_drag(&self) -> bool {
+        self.owner_pointer.is_some() || self.is_dragging
     }
 
     fn take_swipe(&mut self) -> Option<SwipeReport> {

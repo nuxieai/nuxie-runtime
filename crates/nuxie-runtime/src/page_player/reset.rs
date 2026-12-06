@@ -63,6 +63,7 @@
 //! | Nested simple or remap animation's playback | Rebuilt | Made as a host makes it when it mounts an instance; the parent machine's links to hear its events move to it. |
 //! | Nested state machine | Returned in place, its layers rebuilt | Its parent's machine, its host and hit testing hold it. Its layers start at their entry states. Its inputs' values and its pointer latches are left as they are. A rebuilt layer draws from the shared random source where it stands; the source is not restarted. |
 //! | Scroll constraint | Returned in place, its physics rebuilt | An object of the file. Its offsets go back to the file's (above); whether a drag holds it is left as it is. One a batch created copies the file's physics at its own `physicsId` again, as its create did. |
+//! | Drag source | Returned in place, held offset and spring-back cleared, proxy gesture dropped | Live displacement, spring-back transition, and active pointer drag are engine state; authored axis, arming, and travel stay as written. |
 //! | Text input | Returned in place, its edit state rebuilt | An object of the file. Its text goes back to the text last written to it (above); its focus is left as it is. |
 //! | Artboard component list | Its rows rebuilt, each row's artboard and machine | Made as the list makes a row; the rows it kept pooled are dropped. |
 //! | Hosted artboard | Returned in place, its objects reset by kind | Its host and its host's layout, focus and data context hold it. Its objects keep their property values. |
@@ -191,8 +192,9 @@ fn ids_under(artboard: &RuntimeArtboardInstanceHandle, root: &CoreHandle) -> Has
         .collect()
 }
 
-/// `machines` drop the presses and hovers their listeners and press groups
-/// hold on `root` and on everything under it. Whether any held one.
+/// `machines` drop the presses, hovers and active drag-source gestures their
+/// listeners and press groups hold on `root` and on everything under it.
+/// Whether any held one.
 pub(super) fn release_pointers_under(
     machines: &[RuntimeStateMachineInstanceHandle],
     root: &CoreHandle,
@@ -268,6 +270,9 @@ fn reset_kind(
     }
     if object.is_type_of(PaintImageBase::TYPE_KEY) {
         return PaintImage::reset_in_place_occurrence(object);
+    }
+    if object.is_type_of(crate::drag_source::DragSource::TYPE_KEY) {
+        return crate::drag_source::DragSource::reset_in_place_occurrence(object);
     }
     if object.is_type_of(ScrollConstraintBase::TYPE_KEY) {
         let source = source.filter(|source| source.is_type_of(ScrollConstraintBase::TYPE_KEY));

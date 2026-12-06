@@ -1263,7 +1263,7 @@
     },
     {
       "name": "NuxPlayerSwipe",
-      "size": 24,
+      "size": 56,
       "alignment": 8,
       "fields": [
         {
@@ -1277,6 +1277,22 @@
         {
           "name": "object",
           "offset": 8
+        },
+        {
+          "name": "path",
+          "offset": 24
+        },
+        {
+          "name": "path_len",
+          "offset": 32
+        },
+        {
+          "name": "row_keys",
+          "offset": 40
+        },
+        {
+          "name": "row_key_count",
+          "offset": 48
         }
       ]
     },

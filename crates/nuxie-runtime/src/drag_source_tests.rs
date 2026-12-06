@@ -593,6 +593,8 @@ fn lift_threshold_armed_directions_and_speed_independence() {
                 out.swipes,
                 vec![SwipeReport {
                     object: ObjectRef::Loaded(CARD_IDX as u32),
+                    path: Vec::new(),
+                    rows: Vec::new(),
                     direction: expected_dir,
                 }]
             );
@@ -1506,6 +1508,8 @@ fn drag_follow_lifecycle_hidden_leaving_dropped_and_rebound() {
             up.swipes,
             vec![SwipeReport {
                 object: ObjectRef::Id(400),
+                path: Vec::new(),
+                rows: Vec::new(),
                 direction: SwipeDirection::Right,
             }]
         );
@@ -2685,6 +2689,13 @@ fn drag_swipe_spring_back_and_follow_inside_nested_artboard() {
     );
     assert_eq!(lift_out.swipes[0].direction, SwipeDirection::Right);
     assert_eq!(lift_out.swipes[0].object, ObjectRef::Id(600));
+    assert_eq!(lift_out.swipes[0].path, second_path);
+    assert!(lift_out.swipes[0].rows.is_empty());
+    assert_eq!(
+        scene_object_handle(&fx.artboard, &lift_out.swipes[0].scene_object()),
+        Ok(second_box.clone()),
+        "host must resolve the exact nested box from SwipeReport"
+    );
     assert!(
         second_drag
             .with_downcast::<DragSource, _>(DragSource::is_springing_back)
@@ -2704,6 +2715,47 @@ fn drag_swipe_spring_back_and_follow_inside_nested_artboard() {
     approx(fx.drag_offset(&second_box).x, 0.0);
     approx(fx.world_translation(&second_box).x, rest_world.x);
     approx(fx.opacity(&second_button), 0.0);
+
+    // Swiping SECOND then FIRST in one step preserves lift order and
+    // disambiguates the two instances by path.
+    let first_host = fx.object_at(page::FIRST);
+    let first_start = nested_box_page_center(&first_host, &first_box);
+    let two_swipes = fx.step(
+        0.016,
+        &[
+            ptr(PointerKind::Down, start.x, start.y, 10, 2.0),
+            ptr(PointerKind::Move, start.x + 80.0, start.y, 10, 2.02),
+            ptr(PointerKind::Up, start.x + 80.0, start.y, 10, 2.04),
+            ptr(PointerKind::Down, first_start.x, first_start.y, 11, 2.05),
+            ptr(
+                PointerKind::Move,
+                first_start.x - 80.0,
+                first_start.y,
+                11,
+                2.07,
+            ),
+            ptr(
+                PointerKind::Up,
+                first_start.x - 80.0,
+                first_start.y,
+                11,
+                2.09,
+            ),
+        ],
+    );
+    assert_eq!(two_swipes.swipes.len(), 2);
+    assert_eq!(two_swipes.swipes[0].path, second_path);
+    assert_eq!(two_swipes.swipes[0].direction, SwipeDirection::Right);
+    assert_eq!(
+        scene_object_handle(&fx.artboard, &two_swipes.swipes[0].scene_object()),
+        Ok(second_box)
+    );
+    assert_eq!(two_swipes.swipes[1].path, first_path);
+    assert_eq!(two_swipes.swipes[1].direction, SwipeDirection::Left);
+    assert_eq!(
+        scene_object_handle(&fx.artboard, &two_swipes.swipes[1].scene_object()),
+        Ok(first_box)
+    );
 }
 
 /// A drag source inside a keyed list row must accept pointers, draw its held
@@ -2814,6 +2866,13 @@ fn drag_swipe_spring_back_and_follow_inside_keyed_list_row() {
     );
     assert_eq!(lift_out.swipes[0].direction, SwipeDirection::Right);
     assert_eq!(lift_out.swipes[0].object, ObjectRef::Id(800));
+    assert_eq!(lift_out.swipes[0].path, list_path);
+    assert_eq!(lift_out.swipes[0].rows, beta_row);
+    assert_eq!(
+        scene_object_handle(&fx.artboard, &lift_out.swipes[0].scene_object()),
+        Ok(beta_box.clone()),
+        "host must resolve the exact keyed list row box from SwipeReport"
+    );
     assert!(
         beta_drag
             .with_downcast::<DragSource, _>(DragSource::is_springing_back)
@@ -2832,4 +2891,46 @@ fn drag_swipe_spring_back_and_follow_inside_keyed_list_row() {
     approx(fx.drag_offset(&beta_box).x, 0.0);
     approx(fx.world_translation(&beta_box).x, rest_world.x);
     approx(fx.opacity(&beta_button), 0.0);
+
+    // Swiping beta then alpha in one step preserves lift order and names each
+    // row with its mounted key.
+    let alpha_start = list_row_box_page_center(&list, 0, &alpha_box);
+    let two_rows = fx.step(
+        0.016,
+        &[
+            ptr(PointerKind::Down, start.x, start.y, 10, 2.0),
+            ptr(PointerKind::Move, start.x + 80.0, start.y, 10, 2.02),
+            ptr(PointerKind::Up, start.x + 80.0, start.y, 10, 2.04),
+            ptr(PointerKind::Down, alpha_start.x, alpha_start.y, 11, 2.05),
+            ptr(
+                PointerKind::Move,
+                alpha_start.x - 80.0,
+                alpha_start.y,
+                11,
+                2.07,
+            ),
+            ptr(
+                PointerKind::Up,
+                alpha_start.x - 80.0,
+                alpha_start.y,
+                11,
+                2.09,
+            ),
+        ],
+    );
+    assert_eq!(two_rows.swipes.len(), 2);
+    assert_eq!(two_rows.swipes[0].path, list_path);
+    assert_eq!(two_rows.swipes[0].rows, beta_row);
+    assert_eq!(two_rows.swipes[0].direction, SwipeDirection::Right);
+    assert_eq!(
+        scene_object_handle(&fx.artboard, &two_rows.swipes[0].scene_object()),
+        Ok(beta_box)
+    );
+    assert_eq!(two_rows.swipes[1].path, list_path);
+    assert_eq!(two_rows.swipes[1].rows, alpha_row);
+    assert_eq!(two_rows.swipes[1].direction, SwipeDirection::Left);
+    assert_eq!(
+        scene_object_handle(&fx.artboard, &two_rows.swipes[1].scene_object()),
+        Ok(alpha_box)
+    );
 }

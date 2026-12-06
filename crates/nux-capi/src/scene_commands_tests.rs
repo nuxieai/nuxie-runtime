@@ -1852,6 +1852,10 @@ fn a_drag_source_swipe_reports_through_nux_player_step_result_swipe() {
                 reserved: 0,
                 value: 0,
             },
+            path: std::ptr::null(),
+            path_len: usize::MAX,
+            row_keys: std::ptr::null(),
+            row_key_count: usize::MAX,
         };
         assert_eq!(
             nux_player_step_result_swipe(result, 0, &mut swipe),
@@ -1860,6 +1864,35 @@ fn a_drag_source_swipe_reports_through_nux_player_step_result_swipe() {
         assert_eq!(swipe.direction, NUX_PLAYER_SWIPE_DIRECTION_RIGHT);
         assert_eq!(swipe.object.kind, NUX_SCENE_COMMAND_OBJECT_ID);
         assert_eq!(swipe.object.value, 500);
+        assert!(swipe.path.is_null());
+        assert_eq!(swipe.path_len, 0);
+        assert!(swipe.row_keys.is_null());
+        assert_eq!(swipe.row_key_count, 0);
+
+        // Older caller whose NuxPlayerSwipe ends at `object` (24 bytes) still works.
+        #[repr(C)]
+        struct OldSwipe {
+            struct_size: u32,
+            direction: u32,
+            object: NuxSceneCommandObject,
+        }
+        let mut old_swipe = OldSwipe {
+            struct_size: size_of_u32::<OldSwipe>(),
+            direction: u32::MAX,
+            object: NuxSceneCommandObject {
+                kind: 0,
+                reserved: 0,
+                value: 0,
+            },
+        };
+        assert_eq!(
+            nux_player_step_result_swipe(result, 0, (&raw mut old_swipe).cast::<NuxPlayerSwipe>()),
+            NuxStatus::Ok
+        );
+        assert_eq!(old_swipe.struct_size, size_of_u32::<OldSwipe>());
+        assert_eq!(old_swipe.direction, NUX_PLAYER_SWIPE_DIRECTION_RIGHT);
+        assert_eq!(old_swipe.object.kind, NUX_SCENE_COMMAND_OBJECT_ID);
+        assert_eq!(old_swipe.object.value, 500);
 
         // Out-of-bounds index -> NotFound; null output -> NullArgument; short struct_size -> InvalidStructSize.
         assert_eq!(
@@ -1875,6 +1908,306 @@ fn a_drag_source_swipe_reports_through_nux_player_step_result_swipe() {
             nux_player_step_result_swipe(result, 0, &mut swipe),
             NuxStatus::InvalidStructSize
         );
+        nux_player_step_result_free(result);
+        assert_eq!(nux_player_driver_clear(player), NuxStatus::Ok);
+        assert_eq!(nux_player_free(player), NuxStatus::Ok);
+        assert_eq!(nux_artboard_instance_free(instance), NuxStatus::Ok);
+        assert_eq!(nux_file_free(file), NuxStatus::Ok);
+    }
+}
+
+/// A swipe inside a nested artboard instance reports its `path` through
+/// `NuxPlayerSwipe`, and a swipe inside a keyed list row reports both `path`
+/// and `row_keys` (borrowing the step result cleanly).
+#[test]
+fn a_nested_and_list_row_swipe_reports_path_and_row_keys_through_capi() {
+    use crate::{
+        NUX_PLAYER_POINTER_KIND_DOWN, NUX_PLAYER_POINTER_KIND_MOVE, NUX_PLAYER_POINTER_KIND_UP,
+        NUX_PLAYER_SWIPE_DIRECTION_RIGHT, NuxPlayerPointerEvent, NuxPlayerStep, NuxPlayerStepInfo,
+        NuxPlayerSwipe, NuxScenePathSegment, NuxSceneRowKey, nux_artboard_instance_free,
+        nux_artboard_instance_new, nux_file_free, nux_file_import, nux_player_free,
+        nux_player_new_default, nux_player_step, nux_player_step_result_free,
+        nux_player_step_result_info, nux_player_step_result_swipe,
+    };
+    use nuxie_runtime::keyed_rows_fixture::{Cards, keyed_plans_fixture, page as keyed_page};
+
+    let bytes = keyed_plans_fixture(Cards::Keyed);
+    let mut file = std::ptr::null_mut();
+    let mut instance = std::ptr::null_mut();
+    let mut player = std::ptr::null_mut();
+    unsafe {
+        assert_eq!(
+            nux_file_import(
+                bytes.as_ptr(),
+                bytes.len(),
+                &crate::NuxRenderCallbacks::default(),
+                &mut file
+            ),
+            NuxStatus::Ok
+        );
+        assert_eq!(
+            nux_artboard_instance_new(file, 0, &mut instance),
+            NuxStatus::Ok
+        );
+        assert_eq!(nux_player_new_default(instance, &mut player), NuxStatus::Ok);
+    }
+
+    // In keyed_plans_fixture: 0=Backboard, 1=FontAsset, 2=FileAssetContents, 3=Plans Artboard.
+    let page_global_id: u32 = 3;
+
+    struct MountAndAttach {
+        done: bool,
+        page_global_id: u32,
+    }
+    unsafe extern "C" fn drive_mount(
+        context: *mut std::ffi::c_void,
+        _round: *const NuxPlayerDriverRound,
+        writer: *mut NuxSceneWriter,
+    ) -> NuxStatus {
+        let state = unsafe { &mut *context.cast::<MountAndAttach>() };
+        if state.done {
+            return NuxStatus::Ok;
+        }
+        state.done = true;
+        let list = NuxSceneObject {
+            struct_size: size_of_u32::<NuxSceneObject>(),
+            local_id: keyed_page::CARDS,
+            path: std::ptr::null(),
+            path_len: 0,
+            row_keys: std::ptr::null(),
+            row_key_count: 0,
+            created_id: 0,
+            object_kind: 0,
+        };
+        let key = b"row-b";
+        let key_view = crate::NuxByteView {
+            data: key.as_ptr(),
+            len: key.len(),
+        };
+        let mut mounted = false;
+        let status =
+            unsafe { crate::nux_scene_writer_mount_row(writer, &list, key_view, &mut mounted) };
+        if status != NuxStatus::Ok {
+            return status;
+        }
+        let batch = vec![
+            Command::Create {
+                id: 900,
+                kind: kind("LayoutComponent"),
+                parent: Some(ObjectRef::Loaded(0)),
+                after: None,
+            },
+            Command::Create {
+                id: 901,
+                kind: kind("LayoutComponentStyle"),
+                parent: Some(ObjectRef::Id(900)),
+                after: None,
+            },
+            set(
+                900,
+                "LayoutComponent",
+                "styleId",
+                CommandValue::Id(ObjectRef::Id(901)),
+            ),
+            Command::Create {
+                id: 902,
+                kind: kind("LayoutCssStyle"),
+                parent: Some(ObjectRef::Id(900)),
+                after: Some(ObjectRef::Id(901)),
+            },
+            set(
+                902,
+                "LayoutCssStyle",
+                "flexShrink",
+                CommandValue::Number(0.0),
+            ),
+            set(
+                902,
+                "LayoutCssStyle",
+                "widthKind",
+                CommandValue::Unsigned(1),
+            ),
+            set(902, "LayoutCssStyle", "width", CommandValue::Number(120.0)),
+            set(
+                902,
+                "LayoutCssStyle",
+                "heightKind",
+                CommandValue::Unsigned(1),
+            ),
+            set(902, "LayoutCssStyle", "height", CommandValue::Number(40.0)),
+            Command::Create {
+                id: 903,
+                kind: kind("DragSource"),
+                parent: Some(ObjectRef::Id(900)),
+                after: Some(ObjectRef::Id(902)),
+            },
+            set(903, "DragSource", "axis", CommandValue::Unsigned(1)),
+            set(903, "DragSource", "armedPositive", CommandValue::Bool(true)),
+            set(903, "DragSource", "travel", CommandValue::Number(100.0)),
+        ];
+        let encoded = encode_commands(&batch).expect("encode batch");
+        let path = [NuxScenePathSegment {
+            artboard_global_id: state.page_global_id,
+            local_id: keyed_page::CARDS,
+        }];
+        let row_keys = [NuxSceneRowKey {
+            artboard_global_id: state.page_global_id,
+            host_local_id: keyed_page::CARDS,
+            key: key_view,
+        }];
+        let target = NuxSceneObject {
+            struct_size: size_of_u32::<NuxSceneObject>(),
+            local_id: 0,
+            path: path.as_ptr(),
+            path_len: path.len(),
+            row_keys: row_keys.as_ptr(),
+            row_key_count: row_keys.len(),
+            created_id: 0,
+            object_kind: 0,
+        };
+        let mut outcome = empty_outcome();
+        unsafe {
+            nux_scene_writer_apply_commands(
+                writer,
+                &target,
+                encoded.as_ptr(),
+                encoded.len(),
+                &mut outcome,
+            )
+        }
+    }
+
+    let mut state = MountAndAttach {
+        done: false,
+        page_global_id,
+    };
+    let table = NuxPlayerDriver {
+        struct_size: size_of_u32::<NuxPlayerDriver>(),
+        context: (&raw mut state).cast(),
+        drive: Some(drive_mount),
+        release: None,
+    };
+    unsafe {
+        assert_eq!(nux_player_driver_set(player, &table), NuxStatus::Ok);
+        step(player);
+        step(player);
+    }
+
+    // Locate the created box (id 900) inside row "row-b" in page coordinates.
+    let (cx, cy) = {
+        use nuxie_runtime::source::artboard_component_list::ArtboardComponentList;
+        let inst = unsafe { &*instance };
+        let board = inst.occurrence.instance.borrow();
+        let path = vec![nuxie_runtime::RuntimeGeometryHitPathSegment {
+            artboard_global_id: page_global_id,
+            local_id: keyed_page::CARDS,
+        }];
+        let rows = vec![nuxie_runtime::RuntimeListRowKey {
+            artboard_global_id: page_global_id,
+            host_local_id: keyed_page::CARDS,
+            key: b"row-b".as_slice().into(),
+        }];
+        let box_handle = nuxie_runtime::page_player::scene_object_handle(
+            &board,
+            &nuxie_runtime::page_player::SceneObject::created(path, rows, 900),
+        )
+        .expect("box 900 in row-b");
+        let box_bounds = box_handle
+            .with(|o| o.as_layout_component().expect("layout").layout_bounds())
+            .expect("bounds");
+        let local_center = nuxie_runtime::source::math::vec2d::Vec2D::new(
+            (box_bounds.left() + box_bounds.right()) * 0.5,
+            (box_bounds.top() + box_bounds.bottom()) * 0.5,
+        );
+        let list = board
+            .native_handle()
+            .with_artboard(|ab| ab.objects()[keyed_page::CARDS].clone().unwrap());
+        let wt = list
+            .with_downcast::<ArtboardComponentList, _>(|list| {
+                let row_ab = list.artboard_instance(0).expect("row 0");
+                list.world_transform_for_artboard(&row_ab)
+            })
+            .expect("list");
+        let p = wt * local_center;
+        (p.x, p.y)
+    };
+
+    let pointers = [
+        NuxPlayerPointerEvent {
+            kind: NUX_PLAYER_POINTER_KIND_DOWN,
+            x: cx,
+            y: cy,
+            pointer_id: 3,
+            timestamp_seconds: 0.0,
+        },
+        NuxPlayerPointerEvent {
+            kind: NUX_PLAYER_POINTER_KIND_MOVE,
+            x: cx + 80.0,
+            y: cy,
+            pointer_id: 3,
+            timestamp_seconds: 0.05,
+        },
+        NuxPlayerPointerEvent {
+            kind: NUX_PLAYER_POINTER_KIND_UP,
+            x: cx + 80.0,
+            y: cy,
+            pointer_id: 3,
+            timestamp_seconds: 0.1,
+        },
+    ];
+    let step_input = NuxPlayerStep {
+        struct_size: size_of_u32::<NuxPlayerStep>(),
+        elapsed_seconds: 0.016,
+        pointers: pointers.as_ptr(),
+        pointer_count: pointers.len(),
+        ..NuxPlayerStep::default()
+    };
+    let mut result = std::ptr::null_mut();
+    unsafe {
+        assert_eq!(
+            nux_player_step(player, &step_input, &mut result),
+            NuxStatus::Ok
+        );
+        let mut info = NuxPlayerStepInfo::default();
+        assert_eq!(
+            nux_player_step_result_info(result, &mut info),
+            NuxStatus::Ok
+        );
+        assert_eq!(info.swipe_count, 1);
+
+        let mut swipe = NuxPlayerSwipe {
+            struct_size: size_of_u32::<NuxPlayerSwipe>(),
+            direction: u32::MAX,
+            object: NuxSceneCommandObject {
+                kind: 0,
+                reserved: 0,
+                value: 0,
+            },
+            path: std::ptr::null(),
+            path_len: 0,
+            row_keys: std::ptr::null(),
+            row_key_count: 0,
+        };
+        assert_eq!(
+            nux_player_step_result_swipe(result, 0, &mut swipe),
+            NuxStatus::Ok
+        );
+        assert_eq!(swipe.direction, NUX_PLAYER_SWIPE_DIRECTION_RIGHT);
+        assert_eq!(swipe.object.kind, NUX_SCENE_COMMAND_OBJECT_ID);
+        assert_eq!(swipe.object.value, 900);
+        assert_eq!(swipe.path_len, 1);
+        assert!(!swipe.path.is_null());
+        let seg = *swipe.path;
+        assert_eq!(seg.artboard_global_id, page_global_id);
+        assert_eq!(seg.local_id, keyed_page::CARDS);
+        assert_eq!(swipe.row_key_count, 1);
+        assert!(!swipe.row_keys.is_null());
+        let rk = *swipe.row_keys;
+        assert_eq!(rk.artboard_global_id, page_global_id);
+        assert_eq!(rk.host_local_id, keyed_page::CARDS);
+        let key_bytes = std::slice::from_raw_parts(rk.key.data, rk.key.len);
+        assert_eq!(key_bytes, b"row-b");
+
         nux_player_step_result_free(result);
         assert_eq!(nux_player_driver_clear(player), NuxStatus::Ok);
         assert_eq!(nux_player_free(player), NuxStatus::Ok);

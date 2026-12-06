@@ -3284,6 +3284,7 @@ impl HitComponent for HitTextStyleRuns {
             let style_hit_result = state_machine.with_instance_mut(|sm| {
                 let mut result = HitResult::None;
                 if running_can_hit {
+                    sm.set_drag_start_distance(machine.drag_start_distance());
                     match hit_type {
                         ListenerType::Down => {
                             result = sm.pointer_down(position, pointer_id, button);
@@ -3601,6 +3602,7 @@ impl HitComponent for HitNestedArtboard {
                 if misses_mesh {
                     nested.pointer_miss(local, hit_type, timestamp, pointer_id, button);
                 } else if can_hit {
+                    nested.set_drag_start_distance(outer.drag_start_distance());
                     result = match hit_type {
                         ListenerType::Down => {
                             nested.set_pointer_scroll_clock(outer.pointer_scroll_clock());
@@ -3991,6 +3993,7 @@ impl HitComponent for HitComponentList {
                 self.pointers_off.keep_off(nested, pointer_id);
                 let _dispatch = HostDispatchScope::new(nested);
                 if running_can_hit {
+                    nested.set_drag_start_distance(outer.drag_start_distance());
                     match hit_type {
                         ListenerType::Down => {
                             nested.set_pointer_scroll_clock(outer.pointer_scroll_clock());
@@ -5076,6 +5079,7 @@ pub struct StateMachineInstance {
     // Re-picking on each event would hand a flick's tail to an outer view.
     scroll_latch: Option<Rc<dyn HitComponent>>,
     pointer_scroll_clock: bool,
+    drag_start_distance: f32,
     host_space_pointers: bool,
     /// Each pointer's drag owner in CSS content (docs/CSS_LAYOUT.md, 4.5).
     css_drag_owners: Vec<(i32, usize)>,
@@ -5324,6 +5328,7 @@ impl StateMachineInstance {
             hit_components: Vec::new(),
             scroll_latch: None,
             pointer_scroll_clock: false,
+            drag_start_distance: crate::drag_source::DEFAULT_DRAG_START_DISTANCE_POINTS,
             host_space_pointers: false,
             css_drag_owners: Vec::new(),
             css_hover_boxes: Vec::new(),
@@ -5456,6 +5461,7 @@ impl StateMachineInstance {
             hit_components: Vec::new(),
             scroll_latch: None,
             pointer_scroll_clock: false,
+            drag_start_distance: crate::drag_source::DEFAULT_DRAG_START_DISTANCE_POINTS,
             host_space_pointers: false,
             css_drag_owners: Vec::new(),
             css_hover_boxes: Vec::new(),
@@ -8454,6 +8460,19 @@ impl StateMachineInstance {
         self.pointer_scroll_clock
     }
 
+    /// Set the pointer travel distance in points before a `DragSource` press
+    /// becomes a drag. Non-finite or negative values are ignored; public
+    /// setters validate before calling.
+    pub fn set_drag_start_distance(&mut self, distance_points: f32) {
+        if distance_points.is_finite() && distance_points >= 0.0 {
+            self.drag_start_distance = distance_points;
+        }
+    }
+
+    pub fn drag_start_distance(&self) -> f32 {
+        self.drag_start_distance
+    }
+
     pub fn pointer_down_at(
         &mut self,
         position: Vec2D,
@@ -9429,6 +9448,7 @@ impl StateMachineInstance {
             scripting: _,
             // Set by the host: kept.
             pointer_scroll_clock: _,
+            drag_start_distance: _,
             host_space_pointers: _,
             capture_run_by_host: _,
             #[cfg(feature = "tools")]

@@ -99,6 +99,16 @@ impl Drop for Guard {
         }
     }
 }
+struct DragStartDistance(Cell<f32>);
+
+impl Default for DragStartDistance {
+    fn default() -> Self {
+        Self(Cell::new(
+            crate::drag_source::DEFAULT_DRAG_START_DISTANCE_POINTS,
+        ))
+    }
+}
+
 #[derive(Default)]
 pub struct PagePlayer {
     pending_commands: Rc<RefCell<Vec<HostCommand>>>,
@@ -111,6 +121,9 @@ pub struct PagePlayer {
     /// The CSS transitions the driver's writes started that are running
     /// (transition.rs), and whether the host asks for reduced motion.
     transitions: RefCell<transition::Transitions>,
+    /// Pointer travel distance in points before a `DragSource` press becomes a
+    /// drag. Defaults to 4 points (`DEFAULT_DRAG_START_DISTANCE_POINTS`).
+    drag_start_distance: DragStartDistance,
     /// Our layer (UNIV-7709): a static page's router, an empty state machine
     /// instance the engine binds to the page's artboard once its tree holds
     /// a pressable element, so the page's pointers and keys reach it
@@ -661,6 +674,7 @@ impl PagePlayer {
                 }
                 match self.input_machine(playback) {
                     Ok(Some(mut machine)) => {
+                        machine.set_drag_start_distance(self.drag_start_distance.0.get());
                         for pointer in prepared.pointers.iter().copied() {
                             pointer_results.push(apply_player_pointer(&mut machine, pointer));
                         }
@@ -1569,6 +1583,23 @@ impl PagePlayer {
             return failure(ErrorKind::ReentrantCall, "player transitions are active");
         };
         transitions.set_reduce_motion(on);
+        Ok(())
+    }
+
+    /// Set the distance in points a pointer must travel before a press on a
+    /// `DragSource` element becomes a drag. Shorter moves stay a tap. Defaults
+    /// to 4 points (`DEFAULT_DRAG_START_DISTANCE_POINTS`) when never set.
+    /// Does not change any `ScrollConstraint`'s own threshold. Refuses
+    /// negative or non-finite values with `InvalidArgument` and keeps the
+    /// previous value.
+    pub fn set_drag_start_distance(&self, distance_points: f32) -> Result<(), Error> {
+        if !distance_points.is_finite() || distance_points < 0.0 {
+            return failure(
+                ErrorKind::InvalidArgument,
+                "drag start distance must be finite and non-negative",
+            );
+        }
+        self.drag_start_distance.0.set(distance_points);
         Ok(())
     }
 

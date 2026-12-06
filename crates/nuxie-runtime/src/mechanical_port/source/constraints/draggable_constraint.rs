@@ -104,6 +104,7 @@ pub trait DraggableProxy {
         _pointer_id: i32,
         mouse_position: Vec2D,
         time_stamp: f32,
+        _drag_start_distance: f32,
     ) -> bool {
         self.drag(mouse_position, time_stamp)
     }
@@ -508,10 +509,12 @@ impl DraggableConstraintListenerGroup {
             if in_css && state_machine_instance.css_drag_owned_by_other(pointer_id, me) {
                 return ProcessEventResult::None;
             }
-            let has_dragged = self
-                .draggable
-                .borrow_mut()
-                .drag_for_pointer(pointer_id, position, time_stamp);
+            let has_dragged = self.draggable.borrow_mut().drag_for_pointer(
+                pointer_id,
+                position,
+                time_stamp,
+                state_machine_instance.drag_start_distance(),
+            );
             if has_dragged {
                 if self.scrolling_pointer_id.get() != pointer_id {
                     // In CSS content the innermost drag handler to start

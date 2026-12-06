@@ -484,20 +484,21 @@ fn held_translate_exact_numbers_both_directions_and_axes() {
             assert!(out.taken_pointers.is_empty());
             assert!(out.swipes.is_empty());
 
-            // Below 10-point slop: 9 points does not start drag or move the box.
+            // Below default 4-point start distance: 3.9 points does not start drag or move the box.
             let (sx, sy) = if is_x {
-                (50.0 + sign * 9.0, 50.0)
+                (50.0 + sign * 3.9, 50.0)
             } else {
-                (50.0, 50.0 + sign * 9.0)
+                (50.0, 50.0 + sign * 3.9)
             };
             let out = fx.step(0.016, &[ptr(PointerKind::Move, sx, sy, 1, 0.016)]);
             assert!(out.taken_pointers.is_empty());
             approx(fx.displacement(&drag), 0.0);
             assert_eq!(fx.world_translation(&card), rest_wt);
 
-            // Exact held translate at 10, 64, 100, and 200 points.
+            // Exact held translate at 4, 10, 64, 100, and 200 points.
             for &(dist, expected_mag) in &[
-                (10.0f32, 10.0f32),
+                (4.0f32, 4.0f32),
+                (10.0, 10.0),
                 (64.0, 64.0),
                 (100.0, 71.2),
                 (200.0, 91.2),
@@ -508,7 +509,7 @@ fn held_translate_exact_numbers_both_directions_and_axes() {
                     (50.0, 50.0 + sign * dist)
                 };
                 let out = fx.step(0.016, &[ptr(PointerKind::Move, px, py, 1, 0.032)]);
-                if dist == 10.0 {
+                if dist == 4.0 {
                     assert_eq!(out.taken_pointers, vec![1]);
                 }
                 let expected = sign * expected_mag;
@@ -605,7 +606,7 @@ fn lift_threshold_armed_directions_and_speed_independence() {
         }
     }
 
-    // 3. Unarmed direction drags visually, never reports on lift, and returns.
+    // 3. Unarmed direction is not taken, does not move, and never reports on lift.
     {
         let mut fx = DragFixture::from_bytes(&build_drag_scene(DragSceneConfig {
             axis: 1,
@@ -614,14 +615,15 @@ fn lift_threshold_armed_directions_and_speed_independence() {
             ..Default::default()
         }));
         let drag = fx.object_at(DRAG_IDX);
-        fx.step(
+        let moved = fx.step(
             0.0,
             &[
                 ptr(PointerKind::Down, 50.0, 50.0, 1, 0.0),
                 ptr(PointerKind::Move, -50.0, 50.0, 1, 0.05), // -100 on X
             ],
         );
-        approx(fx.displacement(&drag), -71.2);
+        assert!(moved.taken_pointers.is_empty());
+        approx(fx.displacement(&drag), 0.0);
         let out = fx.step(0.016, &[ptr(PointerKind::Up, -50.0, 50.0, 1, 0.1)]);
         assert!(out.swipes.is_empty(), "unarmed direction must never report");
         approx(fx.displacement(&drag), 0.0);
@@ -2305,6 +2307,7 @@ fn every_drag_end_leaves_box_held_by_owner_or_springing_back() {
         ],
     );
     fx.step(0.05, &[]);
+    let caught = fx.displacement(&drag);
     fx.step(
         0.016,
         &[
@@ -2312,7 +2315,7 @@ fn every_drag_end_leaves_box_held_by_owner_or_springing_back() {
             ptr(PointerKind::Move, 80.0, 50.0, 2, 8.20),
         ],
     );
-    approx(fx.displacement(&drag), 30.0);
+    approx(fx.displacement(&drag), held_displacement(caught + 30.0));
     fx.step(0.016, &[ptr(PointerKind::Up, 80.0, 50.0, 2, 8.22)]);
     settle(&mut fx, &card, &drag);
 }
@@ -3518,7 +3521,7 @@ fn static_page_drag_source_springs_back_and_settles() {
     let quiet = step(&player, &mut artboard, &mut playback, 0.016, &[]);
     assert!(!quiet.keep_going && !quiet.dirty && quiet.settled);
 
-    // 1. Drag short of 64 points (+30pt, past 10pt slop), lift, spring back and settle.
+    // 1. Drag short of 64 points (+30pt, past start distance), lift, spring back and settle.
     let drag_short = step(
         &player,
         &mut artboard,
@@ -4616,4 +4619,174 @@ fn mostly_across_motion_is_not_taken() {
     );
     approx(fx.displacement(&drag), 0.0);
     fx.step(0.016, &[ptr(PointerKind::Up, 60.0, 60.0, 2, 0.3)]);
+}
+
+#[test]
+fn host_set_drag_start_distance_10_refuses_bad_input_and_preserves_scroll_threshold() {
+    use crate::mechanical_port::source::animation::press_group::PressKind;
+    use crate::page_player::ErrorKind;
+
+    // 1. Setting start distance to 10 on PagePlayer: 9.9 stays a tap, 10.1 starts drag.
+    //    Negative and non-finite inputs are refused and keep the previous value (10.0).
+    let mut fx = DragFixture::from_bytes(&build_pressable_drag_scene(true, true));
+    let card = fx.object_at(CARD_IDX);
+    let drag = fx.object_at(DRAG_IDX);
+    let pressed_amount = |card: &CoreHandle| {
+        card.with(|o| o.as_layout_component().unwrap().pressed_amount())
+            .unwrap()
+    };
+
+    fx.player
+        .set_drag_start_distance(10.0)
+        .expect("set valid drag start distance 10.0");
+
+    for bad in [-0.1f32, -10.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let err = fx
+            .player
+            .set_drag_start_distance(bad)
+            .expect_err("bad drag start distance must be refused");
+        assert_eq!(err.kind, ErrorKind::InvalidArgument);
+    }
+
+    // 9.9 points still stays a tap (previous value 10.0 was kept).
+    fx.step(0.0, &[ptr(PointerKind::Down, 50.0, 50.0, 1, 0.0)]);
+    let below = fx.step(0.15, &[ptr(PointerKind::Move, 59.9, 50.0, 1, 0.15)]);
+    assert!(below.taken_pointers.is_empty(), "9.9 must not start drag");
+    approx(fx.displacement(&drag), 0.0);
+    approx(pressed_amount(&card), 1.0);
+    let tap_up = fx.step(0.016, &[ptr(PointerKind::Up, 59.9, 50.0, 1, 0.166)]);
+    assert_eq!(tap_up.presses.len(), 1);
+    assert_eq!(tap_up.presses[0].kind, PressKind::Tap);
+    fx.step(0.2, &[]);
+    approx(pressed_amount(&card), 0.0);
+
+    // 10.1 points starts the drag and cancels the tap.
+    fx.step(0.0, &[ptr(PointerKind::Down, 50.0, 50.0, 2, 0.5)]);
+    fx.step(0.15, &[]);
+    let past = fx.step(0.016, &[ptr(PointerKind::Move, 60.1, 50.0, 2, 0.666)]);
+    assert_eq!(past.taken_pointers, vec![2], "10.1 must start drag");
+    approx(fx.displacement(&drag), 10.1);
+    let drag_up = fx.step(0.2, &[ptr(PointerKind::Up, 60.1, 50.0, 2, 0.866)]);
+    assert!(drag_up.presses.is_empty());
+
+    // Zero distance is accepted and starts on any non-zero axial move.
+    fx.player
+        .set_drag_start_distance(0.0)
+        .expect("0.0 drag start distance is valid");
+    fx.step(0.0, &[ptr(PointerKind::Down, 50.0, 50.0, 3, 1.0)]);
+    // A no-op Move at the press point does not start or reject.
+    let zero_move = fx.step(0.016, &[ptr(PointerKind::Move, 50.0, 50.0, 3, 1.016)]);
+    assert!(zero_move.taken_pointers.is_empty());
+    let tiny = fx.step(0.016, &[ptr(PointerKind::Move, 50.5, 50.0, 3, 1.032)]);
+    assert_eq!(tiny.taken_pointers, vec![3]);
+    approx(fx.displacement(&drag), 0.5);
+    fx.step(0.016, &[ptr(PointerKind::Up, 50.5, 50.0, 3, 1.05)]);
+
+    // 2. Host-set distance does not change ScrollConstraint's own threshold (10.0).
+    let mut scroll_fx =
+        DragFixture::from_bytes(&build_directional_drag_in_scroll_scene(1, 1, true, true));
+    let scroll = scroll_fx.object_at(9);
+    scroll_fx
+        .player
+        .set_drag_start_distance(25.0)
+        .expect("set drag start distance 25.0");
+    // Vertical move of 12pt is past scroll's 10pt threshold even though DragSource is at 25pt.
+    scroll_fx.step(
+        0.0,
+        &[
+            ptr(PointerKind::Down, 50.0, 50.0, 1, 0.0),
+            ptr(PointerKind::Move, 50.0, 38.0, 1, 0.05),
+        ],
+    );
+    let sy = scroll
+        .with_downcast::<ScrollConstraint, _>(ScrollConstraint::clamped_offset_y)
+        .unwrap();
+    approx(sy, -12.0);
+    scroll_fx.step(0.0, &[ptr(PointerKind::Up, 50.0, 38.0, 1, 0.1)]);
+
+    // 3. Static routed page takes host-set distance set before the first step.
+    {
+        let bytes = build_drag_scene(DragSceneConfig {
+            axis: 1,
+            armed_positive: true,
+            armed_negative: true,
+            ..Default::default()
+        });
+        let mut factory = PersistentFactory::new(RecordingFactory::new());
+        let file = File::import(
+            &bytes,
+            RuntimeFactoryHandle::from_factory(&mut factory).expect("factory"),
+            None,
+            None,
+            None,
+        )
+        .expect("import static drag fixture");
+        let native_ab = file
+            .with_file(File::artboard_default)
+            .expect("default artboard");
+        let mut artboard = ArtboardInstance::from_native_handle(file.clone(), 0, native_ab);
+        let mut playback = Playback::StaticArtboard;
+        let player = PagePlayer::default();
+        // Set before first step (before the static page's router is created).
+        player
+            .set_drag_start_distance(10.0)
+            .expect("set distance before router exists");
+        let step_static =
+            |ab: &mut ArtboardInstance, pb: &mut Playback, elapsed: f32, pointers: &[Pointer]| {
+                let mut pending = player
+                    .operation(
+                        ab,
+                        pb,
+                        Step {
+                            elapsed_seconds: elapsed,
+                            pointers: pointers.to_vec(),
+                            ..Step::default()
+                        },
+                        None,
+                        &[],
+                        None,
+                        None,
+                        false,
+                        None,
+                        |_| (),
+                    )
+                    .expect("static step");
+                let out = pending.output.take().expect("output");
+                pending.commit();
+                out
+            };
+        step_static(&mut artboard, &mut playback, 0.0, &[]);
+        let sdrag = artboard
+            .native_handle()
+            .with_artboard(|ab| ab.objects()[DRAG_IDX].clone().expect("drag"));
+        let below = step_static(
+            &mut artboard,
+            &mut playback,
+            0.0,
+            &[
+                ptr(PointerKind::Down, 50.0, 50.0, 1, 0.0),
+                ptr(PointerKind::Move, 59.9, 50.0, 1, 0.05),
+            ],
+        );
+        assert!(below.taken_pointers.is_empty());
+        approx(
+            sdrag
+                .with_downcast::<DragSource, _>(DragSource::displacement)
+                .unwrap(),
+            0.0,
+        );
+        let past = step_static(
+            &mut artboard,
+            &mut playback,
+            0.0,
+            &[ptr(PointerKind::Move, 60.1, 50.0, 1, 0.1)],
+        );
+        assert_eq!(past.taken_pointers, vec![1]);
+        approx(
+            sdrag
+                .with_downcast::<DragSource, _>(DragSource::displacement)
+                .unwrap(),
+            10.1,
+        );
+    }
 }

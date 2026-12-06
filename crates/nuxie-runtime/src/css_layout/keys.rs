@@ -11,15 +11,15 @@
 //! are its. 61104 and 61105 are `TextStyleCssText`'s (css_text.rs), so no
 //! record here owns them.
 //!
-//! `LayoutCssStyle`'s `flightKey` (61108) follows and has no slot: it is a
-//! uint that must compare exactly, so the record keeps it apart from its
-//! numbers (record.rs). Its `visibility` (61109) and `pressable` (61110)
-//! came after it and have slots; the flight key's place in the band is a
-//! slot no record owns.
+//! `LayoutCssStyle`'s `flightKey` (61108) and `pressBackgroundColor` (61111)
+//! have no slot: the flight key is a uint kept exact, and the pressed
+//! background color is an optional 32-bit ARGB color kept outside the numeric
+//! slots (record.rs). `visibility` (61109), `pressable` (61110),
+//! `pressOpacity` (61112) and `pressScale` (61113) have slots.
 
 /// The first and last property keys of the CSS record band.
 pub const FIRST_KEY: u16 = 61000;
-pub const LAST_KEY: u16 = PRESSABLE;
+pub const LAST_KEY: u16 = PRESS_SCALE;
 
 pub const LAYOUT_CSS_STYLE: u16 = 61000;
 pub const BOX_BORDER: u16 = 61001;
@@ -111,6 +111,19 @@ pub const VISIBILITY: u16 = 61109;
 /// groups, docs/CSS_LAYOUT.md 4.8). Not keyable or bindable; layout doesn't
 /// read it.
 pub const PRESSABLE: u16 = 61110;
+/// `LayoutCssStyle`'s `pressBackgroundColor`: ARGB color mixed over the box's
+/// background while its press group holds a pointer (UNIV-7604). Kept outside
+/// the numeric slots so unset is distinct from transparent black; not keyable
+/// or bindable; layout doesn't read it.
+pub const PRESS_BACKGROUND_COLOR: u16 = 61111;
+/// `LayoutCssStyle`'s `pressOpacity`: multiplier (0 to 1) on the box's fade
+/// while its press group holds a pointer (UNIV-7604). -1 means unset; not
+/// keyable or bindable; layout doesn't read it.
+pub const PRESS_OPACITY: u16 = 61112;
+/// `LayoutCssStyle`'s `pressScale`: multiplier (above 0) on the box's drawn
+/// scale about its center while its press group holds a pointer (UNIV-7604).
+/// -1 means unset; not keyable or bindable; layout doesn't read it.
+pub const PRESS_SCALE: u16 = 61113;
 
 /// How one property is stored. Enums are `uint8` on the wire and their
 /// largest valid value is given; numbers are `double` (an f32 at run time).
@@ -244,6 +257,9 @@ const FIELDS: [Field; (LAST_KEY - FIRST_KEY + 1) as usize] = [
     N,      // 61108 flightKey: no slot (record.rs keeps it apart)
     e(1),   // 61109 visibility
     e(1),   // 61110 pressable
+    N,      // 61111 pressBackgroundColor: no slot (record.rs keeps it apart)
+    n(-1.0), // 61112 pressOpacity (-1 unset)
+    n(-1.0), // 61113 pressScale (-1 unset)
 ];
 
 /// The type that owns `key`, and its first property key.
@@ -261,7 +277,10 @@ pub fn owner(key: u16) -> Option<(u16, u16)> {
         | ABOVE_RANK
         | FLIGHT_KEY
         | VISIBILITY
-        | PRESSABLE => Some((LAYOUT_CSS_STYLE, 61000)),
+        | PRESSABLE
+        | PRESS_BACKGROUND_COLOR
+        | PRESS_OPACITY
+        | PRESS_SCALE => Some((LAYOUT_CSS_STYLE, 61000)),
         _ => None,
     }
 }
@@ -269,9 +288,9 @@ pub fn owner(key: u16) -> Option<(u16, u16)> {
 /// The property range of a record type, as (first key, count).
 pub fn range(type_key: u16) -> Option<(u16, usize)> {
     match type_key {
-        // Its slots span the band to its `pressable`; its flight key's
-        // place among them is never a slot (`field`).
-        LAYOUT_CSS_STYLE => Some((61000, 111)),
+        // Its slots span the band to its `pressScale`; its flight key and
+        // pressed background color have no numeric slot (`field`).
+        LAYOUT_CSS_STYLE => Some((61000, 114)),
         // Its slots span to its style.
         BOX_BORDER => Some((BORDER_SIDES, 21)),
         BOX_GRADIENT => Some((GRADIENT_ANGLE, 12)),
@@ -284,18 +303,21 @@ pub fn range(type_key: u16) -> Option<(u16, usize)> {
 
 pub fn field(key: u16) -> Option<Field> {
     owner(key)?;
-    if key == FLIGHT_KEY {
+    if key == FLIGHT_KEY || key == PRESS_BACKGROUND_COLOR {
         return None;
     }
     FIELDS.get(usize::from(key - FIRST_KEY)).copied()
 }
 
 /// The registry's field id for a key: 0 for a uint (an enum), 2 for a
-/// double, as `CoreRegistry::property_field_id` numbers them.
+/// double, 3 for a color, as `CoreRegistry::property_field_id` numbers them.
 pub fn field_id(key: i32) -> Option<i32> {
     let key = u16::try_from(key).ok()?;
     if key == FLIGHT_KEY {
         return Some(0);
+    }
+    if key == PRESS_BACKGROUND_COLOR {
+        return Some(3);
     }
     match field(key)? {
         Field::Enum { .. } => Some(0),
@@ -339,6 +361,13 @@ mod tests {
                     assert_eq!(field_id(i32::from(key)), Some(0));
                     continue;
                 }
+                if key == PRESS_BACKGROUND_COLOR {
+                    // Kept outside numeric slots so unset is distinct from transparent.
+                    assert_eq!((property.declared_type, field(key)), ("Color", None));
+                    assert_eq!(property.initial_value, Some("0x00000000"));
+                    assert_eq!(field_id(i32::from(key)), Some(3));
+                    continue;
+                }
                 let initial: f32 = property.initial_value.expect(name).parse().expect(name);
                 match (property.declared_type, field(key)) {
                     ("uint8", Some(Field::Enum { default, .. })) => {
@@ -355,12 +384,12 @@ mod tests {
             assert!(owner(first).is_some() && owner(first + count as u16 - 1).is_some());
         }
         // Every key of the band a record here owns with a slot is one of
-        // theirs: the band's keys less the CSS text record's two and the
-        // flight key, which has none.
+        // theirs: the band's keys less the CSS text record's two, the flight
+        // key, and pressBackgroundColor, which have no numeric slot.
         let owned = (FIRST_KEY..=LAST_KEY)
             .filter(|&key| field(key).is_some())
             .count();
         assert_eq!(seen, owned);
-        assert_eq!(owned, usize::from(LAST_KEY - FIRST_KEY + 1) - 3);
+        assert_eq!(owned, usize::from(LAST_KEY - FIRST_KEY + 1) - 4);
     }
 }

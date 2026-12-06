@@ -9446,7 +9446,7 @@ impl CoreRegistry {
             }
             return;
         }
-        if crate::css_layout::keys::field_id(property_key).is_some() {
+        if crate::css_layout::keys::field_id(property_key) == Some(0) {
             crate::css_layout::record::set_property(
                 object.as_registry_any_mut(),
                 property_key as u16,
@@ -9838,6 +9838,15 @@ impl CoreRegistry {
         value: i32,
         completion: &mut crate::mechanical_port::source::core::PropertySetterCompletion,
     ) {
+        if crate::css_layout::keys::field_id(property_key) == Some(3) {
+            crate::css_layout::record::set_color_property(
+                object.as_registry_any_mut(),
+                property_key as u16,
+                value,
+                completion,
+            );
+            return;
+        }
         let field = match property_key {
             447 => CoreField::SelectionStyleHighlightColor,
             555 => CoreField::ViewModelInstanceColorPropertyValue,
@@ -10043,7 +10052,7 @@ impl CoreRegistry {
             );
             return;
         }
-        if crate::css_layout::keys::field_id(property_key).is_some() {
+        if crate::css_layout::keys::field_id(property_key) == Some(2) {
             crate::css_layout::record::set_property(
                 object.as_registry_any_mut(),
                 property_key as u16,
@@ -10244,7 +10253,7 @@ impl CoreRegistry {
         {
             return decoration.line();
         }
-        if crate::css_layout::keys::field_id(property_key).is_some() {
+        if crate::css_layout::keys::field_id(property_key) == Some(0) {
             return crate::css_layout::record::get_property(
                 object.as_registry_any(),
                 property_key as u16,
@@ -10584,6 +10593,13 @@ impl CoreRegistry {
         object.get_string(field)
     }
     pub fn get_color<O: CoreRegistryObject + ?Sized>(object: &mut O, property_key: i32) -> i32 {
+        if crate::css_layout::keys::field_id(property_key) == Some(3) {
+            return crate::css_layout::record::get_color_property(
+                object.as_registry_any(),
+                property_key as u16,
+            )
+            .unwrap_or(0);
+        }
         let field = match property_key {
             447 => CoreField::SelectionStyleHighlightColor,
             555 => CoreField::ViewModelInstanceColorPropertyValue,
@@ -10742,7 +10758,7 @@ impl CoreRegistry {
         if crate::live_move::records::field_id(property_key) == Some(2) {
             return crate::live_move::records::get_double(object.as_registry_any(), property_key);
         }
-        if crate::css_layout::keys::field_id(property_key).is_some() {
+        if crate::css_layout::keys::field_id(property_key) == Some(2) {
             return crate::css_layout::record::get_property(
                 object.as_registry_any(),
                 property_key as u16,

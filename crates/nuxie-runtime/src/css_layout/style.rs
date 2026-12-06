@@ -92,6 +92,20 @@ pub fn refusal(values: CssValues<'_>, type_key: u16) -> Option<String> {
     let read_when = |kind: u16, read: &[u8]| read.contains(&values.choice(kind));
     match type_key {
         keys::LAYOUT_CSS_STYLE => {
+            let press_opacity = values.number(keys::PRESS_OPACITY);
+            if press_opacity != -1.0 && !(0.0..=1.0).contains(&press_opacity) {
+                return Some(format!(
+                    "property {} value {press_opacity} must be -1 (unset) or between 0 and 1",
+                    keys::PRESS_OPACITY
+                ));
+            }
+            let press_scale = values.number(keys::PRESS_SCALE);
+            if press_scale != -1.0 && press_scale <= 0.0 {
+                return Some(format!(
+                    "property {} value {press_scale} must be -1 (unset) or above 0",
+                    keys::PRESS_SCALE
+                ));
+            }
             for kind_key in [keys::WIDTH_KIND, keys::HEIGHT_KIND] {
                 if values.choice(kind_key) == 6 {
                     return Some(format!(
@@ -247,6 +261,16 @@ impl CssValues<'_> {
     /// 4.8): a bound state machine instance derives a press group for it.
     pub fn pressable(&self) -> bool {
         self.choice(keys::PRESSABLE) == 1
+    }
+    /// Pressed-look opacity multiplier (0 to 1), or `None` when unset.
+    pub fn press_opacity(&self) -> Option<f32> {
+        let value = self.number(keys::PRESS_OPACITY);
+        (value.is_finite() && value >= 0.0).then(|| value.clamp(0.0, 1.0))
+    }
+    /// Pressed-look scale multiplier (above 0), or `None` when unset.
+    pub fn press_scale(&self) -> Option<f32> {
+        let value = self.number(keys::PRESS_SCALE);
+        (value.is_finite() && value > 0.0).then_some(value)
     }
     /// Computed overflow: when one axis is a scroll container (hidden,
     /// scroll or auto), `visible` on the other computes to `auto` and

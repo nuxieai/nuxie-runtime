@@ -902,6 +902,30 @@
       },
       "initialValue": "0",
       "description": "Whether the element takes presses with no listener: 0 no, 1 yes. A bound state machine instance reports a tap on a pressable element by its name, a screen reader's tap through its SemanticData as the same tap, and for a pressable TextInput a change with its whole text on each edit and a submit on Return (docs/CSS_LAYOUT.md, 4.8). Not keyable or bindable; layout doesn't read it."
+    },
+    "pressBackgroundColor": {
+      "type": "Color",
+      "key": {
+        "int": 61111
+      },
+      "initialValue": "0x00000000",
+      "description": "Pressed-look background color (ARGB) mixed over the box's background while its press group holds a pointer, easing 120 ms down and 120 ms back. Unset when absent; not keyable or bindable; layout doesn't read it."
+    },
+    "pressOpacity": {
+      "type": "double",
+      "key": {
+        "int": 61112
+      },
+      "initialValue": "-1",
+      "description": "Pressed-look opacity multiplier (0 to 1) applied to the box's fade while its press group holds a pointer, easing 120 ms down and 120 ms back. Negative (-1) means unset; not keyable or bindable; layout doesn't read it."
+    },
+    "pressScale": {
+      "type": "double",
+      "key": {
+        "int": 61113
+      },
+      "initialValue": "-1",
+      "description": "Pressed-look scale multiplier (above 0) applied about the box's center to its drawn scale while its press group holds a pointer, easing 120 ms down and 120 ms back. Negative (-1) means unset; layout doesn't read it."
     }
   }
 }

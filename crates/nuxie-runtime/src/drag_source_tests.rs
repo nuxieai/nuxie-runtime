@@ -2934,3 +2934,446 @@ fn drag_swipe_spring_back_and_follow_inside_keyed_list_row() {
         Ok(alpha_box)
     );
 }
+
+// ============================================================================
+// UNIV-8119 Finding 3: reset, command Drop, and replace_instance mid-drag
+// ============================================================================
+
+/// `SceneWriter::reset` on a dragged box (on root, inside a nested artboard, or
+/// via its nested artboard host) must clear the held displacement, stop any
+/// spring-back, and drop the proxy's active gesture so a later move or lift of
+/// the abandoned pointer neither moves the box nor reports a swipe.
+#[test]
+fn reset_of_dragged_box_clears_offset_spring_back_and_gesture() {
+    use crate::RuntimeGeometryHitPathSegment;
+    use crate::occurrence_fixture::{PageMachine, page, two_uses_fixture};
+
+    let bytes = build_drag_scene(DragSceneConfig {
+        axis: 1,
+        armed_positive: true,
+        armed_negative: true,
+        transition_duration: Some(0.4),
+        ..Default::default()
+    });
+    let mut fx = DragFixture::from_bytes(&bytes);
+    let card = fx.object_at(CARD_IDX);
+    let drag = fx.object_at(DRAG_IDX);
+    let rest_world = fx.world_translation(&card);
+
+    // (a) Reset dragged box mid-drag on root artboard.
+    fx.step(
+        0.016,
+        &[
+            ptr(PointerKind::Down, 50.0, 50.0, 1, 0.0),
+            ptr(PointerKind::Move, 130.0, 50.0, 1, 0.05),
+        ],
+    );
+    approx(fx.displacement(&drag), held_displacement(80.0));
+    approx(fx.drag_offset(&card).x, held_displacement(80.0));
+
+    let reset_changed = std::rc::Rc::new(std::cell::Cell::new(false));
+    let reset_changed_w = reset_changed.clone();
+    fx.run_driver_once(move |scene| {
+        let changed = scene
+            .reset(&SceneObject::root(CARD_IDX))
+            .expect("reset card");
+        reset_changed_w.set(changed);
+    });
+    assert!(
+        reset_changed.get(),
+        "resetting a dragged box must report changed"
+    );
+    approx(fx.displacement(&drag), 0.0);
+    approx(fx.drag_offset(&card).x, 0.0);
+    approx(fx.world_translation(&card).x, rest_world.x);
+    assert!(
+        !drag
+            .with_downcast::<DragSource, _>(DragSource::is_springing_back)
+            .unwrap(),
+        "reset must clear drag state immediately without starting spring-back"
+    );
+
+    // Abandoned pointer moves and lifts after reset: no movement, no swipe.
+    let after_reset = fx.step(
+        0.016,
+        &[
+            ptr(PointerKind::Move, 160.0, 50.0, 1, 0.1),
+            ptr(PointerKind::Up, 160.0, 50.0, 1, 0.12),
+        ],
+    );
+    assert!(
+        after_reset.swipes.is_empty(),
+        "abandoned pointer lifting after reset must not commit a swipe"
+    );
+    approx(fx.displacement(&drag), 0.0);
+    approx(fx.drag_offset(&card).x, 0.0);
+
+    // A fresh drag after reset still works normally.
+    let fresh = fx.step(
+        0.016,
+        &[
+            ptr(PointerKind::Down, 50.0, 50.0, 1, 0.2),
+            ptr(PointerKind::Move, 130.0, 50.0, 1, 0.25),
+            ptr(PointerKind::Up, 130.0, 50.0, 1, 0.3),
+        ],
+    );
+    assert_eq!(fresh.swipes.len(), 1);
+    assert!(
+        drag.with_downcast::<DragSource, _>(DragSource::is_springing_back)
+            .unwrap()
+    );
+
+    // (b) Reset during spring-back clears spring-back and offset at once.
+    fx.step(0.05, &[]);
+    assert!(fx.displacement(&drag) > 1.0);
+    let spring_reset = std::rc::Rc::new(std::cell::Cell::new(false));
+    let spring_reset_w = spring_reset.clone();
+    fx.run_driver_once(move |scene| {
+        let changed = scene
+            .reset(&SceneObject::root(CARD_IDX))
+            .expect("reset springing card");
+        spring_reset_w.set(changed);
+    });
+    assert!(spring_reset.get());
+    approx(fx.displacement(&drag), 0.0);
+    approx(fx.drag_offset(&card).x, 0.0);
+    assert!(
+        !drag
+            .with_downcast::<DragSource, _>(DragSource::is_springing_back)
+            .unwrap()
+    );
+
+    // (c) Resetting a box inside a nested artboard occurrence, and resetting
+    //     the nested artboard host itself, both clear offset and gesture.
+    let nested_bytes = two_uses_fixture(PageMachine::OneLayer);
+    let mut nfx = DragFixture::from_bytes(&nested_bytes);
+    nfx.step(0.016, &[]);
+    let page_global_id =
+        crate::host_semantics::source_artboard_global_id(&nfx.artboard.native_handle())
+            .expect("page global id");
+    let second_path = vec![RuntimeGeometryHitPathSegment {
+        artboard_global_id: page_global_id,
+        local_id: page::SECOND,
+    }];
+    let second_target = SceneObject::nested(second_path.clone(), 0);
+    nfx.run_driver_once(move |scene| {
+        scene
+            .apply_commands(&second_target, &attach_drag_and_follow_commands(600, None))
+            .expect("attach drag in SECOND");
+    });
+    nfx.step(0.016, &[]);
+    let second_box = scene_object_handle(
+        &nfx.artboard,
+        &SceneObject::created(second_path.clone(), Vec::new(), 600),
+    )
+    .expect("SECOND box");
+    let second_drag = scene_object_handle(
+        &nfx.artboard,
+        &SceneObject::created(second_path.clone(), Vec::new(), 603),
+    )
+    .expect("SECOND drag");
+    let second_host = nfx.object_at(page::SECOND);
+    let start = nested_box_page_center(&second_host, &second_box);
+
+    // Reset the box inside the nested occurrence mid-drag.
+    nfx.step(
+        0.016,
+        &[
+            ptr(PointerKind::Down, start.x, start.y, 1, 0.0),
+            ptr(PointerKind::Move, start.x + 80.0, start.y, 1, 0.05),
+        ],
+    );
+    approx(nfx.displacement(&second_drag), held_displacement(80.0));
+    let nested_box_obj = SceneObject::created(second_path.clone(), Vec::new(), 600);
+    nfx.run_driver_once(move |scene| {
+        assert!(scene.reset(&nested_box_obj).expect("reset nested box"));
+    });
+    approx(nfx.displacement(&second_drag), 0.0);
+    approx(nfx.drag_offset(&second_box).x, 0.0);
+    assert!(
+        !second_drag
+            .with_downcast::<DragSource, _>(DragSource::is_springing_back)
+            .unwrap()
+    );
+    let abandoned = nfx.step(
+        0.016,
+        &[
+            ptr(PointerKind::Move, start.x + 120.0, start.y, 1, 0.1),
+            ptr(PointerKind::Up, start.x + 120.0, start.y, 1, 0.12),
+        ],
+    );
+    assert!(abandoned.swipes.is_empty());
+    approx(nfx.drag_offset(&second_box).x, 0.0);
+
+    // Reset the nested artboard host mid-drag.
+    nfx.step(
+        0.016,
+        &[
+            ptr(PointerKind::Down, start.x, start.y, 2, 1.0),
+            ptr(PointerKind::Move, start.x + 80.0, start.y, 2, 1.05),
+        ],
+    );
+    approx(nfx.displacement(&second_drag), held_displacement(80.0));
+    nfx.run_driver_once(move |scene| {
+        assert!(
+            scene
+                .reset(&SceneObject::root(page::SECOND))
+                .expect("reset host")
+        );
+    });
+    approx(nfx.displacement(&second_drag), 0.0);
+    approx(nfx.drag_offset(&second_box).x, 0.0);
+    assert!(
+        !second_drag
+            .with_downcast::<DragSource, _>(DragSource::is_springing_back)
+            .unwrap()
+    );
+    let abandoned_host = nfx.step(
+        0.016,
+        &[
+            ptr(PointerKind::Move, start.x + 120.0, start.y, 2, 1.1),
+            ptr(PointerKind::Up, start.x + 120.0, start.y, 2, 1.12),
+        ],
+    );
+    assert!(abandoned_host.swipes.is_empty());
+    approx(nfx.drag_offset(&second_box).x, 0.0);
+}
+
+/// Dropping the `DragSource` record mid-drag, dropping the dragged box
+/// mid-drag, and calling `SceneWriter::replace_instance` on its nested
+/// artboard host mid-drag each leave no stranded offset, no phantom swipe, and
+/// no blocked pointer.
+#[test]
+fn drop_of_drag_record_or_box_and_replace_instance_mid_drag() {
+    use crate::RuntimeGeometryHitPathSegment;
+    use crate::occurrence_fixture::{PageMachine, page, two_uses_fixture};
+
+    // (a) Drop the DragSource record mid-drag -> parent box offset clears to 0
+    //     immediately and later Move/Up emits no swipe.
+    let bytes = two_uses_fixture(PageMachine::OneLayer);
+    let mut fx = DragFixture::from_bytes(&bytes);
+    fx.run_driver_once(|scene| {
+        scene
+            .apply_commands(
+                &SceneObject::root(0),
+                &attach_drag_and_follow_commands(400, None),
+            )
+            .expect("create draggable box 400");
+        scene
+            .apply_commands(
+                &SceneObject::root(0),
+                &attach_drag_and_follow_commands(500, None),
+            )
+            .expect("create draggable box 500");
+    });
+    fx.step(0.016, &[]);
+
+    let box400 = fx.command_object(400);
+    let box400_bounds = box400
+        .with(|o| {
+            o.as_layout_component()
+                .expect("LayoutComponent")
+                .layout_bounds()
+        })
+        .expect("bounds 400");
+    let c400 = Vec2D::new(
+        (box400_bounds.left() + box400_bounds.right()) * 0.5,
+        (box400_bounds.top() + box400_bounds.bottom()) * 0.5,
+    );
+    let rest400 = fx.world_translation(&box400);
+
+    // (a) Command::Drop on the DragSource record directly is refused with
+    //     DropNotLayoutBox (only layout boxes may be dropped), and the refusal
+    //     leaves the active drag intact until it lifts cleanly.
+    fx.step(
+        0.016,
+        &[
+            ptr(PointerKind::Down, c400.x, c400.y, 1, 0.0),
+            ptr(PointerKind::Move, c400.x + 80.0, c400.y, 1, 0.05),
+        ],
+    );
+    approx(fx.drag_offset(&box400).x, held_displacement(80.0));
+
+    let drop_record_refusal = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let drop_record_refusal_w = drop_record_refusal.clone();
+    fx.run_driver_once(move |scene| {
+        let res = scene.apply_commands(
+            &SceneObject::root(0),
+            &[Command::Drop {
+                element: ObjectRef::Id(403),
+                exit: None,
+            }],
+        );
+        *drop_record_refusal_w.borrow_mut() = Some(res.unwrap_err());
+    });
+    assert!(matches!(
+        drop_record_refusal.borrow().as_ref(),
+        Some(crate::page_player::CommandRefusal::Batch(err))
+            if err.problem == BatchProblem::DropNotLayoutBox(ObjectRef::Id(403))
+    ));
+    // Active drag is still held and finishes cleanly on lift.
+    approx(fx.drag_offset(&box400).x, held_displacement(80.0));
+    let lift400 = fx.step(
+        0.016,
+        &[ptr(PointerKind::Up, c400.x + 80.0, c400.y, 1, 0.1)],
+    );
+    assert_eq!(lift400.swipes.len(), 1);
+    for _ in 0..30 {
+        fx.step(0.016, &[]);
+    }
+    approx(fx.drag_offset(&box400).x, 0.0);
+    approx(fx.world_translation(&box400).x, rest400.x);
+
+    // (b) Drop the dragged LayoutComponent box mid-drag -> no phantom swipe,
+    //     and pointer 1 can subsequently drag another box cleanly.
+    let box500 = fx.command_object(500);
+    let box500_bounds = box500
+        .with(|o| {
+            o.as_layout_component()
+                .expect("LayoutComponent")
+                .layout_bounds()
+        })
+        .expect("bounds 500");
+    let c500 = Vec2D::new(
+        (box500_bounds.left() + box500_bounds.right()) * 0.5,
+        (box500_bounds.top() + box500_bounds.bottom()) * 0.5,
+    );
+    fx.step(
+        0.016,
+        &[
+            ptr(PointerKind::Down, c500.x, c500.y, 1, 1.0),
+            ptr(PointerKind::Move, c500.x + 80.0, c500.y, 1, 1.05),
+        ],
+    );
+    approx(fx.drag_offset(&box500).x, held_displacement(80.0));
+    fx.run_driver_once(|scene| {
+        scene
+            .apply_commands(
+                &SceneObject::root(0),
+                &[Command::Drop {
+                    element: ObjectRef::Id(500),
+                    exit: None,
+                }],
+            )
+            .expect("drop box 500 mid-drag");
+    });
+    let after_drop_box = fx.step(
+        0.016,
+        &[
+            ptr(PointerKind::Move, c500.x + 120.0, c500.y, 1, 1.1),
+            ptr(PointerKind::Up, c500.x + 120.0, c500.y, 1, 1.12),
+        ],
+    );
+    assert!(after_drop_box.swipes.is_empty());
+
+    // (c) `SceneWriter::replace_instance` of a nested artboard host mid-drag:
+    //     clears the old drag, emits no phantom swipe, and leaves the host and
+    //     siblings ready for subsequent drags.
+    let page_global_id =
+        crate::host_semantics::source_artboard_global_id(&fx.artboard.native_handle())
+            .expect("page global id");
+    let first_path = vec![RuntimeGeometryHitPathSegment {
+        artboard_global_id: page_global_id,
+        local_id: page::FIRST,
+    }];
+    let second_path = vec![RuntimeGeometryHitPathSegment {
+        artboard_global_id: page_global_id,
+        local_id: page::SECOND,
+    }];
+    let first_target = SceneObject::nested(first_path.clone(), 0);
+    let second_target = SceneObject::nested(second_path.clone(), 0);
+    fx.run_driver_once(move |scene| {
+        scene
+            .apply_commands(&first_target, &attach_drag_and_follow_commands(700, None))
+            .expect("attach drag in FIRST");
+        scene
+            .apply_commands(&second_target, &attach_drag_and_follow_commands(800, None))
+            .expect("attach drag in SECOND");
+    });
+    fx.step(0.016, &[]);
+
+    let second_box = scene_object_handle(
+        &fx.artboard,
+        &SceneObject::created(second_path.clone(), Vec::new(), 800),
+    )
+    .expect("SECOND box");
+    let second_host = fx.object_at(page::SECOND);
+    let start_second = nested_box_page_center(&second_host, &second_box);
+
+    fx.step(
+        0.016,
+        &[
+            ptr(PointerKind::Down, start_second.x, start_second.y, 1, 2.0),
+            ptr(
+                PointerKind::Move,
+                start_second.x + 80.0,
+                start_second.y,
+                1,
+                2.05,
+            ),
+        ],
+    );
+    approx(fx.drag_offset(&second_box).x, held_displacement(80.0));
+
+    fx.run_driver_once(|scene| {
+        assert!(
+            scene
+                .replace_instance(&SceneObject::root(page::SECOND))
+                .expect("replace SECOND instance mid-drag")
+        );
+    });
+    // Old command-created box is gone from the fresh instance; abandoned
+    // pointer Move/Up produces no swipe.
+    assert!(
+        scene_object_handle(
+            &fx.artboard,
+            &SceneObject::created(second_path.clone(), Vec::new(), 800),
+        )
+        .is_err()
+    );
+    let after_replace = fx.step(
+        0.016,
+        &[
+            ptr(
+                PointerKind::Move,
+                start_second.x + 120.0,
+                start_second.y,
+                1,
+                2.1,
+            ),
+            ptr(
+                PointerKind::Up,
+                start_second.x + 120.0,
+                start_second.y,
+                1,
+                2.12,
+            ),
+        ],
+    );
+    assert!(after_replace.swipes.is_empty());
+
+    // Sibling FIRST can still be dragged cleanly by the same pointer id.
+    let first_box = scene_object_handle(
+        &fx.artboard,
+        &SceneObject::created(first_path.clone(), Vec::new(), 700),
+    )
+    .expect("FIRST box");
+    let first_host = fx.object_at(page::FIRST);
+    let start_first = nested_box_page_center(&first_host, &first_box);
+    let sibling_swipe = fx.step(
+        0.016,
+        &[
+            ptr(PointerKind::Down, start_first.x, start_first.y, 1, 3.0),
+            ptr(
+                PointerKind::Move,
+                start_first.x + 80.0,
+                start_first.y,
+                1,
+                3.05,
+            ),
+            ptr(PointerKind::Up, start_first.x + 80.0, start_first.y, 1, 3.1),
+        ],
+    );
+    assert_eq!(sibling_swipe.swipes.len(), 1);
+    assert_eq!(sibling_swipe.swipes[0].path, first_path);
+}

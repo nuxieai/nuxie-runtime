@@ -941,3 +941,193 @@ fn a_nil_shader_lookup_is_reported_once_with_its_reason() {
         )]
     );
 }
+
+const TWO_SHADERS_SCRIPT: &[u8] = br#"
+return function(context)
+    local canvas = context:gpuCanvas()
+    local first = context:shader("first")
+    local second = context:shader("second")
+    if first == nil or second == nil then
+        error("both shaders must resolve by name")
+    end
+    local pipelineFirst = GPUPipeline.new {
+        vertex = { module = first, entryPoint = "chosen_vertex" },
+        fragment = { module = first, entryPoint = "chosen_fragment" },
+        vertexLayout = {},
+        colorTargets = { { format = "rgba8unorm" } },
+    }
+    local pipelineSecond = GPUPipeline.new {
+        vertex = { module = second, entryPoint = "default_vertex" },
+        fragment = { module = second, entryPoint = "default_fragment" },
+        vertexLayout = {},
+        colorTargets = { { format = "rgba8unorm" } },
+    }
+    local sampler = ImageSampler("clamp", "clamp", "nearest")
+    canvas:resize(32, 24)
+    return {
+        draw = function(self, renderer)
+            local pass = canvas:beginRenderPass {
+                color = { { loadOp = "clear", storeOp = "store", clearColor = { 0, 0, 0, 1 } } },
+            }
+            pass:setPipeline(pipelineFirst)
+            pass:draw(3)
+            pass:setPipeline(pipelineSecond)
+            pass:draw(3)
+            pass:finish()
+            renderer:drawImage(canvas.image, sampler, "srcOver", 1.0)
+        end,
+    }
+end
+"#;
+
+fn two_shaders_file(with_imported_drawable: bool) -> Vec<u8> {
+    let mut script_payload = vec![0];
+    script_payload.extend(compile_luau(TWO_SHADERS_SCRIPT));
+    let mut bytes = b"RIVE".to_vec();
+    push_var_uint(&mut bytes, 7);
+    push_var_uint(&mut bytes, 0);
+    push_var_uint(&mut bytes, 991);
+    push_var_uint(&mut bytes, 0);
+    push_object(&mut bytes, "Backboard", |_| {});
+    for (asset_id, name, marker) in [(0, "first", "shader-one"), (1, "second", "shader-two")] {
+        push_object(&mut bytes, "ShaderAsset", |bytes| {
+            push_uint(bytes, "ShaderAsset", "assetId", asset_id);
+            push_string(bytes, "ShaderAsset", "name", name);
+        });
+        push_object(&mut bytes, "FileAssetContents", |bytes| {
+            push_blob(
+                bytes,
+                "FileAssetContents",
+                "bytes",
+                &shader_payload_with_marker(marker),
+            );
+        });
+    }
+    push_object(&mut bytes, "ScriptAsset", |bytes| {
+        push_uint(bytes, "ScriptAsset", "assetId", 2);
+        push_string(bytes, "ScriptAsset", "name", "TwoShaders");
+    });
+    push_object(&mut bytes, "FileAssetContents", |bytes| {
+        push_blob(bytes, "FileAssetContents", "bytes", &script_payload);
+    });
+    push_object(&mut bytes, "Artboard", |bytes| {
+        push_f32(bytes, "Artboard", "width", 32.0);
+        push_f32(bytes, "Artboard", "height", 24.0);
+    });
+    if with_imported_drawable {
+        push_object(&mut bytes, "ScriptedDrawable", |bytes| {
+            push_uint(bytes, "ScriptedDrawable", "parentId", 0);
+            push_uint(bytes, "ScriptedDrawable", "scriptAssetId", 2);
+        });
+    }
+    bytes
+}
+
+#[test]
+fn command_built_scripted_drawable_loads_two_shaders_by_name() {
+    use nuxie_runtime::ArtboardInstance;
+    use nuxie_runtime::page_player::{
+        DriverFault, DriverRound, HostDriver, PagePlayer, Playback, SceneObject, SceneWriter, Step,
+    };
+    use nuxie_runtime::source::artboard::{Command, CommandValue, ObjectRef};
+
+    let mut factory = PersistentFactory::new(GpuRecordingFactory::new());
+    let scripted = import_unsigned_scripted(
+        &two_shaders_file(false),
+        &mut factory,
+        None,
+        FileImportLimits::new(),
+        ScriptExecutionLimits::new(),
+    )
+    .expect("two-shader file imports");
+    let mut board =
+        ArtboardInstance::from_native(scripted.native_file().clone(), 0).expect("default artboard");
+    let mut playback = Playback::StaticArtboard;
+    let player = PagePlayer::default();
+
+    let type_key = |name: &str| definition_by_name(name).expect("schema type").type_key.int;
+    let commands = vec![
+        Command::Create {
+            id: 1,
+            kind: type_key("LayoutComponent"),
+            parent: Some(ObjectRef::Loaded(0)),
+            after: None,
+        },
+        Command::Create {
+            id: 2,
+            kind: type_key("ScriptedDrawable"),
+            parent: Some(ObjectRef::Id(1)),
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(2),
+            property: property_key("ScriptedDrawable", "scriptAssetId"),
+            value: CommandValue::Asset("TwoShaders".into()),
+        },
+    ];
+
+    struct ApplyOnce(RefCell<Option<Vec<Command>>>);
+    impl HostDriver for ApplyOnce {
+        fn drive(
+            &mut self,
+            round: DriverRound<'_>,
+            scene: &mut SceneWriter<'_>,
+        ) -> Result<(), DriverFault> {
+            if round.index == 0
+                && let Some(commands) = self.0.borrow_mut().take()
+            {
+                let receipt = scene
+                    .apply_commands(&SceneObject::root(0), &commands)
+                    .expect("scripted drawable command batch applies");
+                assert!(receipt.rebuilt);
+            }
+            Ok(())
+        }
+    }
+
+    player
+        .set_driver(Some(Box::new(ApplyOnce(RefCell::new(Some(commands))))))
+        .expect("driver installs");
+    player
+        .step(&mut board, &mut playback, Step::default(), &[], None)
+        .expect("step runs");
+    player.set_driver(None).expect("driver clears");
+
+    let mut renderer = factory.borrow().inner.make_renderer();
+    board.native_handle().draw(&mut renderer);
+
+    let factory_ref = factory.borrow();
+    let occurrences = factory_ref.shader_occurrences.borrow();
+    let sources: Vec<&str> = occurrences
+        .iter()
+        .map(|shader| {
+            shader
+                .as_any()
+                .downcast_ref::<TestGpuCanvasShader>()
+                .expect("test shader occurrence")
+                .0
+                .source
+                .as_str()
+        })
+        .collect();
+    assert_eq!(sources.len(), 2, "both named shaders must resolve");
+    assert!(sources[0].contains("shader-one"), "{}", sources[0]);
+    assert!(sources[1].contains("shader-two"), "{}", sources[1]);
+    assert_eq!(factory_ref.gpu.pipelines.borrow().len(), 2);
+    assert_eq!(factory_ref.gpu.draws.get(), 2);
+    drop(occurrences);
+    let stream = factory_ref.inner.stream();
+    assert!(stream.contains("drawImage image=0"), "{stream}");
+
+    // Confirm parity with the same two-shader script on the imported route.
+    let mut imported_factory = PersistentFactory::new(GpuRecordingFactory::new());
+    let (_imported_file, imported_artboard) =
+        import_default_artboard(&two_shaders_file(true), &mut imported_factory);
+    let mut imported_renderer = imported_factory.borrow().inner.make_renderer();
+    imported_artboard.advance_default(0.0);
+    imported_artboard.draw(&mut imported_renderer);
+    let imported_ref = imported_factory.borrow();
+    assert_eq!(imported_ref.shader_occurrences.borrow().len(), 2);
+    assert_eq!(imported_ref.gpu.pipelines.borrow().len(), 2);
+    assert_eq!(imported_ref.gpu.draws.get(), 2);
+}

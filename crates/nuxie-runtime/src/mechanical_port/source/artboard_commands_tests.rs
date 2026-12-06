@@ -19194,3 +19194,7 @@ mod motions;
 // Motion that follows a scroll (UNIV-7604).
 #[path = "artboard_follow_tests.rs"]
 mod follow_tests;
+
+// Scripted drawables and value inputs by command (UNIV-7604).
+#[path = "artboard_scripted_tests.rs"]
+mod scripted_tests;

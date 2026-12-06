@@ -27,7 +27,11 @@ use crate::mechanical_port::source::{
         semantic_listener::SemanticListener,
     },
 };
-use std::{cell::RefCell, fmt, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    fmt,
+    rc::Rc,
+};
 
 /// What a pressable element took.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,6 +110,11 @@ fn says_pressable(record: &CoreHandle) -> bool {
 pub struct PressGroup {
     gesture: ListenerGroup,
     element: CoreHandle,
+    /// Pointer ids for which this group owns the pressed look (innermost
+    /// pressable that took each primary press).
+    press_look_pointers: RefCell<Vec<i32>>,
+    /// Last pressed-look held state synced to `self.element`.
+    held: Cell<bool>,
 }
 
 impl PressGroup {
@@ -113,6 +122,56 @@ impl PressGroup {
         Self {
             gesture: ListenerGroup::new_optional(None),
             element,
+            press_look_pointers: RefCell::new(Vec::new()),
+            held: Cell::new(false),
+        }
+    }
+
+    fn sync_pressed_look(&self) {
+        let now_held = !self.press_look_pointers.borrow().is_empty();
+        if self.held.get() != now_held {
+            self.held.set(now_held);
+            crate::mechanical_port::source::layout_component::LayoutComponent::set_pressed_held_occurrence(
+                &self.element,
+                now_held,
+            );
+        }
+    }
+
+    fn add_press_look_pointer(&self, pointer_id: i32) {
+        let mut pointers = self.press_look_pointers.borrow_mut();
+        if !pointers.contains(&pointer_id) {
+            pointers.push(pointer_id);
+        }
+        drop(pointers);
+        self.sync_pressed_look();
+    }
+
+    fn remove_press_look_pointer(&self, pointer_id: i32) {
+        let mut pointers = self.press_look_pointers.borrow_mut();
+        let before = pointers.len();
+        pointers.retain(|&id| id != pointer_id);
+        let changed = pointers.len() != before;
+        drop(pointers);
+        if changed {
+            self.sync_pressed_look();
+        }
+    }
+
+    fn clear_press_look_pointers(&self) {
+        self.press_look_pointers.borrow_mut().clear();
+        self.sync_pressed_look();
+    }
+}
+
+impl Drop for PressGroup {
+    fn drop(&mut self) {
+        if self.held.get() {
+            self.held.set(false);
+            crate::mechanical_port::source::layout_component::LayoutComponent::set_pressed_held_occurrence(
+                &self.element,
+                false,
+            );
         }
     }
 }
@@ -137,13 +196,20 @@ impl ListenerGroupBehavior for PressGroup {
         self.gesture.tracked_pointer_ids()
     }
     fn cancel_pointer(&self, id: i32, position: Vec2D, timestamp: f32) -> bool {
-        self.gesture.cancel_pointer(id, position, timestamp)
+        let result = self.gesture.cancel_pointer(id, position, timestamp);
+        self.remove_press_look_pointer(id);
+        result
     }
     fn reset(&self, pointer_id: i32) {
         self.gesture.reset(pointer_id);
     }
     fn release_event(&self, pointer_id: i32) {
         self.gesture.release_event(pointer_id);
+        self.remove_press_look_pointer(pointer_id);
+    }
+    fn release_all_pointers(&self) {
+        self.gesture.release_all_pointers();
+        self.clear_press_look_pointers();
     }
     fn hover(&self, pointer_id: i32) {
         self.gesture.hover(pointer_id);
@@ -153,6 +219,7 @@ impl ListenerGroupBehavior for PressGroup {
     }
     fn disable(&self, pointer_id: i32) {
         self.gesture.disable(pointer_id);
+        self.remove_press_look_pointer(pointer_id);
     }
     fn is_consumed(&self) -> bool {
         self.gesture.is_consumed()
@@ -195,17 +262,23 @@ impl ListenerGroupBehavior for PressGroup {
                 if pointer.phase.get() != GestureClickPhase::Down {
                     pointer.phase.set(GestureClickPhase::Down);
                     pointer.button.set(button);
+                    if button == PointerButton::Primary && state_machine_instance.claim_press_look()
+                    {
+                        self.add_press_look_pointer(pointer_id);
+                    }
                 }
             } else if hit_event == ListenerType::Up
                 && pointer.phase.get() == GestureClickPhase::Down
                 && pointer.button.get() == button
             {
                 pointer.phase.set(GestureClickPhase::Clicked);
+                self.remove_press_look_pointer(pointer_id);
             }
         } else if (hit_event == ListenerType::Down || hit_event == ListenerType::Up)
             && (pointer.phase.get() != GestureClickPhase::Down || pointer.button.get() == button)
         {
             pointer.phase.set(GestureClickPhase::Out);
+            self.remove_press_look_pointer(pointer_id);
         }
         if pointer.phase.get() == GestureClickPhase::Clicked
             && pointer.button.get() == PointerButton::Primary

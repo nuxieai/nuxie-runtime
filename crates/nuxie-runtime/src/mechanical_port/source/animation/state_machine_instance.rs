@@ -3286,7 +3286,10 @@ impl HitComponent for HitTextStyleRuns {
                 if running_can_hit {
                     match hit_type {
                         ListenerType::Down => {
-                            result = sm.pointer_down(position, pointer_id, button)
+                            result = sm.pointer_down(position, pointer_id, button);
+                            if sm.press_look_claimed() {
+                                machine.note_press_look_claimed();
+                            }
                         }
                         ListenerType::Up => result = sm.pointer_up(position, pointer_id, button),
                         ListenerType::Move => {
@@ -3601,7 +3604,11 @@ impl HitComponent for HitNestedArtboard {
                     result = match hit_type {
                         ListenerType::Down => {
                             nested.set_pointer_scroll_clock(outer.pointer_scroll_clock());
-                            nested.pointer_down_at(local, timestamp, pointer_id, button)
+                            let down = nested.pointer_down_at(local, timestamp, pointer_id, button);
+                            if nested.press_look_claimed() {
+                                outer.note_press_look_claimed();
+                            }
+                            down
                         }
                         ListenerType::Up => {
                             nested.pointer_up_at(local, timestamp, pointer_id, button)
@@ -3987,7 +3994,11 @@ impl HitComponent for HitComponentList {
                     match hit_type {
                         ListenerType::Down => {
                             nested.set_pointer_scroll_clock(outer.pointer_scroll_clock());
-                            nested.pointer_down_at(local, timestamp, pointer_id, button)
+                            let down = nested.pointer_down_at(local, timestamp, pointer_id, button);
+                            if nested.press_look_claimed() {
+                                outer.note_press_look_claimed();
+                            }
+                            down
                         }
                         ListenerType::Up => {
                             nested.pointer_up_at(local, timestamp, pointer_id, button)
@@ -5103,6 +5114,11 @@ pub struct StateMachineInstance {
     /// unsorted draw order so the next advance sorts them even if the counter
     /// wrapped. Fits in struct padding.
     hit_sort_owed: bool,
+    /// Our layer (UNIV-7604): true once the innermost pressable hit during a
+    /// `Down` event has claimed the pressed look, so outer pressables that
+    /// still receive the bubbled tap do not also show their pressed look.
+    /// Fits in struct padding.
+    press_look_claimed: bool,
     reporting: Sidecar<SMIReporting>,
     bindables: Sidecar<SMIBindables>,
     // Shared cell preserves synchronous focus enqueue while the SMI is borrowed.
@@ -5327,6 +5343,7 @@ impl StateMachineInstance {
             draw_order_change_counter: 0,
             follows_tree: false,
             hit_sort_owed: false,
+            press_look_claimed: false,
             reporting: Sidecar::default(),
             bindables: Sidecar::default(),
             input_extras: Rc::new(RefCell::new(Sidecar::default())),
@@ -5458,6 +5475,7 @@ impl StateMachineInstance {
             draw_order_change_counter: 0,
             follows_tree: false,
             hit_sort_owed: false,
+            press_look_claimed: false,
             reporting: Sidecar::default(),
             bindables: Sidecar::default(),
             input_extras: Rc::new(RefCell::new(Sidecar::default())),
@@ -8042,6 +8060,24 @@ impl StateMachineInstance {
         }
     }
 
+    /// Our layer (UNIV-7604): claim the pressed look for the innermost
+    /// pressable during the current `Down` event.
+    pub(crate) fn claim_press_look(&mut self) -> bool {
+        if self.press_look_claimed {
+            return false;
+        }
+        self.press_look_claimed = true;
+        true
+    }
+
+    pub(crate) fn note_press_look_claimed(&mut self) {
+        self.press_look_claimed = true;
+    }
+
+    pub(crate) fn press_look_claimed(&self) -> bool {
+        self.press_look_claimed
+    }
+
     /// A CSS scroll here took `pointer_id`'s press as its drag started: the
     /// press is no longer a tap (docs/CSS_LAYOUT.md, 4.5). The host reads it
     /// from the root machine with [`Self::take_scroll_taken`].
@@ -8052,6 +8088,15 @@ impl StateMachineInstance {
         }
         self.scroll_taken_presses.push(pointer_id);
         self.scroll_taken.push(pointer_id);
+        // Release any press group holding this pointer so its pressed look
+        // eases back immediately even when the scroll lives in a hosted child.
+        for group in &self.listener_groups {
+            group.with_group(|group| {
+                if group.press_element().is_some() {
+                    group.cancel_pointer(pointer_id, Vec2D::default(), 0.0);
+                }
+            });
+        }
     }
 
     /// The pointers a CSS scroll took since the last read, here or in a
@@ -8231,6 +8276,7 @@ impl StateMachineInstance {
         let mut hit_opaque = false;
         // A new press starts a new drag (docs/CSS_LAYOUT.md, 4.5).
         if hit_type == ListenerType::Down {
+            self.press_look_claimed = false;
             self.css_drag_owners.retain(|&(id, _)| id != pointer_id);
             self.drag_holders.retain(|&id| id != pointer_id);
             self.scroll_taken_presses.retain(|&id| id != pointer_id);
@@ -9399,6 +9445,7 @@ impl StateMachineInstance {
             draw_order_change_counter: _,
             follows_tree: _,
             hit_sort_owed: _,
+            press_look_claimed: _,
         } = self;
     }
 

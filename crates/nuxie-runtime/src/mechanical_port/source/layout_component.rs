@@ -2144,6 +2144,147 @@ impl LayoutComponent {
         true
     }
 
+    /// Our layer (UNIV-7604): read this CSS box's pressed-look properties
+    /// (`pressBackgroundColor`, `pressOpacity`, `pressScale`).
+    pub(crate) fn press_look_spec(&self) -> (Option<u32>, Option<f32>, Option<f32>) {
+        let Some(record) = self.css_record() else {
+            return (None, None, None);
+        };
+        record
+            .with_downcast::<crate::css_layout::LayoutCssStyle, _>(|record| {
+                (
+                    record.press_background_color(),
+                    record.press_opacity(),
+                    record.press_scale(),
+                )
+            })
+            .unwrap_or((None, None, None))
+    }
+
+    pub(crate) fn has_press_look(&self) -> bool {
+        let (bg, opacity, scale) = self.press_look_spec();
+        bg.is_some() || opacity.is_some() || scale.is_some()
+    }
+
+    fn has_press_background_color(&self) -> bool {
+        self.press_look_spec().0.is_some()
+    }
+
+    /// Our layer (UNIV-7604): current pressed-look ease amount in `0.0..=1.0`.
+    pub(crate) fn pressed_amount(&self) -> f32 {
+        self.layout_data.press_look.amount
+    }
+
+    /// Our layer (UNIV-7604): whether this box's pressed look is currently
+    /// easing and has at least one pressed-look property set.
+    pub(crate) fn is_easing_pressed_look(&self) -> bool {
+        self.is_css_mode()
+            && !self.is_artboard()
+            && !self.is_collapsed()
+            && self.layout_data.press_look.easing
+            && self.has_press_look()
+    }
+
+    /// Our layer (UNIV-7604): own opacity including the pressed-look
+    /// multiplier (`pressOpacity`), without mutating authored `opacity`.
+    pub(crate) fn effective_own_opacity(&self) -> f32 {
+        let own = self.base.opacity();
+        let amount = self.layout_data.press_look.amount;
+        if amount <= 0.0 || !self.is_css_mode() || self.is_artboard() {
+            return own;
+        }
+        let Some(press_opacity) = self.press_look_spec().1 else {
+            return own;
+        };
+        (own * (1.0 + (press_opacity - 1.0) * amount)).clamp(0.0, 1.0)
+    }
+
+    /// Our layer (UNIV-7604): live pressed-look scale multiplier, or 1.0 when
+    /// unset or at rest.
+    pub(crate) fn pressed_scale_factor(&self) -> f32 {
+        let amount = self.layout_data.press_look.amount;
+        if amount <= 0.0 || !self.is_css_mode() || self.is_artboard() {
+            return 1.0;
+        }
+        let Some(press_scale) = self.press_look_spec().2 else {
+            return 1.0;
+        };
+        1.0 + (press_scale - 1.0) * amount
+    }
+
+    /// Our layer (UNIV-7604): pressed background color and current ease amount
+    /// when both are active.
+    fn pressed_background_color(&self) -> Option<(u32, f32)> {
+        let amount = self.layout_data.press_look.amount;
+        if amount <= 0.0 || !self.is_css_mode() || self.is_artboard() {
+            return None;
+        }
+        Some((self.press_look_spec().0?, amount))
+    }
+
+    /// Our layer (UNIV-7604): update whether a press group holds this box.
+    pub(crate) fn set_pressed_held_occurrence(owner: &CoreHandle, held: bool) {
+        let needs_path = owner
+            .with_mut(|object| {
+                let layout = object.as_layout_component_mut()?;
+                if !layout.is_css_mode() || layout.is_artboard() {
+                    return None;
+                }
+                layout.layout_data.press_look.set_held(held);
+                Some(held && layout.has_press_background_color() && layout.render_paths.is_none())
+            })
+            .flatten()
+            .unwrap_or(false);
+        if needs_path {
+            ComponentOccurrenceHandle::Authored(owner.clone()).add_dirt(ComponentDirt::PATH, false);
+        }
+    }
+
+    /// Our layer (UNIV-7604): follow a live `Set` of `pressBackgroundColor`,
+    /// `pressOpacity`, or `pressScale` without rebuilding or reflowing.
+    pub(crate) fn press_look_property_changed_occurrence(owner: &CoreHandle, key: u16) {
+        use crate::css_layout::keys;
+        let state = owner
+            .with_mut(|object| {
+                let layout = object.as_layout_component_mut()?;
+                if !layout.is_css_mode() || layout.is_artboard() {
+                    return None;
+                }
+                let amount = layout.layout_data.press_look.amount;
+                let needs_path = key == keys::PRESS_BACKGROUND_COLOR
+                    && layout.has_press_background_color()
+                    && layout.render_paths.is_none();
+                Some((amount > 0.0, needs_path))
+            })
+            .flatten();
+        let Some((active, needs_path)) = state else {
+            return;
+        };
+        if needs_path {
+            ComponentOccurrenceHandle::Authored(owner.clone()).add_dirt(ComponentDirt::PATH, false);
+        }
+        if !active {
+            return;
+        }
+        match key {
+            keys::PRESS_BACKGROUND_COLOR => crate::css_layout::record::mark_drawn_changed(owner),
+            keys::PRESS_OPACITY => {
+                ComponentOccurrenceHandle::Authored(owner.clone())
+                    .add_dirt(ComponentDirt::RENDER_OPACITY, true);
+                crate::css_layout::record::mark_drawn_changed(owner);
+            }
+            keys::PRESS_SCALE => {
+                owner.with_mut(|object| {
+                    if let Some(layout) = object.as_layout_component_mut() {
+                        CoreCapabilities::world_transform_mark_dirty(layout);
+                    }
+                });
+                crate::css_layout::record::mark_drawn_changed(owner);
+            }
+            _ => {}
+        }
+    }
+
     pub fn build_own_transform(&self) -> Mat2D {
         self.build_own_transform_with(
             self.own_transform_values(),
@@ -2151,6 +2292,7 @@ impl LayoutComponent {
             self.pivot_origin_x(),
             self.pivot_origin_y(),
             self.layout_data.drag_offset,
+            self.pressed_scale_factor(),
         )
     }
     /// Nuxie: this box's own transform at its resting place: only its keyed
@@ -2162,6 +2304,7 @@ impl LayoutComponent {
             self.pivot_origin_x(),
             self.pivot_origin_y(),
             Vec2D::default(),
+            1.0,
         )
     }
     fn own_transform_values(&self) -> OwnTransformValues {
@@ -2197,6 +2340,8 @@ impl LayoutComponent {
                 self.pivot_origin_y() * size.y,
             ),
             Vec2D::default(),
+            1.0,
+            Vec2D::default(),
         )
     }
     /// Nuxie: `build_own_transform` with its pivot taken from `size`, as a
@@ -2211,6 +2356,8 @@ impl LayoutComponent {
                 self.pivot_origin_y() * size.y,
             ),
             self.layout_data.drag_offset,
+            self.pressed_scale_factor(),
+            Vec2D::new(0.5 * size.x, 0.5 * size.y),
         )
     }
     fn build_own_transform_with(
@@ -2220,12 +2367,15 @@ impl LayoutComponent {
         origin_x: f32,
         origin_y: f32,
         drag_offset: Vec2D,
+        press_scale: f32,
     ) -> Mat2D {
         self.build_own_transform_sized(
             values,
             composes_layout_offset,
             self.origin_offset_with(origin_x, origin_y),
             drag_offset,
+            press_scale,
+            self.origin_offset_with(0.5, 0.5),
         )
     }
     fn build_own_transform_sized(
@@ -2234,6 +2384,8 @@ impl LayoutComponent {
         composes_layout_offset: bool,
         pivot: Vec2D,
         drag_offset: Vec2D,
+        press_scale: f32,
+        center: Vec2D,
     ) -> Mat2D {
         // Outermost, matching TransformComponent's T * R * S, so the offset is
         // not rotated or scaled by our own transform.
@@ -2264,6 +2416,18 @@ impl LayoutComponent {
             }
             own *= local;
         }
+        // Our layer (UNIV-7604): pressed-look scale multiplies the drawn scale
+        // about the box's center without touching authored scale or layout.
+        if press_scale != 1.0 {
+            let mut press = Mat2D::identity();
+            press.scale_by_values(press_scale, press_scale);
+            if center.x != 0.0 || center.y != 0.0 {
+                press = Mat2D::from_translate(center.x, center.y)
+                    * press
+                    * Mat2D::from_translate(-center.x, -center.y);
+            }
+            own *= press;
+        }
         own
     }
     pub fn update_transform(&mut self) {
@@ -2283,6 +2447,7 @@ impl LayoutComponent {
             origin_x,
             origin_y,
             Vec2D::default(),
+            1.0,
         );
         self.base
             .base
@@ -2499,7 +2664,8 @@ impl LayoutComponent {
     /// (`keeps_scope_hidden`), and draws none of its own paints. Read by both
     /// `draw_proxy_scoped` and the group-opacity bounds walk (`drawn_run`).
     pub(crate) fn proxy_paints(&self) -> bool {
-        !self.keeps_scope_hidden() && self.has_shape_paints()
+        !self.keeps_scope_hidden()
+            && (self.has_shape_paints() || self.pressed_background_color().is_some())
     }
     pub fn shape_paint_container(&self) -> &ShapePaintContainer {
         &self.paints
@@ -2680,8 +2846,9 @@ impl LayoutComponent {
             || self.base.base.base.base.base.y() != 0.0
             || self.rotation() != 0.0
             || self.scale_x() != 1.0
-            || self.scale_y() != 1.0;
-        (self.base.opacity() < 1.0, transformed)
+            || self.scale_y() != 1.0
+            || self.pressed_scale_factor() != 1.0;
+        (self.effective_own_opacity() < 1.0, transformed)
     }
 
     pub(crate) fn css_effect_stacking_context(&self) -> bool {
@@ -3295,14 +3462,56 @@ impl LayoutComponent {
     }
     fn draw_own_paints(&mut self, renderer: &mut Renderer) {
         let world = self.shape_world_transform();
+        let press_bg = self.pressed_background_color();
         // The paint list can't change while this LayoutComponent is borrowed.
         let paints = self.paints.cells().paints();
         let css_paints = self
             .render_paths
             .as_ref()
             .is_some_and(|paths| !paths.borrow().css_paints.is_empty());
+        let has_solid_fill = press_bg.is_some()
+            && paints.iter().any(|paint| {
+                !(css_paints && self.is_css_paint(&paint.handle))
+                    && Self::solid_fill_paint_info(&paint.handle).is_some()
+            });
+        let mut drew_fallback_press_bg = false;
         for paint in paints.iter() {
+            if let Some((target_color, amount)) = press_bg
+                && !has_solid_fill
+                && !drew_fallback_press_bg
+                && !self.is_css_outer_shadow(&paint.handle)
+            {
+                self.draw_pressed_background_fill(
+                    renderer,
+                    world,
+                    0x0000_0000,
+                    target_color,
+                    amount,
+                    self.child_opacity(),
+                    nuxie_render_api::BlendMode::SrcOver,
+                    None,
+                );
+                drew_fallback_press_bg = true;
+            }
             if css_paints && self.draw_css_paint(renderer, &paint.handle, world) {
+                continue;
+            }
+            if let Some((target_color, amount)) = press_bg
+                && let Some((visible, base_color, render_opacity, blend_mode, fill_rule)) =
+                    Self::solid_fill_paint_info(&paint.handle)
+            {
+                if visible {
+                    self.draw_pressed_background_fill(
+                        renderer,
+                        world,
+                        base_color,
+                        target_color,
+                        amount,
+                        render_opacity,
+                        blend_mode,
+                        fill_rule,
+                    );
+                }
                 continue;
             }
             // A plain paint whose loan, and its mutator's, would succeed and run
@@ -3374,6 +3583,111 @@ impl LayoutComponent {
                 );
             });
         }
+        if let Some((target_color, amount)) = press_bg
+            && !has_solid_fill
+            && !drew_fallback_press_bg
+        {
+            self.draw_pressed_background_fill(
+                renderer,
+                world,
+                0x0000_0000,
+                target_color,
+                amount,
+                self.child_opacity(),
+                nuxie_render_api::BlendMode::SrcOver,
+                None,
+            );
+        }
+    }
+
+    fn is_css_paint(&self, paint: &CoreHandle) -> bool {
+        self.render_paths
+            .as_ref()
+            .is_some_and(|paths| paths.borrow().css_paints.iter().any(|s| &s.paint == paint))
+    }
+
+    fn is_css_outer_shadow(&self, paint: &CoreHandle) -> bool {
+        matches!(
+            css_paint_kind(paint),
+            Some(CssPaintKind::Shadow { inset: false, .. })
+        )
+    }
+
+    /// If `paint` is a `Fill` driven by a `SolidColor`, return its visibility,
+    /// authored ARGB color, render opacity, blend mode and fill rule.
+    fn solid_fill_paint_info(
+        paint: &CoreHandle,
+    ) -> Option<(bool, u32, f32, nuxie_render_api::BlendMode, Option<u32>)> {
+        use crate::mechanical_port::source::shapes::paint::{
+            shape_paint::{ShapePaintType, blend_mode_for_value},
+            shape_paint_mutator::ShapePaintMutator,
+            solid_color::SolidColor,
+        };
+        let (visible, mutator, blend_mode, fill_rule) = paint
+            .with(|object| {
+                let behavior = object.as_shape_paint_behavior()?;
+                if behavior.paint_type() != ShapePaintType::Fill {
+                    return None;
+                }
+                let shape_paint = behavior.shape_paint();
+                Some((
+                    shape_paint.base.is_visible(),
+                    shape_paint.paint()?,
+                    blend_mode_for_value(shape_paint.base.blend_mode_value()),
+                    behavior.fill_rule(),
+                ))
+            })
+            .flatten()?;
+        let (color, render_opacity) = mutator.with_downcast::<SolidColor, _>(|solid| {
+            (solid.base.color_value() as u32, solid.render_opacity())
+        })?;
+        Some((visible, color, render_opacity, blend_mode, fill_rule))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_pressed_background_fill(
+        &mut self,
+        renderer: &mut Renderer,
+        world: Mat2D,
+        base_color: u32,
+        target_color: u32,
+        amount: f32,
+        render_opacity: f32,
+        blend_mode: nuxie_render_api::BlendMode,
+        fill_rule: Option<u32>,
+    ) {
+        use crate::mechanical_port::source::shapes::paint::color::{
+            color_alpha, color_modulate_opacity,
+        };
+        let mixed = crate::live_move::blend_color(base_color, target_color, amount);
+        let draw_color = color_modulate_opacity(mixed, render_opacity);
+        if color_alpha(draw_color) == 0 {
+            return;
+        }
+        let Some(factory) = self.with_artboard(|artboard| artboard.factory()).flatten() else {
+            return;
+        };
+        let Some(mut path) = self.local_path() else {
+            return;
+        };
+        let render_path = path.render_path_with_deferred_factory(&|| factory.clone());
+        if let Some(rule) = fill_rule {
+            match rule {
+                0 => render_path.fill_rule(nuxie_render_api::FillRule::NonZero),
+                1 => render_path.fill_rule(nuxie_render_api::FillRule::EvenOdd),
+                2 => render_path.fill_rule(nuxie_render_api::FillRule::Clockwise),
+                _ => {}
+            }
+        }
+        let render_path = path.existing_render_path();
+        let mut paint = factory.with_factory_mut(|factory| factory.make_render_paint());
+        paint.style(nuxie_render_api::RenderPaintStyle::Fill);
+        paint.color(draw_color);
+        paint.blend_mode(blend_mode);
+        renderer.save();
+        renderer.transform(nuxie_render_api::Mat2D(*world.values()));
+        renderer.draw_path(render_path, paint.as_ref());
+        renderer.restore();
     }
     /// Draw `paint` with its CSS geometry (docs/CSS_LAYOUT.md, 4.2), when it
     /// has one. A shadow's feather blurs the path the box gives it, offset
@@ -3525,7 +3839,8 @@ impl LayoutComponent {
             if self.is_hidden_except_in_place()
                 || (self.paints.shape_paints().is_empty()
                     && !self.clips()
-                    && !self.has_layout_flag(LayoutComponentFlags::HasForegroundDrawable))
+                    && !self.has_layout_flag(LayoutComponentFlags::HasForegroundDrawable)
+                    && !self.has_press_background_color())
             {
                 return;
             }
@@ -7295,18 +7610,54 @@ impl LayoutComponent {
         }
         let animate = flags.0 & (AdvanceFlags::ANIMATE.0 | AdvanceFlags::ADVANCE_NESTED.0) != 0;
         // isCollapsed, then applyInterpolation's opening test, under one loan:
-        // nothing runs between them. Only an interpolating layout goes on.
-        let interpolating = owner
+        // nothing runs between them. Also check pressed-look easing here so a
+        // box without a pressed look skips extra borrows.
+        let (collapsed, interpolating, press_look_due) = owner
             .with_mut(|object| {
                 let layout = object.as_layout_component_mut().unwrap();
-                !layout.is_collapsed() && Self::interpolation_pending(layout, animate)
+                let collapsed = layout.is_collapsed();
+                let interpolating = !collapsed && Self::interpolation_pending(layout, animate);
+                let press_look_due = !collapsed && layout.is_easing_pressed_look();
+                (collapsed, interpolating, press_look_due)
             })
-            .unwrap_or(false);
+            .unwrap_or((true, false, false));
+        if collapsed {
+            return false;
+        }
+        let within_leaving = (interpolating || press_look_due) && Self::is_within_leaving(owner);
         // Our layer (UNIV-7710): a box in a leaving box, across mounts, is
         // held where it is drawn; its transition never advances again.
-        interpolating
-            && !Self::is_within_leaving(owner)
-            && Self::apply_interpolation_occurrence(owner, elapsed, animate)
+        let mut updated = interpolating
+            && !within_leaving
+            && Self::apply_interpolation_occurrence(owner, elapsed, animate);
+        // Our layer (UNIV-7604): advance the 120 ms pressed-look ease.
+        if press_look_due && !within_leaving {
+            let (changed, has_bg, has_opacity, has_scale) = owner
+                .with_mut(|object| {
+                    let layout = object.as_layout_component_mut().unwrap();
+                    let changed = layout.layout_data.press_look.advance(elapsed);
+                    if !changed {
+                        return (false, false, false, false);
+                    }
+                    let (bg, opacity, scale) = layout.press_look_spec();
+                    if scale.is_some() {
+                        CoreCapabilities::world_transform_mark_dirty(layout);
+                    }
+                    (true, bg.is_some(), opacity.is_some(), scale.is_some())
+                })
+                .unwrap_or((false, false, false, false));
+            if changed {
+                if has_opacity {
+                    ComponentOccurrenceHandle::Authored(owner.clone())
+                        .add_dirt(ComponentDirt::RENDER_OPACITY, true);
+                }
+                if has_bg || has_opacity || has_scale {
+                    crate::css_layout::record::mark_drawn_changed(owner);
+                }
+                updated = true;
+            }
+        }
+        updated
     }
 
     /// applyInterpolation's opening test: an animating layout whose current
@@ -7450,15 +7801,29 @@ impl LayoutComponent {
         if Self::is_within_leaving(owner) {
             return false;
         }
-        let ended = owner
-            .with_mut(|object| object.as_layout_component_mut().map(Self::reset_in_place))
+        let (ended, press_reset) = owner
+            .with_mut(|object| {
+                let layout = object.as_layout_component_mut()?;
+                let layout_ended = layout.reset_in_place();
+                let press_was_shown = layout.layout_data.press_look.amount > 0.0;
+                let press_reset = layout.layout_data.press_look.reset();
+                if press_was_shown {
+                    CoreCapabilities::world_transform_mark_dirty(layout);
+                }
+                Some((layout_ended, (press_reset, press_was_shown)))
+            })
             .flatten()
-            .unwrap_or(false);
+            .unwrap_or((false, (false, false)));
         if ended {
             Self::propagate_size_occurrence(owner);
             Self::place_css_content_occurrence(owner);
         }
-        ended
+        if press_reset.1 {
+            ComponentOccurrenceHandle::Authored(owner.clone())
+                .add_dirt(ComponentDirt::RENDER_OPACITY, true);
+            crate::css_layout::record::mark_drawn_changed(owner);
+        }
+        ended || press_reset.0
     }
 
     /// `reset_in_place_occurrence` on this layout alone; the caller places

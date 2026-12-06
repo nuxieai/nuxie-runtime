@@ -2222,21 +2222,30 @@ impl LayoutComponent {
         Some((self.press_look_spec().0?, amount))
     }
 
-    /// Our layer (UNIV-7604): update whether a press group holds this box.
+    /// Our layer (UNIV-7604, UNIV-8142): update whether a press group holds
+    /// this box, waking any quiet host row when an ease starts or reverses.
     pub(crate) fn set_pressed_held_occurrence(owner: &CoreHandle, held: bool) {
-        let needs_path = owner
+        let state = owner
             .with_mut(|object| {
                 let layout = object.as_layout_component_mut()?;
                 if !layout.is_css_mode() || layout.is_artboard() {
                     return None;
                 }
-                layout.layout_data.press_look.set_held(held);
-                Some(held && layout.has_press_background_color() && layout.render_paths.is_none())
+                let changed = layout.layout_data.press_look.set_held(held);
+                let wake = changed && layout.is_easing_pressed_look();
+                let needs_path =
+                    held && layout.has_press_background_color() && layout.render_paths.is_none();
+                Some((wake, needs_path))
             })
-            .flatten()
-            .unwrap_or(false);
+            .flatten();
+        let Some((wake, needs_path)) = state else {
+            return;
+        };
         if needs_path {
             ComponentOccurrenceHandle::Authored(owner.clone()).add_dirt(ComponentDirt::PATH, false);
+        }
+        if wake {
+            crate::css_layout::record::mark_drawn_changed(owner);
         }
     }
 
@@ -8167,6 +8176,9 @@ impl LayoutComponent {
     }
     pub fn quiet_state(&self) -> crate::source::advancing_component::QuietState {
         use crate::source::advancing_component::QuietState;
+        if self.is_easing_pressed_look() {
+            return QuietState::Busy;
+        }
         if self.is_collapsed()
             || !self.animates()
             || self.style.is_none()

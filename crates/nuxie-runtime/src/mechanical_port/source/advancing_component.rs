@@ -56,6 +56,8 @@ impl AdvancingComponentHandle {
             crate::source::text::text::Text::advance_component_occurrence
         } else if component.is_type_of(crate::source::generated::scripted::scripted_path_effect_base::ScriptedPathEffectBase::TYPE_KEY) {
             crate::source::scripted::scripted_path_effect::ScriptedPathEffect::advance_occurrence
+        } else if component.is_type_of(crate::drag_source::DragSource::TYPE_KEY) {
+            crate::drag_source::DragSource::advance_component_occurrence
         } else {
             advance_dynamic
         };
@@ -179,6 +181,7 @@ impl dyn AdvancingComponent {
             | ScriptedLayoutBase::TYPE_KEY
             | ScriptedTransitionBase::TYPE_KEY
             | ScriptedPathEffectBase::TYPE_KEY
+            | crate::drag_source::DragSource::TYPE_KEY
             | crate::source::generated::shapes::paint::paint_image_base::PaintImageBase::TYPE_KEY => {
                 Some(AdvancingComponentHandle::classified(component))
             }

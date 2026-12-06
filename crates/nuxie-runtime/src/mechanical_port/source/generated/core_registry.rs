@@ -9409,6 +9409,15 @@ impl CoreRegistry {
         ) {
             return;
         }
+        // Nuxie DragSource.axis.
+        if crate::drag_source::DragSource::set_uint_property(
+            object.as_registry_any_mut(),
+            property_key,
+            value,
+            completion,
+        ) {
+            return;
+        }
         if crate::css_text::is_property(property_key)
             && let Some(record) = object
                 .as_registry_any_mut()
@@ -9867,6 +9876,15 @@ impl CoreRegistry {
         ) {
             return;
         }
+        // Nuxie DragSource.armedPositive and armedNegative.
+        if crate::drag_source::DragSource::set_bool_property(
+            object.as_registry_any_mut(),
+            property_key,
+            value,
+            completion,
+        ) {
+            return;
+        }
         if crate::video::properties::field_id(property_key) == Some(4) {
             if let Some(video) = object
                 .as_registry_any_mut()
@@ -9990,6 +10008,15 @@ impl CoreRegistry {
         }
         // Nuxie AnimationFollow.rangeStart and rangeEnd.
         if crate::animation_follow::AnimationFollow::set_double_property(
+            object.as_registry_any_mut(),
+            property_key,
+            value,
+            completion,
+        ) {
+            return;
+        }
+        // Nuxie DragSource.travel.
+        if crate::drag_source::DragSource::set_double_property(
             object.as_registry_any_mut(),
             property_key,
             value,
@@ -10195,6 +10222,12 @@ impl CoreRegistry {
             object.as_registry_any(),
             property_key,
         ) {
+            return value;
+        }
+        // Nuxie DragSource.axis.
+        if let Some(value) =
+            crate::drag_source::DragSource::uint_property(object.as_registry_any(), property_key)
+        {
             return value;
         }
         if crate::css_text::is_property(property_key)
@@ -10572,6 +10605,12 @@ impl CoreRegistry {
         ) {
             return value;
         }
+        // Nuxie DragSource.armedPositive and armedNegative.
+        if let Some(value) =
+            crate::drag_source::DragSource::bool_property(object.as_registry_any(), property_key)
+        {
+            return value;
+        }
         if crate::video::properties::field_id(property_key) == Some(4) {
             return object
                 .as_registry_any()
@@ -10681,6 +10720,12 @@ impl CoreRegistry {
             object.as_registry_any(),
             property_key,
         ) {
+            return value;
+        }
+        // Nuxie DragSource.travel.
+        if let Some(value) =
+            crate::drag_source::DragSource::double_property(object.as_registry_any(), property_key)
+        {
             return value;
         }
         // Nuxie SpringInterpolator's bounce, stiffness, damping and mass.
@@ -11147,6 +11192,10 @@ impl CoreRegistry {
         }
         // Nuxie AnimationFollow's properties.
         if let Some(field) = crate::animation_follow::AnimationFollow::field_id(property_key) {
+            return field;
+        }
+        // Nuxie DragSource's properties.
+        if let Some(field) = crate::drag_source::DragSource::field_id(property_key) {
             return field;
         }
         // Nuxie ArtboardComponentList.rowArtboardId is a uint.
@@ -12537,6 +12586,12 @@ impl CoreRegistry {
             return object
                 .as_registry_any()
                 .is::<crate::animation_follow::AnimationFollow>();
+        }
+        // Nuxie DragSource's properties.
+        if crate::drag_source::DragSource::field_id(property_key as i32).is_some() {
+            return object
+                .as_registry_any()
+                .is::<crate::drag_source::DragSource>();
         }
         // Nuxie TextStyleDecoration.line, so keyed and host writes reach it.
         if property_key == u32::from(crate::text_decoration::LINE_PROPERTY_KEY) {

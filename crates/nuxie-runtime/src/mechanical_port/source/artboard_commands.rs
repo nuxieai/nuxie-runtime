@@ -1104,6 +1104,8 @@ const ACCEPTED_VALUES: &[(u16, &[RangeInclusive<u32>])] = &[
     // AnimationFollow: axis (0 y, 1 x) and rangeUnit (0 points, 1 fraction).
     (crate::animation_follow::AXIS_PROPERTY_KEY, &[0..=1]),
     (crate::animation_follow::RANGE_UNIT_PROPERTY_KEY, &[0..=1]),
+    // DragSource: axis (0 y, 1 x).
+    (crate::drag_source::AXIS_PROPERTY_KEY, &[0..=1]),
     // A frame rate of 0 is not listed here: it is refused by the judge the
     // reader holds on (`LinearAnimationCells::hold`), which the batch asks
     // of the animation once its sets are read (`MotionPlan::check_timing`).
@@ -1120,12 +1122,16 @@ const ACCEPTED_VALUES: &[(u16, &[RangeInclusive<u32>])] = &[
     ),
 ];
 
-/// Whether a whole-number `value` is one `property` takes.
+/// Whether a whole-number `value` is one `property` takes, or a number value
+/// meets a property's lower bound (`DragSource.travel >= 0`).
 pub(super) fn value_accepted(property: u16, value: &CommandValue) -> bool {
-    let CommandValue::Unsigned(value) = value else {
-        return true;
-    };
-    whole_number_accepted(property, *value)
+    match value {
+        CommandValue::Unsigned(value) => whole_number_accepted(property, *value),
+        CommandValue::Number(value) if property == crate::drag_source::TRAVEL_PROPERTY_KEY => {
+            *value >= 0.0
+        }
+        _ => true,
+    }
 }
 
 /// Whether `value` is one the readers of `property` take (`ACCEPTED_VALUES`),
@@ -1225,6 +1231,9 @@ pub(super) const SET_CLASSES: &[(&str, SetClass, &[&str])] = &[
     ("Dash", SetClass::Value, &["length", "lengthIsPercentage"]),
     ("DashPath", SetClass::Value, &["offset", "offsetIsPercentage"]),
     ("DistanceConstraint", SetClass::Value, &["distance", "modeValue"]),
+    // No change callback, and none needed: DragSource reads these fresh on
+    // drag, lift, and follow sampling.
+    ("DragSource", SetClass::Value, &["armedNegative", "armedPositive", "axis", "travel"]),
     ("DraggableConstraint", SetClass::Value, &["directionValue"]),
     ("DrawRules", SetClass::Value, &["drawTargetId"]),
     ("DrawTarget", SetClass::Value, &["placementValue"]),
@@ -2124,6 +2133,21 @@ impl Artboard {
     pub fn command_object(&self, id: CommandId) -> Option<CoreHandle> {
         let tree = self.command_tree.as_ref()?;
         tree.ids.get(&id).map(|(handle, _)| handle.clone())
+    }
+
+    /// Name `handle` as a command names it: by the `CommandId` its `Create`
+    /// gave it, or by its loaded table index.
+    pub(crate) fn command_name_of(&self, handle: &CoreHandle) -> Option<ObjectRef> {
+        if let Some(tree) = self.command_tree.as_deref()
+            && let Some((&id, _)) = tree.ids.iter().find(|(_, (object, _))| object == handle)
+        {
+            return Some(ObjectRef::Id(id));
+        }
+        self.objects
+            .iter()
+            .position(|slot| slot.as_ref() == Some(handle))
+            .and_then(|index| u32::try_from(index).ok())
+            .map(ObjectRef::Loaded)
     }
 
     /// The highest command id given on this instance (`IdMark`): a batch

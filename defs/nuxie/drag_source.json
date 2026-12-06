@@ -1,0 +1,42 @@
+{
+  "name": "DragSource",
+  "key": {
+    "int": 60007,
+    "string": "dragsource"
+  },
+  "extends": "component.json",
+  "properties": {
+    "axis": {
+      "type": "uint8",
+      "key": {
+        "int": 60044
+      },
+      "initialValue": "0",
+      "description": "Which axis the drag moves on: 0 for y, 1 for x."
+    },
+    "armedPositive": {
+      "type": "bool",
+      "key": {
+        "int": 60045
+      },
+      "initialValue": "false",
+      "description": "Whether a lift at or past 64 points in the positive direction (+x right on x, +y down on y) reports a swipe."
+    },
+    "armedNegative": {
+      "type": "bool",
+      "key": {
+        "int": 60046
+      },
+      "initialValue": "false",
+      "description": "Whether a lift at or past 64 points in the negative direction (-x left on x, -y up on y) reports a swipe."
+    },
+    "travel": {
+      "type": "double",
+      "key": {
+        "int": 60047
+      },
+      "initialValue": "0",
+      "description": "Declared travel in points for fraction-unit AnimationFollow ranges (0 when none is declared)."
+    }
+  }
+}

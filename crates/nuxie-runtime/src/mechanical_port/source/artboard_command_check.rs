@@ -436,6 +436,16 @@ impl Artboard {
                             }
                         } else if matches!(parent_target, Target::Existing(..)) {
                             return Err(refuse(BatchProblem::ParentNotNew(*parent)));
+                        } else if *kind == crate::drag_source::DragSource::TYPE_KEY {
+                            let parent_is_box = match &parent_target {
+                                Target::Existing(handle, _) => {
+                                    handle.is_type_of(LayoutComponentBase::TYPE_KEY)
+                                }
+                                Target::New(index) => is_layout_kind(creates[*index].kind),
+                            };
+                            if !parent_is_box {
+                                return Err(refuse(BatchProblem::ParentNotLayoutBox(*parent)));
+                            }
                         }
                         let after_target = match (&parent_target, after) {
                             (_, None) => None,

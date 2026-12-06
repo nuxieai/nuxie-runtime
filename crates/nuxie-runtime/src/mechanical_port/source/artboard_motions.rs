@@ -615,8 +615,8 @@ mod exits {
         /// last pose.
         ended: Cell<bool>,
         /// Frozen origin, last border-box size, parent content-box available
-        /// space, and initial authored size style captured before leaving
-        /// parent layout (UNIV-7799).
+        /// space, and which size axes the exit's animation keys, captured
+        /// before leaving parent layout (UNIV-7799, UNIV-8157).
         layout_state: crate::mechanical_port::source::layout::layout_tree::LeavingLayoutState,
     }
 
@@ -2795,16 +2795,23 @@ impl Artboard {
         let table_len = root
             .with_downcast::<Artboard, _>(|artboard| artboard.objects.len())
             .expect("a live artboard");
-        let left: Vec<CoreHandle> = leaving
-            .iter()
-            .map(|(element, _, _)| element.clone())
-            .collect();
-        // Capture each leaving box's frozen origin and parent content box
-        // before borrowing `root` mutably (its parent may be `root` itself)
-        // and before `leave_parent_layout` detaches it.
+        // Capture each leaving box's frozen origin, last size, parent content
+        // box, and keyed size axes before borrowing `root` mutably (its parent
+        // may be `root` itself) and before `leave_parent_layout` detaches it.
         let leaving_snapshots: Vec<_> = leaving
             .iter()
-            .map(|(element, _, _)| LayoutComponent::leaving_layout_snapshot(element))
+            .map(|(element, _, animation)| {
+                let (width_keyed, height_keyed) =
+                    Self::exit_keyed_size_axes(element, &animation.borrow());
+                LayoutComponent::leaving_layout_snapshot(element, width_keyed, height_keyed)
+            })
+            .collect();
+        let left: Vec<(CoreHandle, bool)> = leaving
+            .iter()
+            .zip(leaving_snapshots.iter())
+            .map(|((element, _, _), state)| {
+                (element.clone(), state.width_keyed || state.height_keyed)
+            })
             .collect();
         root.with_downcast_mut::<Artboard, _>(|artboard| {
             let tree = artboard.command_tree.get_or_insert_with(|| {
@@ -2833,11 +2840,58 @@ impl Artboard {
                 ended: &ended,
             });
         });
-        for element in &left {
+        for (element, keys_root_size) in &left {
             Self::leave_parent_layout(element);
+            // If the exit keys this leaving root's own width or height, mark
+            // it dirty now so frame 0 solves at the keyed value even when the
+            // first keyframe equals the already-stored authored size (for
+            // example a flex-grown box authored 100 and drawn 200 whose exit
+            // starts at 100).
+            if *keys_root_size {
+                let outer_leaving = element
+                    .with(|object| object.component_parent_handle())
+                    .flatten()
+                    .is_some_and(|parent| !LayoutComponent::is_within_leaving_in_artboard(&parent));
+                if outer_leaving {
+                    LayoutComponent::mark_layout_node_dirty_occurrence(element, false);
+                }
+            }
         }
         Self::note_owed_time(root);
         (played, ended, bound, source_rebound)
+    }
+
+    /// Our layer (UNIV-8157): whether `animation` keys the leaving root's own
+    /// width or height axis (either directly on `LayoutComponent` or on its
+    /// `LayoutCssStyle` child).
+    fn exit_keyed_size_axes(
+        element: &CoreHandle,
+        animation: &LinearAnimationInstance,
+    ) -> (bool, bool) {
+        use crate::css_layout::{keys, record};
+        use crate::mechanical_port::source::generated::layout_component_base::LayoutComponentBase;
+
+        let mut keyed = Vec::new();
+        animation.collect_keyed_properties_for(element, &mut keyed);
+        let mut width_keyed = keyed.contains(&u32::from(LayoutComponentBase::WIDTH_PROPERTY_KEY));
+        let mut height_keyed = keyed.contains(&u32::from(LayoutComponentBase::HEIGHT_PROPERTY_KEY));
+
+        let css = element
+            .with(|object| {
+                object
+                    .as_container_component()
+                    .and_then(|container| record::find_in(container.children()))
+            })
+            .flatten();
+        if let Some(css) = css {
+            keyed.clear();
+            animation.collect_keyed_properties_for(&css, &mut keyed);
+            let w0 = u32::from(keys::WIDTH_KIND);
+            let h0 = u32::from(keys::HEIGHT_KIND);
+            width_keyed |= keyed.iter().any(|&key| (w0..w0 + 3).contains(&key));
+            height_keyed |= keyed.iter().any(|&key| (h0..h0 + 3).contains(&key));
+        }
+        (width_keyed, height_keyed)
     }
 
     /// Our layer (UNIV-8055, working choice): which property keys active exits

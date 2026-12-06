@@ -344,7 +344,9 @@ impl Change {
                 ) {
                     mark_draw_order_dirty(&parent);
                 }
-                mark_owner_dirty(&parent);
+                if keys::reaches_layout(key) {
+                    mark_owner_dirty(&parent);
+                }
             }
             // A Stroke's BoxBorder and a Feather's BoxShadow shape the paths
             // their box draws them with.
@@ -465,11 +467,11 @@ pub fn find_in(children: &[CoreHandle]) -> Option<CoreHandle> {
 }
 
 /// Whether `key` is a `LayoutCssStyle` key that layout reads for its box's
-/// size or place: display through the column gap, except overflow.
+/// size or place: every layout-reaching key except overflow.
 pub(crate) fn is_layout_key(key: u32) -> bool {
-    (u32::from(keys::DISPLAY)..=u32::from(keys::COLUMN_GAP) + 1).contains(&key)
-        && key != u32::from(keys::OVERFLOW_X)
-        && key != u32::from(keys::OVERFLOW_Y)
+    u16::try_from(key).is_ok_and(|key| {
+        keys::reaches_layout(key) && key != keys::OVERFLOW_X && key != keys::OVERFLOW_Y
+    })
 }
 
 /// Whether a timeline keys `record`'s layout, or a grid record's beside it.

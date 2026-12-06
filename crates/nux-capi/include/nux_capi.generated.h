@@ -3398,8 +3398,10 @@ NuxStatus nux_player_field_view_model_instance(const struct NuxPlayer *player,
                                                struct NuxViewModelInstance **out_instance);
 
 /**
- * Read focus and keyboard-input expectations without mutating the player.
- * Non-state-machine players return NOT_FOUND.
+ * Read focus and keyboard-input expectations without mutating the player,
+ * from the machine that takes this page's inputs (the played state machine
+ * or a static page's bound router). Players with no input machine return
+ * NOT_FOUND.
  */
 NuxStatus nux_player_focus_state(const struct NuxPlayer *player,
                                  struct NuxPlayerFocusState *out_state);
@@ -4000,7 +4002,8 @@ NuxStatus nux_player_text_run_geometry(const struct NuxPlayer *player,
  * life, and the machines of nested artboards and list rows take it from
  * the player's on each press. A player that is never told times its drags
  * by the engine's own clock, whatever times it is sent. Returns NOT_FOUND
- * for a static or linear-animation player, which sends no pointers on.
+ * for a player with no input machine (an unrouted static or
+ * linear-animation player), which sends no pointers on.
  */
 NuxStatus nux_player_trust_pointer_times(struct NuxPlayer *player);
 

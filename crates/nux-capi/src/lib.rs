@@ -4714,8 +4714,10 @@ pub unsafe extern "C" fn nux_player_step_result_focus_input(
     })
 }
 
-/// Read focus and keyboard-input expectations without mutating the player.
-/// Non-state-machine players return NOT_FOUND.
+/// Read focus and keyboard-input expectations without mutating the player,
+/// from the machine that takes this page's inputs (the played state machine
+/// or a static page's bound router). Players with no input machine return
+/// NOT_FOUND.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nux_player_focus_state(
     player: *const NuxPlayer,
@@ -4731,10 +4733,11 @@ pub unsafe extern "C" fn nux_player_focus_state(
         let Ok(instance) = player.instance.try_borrow() else {
             return NuxStatus::ReentrantCall;
         };
-        let Playback::StateMachine(machine) = &*instance else {
-            return NuxStatus::NotFound;
+        let state = match player.page_player.focus_state(&instance) {
+            Ok(Some(state)) => state,
+            Ok(None) => return NuxStatus::NotFound,
+            Err(error) => return page_status(error.kind),
         };
-        let state = machine.focus_state();
         let value = NuxPlayerFocusState {
             has_focus: u32::from(state.has_focus),
             expects_keyboard_input: u32::from(state.expects_keyboard_input),
@@ -4755,7 +4758,8 @@ pub unsafe extern "C" fn nux_player_focus_state(
 /// life, and the machines of nested artboards and list rows take it from
 /// the player's on each press. A player that is never told times its drags
 /// by the engine's own clock, whatever times it is sent. Returns NOT_FOUND
-/// for a static or linear-animation player, which sends no pointers on.
+/// for a player with no input machine (an unrouted static or
+/// linear-animation player), which sends no pointers on.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nux_player_trust_pointer_times(player: *mut NuxPlayer) -> NuxStatus {
     ffi_guard(NuxStatus::RuntimeError, || {
@@ -4765,14 +4769,20 @@ pub unsafe extern "C" fn nux_player_trust_pointer_times(player: *mut NuxPlayer) 
             Ok(guard) => guard,
             Err(status) => return status,
         };
+        let Ok(artboard) = player.artboard.instance.try_borrow() else {
+            return NuxStatus::ReentrantCall;
+        };
         let Ok(mut instance) = player.instance.try_borrow_mut() else {
             return NuxStatus::ReentrantCall;
         };
-        let Playback::StateMachine(machine) = &mut *instance else {
-            return NuxStatus::NotFound;
-        };
-        machine.set_pointer_scroll_clock(true);
-        NuxStatus::Ok
+        match player
+            .page_player
+            .set_pointer_scroll_clock(&artboard, &mut instance, true)
+        {
+            Ok(true) => NuxStatus::Ok,
+            Ok(false) => NuxStatus::NotFound,
+            Err(error) => page_status(error.kind),
+        }
     })
 }
 

@@ -457,6 +457,10 @@ impl DragSource {
 struct DragSourceProxy {
     source: CoreHandle,
     hittable: RuntimeDrawableOccurrence,
+    /// The single pointer id that owns the current press or drag, if any.
+    /// Presses, moves, lifts, and cancels from any other pointer are ignored
+    /// until the owner finishes.
+    owner_pointer: Option<i32>,
     press_position: Vec2D,
     is_dragging: bool,
     finger_delta: f32,
@@ -468,6 +472,7 @@ impl DragSourceProxy {
         Self {
             source,
             hittable,
+            owner_pointer: None,
             press_position: Vec2D::default(),
             is_dragging: false,
             finger_delta: 0.0,
@@ -495,6 +500,10 @@ impl DraggableProxy for DragSourceProxy {
         true
     }
 
+    fn single_pointer_owner(&self) -> bool {
+        true
+    }
+
     fn take_swipe(&mut self) -> Option<SwipeReport> {
         self.pending_swipe.take()
     }
@@ -503,7 +512,84 @@ impl DraggableProxy for DragSourceProxy {
         Some(self.hittable.clone())
     }
 
+    fn start_drag_for_pointer(
+        &mut self,
+        pointer_id: i32,
+        mouse_position: Vec2D,
+        time_stamp: f32,
+    ) -> bool {
+        if let Some(owner) = self.owner_pointer {
+            if owner != pointer_id {
+                return false;
+            }
+            if self.is_dragging {
+                self.cancel_drag_for_pointer(owner, mouse_position, time_stamp);
+            }
+        }
+        if !self.takes_drag() {
+            self.owner_pointer = None;
+            return false;
+        }
+        self.owner_pointer = Some(pointer_id);
+        self.press_position = mouse_position;
+        self.is_dragging = false;
+        self.finger_delta = 0.0;
+        self.pending_swipe = None;
+        true
+    }
+
+    fn drag_for_pointer(
+        &mut self,
+        pointer_id: i32,
+        mouse_position: Vec2D,
+        time_stamp: f32,
+    ) -> bool {
+        if self.owner_pointer != Some(pointer_id) {
+            return false;
+        }
+        self.drag(mouse_position, time_stamp)
+    }
+
+    fn end_drag_for_pointer(
+        &mut self,
+        pointer_id: i32,
+        mouse_position: Vec2D,
+        time_stamp: f32,
+    ) -> bool {
+        if self.owner_pointer != Some(pointer_id) {
+            return false;
+        }
+        self.owner_pointer = None;
+        self.end_drag(mouse_position, time_stamp)
+    }
+
+    fn cancel_drag_for_pointer(
+        &mut self,
+        pointer_id: i32,
+        mouse_position: Vec2D,
+        time_stamp: f32,
+    ) -> bool {
+        if self.owner_pointer != Some(pointer_id) {
+            return false;
+        }
+        self.owner_pointer = None;
+        self.cancel_drag(mouse_position, time_stamp)
+    }
+
+    fn cancel_active_drag(&mut self) -> bool {
+        let Some(owner) = self.owner_pointer else {
+            return false;
+        };
+        self.cancel_drag_for_pointer(owner, Vec2D::default(), 0.0)
+    }
+
     fn start_drag(&mut self, mouse_position: Vec2D, _time_stamp: f32) -> bool {
+        if self.is_dragging {
+            self.is_dragging = false;
+            self.finger_delta = 0.0;
+            self.pending_swipe = None;
+            DragSource::begin_spring_back_occurrence(&self.source);
+        }
         if !self.takes_drag() {
             return false;
         }
@@ -530,6 +616,7 @@ impl DraggableProxy for DragSourceProxy {
                 self.finger_delta = 0.0;
                 DragSource::clear_parent_offset_occurrence(&self.source);
             }
+            self.owner_pointer = None;
             return false;
         };
         let delta = mouse_position - self.press_position;

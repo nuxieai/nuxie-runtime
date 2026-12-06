@@ -110,13 +110,9 @@ impl DragFixture {
     }
 
     fn apply_commands(&mut self, commands: &[Command]) -> Result<(), BatchProblem> {
-        let machine_handle = match &self.playback {
-            Playback::StateMachine(machine) => vec![machine.native_handle()],
-            _ => Vec::new(),
-        };
         self.artboard
             .native_handle()
-            .apply_commands_with_machines(&machine_handle, commands)
+            .apply_commands(commands)
             .map(|_| ())
             .map_err(|err| err.problem)
     }

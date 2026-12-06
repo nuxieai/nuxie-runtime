@@ -251,6 +251,8 @@ fn nuxie_definitions_stay_out_of_the_cpp_registry() {
             ("PropertyTransition", 60005),
             ("AnimationFollow", 60006),
             ("DragSource", 60007),
+            ("ScriptInputImage", 60008),
+            ("ScriptInputVideo", 60009),
             ("LayoutCssStyle", 61000),
             ("BoxBorder", 61001),
             ("BoxGradient", 61002),

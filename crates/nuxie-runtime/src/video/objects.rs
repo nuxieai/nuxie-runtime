@@ -248,6 +248,9 @@ impl Video {
             self.script_readers.push(reader);
         }
     }
+    pub fn clear_script_readers(&mut self) {
+        self.script_readers.clear();
+    }
     pub fn has_video_frame(&self) -> bool {
         !self.showing_poster
     }

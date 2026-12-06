@@ -208,6 +208,7 @@ impl NativeImportAdmission {
                         object.type_key,
                         nuxie_runtime::video::Video::TYPE_KEY
                             | nuxie_runtime::video::VideoAsset::TYPE_KEY
+                            | nuxie_runtime::script_input_media::ScriptInputVideo::TYPE_KEY
                     )),
                 "video playback capability is unavailable for this host"
             );

@@ -19,8 +19,9 @@ fn generated_schema_exposes_current_runtime_definition_set() {
     // Live-move records add LiveStep, LiveStepUnit and LiveFlight
     // (62001–62003). Keyed lists add KeyedRowArtboard (60003), and spring
     // easings SpringInterpolator (60004), transitions PropertyTransition
-    // (60005), AnimationFollow (60006), and DragSource (60007).
-    assert_eq!(DEFINITIONS.len(), 380);
+    // (60005), AnimationFollow (60006), DragSource (60007), ScriptInputImage
+    // (60008), and ScriptInputVideo (60009).
+    assert_eq!(DEFINITIONS.len(), 382);
     assert!(definition_by_name("Folder").is_none());
     assert!(definition_by_type_key(102).is_none());
     assert_eq!(
@@ -64,8 +65,9 @@ fn generated_schema_exposes_current_runtime_definition_set() {
     // and KeyedRowArtboard adds its artboardId (60025). SpringInterpolator
     // adds its bounce, stiffness, damping and mass (60029 to 60032),
     // PropertyTransition its five (60033 to 60037), AnimationFollow its six
-    // (60038 to 60043), and DragSource its four (60044 to 60047).
-    assert_eq!(runtime_property_count, 861);
+    // (60038 to 60043), DragSource its four (60044 to 60047), and
+    // ScriptInputImage and ScriptInputVideo their two (60048, 60049).
+    assert_eq!(runtime_property_count, 863);
 
     let animatable_property_count = DEFINITIONS
         .iter()
@@ -113,8 +115,9 @@ fn generated_schema_exposes_current_runtime_definition_set() {
     // artboardId (60025) and ArtboardComponentList's isPageRows (60026), and
     // SpringInterpolator's bounce, stiffness, damping and mass (60029 to 60032),
     // PropertyTransition's five (60033 to 60037), AnimationFollow's six
-    // (60038 to 60043), and DragSource's four (60044 to 60047).
-    assert_eq!(described_property_count, 617);
+    // (60038 to 60043), DragSource's four (60044 to 60047), and
+    // ScriptInputImage and ScriptInputVideo's two (60048, 60049).
+    assert_eq!(described_property_count, 619);
 }
 
 #[test]

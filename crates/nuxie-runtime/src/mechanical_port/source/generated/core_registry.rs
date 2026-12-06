@@ -10239,6 +10239,19 @@ impl CoreRegistry {
         {
             return value;
         }
+        // Nuxie ScriptInputImage.assetId and ScriptInputVideo.assetId.
+        if let Some(value) = crate::script_input_media::ScriptInputImage::uint_property(
+            object.as_registry_any(),
+            property_key,
+        ) {
+            return value;
+        }
+        if let Some(value) = crate::script_input_media::ScriptInputVideo::uint_property(
+            object.as_registry_any(),
+            property_key,
+        ) {
+            return value;
+        }
         if crate::css_text::is_property(property_key)
             && let Some(record) = object
                 .as_registry_any_mut()
@@ -10856,6 +10869,18 @@ impl CoreRegistry {
         {
             return crate::source::script_input_trigger::ScriptInputTrigger::set_property_value_handle(handle, value);
         }
+        if property_key
+            == i32::from(crate::script_input_media::ScriptInputImage::ASSET_ID_PROPERTY_KEY)
+            && handle.is_type_of(crate::script_input_media::ScriptInputImage::TYPE_KEY)
+        {
+            return crate::script_input_media::ScriptInputImage::set_asset_id_handle(handle, value);
+        }
+        if property_key
+            == i32::from(crate::script_input_media::ScriptInputVideo::ASSET_ID_PROPERTY_KEY)
+            && handle.is_type_of(crate::script_input_media::ScriptInputVideo::TYPE_KEY)
+        {
+            return crate::script_input_media::ScriptInputVideo::set_asset_id_handle(handle, value);
+        }
         let mut completion = crate::source::core::PropertySetterCompletion::default();
         let setter = crate::source::core::SetterInProgress::new(
             handle,
@@ -11221,6 +11246,13 @@ impl CoreRegistry {
         }
         // Nuxie DragSource's properties.
         if let Some(field) = crate::drag_source::DragSource::field_id(property_key) {
+            return field;
+        }
+        // Nuxie ScriptInputImage and ScriptInputVideo assetId properties.
+        if let Some(field) = crate::script_input_media::ScriptInputImage::field_id(property_key) {
+            return field;
+        }
+        if let Some(field) = crate::script_input_media::ScriptInputVideo::field_id(property_key) {
             return field;
         }
         // Nuxie ArtboardComponentList.rowArtboardId is a uint.
@@ -12617,6 +12649,17 @@ impl CoreRegistry {
             return object
                 .as_registry_any()
                 .is::<crate::drag_source::DragSource>();
+        }
+        // Nuxie ScriptInputImage and ScriptInputVideo assetId properties.
+        if crate::script_input_media::ScriptInputImage::field_id(property_key as i32).is_some() {
+            return object
+                .as_registry_any()
+                .is::<crate::script_input_media::ScriptInputImage>();
+        }
+        if crate::script_input_media::ScriptInputVideo::field_id(property_key as i32).is_some() {
+            return object
+                .as_registry_any()
+                .is::<crate::script_input_media::ScriptInputVideo>();
         }
         // Nuxie TextStyleDecoration.line, so keyed and host writes reach it.
         if property_key == u32::from(crate::text_decoration::LINE_PROPERTY_KEY) {

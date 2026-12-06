@@ -585,6 +585,18 @@ pub enum BatchProblem {
     /// A `ScriptedDrawable` is created in a batch without a `Set` of
     /// `scriptAssetId` naming a `ScriptAsset` in the file.
     MissingScriptAsset,
+    /// A `ScriptInputImage` names an asset in the file that is not an
+    /// `ImageAsset`.
+    AssetNotImage {
+        property: u16,
+        name: String,
+    },
+    /// A `ScriptInputVideo` names an asset in the file that is not a
+    /// `VideoAsset`.
+    AssetNotVideo {
+        property: u16,
+        name: String,
+    },
 }
 
 /// What a caller does instead of a batch refused as `ExitSplitsReference`.
@@ -1350,6 +1362,8 @@ pub(super) const SET_CLASSES: &[(&str, SetClass, &[&str])] = &[
     ("PropertyTransition", SetClass::Value, &["delay", "duration", "propertyKey", "reducible"]),
     ("Rectangle", SetClass::Value, &["cornerRadiusBL", "cornerRadiusBR", "cornerRadiusTL", "cornerRadiusTR"]),
     ("RootBone", SetClass::Value, &["x", "y"]),
+    ("ScriptInputImage", SetClass::Value, &["assetId"]),
+    ("ScriptInputVideo", SetClass::Value, &["assetId"]),
     ("ScrollConstraint", SetClass::Value, &["scrollOffsetX", "scrollOffsetY", "virtualizeBuffer"]),
     ("SemanticData", SetClass::Value, &["headingLevel", "hint", "label", "role", "stateFlags", "traitFlags", "value"]),
     ("ShapePaint", SetClass::Value, &["additiveAmount", "blendModeValue", "isVisible"]),
@@ -1433,6 +1447,7 @@ pub(super) const SET_CLASSES: &[(&str, SetClass, &[&str])] = &[
     ("ScrollPhysics", SetClass::Tree, &["constraintId"]),
     ("Text", SetClass::Tree, &["fitFromBaseline", "textRunListSource", "verticalAlignValue", "wrapValue"]),
     ("TextInput", SetClass::Tree, &["alignValue", "multiline", "obscured", "selectAllOnFocus", "selectionRadius", "text", "verticalAlignValue"]),
+    ("TextStyle", SetClass::Tree, &["fontAssetId"]),
     ("TextStyleFeature", SetClass::Tree, &["featureValue", "tag"]),
     ("TextStyleGlobal", SetClass::Tree, &["artboardId"]),
     ("TextVariationModifier", SetClass::Tree, &["axisTag"]),
@@ -1475,7 +1490,7 @@ pub(super) fn set_class(kind: u16, property: u16) -> Option<SetClass> {
 pub(super) fn settable_on_existing(kind: u16, property: u16) -> bool {
     property != ComponentBase::PARENT_ID_PROPERTY_KEY
         && is_file_property(kind, property)
-        && !names_an_asset(kind, property)
+        && (!names_an_asset(kind, property) || !asset_taken_at_attach(kind))
         && !listed(READ_AT_LOAD, kind, property)
         && !resolved_only_at_attach(kind, property)
         && !no_change_callback(kind, property)
@@ -1498,6 +1513,9 @@ const ASSET_ID_PROPERTIES: &[(&str, &str, &str)] = &[
     // effect run the script asset this names.
     ("ScriptedDrawable", "scriptAssetId", "ScriptAsset"),
     ("ScriptedPathEffect", "scriptAssetId", "ScriptAsset"),
+    // Media script inputs name an ImageAsset or VideoAsset of the file.
+    ("ScriptInputImage", "assetId", "ImageAsset"),
+    ("ScriptInputVideo", "assetId", "VideoAsset"),
 ];
 
 /// Kinds that take the asset they name only when attached (an image its
@@ -1550,12 +1568,39 @@ pub(super) fn asset_named(
         .with_downcast::<Artboard, _>(Artboard::file)
         .and_then(|file| file.with_file(|file| file.assets().to_vec()))
         .ok_or_else(unknown)?;
-    let mut named = assets.into_iter().enumerate().filter(|(_, asset)| {
+    let mut named = assets.iter().enumerate().filter(|(_, asset)| {
         asset.is_type_of(asset_kind)
             && CoreRegistry::get_string_handle(asset, i32::from(AssetBase::NAME_PROPERTY_KEY))
                 .is_some_and(|asset_name| asset_name == name)
     });
-    let (index, asset) = named.next().ok_or_else(unknown)?;
+    let Some((index, asset)) = named.next() else {
+        if matches!(
+            kind,
+            crate::script_input_media::ScriptInputImage::TYPE_KEY
+                | crate::script_input_media::ScriptInputVideo::TYPE_KEY
+        ) {
+            let has_other_kind = assets.iter().any(|asset| {
+                CoreRegistry::get_string_handle(asset, i32::from(AssetBase::NAME_PROPERTY_KEY))
+                    .is_some_and(|asset_name| asset_name == name)
+            });
+            if has_other_kind {
+                return Err(
+                    if kind == crate::script_input_media::ScriptInputImage::TYPE_KEY {
+                        BatchProblem::AssetNotImage {
+                            property,
+                            name: name.to_owned(),
+                        }
+                    } else {
+                        BatchProblem::AssetNotVideo {
+                            property,
+                            name: name.to_owned(),
+                        }
+                    },
+                );
+            }
+        }
+        return Err(unknown());
+    };
     if named.next().is_some() {
         return Err(BatchProblem::AmbiguousAsset {
             property,
@@ -1563,7 +1608,7 @@ pub(super) fn asset_named(
         });
     }
     let index = u32::try_from(index).map_err(|_| unknown())?;
-    Ok((index, asset))
+    Ok((index, asset.clone()))
 }
 
 /// What a `Set` of `property` to `value` names among the scroll physics of
@@ -1728,6 +1773,8 @@ pub(super) fn is_script_input_kind(kind: u16) -> bool {
             | ScriptInputStringBase::TYPE_KEY
             | ScriptInputColorBase::TYPE_KEY
             | ScriptInputTriggerBase::TYPE_KEY
+            | crate::script_input_media::ScriptInputImage::TYPE_KEY
+            | crate::script_input_media::ScriptInputVideo::TYPE_KEY
     )
 }
 
@@ -2478,7 +2525,7 @@ impl Artboard {
     /// `ScriptedObject::hydrate_occurrence` writes every input value before
     /// calling `init(self)`.
     fn init_created_scripted_objects(creates: &[NewObject]) {
-        use crate::mechanical_port::source::scripted::scripted_object::with_script_input;
+        use crate::mechanical_port::source::scripted::scripted_object::ScriptedObject;
         let mut hydrated_existing: Vec<CoreHandle> = Vec::new();
         for created in creates {
             let Some(handle) = created.handle.as_ref() else {
@@ -2502,7 +2549,7 @@ impl Artboard {
                         hydrated_existing.push(drawable.clone());
                     }
                 } else {
-                    let _ = with_script_input(handle, |input| input.hydrate_script_input());
+                    let _ = ScriptedObject::hydrate_script_input_occurrence(handle);
                     if !hydrated_existing.contains(drawable) {
                         hydrated_existing.push(drawable.clone());
                     }
@@ -3538,6 +3585,11 @@ impl Artboard {
         for object in gone {
             if object.is_type_of(crate::drag_source::DragSource::TYPE_KEY) {
                 crate::drag_source::DragSource::clear_parent_offset_occurrence(object);
+            }
+            if object.is_type_of(crate::script_input_media::ScriptInputVideo::TYPE_KEY) {
+                crate::script_input_media::ScriptInputVideo::dispose_playback_video_occurrence(
+                    object,
+                );
             }
             object.with_mut(|core| {
                 if let Some(referencer) = core.as_file_asset_referencer_mut() {

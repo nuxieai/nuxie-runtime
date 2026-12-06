@@ -436,9 +436,7 @@ impl ScriptedObject {
             }
         }
         for property in properties {
-            let hydrated = crate::mechanical_port::source::script_input_artboard::ScriptInputArtboard::hydrate_occurrence(property)
-                .or_else(|| with_script_input(property, |input| input.hydrate_script_input()));
-            if hydrated == Some(false) {
+            if Self::hydrate_script_input_occurrence(property) == Some(false) {
                 return false;
             }
         }
@@ -685,6 +683,61 @@ impl ScriptedObject {
         let assigned = instance
             .borrow_mut()
             .set_input_core(&ScriptCoreString::from_bytes(name.into_bytes()), value)
+            .is_ok();
+        if assigned {
+            Self::add_input_dirt(owner);
+        }
+    }
+
+    pub(crate) fn hydrate_script_input_occurrence(property: &CoreHandle) -> Option<bool> {
+        crate::mechanical_port::source::script_input_artboard::ScriptInputArtboard::hydrate_occurrence(property)
+            .or_else(|| crate::script_input_media::ScriptInputImage::hydrate_occurrence(property))
+            .or_else(|| crate::script_input_media::ScriptInputVideo::hydrate_occurrence(property))
+            .or_else(|| with_script_input(property, |input| input.hydrate_script_input()))
+    }
+
+    pub fn set_image_input_occurrence(
+        owner: &CoreHandle,
+        name: String,
+        image: Option<std::rc::Rc<dyn nuxie_render_api::RenderImage>>,
+    ) {
+        use crate::scripting::ScriptCoreString;
+        let instance = owner
+            .with(|owner| {
+                owner
+                    .as_scripted_object()
+                    .filter(|scripted| scripted.self_ref != 0)
+                    .and_then(|scripted| scripted.runtime_instance())
+            })
+            .flatten();
+        let Some(instance) = instance else {
+            return;
+        };
+        let assigned = instance
+            .borrow_mut()
+            .set_image_input_core(&ScriptCoreString::from_bytes(name.into_bytes()), image)
+            .is_ok();
+        if assigned {
+            Self::add_input_dirt(owner);
+        }
+    }
+
+    pub fn set_video_input_occurrence(owner: &CoreHandle, name: String, video: Option<CoreHandle>) {
+        use crate::scripting::ScriptCoreString;
+        let instance = owner
+            .with(|owner| {
+                owner
+                    .as_scripted_object()
+                    .filter(|scripted| scripted.self_ref != 0)
+                    .and_then(|scripted| scripted.runtime_instance())
+            })
+            .flatten();
+        let Some(instance) = instance else {
+            return;
+        };
+        let assigned = instance
+            .borrow_mut()
+            .set_video_input_core(&ScriptCoreString::from_bytes(name.into_bytes()), video)
             .is_ok();
         if assigned {
             Self::add_input_dirt(owner);
@@ -1331,6 +1384,18 @@ pub(crate) fn with_script_input<R>(
             return Some(use_input(input));
         }
         if let Some(input) = property.as_any_mut().downcast_mut::<crate::mechanical_port::source::script_input_viewmodel_property::ScriptInputViewModelProperty>() {
+            return Some(use_input(input));
+        }
+        if let Some(input) = property
+            .as_any_mut()
+            .downcast_mut::<crate::script_input_media::ScriptInputImage>()
+        {
+            return Some(use_input(input));
+        }
+        if let Some(input) = property
+            .as_any_mut()
+            .downcast_mut::<crate::script_input_media::ScriptInputVideo>()
+        {
             return Some(use_input(input));
         }
         None

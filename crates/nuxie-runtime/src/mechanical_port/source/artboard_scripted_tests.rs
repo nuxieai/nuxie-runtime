@@ -811,6 +811,14 @@ fn script_input_image_and_video_refusals_report_expected_codes() {
             .expect_err("non-image asset refused for ScriptInputImage");
         assert_eq!(err.command, 4, "{wrong_name}");
         assert_eq!(
+            err.problem,
+            BatchProblem::AssetNotImage {
+                property: SCRIPT_INPUT_IMAGE_ASSET_ID,
+                name: wrong_name.into(),
+            },
+            "{wrong_name}"
+        );
+        assert_eq!(
             batch_problem_code(&err.problem),
             89,
             "{wrong_name}: {:?}",
@@ -860,6 +868,14 @@ fn script_input_image_and_video_refusals_report_expected_codes() {
             .apply(&batch)
             .expect_err("non-video asset refused for ScriptInputVideo");
         assert_eq!(err.command, 4, "{wrong_name}");
+        assert_eq!(
+            err.problem,
+            BatchProblem::AssetNotVideo {
+                property: SCRIPT_INPUT_VIDEO_ASSET_ID,
+                name: wrong_name.into(),
+            },
+            "{wrong_name}"
+        );
         assert_eq!(
             batch_problem_code(&err.problem),
             90,
@@ -937,6 +953,13 @@ fn script_input_image_and_video_refusals_report_expected_codes() {
             value: CommandValue::Asset("reel".into()),
         }])
         .expect_err("mid-life Set of video asset on image input refused");
+    assert_eq!(
+        err.problem,
+        BatchProblem::AssetNotImage {
+            property: SCRIPT_INPUT_IMAGE_ASSET_ID,
+            name: "reel".into(),
+        }
+    );
     assert_eq!(batch_problem_code(&err.problem), 89);
 
     let err = live
@@ -946,6 +969,13 @@ fn script_input_image_and_video_refusals_report_expected_codes() {
             value: CommandValue::Asset("portrait".into()),
         }])
         .expect_err("mid-life Set of image asset on video input refused");
+    assert_eq!(
+        err.problem,
+        BatchProblem::AssetNotVideo {
+            property: SCRIPT_INPUT_VIDEO_ASSET_ID,
+            name: "portrait".into(),
+        }
+    );
     assert_eq!(batch_problem_code(&err.problem), 90);
 
     let err = live

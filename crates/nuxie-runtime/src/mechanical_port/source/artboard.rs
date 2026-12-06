@@ -4273,6 +4273,7 @@ impl Artboard {
             || self.host_transform_marked_dirty
             || self.instance_value_binds_pending
             || self.data_bind_container.has_data_bind_work()
+            || self.dirty_state.owes_time()
         {
             return QuietState::Busy;
         }
@@ -5205,18 +5206,16 @@ impl Artboard {
     }
 
     /// The one solve and commit of an artboard's layout. Our layer
-    /// (UNIV-7710, UNIV-7799): an artboard mounted in a leaving box solves
-    /// and commits nothing for as long as the box leaves, so its boxes keep
-    /// the frames they are drawn at (docs/CSS_LAYOUT.md 4.6); its styles
+    /// (UNIV-7710, UNIV-7799, UNIV-8157): an artboard mounted in a leaving box
+    /// solves and commits nothing for as long as the box leaves, so its boxes
+    /// keep the frames they are drawn at (docs/CSS_LAYOUT.md 4.6); its styles
     /// still sync. After the main solve, any outermost leaving root of this
-    /// artboard whose subtree had a layout change is laid out on its own at
-    /// its frozen position and its bounds committed immediately.
+    /// artboard or of a hosted artboard joined into its layout whose subtree
+    /// had a layout change is laid out on its own at its frozen position and
+    /// its bounds committed immediately.
     pub fn sync_style_changes_with_update_handle(root: &CoreHandle, force_update: bool) {
-        let (main_updated, dirty_leaving) = if Self::has_exits_handle(root) {
-            Self::sync_dirty_layouts_handle(root, None, true)
-        } else {
-            (Self::sync_style_changes_handle(root), HashSet::new())
-        };
+        let mut dirty_leaving = Vec::new();
+        let main_updated = Self::sync_dirty_layouts_into(root, None, true, &mut dirty_leaving);
         let can_solve = (force_update
             || root
                 .with_downcast::<Artboard, _>(Artboard::updates_own_layout)
@@ -5234,29 +5233,33 @@ impl Artboard {
             LayoutComponent::update_layout_bounds_occurrence(root, true);
         }
         if !dirty_leaving.is_empty() {
-            Self::layout_dirty_leaving_roots_handle(root, &dirty_leaving);
+            Self::layout_dirty_leaving_roots_handle(&dirty_leaving);
         }
     }
 
-    /// Our layer (UNIV-7799): after the main solve, lay out each outermost
-    /// leaving root whose subtree had a layout change on its own at its
-    /// frozen origin and parent content-box available space, then commit its
-    /// subtree's bounds without layout-transition interpolation.
-    fn layout_dirty_leaving_roots_handle(root: &CoreHandle, dirty_leaving: &HashSet<CoreHandle>) {
-        let roots = root
-            .with_downcast::<Artboard, _>(|artboard| {
-                artboard
-                    .command_tree
-                    .as_ref()
-                    .map(|tree| tree.leaving_layout_roots(dirty_leaving))
-                    .unwrap_or_default()
-            })
-            .unwrap_or_default();
-        for (leaving_root, layout_state) in roots {
-            #[cfg(any(test, feature = "test-support"))]
-            LAYOUT_PASS_COUNT.with(|count| count.set(count.get().wrapping_add(1)));
-            LayoutComponent::calculate_leaving_layout_occurrence(&leaving_root, layout_state);
-            LayoutComponent::update_layout_bounds_occurrence(&leaving_root, false);
+    /// Our layer (UNIV-7799, UNIV-8157): after the main solve, lay out each
+    /// outermost leaving root whose subtree had a layout change on its own at
+    /// its frozen origin and parent content-box available space, then commit
+    /// its subtree's bounds without layout-transition interpolation. Each
+    /// artboard joined into the shared layout is queried through its own exit
+    /// index.
+    fn layout_dirty_leaving_roots_handle(dirty_leaving: &[(CoreHandle, HashSet<CoreHandle>)]) {
+        for (owner_artboard, dirty_set) in dirty_leaving {
+            let roots = owner_artboard
+                .with_downcast::<Artboard, _>(|artboard| {
+                    artboard
+                        .command_tree
+                        .as_ref()
+                        .map(|tree| tree.leaving_layout_roots(dirty_set))
+                        .unwrap_or_default()
+                })
+                .unwrap_or_default();
+            for (leaving_root, layout_state) in roots {
+                #[cfg(any(test, feature = "test-support"))]
+                LAYOUT_PASS_COUNT.with(|count| count.set(count.get().wrapping_add(1)));
+                LayoutComponent::calculate_leaving_layout_occurrence(&leaving_root, layout_state);
+                LayoutComponent::update_layout_bounds_occurrence(&leaving_root, false);
+            }
         }
     }
 
@@ -5268,55 +5271,121 @@ impl Artboard {
         root: &CoreHandle,
         parent_style: Option<&LayoutParentStyleSnapshot>,
     ) -> bool {
-        Self::sync_dirty_layouts_handle(root, parent_style, false).0
+        let mut ignored = Vec::new();
+        Self::sync_dirty_layouts_into(root, parent_style, false, &mut ignored)
     }
 
-    fn sync_dirty_layouts_handle(
+    /// Sync dirty layout styles on `root` and any hosted artboard joined into
+    /// its layout (`!updates_own_layout`). When `collect_leaving` is true,
+    /// partitions dirty entries per artboard so leaving subtrees do not force
+    /// a main solve and carries each joined artboard's dirty outermost leaving
+    /// roots up to the solving artboard. When `collect_leaving` is false
+    /// (style-sync-only callers), leaving entries are kept in `dirty_layout`
+    /// so the solving pass still runs them.
+    fn sync_dirty_layouts_into(
         root: &CoreHandle,
         parent_style: Option<&LayoutParentStyleSnapshot>,
-        partition_leaving: bool,
-    ) -> (bool, HashSet<CoreHandle>) {
+        collect_leaving: bool,
+        out_leaving: &mut Vec<(CoreHandle, HashSet<CoreHandle>)>,
+    ) -> bool {
         use crate::mechanical_port::source::layout_component::LeavingMembership;
         let dirty = root
             .with_downcast_mut::<Artboard, _>(|artboard| {
+                if artboard.dirty_layout.is_empty() {
+                    return Vec::new();
+                }
                 artboard.is_cleaning_dirty_layouts = true;
                 artboard.dirty_layout.iter().cloned().collect::<Vec<_>>()
             })
             .expect("live Artboard style pass");
-        let mut main_updated = !partition_leaving && !dirty.is_empty();
-        let mut dirty_leaving = HashSet::new();
+        if dirty.is_empty() {
+            return false;
+        }
+        let own_exits = Self::has_exits_handle(root);
+        let mut main_updated = false;
+        let mut own_leaving = HashSet::new();
+        let mut deferred_leaving = Vec::new();
         for layout in dirty {
             if &layout == root {
                 LayoutComponent::sync_style_with_parent_style_occurrence(root, parent_style);
-                if partition_leaving {
-                    main_updated = true;
-                }
+                main_updated = true;
                 continue;
             }
             if let Some(updates_own) =
                 layout.with_downcast::<Artboard, _>(Artboard::updates_own_layout)
             {
                 if !updates_own {
-                    Self::sync_style_changes_with_parent_style_handle(&layout, parent_style);
+                    let mut child_leaving = Vec::new();
+                    let child_main_updated = Self::sync_dirty_layouts_into(
+                        &layout,
+                        parent_style,
+                        collect_leaving,
+                        &mut child_leaving,
+                    );
+                    if !collect_leaving
+                        && layout
+                            .with_downcast::<Artboard, _>(|ab| !ab.dirty_layout.is_empty())
+                            .unwrap_or(false)
+                    {
+                        deferred_leaving.push(layout.clone());
+                    }
+                    if own_exits {
+                        match LayoutComponent::leaving_membership_in_artboard(&layout, root) {
+                            LeavingMembership::NotLeaving => {
+                                main_updated |= child_main_updated;
+                                if collect_leaving {
+                                    out_leaving.extend(child_leaving);
+                                }
+                            }
+                            LeavingMembership::Outermost(leaving_root) => {
+                                if child_main_updated {
+                                    if collect_leaving {
+                                        own_leaving.insert(leaving_root);
+                                    } else {
+                                        deferred_leaving.push(layout);
+                                    }
+                                }
+                            }
+                            LeavingMembership::NestedLeaving => {}
+                        }
+                    } else {
+                        main_updated |= child_main_updated;
+                        if collect_leaving {
+                            out_leaving.extend(child_leaving);
+                        }
+                    }
+                    continue;
                 }
             } else {
                 LayoutComponent::sync_style_with_parent_style_occurrence(&layout, parent_style);
             }
-            if partition_leaving {
+            if own_exits {
                 match LayoutComponent::leaving_membership_in_artboard(&layout, root) {
                     LeavingMembership::NotLeaving => main_updated = true,
                     LeavingMembership::Outermost(leaving_root) => {
-                        dirty_leaving.insert(leaving_root);
+                        if collect_leaving {
+                            own_leaving.insert(leaving_root);
+                        } else {
+                            deferred_leaving.push(layout);
+                        }
                     }
                     LeavingMembership::NestedLeaving => {}
                 }
+            } else {
+                main_updated = true;
             }
         }
         root.with_downcast_mut::<Artboard, _>(|artboard| {
             artboard.dirty_layout.clear();
+            for layout in deferred_leaving {
+                artboard.dirty_layout.insert(layout);
+            }
             artboard.is_cleaning_dirty_layouts = false;
         });
-        (main_updated, dirty_leaving)
+        if !own_leaving.is_empty() {
+            out_leaving.push((root.clone(), own_leaving));
+        }
+        main_updated
     }
 
     #[cfg(feature = "tools")]

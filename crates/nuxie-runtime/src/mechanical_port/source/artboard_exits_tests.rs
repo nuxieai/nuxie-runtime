@@ -3522,8 +3522,14 @@ fn shared_layout_hosted_exit_draws_keyed_width(mount_list_row: bool, label: &str
     assert_eq!(frame_of(&sib).0, 100.0, "{label}: sib before");
 
     // Host itself has no exits; only the hosted artboard runs the width exit.
+    // Keyframes 0 -> 48 linearly from 100 to 0, then held at 0 to frame 60 so
+    // we observe start (100), middle (50), and end (0) before drop at 1.0s.
     assert!(!any_leaving(&live), "{label}: host has no exits");
-    let mut leave = keyed_double(1000, keys::WIDTH_KIND + 1, 100.0, 0.0);
+    let mut leave = keyed_double_frames(
+        1000,
+        keys::WIDTH_KIND + 1,
+        &[(0, 100.0), (48, 0.0), (60, 0.0)],
+    );
     leave.push(exit(ObjectRef::Id(100), 1000, &[Some(ObjectRef::Id(102))]));
     hosted.apply_commands(&leave).expect("box 100 leaves");
 
@@ -3535,8 +3541,8 @@ fn shared_layout_hosted_exit_draws_keyed_width(mount_list_row: bool, label: &str
 
     for (dt, expected_w, points) in [
         (0.0, 100.0, "points=[(0,0),(100,0),(100,40),(0,40),(0,0)]"),
-        (0.5, 50.0, "points=[(0,0),(50,0),(50,40),(0,40),(0,0)]"),
-        (0.5, 0.0, "points=[(0,0),(0,0),(0,40),(0,40),(0,0)]"),
+        (0.4, 50.0, "points=[(0,0),(50,0),(50,40),(0,40),(0,0)]"),
+        (0.4, 0.0, "points=[(0,0),(0,40),(0,0)]"),
     ] {
         let drawn = live.frame(dt);
         let got = frame_of(&box_100);
@@ -3567,7 +3573,7 @@ fn shared_layout_hosted_exit_draws_keyed_width(mount_list_row: bool, label: &str
         );
     }
 
-    live.frame(0.1);
+    live.frame(0.3);
     assert!(
         hosted.command_object(100).is_none(),
         "{label}: dropped after exit ends"

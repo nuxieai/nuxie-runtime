@@ -3036,7 +3036,11 @@ impl Artboard {
         }) else {
             return;
         };
-        state.set_owes_time(playing || exits.iter().any(|exit| exit.owes_time()));
+        let owes = playing || exits.iter().any(|exit| exit.owes_time());
+        state.set_owes_time(owes);
+        if owes {
+            root.with_downcast::<Artboard, _>(Artboard::wake_if_quiet_row);
+        }
     }
 
     /// An exit that ended drops its box: at the instance's next batch

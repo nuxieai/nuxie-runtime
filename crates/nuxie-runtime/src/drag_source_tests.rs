@@ -1959,123 +1959,6 @@ fn command_refusals_by_name_and_page_without_drag_source() {
     assert_eq!(plain.drag_offset(&b3), Vec2D::default());
 }
 
-#[test]
-fn a_static_page_with_a_drag_source_takes_a_swipe() {
-    use V::{B, F, S, U};
-    let static_drag_page = {
-        let mut b = paint_header();
-        obj(&mut b, "Backboard", &[]);
-        obj(
-            &mut b,
-            "Artboard",
-            &[
-                ("name", S("static_drag")),
-                ("width", F(200.0)),
-                ("height", F(200.0)),
-                ("styleId", U(2)),
-            ],
-        ); // 0
-        obj(
-            &mut b,
-            "LayoutCssStyle",
-            &[("parentId", U(0)), ("display", U(1))],
-        ); // 1
-        obj(&mut b, "LayoutComponentStyle", &[("parentId", U(0))]); // 2
-        obj(
-            &mut b,
-            "LayoutComponent",
-            &[("name", S("card")), ("parentId", U(0)), ("styleId", U(4))],
-        ); // 3
-        obj(&mut b, "LayoutComponentStyle", &[("parentId", U(3))]); // 4
-        obj(
-            &mut b,
-            "LayoutCssStyle",
-            &[
-                ("parentId", U(3)),
-                ("widthKind", U(1)),
-                ("width", F(100.0)),
-                ("heightKind", U(1)),
-                ("height", F(100.0)),
-            ],
-        ); // 5
-        obj(
-            &mut b,
-            "DragSource",
-            &[
-                ("parentId", U(3)),
-                ("axis", U(1)),
-                ("armedPositive", B(true)),
-                ("armedNegative", B(false)),
-            ],
-        ); // 6
-        b
-    };
-
-    let mut factory = PersistentFactory::new(RecordingFactory::new());
-    let file = File::import(
-        &static_drag_page,
-        RuntimeFactoryHandle::from_factory(&mut factory).expect("factory"),
-        None,
-        None,
-        None,
-    )
-    .expect("import static drag fixture");
-    let native_ab = file
-        .with_file(File::artboard_default)
-        .expect("default artboard");
-    let mut artboard = ArtboardInstance::from_native_handle(file.clone(), 0, native_ab);
-    let mut playback = Playback::StaticArtboard;
-    let player = PagePlayer::default();
-
-    let step = |player: &PagePlayer,
-                artboard: &mut ArtboardInstance,
-                playback: &mut Playback,
-                pointers: &[Pointer]| {
-        let mut pending = player
-            .operation(
-                artboard,
-                playback,
-                Step {
-                    elapsed_seconds: 0.016,
-                    pointers: pointers.to_vec(),
-                    ..Step::default()
-                },
-                None,
-                &[],
-                None,
-                None,
-                false,
-                None,
-                |_| (),
-            )
-            .expect("static drag step succeeds");
-        let output = pending.output.take().expect("step output");
-        pending.commit();
-        output
-    };
-
-    // First step lays out the page and binds the pointer router for the DragSource.
-    let settle = step(&player, &mut artboard, &mut playback, &[]);
-    assert!(settle.swipes.is_empty());
-
-    // Drag right past 64 points on the static page and lift: commits a Right swipe.
-    let out = step(
-        &player,
-        &mut artboard,
-        &mut playback,
-        &[
-            ptr(PointerKind::Down, 50.0, 50.0, 1, 0.0),
-            ptr(PointerKind::Move, 150.0, 50.0, 1, 0.05),
-            ptr(PointerKind::Up, 150.0, 50.0, 1, 0.1),
-        ],
-    );
-    assert_eq!(
-        out.swipes,
-        vec![SwipeReport {
-            object: ObjectRef::Loaded(3),
-            direction: SwipeDirection::Right,
-        }]
-    );
 // ============================================================================
 // UNIV-8119 Finding 1: single pointer ownership and sweep of all drag ends
 // ============================================================================
@@ -3376,4 +3259,125 @@ fn drop_of_drag_record_or_box_and_replace_instance_mid_drag() {
     );
     assert_eq!(sibling_swipe.swipes.len(), 1);
     assert_eq!(sibling_swipe.swipes[0].path, first_path);
+}
+
+#[test]
+fn a_static_page_with_a_drag_source_takes_a_swipe() {
+    use V::{B, F, S, U};
+    let static_drag_page = {
+        let mut b = paint_header();
+        obj(&mut b, "Backboard", &[]);
+        obj(
+            &mut b,
+            "Artboard",
+            &[
+                ("name", S("static_drag")),
+                ("width", F(200.0)),
+                ("height", F(200.0)),
+                ("styleId", U(2)),
+            ],
+        ); // 0
+        obj(
+            &mut b,
+            "LayoutCssStyle",
+            &[("parentId", U(0)), ("display", U(1))],
+        ); // 1
+        obj(&mut b, "LayoutComponentStyle", &[("parentId", U(0))]); // 2
+        obj(
+            &mut b,
+            "LayoutComponent",
+            &[("name", S("card")), ("parentId", U(0)), ("styleId", U(4))],
+        ); // 3
+        obj(&mut b, "LayoutComponentStyle", &[("parentId", U(3))]); // 4
+        obj(
+            &mut b,
+            "LayoutCssStyle",
+            &[
+                ("parentId", U(3)),
+                ("widthKind", U(1)),
+                ("width", F(100.0)),
+                ("heightKind", U(1)),
+                ("height", F(100.0)),
+            ],
+        ); // 5
+        obj(
+            &mut b,
+            "DragSource",
+            &[
+                ("parentId", U(3)),
+                ("axis", U(1)),
+                ("armedPositive", B(true)),
+                ("armedNegative", B(false)),
+            ],
+        ); // 6
+        b
+    };
+
+    let mut factory = PersistentFactory::new(RecordingFactory::new());
+    let file = File::import(
+        &static_drag_page,
+        RuntimeFactoryHandle::from_factory(&mut factory).expect("factory"),
+        None,
+        None,
+        None,
+    )
+    .expect("import static drag fixture");
+    let native_ab = file
+        .with_file(File::artboard_default)
+        .expect("default artboard");
+    let mut artboard = ArtboardInstance::from_native_handle(file.clone(), 0, native_ab);
+    let mut playback = Playback::StaticArtboard;
+    let player = PagePlayer::default();
+
+    let step = |player: &PagePlayer,
+                artboard: &mut ArtboardInstance,
+                playback: &mut Playback,
+                pointers: &[Pointer]| {
+        let mut pending = player
+            .operation(
+                artboard,
+                playback,
+                Step {
+                    elapsed_seconds: 0.016,
+                    pointers: pointers.to_vec(),
+                    ..Step::default()
+                },
+                None,
+                &[],
+                None,
+                None,
+                false,
+                None,
+                |_| (),
+            )
+            .expect("static drag step succeeds");
+        let output = pending.output.take().expect("step output");
+        pending.commit();
+        output
+    };
+
+    // First step lays out the page and binds the pointer router for the DragSource.
+    let settle = step(&player, &mut artboard, &mut playback, &[]);
+    assert!(settle.swipes.is_empty());
+
+    // Drag right past 64 points on the static page and lift: commits a Right swipe.
+    let out = step(
+        &player,
+        &mut artboard,
+        &mut playback,
+        &[
+            ptr(PointerKind::Down, 50.0, 50.0, 1, 0.0),
+            ptr(PointerKind::Move, 150.0, 50.0, 1, 0.05),
+            ptr(PointerKind::Up, 150.0, 50.0, 1, 0.1),
+        ],
+    );
+    assert_eq!(
+        out.swipes,
+        vec![SwipeReport {
+            object: ObjectRef::Loaded(3),
+            path: Vec::new(),
+            rows: Vec::new(),
+            direction: SwipeDirection::Right,
+        }]
+    );
 }

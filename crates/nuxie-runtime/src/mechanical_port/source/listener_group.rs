@@ -464,6 +464,11 @@ pub trait ListenerGroupBehavior {
     fn target_element(&self, _resolve: &dyn Fn(u32) -> Option<CoreHandle>) -> Option<CoreHandle> {
         None
     }
+    /// Whether this group currently holds an active drag gesture that a
+    /// subtree reset should drop.
+    fn has_active_drag(&self) -> bool {
+        false
+    }
     fn pointer_button(&self, _id: i32) -> PointerButton {
         PointerButton::Primary
     }
@@ -676,6 +681,13 @@ impl ListenerGroupBehavior
     fn scroll_proxy(&self) -> Option<Rc<RefCell<Box<dyn crate::mechanical_port::source::constraints::draggable_constraint::DraggableProxy>>>> { Self::scroll_proxy(self) }
     fn constraint_handle(&self) -> Option<CoreHandle> {
         Some(Self::constraint_handle(self))
+    }
+    fn target_element(&self, _resolve: &dyn Fn(u32) -> Option<CoreHandle>) -> Option<CoreHandle> {
+        self.resets_with_subtree()
+            .then(|| Self::constraint_handle(self))
+    }
+    fn has_active_drag(&self) -> bool {
+        Self::has_active_drag(self)
     }
     fn mark_in_css(&self) {
         Self::mark_in_css(self);

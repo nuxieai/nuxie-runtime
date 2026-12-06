@@ -9218,7 +9218,27 @@ impl StateMachineInstance {
             extras.queued_semantic_events.clear();
         }
         for group in &self.listener_groups {
+            let group_id = group.identity();
+            let cancels_drag = group.with_group(|group| {
+                group
+                    .scroll_proxy()
+                    .is_some_and(|proxy| proxy.borrow().cancels_on_exit())
+            });
             group.with_group(|group| group.release_all_pointers());
+            if cancels_drag {
+                let mut owned_pointers = Vec::new();
+                self.css_drag_owners.retain(|&(pid, owner)| {
+                    if owner == group_id {
+                        owned_pointers.push(pid);
+                        false
+                    } else {
+                        true
+                    }
+                });
+                for pid in owned_pointers {
+                    self.drag_holders.retain(|&id| id != pid);
+                }
+            }
         }
         let layers = self.layers.clone();
         for layer in layers {
@@ -9268,7 +9288,27 @@ impl StateMachineInstance {
     pub fn reset_in_place(&mut self) {
         self.wake_row();
         for group in &self.listener_groups {
+            let group_id = group.identity();
+            let cancels_drag = group.with_group(|group| {
+                group
+                    .scroll_proxy()
+                    .is_some_and(|proxy| proxy.borrow().cancels_on_exit())
+            });
             group.with_group(|group| group.release_all_pointers());
+            if cancels_drag {
+                let mut owned_pointers = Vec::new();
+                self.css_drag_owners.retain(|&(pid, owner)| {
+                    if owner == group_id {
+                        owned_pointers.push(pid);
+                        false
+                    } else {
+                        true
+                    }
+                });
+                for pid in owned_pointers {
+                    self.drag_holders.retain(|&id| id != pid);
+                }
+            }
         }
         if let Some(extras) = self.input_extras.borrow_mut().get_mut() {
             extras.queued_focus_events.clear();
@@ -9352,23 +9392,58 @@ impl StateMachineInstance {
         } = self;
     }
 
-    /// Forget the pointers held by the listener and press groups whose target
-    /// `is_target` accepts, as `reset_state` forgets every group's: a press or
-    /// a hover they were tracking is dropped without dispatching anything.
-    /// Whether any group held a pointer.
+    /// Forget the pointers held by the listener groups, press groups and
+    /// component-provided `DragSource` groups whose target `is_target`
+    /// accepts, as `reset_state` forgets every group's: a press, hover or
+    /// drag they were tracking is dropped without dispatching anything. Also
+    /// clears CSS drag ownership held by those groups or by hosted artboard
+    /// or list hits under `is_target`. Whether any group held a pointer or a
+    /// drag.
     pub fn release_listener_pointers(
         &mut self,
         mut is_target: impl FnMut(&CoreHandle) -> bool,
     ) -> bool {
         let mut released = false;
         let resolve = |id: u32| self.resolve_artboard_object(id);
+        let mut released_owners = Vec::new();
         for group in &self.listener_groups {
             let target = group.with_group(|group| group.target_element(&resolve));
             if target.as_ref().is_some_and(&mut is_target) {
-                group.with_group(|group| {
-                    released |= !group.tracked_pointer_ids().is_empty();
+                let group_id = group.identity();
+                let had_pointers = group.with_group(|group| {
+                    let had = !group.tracked_pointer_ids().is_empty() || group.has_active_drag();
                     group.release_all_pointers();
+                    had
                 });
+                released |= had_pointers;
+                released_owners.push(group_id);
+            }
+        }
+        for hit in &self.hit_components {
+            if hit.is_hosted_hit()
+                && hierarchy_component(hit.as_ref())
+                    .as_ref()
+                    .is_some_and(&mut is_target)
+            {
+                released_owners.push(Rc::as_ptr(hit) as *const () as usize);
+            }
+        }
+        if !released_owners.is_empty() {
+            let mut freed_pointers = Vec::new();
+            self.css_drag_owners.retain(|&(pid, owner)| {
+                if released_owners.contains(&owner) {
+                    if !freed_pointers.contains(&pid) {
+                        freed_pointers.push(pid);
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
+            for pid in freed_pointers {
+                self.drag_holders.retain(|&id| id != pid);
+                self.enable_pointer_events(pid);
+                released = true;
             }
         }
         if released {

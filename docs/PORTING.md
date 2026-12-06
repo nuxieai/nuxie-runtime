@@ -4030,11 +4030,17 @@ Swipe gesture, held translate, and spring-back (`drag_source.rs`,
   `build_own_transform` and `own_transform_sized` (excluded from
   `own_transform_at_rest` and `own_transform_at_rest_sized`), never writing
   authored `x` or `y`.
+- Each `DragSourceProxy` tracks one owning pointer at a time (`owner_pointer`);
+  presses, moves, lifts, exits, and cancels from any other pointer are ignored
+  while the first holds the gesture, and a duplicate press from the owner ends
+  any active drag into spring-back before starting fresh.
 - On pointer lift (`Up`) at or past `64.0` points in an armed direction, the
-  machine records one `SwipeReport { object, direction }` (where `object` names
-  the parent `LayoutComponent` as a command names it and `direction` is
-  `Right`, `Left`, `Down`, or `Up`). Release speed plays no part. Unarmed
-  directions move visually while held and never report.
+  machine records one `SwipeReport { object, path, rows, direction }` (where
+  `object` names the parent `LayoutComponent` as a command names it, `path` and
+  `rows` name the hosted nested artboards and keyed list rows from the root
+  artboard to its instance, and `direction` is `Right`, `Left`, `Down`, or
+  `Up`). Release speed plays no part. Unarmed directions move visually while
+  held and never report.
 - On lift, cancel, or pointer exit, `DragSource` springs back to `0.0` via the
   parent box's `PropertyTransition` on `x` (`13`) or `y` (`14`), sharing
   `page_player::transition::NumberTransition` (delay, linear, cubic, and spring
@@ -4042,14 +4048,22 @@ Swipe gesture, held translate, and spring-back (`drag_source.rs`,
   returns to `0.0` at once. Spring-back runs in `Artboard::advance_internal_handle`
   via `AdvancingComponent` before `advance_follows_handle`, keeping
   `keep_going` true until it settles at `0.0`.
-- Dropping a `DragSource` clears its axis offset on the parent box in
+- `SceneWriter::reset` returns `DragSource` in place (clearing held offset,
+  displacement, and spring-back without touching authored properties) and drops
+  its proxy's active gesture via `release_listener_pointers`. Dropping a
+  `DragSource` clears its axis offset on the parent box in
   `Artboard::remove_objects`.
 
-Host report (`page_player.rs`, `crates/nux-capi/src/lib.rs`): `PagePlayer::Output`
-adds `swipes: Vec<SwipeReport>`, drained from `StateMachineInstance::take_swipes`
-beside `taken_pointers`. The C interface appends `swipe_count: usize` to
+Host report (`page_player.rs`, `host_state_machine/nested_events.rs`,
+`crates/nux-capi/src/lib.rs`): `PagePlayer::Output` adds
+`swipes: Vec<SwipeReport>`, gathered in lift order across the player's own
+machine, every hosted `NestedArtboard`'s state machines, and every active
+`ArtboardComponentList` row's state machine via `gather_page_reports` /
+`collect_swipes`. The C interface appends `swipe_count: usize` to
 `NuxPlayerStepInfo` (backward compatible via `NUX_PLAYER_STEP_INFO_V3_MIN_SIZE`)
-and exports `NuxPlayerSwipe`, `NUX_PLAYER_SWIPE_DIRECTION_{RIGHT,LEFT,DOWN,UP}`,
+and exports `NuxPlayerSwipe` (carrying `direction`, `object`, `path`/`path_len`,
+and `row_keys`/`row_key_count`, backward compatible via
+`NUX_PLAYER_SWIPE_MIN_SIZE`), `NUX_PLAYER_SWIPE_DIRECTION_{RIGHT,LEFT,DOWN,UP}`,
 and `nux_player_step_result_swipe`.
 
 Follow source (`animation_follow.rs`): `is_follow_source_kind`,

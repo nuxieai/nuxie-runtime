@@ -2211,21 +2211,6 @@ impl Artboard {
         tree.ids.get(&id).map(|(handle, _)| handle.clone())
     }
 
-    /// Name `handle` as a command names it: by the `CommandId` its `Create`
-    /// gave it, or by its loaded table index.
-    pub(crate) fn command_name_of(&self, handle: &CoreHandle) -> Option<ObjectRef> {
-        if let Some(tree) = self.command_tree.as_deref()
-            && let Some((&id, _)) = tree.ids.iter().find(|(_, (object, _))| object == handle)
-        {
-            return Some(ObjectRef::Id(id));
-        }
-        self.objects
-            .iter()
-            .position(|slot| slot.as_ref() == Some(handle))
-            .and_then(|index| u32::try_from(index).ok())
-            .map(ObjectRef::Loaded)
-    }
-
     /// The highest command id given on this instance (`IdMark`): a batch
     /// gives only ids above it.
     pub fn command_id_mark(&self) -> Option<CommandId> {
@@ -2240,9 +2225,10 @@ impl Artboard {
         tree.ids.get(&id).map(|(_, slot)| *slot)
     }
 
-    /// Our layer (UNIV-7709): the name a command gives `object`, while it is
-    /// in this instance's table: what a press report names it by
-    /// (`command_name`). With no batch yet, every object is the file's.
+    /// Our layer (UNIV-7709, UNIV-7983): the name a command gives `object`,
+    /// while it is in this instance's table: what a press or swipe report
+    /// names it by (`command_name`). With no batch yet, every object is the
+    /// file's.
     pub(crate) fn command_name_of(&self, object: &CoreHandle) -> Option<ObjectRef> {
         let slot = self
             .objects

@@ -12,7 +12,10 @@ use crate::source::{
     core::{
         Core, CoreHandle, CoreObject, CoreType, PropertySetterCompletion,
         binary_reader::BinaryReader,
-        field_types::{core_callback_type::CallbackData, core_uint_type::CoreUintType},
+        field_types::{
+            core_callback_type::CallbackData, core_color_type::CoreColorType,
+            core_uint_type::CoreUintType,
+        },
     },
     core_context::CoreContext,
     generated::{
@@ -43,6 +46,10 @@ pub struct CssRecord<const TYPE: u16> {
     /// `LayoutCssStyle`'s `flightKey` (keys::FLIGHT_KEY), kept exact outside
     /// the slots. 0 for every other type.
     flight_key: u32,
+    /// `LayoutCssStyle`'s `pressBackgroundColor` (keys::PRESS_BACKGROUND_COLOR),
+    /// kept outside the numeric slots so unset (`None`) is distinct from
+    /// transparent black (`Some(0)`). `None` for every other type.
+    press_background_color: Option<u32>,
     /// Our layer (UNIV-7882): the key a setter wrote, until the change is
     /// followed once the setter has released this record (`set_number`).
     pending_change: Option<u16>,
@@ -73,6 +80,7 @@ impl<const TYPE: u16> Default for CssRecord<TYPE> {
                 .collect(),
             layout_keyed: false,
             flight_key: 0,
+            press_background_color: None,
             pending_change: None,
         }
     }
@@ -116,6 +124,56 @@ impl<const TYPE: u16> CssRecord<TYPE> {
     /// Flying in place).
     pub fn flight_key(&self) -> u32 {
         self.flight_key
+    }
+    /// `LayoutCssStyle`'s pressed-look background color (ARGB), or `None` when
+    /// unset (UNIV-7604).
+    pub fn press_background_color(&self) -> Option<u32> {
+        self.press_background_color
+    }
+    /// `LayoutCssStyle`'s pressed-look opacity multiplier (0 to 1), or `None`
+    /// when unset (UNIV-7604).
+    pub fn press_opacity(&self) -> Option<f32> {
+        (TYPE == keys::LAYOUT_CSS_STYLE)
+            .then(|| self.values().press_opacity())
+            .flatten()
+    }
+    /// `LayoutCssStyle`'s pressed-look scale multiplier (above 0), or `None`
+    /// when unset (UNIV-7604).
+    pub fn press_scale(&self) -> Option<f32> {
+        (TYPE == keys::LAYOUT_CSS_STYLE)
+            .then(|| self.values().press_scale())
+            .flatten()
+    }
+    /// Write a color property on this record (`PRESS_BACKGROUND_COLOR`).
+    pub(crate) fn set_color(
+        &mut self,
+        key: u16,
+        value: i32,
+        completion: &mut PropertySetterCompletion,
+    ) {
+        if TYPE != keys::LAYOUT_CSS_STYLE || key != keys::PRESS_BACKGROUND_COLOR {
+            return;
+        }
+        let next = Some(value as u32);
+        if self.press_background_color == next {
+            return;
+        }
+        self.press_background_color = next;
+        completion.record(CoreObject::core(self), key);
+        let this = (!completion.is_borrowed_setter())
+            .then(|| self.component.handle())
+            .flatten();
+        if let Some(this) = this {
+            self.pending_change = Some(key);
+            completion.before_notification(this, Self::changed_occurrence);
+        } else if let Some(change) = self.change(key) {
+            change.follow();
+        }
+    }
+    /// Read a color property on this record (`PRESS_BACKGROUND_COLOR`).
+    pub(crate) fn color(&self, key: u16) -> Option<i32> {
+        (TYPE == keys::LAYOUT_CSS_STYLE && key == keys::PRESS_BACKGROUND_COLOR)
+            .then(|| self.press_background_color.unwrap_or(0) as i32)
     }
     /// Why this record cannot load, if it cannot.
     pub fn refusal(&self) -> Option<String> {
@@ -224,6 +282,15 @@ impl Change {
             // (docs/CSS_LAYOUT.md, 4.8): nothing is laid out, drawn or
             // sorted again.
             keys::LAYOUT_CSS_STYLE if key == keys::PRESSABLE => {}
+            // Pressed-look properties affect drawing only, never layout.
+            keys::LAYOUT_CSS_STYLE
+                if matches!(
+                    key,
+                    keys::PRESS_BACKGROUND_COLOR | keys::PRESS_OPACITY | keys::PRESS_SCALE
+                ) =>
+            {
+                mark_drawn_changed(&parent);
+            }
             // `visibility: hidden` is drawn, hit and read, never laid out: the
             // element and what inherits it resolve again (visibility.rs).
             keys::LAYOUT_CSS_STYLE if key == keys::VISIBILITY => {
@@ -518,6 +585,25 @@ pub(crate) fn get_property(object: &dyn Any, key: u16) -> Option<f32> {
     None
 }
 
+pub(crate) fn set_color_property(
+    object: &mut dyn Any,
+    key: u16,
+    value: i32,
+    completion: &mut PropertySetterCompletion,
+) -> bool {
+    if let Some(record) = object.downcast_mut::<LayoutCssStyle>() {
+        record.set_color(key, value, completion);
+        return true;
+    }
+    false
+}
+
+pub(crate) fn get_color_property(object: &dyn Any, key: u16) -> Option<i32> {
+    object
+        .downcast_ref::<LayoutCssStyle>()
+        .and_then(|record| record.color(key))
+}
+
 impl<const TYPE: u16> CoreType for CssRecord<TYPE> {
     const TYPE_KEY: u16 = TYPE;
 }
@@ -637,11 +723,16 @@ impl<const TYPE: u16> CoreObject for CssRecord<TYPE> {
         clone.values = self.values.clone();
         clone.layout_keyed = self.layout_keyed;
         clone.flight_key = self.flight_key;
+        clone.press_background_color = self.press_background_color;
         Some(Box::new(clone))
     }
     fn deserialize(&mut self, key: u16, reader: &mut BinaryReader<'_>) -> bool {
         if TYPE == keys::LAYOUT_CSS_STYLE && key == keys::FLIGHT_KEY {
             self.flight_key = CoreUintType::deserialize(reader);
+            return true;
+        }
+        if TYPE == keys::LAYOUT_CSS_STYLE && key == keys::PRESS_BACKGROUND_COLOR {
+            self.press_background_color = Some(CoreColorType::deserialize(reader) as u32);
             return true;
         }
         if let Some(slot) = self.slot(key) {

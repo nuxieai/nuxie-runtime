@@ -1583,6 +1583,68 @@ impl NestedArtboard {
         })
     }
 
+    /// Our layer (UNIV-7944): when this host has no nested state machine of
+    /// its own and its mounted artboard subtree needs a pointer router,
+    /// synthesize a `NestedStateMachine` bound to a router machine and wire it
+    /// into the parent's focus and semantic managers.
+    pub(crate) fn ensure_pointer_router_occurrence(owner: &CoreHandle) {
+        let candidate = owner
+            .with(|object| {
+                let nested = object.as_nested_artboard()?;
+                if nested.has_nested_state_machines() {
+                    return None;
+                }
+                let child = nested.artboard_instance_default()?;
+                let parent_artboard = nested.parent_artboard_handle();
+                Some((child, parent_artboard))
+            })
+            .flatten();
+        let Some((child, parent_artboard)) = candidate else {
+            return;
+        };
+        if !child.needs_pointer_router() {
+            return;
+        }
+        let Some(router) = child.router_state_machine_handle() else {
+            return;
+        };
+        let Some(nested_state_machine) = owner.insert_sibling(NestedStateMachine::default()) else {
+            return;
+        };
+        NestedStateMachine::initialize_animation_handle_with_instance(
+            &nested_state_machine,
+            child.downgrade(),
+            Some(router.clone()),
+        );
+        owner.with_mut(|object| {
+            if let Some(nested) = object.as_nested_artboard_mut() {
+                nested.add_nested_animation_handle(nested_state_machine.clone());
+                nested.bound_nested_state_machine = Some(nested_state_machine);
+            }
+        });
+        if let Some(parent_focus_manager) = parent_artboard.as_ref().and_then(|parent| {
+            parent
+                .with_downcast::<Artboard, _>(Artboard::focus_manager_handle)
+                .flatten()
+        }) {
+            router.with_instance_mut(|instance| {
+                instance.set_external_focus_manager_handle(parent_focus_manager);
+            });
+            let fallback = FocusData::find_closest_focus_node_handle(owner.clone());
+            Self::sync_nested_focus_tree_occurrence(owner, fallback, false, true);
+        }
+        if let Some(parent_semantic_manager) = parent_artboard.as_ref().and_then(|parent| {
+            parent
+                .with_downcast::<Artboard, _>(Artboard::semantic_manager_handle)
+                .flatten()
+        }) {
+            let parent_node = SemanticData::find_closest_semantic_node_handle(Some(owner.clone()));
+            router.with_instance_mut(|instance| {
+                instance.set_external_semantic_manager_handle(parent_semantic_manager, parent_node);
+            });
+        }
+    }
+
     pub fn nested_animations(&self) -> &[CoreHandle] {
         &self.nested_animations
     }

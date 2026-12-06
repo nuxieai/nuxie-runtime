@@ -1786,7 +1786,12 @@ typedef struct NuxSceneCommandObject {
  * index for an element the instance was loaded with, or by the id its
  * create gave it. `text` holds a field's whole text for a change or a
  * submit when `has_text` is set; it points into memory the step result
- * owns and stays valid until the result is released. Fields may be
+ * owns and stays valid until the result is released. `path` and `row_keys`
+ * name the nested artboard and keyed list row hosts leading from the
+ * player's artboard to the instance holding `object` (NULL and 0 for the
+ * player's own artboard), matching `NuxSceneObject` and
+ * `NuxPlayerDriverReport`. Both arrays and each row key's bytes borrow the
+ * owning step result and remain valid until it is freed. Fields may be
  * appended; initialize `struct_size` to `sizeof(NuxPlayerPress)`.
  */
 typedef struct NuxPlayerPress {
@@ -1798,6 +1803,10 @@ typedef struct NuxPlayerPress {
   struct NuxSceneCommandObject object;
   bool has_text;
   struct NuxStringView text;
+  const struct NuxScenePathSegment *path;
+  size_t path_len;
+  const struct NuxSceneRowKey *row_keys;
+  size_t row_key_count;
 } NuxPlayerPress;
 
 /**
@@ -3846,7 +3855,7 @@ NuxStatus nux_player_step_result_pointer(const struct NuxPlayerStepResult *resul
  * Read the `index`th press a pressable element took in this step (see
  * `NuxPlayerStepInfo::press_count`), with the same errors as
  * `nux_player_step_result_taken_pointer`, and INVALID_STRUCT_SIZE for a
- * `struct_size` smaller than `sizeof(NuxPlayerPress)`.
+ * `struct_size` smaller than the prefix ending at `text`.
  */
 NuxStatus nux_player_step_result_press(const struct NuxPlayerStepResult *result,
                                        size_t index,

@@ -5152,7 +5152,7 @@ pub(crate) struct TreeSources {
     presses: Vec<(CoreHandle, RuntimeListenerGroupHandle)>,
     /// What the pressable elements took since the host last read it
     /// (`take_presses`), in the order they took it.
-    pub(crate) press_reports: Vec<PressReport>,
+    pub(crate) press_reports: Vec<(u64, PressReport)>,
     /// The pressable elements' registrations on their semantic data, made
     /// with the tree part.
     press_semantics: Vec<PressSemantic>,
@@ -7640,10 +7640,10 @@ impl StateMachineInstance {
         artboard.push_machine_press_report(&self.occurrence.weak_instance(), element, kind, text);
     }
 
-    /// Our layer (UNIV-7709): what the pressable elements took since the
-    /// last read, in the order they took it; a screen reader's taps queued
-    /// since then are reported now, after the pointers'.
-    pub fn take_presses(&mut self) -> Vec<PressReport> {
+    /// Our layer (UNIV-7709, UNIV-7944): what the pressable elements took
+    /// since the last read, with each report's monotonic commit sequence so
+    /// the page walk can merge presses from hosted instances in order.
+    pub(crate) fn take_sequenced_presses(&mut self) -> Vec<(u64, PressReport)> {
         if !self.follows_tree {
             return Vec::new();
         }
@@ -7656,6 +7656,16 @@ impl StateMachineInstance {
             self.report_tap(&element);
         }
         artboard.take_machine_press_reports(&weak)
+    }
+
+    /// Our layer (UNIV-7709): what the pressable elements took since the
+    /// last read, in the order they took it; a screen reader's taps queued
+    /// since then are reported now, after the pointers'.
+    pub fn take_presses(&mut self) -> Vec<PressReport> {
+        self.take_sequenced_presses()
+            .into_iter()
+            .map(|(_, report)| report)
+            .collect()
     }
 
     fn add_to_hit_lookup(

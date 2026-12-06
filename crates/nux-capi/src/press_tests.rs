@@ -48,6 +48,10 @@ fn tap_step(played: &Played, x: f32, y: f32) -> (Vec<NuxPlayerPress>, NuxPlayerS
         object: NuxSceneCommandObject::default(),
         has_text: true,
         text: NuxStringView::default(),
+        path: ptr::null(),
+        path_len: usize::MAX,
+        row_keys: ptr::null(),
+        row_key_count: usize::MAX,
     };
     unsafe {
         let mut info = NuxPlayerStepInfo::default();
@@ -77,7 +81,7 @@ fn tap_step(played: &Played, x: f32, y: f32) -> (Vec<NuxPlayerPress>, NuxPlayerS
         );
         if info.press_count > 0 {
             let mut small = NuxPlayerPress {
-                struct_size: sized::<NuxPlayerPress>() - 1,
+                struct_size: (NUX_PLAYER_PRESS_MIN_SIZE - 1) as u32,
                 ..blank
             };
             assert_eq!(
@@ -85,6 +89,22 @@ fn tap_step(played: &Played, x: f32, y: f32) -> (Vec<NuxPlayerPress>, NuxPlayerS
                 NuxStatus::InvalidStructSize
             );
             assert_eq!(small.kind, u32::MAX);
+
+            // Older caller whose NuxPlayerPress ends at `text` (48 bytes) still works
+            // and leaves nothing written past its size.
+            let mut older_press = NuxPlayerPress {
+                struct_size: NUX_PLAYER_PRESS_MIN_SIZE as u32,
+                path_len: 99,
+                row_key_count: 88,
+                ..blank
+            };
+            assert_eq!(
+                nux_player_step_result_press(result.0, 0, &mut older_press),
+                NuxStatus::Ok
+            );
+            assert_eq!(older_press.struct_size, NUX_PLAYER_PRESS_MIN_SIZE as u32);
+            assert_eq!(older_press.path_len, 99, "past caller's struct_size");
+            assert_eq!(older_press.row_key_count, 88, "past caller's struct_size");
         }
         let mut older = NuxPlayerStepInfo {
             struct_size: std::mem::offset_of!(NuxPlayerStepInfo, press_count) as u32,
@@ -124,6 +144,10 @@ fn a_tap_on_a_pressable_box_round_trips_through_the_step_result() {
     );
     assert!(!press.has_text);
     assert_eq!(press.text.len, 0);
+    assert!(press.path.is_null());
+    assert_eq!(press.path_len, 0);
+    assert!(press.row_keys.is_null());
+    assert_eq!(press.row_key_count, 0);
     assert_eq!(older.pointer_result_count, 2);
     assert_eq!(older.press_count, 77, "past the caller's size");
     let (presses, _) = tap_step(&played, 100.0, 220.0);
@@ -216,6 +240,10 @@ fn a_pressable_field_on_a_static_page_takes_focus_inputs_and_reports_change_and_
                 object: NuxSceneCommandObject::default(),
                 has_text: false,
                 text: NuxStringView::default(),
+                path: ptr::null(),
+                path_len: 0,
+                row_keys: ptr::null(),
+                row_key_count: 0,
             };
             assert_eq!(
                 nux_player_step_result_press(result.0, index, &mut press),
@@ -271,5 +299,238 @@ fn a_pressable_field_on_a_static_page_takes_focus_inputs_and_reports_change_and_
     );
     if !refused.is_null() {
         let _ = Step(refused);
+    }
+}
+
+/// A press inside a keyed list row reports its `path` and `row_keys` through
+/// `NuxPlayerPress`, borrowing the step result cleanly until it is freed.
+#[test]
+fn a_keyed_list_row_press_reports_path_and_row_keys_through_capi() {
+    use crate::player_driver::{
+        NuxPlayerDriver, NuxPlayerDriverRound, NuxSceneCommandOutcome, nux_player_driver_clear,
+        nux_player_driver_set, nux_scene_writer_apply_commands, nux_scene_writer_mount_row,
+    };
+    use nuxie_runtime::css_layout::keys::PRESSABLE;
+    use nuxie_runtime::keyed_rows_fixture::{
+        Cards, card as keyed_card, keyed_plans_fixture, page as keyed_page,
+    };
+    use nuxie_runtime::page_player::command_buffer::encode_commands;
+    use nuxie_runtime::source::artboard::{Command, CommandValue, ObjectRef};
+    use nuxie_runtime::source::artboard_component_list::ArtboardComponentList;
+    use nuxie_runtime::source::math::vec2d::Vec2D;
+    use std::ffi::c_void;
+
+    struct SetupDriver {
+        done: bool,
+        page_global_id: u32,
+        cmd_bytes: Vec<u8>,
+    }
+
+    unsafe extern "C" fn drive(
+        context: *mut c_void,
+        round: *const NuxPlayerDriverRound,
+        writer: *mut NuxSceneWriter,
+    ) -> NuxStatus {
+        let state = unsafe { &mut *context.cast::<SetupDriver>() };
+        if state.done || unsafe { (*round).index } != 0 {
+            return NuxStatus::Ok;
+        }
+        state.done = true;
+        let cards = NuxSceneObject {
+            struct_size: sized::<NuxSceneObject>(),
+            local_id: keyed_page::CARDS,
+            path: ptr::null(),
+            path_len: 0,
+            row_keys: ptr::null(),
+            row_key_count: 0,
+            object_kind: NUX_SCENE_COMMAND_OBJECT_LOADED,
+            created_id: 0,
+        };
+        let key = b"beta";
+        let key_view = NuxByteView {
+            data: key.as_ptr(),
+            len: key.len(),
+        };
+        let mut mounted = false;
+        let status = unsafe { nux_scene_writer_mount_row(writer, &cards, key_view, &mut mounted) };
+        if status != NuxStatus::Ok {
+            return status;
+        }
+        let seg = NuxScenePathSegment {
+            artboard_global_id: state.page_global_id,
+            local_id: keyed_page::CARDS,
+        };
+        let row = NuxSceneRowKey {
+            artboard_global_id: state.page_global_id,
+            host_local_id: keyed_page::CARDS,
+            key: key_view,
+        };
+        let row_root = NuxSceneObject {
+            struct_size: sized::<NuxSceneObject>(),
+            local_id: 0,
+            path: &seg,
+            path_len: 1,
+            row_keys: &row,
+            row_key_count: 1,
+            object_kind: NUX_SCENE_COMMAND_OBJECT_LOADED,
+            created_id: 0,
+        };
+        let mut outcome: NuxSceneCommandOutcome = unsafe { std::mem::zeroed() };
+        outcome.struct_size = sized::<NuxSceneCommandOutcome>();
+        unsafe {
+            nux_scene_writer_apply_commands(
+                writer,
+                &row_root,
+                state.cmd_bytes.as_ptr(),
+                state.cmd_bytes.len(),
+                &mut outcome,
+            )
+        }
+    }
+
+    let bytes = keyed_plans_fixture(Cards::Keyed);
+    let mut file = ptr::null_mut();
+    let mut instance = ptr::null_mut();
+    let mut player = ptr::null_mut();
+    unsafe {
+        assert_eq!(
+            nux_file_import(
+                bytes.as_ptr(),
+                bytes.len(),
+                &NuxRenderCallbacks::default(),
+                &mut file
+            ),
+            NuxStatus::Ok
+        );
+        assert_eq!(
+            nux_artboard_instance_new(file, 0, &mut instance),
+            NuxStatus::Ok
+        );
+        assert_eq!(nux_player_new_default(instance, &mut player), NuxStatus::Ok);
+
+        // In keyed_plans_fixture: 0=Backboard, 1=FontAsset, 2=FileAssetContents, 3=Plans Artboard.
+        let page_global_id: u32 = 3;
+        let cmd_bytes = encode_commands(&[Command::Set {
+            object: ObjectRef::Loaded(11),
+            property: PRESSABLE,
+            value: CommandValue::Unsigned(1),
+        }])
+        .expect("encode pressable command");
+        let mut state = Box::new(SetupDriver {
+            done: false,
+            page_global_id,
+            cmd_bytes,
+        });
+        let driver = NuxPlayerDriver {
+            struct_size: sized::<NuxPlayerDriver>(),
+            context: (&raw mut *state).cast::<c_void>(),
+            drive: Some(drive),
+            release: None,
+        };
+        assert_eq!(nux_player_driver_set(player, &driver), NuxStatus::Ok);
+
+        // Two settle steps: mount row and mark button pressable, then lay out.
+        for _ in 0..2 {
+            let step = NuxPlayerStep {
+                elapsed_seconds: 1.0 / 60.0,
+                ..NuxPlayerStep::default()
+            };
+            let mut res = ptr::null_mut();
+            assert_eq!(nux_player_step(player, &step, &mut res), NuxStatus::Ok);
+            Step(res).present(player);
+        }
+
+        // Compute page center of beta's Button (local id 10).
+        let center = {
+            let inst = &*instance;
+            let board = inst.occurrence.instance.borrow();
+            let ab = board.native_handle();
+            let list = ab
+                .with_artboard(|ab| ab.base.objects()[keyed_page::CARDS].clone())
+                .expect("Cards list");
+            list.with_downcast::<ArtboardComponentList, _>(|l| {
+                let row_ab = l.artboard_instance(0).expect("beta row artboard");
+                let btn = row_ab
+                    .with_artboard(|ab| ab.base.objects()[keyed_card::BUTTON].clone())
+                    .expect("beta button");
+                let bounds = btn
+                    .with(|o| o.as_layout_component().expect("layout").layout_bounds())
+                    .expect("bounds");
+                let local = Vec2D::new(
+                    (bounds.left() + bounds.right()) * 0.5,
+                    (bounds.top() + bounds.bottom()) * 0.5,
+                );
+                l.world_transform_for_artboard(&row_ab) * local
+            })
+            .expect("list center")
+        };
+
+        let pointers = [
+            NuxPlayerPointerEvent {
+                kind: NUX_PLAYER_POINTER_KIND_DOWN,
+                x: center.x,
+                y: center.y,
+                pointer_id: 7,
+                timestamp_seconds: 0.0,
+            },
+            NuxPlayerPointerEvent {
+                kind: NUX_PLAYER_POINTER_KIND_UP,
+                x: center.x,
+                y: center.y,
+                pointer_id: 7,
+                timestamp_seconds: 0.01,
+            },
+        ];
+        let step = NuxPlayerStep {
+            pointers: pointers.as_ptr(),
+            pointer_count: pointers.len(),
+            elapsed_seconds: 1.0 / 60.0,
+            ..NuxPlayerStep::default()
+        };
+        let mut res = ptr::null_mut();
+        assert_eq!(nux_player_step(player, &step, &mut res), NuxStatus::Ok);
+        let res = Step(res);
+        let mut info = NuxPlayerStepInfo::default();
+        assert_eq!(nux_player_step_result_info(res.0, &mut info), NuxStatus::Ok);
+        assert_eq!(
+            info.press_count, 1,
+            "keyed row press reported through C API"
+        );
+
+        let mut press = NuxPlayerPress {
+            struct_size: sized::<NuxPlayerPress>(),
+            kind: u32::MAX,
+            object: NuxSceneCommandObject::default(),
+            has_text: true,
+            text: NuxStringView::default(),
+            path: ptr::null(),
+            path_len: 0,
+            row_keys: ptr::null(),
+            row_key_count: 0,
+        };
+        assert_eq!(
+            nux_player_step_result_press(res.0, 0, &mut press),
+            NuxStatus::Ok
+        );
+        assert_eq!(press.kind, NUX_PLAYER_PRESS_TAP);
+        assert_eq!(press.object.kind, NUX_SCENE_COMMAND_OBJECT_LOADED);
+        assert_eq!(press.object.value, keyed_card::BUTTON as u64);
+        assert!(!press.has_text);
+        assert_eq!(press.path_len, 1);
+        let segs = std::slice::from_raw_parts(press.path, press.path_len);
+        assert_eq!(segs[0].artboard_global_id, page_global_id);
+        assert_eq!(segs[0].local_id, keyed_page::CARDS);
+        assert_eq!(press.row_key_count, 1);
+        let rows = std::slice::from_raw_parts(press.row_keys, press.row_key_count);
+        assert_eq!(rows[0].artboard_global_id, page_global_id);
+        assert_eq!(rows[0].host_local_id, keyed_page::CARDS);
+        let key_bytes = std::slice::from_raw_parts(rows[0].key.data, rows[0].key.len);
+        assert_eq!(key_bytes, b"beta");
+        res.present(player);
+
+        assert_eq!(nux_player_driver_clear(player), NuxStatus::Ok);
+        assert_eq!(nux_player_free(player), NuxStatus::Ok);
+        assert_eq!(nux_artboard_instance_free(instance), NuxStatus::Ok);
+        assert_eq!(nux_file_free(file), NuxStatus::Ok);
     }
 }

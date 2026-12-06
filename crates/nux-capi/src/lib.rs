@@ -1782,6 +1782,49 @@ struct OwnedHostCommand {
     root_value_index: usize,
 }
 
+fn own_scene_location(
+    path: Vec<nuxie_runtime::RuntimeGeometryHitPathSegment>,
+    rows: Vec<nuxie_runtime::RuntimeListRowKey>,
+) -> (
+    Box<[NuxScenePathSegment]>,
+    Box<[NuxSceneRowKey]>,
+    Box<[Box<[u8]>]>,
+) {
+    let path: Box<[NuxScenePathSegment]> = path
+        .into_iter()
+        .map(|segment| NuxScenePathSegment {
+            artboard_global_id: segment.artboard_global_id,
+            local_id: segment.local_id,
+        })
+        .collect();
+    let mut row_key_bytes: Vec<Box<[u8]>> = Vec::with_capacity(rows.len());
+    let mut row_meta: Vec<(u32, usize)> = Vec::with_capacity(rows.len());
+    for row in rows {
+        row_meta.push((row.artboard_global_id, row.host_local_id));
+        row_key_bytes.push(row.key);
+    }
+    let row_key_bytes = row_key_bytes.into_boxed_slice();
+    let row_keys: Box<[NuxSceneRowKey]> = row_meta
+        .into_iter()
+        .zip(row_key_bytes.iter())
+        .map(
+            |((artboard_global_id, host_local_id), key)| NuxSceneRowKey {
+                artboard_global_id,
+                host_local_id,
+                key: NuxByteView {
+                    data: if key.is_empty() {
+                        ptr::null()
+                    } else {
+                        key.as_ptr()
+                    },
+                    len: key.len(),
+                },
+            },
+        )
+        .collect();
+    (path, row_keys, row_key_bytes)
+}
+
 #[derive(Debug)]
 struct OwnedPlayerSwipe {
     direction: SwipeDirection,
@@ -1793,42 +1836,34 @@ struct OwnedPlayerSwipe {
 
 impl OwnedPlayerSwipe {
     fn from_report(report: SwipeReport) -> Self {
-        let path: Box<[NuxScenePathSegment]> = report
-            .path
-            .into_iter()
-            .map(|segment| NuxScenePathSegment {
-                artboard_global_id: segment.artboard_global_id,
-                local_id: segment.local_id,
-            })
-            .collect();
-        let mut row_key_bytes: Vec<Box<[u8]>> = Vec::with_capacity(report.rows.len());
-        let mut row_meta: Vec<(u32, usize)> = Vec::with_capacity(report.rows.len());
-        for row in report.rows {
-            row_meta.push((row.artboard_global_id, row.host_local_id));
-            row_key_bytes.push(row.key);
-        }
-        let row_key_bytes = row_key_bytes.into_boxed_slice();
-        let row_keys: Box<[NuxSceneRowKey]> = row_meta
-            .into_iter()
-            .zip(row_key_bytes.iter())
-            .map(
-                |((artboard_global_id, host_local_id), key)| NuxSceneRowKey {
-                    artboard_global_id,
-                    host_local_id,
-                    key: NuxByteView {
-                        data: if key.is_empty() {
-                            ptr::null()
-                        } else {
-                            key.as_ptr()
-                        },
-                        len: key.len(),
-                    },
-                },
-            )
-            .collect();
+        let (path, row_keys, row_key_bytes) = own_scene_location(report.path, report.rows);
         Self {
             direction: report.direction,
             object: report.object,
+            path,
+            row_keys,
+            _row_key_bytes: row_key_bytes,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct OwnedPlayerPress {
+    kind: PressKind,
+    object: nuxie::page_player::ObjectRef,
+    text: Option<nuxie::runtime::animation::state_machine_instance::FieldText>,
+    path: Box<[NuxScenePathSegment]>,
+    row_keys: Box<[NuxSceneRowKey]>,
+    _row_key_bytes: Box<[Box<[u8]>]>,
+}
+
+impl OwnedPlayerPress {
+    fn from_report(report: PressReport) -> Self {
+        let (path, row_keys, row_key_bytes) = own_scene_location(report.path, report.rows);
+        Self {
+            kind: report.kind,
+            object: report.object,
+            text: report.text,
             path,
             row_keys,
             _row_key_bytes: row_key_bytes,
@@ -1847,7 +1882,7 @@ pub struct NuxPlayerStepResult {
     pointer_results: Vec<NuxPlayerPointerHit>,
     taken_pointers: Vec<i32>,
     swipes: Vec<OwnedPlayerSwipe>,
-    presses: Vec<PressReport>,
+    presses: Vec<OwnedPlayerPress>,
     focus_input_results: Vec<u32>,
     state_changes: Vec<OwnedPlayerStateChange>,
     events: Vec<OwnedPlayerEvent>,
@@ -3933,7 +3968,7 @@ fn player_step_owned_result_bytes(
     pointer_results: &[NuxPlayerPointerHit],
     taken_pointers: &[i32],
     swipes: &[OwnedPlayerSwipe],
-    presses: &[PressReport],
+    presses: &[OwnedPlayerPress],
     focus_input_results: &[u32],
     state_changes: &[OwnedPlayerStateChange],
     events: &[OwnedPlayerEvent],
@@ -3952,12 +3987,17 @@ fn player_step_owned_result_bytes(
             checked_owned_bytes(&mut total, key.len())?;
         }
     }
-    checked_owned_items::<PressReport>(&mut total, presses.len())?;
+    checked_owned_items::<OwnedPlayerPress>(&mut total, presses.len())?;
     for press in presses {
         checked_owned_bytes(
             &mut total,
             press.text.as_ref().map_or(0, |text| text.as_bytes().len()),
         )?;
+        checked_owned_items::<NuxScenePathSegment>(&mut total, press.path.len())?;
+        checked_owned_items::<NuxSceneRowKey>(&mut total, press.row_keys.len())?;
+        for key in &press._row_key_bytes {
+            checked_owned_bytes(&mut total, key.len())?;
+        }
     }
     checked_owned_items::<u32>(&mut total, focus_input_results.len())?;
     checked_owned_items::<OwnedPlayerStateChange>(&mut total, state_changes.len())?;
@@ -4290,7 +4330,11 @@ fn player_operation_body(
         .into_iter()
         .map(OwnedPlayerSwipe::from_report)
         .collect::<Vec<_>>();
-    let presses = output.presses;
+    let presses = output
+        .presses
+        .into_iter()
+        .map(OwnedPlayerPress::from_report)
+        .collect::<Vec<_>>();
     let focus_input_results = output.focus;
     let state_changes = output
         .states
@@ -4904,7 +4948,12 @@ const _: () = {
 /// index for an element the instance was loaded with, or by the id its
 /// create gave it. `text` holds a field's whole text for a change or a
 /// submit when `has_text` is set; it points into memory the step result
-/// owns and stays valid until the result is released. Fields may be
+/// owns and stays valid until the result is released. `path` and `row_keys`
+/// name the nested artboard and keyed list row hosts leading from the
+/// player's artboard to the instance holding `object` (NULL and 0 for the
+/// player's own artboard), matching `NuxSceneObject` and
+/// `NuxPlayerDriverReport`. Both arrays and each row key's bytes borrow the
+/// owning step result and remain valid until it is freed. Fields may be
 /// appended; initialize `struct_size` to `sizeof(NuxPlayerPress)`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -4915,14 +4964,19 @@ pub struct NuxPlayerPress {
     pub object: NuxSceneCommandObject,
     pub has_text: bool,
     pub text: NuxStringView,
+    pub path: *const NuxScenePathSegment,
+    pub path_len: usize,
+    pub row_keys: *const NuxSceneRowKey,
+    pub row_key_count: usize,
 }
 
-pub const NUX_PLAYER_PRESS_MIN_SIZE: usize = std::mem::size_of::<NuxPlayerPress>();
+pub const NUX_PLAYER_PRESS_MIN_SIZE: usize =
+    std::mem::offset_of!(NuxPlayerPress, text) + std::mem::size_of::<NuxStringView>();
 
 /// Read the `index`th press a pressable element took in this step (see
 /// `NuxPlayerStepInfo::press_count`), with the same errors as
 /// `nux_player_step_result_taken_pointer`, and INVALID_STRUCT_SIZE for a
-/// `struct_size` smaller than `sizeof(NuxPlayerPress)`.
+/// `struct_size` smaller than the prefix ending at `text`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nux_player_step_result_press(
     result: *const NuxPlayerStepResult,
@@ -4946,6 +5000,18 @@ pub unsafe extern "C" fn nux_player_step_result_press(
             object: player_driver::command_object(&press.object),
             has_text: press.text.is_some(),
             text: optional_byte_view(press.text.as_ref().map(|text| text.as_bytes())),
+            path: if press.path.is_empty() {
+                ptr::null()
+            } else {
+                press.path.as_ptr()
+            },
+            path_len: press.path.len(),
+            row_keys: if press.row_keys.is_empty() {
+                ptr::null()
+            } else {
+                press.row_keys.as_ptr()
+            },
+            row_key_count: press.row_keys.len(),
         };
         unsafe { write_caller_struct(out_press, &value, NUX_PLAYER_PRESS_MIN_SIZE) }
             .map_or_else(|status| status, |()| NuxStatus::Ok)

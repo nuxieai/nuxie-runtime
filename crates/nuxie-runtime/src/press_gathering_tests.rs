@@ -246,6 +246,13 @@ fn press_inside_nested_artboard_reports_tap_screen_reader_and_field_change_submi
         out.presses[0].object,
         ObjectRef::Loaded(card::BUTTON as u32)
     );
+    assert_eq!(out.presses[0].path, second_path);
+    assert!(out.presses[0].rows.is_empty());
+    assert_eq!(
+        scene_object_handle(&fx.artboard, &out.presses[0].scene_object()),
+        Ok(second_button.clone()),
+        "host must resolve the exact nested button from PressReport"
+    );
     assert!(out.presses[0].text.is_none());
 
     // Tap outside SECOND's bounds (to the right of the card) reports nothing.
@@ -266,6 +273,13 @@ fn press_inside_nested_artboard_reports_tap_screen_reader_and_field_change_submi
     );
     assert_eq!(sr.presses[0].kind, PressKind::Tap);
     assert_eq!(sr.presses[0].object, ObjectRef::Loaded(card::BUTTON as u32));
+    assert_eq!(sr.presses[0].path, second_path);
+    assert!(sr.presses[0].rows.is_empty());
+    assert_eq!(
+        scene_object_handle(&fx.artboard, &sr.presses[0].scene_object()),
+        Ok(second_button),
+        "screen reader PressReport must resolve the exact nested button"
+    );
 }
 
 /// Build a page with a nested artboard holding a pressable `TextInput` field
@@ -374,7 +388,12 @@ fn nested_pressable_field_fixture() -> Vec<u8> {
     obj(
         &mut b,
         "TextInput",
-        &[("name", S("Field")), ("parentId", U(2)), ("text", S("hi"))],
+        &[
+            ("name", S("Field")),
+            ("parentId", U(2)),
+            ("text", S("hi")),
+            ("multiline", U(0)),
+        ],
     ); // 4
     obj(
         &mut b,
@@ -446,6 +465,7 @@ fn pressable_field_inside_nested_artboard_reports_change_and_submit() {
             },
         ],
     );
+    let field_handle = fx.resolve(&SceneObject::nested(card_path.clone(), 4));
     assert_eq!(
         field_out.presses.len(),
         2,
@@ -453,12 +473,24 @@ fn pressable_field_inside_nested_artboard_reports_change_and_submit() {
     );
     assert_eq!(field_out.presses[0].kind, PressKind::Change);
     assert_eq!(field_out.presses[0].object, ObjectRef::Loaded(4));
+    assert_eq!(field_out.presses[0].path, card_path);
+    assert!(field_out.presses[0].rows.is_empty());
+    assert_eq!(
+        scene_object_handle(&fx.artboard, &field_out.presses[0].scene_object()),
+        Ok(field_handle.clone())
+    );
     assert_eq!(
         field_out.presses[0].text.as_ref().map(|t| t.as_str()),
         Some("hi!")
     );
     assert_eq!(field_out.presses[1].kind, PressKind::Submit);
     assert_eq!(field_out.presses[1].object, ObjectRef::Loaded(4));
+    assert_eq!(field_out.presses[1].path, card_path);
+    assert!(field_out.presses[1].rows.is_empty());
+    assert_eq!(
+        scene_object_handle(&fx.artboard, &field_out.presses[1].scene_object()),
+        Ok(field_handle)
+    );
     assert_eq!(
         field_out.presses[1].text.as_ref().map(|t| t.as_str()),
         Some("hi!")
@@ -532,6 +564,13 @@ fn press_inside_keyed_list_row_isolates_rows_and_drops_mid_press_removal() {
         out.presses[0].object,
         ObjectRef::Loaded(keyed_card::BUTTON as u32)
     );
+    assert_eq!(out.presses[0].path, list_path);
+    assert_eq!(out.presses[0].rows, beta_row);
+    assert_eq!(
+        scene_object_handle(&fx.artboard, &out.presses[0].scene_object()),
+        Ok(beta_btn.clone()),
+        "host must resolve the exact keyed list row button from PressReport"
+    );
 
     // Tap beta then alpha in one step: both reported in tap order.
     let two = fx.step(&[
@@ -541,6 +580,8 @@ fn press_inside_keyed_list_row_isolates_rows_and_drops_mid_press_removal() {
         ptr(PointerKind::Up, alpha_center.x, alpha_center.y, 3),
     ]);
     assert_eq!(two.presses.len(), 2, "both row taps reported in order");
+    assert_eq!(two.presses[0].rows, beta_row);
+    assert_eq!(two.presses[1].rows, alpha_row);
 
     // Press down on beta, remove row beta mid-press, then lift: reports nothing
     // and leaves nothing held (subsequent tap on alpha still reports cleanly).
@@ -560,6 +601,11 @@ fn press_inside_keyed_list_row_isolates_rows_and_drops_mid_press_removal() {
         after.presses.len(),
         1,
         "remaining row must still take presses cleanly after mid-press removal"
+    );
+    assert_eq!(after.presses[0].rows, alpha_row);
+    assert_eq!(
+        scene_object_handle(&fx.artboard, &after.presses[0].scene_object()),
+        Ok(alpha_btn)
     );
 }
 
@@ -640,6 +686,13 @@ fn press_inside_nested_artboard_in_keyed_list_row() {
     assert_eq!(
         out.presses[0].object,
         ObjectRef::Loaded(keyed_badge::TAG as u32)
+    );
+    assert_eq!(out.presses[0].path, badge_path);
+    assert_eq!(out.presses[0].rows, beta_row);
+    assert_eq!(
+        scene_object_handle(&fx.artboard, &out.presses[0].scene_object()),
+        Ok(badge_tag),
+        "host must resolve the exact badge tag inside the keyed list row"
     );
 }
 
@@ -803,6 +856,12 @@ fn static_page_routes_presses_through_static_nested_artboard_and_keyed_list_row(
     );
     assert_eq!(card_out.presses[0].kind, PressKind::Tap);
     assert_eq!(card_out.presses[0].object, ObjectRef::Loaded(2));
+    assert_eq!(card_out.presses[0].path, card_path);
+    assert!(card_out.presses[0].rows.is_empty());
+    assert_eq!(
+        scene_object_handle(&fx.artboard, &card_out.presses[0].scene_object()),
+        Ok(card_btn)
+    );
 
     // Mount a static keyed list row and tap its pressable box.
     let list_path = vec![RuntimeGeometryHitPathSegment {
@@ -821,7 +880,7 @@ fn static_page_routes_presses_through_static_nested_artboard_and_keyed_list_row(
     fx.step(&[]);
 
     let list = fx.object_at(4);
-    let row_btn = fx.resolve(&SceneObject::in_rows(list_path, row_key, 2));
+    let row_btn = fx.resolve(&SceneObject::in_rows(list_path.clone(), row_key.clone(), 2));
     let row_center = list_row_box_page_center(&list, 0, &row_btn);
 
     let row_out = fx.step(&tap(row_center.x, row_center.y, 2));
@@ -832,4 +891,10 @@ fn static_page_routes_presses_through_static_nested_artboard_and_keyed_list_row(
     );
     assert_eq!(row_out.presses[0].kind, PressKind::Tap);
     assert_eq!(row_out.presses[0].object, ObjectRef::Loaded(2));
+    assert_eq!(row_out.presses[0].path, list_path);
+    assert_eq!(row_out.presses[0].rows, row_key);
+    assert_eq!(
+        scene_object_handle(&fx.artboard, &row_out.presses[0].scene_object()),
+        Ok(row_btn)
+    );
 }

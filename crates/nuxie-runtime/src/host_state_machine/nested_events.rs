@@ -278,3 +278,21 @@ pub(super) fn collect_swipes(
         },
     )
 }
+
+/// Gather presses from the root machine, every hosted artboard's state
+/// machine, and every active component-list row's state machine, in commit
+/// order, each naming its element with its path and keyed list rows.
+pub(super) fn collect_presses(
+    root: &RuntimeArtboardInstanceHandle,
+    root_machine: &RuntimeStateMachineInstanceHandle,
+) -> Vec<crate::source::animation::press_group::PressReport> {
+    gather_page_reports(
+        root,
+        Some(root_machine),
+        |machine| machine.take_sequenced_presses(),
+        |press, path, rows| {
+            press.path = path.to_vec();
+            press.rows = rows.to_vec();
+        },
+    )
+}

@@ -1,7 +1,6 @@
 //! Nuxie-owned follow links: a `LinearAnimation` whose time follows a live
-//! position source (a `ScrollConstraint` for scroll; drag is reserved under
-//! type key 60007) over a range in points or as a fraction of the source's
-//! travel.
+//! position source (a `ScrollConstraint` for scroll or a `DragSource` for
+//! drag) over a range in points or as a fraction of the source's travel.
 //!
 //! `AnimationFollow` (type 60006) extends `Component`.
 //! - In a scene file, it attaches to the artboard (`parentId = 0`) without
@@ -49,9 +48,6 @@ pub const RANGE_UNIT_PROPERTY_KEY: u16 = 60041;
 pub const RANGE_START_PROPERTY_KEY: u16 = 60042;
 /// Range end in `rangeUnit`, mapped to progress `1`.
 pub const RANGE_END_PROPERTY_KEY: u16 = 60043;
-
-/// Reserved type key for the future Nuxie-owned drag record.
-pub const DRAG_SOURCE_TYPE_KEY_RESERVED: u16 = 60007;
 
 /// Which axis of a follow source to read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -245,15 +241,17 @@ impl AnimationFollow {
     }
 }
 
-/// Whether `kind` is a supported follow source kind (`ScrollConstraint`).
+/// Whether `kind` is a supported follow source kind (`ScrollConstraint` or `DragSource`).
 pub(crate) fn is_follow_source_kind(kind: u16) -> bool {
     kind == ScrollConstraintBase::TYPE_KEY
         || Core::has_ancestor(kind, ScrollConstraintBase::TYPE_KEY)
+        || kind == crate::drag_source::DragSource::TYPE_KEY
 }
 
 /// Whether `handle` is a supported follow source object.
 pub(crate) fn is_follow_source(handle: &CoreHandle) -> bool {
     handle.is_type_of(ScrollConstraintBase::TYPE_KEY)
+        || handle.is_type_of(crate::drag_source::DragSource::TYPE_KEY)
 }
 
 /// Query a follow source along `axis`.
@@ -272,6 +270,22 @@ pub(crate) fn sample_follow_source(source: Option<&CoreHandle>, axis: FollowAxis
         .unwrap_or(true)
     {
         return FollowSample::Absent;
+    }
+    if handle.is_type_of(crate::drag_source::DragSource::TYPE_KEY) {
+        return handle
+            .with_downcast::<crate::drag_source::DragSource, _>(|drag| {
+                if !drag.is_css_mode() || drag.parent_layout_box().is_none() {
+                    return FollowSample::Absent;
+                }
+                if drag.follow_axis() != Some(axis) {
+                    return FollowSample::Unconstrained;
+                }
+                FollowSample::Sample {
+                    position: drag.displacement(),
+                    travel: drag.travel(),
+                }
+            })
+            .unwrap_or(FollowSample::Absent);
     }
     handle
         .with_downcast::<ScrollConstraint, _>(|scroll| match axis {

@@ -1,0 +1,1936 @@
+//! Acceptance tests for `DragSource` (UNIV-7983): held translate curve, swipe
+//! reporting and unarmed directions, spring-back via `PropertyTransition`,
+//! cancel/exit, scroll arbitration (cross-axis and same-axis), drag-driven
+//! `AnimationFollow` (points, fraction, spring-back, collapse, visibility,
+//! leaving, drop, rebind), scene-file vs command-route oracle, non-CSS
+//! isolation, refusals by name, and command buffer round trip.
+use super::*;
+use crate::animation_follow::{FollowAxis, FollowSample, sample_follow_source};
+use crate::live_move_fixture::{V, obj, paint_header};
+use crate::mechanical_port::source::{
+    artboard::{BatchProblem, Command, CommandValue, ObjectRef},
+    constraints::scrolling::scroll_constraint::ScrollConstraint,
+    generated::{core_registry::CoreRegistry, node_base::NodeBase},
+};
+use crate::page_player::{
+    Output, PagePlayer, Playback, Pointer, PointerKind, Step,
+    command_buffer::{decode_commands, encode_commands},
+};
+use crate::{ArtboardInstance, File, RuntimeFactoryHandle, RuntimeFileHandle};
+use nuxie_render_api::{PersistentFactory, RecordingFactory};
+
+const OPACITY_KEY: u16 = 18;
+const X_KEY: u16 = NodeBase::X_PROPERTY_KEY;
+const Y_KEY: u16 = NodeBase::Y_PROPERTY_KEY;
+const DISPLAY_KEY: u16 = 61000;
+const DISPLAY_NONE: u32 = 3;
+const VISIBILITY_KEY: u16 = 61109;
+
+fn kind_key(name: &str) -> u16 {
+    nuxie_schema::definition_by_name(name)
+        .unwrap_or_else(|| panic!("unknown schema kind {name}"))
+        .type_key
+        .int
+}
+
+fn prop_key(kind: &str, name: &str) -> u16 {
+    let mut current = Some(kind);
+    while let Some(def_name) = current {
+        let def = nuxie_schema::definition_by_name(def_name)
+            .unwrap_or_else(|| panic!("unknown schema kind {def_name}"));
+        if let Some(prop) = def.properties.iter().find(|p| p.name == name) {
+            return prop.key.int;
+        }
+        current = def.runtime_parent;
+    }
+    panic!("unknown property {kind}.{name}");
+}
+
+struct DragFixture {
+    _file: RuntimeFileHandle,
+    _factory: PersistentFactory<RecordingFactory>,
+    player: PagePlayer,
+    artboard: ArtboardInstance,
+    playback: Playback,
+}
+
+impl DragFixture {
+    fn from_bytes(bytes: &[u8]) -> Self {
+        let mut factory = PersistentFactory::new(RecordingFactory::new());
+        let file = File::import(
+            bytes,
+            RuntimeFactoryHandle::from_factory(&mut factory).expect("factory"),
+            None,
+            None,
+            None,
+        )
+        .expect("import drag fixture");
+        let native_ab = file
+            .with_file(File::artboard_default)
+            .expect("default artboard");
+        let mut artboard = ArtboardInstance::from_native_handle(file.clone(), 0, native_ab);
+        let machine = artboard
+            .state_machine_instance(0)
+            .expect("default state machine");
+        let mut fixture = Self {
+            _file: file,
+            _factory: factory,
+            player: PagePlayer::default(),
+            artboard,
+            playback: Playback::StateMachine(Box::new(machine)),
+        };
+        fixture.step(0.0, &[]);
+        fixture
+    }
+
+    fn step(&mut self, elapsed_seconds: f32, pointers: &[Pointer]) -> Output {
+        let prepared = Step {
+            elapsed_seconds,
+            pointers: pointers.to_vec(),
+            ..Step::default()
+        };
+        let mut pending = self
+            .player
+            .operation(
+                &mut self.artboard,
+                &mut self.playback,
+                prepared,
+                None,
+                &[],
+                None,
+                None,
+                false,
+                None,
+                |_| (),
+            )
+            .expect("player step succeeds");
+        let output = pending.output.take().expect("step output");
+        pending.commit();
+        output
+    }
+
+    fn apply_commands(&mut self, commands: &[Command]) -> Result<(), BatchProblem> {
+        let machine_handle = match &self.playback {
+            Playback::StateMachine(machine) => vec![machine.native_handle()],
+            _ => Vec::new(),
+        };
+        self.artboard
+            .native_handle()
+            .apply_commands_with_machines(&machine_handle, commands)
+            .map(|_| ())
+            .map_err(|err| err.problem)
+    }
+
+    fn object_at(&self, index: usize) -> CoreHandle {
+        self.artboard
+            .native_handle()
+            .with_artboard(|ab| ab.objects()[index].clone().expect("object slot"))
+    }
+
+    fn command_object(&self, id: u64) -> CoreHandle {
+        self.artboard
+            .native_handle()
+            .command_object(id)
+            .expect("command object")
+    }
+
+    fn world_translation(&self, handle: &CoreHandle) -> Vec2D {
+        handle
+            .with(|o| {
+                let layout = o.as_layout_component().expect("LayoutComponent");
+                let wt = layout.shape_world_transform();
+                Vec2D::new(wt.tx(), wt.ty())
+            })
+            .expect("live handle")
+    }
+
+    fn authored_xy(&self, handle: &CoreHandle) -> (f32, f32) {
+        handle
+            .with(|o| {
+                let layout = o.as_layout_component().expect("LayoutComponent");
+                (layout.x(), layout.y())
+            })
+            .expect("live handle")
+    }
+
+    fn drag_offset(&self, handle: &CoreHandle) -> Vec2D {
+        handle
+            .with(|o| {
+                o.as_layout_component()
+                    .expect("LayoutComponent")
+                    .drag_offset()
+            })
+            .expect("live handle")
+    }
+
+    fn opacity(&self, handle: &CoreHandle) -> f32 {
+        handle
+            .with_mut(|o| CoreRegistry::get_double(o, i32::from(OPACITY_KEY)))
+            .expect("live handle")
+    }
+
+    fn displacement(&self, drag_handle: &CoreHandle) -> f32 {
+        drag_handle
+            .with_downcast::<DragSource, _>(DragSource::displacement)
+            .expect("live DragSource")
+    }
+}
+
+fn ptr(kind: PointerKind, x: f32, y: f32, pointer_id: i32, timestamp_seconds: f32) -> Pointer {
+    Pointer {
+        kind,
+        x,
+        y,
+        pointer_id,
+        timestamp_seconds,
+    }
+}
+
+fn approx(actual: f32, expected: f32) {
+    assert!(
+        (actual - expected).abs() < 1e-4,
+        "expected {expected}, got {actual} (diff {})",
+        (actual - expected).abs()
+    );
+}
+
+#[derive(Clone, Copy)]
+struct DragSceneConfig {
+    axis: u32,
+    armed_positive: bool,
+    armed_negative: bool,
+    travel: f32,
+    transition_duration: Option<f32>,
+    spring_transition: bool,
+    with_follow: bool,
+    follow_axis: u32,
+    follow_range_unit: u32,
+    follow_range_start: f32,
+    follow_range_end: f32,
+    css_mode: bool,
+}
+
+impl Default for DragSceneConfig {
+    fn default() -> Self {
+        Self {
+            axis: 1, // X
+            armed_positive: true,
+            armed_negative: true,
+            travel: 100.0,
+            transition_duration: None,
+            spring_transition: false,
+            with_follow: false,
+            follow_axis: 1,
+            follow_range_unit: 0,
+            follow_range_start: 0.0,
+            follow_range_end: 100.0,
+            css_mode: true,
+        }
+    }
+}
+
+/// Fixed object indices in `build_drag_scene`:
+/// - 0: Artboard (400x400)
+/// - 1: LayoutCssStyle (when css_mode) or empty Node
+/// - 2: LayoutComponentStyle (artboard)
+/// - 3: LayoutComponent "card" (100x100)
+/// - 4: LayoutComponentStyle (card)
+/// - 5: LayoutCssStyle (card, when css_mode) or Node
+/// - 6: DragSource (child of card 3)
+/// - 7: LayoutComponent "follower" (40x40)
+/// - 8: LayoutComponentStyle (follower)
+/// - 9: LayoutCssStyle (follower, when css_mode) or Node
+const CARD_IDX: usize = 3;
+const CARD_CSS_IDX: usize = 5;
+const DRAG_IDX: usize = 6;
+const FOLLOWER_IDX: usize = 7;
+
+fn build_drag_scene(cfg: DragSceneConfig) -> Vec<u8> {
+    use V::*;
+    let mut b = paint_header();
+    obj(&mut b, "Backboard", &[]);
+    obj(
+        &mut b,
+        "Artboard",
+        &[
+            ("name", S("drag_page")),
+            ("width", F(400.0)),
+            ("height", F(400.0)),
+            ("styleId", U(2)),
+        ],
+    ); // 0
+    if cfg.css_mode {
+        obj(
+            &mut b,
+            "LayoutCssStyle",
+            &[("parentId", U(0)), ("display", U(1))],
+        ); // 1
+    } else {
+        obj(&mut b, "Node", &[("parentId", U(0))]); // 1
+    }
+    obj(&mut b, "LayoutComponentStyle", &[("parentId", U(0))]); // 2
+
+    // Card (3..=6)
+    obj(
+        &mut b,
+        "LayoutComponent",
+        &[
+            ("name", S("card")),
+            ("parentId", U(0)),
+            ("styleId", U(4)),
+            ("width", F(100.0)),
+            ("height", F(100.0)),
+        ],
+    ); // 3
+    obj(&mut b, "LayoutComponentStyle", &[("parentId", U(3))]); // 4
+    if cfg.css_mode {
+        obj(
+            &mut b,
+            "LayoutCssStyle",
+            &[
+                ("parentId", U(3)),
+                ("flexShrink", F(0.0)),
+                ("widthKind", U(1)),
+                ("width", F(100.0)),
+                ("heightKind", U(1)),
+                ("height", F(100.0)),
+            ],
+        ); // 5
+    } else {
+        obj(&mut b, "Node", &[("parentId", U(3))]); // 5
+    }
+    obj(
+        &mut b,
+        "DragSource",
+        &[
+            ("parentId", U(3)),
+            ("axis", U(u64::from(cfg.axis))),
+            ("armedPositive", B(cfg.armed_positive)),
+            ("armedNegative", B(cfg.armed_negative)),
+            ("travel", F(cfg.travel)),
+        ],
+    ); // 6
+
+    // Follower (7..=9)
+    obj(
+        &mut b,
+        "LayoutComponent",
+        &[
+            ("name", S("follower")),
+            ("parentId", U(0)),
+            ("styleId", U(8)),
+            ("width", F(40.0)),
+            ("height", F(40.0)),
+        ],
+    ); // 7
+    obj(&mut b, "LayoutComponentStyle", &[("parentId", U(7))]); // 8
+    if cfg.css_mode {
+        obj(
+            &mut b,
+            "LayoutCssStyle",
+            &[
+                ("parentId", U(7)),
+                ("flexShrink", F(0.0)),
+                ("widthKind", U(1)),
+                ("width", F(40.0)),
+                ("heightKind", U(1)),
+                ("height", F(40.0)),
+            ],
+        ); // 9
+    } else {
+        obj(&mut b, "Node", &[("parentId", U(7))]); // 9
+    }
+
+    let mut next_id = 10u64;
+    if let Some(duration) = cfg.transition_duration {
+        let key = if cfg.axis == 1 { X_KEY } else { Y_KEY };
+        if cfg.spring_transition {
+            let interp_id = next_id;
+            next_id += 1;
+            obj(
+                &mut b,
+                "SpringInterpolator",
+                &[
+                    ("stiffness", F(200.0)),
+                    ("damping", F(28.0)),
+                    ("mass", F(1.0)),
+                ],
+            );
+            let _ = next_id;
+            obj(
+                &mut b,
+                "PropertyTransition",
+                &[
+                    ("parentId", U(3)),
+                    ("propertyKey", U(u64::from(key))),
+                    ("duration", F(duration)),
+                    ("interpolatorId", U(interp_id)),
+                ],
+            );
+        } else {
+            obj(
+                &mut b,
+                "PropertyTransition",
+                &[
+                    ("parentId", U(3)),
+                    ("propertyKey", U(u64::from(key))),
+                    ("duration", F(duration)),
+                ],
+            );
+        }
+    }
+
+    if cfg.with_follow {
+        obj(
+            &mut b,
+            "AnimationFollow",
+            &[
+                ("parentId", U(0)),
+                ("animationId", U(0)),
+                ("sourceId", U(DRAG_IDX as u64)),
+                ("axis", U(u64::from(cfg.follow_axis))),
+                ("rangeUnit", U(u64::from(cfg.follow_range_unit))),
+                ("rangeStart", F(cfg.follow_range_start)),
+                ("rangeEnd", F(cfg.follow_range_end)),
+            ],
+        );
+        // Animation 0: opacity of follower (7) from 0.0 at frame 0 to 1.0 at frame 60 (1.0s).
+        obj(
+            &mut b,
+            "LinearAnimation",
+            &[
+                ("name", S("follow_opacity")),
+                ("fps", U(60)),
+                ("duration", U(60)),
+                ("loopValue", U(0)),
+            ],
+        );
+        obj(
+            &mut b,
+            "KeyedObject",
+            &[("objectId", U(FOLLOWER_IDX as u64))],
+        );
+        obj(
+            &mut b,
+            "KeyedProperty",
+            &[("propertyKey", U(u64::from(OPACITY_KEY)))],
+        );
+        obj(
+            &mut b,
+            "KeyFrameDouble",
+            &[
+                ("frame", U(0)),
+                ("value", F(0.0)),
+                ("interpolationType", U(1)),
+            ],
+        );
+        obj(
+            &mut b,
+            "KeyFrameDouble",
+            &[
+                ("frame", U(60)),
+                ("value", F(1.0)),
+                ("interpolationType", U(1)),
+            ],
+        );
+    }
+
+    // Minimal empty state machine so PagePlayer dispatches pointers.
+    obj(&mut b, "StateMachine", &[("name", S("main"))]);
+    obj(&mut b, "StateMachineLayer", &[("name", S("layer"))]);
+    obj(&mut b, "EntryState", &[]);
+    obj(&mut b, "ExitState", &[]);
+    obj(&mut b, "AnyState", &[]);
+    b
+}
+
+#[test]
+fn held_translate_exact_numbers_both_directions_and_axes() {
+    for (axis, is_x) in [(1u32, true), (0u32, false)] {
+        for sign in [1.0f32, -1.0f32] {
+            let mut fx = DragFixture::from_bytes(&build_drag_scene(DragSceneConfig {
+                axis,
+                ..Default::default()
+            }));
+            let card = fx.object_at(CARD_IDX);
+            let drag = fx.object_at(DRAG_IDX);
+            let rest_wt = fx.world_translation(&card);
+            let rest_own = card
+                .with(|o| o.as_layout_component().unwrap().own_transform_at_rest())
+                .unwrap();
+
+            // Press inside card at (50, 50).
+            let out = fx.step(0.0, &[ptr(PointerKind::Down, 50.0, 50.0, 1, 0.0)]);
+            assert!(out.taken_pointers.is_empty());
+            assert!(out.swipes.is_empty());
+
+            // Below 10-point slop: 9 points does not start drag or move the box.
+            let (sx, sy) = if is_x {
+                (50.0 + sign * 9.0, 50.0)
+            } else {
+                (50.0, 50.0 + sign * 9.0)
+            };
+            let out = fx.step(0.016, &[ptr(PointerKind::Move, sx, sy, 1, 0.016)]);
+            assert!(out.taken_pointers.is_empty());
+            approx(fx.displacement(&drag), 0.0);
+            assert_eq!(fx.world_translation(&card), rest_wt);
+
+            // Exact held translate at 10, 64, 100, and 200 points.
+            for &(dist, expected_mag) in &[
+                (10.0f32, 10.0f32),
+                (64.0, 64.0),
+                (100.0, 71.2),
+                (200.0, 91.2),
+            ] {
+                let (px, py) = if is_x {
+                    (50.0 + sign * dist, 50.0)
+                } else {
+                    (50.0, 50.0 + sign * dist)
+                };
+                let out = fx.step(0.016, &[ptr(PointerKind::Move, px, py, 1, 0.032)]);
+                if dist == 10.0 {
+                    assert_eq!(out.taken_pointers, vec![1]);
+                }
+                let expected = sign * expected_mag;
+                approx(fx.displacement(&drag), expected);
+                let wt = fx.world_translation(&card);
+                if is_x {
+                    approx(wt.x - rest_wt.x, expected);
+                    approx(wt.y - rest_wt.y, 0.0);
+                } else {
+                    approx(wt.x - rest_wt.x, 0.0);
+                    approx(wt.y - rest_wt.y, expected);
+                }
+                // Authored x/y are never mutated, and rest transform excludes drag offset.
+                assert_eq!(fx.authored_xy(&card), (0.0, 0.0));
+                let cur_rest = card
+                    .with(|o| o.as_layout_component().unwrap().own_transform_at_rest())
+                    .unwrap();
+                assert_eq!(cur_rest, rest_own);
+            }
+        }
+    }
+}
+
+#[test]
+fn lift_threshold_armed_directions_and_speed_independence() {
+    // 1. Lift below 64 points (even with very high velocity: 63.5 pt in 0.001s)
+    //    reports nothing and returns to rest.
+    {
+        let mut fx = DragFixture::from_bytes(&build_drag_scene(DragSceneConfig {
+            axis: 1,
+            armed_positive: true,
+            armed_negative: true,
+            ..Default::default()
+        }));
+        let card = fx.object_at(CARD_IDX);
+        let drag = fx.object_at(DRAG_IDX);
+        fx.step(
+            0.0,
+            &[
+                ptr(PointerKind::Down, 50.0, 50.0, 1, 0.0),
+                ptr(PointerKind::Move, 113.5, 50.0, 1, 0.001),
+            ],
+        );
+        approx(fx.displacement(&drag), 63.5);
+        let out = fx.step(0.001, &[ptr(PointerKind::Up, 113.5, 50.0, 1, 0.002)]);
+        assert!(out.swipes.is_empty(), "lift below 64 must report nothing");
+        approx(fx.displacement(&drag), 0.0);
+        assert_eq!(fx.drag_offset(&card), Vec2D::default());
+    }
+
+    // 2. Lift at exact 64 and past 64 reports once with element + direction
+    //    on all four directions (Right, Left, Down, Up).
+    for (axis, positive, expected_dir) in [
+        (1u32, true, SwipeDirection::Right),
+        (1u32, false, SwipeDirection::Left),
+        (0u32, true, SwipeDirection::Down),
+        (0u32, false, SwipeDirection::Up),
+    ] {
+        for &dist in &[64.0f32, 120.0f32] {
+            let mut fx = DragFixture::from_bytes(&build_drag_scene(DragSceneConfig {
+                axis,
+                armed_positive: positive,
+                armed_negative: !positive,
+                ..Default::default()
+            }));
+            let drag = fx.object_at(DRAG_IDX);
+            let sign = if positive { 1.0 } else { -1.0 };
+            let (px, py) = if axis == 1 {
+                (50.0 + sign * dist, 50.0)
+            } else {
+                (50.0, 50.0 + sign * dist)
+            };
+            fx.step(
+                0.0,
+                &[
+                    ptr(PointerKind::Down, 50.0, 50.0, 1, 0.0),
+                    ptr(PointerKind::Move, px, py, 1, 0.1),
+                ],
+            );
+            let out = fx.step(0.016, &[ptr(PointerKind::Up, px, py, 1, 0.2)]);
+            assert_eq!(
+                out.swipes,
+                vec![SwipeReport {
+                    object: ObjectRef::Loaded(CARD_IDX as u32),
+                    direction: expected_dir,
+                }]
+            );
+            // Next step reports nothing again.
+            let next = fx.step(0.016, &[]);
+            assert!(next.swipes.is_empty());
+            approx(fx.displacement(&drag), 0.0);
+        }
+    }
+
+    // 3. Unarmed direction drags visually, never reports on lift, and returns.
+    {
+        let mut fx = DragFixture::from_bytes(&build_drag_scene(DragSceneConfig {
+            axis: 1,
+            armed_positive: true,
+            armed_negative: false,
+            ..Default::default()
+        }));
+        let drag = fx.object_at(DRAG_IDX);
+        fx.step(
+            0.0,
+            &[
+                ptr(PointerKind::Down, 50.0, 50.0, 1, 0.0),
+                ptr(PointerKind::Move, -50.0, 50.0, 1, 0.05), // -100 on X
+            ],
+        );
+        approx(fx.displacement(&drag), -71.2);
+        let out = fx.step(0.016, &[ptr(PointerKind::Up, -50.0, 50.0, 1, 0.1)]);
+        assert!(out.swipes.is_empty(), "unarmed direction must never report");
+        approx(fx.displacement(&drag), 0.0);
+    }
+}
+
+#[test]
+fn spring_back_uses_property_transition_and_returns_at_once_without_one() {
+    // 1. Linear PropertyTransition (0.5s on X) springs back smoothly and settles at 0.0.
+    let mut fx = DragFixture::from_bytes(&build_drag_scene(DragSceneConfig {
+        axis: 1,
+        transition_duration: Some(0.5),
+        ..Default::default()
+    }));
+    let card = fx.object_at(CARD_IDX);
+    let drag = fx.object_at(DRAG_IDX);
+    let rest_wt = fx.world_translation(&card);
+
+    fx.step(
+        0.0,
+        &[
+            ptr(PointerKind::Down, 50.0, 50.0, 1, 0.0),
+            ptr(PointerKind::Move, 150.0, 50.0, 1, 0.05), // +100 -> 71.2
+        ],
+    );
+    approx(fx.displacement(&drag), 71.2);
+
+    // Lift with elapsed 0.0: reports swipe, begins transition from 71.2 to 0.0, keeps going.
+    let lift = fx.step(0.0, &[ptr(PointerKind::Up, 150.0, 50.0, 1, 0.1)]);
+    assert_eq!(lift.swipes.len(), 1);
+    assert!(lift.keep_going);
+    approx(fx.displacement(&drag), 71.2);
+
+    // Quarter way (0.125s): 75% of 71.2 = 53.4.
+    let q1 = fx.step(0.125, &[]);
+    assert!(q1.keep_going);
+    approx(fx.displacement(&drag), 53.4);
+    approx(fx.world_translation(&card).x - rest_wt.x, 53.4);
+
+    // Halfway (0.25s total): 50% of 71.2 = 35.6.
+    let mid = fx.step(0.125, &[]);
+    assert!(mid.keep_going);
+    approx(fx.displacement(&drag), 35.6);
+
+    // End (0.5s total): lands at exact 0.0; next idle frame settles (keep_going == false).
+    fx.step(0.25, &[]);
+    approx(fx.displacement(&drag), 0.0);
+    approx(fx.world_translation(&card).x - rest_wt.x, 0.0);
+    let settled = fx.step(0.016, &[]);
+    assert!(!settled.keep_going);
+
+    // 2. SpringInterpolator physics spring on PropertyTransition springs back to 0.0 and settles.
+    let mut spring_fx = DragFixture::from_bytes(&build_drag_scene(DragSceneConfig {
+        axis: 1,
+        transition_duration: Some(1.0),
+        spring_transition: true,
+        ..Default::default()
+    }));
+    let sdrag = spring_fx.object_at(DRAG_IDX);
+    spring_fx.step(
+        0.0,
+        &[
+            ptr(PointerKind::Down, 50.0, 50.0, 1, 0.0),
+            ptr(PointerKind::Move, 150.0, 50.0, 1, 0.05),
+        ],
+    );
+    let lift = spring_fx.step(0.0, &[ptr(PointerKind::Up, 150.0, 50.0, 1, 0.1)]);
+    assert!(lift.keep_going);
+    let mut settled = false;
+    let mut saw_intermediate = false;
+    for _ in 0..300 {
+        let out = spring_fx.step(1.0 / 60.0, &[]);
+        let d = spring_fx.displacement(&sdrag);
+        if d > 0.1 && d < 70.0 {
+            saw_intermediate = true;
+        }
+        if !out.keep_going {
+            settled = true;
+            break;
+        }
+    }
+    assert!(
+        saw_intermediate,
+        "spring should pass through intermediate positions"
+    );
+    assert!(settled, "spring must settle");
+    approx(spring_fx.displacement(&sdrag), 0.0);
+}
+
+#[test]
+fn cancel_and_exit_return_to_rest_without_reporting() {
+    // 1. Pointer Exit past 64pt with transition: springs back without reporting.
+    let mut fx = DragFixture::from_bytes(&build_drag_scene(DragSceneConfig {
+        axis: 1,
+        armed_positive: true,
+        transition_duration: Some(0.4),
+        ..Default::default()
+    }));
+    let drag = fx.object_at(DRAG_IDX);
+    fx.step(
+        0.0,
+        &[
+            ptr(PointerKind::Down, 50.0, 50.0, 1, 0.0),
+            ptr(PointerKind::Move, 150.0, 50.0, 1, 0.05),
+        ],
+    );
+    approx(fx.displacement(&drag), 71.2);
+    let exit = fx.step(0.0, &[ptr(PointerKind::Exit, 150.0, 50.0, 1, 0.1)]);
+    assert!(exit.swipes.is_empty(), "pointer exit must not report swipe");
+    assert!(
+        exit.keep_going,
+        "pointer exit must spring back when transition exists"
+    );
+    fx.step(0.2, &[]);
+    approx(fx.displacement(&drag), 35.6);
+    fx.step(0.2, &[]);
+    approx(fx.displacement(&drag), 0.0);
+    let settled = fx.step(0.016, &[]);
+    assert!(!settled.keep_going);
+
+    // 2. Pointer Exit without transition: returns immediately without reporting.
+    let mut fx_now = DragFixture::from_bytes(&build_drag_scene(DragSceneConfig {
+        axis: 1,
+        armed_positive: true,
+        transition_duration: None,
+        ..Default::default()
+    }));
+    let drag_now = fx_now.object_at(DRAG_IDX);
+    fx_now.step(
+        0.0,
+        &[
+            ptr(PointerKind::Down, 50.0, 50.0, 1, 0.0),
+            ptr(PointerKind::Move, 150.0, 50.0, 1, 0.05),
+        ],
+    );
+    let exit_now = fx_now.step(0.0, &[ptr(PointerKind::Exit, 150.0, 50.0, 1, 0.1)]);
+    assert!(exit_now.swipes.is_empty());
+    approx(fx_now.displacement(&drag_now), 0.0);
+
+    // 3. Collapsing card mid-drag cancels without reporting and zeroes offset.
+    let mut fx_col = DragFixture::from_bytes(&build_drag_scene(DragSceneConfig {
+        axis: 1,
+        armed_positive: true,
+        ..Default::default()
+    }));
+    let card_col = fx_col.object_at(CARD_IDX);
+    let drag_col = fx_col.object_at(DRAG_IDX);
+    fx_col.step(
+        0.0,
+        &[
+            ptr(PointerKind::Down, 50.0, 50.0, 1, 0.0),
+            ptr(PointerKind::Move, 150.0, 50.0, 1, 0.05),
+        ],
+    );
+    approx(fx_col.displacement(&drag_col), 71.2);
+    fx_col
+        .apply_commands(&[Command::Set {
+            object: ObjectRef::Loaded(CARD_CSS_IDX as u32),
+            property: DISPLAY_KEY,
+            value: CommandValue::Unsigned(DISPLAY_NONE), // display: none
+        }])
+        .expect("hide card");
+    let up = fx_col.step(0.016, &[ptr(PointerKind::Up, 150.0, 50.0, 1, 0.1)]);
+    assert!(up.swipes.is_empty());
+    approx(fx_col.displacement(&drag_col), 0.0);
+    assert_eq!(fx_col.drag_offset(&card_col), Vec2D::default());
+}
+
+fn build_drag_in_scroll_scene(scroll_direction: u32, drag_axis: u32) -> Vec<u8> {
+    use V::*;
+    let mut b = paint_header();
+    obj(&mut b, "Backboard", &[]);
+    obj(
+        &mut b,
+        "Artboard",
+        &[
+            ("name", S("drag_in_scroll")),
+            ("width", F(300.0)),
+            ("height", F(300.0)),
+            ("styleId", U(2)),
+        ],
+    ); // 0
+    obj(
+        &mut b,
+        "LayoutCssStyle",
+        &[("parentId", U(0)), ("display", U(1))],
+    ); // 1
+    obj(&mut b, "LayoutComponentStyle", &[("parentId", U(0))]); // 2
+
+    // Viewport 3..=5 (200x200)
+    obj(
+        &mut b,
+        "LayoutComponent",
+        &[
+            ("name", S("viewport")),
+            ("parentId", U(0)),
+            ("styleId", U(4)),
+        ],
+    ); // 3
+    obj(&mut b, "LayoutComponentStyle", &[("parentId", U(3))]); // 4
+    obj(
+        &mut b,
+        "LayoutCssStyle",
+        &[
+            ("parentId", U(3)),
+            ("widthKind", U(1)),
+            ("width", F(200.0)),
+            ("heightKind", U(1)),
+            ("height", F(200.0)),
+            ("overflowX", U(2)),
+            ("overflowY", U(2)),
+        ],
+    ); // 5
+
+    // Content 6..=8 (400x400 so both axes can scroll) + ScrollConstraint 9
+    obj(
+        &mut b,
+        "LayoutComponent",
+        &[
+            ("name", S("content")),
+            ("parentId", U(3)),
+            ("styleId", U(7)),
+        ],
+    ); // 6
+    obj(&mut b, "LayoutComponentStyle", &[("parentId", U(6))]); // 7
+    obj(
+        &mut b,
+        "LayoutCssStyle",
+        &[
+            ("parentId", U(6)),
+            ("flexShrink", F(0.0)),
+            ("widthKind", U(1)),
+            ("width", F(400.0)),
+            ("heightKind", U(1)),
+            ("height", F(400.0)),
+        ],
+    ); // 8
+    obj(
+        &mut b,
+        "ScrollConstraint",
+        &[
+            ("parentId", U(6)),
+            ("directionValue", U(u64::from(scroll_direction))),
+            ("threshold", F(10.0)),
+            ("interactive", B(true)),
+        ],
+    ); // 9
+
+    // Draggable row inside scroll content: 10..=13 (180x100)
+    obj(
+        &mut b,
+        "LayoutComponent",
+        &[("name", S("row")), ("parentId", U(6)), ("styleId", U(11))],
+    ); // 10
+    obj(&mut b, "LayoutComponentStyle", &[("parentId", U(10))]); // 11
+    obj(
+        &mut b,
+        "LayoutCssStyle",
+        &[
+            ("parentId", U(10)),
+            ("flexShrink", F(0.0)),
+            ("widthKind", U(1)),
+            ("width", F(180.0)),
+            ("heightKind", U(1)),
+            ("height", F(100.0)),
+        ],
+    ); // 12
+    obj(
+        &mut b,
+        "DragSource",
+        &[
+            ("parentId", U(10)),
+            ("axis", U(u64::from(drag_axis))),
+            ("armedPositive", B(true)),
+            ("armedNegative", B(true)),
+        ],
+    ); // 13
+
+    obj(&mut b, "StateMachine", &[("name", S("main"))]);
+    obj(&mut b, "StateMachineLayer", &[("name", S("layer"))]);
+    obj(&mut b, "EntryState", &[]);
+    obj(&mut b, "ExitState", &[]);
+    obj(&mut b, "AnyState", &[]);
+    b
+}
+
+#[test]
+fn drag_inside_scroll_cross_axis_and_same_axis() {
+    const SCROLL_IDX: usize = 9;
+    const ROW_DRAG_IDX: usize = 13;
+
+    // 1. Horizontal DragSource inside vertical ScrollConstraint (direction = 1).
+    //    Horizontal drag wins for DragSource; vertical drag wins for ScrollConstraint.
+    {
+        let mut fx = DragFixture::from_bytes(&build_drag_in_scroll_scene(1, 1));
+        let scroll = fx.object_at(SCROLL_IDX);
+        let drag = fx.object_at(ROW_DRAG_IDX);
+
+        // Horizontal drag: drag moves +40, scroll stays 0.
+        fx.step(
+            0.0,
+            &[
+                ptr(PointerKind::Down, 50.0, 50.0, 1, 0.0),
+                ptr(PointerKind::Move, 90.0, 50.0, 1, 0.05),
+            ],
+        );
+        approx(fx.displacement(&drag), 40.0);
+        let sy = scroll
+            .with_downcast::<ScrollConstraint, _>(ScrollConstraint::clamped_offset_y)
+            .unwrap();
+        approx(sy, 0.0);
+        fx.step(0.0, &[ptr(PointerKind::Up, 90.0, 50.0, 1, 0.1)]);
+        approx(fx.displacement(&drag), 0.0);
+
+        // Vertical drag: scroll moves -40, drag stays 0.
+        fx.step(
+            0.0,
+            &[
+                ptr(PointerKind::Down, 50.0, 50.0, 2, 0.2),
+                ptr(PointerKind::Move, 50.0, 10.0, 2, 0.25),
+            ],
+        );
+        approx(fx.displacement(&drag), 0.0);
+        let sy = scroll
+            .with_downcast::<ScrollConstraint, _>(ScrollConstraint::clamped_offset_y)
+            .unwrap();
+        approx(sy, -40.0);
+        fx.step(0.0, &[ptr(PointerKind::Up, 50.0, 10.0, 2, 0.3)]);
+    }
+
+    // 2. Diagonal mostly-vertical jump (+12, -40) inside vertical ScrollConstraint
+    //    defers to vertical scroll.
+    {
+        let mut fx = DragFixture::from_bytes(&build_drag_in_scroll_scene(1, 1));
+        let scroll = fx.object_at(SCROLL_IDX);
+        let drag = fx.object_at(ROW_DRAG_IDX);
+        fx.step(
+            0.0,
+            &[
+                ptr(PointerKind::Down, 50.0, 50.0, 1, 0.0),
+                ptr(PointerKind::Move, 62.0, 10.0, 1, 0.05),
+            ],
+        );
+        approx(fx.displacement(&drag), 0.0);
+        let sy = scroll
+            .with_downcast::<ScrollConstraint, _>(ScrollConstraint::clamped_offset_y)
+            .unwrap();
+        approx(sy, -40.0);
+    }
+
+    // 3. Same axis: horizontal DragSource inside horizontal ScrollConstraint (direction = 0).
+    //    Innermost DragSource wins on horizontal drag; outer scroll stays at 0.
+    {
+        let mut fx = DragFixture::from_bytes(&build_drag_in_scroll_scene(0, 1));
+        let scroll = fx.object_at(SCROLL_IDX);
+        let drag = fx.object_at(ROW_DRAG_IDX);
+        fx.step(
+            0.0,
+            &[
+                ptr(PointerKind::Down, 50.0, 50.0, 1, 0.0),
+                ptr(PointerKind::Move, 90.0, 50.0, 1, 0.05),
+            ],
+        );
+        approx(fx.displacement(&drag), 40.0);
+        let sx = scroll
+            .with_downcast::<ScrollConstraint, _>(ScrollConstraint::clamped_offset_x)
+            .unwrap();
+        approx(sx, 0.0);
+    }
+}
+
+#[test]
+fn animation_follows_drag_at_exact_distances_and_during_spring_back() {
+    // Point range 0..100 with linear 0.5s PropertyTransition on X.
+    let mut fx = DragFixture::from_bytes(&build_drag_scene(DragSceneConfig {
+        axis: 1,
+        travel: 100.0,
+        transition_duration: Some(0.5),
+        with_follow: true,
+        follow_axis: 1,
+        follow_range_unit: 0, // points
+        follow_range_start: 0.0,
+        follow_range_end: 100.0,
+        ..Default::default()
+    }));
+    let follower = fx.object_at(FOLLOWER_IDX);
+    approx(fx.opacity(&follower), 0.0);
+
+    fx.step(0.0, &[ptr(PointerKind::Down, 50.0, 50.0, 1, 0.0)]);
+    for &(dist, expected_pos) in &[
+        (10.0f32, 10.0f32),
+        (64.0, 64.0),
+        (100.0, 71.2),
+        (200.0, 91.2),
+    ] {
+        fx.step(0.016, &[ptr(PointerKind::Move, 50.0 + dist, 50.0, 1, 0.05)]);
+        approx(fx.opacity(&follower), expected_pos / 100.0);
+    }
+
+    // Lift from 200pt (presented 91.2): springs back linearly over 0.5s.
+    // Follower tracks live spring-back frame by frame.
+    fx.step(0.0, &[ptr(PointerKind::Up, 250.0, 50.0, 1, 0.1)]);
+    approx(fx.opacity(&follower), 91.2 / 100.0);
+    fx.step(0.25, &[]);
+    approx(fx.opacity(&follower), (91.2 * 0.5) / 100.0);
+    fx.step(0.25, &[]);
+    approx(fx.opacity(&follower), 0.0);
+
+    // Fraction range 0..1 with declared travel = 200.0.
+    let mut frac_fx = DragFixture::from_bytes(&build_drag_scene(DragSceneConfig {
+        axis: 1,
+        travel: 200.0,
+        with_follow: true,
+        follow_axis: 1,
+        follow_range_unit: 1, // fraction
+        follow_range_start: 0.0,
+        follow_range_end: 1.0,
+        ..Default::default()
+    }));
+    let ffollower = frac_fx.object_at(FOLLOWER_IDX);
+    frac_fx.step(
+        0.0,
+        &[
+            ptr(PointerKind::Down, 50.0, 50.0, 1, 0.0),
+            ptr(PointerKind::Move, 114.0, 50.0, 1, 0.05), // +64 -> 64 / 200 = 0.32
+        ],
+    );
+    approx(frac_fx.opacity(&ffollower), 64.0 / 200.0);
+
+    // Zero declared travel with fraction range applies progress 0 (no NaN / div-by-zero).
+    let mut zero_fx = DragFixture::from_bytes(&build_drag_scene(DragSceneConfig {
+        axis: 1,
+        travel: 0.0,
+        with_follow: true,
+        follow_axis: 1,
+        follow_range_unit: 1,
+        follow_range_start: 0.0,
+        follow_range_end: 1.0,
+        ..Default::default()
+    }));
+    let zfollower = zero_fx.object_at(FOLLOWER_IDX);
+    zero_fx.step(
+        0.0,
+        &[
+            ptr(PointerKind::Down, 50.0, 50.0, 1, 0.0),
+            ptr(PointerKind::Move, 114.0, 50.0, 1, 0.05),
+        ],
+    );
+    approx(zero_fx.opacity(&zfollower), 0.0);
+
+    // Wrong axis on follow (reading Y from an X drag) returns Unconstrained -> progress 0.
+    let mut wrong_axis_fx = DragFixture::from_bytes(&build_drag_scene(DragSceneConfig {
+        axis: 1,
+        with_follow: true,
+        follow_axis: 0, // Y
+        follow_range_unit: 0,
+        follow_range_start: 0.0,
+        follow_range_end: 100.0,
+        ..Default::default()
+    }));
+    let wdrag = wrong_axis_fx.object_at(DRAG_IDX);
+    assert_eq!(
+        sample_follow_source(Some(&wdrag), FollowAxis::Y),
+        FollowSample::Unconstrained
+    );
+    let wfollower = wrong_axis_fx.object_at(FOLLOWER_IDX);
+    wrong_axis_fx.step(
+        0.0,
+        &[
+            ptr(PointerKind::Down, 50.0, 50.0, 1, 0.0),
+            ptr(PointerKind::Move, 114.0, 50.0, 1, 0.05),
+        ],
+    );
+    approx(wrong_axis_fx.opacity(&wfollower), 0.0);
+}
+
+fn fade_definition(base_id: u64, duration_frames: u32, start: f32, end: f32) -> Vec<Command> {
+    vec![
+        Command::Create {
+            id: base_id,
+            kind: kind_key("LinearAnimation"),
+            parent: None,
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(base_id),
+            property: prop_key("LinearAnimation", "fps"),
+            value: CommandValue::Unsigned(60),
+        },
+        Command::Set {
+            object: ObjectRef::Id(base_id),
+            property: prop_key("LinearAnimation", "duration"),
+            value: CommandValue::Unsigned(duration_frames),
+        },
+        Command::Create {
+            id: base_id + 1,
+            kind: kind_key("KeyedObject"),
+            parent: None,
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(base_id + 1),
+            property: prop_key("KeyedObject", "objectId"),
+            value: CommandValue::Unsigned(0),
+        },
+        Command::Create {
+            id: base_id + 2,
+            kind: kind_key("KeyedProperty"),
+            parent: None,
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(base_id + 2),
+            property: prop_key("KeyedProperty", "propertyKey"),
+            value: CommandValue::Unsigned(u32::from(OPACITY_KEY)),
+        },
+        Command::Create {
+            id: base_id + 3,
+            kind: kind_key("KeyFrameDouble"),
+            parent: None,
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(base_id + 3),
+            property: prop_key("KeyFrameDouble", "frame"),
+            value: CommandValue::Unsigned(0),
+        },
+        Command::Set {
+            object: ObjectRef::Id(base_id + 3),
+            property: prop_key("KeyFrameDouble", "value"),
+            value: CommandValue::Number(start),
+        },
+        Command::Set {
+            object: ObjectRef::Id(base_id + 3),
+            property: prop_key("KeyFrameDouble", "interpolationType"),
+            value: CommandValue::Unsigned(1),
+        },
+        Command::Create {
+            id: base_id + 4,
+            kind: kind_key("KeyFrameDouble"),
+            parent: None,
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(base_id + 4),
+            property: prop_key("KeyFrameDouble", "frame"),
+            value: CommandValue::Unsigned(duration_frames),
+        },
+        Command::Set {
+            object: ObjectRef::Id(base_id + 4),
+            property: prop_key("KeyFrameDouble", "value"),
+            value: CommandValue::Number(end),
+        },
+        Command::Set {
+            object: ObjectRef::Id(base_id + 4),
+            property: prop_key("KeyFrameDouble", "interpolationType"),
+            value: CommandValue::Unsigned(1),
+        },
+    ]
+}
+
+fn follow_definition(base_id: u64, axis: u32, unit: u32, start: f32, end: f32) -> Vec<Command> {
+    let mut cmds = fade_definition(base_id, 60, 0.0, 1.0);
+    cmds.extend([
+        Command::Create {
+            id: base_id + 5,
+            kind: kind_key("AnimationFollow"),
+            parent: None,
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(base_id + 5),
+            property: prop_key("AnimationFollow", "axis"),
+            value: CommandValue::Unsigned(axis),
+        },
+        Command::Set {
+            object: ObjectRef::Id(base_id + 5),
+            property: prop_key("AnimationFollow", "rangeUnit"),
+            value: CommandValue::Unsigned(unit),
+        },
+        Command::Set {
+            object: ObjectRef::Id(base_id + 5),
+            property: prop_key("AnimationFollow", "rangeStart"),
+            value: CommandValue::Number(start),
+        },
+        Command::Set {
+            object: ObjectRef::Id(base_id + 5),
+            property: prop_key("AnimationFollow", "rangeEnd"),
+            value: CommandValue::Number(end),
+        },
+    ]);
+    cmds
+}
+
+#[test]
+fn drag_follow_lifecycle_hidden_leaving_dropped_and_rebound() {
+    // 1. display: none (collapsed) vs visibility: hidden on scene-file follow.
+    {
+        let mut fx = DragFixture::from_bytes(&build_drag_scene(DragSceneConfig {
+            axis: 1,
+            transition_duration: Some(1.0),
+            with_follow: true,
+            follow_axis: 1,
+            follow_range_unit: 0,
+            follow_range_start: 0.0,
+            follow_range_end: 100.0,
+            ..Default::default()
+        }));
+        let follower = fx.object_at(FOLLOWER_IDX);
+        let drag = fx.object_at(DRAG_IDX);
+        fx.step(
+            0.0,
+            &[
+                ptr(PointerKind::Down, 50.0, 50.0, 1, 0.0),
+                ptr(PointerKind::Move, 110.0, 50.0, 1, 0.05), // +60 -> opacity 0.6
+            ],
+        );
+        approx(fx.opacity(&follower), 0.6);
+
+        // visibility: hidden is NOT collapse; source still answers Sample.
+        fx.apply_commands(&[Command::Set {
+            object: ObjectRef::Loaded(CARD_CSS_IDX as u32),
+            property: VISIBILITY_KEY,
+            value: CommandValue::Unsigned(1), // hidden
+        }])
+        .expect("set visibility hidden");
+        fx.step(0.0, &[]);
+        assert!(matches!(
+            sample_follow_source(Some(&drag), FollowAxis::X),
+            FollowSample::Sample { position, .. } if (position - 60.0).abs() < 1e-4
+        ));
+        approx(fx.opacity(&follower), 0.6);
+
+        // display: none collapses source -> Absent -> jumps to progress 0 immediately (no ease).
+        fx.apply_commands(&[Command::Set {
+            object: ObjectRef::Loaded(CARD_CSS_IDX as u32),
+            property: DISPLAY_KEY,
+            value: CommandValue::Unsigned(DISPLAY_NONE), // none
+        }])
+        .expect("set display none");
+        fx.step(0.0, &[]);
+        assert_eq!(
+            sample_follow_source(Some(&drag), FollowAxis::X),
+            FollowSample::Absent
+        );
+        approx(fx.opacity(&follower), 0.0);
+
+        // Uncollapse -> resumes following.
+        fx.apply_commands(&[
+            Command::Set {
+                object: ObjectRef::Loaded(CARD_CSS_IDX as u32),
+                property: DISPLAY_KEY,
+                value: CommandValue::Unsigned(1),
+            },
+            Command::Set {
+                object: ObjectRef::Loaded(CARD_CSS_IDX as u32),
+                property: VISIBILITY_KEY,
+                value: CommandValue::Unsigned(0),
+            },
+        ])
+        .expect("show card");
+        fx.step(0.0, &[]);
+        assert!(matches!(
+            sample_follow_source(Some(&drag), FollowAxis::X),
+            FollowSample::Sample { .. }
+        ));
+    }
+
+    // 2. Drop with exit (leaving): jumps to progress 0 on the very frame Drop is applied.
+    {
+        let mut fx = DragFixture::from_bytes(&build_drag_scene(DragSceneConfig {
+            axis: 1,
+            with_follow: true,
+            follow_axis: 1,
+            follow_range_unit: 0,
+            follow_range_start: 0.0,
+            follow_range_end: 100.0,
+            ..Default::default()
+        }));
+        let follower = fx.object_at(FOLLOWER_IDX);
+        let drag = fx.object_at(DRAG_IDX);
+        fx.step(
+            0.0,
+            &[
+                ptr(PointerKind::Down, 50.0, 50.0, 1, 0.0),
+                ptr(PointerKind::Move, 110.0, 50.0, 1, 0.05),
+            ],
+        );
+        approx(fx.opacity(&follower), 0.6);
+
+        // Main refuses Drop-with-exit while a state machine instance is bound
+        // (`DropWhileStateMachineBound`, lifted in #1559). Release the machine
+        // so the exit can run while the DragSource still holds displacement 60.
+        fx.playback = Playback::StaticArtboard;
+        let mut drop_exit = fade_definition(200, 60, 1.0, 0.0);
+        drop_exit.push(Command::Drop {
+            element: ObjectRef::Loaded(CARD_IDX as u32),
+            exit: Some((
+                ObjectRef::Id(200),
+                vec![Some(ObjectRef::Loaded(CARD_IDX as u32))],
+            )),
+        });
+        fx.apply_commands(&drop_exit).expect("drop card with exit");
+        fx.step(0.0, &[]);
+        assert_eq!(
+            sample_follow_source(Some(&drag), FollowAxis::X),
+            FollowSample::Absent
+        );
+        approx(fx.opacity(&follower), 0.0);
+        // Exit completes cleanly and follower stays at progress 0.
+        fx.step(0.5, &[]);
+        approx(fx.opacity(&follower), 0.0);
+        fx.step(0.6, &[]);
+        approx(fx.opacity(&follower), 0.0);
+    }
+
+    // 3. Drop without exit: jumps to progress 0; dropping card cleans up cleanly.
+    {
+        let mut fx = DragFixture::from_bytes(&build_drag_scene(DragSceneConfig {
+            axis: 1,
+            with_follow: true,
+            follow_axis: 1,
+            follow_range_unit: 0,
+            follow_range_start: 0.0,
+            follow_range_end: 100.0,
+            ..Default::default()
+        }));
+        let follower = fx.object_at(FOLLOWER_IDX);
+        fx.step(
+            0.0,
+            &[
+                ptr(PointerKind::Down, 50.0, 50.0, 1, 0.0),
+                ptr(PointerKind::Move, 110.0, 50.0, 1, 0.05),
+            ],
+        );
+        approx(fx.opacity(&follower), 0.6);
+        fx.apply_commands(&[Command::Drop {
+            element: ObjectRef::Loaded(CARD_IDX as u32),
+            exit: None,
+        }])
+        .expect("drop card");
+        fx.step(0.0, &[]);
+        approx(fx.opacity(&follower), 0.0);
+    }
+
+    // 4. BindSource: starts unconnected (None -> 0), binds to loaded DragSource,
+    //    follows live drag, rebinds to a newly created DragSource, unbinds to None.
+    {
+        let mut fx = DragFixture::from_bytes(&build_drag_scene(DragSceneConfig {
+            axis: 1,
+            with_follow: false,
+            ..Default::default()
+        }));
+        let follower = fx.object_at(FOLLOWER_IDX);
+
+        let mut start = follow_definition(100, 1, 0, 0.0, 100.0);
+        start.push(Command::PlayFollow {
+            motion: 300,
+            definition: ObjectRef::Id(100),
+            targets: vec![Some(ObjectRef::Loaded(FOLLOWER_IDX as u32))],
+            source: None,
+        });
+        fx.apply_commands(&start).expect("start unconnected follow");
+        fx.step(0.0, &[]);
+        approx(fx.opacity(&follower), 0.0);
+
+        // Bind to loaded DragSource (6) and drag it +50.
+        fx.apply_commands(&[Command::BindSource {
+            motion: 300,
+            source: Some(ObjectRef::Loaded(DRAG_IDX as u32)),
+        }])
+        .expect("bind loaded drag");
+        fx.step(
+            0.0,
+            &[
+                ptr(PointerKind::Down, 50.0, 50.0, 1, 0.0),
+                ptr(PointerKind::Move, 100.0, 50.0, 1, 0.05),
+            ],
+        );
+        approx(fx.opacity(&follower), 0.5);
+        fx.step(0.0, &[ptr(PointerKind::Up, 100.0, 50.0, 1, 0.1)]);
+        approx(fx.opacity(&follower), 0.0);
+
+        // Create a second draggable card by command and rebind to its DragSource.
+        fx.apply_commands(&[
+            Command::Create {
+                id: 400,
+                kind: kind_key("LayoutComponent"),
+                parent: Some(ObjectRef::Loaded(0)),
+                after: Some(ObjectRef::Loaded(FOLLOWER_IDX as u32)),
+            },
+            Command::Create {
+                id: 401,
+                kind: kind_key("LayoutComponentStyle"),
+                parent: Some(ObjectRef::Id(400)),
+                after: None,
+            },
+            Command::Set {
+                object: ObjectRef::Id(400),
+                property: prop_key("LayoutComponent", "styleId"),
+                value: CommandValue::Id(ObjectRef::Id(401)),
+            },
+            Command::Create {
+                id: 402,
+                kind: kind_key("LayoutCssStyle"),
+                parent: Some(ObjectRef::Id(400)),
+                after: Some(ObjectRef::Id(401)),
+            },
+            Command::Set {
+                object: ObjectRef::Id(402),
+                property: prop_key("LayoutCssStyle", "widthKind"),
+                value: CommandValue::Unsigned(1),
+            },
+            Command::Set {
+                object: ObjectRef::Id(402),
+                property: prop_key("LayoutCssStyle", "width"),
+                value: CommandValue::Number(100.0),
+            },
+            Command::Set {
+                object: ObjectRef::Id(402),
+                property: prop_key("LayoutCssStyle", "heightKind"),
+                value: CommandValue::Unsigned(1),
+            },
+            Command::Set {
+                object: ObjectRef::Id(402),
+                property: prop_key("LayoutCssStyle", "height"),
+                value: CommandValue::Number(100.0),
+            },
+            Command::Create {
+                id: 403,
+                kind: kind_key("DragSource"),
+                parent: Some(ObjectRef::Id(400)),
+                after: Some(ObjectRef::Id(402)),
+            },
+            Command::Set {
+                object: ObjectRef::Id(403),
+                property: AXIS_PROPERTY_KEY,
+                value: CommandValue::Unsigned(1),
+            },
+            Command::Set {
+                object: ObjectRef::Id(403),
+                property: ARMED_POSITIVE_PROPERTY_KEY,
+                value: CommandValue::Bool(true),
+            },
+            Command::BindSource {
+                motion: 300,
+                source: Some(ObjectRef::Id(403)),
+            },
+        ])
+        .expect("create second card and rebind");
+        fx.step(0.0, &[]);
+        let card2 = fx.command_object(400);
+        let c2_pos = fx.world_translation(&card2);
+        fx.step(
+            0.0,
+            &[
+                ptr(PointerKind::Down, c2_pos.x + 20.0, c2_pos.y + 20.0, 2, 0.2),
+                ptr(PointerKind::Move, c2_pos.x + 84.0, c2_pos.y + 20.0, 2, 0.25),
+            ],
+        );
+        approx(fx.opacity(&follower), 0.64);
+
+        // Unbind to None -> jumps to progress 0 immediately while still held.
+        fx.apply_commands(&[Command::BindSource {
+            motion: 300,
+            source: None,
+        }])
+        .expect("unbind source");
+        fx.step(0.0, &[]);
+        approx(fx.opacity(&follower), 0.0);
+
+        // Lift on command-created card reports ObjectRef::Id(400)!
+        let up = fx.step(
+            0.0,
+            &[ptr(
+                PointerKind::Up,
+                c2_pos.x + 84.0,
+                c2_pos.y + 20.0,
+                2,
+                0.3,
+            )],
+        );
+        assert_eq!(
+            up.swipes,
+            vec![SwipeReport {
+                object: ObjectRef::Id(400),
+                direction: SwipeDirection::Right,
+            }]
+        );
+    }
+}
+
+#[test]
+fn scene_file_route_equals_command_route_for_same_content() {
+    // Scene-file route: card + DragSource + linear 0.5s PropertyTransition + follower + AnimationFollow.
+    let mut scene_fx = DragFixture::from_bytes(&build_drag_scene(DragSceneConfig {
+        axis: 1,
+        armed_positive: true,
+        armed_negative: false,
+        travel: 100.0,
+        transition_duration: Some(0.5),
+        with_follow: true,
+        follow_axis: 1,
+        follow_range_unit: 0,
+        follow_range_start: 0.0,
+        follow_range_end: 100.0,
+        ..Default::default()
+    }));
+
+    // Command route: start from empty CSS artboard with state machine, create identical tree + follow by commands.
+    let empty_page = {
+        use V::*;
+        let mut b = paint_header();
+        obj(&mut b, "Backboard", &[]);
+        obj(
+            &mut b,
+            "Artboard",
+            &[
+                ("name", S("drag_page")),
+                ("width", F(400.0)),
+                ("height", F(400.0)),
+                ("styleId", U(2)),
+            ],
+        ); // 0
+        obj(
+            &mut b,
+            "LayoutCssStyle",
+            &[("parentId", U(0)), ("display", U(1))],
+        ); // 1
+        obj(&mut b, "LayoutComponentStyle", &[("parentId", U(0))]); // 2
+        obj(&mut b, "StateMachine", &[("name", S("main"))]);
+        obj(&mut b, "StateMachineLayer", &[("name", S("layer"))]);
+        obj(&mut b, "EntryState", &[]);
+        obj(&mut b, "ExitState", &[]);
+        obj(&mut b, "AnyState", &[]);
+        b
+    };
+    let mut cmd_fx = DragFixture::from_bytes(&empty_page);
+    let mut batch = vec![
+        // Card (10)
+        Command::Create {
+            id: 10,
+            kind: kind_key("LayoutComponent"),
+            parent: Some(ObjectRef::Loaded(0)),
+            after: None,
+        },
+        Command::Create {
+            id: 11,
+            kind: kind_key("LayoutComponentStyle"),
+            parent: Some(ObjectRef::Id(10)),
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(10),
+            property: prop_key("LayoutComponent", "styleId"),
+            value: CommandValue::Id(ObjectRef::Id(11)),
+        },
+        Command::Create {
+            id: 12,
+            kind: kind_key("LayoutCssStyle"),
+            parent: Some(ObjectRef::Id(10)),
+            after: Some(ObjectRef::Id(11)),
+        },
+        Command::Set {
+            object: ObjectRef::Id(12),
+            property: prop_key("LayoutCssStyle", "flexShrink"),
+            value: CommandValue::Number(0.0),
+        },
+        Command::Set {
+            object: ObjectRef::Id(12),
+            property: prop_key("LayoutCssStyle", "widthKind"),
+            value: CommandValue::Unsigned(1),
+        },
+        Command::Set {
+            object: ObjectRef::Id(12),
+            property: prop_key("LayoutCssStyle", "width"),
+            value: CommandValue::Number(100.0),
+        },
+        Command::Set {
+            object: ObjectRef::Id(12),
+            property: prop_key("LayoutCssStyle", "heightKind"),
+            value: CommandValue::Unsigned(1),
+        },
+        Command::Set {
+            object: ObjectRef::Id(12),
+            property: prop_key("LayoutCssStyle", "height"),
+            value: CommandValue::Number(100.0),
+        },
+        Command::Create {
+            id: 13,
+            kind: kind_key("DragSource"),
+            parent: Some(ObjectRef::Id(10)),
+            after: Some(ObjectRef::Id(12)),
+        },
+        Command::Set {
+            object: ObjectRef::Id(13),
+            property: AXIS_PROPERTY_KEY,
+            value: CommandValue::Unsigned(1),
+        },
+        Command::Set {
+            object: ObjectRef::Id(13),
+            property: ARMED_POSITIVE_PROPERTY_KEY,
+            value: CommandValue::Bool(true),
+        },
+        Command::Set {
+            object: ObjectRef::Id(13),
+            property: TRAVEL_PROPERTY_KEY,
+            value: CommandValue::Number(100.0),
+        },
+        Command::Create {
+            id: 14,
+            kind: kind_key("PropertyTransition"),
+            parent: Some(ObjectRef::Id(10)),
+            after: Some(ObjectRef::Id(13)),
+        },
+        Command::Set {
+            object: ObjectRef::Id(14),
+            property: prop_key("PropertyTransition", "propertyKey"),
+            value: CommandValue::Unsigned(u32::from(X_KEY)),
+        },
+        Command::Set {
+            object: ObjectRef::Id(14),
+            property: prop_key("PropertyTransition", "duration"),
+            value: CommandValue::Number(0.5),
+        },
+        // Follower (20)
+        Command::Create {
+            id: 20,
+            kind: kind_key("LayoutComponent"),
+            parent: Some(ObjectRef::Loaded(0)),
+            after: Some(ObjectRef::Id(10)),
+        },
+        Command::Create {
+            id: 21,
+            kind: kind_key("LayoutComponentStyle"),
+            parent: Some(ObjectRef::Id(20)),
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(20),
+            property: prop_key("LayoutComponent", "styleId"),
+            value: CommandValue::Id(ObjectRef::Id(21)),
+        },
+        Command::Create {
+            id: 22,
+            kind: kind_key("LayoutCssStyle"),
+            parent: Some(ObjectRef::Id(20)),
+            after: Some(ObjectRef::Id(21)),
+        },
+        Command::Set {
+            object: ObjectRef::Id(22),
+            property: prop_key("LayoutCssStyle", "flexShrink"),
+            value: CommandValue::Number(0.0),
+        },
+        Command::Set {
+            object: ObjectRef::Id(22),
+            property: prop_key("LayoutCssStyle", "widthKind"),
+            value: CommandValue::Unsigned(1),
+        },
+        Command::Set {
+            object: ObjectRef::Id(22),
+            property: prop_key("LayoutCssStyle", "width"),
+            value: CommandValue::Number(40.0),
+        },
+        Command::Set {
+            object: ObjectRef::Id(22),
+            property: prop_key("LayoutCssStyle", "heightKind"),
+            value: CommandValue::Unsigned(1),
+        },
+        Command::Set {
+            object: ObjectRef::Id(22),
+            property: prop_key("LayoutCssStyle", "height"),
+            value: CommandValue::Number(40.0),
+        },
+    ];
+    batch.extend(follow_definition(100, 1, 0, 0.0, 100.0));
+    batch.push(Command::PlayFollow {
+        motion: 200,
+        definition: ObjectRef::Id(100),
+        targets: vec![Some(ObjectRef::Id(20))],
+        source: Some(ObjectRef::Id(13)),
+    });
+    // Buffer round-trip the entire command batch!
+    let encoded = encode_commands(&batch).expect("encode drag batch");
+    let decoded = decode_commands(&encoded).expect("decode drag batch");
+    cmd_fx
+        .apply_commands(&decoded)
+        .expect("apply decoded batch");
+    cmd_fx.step(0.0, &[]);
+
+    let s_card = scene_fx.object_at(CARD_IDX);
+    let s_follower = scene_fx.object_at(FOLLOWER_IDX);
+    let c_card = cmd_fx.command_object(10);
+    let c_follower = cmd_fx.command_object(20);
+
+    // Replay the exact same drag sequence and spring-back on both routes.
+    let steps: &[(f32, &[Pointer])] = &[
+        (0.0, &[ptr(PointerKind::Down, 50.0, 50.0, 1, 0.0)]),
+        (0.016, &[ptr(PointerKind::Move, 60.0, 50.0, 1, 0.016)]), // 10
+        (0.016, &[ptr(PointerKind::Move, 114.0, 50.0, 1, 0.032)]), // 64
+        (0.016, &[ptr(PointerKind::Move, 150.0, 50.0, 1, 0.048)]), // 100
+        (0.016, &[ptr(PointerKind::Move, 250.0, 50.0, 1, 0.064)]), // 200
+        (0.0, &[ptr(PointerKind::Up, 250.0, 50.0, 1, 0.08)]),
+        (0.125, &[]),
+        (0.125, &[]),
+        (0.25, &[]),
+    ];
+    for &(dt, pointers) in steps {
+        let s_out = scene_fx.step(dt, pointers);
+        let c_out = cmd_fx.step(dt, pointers);
+        assert_eq!(s_out.keep_going, c_out.keep_going);
+        assert_eq!(s_out.taken_pointers, c_out.taken_pointers);
+        assert_eq!(s_out.swipes.len(), c_out.swipes.len());
+        if let (Some(ss), Some(cs)) = (s_out.swipes.first(), c_out.swipes.first()) {
+            assert_eq!(ss.direction, cs.direction);
+            assert_eq!(ss.object, ObjectRef::Loaded(CARD_IDX as u32));
+            assert_eq!(cs.object, ObjectRef::Id(10));
+        }
+        assert_eq!(
+            scene_fx.world_translation(&s_card),
+            cmd_fx.world_translation(&c_card)
+        );
+        approx(scene_fx.opacity(&s_follower), cmd_fx.opacity(&c_follower));
+    }
+}
+
+#[test]
+fn non_css_scene_file_keeps_drag_source_and_does_nothing() {
+    let mut fx = DragFixture::from_bytes(&build_drag_scene(DragSceneConfig {
+        css_mode: false,
+        with_follow: true,
+        ..Default::default()
+    }));
+    let card = fx.object_at(CARD_IDX);
+    let drag = fx.object_at(DRAG_IDX);
+    let rest_wt = fx.world_translation(&card);
+
+    fx.step(
+        0.0,
+        &[
+            ptr(PointerKind::Down, 50.0, 50.0, 1, 0.0),
+            ptr(PointerKind::Move, 150.0, 50.0, 1, 0.05),
+        ],
+    );
+    let up = fx.step(0.016, &[ptr(PointerKind::Up, 150.0, 50.0, 1, 0.1)]);
+    assert!(up.swipes.is_empty());
+    approx(fx.displacement(&drag), 0.0);
+    assert_eq!(fx.world_translation(&card), rest_wt);
+    assert_eq!(
+        sample_follow_source(Some(&drag), FollowAxis::X),
+        FollowSample::Absent
+    );
+}
+
+#[test]
+fn command_refusals_by_name_and_page_without_drag_source() {
+    let mut fx = DragFixture::from_bytes(&build_drag_scene(DragSceneConfig::default()));
+
+    // 1. Create DragSource under existing box -> ParentNotNew.
+    assert_eq!(
+        fx.apply_commands(&[Command::Create {
+            id: 100,
+            kind: kind_key("DragSource"),
+            parent: Some(ObjectRef::Loaded(CARD_IDX as u32)),
+            after: None,
+        }]),
+        Err(BatchProblem::ParentNotNew(ObjectRef::Loaded(
+            CARD_IDX as u32
+        )))
+    );
+
+    // 2. Create DragSource under non-LayoutComponent (a new Shape) -> ParentNotLayoutBox.
+    assert_eq!(
+        fx.apply_commands(&[
+            Command::Create {
+                id: 100,
+                kind: kind_key("LayoutComponent"),
+                parent: Some(ObjectRef::Loaded(0)),
+                after: None,
+            },
+            Command::Create {
+                id: 101,
+                kind: kind_key("Shape"),
+                parent: Some(ObjectRef::Id(100)),
+                after: None,
+            },
+            Command::Create {
+                id: 102,
+                kind: kind_key("DragSource"),
+                parent: Some(ObjectRef::Id(101)),
+                after: None,
+            },
+        ]),
+        Err(BatchProblem::ParentNotLayoutBox(ObjectRef::Id(101)))
+    );
+
+    // 3. axis out of range (>= 2) -> ValueOutOfRange.
+    assert_eq!(
+        fx.apply_commands(&[Command::Set {
+            object: ObjectRef::Loaded(DRAG_IDX as u32),
+            property: AXIS_PROPERTY_KEY,
+            value: CommandValue::Unsigned(2),
+        }]),
+        Err(BatchProblem::ValueOutOfRange {
+            property: AXIS_PROPERTY_KEY,
+        })
+    );
+
+    // 4. travel negative -> ValueOutOfRange; non-finite -> NotFinite.
+    assert_eq!(
+        fx.apply_commands(&[Command::Set {
+            object: ObjectRef::Loaded(DRAG_IDX as u32),
+            property: TRAVEL_PROPERTY_KEY,
+            value: CommandValue::Number(-1.0),
+        }]),
+        Err(BatchProblem::ValueOutOfRange {
+            property: TRAVEL_PROPERTY_KEY,
+        })
+    );
+    assert_eq!(
+        fx.apply_commands(&[Command::Set {
+            object: ObjectRef::Loaded(DRAG_IDX as u32),
+            property: TRAVEL_PROPERTY_KEY,
+            value: CommandValue::Number(f32::NAN),
+        }]),
+        Err(BatchProblem::NotFinite {
+            property: TRAVEL_PROPERTY_KEY,
+        })
+    );
+
+    // 5. Wrong value kind for armedPositive -> ValueDoesNotFit.
+    assert_eq!(
+        fx.apply_commands(&[Command::Set {
+            object: ObjectRef::Loaded(DRAG_IDX as u32),
+            property: ARMED_POSITIVE_PROPERTY_KEY,
+            value: CommandValue::Unsigned(1),
+        }]),
+        Err(BatchProblem::ValueDoesNotFit {
+            property: ARMED_POSITIVE_PROPERTY_KEY,
+        })
+    );
+
+    // 6. PlayFollow naming the LayoutComponent (not DragSource) -> NotAFollowSource.
+    let mut bad_source = follow_definition(200, 1, 0, 0.0, 100.0);
+    bad_source.push(Command::PlayFollow {
+        motion: 300,
+        definition: ObjectRef::Id(200),
+        targets: vec![Some(ObjectRef::Loaded(FOLLOWER_IDX as u32))],
+        source: Some(ObjectRef::Loaded(CARD_IDX as u32)),
+    });
+    assert_eq!(
+        fx.apply_commands(&bad_source),
+        Err(BatchProblem::NotAFollowSource {
+            source: ObjectRef::Loaded(CARD_IDX as u32),
+            kind: kind_key("LayoutComponent"),
+        })
+    );
+
+    // 7. PlayFollow on non-CSS artboard with DragSource -> NotCssMode.
+    let mut non_css = DragFixture::from_bytes(&build_drag_scene(DragSceneConfig {
+        css_mode: false,
+        ..Default::default()
+    }));
+    let mut non_css_follow = follow_definition(200, 1, 0, 0.0, 100.0);
+    non_css_follow.push(Command::PlayFollow {
+        motion: 300,
+        definition: ObjectRef::Id(200),
+        targets: vec![Some(ObjectRef::Loaded(FOLLOWER_IDX as u32))],
+        source: Some(ObjectRef::Loaded(DRAG_IDX as u32)),
+    });
+    assert_eq!(
+        non_css.apply_commands(&non_css_follow),
+        Err(BatchProblem::NotCssMode)
+    );
+
+    // 8. A CSS page with no DragSource behaves unchanged: no swipes, zero drag_offset.
+    let plain_page = {
+        use V::*;
+        let mut b = paint_header();
+        obj(&mut b, "Backboard", &[]);
+        obj(
+            &mut b,
+            "Artboard",
+            &[
+                ("name", S("plain")),
+                ("width", F(200.0)),
+                ("height", F(200.0)),
+                ("styleId", U(2)),
+            ],
+        ); // 0
+        obj(
+            &mut b,
+            "LayoutCssStyle",
+            &[("parentId", U(0)), ("display", U(1))],
+        ); // 1
+        obj(&mut b, "LayoutComponentStyle", &[("parentId", U(0))]); // 2
+        obj(
+            &mut b,
+            "LayoutComponent",
+            &[("name", S("box")), ("parentId", U(0)), ("styleId", U(4))],
+        ); // 3
+        obj(&mut b, "LayoutComponentStyle", &[("parentId", U(3))]); // 4
+        obj(
+            &mut b,
+            "LayoutCssStyle",
+            &[
+                ("parentId", U(3)),
+                ("widthKind", U(1)),
+                ("width", F(100.0)),
+                ("heightKind", U(1)),
+                ("height", F(100.0)),
+            ],
+        ); // 5
+        obj(&mut b, "StateMachine", &[("name", S("main"))]);
+        obj(&mut b, "StateMachineLayer", &[("name", S("layer"))]);
+        obj(&mut b, "EntryState", &[]);
+        obj(&mut b, "ExitState", &[]);
+        obj(&mut b, "AnyState", &[]);
+        b
+    };
+    let mut plain = DragFixture::from_bytes(&plain_page);
+    let b3 = plain.object_at(3);
+    let out = plain.step(
+        0.016,
+        &[
+            ptr(PointerKind::Down, 50.0, 50.0, 1, 0.0),
+            ptr(PointerKind::Move, 150.0, 50.0, 1, 0.05),
+            ptr(PointerKind::Up, 150.0, 50.0, 1, 0.1),
+        ],
+    );
+    assert!(out.swipes.is_empty());
+    assert!(out.taken_pointers.is_empty());
+    assert_eq!(plain.drag_offset(&b3), Vec2D::default());
+}

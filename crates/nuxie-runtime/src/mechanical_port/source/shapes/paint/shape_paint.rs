@@ -345,6 +345,15 @@ impl ShapePaint {
     pub fn authored_blend_mode(&self) -> BlendMode {
         blend_mode_for_value(self.base.blend_mode_value())
     }
+    /// The effective blend mode this paint draws with: its inherited container
+    /// mode when `blendModeValue` is 127, or its authored mode otherwise.
+    pub(crate) fn resolved_blend_mode(&self) -> BlendMode {
+        if self.inherits_blend_mode() {
+            self.cells.inherited_blend_mode()
+        } else {
+            blend_mode_for_value(self.base.blend_mode_value())
+        }
+    }
     pub fn blend_mode(&mut self, parent_value: BlendMode, parent_additive_amount: u8) {
         self.cells
             .apply_blend_mode(parent_value, parent_additive_amount);

@@ -437,6 +437,10 @@ impl PaintCells {
     /// blendModeValue changed, with what its parent last passed down. A
     /// paint with no render paint yet takes it when its parent first syncs,
     /// and a value that names no blend mode is not applied.
+    pub(crate) fn inherited_blend_mode(&self) -> nuxie_render_api::BlendMode {
+        self.blend.inherited.get().0
+    }
+
     pub(crate) fn reapply_blend_mode(&self) -> bool {
         let value = self.blend.mode_value();
         if self.render_paint().is_none() || !matches!(value, 3 | 12 | 14..=28 | 127) {

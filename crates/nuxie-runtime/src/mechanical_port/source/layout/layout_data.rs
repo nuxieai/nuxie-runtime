@@ -12,8 +12,8 @@ use taffy::prelude::Style;
 pub(crate) const PRESS_LOOK_DURATION_SECONDS: f32 = 0.120;
 
 /// Our layer (UNIV-7604): per-box pressed-look hold and 120 ms ease state.
-/// `amount` runs from 0 (rest) to 1 (fully pressed) using the CSS ease-out
-/// curve `cubic-bezier(0, 0, 0.58, 1)` and retargets smoothly from the current
+/// `amount` runs from 0 (rest) to 1 (fully pressed) along the press curve
+/// `cubic-bezier(0.16, 1, 0.3, 1)` and retargets smoothly from the current
 /// `amount` without jumping.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct PressLookState {
@@ -64,7 +64,7 @@ impl PressLookState {
             self.easing = false;
         } else {
             let progress = (self.elapsed / PRESS_LOOK_DURATION_SECONDS).clamp(0.0, 1.0);
-            let eased = press_look_ease_out(progress);
+            let eased = press_look_ease(progress);
             self.amount = (self.from + (self.to - self.from) * eased).clamp(0.0, 1.0);
         }
         self.amount.to_bits() != prev.to_bits()
@@ -79,9 +79,9 @@ impl PressLookState {
     }
 }
 
-/// Evaluate CSS `ease-out` (`cubic-bezier(0, 0, 0.58, 1)`) through the
+/// Evaluate the press curve `cubic-bezier(0.16, 1, 0.3, 1)` through the
 /// engine's cubic interpolator solver.
-pub(crate) fn press_look_ease_out(progress: f32) -> f32 {
+pub(crate) fn press_look_ease(progress: f32) -> f32 {
     let progress = progress.clamp(0.0, 1.0);
     if progress <= 0.0 {
         return 0.0;
@@ -91,10 +91,10 @@ pub(crate) fn press_look_ease_out(progress: f32) -> f32 {
     }
     let mut solver =
         crate::mechanical_port::source::animation::cubic_interpolator_solver::CubicInterpolatorSolver::default();
-    solver.build(0.0, 0.58);
+    solver.build(0.16, 0.3);
     crate::mechanical_port::source::animation::cubic_interpolator_solver::CubicInterpolatorSolver::calc_bezier(
         solver.get_t(progress),
-        0.0,
+        1.0,
         1.0,
     )
 }

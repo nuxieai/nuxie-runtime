@@ -1121,8 +1121,7 @@ impl StateMachineInstance {
     /// What the pressable elements took since the last read, in the order
     /// they took it (docs/CSS_LAYOUT.md, 4.8).
     pub fn take_presses(&mut self) -> Vec<crate::source::animation::press_group::PressReport> {
-        self.native
-            .with_instance_mut(|machine| machine.take_presses())
+        nested_events::collect_presses(&self.artboard, &self.native)
     }
     /// The pointers a CSS scroll took since the last read, each once: those
     /// presses are no longer taps (docs/CSS_LAYOUT.md, 4.5).

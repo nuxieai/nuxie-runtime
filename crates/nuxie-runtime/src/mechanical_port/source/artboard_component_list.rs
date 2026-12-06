@@ -868,6 +868,46 @@ impl ArtboardComponentList {
         self.resource_pool.clear();
     }
 
+    pub(crate) fn live_row_artboards(&self) -> Vec<RuntimeArtboardInstanceHandle> {
+        self.artboard_instances_map.values().cloned().collect()
+    }
+
+    /// Our layer (UNIV-7944): give any live row that has no state machine of
+    /// its own a pointer router when its subtree needs one.
+    pub(crate) fn ensure_row_pointer_routers_occurrence(owner: &CoreHandle) {
+        let missing: Vec<(CoreHandle, RuntimeArtboardInstanceHandle)> = owner
+            .with_downcast::<Self, _>(|list| {
+                list.artboard_instances_map
+                    .iter()
+                    .filter(|(item, _)| !list.state_machines_map.contains_key(item))
+                    .map(|(item, artboard)| (item.clone(), artboard.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (item, artboard) in missing {
+            if !artboard.needs_pointer_router() {
+                continue;
+            }
+            let Some(router) = artboard.router_state_machine_handle() else {
+                continue;
+            };
+            Self::link_state_machine_to_artboard_occurrence(owner, &router, &artboard);
+            owner.with_downcast_mut::<Self, _>(|list| {
+                if !list.artboard_instances_map.contains_key(&item)
+                    || list.state_machines_map.contains_key(&item)
+                {
+                    return;
+                }
+                list.state_machines_map.insert(item.clone(), router.clone());
+                for (index, listed) in list.list_items.iter().enumerate() {
+                    if *listed == item && index < list.state_machines_by_index.len() {
+                        list.state_machines_by_index[index] = Some(router.clone());
+                    }
+                }
+            });
+        }
+    }
+
     fn create_state_machine_instance_occurrence(
         owner: &CoreHandle,
         artboard: &RuntimeArtboardInstanceHandle,
@@ -877,7 +917,14 @@ impl ArtboardComponentList {
         let default_index =
             artboard.with_artboard(|artboard| artboard.base.default_state_machine_index());
         let state_machine_index = component_list_state_machine_index(default_index);
-        let instance = artboard.state_machine_instance_handle(state_machine_index)?;
+        let instance = artboard
+            .state_machine_instance_handle(state_machine_index)
+            .or_else(|| {
+                artboard
+                    .needs_pointer_router()
+                    .then(|| artboard.router_state_machine_handle())
+                    .flatten()
+            })?;
         Self::link_state_machine_to_artboard_occurrence(owner, &instance, artboard);
         Some(instance)
     }

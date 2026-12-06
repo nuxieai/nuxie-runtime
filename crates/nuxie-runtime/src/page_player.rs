@@ -1403,40 +1403,56 @@ impl PagePlayer {
         }
     }
 
-    /// Our layer (UNIV-7709, UNIV-7983): align the router with the page's real
-    /// playback before an ordinary step (`live_operation.is_none()`). A static
-    /// page makes its router the first time its tree needs one (a pressable
-    /// element or a CSS-mode `DragSource`: one walk of its table, at its first
-    /// step and after a step whose driver changed it), and drops it if the
-    /// artboard changes. Any other playback needs no router: if one was bound
-    /// for an earlier static playback, dropping it unbinds it from the
-    /// artboard and clears the look flag.
+    /// Our layer (UNIV-7709, UNIV-7983, UNIV-7944): align the router with the
+    /// page's real playback before an ordinary step (`live_operation.is_none()`).
+    /// A static page makes its router the first time its tree (or a hosted
+    /// nested artboard or live list row beneath it) needs one (a pressable
+    /// element or a CSS-mode `DragSource`), and drops it if the artboard
+    /// changes. Any hosted nested artboard or live list row without a state
+    /// machine of its own gets a router the same way on first step and after a
+    /// driver round that changed the tree.
     fn fit_router(&self, artboard: &ArtboardInstance, playback: &Playback) -> Result<(), Error> {
         let Ok(mut router) = self.router.try_borrow_mut() else {
             return failure(ErrorKind::ReentrantCall, "player router is active");
         };
-        if !matches!(playback, Playback::StaticArtboard) {
-            *router = None;
-            self.router_looked.set(false);
-            return Ok(());
-        }
         let root = artboard.native_handle();
-        if router
-            .as_ref()
-            .is_some_and(|router| router.native_artboard().core_handle() != root.core_handle())
-        {
-            *router = None;
-            self.router_looked.set(false);
-        }
-        if router.is_none() && !self.router_looked.replace(true) && root.needs_pointer_router() {
-            *router = root.router_state_machine_handle().map(|native| {
-                StateMachineInstance::from_native_handle(
-                    artboard.native_file(),
-                    root.clone(),
-                    usize::MAX,
-                    native,
-                )
-            });
+        match playback {
+            Playback::StaticArtboard => {
+                if router.as_ref().is_some_and(|router| {
+                    router.native_artboard().core_handle() != root.core_handle()
+                }) {
+                    *router = None;
+                    self.router_looked.set(false);
+                }
+                if !self.router_looked.replace(true) {
+                    if router.is_none() && root.needs_pointer_router() {
+                        *router = root.router_state_machine_handle().map(|native| {
+                            StateMachineInstance::from_native_handle(
+                                artboard.native_file(),
+                                root.clone(),
+                                usize::MAX,
+                                native,
+                            )
+                        });
+                    }
+                    if router.is_some() {
+                        root.ensure_hosted_pointer_routers();
+                    }
+                }
+            }
+            Playback::StateMachine(_) => {
+                if router.take().is_some() {
+                    self.router_looked.set(false);
+                }
+                if !self.router_looked.replace(true) {
+                    root.ensure_hosted_pointer_routers();
+                }
+            }
+            Playback::LinearAnimation(_) => {
+                if router.take().is_some() {
+                    self.router_looked.set(false);
+                }
+            }
         }
         Ok(())
     }

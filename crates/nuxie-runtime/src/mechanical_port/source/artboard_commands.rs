@@ -3734,9 +3734,10 @@ impl RuntimeArtboardInstanceHandle {
         });
     }
 
-    /// Our layer (UNIV-7709, UNIV-8082): record one press on `element` in
-    /// `machine`'s `TreeSources` inside `CommandTree`, naming it as a command
-    /// does.
+    /// Our layer (UNIV-7709, UNIV-8082, UNIV-7944): record one press on
+    /// `element` in `machine`'s `TreeSources` inside `CommandTree`, naming it
+    /// as a command does and stamping its monotonic sequence for page-wide
+    /// gathering.
     pub(crate) fn push_machine_press_report(
         &self,
         machine: &FollowingMachineWeak,
@@ -3744,6 +3745,7 @@ impl RuntimeArtboardInstanceHandle {
         kind: crate::mechanical_port::source::animation::press_group::PressKind,
         text: Option<crate::mechanical_port::source::animation::state_machine_instance::FieldText>,
     ) {
+        static NEXT_HOST_PRESS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         self.with_artboard_mut(|artboard| {
             let Some(object) = artboard.command_name_of(element) else {
                 return;
@@ -3751,13 +3753,17 @@ impl RuntimeArtboardInstanceHandle {
             if let Some(tree) = artboard.command_tree.as_deref_mut()
                 && let Some(sources) = tree.machine_sources_mut(machine)
             {
-                sources.press_reports.push(
+                let sequence = NEXT_HOST_PRESS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                sources.press_reports.push((
+                    sequence,
                     crate::mechanical_port::source::animation::press_group::PressReport {
                         object,
+                        path: Vec::new(),
+                        rows: Vec::new(),
                         kind,
                         text,
                     },
-                );
+                ));
             }
         });
     }
@@ -3778,12 +3784,15 @@ impl RuntimeArtboardInstanceHandle {
         })
     }
 
-    /// Our layer (UNIV-7709, UNIV-8082): drain `machine`'s recorded press
-    /// reports from `CommandTree`.
+    /// Our layer (UNIV-7709, UNIV-8082, UNIV-7944): drain `machine`'s
+    /// sequenced press reports from `CommandTree`.
     pub(crate) fn take_machine_press_reports(
         &self,
         machine: &FollowingMachineWeak,
-    ) -> Vec<crate::mechanical_port::source::animation::press_group::PressReport> {
+    ) -> Vec<(
+        u64,
+        crate::mechanical_port::source::animation::press_group::PressReport,
+    )> {
         self.with_artboard_mut(|artboard| {
             artboard
                 .command_tree

@@ -42,15 +42,31 @@ pub enum PressKind {
 }
 
 /// One press a pressable element took, named as a command names it: by the
-/// id its `Create` gave it, or by its index in the loaded file's table.
+/// id its `Create` gave it, or by its index in the loaded file's table,
+/// within the artboard instance reached by `path` and `rows` (both empty for
+/// the player's own artboard), matching `SceneObject`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PressReport {
     pub object: ObjectRef,
+    pub path: Vec<crate::RuntimeGeometryHitPathSegment>,
+    pub rows: Vec<crate::RuntimeListRowKey>,
     pub kind: PressKind,
     /// A field's whole text as it stood when it reported, for a change or a
     /// submit; `None` for a tap, or past its step's field text bound
     /// (`FieldTextWindow`).
     pub text: Option<FieldText>,
+}
+
+impl PressReport {
+    /// Name the pressed element as a `SceneObject` so a host or driver can
+    /// resolve it inside the player's artboard tree.
+    pub fn scene_object(&self) -> crate::page_player::SceneObject {
+        crate::page_player::SceneObject {
+            object: self.object,
+            path: self.path.clone(),
+            rows: self.rows.clone(),
+        }
+    }
 }
 
 /// The element a `LayoutCssStyle` record makes pressable: its parent, when

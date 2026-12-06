@@ -1296,17 +1296,133 @@ impl Artboard {
         })
     }
 
-    /// Our layer (UNIV-7709, UNIV-7983): whether a static page on this
-    /// instance needs the engine's pointer router: true when the object table
-    /// holds a `LayoutCssStyle` marked `pressable`, or a `DragSource` on a
-    /// CSS-mode artboard. Zero allocation.
-    pub(crate) fn needs_pointer_router(&self) -> bool {
+    /// Our layer (UNIV-7709, UNIV-7983, UNIV-7944): whether this instance
+    /// itself (ignoring hosted children) holds a `LayoutCssStyle` marked
+    /// `pressable`, or a `DragSource` on a CSS-mode artboard. Zero allocation.
+    fn own_needs_pointer_router(&self) -> bool {
         let css_mode = self.base.base.is_css_mode();
         self.objects.iter().flatten().any(|object| {
             crate::mechanical_port::source::animation::press_group::pressable_element(object)
                 .is_some()
                 || (css_mode && object.is_type_of(crate::drag_source::DragSource::TYPE_KEY))
         })
+    }
+
+    /// Our layer (UNIV-7709, UNIV-7983, UNIV-7944): whether a static page on
+    /// this instance (or any hosted nested artboard or active list row beneath
+    /// it) needs the engine's pointer router. Zero allocation when no hosted
+    /// artboards or component lists are present.
+    pub(crate) fn needs_pointer_router(&self) -> bool {
+        if self.own_needs_pointer_router() {
+            return true;
+        }
+        if self.nested_artboards().is_empty() && self.artboard_component_lists().is_empty() {
+            return false;
+        }
+        let mut visited = Vec::new();
+        self.hosted_needs_pointer_router(&mut visited)
+    }
+
+    fn hosted_needs_pointer_router(&self, visited: &mut Vec<(usize, usize, u64)>) -> bool {
+        for nested in self.nested_artboards() {
+            let child = nested
+                .with(|object| {
+                    object
+                        .as_nested_artboard()
+                        .and_then(|nested| nested.artboard_instance_default())
+                })
+                .flatten();
+            if let Some(child) = child
+                && Self::instance_needs_pointer_router(&child, visited)
+            {
+                return true;
+            }
+        }
+        for list in self.artboard_component_lists() {
+            let children = list
+                .with_downcast::<ArtboardComponentList, _>(
+                    ArtboardComponentList::live_row_artboards,
+                )
+                .unwrap_or_default();
+            for child in children {
+                if Self::instance_needs_pointer_router(&child, visited) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn instance_needs_pointer_router(
+        instance: &RuntimeArtboardInstanceHandle,
+        visited: &mut Vec<(usize, usize, u64)>,
+    ) -> bool {
+        let key = instance.core_handle().identity_key();
+        if visited.contains(&key) {
+            return false;
+        }
+        visited.push(key);
+        instance.with_artboard(|artboard| {
+            artboard.own_needs_pointer_router()
+                || (!artboard.nested_artboards().is_empty()
+                    || !artboard.artboard_component_lists().is_empty())
+                    && artboard.hosted_needs_pointer_router(visited)
+        })
+    }
+
+    /// Our layer (UNIV-7944): give every hosted nested artboard and live
+    /// component-list row beneath `root` that has no state machine of its own
+    /// a pointer router when its subtree needs one.
+    pub(crate) fn ensure_hosted_pointer_routers(root: &RuntimeArtboardInstanceHandle) {
+        let mut visited = Vec::new();
+        Self::ensure_hosted_pointer_routers_walk(root, &mut visited);
+    }
+
+    fn ensure_hosted_pointer_routers_walk(
+        instance: &RuntimeArtboardInstanceHandle,
+        visited: &mut Vec<(usize, usize, u64)>,
+    ) {
+        let key = instance.core_handle().identity_key();
+        if visited.contains(&key) {
+            return;
+        }
+        visited.push(key);
+        let (nested_artboards, component_lists) = instance.with_artboard(|artboard| {
+            if artboard.nested_artboards().is_empty()
+                && artboard.artboard_component_lists().is_empty()
+            {
+                (Vec::new(), Vec::new())
+            } else {
+                (
+                    artboard.nested_artboards().to_vec(),
+                    artboard.artboard_component_lists().to_vec(),
+                )
+            }
+        });
+        for nested in nested_artboards {
+            NestedArtboard::ensure_pointer_router_occurrence(&nested);
+            let child = nested
+                .with(|object| {
+                    object
+                        .as_nested_artboard()
+                        .and_then(|nested| nested.artboard_instance_default())
+                })
+                .flatten();
+            if let Some(child) = child {
+                Self::ensure_hosted_pointer_routers_walk(&child, visited);
+            }
+        }
+        for list in component_lists {
+            ArtboardComponentList::ensure_row_pointer_routers_occurrence(&list);
+            let children = list
+                .with_downcast::<ArtboardComponentList, _>(
+                    ArtboardComponentList::live_row_artboards,
+                )
+                .unwrap_or_default();
+            for child in children {
+                Self::ensure_hosted_pointer_routers_walk(&child, visited);
+            }
+        }
     }
 
     /// Every drawable in the artboard, including layout proxies. This is much
@@ -9566,11 +9682,17 @@ impl RuntimeArtboardInstanceHandle {
     pub(crate) fn holds_pressable(&self) -> bool {
         self.with_artboard(|artboard| artboard.holds_pressable())
     }
-    /// Our layer (UNIV-7709, UNIV-7983): whether a static page on this
-    /// instance needs the engine's pointer router (a pressable record, or a
-    /// `DragSource` on a CSS-mode artboard). Zero allocation.
+    /// Our layer (UNIV-7709, UNIV-7983, UNIV-7944): whether a static page on
+    /// this instance (or any hosted nested artboard or live list row beneath
+    /// it) needs the engine's pointer router.
     pub(crate) fn needs_pointer_router(&self) -> bool {
         self.with_artboard(|artboard| artboard.needs_pointer_router())
+    }
+    /// Our layer (UNIV-7944): attach pointer routers to hosted nested
+    /// artboards and live list rows beneath this instance that have no state
+    /// machine of their own and need one.
+    pub(crate) fn ensure_hosted_pointer_routers(&self) {
+        Artboard::ensure_hosted_pointer_routers(self);
     }
     /// Our layer (UNIV-7709, UNIV-7983): an empty state machine instance the
     /// engine makes and binds to this instance, for a page whose playback has

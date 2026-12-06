@@ -1076,7 +1076,7 @@
     },
     {
       "name": "NuxPlayerPress",
-      "size": 48,
+      "size": 80,
       "alignment": 8,
       "fields": [
         {
@@ -1098,6 +1098,22 @@
         {
           "name": "text",
           "offset": 32
+        },
+        {
+          "name": "path",
+          "offset": 48
+        },
+        {
+          "name": "path_len",
+          "offset": 56
+        },
+        {
+          "name": "row_keys",
+          "offset": 64
+        },
+        {
+          "name": "row_key_count",
+          "offset": 72
         }
       ]
     },

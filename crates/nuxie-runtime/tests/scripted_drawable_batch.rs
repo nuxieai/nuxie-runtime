@@ -1575,4 +1575,403 @@ end
         );
         assert!(artboard_video_handles(&by_command.board.native_handle()).is_empty());
     }
+
+    // ---- UNIV-8164: late input hydration order and single init per batch ----
+
+    const LATE_INPUTS_AND_SET_SCRIPT: &str = r#"
+return function(_context)
+    local sampler = ImageSampler("clamp", "clamp", "nearest")
+    return {
+        base = 0,
+        art = nil,
+        gain = 0,
+        initCount = 0,
+        updateCount = 0,
+        pingSawArt = 0,
+        pingSawGain = 0,
+        pingSawBase = 0,
+        updateSawArt = 0,
+        updateSawGain = 0,
+        updateSawBase = 0,
+        init = function(self)
+            self.initCount = self.initCount + 1
+            return true
+        end,
+        ping = function(self)
+            if self.art ~= nil then
+                self.pingSawArt = self.art.width
+            end
+            self.pingSawGain = self.gain
+            self.pingSawBase = self.base
+        end,
+        update = function(self)
+            self.updateCount = self.updateCount + 1
+            if self.art ~= nil then
+                self.updateSawArt = self.art.width
+            end
+            self.updateSawGain = self.gain
+            self.updateSawBase = self.base
+        end,
+        draw = function(self, renderer)
+            if self.art ~= nil then
+                renderer:drawImage(self.art, sampler, "srcOver", 1.0)
+            end
+            local marker = Path.new()
+            marker:moveTo(Vector.xy(self.initCount, self.updateCount))
+            marker:lineTo(Vector.xy(self.pingSawArt, self.pingSawGain))
+            marker:lineTo(Vector.xy(self.pingSawBase, self.updateSawArt))
+            marker:lineTo(Vector.xy(self.updateSawGain, self.updateSawBase))
+            marker:close()
+            local paint = Paint.with({ style = "fill", color = 0xff112233 })
+            renderer:drawPath(marker, paint)
+        end,
+    }
+end
+"#;
+
+    const DEFERRED_INIT_TWO_INPUTS_SCRIPT: &str = r#"
+return function(_context)
+    local sampler = ImageSampler("clamp", "clamp", "nearest")
+    local liveInitCalls = 0
+    return {
+        art = nil,
+        gain = 0,
+        initSawArt = 0,
+        initSawGain = 0,
+        initCalls = 0,
+        init = function(self)
+            if self.art == nil or self.gain == 0 then
+                return false
+            end
+            liveInitCalls = liveInitCalls + 1
+            self.initCalls = liveInitCalls
+            self.initSawArt = self.art.width
+            self.initSawGain = self.gain
+            self.gain = self.gain + 100
+            return true
+        end,
+        draw = function(self, renderer)
+            if self.art ~= nil then
+                renderer:drawImage(self.art, sampler, "srcOver", 1.0)
+            end
+            local marker = Path.new()
+            marker:moveTo(Vector.xy(self.initCalls, self.initSawArt))
+            marker:lineTo(Vector.xy(self.initSawGain, self.gain))
+            marker:close()
+            local paint = Paint.with({ style = "fill", color = 0xff223344 })
+            renderer:drawPath(marker, paint)
+        end,
+    }
+end
+"#;
+
+    #[test]
+    fn later_batch_hydrates_new_inputs_before_existing_sets_and_keeps_single_init() {
+        let mut page = ScriptedPage::open(&media_scripted_file(LATE_INPUTS_AND_SET_SCRIPT, None));
+        page.apply(vec![
+            Command::Create {
+                id: 1,
+                kind: kind("LayoutComponent"),
+                parent: Some(ObjectRef::Loaded(0)),
+                after: None,
+            },
+            Command::Set {
+                object: ObjectRef::Id(1),
+                property: key("Component", "name"),
+                value: CommandValue::Text("canvas-box".into()),
+            },
+            Command::Create {
+                id: 2,
+                kind: kind("LayoutComponentStyle"),
+                parent: Some(ObjectRef::Id(1)),
+                after: None,
+            },
+            Command::Set {
+                object: ObjectRef::Id(1),
+                property: key("LayoutComponent", "styleId"),
+                value: CommandValue::Id(ObjectRef::Id(2)),
+            },
+            Command::Create {
+                id: 3,
+                kind: kind("LayoutCssStyle"),
+                parent: Some(ObjectRef::Id(1)),
+                after: None,
+            },
+            Command::Set {
+                object: ObjectRef::Id(3),
+                property: key("LayoutCssStyle", "widthKind"),
+                value: CommandValue::Unsigned(1),
+            },
+            Command::Set {
+                object: ObjectRef::Id(3),
+                property: key("LayoutCssStyle", "width"),
+                value: CommandValue::Number(100.0),
+            },
+            Command::Set {
+                object: ObjectRef::Id(3),
+                property: key("LayoutCssStyle", "heightKind"),
+                value: CommandValue::Unsigned(1),
+            },
+            Command::Set {
+                object: ObjectRef::Id(3),
+                property: key("LayoutCssStyle", "height"),
+                value: CommandValue::Number(60.0),
+            },
+            Command::Create {
+                id: 4,
+                kind: kind("ScriptedDrawable"),
+                parent: Some(ObjectRef::Id(1)),
+                after: None,
+            },
+            Command::Set {
+                object: ObjectRef::Id(4),
+                property: key("Component", "name"),
+                value: CommandValue::Text("canvas".into()),
+            },
+            Command::Set {
+                object: ObjectRef::Id(4),
+                property: key("ScriptedDrawable", "scriptAssetId"),
+                value: CommandValue::Asset("media_canvas".into()),
+            },
+            Command::Create {
+                id: 5,
+                kind: kind("ScriptInputNumber"),
+                parent: Some(ObjectRef::Id(4)),
+                after: None,
+            },
+            Command::Set {
+                object: ObjectRef::Id(5),
+                property: key("Component", "name"),
+                value: CommandValue::Text("base".into()),
+            },
+            Command::Set {
+                object: ObjectRef::Id(5),
+                property: key("ScriptInputNumber", "propertyValue"),
+                value: CommandValue::Number(1.0),
+            },
+            Command::Create {
+                id: 6,
+                kind: kind("ScriptInputTrigger"),
+                parent: Some(ObjectRef::Id(4)),
+                after: None,
+            },
+            Command::Set {
+                object: ObjectRef::Id(6),
+                property: key("Component", "name"),
+                value: CommandValue::Text("ping".into()),
+            },
+        ])
+        .expect("initial create applies");
+
+        let initial = page.draw_stream();
+        assert!(initial.contains("(1,1)"), "init ran once: {initial}");
+
+        // Later batch: create two inputs (image + number) under the existing
+        // drawable and Set two existing inputs (number + trigger) in one batch.
+        page.apply(vec![
+            Command::Create {
+                id: 7,
+                kind: SCRIPT_INPUT_IMAGE_KIND,
+                parent: Some(ObjectRef::Id(4)),
+                after: None,
+            },
+            Command::Set {
+                object: ObjectRef::Id(7),
+                property: key("Component", "name"),
+                value: CommandValue::Text("art".into()),
+            },
+            Command::Set {
+                object: ObjectRef::Id(7),
+                property: SCRIPT_INPUT_IMAGE_ASSET_ID,
+                value: CommandValue::Asset("portrait".into()),
+            },
+            Command::Create {
+                id: 8,
+                kind: kind("ScriptInputNumber"),
+                parent: Some(ObjectRef::Id(4)),
+                after: None,
+            },
+            Command::Set {
+                object: ObjectRef::Id(8),
+                property: key("Component", "name"),
+                value: CommandValue::Text("gain".into()),
+            },
+            Command::Set {
+                object: ObjectRef::Id(8),
+                property: key("ScriptInputNumber", "propertyValue"),
+                value: CommandValue::Number(20.0),
+            },
+            Command::Set {
+                object: ObjectRef::Id(5),
+                property: key("ScriptInputNumber", "propertyValue"),
+                value: CommandValue::Number(5.0),
+            },
+            Command::Set {
+                object: ObjectRef::Id(6),
+                property: key("ScriptInputTrigger", "propertyValue"),
+                value: CommandValue::Unsigned(1),
+            },
+        ])
+        .expect("later batch applies");
+
+        let after = page.draw_stream();
+        assert!(
+            after.contains("drawImage image={id=1,width=8,height=6"),
+            "new image input must draw: {after}"
+        );
+        // initCount=1, updateCount=2 -> (1,2)
+        assert!(
+            after.contains("(1,2)"),
+            "init must stay at 1 and update must run after batch: {after}"
+        );
+        // Existing trigger Set must see newly hydrated image (width=8) and number (gain=20)
+        // along with existing number Set (base=5).
+        assert!(
+            after.contains("(8,20)"),
+            "existing Set reached script before new inputs hydrated: {after}"
+        );
+        assert!(
+            after.contains("(5,8)"),
+            "trigger must see base=5 and update must see art width=8: {after}"
+        );
+        assert!(
+            after.contains("(20,5)"),
+            "update must see gain=20 and base=5: {after}"
+        );
+    }
+
+    #[test]
+    fn not_live_drawable_runs_init_once_with_both_inputs_without_rehydrating() {
+        let mut page =
+            ScriptedPage::open(&media_scripted_file(DEFERRED_INIT_TWO_INPUTS_SCRIPT, None));
+        page.apply(vec![
+            Command::Create {
+                id: 1,
+                kind: kind("LayoutComponent"),
+                parent: Some(ObjectRef::Loaded(0)),
+                after: None,
+            },
+            Command::Set {
+                object: ObjectRef::Id(1),
+                property: key("Component", "name"),
+                value: CommandValue::Text("canvas-box".into()),
+            },
+            Command::Create {
+                id: 2,
+                kind: kind("LayoutComponentStyle"),
+                parent: Some(ObjectRef::Id(1)),
+                after: None,
+            },
+            Command::Set {
+                object: ObjectRef::Id(1),
+                property: key("LayoutComponent", "styleId"),
+                value: CommandValue::Id(ObjectRef::Id(2)),
+            },
+            Command::Create {
+                id: 3,
+                kind: kind("LayoutCssStyle"),
+                parent: Some(ObjectRef::Id(1)),
+                after: None,
+            },
+            Command::Set {
+                object: ObjectRef::Id(3),
+                property: key("LayoutCssStyle", "widthKind"),
+                value: CommandValue::Unsigned(1),
+            },
+            Command::Set {
+                object: ObjectRef::Id(3),
+                property: key("LayoutCssStyle", "width"),
+                value: CommandValue::Number(100.0),
+            },
+            Command::Set {
+                object: ObjectRef::Id(3),
+                property: key("LayoutCssStyle", "heightKind"),
+                value: CommandValue::Unsigned(1),
+            },
+            Command::Set {
+                object: ObjectRef::Id(3),
+                property: key("LayoutCssStyle", "height"),
+                value: CommandValue::Number(60.0),
+            },
+            Command::Create {
+                id: 4,
+                kind: kind("ScriptedDrawable"),
+                parent: Some(ObjectRef::Id(1)),
+                after: None,
+            },
+            Command::Set {
+                object: ObjectRef::Id(4),
+                property: key("Component", "name"),
+                value: CommandValue::Text("canvas".into()),
+            },
+            Command::Set {
+                object: ObjectRef::Id(4),
+                property: key("ScriptedDrawable", "scriptAssetId"),
+                value: CommandValue::Asset("media_canvas".into()),
+            },
+        ])
+        .expect("initial create without required inputs applies");
+
+        // init returned false without inputs, so the script is not live yet.
+        let before = page.draw_stream();
+        assert!(
+            !before.contains("drawPath") && !before.contains("drawImage"),
+            "drawable with failed init must not be live yet: {before}"
+        );
+
+        // Add both inputs in one batch: init must run once, see both inputs,
+        // and not have the second input re-hydrated over init's state.
+        page.apply(vec![
+            Command::Create {
+                id: 5,
+                kind: SCRIPT_INPUT_IMAGE_KIND,
+                parent: Some(ObjectRef::Id(4)),
+                after: None,
+            },
+            Command::Set {
+                object: ObjectRef::Id(5),
+                property: key("Component", "name"),
+                value: CommandValue::Text("art".into()),
+            },
+            Command::Set {
+                object: ObjectRef::Id(5),
+                property: SCRIPT_INPUT_IMAGE_ASSET_ID,
+                value: CommandValue::Asset("portrait".into()),
+            },
+            Command::Create {
+                id: 6,
+                kind: kind("ScriptInputNumber"),
+                parent: Some(ObjectRef::Id(4)),
+                after: None,
+            },
+            Command::Set {
+                object: ObjectRef::Id(6),
+                property: key("Component", "name"),
+                value: CommandValue::Text("gain".into()),
+            },
+            Command::Set {
+                object: ObjectRef::Id(6),
+                property: key("ScriptInputNumber", "propertyValue"),
+                value: CommandValue::Number(20.0),
+            },
+        ])
+        .expect("two-input batch applies");
+
+        let after = page.draw_stream();
+        assert!(
+            after.contains("drawImage image={id=1,width=8,height=6"),
+            "drawable must draw its image once live: {after}"
+        );
+        // initCalls=1, initSawArt=8 -> (1,8)
+        assert!(
+            after.contains("(1,8)"),
+            "init must run once and see art width=8: {after}"
+        );
+        // initSawGain=20, self.gain after init=120 -> (20,120).
+        // Re-hydrating gain after init would overwrite self.gain back to 20.
+        assert!(
+            after.contains("(20,120)"),
+            "second input must not be re-hydrated over init: {after}"
+        );
+    }
 }

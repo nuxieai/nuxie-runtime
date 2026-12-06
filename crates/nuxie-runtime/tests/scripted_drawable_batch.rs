@@ -998,4 +998,581 @@ end
             batch_problem_code(&BatchProblem::IdNotAboveMark { id: 4, mark: 6 })
         );
     }
+
+    // ---- Image and video script inputs (E2, UNIV-7604) ----
+
+    const SCRIPT_INPUT_IMAGE_KIND: u16 = 60008;
+    const SCRIPT_INPUT_VIDEO_KIND: u16 = 60009;
+    const SCRIPT_INPUT_IMAGE_ASSET_ID: u16 = 60048;
+    const SCRIPT_INPUT_VIDEO_ASSET_ID: u16 = 60049;
+
+    const IMAGE_INPUT_SCRIPT: &str = r#"
+return function(_context)
+    local sampler = ImageSampler("clamp", "clamp", "nearest")
+    return {
+        art = nil,
+        initWidth = 0,
+        updateCount = 0,
+        init = function(self)
+            if self.art ~= nil then
+                self.initWidth = self.art.width
+            end
+            return true
+        end,
+        update = function(self)
+            self.updateCount = self.updateCount + 1
+        end,
+        draw = function(self, renderer)
+            if self.art ~= nil then
+                renderer:drawImage(self.art, sampler, "srcOver", 1.0)
+                local marker = Path.new()
+                marker:moveTo(Vector.xy(0, 0))
+                marker:lineTo(Vector.xy(self.art.width, self.art.height))
+                marker:lineTo(Vector.xy(self.initWidth, self.updateCount))
+                marker:close()
+                local paint = Paint.with({ style = "fill", color = 0xff112233 })
+                renderer:drawPath(marker, paint)
+            end
+        end,
+    }
+end
+"#;
+
+    const VIDEO_INPUT_SCRIPT: &str = r#"
+return function(_context)
+    local sampler = ImageSampler("clamp", "clamp", "nearest")
+    return {
+        clip = nil,
+        picture = nil,
+        updateCount = 0,
+        init = function(self)
+            if self.clip ~= nil then
+                self.clip:play()
+                self.picture = self.clip:image()
+            end
+            return true
+        end,
+        update = function(self)
+            self.updateCount = self.updateCount + 1
+            if self.clip ~= nil then
+                self.picture = self.clip:image()
+            end
+        end,
+        draw = function(self, renderer)
+            if self.picture ~= nil and self.picture.width > 0 then
+                renderer:drawImage(self.picture, sampler, "srcOver", 1.0)
+                local marker = Path.new()
+                marker:moveTo(Vector.xy(0, 0))
+                marker:lineTo(Vector.xy(self.picture.width, self.picture.height))
+                marker:lineTo(Vector.xy(self.updateCount, 1))
+                marker:close()
+                local paint = Paint.with({ style = "fill", color = 0xff445566 })
+                renderer:drawPath(marker, paint)
+            end
+        end,
+    }
+end
+"#;
+
+    fn png_bytes(width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(24);
+        bytes.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        bytes.extend_from_slice(&13u32.to_be_bytes());
+        bytes.extend_from_slice(b"IHDR");
+        bytes.extend_from_slice(&width.to_be_bytes());
+        bytes.extend_from_slice(&height.to_be_bytes());
+        bytes
+    }
+
+    fn push_raw_object(bytes: &mut Vec<u8>, type_key: u16, properties: impl FnOnce(&mut Vec<u8>)) {
+        push_var_uint(bytes, u64::from(type_key));
+        properties(bytes);
+        push_var_uint(bytes, 0);
+    }
+
+    fn push_raw_uint(bytes: &mut Vec<u8>, prop_key: u16, value: u64) {
+        push_var_uint(bytes, u64::from(prop_key));
+        push_var_uint(bytes, value);
+    }
+
+    fn media_scripted_file(
+        script_source: &str,
+        imported_input: Option<(u16, u16, &str, u64)>,
+    ) -> Vec<u8> {
+        let script_payload = compile_script_payload(script_source);
+        let mut bytes = b"RIVE".to_vec();
+        push_var_uint(&mut bytes, 7);
+        push_var_uint(&mut bytes, 0);
+        push_var_uint(&mut bytes, 991);
+        push_var_uint(&mut bytes, 0);
+        push_object(&mut bytes, "Backboard", |_| {});
+        for (id, name, dims) in [(0u64, "portrait", (8, 6)), (1u64, "banner", (16, 10))] {
+            push_object(&mut bytes, "ImageAsset", |bytes| {
+                push_uint(bytes, "ImageAsset", "assetId", id);
+                push_string(bytes, "ImageAsset", "name", name);
+                push_f32(bytes, "ImageAsset", "width", dims.0 as f32);
+                push_f32(bytes, "ImageAsset", "height", dims.1 as f32);
+            });
+            push_object(&mut bytes, "FileAssetContents", |bytes| {
+                push_blob(
+                    bytes,
+                    "FileAssetContents",
+                    "bytes",
+                    &png_bytes(dims.0, dims.1),
+                );
+            });
+        }
+        for (id, name, source_key) in [
+            (2u64, "reel", "assets/reel.mp4"),
+            (3u64, "trailer", "assets/trailer.mp4"),
+        ] {
+            push_object(&mut bytes, "VideoAsset", |bytes| {
+                push_uint(bytes, "VideoAsset", "assetId", id);
+                push_string(bytes, "VideoAsset", "name", name);
+                push_f32(bytes, "VideoAsset", "width", 64.0);
+                push_f32(bytes, "VideoAsset", "height", 36.0);
+                push_string(bytes, "VideoAsset", "sourceKey", source_key);
+            });
+            push_object(&mut bytes, "FileAssetContents", |bytes| {
+                push_blob(bytes, "FileAssetContents", "bytes", b"ftyp");
+            });
+        }
+        push_object(&mut bytes, "ScriptAsset", |bytes| {
+            push_uint(bytes, "ScriptAsset", "assetId", 4);
+            push_string(bytes, "ScriptAsset", "name", "media_canvas");
+        });
+        push_object(&mut bytes, "FileAssetContents", |bytes| {
+            push_blob(bytes, "FileAssetContents", "bytes", &script_payload);
+        });
+        push_object(&mut bytes, "Artboard", |bytes| {
+            push_string(bytes, "Artboard", "name", "stage");
+            push_f32(bytes, "Artboard", "width", 200.0);
+            push_f32(bytes, "Artboard", "height", 120.0);
+            push_uint(bytes, "Artboard", "styleId", 1);
+        });
+        push_object(&mut bytes, "LayoutComponentStyle", |bytes| {
+            push_uint(bytes, "LayoutComponentStyle", "parentId", 0);
+        });
+        push_object(&mut bytes, "LayoutCssStyle", |bytes| {
+            push_uint(bytes, "LayoutCssStyle", "parentId", 0);
+        });
+        if let Some((input_kind, asset_prop_key, input_name, asset_index)) = imported_input {
+            push_object(&mut bytes, "LayoutComponent", |bytes| {
+                push_string(bytes, "LayoutComponent", "name", "canvas-box");
+                push_uint(bytes, "LayoutComponent", "parentId", 0);
+                push_uint(bytes, "LayoutComponent", "styleId", 4);
+            });
+            push_object(&mut bytes, "LayoutComponentStyle", |bytes| {
+                push_uint(bytes, "LayoutComponentStyle", "parentId", 3);
+            });
+            push_object(&mut bytes, "LayoutCssStyle", |bytes| {
+                push_uint(bytes, "LayoutCssStyle", "parentId", 3);
+                push_uint(bytes, "LayoutCssStyle", "widthKind", 1);
+                push_f32(bytes, "LayoutCssStyle", "width", 100.0);
+                push_uint(bytes, "LayoutCssStyle", "heightKind", 1);
+                push_f32(bytes, "LayoutCssStyle", "height", 60.0);
+            });
+            push_object(&mut bytes, "ScriptedDrawable", |bytes| {
+                push_string(bytes, "ScriptedDrawable", "name", "canvas");
+                push_uint(bytes, "ScriptedDrawable", "parentId", 3);
+                push_uint(bytes, "ScriptedDrawable", "scriptAssetId", 4);
+            });
+            push_raw_object(&mut bytes, input_kind, |bytes| {
+                push_uint(bytes, "Component", "parentId", 6);
+                push_string(bytes, "Component", "name", input_name);
+                push_raw_uint(bytes, asset_prop_key, asset_index);
+            });
+        }
+        bytes
+    }
+
+    fn create_media_canvas_commands(
+        input_kind: u16,
+        asset_prop_key: u16,
+        input_name: &str,
+        asset_name: &str,
+    ) -> Vec<Command> {
+        vec![
+            Command::Create {
+                id: 1,
+                kind: kind("LayoutComponent"),
+                parent: Some(ObjectRef::Loaded(0)),
+                after: None,
+            },
+            Command::Set {
+                object: ObjectRef::Id(1),
+                property: key("LayoutComponent", "name"),
+                value: CommandValue::Text("canvas-box".into()),
+            },
+            Command::Create {
+                id: 2,
+                kind: kind("LayoutComponentStyle"),
+                parent: Some(ObjectRef::Id(1)),
+                after: None,
+            },
+            Command::Set {
+                object: ObjectRef::Id(1),
+                property: key("LayoutComponent", "styleId"),
+                value: CommandValue::Id(ObjectRef::Id(2)),
+            },
+            Command::Create {
+                id: 3,
+                kind: kind("LayoutCssStyle"),
+                parent: Some(ObjectRef::Id(1)),
+                after: Some(ObjectRef::Id(2)),
+            },
+            Command::Set {
+                object: ObjectRef::Id(3),
+                property: key("LayoutCssStyle", "widthKind"),
+                value: CommandValue::Unsigned(1),
+            },
+            Command::Set {
+                object: ObjectRef::Id(3),
+                property: key("LayoutCssStyle", "width"),
+                value: CommandValue::Number(100.0),
+            },
+            Command::Set {
+                object: ObjectRef::Id(3),
+                property: key("LayoutCssStyle", "heightKind"),
+                value: CommandValue::Unsigned(1),
+            },
+            Command::Set {
+                object: ObjectRef::Id(3),
+                property: key("LayoutCssStyle", "height"),
+                value: CommandValue::Number(60.0),
+            },
+            Command::Create {
+                id: 4,
+                kind: kind("ScriptedDrawable"),
+                parent: Some(ObjectRef::Id(1)),
+                after: Some(ObjectRef::Id(3)),
+            },
+            Command::Set {
+                object: ObjectRef::Id(4),
+                property: key("ScriptedDrawable", "name"),
+                value: CommandValue::Text("canvas".into()),
+            },
+            Command::Set {
+                object: ObjectRef::Id(4),
+                property: key("ScriptedDrawable", "scriptAssetId"),
+                value: CommandValue::Asset("media_canvas".into()),
+            },
+            Command::Create {
+                id: 5,
+                kind: input_kind,
+                parent: Some(ObjectRef::Id(4)),
+                after: None,
+            },
+            Command::Set {
+                object: ObjectRef::Id(5),
+                property: key("Component", "name"),
+                value: CommandValue::Text(input_name.into()),
+            },
+            Command::Set {
+                object: ObjectRef::Id(5),
+                property: asset_prop_key,
+                value: CommandValue::Asset(asset_name.into()),
+            },
+        ]
+    }
+
+    fn artboard_video_handles(board: &RuntimeArtboardInstanceHandle) -> Vec<CoreHandle> {
+        board.with_artboard(|artboard| {
+            artboard
+                .objects()
+                .iter()
+                .flatten()
+                .filter(|object| object.is_type_of(nuxie_runtime::video::Video::TYPE_KEY))
+                .cloned()
+                .collect()
+        })
+    }
+
+    /// E2 test 1 (image): imported scene file and command-built scene carrying
+    /// ScriptInputImage give the script the same picture userdata and draw
+    /// identical record streams.
+    #[test]
+    fn image_input_imported_and_command_built_match_record_streams() {
+        let mut imported = ScriptedPage::open(&media_scripted_file(
+            IMAGE_INPUT_SCRIPT,
+            Some((
+                SCRIPT_INPUT_IMAGE_KIND,
+                SCRIPT_INPUT_IMAGE_ASSET_ID,
+                "art",
+                0,
+            )),
+        ));
+        let imported_stream = imported.draw_stream();
+        assert!(
+            imported_stream.contains("drawImage image=0"),
+            "imported image input must draw ImageAsset 0: {imported_stream}"
+        );
+        assert!(
+            imported_stream.contains("(8,6)"),
+            "imported image input must expose width and height: {imported_stream}"
+        );
+
+        let mut by_command = ScriptedPage::open(&media_scripted_file(IMAGE_INPUT_SCRIPT, None));
+        let receipt = by_command
+            .apply(create_media_canvas_commands(
+                SCRIPT_INPUT_IMAGE_KIND,
+                SCRIPT_INPUT_IMAGE_ASSET_ID,
+                "art",
+                "portrait",
+            ))
+            .expect("image input command batch applies");
+        assert!(receipt.rebuilt);
+        let command_stream = by_command.draw_stream();
+        assert_eq!(
+            command_stream, imported_stream,
+            "command-built ScriptInputImage must match imported draw record stream"
+        );
+    }
+
+    /// E2 test 2: a mid-life Set of ScriptInputImage.assetId to another
+    /// ImageAsset swaps the picture, runs update, and does not rebuild.
+    #[test]
+    fn mid_life_image_input_set_swaps_picture_updates_without_rebuild() {
+        let mut page = ScriptedPage::open(&media_scripted_file(IMAGE_INPUT_SCRIPT, None));
+        page.apply(create_media_canvas_commands(
+            SCRIPT_INPUT_IMAGE_KIND,
+            SCRIPT_INPUT_IMAGE_ASSET_ID,
+            "art",
+            "portrait",
+        ))
+        .expect("create image input applies");
+        let before = page.draw_stream();
+        assert!(before.contains("drawImage image=0"), "{before}");
+        assert!(before.contains("(8,6)"), "{before}");
+        // initWidth=8, updateCount=1 -> (8,1).
+        assert!(before.contains("(8,1)"), "{before}");
+
+        let rebuilds_before = Artboard::rebuilds();
+        let swapped = page
+            .apply(vec![Command::Set {
+                object: ObjectRef::Id(5),
+                property: SCRIPT_INPUT_IMAGE_ASSET_ID,
+                value: CommandValue::Asset("banner".into()),
+            }])
+            .expect("mid-life image Set applies");
+        assert!(!swapped.rebuilt, "image asset Set must not rebuild");
+        assert_eq!(swapped.written, 1);
+        assert_eq!(
+            Artboard::rebuilds(),
+            rebuilds_before,
+            "rebuild count must not advance for image input Set"
+        );
+
+        let after = page.draw_stream();
+        assert_ne!(after, before);
+        assert!(
+            after.contains("drawImage image=1"),
+            "next draw must show the new ImageAsset: {after}"
+        );
+        assert!(
+            after.contains("(16,10)"),
+            "next draw must expose the new picture dimensions: {after}"
+        );
+        // updateCount incremented from 1 to 2 -> (8,2).
+        assert!(
+            after.contains("(8,2)"),
+            "update(self) must run after mid-life image input Set: {after}"
+        );
+    }
+
+    /// E2 tests 1 (video) and 3: imported and command-built ScriptInputVideo
+    /// draw equal record streams from the current frame, count the drawable as
+    /// a reader only while on screen, support mid-life Set without rebuild, and
+    /// stop being a reader after drop.
+    #[test]
+    fn video_input_draws_current_frame_matches_imported_and_tracks_reader_visibility() {
+        use nuxie_render_api::Factory;
+        use nuxie_runtime::source::semantic::semantic_snapshot::Bounds;
+        use nuxie_runtime::video::{Video, visibility::is_visible_in};
+        use std::rc::Rc;
+
+        let mut imported = ScriptedPage::open(&media_scripted_file(
+            VIDEO_INPUT_SCRIPT,
+            Some((
+                SCRIPT_INPUT_VIDEO_KIND,
+                SCRIPT_INPUT_VIDEO_ASSET_ID,
+                "clip",
+                2,
+            )),
+        ));
+        let imported_videos = artboard_video_handles(&imported.board.native_handle());
+        assert_eq!(
+            imported_videos.len(),
+            1,
+            "imported ScriptInputVideo must expose one hidden Video occurrence"
+        );
+        let imported_frame: Rc<dyn nuxie_render_api::RenderImage> = Rc::from(
+            imported
+                .factory
+                .borrow_mut()
+                .decode_image(&png_bytes(12, 8))
+                .expect("frame 1"),
+        );
+        imported_videos[0]
+            .with_downcast_mut::<Video, _>(|video| {
+                video.playback.opened(0, 5.0);
+                assert!(video.present(0, imported_frame, 0.0));
+            })
+            .expect("live imported video");
+        let imported_stream = imported.draw_stream();
+        assert!(
+            imported_stream.contains("drawImage image=2"),
+            "imported video input must draw the current frame: {imported_stream}"
+        );
+        assert!(
+            imported_stream.contains("(12,8)"),
+            "imported video input must expose current frame size: {imported_stream}"
+        );
+
+        let mut by_command = ScriptedPage::open(&media_scripted_file(VIDEO_INPUT_SCRIPT, None));
+        let receipt = by_command
+            .apply(create_media_canvas_commands(
+                SCRIPT_INPUT_VIDEO_KIND,
+                SCRIPT_INPUT_VIDEO_ASSET_ID,
+                "clip",
+                "reel",
+            ))
+            .expect("video input command batch applies");
+        assert!(receipt.rebuilt);
+
+        let command_videos = artboard_video_handles(&by_command.board.native_handle());
+        assert_eq!(
+            command_videos.len(),
+            1,
+            "command-built ScriptInputVideo must expose one hidden Video occurrence"
+        );
+        let video = command_videos[0].clone();
+        let drawable = by_command
+            .board
+            .native_handle()
+            .command_object(4)
+            .expect("drawable");
+        let command_frame_1: Rc<dyn nuxie_render_api::RenderImage> = Rc::from(
+            by_command
+                .factory
+                .borrow_mut()
+                .decode_image(&png_bytes(12, 8))
+                .expect("frame 1"),
+        );
+        video
+            .with_downcast_mut::<Video, _>(|video| {
+                assert!(video.drawn_by_script);
+                assert!(video.script_readers().contains(&drawable));
+                assert!(video.playback.wants_play());
+                video.playback.opened(0, 5.0);
+                assert!(video.present(0, command_frame_1, 0.0));
+            })
+            .expect("live command video");
+        let command_stream = by_command.draw_stream();
+        assert_eq!(
+            command_stream, imported_stream,
+            "command-built ScriptInputVideo must match imported draw record stream"
+        );
+
+        // Present a second frame and confirm the script draws the updated frame.
+        let command_frame_2: Rc<dyn nuxie_render_api::RenderImage> = Rc::from(
+            by_command
+                .factory
+                .borrow_mut()
+                .decode_image(&png_bytes(20, 14))
+                .expect("frame 2"),
+        );
+        video
+            .with_downcast_mut::<Video, _>(|video| {
+                assert!(video.present(0, command_frame_2, 0.5));
+            })
+            .expect("live video");
+        let after_frame_2 = by_command.draw_stream();
+        assert!(
+            after_frame_2.contains("drawImage image=3"),
+            "{after_frame_2}"
+        );
+        assert!(after_frame_2.contains("(20,14)"), "{after_frame_2}");
+
+        // Visibility tracks whether the ScriptedDrawable's box is on screen.
+        let on_screen = Bounds {
+            min_x: 0.0,
+            min_y: 0.0,
+            max_x: 200.0,
+            max_y: 120.0,
+        };
+        let off_screen = Bounds {
+            min_x: 300.0,
+            min_y: 300.0,
+            max_x: 400.0,
+            max_y: 400.0,
+        };
+        assert!(
+            is_visible_in(&video, on_screen).expect("visibility"),
+            "video input must be visible while its drawable is on screen"
+        );
+        assert!(
+            !is_visible_in(&video, off_screen).expect("visibility"),
+            "video input must not be visible when its drawable is off screen"
+        );
+
+        // Mid-life Set swaps to another VideoAsset without a rebuild.
+        let rebuilds_before = Artboard::rebuilds();
+        let swapped = by_command
+            .apply(vec![Command::Set {
+                object: ObjectRef::Id(5),
+                property: SCRIPT_INPUT_VIDEO_ASSET_ID,
+                value: CommandValue::Asset("trailer".into()),
+            }])
+            .expect("mid-life video Set applies");
+        assert!(!swapped.rebuilt);
+        assert_eq!(swapped.written, 1);
+        assert_eq!(Artboard::rebuilds(), rebuilds_before);
+        assert!(
+            !video.is_alive(),
+            "old hidden Video must be disposed on mid-life asset swap"
+        );
+        assert!(!is_visible_in(&video, on_screen).expect("old video invisible"));
+
+        let swapped_videos = artboard_video_handles(&by_command.board.native_handle());
+        assert_eq!(swapped_videos.len(), 1);
+        let new_video = swapped_videos[0].clone();
+        assert_ne!(new_video, video);
+        let swapped_frame: Rc<dyn nuxie_render_api::RenderImage> = Rc::from(
+            by_command
+                .factory
+                .borrow_mut()
+                .decode_image(&png_bytes(28, 16))
+                .expect("swapped frame"),
+        );
+        new_video
+            .with_downcast_mut::<Video, _>(|video| {
+                assert!(video.script_readers().contains(&drawable));
+                video.playback.opened(0, 4.0);
+                assert!(video.present(0, swapped_frame, 0.0));
+            })
+            .expect("live swapped video");
+        let after_swap = by_command.draw_stream();
+        assert!(after_swap.contains("(28,16)"), "{after_swap}");
+        assert!(
+            after_swap.contains("(2,1)"),
+            "update(self) must run after mid-life video Set: {after_swap}"
+        );
+        assert!(is_visible_in(&new_video, on_screen).expect("new video visible"));
+
+        // Dropping the drawable's box drops the video and stops decoding demand.
+        let dropped = by_command
+            .apply(vec![Command::Drop {
+                element: ObjectRef::Id(1),
+                exit: None,
+            }])
+            .expect("drop applies");
+        assert!(dropped.rebuilt);
+        assert!(!new_video.is_alive());
+        assert!(
+            !is_visible_in(&new_video, on_screen).expect("dropped video invisible"),
+            "video input must stop being a reader after drawable is dropped"
+        );
+        assert!(artboard_video_handles(&by_command.board.native_handle()).is_empty());
+    }
 }

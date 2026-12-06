@@ -565,3 +565,422 @@ fn scripted_drawable_and_input_refusals_report_expected_codes() {
         assert_eq!(batch_problem_code(&err.problem), 6, "{still_refused}");
     }
 }
+
+// ---- ScriptInputImage (60008) and ScriptInputVideo (60009) by command (UNIV-7604) ----
+
+const SCRIPT_INPUT_IMAGE_KIND: u16 = 60008;
+const SCRIPT_INPUT_VIDEO_KIND: u16 = 60009;
+const SCRIPT_INPUT_IMAGE_ASSET_ID: u16 = 60048;
+const SCRIPT_INPUT_VIDEO_ASSET_ID: u16 = 60049;
+
+fn media_png(width: u32, height: u32) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(24);
+    bytes.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    bytes.extend_from_slice(&13u32.to_be_bytes());
+    bytes.extend_from_slice(b"IHDR");
+    bytes.extend_from_slice(&width.to_be_bytes());
+    bytes.extend_from_slice(&height.to_be_bytes());
+    bytes
+}
+
+/// Minimal file carrying two ImageAssets ("portrait", "banner"), two
+/// VideoAssets ("reel", "trailer"), one ShaderAsset ("tint"), one ScriptAsset
+/// ("badge"), and an empty 200x120 CSS artboard.
+fn scripted_media_assets_file() -> Vec<u8> {
+    let mut bytes = b"RIVE".to_vec();
+    push_var_uint(&mut bytes, 7);
+    push_var_uint(&mut bytes, 0);
+    push_var_uint(&mut bytes, 991);
+    push_var_uint(&mut bytes, 0);
+    push_object(&mut bytes, "Backboard", |_| {});
+    for (id, name, dims) in [(0u64, "portrait", (8, 6)), (1u64, "banner", (16, 10))] {
+        push_object(&mut bytes, "ImageAsset", |bytes| {
+            push_uint(bytes, "ImageAsset", "assetId", id);
+            push_string(bytes, "ImageAsset", "name", name);
+            push_f32(bytes, "ImageAsset", "width", dims.0 as f32);
+            push_f32(bytes, "ImageAsset", "height", dims.1 as f32);
+        });
+        push_object(&mut bytes, "FileAssetContents", |bytes| {
+            push_blob(
+                bytes,
+                "FileAssetContents",
+                "bytes",
+                &media_png(dims.0, dims.1),
+            );
+        });
+    }
+    for (id, name, source_key) in [
+        (2u64, "reel", "assets/reel.mp4"),
+        (3u64, "trailer", "assets/trailer.mp4"),
+    ] {
+        push_object(&mut bytes, "VideoAsset", |bytes| {
+            push_uint(bytes, "VideoAsset", "assetId", id);
+            push_string(bytes, "VideoAsset", "name", name);
+            push_f32(bytes, "VideoAsset", "width", 64.0);
+            push_f32(bytes, "VideoAsset", "height", 36.0);
+            push_string(bytes, "VideoAsset", "sourceKey", source_key);
+        });
+        push_object(&mut bytes, "FileAssetContents", |bytes| {
+            push_blob(bytes, "FileAssetContents", "bytes", b"ftyp");
+        });
+    }
+    push_object(&mut bytes, "ShaderAsset", |bytes| {
+        push_uint(bytes, "ShaderAsset", "assetId", 4);
+        push_string(bytes, "ShaderAsset", "name", "tint");
+    });
+    push_object(&mut bytes, "FileAssetContents", |bytes| {
+        push_blob(bytes, "FileAssetContents", "bytes", &[0]);
+    });
+    push_object(&mut bytes, "ScriptAsset", |bytes| {
+        push_uint(bytes, "ScriptAsset", "assetId", 5);
+        push_string(bytes, "ScriptAsset", "name", "badge");
+    });
+    push_object(&mut bytes, "FileAssetContents", |bytes| {
+        push_blob(bytes, "FileAssetContents", "bytes", &[0]);
+    });
+    push_object(&mut bytes, "Artboard", |bytes| {
+        push_string(bytes, "Artboard", "name", "stage");
+        push_f32(bytes, "Artboard", "width", 200.0);
+        push_f32(bytes, "Artboard", "height", 120.0);
+        push_uint(bytes, "Artboard", "styleId", 1);
+    });
+    push_object(&mut bytes, "LayoutComponentStyle", |bytes| {
+        push_uint(bytes, "LayoutComponentStyle", "parentId", 0);
+    });
+    push_object(&mut bytes, "LayoutCssStyle", |bytes| {
+        push_uint(bytes, "LayoutCssStyle", "parentId", 0);
+    });
+    bytes
+}
+
+fn create_drawable_and_media_inputs_commands() -> Vec<Command> {
+    vec![
+        Command::Create {
+            id: 1,
+            kind: kind("LayoutComponent"),
+            parent: Some(ObjectRef::Loaded(0)),
+            after: None,
+        },
+        Command::Create {
+            id: 2,
+            kind: kind("LayoutComponentStyle"),
+            parent: Some(ObjectRef::Id(1)),
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(1),
+            property: key("LayoutComponent", "styleId"),
+            value: CommandValue::Id(ObjectRef::Id(2)),
+        },
+        Command::Create {
+            id: 3,
+            kind: kind("ScriptedDrawable"),
+            parent: Some(ObjectRef::Id(1)),
+            after: Some(ObjectRef::Id(2)),
+        },
+        Command::Set {
+            object: ObjectRef::Id(3),
+            property: key("ScriptedDrawable", "scriptAssetId"),
+            value: CommandValue::Asset("badge".into()),
+        },
+        Command::Create {
+            id: 4,
+            kind: SCRIPT_INPUT_IMAGE_KIND,
+            parent: Some(ObjectRef::Id(3)),
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(4),
+            property: key("Component", "name"),
+            value: CommandValue::Text("art".into()),
+        },
+        Command::Set {
+            object: ObjectRef::Id(4),
+            property: SCRIPT_INPUT_IMAGE_ASSET_ID,
+            value: CommandValue::Asset("portrait".into()),
+        },
+        Command::Create {
+            id: 5,
+            kind: SCRIPT_INPUT_VIDEO_KIND,
+            parent: Some(ObjectRef::Id(3)),
+            after: Some(ObjectRef::Id(4)),
+        },
+        Command::Set {
+            object: ObjectRef::Id(5),
+            property: key("Component", "name"),
+            value: CommandValue::Text("clip".into()),
+        },
+        Command::Set {
+            object: ObjectRef::Id(5),
+            property: SCRIPT_INPUT_VIDEO_ASSET_ID,
+            value: CommandValue::Asset("reel".into()),
+        },
+    ]
+}
+
+#[test]
+fn script_input_image_and_video_create_set_without_rebuild_and_drop() {
+    let bytes = scripted_media_assets_file();
+    let live = Live::load(&bytes).expect("loads");
+    let receipt = live
+        .apply(&create_drawable_and_media_inputs_commands())
+        .expect("create image and video inputs applies");
+    assert!(receipt.rebuilt);
+    assert_eq!(receipt.created, vec![1, 2, 3, 4, 5]);
+
+    let drawable = live.instance.command_object(3).expect("drawable");
+    let image_input = live.instance.command_object(4).expect("image input");
+    let video_input = live.instance.command_object(5).expect("video input");
+    let properties =
+        crate::mechanical_port::source::scripted::scripted_object::ScriptedObject::custom_properties(
+            &drawable,
+        );
+    assert_eq!(properties, vec![image_input.clone(), video_input.clone()]);
+
+    // Mid-life Set of assetId on both image and video inputs is a Value set with no rebuild.
+    let rebuilds_before = Artboard::rebuilds();
+    let swapped = live
+        .apply(&[
+            Command::Set {
+                object: ObjectRef::Id(4),
+                property: SCRIPT_INPUT_IMAGE_ASSET_ID,
+                value: CommandValue::Asset("banner".into()),
+            },
+            Command::Set {
+                object: ObjectRef::Id(5),
+                property: SCRIPT_INPUT_VIDEO_ASSET_ID,
+                value: CommandValue::Asset("trailer".into()),
+            },
+        ])
+        .expect("mid-life asset Sets apply without rebuild");
+    assert!(!swapped.rebuilt);
+    assert_eq!(swapped.written, 2);
+    assert_eq!(Artboard::rebuilds(), rebuilds_before);
+
+    // Drop releases both inputs cleanly.
+    let dropped = live
+        .apply(&[Command::Drop {
+            element: ObjectRef::Id(1),
+            exit: None,
+        }])
+        .expect("drop applies");
+    assert!(dropped.rebuilt);
+    assert!(!image_input.is_alive());
+    assert!(!video_input.is_alive());
+}
+
+#[test]
+fn script_input_image_and_video_refusals_report_expected_codes() {
+    let file_bytes = scripted_media_assets_file();
+
+    // 1. Image input naming a non-ImageAsset (VideoAsset, ScriptAsset, ShaderAsset) -> code 89.
+    for wrong_name in ["reel", "badge", "tint"] {
+        let batch = vec![
+            Command::Create {
+                id: 1,
+                kind: kind("LayoutComponent"),
+                parent: Some(ObjectRef::Loaded(0)),
+                after: None,
+            },
+            Command::Create {
+                id: 2,
+                kind: kind("ScriptedDrawable"),
+                parent: Some(ObjectRef::Id(1)),
+                after: None,
+            },
+            Command::Set {
+                object: ObjectRef::Id(2),
+                property: key("ScriptedDrawable", "scriptAssetId"),
+                value: CommandValue::Asset("badge".into()),
+            },
+            Command::Create {
+                id: 3,
+                kind: SCRIPT_INPUT_IMAGE_KIND,
+                parent: Some(ObjectRef::Id(2)),
+                after: None,
+            },
+            Command::Set {
+                object: ObjectRef::Id(3),
+                property: SCRIPT_INPUT_IMAGE_ASSET_ID,
+                value: CommandValue::Asset(wrong_name.into()),
+            },
+        ];
+        let err = Live::load(&file_bytes)
+            .expect("loads")
+            .apply(&batch)
+            .expect_err("non-image asset refused for ScriptInputImage");
+        assert_eq!(err.command, 4, "{wrong_name}");
+        assert_eq!(
+            batch_problem_code(&err.problem),
+            89,
+            "{wrong_name}: {:?}",
+            err.problem
+        );
+        assert_eq!(
+            apply_refused_via_buffer(&file_bytes, batch).problem_code(),
+            89,
+            "{wrong_name}"
+        );
+    }
+
+    // 2. Video input naming a non-VideoAsset (ImageAsset, ScriptAsset, ShaderAsset) -> code 90.
+    for wrong_name in ["portrait", "badge", "tint"] {
+        let batch = vec![
+            Command::Create {
+                id: 1,
+                kind: kind("LayoutComponent"),
+                parent: Some(ObjectRef::Loaded(0)),
+                after: None,
+            },
+            Command::Create {
+                id: 2,
+                kind: kind("ScriptedDrawable"),
+                parent: Some(ObjectRef::Id(1)),
+                after: None,
+            },
+            Command::Set {
+                object: ObjectRef::Id(2),
+                property: key("ScriptedDrawable", "scriptAssetId"),
+                value: CommandValue::Asset("badge".into()),
+            },
+            Command::Create {
+                id: 3,
+                kind: SCRIPT_INPUT_VIDEO_KIND,
+                parent: Some(ObjectRef::Id(2)),
+                after: None,
+            },
+            Command::Set {
+                object: ObjectRef::Id(3),
+                property: SCRIPT_INPUT_VIDEO_ASSET_ID,
+                value: CommandValue::Asset(wrong_name.into()),
+            },
+        ];
+        let err = Live::load(&file_bytes)
+            .expect("loads")
+            .apply(&batch)
+            .expect_err("non-video asset refused for ScriptInputVideo");
+        assert_eq!(err.command, 4, "{wrong_name}");
+        assert_eq!(
+            batch_problem_code(&err.problem),
+            90,
+            "{wrong_name}: {:?}",
+            err.problem
+        );
+        assert_eq!(
+            apply_refused_via_buffer(&file_bytes, batch).problem_code(),
+            90,
+            "{wrong_name}"
+        );
+    }
+
+    // 3. Asset name not in the file keeps UnknownAsset (43) for both inputs.
+    for (input_kind, prop_key) in [
+        (SCRIPT_INPUT_IMAGE_KIND, SCRIPT_INPUT_IMAGE_ASSET_ID),
+        (SCRIPT_INPUT_VIDEO_KIND, SCRIPT_INPUT_VIDEO_ASSET_ID),
+    ] {
+        let batch = vec![
+            Command::Create {
+                id: 1,
+                kind: kind("LayoutComponent"),
+                parent: Some(ObjectRef::Loaded(0)),
+                after: None,
+            },
+            Command::Create {
+                id: 2,
+                kind: kind("ScriptedDrawable"),
+                parent: Some(ObjectRef::Id(1)),
+                after: None,
+            },
+            Command::Set {
+                object: ObjectRef::Id(2),
+                property: key("ScriptedDrawable", "scriptAssetId"),
+                value: CommandValue::Asset("badge".into()),
+            },
+            Command::Create {
+                id: 3,
+                kind: input_kind,
+                parent: Some(ObjectRef::Id(2)),
+                after: None,
+            },
+            Command::Set {
+                object: ObjectRef::Id(3),
+                property: prop_key,
+                value: CommandValue::Asset("does_not_exist".into()),
+            },
+        ];
+        let err = Live::load(&file_bytes)
+            .expect("loads")
+            .apply(&batch)
+            .expect_err("unknown asset name refused");
+        assert_eq!(
+            err.problem,
+            BatchProblem::UnknownAsset {
+                property: prop_key,
+                name: "does_not_exist".into(),
+            }
+        );
+        assert_eq!(batch_problem_code(&err.problem), 43);
+        assert_eq!(
+            apply_refused_via_buffer(&file_bytes, batch).problem_code(),
+            43
+        );
+    }
+
+    // 4. Mid-life Set refusals on existing inputs: wrong kind (89/90) and unknown (43).
+    let live = Live::load(&file_bytes).expect("loads");
+    live.apply(&create_drawable_and_media_inputs_commands())
+        .expect("create applies");
+    let err = live
+        .apply(&[Command::Set {
+            object: ObjectRef::Id(4),
+            property: SCRIPT_INPUT_IMAGE_ASSET_ID,
+            value: CommandValue::Asset("reel".into()),
+        }])
+        .expect_err("mid-life Set of video asset on image input refused");
+    assert_eq!(batch_problem_code(&err.problem), 89);
+
+    let err = live
+        .apply(&[Command::Set {
+            object: ObjectRef::Id(5),
+            property: SCRIPT_INPUT_VIDEO_ASSET_ID,
+            value: CommandValue::Asset("portrait".into()),
+        }])
+        .expect_err("mid-life Set of image asset on video input refused");
+    assert_eq!(batch_problem_code(&err.problem), 90);
+
+    let err = live
+        .apply(&[Command::Set {
+            object: ObjectRef::Id(4),
+            property: SCRIPT_INPUT_IMAGE_ASSET_ID,
+            value: CommandValue::Asset("missing".into()),
+        }])
+        .expect_err("mid-life Set of unknown asset refused");
+    assert_eq!(batch_problem_code(&err.problem), 43);
+
+    // 5. Creating either media input under a non-ScriptedDrawable parent -> code 87.
+    for input_kind in [SCRIPT_INPUT_IMAGE_KIND, SCRIPT_INPUT_VIDEO_KIND] {
+        let under_box = vec![
+            Command::Create {
+                id: 1,
+                kind: kind("LayoutComponent"),
+                parent: Some(ObjectRef::Loaded(0)),
+                after: None,
+            },
+            Command::Create {
+                id: 2,
+                kind: input_kind,
+                parent: Some(ObjectRef::Id(1)),
+                after: None,
+            },
+        ];
+        let err = Live::load(&file_bytes)
+            .expect("loads")
+            .apply(&under_box)
+            .expect_err("media input under layout box refused");
+        assert_eq!(
+            err.problem,
+            BatchProblem::ParentNotScriptedDrawable(ObjectRef::Id(1))
+        );
+        assert_eq!(batch_problem_code(&err.problem), 87);
+    }
+}

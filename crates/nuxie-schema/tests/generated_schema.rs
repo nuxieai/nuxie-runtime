@@ -1361,3 +1361,28 @@ fn drag_source_definition_matches_schema() {
         Some(CoreRegistryFieldKind::Double)
     );
 }
+
+#[test]
+fn script_input_image_and_video_definitions_match_schema() {
+    for (type_key, name, prop_key) in [
+        (60008, "ScriptInputImage", 60048),
+        (60009, "ScriptInputVideo", 60049),
+    ] {
+        let definition = definition_by_type_key(type_key).expect(name);
+        assert_eq!(definition.name, name);
+        assert_eq!(definition.runtime_parent, Some("CustomProperty"));
+        let asset_id = definition.property_by_key(prop_key).expect("assetId");
+        assert_eq!(asset_id.name, "assetId");
+        assert_eq!(asset_id.runtime_type, FieldKind::Uint);
+        assert_eq!(asset_id.declared_type, "Id");
+        assert_eq!(
+            asset_id.stored_field_initializer(),
+            Some(StoredFieldInitializer::Uint(u64::from(u32::MAX)))
+        );
+        assert!(object_supports_property(type_key, prop_key));
+        assert_eq!(
+            core_registry_field_kind_by_property_key(prop_key),
+            Some(CoreRegistryFieldKind::Uint)
+        );
+    }
+}

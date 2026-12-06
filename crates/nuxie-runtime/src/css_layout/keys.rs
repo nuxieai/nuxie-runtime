@@ -133,133 +133,170 @@ pub enum Field {
     Number { default: f32 },
 }
 
-const fn e(max: u8) -> Field {
-    Field::Enum { max, default: 0 }
-}
-const N: Field = Field::Number { default: 0.0 };
-const fn n(default: f32) -> Field {
-    Field::Number { default }
+/// Description of one property in the CSS record band: its stored [`Field`]
+/// and whether layout (`css_layout::style`) reads it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct KeySpec {
+    field: Field,
+    reaches_layout: bool,
 }
 
-/// Every property of the band, in key order from [`FIRST_KEY`].
-const FIELDS: [Field; (LAST_KEY - FIRST_KEY + 1) as usize] = [
-    e(4),   // 61000 display
-    e(1),   // 61001 boxSizing
-    e(3),   // 61002 position
-    e(4),   // 61003 overflowX
-    e(4),   // 61004 overflowY
-    e(2),   // 61005 direction
-    e(3),   // 61006 flexDirection
-    e(2),   // 61007 flexWrap
-    N,      // 61008 flexGrow
-    n(1.0), // 61009 flexShrink
-    e(7),   // 61010 flexBasisKind
-    N,      // 61011 flexBasis
-    N,      // 61012 flexBasisPercent
-    e(10),  // 61013 alignItems
-    e(10),  // 61014 alignSelf
-    e(10),  // 61015 justifyItems
-    e(10),  // 61016 justifySelf
-    e(9),   // 61017 alignContent
-    e(9),   // 61018 justifyContent
-    e(3),   // 61019 gridAutoFlow
-    N,      // 61020 aspectRatio
-    e(7),   // 61021 widthKind
-    N,      // 61022 width
-    N,      // 61023 widthPercent
-    e(7),   // 61024 heightKind
-    N,      // 61025 height
-    N,      // 61026 heightPercent
-    e(2),   // 61027 minWidthKind
-    N,      // 61028 minWidth
-    N,      // 61029 minWidthPercent
-    e(2),   // 61030 minHeightKind
-    N,      // 61031 minHeight
-    N,      // 61032 minHeightPercent
-    e(2),   // 61033 maxWidthKind
-    N,      // 61034 maxWidth
-    N,      // 61035 maxWidthPercent
-    e(2),   // 61036 maxHeightKind
-    N,      // 61037 maxHeight
-    N,      // 61038 maxHeightPercent
-    e(1),   // 61039 marginTopKind
-    N,      // 61040 marginTop
-    N,      // 61041 marginTopPercent
-    e(1),   // 61042 marginRightKind
-    N,      // 61043 marginRight
-    N,      // 61044 marginRightPercent
-    e(1),   // 61045 marginBottomKind
-    N,      // 61046 marginBottom
-    N,      // 61047 marginBottomPercent
-    e(1),   // 61048 marginLeftKind
-    N,      // 61049 marginLeft
-    N,      // 61050 marginLeftPercent
-    e(1),   // 61051 insetTopKind
-    N,      // 61052 insetTop
-    N,      // 61053 insetTopPercent
-    e(1),   // 61054 insetRightKind
-    N,      // 61055 insetRight
-    N,      // 61056 insetRightPercent
-    e(1),   // 61057 insetBottomKind
-    N,      // 61058 insetBottom
-    N,      // 61059 insetBottomPercent
-    e(1),   // 61060 insetLeftKind
-    N,      // 61061 insetLeft
-    N,      // 61062 insetLeftPercent
-    N,      // 61063 paddingTop
-    N,      // 61064 paddingTopPercent
-    N,      // 61065 paddingRight
-    N,      // 61066 paddingRightPercent
-    N,      // 61067 paddingBottom
-    N,      // 61068 paddingBottomPercent
-    N,      // 61069 paddingLeft
-    N,      // 61070 paddingLeftPercent
-    N,      // 61071 borderTop
-    N,      // 61072 borderRight
-    N,      // 61073 borderBottom
-    N,      // 61074 borderLeft
-    N,      // 61075 rowGap
-    N,      // 61076 rowGapPercent
-    N,      // 61077 columnGap
-    N,      // 61078 columnGapPercent
-    N,      // 61079 radiusTopLeftPercent
-    N,      // 61080 radiusTopRightPercent
-    N,      // 61081 radiusBottomRightPercent
-    N,      // 61082 radiusBottomLeftPercent
-    Field::Enum {
-        max: 15,
-        default: 15,
+const fn le(max: u8) -> KeySpec {
+    KeySpec {
+        field: Field::Enum { max, default: 0 },
+        reaches_layout: true,
+    }
+}
+const LN: KeySpec = KeySpec {
+    field: Field::Number { default: 0.0 },
+    reaches_layout: true,
+};
+const fn ln(default: f32) -> KeySpec {
+    KeySpec {
+        field: Field::Number { default },
+        reaches_layout: true,
+    }
+}
+const fn pe(max: u8) -> KeySpec {
+    KeySpec {
+        field: Field::Enum { max, default: 0 },
+        reaches_layout: false,
+    }
+}
+const PN: KeySpec = KeySpec {
+    field: Field::Number { default: 0.0 },
+    reaches_layout: false,
+};
+const fn pn(default: f32) -> KeySpec {
+    KeySpec {
+        field: Field::Number { default },
+        reaches_layout: false,
+    }
+}
+
+/// Every property of the band, in key order from [`FIRST_KEY`], with its
+/// storage kind and whether layout reads it.
+const KEYS: [KeySpec; (LAST_KEY - FIRST_KEY + 1) as usize] = [
+    le(4),   // 61000 display
+    le(1),   // 61001 boxSizing
+    le(3),   // 61002 position
+    le(4),   // 61003 overflowX
+    le(4),   // 61004 overflowY
+    le(2),   // 61005 direction
+    le(3),   // 61006 flexDirection
+    le(2),   // 61007 flexWrap
+    LN,      // 61008 flexGrow
+    ln(1.0), // 61009 flexShrink
+    le(7),   // 61010 flexBasisKind
+    LN,      // 61011 flexBasis
+    LN,      // 61012 flexBasisPercent
+    le(10),  // 61013 alignItems
+    le(10),  // 61014 alignSelf
+    le(10),  // 61015 justifyItems
+    le(10),  // 61016 justifySelf
+    le(9),   // 61017 alignContent
+    le(9),   // 61018 justifyContent
+    le(3),   // 61019 gridAutoFlow
+    LN,      // 61020 aspectRatio
+    le(7),   // 61021 widthKind
+    LN,      // 61022 width
+    LN,      // 61023 widthPercent
+    le(7),   // 61024 heightKind
+    LN,      // 61025 height
+    LN,      // 61026 heightPercent
+    le(2),   // 61027 minWidthKind
+    LN,      // 61028 minWidth
+    LN,      // 61029 minWidthPercent
+    le(2),   // 61030 minHeightKind
+    LN,      // 61031 minHeight
+    LN,      // 61032 minHeightPercent
+    le(2),   // 61033 maxWidthKind
+    LN,      // 61034 maxWidth
+    LN,      // 61035 maxWidthPercent
+    le(2),   // 61036 maxHeightKind
+    LN,      // 61037 maxHeight
+    LN,      // 61038 maxHeightPercent
+    le(1),   // 61039 marginTopKind
+    LN,      // 61040 marginTop
+    LN,      // 61041 marginTopPercent
+    le(1),   // 61042 marginRightKind
+    LN,      // 61043 marginRight
+    LN,      // 61044 marginRightPercent
+    le(1),   // 61045 marginBottomKind
+    LN,      // 61046 marginBottom
+    LN,      // 61047 marginBottomPercent
+    le(1),   // 61048 marginLeftKind
+    LN,      // 61049 marginLeft
+    LN,      // 61050 marginLeftPercent
+    le(1),   // 61051 insetTopKind
+    LN,      // 61052 insetTop
+    LN,      // 61053 insetTopPercent
+    le(1),   // 61054 insetRightKind
+    LN,      // 61055 insetRight
+    LN,      // 61056 insetRightPercent
+    le(1),   // 61057 insetBottomKind
+    LN,      // 61058 insetBottom
+    LN,      // 61059 insetBottomPercent
+    le(1),   // 61060 insetLeftKind
+    LN,      // 61061 insetLeft
+    LN,      // 61062 insetLeftPercent
+    LN,      // 61063 paddingTop
+    LN,      // 61064 paddingTopPercent
+    LN,      // 61065 paddingRight
+    LN,      // 61066 paddingRightPercent
+    LN,      // 61067 paddingBottom
+    LN,      // 61068 paddingBottomPercent
+    LN,      // 61069 paddingLeft
+    LN,      // 61070 paddingLeftPercent
+    LN,      // 61071 borderTop
+    LN,      // 61072 borderRight
+    LN,      // 61073 borderBottom
+    LN,      // 61074 borderLeft
+    LN,      // 61075 rowGap
+    LN,      // 61076 rowGapPercent
+    LN,      // 61077 columnGap
+    LN,      // 61078 columnGapPercent
+    PN,      // 61079 radiusTopLeftPercent
+    PN,      // 61080 radiusTopRightPercent
+    PN,      // 61081 radiusBottomRightPercent
+    PN,      // 61082 radiusBottomLeftPercent
+    KeySpec {
+        field: Field::Enum {
+            max: 15,
+            default: 15,
+        },
+        reaches_layout: false,
     }, // 61083 BoxBorder sides
-    n(180.0), // 61084 BoxGradient angle
-    e(1),   // 61085 shape
-    e(4),   // 61086 size
-    N,      // 61087 centerX
-    n(50.0), // 61088 centerXPercent
-    N,      // 61089 centerY
-    n(50.0), // 61090 centerYPercent
-    N,      // 61091 radiusX
-    N,      // 61092 radiusXPercent
-    N,      // 61093 radiusY
-    N,      // 61094 radiusYPercent
-    e(4),   // 61095 toCorner
-    N,      // 61096 BoxShadow spread
-    N,      // 61097 BoxPaint width
-    N,      // 61098 height
-    e(1),   // 61099 LayoutCssStyle zIndexKind
-    N,      // 61100 zIndex
-    n(100.0), // 61101 BoxPaint widthPercent
-    n(100.0), // 61102 heightPercent
-    e(2),   // 61103 BoxBorder style
-    N,      // 61104 TextStyleCssText's: no record here owns it
-    N,      // 61105 TextStyleCssText's: no record here owns it
-    N,      // 61106 LayoutCssStyle fadeOutside
-    N,      // 61107 aboveRank
-    N,      // 61108 flightKey: no slot (record.rs keeps it apart)
-    e(1),   // 61109 visibility
-    e(1),   // 61110 pressable
-    N,      // 61111 pressBackgroundColor: no slot (record.rs keeps it apart)
-    n(-1.0), // 61112 pressOpacity (-1 unset)
-    n(-1.0), // 61113 pressScale (-1 unset)
+    pn(180.0), // 61084 BoxGradient angle
+    pe(1),   // 61085 shape
+    pe(4),   // 61086 size
+    PN,      // 61087 centerX
+    pn(50.0), // 61088 centerXPercent
+    PN,      // 61089 centerY
+    pn(50.0), // 61090 centerYPercent
+    PN,      // 61091 radiusX
+    PN,      // 61092 radiusXPercent
+    PN,      // 61093 radiusY
+    PN,      // 61094 radiusYPercent
+    pe(4),   // 61095 toCorner
+    PN,      // 61096 BoxShadow spread
+    PN,      // 61097 BoxPaint width
+    PN,      // 61098 height
+    pe(1),   // 61099 LayoutCssStyle zIndexKind
+    PN,      // 61100 zIndex
+    pn(100.0), // 61101 BoxPaint widthPercent
+    pn(100.0), // 61102 heightPercent
+    pe(2),   // 61103 BoxBorder style
+    PN,      // 61104 TextStyleCssText's: no record here owns it
+    PN,      // 61105 TextStyleCssText's: no record here owns it
+    PN,      // 61106 LayoutCssStyle fadeOutside
+    PN,      // 61107 aboveRank
+    PN,      // 61108 flightKey: no slot (record.rs keeps it apart)
+    pe(1),   // 61109 visibility
+    pe(1),   // 61110 pressable
+    PN,      // 61111 pressBackgroundColor: no slot (record.rs keeps it apart)
+    pn(-1.0), // 61112 pressOpacity (-1 unset)
+    pn(-1.0), // 61113 pressScale (-1 unset)
 ];
 
 /// The type that owns `key`, and its first property key.
@@ -306,7 +343,18 @@ pub fn field(key: u16) -> Option<Field> {
     if key == FLIGHT_KEY || key == PRESS_BACKGROUND_COLOR {
         return None;
     }
-    FIELDS.get(usize::from(key - FIRST_KEY)).copied()
+    KEYS.get(usize::from(key - FIRST_KEY))
+        .map(|spec| spec.field)
+}
+
+/// Whether layout (`css_layout::style`) reads `key`: a set of any key where
+/// this is false does not change layout and does not mark layout dirty.
+pub fn reaches_layout(key: u16) -> bool {
+    if owner(key).is_none() || key == FLIGHT_KEY || key == PRESS_BACKGROUND_COLOR {
+        return false;
+    }
+    KEYS.get(usize::from(key - FIRST_KEY))
+        .is_some_and(|spec| spec.reaches_layout)
 }
 
 /// The registry's field id for a key: 0 for a uint (an enum), 2 for a
@@ -391,5 +439,13 @@ mod tests {
             .count();
         assert_eq!(seen, owned);
         assert_eq!(owned, usize::from(LAST_KEY - FIRST_KEY + 1) - 4);
+        // Layout keys are display through columnGapPercent; paint, draw-order
+        // and interaction keys do not reach layout.
+        for key in DISPLAY..=COLUMN_GAP + 1 {
+            assert!(reaches_layout(key), "key {key} should reach layout");
+        }
+        for key in RADIUS_TOP_LEFT_PERCENT..=LAST_KEY {
+            assert!(!reaches_layout(key), "key {key} should not reach layout");
+        }
     }
 }

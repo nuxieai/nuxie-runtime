@@ -682,10 +682,6 @@ pub struct LayoutComponent {
     /// out, so it keeps its last frames; it stays in the tree until the
     /// engine drops it. Runtime only, set once, never cleared.
     leaving: bool,
-    /// Our layer (UNIV-7983): held translate from a `DragSource` child during
-    /// active drag and spring-back. Composed into own transform at draw
-    /// without mutating authored `x` or `y`, and excluded from rest transforms.
-    drag_offset: Vec2D,
     /// Our layer (css_layout/group_opacity.rs): the picture a CSS box that
     /// clips both axes fades as. It belongs to one instance, so it's never
     /// copied.
@@ -776,7 +772,6 @@ impl Default for LayoutComponent {
             flight_corners: None,
             flight_shadow: None,
             leaving: false,
-            drag_offset: Vec2D::default(),
             group_picture: Default::default(),
             hosted_css_item: None,
             css_slot_frame: false,
@@ -2128,7 +2123,7 @@ impl LayoutComponent {
     }
     /// Our layer (UNIV-7983): held translate from a `DragSource` child.
     pub(crate) fn drag_offset(&self) -> Vec2D {
-        self.drag_offset
+        self.layout_data.drag_offset
     }
 
     /// Our layer (UNIV-7983): set one axis of the held drag translate without
@@ -2139,8 +2134,8 @@ impl LayoutComponent {
         value: f32,
     ) -> bool {
         let slot = match axis {
-            crate::animation_follow::FollowAxis::X => &mut self.drag_offset.x,
-            crate::animation_follow::FollowAxis::Y => &mut self.drag_offset.y,
+            crate::animation_follow::FollowAxis::X => &mut self.layout_data.drag_offset.x,
+            crate::animation_follow::FollowAxis::Y => &mut self.layout_data.drag_offset.y,
         };
         if slot.to_bits() == value.to_bits() {
             return false;
@@ -2155,7 +2150,7 @@ impl LayoutComponent {
             self.composes_layout_offset(),
             self.pivot_origin_x(),
             self.pivot_origin_y(),
-            self.drag_offset,
+            self.layout_data.drag_offset,
         )
     }
     /// Nuxie: this box's own transform at its resting place: only its keyed
@@ -2215,7 +2210,7 @@ impl LayoutComponent {
                 self.pivot_origin_x() * size.x,
                 self.pivot_origin_y() * size.y,
             ),
-            self.drag_offset,
+            self.layout_data.drag_offset,
         )
     }
     fn build_own_transform_with(
@@ -7556,8 +7551,6 @@ impl LayoutComponent {
             shown_at: _,
             // Left as it is: an exit, which ends with the box's drop.
             leaving: _,
-            // Held translate belongs to a live DragSource child.
-            drag_offset: _,
         } = self;
         in_flight
     }

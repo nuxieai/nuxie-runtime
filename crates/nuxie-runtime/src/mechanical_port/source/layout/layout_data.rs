@@ -30,6 +30,10 @@ pub struct LayoutData {
     /// The layout hold while the owner flies in place
     /// (css_layout/flight_hold.rs). None at rest.
     pub(crate) flight_hold: Option<Box<crate::css_layout::flight_hold::FlightHold>>,
+    /// Our layer (UNIV-7983): held translate from a `DragSource` child during
+    /// active drag and spring-back. Composed into own transform at draw
+    /// without mutating authored `x` or `y`, and excluded from rest transforms.
+    pub(crate) drag_offset: crate::mechanical_port::source::math::vec2d::Vec2D,
     /// The owner's next bounds update takes its layout at once, not through
     /// its own interpolation. Set only with a new layout or a solve that
     /// makes one, so it never outlives the flight's last layout.
@@ -60,6 +64,7 @@ impl Default for LayoutData {
             appliers: None,
             node: None,
             flight_hold: None,
+            drag_offset: crate::mechanical_port::source::math::vec2d::Vec2D::default(),
             snap_bounds: false,
             created_in_round: false,
         }

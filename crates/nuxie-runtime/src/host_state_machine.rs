@@ -1124,6 +1124,12 @@ impl StateMachineInstance {
         self.native
             .with_instance_mut(|machine| machine.take_scroll_taken())
     }
+    /// The swipes committed on CSS `DragSource` elements since the last read,
+    /// in the order their pointers lifted.
+    pub fn take_swipes(&mut self) -> Vec<crate::drag_source::SwipeReport> {
+        self.native
+            .with_instance_mut(|machine| machine.take_swipes())
+    }
     pub fn has_scroll_latch(&mut self) -> bool {
         self.native
             .with_instance_mut(|machine| machine.has_scroll_latch())

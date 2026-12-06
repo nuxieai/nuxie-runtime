@@ -131,6 +131,18 @@
 
 #define NUX_PLAYER_STEP_MAX_TEXT_BYTES_TOTAL ((4 * 1024) * 1024)
 
+#define NUX_PLAYER_SWIPE_DIRECTION_DOWN 2
+
+#define NUX_PLAYER_SWIPE_DIRECTION_LEFT 1
+
+/**
+ * Swipe directions in `NuxPlayerSwipe::direction`: right (+x), left (-x),
+ * down (+y), and up (-y).
+ */
+#define NUX_PLAYER_SWIPE_DIRECTION_RIGHT 0
+
+#define NUX_PLAYER_SWIPE_DIRECTION_UP 3
+
 /**
  * The command buffer header's size in bytes.
  */
@@ -191,7 +203,7 @@
  * The schema digest this runtime reads command buffers by. A buffer that
  * carries another is refused whole.
  */
-#define NUX_SCENE_COMMAND_SCHEMA_DIGEST 3189929773111458451ull
+#define NUX_SCENE_COMMAND_SCHEMA_DIGEST 3189929773111458451
 
 #define NUX_SCENE_COMMAND_TAG_BIND 9
 
@@ -1726,6 +1738,13 @@ typedef struct NuxPlayerStepInfo {
    * `struct_size` ends before this field does not receive it.
    */
   size_t taken_pointer_count;
+  /**
+   * How many swipes CSS `DragSource` elements committed in this step, read
+   * with `nux_player_step_result_swipe`, in the order their pointers
+   * lifted. Content without `DragSource` lists none. A caller whose
+   * `struct_size` ends before this field does not receive it.
+   */
+  size_t swipe_count;
 } NuxPlayerStepInfo;
 
 /**
@@ -1817,6 +1836,35 @@ typedef struct NuxPlayerStateChangeView {
    */
   uint32_t state_global_id;
 } NuxPlayerStateChangeView;
+
+/**
+ * An object as a batch's receipt names it: `kind` is
+ * `NUX_SCENE_COMMAND_OBJECT_LOADED` with its table index in `value`, or
+ * `NUX_SCENE_COMMAND_OBJECT_ID` with the id its create gave it. A command
+ * id is 64 bits wide, as in a buffer: ids are never given twice, and a
+ * 32-bit counter at a sustained thousand creates a second runs out in
+ * about 49 days. `reserved` is zero. This record's layout is fixed.
+ */
+typedef struct NuxSceneCommandObject {
+  uint32_t kind;
+  uint32_t reserved;
+  uint64_t value;
+} NuxSceneCommandObject;
+
+/**
+ * One swipe a CSS `DragSource` element committed in a step. `object` names
+ * the dragged `LayoutComponent` as a command names it: by its table index for
+ * an element the instance was loaded with, or by the id its create gave it.
+ * Fields may be appended; initialize `struct_size` to `sizeof(NuxPlayerSwipe)`.
+ */
+typedef struct NuxPlayerSwipe {
+  uint32_t struct_size;
+  /**
+   * One of the `NUX_PLAYER_SWIPE_DIRECTION_*` values.
+   */
+  uint32_t direction;
+  struct NuxSceneCommandObject object;
+} NuxPlayerSwipe;
 
 /**
  * One field to read: an engine text input and, when `has_placeholder`
@@ -2252,20 +2300,6 @@ typedef struct NuxMetalRenderOperation {
   float layout_scale_factor;
 } NuxMetalRenderOperation;
 #endif
-
-/**
- * An object as a batch's receipt names it: `kind` is
- * `NUX_SCENE_COMMAND_OBJECT_LOADED` with its table index in `value`, or
- * `NUX_SCENE_COMMAND_OBJECT_ID` with the id its create gave it. A command
- * id is 64 bits wide, as in a buffer: ids are never given twice, and a
- * 32-bit counter at a sustained thousand creates a second runs out in
- * about 49 days. `reserved` is zero. This record's layout is fixed.
- */
-typedef struct NuxSceneCommandObject {
-  uint32_t kind;
-  uint32_t reserved;
-  uint64_t value;
-} NuxSceneCommandObject;
 
 /**
  * What `nux_scene_writer_apply_commands` answered. Fields may be appended;
@@ -3799,6 +3833,16 @@ NuxStatus nux_player_step_result_state_change(const struct NuxPlayerStepResult *
 
 NuxStatus nux_player_step_result_status(const struct NuxPlayerStepResult *result,
                                         NuxStatus *out_status);
+
+/**
+ * Read the `index`th swipe committed in this step (see
+ * `NuxPlayerStepInfo::swipe_count`), with the same errors as
+ * `nux_player_step_result_taken_pointer`, and INVALID_STRUCT_SIZE for a
+ * `struct_size` smaller than `sizeof(NuxPlayerSwipe)`.
+ */
+NuxStatus nux_player_step_result_swipe(const struct NuxPlayerStepResult *result,
+                                       size_t index,
+                                       struct NuxPlayerSwipe *out_swipe);
 
 /**
  * Read the id of the `index`th pointer a CSS scroll took in this step

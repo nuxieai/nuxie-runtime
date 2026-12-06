@@ -1181,7 +1181,7 @@
     },
     {
       "name": "NuxPlayerStepInfo",
-      "size": 72,
+      "size": 80,
       "alignment": 8,
       "fields": [
         {
@@ -1223,6 +1223,29 @@
         {
           "name": "taken_pointer_count",
           "offset": 64
+        },
+        {
+          "name": "swipe_count",
+          "offset": 72
+        }
+      ]
+    },
+    {
+      "name": "NuxPlayerSwipe",
+      "size": 24,
+      "alignment": 8,
+      "fields": [
+        {
+          "name": "struct_size",
+          "offset": 0
+        },
+        {
+          "name": "direction",
+          "offset": 4
+        },
+        {
+          "name": "object",
+          "offset": 8
         }
       ]
     },

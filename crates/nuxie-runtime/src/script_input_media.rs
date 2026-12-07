@@ -476,6 +476,11 @@ impl CoreCapabilities for ScriptInputImage {
     }
 
     fn file_asset_referencer_asset_updated(&mut self) -> bool {
+        let name = self.name().to_owned();
+        let image = self.render_image();
+        if let Some(object) = self.script_input.scripted_object() {
+            ScriptedObject::set_image_input_occurrence(&object, name, image);
+        }
         true
     }
 
@@ -518,11 +523,13 @@ impl Default for ScriptInputVideo {
 fn spawn_hidden_video(
     arena: &CoreArena,
     input_name: &str,
+    asset_id: u32,
     asset: CoreHandle,
     reader: CoreHandle,
 ) -> CoreHandle {
     let mut video = Video::default();
     video.drawn_by_script = true;
+    video.set_asset_id(asset_id);
     video
         .as_component_mut()
         .expect("Video is a Component")
@@ -613,7 +620,7 @@ impl ScriptInputVideo {
         if !is_instance {
             return None;
         }
-        let video = spawn_hidden_video(&arena, self.name(), asset, reader);
+        let video = spawn_hidden_video(&arena, self.name(), self.asset_id, asset, reader);
         self.playback_video = Some(video.clone());
         Some(video)
     }

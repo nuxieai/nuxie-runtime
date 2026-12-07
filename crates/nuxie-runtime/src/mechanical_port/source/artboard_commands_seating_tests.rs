@@ -1,0 +1,1184 @@
+//! Correctness tests for batch seating on the create and move paths (UNIV-7604).
+//!
+//! Each test compares one multi-row batch against applying the same rows or
+//! moves one per batch (and, where a file fixture exists, against loading the
+//! same final tree from a file). Comparisons check `object_order`, every typed
+//! child list (`children`, `component_children`, `layout_children`, paints,
+//! paths), and the full two-frame `Snapshot` including the canonical draw
+//! stream.
+use super::*;
+use crate::live_move_fixture::{V, obj, paint_header};
+use crate::mechanical_port::source::generated::component_base::ComponentBase;
+
+/// Label each object in `order_list` by its tree path, kind and component name,
+/// so two separate live instances can compare their exact `object_order`.
+fn ordered_labels(live: &Live) -> Vec<String> {
+    let (_, order) = tree_paths(&live.root);
+    let paths: HashMap<CoreHandle, String> = order.into_iter().collect();
+    order_list(live)
+        .iter()
+        .map(|handle| {
+            let path = paths
+                .get(handle)
+                .map_or_else(|| "outside".to_owned(), Clone::clone);
+            let name = handle
+                .with(|object| {
+                    object
+                        .as_component()
+                        .map(|component| component.name().to_owned())
+                })
+                .flatten()
+                .unwrap_or_default();
+            if name.is_empty() {
+                format!("{path} {}", kind_name(handle))
+            } else {
+                format!("{path} {} ({name})", kind_name(handle))
+            }
+        })
+        .collect()
+}
+
+/// Every typed child list on every object of the tree, by tree path:
+/// `ContainerComponent::children`, `ContainerComponent::component_children`,
+/// `LayoutComponent::layout_children`, `ShapePaintContainer::shape_paints`,
+/// and `Shape::paths`.
+fn typed_child_lists(live: &Live) -> Vec<String> {
+    let (_, order) = tree_paths(&live.root);
+    let paths: HashMap<CoreHandle, String> = order.iter().cloned().collect();
+    let label = |handle: &CoreHandle| {
+        let path = paths
+            .get(handle)
+            .map_or_else(|| "outside".to_owned(), Clone::clone);
+        let name = handle
+            .with(|object| {
+                object
+                    .as_component()
+                    .map(|component| component.name().to_owned())
+            })
+            .flatten()
+            .unwrap_or_default();
+        if name.is_empty() {
+            format!("{path} {}", kind_name(handle))
+        } else {
+            format!("{path} {} ({name})", kind_name(handle))
+        }
+    };
+    let mut lines = Vec::new();
+    for (handle, path) in &order {
+        if let Some((children, component_children)) = handle
+            .with(|object| {
+                object.as_container_component().map(|container| {
+                    let children: Vec<String> = container.children().iter().map(&label).collect();
+                    let component_children: Vec<String> = container
+                        .component_children()
+                        .iter()
+                        .map(|entry| match entry {
+                            ComponentOccurrenceHandle::Authored(child) => label(child),
+                            ComponentOccurrenceHandle::PathComposer(_) => "composer".to_owned(),
+                            ComponentOccurrenceHandle::TextVariationHelper(_) => {
+                                "text-helper".to_owned()
+                            }
+                        })
+                        .collect();
+                    (children, component_children)
+                })
+            })
+            .flatten()
+        {
+            lines.push(format!("{path} children: {}", children.join(", ")));
+            lines.push(format!(
+                "{path} component_children: {}",
+                component_children.join(", ")
+            ));
+        }
+        if let Some(layout_children) =
+            handle.with_downcast::<LayoutComponent, _>(LayoutComponent::layout_child_providers)
+        {
+            let names: Vec<String> = layout_children.iter().map(&label).collect();
+            lines.push(format!("{path} layout_children: {}", names.join(", ")));
+        }
+        if let Some(paints) = handle
+            .with(|object| {
+                object.as_shape_paint_container().map(|container| {
+                    container
+                        .shape_paints()
+                        .iter()
+                        .map(&label)
+                        .collect::<Vec<_>>()
+                })
+            })
+            .flatten()
+        {
+            lines.push(format!("{path} paints: {}", paints.join(", ")));
+        }
+        if let Some(paths_list) = handle
+            .with(|object| {
+                object
+                    .as_shape()
+                    .map(|shape| shape.paths().iter().map(&label).collect::<Vec<_>>())
+            })
+            .flatten()
+        {
+            lines.push(format!("{path} paths: {}", paths_list.join(", ")));
+        }
+    }
+    lines
+}
+
+fn assert_equivalent(actual: &Live, expected: &Live, context: &str) {
+    assert_eq!(
+        ordered_labels(actual),
+        ordered_labels(expected),
+        "{context}: object_order differs"
+    );
+    assert_eq!(
+        typed_child_lists(actual),
+        typed_child_lists(expected),
+        "{context}: typed child lists differ"
+    );
+    assert_eq!(
+        first_difference(&actual.snapshots(), &expected.snapshots()),
+        None,
+        "{context}: snapshots (tree, draw list, frames, draw stream) differ"
+    );
+}
+
+/// Build a named 40x20 CSS box with style, CSS record, fill, solid color,
+/// and an optional shape+rectangle child so each created row has a multi-object
+/// subtree (9 objects when `with_shape`, 5 otherwise).
+fn named_box_commands(
+    id: CommandId,
+    parent: ObjectRef,
+    after: Option<ObjectRef>,
+    name: &str,
+    color: u32,
+    with_shape: bool,
+) -> Vec<Command> {
+    let mut commands = box_commands(id, parent, after, color);
+    commands.push(Command::Set {
+        object: ObjectRef::Id(id),
+        property: ComponentBase::NAME_PROPERTY_KEY,
+        value: CommandValue::Text(name.to_owned()),
+    });
+    if with_shape {
+        commands.extend([
+            Command::Create {
+                id: id + 5,
+                kind: kind("Shape"),
+                parent: Some(ObjectRef::Id(id)),
+                after: Some(ObjectRef::Id(id + 3)),
+            },
+            Command::Create {
+                id: id + 6,
+                kind: kind("Rectangle"),
+                parent: Some(ObjectRef::Id(id + 5)),
+                after: None,
+            },
+            Command::Set {
+                object: ObjectRef::Id(id + 6),
+                property: key("Rectangle", "width"),
+                value: CommandValue::Number(16.0),
+            },
+            Command::Set {
+                object: ObjectRef::Id(id + 6),
+                property: key("Rectangle", "height"),
+                value: CommandValue::Number(16.0),
+            },
+            Command::Create {
+                id: id + 7,
+                kind: kind("Fill"),
+                parent: Some(ObjectRef::Id(id + 5)),
+                after: Some(ObjectRef::Id(id + 6)),
+            },
+            Command::Create {
+                id: id + 8,
+                kind: kind("SolidColor"),
+                parent: Some(ObjectRef::Id(id + 7)),
+                after: None,
+            },
+            Command::Set {
+                object: ObjectRef::Id(id + 8),
+                property: key("SolidColor", "colorValue"),
+                value: CommandValue::Color(color ^ 0x0011_2233),
+            },
+        ]);
+    }
+    commands
+}
+
+/// Build a CSS artboard fixture with three existing flex containers (`parent_a`,
+/// `parent_b`, `parent_c`), a long existing subtree (`existing_long`) under
+/// `parent_a`, later existing children (`existing_tail`, `b_first`, `b_second`),
+/// and trailing CSS records for `parent_a` and `parent_b` written AT THE END of
+/// the file (after `parent_c`), so `object_order` is non-monotone relative to
+/// tree preorder.
+struct TrailingCssFixture {
+    bytes: Vec<u8>,
+    parent_a: u32,
+    existing_long: u32,
+    existing_long_inner: u32,
+    existing_tail: u32,
+    parent_b: u32,
+    b_first: u32,
+    b_second: u32,
+    parent_c: u32,
+    trailing_css_a: u32,
+    trailing_css_b: u32,
+}
+
+fn trailing_css_fixture() -> TrailingCssFixture {
+    use V::*;
+    let mut b = paint_header();
+    obj(&mut b, "Backboard", &[]);
+    obj(
+        &mut b,
+        "Artboard",
+        &[
+            ("name", S("seating")),
+            ("width", F(400.0)),
+            ("height", F(800.0)),
+            ("styleId", U(2)),
+        ],
+    ); // 0
+    obj(
+        &mut b,
+        "LayoutCssStyle",
+        &[
+            ("parentId", U(0)),
+            ("display", U(1)),
+            ("flexDirection", U(2)),
+        ],
+    ); // 1
+    obj(&mut b, "LayoutComponentStyle", &[("parentId", U(0))]); // 2
+
+    let mut next = 3u64;
+    let push_box = |b: &mut Vec<u8>,
+                    next: &mut u64,
+                    parent: u64,
+                    name: &str,
+                    w: f32,
+                    h: f32,
+                    color: Option<u32>,
+                    defer_css: bool|
+     -> u64 {
+        let id = *next;
+        obj(
+            b,
+            "LayoutComponent",
+            &[
+                ("name", S(name)),
+                ("parentId", U(parent)),
+                ("styleId", U(id + 1)),
+            ],
+        );
+        obj(b, "LayoutComponentStyle", &[("parentId", U(id))]);
+        *next += 2;
+        if !defer_css {
+            obj(
+                b,
+                "LayoutCssStyle",
+                &[
+                    ("parentId", U(id)),
+                    ("display", U(1)),
+                    ("flexDirection", U(2)),
+                    ("widthKind", U(1)),
+                    ("width", F(w)),
+                    ("heightKind", U(1)),
+                    ("height", F(h)),
+                ],
+            );
+            *next += 1;
+        }
+        if let Some(color) = color {
+            obj(b, "Fill", &[("parentId", U(id))]);
+            obj(
+                b,
+                "SolidColor",
+                &[("parentId", U(*next)), ("colorValue", Color(color))],
+            );
+            *next += 2;
+        }
+        id
+    };
+
+    // parent_a: its LayoutCssStyle is written at the end of the file.
+    let parent_a = push_box(&mut b, &mut next, 0, "parent_a", 360.0, 200.0, None, true);
+
+    // existing_long under parent_a: a long contiguous run (box + 4 nested boxes
+    // with fills = 25 objects).
+    let existing_long = push_box(
+        &mut b,
+        &mut next,
+        parent_a,
+        "existing_long",
+        300.0,
+        40.0,
+        Some(fixtures::RED),
+        false,
+    );
+    let mut existing_long_inner = 0;
+    for i in 0..4 {
+        let inner = push_box(
+            &mut b,
+            &mut next,
+            existing_long,
+            &format!("long_inner_{i}"),
+            40.0,
+            10.0,
+            Some(0xff20_4060 + (i as u32) * 0x0010_1010),
+            false,
+        );
+        if i == 1 {
+            existing_long_inner = inner;
+        }
+    }
+
+    // existing_tail: a later sibling of existing_long under parent_a.
+    let existing_tail = push_box(
+        &mut b,
+        &mut next,
+        parent_a,
+        "existing_tail",
+        300.0,
+        24.0,
+        Some(fixtures::BLUE),
+        false,
+    );
+
+    // parent_b: its LayoutCssStyle is also written at the end of the file.
+    let parent_b = push_box(&mut b, &mut next, 0, "parent_b", 360.0, 200.0, None, true);
+    let b_first = push_box(
+        &mut b,
+        &mut next,
+        parent_b,
+        "b_first",
+        100.0,
+        24.0,
+        Some(fixtures::GREEN),
+        false,
+    );
+    let b_second = push_box(
+        &mut b,
+        &mut next,
+        parent_b,
+        "b_second",
+        100.0,
+        24.0,
+        Some(fixtures::YELLOW),
+        false,
+    );
+
+    // parent_c: comes after parent_b in file order, BEFORE the trailing CSS
+    // records of parent_a and parent_b.
+    let parent_c = push_box(&mut b, &mut next, 0, "parent_c", 360.0, 200.0, None, false);
+
+    // Trailing CSS records written at the very end of the file.
+    let trailing_css_a = next;
+    obj(
+        &mut b,
+        "LayoutCssStyle",
+        &[
+            ("parentId", U(parent_a)),
+            ("display", U(1)),
+            ("flexDirection", U(2)),
+            ("widthKind", U(1)),
+            ("width", F(360.0)),
+        ],
+    );
+    next += 1;
+
+    let trailing_css_b = next;
+    obj(
+        &mut b,
+        "LayoutCssStyle",
+        &[
+            ("parentId", U(parent_b)),
+            ("display", U(1)),
+            ("flexDirection", U(2)),
+            ("widthKind", U(1)),
+            ("width", F(360.0)),
+        ],
+    );
+
+    TrailingCssFixture {
+        bytes: b,
+        parent_a: parent_a as u32,
+        existing_long: existing_long as u32,
+        existing_long_inner: existing_long_inner as u32,
+        existing_tail: existing_tail as u32,
+        parent_b: parent_b as u32,
+        b_first: b_first as u32,
+        b_second: b_second as u32,
+        parent_c: parent_c as u32,
+        trailing_css_a: trailing_css_a as u32,
+        trailing_css_b: trailing_css_b as u32,
+    }
+}
+
+/// Build a nested-new-parent row whose own children are inserted out of batch
+/// order (`after: None` before an earlier new child, `after: Some(earlier)`
+/// between earlier new children, plus grandchildren under a reordered child).
+fn nested_reordered_row_commands(
+    base: CommandId,
+    parent: ObjectRef,
+    after: Option<ObjectRef>,
+    prefix: &str,
+) -> Vec<Command> {
+    let mut cmds = named_box_commands(base, parent, after, prefix, 0xffaa_5533, false);
+    // Child "last" first (base + 10).
+    cmds.extend(named_box_commands(
+        base + 10,
+        ObjectRef::Id(base),
+        Some(ObjectRef::Id(base + 3)),
+        &format!("{prefix}_last"),
+        0xff11_2233,
+        false,
+    ));
+    // Child "first" with `after: None` so it lands before `last` (after style).
+    cmds.extend(named_box_commands(
+        base + 20,
+        ObjectRef::Id(base),
+        None,
+        &format!("{prefix}_first"),
+        0xff44_5566,
+        false,
+    ));
+    // Child "mid" seated after `first` (between `first` and `last`).
+    cmds.extend(named_box_commands(
+        base + 30,
+        ObjectRef::Id(base),
+        Some(ObjectRef::Id(base + 20)),
+        &format!("{prefix}_mid"),
+        0xff77_8899,
+        false,
+    ));
+    // Grandchild under `mid` (descendant of a reordered new child).
+    cmds.extend(named_box_commands(
+        base + 40,
+        ObjectRef::Id(base + 30),
+        None,
+        &format!("{prefix}_mid_grandchild"),
+        0xff99_aa11,
+        true,
+    ));
+    cmds
+}
+
+#[test]
+fn batch_create_all_placement_cases_matches_one_per_batch() {
+    let f = trailing_css_fixture();
+    let mut next_id: CommandId = 1_000;
+    let mut alloc = |stride: CommandId| {
+        let id = next_id;
+        next_id += stride;
+        id
+    };
+
+    // Collect each top-level created subtree as its own command slice so we
+    // can apply them all in one batch OR one subtree per batch.
+    let mut groups: Vec<Vec<Command>> = Vec::new();
+
+    // 1. Multiple `after: None` creates under parent_a (prepend in reverse).
+    let a_head_1 = alloc(16);
+    groups.push(named_box_commands(
+        a_head_1,
+        ObjectRef::Loaded(f.parent_a),
+        None,
+        "a_head_1",
+        0xffc0_1010,
+        true,
+    ));
+    let a_head_2 = alloc(16);
+    groups.push(named_box_commands(
+        a_head_2,
+        ObjectRef::Loaded(f.parent_a),
+        None,
+        "a_head_2",
+        0xffc0_2020,
+        false,
+    ));
+
+    // 2. Chain of 8 rows with `after: Some(created_sibling)` under parent_a,
+    //    plus two rows both citing the same created sibling `chain_ids[2]`.
+    let mut chain_ids = Vec::new();
+    let mut prev = a_head_1;
+    for i in 0..8 {
+        let id = alloc(16);
+        groups.push(named_box_commands(
+            id,
+            ObjectRef::Loaded(f.parent_a),
+            Some(ObjectRef::Id(prev)),
+            &format!("a_chain_{i}"),
+            0xff10_3000 + (i as u32) * 0x0010_0020,
+            i % 2 == 0,
+        ));
+        chain_ids.push(id);
+        prev = id;
+    }
+    let a_between_1 = alloc(16);
+    groups.push(named_box_commands(
+        a_between_1,
+        ObjectRef::Loaded(f.parent_a),
+        Some(ObjectRef::Id(chain_ids[2])),
+        "a_between_1",
+        0xff90_1090,
+        false,
+    ));
+    let a_between_2 = alloc(16);
+    groups.push(named_box_commands(
+        a_between_2,
+        ObjectRef::Loaded(f.parent_a),
+        Some(ObjectRef::Id(chain_ids[2])),
+        "a_between_2",
+        0xff90_2090,
+        true,
+    ));
+
+    // 3. Create after `existing_long` (long existing run) AND create children
+    //    inside `existing_long` in both orders (after-sibling before child,
+    //    then child before second after-sibling).
+    let after_long_1 = alloc(16);
+    groups.push(named_box_commands(
+        after_long_1,
+        ObjectRef::Loaded(f.parent_a),
+        Some(ObjectRef::Loaded(f.existing_long)),
+        "after_long_1",
+        0xff33_aa11,
+        true,
+    ));
+    let inside_long_head = alloc(16);
+    groups.push(named_box_commands(
+        inside_long_head,
+        ObjectRef::Loaded(f.existing_long),
+        None,
+        "inside_long_head",
+        0xff33_aa22,
+        false,
+    ));
+    let inside_long_mid = alloc(16);
+    groups.push(named_box_commands(
+        inside_long_mid,
+        ObjectRef::Loaded(f.existing_long),
+        Some(ObjectRef::Loaded(f.existing_long_inner)),
+        "inside_long_mid",
+        0xff33_aa33,
+        false,
+    ));
+    let after_long_2 = alloc(16);
+    groups.push(named_box_commands(
+        after_long_2,
+        ObjectRef::Loaded(f.parent_a),
+        Some(ObjectRef::Loaded(f.existing_long)),
+        "after_long_2",
+        0xff33_aa44,
+        false,
+    ));
+
+    // 4. Create under `parent_a` with `after: Some(trailing_css_a)` (must clamp
+    //    by `following` before `existing_tail` / `parent_b`), then another row
+    //    chained after that new box.
+    let after_trailing_a_1 = alloc(16);
+    groups.push(named_box_commands(
+        after_trailing_a_1,
+        ObjectRef::Loaded(f.parent_a),
+        Some(ObjectRef::Loaded(f.trailing_css_a)),
+        "after_trailing_a_1",
+        0xff55_1188,
+        true,
+    ));
+    let after_trailing_a_2 = alloc(16);
+    groups.push(named_box_commands(
+        after_trailing_a_2,
+        ObjectRef::Loaded(f.parent_a),
+        Some(ObjectRef::Id(after_trailing_a_1)),
+        "after_trailing_a_2",
+        0xff55_2288,
+        false,
+    ));
+
+    // 5. A placeless `KeyFrameInterpolator` in the middle of the batch still
+    //    lands at the end of `object_order` (its id rises in command order).
+    let interp_id = alloc(4);
+    groups.push(vec![Command::Create {
+        id: interp_id,
+        kind: kind("CubicEaseInterpolator"),
+        parent: None,
+        after: None,
+    }]);
+
+    // 6. Create after `existing_tail` (last box child of parent_a), with nested
+    //    new parents whose own children are reordered.
+    let nested_a = alloc(64);
+    groups.push(nested_reordered_row_commands(
+        nested_a,
+        ObjectRef::Loaded(f.parent_a),
+        Some(ObjectRef::Loaded(f.existing_tail)),
+        "nested_a",
+    ));
+
+    // 7. Create under `parent_b`: after None, after `b_first`, after created
+    //    sibling, after `b_second`, and after `trailing_css_b`.
+    let b_head = alloc(16);
+    groups.push(named_box_commands(
+        b_head,
+        ObjectRef::Loaded(f.parent_b),
+        None,
+        "b_head",
+        0xff22_77aa,
+        false,
+    ));
+    let b_mid_1 = alloc(16);
+    groups.push(named_box_commands(
+        b_mid_1,
+        ObjectRef::Loaded(f.parent_b),
+        Some(ObjectRef::Loaded(f.b_first)),
+        "b_mid_1",
+        0xff22_88aa,
+        true,
+    ));
+    let b_mid_2 = alloc(16);
+    groups.push(named_box_commands(
+        b_mid_2,
+        ObjectRef::Loaded(f.parent_b),
+        Some(ObjectRef::Id(b_mid_1)),
+        "b_mid_2",
+        0xff22_99aa,
+        false,
+    ));
+    let b_end = alloc(64);
+    groups.push(nested_reordered_row_commands(
+        b_end,
+        ObjectRef::Loaded(f.parent_b),
+        Some(ObjectRef::Loaded(f.b_second)),
+        "b_end",
+    ));
+    let b_after_trailing = alloc(16);
+    groups.push(named_box_commands(
+        b_after_trailing,
+        ObjectRef::Loaded(f.parent_b),
+        Some(ObjectRef::Loaded(f.trailing_css_b)),
+        "b_after_trailing",
+        0xff22_aaaa,
+        false,
+    ));
+
+    // 8. Create under `parent_c` (which sits BEFORE `trailing_css_a` and
+    //    `trailing_css_b` in `object_order`, while both trailing records have
+    //    smaller tree positions than `parent_c`): all created rows and chains
+    //    must stay before `trailing_css_a`.
+    let c_0 = alloc(16);
+    groups.push(named_box_commands(
+        c_0,
+        ObjectRef::Loaded(f.parent_c),
+        None,
+        "c_0",
+        0xff77_3311,
+        true,
+    ));
+    let c_1 = alloc(16);
+    groups.push(named_box_commands(
+        c_1,
+        ObjectRef::Loaded(f.parent_c),
+        Some(ObjectRef::Id(c_0)),
+        "c_1",
+        0xff77_4411,
+        false,
+    ));
+    let c_2 = alloc(16);
+    groups.push(named_box_commands(
+        c_2,
+        ObjectRef::Loaded(f.parent_c),
+        Some(ObjectRef::Id(c_1)),
+        "c_2",
+        0xff77_5511,
+        true,
+    ));
+    let c_head = alloc(16);
+    groups.push(named_box_commands(
+        c_head,
+        ObjectRef::Loaded(f.parent_c),
+        None,
+        "c_head",
+        0xff77_6611,
+        false,
+    ));
+
+    let single_batch: Vec<Command> = groups.iter().flatten().cloned().collect();
+
+    let batched = Live::load(&f.bytes).expect("batched fixture");
+    batched.frame(0.0);
+    batched.apply(&single_batch).expect("single batch applies");
+
+    let one_by_one = Live::load(&f.bytes).expect("one-by-one fixture");
+    one_by_one.frame(0.0);
+    for (i, group) in groups.iter().enumerate() {
+        one_by_one
+            .apply(group)
+            .unwrap_or_else(|err| panic!("group {i} applies: {err:?}"));
+    }
+
+    assert_equivalent(&batched, &one_by_one, "batch create all placement cases");
+}
+
+/// Build a `.riv` file containing Header, ContainerA (with `rows_a` boxes),
+/// ContainerB (with `rows_b` boxes), and Footer. Each row is a 40x20 box with
+/// style, CSS record, fill, solid color, and one nested child box.
+fn multi_container_rows_riv(rows_a: &[(String, u32)], rows_b: &[(String, u32)]) -> Vec<u8> {
+    use V::*;
+    let mut b = paint_header();
+    obj(&mut b, "Backboard", &[]);
+    obj(
+        &mut b,
+        "Artboard",
+        &[
+            ("name", S("rows_file")),
+            ("width", F(320.0)),
+            ("height", F(960.0)),
+            ("styleId", U(2)),
+        ],
+    ); // 0
+    obj(
+        &mut b,
+        "LayoutCssStyle",
+        &[
+            ("parentId", U(0)),
+            ("display", U(1)),
+            ("flexDirection", U(2)),
+        ],
+    ); // 1
+    obj(&mut b, "LayoutComponentStyle", &[("parentId", U(0))]); // 2
+
+    let mut next = 3u64;
+    let push_box = |b: &mut Vec<u8>,
+                    next: &mut u64,
+                    parent: u64,
+                    name: &str,
+                    w: f32,
+                    h: f32,
+                    color: Option<u32>|
+     -> u64 {
+        let id = *next;
+        obj(
+            b,
+            "LayoutComponent",
+            &[
+                ("name", S(name)),
+                ("parentId", U(parent)),
+                ("styleId", U(id + 1)),
+            ],
+        );
+        obj(b, "LayoutComponentStyle", &[("parentId", U(id))]);
+        obj(
+            b,
+            "LayoutCssStyle",
+            &[
+                ("parentId", U(id)),
+                ("widthKind", U(1)),
+                ("width", F(w)),
+                ("heightKind", U(1)),
+                ("height", F(h)),
+            ],
+        );
+        *next += 3;
+        if let Some(color) = color {
+            obj(b, "Fill", &[("parentId", U(id))]);
+            obj(
+                b,
+                "SolidColor",
+                &[("parentId", U(*next)), ("colorValue", Color(color))],
+            );
+            *next += 2;
+        }
+        id
+    };
+
+    // Header (slot 3..8).
+    let header = push_box(
+        &mut b,
+        &mut next,
+        0,
+        "header",
+        300.0,
+        20.0,
+        Some(fixtures::RED),
+    );
+    assert_eq!(header, 3);
+
+    // ContainerA (slot 8..11).
+    let container_a = push_box(&mut b, &mut next, 0, "container_a", 300.0, 400.0, None);
+    assert_eq!(container_a, 8);
+    for (name, color) in rows_a {
+        let row = push_box(
+            &mut b,
+            &mut next,
+            container_a,
+            name,
+            40.0,
+            40.0,
+            Some(*color),
+        );
+        push_box(
+            &mut b,
+            &mut next,
+            row,
+            &format!("{name}_child"),
+            40.0,
+            40.0,
+            Some(*color ^ 0x000f_0f0f),
+        );
+    }
+
+    // ContainerB (slot 11 when rows_a is empty).
+    let container_b = push_box(&mut b, &mut next, 0, "container_b", 300.0, 400.0, None);
+    for (name, color) in rows_b {
+        let row = push_box(
+            &mut b,
+            &mut next,
+            container_b,
+            name,
+            40.0,
+            40.0,
+            Some(*color),
+        );
+        push_box(
+            &mut b,
+            &mut next,
+            row,
+            &format!("{name}_child"),
+            40.0,
+            40.0,
+            Some(*color ^ 0x000f_0f0f),
+        );
+    }
+
+    // Footer.
+    push_box(
+        &mut b,
+        &mut next,
+        0,
+        "footer",
+        300.0,
+        20.0,
+        Some(fixtures::BLUE),
+    );
+    b
+}
+
+#[test]
+fn batch_create_many_rows_matches_one_per_batch_and_loaded_file() {
+    let rows_a: Vec<(String, u32)> = (0..20)
+        .map(|i| {
+            (
+                format!("row_a_{i:02}"),
+                0xff20_3040 + (i as u32) * 0x0008_0503,
+            )
+        })
+        .collect();
+    let rows_b: Vec<(String, u32)> = (0..12)
+        .map(|i| {
+            (
+                format!("row_b_{i:02}"),
+                0xff40_2060 + (i as u32) * 0x0005_0902,
+            )
+        })
+        .collect();
+
+    let prelude_bytes = multi_container_rows_riv(&[], &[]);
+    let full_file_bytes = multi_container_rows_riv(&rows_a, &rows_b);
+
+    // In prelude: container_a = slot 8 (leading style at slot 9, css at slot 10),
+    // container_b = slot 11 (leading style at slot 12, css at slot 13).
+    let container_a_ref = ObjectRef::Loaded(8);
+    let container_a_css = ObjectRef::Loaded(10);
+    let container_b_ref = ObjectRef::Loaded(11);
+    let container_b_css = ObjectRef::Loaded(13);
+
+    let mut groups: Vec<Vec<Command>> = Vec::new();
+    let mut next_id: CommandId = 500;
+    let mut prev_a = container_a_css;
+    for (name, color) in &rows_a {
+        let id = next_id;
+        next_id += 16;
+        let mut cmds = named_box_commands(id, container_a_ref, Some(prev_a), name, *color, false);
+        cmds.extend(named_box_commands(
+            id + 8,
+            ObjectRef::Id(id),
+            Some(ObjectRef::Id(id + 3)),
+            &format!("{name}_child"),
+            *color ^ 0x000f_0f0f,
+            false,
+        ));
+        groups.push(cmds);
+        prev_a = ObjectRef::Id(id);
+    }
+    let mut prev_b = container_b_css;
+    for (name, color) in &rows_b {
+        let id = next_id;
+        next_id += 16;
+        let mut cmds = named_box_commands(id, container_b_ref, Some(prev_b), name, *color, false);
+        cmds.extend(named_box_commands(
+            id + 8,
+            ObjectRef::Id(id),
+            Some(ObjectRef::Id(id + 3)),
+            &format!("{name}_child"),
+            *color ^ 0x000f_0f0f,
+            false,
+        ));
+        groups.push(cmds);
+        prev_b = ObjectRef::Id(id);
+    }
+
+    let full_batch: Vec<Command> = groups.iter().flatten().cloned().collect();
+    let batched = Live::load(&prelude_bytes).expect("prelude");
+    batched.frame(0.0);
+    batched.apply(&full_batch).expect("full batch applies");
+
+    let one_by_one = Live::load(&prelude_bytes).expect("prelude");
+    one_by_one.frame(0.0);
+    for (i, group) in groups.iter().enumerate() {
+        one_by_one
+            .apply(group)
+            .unwrap_or_else(|err| panic!("row {i} applies: {err:?}"));
+    }
+
+    let from_file = Live::load(&full_file_bytes).expect("full file");
+    from_file.frame(0.0);
+
+    assert_equivalent(&batched, &one_by_one, "batch create vs one per batch");
+    assert_equivalent(&batched, &from_file, "batch create vs loaded file");
+}
+
+#[test]
+fn batch_move_disjoint_many_rows_matches_one_per_batch_and_loaded_file() {
+    // 14 rows in container_a, 4 rows in container_b. Each row occupies 10 slots
+    // (row + style + css + fill + color + child + style + css + fill + color).
+    let rows_a: Vec<(String, u32)> = (0..14)
+        .map(|i| (format!("a_{i:02}"), 0xff10_2030 + (i as u32) * 0x000a_0705))
+        .collect();
+    let rows_b: Vec<(String, u32)> = (0..4)
+        .map(|i| (format!("b_{i:02}"), 0xff60_1080 + (i as u32) * 0x0007_0b03))
+        .collect();
+    let initial_bytes = multi_container_rows_riv(&rows_a, &rows_b);
+
+    let slot_of_a = |i: usize| -> u32 { 11 + (i as u32) * 10 };
+    let container_b_slot: u32 = 11 + (rows_a.len() as u32) * 10;
+    let slot_of_b = |i: usize| -> u32 { container_b_slot + 3 + (i as u32) * 10 };
+
+    // Reorder a_00..a_09 into reversed order at the end of container_a (after
+    // staying rows a_10..a_13? Better: keep a_05 and a_12 staying, move
+    // a_09..a_06 to front of a, move a_00..a_03 to container_b around b_01,
+    // move a_04 after staying a_05, move a_10 and a_11 after staying a_12).
+    let container_a_ref = ObjectRef::Loaded(8);
+    let container_a_css = ObjectRef::Loaded(10);
+    let container_b_ref = ObjectRef::Loaded(container_b_slot);
+    let container_b_css = ObjectRef::Loaded(container_b_slot + 2);
+
+    let moves = vec![
+        // Move a_09, a_08, a_07, a_06 to front of container_a (after css).
+        move_to(
+            ObjectRef::Loaded(slot_of_a(9)),
+            container_a_ref,
+            Some(container_a_css),
+        ),
+        move_to(
+            ObjectRef::Loaded(slot_of_a(8)),
+            container_a_ref,
+            Some(ObjectRef::Loaded(slot_of_a(9))),
+        ),
+        move_to(
+            ObjectRef::Loaded(slot_of_a(7)),
+            container_a_ref,
+            Some(ObjectRef::Loaded(slot_of_a(8))),
+        ),
+        move_to(
+            ObjectRef::Loaded(slot_of_a(6)),
+            container_a_ref,
+            Some(ObjectRef::Loaded(slot_of_a(7))),
+        ),
+        // Move a_04 after staying a_05 (long run of 10 objects).
+        move_to(
+            ObjectRef::Loaded(slot_of_a(4)),
+            container_a_ref,
+            Some(ObjectRef::Loaded(slot_of_a(5))),
+        ),
+        // Move a_11 and a_10 after staying a_12.
+        move_to(
+            ObjectRef::Loaded(slot_of_a(11)),
+            container_a_ref,
+            Some(ObjectRef::Loaded(slot_of_a(12))),
+        ),
+        move_to(
+            ObjectRef::Loaded(slot_of_a(10)),
+            container_a_ref,
+            Some(ObjectRef::Loaded(slot_of_a(11))),
+        ),
+        // Reparent a_00..a_03 into container_b: a_00 at front (after css),
+        // a_01 and a_02 after staying b_01, a_03 after staying b_03.
+        move_to(
+            ObjectRef::Loaded(slot_of_a(0)),
+            container_b_ref,
+            Some(container_b_css),
+        ),
+        move_to(
+            ObjectRef::Loaded(slot_of_a(1)),
+            container_b_ref,
+            Some(ObjectRef::Loaded(slot_of_b(1))),
+        ),
+        move_to(
+            ObjectRef::Loaded(slot_of_a(2)),
+            container_b_ref,
+            Some(ObjectRef::Loaded(slot_of_a(1))),
+        ),
+        move_to(
+            ObjectRef::Loaded(slot_of_a(3)),
+            container_b_ref,
+            Some(ObjectRef::Loaded(slot_of_b(3))),
+        ),
+    ];
+
+    // Expected final row lists for the file-loaded reference:
+    // container_a: a_09, a_08, a_07, a_06, a_05, a_04, a_12, a_11, a_10, a_13
+    // container_b: a_00, b_00, b_01, a_01, a_02, b_02, b_03, a_03
+    let final_a: Vec<(String, u32)> = [9, 8, 7, 6, 5, 4, 12, 11, 10, 13]
+        .into_iter()
+        .map(|i| rows_a[i].clone())
+        .collect();
+    let final_b: Vec<(String, u32)> = vec![
+        rows_a[0].clone(),
+        rows_b[0].clone(),
+        rows_b[1].clone(),
+        rows_a[1].clone(),
+        rows_a[2].clone(),
+        rows_b[2].clone(),
+        rows_b[3].clone(),
+        rows_a[3].clone(),
+    ];
+    let expected_file_bytes = multi_container_rows_riv(&final_a, &final_b);
+
+    let batched = Live::load(&initial_bytes).expect("initial");
+    batched.frame(0.0);
+    batched.apply(&moves).expect("batch moves apply");
+
+    let one_by_one = Live::load(&initial_bytes).expect("initial");
+    one_by_one.frame(0.0);
+    for (i, mv) in moves.iter().enumerate() {
+        one_by_one
+            .apply(std::slice::from_ref(mv))
+            .unwrap_or_else(|err| panic!("move {i} applies: {err:?}"));
+    }
+
+    let from_file = Live::load(&expected_file_bytes).expect("expected file");
+    from_file.frame(0.0);
+
+    assert_equivalent(
+        &batched,
+        &one_by_one,
+        "batch disjoint moves vs one per batch",
+    );
+    assert_equivalent(&batched, &from_file, "batch disjoint moves vs loaded file");
+}
+
+#[test]
+fn batch_move_interacting_and_trailing_css_cases_matches_one_per_batch() {
+    let f = trailing_css_fixture();
+
+    // Case A: trailing CSS clamping with a later move removing the clamping
+    // sibling, plus moving a box after a trailing CSS record, plus moving into
+    // `parent_c` (which sits before trailing CSS records).
+    let case_a = vec![
+        // Move `b_first` under `parent_a` after `trailing_css_a`: `existing_long`
+        // / `existing_tail` clamp it before the trailing CSS records.
+        move_to(
+            ObjectRef::Loaded(f.b_first),
+            ObjectRef::Loaded(f.parent_a),
+            Some(ObjectRef::Loaded(f.trailing_css_a)),
+        ),
+        // Then move `existing_tail` away to `parent_c` (after None).
+        move_to(
+            ObjectRef::Loaded(f.existing_tail),
+            ObjectRef::Loaded(f.parent_c),
+            None,
+        ),
+        // Then move `b_second` under `parent_c` after `existing_tail`.
+        move_to(
+            ObjectRef::Loaded(f.b_second),
+            ObjectRef::Loaded(f.parent_c),
+            Some(ObjectRef::Loaded(f.existing_tail)),
+        ),
+    ];
+
+    let batched_a = Live::load(&f.bytes).expect("fixture");
+    batched_a.frame(0.0);
+    batched_a.apply(&case_a).expect("case A batch");
+
+    let one_a = Live::load(&f.bytes).expect("fixture");
+    one_a.frame(0.0);
+    for mv in &case_a {
+        one_a.apply(std::slice::from_ref(mv)).expect("case A step");
+    }
+    assert_equivalent(&batched_a, &one_a, "move case A (trailing CSS + clamping)");
+
+    // Case B: nested moves in one batch (parent moved first, then its child
+    // moved out to another parent; plus moving a box under a moved parent).
+    let case_b = vec![
+        move_to(
+            ObjectRef::Loaded(f.existing_long),
+            ObjectRef::Loaded(f.parent_b),
+            Some(ObjectRef::Loaded(f.b_first)),
+        ),
+        move_to(
+            ObjectRef::Loaded(f.existing_long_inner),
+            ObjectRef::Loaded(f.parent_c),
+            None,
+        ),
+        move_to(
+            ObjectRef::Loaded(f.b_second),
+            ObjectRef::Loaded(f.existing_long),
+            None,
+        ),
+    ];
+    let batched_b = Live::load(&f.bytes).expect("fixture");
+    batched_b.frame(0.0);
+    batched_b.apply(&case_b).expect("case B batch");
+
+    let one_b = Live::load(&f.bytes).expect("fixture");
+    one_b.frame(0.0);
+    for mv in &case_b {
+        one_b.apply(std::slice::from_ref(mv)).expect("case B step");
+    }
+    assert_equivalent(&batched_b, &one_b, "move case B (nested parent-then-child)");
+
+    // Case C: nested moves child-first, plus `after` naming a sibling that
+    // moves away later in the same batch.
+    let case_c = vec![
+        move_to(
+            ObjectRef::Loaded(f.existing_long_inner),
+            ObjectRef::Loaded(f.parent_b),
+            Some(ObjectRef::Loaded(f.b_first)),
+        ),
+        move_to(
+            ObjectRef::Loaded(f.b_first),
+            ObjectRef::Loaded(f.parent_c),
+            None,
+        ),
+        move_to(
+            ObjectRef::Loaded(f.existing_long),
+            ObjectRef::Loaded(f.parent_c),
+            Some(ObjectRef::Loaded(f.b_first)),
+        ),
+    ];
+    let batched_c = Live::load(&f.bytes).expect("fixture");
+    batched_c.frame(0.0);
+    batched_c.apply(&case_c).expect("case C batch");
+
+    let one_c = Live::load(&f.bytes).expect("fixture");
+    one_c.frame(0.0);
+    for mv in &case_c {
+        one_c.apply(std::slice::from_ref(mv)).expect("case C step");
+    }
+    assert_equivalent(
+        &batched_c,
+        &one_c,
+        "move case C (child-first + after moved away)",
+    );
+}

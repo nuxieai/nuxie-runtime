@@ -30,7 +30,10 @@ use crate::mechanical_port::source::{
             YGFlexDirection, YGPositionType, YGUnit, rive_align_self, rive_dimension,
             rive_hug_dimension,
         },
-        layout_tree::{LayoutNodeKind, LayoutTree, LeavingLayoutState},
+        layout_tree::{
+            LayoutNodeKind, LayoutTree, LeavingAxisSizing, LeavingLayoutState,
+            classify_leaving_axis_sizing, resolve_gap,
+        },
     },
     math::{aabb::Aabb, mat2d::Mat2D, raw_path::RawPath, vec2d::Vec2D},
     renderer::{RenderPath, Renderer},
@@ -1392,16 +1395,19 @@ impl LayoutComponent {
             None => LeavingMembership::NotLeaving,
         }
     }
-    /// Our layer (UNIV-7799, UNIV-8157): snapshot `element`'s drawn origin,
-    /// last border-box size, and its layout parent's content box from the last
-    /// frame in layout, paired with which size axes the exit's definition
-    /// keys, before `element` leaves parent layout.
+    /// Our layer (UNIV-7799, UNIV-8157, UNIV-7604): snapshot `element`'s drawn
+    /// origin, last border-box size, its layout parent's content box from the
+    /// last frame in layout, and each axis's standalone sizing policy (keyed,
+    /// content-sized `auto`, or hold-last) before `element` leaves parent layout.
     pub(crate) fn leaving_layout_snapshot(
         element: &CoreHandle,
         width_keyed: bool,
         height_keyed: bool,
     ) -> LeavingLayoutState {
-        let (origin, size, parent) = element
+        use taffy::style::{Display, ExpandedLengthPercentageAuto, FlexDirection, FlexWrap};
+        use taffy::util::ResolveOrZero;
+
+        let (origin, size, element_style, parent) = element
             .with(|object| {
                 let layout = object.as_layout_component()?;
                 let solved = layout.layout_data.solved_layout;
@@ -1419,40 +1425,206 @@ impl LayoutComponent {
                             f32::NAN
                         },
                     ),
+                    Some(layout.layout_data.style().clone()),
                     layout.layout_parent_handle(),
                 ))
             })
             .flatten()
-            .unwrap_or((Vec2D::default(), Vec2D::new(f32::NAN, f32::NAN), None));
-        let available = parent
+            .unwrap_or((Vec2D::default(), Vec2D::new(f32::NAN, f32::NAN), None, None));
+        let (mut available, parent_style, parent_children) = parent
             .and_then(|parent| {
                 parent
                     .with(|object| {
                         let layout = object.as_layout_component()?;
                         let solved = layout.layout_data.solved_layout;
                         let content = layout.css_content_box();
-                        Some(Vec2D::new(
-                            if solved.width().is_finite() {
-                                content.width()
-                            } else {
-                                f32::NAN
-                            },
-                            if solved.height().is_finite() {
-                                content.height()
-                            } else {
-                                f32::NAN
-                            },
+                        Some((
+                            Vec2D::new(
+                                if solved.width().is_finite() {
+                                    content.width()
+                                } else {
+                                    f32::NAN
+                                },
+                                if solved.height().is_finite() {
+                                    content.height()
+                                } else {
+                                    f32::NAN
+                                },
+                            ),
+                            Some(layout.layout_data.style().clone()),
+                            layout.layout_children.clone(),
                         ))
                     })
                     .flatten()
             })
-            .unwrap_or_else(|| Vec2D::new(f32::NAN, f32::NAN));
+            .unwrap_or_else(|| (Vec2D::new(f32::NAN, f32::NAN), None, Vec::new()));
+
+        let parent_flex_main_shrunk_possible = match parent_style.as_ref() {
+            Some(parent_style) if parent_style.display == Display::Flex => {
+                let parent_is_row = matches!(
+                    parent_style.flex_direction,
+                    FlexDirection::Row | FlexDirection::RowReverse
+                );
+                let parent_content_main = if parent_is_row {
+                    available.x
+                } else {
+                    available.y
+                };
+                if !parent_content_main.is_finite() {
+                    false
+                } else {
+                    let parent_width = available.x.is_finite().then_some(available.x);
+                    let outer_main = |child_style: &Style, solved: Layout| -> Option<f32> {
+                        let main = if parent_is_row {
+                            solved.width()
+                        } else {
+                            solved.height()
+                        };
+                        if !main.is_finite() {
+                            return None;
+                        }
+                        let margin = child_style.margin.resolve_or_zero(parent_width, |_, _| 0.0);
+                        let margin_main = if parent_is_row {
+                            margin.left + margin.right
+                        } else {
+                            margin.top + margin.bottom
+                        };
+                        Some(main + margin_main)
+                    };
+                    if parent_style.flex_wrap == FlexWrap::NoWrap {
+                        let mut total_main = 0.0f32;
+                        let mut in_flow_count = 0usize;
+                        let mut indeterminate = false;
+                        for child_key in &parent_children {
+                            let Some(child) = layout_node_owner_for(child_key) else {
+                                continue;
+                            };
+                            let info = child
+                                .with(|object| {
+                                    if let Some(layout) = object.as_layout_component() {
+                                        Some((
+                                            layout.layout_data.style().clone(),
+                                            layout.layout_data.solved_layout,
+                                        ))
+                                    } else {
+                                        let data = object
+                                            .as_any()
+                                            .downcast_ref::<crate::mechanical_port::source::layout::layout_participant::LayoutParticipant>()?
+                                            .native_layout_data()?;
+                                        Some((data.style().clone(), data.solved_layout))
+                                    }
+                                })
+                                .flatten();
+                            let Some((child_style, solved)) = info else {
+                                continue;
+                            };
+                            if child_style.display == Display::None
+                                || child_style.position.is_out_of_flow()
+                            {
+                                continue;
+                            }
+                            in_flow_count += 1;
+                            match outer_main(&child_style, solved) {
+                                Some(main) => total_main += main,
+                                None => {
+                                    indeterminate = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if indeterminate {
+                            true
+                        } else {
+                            let gap_style = if parent_is_row {
+                                parent_style.gap.width
+                            } else {
+                                parent_style.gap.height
+                            };
+                            let gaps = (in_flow_count.saturating_sub(1) as f32)
+                                * resolve_gap(gap_style, parent_content_main);
+                            total_main + gaps >= parent_content_main - 0.5
+                        }
+                    } else {
+                        match element_style.as_ref() {
+                            Some(child_style) => {
+                                let main = if parent_is_row { size.x } else { size.y };
+                                if !main.is_finite() {
+                                    true
+                                } else {
+                                    let margin = child_style
+                                        .margin
+                                        .resolve_or_zero(parent_width, |_, _| 0.0);
+                                    let margin_main = if parent_is_row {
+                                        margin.left + margin.right
+                                    } else {
+                                        margin.top + margin.bottom
+                                    };
+                                    main + margin_main >= parent_content_main - 0.5
+                                }
+                            }
+                            None => true,
+                        }
+                    }
+                }
+            }
+            _ => false,
+        };
+
+        let (width_sizing, height_sizing) = match element_style.as_ref() {
+            Some(style) => (
+                classify_leaving_axis_sizing(
+                    style,
+                    parent_style.as_ref(),
+                    parent_flex_main_shrunk_possible,
+                    width_keyed,
+                    true,
+                ),
+                classify_leaving_axis_sizing(
+                    style,
+                    parent_style.as_ref(),
+                    parent_flex_main_shrunk_possible,
+                    height_keyed,
+                    false,
+                ),
+            ),
+            None => (
+                if width_keyed {
+                    LeavingAxisSizing::Keyed
+                } else {
+                    LeavingAxisSizing::HoldLast
+                },
+                if height_keyed {
+                    LeavingAxisSizing::Keyed
+                } else {
+                    LeavingAxisSizing::HoldLast
+                },
+            ),
+        };
+
+        // When height solves as content-sized `auto` and has no percentage
+        // vertical limits, leave available height unbounded (`MaxContent`) so
+        // flex-row leaving boxes do not clamp growing text to the parent's old
+        // height.
+        if height_sizing == LeavingAxisSizing::Auto
+            && element_style.as_ref().is_some_and(|style| {
+                !matches!(
+                    style.min_size.height.expand(),
+                    ExpandedLengthPercentageAuto::Percent(_)
+                ) && !matches!(
+                    style.max_size.height.expand(),
+                    ExpandedLengthPercentageAuto::Percent(_)
+                )
+            })
+        {
+            available.y = f32::NAN;
+        }
+
         LeavingLayoutState {
             origin,
             size,
             available,
-            width_keyed,
-            height_keyed,
+            width_sizing,
+            height_sizing,
         }
     }
     pub(crate) fn has_layout_flag(&self, flag: LayoutComponentFlags) -> bool {
@@ -6032,8 +6204,8 @@ impl LayoutComponent {
                 &style,
                 available,
                 (state.size.x, state.size.y),
-                state.width_keyed,
-                state.height_keyed,
+                state.width_sizing,
+                state.height_sizing,
             )
         } else {
             root_style(&style, available)

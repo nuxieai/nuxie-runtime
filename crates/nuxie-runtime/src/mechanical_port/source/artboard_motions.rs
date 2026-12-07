@@ -2809,9 +2809,7 @@ impl Artboard {
         let left: Vec<(CoreHandle, bool)> = leaving
             .iter()
             .zip(leaving_snapshots.iter())
-            .map(|((element, _, _), state)| {
-                (element.clone(), state.width_keyed || state.height_keyed)
-            })
+            .map(|((element, _, _), state)| (element.clone(), state.keys_root_size()))
             .collect();
         root.with_downcast_mut::<Artboard, _>(|artboard| {
             let tree = artboard.command_tree.get_or_insert_with(|| {

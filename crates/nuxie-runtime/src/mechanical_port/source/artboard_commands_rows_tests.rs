@@ -2267,10 +2267,6 @@ fn check_animated_reorder(transition: LayoutTransitionMode, tag: &str) {
 }
 
 #[test]
-#[cfg_attr(
-    not(nuxie_oracle_tests),
-    ignore = "UNIV-8206: command-built rows with LayoutAnimationStyle::Inherit snap on Create/Move instead of gliding with container transition"
-)]
 fn reorder_with_inherited_layout_transition_sampled_over_frames_matches() {
     check_animated_reorder(
         LayoutTransitionMode::InheritedFromContainer,

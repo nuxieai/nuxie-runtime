@@ -5151,6 +5151,20 @@ mod fixtures {
         (b, ids)
     }
 
+    /// A CSS flex row "row" (id 3, style id 4, css id 5) with no children
+    /// yet and the given `LayoutComponentStyle` properties on the row itself.
+    pub(super) fn empty_row(row_style: &[(&str, V<'_>)]) -> Vec<u8> {
+        use V::*;
+        let mut b = header(300.0, 100.0);
+        let mut next = 3;
+        let mut row = sized(300.0, 100.0);
+        row.push(("display", U(1)));
+        let id = css_box_styled(&mut b, &mut next, 0, "row", &[], row_style, &row, None);
+        assert_eq!(id, 3);
+        assert_eq!(next, 6);
+        b
+    }
+
     /// `flex_row`, with each of the three boxes animating its layout
     /// changes linearly over one second.
     pub(super) fn animated_row() -> Vec<u8> {
@@ -18102,6 +18116,376 @@ fn a_box_moved_to_another_parent_mid_transition_stays_snapped() {
             live.frame(0.1);
         }
     }
+}
+
+/// Commands that create one 40 by 40 CSS box under `parent` at `base` (box at
+/// `base`, `LayoutComponentStyle` at `base + 1`, `LayoutCssStyle` at
+/// `base + 2`) with the given `LayoutComponentStyle` properties.
+fn create_styled_box(
+    base: CommandId,
+    parent: ObjectRef,
+    after: Option<ObjectRef>,
+    style_props: &[(&str, CommandValue)],
+) -> Vec<Command> {
+    let mut commands = vec![
+        Command::Create {
+            id: base,
+            kind: kind("LayoutComponent"),
+            parent: Some(parent),
+            after,
+        },
+        Command::Create {
+            id: base + 1,
+            kind: kind("LayoutComponentStyle"),
+            parent: Some(ObjectRef::Id(base)),
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(base),
+            property: key("LayoutComponent", "styleId"),
+            value: CommandValue::Id(ObjectRef::Id(base + 1)),
+        },
+    ];
+    for (property, value) in style_props {
+        commands.push(Command::Set {
+            object: ObjectRef::Id(base + 1),
+            property: key("LayoutComponentStyle", property),
+            value: value.clone(),
+        });
+    }
+    commands.extend([
+        Command::Create {
+            id: base + 2,
+            kind: kind("LayoutCssStyle"),
+            parent: Some(ObjectRef::Id(base)),
+            after: Some(ObjectRef::Id(base + 1)),
+        },
+        Command::Set {
+            object: ObjectRef::Id(base + 2),
+            property: key("LayoutCssStyle", "widthKind"),
+            value: CommandValue::Unsigned(1),
+        },
+        Command::Set {
+            object: ObjectRef::Id(base + 2),
+            property: key("LayoutCssStyle", "width"),
+            value: CommandValue::Number(40.0),
+        },
+        Command::Set {
+            object: ObjectRef::Id(base + 2),
+            property: key("LayoutCssStyle", "heightKind"),
+            value: CommandValue::Unsigned(1),
+        },
+        Command::Set {
+            object: ObjectRef::Id(base + 2),
+            property: key("LayoutCssStyle", "height"),
+            value: CommandValue::Number(40.0),
+        },
+    ]);
+    commands
+}
+
+/// UNIV-8206: a box created by command under a container with a layout
+/// transition and `LayoutAnimationStyle::Inherit` takes that transition on
+/// its first move, gliding at the container's pace instead of snapping.
+#[test]
+fn created_box_with_inherit_takes_container_layout_transition_on_first_move() {
+    use crate::live_move_fixture::V;
+    let bytes = fixtures::empty_row(&[
+        ("animationStyleType", V::U(2)),
+        ("interpolationType", V::U(1)),
+        ("interpolationTime", V::F(1.0)),
+    ]);
+    let live = Live::load(&bytes).expect("empty row with transition");
+    live.frame(0.0);
+
+    let inherit = [("animationStyleType", CommandValue::Unsigned(1))];
+    let mut batch = create_styled_box(100, ObjectRef::Loaded(3), None, &inherit);
+    batch.extend(create_styled_box(
+        200,
+        ObjectRef::Loaded(3),
+        Some(ObjectRef::Id(100)),
+        &inherit,
+    ));
+    live.apply(&batch).expect("create two inherit boxes");
+    live.frame(0.0);
+    let a = live.object(100);
+    let b = live.object(200);
+    assert_eq!(frame_of(&a), (0.0, 0.0, 40.0, 40.0), "initial snap for a");
+    assert_eq!(frame_of(&b), (40.0, 0.0, 40.0, 40.0), "initial snap for b");
+
+    live.apply(&[move_to(
+        ObjectRef::Id(100),
+        ObjectRef::Loaded(3),
+        Some(ObjectRef::Id(200)),
+    )])
+    .expect("first move");
+    live.frame(0.0);
+    // Start of glide: both still sit at their pre-move positions.
+    live.frame(0.1);
+    assert_eq!((frame_of(&a).0, frame_of(&b).0), (0.0, 40.0));
+    // Halfway through the 1.0 s linear transition.
+    for _ in 0..5 {
+        live.frame(0.1);
+    }
+    assert!(
+        (frame_of(&a).0 - 20.0).abs() < 1e-3,
+        "a mid-glide: {:?}",
+        frame_of(&a)
+    );
+    assert!(
+        (frame_of(&b).0 - 20.0).abs() < 1e-3,
+        "b mid-glide: {:?}",
+        frame_of(&b)
+    );
+    // End of the 1.0 s transition.
+    for _ in 0..5 {
+        live.frame(0.1);
+    }
+    assert!(
+        (frame_of(&a).0 - 40.0).abs() < 1e-3,
+        "a settled: {:?}",
+        frame_of(&a)
+    );
+    assert!(frame_of(&b).0.abs() < 1e-3, "b settled: {:?}", frame_of(&b));
+}
+
+/// UNIV-8206: a box whose own `animationStyleType` is `None` or `Custom` is
+/// unaffected by its container's transition: `None` snaps and `Custom` keeps
+/// its own pace while an `Inherit` sibling uses the container's transition.
+#[test]
+fn box_with_own_layout_animation_style_is_unaffected_by_container_transition() {
+    use crate::live_move_fixture::V;
+    let bytes = fixtures::empty_row(&[
+        ("animationStyleType", V::U(2)),
+        ("interpolationType", V::U(1)),
+        ("interpolationTime", V::F(1.0)),
+    ]);
+    let live = Live::load(&bytes).expect("empty row with transition");
+    live.frame(0.0);
+
+    let none_style = [("animationStyleType", CommandValue::Unsigned(0))];
+    let custom_style = [
+        ("animationStyleType", CommandValue::Unsigned(2)),
+        ("interpolationType", CommandValue::Unsigned(1)),
+        ("interpolationTime", CommandValue::Number(0.5)),
+    ];
+    let inherit_style = [("animationStyleType", CommandValue::Unsigned(1))];
+    let mut batch = create_styled_box(100, ObjectRef::Loaded(3), None, &none_style);
+    batch.extend(create_styled_box(
+        200,
+        ObjectRef::Loaded(3),
+        Some(ObjectRef::Id(100)),
+        &custom_style,
+    ));
+    batch.extend(create_styled_box(
+        300,
+        ObjectRef::Loaded(3),
+        Some(ObjectRef::Id(200)),
+        &inherit_style,
+    ));
+    live.apply(&batch).expect("create three boxes");
+    live.frame(0.0);
+    live.frame(2.0);
+    let none_box = live.object(100);
+    let custom_box = live.object(200);
+    let inherit_box = live.object(300);
+    assert_eq!(
+        (
+            frame_of(&none_box).0,
+            frame_of(&custom_box).0,
+            frame_of(&inherit_box).0
+        ),
+        (0.0, 40.0, 80.0),
+    );
+
+    // Move `none_box` to the end: none 0 -> 80, custom 40 -> 0, inherit 80 -> 40.
+    live.apply(&[move_to(
+        ObjectRef::Id(100),
+        ObjectRef::Loaded(3),
+        Some(ObjectRef::Id(300)),
+    )])
+    .expect("reorder");
+    live.frame(0.0);
+    live.frame(0.1);
+    assert_eq!(frame_of(&none_box).0, 80.0, "None box snaps at once");
+    assert_eq!(frame_of(&custom_box).0, 40.0, "Custom box starts glide");
+    assert_eq!(frame_of(&inherit_box).0, 80.0, "Inherit box starts glide");
+
+    // After 0.5 s of glide: custom (0.5 s) has arrived at 0.0, inherit (1.0 s) is halfway at 60.0.
+    for _ in 0..5 {
+        live.frame(0.1);
+    }
+    assert_eq!(frame_of(&none_box).0, 80.0);
+    assert!(
+        frame_of(&custom_box).0.abs() < 1e-3,
+        "Custom box finished its 0.5 s glide: {:?}",
+        frame_of(&custom_box)
+    );
+    assert!(
+        (frame_of(&inherit_box).0 - 60.0).abs() < 1e-3,
+        "Inherit box is halfway through container's 1.0 s glide: {:?}",
+        frame_of(&inherit_box)
+    );
+
+    // Finish inherit's glide, then turn container's transition off and verify Custom still glides.
+    for _ in 0..6 {
+        live.frame(0.1);
+    }
+    assert!((frame_of(&inherit_box).0 - 40.0).abs() < 1e-3);
+    live.apply(&[
+        Command::Set {
+            object: ObjectRef::Loaded(4),
+            property: key("LayoutComponentStyle", "animationStyleType"),
+            value: CommandValue::Unsigned(0),
+        },
+        move_to(
+            ObjectRef::Id(200),
+            ObjectRef::Loaded(3),
+            Some(ObjectRef::Id(100)),
+        ),
+    ])
+    .expect("disable container transition and move custom box");
+    live.frame(0.0);
+    live.frame(0.1);
+    assert_eq!(frame_of(&custom_box).0, 0.0, "Custom box still glides");
+    assert_eq!(frame_of(&inherit_box).0, 0.0, "Inherit box now snaps");
+    assert_eq!(frame_of(&none_box).0, 40.0, "None box still snaps");
+}
+
+/// UNIV-8206: changing a container's transition after its `Inherit` children
+/// exist passes the new transition down: enabling a transition, changing its
+/// duration in the same batch as a move, and disabling it again.
+#[test]
+fn container_transition_change_after_children_exist_passes_down_to_inherit_children() {
+    let live = Live::load(&fixtures::empty_row(&[])).expect("empty row with no transition");
+    live.frame(0.0);
+
+    let inherit = [("animationStyleType", CommandValue::Unsigned(1))];
+    let mut batch = create_styled_box(100, ObjectRef::Loaded(3), None, &inherit);
+    batch.extend(create_styled_box(
+        200,
+        ObjectRef::Loaded(3),
+        Some(ObjectRef::Id(100)),
+        &inherit,
+    ));
+    live.apply(&batch).expect("create inherit children");
+    live.frame(0.0);
+    let a = live.object(100);
+    let b = live.object(200);
+    assert_eq!((frame_of(&a).0, frame_of(&b).0), (0.0, 40.0));
+
+    // With no container transition, a reorder snaps at once.
+    live.apply(&[move_to(
+        ObjectRef::Id(100),
+        ObjectRef::Loaded(3),
+        Some(ObjectRef::Id(200)),
+    )])
+    .expect("snap reorder");
+    live.frame(0.0);
+    assert_eq!((frame_of(&a).0, frame_of(&b).0), (40.0, 0.0));
+
+    // Turn on a 1.0 s linear transition on the container after the children exist.
+    live.apply(&[
+        Command::Set {
+            object: ObjectRef::Loaded(4),
+            property: key("LayoutComponentStyle", "animationStyleType"),
+            value: CommandValue::Unsigned(2),
+        },
+        Command::Set {
+            object: ObjectRef::Loaded(4),
+            property: key("LayoutComponentStyle", "interpolationType"),
+            value: CommandValue::Unsigned(1),
+        },
+        Command::Set {
+            object: ObjectRef::Loaded(4),
+            property: key("LayoutComponentStyle", "interpolationTime"),
+            value: CommandValue::Number(1.0),
+        },
+    ])
+    .expect("enable container transition");
+    live.frame(0.0);
+
+    // Move b after a: both inherit the container's new 1.0 s transition.
+    live.apply(&[move_to(
+        ObjectRef::Id(200),
+        ObjectRef::Loaded(3),
+        Some(ObjectRef::Id(100)),
+    )])
+    .expect("animated reorder");
+    live.frame(0.0);
+    live.frame(0.1);
+    assert_eq!((frame_of(&a).0, frame_of(&b).0), (40.0, 0.0));
+    for _ in 0..5 {
+        live.frame(0.1);
+    }
+    assert!(
+        (frame_of(&a).0 - 20.0).abs() < 1e-3,
+        "a mid 1.0 s glide: {:?}",
+        frame_of(&a)
+    );
+    assert!(
+        (frame_of(&b).0 - 20.0).abs() < 1e-3,
+        "b mid 1.0 s glide: {:?}",
+        frame_of(&b)
+    );
+    for _ in 0..5 {
+        live.frame(0.1);
+    }
+    assert!(frame_of(&a).0.abs() < 1e-3);
+    assert!((frame_of(&b).0 - 40.0).abs() < 1e-3);
+
+    // Shorten the container's duration to 0.5 s in the same batch as a move.
+    live.apply(&[
+        Command::Set {
+            object: ObjectRef::Loaded(4),
+            property: key("LayoutComponentStyle", "interpolationTime"),
+            value: CommandValue::Number(0.5),
+        },
+        move_to(
+            ObjectRef::Id(100),
+            ObjectRef::Loaded(3),
+            Some(ObjectRef::Id(200)),
+        ),
+    ])
+    .expect("shorten duration and reorder");
+    live.frame(0.0);
+    live.frame(0.1);
+    assert_eq!((frame_of(&a).0, frame_of(&b).0), (0.0, 40.0));
+    // After 0.5 s of glide, both have already arrived (would only be halfway at 1.0 s).
+    for _ in 0..5 {
+        live.frame(0.1);
+    }
+    assert!(
+        (frame_of(&a).0 - 40.0).abs() < 1e-3,
+        "a arrived in 0.5 s: {:?}",
+        frame_of(&a)
+    );
+    assert!(
+        frame_of(&b).0.abs() < 1e-3,
+        "b arrived in 0.5 s: {:?}",
+        frame_of(&b)
+    );
+
+    // Turn the container's transition off (animationStyleType only) and verify children snap.
+    live.apply(&[Command::Set {
+        object: ObjectRef::Loaded(4),
+        property: key("LayoutComponentStyle", "animationStyleType"),
+        value: CommandValue::Unsigned(0),
+    }])
+    .expect("disable container transition");
+    live.frame(0.0);
+    live.apply(&[move_to(
+        ObjectRef::Id(200),
+        ObjectRef::Loaded(3),
+        Some(ObjectRef::Id(100)),
+    )])
+    .expect("reorder after disabling transition");
+    live.frame(0.0);
+    assert_eq!(
+        (frame_of(&a).0, frame_of(&b).0),
+        (0.0, 40.0),
+        "children snap once container transition is disabled"
+    );
 }
 
 /// A moved focusable box keeps its focus node and its focus: the node is

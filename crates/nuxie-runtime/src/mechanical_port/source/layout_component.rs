@@ -1283,6 +1283,25 @@ impl LayoutComponent {
             std::ops::ControlFlow::Break(true)
         )
     }
+    /// Our layer (UNIV-7710, UNIV-8172): whether `drawable` (an authored
+    /// object or a layout box's hit proxy) is a leaving box or inside one in
+    /// its own artboard. The one rule shared by `Artboard::hit_test` and a
+    /// bound `StateMachineInstance`'s derived hit lists.
+    pub(crate) fn drawable_is_within_leaving_in_artboard(
+        drawable: &crate::mechanical_port::source::drawable::RuntimeDrawableOccurrence,
+    ) -> bool {
+        match drawable {
+            crate::mechanical_port::source::drawable::RuntimeDrawableOccurrence::Authored(
+                handle,
+            ) => Self::is_within_leaving_in_artboard(handle),
+            crate::mechanical_port::source::drawable::RuntimeDrawableOccurrence::RuntimeProxy(
+                proxy,
+            ) => proxy
+                .borrow()
+                .hittable_component()
+                .is_some_and(|handle| Self::is_within_leaving_in_artboard(&handle)),
+        }
+    }
     /// Up `object`'s artboard: `Break(true)` at a leaving box,
     /// `Continue(artboard)` at the artboard, `Break(false)` off any
     /// artboard.

@@ -190,6 +190,7 @@ impl RuntimeArtboardDirtyHandle {
     }
     /// Our layer (UNIV-7604): whether a state machine instance is bound to
     /// this artboard instance and still alive.
+    #[cfg(test)]
     pub(crate) fn has_bound_state_machine(&self) -> bool {
         self.0
             .bound_machines
@@ -5740,6 +5741,14 @@ impl Artboard {
                 .unwrap_or(false)
     }
 
+    /// Our layer (UNIV-7710, UNIV-8172): whether any box of this artboard
+    /// instance is currently leaving.
+    pub(crate) fn has_exits(&self) -> bool {
+        self.command_tree
+            .as_ref()
+            .is_some_and(|tree| tree.has_exits())
+    }
+
     pub fn hit_test(&mut self, info: &mut HitInfo, transform: &Mat2D) -> Option<CoreHandle> {
         let mut matrix = *transform;
         if self.frame_origin {
@@ -5759,15 +5768,10 @@ impl Artboard {
         // Our layer (UNIV-7710): a leaving element takes no presses, nor
         // anything it mounts: the walk skips a host in it, so it never
         // enters that host's artboard.
-        let leaving = self
-            .command_tree
-            .as_ref()
-            .is_some_and(|tree| tree.has_exits());
+        let leaving = self.has_exits();
         let mut drawable = last;
         while let Some(current) = drawable {
-            let left = leaving
-                && matches!(&current, RuntimeDrawableOccurrence::Authored(handle)
-                    if LayoutComponent::is_within_leaving_in_artboard(handle));
+            let left = leaving && LayoutComponent::drawable_is_within_leaving_in_artboard(&current);
             if !current.is_hidden() && !left {
                 if let Some(core) = current.hit_test(info, &matrix) {
                     return Some(core);

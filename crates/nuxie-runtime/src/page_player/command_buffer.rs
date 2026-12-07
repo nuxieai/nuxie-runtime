@@ -1075,8 +1075,9 @@ pub fn batch_problem_code(problem: &BatchProblem) -> u32 {
         BatchProblem::ReadOnlyAtLoad { .. } => 24,
         BatchProblem::NamesAnAsset { .. } => 25,
         BatchProblem::DropNotLayoutBox(_) => 26,
-        // Since stage 2 (UNIV-7709), only for a drop that starts an exit.
-        BatchProblem::DropWhileStateMachineBound => 27,
+        // 27 was `DropWhileStateMachineBound`, lifted when a bound state
+        // machine's derived hit lists left out leaving boxes (UNIV-8172); it
+        // is retired.
         BatchProblem::DropRoot => 28,
         BatchProblem::DropNewObject(_) => 29,
         BatchProblem::DropInsideDrop { .. } => 30,

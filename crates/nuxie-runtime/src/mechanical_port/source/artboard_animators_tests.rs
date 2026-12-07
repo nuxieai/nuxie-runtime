@@ -1057,7 +1057,7 @@ fn c_leaves() -> Vec<Command> {
 /// An animator binds no state machine to the instance: a move of an element
 /// it does not key, and the drop that starts that element's exit, apply
 /// while it plays, and it plays on. The file's own machine instance, bound,
-/// refuses the drop that starts the same exit.
+/// also follows the drop that starts the same exit (UNIV-8172).
 #[test]
 fn an_animator_does_not_hold_back_an_unrelated_move_or_exit() {
     // Only boxes "a" and "b" are keyed.
@@ -1086,9 +1086,16 @@ fn an_animator_does_not_hold_back_an_unrelated_move_or_exit() {
         .instance
         .state_machine_at(0)
         .expect("the file's machine");
-    assert_eq!(
-        bound.apply(&c_leaves()).expect_err("refused").problem,
-        BatchProblem::DropWhileStateMachineBound
+    bound
+        .apply(&c_leaves())
+        .expect("drop with exit applies under a bound machine");
+    bound.frame(1.0 / 60.0);
+    assert!(
+        bound
+            .loaded(BOX_C as usize)
+            .with_downcast::<LayoutComponent, _>(LayoutComponent::is_leaving)
+            .expect("box c"),
+        "box c is leaving under a bound machine"
     );
 }
 

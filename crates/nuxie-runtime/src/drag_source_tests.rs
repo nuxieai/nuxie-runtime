@@ -1318,10 +1318,8 @@ fn drag_follow_lifecycle_hidden_leaving_dropped_and_rebound() {
         );
         approx(fx.opacity(&follower), 0.6);
 
-        // Main refuses Drop-with-exit while a state machine instance is bound
-        // (`DropWhileStateMachineBound`, lifted in #1559). Release the machine
-        // so the exit can run while the DragSource still holds displacement 60.
-        fx.playback = Playback::StaticArtboard;
+        // Drop-with-exit applies while the state machine is bound (UNIV-8172)
+        // and the DragSource still holds displacement 60.
         let mut drop_exit = fade_definition(200, 60, 1.0, 0.0);
         drop_exit.push(Command::Drop {
             element: ObjectRef::Loaded(CARD_IDX as u32),

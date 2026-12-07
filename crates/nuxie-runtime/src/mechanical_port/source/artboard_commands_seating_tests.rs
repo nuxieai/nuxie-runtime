@@ -1853,8 +1853,10 @@ fn random_create_and_move_batches_match_one_per_batch() {
 
         // Creates first (matching batch execution order where creates run before
         // moves, so single-batch and one-op-per-batch run in the same order).
+        // Each top-level create attaches under an existing layout parent (and
+        // may include nested children under the new box in the same op).
         for c in 0..create_count {
-            let parent = all_boxes[rng.usize(all_boxes.len())];
+            let parent = existing_boxes[rng.usize(existing_boxes.len())];
             let anchors = model.children.get(&parent).cloned().unwrap_or_default();
             let after = if anchors.is_empty() || rng.chance(1, 3) {
                 None

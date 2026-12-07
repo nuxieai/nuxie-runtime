@@ -7918,6 +7918,26 @@ impl LayoutComponent {
         });
     }
 
+    /// Cascade layout animation and direction from `source` into `target` and
+    /// its layout subtree (`cascade_layout_style_occurrence`).
+    pub fn cascade_layout_style_from_occurrence(source: &CoreHandle, target: &CoreHandle) -> bool {
+        let Some((interpolation, time, direction)) = source
+            .with(|object| {
+                let layout = object.as_layout_component()?;
+                Some((
+                    layout.interpolation(),
+                    layout.interpolation_time(),
+                    layout.actual_direction(),
+                ))
+            })
+            .flatten()
+        else {
+            return false;
+        };
+        let interpolator = Self::interpolator_occurrence(source);
+        Self::cascade_layout_style_occurrence(target, interpolation, interpolator, time, direction)
+    }
+
     pub fn cascade_layout_style_occurrence(
         owner: &CoreHandle,
         interpolation: LayoutStyleInterpolation,

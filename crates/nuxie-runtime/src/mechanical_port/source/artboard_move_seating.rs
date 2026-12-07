@@ -1150,7 +1150,11 @@ pub(super) fn apply_moves_unified(
         if !has_moved_ancestor {
             deformed.extend(Artboard::derive_from_ancestors_within(element));
         }
-        LayoutComponent::mark_layout_style_dirty_occurrence(element);
+        // Do not call `mark_layout_style_dirty_occurrence(element)` here: it
+        // clears `inherited_interpolation` until `Artboard::update(LAYOUT_STYLE)`,
+        // which runs after `update_pass_handle` lays out and commits bounds.
+        // `Artboard::rebuild_derived_lists` cascades layout styles from the
+        // final tree right after this batch instead (UNIV-8206).
         LayoutComponent::mark_layout_node_dirty_occurrence(element, false);
         for child in below {
             child.with_downcast::<

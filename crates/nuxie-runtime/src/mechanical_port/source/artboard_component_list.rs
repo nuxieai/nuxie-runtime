@@ -2973,26 +2973,7 @@ impl ArtboardComponentList {
             .with_downcast::<Self, _>(Self::layout_parent_handle)
             .flatten()
             .unwrap_or_else(|| artboard.core_handle().clone());
-        let (interpolation, time, direction) = from
-            .with(|object| {
-                let layout = object
-                    .as_layout_component()
-                    .expect("layout parent or artboard");
-                (
-                    layout.interpolation(),
-                    layout.interpolation_time(),
-                    layout.actual_direction(),
-                )
-            })
-            .expect("live layout source");
-        let interpolator = LayoutComponent::interpolator_occurrence(&from);
-        LayoutComponent::cascade_layout_style_occurrence(
-            &artboard.core_handle(),
-            interpolation,
-            interpolator,
-            time,
-            direction,
-        );
+        LayoutComponent::cascade_layout_style_from_occurrence(&from, &artboard.core_handle());
     }
 
     fn begin_add_artboard_at(

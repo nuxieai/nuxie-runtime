@@ -18466,6 +18466,50 @@ fn container_transition_change_after_children_exist_passes_down_to_inherit_child
         frame_of(&b)
     );
 
+    // Value-only batch (no rebuild): shorten duration to 0.25 s and widen b
+    // from 40 to 80 in the same batch so a's x moves from 40 to 80 at the new pace.
+    let value_only = live
+        .apply(&[
+            Command::Set {
+                object: ObjectRef::Loaded(4),
+                property: key("LayoutComponentStyle", "interpolationTime"),
+                value: CommandValue::Number(0.25),
+            },
+            Command::Set {
+                object: ObjectRef::Id(202),
+                property: key("LayoutCssStyle", "width"),
+                value: CommandValue::Number(80.0),
+            },
+        ])
+        .expect("value-only duration and width update");
+    assert!(!value_only.rebuilt, "value-only batch does not rebuild");
+    live.frame(0.0);
+    live.frame(0.125);
+    assert_eq!(frame_of(&a).0, 40.0, "a starts gliding from 40");
+    live.frame(0.125);
+    assert!(
+        (frame_of(&a).0 - 60.0).abs() < 1e-3,
+        "a halfway through 0.25 s glide (would be 50.0 at 0.5 s): {:?}",
+        frame_of(&a)
+    );
+    live.frame(0.125);
+    assert!(
+        (frame_of(&a).0 - 80.0).abs() < 1e-3,
+        "a arrived in 0.25 s: {:?}",
+        frame_of(&a)
+    );
+    // Restore b's width to 40 before the disable check.
+    live.apply(&[Command::Set {
+        object: ObjectRef::Id(202),
+        property: key("LayoutCssStyle", "width"),
+        value: CommandValue::Number(40.0),
+    }])
+    .expect("restore b width");
+    live.frame(0.0);
+    live.frame(1.0);
+    live.frame(1.0);
+    assert!((frame_of(&a).0 - 40.0).abs() < 1e-3);
+
     // Turn the container's transition off (animationStyleType only) and verify children snap.
     live.apply(&[Command::Set {
         object: ObjectRef::Loaded(4),

@@ -2514,6 +2514,11 @@ impl Artboard {
         // Our layer: `visibility: hidden` inherits through the tree as the
         // batch left it (css_layout/visibility.rs).
         crate::css_layout::visibility::resolve_tree(root);
+        // Our layer (UNIV-8206): layout animation and direction inherit
+        // through the tree as the batch left it, before the next layout solve
+        // commits bounds (`update_pass_handle` lays out before `Artboard::update`
+        // runs `LAYOUT_STYLE`).
+        Self::cascade_layout_style_for(root, root);
         Self::wire_dependencies_again(&ordered);
         Self::derive_draw_and_dependency_lists(root, &component_draw_rules, DependencySort::InFull);
         // A path, a path composer or a paint's effects may have put off
@@ -4860,25 +4865,7 @@ impl Artboard {
             }
         });
         if value.contains(ComponentDirt::LAYOUT_STYLE) {
-            let interpolation = root
-                .with_downcast::<Artboard, _>(|artboard| artboard.base.base.interpolation())
-                .expect("live Artboard layout tail");
-            let interpolator = LayoutComponent::interpolator_occurrence(root);
-            let (time, direction) = root
-                .with_downcast::<Artboard, _>(|artboard| {
-                    (
-                        artboard.base.base.interpolation_time(),
-                        artboard.base.base.actual_direction(),
-                    )
-                })
-                .expect("live Artboard layout tail");
-            let cascade_changed = LayoutComponent::cascade_layout_style_occurrence(
-                root,
-                interpolation,
-                interpolator,
-                time,
-                direction,
-            );
+            let cascade_changed = LayoutComponent::cascade_layout_style_from_occurrence(root, root);
             Self::sync_style_changes_with_update_handle(root, cascade_changed);
         }
         root.with_downcast_mut::<Artboard, _>(|artboard| {

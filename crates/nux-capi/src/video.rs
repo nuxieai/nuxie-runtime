@@ -1552,4 +1552,318 @@ mod occurrence_tests {
             nux_file_free(file);
         }
     }
+
+    fn two_video_asset_script_input_file() -> Vec<u8> {
+        let records = vec![
+            R {
+                type_key: 23,
+                properties: vec![],
+            },
+            R {
+                type_key: 60000,
+                properties: vec![
+                    P {
+                        key: 204,
+                        value: V::Uint(0),
+                    },
+                    P {
+                        key: 203,
+                        value: V::String("reel".into()),
+                    },
+                    P {
+                        key: 60000,
+                        value: V::String("asset:reel".into()),
+                    },
+                ],
+            },
+            R {
+                type_key: 60000,
+                properties: vec![
+                    P {
+                        key: 204,
+                        value: V::Uint(1),
+                    },
+                    P {
+                        key: 203,
+                        value: V::String("trailer".into()),
+                    },
+                    P {
+                        key: 60000,
+                        value: V::String("asset:trailer".into()),
+                    },
+                ],
+            },
+            R {
+                type_key: 1,
+                properties: vec![
+                    P {
+                        key: 7,
+                        value: V::Double(200.0),
+                    },
+                    P {
+                        key: 8,
+                        value: V::Double(120.0),
+                    },
+                ],
+            },
+            R {
+                type_key: 603,
+                properties: vec![P {
+                    key: 5,
+                    value: V::Uint(0),
+                }],
+            },
+            R {
+                type_key: 60009,
+                properties: vec![
+                    P {
+                        key: 5,
+                        value: V::Uint(1),
+                    },
+                    P {
+                        key: 4,
+                        value: V::String("clip".into()),
+                    },
+                    P {
+                        key: 60049,
+                        value: V::Uint(0),
+                    },
+                ],
+            },
+        ];
+        nuxie_binary::encode_runtime_file(
+            &nuxie_binary::RuntimeFile::from_fixture_records(records).unwrap(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn script_input_video_visit_videos_reports_asset_id_and_updates_on_swap() {
+        let bytes = two_video_asset_script_input_file();
+        unsafe extern "C" fn collect(data: *mut c_void, info: *const NuxVideoInfo) {
+            let info = unsafe { &*info };
+            unsafe { &mut *data.cast::<Vec<(usize, u32)>>() }
+                .push((info.component_id, info.asset_id));
+        }
+        let (mut file, mut artboard, mut player, mut result) = (
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+        );
+        let capabilities = NuxVideoPlaybackCapabilities {
+            playback_available: 1,
+            ..Default::default()
+        };
+        unsafe {
+            assert_eq!(
+                nux_file_import_with_video_capabilities(
+                    bytes.as_ptr(),
+                    bytes.len(),
+                    &NuxRenderCallbacks::default(),
+                    &capabilities,
+                    &mut file,
+                    &mut result
+                ),
+                NuxStatus::Ok
+            );
+            nux_capi_result_free(result);
+            assert_eq!(
+                nux_artboard_instance_new(file, 0, &mut artboard),
+                NuxStatus::Ok
+            );
+            assert_eq!(nux_player_new_static(artboard, &mut player), NuxStatus::Ok);
+
+            let mut initial: Vec<(usize, u32)> = Vec::new();
+            assert_eq!(
+                nux_player_visit_videos(player, Some(collect), ptr::from_mut(&mut initial).cast()),
+                NuxStatus::Ok
+            );
+            assert_eq!(initial.len(), 1);
+            assert_eq!(
+                initial[0].1, 0,
+                "nux_player_visit_videos must report initial VideoAsset id 0"
+            );
+
+            let root = (&*player)
+                .artboard
+                .instance
+                .borrow()
+                .native_handle()
+                .core_handle();
+            let rust_initial = nuxie::video::artboard_videos(&root);
+            assert_eq!(rust_initial.len(), 1);
+            assert_eq!(
+                rust_initial[0].with_downcast::<Video, _>(Video::asset_id),
+                Some(0),
+                "artboard_videos must report initial VideoAsset id 0"
+            );
+
+            // Mid-life swap to VideoAsset 1 ("trailer").
+            let input = (&*player)
+                .artboard
+                .instance
+                .borrow()
+                .object_handle(2)
+                .expect("ScriptInputVideo handle");
+            assert!(
+                nuxie_runtime::source::generated::core_registry::CoreRegistry::set_uint_handle(
+                    &input, 60049, 1
+                )
+            );
+
+            let mut swapped: Vec<(usize, u32)> = Vec::new();
+            assert_eq!(
+                nux_player_visit_videos(player, Some(collect), ptr::from_mut(&mut swapped).cast()),
+                NuxStatus::Ok
+            );
+            assert_eq!(swapped.len(), 1);
+            assert_ne!(swapped[0].0, initial[0].0);
+            assert_eq!(
+                swapped[0].1, 1,
+                "nux_player_visit_videos must report updated VideoAsset id 1"
+            );
+
+            let rust_swapped = nuxie::video::artboard_videos(&root);
+            assert_eq!(rust_swapped.len(), 1);
+            assert_eq!(
+                rust_swapped[0].with_downcast::<Video, _>(Video::asset_id),
+                Some(1),
+                "artboard_videos must report updated VideoAsset id 1"
+            );
+
+            nux_player_free(player);
+            nux_artboard_instance_free(artboard);
+            nux_file_free(file);
+        }
+    }
+
+    #[test]
+    fn script_input_video_swap_prunes_retired_hidden_video_ids() {
+        let bytes = two_video_asset_script_input_file();
+        unsafe extern "C" fn collect(data: *mut c_void, info: *const NuxVideoInfo) {
+            let info = unsafe { &*info };
+            unsafe { &mut *data.cast::<Vec<(usize, u32)>>() }
+                .push((info.component_id, info.asset_id));
+        }
+        let (mut file, mut artboard, mut player, mut result) = (
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+        );
+        let capabilities = NuxVideoPlaybackCapabilities {
+            playback_available: 1,
+            ..Default::default()
+        };
+        unsafe {
+            assert_eq!(
+                nux_file_import_with_video_capabilities(
+                    bytes.as_ptr(),
+                    bytes.len(),
+                    &NuxRenderCallbacks::default(),
+                    &capabilities,
+                    &mut file,
+                    &mut result
+                ),
+                NuxStatus::Ok
+            );
+            nux_capi_result_free(result);
+            assert_eq!(
+                nux_artboard_instance_new(file, 0, &mut artboard),
+                NuxStatus::Ok
+            );
+            assert_eq!(nux_player_new_static(artboard, &mut player), NuxStatus::Ok);
+
+            let input = (&*player)
+                .artboard
+                .instance
+                .borrow()
+                .object_handle(2)
+                .expect("ScriptInputVideo handle");
+            let mut live = LiveVideoOccurrences::default();
+            let mut hosted_index = nuxie::hosted_scene::HostedIndex::default();
+            {
+                let instance = (&*player).artboard.instance.borrow();
+                assert_eq!(live.refresh(&instance, 0, &mut hosted_index), Ok(()));
+            }
+            assert_eq!(live.ids.len(), 1);
+            assert_eq!(live.by_id.len(), 1);
+
+            let mut retired_ids = Vec::new();
+            let mut first: Vec<(usize, u32)> = Vec::new();
+            assert_eq!(
+                nux_player_visit_videos(player, Some(collect), ptr::from_mut(&mut first).cast()),
+                NuxStatus::Ok
+            );
+            retired_ids.push(first[0].0);
+
+            const SWITCHES: u32 = 10;
+            for step in 1..=SWITCHES {
+                let target_asset = step % 2;
+                assert!(
+                    nuxie_runtime::source::generated::core_registry::CoreRegistry::set_uint_handle(
+                        &input,
+                        60049,
+                        target_asset
+                    )
+                );
+                // Refresh LiveVideoOccurrences (simulating record-file visits
+                // across steps where membership_revision stays unchanged on a
+                // SetClass::Value asset swap).
+                {
+                    let instance = (&*player).artboard.instance.borrow();
+                    assert_eq!(
+                        live.refresh(&instance, u64::from(step), &mut hosted_index),
+                        Ok(())
+                    );
+                }
+                let mut current: Vec<(usize, u32)> = Vec::new();
+                assert_eq!(
+                    nux_player_visit_videos(
+                        player,
+                        Some(collect),
+                        ptr::from_mut(&mut current).cast()
+                    ),
+                    NuxStatus::Ok
+                );
+                assert_eq!(current.len(), 1);
+                if step < SWITCHES {
+                    retired_ids.push(current[0].0);
+                }
+            }
+
+            assert_eq!(
+                live.ids.len(),
+                1,
+                "LiveVideoOccurrences::ids must drop retired hidden videos after {SWITCHES} swaps"
+            );
+            assert_eq!(
+                live.by_id.len(),
+                1,
+                "LiveVideoOccurrences::by_id must drop retired hidden videos after {SWITCHES} swaps"
+            );
+            assert_eq!(
+                (&*player)
+                    .artboard
+                    .video_occurrences
+                    .borrow()
+                    .legacy
+                    .ids
+                    .len(),
+                1,
+                "LegacyVideoOccurrences::ids must stay at 1 entry after {SWITCHES} swaps"
+            );
+            for retired in retired_ids {
+                assert_eq!(
+                    nux_player_video_command(player, retired, 1, 0.0, 0),
+                    NuxStatus::NotFound
+                );
+            }
+
+            nux_player_free(player);
+            nux_artboard_instance_free(artboard);
+            nux_file_free(file);
+        }
+    }
 }

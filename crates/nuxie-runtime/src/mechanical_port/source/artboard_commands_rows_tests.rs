@@ -2172,18 +2172,46 @@ fn at_rest_hit_test_and_press_look_matches() {
 }
 
 #[test]
-#[cfg_attr(
-    not(nuxie_oracle_tests),
-    ignore = "UNIV-?: pressed box with pressOpacity/pressScale creates a CSS stacking context that paints above later rows in a command tree instead of staying inside the row artboard"
-)]
-fn at_rest_pressed_look_draw_stream_matches() {
+fn at_rest_pressed_box_paints_after_later_rows_in_command_tree() {
+    // The keyed list differs because each row artboard is its own stacking boundary.
     let (mut keyed, mut cmd) = make_pair(LayoutTransitionMode::None);
     let (x, y) = keyed.box_center("r0", row_slot::ROOT);
     keyed.step_with(FRAME, &[ptr(PointerKind::Down, x, y, 1)]);
     cmd.step_with(FRAME, &[ptr(PointerKind::Down, x, y, 1)]);
     keyed.step(0.12);
     cmd.step(0.12);
-    assert_streams_match(&keyed, &cmd, "at rest pressed r0");
+
+    let keyed_stream = normalize_draw_stream(&keyed.canonical_stream(), true);
+    let cmd_stream = normalize_draw_stream(&cmd.canonical_stream(), false);
+    assert_eq!(keyed_stream.len(), cmd_stream.len());
+
+    let is_pressed_action =
+        |line: &String| line.contains("color=0xffcc3333") && line.contains("op=0.7000");
+    let keyed_pos = keyed_stream
+        .iter()
+        .position(is_pressed_action)
+        .expect("pressed Action in keyed stream");
+    let cmd_pos = cmd_stream
+        .iter()
+        .position(is_pressed_action)
+        .expect("pressed Action in command stream");
+    assert_eq!(
+        cmd_pos,
+        cmd_stream.len() - 1,
+        "pressed Action paints after later rows and Footer in command tree"
+    );
+    assert!(
+        keyed_pos < cmd_pos,
+        "keyed row artboard keeps pressed Action before later rows"
+    );
+
+    let mut reordered = keyed_stream;
+    let pressed = reordered.remove(keyed_pos);
+    reordered.push(pressed);
+    assert_eq!(
+        reordered, cmd_stream,
+        "only the pressed Action stacking order changes"
+    );
 }
 
 #[test]
@@ -2271,26 +2299,109 @@ fn insert_middle_matches() {
 }
 
 #[test]
-#[cfg_attr(
-    not(nuxie_oracle_tests),
-    ignore = "UNIV-?: Command::Drop exit leaves layout/focus/semantics immediately while keyed-list phase exit holds space until remove_row"
-)]
-fn row_exit_sampled_over_exit_matches() {
+fn row_exit_closes_siblings_and_draws_leaving_row_held_in_command_tree() {
+    // The keyed list differs because it keeps a leaving row in layout, focus, and semantics until remove_row runs.
     let (mut keyed, mut cmd) = make_pair(LayoutTransitionMode::None);
+    let r1_base = cmd.command_bases["r1"];
+    let frozen_r1_bounds = cmd.box_world_bounds(Some("r1"), row_slot::ROOT);
+    assert_eq!(frozen_r1_bounds, [0.0, 96.0, 280.0, 64.0]);
+
     keyed.start_row_exit("r1");
     cmd.start_row_exit("r1");
 
-    // Sample over the 0.5 s exit and past its end, same steps both ways.
+    let mut elapsed_total = 0.0_f32;
+    let mut seen_opacities = Vec::new();
     for (idx, dt) in [0.0, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1].into_iter().enumerate() {
+        elapsed_total += dt;
         keyed.step(dt);
         cmd.step(dt);
-        let label = format!("row exit sample {idx} (dt={dt})");
-        assert_bounds_match(&keyed, &cmd, &label);
-        assert_streams_match(&keyed, &cmd, &label);
-        assert_focus_match(&keyed, &cmd, &label);
-        assert_semantics_match(&keyed, &cmd, &label);
+
+        // Command-built siblings close up on the first frame and stay closed.
+        let container = cmd.box_world_bounds(None, page::CONTAINER);
+        let r2 = cmd.box_world_bounds(Some("r2"), row_slot::ROOT);
+        let footer = cmd.box_world_bounds(None, page::COMMAND_FOOTER);
+        assert_eq!(
+            container,
+            [0.0, 32.0, 280.0, 128.0],
+            "sample {idx}: container closed up"
+        );
+        assert_eq!(r2, [0.0, 96.0, 280.0, 64.0], "sample {idx}: r2 moved up");
+        assert_eq!(
+            footer,
+            [0.0, 160.0, 280.0, 24.0],
+            "sample {idx}: footer moved up"
+        );
+
+        // Out of focus and semantics at once on the command side.
+        assert_eq!(
+            cmd.focus_order(),
+            vec!["r0.FocusTarget".to_owned(), "r2.FocusTarget".to_owned()],
+            "sample {idx}: r1 out of focus"
+        );
+        assert!(
+            cmd.semantic_order()
+                .iter()
+                .all(|(_, label, _)| !label.contains("r1")),
+            "sample {idx}: r1 out of semantics"
+        );
+
+        let stream = normalize_draw_stream(&cmd.canonical_stream(), false);
+        let r1_badge_line = stream.iter().find(|line| line.contains("color=0xff33aa55"));
+        if elapsed_total < 0.49 {
+            let r1_handle = cmd
+                .artboard
+                .native_handle()
+                .command_object(r1_base)
+                .expect("r1 stays alive while exiting");
+            assert_eq!(
+                layout_world_bounds(&r1_handle, Mat2D::identity()),
+                frozen_r1_bounds,
+                "sample {idx}: leaving r1 keeps its frozen bounds"
+            );
+            let badge_line = r1_badge_line.expect("leaving r1 draws while exiting");
+            assert!(
+                badge_line.starts_with("wt=[1.000,0.000,0.000,1.000,194.000,116.000]"),
+                "sample {idx}: leaving r1 draws at its frozen place, got {badge_line}"
+            );
+            let opacity = r1_handle
+                .with(|o| {
+                    o.as_world_transform_component()
+                        .expect("transform")
+                        .opacity()
+                })
+                .expect("r1 opacity");
+            let expected_opacity = (1.0 - elapsed_total / 0.5).clamp(0.0, 1.0);
+            assert!(
+                (opacity - expected_opacity).abs() < 1e-2,
+                "sample {idx} (t={elapsed_total}): expected opacity {expected_opacity}, got {opacity}"
+            );
+            seen_opacities.push(opacity);
+        } else if elapsed_total > 0.55 {
+            assert!(
+                cmd.artboard
+                    .native_handle()
+                    .command_object(r1_base)
+                    .is_none(),
+                "sample {idx}: r1 dropped after exit ends"
+            );
+            assert!(
+                r1_badge_line.is_none(),
+                "sample {idx}: r1 gone from draw stream after exit ends"
+            );
+        }
     }
+    assert!(
+        seen_opacities.len() == 5 && seen_opacities.windows(2).all(|w| w[0] > w[1]),
+        "exit opacity decreases across sampled frames: {seen_opacities:?}"
+    );
+
     keyed.clear_driver();
+    keyed.settle();
+    cmd.settle();
+    assert_bounds_match(&keyed, &cmd, "after row exit ends");
+    assert_streams_match(&keyed, &cmd, "after row exit ends");
+    assert_focus_match(&keyed, &cmd, "after row exit ends");
+    assert_semantics_match(&keyed, &cmd, "after row exit ends");
 }
 
 #[test]

@@ -2196,7 +2196,7 @@ end
         page.board.native_handle().advance_default(1.0 / 60.0);
         let after_update = page.draw_stream();
         assert!(
-            after_update.contains("drawImage image={id=2,width=24,height=14"),
+            after_update.contains("drawImage image={id=1,width=24,height=14"),
             "replaced image must draw: {after_update}"
         );
         assert!(

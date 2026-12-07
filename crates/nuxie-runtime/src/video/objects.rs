@@ -193,6 +193,9 @@ impl Video {
     pub fn asset_id(&self) -> u32 {
         self.image.asset_id()
     }
+    pub(crate) fn set_asset_id(&mut self, asset_id: u32) {
+        self.image.base.set_asset_id_value(asset_id);
+    }
     pub fn asset(&self) -> Option<CoreHandle> {
         self.image.file_asset_referencer.asset()
     }

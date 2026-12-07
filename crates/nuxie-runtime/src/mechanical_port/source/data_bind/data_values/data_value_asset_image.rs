@@ -44,13 +44,13 @@ impl ImageAsset {
         if let Some(asset) = self.core_asset.borrow().as_ref() {
             return asset.clone();
         }
-        let mut asset = CoreImageAsset::default();
+        let asset = context
+            .insert_sibling(CoreImageAsset::default())
+            .expect("live image asset arena");
         // Move the retained payload into the Core occurrence; the wrapper reads
         // that same owner thereafter, so host writes cannot leave a stale copy.
-        asset.set_render_image(self.image.borrow_mut().take());
-        let asset = context
-            .insert_sibling(asset)
-            .expect("live image asset arena");
+        let image = self.image.borrow_mut().take();
+        CoreImageAsset::set_render_image_occurrence(&asset, image);
         *self.core_asset.borrow_mut() = Some(asset.clone());
         asset
     }

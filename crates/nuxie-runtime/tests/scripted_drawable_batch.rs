@@ -2254,6 +2254,16 @@ end
                 .expect("live ImageAsset");
             assert!(decoded, "late png decodes");
 
+            // The browser decode completes later; its callback notifies with
+            // no borrow of the asset held.
+            page.board.native_handle().advance_default(1.0 / 60.0);
+            let pending = page.draw_stream();
+            assert!(
+                !pending.contains("drawImage"),
+                "the script sees the picture only once its decode completes: {pending}"
+            );
+            ImageAsset::decoded_async(&asset);
+
             page.board.native_handle().advance_default(1.0 / 60.0);
             let after_update = page.draw_stream();
             assert!(

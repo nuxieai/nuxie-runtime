@@ -988,6 +988,11 @@ impl StateMachineInstance {
         self.native
             .with_instance_mut(|machine| machine.set_drag_start_distance(distance_points));
     }
+    /// Pass the player's Reduce Motion preference to this machine.
+    pub(crate) fn set_reduce_motion(&mut self, on: bool) {
+        self.native
+            .with_instance_mut(|machine| machine.set_reduce_motion(on));
+    }
     pub fn pointer_down_at(
         &mut self,
         x: f32,

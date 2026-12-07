@@ -3285,6 +3285,7 @@ impl HitComponent for HitTextStyleRuns {
                 let mut result = HitResult::None;
                 if running_can_hit {
                     sm.set_drag_start_distance(machine.drag_start_distance());
+                    sm.set_reduce_motion(machine.reduce_motion());
                     match hit_type {
                         ListenerType::Down => {
                             result = sm.pointer_down(position, pointer_id, button);
@@ -3603,6 +3604,7 @@ impl HitComponent for HitNestedArtboard {
                     nested.pointer_miss(local, hit_type, timestamp, pointer_id, button);
                 } else if can_hit {
                     nested.set_drag_start_distance(outer.drag_start_distance());
+                    nested.set_reduce_motion(outer.reduce_motion());
                     result = match hit_type {
                         ListenerType::Down => {
                             nested.set_pointer_scroll_clock(outer.pointer_scroll_clock());
@@ -3632,6 +3634,7 @@ impl HitComponent for HitNestedArtboard {
                         _ => result,
                     };
                 } else if hit_type == ListenerType::Exit {
+                    nested.set_reduce_motion(outer.reduce_motion());
                     nested.pointer_exit(local, pointer_id);
                 } else if matches!(
                     hit_type,
@@ -3994,6 +3997,7 @@ impl HitComponent for HitComponentList {
                 let _dispatch = HostDispatchScope::new(nested);
                 if running_can_hit {
                     nested.set_drag_start_distance(outer.drag_start_distance());
+                    nested.set_reduce_motion(outer.reduce_motion());
                     match hit_type {
                         ListenerType::Down => {
                             nested.set_pointer_scroll_clock(outer.pointer_scroll_clock());
@@ -8479,6 +8483,24 @@ impl StateMachineInstance {
         self.input_extras()
             .and_then(|extras| extras.drag_start_distance)
             .unwrap_or(crate::drag_source::DEFAULT_DRAG_START_DISTANCE_POINTS)
+    }
+
+    /// Record whether the player's host asks for reduced motion. Stored in the
+    /// lazy `input_extras` sidecar so `StateMachineInstance` keeps its 512-byte
+    /// size and allocates nothing while Reduce Motion is off.
+    pub fn set_reduce_motion(&mut self, on: bool) {
+        if !on {
+            if let Some(extras) = self.input_extras.borrow_mut().get_mut() {
+                extras.reduce_motion = false;
+            }
+            return;
+        }
+        self.ensure_input_extras().reduce_motion = true;
+    }
+
+    pub fn reduce_motion(&self) -> bool {
+        self.input_extras()
+            .is_some_and(|extras| extras.reduce_motion)
     }
 
     pub fn pointer_down_at(

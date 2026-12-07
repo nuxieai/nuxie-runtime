@@ -430,6 +430,10 @@ impl Transitions {
         self.reduce_motion = on;
     }
 
+    pub(crate) fn reduce_motion(&self) -> bool {
+        self.reduce_motion
+    }
+
     /// The player's step is presented: what is attached or shown from now
     /// on was not drawn in it.
     pub(crate) fn presented(&mut self) {
@@ -480,7 +484,7 @@ impl Transitions {
         if let (Some(at), Some(_)) = (at, &timing) {
             let running = &self.running[at];
             if running.end == value
-                && !(self.reduce_motion && running.reducible)
+                && !lands_under_reduce_motion(self.reduce_motion, running.reducible)
                 && has_before_change_style(target, self.presented)
             {
                 return Some(false);
@@ -538,7 +542,7 @@ impl Transitions {
             return true;
         };
         timing.duration + timing.delay <= 0.0
-            || (self.reduce_motion && timing.reducible)
+            || lands_under_reduce_motion(self.reduce_motion, timing.reducible)
             || attached_at >= self.presented
             || !has_before_change_style(target, self.presented)
     }
@@ -567,7 +571,7 @@ impl Transitions {
                 .unwrap_or(true)
                 || record_for(&running.target, running.key).is_none();
             let lands = cancelled
-                || (reduce_motion && running.reducible)
+                || lands_under_reduce_motion(reduce_motion, running.reducible)
                 || crate::live_move::carries(root, &running.target);
             running.elapsed += elapsed;
             let done = running.done_at(running.elapsed);
@@ -681,9 +685,17 @@ fn show_now(running: &Running, shown: Driven) {
     }
 }
 
+/// Whether reduced motion lands a transition whose `reducible` flag is set.
+/// Shared by `Transitions` (driver writes and ticks) and `NumberTransition`
+/// (`DragSource` spring-back).
+pub(crate) fn lands_under_reduce_motion(reduce_motion: bool, reducible: bool) -> bool {
+    reduce_motion && reducible
+}
+
 /// A standalone number transition driven by a `PropertyTransition` record on
 /// `target`'s `key` (used by `DragSource` spring-back so it shares timing,
-/// delay, cubic, and spring evaluation with CSS property transitions).
+/// delay, cubic, spring, and Reduce Motion evaluation with CSS property
+/// transitions).
 pub(crate) struct NumberTransition {
     running: Running,
     end: f32,
@@ -692,12 +704,20 @@ pub(crate) struct NumberTransition {
 impl NumberTransition {
     /// Start a number transition from `from` to `to` using the first
     /// `PropertyTransition` record under `target` for `key`. Returns `None`
-    /// when no matching record exists or its combined duration and delay is
-    /// not above zero.
-    pub(crate) fn start(target: &CoreHandle, key: u16, from: f32, to: f32) -> Option<Self> {
+    /// when no matching record exists, its combined duration and delay is not
+    /// above zero, or `reduce_motion` lands a reducible record at once.
+    pub(crate) fn start(
+        target: &CoreHandle,
+        key: u16,
+        from: f32,
+        to: f32,
+        reduce_motion: bool,
+    ) -> Option<Self> {
         let record = record_for(target, key)?;
         let timing = Timing::of(&record)?;
-        if timing.duration + timing.delay <= 0.0 {
+        if timing.duration + timing.delay <= 0.0
+            || lands_under_reduce_motion(reduce_motion, timing.reducible)
+        {
             return None;
         }
         let running = Running::new(
@@ -708,6 +728,11 @@ impl NumberTransition {
             &timing,
         );
         Some(Self { running, end: to })
+    }
+
+    /// Whether this running transition lands at once under `reduce_motion`.
+    pub(crate) fn lands_under_reduce_motion(&self, reduce_motion: bool) -> bool {
+        lands_under_reduce_motion(reduce_motion, self.running.reducible)
     }
 
     /// The current eased value at `elapsed`.

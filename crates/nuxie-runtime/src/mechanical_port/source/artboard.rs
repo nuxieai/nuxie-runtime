@@ -1410,6 +1410,36 @@ impl Artboard {
         })
     }
 
+    /// Our layer (UNIV-7604): land every reducible `DragSource` spring-back on
+    /// `root` or any advancing hosted nested artboard or live component-list
+    /// row beneath it when Reduce Motion is active. Returns whether any landed.
+    pub(crate) fn land_reducible_drag_spring_backs(root: &CoreHandle) -> bool {
+        let mut to_land = Vec::new();
+        let mut visited: Option<Vec<(usize, usize, u64)>> = None;
+        Self::walk_advancing_artboards(root, false, &mut visited, &mut |artboard| {
+            if !artboard.base.base.is_css_mode() {
+                return false;
+            }
+            for component in &artboard.advancing_components {
+                let owner = component.owner();
+                let reducible = owner
+                    .with_downcast::<crate::drag_source::DragSource, _>(
+                        crate::drag_source::DragSource::has_reducible_spring_back,
+                    )
+                    .unwrap_or(false);
+                if reducible {
+                    to_land.push(owner.clone());
+                }
+            }
+            false
+        });
+        let mut landed = false;
+        for owner in &to_land {
+            landed |= crate::drag_source::DragSource::land_reducible_spring_back_occurrence(owner);
+        }
+        landed
+    }
+
     /// Our layer (UNIV-8132, UNIV-8142): whether `predicate` holds on `root`
     /// or any hosted artboard instance that its parent host will advance
     /// (`NestedArtboard::advances_hosted_instance`,
@@ -1417,32 +1447,35 @@ impl Artboard {
     /// no hosted artboards or component lists are present.
     fn any_advancing_artboard(root: &CoreHandle, predicate: &impl Fn(&Artboard) -> bool) -> bool {
         let mut visited: Option<Vec<(usize, usize, u64)>> = None;
-        Self::any_advancing_artboard_walk(root, predicate, &mut visited)
+        Self::walk_advancing_artboards(root, true, &mut visited, &mut |artboard| {
+            predicate(artboard)
+        })
     }
 
-    fn any_advancing_artboard_walk(
+    fn walk_advancing_artboards(
         root: &CoreHandle,
-        predicate: &impl Fn(&Artboard) -> bool,
+        stop_on_true: bool,
         visited: &mut Option<Vec<(usize, usize, u64)>>,
+        visitor: &mut impl FnMut(&Artboard) -> bool,
     ) -> bool {
         let (own, has_hosts) = root
             .with_downcast::<Artboard, _>(|artboard| {
-                let own = predicate(artboard);
+                let own = visitor(artboard);
                 let has_hosts = !artboard.nested_artboards().is_empty()
                     || !artboard.artboard_component_lists().is_empty();
                 (own, has_hosts)
             })
             .unwrap_or((false, false));
-        if own {
+        if stop_on_true && own {
             return true;
         }
         if !has_hosts {
-            return false;
+            return own;
         }
         let seen = visited.get_or_insert_with(Vec::new);
         let key = root.identity_key();
         if seen.contains(&key) {
-            return false;
+            return own;
         }
         seen.push(key);
         let (nested_artboards, component_lists) = root
@@ -1453,6 +1486,7 @@ impl Artboard {
                 )
             })
             .unwrap_or_default();
+        let mut found = own;
         for nested in nested_artboards {
             let child = nested
                 .with(|object| {
@@ -1463,10 +1497,17 @@ impl Artboard {
                         .flatten()
                 })
                 .flatten();
-            if let Some(child) = child
-                && Self::any_advancing_artboard_walk(&child.core_handle(), predicate, visited)
-            {
-                return true;
+            if let Some(child) = child {
+                let hit = Self::walk_advancing_artboards(
+                    &child.core_handle(),
+                    stop_on_true,
+                    visited,
+                    visitor,
+                );
+                if stop_on_true && hit {
+                    return true;
+                }
+                found |= hit;
             }
         }
         for list in component_lists {
@@ -1476,12 +1517,19 @@ impl Artboard {
                 )
                 .unwrap_or_default();
             for child in children {
-                if Self::any_advancing_artboard_walk(&child.core_handle(), predicate, visited) {
+                let hit = Self::walk_advancing_artboards(
+                    &child.core_handle(),
+                    stop_on_true,
+                    visited,
+                    visitor,
+                );
+                if stop_on_true && hit {
                     return true;
                 }
+                found |= hit;
             }
         }
-        false
+        found
     }
 
     /// Our layer (UNIV-7944): give every hosted nested artboard and live

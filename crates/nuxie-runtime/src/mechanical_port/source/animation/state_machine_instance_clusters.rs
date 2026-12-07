@@ -158,6 +158,7 @@ pub(super) struct SMIInputExtras {
     pub queued_semantic_events: Vec<QueuedSemanticEvent>,
     pub swipes: Vec<(u64, crate::drag_source::SwipeReport)>,
     pub drag_start_distance: Option<f32>,
+    pub reduce_motion: bool,
 }
 
 #[derive(Default)]

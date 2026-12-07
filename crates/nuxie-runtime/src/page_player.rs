@@ -638,6 +638,7 @@ impl PagePlayer {
                     boundary.poisoned.set(true);
                     return failure(ErrorKind::ReentrantCall, "player transitions are active");
                 };
+                let reduce_motion = transitions.reduce_motion();
                 ticked = transitions.tick(&root, prepared.elapsed_seconds);
                 drop(transitions);
                 if flushed {
@@ -675,6 +676,7 @@ impl PagePlayer {
                 match self.input_machine(playback) {
                     Ok(Some(mut machine)) => {
                         machine.set_drag_start_distance(self.drag_start_distance.0.get());
+                        machine.set_reduce_motion(reduce_motion);
                         for pointer in prepared.pointers.iter().copied() {
                             pointer_results.push(apply_player_pointer(&mut machine, pointer));
                         }
@@ -699,6 +701,11 @@ impl PagePlayer {
                         boundary.poisoned.set(true);
                         return Err(error);
                     }
+                }
+                if reduce_motion
+                    && crate::Artboard::land_reducible_drag_spring_backs(&root.core_handle())
+                {
+                    ticked.wrote = true;
                 }
                 match playback {
                     Playback::StateMachine(machine) => {

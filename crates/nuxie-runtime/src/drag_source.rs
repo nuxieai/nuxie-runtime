@@ -217,6 +217,14 @@ impl DragSource {
         self.spring_back.is_some()
     }
 
+    /// Whether a reducible spring-back transition is currently running on this
+    /// source (and therefore lands at once under Reduce Motion).
+    pub(crate) fn has_reducible_spring_back(&self) -> bool {
+        self.spring_back
+            .as_ref()
+            .is_some_and(|transition| transition.lands_under_reduce_motion(true))
+    }
+
     /// The `LayoutComponent` this drag source moves, if its parent is one.
     pub fn parent_layout_box(&self) -> Option<CoreHandle> {
         self.component
@@ -297,8 +305,8 @@ impl DragSource {
 
     /// End an active drag and spring back to rest (`0.0`) using the parent
     /// box's `PropertyTransition` on `x` (13) or `y` (14), or return at once
-    /// if none is attached.
-    fn begin_spring_back_occurrence(owner: &CoreHandle) {
+    /// if none is attached or if Reduce Motion lands a reducible transition.
+    fn begin_spring_back_occurrence(owner: &CoreHandle, reduce_motion: bool) {
         let state = owner
             .with_downcast_mut::<Self, _>(|drag| {
                 drag.is_dragging = false;
@@ -323,7 +331,9 @@ impl DragSource {
             FollowAxis::X => NodeBase::X_PROPERTY_KEY,
             FollowAxis::Y => NodeBase::Y_PROPERTY_KEY,
         };
-        if let Some(transition) = NumberTransition::start(&parent, property_key, start, 0.0) {
+        if let Some(transition) =
+            NumberTransition::start(&parent, property_key, start, 0.0, reduce_motion)
+        {
             let initial = transition.value();
             owner.with_downcast_mut::<Self, _>(|drag| {
                 drag.spring_back = Some(transition);
@@ -336,6 +346,27 @@ impl DragSource {
                 drag.displacement = 0.0;
             });
             Self::write_parent_offset(&parent, axis, 0.0);
+        }
+    }
+
+    /// Land a running reducible spring-back at rest (`0.0`) when Reduce Motion
+    /// is active. Returns whether a spring-back landed.
+    pub(crate) fn land_reducible_spring_back_occurrence(owner: &CoreHandle) -> bool {
+        let landed = owner
+            .with_downcast_mut::<Self, _>(|drag| {
+                if !drag.has_reducible_spring_back() {
+                    return None;
+                }
+                drag.spring_back = None;
+                drag.displacement = 0.0;
+                Some((drag.parent_layout_box()?, drag.follow_axis()?))
+            })
+            .flatten();
+        if let Some((parent, axis)) = landed {
+            Self::write_parent_offset(&parent, axis, 0.0);
+            true
+        } else {
+            false
         }
     }
 
@@ -554,6 +585,7 @@ struct DragSourceProxy {
     /// drag started (0 when starting from rest).
     catch_origin: f32,
     finger_delta: f32,
+    reduce_motion: bool,
     pending_swipe: Option<SwipeReport>,
 }
 
@@ -567,6 +599,7 @@ impl DragSourceProxy {
             is_dragging: false,
             catch_origin: 0.0,
             finger_delta: 0.0,
+            reduce_motion: false,
             pending_swipe: None,
         }
     }
@@ -673,6 +706,10 @@ impl DraggableProxy for DragSourceProxy {
         self.pending_swipe.take()
     }
 
+    fn set_reduce_motion(&mut self, on: bool) {
+        self.reduce_motion = on;
+    }
+
     fn hittable(&self) -> Option<RuntimeDrawableOccurrence> {
         Some(self.hittable.clone())
     }
@@ -756,7 +793,7 @@ impl DraggableProxy for DragSourceProxy {
             self.catch_origin = 0.0;
             self.finger_delta = 0.0;
             self.pending_swipe = None;
-            DragSource::begin_spring_back_occurrence(&self.source);
+            DragSource::begin_spring_back_occurrence(&self.source, self.reduce_motion);
         }
         if !self.takes_drag() {
             return false;
@@ -823,7 +860,7 @@ impl DraggableProxy for DragSourceProxy {
                 .flatten();
             self.pending_swipe = swipe;
         }
-        DragSource::begin_spring_back_occurrence(&self.source);
+        DragSource::begin_spring_back_occurrence(&self.source, self.reduce_motion);
         true
     }
 
@@ -835,7 +872,7 @@ impl DraggableProxy for DragSourceProxy {
         self.is_dragging = false;
         self.catch_origin = 0.0;
         self.finger_delta = 0.0;
-        DragSource::begin_spring_back_occurrence(&self.source);
+        DragSource::begin_spring_back_occurrence(&self.source, self.reduce_motion);
         true
     }
 }

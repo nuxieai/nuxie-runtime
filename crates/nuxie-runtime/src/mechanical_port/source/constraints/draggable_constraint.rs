@@ -137,6 +137,8 @@ pub trait DraggableProxy {
     fn take_swipe(&mut self) -> Option<crate::drag_source::SwipeReport> {
         None
     }
+    /// Sync the player's Reduce Motion preference into proxies that spring back.
+    fn set_reduce_motion(&mut self, _on: bool) {}
     fn wants_scroll(&mut self, _event: &ScrollEvent) -> bool {
         false
     }
@@ -427,6 +429,9 @@ impl DraggableConstraintListenerGroup {
             state_machine_instance,
         );
         let phase = pointer.phase.get();
+        self.draggable
+            .borrow_mut()
+            .set_reduce_motion(state_machine_instance.reduce_motion());
         let single_owner = self.draggable.borrow().single_pointer_owner();
         if previous_phase == GestureClickPhase::Down
             && matches!(phase, GestureClickPhase::Clicked | GestureClickPhase::Out)

@@ -2662,10 +2662,12 @@ fn an_exit_keying_height_and_inner_box_width_lays_out_the_leaving_subtree() {
     }
 }
 
-/// Test 3 (UNIV-7799): a text inside a leaving box whose width is keyed down
-/// wraps to the new width (line count and text bounds height grow as width
-/// narrows), while the leaving box's unkeyed height keeps its last frame
-/// height and matches a staying box of that height narrowing to the same width.
+/// Test 3 (UNIV-7799, updated for D29 2026-12-07): a text inside a leaving box
+/// whose width is keyed down wraps to the new width (line count and text bounds
+/// height grow as width narrows). Because the leaving box has unwritten (auto)
+/// height and is not stretched by its parent (`alignSelf: flex-start`), its
+/// unkeyed auto height keeps solving as auto and grows to fit the rewrapped
+/// text, matching the same staying box narrowing in flow.
 #[test]
 fn text_inside_a_leaving_box_wraps_to_the_keyed_width() {
     use crate::mechanical_port::source::text::text::Text;
@@ -2682,7 +2684,7 @@ fn text_inside_a_leaving_box_wraps_to_the_keyed_width() {
             fixtures::BLUE,
         ));
         // Do not let the flex row stretch height to 100 so auto height starts
-        // at the initial wrapped text height.
+        // at the initial wrapped text height and stays content-sized.
         commands.push(set(
             102,
             "LayoutCssStyle",
@@ -2759,7 +2761,7 @@ fn text_inside_a_leaving_box_wraps_to_the_keyed_width() {
     let initial_lines = lines(&leaving);
     let initial_height = frame_of(&leaving.object(100)).3;
     let initial_text_height = text_height(&leaving);
-    let staying = build(Some(initial_height));
+    let staying = build(None);
     let origin = (
         frame_of(&leaving.object(100)).0,
         frame_of(&leaving.object(100)).1,
@@ -2772,12 +2774,14 @@ fn text_inside_a_leaving_box_wraps_to_the_keyed_width() {
         .apply(&[play(5001, 1000, &[Some(ObjectRef::Id(102))])])
         .expect("text box narrows");
 
+    let mut prev_box_height = initial_height;
     let mut prev_text_height = initial_text_height;
     let mut prev_lines = initial_lines;
     for (dt, expected_width) in [(0.0, 200.0), (0.5, 120.0), (0.4, 56.0)] {
         let a = leaving.frame(dt);
         let b = staying.frame(dt);
         let frame = frame_of(&leaving.object(100));
+        let staying_frame = frame_of(&staying.object(100));
         let current_lines = lines(&leaving);
         let current_text_height = text_height(&leaving);
         assert!(
@@ -2786,8 +2790,9 @@ fn text_inside_a_leaving_box_wraps_to_the_keyed_width() {
             frame.2
         );
         assert!(
-            (frame.3 - initial_height).abs() < 1e-3,
-            "unkeyed height stays at last frame height {initial_height}, got {}",
+            (frame.3 - staying_frame.3).abs() < 1e-3,
+            "unkeyed auto height should match in-flow height {} at width {expected_width}, got {}",
+            staying_frame.3,
             frame.3
         );
         assert_eq!((frame.0, frame.1), origin, "text box origin unchanged");
@@ -2797,6 +2802,11 @@ fn text_inside_a_leaving_box_wraps_to_the_keyed_width() {
         );
         if dt > 0.0 {
             assert!(
+                frame.3 > prev_box_height,
+                "box height should grow as width narrows to {expected_width}: {prev_box_height} -> {}",
+                frame.3
+            );
+            assert!(
                 current_lines > prev_lines,
                 "lines should grow as width narrows to {expected_width}: {prev_lines} -> {current_lines}"
             );
@@ -2804,6 +2814,7 @@ fn text_inside_a_leaving_box_wraps_to_the_keyed_width() {
                 current_text_height > prev_text_height,
                 "wrapped text bounds height should grow at {expected_width}: {prev_text_height} -> {current_text_height}"
             );
+            prev_box_height = frame.3;
             prev_lines = current_lines;
             prev_text_height = current_text_height;
         }
@@ -4292,4 +4303,655 @@ fn drop_without_exit_under_bound_machine_is_unchanged() {
     run_frames(&live, &machine);
     assert_eq!(tap(&machine, 60.0, 40.0), ["back"]);
     assert_eq!(tap(&machine, 20.0, 20.0), ["back"]);
+}
+
+// ---- Leaving auto-axis sizing (UNIV-7604, D29) ----
+
+/// Build a wrapping `Text` subtree (`base_id..=base_id + 4`) inside `parent`
+/// after `after` using the `"face"` font asset from `fixtures::named_assets`.
+fn wrapping_text_commands(
+    base_id: CommandId,
+    parent: CommandId,
+    after: CommandId,
+    content: &str,
+) -> Vec<Command> {
+    let create = |id: CommandId, name: &str, parent_id: CommandId, after_id: Option<CommandId>| {
+        Command::Create {
+            id,
+            kind: kind(name),
+            parent: Some(ObjectRef::Id(parent_id)),
+            after: after_id.map(ObjectRef::Id),
+        }
+    };
+    vec![
+        create(base_id, "Text", parent, Some(after)),
+        create(base_id + 1, "TextStylePaint", base_id, None),
+        set(
+            base_id + 1,
+            "TextStylePaint",
+            "fontAssetId",
+            CommandValue::Asset("face".to_owned()),
+        ),
+        set(
+            base_id + 1,
+            "TextStylePaint",
+            "fontSize",
+            CommandValue::Number(16.0),
+        ),
+        create(base_id + 2, "Fill", base_id + 1, None),
+        create(base_id + 3, "SolidColor", base_id + 2, None),
+        set(
+            base_id + 3,
+            "SolidColor",
+            "colorValue",
+            CommandValue::Color(fixtures::RED),
+        ),
+        create(base_id + 4, "TextValueRun", base_id, Some(base_id + 1)),
+        set(
+            base_id + 4,
+            "TextValueRun",
+            "styleId",
+            CommandValue::Id(ObjectRef::Id(base_id + 1)),
+        ),
+        set(
+            base_id + 4,
+            "TextValueRun",
+            "text",
+            CommandValue::Text(content.into()),
+        ),
+    ]
+}
+
+/// D29 test 1: a box with wrapping text, written width (200), and no written
+/// height whose exit keys width from 200 to a quarter of it (50) grows taller
+/// during the exit to fit the rewrapped text, matching the same box solved at
+/// that width in flow. Covers an unstretched child in a flex row as well as
+/// block and flex-row boxes on the main axis of a flex column.
+#[test]
+fn leaving_auto_height_text_box_grows_as_exit_narrows_width() {
+    use crate::mechanical_port::source::text::text::Text;
+
+    let width_key = key("LayoutCssStyle", "width");
+    let text_content = "one two three four five six seven eight";
+    let cases = [
+        ("row-unstretched-block", false, 0u32),
+        ("column-main-block", true, 0u32),
+        ("column-main-flex-row", true, 1u32),
+    ];
+
+    for (label, in_column, box_display) in cases {
+        let build = || {
+            let live = Live::load(&fixtures::named_assets(false)).expect("named assets");
+            let mut commands = Vec::new();
+            let parent_ref = if in_column {
+                commands.extend(sized_box_commands(
+                    50,
+                    ObjectRef::Loaded(3),
+                    None,
+                    Some(300.0),
+                    Some(100.0),
+                    fixtures::GREEN,
+                ));
+                commands.push(set(
+                    52,
+                    "LayoutCssStyle",
+                    "display",
+                    CommandValue::Unsigned(1),
+                ));
+                commands.push(set(
+                    52,
+                    "LayoutCssStyle",
+                    "flexDirection",
+                    CommandValue::Unsigned(2),
+                ));
+                ObjectRef::Id(50)
+            } else {
+                ObjectRef::Loaded(3)
+            };
+            let after_ref = if in_column {
+                Some(ObjectRef::Id(53))
+            } else {
+                None
+            };
+            commands.extend(sized_box_commands(
+                100,
+                parent_ref,
+                after_ref,
+                Some(200.0),
+                None,
+                fixtures::BLUE,
+            ));
+            if box_display != 0 {
+                commands.push(set(
+                    102,
+                    "LayoutCssStyle",
+                    "display",
+                    CommandValue::Unsigned(box_display),
+                ));
+            }
+            if !in_column {
+                // Flex-start keeps auto height content-sized instead of stretched.
+                commands.push(set(
+                    102,
+                    "LayoutCssStyle",
+                    "alignSelf",
+                    CommandValue::Unsigned(4),
+                ));
+            }
+            commands.extend(wrapping_text_commands(105, 100, 103, text_content));
+            // Hold 50.0 from frame 48 to 60 so quarter width is observed before drop.
+            commands.extend(keyed_double_frames(
+                1000,
+                width_key,
+                &[(0, 200.0), (48, 50.0), (60, 50.0)],
+            ));
+            live.apply(&commands).expect("text setup");
+            live.frame(0.0);
+            live.frame(0.0);
+            live
+        };
+
+        let leaving = build();
+        let staying = build();
+        let lines = |live: &Live| {
+            live.object(105)
+                .with_downcast::<Text, _>(|text| text.ordered_lines().len())
+                .expect("live text")
+        };
+        let initial = frame_of(&leaving.object(100));
+        let origin = (initial.0, initial.1);
+        let initial_lines = lines(&leaving);
+
+        leaving
+            .apply(&[exit(ObjectRef::Id(100), 1000, &[Some(ObjectRef::Id(102))])])
+            .expect("100 leaves");
+        staying
+            .apply(&[play(5001, 1000, &[Some(ObjectRef::Id(102))])])
+            .expect("100 narrows in flow");
+
+        let mut prev_height = initial.3;
+        let mut prev_lines = initial_lines;
+        for (dt, expected_width) in [(0.0, 200.0), (0.4, 125.0), (0.45, 50.0)] {
+            leaving.frame(dt);
+            staying.frame(dt);
+            let got = frame_of(&leaving.object(100));
+            let expected = frame_of(&staying.object(100));
+            let got_lines = lines(&leaving);
+            assert!(
+                (got.2 - expected_width).abs() < 1e-3,
+                "{label} at dt={dt}: width got {}, expected {expected_width}",
+                got.2
+            );
+            assert!(
+                (got.3 - expected.3).abs() < 1e-3,
+                "{label} at dt={dt}: auto height got {}, expected in-flow height {}",
+                got.3,
+                expected.3
+            );
+            assert_eq!((got.0, got.1), origin, "{label}: origin unchanged");
+            if dt > 0.0 {
+                assert!(
+                    got.3 > prev_height,
+                    "{label} at width {expected_width}: height should grow ({prev_height} -> {})",
+                    got.3
+                );
+                assert!(
+                    got_lines > prev_lines,
+                    "{label} at width {expected_width}: lines should grow ({prev_lines} -> {got_lines})"
+                );
+                prev_height = got.3;
+                prev_lines = got_lines;
+            }
+        }
+        assert!(
+            prev_height > initial.3,
+            "{label}: final quarter-width height {prev_height} must exceed initial {}",
+            initial.3
+        );
+        leaving.frame(0.5);
+        assert!(leaving.instance.command_object(100).is_none());
+    }
+}
+
+/// D29 test 2: the same wrapping-text box with a written height holds that
+/// height while its exit narrows width from 200 to 50.
+#[test]
+fn leaving_written_height_text_box_holds_height_as_exit_narrows_width() {
+    use crate::mechanical_port::source::text::text::Text;
+
+    let width_key = key("LayoutCssStyle", "width");
+    let build = || {
+        let live = Live::load(&fixtures::named_assets(false)).expect("named assets");
+        let mut commands = sized_box_commands(
+            100,
+            ObjectRef::Loaded(3),
+            None,
+            Some(200.0),
+            Some(40.0),
+            fixtures::BLUE,
+        );
+        commands.push(set(
+            102,
+            "LayoutCssStyle",
+            "alignSelf",
+            CommandValue::Unsigned(4),
+        ));
+        commands.extend(wrapping_text_commands(
+            105,
+            100,
+            103,
+            "one two three four five six seven eight",
+        ));
+        commands.extend(keyed_double_frames(
+            1000,
+            width_key,
+            &[(0, 200.0), (48, 50.0), (60, 50.0)],
+        ));
+        live.apply(&commands).expect("written height setup");
+        live.frame(0.0);
+        live.frame(0.0);
+        live
+    };
+
+    let leaving = build();
+    let staying = build();
+    let initial = frame_of(&leaving.object(100));
+    assert!((initial.3 - 40.0).abs() < 1e-3);
+
+    leaving
+        .apply(&[exit(ObjectRef::Id(100), 1000, &[Some(ObjectRef::Id(102))])])
+        .expect("100 leaves");
+    staying
+        .apply(&[play(5001, 1000, &[Some(ObjectRef::Id(102))])])
+        .expect("100 narrows");
+
+    let mut last_lines = 0;
+    for (dt, expected_width) in [(0.0, 200.0), (0.4, 125.0), (0.45, 50.0)] {
+        let a = leaving.frame(dt);
+        let b = staying.frame(dt);
+        let got = frame_of(&leaving.object(100));
+        assert!(
+            (got.2 - expected_width).abs() < 1e-3,
+            "width got {}, expected {expected_width}",
+            got.2
+        );
+        assert!(
+            (got.3 - 40.0).abs() < 1e-3,
+            "written height must hold at 40, got {}",
+            got.3
+        );
+        assert_eq!(
+            a, b,
+            "drawn stream matches staying at width {expected_width}"
+        );
+        last_lines = leaving
+            .object(105)
+            .with_downcast::<Text, _>(|text| text.ordered_lines().len())
+            .expect("live text");
+    }
+    assert!(last_lines > 2, "text rewrapped inside held height");
+    leaving.frame(0.5);
+    assert!(leaving.instance.command_object(100).is_none());
+}
+
+/// D29 test 3: a box with no written height that is stretched by its parent on
+/// the cross axis (height 100 in `named_assets`'s flex row) holds its last
+/// stretched height even as its exit narrows width and its text wraps past 100.
+#[test]
+fn leaving_cross_stretched_auto_height_box_holds_height_as_exit_narrows_width() {
+    use crate::mechanical_port::source::text::text::Text;
+
+    let width_key = key("LayoutCssStyle", "width");
+    let live = Live::load(&fixtures::named_assets(false)).expect("named assets");
+    let mut commands = sized_box_commands(
+        100,
+        ObjectRef::Loaded(3),
+        None,
+        Some(200.0),
+        None,
+        fixtures::BLUE,
+    );
+    // Default alignSelf inherits the flex row's normal (stretch) cross alignment.
+    commands.extend(wrapping_text_commands(
+        105,
+        100,
+        103,
+        "one two three four five six seven eight nine ten eleven twelve thirteen fourteen",
+    ));
+    commands.extend(keyed_double_frames(
+        1000,
+        width_key,
+        &[(0, 200.0), (48, 50.0), (60, 50.0)],
+    ));
+    live.apply(&commands).expect("stretched setup");
+    live.frame(0.0);
+    live.frame(0.0);
+
+    let text_height = |live: &Live| {
+        live.object(105)
+            .with_downcast::<Text, _>(|text| text.local_bounds().height())
+            .expect("live text")
+    };
+    let initial = frame_of(&live.object(100));
+    assert!(
+        (initial.3 - 100.0).abs() < 1e-3,
+        "stretched height should be 100 before exit, got {}",
+        initial.3
+    );
+    assert!(
+        text_height(&live) < 100.0,
+        "initial text should be shorter than stretched height 100, got {}",
+        text_height(&live)
+    );
+
+    live.apply(&[exit(ObjectRef::Id(100), 1000, &[Some(ObjectRef::Id(102))])])
+        .expect("100 leaves");
+
+    for (dt, expected_width) in [(0.0, 200.0), (0.4, 125.0), (0.45, 50.0)] {
+        live.frame(dt);
+        let got = frame_of(&live.object(100));
+        assert!(
+            (got.2 - expected_width).abs() < 1e-3,
+            "width got {}, expected {expected_width}",
+            got.2
+        );
+        assert!(
+            (got.3 - 100.0).abs() < 1e-3,
+            "cross-stretched height must hold at 100 at width {expected_width}, got {}",
+            got.3
+        );
+    }
+    assert!(
+        text_height(&live) > 100.0,
+        "rewrapped text grew taller than 100 while stretched box height held, got {}",
+        text_height(&live)
+    );
+    live.frame(0.5);
+    assert!(live.instance.command_object(100).is_none());
+}
+
+/// D29 test 4: a box with flex-grow on the main axis whose exit keys height
+/// holds its last grown width on every frame (both display: block and display: flex).
+#[test]
+fn leaving_flex_grow_box_holds_width_when_exit_keys_height() {
+    let height_key = key("LayoutCssStyle", "height");
+    for (label, display) in [("block", 0u32), ("flex", 1u32)] {
+        let live = Live::load(&fixtures::flex_row()).expect("flex row");
+        // Three 40px loaded boxes (120px) in 300px row leave 180px for flex-grow: 1.
+        let mut commands = sized_box_commands(
+            100,
+            ObjectRef::Loaded(3),
+            Some(ObjectRef::Loaded(16)),
+            None,
+            Some(80.0),
+            fixtures::YELLOW,
+        );
+        commands.push(set(
+            102,
+            "LayoutCssStyle",
+            "display",
+            CommandValue::Unsigned(display),
+        ));
+        commands.push(set(
+            102,
+            "LayoutCssStyle",
+            "flexGrow",
+            CommandValue::Number(1.0),
+        ));
+        commands.extend(sized_box_commands(
+            150,
+            ObjectRef::Id(100),
+            Some(ObjectRef::Id(103)),
+            Some(40.0),
+            Some(20.0),
+            fixtures::BLUE,
+        ));
+        commands.extend(keyed_double_frames(
+            1000,
+            height_key,
+            &[(0, 80.0), (48, 0.0), (60, 0.0)],
+        ));
+        live.apply(&commands).expect("flex-grow setup");
+        live.frame(0.0);
+
+        let before = frame_of(&live.object(100));
+        assert!(
+            (before.2 - 180.0).abs() < 1e-3 && (before.3 - 80.0).abs() < 1e-3,
+            "{label}: expected 180x80 before exit, got {before:?}"
+        );
+
+        live.apply(&[exit(ObjectRef::Id(100), 1000, &[Some(ObjectRef::Id(102))])])
+            .expect("100 leaves");
+
+        for (dt, expected_height) in [(0.0, 80.0), (0.4, 40.0), (0.45, 0.0)] {
+            live.frame(dt);
+            let got = frame_of(&live.object(100));
+            assert!(
+                (got.2 - 180.0).abs() < 1e-3,
+                "{label} at dt={dt}: flex-grow width must hold at 180, got {}",
+                got.2
+            );
+            assert!(
+                (got.3 - expected_height).abs() < 1e-3,
+                "{label} at dt={dt}: height got {}, expected {expected_height}",
+                got.3
+            );
+        }
+        live.frame(0.5);
+        assert!(live.instance.command_object(100).is_none());
+    }
+}
+
+/// D29 test 5: a percentage-width box whose exit keys height holds its last
+/// border-box width on every frame (both unshrunk at 150px and shrunk by
+/// row siblings below 150px).
+#[test]
+fn leaving_percentage_width_box_holds_width_when_exit_keys_height() {
+    let height_key = key("LayoutCssStyle", "height");
+    for (label, tight_row) in [("unshrunk", false), ("shrunk-by-siblings", true)] {
+        let live = Live::load(&fixtures::flex_row()).expect("flex row");
+        let mut commands = sized_box_commands(
+            100,
+            ObjectRef::Loaded(3),
+            Some(ObjectRef::Loaded(16)),
+            None,
+            Some(80.0),
+            fixtures::YELLOW,
+        );
+        commands.push(set(
+            102,
+            "LayoutCssStyle",
+            "widthKind",
+            CommandValue::Unsigned(7),
+        ));
+        commands.push(set(
+            102,
+            "LayoutCssStyle",
+            "widthPercent",
+            CommandValue::Number(50.0),
+        ));
+        if tight_row {
+            commands.extend(sized_box_commands(
+                200,
+                ObjectRef::Loaded(3),
+                Some(ObjectRef::Id(100)),
+                Some(120.0),
+                Some(40.0),
+                fixtures::RED,
+            ));
+        }
+        commands.extend(keyed_double_frames(
+            1000,
+            height_key,
+            &[(0, 80.0), (48, 0.0), (60, 0.0)],
+        ));
+        live.apply(&commands).expect("percent setup");
+        live.frame(0.0);
+
+        let before = frame_of(&live.object(100));
+        if tight_row {
+            assert!(
+                before.2 < 149.0 && before.2 > 0.0,
+                "{label}: expected shrunk width < 150, got {}",
+                before.2
+            );
+        } else {
+            assert!(
+                (before.2 - 150.0).abs() < 1e-3,
+                "{label}: expected 150, got {}",
+                before.2
+            );
+        }
+
+        live.apply(&[exit(ObjectRef::Id(100), 1000, &[Some(ObjectRef::Id(102))])])
+            .expect("100 leaves");
+
+        for (dt, expected_height) in [(0.0, 80.0), (0.4, 40.0), (0.45, 0.0)] {
+            live.frame(dt);
+            let got = frame_of(&live.object(100));
+            assert!(
+                (got.2 - before.2).abs() < 1e-3,
+                "{label} at dt={dt}: percentage width must hold at {}, got {}",
+                before.2,
+                got.2
+            );
+            assert!(
+                (got.3 - expected_height).abs() < 1e-3,
+                "{label} at dt={dt}: height got {}, expected {expected_height}",
+                got.3
+            );
+        }
+        live.frame(0.5);
+        assert!(live.instance.command_object(100).is_none());
+    }
+}
+
+/// D29 test 6: while a leaving auto-height box grows taller as its exit narrows
+/// width, its old siblings never move (they already took its space on the drop
+/// frame and stay identical to a tree built without the leaving box).
+#[test]
+fn leaving_growing_auto_height_box_does_not_move_old_siblings() {
+    let width_key = key("LayoutCssStyle", "width");
+    let build = |with_leaving_box: bool| {
+        let live = Live::load(&fixtures::named_assets(false)).expect("named assets");
+        let mut commands = sized_box_commands(
+            50,
+            ObjectRef::Loaded(3),
+            None,
+            Some(300.0),
+            Some(300.0),
+            fixtures::GREEN,
+        );
+        commands.push(set(
+            52,
+            "LayoutCssStyle",
+            "display",
+            CommandValue::Unsigned(1),
+        ));
+        commands.push(set(
+            52,
+            "LayoutCssStyle",
+            "flexDirection",
+            CommandValue::Unsigned(2),
+        ));
+        let mut after = ObjectRef::Id(53);
+        if with_leaving_box {
+            commands.extend(sized_box_commands(
+                100,
+                ObjectRef::Id(50),
+                Some(after),
+                Some(200.0),
+                None,
+                fixtures::BLUE,
+            ));
+            commands.extend(wrapping_text_commands(
+                105,
+                100,
+                103,
+                "one two three four five six seven eight",
+            ));
+            after = ObjectRef::Id(100);
+        }
+        commands.extend(sized_box_commands(
+            200,
+            ObjectRef::Id(50),
+            Some(after),
+            Some(120.0),
+            Some(30.0),
+            fixtures::YELLOW,
+        ));
+        commands.extend(sized_box_commands(
+            300,
+            ObjectRef::Id(50),
+            Some(ObjectRef::Id(200)),
+            Some(120.0),
+            Some(30.0),
+            fixtures::RED,
+        ));
+        commands.extend(keyed_double_frames(
+            1000,
+            width_key,
+            &[(0, 200.0), (48, 50.0), (60, 50.0)],
+        ));
+        live.apply(&commands).expect("siblings setup");
+        live.frame(0.0);
+        live.frame(0.0);
+        live
+    };
+
+    let leaving = build(true);
+    let absent = build(false);
+    let initial = frame_of(&leaving.object(100));
+    let origin = (initial.0, initial.1);
+    let sibling_state = |live: &Live| {
+        [200, 300].map(|id| {
+            let obj = live.object(id);
+            (frame_of(&obj), world(&obj))
+        })
+    };
+    let before_siblings = sibling_state(&leaving);
+    let absent_siblings = sibling_state(&absent);
+    assert_ne!(
+        before_siblings, absent_siblings,
+        "siblings start below box 100 before it leaves"
+    );
+
+    leaving
+        .apply(&[exit(ObjectRef::Id(100), 1000, &[Some(ObjectRef::Id(102))])])
+        .expect("100 leaves");
+
+    let mut max_height = initial.3;
+    for (dt, expected_width) in [(0.0, 200.0), (0.4, 125.0), (0.45, 50.0)] {
+        leaving.frame(dt);
+        absent.frame(dt);
+        let got = frame_of(&leaving.object(100));
+        assert!(
+            (got.2 - expected_width).abs() < 1e-3,
+            "width got {}, expected {expected_width}",
+            got.2
+        );
+        assert_eq!((got.0, got.1), origin, "origin unchanged while growing");
+        assert_eq!(
+            sibling_state(&leaving),
+            absent_siblings,
+            "old siblings do not move at width {expected_width} (box height {})",
+            got.3
+        );
+        max_height = max_height.max(got.3);
+    }
+    assert!(
+        max_height > initial.3,
+        "leaving box must grow taller ({} -> {max_height}) while siblings stay put",
+        initial.3
+    );
+
+    let end_leaving = leaving.frame(0.5);
+    let end_absent = absent.frame(0.5);
+    assert!(leaving.instance.command_object(100).is_none());
+    assert_eq!(
+        Snapshot::of(&leaving.root, end_leaving)
+            .difference(&Snapshot::of(&absent.root, end_absent)),
+        None,
+        "matches absent after exit ends"
+    );
 }

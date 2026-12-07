@@ -221,6 +221,7 @@ struct DragSceneConfig {
     armed_negative: bool,
     travel: f32,
     transition_duration: Option<f32>,
+    transition_reducible: bool,
     spring_transition: bool,
     with_follow: bool,
     follow_axis: u32,
@@ -238,6 +239,7 @@ impl Default for DragSceneConfig {
             armed_negative: true,
             travel: 100.0,
             transition_duration: None,
+            transition_reducible: false,
             spring_transition: false,
             with_follow: false,
             follow_axis: 1,
@@ -385,6 +387,7 @@ fn build_drag_scene(cfg: DragSceneConfig) -> Vec<u8> {
                     ("propertyKey", U(u64::from(key))),
                     ("duration", F(duration)),
                     ("interpolatorId", U(interp_id)),
+                    ("reducible", B(cfg.transition_reducible)),
                 ],
             );
         } else {
@@ -395,6 +398,7 @@ fn build_drag_scene(cfg: DragSceneConfig) -> Vec<u8> {
                     ("parentId", U(3)),
                     ("propertyKey", U(u64::from(key))),
                     ("duration", F(duration)),
+                    ("reducible", B(cfg.transition_reducible)),
                 ],
             );
         }
@@ -4788,5 +4792,263 @@ fn host_set_drag_start_distance_10_refuses_bad_input_and_preserves_scroll_thresh
                 .unwrap(),
             10.1,
         );
+    }
+}
+
+#[test]
+fn reduce_motion_lands_reducible_drag_spring_back_and_follower_at_once() {
+    // 1. Reduce Motion on + reducible linear PropertyTransition + drag-timeline follower:
+    //    short drag (+40) and swipe drags (+64, +100) land at rest on the release frame,
+    //    the follower jumps to its start on that frame, nothing keeps advancing on the next
+    //    frame, and lifts at or past 64 still report the swipe.
+    let mut fx = DragFixture::from_bytes(&build_drag_scene(DragSceneConfig {
+        axis: 1,
+        armed_positive: true,
+        armed_negative: true,
+        travel: 100.0,
+        transition_duration: Some(0.5),
+        transition_reducible: true,
+        with_follow: true,
+        follow_axis: 1,
+        follow_range_unit: 0,
+        follow_range_start: 0.0,
+        follow_range_end: 100.0,
+        ..Default::default()
+    }));
+    fx.player
+        .set_reduce_motion(true)
+        .expect("enable reduce motion");
+    let card = fx.object_at(CARD_IDX);
+    let drag = fx.object_at(DRAG_IDX);
+    let follower = fx.object_at(FOLLOWER_IDX);
+    let rest_wt = fx.world_translation(&card);
+
+    // Short drag (+40pt): lands at rest immediately on release, no swipe.
+    fx.step(
+        0.0,
+        &[
+            ptr(PointerKind::Down, 50.0, 50.0, 1, 0.0),
+            ptr(PointerKind::Move, 90.0, 50.0, 1, 0.05),
+        ],
+    );
+    approx(fx.displacement(&drag), 40.0);
+    approx(fx.opacity(&follower), 0.4);
+    let short_lift = fx.step(0.0, &[ptr(PointerKind::Up, 90.0, 50.0, 1, 0.1)]);
+    assert!(short_lift.swipes.is_empty());
+    assert!(
+        !drag
+            .with_downcast::<DragSource, _>(DragSource::is_springing_back)
+            .unwrap(),
+        "reducible drag return must not spring back under Reduce Motion"
+    );
+    approx(fx.displacement(&drag), 0.0);
+    assert_eq!(fx.world_translation(&card), rest_wt);
+    approx(fx.opacity(&follower), 0.0);
+    let next = fx.step(0.016, &[]);
+    assert!(
+        !next.keep_going && !next.dirty && next.settled,
+        "nothing must keep advancing after Reduce Motion drag release"
+    );
+
+    // Swipe at 64pt and past 64pt (+100pt): still reports the swipe, box and follower
+    // land at rest on the release frame, and the next frame is settled.
+    for &(pointer_id, dist, expected_opacity) in &[(2i32, 64.0f32, 0.64f32), (3, 100.0, 0.712)] {
+        fx.step(
+            0.0,
+            &[
+                ptr(PointerKind::Down, 50.0, 50.0, pointer_id, 1.0),
+                ptr(PointerKind::Move, 50.0 + dist, 50.0, pointer_id, 1.05),
+            ],
+        );
+        approx(fx.opacity(&follower), expected_opacity);
+        let lift = fx.step(
+            0.0,
+            &[ptr(PointerKind::Up, 50.0 + dist, 50.0, pointer_id, 1.1)],
+        );
+        assert_eq!(
+            lift.swipes,
+            vec![SwipeReport {
+                object: ObjectRef::Loaded(CARD_IDX as u32),
+                path: Vec::new(),
+                rows: Vec::new(),
+                direction: SwipeDirection::Right,
+            }],
+            "swipe at or past 64 must still report under Reduce Motion"
+        );
+        assert!(
+            !drag
+                .with_downcast::<DragSource, _>(DragSource::is_springing_back)
+                .unwrap()
+        );
+        approx(fx.displacement(&drag), 0.0);
+        assert_eq!(fx.world_translation(&card), rest_wt);
+        approx(fx.opacity(&follower), 0.0);
+        let settled = fx.step(0.016, &[]);
+        assert!(!settled.keep_going && !settled.dirty && settled.settled);
+    }
+
+    // 2. Reducible SpringInterpolator transition also lands at once under Reduce Motion.
+    let mut spring_fx = DragFixture::from_bytes(&build_drag_scene(DragSceneConfig {
+        axis: 1,
+        armed_positive: true,
+        transition_duration: Some(1.0),
+        transition_reducible: true,
+        spring_transition: true,
+        ..Default::default()
+    }));
+    spring_fx
+        .player
+        .set_reduce_motion(true)
+        .expect("enable reduce motion");
+    let sdrag = spring_fx.object_at(DRAG_IDX);
+    spring_fx.step(
+        0.0,
+        &[
+            ptr(PointerKind::Down, 50.0, 50.0, 1, 0.0),
+            ptr(PointerKind::Move, 150.0, 50.0, 1, 0.05),
+        ],
+    );
+    let slift = spring_fx.step(0.0, &[ptr(PointerKind::Up, 150.0, 50.0, 1, 0.1)]);
+    assert_eq!(slift.swipes.len(), 1);
+    approx(spring_fx.displacement(&sdrag), 0.0);
+    assert!(
+        !sdrag
+            .with_downcast::<DragSource, _>(DragSource::is_springing_back)
+            .unwrap()
+    );
+    let snext = spring_fx.step(0.016, &[]);
+    assert!(!snext.keep_going && !snext.dirty && snext.settled);
+
+    // 3. Turning Reduce Motion on while a reducible spring-back is already running
+    //    lands the box and its follower on the next step.
+    let mut mid_fx = DragFixture::from_bytes(&build_drag_scene(DragSceneConfig {
+        axis: 1,
+        armed_positive: true,
+        travel: 100.0,
+        transition_duration: Some(0.5),
+        transition_reducible: true,
+        with_follow: true,
+        follow_axis: 1,
+        follow_range_unit: 0,
+        follow_range_start: 0.0,
+        follow_range_end: 100.0,
+        ..Default::default()
+    }));
+    let mdrag = mid_fx.object_at(DRAG_IDX);
+    let mfollower = mid_fx.object_at(FOLLOWER_IDX);
+    mid_fx.step(
+        0.0,
+        &[
+            ptr(PointerKind::Down, 50.0, 50.0, 1, 0.0),
+            ptr(PointerKind::Move, 150.0, 50.0, 1, 0.05),
+            ptr(PointerKind::Up, 150.0, 50.0, 1, 0.1),
+        ],
+    );
+    mid_fx.step(0.125, &[]);
+    approx(mid_fx.displacement(&mdrag), 53.4);
+    approx(mid_fx.opacity(&mfollower), 0.534);
+    mid_fx
+        .player
+        .set_reduce_motion(true)
+        .expect("enable reduce motion mid-flight");
+    mid_fx.step(0.016, &[]);
+    approx(mid_fx.displacement(&mdrag), 0.0);
+    approx(mid_fx.opacity(&mfollower), 0.0);
+    assert!(
+        !mdrag
+            .with_downcast::<DragSource, _>(DragSource::is_springing_back)
+            .unwrap()
+    );
+    let msettled = mid_fx.step(0.016, &[]);
+    assert!(!msettled.keep_going && !msettled.dirty && msettled.settled);
+}
+
+#[test]
+fn reduce_motion_keeps_non_reducible_and_off_springs_as_today() {
+    // 1. Reduce Motion on, transition NOT reducible: springs back as today.
+    {
+        let mut fx = DragFixture::from_bytes(&build_drag_scene(DragSceneConfig {
+            axis: 1,
+            armed_positive: true,
+            travel: 100.0,
+            transition_duration: Some(0.5),
+            transition_reducible: false,
+            with_follow: true,
+            follow_axis: 1,
+            follow_range_unit: 0,
+            follow_range_start: 0.0,
+            follow_range_end: 100.0,
+            ..Default::default()
+        }));
+        fx.player
+            .set_reduce_motion(true)
+            .expect("enable reduce motion");
+        let drag = fx.object_at(DRAG_IDX);
+        let follower = fx.object_at(FOLLOWER_IDX);
+        fx.step(
+            0.0,
+            &[
+                ptr(PointerKind::Down, 50.0, 50.0, 1, 0.0),
+                ptr(PointerKind::Move, 150.0, 50.0, 1, 0.05),
+            ],
+        );
+        let lift = fx.step(0.0, &[ptr(PointerKind::Up, 150.0, 50.0, 1, 0.1)]);
+        assert_eq!(lift.swipes.len(), 1);
+        assert!(lift.keep_going);
+        approx(fx.displacement(&drag), 71.2);
+        approx(fx.opacity(&follower), 0.712);
+
+        let mid = fx.step(0.25, &[]);
+        assert!(mid.keep_going);
+        approx(fx.displacement(&drag), 35.6);
+        approx(fx.opacity(&follower), 0.356);
+
+        fx.step(0.25, &[]);
+        approx(fx.displacement(&drag), 0.0);
+        approx(fx.opacity(&follower), 0.0);
+        let settled = fx.step(0.016, &[]);
+        assert!(!settled.keep_going);
+    }
+
+    // 2. Reduce Motion off, transition reducible: springs back as today.
+    {
+        let mut fx = DragFixture::from_bytes(&build_drag_scene(DragSceneConfig {
+            axis: 1,
+            armed_positive: true,
+            travel: 100.0,
+            transition_duration: Some(0.5),
+            transition_reducible: true,
+            with_follow: true,
+            follow_axis: 1,
+            follow_range_unit: 0,
+            follow_range_start: 0.0,
+            follow_range_end: 100.0,
+            ..Default::default()
+        }));
+        let drag = fx.object_at(DRAG_IDX);
+        let follower = fx.object_at(FOLLOWER_IDX);
+        fx.step(
+            0.0,
+            &[
+                ptr(PointerKind::Down, 50.0, 50.0, 1, 0.0),
+                ptr(PointerKind::Move, 150.0, 50.0, 1, 0.05),
+            ],
+        );
+        let lift = fx.step(0.0, &[ptr(PointerKind::Up, 150.0, 50.0, 1, 0.1)]);
+        assert_eq!(lift.swipes.len(), 1);
+        assert!(lift.keep_going);
+        approx(fx.displacement(&drag), 71.2);
+        approx(fx.opacity(&follower), 0.712);
+
+        let mid = fx.step(0.25, &[]);
+        assert!(mid.keep_going);
+        approx(fx.displacement(&drag), 35.6);
+        approx(fx.opacity(&follower), 0.356);
+
+        fx.step(0.25, &[]);
+        approx(fx.displacement(&drag), 0.0);
+        approx(fx.opacity(&follower), 0.0);
+        let settled = fx.step(0.016, &[]);
+        assert!(!settled.keep_going);
     }
 }

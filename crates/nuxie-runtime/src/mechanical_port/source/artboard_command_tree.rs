@@ -164,9 +164,23 @@ impl TreeAfter {
         LayoutAncestry::is_layout_box(self, place)
     }
 
-    /// Whether `child` is a child of `parent`.
-    pub(super) fn is_child(&mut self, parent: &Place, child: &Place) -> bool {
-        self.children(parent).contains(child)
+    /// Whether `child` is a child of `parent`. Checked directly through
+    /// `child`'s parent so validating `after` on many creates under one parent
+    /// stays O(1) without materializing or scanning `parent`'s child list.
+    pub(super) fn is_child(&self, parent: &Place, child: &Place) -> bool {
+        if let Place::Old(handle) = child
+            && self.dropped.contains(handle)
+        {
+            return false;
+        }
+        if let Place::Old(handle) = parent
+            && handle
+                .with(|object| object.as_container_component().is_none())
+                .unwrap_or(true)
+        {
+            return false;
+        }
+        self.parent(child).as_ref() == Some(parent)
     }
 
     /// Whether a shape sits above `place` (`ShapeAboveBox`).

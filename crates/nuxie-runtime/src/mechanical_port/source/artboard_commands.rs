@@ -2032,6 +2032,109 @@ fn is_within(object: &CoreHandle, ancestor: &CoreHandle) -> bool {
     false
 }
 
+/// Flat iterative min/max binary tree over a slice of `usize` values, built
+/// once per batch seating pass in O(n) to answer leftmost `>` and `<` range
+/// queries in O(log n) even when `object_order` is non-monotone (trailing CSS
+/// records).
+struct MinMaxTree {
+    len: usize,
+    size: usize,
+    min: Vec<usize>,
+    max: Vec<usize>,
+}
+
+impl MinMaxTree {
+    fn new(vals: &[usize]) -> Self {
+        let len = vals.len();
+        let size = len.max(1).next_power_of_two();
+        let mut min = vec![usize::MAX; 2 * size];
+        let mut max = vec![0; 2 * size];
+        for (i, &v) in vals.iter().enumerate() {
+            min[size + i] = v;
+            max[size + i] = v;
+        }
+        for i in (1..size).rev() {
+            min[i] = min[2 * i].min(min[2 * i + 1]);
+            max[i] = max[2 * i].max(max[2 * i + 1]);
+        }
+        Self {
+            len,
+            size,
+            min,
+            max,
+        }
+    }
+
+    /// Smallest index `idx` in `start..self.len` with `vals[idx] > threshold`.
+    fn first_gt(&self, start: usize, threshold: usize) -> Option<usize> {
+        if start >= self.len {
+            return None;
+        }
+        let mut node = self.size + start;
+        loop {
+            if self.max[node] > threshold {
+                while node < self.size {
+                    let left = node * 2;
+                    node = if self.max[left] > threshold {
+                        left
+                    } else {
+                        left + 1
+                    };
+                }
+                let idx = node - self.size;
+                return (idx < self.len).then_some(idx);
+            }
+            if (node & (node + 1)) == 0 {
+                return None;
+            }
+            node = (node >> node.trailing_ones()) + 1;
+        }
+    }
+
+    /// Smallest index `idx` in `start..self.len` with `vals[idx] < threshold`.
+    fn first_lt(&self, start: usize, threshold: usize) -> Option<usize> {
+        if start >= self.len {
+            return None;
+        }
+        let mut node = self.size + start;
+        loop {
+            if self.min[node] < threshold {
+                while node < self.size {
+                    let left = node * 2;
+                    node = if self.min[left] < threshold {
+                        left
+                    } else {
+                        left + 1
+                    };
+                }
+                let idx = node - self.size;
+                return (idx < self.len).then_some(idx);
+            }
+            if (node & (node + 1)) == 0 {
+                return None;
+            }
+            node = (node >> node.trailing_ones()) + 1;
+        }
+    }
+}
+
+/// What a batch-seated block sits after: nothing (first under its parent), an
+/// object already in `base_order`, or an earlier item in the same batch.
+enum SeatAfter {
+    None,
+    Existing(CoreHandle),
+    BatchItem(usize),
+}
+
+/// One top-level element and its block of objects to seat into `object_order`
+/// in a single merge pass.
+struct SeatingItem {
+    element: CoreHandle,
+    parent: CoreHandle,
+    after: SeatAfter,
+    block: Vec<CoreHandle>,
+}
+
 impl Artboard {
     /// Our layer (UNIV-7604): apply one batch of commands to this live
     /// instance. The batch is checked whole first, every question about
@@ -2172,7 +2275,7 @@ impl Artboard {
         let hydrated_live = if !plan.creates.is_empty() {
             Self::hydrate_created_inputs_on_live_drawables(&plan.creates)
         } else {
-            Vec::new()
+            HashSet::new()
         };
         let mut written = 0;
         let mut values_written = false;
@@ -2380,18 +2483,25 @@ impl Artboard {
         let table_len = root
             .with_downcast::<Artboard, _>(|artboard| artboard.objects.len())
             .expect("a live artboard");
+        let max_slot = plan.creates.iter().map(|c| c.slot).max();
         for created in &mut plan.creates {
             let object = created.object.take().expect("made at check");
             let handle = arena.insert_boxed(object);
-            let slot = created.slot;
-            root.with_downcast_mut::<Artboard, _>(|artboard| {
-                if artboard.objects.len() <= slot {
-                    artboard.objects.resize(slot + 1, None);
-                }
-                debug_assert!(artboard.objects[slot].is_none(), "a planned slot is empty");
-                artboard.objects[slot] = Some(handle.clone());
-            });
             created.handle = Some(handle);
+        }
+        if let Some(max_slot) = max_slot {
+            root.with_downcast_mut::<Artboard, _>(|artboard| {
+                if artboard.objects.len() <= max_slot {
+                    artboard.objects.resize(max_slot + 1, None);
+                }
+                for created in &plan.creates {
+                    debug_assert!(
+                        artboard.objects[created.slot].is_none(),
+                        "a planned slot is empty"
+                    );
+                    artboard.objects[created.slot] = created.handle.clone();
+                }
+            });
         }
         // Each object a `Set` named an asset for takes it now, before it is
         // attached: an instance's objects hold their assets when they are
@@ -2423,9 +2533,10 @@ impl Artboard {
                 debug_assert!(set.is_some(), "only a scroll constraint names physics");
             }
         }
-        let handles: Vec<(usize, u16, CoreHandle)> = Self::attach_order(plan)
-            .into_iter()
-            .map(|index| {
+        let attach_indices = Self::attach_order(plan);
+        let handles: Vec<(usize, u16, CoreHandle)> = attach_indices
+            .iter()
+            .map(|&index| {
                 let created = &plan.creates[index];
                 (
                     created.command,
@@ -2468,53 +2579,120 @@ impl Artboard {
             }
         });
 
-        // Seat each element made under an object that existed before.
-        let new_handles: HashSet<CoreHandle> = handles
-            .iter()
-            .map(|(_, _, handle)| handle.clone())
-            .collect();
-        root.with_downcast_mut::<Artboard, _>(|artboard| {
-            if artboard.object_order.is_none() {
-                artboard.object_order = Some(
-                    artboard
-                        .objects
-                        .iter()
-                        .flatten()
-                        .filter(|object| !new_handles.contains(object))
-                        .cloned()
-                        .collect(),
-                );
-            }
-        });
-        let mut resync: Vec<CoreHandle> = Vec::new();
-        for (element, parent, after) in Self::created_tops(plan) {
-            Self::place_element(&parent, &element, after.as_ref());
-            let block: Vec<CoreHandle> = handles
-                .iter()
-                .map(|(_, _, handle)| handle.clone())
-                .filter(|handle| is_within(handle, &element))
-                .collect();
-            Self::seat_block(root, &parent, &element, after.as_ref(), &block);
-            if !resync.contains(&parent) {
-                resync.push(parent);
-            }
-        }
-        for parent in resync {
-            Self::resync_layout_parent(&parent);
-        }
-        // A key frame interpolator has no place in the tree; it goes last.
-        let placeless: Vec<CoreHandle> = plan
-            .creates
-            .iter()
-            .filter(|created| created.parent.is_none())
-            .filter_map(|created| created.handle.clone())
-            .collect();
-        if !placeless.is_empty() {
-            root.with_downcast_mut::<Artboard, _>(|artboard| {
-                if let Some(order) = artboard.object_order.as_mut() {
-                    order.extend(placeless);
+        // Seat each element made under an object that existed before, in one
+        // pass over the created objects and one merge pass over `object_order`.
+        // Creates arrive parent before child, so every created object's top
+        // element is inherited from its new parent in O(1).
+        let create_count = plan.creates.len();
+        let mut top_of: Vec<Option<usize>> = vec![None; create_count];
+        let mut seating_items: Vec<SeatingItem> = Vec::new();
+        let mut placeless: Vec<CoreHandle> = Vec::new();
+        let mut parent_groups: Vec<(CoreHandle, Vec<(CoreHandle, Option<CoreHandle>)>)> =
+            Vec::new();
+        let mut parent_group_index: HashMap<CoreHandle, usize> = HashMap::new();
+        for (index, created) in plan.creates.iter().enumerate() {
+            let Some(handle) = created.handle.clone() else {
+                continue;
+            };
+            match &created.parent {
+                Some(Target::Existing(parent, _)) => {
+                    let top_idx = seating_items.len();
+                    top_of[index] = Some(top_idx);
+                    let after_handle = created.after.as_ref().map(|after| match after {
+                        Target::Existing(after_handle, _) => after_handle.clone(),
+                        Target::New(after_index) => plan.creates[*after_index]
+                            .handle
+                            .clone()
+                            .expect("inserted before"),
+                    });
+                    let after_seat = match &created.after {
+                        None => SeatAfter::None,
+                        Some(Target::Existing(after_handle, _)) => {
+                            SeatAfter::Existing(after_handle.clone())
+                        }
+                        Some(Target::New(after_index)) => match top_of[*after_index] {
+                            Some(prev_top) => SeatAfter::BatchItem(prev_top),
+                            None => SeatAfter::Existing(
+                                plan.creates[*after_index]
+                                    .handle
+                                    .clone()
+                                    .expect("inserted before"),
+                            ),
+                        },
+                    };
+                    let group_idx =
+                        *parent_group_index.entry(parent.clone()).or_insert_with(|| {
+                            let next = parent_groups.len();
+                            parent_groups.push((parent.clone(), Vec::new()));
+                            next
+                        });
+                    parent_groups[group_idx]
+                        .1
+                        .push((handle.clone(), after_handle));
+                    seating_items.push(SeatingItem {
+                        element: handle,
+                        parent: parent.clone(),
+                        after: after_seat,
+                        block: Vec::new(),
+                    });
                 }
-            });
+                Some(Target::New(parent_index)) => {
+                    top_of[index] = top_of[*parent_index];
+                }
+                None => {
+                    placeless.push(handle);
+                }
+            }
+        }
+        for &index in &attach_indices {
+            if let Some(top_idx) = top_of[index] {
+                let handle = plan.creates[index].handle.clone().expect("inserted");
+                seating_items[top_idx].block.push(handle);
+            }
+        }
+
+        // Seat each existing parent's new children in one pass per parent
+        // before computing tree intervals for `object_order` seating.
+        for (parent, placements) in &parent_groups {
+            if placements.len() == 1 {
+                let (element, after) = &placements[0];
+                Self::place_element(parent, element, after.as_ref());
+            } else {
+                parent.with_mut(|object| {
+                    if let Some(container) = object.as_container_component_mut() {
+                        container.place_children(placements);
+                    }
+                });
+            }
+        }
+
+        let mut base_order = root
+            .with_downcast_mut::<Artboard, _>(|artboard| match artboard.object_order.take() {
+                Some(order) => order,
+                None => artboard
+                    .objects
+                    .iter()
+                    .flatten()
+                    .filter(|object| !made.contains(object))
+                    .cloned()
+                    .collect(),
+            })
+            .expect("a live artboard");
+        Self::seat_blocks_batch(root, &mut base_order, seating_items);
+        // A key frame interpolator has no place in the tree; it goes last.
+        base_order.extend(placeless);
+        root.with_downcast_mut::<Artboard, _>(|artboard| {
+            artboard.object_order = Some(base_order);
+        });
+
+        let mut resynced_containers: HashSet<CoreHandle> = HashSet::new();
+        for (parent, _) in &parent_groups {
+            if let Some(container) = Self::layout_container_of(parent)
+                && resynced_containers.insert(container.clone())
+            {
+                LayoutComponent::sync_layout_children_occurrence(&container);
+                LayoutComponent::mark_layout_tree_topology_dirty_occurrence(&container);
+            }
         }
         Ok(())
     }
@@ -2541,9 +2719,10 @@ impl Artboard {
     ///
     /// Returns the existing drawables hydrated here so
     /// [`Self::init_created_scripted_objects`] skips them after the rebuild.
-    fn hydrate_created_inputs_on_live_drawables(creates: &[NewObject]) -> Vec<CoreHandle> {
+    fn hydrate_created_inputs_on_live_drawables(creates: &[NewObject]) -> HashSet<CoreHandle> {
         use crate::mechanical_port::source::scripted::scripted_object::ScriptedObject;
-        let mut hydrated_live: Vec<CoreHandle> = Vec::new();
+        let mut hydrated_live_order: Vec<CoreHandle> = Vec::new();
+        let mut hydrated_live: HashSet<CoreHandle> = HashSet::new();
         for created in creates {
             let Some(handle) = created.handle.as_ref() else {
                 continue;
@@ -2553,12 +2732,12 @@ impl Artboard {
                 && Self::scripted_drawable_is_live(drawable)
             {
                 let _ = ScriptedObject::hydrate_script_input_occurrence(handle);
-                if !hydrated_live.contains(drawable) {
-                    hydrated_live.push(drawable.clone());
+                if hydrated_live.insert(drawable.clone()) {
+                    hydrated_live_order.push(drawable.clone());
                 }
             }
         }
-        for drawable in &hydrated_live {
+        for drawable in &hydrated_live_order {
             drawable.with_mut(|owner| {
                 if let Some(drawable) = owner.as_scripted_drawable_mut() {
                     drawable.did_hydrate_script_inputs();
@@ -2581,24 +2760,22 @@ impl Artboard {
     /// writes every attached input before calling `init(self)` at most once per
     /// drawable per batch, without re-hydrating later inputs of the same batch
     /// over `init(self)` (UNIV-8164).
-    fn init_created_scripted_objects(creates: &[NewObject], hydrated_live: &[CoreHandle]) {
-        let mut initialized: Vec<CoreHandle> = Vec::new();
+    fn init_created_scripted_objects(creates: &[NewObject], hydrated_live: &HashSet<CoreHandle>) {
+        let mut initialized: HashSet<CoreHandle> = HashSet::new();
         for created in creates {
             let Some(handle) = created.handle.as_ref() else {
                 continue;
             };
             if created.kind == ScriptedDrawableBase::TYPE_KEY {
-                if !initialized.contains(handle) {
+                if initialized.insert(handle.clone()) {
                     Self::init_one_scripted_object(handle);
-                    initialized.push(handle.clone());
                 }
             } else if is_script_input_kind(created.kind)
                 && let Some(Target::Existing(drawable, _)) = created.parent.as_ref()
                 && !hydrated_live.contains(drawable)
-                && !initialized.contains(drawable)
+                && initialized.insert(drawable.clone())
             {
                 Self::init_one_scripted_object(drawable);
-                initialized.push(drawable.clone());
             }
         }
     }
@@ -2609,26 +2786,31 @@ impl Artboard {
     /// target shape and its paths. Those are objects the new objects name by
     /// a table-id property, and their subtrees.
     fn path_flags_named_by(root: &CoreHandle, made: &HashSet<CoreHandle>) -> Vec<PathFlagsBefore> {
-        let objects = root
-            .with_downcast::<Artboard, _>(|artboard| artboard.objects.clone())
-            .expect("a live artboard");
+        let mut keys_by_kind: HashMap<u16, Vec<u16>> = HashMap::new();
         let mut named: Vec<CoreHandle> = Vec::new();
-        for object in made {
-            let Some(kind) = object.core_type() else {
-                continue;
-            };
-            for key in table_id_keys(kind) {
-                let Some(value) = CoreRegistry::get_uint_handle(object, key.into()) else {
+        let mut seen_named: HashSet<CoreHandle> = HashSet::new();
+        root.with_downcast::<Artboard, _>(|artboard| {
+            for object in made {
+                let Some(kind) = object.core_type() else {
                     continue;
                 };
-                if let Some(Some(existing)) = objects.get(value as usize)
-                    && !made.contains(existing)
-                    && !named.contains(existing)
-                {
-                    named.push(existing.clone());
+                let keys = keys_by_kind
+                    .entry(kind)
+                    .or_insert_with(|| table_id_keys(kind));
+                for &key in keys.iter() {
+                    let Some(value) = CoreRegistry::get_uint_handle(object, key.into()) else {
+                        continue;
+                    };
+                    if let Some(Some(existing)) = artboard.objects.get(value as usize)
+                        && !made.contains(existing)
+                        && seen_named.insert(existing.clone())
+                    {
+                        named.push(existing.clone());
+                    }
                 }
             }
-        }
+        })
+        .expect("a live artboard");
         let mut before = Vec::new();
         for root in named {
             let mut read = |handle: CoreHandle| {
@@ -2779,7 +2961,7 @@ impl Artboard {
     }
 
     /// Our layer (UNIV-7604): the order in which `attach_created` attaches
-    /// `plan.creates` and `seat_block` seats each new subtree into
+    /// `plan.creates` and `seat_blocks_batch` seats each new subtree into
     /// `object_order`. When every child of every new parent arrives in batch
     /// order, this is exact batch order (preserving interleaved file layouts
     /// such as rigs or trailing CSS records). When a child under a new parent
@@ -2790,36 +2972,108 @@ impl Artboard {
     /// text runs) and `object_order` match the final `after` order.
     fn attach_order(plan: &Plan) -> Vec<usize> {
         let len = plan.creates.len();
-        let mut new_children: Vec<Vec<usize>> = vec![Vec::new(); len];
+        if len <= 1 {
+            return (0..len).collect();
+        }
+        let mut order_prev: Vec<Option<usize>> = vec![None; len];
+        let mut order_next: Vec<Option<usize>> = vec![None; len];
+        let mut order_head: Option<usize> = None;
+        let mut order_tail: Option<usize> = None;
+
+        let mut first_child: Vec<Option<usize>> = vec![None; len];
+        let mut last_child: Vec<Option<usize>> = vec![None; len];
+        let mut sib_prev: Vec<Option<usize>> = vec![None; len];
+        let mut sib_next: Vec<Option<usize>> = vec![None; len];
         let mut reordered = vec![false; len];
-        let mut order = Vec::with_capacity(len);
+
+        let order_push_back = |index: usize,
+                               head: &mut Option<usize>,
+                               tail: &mut Option<usize>,
+                               prev: &mut [Option<usize>],
+                               next: &mut [Option<usize>]| {
+            if let Some(last) = *tail {
+                next[last] = Some(index);
+                prev[index] = Some(last);
+                *tail = Some(index);
+            } else {
+                *head = Some(index);
+                *tail = Some(index);
+            }
+        };
+        let order_insert_before = |target: usize,
+                                   index: usize,
+                                   head: &mut Option<usize>,
+                                   prev: &mut [Option<usize>],
+                                   next: &mut [Option<usize>]| {
+            let before = prev[target];
+            prev[index] = before;
+            next[index] = Some(target);
+            prev[target] = Some(index);
+            if let Some(left) = before {
+                next[left] = Some(index);
+            } else {
+                *head = Some(index);
+            }
+        };
+
         for (index, created) in plan.creates.iter().enumerate() {
             let Some(Target::New(parent)) = created.parent else {
-                order.push(index);
+                order_push_back(
+                    index,
+                    &mut order_head,
+                    &mut order_tail,
+                    &mut order_prev,
+                    &mut order_next,
+                );
                 continue;
             };
-            let after = match created.after {
-                Some(Target::New(after)) => Some(after),
-                _ => None,
+            let insert_after_sib = match created.after {
+                Some(Target::New(after)) => {
+                    if after < index
+                        && matches!(plan.creates[after].parent, Some(Target::New(p)) if p == parent)
+                    {
+                        Some(after)
+                    } else {
+                        last_child[parent]
+                    }
+                }
+                _ => first_child[parent].filter(|&first| {
+                    let kind = plan.creates[first].kind;
+                    kind == LayoutComponentStyleBase::TYPE_KEY
+                        || crate::mechanical_port::source::core::Core::has_ancestor(
+                            kind,
+                            LayoutComponentStyleBase::TYPE_KEY,
+                        )
+                }),
             };
-            let children = &mut new_children[parent];
-            let at = sibling_seat_index(children, after.as_ref(), |&first| {
-                let kind = plan.creates[first].kind;
-                kind == LayoutComponentStyleBase::TYPE_KEY
-                    || crate::mechanical_port::source::core::Core::has_ancestor(
-                        kind,
-                        LayoutComponentStyleBase::TYPE_KEY,
-                    )
-            });
-            children.insert(at, index);
-            if at + 1 < children.len() {
+            if let Some(anchor) = insert_after_sib {
+                let right = sib_next[anchor];
+                sib_prev[index] = Some(anchor);
+                sib_next[index] = right;
+                sib_next[anchor] = Some(index);
+                if let Some(right) = right {
+                    sib_prev[right] = Some(index);
+                } else {
+                    last_child[parent] = Some(index);
+                }
+            } else if let Some(first) = first_child[parent] {
+                sib_next[index] = Some(first);
+                sib_prev[first] = Some(index);
+                first_child[parent] = Some(index);
+            } else {
+                first_child[parent] = Some(index);
+                last_child[parent] = Some(index);
+            }
+
+            if let Some(next_sibling) = sib_next[index] {
                 reordered[index] = true;
-                let next_sibling = children[at + 1];
-                let pos = order
-                    .iter()
-                    .position(|&entry| entry == next_sibling)
-                    .unwrap_or(order.len());
-                order.insert(pos, index);
+                order_insert_before(
+                    next_sibling,
+                    index,
+                    &mut order_head,
+                    &mut order_prev,
+                    &mut order_next,
+                );
                 continue;
             }
             // Appended to its own parent: if an ancestor was seated before a
@@ -2829,14 +3083,7 @@ impl Artboard {
             let mut before_sibling = None;
             loop {
                 if reordered[ancestor] {
-                    if let Some(Target::New(anc_parent)) = plan.creates[ancestor].parent {
-                        let siblings = &new_children[anc_parent];
-                        if let Some(pos) = siblings.iter().position(|&child| child == ancestor)
-                            && let Some(&next_sibling) = siblings.get(pos + 1)
-                        {
-                            before_sibling = Some(next_sibling);
-                        }
-                    }
+                    before_sibling = sib_next[ancestor];
                     break;
                 }
                 match plan.creates[ancestor].parent {
@@ -2844,13 +3091,29 @@ impl Artboard {
                     _ => break,
                 }
             }
-            if let Some(next_sibling) = before_sibling
-                && let Some(pos) = order.iter().position(|&entry| entry == next_sibling)
-            {
-                order.insert(pos, index);
+            if let Some(next_sibling) = before_sibling {
+                order_insert_before(
+                    next_sibling,
+                    index,
+                    &mut order_head,
+                    &mut order_prev,
+                    &mut order_next,
+                );
             } else {
-                order.push(index);
+                order_push_back(
+                    index,
+                    &mut order_head,
+                    &mut order_tail,
+                    &mut order_prev,
+                    &mut order_next,
+                );
             }
+        }
+        let mut order = Vec::with_capacity(len);
+        let mut cursor = order_head;
+        while let Some(idx) = cursor {
+            order.push(idx);
+            cursor = order_next[idx];
         }
         debug_assert_eq!(order.len(), len);
         order
@@ -2871,65 +3134,105 @@ impl Artboard {
         });
     }
 
-    /// Seat an element's objects (`block`, out of the list) in the order
-    /// list as one block: right after `after` and the objects of its
-    /// subtree that follow it without a break, or right after the parent
-    /// when the element is first; but never past an object listed after the
-    /// parent that follows the element in the tree. A file may write some of
-    /// a subtree later (the CSS builders write every box's style and paints
-    /// at the end), and those stay where they are: the element goes before
-    /// what comes after `after`'s own run, as in the file, and before the
-    /// parent's later children when `after` is one written at the end, so
-    /// that boxes and shapes stay listed in tree order, as a file lists
-    /// them.
-    fn seat_block(
+    /// Seat one or more top-level blocks into `base_order` in a single merge
+    /// pass, keeping every placement rule of `seat_block`: each block goes
+    /// right after `after` and the objects of `after`'s subtree that follow it
+    /// without a break, or right after the parent when `after` is none; but
+    /// never past an object listed after the parent that follows the element in
+    /// the tree. A file may write some of a subtree later (the CSS builders
+    /// write every box's style and paints at the end), and those stay where
+    /// they are: the element goes before what comes after `after`'s own run, as
+    /// in the file, and before the parent's later children when `after` is one
+    /// written at the end, so that boxes and shapes stay listed in tree order,
+    /// as a file lists them.
+    ///
+    /// Tree intervals and the `MinMaxTree` over `base_order` are built once per
+    /// batch, so each block's seat takes O(log n) and the merge takes one
+    /// linear pass. Blocks landing in the same slot of `base_order` are emitted
+    /// in tree preorder, which matches sequential `seat_block`.
+    fn seat_blocks_batch(
         root: &CoreHandle,
-        parent: &CoreHandle,
-        element: &CoreHandle,
-        after: Option<&CoreHandle>,
-        block: &[CoreHandle],
+        base_order: &mut Vec<CoreHandle>,
+        items: Vec<SeatingItem>,
     ) {
-        // Walking up to a parent reads the artboard, so find the place
-        // before borrowing it to write.
-        let order = root
-            .with_downcast::<Artboard, _>(|artboard| artboard.object_order.clone())
-            .flatten()
-            .expect("seeded");
-        let tree = Self::tree_positions(root);
-        let following = order
-            .iter()
-            .position(|object| object == parent)
-            .zip(tree.get(element))
-            .and_then(|(parent_at, element_at)| {
-                order
-                    .iter()
-                    .enumerate()
-                    .skip(parent_at + 1)
-                    .find(|(_, object)| tree.get(*object).is_some_and(|at| at > element_at))
-                    .map(|(at, _)| at)
-            });
-        let at = match after {
-            Some(after) => order
-                .iter()
-                .position(|object| object == after)
-                .map(|start| {
-                    start
-                        + order[start..]
-                            .iter()
-                            .take_while(|object| is_within(object, after))
-                            .count()
-                }),
-            None => order
-                .iter()
-                .position(|object| object == parent)
-                .map(|at| at + 1),
+        if items.is_empty() {
+            return;
         }
-        .unwrap_or(order.len());
-        let at = following.map_or(at, |following| at.min(following));
-        root.with_downcast_mut::<Artboard, _>(|artboard| {
-            let order = artboard.object_order.as_mut().expect("seeded");
-            order.splice(at..at, block.iter().cloned());
-        });
+        let intervals = Self::tree_intervals(root);
+        let mut base_pos: HashMap<&CoreHandle, usize> = HashMap::with_capacity(base_order.len());
+        for (idx, object) in base_order.iter().enumerate() {
+            base_pos.entry(object).or_insert(idx);
+        }
+        let vals: Vec<usize> = base_order
+            .iter()
+            .map(|object| intervals.get(object).map_or(0, |&(enter, _)| enter + 1))
+            .collect();
+        let index_tree = MinMaxTree::new(&vals);
+
+        let mut slots: Vec<usize> = Vec::with_capacity(items.len());
+        let mut total_block_len = 0usize;
+        for item in &items {
+            total_block_len += item.block.len();
+            let parent_pos = base_pos.get(&item.parent).copied();
+            let element_enter = intervals.get(&item.element).map(|&(enter, _)| enter);
+            let following = parent_pos
+                .zip(element_enter)
+                .and_then(|(parent_at, element_at)| {
+                    index_tree.first_gt(parent_at + 1, element_at + 1)
+                });
+            let raw_at = match &item.after {
+                SeatAfter::None => parent_pos.map(|at| at + 1).unwrap_or(base_order.len()),
+                SeatAfter::BatchItem(prev) => slots[*prev],
+                SeatAfter::Existing(after) => match base_pos.get(after).copied() {
+                    None => base_order.len(),
+                    Some(start) => match intervals.get(after).copied() {
+                        Some((lo, hi)) => {
+                            let before_end = index_tree.first_lt(start, lo + 1);
+                            let after_end = index_tree.first_gt(start, hi);
+                            match (before_end, after_end) {
+                                (Some(a), Some(b)) => a.min(b),
+                                (Some(a), None) | (None, Some(a)) => a,
+                                (None, None) => base_order.len(),
+                            }
+                        }
+                        None => {
+                            start
+                                + base_order[start..]
+                                    .iter()
+                                    .take_while(|object| is_within(object, after))
+                                    .count()
+                        }
+                    },
+                },
+            };
+            slots.push(following.map_or(raw_at, |following| raw_at.min(following)));
+        }
+
+        let mut scheduled: Vec<(usize, usize, usize)> = items
+            .iter()
+            .enumerate()
+            .map(|(idx, item)| {
+                let enter = intervals
+                    .get(&item.element)
+                    .map_or(usize::MAX, |&(enter, _)| enter);
+                (slots[idx], enter, idx)
+            })
+            .collect();
+        scheduled.sort_unstable();
+
+        let mut merged = Vec::with_capacity(base_order.len() + total_block_len);
+        let mut cursor = 0usize;
+        for (slot, _, idx) in scheduled {
+            if slot > cursor {
+                merged.extend(base_order[cursor..slot].iter().cloned());
+                cursor = slot;
+            }
+            merged.extend(items[idx].block.iter().cloned());
+        }
+        if cursor < base_order.len() {
+            merged.extend(base_order[cursor..].iter().cloned());
+        }
+        *base_order = merged;
     }
 
     /// Our layer (UNIV-7604): what hangs on `element`'s parent, done again
@@ -3117,54 +3420,348 @@ impl Artboard {
         }
     }
 
-    /// Apply each move in batch order: the parent-changed step, then the
-    /// box's objects leave their places in the order list and are seated
-    /// again as one block, as a created element is. Every check ran before
-    /// the batch changed anything, so nothing here can fail. Answers the
-    /// shapes whose sliced node changed.
+    /// Apply each move in batch order: update parent links, child lists,
+    /// ancestor-derived state, layout parents and `object_order`. When the
+    /// batch moves disjoint subtrees under unmoved parents and no move's
+    /// `after` is moved by a later move (and no moved box is the sole clamping
+    /// sibling ahead of a trailing CSS `after`), child lists, layout resyncs
+    /// and `object_order` are updated in one pass per batch (`seat_blocks_batch`).
+    /// Interacting or nested moves fall back to exact sequential seating while
+    /// still resyncing each touched layout container once.
     fn apply_moves(root: &CoreHandle, plan: &Plan) -> Vec<CoreHandle> {
         root.with_downcast_mut::<Artboard, _>(|artboard| {
             if artboard.object_order.is_none() {
                 artboard.seed_object_order();
             }
         });
+        let resolved: Vec<(CoreHandle, usize, Option<CoreHandle>)> = plan
+            .moves
+            .iter()
+            .map(|planned| {
+                let parent = Self::handle_of(&planned.parent, plan);
+                let slot = match &planned.parent {
+                    Target::Existing(_, slot) => *slot,
+                    Target::New(index) => plan.creates[*index].slot,
+                };
+                let after = planned
+                    .after
+                    .as_ref()
+                    .map(|after| Self::handle_of(after, plan));
+                (parent, slot, after)
+            })
+            .collect();
+
+        if plan.moves.len() >= 2
+            && let Some(deformed) = Self::try_apply_moves_batch(root, plan, &resolved)
+        {
+            return deformed;
+        }
+
         let mut deformed = Vec::new();
-        for planned in &plan.moves {
-            let parent = Self::handle_of(&planned.parent, plan);
-            let slot = match &planned.parent {
-                Target::Existing(_, slot) => *slot,
-                Target::New(index) => plan.creates[*index].slot,
-            };
-            let after = planned
-                .after
-                .as_ref()
-                .map(|after| Self::handle_of(after, plan));
+        for (planned, (parent, slot, after)) in plan.moves.iter().zip(&resolved) {
             deformed.extend(Self::parent_changed(
                 root,
                 &planned.element,
-                &parent,
-                slot,
+                parent,
+                *slot,
                 after.as_ref(),
             ));
-            // Walking up to a parent reads the artboard, so find the block
-            // before borrowing it to write.
-            let order = root
-                .with_downcast::<Artboard, _>(|artboard| artboard.object_order.clone())
-                .flatten()
-                .expect("seeded");
-            let block: Vec<CoreHandle> = order
-                .iter()
-                .filter(|object| is_within(object, &planned.element))
-                .cloned()
-                .collect();
-            let leaving: HashSet<&CoreHandle> = block.iter().collect();
+            // Find the moved subtree via DFS from `planned.element` instead of
+            // scanning every object with `is_within`.
+            let mut moved_subtree: HashSet<CoreHandle> = HashSet::new();
+            let mut stack = vec![planned.element.clone()];
+            while let Some(node) = stack.pop() {
+                if moved_subtree.insert(node.clone()) {
+                    stack.extend(children_of(&node));
+                }
+            }
+            let (mut base_order, block) = root
+                .with_downcast_mut::<Artboard, _>(|artboard| {
+                    let order = artboard.object_order.take().expect("seeded");
+                    let mut base = Vec::with_capacity(order.len());
+                    let mut block = Vec::with_capacity(moved_subtree.len());
+                    for object in order {
+                        if moved_subtree.contains(&object) {
+                            block.push(object);
+                        } else {
+                            base.push(object);
+                        }
+                    }
+                    (base, block)
+                })
+                .expect("a live artboard");
+            Self::seat_blocks_batch(
+                root,
+                &mut base_order,
+                vec![SeatingItem {
+                    element: planned.element.clone(),
+                    parent: parent.clone(),
+                    after: match after {
+                        Some(after) => SeatAfter::Existing(after.clone()),
+                        None => SeatAfter::None,
+                    },
+                    block,
+                }],
+            );
             root.with_downcast_mut::<Artboard, _>(|artboard| {
-                let order = artboard.object_order.as_mut().expect("seeded");
-                order.retain(|object| !leaving.contains(object));
+                artboard.object_order = Some(base_order);
             });
-            Self::seat_block(root, &parent, &planned.element, after.as_ref(), &block);
         }
         deformed
+    }
+
+    /// Fast single-pass batch path for `apply_moves` when all moved subtrees
+    /// are disjoint, no move's target parent is inside a moved subtree, no
+    /// move's `after` is moved by a later move, and no moved box sits as the
+    /// earliest tree-order clamp ahead of a trailing CSS `after`. Returns
+    /// `None` if any of those preconditions does not hold.
+    fn try_apply_moves_batch(
+        root: &CoreHandle,
+        plan: &Plan,
+        resolved: &[(CoreHandle, usize, Option<CoreHandle>)],
+    ) -> Option<Vec<CoreHandle>> {
+        let mut moved_index: HashMap<CoreHandle, usize> = HashMap::with_capacity(plan.moves.len());
+        for (i, planned) in plan.moves.iter().enumerate() {
+            moved_index.insert(planned.element.clone(), i);
+        }
+        // Check disjointness in the pre-move tree: no moved element has another
+        // moved element as ancestor, and no target parent is inside any moved
+        // element.
+        let has_moved_ancestor = |mut current: Option<CoreHandle>| -> bool {
+            while let Some(node) = current {
+                if moved_index.contains_key(&node) {
+                    return true;
+                }
+                current = component_parent(&node);
+            }
+            false
+        };
+        for (i, (planned, (parent, _, after))) in plan.moves.iter().zip(resolved).enumerate() {
+            if has_moved_ancestor(component_parent(&planned.element)) {
+                return None;
+            }
+            if has_moved_ancestor(Some(parent.clone())) {
+                return None;
+            }
+            if let Some(after) = after
+                && let Some(&j) = moved_index.get(after)
+                && j > i
+            {
+                return None;
+            }
+        }
+
+        // Map every object inside each disjoint moved subtree to its move index.
+        let mut moved_owner: HashMap<CoreHandle, usize> = HashMap::new();
+        for (i, planned) in plan.moves.iter().enumerate() {
+            let mut stack = vec![planned.element.clone()];
+            while let Some(node) = stack.pop() {
+                if moved_owner.insert(node.clone(), i).is_none() {
+                    stack.extend(children_of(&node));
+                }
+            }
+        }
+
+        // Check whether any move's unmoved `after` appears in `initial_order`
+        // after a moved box whose pre-move tree position exceeds `after`'s
+        // subtree (a trailing CSS `after` clamped by a sibling that also moves
+        // in this batch).
+        let any_unmoved_after = resolved
+            .iter()
+            .any(|(_, _, after)| after.as_ref().is_some_and(|a| !moved_index.contains_key(a)));
+        let initial_order = root
+            .with_downcast::<Artboard, _>(|artboard| artboard.object_order.clone())
+            .flatten()
+            .expect("seeded");
+        if any_unmoved_after {
+            let before_intervals = Self::tree_intervals(root);
+            let mut init_pos: HashMap<&CoreHandle, usize> =
+                HashMap::with_capacity(initial_order.len());
+            for (idx, object) in initial_order.iter().enumerate() {
+                init_pos.entry(object).or_insert(idx);
+            }
+            let vals: Vec<usize> = initial_order
+                .iter()
+                .map(|object| {
+                    before_intervals
+                        .get(object)
+                        .map_or(0, |&(enter, _)| enter + 1)
+                })
+                .collect();
+            let before_tree = MinMaxTree::new(&vals);
+            for (parent, _, after) in resolved {
+                let Some(after) = after.as_ref().filter(|a| !moved_index.contains_key(*a)) else {
+                    continue;
+                };
+                if let (Some(&p_pos), Some(&a_pos), Some(&(_, hi))) = (
+                    init_pos.get(parent),
+                    init_pos.get(after),
+                    before_intervals.get(after),
+                ) && let Some(first_after_a) = before_tree.first_gt(p_pos + 1, hi)
+                    && first_after_a < a_pos
+                    && moved_owner.contains_key(&initial_order[first_after_a])
+                {
+                    return None;
+                }
+            }
+        }
+
+        // Partition `initial_order` into `base_order` and per-move `blocks` in
+        // one linear pass.
+        let mut base_order = Vec::with_capacity(initial_order.len());
+        let mut blocks: Vec<Vec<CoreHandle>> = (0..plan.moves.len()).map(|_| Vec::new()).collect();
+        for object in initial_order {
+            if let Some(&owner) = moved_owner.get(&object) {
+                blocks[owner].push(object);
+            } else {
+                base_order.push(object);
+            }
+        }
+
+        // Step 1: restyle viewports on leaving scroll constraints, collect old
+        // parents, and update each moved box's `parentId` and resolved parent.
+        let arena = root
+            .with_downcast::<Artboard, _>(|artboard| artboard.core_arena.clone())
+            .expect("a live artboard");
+        let mut context = RuntimeArtboardObjectContext {
+            arena,
+            root: root.clone(),
+            instance: None,
+        };
+        let mut restyle_lists: Vec<Vec<CoreHandle>> = Vec::with_capacity(plan.moves.len());
+        let mut removals_by_parent: Vec<(CoreHandle, HashSet<CoreHandle>)> = Vec::new();
+        let mut removal_index: HashMap<CoreHandle, usize> = HashMap::new();
+        let mut placements_by_parent: Vec<(CoreHandle, Vec<(CoreHandle, Option<CoreHandle>)>)> =
+            Vec::new();
+        let mut placement_index: HashMap<CoreHandle, usize> = HashMap::new();
+        let mut touched_parents: Vec<CoreHandle> = Vec::new();
+        let mut seen_parents: HashSet<CoreHandle> = HashSet::new();
+
+        for (planned, (parent, slot, after)) in plan.moves.iter().zip(resolved) {
+            let below = children_of(&planned.element);
+            for child in &below {
+                child.with_downcast::<
+                    crate::mechanical_port::source::constraints::scrolling::scroll_constraint::ScrollConstraint,
+                    _,
+                >(|scroll| scroll.mark_viewport_layout_style_dirty());
+            }
+            restyle_lists.push(below);
+            if let Some(old) = component_parent(&planned.element) {
+                if seen_parents.insert(old.clone()) {
+                    touched_parents.push(old.clone());
+                }
+                let idx = *removal_index.entry(old.clone()).or_insert_with(|| {
+                    let next = removals_by_parent.len();
+                    removals_by_parent.push((old, HashSet::new()));
+                    next
+                });
+                removals_by_parent[idx].1.insert(planned.element.clone());
+            }
+            if seen_parents.insert(parent.clone()) {
+                touched_parents.push(parent.clone());
+            }
+            planned.element.with_mut(|object| {
+                let written = write_field(
+                    object,
+                    ComponentBase::PARENT_ID_PROPERTY_KEY,
+                    &CommandValue::Unsigned(*slot as u32),
+                    0,
+                );
+                debug_assert!(written, "every component reads parentId");
+                if let Some(component) = object.as_component_mut() {
+                    component.resolve_parent(&mut context);
+                }
+            });
+            let p_idx = *placement_index.entry(parent.clone()).or_insert_with(|| {
+                let next = placements_by_parent.len();
+                placements_by_parent.push((parent.clone(), Vec::new()));
+                next
+            });
+            placements_by_parent[p_idx]
+                .1
+                .push((planned.element.clone(), after.clone()));
+        }
+
+        // Step 2: remove all leaving children from each old parent in one pass,
+        // then append and seat all arriving children on each new parent in one
+        // pass.
+        for (old_parent, leaving) in &removals_by_parent {
+            old_parent.with_mut(|object| {
+                if let Some(container) = object.as_container_component_mut() {
+                    container.remove_children(leaving);
+                }
+            });
+        }
+        for (parent, placements) in &placements_by_parent {
+            for (element, _) in placements {
+                Component::add_child_to_parent(parent, element.clone());
+            }
+            if placements.len() == 1 {
+                let (element, after) = &placements[0];
+                Self::place_element(parent, element, after.as_ref());
+            } else {
+                parent.with_mut(|object| {
+                    if let Some(container) = object.as_container_component_mut() {
+                        container.place_children(placements);
+                    }
+                });
+            }
+        }
+
+        // Step 3: derive ancestor facts, mark layout dirty, and restyle
+        // viewports for each moved box.
+        let mut deformed = Vec::new();
+        for (planned, below) in plan.moves.iter().zip(&restyle_lists) {
+            deformed.extend(Self::derive_from_ancestors_within(&planned.element));
+            LayoutComponent::mark_layout_style_dirty_occurrence(&planned.element);
+            LayoutComponent::mark_layout_node_dirty_occurrence(&planned.element, false);
+            for child in below {
+                child.with_downcast::<
+                    crate::mechanical_port::source::constraints::scrolling::scroll_constraint::ScrollConstraint,
+                    _,
+                >(|scroll| scroll.mark_viewport_layout_style_dirty());
+            }
+        }
+
+        // Step 4: resync each touched layout container once (old parents first,
+        // matching `parent_changed`).
+        let mut resynced: HashSet<CoreHandle> = HashSet::new();
+        for parent in touched_parents {
+            if let Some(container) = Self::layout_container_of(&parent)
+                && resynced.insert(container.clone())
+            {
+                LayoutComponent::sync_layout_children_occurrence(&container);
+                LayoutComponent::mark_layout_tree_topology_dirty_occurrence(&container);
+            }
+        }
+
+        // Step 5: seat all moved blocks into `base_order` in one merge pass.
+        let seating_items: Vec<SeatingItem> = plan
+            .moves
+            .iter()
+            .zip(resolved)
+            .zip(blocks)
+            .map(|((planned, (parent, _, after)), block)| {
+                let seat_after = match after {
+                    None => SeatAfter::None,
+                    Some(after) => match moved_index.get(after) {
+                        Some(&prev) => SeatAfter::BatchItem(prev),
+                        None => SeatAfter::Existing(after.clone()),
+                    },
+                };
+                SeatingItem {
+                    element: planned.element.clone(),
+                    parent: parent.clone(),
+                    after: seat_after,
+                    block,
+                }
+            })
+            .collect();
+        Self::seat_blocks_batch(root, &mut base_order, seating_items);
+        root.with_downcast_mut::<Artboard, _>(|artboard| {
+            artboard.object_order = Some(base_order);
+        });
+        Some(deformed)
     }
 
     /// After the rebuild, for each moved box: its transform, world
@@ -3242,28 +3839,66 @@ impl Artboard {
     /// above the target leads up the final tree and never reaches the node
     /// going in.
     fn reconcile_focus_and_semantics(root: &CoreHandle, plan: &Plan) {
-        let moved: Vec<&CoreHandle> = plan.moves.iter().map(|planned| &planned.element).collect();
-        let created: HashSet<CoreHandle> = plan
-            .creates
-            .iter()
-            .filter_map(|created| created.handle.clone())
-            .collect();
-        let tree_order = Self::tree_positions(root);
-        let records: Vec<CoreHandle> = root
-            .with_downcast::<Artboard, _>(|artboard| artboard.objects.clone())
-            .unwrap_or_default()
-            .into_iter()
-            .flatten()
-            .filter(|object| {
-                (object.is_type_of(FocusData::TYPE_KEY)
-                    || object.is_type_of(SemanticDataBase::TYPE_KEY))
-                    && (created.contains(object)
-                        || moved.iter().any(|element| is_within(object, element)))
+        let (has_focus, has_semantics) = root
+            .with_downcast::<Artboard, _>(|artboard| {
+                (
+                    artboard.focus_manager().is_some() && !artboard.focus_tree_deferred,
+                    artboard.active_semantic_manager.is_some(),
+                )
             })
-            .collect();
-        let records = Self::in_final_order(records, &tree_order);
-        Self::reconcile_semantics(root, &records, &created);
-        Self::reconcile_focus(root, &records, &created, &tree_order);
+            .unwrap_or((false, false));
+        if !has_focus && !has_semantics {
+            if plan.motions.starts_exits() {
+                Self::left_focus_and_semantics(root);
+            }
+            return;
+        }
+        let mut created: HashSet<CoreHandle> = HashSet::new();
+        let mut records: Vec<CoreHandle> = Vec::new();
+        let mut seen_records: HashSet<CoreHandle> = HashSet::new();
+        let mut push_if_record = |object: &CoreHandle| {
+            if (object.is_type_of(FocusData::TYPE_KEY)
+                || object.is_type_of(SemanticDataBase::TYPE_KEY))
+                && seen_records.insert(object.clone())
+            {
+                records.push(object.clone());
+            }
+        };
+        for item in &plan.creates {
+            if let Some(handle) = item.handle.as_ref() {
+                if handle.is_type_of(FocusData::TYPE_KEY)
+                    || handle.is_type_of(SemanticDataBase::TYPE_KEY)
+                {
+                    created.insert(handle.clone());
+                    push_if_record(handle);
+                }
+            }
+        }
+        if !plan.moves.is_empty() {
+            let mut visited: HashSet<CoreHandle> = HashSet::new();
+            let mut stack: Vec<CoreHandle> = plan
+                .moves
+                .iter()
+                .map(|planned| planned.element.clone())
+                .collect();
+            while let Some(node) = stack.pop() {
+                if !visited.insert(node.clone()) {
+                    continue;
+                }
+                push_if_record(&node);
+                stack.extend(children_of(&node));
+            }
+        }
+        if !records.is_empty() {
+            let tree_order = Self::tree_positions(root);
+            let records = Self::in_final_order(records, &tree_order);
+            if has_semantics {
+                Self::reconcile_semantics(root, &records, &created);
+            }
+            if has_focus {
+                Self::reconcile_focus(root, &records, &created, &tree_order);
+            }
+        }
         if plan.motions.starts_exits() {
             Self::left_focus_and_semantics(root);
         }
@@ -3469,6 +4104,13 @@ impl Artboard {
             }
         }
         let mut owners = Self::focus_node_owners(root);
+        // Track the maximum tree order among each target scope's current
+        // children so appending scopes in tree order avoids rescanning
+        // `children` on every row.
+        let mut target_max_at: HashMap<
+            Option<*const RefCell<crate::mechanical_port::source::input::focus_node::FocusNode>>,
+            Option<usize>,
+        > = HashMap::new();
         // In final order, the scope above a record's container has taken its
         // place, or made its node when the batch created it.
         for record in &scopes {
@@ -3493,19 +4135,43 @@ impl Artboard {
                 None => top.clone(),
             };
             let at = tree_order.get(record).copied().unwrap_or(usize::MAX);
-            let siblings: Vec<FocusNodeRef> = match &target {
-                Some(target) => target.borrow().children().to_vec(),
-                None => manager.with_focus_manager(|manager| manager.root_nodes().to_vec()),
+            let target_key = target.as_ref().map(Rc::as_ptr);
+            let find_index = |siblings: &[FocusNodeRef], max_at: &mut Option<usize>| -> usize {
+                if max_at.is_none_or(|highest| at >= highest) {
+                    *max_at = Some(max_at.map_or(at, |highest| highest.max(at)));
+                    return siblings.len();
+                }
+                siblings
+                    .iter()
+                    .position(|sibling| {
+                        owners
+                            .get(&Rc::as_ptr(sibling))
+                            .and_then(|owner| tree_order.get(owner))
+                            .is_some_and(|sibling_at| *sibling_at > at)
+                    })
+                    .unwrap_or(siblings.len())
             };
-            let index = siblings
-                .iter()
-                .position(|sibling| {
-                    owners
-                        .get(&Rc::as_ptr(sibling))
-                        .and_then(|owner| tree_order.get(owner))
-                        .is_some_and(|sibling_at| *sibling_at > at)
-                })
-                .unwrap_or(siblings.len());
+            let max_at = target_max_at.entry(target_key).or_insert_with(|| {
+                let compute_max = |siblings: &[FocusNodeRef]| {
+                    siblings
+                        .iter()
+                        .filter_map(|sibling| {
+                            owners
+                                .get(&Rc::as_ptr(sibling))
+                                .and_then(|owner| tree_order.get(owner))
+                                .copied()
+                        })
+                        .max()
+                };
+                match &target {
+                    Some(target) => compute_max(target.borrow().children()),
+                    None => manager.with_focus_manager(|m| compute_max(&m.root_nodes())),
+                }
+            });
+            let index = match &target {
+                Some(target) => find_index(target.borrow().children(), max_at),
+                None => manager.with_focus_manager(|m| find_index(&m.root_nodes(), max_at)),
+            };
             manager.with_focus_manager_mut(|manager| manager.add_child(target, node, Some(index)));
         }
         set_focus_above(true);
@@ -3939,6 +4605,36 @@ impl Artboard {
         for inner in shown.iter().flatten() {
             Self::focus_nodes_of(inner, nodes);
         }
+    }
+
+    /// Each object's `(enter, exit)` interval in a DFS preorder walk of the
+    /// tree, parents before children: `enter` equals `tree_positions`, and
+    /// `object` is within `ancestor` iff `enter_a <= enter_o < exit_a`.
+    fn tree_intervals(root: &CoreHandle) -> HashMap<CoreHandle, (usize, usize)> {
+        let mut intervals: HashMap<CoreHandle, (usize, usize)> = HashMap::new();
+        let mut stack: Vec<(CoreHandle, bool)> = vec![(root.clone(), false)];
+        let mut time = 0usize;
+        while let Some((node, exiting)) = stack.pop() {
+            if exiting {
+                if let Some(entry) = intervals.get_mut(&node) {
+                    entry.1 = time;
+                }
+                continue;
+            }
+            if intervals.contains_key(&node) {
+                continue;
+            }
+            let enter = time;
+            time += 1;
+            intervals.insert(node.clone(), (enter, enter));
+            stack.push((node.clone(), true));
+            let mut children = children_of(&node);
+            children.reverse();
+            for child in children {
+                stack.push((child, false));
+            }
+        }
+        intervals
     }
 
     /// Each object's place in a walk of the tree, parents before children.

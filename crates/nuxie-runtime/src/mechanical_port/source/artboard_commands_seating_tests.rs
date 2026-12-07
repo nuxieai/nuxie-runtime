@@ -1612,3 +1612,408 @@ fn p2_batched_creates_around_repeated_style_anchor_match_one_per_batch() {
         "batched creates around repeated style anchor",
     );
 }
+
+/// Deterministic PRNG for seeded property-style batch tests.
+struct SplitRng(u64);
+
+impl SplitRng {
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+
+    fn usize(&mut self, bound: usize) -> usize {
+        (self.next_u64() as usize) % bound
+    }
+
+    fn chance(&mut self, num: usize, den: usize) -> bool {
+        self.usize(den) < num
+    }
+}
+
+/// Small randomized tree with layout containers, child boxes, and optional
+/// trailing `LayoutCssStyle` records written at the end of the file.
+struct RandomTreeFixture {
+    bytes: Vec<u8>,
+    /// All existing layout boxes (excluding artboard root 0) that can be moved
+    /// or serve as parents.
+    boxes: Vec<ObjectRef>,
+    /// Parent of each node in the model.
+    parents: HashMap<ObjectRef, ObjectRef>,
+    /// Current direct children of each box (style, css, child boxes) eligible
+    /// as `after` anchors.
+    children: HashMap<ObjectRef, Vec<ObjectRef>>,
+}
+
+fn build_random_tree_fixture(rng: &mut SplitRng) -> RandomTreeFixture {
+    use V::*;
+    let mut b = paint_header();
+    obj(&mut b, "Backboard", &[]);
+    obj(
+        &mut b,
+        "Artboard",
+        &[
+            ("name", S("rand")),
+            ("width", F(360.0)),
+            ("height", F(360.0)),
+            ("styleId", U(2)),
+        ],
+    ); // 0
+    obj(
+        &mut b,
+        "LayoutCssStyle",
+        &[
+            ("parentId", U(0)),
+            ("display", U(1)),
+            ("flexDirection", U(2)),
+        ],
+    ); // 1
+    obj(&mut b, "LayoutComponentStyle", &[("parentId", U(0))]); // 2
+
+    let mut next = 3u64;
+    let mut boxes: Vec<ObjectRef> = Vec::new();
+    let mut parents: HashMap<ObjectRef, ObjectRef> = HashMap::new();
+    let mut children: HashMap<ObjectRef, Vec<ObjectRef>> = HashMap::new();
+    let mut deferred_css: Vec<(u64, f32, f32)> = Vec::new();
+
+    let mut add_box = |b: &mut Vec<u8>,
+                       parent: u64,
+                       name: &str,
+                       w: f32,
+                       h: f32,
+                       color: Option<u32>,
+                       defer_css: bool|
+     -> u64 {
+        let id = next;
+        let box_ref = ObjectRef::Loaded(id as u32);
+        let style_ref = ObjectRef::Loaded((id + 1) as u32);
+        obj(
+            b,
+            "LayoutComponent",
+            &[
+                ("name", S(name)),
+                ("parentId", U(parent)),
+                ("styleId", U(id + 1)),
+            ],
+        );
+        obj(b, "LayoutComponentStyle", &[("parentId", U(id))]);
+        next += 2;
+        boxes.push(box_ref);
+        let parent_ref = ObjectRef::Loaded(parent as u32);
+        parents.insert(box_ref, parent_ref);
+        children.entry(parent_ref).or_default().push(box_ref);
+        children.entry(box_ref).or_default().push(style_ref);
+        if defer_css {
+            deferred_css.push((id, w, h));
+        } else {
+            let css_ref = ObjectRef::Loaded(next as u32);
+            obj(
+                b,
+                "LayoutCssStyle",
+                &[
+                    ("parentId", U(id)),
+                    ("display", U(1)),
+                    ("flexDirection", U(2)),
+                    ("widthKind", U(1)),
+                    ("width", F(w)),
+                    ("heightKind", U(1)),
+                    ("height", F(h)),
+                ],
+            );
+            next += 1;
+            children.entry(box_ref).or_default().push(css_ref);
+        }
+        if let Some(color) = color {
+            obj(b, "Fill", &[("parentId", U(id))]);
+            obj(
+                b,
+                "SolidColor",
+                &[("parentId", U(next)), ("colorValue", Color(color))],
+            );
+            next += 2;
+        }
+        id
+    };
+
+    // Create 3 top-level containers under the artboard, each with 1..=3 boxes
+    // (some with a nested child box and some with trailing CSS records).
+    let palette = [
+        fixtures::RED,
+        fixtures::GREEN,
+        fixtures::BLUE,
+        fixtures::YELLOW,
+    ];
+    for c_idx in 0..3 {
+        let defer_container = rng.chance(1, 2);
+        let container = add_box(
+            &mut b,
+            0,
+            &format!("C{c_idx}"),
+            280.0,
+            100.0,
+            None,
+            defer_container,
+        );
+        let child_count = 1 + rng.usize(3);
+        for b_idx in 0..child_count {
+            let defer_child = rng.chance(1, 2);
+            let color = palette[(c_idx * 3 + b_idx) % palette.len()];
+            let child = add_box(
+                &mut b,
+                container,
+                &format!("B{c_idx}_{b_idx}"),
+                40.0,
+                20.0,
+                Some(color),
+                defer_child,
+            );
+            if rng.chance(1, 3) {
+                let defer_leaf = rng.chance(1, 2);
+                add_box(
+                    &mut b,
+                    child,
+                    &format!("L{c_idx}_{b_idx}"),
+                    16.0,
+                    12.0,
+                    Some(color ^ 0x0022_1133),
+                    defer_leaf,
+                );
+            }
+        }
+    }
+
+    // Emit all deferred CSS records at the end of the file in shuffled order.
+    for i in (1..deferred_css.len()).rev() {
+        let j = rng.usize(i + 1);
+        deferred_css.swap(i, j);
+    }
+    for (owner, w, h) in deferred_css {
+        let css_ref = ObjectRef::Loaded(next as u32);
+        obj(
+            &mut b,
+            "LayoutCssStyle",
+            &[
+                ("parentId", U(owner)),
+                ("display", U(1)),
+                ("flexDirection", U(2)),
+                ("widthKind", U(1)),
+                ("width", F(w)),
+                ("heightKind", U(1)),
+                ("height", F(h)),
+            ],
+        );
+        next += 1;
+        children
+            .entry(ObjectRef::Loaded(owner as u32))
+            .or_default()
+            .push(css_ref);
+    }
+
+    RandomTreeFixture {
+        bytes: b,
+        boxes,
+        parents,
+        children,
+    }
+}
+
+/// Property-style test (UNIV-8209): apply 250 seeded random batches of creates
+/// and moves to small trees with layout parents, trailing CSS records, and
+/// varied `after` anchors (none, style, CSS, existing sibling, new sibling),
+/// comparing single-batch application against one operation per batch on
+/// `object_order`, typed child lists, layout ownership, solved layout, and the
+/// canonical draw stream.
+#[test]
+fn random_create_and_move_batches_match_one_per_batch() {
+    let mut rng = SplitRng(0x5eed_8209_cafe_babe);
+    for case in 0..250usize {
+        let mut model = build_random_tree_fixture(&mut rng);
+        let existing_boxes = model.boxes.clone();
+        let mut all_boxes = model.boxes.clone();
+        let mut next_id: CommandId = 1_000;
+        let mut ops: Vec<Vec<Command>> = Vec::new();
+        let mut moved_boxes: Vec<ObjectRef> = Vec::new();
+        let mut moved_set: HashSet<ObjectRef> = HashSet::new();
+
+        let mode = case % 3; // 0: create-only, 1: move-only, 2: create then move
+        let create_count = match mode {
+            0 => 3 + rng.usize(6),
+            1 => 0,
+            _ => 2 + rng.usize(4),
+        };
+        let move_count = match mode {
+            0 => 0,
+            1 => 2 + rng.usize(6),
+            _ => 2 + rng.usize(4),
+        };
+
+        // Creates first (matching batch execution order where creates run before
+        // moves, so single-batch and one-op-per-batch run in the same order).
+        for c in 0..create_count {
+            let parent = all_boxes[rng.usize(all_boxes.len())];
+            let anchors = model.children.get(&parent).cloned().unwrap_or_default();
+            let after = if anchors.is_empty() || rng.chance(1, 3) {
+                None
+            } else {
+                Some(anchors[rng.usize(anchors.len())])
+            };
+            let id = next_id;
+            next_id += 16;
+            let color = 0xff00_0000
+                | (0x0010_2030u32
+                    .wrapping_add(((case * 17 + c * 31) as u32).wrapping_mul(0x0003_0507))
+                    & 0x00ff_ffff);
+            let mut cmds = named_box_commands(
+                id,
+                parent,
+                after,
+                &format!("new_{case}_{c}"),
+                color,
+                rng.chance(1, 3),
+            );
+            let new_ref = ObjectRef::Id(id);
+            let new_style = ObjectRef::Id(id + 1);
+            let new_css = ObjectRef::Id(id + 2);
+            model.parents.insert(new_ref, parent);
+            model.children.entry(parent).or_default().push(new_ref);
+            model.children.insert(new_ref, vec![new_style, new_css]);
+            all_boxes.push(new_ref);
+
+            // Sometimes attach a nested child box inside the newly created box.
+            if rng.chance(1, 3) {
+                let sub_id = id + 10;
+                let sub_after = if rng.chance(1, 2) {
+                    None
+                } else {
+                    Some(new_css)
+                };
+                cmds.extend(named_box_commands(
+                    sub_id,
+                    new_ref,
+                    sub_after,
+                    &format!("sub_{case}_{c}"),
+                    color ^ 0x0011_3355,
+                    false,
+                ));
+                let sub_ref = ObjectRef::Id(sub_id);
+                model.parents.insert(sub_ref, new_ref);
+                model.children.entry(new_ref).or_default().push(sub_ref);
+                model.children.insert(
+                    sub_ref,
+                    vec![ObjectRef::Id(sub_id + 1), ObjectRef::Id(sub_id + 2)],
+                );
+                all_boxes.push(sub_ref);
+            }
+            ops.push(cmds);
+        }
+
+        // Moves of distinct existing boxes to valid layout parents.
+        let is_within_model = |parents: &HashMap<ObjectRef, ObjectRef>,
+                               mut node: ObjectRef,
+                               ancestor: ObjectRef|
+         -> bool {
+            loop {
+                if node == ancestor {
+                    return true;
+                }
+                let Some(&p) = parents.get(&node) else {
+                    return false;
+                };
+                node = p;
+            }
+        };
+        for _ in 0..move_count {
+            let candidates: Vec<ObjectRef> = existing_boxes
+                .iter()
+                .copied()
+                .filter(|b| !moved_set.contains(b))
+                .collect();
+            if candidates.is_empty() {
+                break;
+            }
+            let element = candidates[rng.usize(candidates.len())];
+            let valid_parents: Vec<ObjectRef> = all_boxes
+                .iter()
+                .copied()
+                .filter(|&p| !is_within_model(&model.parents, p, element))
+                .collect();
+            if valid_parents.is_empty() {
+                continue;
+            }
+            let target_parent = valid_parents[rng.usize(valid_parents.len())];
+            let anchors: Vec<ObjectRef> = model
+                .children
+                .get(&target_parent)
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|&child| child != element)
+                .collect();
+            let after = if anchors.is_empty() || rng.chance(1, 3) {
+                None
+            } else {
+                Some(anchors[rng.usize(anchors.len())])
+            };
+            // Update model parent/children to match the move.
+            if let Some(old_parent) = model.parents.insert(element, target_parent)
+                && let Some(old_children) = model.children.get_mut(&old_parent)
+            {
+                old_children.retain(|&c| c != element);
+            }
+            model
+                .children
+                .entry(target_parent)
+                .or_default()
+                .push(element);
+            moved_set.insert(element);
+            moved_boxes.push(element);
+            ops.push(vec![move_to(element, target_parent, after)]);
+        }
+
+        let single_batch: Vec<Command> = ops.iter().flatten().cloned().collect();
+        let batched = Live::load(&model.bytes).expect("batched");
+        batched.frame(0.0);
+        batched
+            .apply(&single_batch)
+            .unwrap_or_else(|err| panic!("case {case}: single batch failed: {err:?}"));
+
+        let one_by_one = Live::load(&model.bytes).expect("one_by_one");
+        one_by_one.frame(0.0);
+        for (step, op) in ops.iter().enumerate() {
+            one_by_one
+                .apply(op)
+                .unwrap_or_else(|err| panic!("case {case} step {step}: failed: {err:?}"));
+        }
+
+        assert_equivalent(
+            &batched,
+            &one_by_one,
+            &format!("random case {case} (mode={mode}, ops={})", ops.len()),
+        );
+
+        // On cases with moves, follow up by creating a child under a moved box
+        // to verify layout ownership propagates to the root.
+        if !moved_boxes.is_empty() && case % 4 == 1 {
+            let host = moved_boxes[rng.usize(moved_boxes.len())];
+            let follow_up = named_box_commands(
+                next_id,
+                host,
+                None,
+                &format!("after_move_{case}"),
+                fixtures::YELLOW,
+                false,
+            );
+            batched.apply(&follow_up).expect("batched follow-up");
+            one_by_one.apply(&follow_up).expect("one_by_one follow-up");
+            assert_equivalent(
+                &batched,
+                &one_by_one,
+                &format!("random case {case} follow-up child under moved box"),
+            );
+        }
+    }
+}

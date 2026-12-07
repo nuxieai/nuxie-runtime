@@ -3945,3 +3945,329 @@ fn a_flex_grown_box_whose_exit_keys_its_authored_width_draws_the_keyed_width_fro
         );
     }
 }
+
+// ---- Drops with exits under a bound state machine (UNIV-8172) ----
+
+/// A CSS artboard 100 by 100 with three stacked opaque boxes and click
+/// listeners:
+/// - `back` (id 3) at (0, 0), 80 by 80, firing event "back" (id 12)
+/// - `front` (id 6) at (0, 0), 80 by 80, drawn above `back`, firing event
+///   "front" (id 13)
+/// - `child` (id 9) inside `front` at (0, 0), 40 by 40, firing event "child"
+///   (id 14)
+fn overlapping_listening_boxes() -> Vec<u8> {
+    use crate::live_move_fixture::{V, obj, paint_header};
+    use crate::mechanical_port::source::{
+        drawable_flag::DrawableFlag, listener_type::ListenerType,
+    };
+    use V::*;
+
+    let opaque = DrawableFlag::OPAQUE.0 as u64;
+    let mut b = paint_header();
+    obj(&mut b, "Backboard", &[]);
+    obj(
+        &mut b,
+        "Artboard",
+        &[
+            ("name", S("main")),
+            ("width", F(100.0)),
+            ("height", F(100.0)),
+            ("styleId", U(2)),
+        ],
+    ); // 0
+    obj(&mut b, "LayoutCssStyle", &[("parentId", U(0))]); // 1
+    obj(&mut b, "LayoutComponentStyle", &[("parentId", U(0))]); // 2
+
+    let mut box_at = |b: &mut Vec<u8>, id: u64, parent: u64, name: &str, size: f32| {
+        obj(
+            b,
+            "LayoutComponent",
+            &[
+                ("name", S(name)),
+                ("parentId", U(parent)),
+                ("styleId", U(id + 1)),
+                ("width", F(size)),
+                ("height", F(size)),
+                ("drawableFlags", U(opaque)),
+            ],
+        );
+        obj(b, "LayoutComponentStyle", &[("parentId", U(id))]);
+        obj(
+            b,
+            "LayoutCssStyle",
+            &[
+                ("parentId", U(id)),
+                ("position", U(2)),
+                ("insetLeft", F(0.0)),
+                ("insetLeftKind", U(1)),
+                ("insetTop", F(0.0)),
+                ("insetTopKind", U(1)),
+                ("width", F(size)),
+                ("widthKind", U(1)),
+                ("height", F(size)),
+                ("heightKind", U(1)),
+            ],
+        );
+    };
+    box_at(&mut b, 3, 0, "back", 80.0); // 3, 4, 5
+    box_at(&mut b, 6, 0, "front", 80.0); // 6, 7, 8
+    box_at(&mut b, 9, 6, "child", 40.0); // 9, 10, 11
+
+    for name in ["back", "front", "child"] {
+        obj(&mut b, "Event", &[("name", S(name)), ("parentId", U(0))]);
+    } // 12, 13, 14
+
+    obj(&mut b, "StateMachine", &[("name", S("sm"))]);
+    for (target, event) in [(3, 12), (6, 13), (9, 14)] {
+        obj(&mut b, "StateMachineListener", &[("targetId", U(target))]);
+        obj(
+            &mut b,
+            "ListenerInputType",
+            &[("listenerTypeValue", U(ListenerType::Click as u64))],
+        );
+        obj(&mut b, "ListenerFireEvent", &[("eventId", U(event))]);
+    }
+    obj(&mut b, "StateMachineLayer", &[]);
+    for state in ["EntryState", "AnyState", "ExitState"] {
+        obj(&mut b, state, &[]);
+    }
+    b
+}
+
+/// The authored handle behind a hit component (for a layout proxy, its owner).
+fn hit_owner(
+    hit: &crate::mechanical_port::source::drawable::RuntimeDrawableOccurrence,
+) -> Option<CoreHandle> {
+    use crate::mechanical_port::source::drawable::RuntimeDrawableOccurrence;
+    match hit {
+        RuntimeDrawableOccurrence::Authored(handle) => Some(handle.clone()),
+        RuntimeDrawableOccurrence::RuntimeProxy(proxy) => proxy.borrow().hittable_component(),
+    }
+}
+
+/// Every owner handle currently held in `machine`'s hit components.
+fn machine_hit_owners(
+    machine: &crate::mechanical_port::source::animation::state_machine_instance::RuntimeStateMachineInstanceHandle,
+) -> Vec<CoreHandle> {
+    machine.with_instance(|machine| {
+        (0..machine.hit_components_count())
+            .filter_map(|index| {
+                let hit = machine.hit_component(index)?;
+                hit_owner(&hit.component())
+            })
+            .collect()
+    })
+}
+
+/// 1. A component with a bound machine drops a box with an exit: the batch
+/// applies and the box plays its exit.
+#[test]
+fn bound_machine_drops_box_with_exit_and_plays_it() {
+    use super::super::machine_tests::{bind, run_frames};
+    let live = Live::load(&overlapping_listening_boxes()).expect("overlapping boxes");
+    let machine = bind(&live);
+    run_frames(&live, &machine);
+
+    let mut commands = fade(1000, 0, &[0]);
+    commands.push(exit(
+        ObjectRef::Loaded(6),
+        1000,
+        &[Some(ObjectRef::Loaded(6))],
+    ));
+    live.apply(&commands)
+        .expect("drop with exit applies while state machine is bound");
+    assert!(is_leaving_loaded(&live, 6), "front starts leaving");
+    assert!(any_leaving(&live), "artboard tracks active exit");
+
+    machine.with_instance_mut(|machine| machine.advance_seconds(0.5));
+    live.frame(0.5);
+    assert!(
+        is_leaving_loaded(&live, 6),
+        "front is still leaving mid-exit"
+    );
+    let mid_opacity = opacity(&live.loaded(6));
+    assert!(
+        (0.1..0.9).contains(&mid_opacity),
+        "front fades during its exit, got opacity {mid_opacity}"
+    );
+
+    for elapsed in TO_THE_END {
+        machine.with_instance_mut(|machine| machine.advance_seconds(elapsed));
+        live.frame(elapsed);
+    }
+    assert!(!any_leaving(&live), "exit finishes and drops front");
+}
+
+/// 2. During the exit, a press where the box was does not reach the box's
+/// listeners, and reaches what is behind it.
+#[test]
+fn press_during_exit_skips_leaving_box_and_reaches_behind() {
+    use super::super::machine_tests::{bind, run_frames, tap};
+    let live = Live::load(&overlapping_listening_boxes()).expect("overlapping boxes");
+    let machine = bind(&live);
+    run_frames(&live, &machine);
+
+    // At rest, opaque front at (60, 40) takes the tap and blocks back.
+    assert_eq!(tap(&machine, 60.0, 40.0), ["front"]);
+
+    let front = live.loaded(6);
+    let child = live.loaded(9);
+    let mut commands = fade(1000, 0, &[0]);
+    commands.push(exit(
+        ObjectRef::Loaded(6),
+        1000,
+        &[Some(ObjectRef::Loaded(6))],
+    ));
+    live.apply(&commands)
+        .expect("drop with exit applies while state machine is bound");
+
+    machine.with_instance_mut(|machine| machine.advance_seconds(0.25));
+    live.frame(0.25);
+    assert!(front.is_alive() && is_leaving_loaded(&live, 6));
+
+    // Mid-exit: front is left out of hit lists, so the press reaches back.
+    let owners = machine_hit_owners(&machine);
+    assert!(
+        !owners.contains(&front) && !owners.contains(&child),
+        "leaving box and descendant are absent from hit_components"
+    );
+    assert_eq!(
+        tap(&machine, 60.0, 40.0),
+        ["back"],
+        "press skips leaving front and reaches back behind it"
+    );
+
+    // A machine bound after the exit started agrees with the one bound before.
+    let fresh = bind(&live);
+    run_frames(&live, &fresh);
+    let fresh_owners = machine_hit_owners(&fresh);
+    assert!(
+        !fresh_owners.contains(&front) && !fresh_owners.contains(&child),
+        "freshly bound machine also leaves out leaving box and descendant"
+    );
+    assert_eq!(tap(&fresh, 60.0, 40.0), ["back"]);
+}
+
+/// 3. A listener on the leaving box's descendant also gets nothing.
+#[test]
+fn listener_on_leaving_descendant_gets_nothing() {
+    use super::super::machine_tests::{bind, run_frames, tap};
+    let live = Live::load(&overlapping_listening_boxes()).expect("overlapping boxes");
+    let machine = bind(&live);
+    run_frames(&live, &machine);
+
+    // At rest, tapping (20, 20) hits child (and bubbles to front), not back.
+    let before = tap(&machine, 20.0, 20.0);
+    assert!(
+        before.iter().any(|event| event == "child") && !before.iter().any(|event| event == "back"),
+        "expected child hit before exit, got {before:?}"
+    );
+
+    let child = live.loaded(9);
+    let mut commands = fade(1000, 0, &[0]);
+    commands.push(exit(
+        ObjectRef::Loaded(6),
+        1000,
+        &[Some(ObjectRef::Loaded(6))],
+    ));
+    live.apply(&commands)
+        .expect("drop with exit applies while state machine is bound");
+
+    machine.with_instance_mut(|machine| machine.advance_seconds(0.25));
+    live.frame(0.25);
+    assert!(
+        child.is_alive(),
+        "descendant stays alive during parent exit"
+    );
+
+    assert_eq!(
+        tap(&machine, 20.0, 20.0),
+        ["back"],
+        "descendant listener gets nothing and press reaches back"
+    );
+}
+
+/// 4. At the exit's end the box is gone and nothing in the bound instance
+/// still refers to it (a press there and a later batch both behave).
+#[test]
+fn after_exit_ends_box_is_gone_and_machine_holds_no_reference() {
+    use super::super::machine_tests::{bind, run_frames, tap};
+    let live = Live::load(&overlapping_listening_boxes()).expect("overlapping boxes");
+    let machine = bind(&live);
+    run_frames(&live, &machine);
+
+    let back = live.loaded(3);
+    let front = live.loaded(6);
+    let child = live.loaded(9);
+
+    let mut commands = fade(1000, 0, &[0]);
+    commands.push(exit(
+        ObjectRef::Loaded(6),
+        1000,
+        &[Some(ObjectRef::Loaded(6))],
+    ));
+    live.apply(&commands)
+        .expect("drop with exit applies while state machine is bound");
+
+    for elapsed in TO_THE_END {
+        machine.with_instance_mut(|machine| machine.advance_seconds(elapsed));
+        live.frame(elapsed);
+    }
+    assert!(!front.is_alive(), "front is dropped at exit end");
+    assert!(!child.is_alive(), "child is dropped with front at exit end");
+    assert!(!any_leaving(&live), "no active exits remain");
+
+    let owners = machine_hit_owners(&machine);
+    assert!(
+        !owners.contains(&front) && !owners.contains(&child),
+        "hit_components holds no reference to dropped leaving box or child"
+    );
+    assert!(
+        owners.iter().all(CoreHandle::is_alive),
+        "every remaining hit component is alive"
+    );
+    assert!(
+        owners.contains(&back),
+        "surviving back box remains hittable"
+    );
+
+    assert_eq!(tap(&machine, 60.0, 40.0), ["back"]);
+    assert_eq!(tap(&machine, 20.0, 20.0), ["back"]);
+
+    // A later batch adding a box and writing to back behaves cleanly.
+    let mut later = box_commands(2000, ObjectRef::Loaded(0), None, fixtures::BLUE);
+    later.push(Command::Set {
+        object: ObjectRef::Loaded(3),
+        property: key("Node", "opacity"),
+        value: CommandValue::Number(0.8),
+    });
+    live.apply(&later)
+        .expect("later batch after exit end applies cleanly");
+    run_frames(&live, &machine);
+    assert!((opacity(&back) - 0.8).abs() < 1e-4);
+    assert_eq!(tap(&machine, 60.0, 40.0), ["back"]);
+}
+
+/// 5. A drop with no exit under a bound machine is unchanged.
+#[test]
+fn drop_without_exit_under_bound_machine_is_unchanged() {
+    use super::super::machine_tests::{bind, run_frames, tap};
+    let live = Live::load(&overlapping_listening_boxes()).expect("overlapping boxes");
+    let machine = bind(&live);
+    run_frames(&live, &machine);
+
+    assert_eq!(tap(&machine, 60.0, 40.0), ["front"]);
+
+    let front = live.loaded(6);
+    let child = live.loaded(9);
+    live.apply(&[plain_drop(ObjectRef::Loaded(6))])
+        .expect("drop without exit applies under bound machine");
+
+    assert!(!front.is_alive(), "front is dropped at once");
+    assert!(!child.is_alive(), "child is dropped with front");
+    assert!(!any_leaving(&live), "no exit started");
+
+    run_frames(&live, &machine);
+    assert_eq!(tap(&machine, 60.0, 40.0), ["back"]);
+    assert_eq!(tap(&machine, 20.0, 20.0), ["back"]);
+}

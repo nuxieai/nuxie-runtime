@@ -80,8 +80,24 @@ pub(crate) struct LayoutNodeContext {
     pub(crate) content_item: Option<NodeId>,
 }
 
+/// How one axis of a leaving root is sized on its standalone solve
+/// (UNIV-7604, D29 2026-12-07).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeavingAxisSizing {
+    /// The exit's definition keys this axis: keep the authored/keyed value from
+    /// `style`.
+    Keyed,
+    /// Unkeyed and content-sized `auto` (no written size and not sized by the
+    /// parent): keep solving as `auto`.
+    Auto,
+    /// Unkeyed and either written or sized by the parent (flex grow, shrink or
+    /// basis, stretch, percentage, grid track, or inset stretch): hold the
+    /// box's last border-box size from layout.
+    HoldLast,
+}
+
 /// Snapshot of a leaving box's last layout state captured before it leaves
-/// its parent's layout (UNIV-7799, UNIV-8157).
+/// its parent's layout (UNIV-7799, UNIV-8157, UNIV-7604).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct LeavingLayoutState {
     /// Frozen origin (left, top) in the box's parent.
@@ -90,10 +106,18 @@ pub(crate) struct LeavingLayoutState {
     pub(crate) size: Vec2D,
     /// Parent content-box available space (width, height; NaN when unbounded).
     pub(crate) available: Vec2D,
-    /// Whether the exit's animation keys the leaving root's width axis.
-    pub(crate) width_keyed: bool,
-    /// Whether the exit's animation keys the leaving root's height axis.
-    pub(crate) height_keyed: bool,
+    /// Sizing policy for the leaving root's width axis.
+    pub(crate) width_sizing: LeavingAxisSizing,
+    /// Sizing policy for the leaving root's height axis.
+    pub(crate) height_sizing: LeavingAxisSizing,
+}
+
+impl LeavingLayoutState {
+    /// Whether the exit's definition keys either size axis of the leaving root.
+    pub(crate) fn keys_root_size(&self) -> bool {
+        self.width_sizing == LeavingAxisSizing::Keyed
+            || self.height_sizing == LeavingAxisSizing::Keyed
+    }
 }
 
 pub(crate) struct LayoutTree {
@@ -167,8 +191,8 @@ impl LayoutTree {
                 style,
                 self.root_available,
                 (state.size.x, state.size.y),
-                state.width_keyed,
-                state.height_keyed,
+                state.width_sizing,
+                state.height_sizing,
             )
         } else {
             root_style(style, self.root_available)
@@ -620,23 +644,157 @@ pub fn root_style(style: &Style, available: (f32, f32)) -> Style {
     root
 }
 
-/// The style a leaving root solves with on its own (UNIV-7799, UNIV-8157):
+/// Classify how one axis of a leaving box should solve on its standalone tree
+/// from the box's authored `style`, its layout `parent_style`, whether the
+/// parent's flex main axis had zero or negative free space on the last frame
+/// (`parent_flex_main_shrunk_possible`), and whether the exit keys that axis
+/// (UNIV-7604, D29 2026-12-07).
+///
+/// - A keyed axis takes `Keyed`.
+/// - An unkeyed axis whose authored `size` is not `auto` (written length,
+///   percentage, or explicit sizing keyword) takes `HoldLast`.
+/// - An unkeyed `auto` axis sized by the parent (block inline stretch, flex
+///   `flex-basis` / `flex-grow` / active `flex-shrink`, flex cross-axis
+///   stretch, grid track, or out-of-flow opposite-inset stretch) takes
+///   `HoldLast`.
+/// - An unkeyed `auto` axis that is content-sized takes `Auto`.
+/// - Any case that cannot be classified as content-sized defaults cautiously
+///   to `HoldLast`.
+pub fn classify_leaving_axis_sizing(
+    style: &Style,
+    parent_style: Option<&Style>,
+    parent_flex_main_shrunk_possible: bool,
+    keyed: bool,
+    is_width: bool,
+) -> LeavingAxisSizing {
+    use taffy::style::{AlignItemsKeyword, FlexDirection, FlexWrap};
+    if keyed {
+        return LeavingAxisSizing::Keyed;
+    }
+    let size = if is_width {
+        style.size.width
+    } else {
+        style.size.height
+    };
+    if !size.is_auto() {
+        return LeavingAxisSizing::HoldLast;
+    }
+    if style.position.is_out_of_flow() {
+        let both_insets = if is_width {
+            !style.inset.left.is_auto() && !style.inset.right.is_auto()
+        } else {
+            !style.inset.top.is_auto() && !style.inset.bottom.is_auto()
+        };
+        return if both_insets {
+            LeavingAxisSizing::HoldLast
+        } else {
+            LeavingAxisSizing::Auto
+        };
+    }
+    let Some(parent) = parent_style else {
+        return LeavingAxisSizing::HoldLast;
+    };
+    match parent.display {
+        Display::Block | Display::FlowRoot => {
+            if !is_width {
+                return LeavingAxisSizing::Auto;
+            }
+            let justify = style.justify_self.unwrap_or(parent.justify_items);
+            let stretches = if style.item_is_replaced {
+                justify.keyword == AlignItemsKeyword::Stretch
+            } else {
+                matches!(
+                    justify.keyword,
+                    AlignItemsKeyword::Normal | AlignItemsKeyword::Stretch
+                )
+            };
+            if stretches {
+                LeavingAxisSizing::HoldLast
+            } else {
+                LeavingAxisSizing::Auto
+            }
+        }
+        Display::Flex => {
+            let parent_is_row = matches!(
+                parent.flex_direction,
+                FlexDirection::Row | FlexDirection::RowReverse
+            );
+            let is_main_axis = is_width == parent_is_row;
+            if is_main_axis {
+                if !style.flex_basis.is_auto() || style.flex_grow > 0.0 {
+                    return LeavingAxisSizing::HoldLast;
+                }
+                if style.flex_shrink > 0.0 && parent_flex_main_shrunk_possible {
+                    // Under CSS Flexbox 4.5, a vertical main axis (column
+                    // parent) with `min-height: auto` and non-scroll-container
+                    // `overflow-y` has an automatic minimum equal to its
+                    // min-content height, so `flex-shrink` cannot compress a
+                    // non-wrapping-column box below its content height.
+                    let protected_column_height = !is_width
+                        && style.min_size.height.is_auto()
+                        && !style.overflow.y.is_scroll_container()
+                        && !(style.display == Display::Flex
+                            && matches!(
+                                style.flex_direction,
+                                FlexDirection::Column | FlexDirection::ColumnReverse
+                            )
+                            && style.flex_wrap != FlexWrap::NoWrap);
+                    if !protected_column_height {
+                        return LeavingAxisSizing::HoldLast;
+                    }
+                }
+                LeavingAxisSizing::Auto
+            } else {
+                let auto_margin = if is_width {
+                    style.margin.left.is_auto() || style.margin.right.is_auto()
+                } else {
+                    style.margin.top.is_auto() || style.margin.bottom.is_auto()
+                };
+                if auto_margin {
+                    return LeavingAxisSizing::Auto;
+                }
+                let align = style.align_self.unwrap_or(parent.align_items);
+                let stretches = if style.item_is_replaced {
+                    align.keyword == AlignItemsKeyword::Stretch
+                } else {
+                    matches!(
+                        align.keyword,
+                        AlignItemsKeyword::Normal | AlignItemsKeyword::Stretch
+                    )
+                };
+                if stretches {
+                    LeavingAxisSizing::HoldLast
+                } else {
+                    LeavingAxisSizing::Auto
+                }
+            }
+        }
+        Display::Grid | Display::None => LeavingAxisSizing::HoldLast,
+    }
+}
+
+/// The style a leaving root solves with on its own (UNIV-7799, UNIV-8157,
+/// UNIV-7604):
 /// - Strip parent-placement keys (margin, insets, out-of-flow positioning,
 ///   flex item properties, self alignment, and grid placement) so keys that
 ///   only place the box among its siblings have no effect on its standalone
 ///   solve.
-/// - On each axis, if the exit's definition does not key that axis
-///   (`!width_keyed` / `!height_keyed`), take `last_size` (the box's
-///   border-box size from its last frame in layout) as a definite size,
-///   adjusted for padding and border when `box_sizing` is `ContentBox`.
-/// - If the exit keys that axis, keep the authored/keyed value from `style`.
-///   `min_size` and `max_size` are kept from `style`.
+/// - On each axis:
+///   - `Keyed`: keep the authored/keyed value from `style`.
+///   - `Auto`: keep `Dimension::auto()` so a content-sized unkeyed axis keeps
+///     fitting its content as the other axis changes (on width, switch
+///     `Display::Block` to `Display::FlowRoot` so root block layout does not
+///     stretch the auto width to the offered available width).
+///   - `HoldLast`: pin to `last_size` (the box's border-box size from its last
+///     frame in layout), adjusted for padding and border when `box_sizing` is
+///     `ContentBox`.
+/// - `min_size` and `max_size` are kept from `style`.
 pub fn leaving_root_style(
     style: &Style,
     available: (f32, f32),
     last_size: (f32, f32),
-    width_keyed: bool,
-    height_keyed: bool,
+    width_sizing: LeavingAxisSizing,
+    height_sizing: LeavingAxisSizing,
 ) -> Style {
     use taffy::prelude::{BoxSizing, TaffyAuto, TaffyZero};
     use taffy::util::ResolveOrZero;
@@ -665,11 +823,26 @@ pub fn leaving_root_style(
     } else {
         (0.0, 0.0)
     };
-    if !width_keyed && last_size.0.is_finite() {
-        root.size.width = Dimension::length((last_size.0 - inset_x).max(0.0));
+    match width_sizing {
+        LeavingAxisSizing::HoldLast if last_size.0.is_finite() => {
+            root.size.width = Dimension::length((last_size.0 - inset_x).max(0.0));
+        }
+        LeavingAxisSizing::Auto => {
+            root.size.width = Dimension::auto();
+            if root.display == Display::Block {
+                root.display = Display::FlowRoot;
+            }
+        }
+        LeavingAxisSizing::Keyed | LeavingAxisSizing::HoldLast => {}
     }
-    if !height_keyed && last_size.1.is_finite() {
-        root.size.height = Dimension::length((last_size.1 - inset_y).max(0.0));
+    match height_sizing {
+        LeavingAxisSizing::HoldLast if last_size.1.is_finite() => {
+            root.size.height = Dimension::length((last_size.1 - inset_y).max(0.0));
+        }
+        LeavingAxisSizing::Auto => {
+            root.size.height = Dimension::auto();
+        }
+        LeavingAxisSizing::Keyed | LeavingAxisSizing::HoldLast => {}
     }
     root
 }
@@ -874,10 +1047,16 @@ mod tests {
             },
             ..Style::default()
         };
-        // Width is unkeyed: pinned to last border-box width 180 minus
-        // horizontal padding 12 = 168 content-box width.
-        // Height is keyed: keeps the keyed 40 regardless of authored size.
-        let leaving = leaving_root_style(&style, (300.0, 200.0), (180.0, 108.0), false, true);
+        // Width is unkeyed and parent-sized (HoldLast): pinned to last
+        // border-box width 180 minus horizontal padding 12 = 168 content-box
+        // width. Height is keyed: keeps the keyed 40 regardless of authored size.
+        let leaving = leaving_root_style(
+            &style,
+            (300.0, 200.0),
+            (180.0, 108.0),
+            LeavingAxisSizing::HoldLast,
+            LeavingAxisSizing::Keyed,
+        );
         assert_eq!(leaving.size.width, Dimension::length(168.0));
         assert_eq!(leaving.size.height, Dimension::length(40.0));
         assert_eq!(leaving.min_size, style.min_size);
@@ -893,6 +1072,199 @@ mod tests {
         assert_eq!(leaving.justify_self, None);
         assert_eq!(leaving.grid_row, Line::auto());
         assert_eq!(leaving.grid_column, Line::auto());
+
+        // Auto width switches Display::Block to Display::FlowRoot so root block
+        // layout does not stretch the auto width to the available width.
+        let auto_block = leaving_root_style(
+            &Style {
+                display: Display::Block,
+                size: Size::auto(),
+                ..Style::default()
+            },
+            (300.0, 200.0),
+            (120.0, 40.0),
+            LeavingAxisSizing::Auto,
+            LeavingAxisSizing::Auto,
+        );
+        assert_eq!(auto_block.display, Display::FlowRoot);
+        assert!(auto_block.size.width.is_auto());
+        assert!(auto_block.size.height.is_auto());
+    }
+
+    #[test]
+    fn classify_leaving_axis_sizing_distinguishes_auto_from_parent_sized() {
+        use taffy::prelude::{AlignItems, AlignSelf, FlexDirection, Position};
+        use taffy::style::Overflow;
+        let flex_row = Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::NORMAL,
+            ..Style::default()
+        };
+        let flex_col = Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            align_items: AlignItems::NORMAL,
+            ..Style::default()
+        };
+        let block = Style {
+            display: Display::Block,
+            ..Style::default()
+        };
+        let grid = Style {
+            display: Display::Grid,
+            ..Style::default()
+        };
+
+        // Keyed axis always takes Keyed.
+        assert_eq!(
+            classify_leaving_axis_sizing(&Style::default(), Some(&flex_row), true, true, true),
+            LeavingAxisSizing::Keyed
+        );
+
+        // Written length and percentage take HoldLast.
+        let written = Style {
+            size: Size {
+                width: Dimension::percent(0.5),
+                height: Dimension::length(40.0),
+            },
+            ..Style::default()
+        };
+        assert_eq!(
+            classify_leaving_axis_sizing(&written, Some(&flex_row), false, false, true),
+            LeavingAxisSizing::HoldLast
+        );
+        assert_eq!(
+            classify_leaving_axis_sizing(&written, Some(&flex_row), false, false, false),
+            LeavingAxisSizing::HoldLast
+        );
+
+        // Flex row cross axis: default normal stretches height -> HoldLast;
+        // explicit flex-start or auto vertical margin -> Auto.
+        let auto_item = Style::default();
+        assert_eq!(
+            classify_leaving_axis_sizing(&auto_item, Some(&flex_row), false, false, false),
+            LeavingAxisSizing::HoldLast
+        );
+        let unstretched = Style {
+            align_self: Some(AlignSelf::FLEX_START),
+            ..Style::default()
+        };
+        assert_eq!(
+            classify_leaving_axis_sizing(&unstretched, Some(&flex_row), false, false, false),
+            LeavingAxisSizing::Auto
+        );
+        let auto_margin_y = Style {
+            margin: Rect {
+                top: LengthPercentageAuto::auto(),
+                bottom: LengthPercentageAuto::length(0.0),
+                left: LengthPercentageAuto::length(0.0),
+                right: LengthPercentageAuto::length(0.0),
+            },
+            ..Style::default()
+        };
+        assert_eq!(
+            classify_leaving_axis_sizing(&auto_margin_y, Some(&flex_row), false, false, false),
+            LeavingAxisSizing::Auto
+        );
+
+        // Flex main axis: flex-grow and flex-basis take HoldLast.
+        let grown = Style {
+            flex_grow: 1.0,
+            ..Style::default()
+        };
+        assert_eq!(
+            classify_leaving_axis_sizing(&grown, Some(&flex_row), false, false, true),
+            LeavingAxisSizing::HoldLast
+        );
+        let with_basis = Style {
+            flex_basis: Dimension::length(100.0),
+            ..Style::default()
+        };
+        assert_eq!(
+            classify_leaving_axis_sizing(&with_basis, Some(&flex_row), false, false, true),
+            LeavingAxisSizing::HoldLast
+        );
+
+        // Flex main axis with default flex-shrink: 1:
+        // - Row with shrinking possible -> HoldLast; with free space -> Auto.
+        assert_eq!(
+            classify_leaving_axis_sizing(&auto_item, Some(&flex_row), true, false, true),
+            LeavingAxisSizing::HoldLast
+        );
+        assert_eq!(
+            classify_leaving_axis_sizing(&auto_item, Some(&flex_row), false, false, true),
+            LeavingAxisSizing::Auto
+        );
+        // - Column height with default min-height: auto and overflow: visible
+        //   is protected by CSS Flexbox 4.5 automatic minimum -> Auto even when
+        //   column height equals children's sum; overflow: hidden in a tight
+        //   column takes HoldLast.
+        assert_eq!(
+            classify_leaving_axis_sizing(&auto_item, Some(&flex_col), true, false, false),
+            LeavingAxisSizing::Auto
+        );
+        let clipped_col_child = Style {
+            overflow: taffy::geometry::Point {
+                x: Overflow::Hidden,
+                y: Overflow::Hidden,
+            },
+            ..Style::default()
+        };
+        assert_eq!(
+            classify_leaving_axis_sizing(&clipped_col_child, Some(&flex_col), true, false, false),
+            LeavingAxisSizing::HoldLast
+        );
+        assert_eq!(
+            classify_leaving_axis_sizing(&clipped_col_child, Some(&flex_col), false, false, false),
+            LeavingAxisSizing::Auto
+        );
+
+        // Block parent: auto height is Auto, default auto width stretches -> HoldLast.
+        assert_eq!(
+            classify_leaving_axis_sizing(&auto_item, Some(&block), false, false, false),
+            LeavingAxisSizing::Auto
+        );
+        assert_eq!(
+            classify_leaving_axis_sizing(&auto_item, Some(&block), false, false, true),
+            LeavingAxisSizing::HoldLast
+        );
+
+        // Grid parent: cautious default holds last size on both axes.
+        assert_eq!(
+            classify_leaving_axis_sizing(&auto_item, Some(&grid), false, false, true),
+            LeavingAxisSizing::HoldLast
+        );
+        assert_eq!(
+            classify_leaving_axis_sizing(&auto_item, Some(&grid), false, false, false),
+            LeavingAxisSizing::HoldLast
+        );
+
+        // Out-of-flow: both insets set -> HoldLast; one or no inset -> Auto.
+        let inset_stretched = Style {
+            position: Position::Absolute,
+            inset: Rect {
+                left: LengthPercentageAuto::length(0.0),
+                right: LengthPercentageAuto::length(0.0),
+                top: LengthPercentageAuto::length(0.0),
+                bottom: LengthPercentageAuto::auto(),
+            },
+            ..Style::default()
+        };
+        assert_eq!(
+            classify_leaving_axis_sizing(&inset_stretched, Some(&block), false, false, true),
+            LeavingAxisSizing::HoldLast
+        );
+        assert_eq!(
+            classify_leaving_axis_sizing(&inset_stretched, Some(&block), false, false, false),
+            LeavingAxisSizing::Auto
+        );
+
+        // Unknown parent defaults cautiously to HoldLast.
+        assert_eq!(
+            classify_leaving_axis_sizing(&auto_item, None, false, false, false),
+            LeavingAxisSizing::HoldLast
+        );
     }
 
     fn grid_with_virtual_items(rows: &[f32], realized: &[(i16, f32)]) -> (TaffyTree<()>, NodeId) {

@@ -2212,6 +2212,61 @@ end
         );
     }
 
+    /// A picture decoded into a live ImageAsset while the asset is mutably
+    /// borrowed (the browser loader and its decoded callback) reaches the
+    /// script image input after that borrow ends, without a RefCell panic.
+    #[test]
+    fn image_input_receives_picture_decoded_into_borrowed_asset() {
+        use nuxie_runtime::source::assets::image_asset::ImageAsset;
+
+        for with_imported_scene in [true, false] {
+            let mut page = ScriptedPage::open(&undecoded_image_scripted_file(
+                ASSET_UPDATE_IMAGE_SCRIPT,
+                with_imported_scene,
+            ));
+            if !with_imported_scene {
+                page.apply(create_media_canvas_commands(
+                    SCRIPT_INPUT_IMAGE_KIND,
+                    SCRIPT_INPUT_IMAGE_ASSET_ID,
+                    "art",
+                    "cdn_portrait",
+                ))
+                .expect("create image input applies");
+            }
+            page.board.native_handle().advance_default(0.0);
+            page.board.native_handle().advance_default(1.0 / 60.0);
+            page.board.native_handle().advance_default(1.0 / 60.0);
+            let before = page.draw_stream();
+            assert!(
+                !before.contains("drawImage"),
+                "undecoded asset must start nil: {before}"
+            );
+
+            let asset = page
+                ._file
+                .with_file(|file| file.asset(0))
+                .expect("ImageAsset 0");
+            let factory = RuntimeFactoryHandle::from_factory(&mut page.factory).expect("factory");
+            let decoded = asset
+                .with_downcast_mut::<ImageAsset, _>(|asset| {
+                    asset.decode(&png_bytes(12, 9), &factory)
+                })
+                .expect("live ImageAsset");
+            assert!(decoded, "late png decodes");
+
+            page.board.native_handle().advance_default(1.0 / 60.0);
+            let after_update = page.draw_stream();
+            assert!(
+                after_update.contains("drawImage image={id=1,width=12,height=9"),
+                "decoded picture must draw: {after_update}"
+            );
+            assert!(
+                after_update.contains("(2,12)"),
+                "update(self) must run and see decoded image width=12: {after_update}"
+            );
+        }
+    }
+
     #[test]
     fn video_input_hidden_video_reports_asset_id_before_and_after_swap() {
         use nuxie_runtime::video::{Video, artboard_videos};

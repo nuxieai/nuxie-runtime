@@ -2169,6 +2169,11 @@ impl Artboard {
         if !plan.moves.is_empty() {
             deformed = Self::apply_moves(root, &plan);
         }
+        let hydrated_live = if !plan.creates.is_empty() {
+            Self::hydrate_created_inputs_on_live_drawables(&plan.creates)
+        } else {
+            Vec::new()
+        };
         let mut written = 0;
         let mut values_written = false;
         for set in &plan.sets {
@@ -2189,7 +2194,7 @@ impl Artboard {
             debug_assert_eq!(status, StatusCode::Ok, "a checked instance rebuilds");
         }
         if !plan.creates.is_empty() {
-            Self::init_created_scripted_objects(&plan.creates);
+            Self::init_created_scripted_objects(&plan.creates, &hydrated_live);
         }
         // A `Value` set that changed a value marks the artboard changed, as
         // `Artboard::changed` does (src/artboard.cpp:5104-5120): its content
@@ -2514,54 +2519,87 @@ impl Artboard {
         Ok(())
     }
 
-    /// Initialize newly created `ScriptedDrawable`s and hydrate newly created
-    /// `ScriptInput*`s attached to existing `ScriptedDrawable`s.
+    /// Whether an existing `ScriptedDrawable` already has a live Luau instance
+    /// whose `init(self)` (if defined) has completed.
+    fn scripted_drawable_is_live(drawable: &CoreHandle) -> bool {
+        use crate::mechanical_port::source::scripted::scripted_object::INITS_BIT;
+        drawable
+            .with(|owner| {
+                owner.as_scripted_object().is_some_and(|scripted| {
+                    scripted.self_ref() != 0
+                        && scripted.runtime_instance().is_some()
+                        && (scripted.implemented_methods() & INITS_BIT == 0
+                            || scripted.user_lua_init_done())
+                })
+            })
+            .unwrap_or(false)
+    }
+
+    /// Hydrate newly created `ScriptInput*` children attached to existing,
+    /// already-live `ScriptedDrawable`s before any `Set` in the batch reaches
+    /// those scripts (UNIV-8164).
     ///
-    /// Runs after `apply_creates` (which attached the script asset and wired
-    /// every created input onto its drawable in `on_added_clean`) and
-    /// `rebuild_derived_lists` (which wired dependencies and advancing
-    /// components), matching `Artboard::initialize_handle`: for a new drawable,
-    /// `ScriptedObject::initialize_occurrence` creates the script table, then
-    /// `ScriptedObject::hydrate_occurrence` writes every input value before
-    /// calling `init(self)`.
-    fn init_created_scripted_objects(creates: &[NewObject]) {
+    /// Returns the existing drawables hydrated here so
+    /// [`Self::init_created_scripted_objects`] skips them after the rebuild.
+    fn hydrate_created_inputs_on_live_drawables(creates: &[NewObject]) -> Vec<CoreHandle> {
         use crate::mechanical_port::source::scripted::scripted_object::ScriptedObject;
-        let mut hydrated_existing: Vec<CoreHandle> = Vec::new();
+        let mut hydrated_live: Vec<CoreHandle> = Vec::new();
         for created in creates {
             let Some(handle) = created.handle.as_ref() else {
                 continue;
             };
-            if created.kind == ScriptedDrawableBase::TYPE_KEY {
-                Self::init_one_scripted_object(handle);
-            } else if is_script_input_kind(created.kind)
+            if is_script_input_kind(created.kind)
                 && let Some(Target::Existing(drawable, _)) = created.parent.as_ref()
+                && Self::scripted_drawable_is_live(drawable)
             {
-                let initialized = drawable
-                    .with(|owner| {
-                        owner
-                            .as_scripted_object()
-                            .is_some_and(|scripted| scripted.self_ref() != 0)
-                    })
-                    .unwrap_or(false);
-                if !initialized {
-                    if !hydrated_existing.contains(drawable) {
-                        Self::init_one_scripted_object(drawable);
-                        hydrated_existing.push(drawable.clone());
-                    }
-                } else {
-                    let _ = ScriptedObject::hydrate_script_input_occurrence(handle);
-                    if !hydrated_existing.contains(drawable) {
-                        hydrated_existing.push(drawable.clone());
-                    }
+                let _ = ScriptedObject::hydrate_script_input_occurrence(handle);
+                if !hydrated_live.contains(drawable) {
+                    hydrated_live.push(drawable.clone());
                 }
             }
         }
-        for drawable in hydrated_existing {
+        for drawable in &hydrated_live {
             drawable.with_mut(|owner| {
                 if let Some(drawable) = owner.as_scripted_drawable_mut() {
                     drawable.did_hydrate_script_inputs();
                 }
             });
+        }
+        hydrated_live
+    }
+
+    /// Initialize newly created `ScriptedDrawable`s and existing
+    /// `ScriptedDrawable`s whose script was not yet live when new inputs were
+    /// attached in this batch.
+    ///
+    /// Runs after `apply_creates` (which attached the script asset and wired
+    /// every created input onto its drawable in `on_added_clean`), `set_existing`
+    /// (which updated any existing inputs), and `rebuild_derived_lists` (which
+    /// wired dependencies and advancing components), matching
+    /// `Artboard::initialize_handle`: `ScriptedObject::initialize_occurrence`
+    /// creates the script table, then `ScriptedObject::hydrate_occurrence`
+    /// writes every attached input before calling `init(self)` at most once per
+    /// drawable per batch, without re-hydrating later inputs of the same batch
+    /// over `init(self)` (UNIV-8164).
+    fn init_created_scripted_objects(creates: &[NewObject], hydrated_live: &[CoreHandle]) {
+        let mut initialized: Vec<CoreHandle> = Vec::new();
+        for created in creates {
+            let Some(handle) = created.handle.as_ref() else {
+                continue;
+            };
+            if created.kind == ScriptedDrawableBase::TYPE_KEY {
+                if !initialized.contains(handle) {
+                    Self::init_one_scripted_object(handle);
+                    initialized.push(handle.clone());
+                }
+            } else if is_script_input_kind(created.kind)
+                && let Some(Target::Existing(drawable, _)) = created.parent.as_ref()
+                && !hydrated_live.contains(drawable)
+                && !initialized.contains(drawable)
+            {
+                Self::init_one_scripted_object(drawable);
+                initialized.push(drawable.clone());
+            }
         }
     }
 

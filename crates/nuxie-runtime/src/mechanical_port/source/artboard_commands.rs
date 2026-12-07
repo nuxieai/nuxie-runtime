@@ -2697,6 +2697,18 @@ impl Artboard {
                 LayoutComponent::mark_layout_tree_topology_dirty_occurrence(&container);
             }
         }
+        // Newly created boxes have no previous layout; snap their first solve
+        // so cascading their parent's layout transition before that solve
+        // never glides them in from `(0, 0, 0, 0)` (UNIV-8206).
+        for created in &plan.creates {
+            if let Some(handle) = created.handle.as_ref() {
+                handle.with_mut(|object| {
+                    if let Some(layout) = object.as_layout_component_mut() {
+                        layout.layout_data.snap_bounds_once();
+                    }
+                });
+            }
+        }
         Ok(())
     }
 
@@ -3251,10 +3263,10 @@ impl Artboard {
     /// keeps about its ancestors again (`derive_from_ancestors_within`);
     /// the old parent's layout children are synced, then the new parent's
     /// (the old first, so a node leaves one tree before it joins another);
-    /// `element` restyles, which takes its layout context and inherited
-    /// animation from the new parent on the next update; and a scroll
-    /// constraint on `element` restyles its new viewport. Answers the
-    /// shapes whose sliced node changed.
+    /// `element`'s layout node is marked dirty; and a scroll constraint on
+    /// `element` restyles its new viewport. Layout animation and direction
+    /// cascade in the rebuild that follows (`rebuild_derived_lists`). Answers
+    /// the shapes whose sliced node changed.
     ///
     /// Dependency edges, collapse, scroll registration, draw order and the
     /// other derived lists are the rebuild's.
@@ -3310,7 +3322,6 @@ impl Artboard {
             Self::resync_layout_parent(old);
         }
         Self::resync_layout_parent(parent);
-        LayoutComponent::mark_layout_style_dirty_occurrence(element);
         LayoutComponent::mark_layout_node_dirty_occurrence(element, false);
         restyle_viewports();
         deformed
@@ -4193,15 +4204,52 @@ impl Artboard {
     ///   (include/rive/component.hpp:216, src/component.cpp:111-133). Marking
     ///   enclosing masks here keeps every batch `Value` set current without
     ///   changing what an animation of a Rive-made file draws.
+    /// - A layout style's `interpolationTime`, `directionValue`, or CSS
+    ///   `direction` calls `mark_layout_style_dirty`, which clears inherited
+    ///   interpolation and defers the cascade until `Artboard::update` (after
+    ///   `update_pass_handle` lays out and commits bounds). Cascading the
+    ///   owning layout subtree here gives children the new style before the
+    ///   same frame's layout solve without needing a rebuild (UNIV-8206).
+    /// Cascade layout animation and direction into `target` from its owning
+    /// layout container (or, for a hosted artboard root, its host's layout
+    /// container, matching `ArtboardComponentList::host_row_occurrence`),
+    /// falling back to `target` itself when it has no layout parent (UNIV-8206).
+    pub(super) fn cascade_layout_style_for(root: &CoreHandle, target: &CoreHandle) {
+        let from = if target == root {
+            root.with_downcast::<Artboard, _>(Artboard::host)
+                .flatten()
+                .and_then(|host| {
+                    host.with(|object| object.component_parent_handle())
+                        .flatten()
+                })
+                .and_then(|parent| Self::layout_container_of(&parent))
+                .unwrap_or_else(|| target.clone())
+        } else {
+            component_parent(target)
+                .and_then(|parent| Self::layout_container_of(&parent))
+                .unwrap_or_else(|| target.clone())
+        };
+        LayoutComponent::cascade_layout_style_from_occurrence(&from, target);
+    }
+
     fn value_set_reaches(root: &CoreHandle, set: &ExistingSet) {
         use crate::{
-            css_layout::visibility,
+            css_layout::{keys as css_keys, visibility},
             mechanical_port::source::{
                 generated::drawable_base::DrawableBase, layer_mask::LayerMask,
             },
         };
         if set.property == DrawableBase::DRAWABLE_FLAGS_PROPERTY_KEY {
             visibility::hidden_flag_written(&set.object);
+        }
+        if matches!(
+            set.property,
+            LayoutComponentStyleBase::INTERPOLATION_TIME_PROPERTY_KEY
+                | LayoutComponentStyleBase::DIRECTION_VALUE_PROPERTY_KEY
+                | css_keys::DIRECTION
+        ) && let Some(owner) = component_parent(&set.object)
+        {
+            Self::cascade_layout_style_for(root, &owner);
         }
         LayerMask::mark_enclosing_dirty(root, &set.object);
     }

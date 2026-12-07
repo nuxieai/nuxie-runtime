@@ -58,19 +58,6 @@ impl ContainerComponent {
         true
     }
 
-    /// Our layer (UNIV-7604): remove every child in `leaving` from both child
-    /// lists in one linear pass.
-    pub(crate) fn remove_children(&mut self, leaving: &std::collections::HashSet<CoreHandle>) {
-        if leaving.is_empty() {
-            return;
-        }
-        self.children.retain(|child| !leaving.contains(child));
-        self.component_children.retain(|entry| match entry {
-            ComponentOccurrenceHandle::Authored(child) => !leaving.contains(child),
-            _ => true,
-        });
-    }
-
     /// Our layer (UNIV-7604): move the child `component` to `index` among
     /// the children, for an element created by command at a place other
     /// than the end. Its entry among the component children moves to just
@@ -91,30 +78,112 @@ impl ContainerComponent {
             .iter()
             .rposition(|child| child == &authored)
         {
-            let before = target
-                .checked_sub(1)
-                .and_then(|before| self.children.get(before))
-                .map(|before| ComponentOccurrenceHandle::Authored(before.clone()));
+            // Match the exact occurrence of the preceding child in `children`,
+            // because a layout box's own `LayoutComponentStyle` appears twice
+            // in both `children` and `component_children` (UNIV-8209).
+            let before = target.checked_sub(1).and_then(|before_idx| {
+                let handle = self.children.get(before_idx)?;
+                let occ = self.children[..before_idx]
+                    .iter()
+                    .filter(|c| *c == handle)
+                    .count();
+                Some((ComponentOccurrenceHandle::Authored(handle.clone()), occ))
+            });
             let already_in_place = match &before {
                 None => cc_at == 0,
-                Some(before) => cc_at
-                    .checked_sub(1)
-                    .and_then(|prev| self.component_children.get(prev))
-                    .is_some_and(|prev| prev == before),
+                Some((before_entry, occ)) => {
+                    cc_at
+                        .checked_sub(1)
+                        .and_then(|prev| self.component_children.get(prev))
+                        .is_some_and(|prev| prev == before_entry)
+                        && self.component_children[..cc_at - 1]
+                            .iter()
+                            .filter(|c| *c == before_entry)
+                            .count()
+                            == *occ
+                }
             };
             if !already_in_place {
                 let entry = self.component_children.remove(cc_at);
                 let place = before
-                    .and_then(|before| {
+                    .and_then(|(before_entry, occ)| {
                         self.component_children
                             .iter()
-                            .position(|child| child == &before)
+                            .enumerate()
+                            .filter(|(_, child)| *child == &before_entry)
+                            .nth(occ)
+                            .map(|(pos, _)| pos + 1)
                     })
-                    .map_or(0, |before| before + 1);
+                    .unwrap_or(0);
                 self.component_children.insert(place, entry);
             }
         }
         true
+    }
+
+    /// Our layer (UNIV-8209): rebuild `component_children` in one linear pass
+    /// to match `new_children` when `moved_out` children left and `placed_in`
+    /// children were seated (either newly attached or moved in). Preserves
+    /// non-authored runtime entries and matches repeated anchors (such as a
+    /// layout box's own `LayoutComponentStyle`) by occurrence index.
+    pub(crate) fn commit_reordered_children(
+        &mut self,
+        new_children: Vec<CoreHandle>,
+        placed_in: &std::collections::HashSet<CoreHandle>,
+        moved_out: &std::collections::HashSet<CoreHandle>,
+    ) {
+        use std::collections::HashMap;
+
+        let mut old_cc_counts: HashMap<CoreHandle, usize> = HashMap::new();
+        for entry in &self.component_children {
+            if let ComponentOccurrenceHandle::Authored(child) = entry
+                && !placed_in.contains(child)
+                && !moved_out.contains(child)
+            {
+                *old_cc_counts.entry(child.clone()).or_insert(0) += 1;
+            }
+        }
+        let mut leading: Vec<ComponentOccurrenceHandle> = Vec::new();
+        let mut after_old: HashMap<(CoreHandle, usize), Vec<ComponentOccurrenceHandle>> =
+            HashMap::new();
+        let mut anchor: Option<(CoreHandle, usize)> = None;
+        let mut seen_old: HashMap<CoreHandle, usize> = HashMap::new();
+        for child in &new_children {
+            if placed_in.contains(child) {
+                let entry = ComponentOccurrenceHandle::Authored(child.clone());
+                match &anchor {
+                    Some(old_key) => after_old.entry(old_key.clone()).or_default().push(entry),
+                    None => leading.push(entry),
+                }
+            } else {
+                let occ = *seen_old.get(child).unwrap_or(&0);
+                seen_old.insert(child.clone(), occ + 1);
+                let total_in_cc = old_cc_counts.get(child).copied().unwrap_or(0);
+                anchor = (occ < total_in_cc).then(|| (child.clone(), occ));
+            }
+        }
+        let old_cc = std::mem::take(&mut self.component_children);
+        let mut new_cc = Vec::with_capacity(old_cc.len().saturating_add(placed_in.len()));
+        let mut emitted_old: HashMap<CoreHandle, usize> = HashMap::new();
+        new_cc.extend(leading);
+        for entry in old_cc {
+            if let ComponentOccurrenceHandle::Authored(child) = &entry {
+                if placed_in.contains(child) || moved_out.contains(child) {
+                    continue;
+                }
+                let occ = *emitted_old.get(child).unwrap_or(&0);
+                emitted_old.insert(child.clone(), occ + 1);
+                let key = (child.clone(), occ);
+                new_cc.push(entry);
+                if let Some(run) = after_old.remove(&key) {
+                    new_cc.extend(run);
+                }
+            } else {
+                new_cc.push(entry);
+            }
+        }
+        self.children = new_children;
+        self.component_children = new_cc;
     }
 
     /// Our layer (UNIV-7604): seat all `placements` (`(element, after)`) that
@@ -132,9 +201,9 @@ impl ContainerComponent {
         let present: HashSet<&CoreHandle> = self.children.iter().collect();
         let mut valid: Vec<(&CoreHandle, Option<&CoreHandle>)> =
             Vec::with_capacity(placements.len());
-        let mut placed_set: HashSet<&CoreHandle> = HashSet::with_capacity(placements.len());
+        let mut placed_set: HashSet<CoreHandle> = HashSet::with_capacity(placements.len());
         for (element, after) in placements {
-            if present.contains(element) && placed_set.insert(element) {
+            if present.contains(element) && placed_set.insert(element.clone()) {
                 valid.push((element, after.as_ref()));
             }
         }
@@ -144,7 +213,7 @@ impl ContainerComponent {
         let old: Vec<CoreHandle> = self
             .children
             .iter()
-            .filter(|child| !placed_set.contains(child))
+            .filter(|child| !placed_set.contains(*child))
             .cloned()
             .collect();
         let old_len = old.len();
@@ -225,57 +294,18 @@ impl ContainerComponent {
             cursor = next[idx];
         }
 
-        // Rebuild `component_children` in one pass: each contiguous run of
-        // placed children goes right after the preceding unplaced authored
-        // child (or at the front when none precedes it).
-        let mut old_in_cc: HashSet<CoreHandle> = HashSet::new();
-        let mut placed_in_cc: HashSet<CoreHandle> = HashSet::new();
-        for entry in &self.component_children {
-            if let ComponentOccurrenceHandle::Authored(child) = entry {
-                if placed_set.contains(child) {
-                    placed_in_cc.insert(child.clone());
-                } else {
-                    old_in_cc.insert(child.clone());
+        let placed_in_cc: HashSet<CoreHandle> = self
+            .component_children
+            .iter()
+            .filter_map(|entry| match entry {
+                ComponentOccurrenceHandle::Authored(child) if placed_set.contains(child) => {
+                    Some(child.clone())
                 }
-            }
-        }
-        let mut leading: Vec<ComponentOccurrenceHandle> = Vec::new();
-        let mut after_old: HashMap<CoreHandle, Vec<ComponentOccurrenceHandle>> = HashMap::new();
-        let mut anchor: Option<CoreHandle> = None;
-        for child in &new_children {
-            if placed_set.contains(child) {
-                if placed_in_cc.contains(child) {
-                    let entry = ComponentOccurrenceHandle::Authored(child.clone());
-                    match &anchor {
-                        Some(old_child) => {
-                            after_old.entry(old_child.clone()).or_default().push(entry)
-                        }
-                        None => leading.push(entry),
-                    }
-                }
-            } else {
-                anchor = old_in_cc.contains(child).then(|| child.clone());
-            }
-        }
-        let old_cc = std::mem::take(&mut self.component_children);
-        let mut new_cc = Vec::with_capacity(old_cc.len());
-        new_cc.extend(leading);
-        for entry in old_cc {
-            if let ComponentOccurrenceHandle::Authored(child) = &entry {
-                if placed_set.contains(child) {
-                    continue;
-                }
-                let key = child.clone();
-                new_cc.push(entry);
-                if let Some(run) = after_old.remove(&key) {
-                    new_cc.extend(run);
-                }
-            } else {
-                new_cc.push(entry);
-            }
-        }
-        self.children = new_children;
-        self.component_children = new_cc;
+                _ => None,
+            })
+            .collect();
+        let empty = HashSet::new();
+        self.commit_reordered_children(new_children, &placed_in_cc, &empty);
     }
 
     pub(crate) fn add_runtime_child(&mut self, component: ComponentOccurrenceHandle) {

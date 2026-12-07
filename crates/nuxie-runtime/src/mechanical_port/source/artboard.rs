@@ -1420,7 +1420,7 @@ impl Artboard {
             if !artboard.base.base.is_css_mode() {
                 return false;
             }
-            for component in &artboard.advancing_components {
+            for component in artboard.advancing_components.iter() {
                 let owner = component.owner();
                 let reducible = owner
                     .with_downcast::<crate::drag_source::DragSource, _>(

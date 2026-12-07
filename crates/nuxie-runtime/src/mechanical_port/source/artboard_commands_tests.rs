@@ -19205,3 +19205,7 @@ mod follow_tests;
 // Scripted drawables and value inputs by command (UNIV-7604).
 #[path = "artboard_scripted_tests.rs"]
 mod scripted_tests;
+
+// Stage 7 readiness oracle: keyed list rows against command-built subtrees (UNIV-7604).
+#[path = "artboard_commands_rows_tests.rs"]
+mod rows_by_command_tests;

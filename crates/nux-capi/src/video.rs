@@ -227,7 +227,7 @@ impl LiveVideoOccurrences {
             step,
             nuxie::hosted_scene::membership_revision(&root.native_handle().core_handle()),
         );
-        if self.key == Some(key) {
+        if self.key == Some(key) && self.cached.iter().all(|v| v.handle.is_alive()) {
             return Ok(());
         }
         let membership_changed = self.key.is_none_or(|old| old.1 != key.1);
@@ -243,6 +243,8 @@ impl LiveVideoOccurrences {
             self.by_id = retained.into_iter().map(|v| (v.id, v.handle)).collect();
         }
         let output = self.scan(root, &index.active(&root.native_handle()), true)?;
+        self.ids.retain(|handle, _| handle.is_alive());
+        self.by_id.retain(|_, handle| handle.is_alive());
         self.active_ids = output.iter().map(|v| v.id).collect();
         self.by_id
             .extend(output.iter().map(|v| (v.id, v.handle.clone())));

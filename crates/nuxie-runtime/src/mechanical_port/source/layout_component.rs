@@ -5398,6 +5398,14 @@ impl LayoutComponent {
         found
     }
 
+    #[cfg(test)]
+    pub(crate) fn layout_child_providers(&self) -> Vec<CoreHandle> {
+        self.layout_children
+            .iter()
+            .map(|node| node.provider.clone())
+            .collect()
+    }
+
     pub fn sync_layout_children(&mut self) {
         self.clear_layout_children();
         for (_, provider) in Self::layout_providers_children(self.base.children(), false) {

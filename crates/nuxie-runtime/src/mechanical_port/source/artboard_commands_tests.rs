@@ -26,6 +26,11 @@ mod driver_tests;
 #[path = "artboard_commands_buffer_tests.rs"]
 mod buffer_tests;
 
+// Batch seating correctness: multi-row creates and moves against one-per-batch
+// and file-loaded references.
+#[path = "artboard_commands_seating_tests.rs"]
+mod seating_tests;
+
 // ---- A live instance ----
 
 /// A file's default artboard, instanced as a player would, drawn into a

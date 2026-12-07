@@ -82,6 +82,7 @@ use crate::mechanical_port::source::{
         focusable::{Key, KeyModifiers},
         gamepad_batch::{GamepadBatchState, GamepadDispatcher, GamepadInvocation},
     },
+    layout_component::LayoutComponent,
     listener_group::{ListenerGroup, ListenerGroupProvider, RuntimeListenerGroupHandle},
     listener_type::ListenerType,
     math::{mat2d::Mat2D, random::RandomProvider, vec2d::Vec2D},
@@ -5411,14 +5412,15 @@ impl StateMachineInstance {
                 instance.ensure_bindables();
             }
             instance.initialize_data_binds();
+            let has_exits = instance.artboard_has_exits();
             let mut hit_lookup = HashMap::new();
-            instance.initialize_listeners_direct(&mut hit_lookup);
-            instance.initialize_component_provided_listeners(&mut hit_lookup);
-            instance.initialize_nested_hit_components();
-            instance.initialize_text_style_runs();
-            instance.initialize_text_inputs();
-            instance.initialize_scripted_objects_direct();
-            instance.initialize_presses(&mut hit_lookup);
+            instance.initialize_listeners_direct(&mut hit_lookup, has_exits);
+            instance.initialize_component_provided_listeners(&mut hit_lookup, has_exits);
+            instance.initialize_nested_hit_components(has_exits);
+            instance.initialize_text_style_runs(has_exits);
+            instance.initialize_text_inputs(has_exits);
+            instance.initialize_scripted_objects_direct(has_exits);
+            instance.initialize_presses(&mut hit_lookup, has_exits);
             instance.sort_hit_components();
             if instance
                 .input_extras()
@@ -5438,8 +5440,7 @@ impl StateMachineInstance {
     /// and nothing else: no listeners, no hit tests, no data binds and no
     /// scripts. It derives no tree part and does not bind itself to the
     /// artboard instance, so a batch has nothing of it to follow
-    /// (`follow_batch`) and it never holds back the drop that starts an exit
-    /// (`DropWhileStateMachineBound`).
+    /// (`follow_batch`).
     pub(crate) fn new_animator(
         machine: CoreHandle,
         artboard_instance: RuntimeArtboardInstanceWeakHandle,
@@ -5925,11 +5926,21 @@ impl StateMachineInstance {
         }
     }
 
+    /// Our layer (UNIV-8172): whether this machine's artboard currently has
+    /// any active exit, the same gate `Artboard::hit_test` reads before
+    /// checking `LayoutComponent::is_within_leaving_in_artboard`.
+    fn artboard_has_exits(&self) -> bool {
+        self.artboard_instance
+            .with_artboard(|artboard| artboard.has_exits())
+            .unwrap_or(false)
+    }
+
     /// Pre-#1557 single-pass listener initialization run by `new` for every
     /// machine, allocating no `TreeSources` and no temporary listener list.
     fn initialize_listeners_direct(
         &mut self,
         hit_lookup: &mut HashMap<RuntimeDrawableOccurrence, usize>,
+        has_exits: bool,
     ) {
         let machine = self.occurrence.clone();
         let mut index = 0;
@@ -5965,7 +5976,11 @@ impl StateMachineInstance {
             if self.listener_has(&listener, ListenerType::Focus)
                 || self.listener_has(&listener, ListenerType::Blur)
             {
-                let target = self.resolve_artboard_object(Self::listener_target_id(&listener));
+                let target = self
+                    .resolve_artboard_object(Self::listener_target_id(&listener))
+                    .filter(|target| {
+                        !(has_exits && LayoutComponent::is_within_leaving_in_artboard(target))
+                    });
                 if let Some(focus_data) = target.as_ref().and_then(Self::focus_data_child) {
                     let group = RuntimeFocusListenerGroupHandle::new(
                         focus_data,
@@ -5978,7 +5993,11 @@ impl StateMachineInstance {
             if self.listener_has(&listener, ListenerType::Keyboard)
                 || self.listener_has(&listener, ListenerType::TextInput)
             {
-                let target = self.resolve_artboard_object(Self::listener_target_id(&listener));
+                let target = self
+                    .resolve_artboard_object(Self::listener_target_id(&listener))
+                    .filter(|target| {
+                        !(has_exits && LayoutComponent::is_within_leaving_in_artboard(target))
+                    });
                 if let Some(focus_data) = target.as_ref().and_then(Self::focus_data_child) {
                     let group = RuntimeKeyboardListenerGroupHandle::new(
                         focus_data,
@@ -5991,7 +6010,11 @@ impl StateMachineInstance {
                 }
             }
             if self.listener_has(&listener, ListenerType::SemanticAction) {
-                let target = self.resolve_artboard_object(Self::listener_target_id(&listener));
+                let target = self
+                    .resolve_artboard_object(Self::listener_target_id(&listener))
+                    .filter(|target| {
+                        !(has_exits && LayoutComponent::is_within_leaving_in_artboard(target))
+                    });
                 if let Some(semantic_data) = target.as_ref().and_then(Self::semantic_data_child) {
                     let group = RuntimeSemanticListenerGroupHandle::new(
                         semantic_data,
@@ -6016,7 +6039,11 @@ impl StateMachineInstance {
                     .unwrap_or(false);
                 let group =
                     RuntimeListenerGroupHandle::new(Box::new(ListenerGroup::new(listener.clone())));
-                let target = self.resolve_artboard_object(Self::listener_target_id(&listener));
+                let target = self
+                    .resolve_artboard_object(Self::listener_target_id(&listener))
+                    .filter(|target| {
+                        !(has_exits && LayoutComponent::is_within_leaving_in_artboard(target))
+                    });
                 if let Some(target) = target.as_ref() {
                     let is_layout = target
                         .with(|target| target.as_layout_component().is_some())
@@ -6041,6 +6068,7 @@ impl StateMachineInstance {
                                 hit_lookup,
                                 group.clone(),
                                 false,
+                                has_exits,
                                 Some(&mut hits),
                             );
                             let mut depth = 0;
@@ -6065,6 +6093,7 @@ impl StateMachineInstance {
                                 hit_lookup,
                                 group.clone(),
                                 false,
+                                has_exits,
                             );
                         }
                     }
@@ -6076,7 +6105,11 @@ impl StateMachineInstance {
                 }
             }
             if self.listener_has(&listener, ListenerType::Gamepad) {
-                let target = self.resolve_artboard_object(Self::listener_target_id(&listener));
+                let target = self
+                    .resolve_artboard_object(Self::listener_target_id(&listener))
+                    .filter(|target| {
+                        !(has_exits && LayoutComponent::is_within_leaving_in_artboard(target))
+                    });
                 if let Some(focus_data) = target.as_ref().and_then(Self::focus_data_child) {
                     let group = RuntimeGamepadListenerGroupHandle::new(
                         focus_data,
@@ -6095,6 +6128,7 @@ impl StateMachineInstance {
     fn initialize_component_provided_listeners(
         &mut self,
         hit_lookup: &mut HashMap<RuntimeDrawableOccurrence, usize>,
+        has_exits: bool,
     ) {
         let providers: Vec<ListenerGroupProvider> = self
             .artboard_instance
@@ -6108,6 +6142,7 @@ impl StateMachineInstance {
             })
             .expect("a state machine retains its ArtboardInstance")
             .into_iter()
+            .filter(|object| !(has_exits && LayoutComponent::is_within_leaving_in_artboard(object)))
             .filter_map(|object| ListenerGroupProvider::from(&object))
             .collect();
         for provider in providers {
@@ -6123,6 +6158,7 @@ impl StateMachineInstance {
                         hit_lookup,
                         group.clone(),
                         target.is_opaque(),
+                        has_exits,
                     );
                 }
                 self.listener_groups.push(group);
@@ -6133,16 +6169,18 @@ impl StateMachineInstance {
     }
 
     /// Pre-#1557 nested artboard and component list hit initialization run by `new`.
-    fn initialize_nested_hit_components(&mut self) {
+    fn initialize_nested_hit_components(&mut self, has_exits: bool) {
         for nested in self
             .artboard_instance
             .with_artboard(|artboard| artboard.nested_artboards().to_vec())
             .expect("a state machine retains its ArtboardInstance")
         {
-            self.hit_components.push(Rc::new(HitNestedArtboard {
-                pointers_off: HostedPointersOff::default(),
-                component: nested.clone(),
-            }));
+            if !(has_exits && LayoutComponent::is_within_leaving_in_artboard(&nested)) {
+                self.hit_components.push(Rc::new(HitNestedArtboard {
+                    pointers_off: HostedPointersOff::default(),
+                    component: nested.clone(),
+                }));
+            }
             for animation in nested_animations(&nested) {
                 if animation.is_type_of(crate::mechanical_port::source::generated::animation::nested_state_machine_base::NestedStateMachineBase::TYPE_KEY)
                 {
@@ -6170,6 +6208,9 @@ impl StateMachineInstance {
             .with_artboard(|artboard| artboard.artboard_component_lists().to_vec())
             .expect("a state machine retains its ArtboardInstance")
         {
+            if has_exits && LayoutComponent::is_within_leaving_in_artboard(&list) {
+                continue;
+            }
             self.hit_components.push(Rc::new(HitComponentList {
                 component: list,
                 pointers_off: HostedPointersOff::default(),
@@ -6178,7 +6219,7 @@ impl StateMachineInstance {
     }
 
     /// Pre-#1557 text-style run hit initialization run by `new`.
-    fn initialize_text_style_runs(&mut self) {
+    fn initialize_text_style_runs(&mut self, has_exits: bool) {
         let texts = self
             .artboard_instance
             .with_artboard(|artboard| {
@@ -6187,13 +6228,14 @@ impl StateMachineInstance {
                     .iter()
                     .flatten()
                     .filter(|owner| {
-                        owner
-                            .with(|owner| {
-                                owner
-                                    .as_text()
-                                    .is_some_and(|text| text.may_have_listening_runs())
-                            })
-                            .unwrap_or(false)
+                        !(has_exits && LayoutComponent::is_within_leaving_in_artboard(owner))
+                            && owner
+                                .with(|owner| {
+                                    owner
+                                        .as_text()
+                                        .is_some_and(|text| text.may_have_listening_runs())
+                                })
+                                .unwrap_or(false)
                     })
                     .cloned()
                     .collect::<Vec<_>>()
@@ -6206,7 +6248,7 @@ impl StateMachineInstance {
     }
 
     /// Pre-#1557 text-input hit initialization run by `new`.
-    fn initialize_text_inputs(&mut self) {
+    fn initialize_text_inputs(&mut self, has_exits: bool) {
         for text_input in self
             .artboard_instance
             .with_artboard(|artboard| {
@@ -6215,9 +6257,10 @@ impl StateMachineInstance {
                     .iter()
                     .flatten()
                     .filter(|object| {
-                        object
-                            .with(|object| object.as_text_input().is_some())
-                            .unwrap_or(false)
+                        !(has_exits && LayoutComponent::is_within_leaving_in_artboard(object))
+                            && object
+                                .with(|object| object.as_text_input().is_some())
+                                .unwrap_or(false)
                     })
                     .cloned()
                     .collect::<Vec<_>>()
@@ -6403,30 +6446,44 @@ impl StateMachineInstance {
     /// `new` makes it. A kept group holds its gesture and nothing it learned
     /// of the old tree (`rederive_tree_part`).
     fn derive_tree_part(&mut self, previous: &mut PreviousTreePart, sources: &mut TreeSources) {
-        let objects: Vec<CoreHandle> = self
+        let (objects, has_exits): (Vec<CoreHandle>, bool) = self
             .artboard_instance
-            .with_artboard(|artboard| artboard.objects().iter().flatten().cloned().collect())
+            .with_artboard(|artboard| {
+                (
+                    artboard.objects().iter().flatten().cloned().collect(),
+                    artboard.has_exits(),
+                )
+            })
             .expect("a state machine retains its ArtboardInstance");
-        self.derive_listener_groups(previous);
+        self.derive_listener_groups(previous, has_exits);
         let mut hit_lookup = HashMap::new();
-        self.derive_pointer_hits(&mut hit_lookup, sources);
-        self.derive_provided_listeners(&objects, &mut hit_lookup, previous, sources);
-        self.derive_hosted_hit_components(previous, sources);
-        self.derive_text_style_runs(&objects);
-        let text_input_hits = self.derive_text_inputs(&objects, previous, sources);
-        self.derive_scripted_input_groups(&objects, previous);
+        self.derive_pointer_hits(&mut hit_lookup, sources, has_exits);
+        self.derive_provided_listeners(&objects, &mut hit_lookup, previous, sources, has_exits);
+        self.derive_hosted_hit_components(previous, sources, has_exits);
+        self.derive_text_style_runs(&objects, has_exits);
+        let text_input_hits = self.derive_text_inputs(&objects, previous, sources, has_exits);
+        self.derive_scripted_input_groups(&objects, previous, has_exits);
         self.derive_presses(
             &objects,
             &mut hit_lookup,
             &text_input_hits,
             previous,
             sources,
+            has_exits,
         );
+        sources.served.retain(|(text, _)| {
+            text.is_alive() && !LayoutComponent::is_within_leaving_in_artboard(text)
+        });
         for (text, style) in sources.served.clone() {
-            if text.is_alive() {
-                self.push_served_hit(&text, &style);
-            }
+            self.push_served_hit(&text, &style);
         }
+        sources
+            .queued_semantic_presses
+            .borrow_mut()
+            .retain(|element| {
+                element.is_alive()
+                    && !(has_exits && LayoutComponent::is_within_leaving_in_artboard(element))
+            });
         self.sort_hit_components();
     }
 
@@ -6907,9 +6964,14 @@ impl StateMachineInstance {
         self.css_drag_owners
             .retain(|(_, owner)| *owner == HOST || owners.contains(owner));
         if !claims.is_empty() {
+            let has_exits = self.artboard_has_exits();
             let claims = claims
                 .iter()
-                .filter(|claim| claim.scope.is_alive())
+                .filter(|claim| {
+                    claim.scope.is_alive()
+                        && !(has_exits
+                            && LayoutComponent::is_within_leaving_in_artboard(&claim.scope))
+                })
                 .map(|claim| {
                     let (hits, capture_groups) = self.claim_reach(&claim.scope);
                     PointerClaim {
@@ -6948,7 +7010,7 @@ impl StateMachineInstance {
 
     /// The listeners' focus, keyboard, semantic and gamepad groups, each on
     /// its target's data.
-    fn derive_listener_groups(&mut self, previous: &mut PreviousTreePart) {
+    fn derive_listener_groups(&mut self, previous: &mut PreviousTreePart, has_exits: bool) {
         let machine = self.occurrence.clone();
         for listener in self.listener_definitions() {
             if self.listener_has(&listener, ListenerType::Event)
@@ -6959,7 +7021,11 @@ impl StateMachineInstance {
             if self.listener_has(&listener, ListenerType::Focus)
                 || self.listener_has(&listener, ListenerType::Blur)
             {
-                let target = self.resolve_artboard_object(Self::listener_target_id(&listener));
+                let target = self
+                    .resolve_artboard_object(Self::listener_target_id(&listener))
+                    .filter(|target| {
+                        !(has_exits && LayoutComponent::is_within_leaving_in_artboard(target))
+                    });
                 if let Some(focus_data) = target.as_ref().and_then(Self::focus_data_child) {
                     let group = take_kept(&mut previous.focus, |group| {
                         group.with_group(|group| {
@@ -6979,7 +7045,11 @@ impl StateMachineInstance {
             if self.listener_has(&listener, ListenerType::Keyboard)
                 || self.listener_has(&listener, ListenerType::TextInput)
             {
-                let target = self.resolve_artboard_object(Self::listener_target_id(&listener));
+                let target = self
+                    .resolve_artboard_object(Self::listener_target_id(&listener))
+                    .filter(|target| {
+                        !(has_exits && LayoutComponent::is_within_leaving_in_artboard(target))
+                    });
                 if let Some(focus_data) = target.as_ref().and_then(Self::focus_data_child) {
                     let group = Self::kept_keyboard_group(previous, Some(&listener), &focus_data)
                         .unwrap_or_else(|| {
@@ -6995,7 +7065,11 @@ impl StateMachineInstance {
                 }
             }
             if self.listener_has(&listener, ListenerType::SemanticAction) {
-                let target = self.resolve_artboard_object(Self::listener_target_id(&listener));
+                let target = self
+                    .resolve_artboard_object(Self::listener_target_id(&listener))
+                    .filter(|target| {
+                        !(has_exits && LayoutComponent::is_within_leaving_in_artboard(target))
+                    });
                 if let Some(semantic_data) = target.as_ref().and_then(Self::semantic_data_child) {
                     let group = take_kept(&mut previous.semantic, |group| {
                         group.with_group(|group| {
@@ -7015,7 +7089,11 @@ impl StateMachineInstance {
                 }
             }
             if self.listener_has(&listener, ListenerType::Gamepad) {
-                let target = self.resolve_artboard_object(Self::listener_target_id(&listener));
+                let target = self
+                    .resolve_artboard_object(Self::listener_target_id(&listener))
+                    .filter(|target| {
+                        !(has_exits && LayoutComponent::is_within_leaving_in_artboard(target))
+                    });
                 if let Some(focus_data) = target.as_ref().and_then(Self::focus_data_child) {
                     let kept = take_kept(&mut previous.gamepad, |group| {
                         group.with_group_mut(|group| {
@@ -7064,6 +7142,7 @@ impl StateMachineInstance {
         &mut self,
         hit_lookup: &mut HashMap<RuntimeDrawableOccurrence, usize>,
         sources: &TreeSources,
+        has_exits: bool,
     ) {
         for PointerListener {
             listener,
@@ -7071,7 +7150,11 @@ impl StateMachineInstance {
             capture,
         } in sources.pointer_listeners.clone()
         {
-            let target = self.resolve_artboard_object(Self::listener_target_id(&listener));
+            let target = self
+                .resolve_artboard_object(Self::listener_target_id(&listener))
+                .filter(|target| {
+                    !(has_exits && LayoutComponent::is_within_leaving_in_artboard(target))
+                });
             if let Some(target) = target.as_ref() {
                 if let Some((hit_target, is_layout)) = Self::hit_target_of(target) {
                     if capture {
@@ -7082,6 +7165,7 @@ impl StateMachineInstance {
                             hit_lookup,
                             group.clone(),
                             false,
+                            has_exits,
                             Some(&mut hits),
                         );
                         let mut depth = 0;
@@ -7106,6 +7190,7 @@ impl StateMachineInstance {
                             hit_lookup,
                             group.clone(),
                             false,
+                            has_exits,
                         );
                     }
                 }
@@ -7145,8 +7230,12 @@ impl StateMachineInstance {
         hit_lookup: &mut HashMap<RuntimeDrawableOccurrence, usize>,
         previous: &mut PreviousTreePart,
         sources: &mut TreeSources,
+        has_exits: bool,
     ) {
         for object in objects {
+            if has_exits && LayoutComponent::is_within_leaving_in_artboard(object) {
+                continue;
+            }
             let Some(provider) = ListenerGroupProvider::from(object) else {
                 continue;
             };
@@ -7164,6 +7253,7 @@ impl StateMachineInstance {
                         hit_lookup,
                         group.clone(),
                         target.opaque,
+                        has_exits,
                     );
                 }
                 self.listener_groups.push(group.clone());
@@ -7211,6 +7301,7 @@ impl StateMachineInstance {
         &mut self,
         previous: &mut PreviousTreePart,
         sources: &mut TreeSources,
+        has_exits: bool,
     ) {
         let (nested_artboards, lists) = self
             .artboard_instance
@@ -7226,6 +7317,9 @@ impl StateMachineInstance {
             .map(|host| (host, true))
             .chain(lists.into_iter().map(|host| (host, false)));
         for (host, nested) in hosts {
+            if has_exits && LayoutComponent::is_within_leaving_in_artboard(&host) {
+                continue;
+            }
             let hit = match take_kept(&mut previous.hosted, |(kept, _)| *kept == host) {
                 Some((_, hit)) => hit,
                 None if nested => Rc::new(HitNestedArtboard {
@@ -7295,15 +7389,16 @@ impl StateMachineInstance {
         }
     }
 
-    fn derive_text_style_runs(&mut self, objects: &[CoreHandle]) {
+    fn derive_text_style_runs(&mut self, objects: &[CoreHandle], has_exits: bool) {
         for component in objects.iter().filter(|owner| {
-            owner
-                .with(|owner| {
-                    owner
-                        .as_text()
-                        .is_some_and(|text| text.may_have_listening_runs())
-                })
-                .unwrap_or(false)
+            !(has_exits && LayoutComponent::is_within_leaving_in_artboard(owner))
+                && owner
+                    .with(|owner| {
+                        owner
+                            .as_text()
+                            .is_some_and(|text| text.may_have_listening_runs())
+                    })
+                    .unwrap_or(false)
         }) {
             self.hit_components.push(Rc::new(HitTextStyleRuns {
                 component: component.clone(),
@@ -7319,14 +7414,16 @@ impl StateMachineInstance {
         objects: &[CoreHandle],
         previous: &mut PreviousTreePart,
         sources: &mut TreeSources,
+        has_exits: bool,
     ) -> Vec<(CoreHandle, usize)> {
         let mut hits = Vec::new();
         for text_input in objects
             .iter()
             .filter(|object| {
-                object
-                    .with(|object| object.as_text_input().is_some())
-                    .unwrap_or(false)
+                !(has_exits && LayoutComponent::is_within_leaving_in_artboard(object))
+                    && object
+                        .with(|object| object.as_text_input().is_some())
+                        .unwrap_or(false)
             })
             .cloned()
         {
@@ -7354,7 +7451,7 @@ impl StateMachineInstance {
     }
 
     /// Pre-#1557 scripted object and scripted input initialization run by `new`.
-    fn initialize_scripted_objects_direct(&mut self) {
+    fn initialize_scripted_objects_direct(&mut self, has_exits: bool) {
         let scripted_objects = self
             .machine
             .with_downcast::<StateMachine, _>(StateMachine::scripted_objects)
@@ -7407,6 +7504,9 @@ impl StateMachineInstance {
             })
             .expect("a state machine retains its ArtboardInstance")
         {
+            if has_exits && LayoutComponent::is_within_leaving_in_artboard(&object) {
+                continue;
+            }
             let Some((wants_keyboard, wants_gamepad)) = object
                 .with(|object| {
                     object.as_container_component()?;
@@ -7448,8 +7548,12 @@ impl StateMachineInstance {
         &mut self,
         objects: &[CoreHandle],
         previous: &mut PreviousTreePart,
+        has_exits: bool,
     ) {
         for object in objects.iter().cloned() {
+            if has_exits && LayoutComponent::is_within_leaving_in_artboard(&object) {
+                continue;
+            }
             let Some((wants_keyboard, wants_gamepad)) = object
                 .with(|object| {
                     object.as_container_component()?;
@@ -7495,7 +7599,11 @@ impl StateMachineInstance {
     /// `Artboard::command_tree`. Files without `LayoutCssStyle` records return
     /// immediately with zero allocation and leave `CommandTree` and
     /// `TreeSources` absent (`follows_tree()` false).
-    fn initialize_presses(&mut self, hit_lookup: &mut HashMap<RuntimeDrawableOccurrence, usize>) {
+    fn initialize_presses(
+        &mut self,
+        hit_lookup: &mut HashMap<RuntimeDrawableOccurrence, usize>,
+        has_exits: bool,
+    ) {
         let Some(artboard) = self.artboard_instance.upgrade() else {
             return;
         };
@@ -7526,6 +7634,7 @@ impl StateMachineInstance {
             &text_input_hits,
             &mut previous,
             sources,
+            has_exits,
         );
         artboard.store_following_machine_sources(
             self.occurrence.weak_instance(),
@@ -7548,6 +7657,7 @@ impl StateMachineInstance {
         text_input_hits: &[(CoreHandle, usize)],
         previous: &mut PreviousTreePart,
         sources: &mut TreeSources,
+        has_exits: bool,
     ) {
         let queued_semantic_presses = sources.queued_semantic_presses.clone();
         for record in objects {
@@ -7556,6 +7666,9 @@ impl StateMachineInstance {
             else {
                 continue;
             };
+            if has_exits && LayoutComponent::is_within_leaving_in_artboard(&element) {
+                continue;
+            }
             let group = take_kept(&mut previous.presses, |(kept, _)| *kept == element)
                 .map(|(_, group)| group)
                 .unwrap_or_else(|| {
@@ -7577,6 +7690,7 @@ impl StateMachineInstance {
                     hit_lookup,
                     group.clone(),
                     false,
+                    has_exits,
                     Some(&mut hits),
                 );
                 for hit in hits {
@@ -7700,6 +7814,7 @@ impl StateMachineInstance {
         hit_lookup: &mut HashMap<RuntimeDrawableOccurrence, usize>,
         listener_group: RuntimeListenerGroupHandle,
         is_opaque: bool,
+        has_exits: bool,
     ) {
         self.add_to_hit_lookup_capture(
             target,
@@ -7707,6 +7822,7 @@ impl StateMachineInstance {
             hit_lookup,
             listener_group,
             is_opaque,
+            has_exits,
             None,
         );
     }
@@ -7718,8 +7834,12 @@ impl StateMachineInstance {
         hit_lookup: &mut HashMap<RuntimeDrawableOccurrence, usize>,
         listener_group: RuntimeListenerGroupHandle,
         is_opaque: bool,
+        has_exits: bool,
         mut capture_hits: Option<&mut Vec<Rc<dyn HitComponent>>>,
     ) {
+        if has_exits && LayoutComponent::drawable_is_within_leaving_in_artboard(&target) {
+            return;
+        }
         if is_layout_component {
             let index = if let Some(&index) = hit_lookup.get(&target) {
                 index
@@ -7831,6 +7951,7 @@ impl StateMachineInstance {
                     hit_lookup,
                     listener_group.clone(),
                     is_opaque,
+                    has_exits,
                     capture_hits.as_deref_mut(),
                 );
             }

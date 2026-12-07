@@ -6388,8 +6388,7 @@ mod fixtures {
         );
         assert_eq!(sib, 3);
         // Include one animation so Rive does not synthesize an auto-generated
-        // StateMachine on the component artboard (which would refuse an exit
-        // drop on a mounted list row with DropWhileStateMachineBound).
+        // StateMachine on the component artboard.
         obj(
             &mut b,
             "LinearAnimation",

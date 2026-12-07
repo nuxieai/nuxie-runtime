@@ -1,10 +1,10 @@
 //! Our layer (UNIV-7710, stage 3d): exits. A `Drop` with an exit starts its
 //! box leaving: out of its parent's layout at once, drawn where it stood
 //! while the exit plays, skipped by hits, focus and semantics, and dropped
-//! by the engine when the exit ends. Every case here runs with no state
-//! machine bound but the ones that need one: a bound one refuses the drop
-//! that starts an exit, and the engine's drop at an exit's end applies under
-//! one bound since the exit began, which follows it (stage 2, UNIV-7709).
+//! by the engine when the exit ends. A bound state machine instance follows
+//! both the drop that starts an exit (leaving out the leaving box from its
+//! derived hit lists, UNIV-8172) and the engine's drop at an exit's end
+//! (stage 2, UNIV-7709).
 use super::*;
 use crate::mechanical_port::source::{
     hit_info::HitInfo,
@@ -1064,11 +1064,12 @@ fn an_ended_exit_drops_under_a_machine_bound_since_which_follows() {
     assert_eq!(View::of(&live, &machine), View::of(&gone, &fresh));
 }
 
-/// An exit's ending drop (`apply_exit_ends`) goes through `apply_batch` and
-/// runs `before_batch_changes` before removing the box: a held scroll bar
-/// thumb drag on a leaving thumb ends cleanly when the exit finishes,
-/// clearing `is_scroll_bar_dragging` on the surviving ScrollConstraint so
-/// it settles and equals a machine bound after an outright drop.
+/// A batch that drops a box with an exit runs `before_batch_changes` before
+/// marking the box leaving: a held scroll bar thumb drag ends cleanly when the
+/// thumb starts leaving, clearing `is_scroll_bar_dragging` on the surviving
+/// ScrollConstraint; pressing where the leaving thumb stands does not start a
+/// new drag; and when the exit finishes and removes the thumb, the scroll
+/// settles and equals a machine bound after an outright drop (UNIV-8172).
 #[test]
 fn an_ended_exit_ends_a_held_gesture_before_its_drop() {
     use super::super::machine_tests::{View, bind, lift, press, run_frames, scroller_with_thumb};
@@ -1077,16 +1078,6 @@ fn an_ended_exit_ends_a_held_gesture_before_its_drop() {
     };
     let bytes = scroller_with_thumb();
     let live = Live::load(&bytes).expect("the scroll bar scene");
-    // Lay out once before starting the exit so the leaving thumb holds its
-    // solved bounds while it leaves.
-    live.frame(0.0);
-    let mut commands = fade(1000, 0, &[0]);
-    commands.push(exit(
-        ObjectRef::Loaded(36),
-        1000,
-        &[Some(ObjectRef::Loaded(36))],
-    ));
-    live.apply(&commands).expect("thumb starts leaving");
     let machine = bind(&live);
     run_frames(&live, &machine);
     press(&machine, 110.0, 20.0, 1);
@@ -1097,6 +1088,30 @@ fn an_ended_exit_ends_a_held_gesture_before_its_drop() {
             .expect("live scroll"),
         "thumb press marks S scroll-bar dragging"
     );
+    let mut commands = fade(1000, 0, &[0]);
+    commands.push(exit(
+        ObjectRef::Loaded(36),
+        1000,
+        &[Some(ObjectRef::Loaded(36))],
+    ));
+    live.apply(&commands)
+        .expect("thumb starts leaving while machine is bound");
+    assert!(
+        !scroll
+            .with_downcast::<ScrollConstraint, _>(ScrollConstraint::scroll_active)
+            .expect("live scroll"),
+        "S cleared is_scroll_bar_dragging when the thumb started leaving"
+    );
+    lift(&machine, 110.0, 20.0, 1);
+    // Pressing where the leaving thumb stands does not start a new drag.
+    press(&machine, 110.0, 20.0, 2);
+    assert!(
+        !scroll
+            .with_downcast::<ScrollConstraint, _>(ScrollConstraint::scroll_active)
+            .expect("live scroll"),
+        "leaving thumb takes no press"
+    );
+    lift(&machine, 110.0, 20.0, 2);
     // Advance past the 1s exit so `apply_exit_ends` drops the thumb.
     live.frame(1.0);
     assert!(
@@ -1105,13 +1120,12 @@ fn an_ended_exit_ends_a_held_gesture_before_its_drop() {
             .expect("live artboard"),
         "thumb dropped at exit end"
     );
-    lift(&machine, 110.0, 20.0, 1);
     run_frames(&live, &machine);
     assert!(
         !scroll
             .with_downcast::<ScrollConstraint, _>(ScrollConstraint::scroll_active)
             .expect("live scroll"),
-        "S cleared is_scroll_bar_dragging before the exit drop removed the thumb"
+        "S remains clear after the exit drop removed the thumb"
     );
     let active_after = scroll
         .with_downcast_mut::<ScrollConstraint, _>(|s| {
@@ -1590,9 +1604,9 @@ fn an_exit_naming_a_definition_part_as_a_target_is_refused() {
     assert!(!any_leaving(&live), "nothing leaves");
 }
 
-/// A bound list's row a new item reuses from the pool carries nothing of
-/// leaving: a row's bound machine refuses the drop that would start an
-/// exit. What other command state it carries (a created box, a motion
+/// A bound list's row drops a box with an exit under its bound machine,
+/// finishes the exit, and carries no leaving state when a new item reuses it
+/// from the pool. What other command state it carries (a created box, a motion
 /// played to its end) is printed; it is UNIV-7876's.
 #[test]
 fn a_pooled_row_reused_for_a_new_item_carries_no_leaving_state() {
@@ -1624,15 +1638,14 @@ fn a_pooled_row_reused_for_a_new_item_carries_no_leaving_state() {
     live.frame(0.0);
     let row = row_of();
     let p_slot = Some(ObjectRef::Loaded(2));
+    let q_slot = Some(ObjectRef::Loaded(4));
     let mut leave = fade(1000, 0, &[0]);
     leave.push(exit(ObjectRef::Loaded(2), 1000, &[p_slot]));
-    let error = row
-        .apply_commands(&leave)
-        .expect_err("a row's drop is refused");
-    assert_eq!(error.problem, BatchProblem::DropWhileStateMachineBound);
-    let mut other = box_commands(100, ObjectRef::Loaded(0), None, fixtures::BLUE);
-    other.extend(fade(1000, 0, &[0]));
-    other.push(play(5001, 1000, &[p_slot]));
+    row.apply_commands(&leave)
+        .expect("a row's drop with exit applies under its bound machine");
+    let mut other = box_commands(2000, ObjectRef::Loaded(0), None, fixtures::BLUE);
+    other.extend(fade(3000, 0, &[0]));
+    other.push(play(5001, 3000, &[q_slot]));
     row.apply_commands(&other).expect("a box and a motion");
     for elapsed in TO_THE_END {
         live.frame(elapsed);
@@ -1654,12 +1667,14 @@ fn a_pooled_row_reused_for_a_new_item_carries_no_leaving_state() {
         )
     });
     let owes = Artboard::has_playing_motions(&reused.core_handle());
-    let [p, _] = boxes_of(&reused);
+    let q = reused
+        .with_artboard(|artboard| artboard.find_handle::<LayoutComponent>("q"))
+        .expect("q box of the mounted artboard");
     eprintln!(
         "pooled row: reused the same instance {same}; leaving boxes {leaving}; owes time {owes}; \
-         a batch's tree {created}; the created box {}; p's opacity {}",
-        reused.command_object(100).is_some(),
-        opacity(&p)
+         a batch's tree {created}; the created box {}; q's opacity {}",
+        reused.command_object(2000).is_some(),
+        opacity(&q)
     );
     assert_eq!(leaving, 0, "no box of the reused row is leaving");
     assert!(!owes, "the reused row owes no time");
@@ -1934,7 +1949,7 @@ fn each_exit_refusal_restores_exactly() {
     live.apply(&[exit(ObjectRef::Id(100), 2000, &[Some(ObjectRef::Id(300))])])
         .expect("an exit played on a box it takes");
     assert!(is_leaving(&live, 100));
-    exit_refusal_under_a_bound_machine();
+    exit_applies_under_a_bound_machine();
 }
 
 /// Each exit rule's refusal, on `exit_refusal_start`.
@@ -2089,23 +2104,30 @@ pub(in super::super) fn exit_refusal_cases() -> Vec<super::RefusalCase> {
     ]
 }
 
-/// A bound machine refuses the drop an exit begins with.
-fn exit_refusal_under_a_bound_machine() {
+/// A bound machine follows the drop an exit begins with and drops the box
+/// when its exit ends (UNIV-8172).
+fn exit_applies_under_a_bound_machine() {
     let live = Live::load(&fixtures::flex_row_with_a_state_machine()).expect("flex row");
-    let _machine = live
+    let machine = live
         .instance
         .state_machine_at(0)
         .expect("a state machine instance");
+    let box_b = live.loaded(11);
     let mut commands = fade(1000, 0, &[0]);
     commands.push(exit(
         ObjectRef::Loaded(11),
         1000,
         &[Some(ObjectRef::Loaded(11))],
     ));
-    let before = kept(&live, &[1000]);
-    let error = live.apply(&commands).expect_err("refused");
-    assert_eq!(error.problem, BatchProblem::DropWhileStateMachineBound);
-    assert_eq!(kept(&live, &[1000]), before);
+    live.apply(&commands)
+        .expect("drop with exit applies under a bound machine");
+    assert!(any_leaving(&live));
+    assert!(is_leaving_loaded(&live, 11));
+    for elapsed in TO_THE_END {
+        machine.with_instance_mut(|machine| machine.advance_seconds(elapsed));
+        live.frame(elapsed);
+    }
+    assert!(!box_b.is_alive(), "box b is dropped when its exit ends");
     assert!(!any_leaving(&live));
 }
 

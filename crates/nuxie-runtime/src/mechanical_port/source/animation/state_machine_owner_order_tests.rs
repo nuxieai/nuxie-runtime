@@ -391,6 +391,7 @@ fn text_run_hit_target_is_published_after_text_dirt_callback() {
                 early: false,
             })),
             false,
+            false,
         )
     });
     assert_eq!(
@@ -593,6 +594,7 @@ fn text_hit_drawable_rereads_text_after_dirt_callback() {
                 calls: Rc::new(RefCell::new(vec![])),
                 early: false,
             })),
+            false,
             false,
         )
     });

@@ -602,8 +602,7 @@ impl<'a> SceneWriter<'a> {
     /// A state machine instance bound to the target, as every page player's
     /// machine binds its artboard and every keyed list's machine its row,
     /// follows the batch (stage 2, UNIV-7709): every command applies while
-    /// one is bound but a drop that starts an exit
-    /// (`DropWhileStateMachineBound`).
+    /// one is bound, drops that start an exit included (UNIV-8172).
     pub fn apply_commands(
         &mut self,
         target: &SceneObject,

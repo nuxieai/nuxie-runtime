@@ -332,13 +332,6 @@ pub enum BatchProblem {
     },
     /// Only a layout box other than the artboard can be dropped.
     DropNotLayoutBox(ObjectRef),
-    /// A drop that starts an exit, while a state machine instance is bound
-    /// to this instance. A bound instance derives its tree part again after
-    /// a drop (stage 2, UNIV-7709), but its derived hit lists do not yet
-    /// leave out a leaving box, which takes no hit (`Artboard::hit_test`).
-    /// A drop with no exit applies, and so does the engine's own drop at an
-    /// exit's end.
-    DropWhileStateMachineBound,
     DropRoot,
     /// An object created in this batch cannot be dropped in it.
     DropNewObject(ObjectRef),
@@ -1939,6 +1932,9 @@ pub(super) struct Plan {
     pub(super) drops: Vec<CoreHandle>,
     /// Every object inside a dropped element, the elements included.
     pub(super) dropped: HashSet<CoreHandle>,
+    /// Every object inside a box that starts leaving in this batch, the
+    /// boxes included.
+    pub(super) leaving_now: HashSet<CoreHandle>,
     /// Each move in batch order, no-op moves left out.
     pub(super) moves: Vec<PlannedMove>,
     /// The motion definitions the batch makes, and its plays and ends.
@@ -2104,10 +2100,17 @@ impl Artboard {
                     (0..batch_machines.len()).map(|_| None).collect()
                 };
             });
+            let gone_or_leaving;
+            let gone = if plan.leaving_now.is_empty() {
+                &plan.dropped
+            } else {
+                gone_or_leaving = plan.dropped.union(&plan.leaving_now).cloned().collect();
+                &gone_or_leaving
+            };
             crate::mechanical_port::source::animation::state_machine_instance::StateMachineInstance::before_batch_changes(
                 &batch_machines,
                 &mut batch_sources,
-                &plan.dropped,
+                gone,
             );
         }
         let mut removed = Vec::new();

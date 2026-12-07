@@ -2615,11 +2615,11 @@ gone applies nothing, as for a keyed object. An animation instance outside a
 state machine holds no object across frames: its keyed objects resolve their
 table id at each apply, and an empty slot reads as nothing.
 
-A drop that starts an exit is still refused while a machine is bound
-(`DropWhileStateMachineBound`): the derive does not yet leave a leaving box
-out of the hit lists, while `Artboard::hit_test` skips it. The engine's own
-drop at an exit's end is a drop with no exit, so it applies under a machine
-bound since the exit began, and the machine follows it ("Exits", below).
+A drop that starts an exit also applies while a machine is bound (UNIV-8172):
+the derive leaves a leaving box and its descendants out of its hit lists using
+the same rule `Artboard::hit_test` uses, and takes nothing back when the
+engine's own drop runs at the exit's end ("Exits", below). Refusal code 27,
+which named a drop refused while a machine was bound, is retired.
 Left for later: the derive leaves out what is leaving, as the hit walk does;
 then the exit's start applies under a bound machine too.
 
@@ -3373,9 +3373,7 @@ states and blend animations play share one slot numbering: what the machine
 keys on a slot is what any of them keys there, and that is what `Play` and
 `Bind` check. An animator has no listeners, no hit tests and no data binds, and
 is not bound to the artboard instance: it derives no tree part, so a batch has
-nothing of it to follow (`StateMachineInstance::follow_batch`), and it never
-holds back the drop that starts an exit (`DropWhileStateMachineBound` is for a
-host's machine). A host's machine bound to the instance follows a batch's
+nothing of it to follow (`StateMachineInstance::follow_batch`). A host's machine bound to the instance follows a batch's
 animator parts, `Play`, `Bind`, `Input` and `Fire` as it follows the rest of
 the batch: it equals one bound after the batch. Its states apply through the
 motion's targets passed on the animator-only path (`StateInstanceBehavior::play_on`,
@@ -3491,9 +3489,8 @@ Through a page, a batch drops and moves as it does anywhere: every page
 player's machine binds the page's root artboard, and every keyed list's
 machine binds its row, and each follows the batch (stage 2, above). A player
 with no machine (a static page) takes them too. A drop that starts an exit
-is still refused there (`DropWhileStateMachineBound`, code 27, now for that
-drop only; "Exits", below). The refusal code 40, which named a move refused
-while a machine was bound, is retired.
+applies there too (UNIV-8172; "Exits", below). Refusal codes 27 (drop while a
+machine was bound) and 40 (move while a machine was bound) are retired.
 
 A box created in a round takes its measured size in that step (UNIV-7661).
 The round's first settle can lay a new box out before its content's
@@ -3601,10 +3598,9 @@ checked by the same rules (`NotAMotionDefinition`, `SlotOutOfRange`,
 `SlotEmpty`, `TargetLacksProperty`), a definition part among them refused first
 (`DefinitionIsFixed`), as for a `Play`. Each target must be the box or under it
 (`ExitTargetOutside`): what the exit keys goes with the box. The drop itself
-is checked as a drop is, at once, and a bound state machine refuses it
-(`DropWhileStateMachineBound`, since stage 2 for a drop that starts an exit
-only: a machine's hit lists do not yet leave a leaving box out), and so does
-a drop inside another drop of the batch.
+is checked as a drop is, at once: a bound state machine follows it (leaving the
+leaving box out of its derived hit lists, UNIV-8172), while a drop inside
+another drop of the batch is still refused.
 
 References across removals. A batch removes in units, each at a time of its
 own: its plain drops together, now; each box it starts leaving, when that

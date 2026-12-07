@@ -1974,4 +1974,295 @@ end
             "second input must not be re-hydrated over init: {after}"
         );
     }
+
+    // ---- UNIV-8184: late/replaced ImageAsset updates and hidden Video assetId ----
+
+    const ASSET_UPDATE_IMAGE_SCRIPT: &str = r#"
+return function(_context)
+    local sampler = ImageSampler("clamp", "clamp", "nearest")
+    return {
+        art = nil,
+        updateCount = 0,
+        updateWidth = 0,
+        advanceCount = 0,
+        init = function(self)
+            return true
+        end,
+        update = function(self)
+            self.updateCount = self.updateCount + 1
+            if self.art ~= nil then
+                self.updateWidth = self.art.width
+            else
+                self.updateWidth = 0
+            end
+        end,
+        advance = function(self, _seconds)
+            self.advanceCount = self.advanceCount + 1
+            return false
+        end,
+        draw = function(self, renderer)
+            if self.art ~= nil then
+                renderer:drawImage(self.art, sampler, "srcOver", 1.0)
+            end
+            local marker = Path.new()
+            marker:moveTo(Vector.xy(0, 0))
+            marker:lineTo(Vector.xy(self.updateCount, self.updateWidth))
+            marker:lineTo(Vector.xy(self.advanceCount, 100 + (self.art ~= nil and self.art.height or 0)))
+            marker:close()
+            local paint = Paint.with({ style = "fill", color = 0xff334455 })
+            renderer:drawPath(marker, paint)
+        end,
+    }
+end
+"#;
+
+    fn undecoded_image_scripted_file(script_source: &str, with_imported_scene: bool) -> Vec<u8> {
+        let script_payload = compile_script_payload(script_source);
+        let mut bytes = b"RIVE".to_vec();
+        push_var_uint(&mut bytes, 7);
+        push_var_uint(&mut bytes, 0);
+        push_var_uint(&mut bytes, 991);
+        push_var_uint(&mut bytes, 0);
+        push_object(&mut bytes, "Backboard", |_| {});
+        // ImageAsset with no FileAssetContents: models a CDN image not yet decoded.
+        push_object(&mut bytes, "ImageAsset", |bytes| {
+            push_uint(bytes, "ImageAsset", "assetId", 0);
+            push_string(bytes, "ImageAsset", "name", "cdn_portrait");
+            push_f32(bytes, "ImageAsset", "width", 8.0);
+            push_f32(bytes, "ImageAsset", "height", 6.0);
+        });
+        push_object(&mut bytes, "ScriptAsset", |bytes| {
+            push_uint(bytes, "ScriptAsset", "assetId", 1);
+            push_string(bytes, "ScriptAsset", "name", "media_canvas");
+        });
+        push_object(&mut bytes, "FileAssetContents", |bytes| {
+            push_blob(bytes, "FileAssetContents", "bytes", &script_payload);
+        });
+        push_object(&mut bytes, "Artboard", |bytes| {
+            push_string(bytes, "Artboard", "name", "stage");
+            push_f32(bytes, "Artboard", "width", 200.0);
+            push_f32(bytes, "Artboard", "height", 120.0);
+            push_uint(bytes, "Artboard", "styleId", 1);
+        });
+        push_object(&mut bytes, "LayoutComponentStyle", |bytes| {
+            push_uint(bytes, "LayoutComponentStyle", "parentId", 0);
+        });
+        push_object(&mut bytes, "LayoutCssStyle", |bytes| {
+            push_uint(bytes, "LayoutCssStyle", "parentId", 0);
+        });
+        if with_imported_scene {
+            push_object(&mut bytes, "LayoutComponent", |bytes| {
+                push_string(bytes, "LayoutComponent", "name", "canvas-box");
+                push_uint(bytes, "LayoutComponent", "parentId", 0);
+                push_uint(bytes, "LayoutComponent", "styleId", 4);
+            });
+            push_object(&mut bytes, "LayoutComponentStyle", |bytes| {
+                push_uint(bytes, "LayoutComponentStyle", "parentId", 3);
+            });
+            push_object(&mut bytes, "LayoutCssStyle", |bytes| {
+                push_uint(bytes, "LayoutCssStyle", "parentId", 3);
+                push_uint(bytes, "LayoutCssStyle", "widthKind", 1);
+                push_f32(bytes, "LayoutCssStyle", "width", 100.0);
+                push_uint(bytes, "LayoutCssStyle", "heightKind", 1);
+                push_f32(bytes, "LayoutCssStyle", "height", 60.0);
+            });
+            push_object(&mut bytes, "ScriptedDrawable", |bytes| {
+                push_string(bytes, "ScriptedDrawable", "name", "canvas");
+                push_uint(bytes, "ScriptedDrawable", "parentId", 3);
+                push_uint(bytes, "ScriptedDrawable", "scriptAssetId", 1);
+            });
+            push_raw_object(&mut bytes, SCRIPT_INPUT_IMAGE_KIND, |bytes| {
+                push_uint(bytes, "Component", "parentId", 6);
+                push_string(bytes, "Component", "name", "art");
+                push_raw_uint(bytes, SCRIPT_INPUT_IMAGE_ASSET_ID, 0);
+            });
+        }
+        bytes
+    }
+
+    #[test]
+    fn image_input_receives_late_decoded_picture_after_hydrate() {
+        use nuxie_render_api::Factory;
+        use nuxie_runtime::source::assets::image_asset::ImageAsset;
+
+        for with_imported_scene in [true, false] {
+            let mut page = ScriptedPage::open(&undecoded_image_scripted_file(
+                ASSET_UPDATE_IMAGE_SCRIPT,
+                with_imported_scene,
+            ));
+            if !with_imported_scene {
+                page.apply(create_media_canvas_commands(
+                    SCRIPT_INPUT_IMAGE_KIND,
+                    SCRIPT_INPUT_IMAGE_ASSET_ID,
+                    "art",
+                    "cdn_portrait",
+                ))
+                .expect("create image input applies");
+            }
+
+            // Flush initial update, then run advance once and confirm it sleeps.
+            page.board.native_handle().advance_default(0.0);
+            page.board.native_handle().advance_default(1.0 / 60.0);
+            page.board.native_handle().advance_default(1.0 / 60.0);
+            let before = page.draw_stream();
+            assert!(
+                !before.contains("drawImage"),
+                "undecoded asset must start nil: {before}"
+            );
+            assert!(
+                before.contains("(1,0),(1,100)"),
+                "before arrival: updateCount=1, updateWidth=0, advanceCount=1, height=0: {before}"
+            );
+
+            // Late picture arrives on the ImageAsset (no rebuild).
+            let rebuilds_before = Artboard::rebuilds();
+            let asset = page
+                ._file
+                .with_file(|file| file.asset(0))
+                .expect("ImageAsset 0");
+            let decoded: std::rc::Rc<dyn nuxie_render_api::RenderImage> = std::rc::Rc::from(
+                page.factory
+                    .borrow_mut()
+                    .decode_image(&png_bytes(12, 9))
+                    .expect("decode late png"),
+            );
+            ImageAsset::set_render_image_occurrence(&asset, Some(decoded));
+            assert_eq!(Artboard::rebuilds(), rebuilds_before);
+
+            // First advance runs update(self) and wakes advance; second advance
+            // runs advance(self), proving the wake fired.
+            page.board.native_handle().advance_default(1.0 / 60.0);
+            let after_update = page.draw_stream();
+            assert!(
+                after_update.contains("drawImage image={id=1,width=12,height=9"),
+                "late decoded picture must draw: {after_update}"
+            );
+            assert!(
+                after_update.contains("(2,12)"),
+                "update(self) must run and see late image width=12: {after_update}"
+            );
+
+            page.board.native_handle().advance_default(1.0 / 60.0);
+            let after_wake = page.draw_stream();
+            assert!(
+                after_wake.contains("(2,12),(2,109)"),
+                "late image update must wake advance (advanceCount=2, height=9): {after_wake}"
+            );
+        }
+    }
+
+    #[test]
+    fn image_input_sees_replaced_asset_image_mid_life() {
+        use nuxie_render_api::Factory;
+        use nuxie_runtime::source::assets::image_asset::ImageAsset;
+
+        let mut page = ScriptedPage::open(&media_scripted_file(ASSET_UPDATE_IMAGE_SCRIPT, None));
+        page.apply(create_media_canvas_commands(
+            SCRIPT_INPUT_IMAGE_KIND,
+            SCRIPT_INPUT_IMAGE_ASSET_ID,
+            "art",
+            "portrait",
+        ))
+        .expect("create applies");
+
+        // Run initial advance until asleep.
+        page.board.native_handle().advance_default(1.0 / 60.0);
+        page.board.native_handle().advance_default(1.0 / 60.0);
+        let initial = page.draw_stream();
+        assert!(
+            initial.contains("drawImage image={id=1,width=8,height=6"),
+            "initial image must draw: {initial}"
+        );
+        assert!(
+            initial.contains("(1,8),(1,106)"),
+            "initial updateCount=1, updateWidth=8, advanceCount=1, height=6: {initial}"
+        );
+
+        // Replace the ImageAsset's RenderImage mid-life without changing assetId.
+        let rebuilds_before = Artboard::rebuilds();
+        let asset = page
+            ._file
+            .with_file(|file| file.asset(0))
+            .expect("ImageAsset 0");
+        let replacement: std::rc::Rc<dyn nuxie_render_api::RenderImage> = std::rc::Rc::from(
+            page.factory
+                .borrow_mut()
+                .decode_image(&png_bytes(24, 14))
+                .expect("decode replacement png"),
+        );
+        ImageAsset::set_render_image_occurrence(&asset, Some(replacement));
+        assert_eq!(Artboard::rebuilds(), rebuilds_before);
+
+        page.board.native_handle().advance_default(1.0 / 60.0);
+        let after_update = page.draw_stream();
+        assert!(
+            after_update.contains("drawImage image={id=2,width=24,height=14"),
+            "replaced image must draw: {after_update}"
+        );
+        assert!(
+            after_update.contains("(2,24)"),
+            "update(self) must run and see replaced image width=24: {after_update}"
+        );
+
+        page.board.native_handle().advance_default(1.0 / 60.0);
+        let after_wake = page.draw_stream();
+        assert!(
+            after_wake.contains("(2,24),(2,114)"),
+            "replaced image must wake advance (advanceCount=2, height=14): {after_wake}"
+        );
+    }
+
+    #[test]
+    fn video_input_hidden_video_reports_asset_id_before_and_after_swap() {
+        use nuxie_runtime::video::{Video, artboard_videos};
+
+        let mut imported = ScriptedPage::open(&media_scripted_file(
+            VIDEO_INPUT_SCRIPT,
+            Some((
+                SCRIPT_INPUT_VIDEO_KIND,
+                SCRIPT_INPUT_VIDEO_ASSET_ID,
+                "clip",
+                2,
+            )),
+        ));
+        let imported_videos = artboard_videos(&imported.board.native_handle().core_handle());
+        assert_eq!(imported_videos.len(), 1);
+        assert_eq!(
+            imported_videos[0].with_downcast::<Video, _>(Video::asset_id),
+            Some(2),
+            "imported ScriptInputVideo hidden Video must carry assetId 2"
+        );
+
+        let mut by_command = ScriptedPage::open(&media_scripted_file(VIDEO_INPUT_SCRIPT, None));
+        by_command
+            .apply(create_media_canvas_commands(
+                SCRIPT_INPUT_VIDEO_KIND,
+                SCRIPT_INPUT_VIDEO_ASSET_ID,
+                "clip",
+                "reel",
+            ))
+            .expect("create applies");
+        let initial_videos = artboard_videos(&by_command.board.native_handle().core_handle());
+        assert_eq!(initial_videos.len(), 1);
+        assert_eq!(
+            initial_videos[0].with_downcast::<Video, _>(Video::asset_id),
+            Some(2),
+            "command-built ScriptInputVideo hidden Video must carry assetId 2"
+        );
+
+        by_command
+            .apply(vec![Command::Set {
+                object: ObjectRef::Id(5),
+                property: SCRIPT_INPUT_VIDEO_ASSET_ID,
+                value: CommandValue::Asset("trailer".into()),
+            }])
+            .expect("swap video asset applies");
+        let swapped_videos = artboard_videos(&by_command.board.native_handle().core_handle());
+        assert_eq!(swapped_videos.len(), 1);
+        assert_eq!(
+            swapped_videos[0].with_downcast::<Video, _>(Video::asset_id),
+            Some(3),
+            "swapped ScriptInputVideo hidden Video must carry new assetId 3"
+        );
+    }
 }

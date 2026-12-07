@@ -125,6 +125,43 @@ fn typed_child_lists(live: &Live) -> Vec<String> {
     lines
 }
 
+/// Every layout component's `layout_node_key(0).owner`, by tree path, so a
+/// lost or stale layout owner after a batch is caught directly.
+fn layout_ownership(live: &Live) -> Vec<String> {
+    let (_, order) = tree_paths(&live.root);
+    let paths: HashMap<CoreHandle, String> = order.iter().cloned().collect();
+    let label = |handle: &CoreHandle| {
+        let path = paths
+            .get(handle)
+            .map_or_else(|| "outside".to_owned(), Clone::clone);
+        let name = handle
+            .with(|object| {
+                object
+                    .as_component()
+                    .map(|component| component.name().to_owned())
+            })
+            .flatten()
+            .unwrap_or_default();
+        if name.is_empty() {
+            format!("{path} {}", kind_name(handle))
+        } else {
+            format!("{path} {} ({name})", kind_name(handle))
+        }
+    };
+    let mut lines = Vec::new();
+    for (handle, path) in &order {
+        if let Some(owner) = handle.with_downcast::<LayoutComponent, _>(|layout| {
+            layout
+                .layout_node_key(0)
+                .and_then(|node| node.owner.borrow().clone())
+        }) {
+            let owner_label = owner.as_ref().map_or_else(|| "none".to_owned(), label);
+            lines.push(format!("{path} layout_owner: {owner_label}"));
+        }
+    }
+    lines
+}
+
 fn assert_equivalent(actual: &Live, expected: &Live, context: &str) {
     assert_eq!(
         ordered_labels(actual),
@@ -135,6 +172,11 @@ fn assert_equivalent(actual: &Live, expected: &Live, context: &str) {
         typed_child_lists(actual),
         typed_child_lists(expected),
         "{context}: typed child lists differ"
+    );
+    assert_eq!(
+        layout_ownership(actual),
+        layout_ownership(expected),
+        "{context}: layout ownership differs"
     );
     assert_eq!(
         first_difference(&actual.snapshots(), &expected.snapshots()),
@@ -1180,5 +1222,393 @@ fn batch_move_interacting_and_trailing_css_cases_matches_one_per_batch() {
         &batched_c,
         &one_c,
         "move case C (child-first + after moved away)",
+    );
+}
+
+/// Finding 1 (P1, UNIV-8209): P=[A], Q=[C, B] with one batch
+/// `[Move(A, Q, None), Move(B, P, None)]`. Resyncing P then Q clears B's
+/// layout owner after P already took ownership of B, so a child later created
+/// under B loses its layout owner chain to the root and is not laid out or
+/// drawn.
+#[test]
+fn p1_cross_parent_swap_preserves_layout_ownership_and_later_child_draw() {
+    use V::*;
+    let mut b = paint_header();
+    obj(&mut b, "Backboard", &[]);
+    obj(
+        &mut b,
+        "Artboard",
+        &[
+            ("name", S("swap_owner")),
+            ("width", F(320.0)),
+            ("height", F(320.0)),
+            ("styleId", U(2)),
+        ],
+    ); // 0
+    obj(
+        &mut b,
+        "LayoutCssStyle",
+        &[
+            ("parentId", U(0)),
+            ("display", U(1)),
+            ("flexDirection", U(2)),
+        ],
+    ); // 1
+    obj(&mut b, "LayoutComponentStyle", &[("parentId", U(0))]); // 2
+
+    let mut next = 3u64;
+    let push_box = |b: &mut Vec<u8>,
+                    next: &mut u64,
+                    parent: u64,
+                    name: &str,
+                    w: f32,
+                    h: f32,
+                    color: Option<u32>|
+     -> u64 {
+        let id = *next;
+        obj(
+            b,
+            "LayoutComponent",
+            &[
+                ("name", S(name)),
+                ("parentId", U(parent)),
+                ("styleId", U(id + 1)),
+            ],
+        );
+        obj(b, "LayoutComponentStyle", &[("parentId", U(id))]);
+        obj(
+            b,
+            "LayoutCssStyle",
+            &[
+                ("parentId", U(id)),
+                ("display", U(1)),
+                ("flexDirection", U(2)),
+                ("widthKind", U(1)),
+                ("width", F(w)),
+                ("heightKind", U(1)),
+                ("height", F(h)),
+            ],
+        );
+        *next += 3;
+        if let Some(color) = color {
+            obj(b, "Fill", &[("parentId", U(id))]);
+            obj(
+                b,
+                "SolidColor",
+                &[("parentId", U(*next)), ("colorValue", Color(color))],
+            );
+            *next += 2;
+        }
+        id
+    };
+
+    let p = push_box(&mut b, &mut next, 0, "P", 280.0, 120.0, None) as u32;
+    let a = push_box(
+        &mut b,
+        &mut next,
+        p as u64,
+        "A",
+        80.0,
+        40.0,
+        Some(fixtures::RED),
+    ) as u32;
+    let q = push_box(&mut b, &mut next, 0, "Q", 280.0, 120.0, None) as u32;
+    let _c = push_box(
+        &mut b,
+        &mut next,
+        q as u64,
+        "C",
+        80.0,
+        40.0,
+        Some(fixtures::GREEN),
+    ) as u32;
+    let b_box = push_box(
+        &mut b,
+        &mut next,
+        q as u64,
+        "B",
+        80.0,
+        40.0,
+        Some(fixtures::BLUE),
+    ) as u32;
+
+    let moves = vec![
+        move_to(ObjectRef::Loaded(a), ObjectRef::Loaded(q), None),
+        move_to(ObjectRef::Loaded(b_box), ObjectRef::Loaded(p), None),
+    ];
+
+    let batched = Live::load(&b).expect("batched");
+    batched.frame(0.0);
+    batched.apply(&moves).expect("batched swap");
+
+    let one_by_one = Live::load(&b).expect("one_by_one");
+    one_by_one.frame(0.0);
+    for mv in &moves {
+        one_by_one
+            .apply(std::slice::from_ref(mv))
+            .expect("one move");
+    }
+
+    assert_equivalent(&batched, &one_by_one, "after cross-parent swap batch");
+
+    // Create a visible child box under B after the swap and verify it lays out
+    // and draws identically.
+    let child_d = named_box_commands(
+        500,
+        ObjectRef::Loaded(b_box),
+        None,
+        "D_under_B",
+        fixtures::YELLOW,
+        false,
+    );
+    batched.apply(&child_d).expect("batched create under B");
+    one_by_one
+        .apply(&child_d)
+        .expect("one_by_one create under B");
+
+    assert_equivalent(
+        &batched,
+        &one_by_one,
+        "after creating child D under swapped box B",
+    );
+}
+
+/// Finding 2 (P2, UNIV-8209): object order `[..., Q, A, P, S, T, CSS(S)]` with
+/// `[Move(A, P, Some(S)), Move(T, Q, None)]`. Removing T before computing S's
+/// contiguous run glues S to its trailing CSS(S), putting A after CSS(S) in
+/// one pass instead of before CSS(S) as one move at a time does.
+#[test]
+fn p2_move_after_sibling_with_trailing_css_matches_one_per_batch() {
+    use V::*;
+    let mut b = paint_header();
+    obj(&mut b, "Backboard", &[]);
+    obj(
+        &mut b,
+        "Artboard",
+        &[
+            ("name", S("trailing_run")),
+            ("width", F(320.0)),
+            ("height", F(320.0)),
+            ("styleId", U(2)),
+        ],
+    ); // 0
+    obj(
+        &mut b,
+        "LayoutCssStyle",
+        &[
+            ("parentId", U(0)),
+            ("display", U(1)),
+            ("flexDirection", U(2)),
+        ],
+    ); // 1
+    obj(&mut b, "LayoutComponentStyle", &[("parentId", U(0))]); // 2
+
+    let mut next = 3u64;
+    let push_box = |b: &mut Vec<u8>,
+                    next: &mut u64,
+                    parent: u64,
+                    name: &str,
+                    w: f32,
+                    h: f32,
+                    color: Option<u32>,
+                    defer_css: bool|
+     -> u64 {
+        let id = *next;
+        obj(
+            b,
+            "LayoutComponent",
+            &[
+                ("name", S(name)),
+                ("parentId", U(parent)),
+                ("styleId", U(id + 1)),
+            ],
+        );
+        obj(b, "LayoutComponentStyle", &[("parentId", U(id))]);
+        *next += 2;
+        if !defer_css {
+            obj(
+                b,
+                "LayoutCssStyle",
+                &[
+                    ("parentId", U(id)),
+                    ("display", U(1)),
+                    ("flexDirection", U(2)),
+                    ("widthKind", U(1)),
+                    ("width", F(w)),
+                    ("heightKind", U(1)),
+                    ("height", F(h)),
+                ],
+            );
+            *next += 1;
+        }
+        if let Some(color) = color {
+            obj(b, "Fill", &[("parentId", U(id))]);
+            obj(
+                b,
+                "SolidColor",
+                &[("parentId", U(*next)), ("colorValue", Color(color))],
+            );
+            *next += 2;
+        }
+        id
+    };
+
+    // Order in file: Q, A, P, S, T, CSS(S).
+    let q = push_box(&mut b, &mut next, 0, "Q", 280.0, 120.0, None, false) as u32;
+    let a = push_box(
+        &mut b,
+        &mut next,
+        q as u64,
+        "A",
+        40.0,
+        40.0,
+        Some(fixtures::RED),
+        false,
+    ) as u32;
+    let p = push_box(&mut b, &mut next, 0, "P", 280.0, 120.0, None, false) as u32;
+    let s = push_box(
+        &mut b,
+        &mut next,
+        p as u64,
+        "S",
+        40.0,
+        40.0,
+        Some(fixtures::GREEN),
+        true,
+    ) as u32;
+    let t = push_box(
+        &mut b,
+        &mut next,
+        p as u64,
+        "T",
+        40.0,
+        40.0,
+        Some(fixtures::BLUE),
+        false,
+    ) as u32;
+    // Trailing CSS record for S written after T.
+    obj(
+        &mut b,
+        "LayoutCssStyle",
+        &[
+            ("parentId", U(s as u64)),
+            ("widthKind", U(1)),
+            ("width", F(40.0)),
+            ("heightKind", U(1)),
+            ("height", F(40.0)),
+        ],
+    );
+
+    let moves = vec![
+        move_to(
+            ObjectRef::Loaded(a),
+            ObjectRef::Loaded(p),
+            Some(ObjectRef::Loaded(s)),
+        ),
+        move_to(ObjectRef::Loaded(t), ObjectRef::Loaded(q), None),
+    ];
+
+    let batched = Live::load(&b).expect("batched");
+    batched.frame(0.0);
+    batched.apply(&moves).expect("batched moves");
+
+    let one_by_one = Live::load(&b).expect("one_by_one");
+    one_by_one.frame(0.0);
+    for mv in &moves {
+        one_by_one
+            .apply(std::slice::from_ref(mv))
+            .expect("one move");
+    }
+
+    assert_equivalent(
+        &batched,
+        &one_by_one,
+        "move after sibling S whose trailing CSS sits past moved T",
+    );
+}
+
+/// Finding 3 (P2, UNIV-8209): a layout parent's `LayoutComponentStyle` appears
+/// twice in `children` and `component_children` (once from `styleId` resolution
+/// and once from `parentId`). Batched creates targeting both `after: None`
+/// (after the first style occurrence) and `after: Some(style)` (after the
+/// second style occurrence) must keep `component_children` in the exact same
+/// order as `children` and match one-per-batch creation.
+#[test]
+fn p2_batched_creates_around_repeated_style_anchor_match_one_per_batch() {
+    let f = trailing_css_fixture();
+    // In `trailing_css_fixture`, `parent_c` has style at `parent_c + 1` which
+    // appears twice in `parent_c.children` and `parent_c.component_children`.
+    let parent_c = ObjectRef::Loaded(f.parent_c);
+    let style_c = ObjectRef::Loaded(f.parent_c + 1);
+
+    let g1 = named_box_commands(1_000, parent_c, None, "first_none", fixtures::RED, false);
+    let g2 = named_box_commands(
+        1_010,
+        parent_c,
+        Some(style_c),
+        "after_style_1",
+        fixtures::GREEN,
+        false,
+    );
+    let g3 = named_box_commands(
+        1_020,
+        parent_c,
+        Some(style_c),
+        "after_style_2",
+        fixtures::BLUE,
+        false,
+    );
+    let g4 = named_box_commands(
+        1_030,
+        parent_c,
+        Some(ObjectRef::Id(1_000)),
+        "after_first_none",
+        fixtures::YELLOW,
+        false,
+    );
+    let groups = [g1, g2, g3, g4];
+    let single_batch: Vec<Command> = groups.iter().flatten().cloned().collect();
+
+    let batched = Live::load(&f.bytes).expect("batched");
+    batched.frame(0.0);
+    batched.apply(&single_batch).expect("single batch");
+
+    let one_by_one = Live::load(&f.bytes).expect("one_by_one");
+    one_by_one.frame(0.0);
+    for group in &groups {
+        one_by_one.apply(group).expect("one group");
+    }
+
+    // Both `children` and `component_children` authored entries must match in
+    // order on both instances.
+    for (label, live) in [("batched", &batched), ("one_by_one", &one_by_one)] {
+        let parent = live.loaded(f.parent_c as usize);
+        let (children, authored_cc) = parent
+            .with(|object| {
+                object.as_container_component().map(|container| {
+                    let children = container.children().to_vec();
+                    let authored_cc: Vec<CoreHandle> = container
+                        .component_children()
+                        .iter()
+                        .filter_map(|entry| match entry {
+                            ComponentOccurrenceHandle::Authored(h) => Some(h.clone()),
+                            _ => None,
+                        })
+                        .collect();
+                    (children, authored_cc)
+                })
+            })
+            .flatten()
+            .expect("container");
+        assert_eq!(
+            authored_cc, children,
+            "{label}: component_children authored order must match children"
+        );
+    }
+
+    assert_equivalent(
+        &batched,
+        &one_by_one,
+        "batched creates around repeated style anchor",
     );
 }

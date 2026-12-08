@@ -207,7 +207,14 @@ impl Video {
         }
         self.showing_poster = false;
         self.image.set_runtime_frame(Some(image));
+        self.mark_frame_layer_masks_dirty();
         true
+    }
+    fn mark_frame_layer_masks_dirty(&self) {
+        self.image.base.base.mark_layer_masks_dirty();
+        for reader in &self.script_readers {
+            crate::source::drawable::Drawable::mark_owning_layer_masks_dirty(reader);
+        }
     }
     /// Apply the host's current measured decoder allocation to this occurrence.
     /// The host executes returned actions. If it must reclaim the decoder, it
@@ -264,8 +271,12 @@ impl Video {
         })
     }
     pub fn clear_frame(&mut self) {
+        let had_frame = !self.showing_poster;
         self.showing_poster = true;
         self.refresh_poster();
+        if had_frame {
+            self.mark_frame_layer_masks_dirty();
+        }
     }
     pub(crate) fn resolve_poster(&mut self, assets: &[CoreHandle]) -> bool {
         if self.poster_asset_id == u32::MAX {

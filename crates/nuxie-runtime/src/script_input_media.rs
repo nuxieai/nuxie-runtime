@@ -632,13 +632,22 @@ impl ScriptInputVideo {
         self.playback_video = None;
         let asset = self.file_asset_referencer.asset()?;
         let reader = self.script_input.scripted_object()?;
-        let artboard = self.base.artboard_handle()?;
-        let (is_instance, arena) = artboard.with_downcast::<Artboard, _>(|artboard| {
-            (artboard.is_instance(), artboard.core_arena().clone())
-        })?;
-        if !is_instance {
+        let arena = if let Some(artboard) = self.base.artboard_handle() {
+            let (is_instance, arena) = artboard.with_downcast::<Artboard, _>(|artboard| {
+                (artboard.is_instance(), artboard.core_arena().clone())
+            })?;
+            if !is_instance {
+                return None;
+            }
+            arena
+        } else if reader
+            .with(|object| object.as_component().is_none())
+            .unwrap_or(false)
+        {
+            self.base.handle()?.retain_arena()?
+        } else {
             return None;
-        }
+        };
         let video = spawn_hidden_video(&arena, self.name(), self.asset_id, asset, reader);
         self.playback_video = Some(video.clone());
         Some(video)
@@ -802,9 +811,12 @@ impl Drop for ScriptInputVideo {
             object.with_mut(|object| object.scripted_object_remove_property(&this));
         }
         if let Some(video) = self.playback_video.take() {
-            // Arena teardown drops every slot in the owning artboard; clear
-            // readers and dispose without borrowing the artboard.
-            dispose_hidden_video(video, None);
+            // During arena teardown `retain_arena()` returns `None`, so this
+            // disposes without borrowing the tearing-down arena; when dropped
+            // individually from a still-live arena (e.g. a cloned converter),
+            // it removes the hidden slot as well.
+            let arena = video.retain_arena();
+            dispose_hidden_video(video, arena.as_ref());
         }
     }
 }

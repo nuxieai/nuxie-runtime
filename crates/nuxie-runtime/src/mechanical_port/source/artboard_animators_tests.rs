@@ -2238,7 +2238,9 @@ fn rive_file_structs_match_main_sizes() {
     assert_eq!(size_of::<RuntimeStateInstanceHandle>(), 16);
     // Storing `artboard_hosts`, `host_data_context_consumers`, and
     // `advancing_components` as `Rc<Vec<T>>` (8 bytes each) instead of
-    // `Rc<[T]>` (16 bytes each) shrinks `Artboard` by 24 bytes (UNIV-8216).
-    assert_eq!(size_of::<Artboard>(), 2112);
-    assert_eq!(size_of::<ArtboardInstance>(), 2136);
+    // `Rc<[T]>` (16 bytes each) shrinks `Artboard` by 24 bytes (UNIV-8216),
+    // and keeping `solved_margin: [f32; 4]` on `LayoutComponent` adds 16 bytes
+    // (UNIV-8211, UNIV-8266).
+    assert_eq!(size_of::<Artboard>(), 2128);
+    assert_eq!(size_of::<ArtboardInstance>(), 2152);
 }

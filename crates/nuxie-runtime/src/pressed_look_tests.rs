@@ -2499,3 +2499,367 @@ fn press_again_mid_release_retargets_from_current_amount_without_jump() {
     assert_eq!(state.amount, before, "press again must not jump");
     assert_eases_toward(&mut state, 1.0, "press again mid-release");
 }
+
+// UNIV-8194: a pressable whose semantic data, or an ancestor's, is disabled
+// or hidden takes no pressed look, and one that turns so while held lets the
+// look go as a release would.
+
+const DISABLED: u32 = crate::mechanical_port::source::generated::semantic::semantic_data_base::SemanticDataBase::IS_DISABLED_BITMASK;
+const HIDDEN: u32 = crate::mechanical_port::source::generated::semantic::semantic_data_base::SemanticDataBase::IS_HIDDEN_BITMASK;
+/// `SemanticData.stateFlags`.
+const STATE_FLAGS: u16 = crate::mechanical_port::source::generated::semantic::semantic_data_base::SemanticDataBase::STATE_FLAGS_PROPERTY_KEY;
+const PANEL_SEMANTICS: u32 = 6;
+const BUTTON: usize = 7;
+const BUTTON_SEMANTICS: usize = 12;
+/// Inside the 80x60 button at the top left of the panel.
+const BUTTON_POINT: (f32, f32) = (40.0, 30.0);
+
+/// A pressable button inside a panel that is not pressable, each with
+/// semantic data loaded with `button_flags` and `panel_flags`:
+/// - 0: Artboard (200x200), 1: its LayoutComponentStyle, 2: its LayoutCssStyle
+/// - 3: Panel LayoutComponent (180x120), 4: its style, 5: its LayoutCssStyle
+/// - 6: Panel SemanticData
+/// - 7: Button LayoutComponent (80x60), 8: its style, 9: its LayoutCssStyle
+///   (pressable, with a pressed background)
+/// - 10: Button Fill, 11: Button SolidColor
+/// - 12: Button SemanticData
+fn semantic_button_scene(button_flags: u32, panel_flags: u32) -> Vec<u8> {
+    use V::*;
+    let mut b = css_file_header();
+    obj(
+        &mut b,
+        "Artboard",
+        &[
+            ("name", S("Page")),
+            ("width", F(200.0)),
+            ("height", F(200.0)),
+            ("styleId", U(1)),
+        ],
+    ); // 0
+    obj(&mut b, "LayoutComponentStyle", &[("parentId", U(0))]); // 1
+    obj(
+        &mut b,
+        "LayoutCssStyle",
+        &[("parentId", U(0)), ("display", U(1))],
+    ); // 2
+    obj(
+        &mut b,
+        "LayoutComponent",
+        &[("name", S("Panel")), ("parentId", U(0)), ("styleId", U(4))],
+    ); // 3
+    obj(&mut b, "LayoutComponentStyle", &[("parentId", U(3))]); // 4
+    obj(
+        &mut b,
+        "LayoutCssStyle",
+        &[
+            ("parentId", U(3)),
+            ("display", U(1)),
+            ("widthKind", U(1)),
+            ("width", F(180.0)),
+            ("heightKind", U(1)),
+            ("height", F(120.0)),
+        ],
+    ); // 5
+    obj(
+        &mut b,
+        "SemanticData",
+        &[
+            ("parentId", U(3)),
+            ("stateFlags", U(u64::from(panel_flags))),
+        ],
+    ); // 6
+    obj(
+        &mut b,
+        "LayoutComponent",
+        &[
+            ("name", S("Button")),
+            ("parentId", U(3)),
+            ("styleId", U(8)),
+            ("drawableFlags", U(u64::from(DrawableFlag::OPAQUE.0))),
+        ],
+    ); // 7
+    obj(&mut b, "LayoutComponentStyle", &[("parentId", U(7))]); // 8
+    obj(
+        &mut b,
+        "LayoutCssStyle",
+        &[
+            ("parentId", U(7)),
+            ("flexShrink", F(0.0)),
+            ("widthKind", U(1)),
+            ("width", F(80.0)),
+            ("heightKind", U(1)),
+            ("height", F(60.0)),
+            ("pressable", U(1)),
+            ("pressBackgroundColor", Color(PRESSED_RED)),
+        ],
+    ); // 9
+    obj(&mut b, "Fill", &[("parentId", U(7))]); // 10
+    obj(
+        &mut b,
+        "SolidColor",
+        &[("parentId", U(10)), ("colorValue", Color(BASE_BLUE))],
+    ); // 11
+    obj(
+        &mut b,
+        "SemanticData",
+        &[
+            ("parentId", U(7)),
+            ("role", U(1)),
+            ("stateFlags", U(u64::from(button_flags))),
+        ],
+    ); // 12
+    append_empty_state_machine(&mut b);
+    b
+}
+
+/// Write `SemanticData.stateFlags` on a loaded object by a command, as a
+/// host's batch does.
+fn set_state_flags(fx: &mut PressedFixture, semantic_data: u32, flags: u32) {
+    fx.run_driver_once(move |scene| {
+        scene
+            .apply_commands(
+                &SceneObject::root(0),
+                &[Command::Set {
+                    object: ObjectRef::Loaded(semantic_data),
+                    property: STATE_FLAGS,
+                    value: CommandValue::Unsigned(flags),
+                }],
+            )
+            .expect("set semantic state flags");
+    });
+}
+
+fn with_button_semantics(
+    fx: &PressedFixture,
+    f: impl FnOnce(&mut crate::mechanical_port::source::semantic::semantic_data::SemanticData),
+) {
+    fx.object_at(BUTTON_SEMANTICS)
+        .with_downcast_mut(f)
+        .expect("button semantic data");
+}
+
+/// Press the button for 120 ms, then let go: the look is full while held
+/// and back at rest 120 ms after, and the release reports one tap.
+fn press_and_tap(fx: &mut PressedFixture, button: &CoreHandle, pointer_id: i32) {
+    fx.step_with(
+        0.120,
+        &[ptr(
+            PointerKind::Down,
+            BUTTON_POINT.0,
+            BUTTON_POINT.1,
+            pointer_id,
+        )],
+    );
+    assert_eq!(
+        box_pressed_amount(button),
+        1.0,
+        "an enabled press shows the look"
+    );
+    let up = fx.step_with(
+        0.120,
+        &[ptr(
+            PointerKind::Up,
+            BUTTON_POINT.0,
+            BUTTON_POINT.1,
+            pointer_id,
+        )],
+    );
+    assert_eq!(up.presses.len(), 1, "an enabled press taps");
+    assert_eq!(up.presses[0].object, ObjectRef::Loaded(BUTTON as u32));
+    assert_eq!(box_pressed_amount(button), 0.0);
+}
+
+#[test]
+fn disabled_pressable_held_shows_no_pressed_look() {
+    for (flags, what) in [(DISABLED, "disabled"), (HIDDEN, "hidden")] {
+        let mut fx = PressedFixture::from_bytes(&semantic_button_scene(flags, 0), false);
+        fx.step_with(0.0, &[]);
+        let button = fx.object_at(BUTTON);
+
+        fx.step_with(
+            0.030,
+            &[ptr(PointerKind::Down, BUTTON_POINT.0, BUTTON_POINT.1, 0)],
+        );
+        assert_eq!(
+            box_pressed_amount(&button),
+            0.0,
+            "a {what} pressable must not start its pressed look"
+        );
+        fx.step_with(0.120, &[]);
+        assert_eq!(
+            box_pressed_amount(&button),
+            0.0,
+            "a held {what} pressable stays at rest"
+        );
+        assert_eq!(draw_path_colors(&fx.draw_stream()), vec![BASE_BLUE]);
+        let up = fx.step_with(
+            0.0,
+            &[ptr(PointerKind::Up, BUTTON_POINT.0, BUTTON_POINT.1, 0)],
+        );
+        assert!(up.presses.is_empty(), "a {what} pressable reports no tap");
+        assert_eq!(box_pressed_amount(&button), 0.0);
+    }
+}
+
+#[test]
+fn pressable_disabled_while_held_eases_back_as_on_release_and_reports_no_tap() {
+    let mut fx = PressedFixture::from_bytes(&semantic_button_scene(0, 0), false);
+    fx.step_with(0.0, &[]);
+    let button = fx.object_at(BUTTON);
+
+    fx.step_with(
+        0.060,
+        &[ptr(PointerKind::Down, BUTTON_POINT.0, BUTTON_POINT.1, 0)],
+    );
+    let peak = box_pressed_amount(&button);
+    assert!(
+        (peak - press_look_ease(0.5)).abs() < 1e-4,
+        "60 ms into the press: {peak}"
+    );
+    with_button_semantics(&fx, |data| data.set_is_disabled(true));
+    assert_eq!(
+        box_pressed_amount(&button),
+        peak,
+        "disabling starts the ease back without a jump"
+    );
+    fx.step_with(0.060, &[]);
+    let half_fall = peak * (1.0 - press_look_ease(0.5));
+    assert!(
+        (box_pressed_amount(&button) - half_fall).abs() < 1e-4,
+        "disabled mid-press eases back as a release does: {} vs {half_fall}",
+        box_pressed_amount(&button)
+    );
+    fx.step_with(0.060, &[]);
+    assert_eq!(box_pressed_amount(&button), 0.0);
+    assert_eq!(draw_path_colors(&fx.draw_stream()), vec![BASE_BLUE]);
+    let up = fx.step_with(
+        0.0,
+        &[ptr(PointerKind::Up, BUTTON_POINT.0, BUTTON_POINT.1, 0)],
+    );
+    assert!(
+        up.presses.is_empty(),
+        "the release after disabling reports no tap"
+    );
+
+    // Hidden while held lets the look go the same way.
+    with_button_semantics(&fx, |data| data.set_is_disabled(false));
+    fx.step_with(
+        0.120,
+        &[ptr(PointerKind::Down, BUTTON_POINT.0, BUTTON_POINT.1, 1)],
+    );
+    assert_eq!(box_pressed_amount(&button), 1.0);
+    with_button_semantics(&fx, |data| data.set_is_hidden(true));
+    assert_eq!(box_pressed_amount(&button), 1.0, "no jump when hidden");
+    fx.step_with(0.060, &[]);
+    assert!(
+        (box_pressed_amount(&button) - (1.0 - press_look_ease(0.5))).abs() < 1e-4,
+        "hidden mid-press eases back as a release does"
+    );
+    fx.step_with(0.060, &[]);
+    assert_eq!(box_pressed_amount(&button), 0.0);
+    let up = fx.step_with(
+        0.0,
+        &[ptr(PointerKind::Up, BUTTON_POINT.0, BUTTON_POINT.1, 1)],
+    );
+    assert!(
+        up.presses.is_empty(),
+        "the release after hiding reports no tap"
+    );
+}
+
+#[test]
+fn disabled_ancestor_turns_off_pressed_look() {
+    // Loaded under a disabled panel: no look while held, and no tap.
+    let mut fx = PressedFixture::from_bytes(&semantic_button_scene(0, DISABLED), false);
+    fx.step_with(0.0, &[]);
+    let button = fx.object_at(BUTTON);
+    fx.step_with(
+        0.120,
+        &[ptr(PointerKind::Down, BUTTON_POINT.0, BUTTON_POINT.1, 0)],
+    );
+    assert_eq!(
+        box_pressed_amount(&button),
+        0.0,
+        "a pressable under a disabled ancestor must not show its look"
+    );
+    let up = fx.step_with(
+        0.0,
+        &[ptr(PointerKind::Up, BUTTON_POINT.0, BUTTON_POINT.1, 0)],
+    );
+    assert!(up.presses.is_empty());
+
+    // The panel enabled by a command: the button presses as usual.
+    set_state_flags(&mut fx, PANEL_SEMANTICS, 0);
+    press_and_tap(&mut fx, &button, 1);
+
+    // The panel disabled by a command while the button is held: the look
+    // eases back from where it was, as on release, and no tap follows.
+    fx.step_with(
+        0.060,
+        &[ptr(PointerKind::Down, BUTTON_POINT.0, BUTTON_POINT.1, 2)],
+    );
+    let peak = box_pressed_amount(&button);
+    assert!(peak > 0.5 && peak < 1.0, "60 ms into the press: {peak}");
+    set_state_flags(&mut fx, PANEL_SEMANTICS, DISABLED);
+    assert_eq!(
+        box_pressed_amount(&button),
+        peak,
+        "a disabled ancestor starts the ease back without a jump"
+    );
+    fx.step_with(0.060, &[]);
+    let half_fall = peak * (1.0 - press_look_ease(0.5));
+    assert!(
+        (box_pressed_amount(&button) - half_fall).abs() < 1e-4,
+        "a disabled ancestor eases the look back as a release does"
+    );
+    fx.step_with(0.060, &[]);
+    assert_eq!(box_pressed_amount(&button), 0.0);
+    let up = fx.step_with(
+        0.0,
+        &[ptr(PointerKind::Up, BUTTON_POINT.0, BUTTON_POINT.1, 2)],
+    );
+    assert!(up.presses.is_empty(), "no tap under a disabled ancestor");
+}
+
+#[test]
+fn pressable_reenabled_while_held_waits_for_a_new_press() {
+    let mut fx = PressedFixture::from_bytes(&semantic_button_scene(0, 0), false);
+    fx.step_with(0.0, &[]);
+    let button = fx.object_at(BUTTON);
+
+    fx.step_with(
+        0.120,
+        &[ptr(PointerKind::Down, BUTTON_POINT.0, BUTTON_POINT.1, 0)],
+    );
+    assert_eq!(box_pressed_amount(&button), 1.0);
+    with_button_semantics(&fx, |data| data.set_is_disabled(true));
+    fx.step_with(0.060, &[]);
+    with_button_semantics(&fx, |data| data.set_is_disabled(false));
+    fx.step_with(0.060, &[]);
+    assert_eq!(
+        box_pressed_amount(&button),
+        0.0,
+        "re-enabled while still held must not take the look back"
+    );
+    fx.step_with(
+        0.120,
+        &[ptr(
+            PointerKind::Move,
+            BUTTON_POINT.0 + 1.0,
+            BUTTON_POINT.1,
+            0,
+        )],
+    );
+    assert_eq!(box_pressed_amount(&button), 0.0, "a move takes no look");
+    let up = fx.step_with(
+        0.0,
+        &[ptr(PointerKind::Up, BUTTON_POINT.0, BUTTON_POINT.1, 0)],
+    );
+    assert!(
+        up.presses.is_empty(),
+        "the press the disable ended reports no tap"
+    );
+
+    // A new press takes the look and taps.
+    press_and_tap(&mut fx, &button, 1);
+}

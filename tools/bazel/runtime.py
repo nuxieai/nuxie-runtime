@@ -393,21 +393,31 @@ def run_io(options, arguments):
     return {"schema":"nuxie-runtime-io.v1", "inputs":inputs, "outputs":outputs, "platform":"portable"}
 
 
-def pool_run_enabled(bazel):
-    """Use remote run only with a client implementing its product contract."""
+def pool_router(bazel):
     if (any(os.environ.get(key) == value for key, value in
             (("NUXIE_EXECUTION", "local"), ("NUXIE_HOMELAB", "0"), ("_NUXIE_POOL_NESTED", "1"), ("BUILDKITE", "true")))
             or os.environ.get("BUILDKITE_JOB_ID")
             or os.environ.get("NUXIE_CI_RUNNER_POLICY_VERSION") == "2"):
-        return False
+        return None
     router = Path.home() / ".local/share/nuxie-homelab/rust/route.py"
     if not router.is_file() or not (Path.home() / ".config/nuxie/homelab-cluster.json").is_file():
-        return False
+        return None
     spec = importlib.util.spec_from_file_location("nuxie_installed_pool_route", router)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return (getattr(module, "runtime_run_supported", 0) >= 5
-            and module.runtime_run_compatible(bazel[1:]))
+    compatible = getattr(module, "runtime_run_compatible", None)
+    return module if compatible and compatible(bazel[1:]) else None
+
+
+def pool_run_enabled(bazel):
+    """Use remote run only with a client implementing its product contract."""
+    return getattr(pool_router(bazel), "runtime_run_supported", 0) >= 5
+
+
+def pool_build_enabled(bazel, target):
+    if target and not target.startswith("wasm32"):
+        return False
+    return getattr(pool_router(bazel), "runtime_build_supported", 0) >= 1
 
 
 def main():
@@ -461,7 +471,7 @@ def main():
             flags += ["--test_output=all", *["--test_arg=" + arg for arg in runtime_args]]
             flags += ["--test_env=" + name for name in sorted(os.environ)
                       if name.startswith(("NUXIE_", "RIVE_", "MTL_"))
-                      and not name.startswith(("NUXIE_BAZEL_", "NUXIE_CI_", "NUXIE_HOMELAB_"))
+                      and not name.startswith(("NUXIE_BAZEL_", "NUXIE_CI_", "NUXIE_HOMELAB_", "NUXIE_MODAL_", "NUXIE_POOL_"))
                       and name not in ("NUXIE_BUILDKITE_CACHE_ROOT", "NUXIE_NODE_OPTIONS", "NUXIE_GRADLE_MAX_WORKERS")]
             # The host rustfmt, which `make fmt-check` formats with, for tests that
             # format generated sources; Bazel's test PATH does not reach it.
@@ -471,11 +481,18 @@ def main():
         if options["command"] == "clippy":
             flags += ["--aspects=@rules_rust//rust:defs.bzl%rust_clippy_aspect", "--output_groups=clippy_checks"]
         pool_run = options["command"] == "run" and pool_run_enabled(bazel)
+        pool_build = options["command"] != "run" and pool_build_enabled(bazel, options["target"])
+        if pool_build:
+            # The Makefile passes its native C++ oracle to the test command that
+            # needs it. Independent tests do not inherit files from older runs.
+            os.environ["NUXIE_HOMELAB_EXPLICIT_ORACLES"] = "1"
+            if options["command"] == "check":
+                os.environ["NUXIE_BAZEL_NATIVE_CHECK"] = "1"
         io = run_io(options, runtime_args) if pool_run else None
         remote_run = pool_run and io is not None
         run_status = 0
         selected_bazel = ([sys.executable, "-I", str(Path.home() / ".local/share/nuxie-homelab/rust/route.py"), *bazel]
-                          if pool_run else bazel)
+                          if pool_run or pool_build else bazel)
         if remote_run:
             os.environ["NUXIE_HOMELAB_RUNTIME_IO"] = json.dumps(io)
             # Bazel's installed launcher sends this complete invocation to a
@@ -489,7 +506,7 @@ def main():
             if pool_run:
                 print("Runtime tool runs here using pool-built products; its remote IO contract is not declared.", file=sys.stderr)
             subprocess.run([*selected_bazel, command, *flags, *labels], cwd=ROOT, check=True)
-        if command == "test" or options["command"] == "clippy":
+        if command == "test" or options["command"] == "clippy" or (pool_build and options["command"] == "check"):
             return 0
         try:
             output = subprocess.check_output([*selected_bazel, "cquery", *flags, "set(" + " ".join(labels) + ")", "--output=files"], cwd=ROOT, text=True)

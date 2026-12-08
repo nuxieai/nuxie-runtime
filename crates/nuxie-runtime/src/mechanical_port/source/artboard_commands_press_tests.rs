@@ -428,5 +428,266 @@ fn timing_of_a_page_of_twenty_thousand_objects() {
     }
 }
 
+// ---- Pressable text runs (UNIV-8235) ----
+//
+// A text run whose own `pressable` is set takes presses as a pressable box
+// does, and its press report and tap name the run, not the box its text is
+// in. A run without it is hit through as before.
+
+/// The box `fixtures::text_run` holds, and its record.
+const WORDS: u32 = 6;
+const WORDS_RECORD: u32 = 8;
+/// The run `fixtures::text_run` holds.
+const FILE_RUN: u32 = 15;
+/// On the "H" of the run's "Hi", in a box at the row's start.
+const ON_GLYPH: (f32, f32) = (8.0, 10.0);
+/// In the box the text is in, below its line.
+const BELOW_TEXT: (f32, f32) = (30.0, 35.0);
+
+/// A set of `run`'s `pressable`.
+fn run_pressable(run: ObjectRef, on: bool) -> Command {
+    Command::Set {
+        object: run,
+        property: super::super::key("TextValueRun", "pressable"),
+        value: CommandValue::Bool(on),
+    }
+}
+
+/// The commands for a 40 by 40 box (`id`, as `box_commands` makes it, its
+/// record `id + 2`) at the start of the row of `fixtures::named_assets`,
+/// holding a text (`id + 5`) that reads "Hi" in the font "face" (style
+/// `id + 6`, fill `id + 7`, color `id + 8`) by one run (`id + 9`), whose
+/// `pressable` is set to `run` when given.
+fn text_box_commands(id: CommandId, run: Option<bool>) -> Vec<Command> {
+    let create = |child: CommandId, kind_name: &str, parent: CommandId, after| Command::Create {
+        id: child,
+        kind: kind(kind_name),
+        parent: Some(ObjectRef::Id(parent)),
+        after,
+    };
+    let set = |object: CommandId, owner: &str, name: &str, value| Command::Set {
+        object: ObjectRef::Id(object),
+        property: super::super::key(owner, name),
+        value,
+    };
+    let mut commands = box_commands(id, ObjectRef::Loaded(3), None, fixtures::BLUE);
+    commands.extend([
+        create(id + 5, "Text", id, Some(ObjectRef::Id(id + 3))),
+        create(id + 6, "TextStylePaint", id + 5, None),
+        set(
+            id + 6,
+            "TextStylePaint",
+            "fontAssetId",
+            CommandValue::Asset("face".to_owned()),
+        ),
+        set(
+            id + 6,
+            "TextStylePaint",
+            "fontSize",
+            CommandValue::Number(16.0),
+        ),
+        create(id + 7, "Fill", id + 6, None),
+        create(id + 8, "SolidColor", id + 7, None),
+        set(
+            id + 8,
+            "SolidColor",
+            "colorValue",
+            CommandValue::Color(0xff33_6699),
+        ),
+        create(id + 9, "TextValueRun", id + 5, Some(ObjectRef::Id(id + 6))),
+        set(
+            id + 9,
+            "TextValueRun",
+            "styleId",
+            CommandValue::Id(ObjectRef::Id(id + 6)),
+        ),
+        set(
+            id + 9,
+            "TextValueRun",
+            "text",
+            CommandValue::Text("Hi".into()),
+        ),
+    ]);
+    if let Some(on) = run {
+        commands.push(run_pressable(ObjectRef::Id(id + 9), on));
+    }
+    commands
+}
+
+/// `fixtures::named_assets(false)` with `commands` applied, framed and
+/// bound to a machine with no listeners (`bind`).
+fn built(commands: &[Command]) -> (Live, RuntimeStateMachineInstanceHandle) {
+    let live = Live::load(&fixtures::named_assets(false)).expect("the scene loads");
+    live.apply(commands).expect("the batch applies");
+    live.frame(0.0);
+    let machine = bind(&live);
+    run_frames(&live, &machine);
+    (live, machine)
+}
+
+/// Whether `element`'s pressed look is held.
+fn look_held(element: &CoreHandle) -> bool {
+    element
+        .with(|object| {
+            object
+                .as_layout_component()
+                .expect("a box")
+                .layout_data
+                .press_look
+                .held
+        })
+        .expect("a live box")
+}
+
+/// (1) A run made by command with `pressable` set takes a press with no
+/// listener anywhere: the tap and the press report name the run, not the
+/// box its text is in, which is not pressable and so reports nothing for a
+/// tap beside the text. The machine listens on the glyphs only.
+#[test]
+fn a_run_made_pressable_by_command_reports_its_own_tap() {
+    let (_live, machine) = built(&text_box_commands(100, Some(true)));
+    let (x, y) = ON_GLYPH;
+    assert_eq!(tapped(&machine, x, y), [tap_of(ObjectRef::Id(109))]);
+    let (x, y) = BELOW_TEXT;
+    assert_eq!(tapped(&machine, x, y), Vec::<String>::new(), "beside it");
+    machine.with_instance_mut(|machine| {
+        let (x, y) = ON_GLYPH;
+        assert!(machine.listens_to_button_at(Vec2D::new(x, y), PointerButton::Primary));
+        let (x, y) = BELOW_TEXT;
+        assert!(!machine.listens_to_button_at(Vec2D::new(x, y), PointerButton::Primary));
+    });
+}
+
+/// A run a file marks `pressable` is pressable in the instance made from
+/// the file, as one a batch marks is.
+#[test]
+fn a_run_a_file_marks_pressable_reports_its_own_tap() {
+    let (_live, machine) = bound(&fixtures::text_run(true));
+    let (x, y) = ON_GLYPH;
+    assert_eq!(
+        tapped(&machine, x, y),
+        [tap_of(ObjectRef::Loaded(FILE_RUN))]
+    );
+}
+
+/// (2) A run without `pressable` is not pressable: in a box that is not
+/// pressable a tap on its glyphs reports nothing, and in a pressable box
+/// the box takes the tap, on the glyphs and beside them, as before.
+#[test]
+fn a_run_without_pressable_leaves_the_press_to_its_box() {
+    let (_live, machine) = built(&text_box_commands(100, None));
+    let (x, y) = ON_GLYPH;
+    assert_eq!(tapped(&machine, x, y), Vec::<String>::new());
+
+    let mut commands = text_box_commands(100, Some(false));
+    commands.push(pressable(ObjectRef::Id(102), true));
+    let (_live, machine) = built(&commands);
+    for (x, y) in [ON_GLYPH, BELOW_TEXT] {
+        assert_eq!(tapped(&machine, x, y), [tap_of(ObjectRef::Id(100))]);
+    }
+}
+
+/// (3) A pressable run in a pressable box: the run is the innermost
+/// pressable, so it takes the press and the pressed look, and its tap is
+/// reported first, then the box's, as a pressable box nested in another
+/// bubbles (`nested_pressables_bubble_deepest_first`). Beside the text the
+/// box takes the press and the look alone.
+#[test]
+fn a_pressable_run_in_a_pressable_box_takes_the_press_first() {
+    let mut commands = text_box_commands(100, Some(true));
+    commands.push(pressable(ObjectRef::Id(102), true));
+    let (live, machine) = built(&commands);
+    let words = live.object(100);
+    let (x, y) = ON_GLYPH;
+    press(&machine, x, y, 1);
+    assert!(!look_held(&words), "the run took the look");
+    assert_eq!(lift(&machine, x, y, 1), Vec::<String>::new());
+    assert_eq!(
+        presses(&machine),
+        [tap_of(ObjectRef::Id(109)), tap_of(ObjectRef::Id(100))]
+    );
+    run_frames(&live, &machine);
+    let (x, y) = BELOW_TEXT;
+    press(&machine, x, y, 1);
+    assert!(look_held(&words), "the box took the look");
+    lift(&machine, x, y, 1);
+    assert_eq!(presses(&machine), [tap_of(ObjectRef::Id(100))]);
+}
+
+/// (4) A `Set` of `pressable` on a run that exists turns it on and off. It
+/// is of the `Tree` class (`SET_CLASSES`): only a bound machine's derived
+/// press groups read it, so the batch rebuilds and every bound machine
+/// derives its tree part again. A machine bound before the set equals one
+/// bound after it.
+#[test]
+fn a_set_of_pressable_on_an_existing_run_turns_it_on_and_off() {
+    let (live, machine) = bound(&fixtures::text_run(false));
+    let (x, y) = ON_GLYPH;
+    assert_eq!(tapped(&machine, x, y), Vec::<String>::new(), "not yet");
+    let receipt = live
+        .apply(&[run_pressable(ObjectRef::Loaded(FILE_RUN), true)])
+        .expect("the set applies");
+    assert!(receipt.rebuilt, "a Tree set rebuilds");
+    run_frames(&live, &machine);
+    assert_eq!(
+        tapped(&machine, x, y),
+        [tap_of(ObjectRef::Loaded(FILE_RUN))]
+    );
+
+    let late = Live::load(&fixtures::text_run(false)).expect("the scene loads");
+    late.frame(0.0);
+    late.apply(&[run_pressable(ObjectRef::Loaded(FILE_RUN), true)])
+        .expect("the set applies");
+    let fresh = bind(&late);
+    run_frames(&late, &fresh);
+    run_frames(&live, &machine);
+    let expected = View::of(&late, &fresh);
+    assert_eq!(View::of(&live, &machine).difference(&expected), None);
+
+    live.apply(&[run_pressable(ObjectRef::Loaded(FILE_RUN), false)])
+        .expect("the set applies");
+    run_frames(&live, &machine);
+    assert_eq!(tapped(&machine, x, y), Vec::<String>::new(), "off again");
+}
+
+/// (5) The same run from a file, heard by a listener (the file route), is
+/// as before: the listener's event fires on a tap on the glyphs, and no
+/// press is reported, as nothing is pressable; with the box's record
+/// pressable, the box's tap is reported beside the event.
+#[test]
+fn a_file_run_with_a_listener_is_as_before() {
+    use V::*;
+    let mut b = fixtures::text_run(false);
+    obj(&mut b, "Event", &[("name", S("run")), ("parentId", U(0))]); // 16
+    obj(&mut b, "StateMachine", &[("name", S("text_sm"))]);
+    obj(
+        &mut b,
+        "StateMachineListener",
+        &[("targetId", U(u64::from(FILE_RUN)))],
+    );
+    obj(
+        &mut b,
+        "ListenerInputType",
+        &[("listenerTypeValue", U(ListenerType::Click as u64))],
+    );
+    obj(&mut b, "ListenerFireEvent", &[("eventId", U(16))]);
+    obj(&mut b, "StateMachineLayer", &[]);
+    for state in ["EntryState", "AnyState", "ExitState"] {
+        obj(&mut b, state, &[]);
+    }
+    let (live, machine) = bound(&b);
+    let (x, y) = ON_GLYPH;
+    assert_eq!(tap(&machine, x, y), ["run"]);
+    assert_eq!(presses(&machine), Vec::<String>::new());
+    let (bx, by) = BELOW_TEXT;
+    assert_eq!(tap(&machine, bx, by), Vec::<String>::new());
+
+    live.apply(&[pressable(ObjectRef::Loaded(WORDS_RECORD), true)])
+        .expect("the box made pressable");
+    run_frames(&live, &machine);
+    assert_eq!(tap(&machine, x, y), ["run"]);
+    assert_eq!(presses(&machine), [tap_of(ObjectRef::Loaded(WORDS))]);
+}
+
 #[path = "artboard_commands_router_tests.rs"]
 mod router_tests;

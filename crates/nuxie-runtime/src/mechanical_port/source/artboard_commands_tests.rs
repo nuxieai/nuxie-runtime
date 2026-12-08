@@ -5951,6 +5951,48 @@ mod fixtures {
         b
     }
 
+    /// Our layer (UNIV-8235): `named_assets(false)` whose row holds a 40 by
+    /// 40 blue box "words" (id 6, record 8) with a text (11) that reads "Hi"
+    /// in a style (12) of the font "face", filled 0xff336699 (fill 13,
+    /// color 14), by one run (15). With `pressable`, the file writes the
+    /// run's `pressable`.
+    pub(super) fn text_run(pressable: bool) -> Vec<u8> {
+        use V::*;
+        let mut b = named_assets(false);
+        let mut next = 6;
+        let words = css_box(
+            &mut b,
+            &mut next,
+            3,
+            "words",
+            &sized(40.0, 40.0),
+            Some(BLUE),
+        );
+        assert_eq!((words, next), (6, 11));
+        obj(&mut b, "Text", &[("parentId", U(words))]);
+        obj(
+            &mut b,
+            "TextStylePaint",
+            &[
+                ("parentId", U(11)),
+                ("fontAssetId", U(2)),
+                ("fontSize", F(16.0)),
+            ],
+        );
+        obj(&mut b, "Fill", &[("parentId", U(12))]);
+        obj(
+            &mut b,
+            "SolidColor",
+            &[("parentId", U(13)), ("colorValue", Color(0xff33_6699))],
+        );
+        let mut run = vec![("parentId", U(11)), ("styleId", U(12)), ("text", S("Hi"))];
+        if pressable {
+            run.push(("pressable", B(true)));
+        }
+        obj(&mut b, "TextValueRun", &run);
+        b
+    }
+
     /// A CSS artboard 300 by 100 whose file has an image "photo" (index
     /// 0) and a script "ticker" (index 1, no contents): a flex row "row"
     /// (id 3) holding a scripted drawable (id 6) that names "ticker".

@@ -67,7 +67,8 @@ fn generated_schema_exposes_current_runtime_definition_set() {
     // PropertyTransition its five (60033 to 60037), AnimationFollow its six
     // (60038 to 60043), DragSource its four (60044 to 60047), and
     // ScriptInputImage and ScriptInputVideo their two (60048, 60049).
-    assert_eq!(runtime_property_count, 863);
+    // TextValueRun's pressable (60050) is a Nuxie augmentation.
+    assert_eq!(runtime_property_count, 864);
 
     let animatable_property_count = DEFINITIONS
         .iter()
@@ -116,8 +117,9 @@ fn generated_schema_exposes_current_runtime_definition_set() {
     // SpringInterpolator's bounce, stiffness, damping and mass (60029 to 60032),
     // PropertyTransition's five (60033 to 60037), AnimationFollow's six
     // (60038 to 60043), DragSource's four (60044 to 60047), and
-    // ScriptInputImage and ScriptInputVideo's two (60048, 60049).
-    assert_eq!(described_property_count, 619);
+    // ScriptInputImage and ScriptInputVideo's two (60048, 60049), and
+    // TextValueRun's pressable (60050).
+    assert_eq!(described_property_count, 620);
 }
 
 #[test]

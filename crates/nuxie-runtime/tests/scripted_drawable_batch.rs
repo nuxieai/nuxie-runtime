@@ -3034,17 +3034,20 @@ end
 
     #[test]
     fn imported_media_inputs_attach_to_non_component_converter_and_no_duplicates_on_component() {
+        use nuxie_render_api::{Factory, RenderImage};
         use nuxie_runtime::script_input_media::{ScriptInputImage, ScriptInputVideo};
         use nuxie_runtime::source::{
-            assets::script_asset::ScriptInputBehavior,
+            assets::{image_asset::ImageAsset, script_asset::ScriptInputBehavior},
             data_bind::{
                 data_context::{DataContext, RuntimeDataContextHandle},
                 data_values::data_value_string::DataValueString,
             },
+            generated::core_registry::CoreRegistry,
             scripted::{
                 scripted_data_converter::ScriptedDataConverter, scripted_drawable::ScriptedDrawable,
             },
         };
+        use std::rc::Rc;
 
         const CONVERTER_MEDIA_SCRIPT: &str = r#"
 return function(_context)
@@ -3056,12 +3059,7 @@ return function(_context)
             if self.art ~= nil then
                 img = tostring(self.art.width) .. "x" .. tostring(self.art.height)
             end
-            local vid = "nil"
-            if self.clip ~= nil then
-                self.clip:play()
-                local pic = self.clip:image()
-                vid = (pic ~= nil) and "live" or "no-pic"
-            end
+            local vid = (self.clip ~= nil) and "live" or "nil"
             local out = DataValue.string()
             out.value = img .. "|" .. vid
             return out
@@ -3088,25 +3086,43 @@ end
         push_object(&mut bytes, "FileAssetContents", |bytes| {
             push_blob(bytes, "FileAssetContents", "bytes", &png_bytes(8, 6));
         });
-        // Asset 1: VideoAsset
+        // Asset 1: ImageAsset 16x10
+        push_object(&mut bytes, "ImageAsset", |bytes| {
+            push_uint(bytes, "ImageAsset", "assetId", 1);
+            push_string(bytes, "ImageAsset", "name", "banner");
+            push_f32(bytes, "ImageAsset", "width", 16.0);
+            push_f32(bytes, "ImageAsset", "height", 10.0);
+        });
+        push_object(&mut bytes, "FileAssetContents", |bytes| {
+            push_blob(bytes, "FileAssetContents", "bytes", &png_bytes(16, 10));
+        });
+        // Asset 2: VideoAsset 0
         push_object(&mut bytes, "VideoAsset", |bytes| {
-            push_uint(bytes, "VideoAsset", "assetId", 1);
+            push_uint(bytes, "VideoAsset", "assetId", 2);
             push_string(bytes, "VideoAsset", "name", "reel");
         });
         push_object(&mut bytes, "FileAssetContents", |bytes| {
             push_blob(bytes, "FileAssetContents", "bytes", b"fake-mp4-reel");
         });
-        // Asset 2: ScriptAsset for ScriptedDataConverter
+        // Asset 3: VideoAsset 1
+        push_object(&mut bytes, "VideoAsset", |bytes| {
+            push_uint(bytes, "VideoAsset", "assetId", 3);
+            push_string(bytes, "VideoAsset", "name", "trailer");
+        });
+        push_object(&mut bytes, "FileAssetContents", |bytes| {
+            push_blob(bytes, "FileAssetContents", "bytes", b"fake-mp4-trailer");
+        });
+        // Asset 4: ScriptAsset for ScriptedDataConverter
         push_object(&mut bytes, "ScriptAsset", |bytes| {
-            push_uint(bytes, "ScriptAsset", "assetId", 2);
+            push_uint(bytes, "ScriptAsset", "assetId", 4);
             push_string(bytes, "ScriptAsset", "name", "media_converter");
         });
         push_object(&mut bytes, "FileAssetContents", |bytes| {
             push_blob(bytes, "FileAssetContents", "bytes", &converter_payload);
         });
-        // Asset 3: ScriptAsset for ScriptedDrawable
+        // Asset 5: ScriptAsset for ScriptedDrawable
         push_object(&mut bytes, "ScriptAsset", |bytes| {
-            push_uint(bytes, "ScriptAsset", "assetId", 3);
+            push_uint(bytes, "ScriptAsset", "assetId", 5);
             push_string(bytes, "ScriptAsset", "name", "media_drawable");
         });
         push_object(&mut bytes, "FileAssetContents", |bytes| {
@@ -3115,7 +3131,7 @@ end
 
         // Non-component ScriptedDataConverter with imported ScriptInputImage + ScriptInputVideo.
         push_object(&mut bytes, "ScriptedDataConverter", |bytes| {
-            push_uint(bytes, "ScriptedDataConverter", "scriptAssetId", 2);
+            push_uint(bytes, "ScriptedDataConverter", "scriptAssetId", 4);
         });
         push_raw_object(&mut bytes, SCRIPT_INPUT_IMAGE_KIND, |bytes| {
             push_uint(bytes, "Component", "parentId", 0);
@@ -3125,7 +3141,7 @@ end
         push_raw_object(&mut bytes, SCRIPT_INPUT_VIDEO_KIND, |bytes| {
             push_uint(bytes, "Component", "parentId", 0);
             push_string(bytes, "Component", "name", "clip");
-            push_raw_uint(bytes, SCRIPT_INPUT_VIDEO_ASSET_ID, 1);
+            push_raw_uint(bytes, SCRIPT_INPUT_VIDEO_ASSET_ID, 2);
         });
 
         // Component-backed ScriptedDrawable with imported ScriptInputImage + ScriptInputVideo.
@@ -3137,7 +3153,7 @@ end
         push_object(&mut bytes, "ScriptedDrawable", |bytes| {
             push_string(bytes, "ScriptedDrawable", "name", "canvas");
             push_uint(bytes, "ScriptedDrawable", "parentId", 0);
-            push_uint(bytes, "ScriptedDrawable", "scriptAssetId", 3);
+            push_uint(bytes, "ScriptedDrawable", "scriptAssetId", 5);
         });
         push_raw_object(&mut bytes, SCRIPT_INPUT_IMAGE_KIND, |bytes| {
             push_uint(bytes, "Component", "parentId", 1);
@@ -3147,7 +3163,7 @@ end
         push_raw_object(&mut bytes, SCRIPT_INPUT_VIDEO_KIND, |bytes| {
             push_uint(bytes, "Component", "parentId", 1);
             push_string(bytes, "Component", "name", "clip");
-            push_raw_uint(bytes, SCRIPT_INPUT_VIDEO_ASSET_ID, 1);
+            push_raw_uint(bytes, SCRIPT_INPUT_VIDEO_ASSET_ID, 2);
         });
 
         let mut factory = PersistentFactory::new(RecordingFactory::new());
@@ -3188,7 +3204,23 @@ end
             "imported ScriptInputVideo must point back to ScriptedDataConverter"
         );
 
-        // Clone, bind, hydrate, and invoke convert(): both self.art and self.clip must be live (not nil).
+        let convert_string = |converter: &nuxie_runtime::source::core::CoreHandle| -> String {
+            let output = ScriptedDataConverter::convert_handle(
+                converter,
+                &DataValueString::default(),
+                false,
+            );
+            output
+                .as_any()
+                .downcast_ref::<DataValueString>()
+                .expect("converter returns DataValueString")
+                .value()
+                .to_owned()
+        };
+
+        // Clone, bind, and hydrate: ScriptInputImage resolves 8x6, while
+        // ScriptInputVideo does not allocate an undiscoverable hidden Video on
+        // a non-artboard converter.
         let cloned_converter = source_converter
             .clone_occurrence()
             .expect("clone ScriptedDataConverter");
@@ -3200,37 +3232,107 @@ end
             2,
             "cloned ScriptedDataConverter must retain both media inputs without loss or duplication"
         );
+        let converter_arena = cloned_converter.retain_arena().expect("converter arena");
+        let arena_len_before_bind = converter_arena.len();
         let context = RuntimeDataContextHandle::new(DataContext::new(None));
         ScriptedDataConverter::bind_from_context_occurrence(&cloned_converter, context, None);
-        let output = ScriptedDataConverter::convert_handle(
-            &cloned_converter,
-            &DataValueString::default(),
-            false,
-        );
-        let converted = output
-            .as_any()
-            .downcast_ref::<DataValueString>()
-            .expect("converter returns DataValueString")
-            .value()
-            .to_owned();
         assert_eq!(
-            converted, "8x6|live",
-            "ScriptedDataConverter must receive non-nil self.art (8x6) and live self.clip userdata"
+            convert_string(&cloned_converter),
+            "8x6|nil",
+            "ScriptedDataConverter must receive non-nil self.art (8x6) and nil for non-artboard self.clip"
+        );
+        assert!(
+            cloned_props[1]
+                .with_downcast::<ScriptInputVideo, _>(|i| i.playback_video())
+                .flatten()
+                .is_none(),
+            "non-artboard ScriptInputVideo must not allocate an undiscoverable hidden Video"
+        );
+        assert_eq!(
+            converter_arena.len(),
+            arena_len_before_bind,
+            "binding a converter with ScriptInputVideo must not allocate extra hidden arena slots"
         );
 
-        let hidden_video = cloned_props[1]
-            .with_downcast::<ScriptInputVideo, _>(|i| i.playback_video())
-            .flatten()
-            .expect("hydrated converter ScriptInputVideo owns a live hidden Video");
-        assert!(hidden_video.is_alive());
-        assert!(cloned_converter.remove_occurrence());
-        assert!(
-            !hidden_video.is_alive(),
-            "dropping a cloned ScriptedDataConverter must dispose and remove its hidden Video"
+        // Swapping ScriptInputImage.assetId via CoreRegistry::set_uint_handle
+        // must resolve valid ImageAssets from File (not turn self.art into nil).
+        assert!(CoreRegistry::set_uint_handle(
+            &cloned_props[0],
+            i32::from(SCRIPT_INPUT_IMAGE_ASSET_ID),
+            1,
+        ));
+        assert_eq!(
+            convert_string(&cloned_converter),
+            "16x10|nil",
+            "set_asset_id_handle on converter ScriptInputImage must swap to ImageAsset 1 (16x10)"
         );
+        // Same-ID set is a no-op.
+        assert!(ScriptInputImage::set_asset_id_handle(&cloned_props[0], 1));
+        assert_eq!(convert_string(&cloned_converter), "16x10|nil");
+        // Live asset replacement on newly bound ImageAsset 1 propagates to self.art.
+        let asset1 = file.with_file(|file| file.asset(1)).expect("ImageAsset 1");
+        let replaced_img: Rc<dyn RenderImage> = Rc::from(
+            factory
+                .borrow_mut()
+                .decode_image(&png_bytes(24, 18))
+                .expect("replacement png"),
+        );
+        ImageAsset::set_render_image_occurrence(&asset1, Some(replaced_img));
+        assert_eq!(
+            convert_string(&cloned_converter),
+            "24x18|nil",
+            "swapped converter ScriptInputImage must stay attached for live ImageAsset updates"
+        );
+        // Wrong asset type (VideoAsset 2) and out-of-range ID both clear self.art to nil.
+        assert!(ScriptInputImage::set_asset_id_handle(&cloned_props[0], 2));
+        assert_eq!(convert_string(&cloned_converter), "nil|nil");
+        assert!(ScriptInputImage::set_asset_id_handle(&cloned_props[0], 999));
+        assert_eq!(convert_string(&cloned_converter), "nil|nil");
+        // Swapping back from invalid ID to valid ImageAsset 0 restores self.art.
+        assert!(ScriptInputImage::set_asset_id_handle(&cloned_props[0], 0));
+        assert_eq!(
+            convert_string(&cloned_converter),
+            "8x6|nil",
+            "swapping converter ScriptInputImage back from invalid ID to ImageAsset 0 must restore 8x6"
+        );
+
+        // Swapping ScriptInputVideo.assetId on a converter updates asset metadata
+        // without allocating or leaking any hidden Video slot.
+        let asset3 = file.with_file(|file| file.asset(3)).expect("VideoAsset 3");
+        assert!(ScriptInputVideo::set_asset_id_handle(&cloned_props[1], 3));
+        assert_eq!(
+            cloned_props[1].with_downcast::<ScriptInputVideo, _>(|i| (i.asset_id(), i.asset())),
+            Some((3, Some(asset3)))
+        );
+        assert!(
+            cloned_props[1]
+                .with_downcast::<ScriptInputVideo, _>(|i| i.playback_video())
+                .flatten()
+                .is_none()
+        );
+        assert_eq!(
+            converter_arena.len(),
+            arena_len_before_bind,
+            "swapping converter ScriptInputVideo.assetId must not allocate or leak arena slots"
+        );
+        assert!(ScriptInputVideo::set_asset_id_handle(&cloned_props[1], 999));
+        assert_eq!(
+            cloned_props[1].with_downcast::<ScriptInputVideo, _>(|i| (i.asset_id(), i.asset())),
+            Some((999, None))
+        );
+
+        // Unbinding and mutating assetId remains safe before removal.
+        ScriptedDataConverter::unbind_occurrence(&cloned_converter);
+        assert!(ScriptInputImage::set_asset_id_handle(&cloned_props[0], 1));
+        assert_eq!(
+            cloned_props[0].with_downcast::<ScriptInputImage, _>(|i| i.asset()),
+            Some(Some(asset1))
+        );
+        assert!(cloned_converter.remove_occurrence());
 
         // 2) Component-backed ScriptedDrawable still registers both media inputs ONCE (no duplicates)
-        // on both the source artboard and its live ArtboardInstance clone.
+        // on both the source artboard and its live ArtboardInstance clone, and owns a discoverable
+        // hidden Video on the live artboard instance.
         let source_artboard = file
             .with_file(|file| file.artboard())
             .expect("source artboard");
@@ -3256,6 +3358,11 @@ end
             instance_drawable_props.len(),
             2,
             "instanced ScriptedDrawable must register each imported media input exactly once"
+        );
+        assert_eq!(
+            artboard_video_handles(&board.native_handle()).len(),
+            1,
+            "artboard-owned ScriptInputVideo must expose one discoverable hidden Video"
         );
     }
 }

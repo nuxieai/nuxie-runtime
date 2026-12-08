@@ -349,6 +349,43 @@ impl KeyedObject {
         }
     }
 
+    /// Our layer (UNIV-8247): apply `cells` for a command-mode exit animation,
+    /// skipping any keyed property whose first reached keyframe is strictly
+    /// after `time` in the playback direction (`reverse`) so the leaving box
+    /// holds its live value through a delay window. Normal animations use
+    /// `apply_cells` and keep upstream Rive clamping.
+    pub(crate) fn apply_cells_exit(
+        cells: &KeyedObjectCells,
+        artboard: &mut dyn KeyedObjectContext,
+        time: f32,
+        mix: f32,
+        context: Option<&dyn KeyFrameValueContext>,
+        reverse: bool,
+    ) {
+        let Some(object) = artboard.resolve_object(cells.object_id()) else {
+            return;
+        };
+        let interpolator_host = KeyFrameInterpolator::host_of(&object);
+        let properties = cells.properties();
+        for property in properties.iter() {
+            let key = property.cells.property_key();
+            if !crate::mechanical_port::source::generated::core_registry::CoreRegistry::is_callback(
+                key,
+            ) && !property.cells.before_first_reached_key(time, reverse)
+            {
+                KeyedProperty::apply_cells(
+                    &property.cells,
+                    &object,
+                    time,
+                    mix,
+                    context,
+                    artboard,
+                    interpolator_host.as_ref(),
+                );
+            }
+        }
+    }
+
     pub fn import(&mut self, stack: &mut ImportStack) -> StatusCode {
         let Some(importer) = stack.latest::<LinearAnimationImporter>(LinearAnimationBase::TYPE_KEY)
         else {

@@ -427,6 +427,40 @@ impl LinearAnimationOwner {
         }
     }
 
+    /// Our layer (UNIV-8247): apply for a command-mode exit animation, skipping
+    /// any keyed property whose first reached keyframe has not yet been reached
+    /// in the playback direction (`reverse`) so the leaving box holds its live
+    /// value through an exit delay window.
+    pub(crate) fn apply_exit(
+        &self,
+        artboard: &mut dyn crate::mechanical_port::source::animation::keyed_object::KeyedObjectContext,
+        mut time: f32,
+        mix: f32,
+        context: Option<&dyn KeyFrameValueContext>,
+        reverse: bool,
+    ) {
+        let (objects, cells) = self.with(|animation| {
+            time = animation.base.cells().quantized(time);
+            (
+                animation.keyed_objects.snapshot(),
+                animation.keyed_object_cells.snapshot(),
+            )
+        });
+        for (object, cells) in objects.iter().zip(cells.iter()) {
+            match cells {
+                Some(cells) => {
+                    KeyedObject::apply_cells_exit(cells, artboard, time, mix, context, reverse);
+                }
+                None => {
+                    let cells = object
+                        .with_downcast::<KeyedObject, _>(|ko| Rc::clone(ko.base.cells()))
+                        .expect("animation application retains its KeyedObject");
+                    KeyedObject::apply_cells_exit(&cells, artboard, time, mix, context, reverse);
+                }
+            }
+        }
+    }
+
     /// Collect every non-callback property key this animation keys on objects
     /// matching `target` via `resolve_id`.
     pub(crate) fn collect_keyed_properties_for(

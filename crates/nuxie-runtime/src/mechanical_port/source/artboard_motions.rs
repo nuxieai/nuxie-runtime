@@ -637,7 +637,7 @@ mod exits {
                     reached_end = true;
                 }
             }
-            instance.apply(1.0);
+            instance.apply_exit(1.0);
             reached_end
         }
 
@@ -983,6 +983,28 @@ impl MotionTargets {
             targets: self,
         };
         animation.apply_skipping(&mut target, time, mix, context, skip_properties);
+    }
+    /// Apply `animation` at `time` to these targets for a command-mode exit,
+    /// skipping any keyed property before its first reached keyframe.
+    pub(crate) fn apply_exit(
+        &self,
+        artboard: &RuntimeArtboardInstanceHandle,
+        animation: &LinearAnimationOwner,
+        time: f32,
+        mix: f32,
+        context: Option<&dyn KeyFrameValueContext>,
+        reverse: bool,
+    ) {
+        let root = artboard.core_handle();
+        let arena = root
+            .retain_arena()
+            .expect("live Artboard animation retains its object arena");
+        let mut target = TargetContext {
+            arena,
+            root,
+            targets: self,
+        };
+        animation.apply_exit(&mut target, time, mix, context, reverse);
     }
 }
 

@@ -1339,9 +1339,10 @@ impl Artboard {
         &self.objects
     }
 
-    /// Our layer (UNIV-7709): whether this instance's object table holds any
-    /// `LayoutCssStyle` record marked `pressable` (animation/press_group.rs).
-    /// Zero allocation; checks `is_type_of(LAYOUT_CSS_STYLE)` before reading.
+    /// Our layer (UNIV-7709, UNIV-8235): whether this instance's object table
+    /// holds any pressable element: a `LayoutCssStyle` record marked
+    /// `pressable`, or a text run marked `pressable`, by the one rule of
+    /// animation/press_group.rs (`pressable_element`). Zero allocation.
     pub(crate) fn holds_pressable(&self) -> bool {
         self.objects.iter().flatten().any(|object| {
             crate::mechanical_port::source::animation::press_group::pressable_element(object)
@@ -1350,8 +1351,9 @@ impl Artboard {
     }
 
     /// Our layer (UNIV-7709, UNIV-7983, UNIV-7944): whether this instance
-    /// itself (ignoring hosted children) holds a `LayoutCssStyle` marked
-    /// `pressable`, or a `DragSource` on a CSS-mode artboard. Zero allocation.
+    /// itself (ignoring hosted children) holds a pressable element
+    /// (`pressable_element`), or a `DragSource` on a CSS-mode artboard. Zero
+    /// allocation.
     fn own_needs_pointer_router(&self) -> bool {
         let css_mode = self.base.base.is_css_mode();
         self.objects.iter().flatten().any(|object| {
@@ -10072,10 +10074,10 @@ impl RuntimeArtboardInstanceHandle {
         }
         Some(instance)
     }
-    /// Our layer (UNIV-7709): whether this instance's tree holds a pressable
-    /// `LayoutCssStyle` record (animation/press_group.rs). Checks each table
-    /// slot's type key with zero allocation; any file without `LayoutCssStyle`
-    /// records returns false.
+    /// Our layer (UNIV-7709, UNIV-8235): whether this instance's tree holds a
+    /// pressable element: a `LayoutCssStyle` record marked `pressable`, or a
+    /// text run marked `pressable` (animation/press_group.rs,
+    /// `pressable_element`). Zero allocation.
     pub(crate) fn holds_pressable(&self) -> bool {
         self.with_artboard(|artboard| artboard.holds_pressable())
     }

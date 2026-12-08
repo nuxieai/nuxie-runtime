@@ -16520,7 +16520,7 @@ fn every_property_a_set_on_an_existing_object_takes_has_a_class() {
             if matches!(
                 property.runtime_type,
                 FieldKind::Bytes | FieldKind::Callback
-            ) || !CoreRegistry::object_supports_property(object.as_ref(), key.into())
+            ) || !artboard_commands::batch_sets_property(object.as_ref(), kind, key)
                 || !artboard_commands::settable_on_existing(kind, key)
             {
                 continue;

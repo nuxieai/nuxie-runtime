@@ -28,6 +28,9 @@ impl std::ops::DerefMut for TextValueRun {
 
 impl TextValueRun {
     pub const TYPE_KEY: u16 = TextValueRunBase::TYPE_KEY;
+    /// Our layer (UNIV-8235): Nuxie `pressable` (60050), from
+    /// `defs/nuxie/text_value_run_pressable.json`.
+    pub const PRESSABLE_PROPERTY_KEY: u16 = 60050;
 }
 
 pub struct TextValueRun {
@@ -41,6 +44,9 @@ pub struct TextValueRun {
     length: u32,
     display_length: Option<u32>,
     text_component: Option<CoreHandle>,
+    /// Nuxie `pressable` (60050): whether the run takes presses with no
+    /// listener object (animation/press_group.rs, `pressable_element`).
+    pressable: bool,
 }
 
 impl Default for TextValueRun {
@@ -56,6 +62,7 @@ impl Default for TextValueRun {
             length: u32::MAX,
             display_length: None,
             text_component: None,
+            pressable: false,
         }
     }
 }
@@ -384,6 +391,45 @@ impl TextValueRun {
             tester.close();
         }
         tester.was_hit()
+    }
+    /// The run's own `pressable`, as its record or a batch's `Set` wrote it.
+    pub fn pressable(&self) -> bool {
+        self.pressable
+    }
+    pub fn set_pressable(&mut self, value: bool) {
+        self.pressable = value;
+    }
+    /// `CoreRegistry::set_bool`'s write of the run's `pressable`, the route
+    /// a batch's `Set` on a run that exists takes: whether `property_key` is
+    /// `pressable` and `object` a run that took it. No change callback:
+    /// the batch rebuilds, and bound machines derive their presses again.
+    pub(crate) fn set_bool_property(
+        object: &mut dyn std::any::Any,
+        property_key: i32,
+        value: bool,
+        completion: &mut crate::mechanical_port::source::core::PropertySetterCompletion,
+    ) -> bool {
+        if property_key != i32::from(Self::PRESSABLE_PROPERTY_KEY) {
+            return false;
+        }
+        let Some(run) = object.downcast_mut::<Self>() else {
+            return false;
+        };
+        if run.pressable != value {
+            run.pressable = value;
+            completion.record(
+                crate::mechanical_port::source::core::CoreObject::core(run),
+                Self::PRESSABLE_PROPERTY_KEY,
+            );
+        }
+        true
+    }
+    /// `CoreRegistry::get_bool`'s read of the run's `pressable`.
+    pub(crate) fn bool_property(object: &dyn std::any::Any, property_key: i32) -> Option<bool> {
+        if property_key != i32::from(Self::PRESSABLE_PROPERTY_KEY) {
+            return None;
+        }
+        object.downcast_ref::<Self>().map(Self::pressable)
     }
     pub fn set_is_hit_target(&mut self, value: bool) {
         self.is_hit_target = value;

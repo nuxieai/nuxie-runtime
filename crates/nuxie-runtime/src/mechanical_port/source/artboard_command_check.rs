@@ -13,8 +13,8 @@
 //! through the tree the batch leaves.
 use super::artboard_commands::{
     CommandTree, ExistingSet, IdMark, IdRead, NewObject, Origin, Plan, PlannedMove, READ_AT_LOAD,
-    SetClass, Target, artboard_motions, asset_named, asset_taken_at_attach, id_read_again,
-    is_file_property, is_layout_kind, is_script_input_kind, listed, names_an_asset,
+    SetClass, Target, artboard_motions, asset_named, asset_taken_at_attach, batch_sets_property,
+    id_read_again, is_file_property, is_layout_kind, is_script_input_kind, listed, names_an_asset,
     no_change_callback, physics_named, refused_kind, registers_on_named, resolved_only_at_attach,
     set_class, table_id_keys, value_accepted, value_fits, write_field,
 };
@@ -550,16 +550,12 @@ impl Artboard {
                         };
                         let supported = match &target {
                             Target::Existing(handle, _) => handle
-                                .with(|object| {
-                                    CoreRegistry::object_supports_property(
-                                        object,
-                                        (*property).into(),
-                                    )
-                                })
+                                .with(|object| batch_sets_property(object, kind, *property))
                                 .unwrap_or(false),
-                            Target::New(index) => CoreRegistry::object_supports_property(
+                            Target::New(index) => batch_sets_property(
                                 creates[*index].object.as_deref().expect("made at check"),
-                                (*property).into(),
+                                kind,
+                                *property,
                             ),
                         };
                         if !supported {

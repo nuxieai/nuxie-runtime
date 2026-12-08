@@ -9894,6 +9894,15 @@ impl CoreRegistry {
         ) {
             return;
         }
+        // Nuxie TextValueRun.pressable.
+        if crate::mechanical_port::source::text::text_value_run::TextValueRun::set_bool_property(
+            object.as_registry_any_mut(),
+            property_key,
+            value,
+            completion,
+        ) {
+            return;
+        }
         if crate::video::properties::field_id(property_key) == Some(4) {
             if let Some(video) = object
                 .as_registry_any_mut()
@@ -10640,6 +10649,15 @@ impl CoreRegistry {
         {
             return value;
         }
+        // Nuxie TextValueRun.pressable.
+        if let Some(value) =
+            crate::mechanical_port::source::text::text_value_run::TextValueRun::bool_property(
+                object.as_registry_any(),
+                property_key,
+            )
+        {
+            return value;
+        }
         if crate::video::properties::field_id(property_key) == Some(4) {
             return object
                 .as_registry_any()
@@ -11267,6 +11285,14 @@ impl CoreRegistry {
         if property_key
             == i32::from(
                 crate::mechanical_port::source::artboard_component_list::ArtboardComponentList::IS_PAGE_ROWS_PROPERTY_KEY,
+            )
+        {
+            return crate::mechanical_port::source::core::field_types::core_bool_type::CoreBoolType::ID;
+        }
+        // Nuxie TextValueRun.pressable is a bool.
+        if property_key
+            == i32::from(
+                crate::mechanical_port::source::text::text_value_run::TextValueRun::PRESSABLE_PROPERTY_KEY,
             )
         {
             return crate::mechanical_port::source::core::field_types::core_bool_type::CoreBoolType::ID;
@@ -60620,16 +60646,21 @@ impl crate::mechanical_port::source::core::CoreObject
         crate::mechanical_port::source::generated::text::text_value_run_base::TextValueRunBase::is_type_of(type_key)
     }
     fn clone_boxed(&self) -> Option<Box<dyn crate::mechanical_port::source::core::CoreObject>> {
-        {
-            let mut callbacks = Self::default();
-            Some(Box::new(self.base.clone_into(&mut callbacks)))
-        }
+        let mut callbacks = Self::default();
+        let mut cloned = self.base.clone_into(&mut callbacks);
+        cloned.set_pressable(self.pressable());
+        Some(Box::new(cloned))
     }
     fn deserialize(
         &mut self,
         property_key: u16,
         reader: &mut crate::mechanical_port::source::core::binary_reader::BinaryReader<'_>,
     ) -> bool {
+        // Nuxie TextValueRun.pressable (60050), a bool.
+        if property_key == crate::mechanical_port::source::text::text_value_run::TextValueRun::PRESSABLE_PROPERTY_KEY {
+            self.set_pressable(crate::mechanical_port::source::core::field_types::core_bool_type::CoreBoolType::deserialize(reader));
+            return true;
+        }
         let mut base = std::mem::take(&mut self.base);
         let result = base.deserialize(property_key, reader, self);
         self.base = base;

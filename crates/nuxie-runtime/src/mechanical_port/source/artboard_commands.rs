@@ -5254,4 +5254,524 @@ mod attach_order_tests {
             }
         }
     }
+
+    // ---- Real batches: the plan `check_commands` makes, then the tree ----
+
+    use super::super::artboard_commands_tests::{Live, flex_row_fixture, kind};
+
+    /// A CSS box `id` under `parent`: the box, its style `id + 1`, and its
+    /// CSS record `id + 2`.
+    fn css_box(id: CommandId, parent: ObjectRef, after: Option<ObjectRef>) -> Vec<Command> {
+        vec![
+            Command::Create {
+                id,
+                kind: LayoutComponentBase::TYPE_KEY,
+                parent: Some(parent),
+                after,
+            },
+            Command::Create {
+                id: id + 1,
+                kind: LayoutComponentStyleBase::TYPE_KEY,
+                parent: Some(ObjectRef::Id(id)),
+                after: None,
+            },
+            Command::Set {
+                object: ObjectRef::Id(id),
+                property: LayoutComponentBase::STYLE_ID_PROPERTY_KEY,
+                value: CommandValue::Id(ObjectRef::Id(id + 1)),
+            },
+            Command::Create {
+                id: id + 2,
+                kind: kind("LayoutCssStyle"),
+                parent: Some(ObjectRef::Id(id)),
+                after: Some(ObjectRef::Id(id + 1)),
+            },
+        ]
+    }
+
+    /// What one real batch gives: `attach_order` over the plan
+    /// `check_commands` makes, each create's id and new parent, and each
+    /// create's object once the batch applies.
+    struct Applied {
+        order: Vec<usize>,
+        parents: Vec<Option<usize>>,
+        kinds: Vec<u16>,
+        handles: Vec<CoreHandle>,
+    }
+
+    fn check_and_apply(live: &Live, commands: &[Command]) -> Result<Applied, String> {
+        let root = live.loaded(0);
+        let plan = Artboard::check_commands(&root, commands, Origin::Producer)
+            .map_err(|error| format!("check refused the batch: {error:?}"))?;
+        let order = Artboard::attach_order(&plan);
+        let parents = plan
+            .creates
+            .iter()
+            .map(|created| match created.parent {
+                Some(Target::New(parent)) => Some(parent),
+                _ => None,
+            })
+            .collect();
+        let kinds = plan.creates.iter().map(|created| created.kind).collect();
+        let ids: Vec<CommandId> = plan.creates.iter().map(|created| created.id).collect();
+        drop(plan);
+        live.apply(commands)
+            .map_err(|error| format!("apply refused the batch: {error:?}"))?;
+        let handles = ids.iter().map(|&id| live.object(id)).collect();
+        Ok(Applied {
+            order,
+            parents,
+            kinds,
+            handles,
+        })
+    }
+
+    /// The artboard's whole tree in preorder, from the artboard down, each
+    /// object at its first place (a box lists its style twice).
+    fn tree_preorder(live: &Live) -> Vec<CoreHandle> {
+        let mut seen: HashSet<CoreHandle> = HashSet::new();
+        let mut preorder = Vec::new();
+        let mut stack = vec![live.loaded(0)];
+        while let Some(object) = stack.pop() {
+            if !seen.insert(object.clone()) {
+                continue;
+            }
+            stack.extend(children_of(&object).into_iter().rev());
+            preorder.push(object);
+        }
+        preorder
+    }
+
+    fn ranks(order: &[usize]) -> Vec<usize> {
+        let mut rank = vec![usize::MAX; order.len()];
+        for (at, &index) in order.iter().enumerate() {
+            rank[index] = at;
+        }
+        rank
+    }
+
+    /// UNIV-8250 case 2, as the issue gives it: CSS box `P` holding `A` then
+    /// `B`, a non-layout `Node` `H` under `A`, a box `X` under `A` with
+    /// `after: H`, then a box `Child` under `H`.
+    ///
+    /// The check refuses this batch: a layout box is made only under a
+    /// layout box (`ParentNotLayoutBox`), so no batch brings `attach_order` a
+    /// box under a node. The test pins that refusal, then gives
+    /// `attach_order` the creates the batch names, with each box's style
+    /// records: `Child` is listed after its parent `H`, and `A`'s children
+    /// past its style records are `[H, X]`, listed in that order.
+    #[test]
+    fn univ_8250_case_2_box_under_a_node_under_a_box() {
+        let live = Live::load(&flex_row_fixture()).expect("flex row");
+        live.frame(0.0);
+        let mut commands = Vec::new();
+        commands.extend(css_box(
+            1000,
+            ObjectRef::Loaded(3),
+            Some(ObjectRef::Loaded(16)),
+        ));
+        commands.extend(css_box(
+            1100,
+            ObjectRef::Id(1000),
+            Some(ObjectRef::Id(1002)),
+        ));
+        commands.extend(css_box(
+            1200,
+            ObjectRef::Id(1000),
+            Some(ObjectRef::Id(1100)),
+        ));
+        commands.push(Command::Create {
+            id: 1300,
+            kind: NodeBase::TYPE_KEY,
+            parent: Some(ObjectRef::Id(1100)),
+            after: None,
+        });
+        commands.extend(css_box(
+            1400,
+            ObjectRef::Id(1100),
+            Some(ObjectRef::Id(1300)),
+        ));
+        commands.extend(css_box(1500, ObjectRef::Id(1300), None));
+
+        let refused = Artboard::check_commands(&live.loaded(0), &commands, Origin::Producer)
+            .err()
+            .map(|error| error.problem);
+        assert_eq!(
+            refused,
+            Some(BatchProblem::ParentNotLayoutBox(ObjectRef::Id(1300))),
+            "the check refuses a box made under a node"
+        );
+
+        let (creates, children) = creates_and_children(&commands);
+        let parents: Vec<Option<usize>> = creates
+            .iter()
+            .map(|created| match created.parent {
+                Some(Target::New(parent)) => Some(parent),
+                _ => None,
+            })
+            .collect();
+        let index = |id: CommandId| {
+            creates
+                .iter()
+                .position(|created| created.id == id)
+                .unwrap_or_else(|| panic!("{id} among the creates"))
+        };
+        let (a, a_style, a_css, h, x, child) = (
+            index(1100),
+            index(1101),
+            index(1102),
+            index(1300),
+            index(1400),
+            index(1500),
+        );
+        let order = order_for(creates);
+        let rank = ranks(&order);
+        for (index, parent) in parents.iter().enumerate() {
+            if let Some(parent) = *parent {
+                assert!(
+                    rank[parent] < rank[index],
+                    "create {index} listed before its parent {parent}: {order:?}"
+                );
+            }
+        }
+        assert!(
+            rank[h] < rank[child],
+            "Child ({child}) listed before its parent H ({h}): {order:?}"
+        );
+        let a_children: Vec<usize> = children[a]
+            .iter()
+            .copied()
+            .filter(|&each| each != a_style && each != a_css)
+            .collect();
+        assert_eq!(
+            a_children,
+            vec![h, x],
+            "A's children past its style records are not [H, X]"
+        );
+        assert!(
+            rank[h] < rank[x],
+            "X ({x}) listed before its earlier sibling H ({h}): {order:?}"
+        );
+    }
+
+    /// The creates of `commands` as `attach_order` takes them, each new
+    /// parent and `after` by its position among the creates, and each new
+    /// parent's final children as `sibling_seat_index` seats them.
+    fn creates_and_children(commands: &[Command]) -> (Vec<NewObject>, Vec<Vec<usize>>) {
+        let mut at: HashMap<CommandId, usize> = HashMap::new();
+        let mut creates: Vec<NewObject> = Vec::new();
+        let mut children: Vec<Vec<usize>> = Vec::new();
+        for command in commands {
+            let Command::Create {
+                id,
+                kind,
+                parent,
+                after,
+            } = command
+            else {
+                continue;
+            };
+            let new = |reference: &Option<ObjectRef>| match reference {
+                Some(ObjectRef::Id(id)) => Some(at[id]),
+                _ => None,
+            };
+            let (parent, after) = (new(parent), new(after));
+            let index = creates.len();
+            if let Some(parent) = parent {
+                let seat = sibling_seat_index(&children[parent], after.as_ref(), |&first| {
+                    let first = creates[first].kind;
+                    first == LayoutComponentStyleBase::TYPE_KEY
+                        || crate::mechanical_port::source::core::Core::has_ancestor(
+                            first,
+                            LayoutComponentStyleBase::TYPE_KEY,
+                        )
+                });
+                children[parent].insert(seat, index);
+            }
+            at.insert(*id, index);
+            creates.push(new_obj(*id, *kind, parent, after));
+            children.push(Vec::new());
+        }
+        (creates, children)
+    }
+
+    /// A small seeded generator (splitmix64), so a failing batch replays from
+    /// its seed alone.
+    struct Seeded(u64);
+
+    impl Seeded {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    /// A place a generated object can go: an object that holds children,
+    /// with the children it is known to hold for `after`, and whether it is
+    /// a layout box.
+    struct Holder {
+        at: ObjectRef,
+        children: Vec<ObjectRef>,
+        is_box: bool,
+    }
+
+    /// One generated batch over `flex_row`: layout boxes, nodes and shapes,
+    /// each with a random `after`, where the check takes them. A box goes
+    /// under an existing box or a box made earlier in the batch
+    /// (`ParentNotLayoutBox`); a node or shape goes under a box or node made
+    /// earlier in the batch (`ParentNotNew`). Answers the commands, a line
+    /// per object made, and whether every object made is a layout box.
+    fn generated_batch(seed: u64) -> (Vec<Command>, Vec<String>, bool) {
+        let mut rng = Seeded(seed);
+        // The row (3) and its boxes "a" (6), "b" (11) and "c" (16), with the
+        // children each holds in the fixture, fill records included.
+        let mut existing = vec![
+            Holder {
+                at: ObjectRef::Loaded(3),
+                children: [4, 5, 6, 11, 16].map(ObjectRef::Loaded).to_vec(),
+                is_box: true,
+            },
+            Holder {
+                at: ObjectRef::Loaded(6),
+                children: [7, 8, 9].map(ObjectRef::Loaded).to_vec(),
+                is_box: true,
+            },
+            Holder {
+                at: ObjectRef::Loaded(11),
+                children: [12, 13, 14].map(ObjectRef::Loaded).to_vec(),
+                is_box: true,
+            },
+            Holder {
+                at: ObjectRef::Loaded(16),
+                children: [17, 18, 19].map(ObjectRef::Loaded).to_vec(),
+                is_box: true,
+            },
+        ];
+        let mut made: Vec<Holder> = Vec::new();
+        let all_layout = rng.below(3) == 0;
+        let count = 1 + rng.below(10);
+        let mut next_id: CommandId = 1000;
+        let mut commands = Vec::new();
+        let mut lines = Vec::new();
+        for _ in 0..count {
+            // Nothing but a box goes under an existing object.
+            let what = if all_layout || made.is_empty() {
+                0
+            } else {
+                rng.below(4)
+            };
+            let is_box = what <= 1;
+            let takers: Vec<usize> = (0..made.len())
+                .filter(|&at| !is_box || made[at].is_box)
+                .collect();
+            let holder = if !is_box || (!takers.is_empty() && rng.below(4) != 0) {
+                let at = takers[rng.below(takers.len())];
+                &mut made[at]
+            } else {
+                let at = rng.below(existing.len());
+                &mut existing[at]
+            };
+            let after = if holder.children.is_empty() || rng.below(3) == 0 {
+                None
+            } else {
+                Some(holder.children[rng.below(holder.children.len())])
+            };
+            let parent = holder.at;
+            let id = next_id;
+            holder.children.push(ObjectRef::Id(id));
+            let (name, holds) = match what {
+                0 | 1 => {
+                    commands.extend(css_box(id, parent, after));
+                    next_id += 3;
+                    (
+                        "box",
+                        Some(vec![ObjectRef::Id(id + 1), ObjectRef::Id(id + 2)]),
+                    )
+                }
+                2 => {
+                    commands.push(Command::Create {
+                        id,
+                        kind: NodeBase::TYPE_KEY,
+                        parent: Some(parent),
+                        after,
+                    });
+                    next_id += 1;
+                    ("node", Some(Vec::new()))
+                }
+                _ => {
+                    commands.push(Command::Create {
+                        id,
+                        kind: ShapeBase::TYPE_KEY,
+                        parent: Some(parent),
+                        after,
+                    });
+                    next_id += 1;
+                    ("shape", None)
+                }
+            };
+            if let Some(children) = holds {
+                made.push(Holder {
+                    at: ObjectRef::Id(id),
+                    children,
+                    is_box,
+                });
+            }
+            lines.push(format!("{name} {id} under {parent:?} after {after:?}"));
+        }
+        (commands, lines, all_layout)
+    }
+
+    /// UNIV-8250: seeded generated mixed batches, each checked to its plan
+    /// and applied to `flex_row`. `attach_order` lists every parent before
+    /// its children, lists each new parent's children in the order of its
+    /// final child list, and, when every object made is a layout box, lists
+    /// each new top subtree in its preorder. Once the batch applies,
+    /// `object_order` lists the objects made (the boxes made, in a mixed
+    /// batch) in the tree's order.
+    #[test]
+    fn univ_8250_attach_order_holds_over_generated_mixed_batches() {
+        // Every seed runs; each failure prints its seed and batch, and the
+        // test fails at the end naming every failing seed.
+        let mut failing: Vec<u64> = Vec::new();
+        for case in 0..400u64 {
+            let seed = 0x8250_0000_u64 + case;
+            let run = std::panic::catch_unwind(move || check_generated_batch(seed));
+            if run.is_err() {
+                failing.push(seed);
+            }
+        }
+        assert!(failing.is_empty(), "failing seeds: {failing:#x?}");
+    }
+
+    /// One seed of `univ_8250_attach_order_holds_over_generated_mixed_batches`.
+    fn check_generated_batch(seed: u64) {
+        let (commands, lines, all_layout) = generated_batch(seed);
+        let context = || format!("seed {seed:#x}, batch:\n  {}", lines.join("\n  "));
+        let live = Live::load(&flex_row_fixture()).expect("flex row");
+        live.frame(0.0);
+        let applied = check_and_apply(&live, &commands)
+            .unwrap_or_else(|error| panic!("{}\n{error}", context()));
+        let len = applied.handles.len();
+        let rank = ranks(&applied.order);
+        assert!(
+            applied.order.len() == len && rank.iter().all(|&at| at < len),
+            "{}\nattach_order is not a permutation: {:?}",
+            context(),
+            applied.order
+        );
+        let index_of: HashMap<CoreHandle, usize> = applied
+            .handles
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(index, handle)| (handle, index))
+            .collect();
+
+        for (index, parent) in applied.parents.iter().enumerate() {
+            if let Some(parent) = *parent {
+                assert!(
+                    rank[parent] < rank[index],
+                    "{}\ncreate {index} listed before its parent {parent}: {:?}",
+                    context(),
+                    applied.order
+                );
+            }
+        }
+
+        // A box lists its style among its children twice, as upstream
+        // does (`LayoutComponent::on_added_dirty` adds it again), so each
+        // child counts at its first place.
+        let children: Vec<Vec<usize>> = applied
+            .handles
+            .iter()
+            .map(|handle| {
+                let mut kids: Vec<usize> = Vec::new();
+                for child in children_of(handle) {
+                    let index = *index_of.get(&child).unwrap_or_else(|| {
+                        panic!(
+                            "{}\na new object holds an object it did not make",
+                            context()
+                        )
+                    });
+                    if !kids.contains(&index) {
+                        kids.push(index);
+                    }
+                }
+                kids
+            })
+            .collect();
+        for (index, kids) in children.iter().enumerate() {
+            for pair in kids.windows(2) {
+                assert!(
+                    rank[pair[0]] < rank[pair[1]],
+                    "{}\nunder create {index}, final children {kids:?} listed out of order: {:?}",
+                    context(),
+                    applied.order
+                );
+            }
+        }
+
+        // Each new top subtree: a create whose parent existed before the
+        // batch, with its descendants. Seating takes each one's run of
+        // `attach_order` as its own block, so no order between them is
+        // asked for.
+        if all_layout {
+            for top in (0..len).filter(|&index| applied.parents[index].is_none()) {
+                let mut preorder = Vec::new();
+                let mut stack = vec![top];
+                while let Some(index) = stack.pop() {
+                    preorder.push(index);
+                    stack.extend(children[index].iter().rev());
+                }
+                let mut in_subtree = vec![false; len];
+                for &index in &preorder {
+                    in_subtree[index] = true;
+                }
+                let listed: Vec<usize> = applied
+                    .order
+                    .iter()
+                    .copied()
+                    .filter(|&index| in_subtree[index])
+                    .collect();
+                assert!(
+                    listed == preorder,
+                    "{}\nall-layout attach_order {:?} lists top subtree {top} as {listed:?}, not its preorder {preorder:?}",
+                    context(),
+                    applied.order
+                );
+            }
+        }
+
+        // What seating leaves: `object_order` lists the objects made in
+        // the tree's order. In an all-layout batch that is every object
+        // made; otherwise the layout boxes made, the order they are laid
+        // out, read aloud and focused in (a non-layout record keeps its
+        // batch place when nothing moves it, as a file writes it).
+        let counted = |index: &usize| all_layout || is_layout_kind(applied.kinds[*index]);
+        let seated: Vec<usize> = live
+            .loaded(0)
+            .with_downcast::<Artboard, _>(Artboard::ordered_objects)
+            .expect("live artboard")
+            .iter()
+            .filter_map(|object| index_of.get(object).copied())
+            .filter(counted)
+            .collect();
+        let in_tree: Vec<usize> = tree_preorder(&live)
+            .iter()
+            .filter_map(|object| index_of.get(object).copied())
+            .filter(counted)
+            .collect();
+        assert!(
+            seated == in_tree,
+            "{}\nobject_order lists the objects made as {seated:?}, the tree as {in_tree:?}",
+            context()
+        );
+    }
 }

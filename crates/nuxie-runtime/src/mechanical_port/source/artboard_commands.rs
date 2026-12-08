@@ -53,6 +53,59 @@ use std::ops::RangeInclusive;
 pub(super) mod artboard_motions;
 pub(crate) use artboard_motions::{ExitOwner, MotionTargets};
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct BatchPhaseTimings {
+    pub(crate) total: std::time::Duration,
+    pub(crate) seating_or_move: std::time::Duration,
+    pub(crate) other: std::time::Duration,
+    pub(crate) rebuild: std::time::Duration,
+    pub(crate) check: std::time::Duration,
+    pub(crate) create_non_seating: std::time::Duration,
+    pub(crate) drop: std::time::Duration,
+    pub(crate) set_and_motion: std::time::Duration,
+    pub(crate) post_rebuild: std::time::Duration,
+    pub(crate) rebuild_phases: RebuildPhaseTimings,
+}
+
+#[cfg(test)]
+thread_local! {
+    static RECORD_BATCH_TIMINGS: Cell<bool> = const { Cell::new(false) };
+    static LAST_CREATE_SEATING: Cell<std::time::Duration> =
+        const { Cell::new(std::time::Duration::ZERO) };
+    static LAST_BATCH_TIMINGS: Cell<BatchPhaseTimings> = const {
+        Cell::new(BatchPhaseTimings {
+            total: std::time::Duration::ZERO,
+            seating_or_move: std::time::Duration::ZERO,
+            other: std::time::Duration::ZERO,
+            rebuild: std::time::Duration::ZERO,
+            check: std::time::Duration::ZERO,
+            create_non_seating: std::time::Duration::ZERO,
+            drop: std::time::Duration::ZERO,
+            set_and_motion: std::time::Duration::ZERO,
+            post_rebuild: std::time::Duration::ZERO,
+            rebuild_phases: RebuildPhaseTimings {
+                forget: std::time::Duration::ZERO,
+                collect_special: std::time::Duration::ZERO,
+                clips_and_masks: std::time::Duration::ZERO,
+                tree_cascades: std::time::Duration::ZERO,
+                wire_dependencies: std::time::Duration::ZERO,
+                derive_drawables: std::time::Duration::ZERO,
+                sort_dependencies: std::time::Duration::ZERO,
+                draw_targets: std::time::Duration::ZERO,
+                component_graph: std::time::Duration::ZERO,
+                owes_build_and_clips: std::time::Duration::ZERO,
+            },
+        })
+    };
+}
+
+#[cfg(test)]
+#[inline]
+fn batch_timing_now() -> Option<std::time::Instant> {
+    RECORD_BATCH_TIMINGS.with(|flag| flag.get().then(std::time::Instant::now))
+}
+
 /// The id a `Create` gives an object, a `Play` gives a motion, and a motion
 /// report carries. The ids given on an instance increase over its life
 /// (`IdMark`), so none is given twice, and they are 64 bits wide end to end (the producer's counter, the command buffer,
@@ -2234,6 +2287,15 @@ impl Artboard {
         origin: Origin,
         route: WriteRoute<'_>,
     ) -> Result<BatchApplied, BatchError> {
+        #[cfg(test)]
+        let t_total = batch_timing_now();
+        #[cfg(test)]
+        let mut timings = BatchPhaseTimings::default();
+        #[cfg(test)]
+        if t_total.is_some() {
+            LAST_CREATE_SEATING.with(|slot| slot.set(std::time::Duration::ZERO));
+            set_record_rebuild_timings(true);
+        }
         let ready = root
             .with_downcast::<Artboard, _>(|artboard| {
                 artboard.is_instance && artboard.component_graph.is_some()
@@ -2245,7 +2307,13 @@ impl Artboard {
                 problem: BatchProblem::NotAnInstance,
             });
         }
+        #[cfg(test)]
+        let t_check = batch_timing_now();
         let mut plan = Self::check_commands(root, commands, origin)?;
+        #[cfg(test)]
+        if let Some(t) = t_check {
+            timings.check = t.elapsed();
+        }
         // A box that starts leaving goes out of layout: its parent's layout
         // children change, as for a drop.
         let exits_started = plan.motions.starts_exits();
@@ -2262,8 +2330,17 @@ impl Artboard {
             || plays_motions
             || binds_targets;
         let follows = Self::needs_tree_part_derived(rebuilt, &plan.sets);
+        #[cfg(test)]
+        let t_create = batch_timing_now();
         if !plan.creates.is_empty() {
             Self::apply_creates(root, &mut plan)?;
+        }
+        #[cfg(test)]
+        if let Some(t) = t_create {
+            let create_total = t.elapsed();
+            let create_seating = LAST_CREATE_SEATING.with(Cell::get);
+            timings.seating_or_move += create_seating;
+            timings.create_non_seating = create_total.saturating_sub(create_seating);
         }
         // Nothing after `apply_creates` can fail. Every live machine bound to
         // this artboard comes from its one owner (`ArtboardDirtyState::bound_machines`),
@@ -2304,15 +2381,29 @@ impl Artboard {
                 gone,
             );
         }
+        #[cfg(test)]
+        let t_drop = batch_timing_now();
         let mut removed = Vec::new();
         if !plan.drops.is_empty() {
             removed = Self::apply_drops(root, &plan);
             Self::forget_dropped_exits(root);
         }
+        #[cfg(test)]
+        if let Some(t) = t_drop {
+            timings.drop = t.elapsed();
+        }
+        #[cfg(test)]
+        let t_move = batch_timing_now();
         let mut deformed = Vec::new();
         if !plan.moves.is_empty() {
             deformed = Self::apply_moves(root, &plan);
         }
+        #[cfg(test)]
+        if let Some(t) = t_move {
+            timings.seating_or_move += t.elapsed();
+        }
+        #[cfg(test)]
+        let t_set = batch_timing_now();
         let hydrated_live = if !plan.creates.is_empty() {
             Self::hydrate_created_inputs_on_live_drawables(&plan.creates)
         } else {
@@ -2333,10 +2424,24 @@ impl Artboard {
             Self::apply_motions(root, &mut plan.motions, &plan.creates);
         debug_assert_eq!(!played.is_empty(), plays_motions);
         debug_assert_eq!(bound, binds_targets);
+        #[cfg(test)]
+        if let Some(t) = t_set {
+            timings.set_and_motion = t.elapsed();
+        }
+        #[cfg(test)]
+        let t_rebuild = batch_timing_now();
         if rebuilt {
             let status = Self::rebuild_derived_lists(root);
             debug_assert_eq!(status, StatusCode::Ok, "a checked instance rebuilds");
         }
+        #[cfg(test)]
+        if let Some(t) = t_rebuild {
+            timings.rebuild = t.elapsed();
+            timings.rebuild_phases = last_rebuild_timings();
+            set_record_rebuild_timings(false);
+        }
+        #[cfg(test)]
+        let t_post = batch_timing_now();
         if !plan.creates.is_empty() {
             Self::init_created_scripted_objects(&plan.creates, &hydrated_live);
         }
@@ -2409,6 +2514,18 @@ impl Artboard {
                     }
                 }
             });
+        }
+        #[cfg(test)]
+        if let Some(t) = t_post {
+            timings.post_rebuild = t.elapsed();
+        }
+        #[cfg(test)]
+        if let Some(t) = t_total {
+            timings.total = t.elapsed();
+            timings.other = timings
+                .total
+                .saturating_sub(timings.seating_or_move + timings.rebuild);
+            LAST_BATCH_TIMINGS.with(|slot| slot.set(timings));
         }
         Ok(receipt)
     }
@@ -2694,6 +2811,8 @@ impl Artboard {
 
         // Seat each existing parent's new children in one pass per parent
         // before computing tree intervals for `object_order` seating.
+        #[cfg(test)]
+        let t_seating = batch_timing_now();
         for (parent, placements) in &parent_groups {
             if placements.len() == 1 {
                 let (element, after) = &placements[0];
@@ -2725,6 +2844,10 @@ impl Artboard {
         root.with_downcast_mut::<Artboard, _>(|artboard| {
             artboard.object_order = Some(base_order);
         });
+        #[cfg(test)]
+        if let Some(t) = t_seating {
+            LAST_CREATE_SEATING.with(|slot| slot.set(t.elapsed()));
+        }
 
         let mut resynced_containers: HashSet<CoreHandle> = HashSet::new();
         for (parent, _) in &parent_groups {
@@ -4603,6 +4726,19 @@ impl RuntimeArtboardInstanceHandle {
     #[cfg(test)]
     pub(crate) fn apply_commands(&self, commands: &[Command]) -> Result<BatchApplied, BatchError> {
         Artboard::apply_commands(&self.core_handle(), commands, WriteRoute::default())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn apply_commands_timed(
+        &self,
+        commands: &[Command],
+    ) -> Result<(BatchApplied, BatchPhaseTimings), BatchError> {
+        RECORD_BATCH_TIMINGS.with(|flag| flag.set(true));
+        let result = Artboard::apply_commands(&self.core_handle(), commands, WriteRoute::default());
+        RECORD_BATCH_TIMINGS.with(|flag| flag.set(false));
+        set_record_rebuild_timings(false);
+        let timings = LAST_BATCH_TIMINGS.with(Cell::get);
+        result.map(|applied| (applied, timings))
     }
 
     /// The object a command id names, while it is live.

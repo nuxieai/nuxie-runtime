@@ -3215,85 +3215,64 @@ impl Artboard {
         Ok(())
     }
 
-    /// Our layer (UNIV-7604): the order in which `attach_created` attaches
-    /// `plan.creates` and `seat_blocks_batch` seats each new subtree into
-    /// `object_order`. A batch lists what it makes as a file does: in batch
-    /// order, which keeps interleaved file layouts (a rig's parts, skins and
-    /// constraints, CSS records written after the last box). Two kinds of
-    /// object are instead listed at their place in the tree, in their
-    /// parent's run and never past what follows them in the tree, the rule
-    /// `seat_blocks_batch` keeps for a parent that existed before:
+    /// Our layer (UNIV-7604, UNIV-8199, UNIV-8250): the order in which
+    /// `attach_created` attaches `plan.creates` and `seat_blocks_batch` seats
+    /// each new subtree into `object_order`. A batch lists what it makes as a
+    /// file does: in batch order, which keeps interleaved file layouts (a rig's
+    /// parts, skins and constraints, CSS records written after the last box).
+    /// Two kinds of object are instead constrained to their place in the tree,
+    /// in their parent's run and never past what follows them in the tree, the
+    /// rule `seat_blocks_batch` keeps for a parent that existed before:
     ///
     /// - A child seated before an earlier sibling via `sibling_seat_index`
-    ///   goes right before that sibling.
-    /// - A layout box appended to its parent goes right before the next
-    ///   sibling of its nearest new ancestor that has one, its parent
-    ///   included: boxes are laid out, read aloud and focused in tree order,
-    ///   and a box made in a box whose later siblings the batch made first
-    ///   is read before them (UNIV-8199).
+    ///   (together with its descendants) finishes before that sibling.
+    /// - A layout box (and any descendants of a box seated early) finishes
+    ///   before the next sibling of every new ancestor that has one: boxes are
+    ///   laid out, read aloud and focused in tree order, and a box made in a
+    ///   box whose later siblings the batch made first is read before them
+    ///   (UNIV-8199).
     ///
-    /// Whatever is made in such an object after it is listed in its run as
-    /// well. So every parent still attaches before its children, and every
-    /// typed child list (`children`, layout children, paints, paths, stops,
-    /// text runs) and `object_order` match the final `after` order.
+    /// Ordering is resolved as a priority topological sort (smallest batch
+    /// index first) over parent-before-child edges, exact `after` sibling
+    /// edges, and virtual end-of-subtree barriers, so parent-before-child,
+    /// exact sibling order, and layout tree order always hold simultaneously,
+    /// even when non-layout siblings or containers sit between layout boxes
+    /// (UNIV-8250). Every edge strictly increases tree pre-order rank, so the
+    /// graph is always acyclic.
     fn attach_order(plan: &Plan) -> Vec<usize> {
+        use std::cmp::Reverse;
+        use std::collections::BinaryHeap;
+
         let len = plan.creates.len();
         if len <= 1 {
             return (0..len).collect();
         }
-        let mut order_prev: Vec<Option<usize>> = vec![None; len];
-        let mut order_next: Vec<Option<usize>> = vec![None; len];
-        let mut order_head: Option<usize> = None;
-        let mut order_tail: Option<usize> = None;
 
+        let mut parent_of: Vec<Option<usize>> = vec![None; len];
         let mut first_child: Vec<Option<usize>> = vec![None; len];
         let mut last_child: Vec<Option<usize>> = vec![None; len];
         let mut sib_prev: Vec<Option<usize>> = vec![None; len];
         let mut sib_next: Vec<Option<usize>> = vec![None; len];
-        // Listed at its place in the tree rather than in batch order.
-        let mut placed = vec![false; len];
-
-        let order_push_back = |index: usize,
-                               head: &mut Option<usize>,
-                               tail: &mut Option<usize>,
-                               prev: &mut [Option<usize>],
-                               next: &mut [Option<usize>]| {
-            if let Some(last) = *tail {
-                next[last] = Some(index);
-                prev[index] = Some(last);
-                *tail = Some(index);
-            } else {
-                *head = Some(index);
-                *tail = Some(index);
-            }
-        };
-        let order_insert_before = |target: usize,
-                                   index: usize,
-                                   head: &mut Option<usize>,
-                                   prev: &mut [Option<usize>],
-                                   next: &mut [Option<usize>]| {
-            let before = prev[target];
-            prev[index] = before;
-            next[index] = Some(target);
-            prev[target] = Some(index);
-            if let Some(left) = before {
-                next[left] = Some(index);
-            } else {
-                *head = Some(index);
-            }
-        };
+        // Inside a subtree whose root was seated before an earlier-created
+        // sibling, so its descendants finish before that sibling.
+        let mut in_reordered = vec![false; len];
+        // Seated earlier than batch order because a layout box (or an ancestor
+        // of this node) sits under an ancestor whose next sibling already
+        // existed in this batch, so its descendants stay in its run.
+        let mut placed_early = vec![false; len];
+        // Must finish before the next sibling of every new ancestor that has
+        // one (layout boxes, descendants of early-placed boxes, and their
+        // ancestors by upward closure).
+        let mut bubble_to_ancestor = vec![false; len];
+        let mut any_reordered = false;
+        let mut any_placed_early = false;
 
         for (index, created) in plan.creates.iter().enumerate() {
             let Some(Target::New(parent)) = created.parent else {
-                order_push_back(
-                    index,
-                    &mut order_head,
-                    &mut order_tail,
-                    &mut order_prev,
-                    &mut order_next,
-                );
+                bubble_to_ancestor[index] = is_layout_kind(created.kind);
                 continue;
             };
+            parent_of[index] = Some(parent);
             let insert_after_sib = match created.after {
                 Some(Target::New(after)) => {
                     if after < index
@@ -3332,62 +3311,122 @@ impl Artboard {
                 last_child[parent] = Some(index);
             }
 
-            if let Some(next_sibling) = sib_next[index] {
-                placed[index] = true;
-                order_insert_before(
-                    next_sibling,
-                    index,
-                    &mut order_head,
-                    &mut order_prev,
-                    &mut order_next,
-                );
-                continue;
+            let layout = is_layout_kind(created.kind);
+            if sib_next[index].is_some() || in_reordered[parent] {
+                in_reordered[index] = true;
+                any_reordered = true;
             }
-            // Appended to its own parent. A layout box, or anything made in
-            // a placed ancestor, keeps to its place in the tree: what follows
-            // it there is the next sibling of its nearest new ancestor that
-            // has one (from the placed ancestor up), whether that sibling was
-            // made after the ancestor or the ancestor was seated before it.
-            // Seat it right before that sibling, at the end of the
-            // ancestor's run, which places it. Anything else, or with no
-            // such sibling, keeps exact batch order, and so does what is
-            // made in it later.
-            let mut bound = is_layout_kind(created.kind);
-            let mut ancestor = parent;
-            let before_sibling = loop {
-                bound |= placed[ancestor];
-                if bound && let Some(next_sibling) = sib_next[ancestor] {
-                    break Some(next_sibling);
+            let early = if placed_early[parent] {
+                true
+            } else if layout {
+                let mut ancestor = parent;
+                loop {
+                    if sib_next[ancestor].is_some() {
+                        break true;
+                    }
+                    match parent_of[ancestor] {
+                        Some(above) => ancestor = above,
+                        None => break false,
+                    }
                 }
-                match plan.creates[ancestor].parent {
-                    Some(Target::New(above)) => ancestor = above,
-                    _ => break None,
-                }
-            };
-            placed[index] = before_sibling.is_some();
-            if let Some(next_sibling) = before_sibling {
-                order_insert_before(
-                    next_sibling,
-                    index,
-                    &mut order_head,
-                    &mut order_prev,
-                    &mut order_next,
-                );
             } else {
-                order_push_back(
-                    index,
-                    &mut order_head,
-                    &mut order_tail,
-                    &mut order_prev,
-                    &mut order_next,
-                );
+                false
+            };
+            if early {
+                placed_early[index] = true;
+                any_placed_early = true;
+            }
+            bubble_to_ancestor[index] = layout || early;
+        }
+
+        // Fast path: when nothing was seated before an earlier sibling and no
+        // layout box arrived after an ancestor's later sibling, every DAG edge
+        // points forward in batch order.
+        if !any_reordered && !any_placed_early {
+            return (0..len).collect();
+        }
+
+        // Close `bubble_to_ancestor` upward to parents. Every new parent has
+        // index < child, so one reverse pass closes the entire forest.
+        for index in (0..len).rev() {
+            if bubble_to_ancestor[index]
+                && let Some(parent) = parent_of[index]
+            {
+                bubble_to_ancestor[parent] = true;
             }
         }
+
+        // O(1) edges per node over real nodes `0..len` and virtual subtree
+        // completion barriers `end[0..len]`:
+        // - `parent -> first_child[parent]` and `u -> sib_next[u]` enforce
+        //   parent-before-child and exact `after` sibling order;
+        // - `u -> end[u]`;
+        // - `end[u] -> end[parent]` when `bubble_to_ancestor[u] || in_reordered[parent]`;
+        // - `end[u] -> sib_next[u]` when `bubble_to_ancestor[u] || in_reordered[u]`.
+        let mut real_indeg = vec![0u8; len];
+        let mut barrier_indeg = vec![1usize; len];
+        for index in 0..len {
+            if let Some(first) = first_child[index] {
+                real_indeg[first] += 1;
+            }
+            if let Some(next) = sib_next[index] {
+                real_indeg[next] += 1;
+                if bubble_to_ancestor[index] || in_reordered[index] {
+                    real_indeg[next] += 1;
+                }
+            }
+            if let Some(parent) = parent_of[index]
+                && (bubble_to_ancestor[index] || in_reordered[parent])
+            {
+                barrier_indeg[parent] += 1;
+            }
+        }
+
+        let mut ready_real: BinaryHeap<Reverse<usize>> = BinaryHeap::with_capacity(len);
+        let mut ready_barriers: Vec<usize> = Vec::with_capacity(len);
+        for index in 0..len {
+            if real_indeg[index] == 0 {
+                ready_real.push(Reverse(index));
+            }
+        }
+
         let mut order = Vec::with_capacity(len);
-        let mut cursor = order_head;
-        while let Some(idx) = cursor {
-            order.push(idx);
-            cursor = order_next[idx];
+        while let Some(Reverse(index)) = ready_real.pop() {
+            order.push(index);
+            if let Some(first) = first_child[index] {
+                real_indeg[first] -= 1;
+                if real_indeg[first] == 0 {
+                    ready_real.push(Reverse(first));
+                }
+            }
+            if let Some(next) = sib_next[index] {
+                real_indeg[next] -= 1;
+                if real_indeg[next] == 0 {
+                    ready_real.push(Reverse(next));
+                }
+            }
+            barrier_indeg[index] -= 1;
+            if barrier_indeg[index] == 0 {
+                ready_barriers.push(index);
+            }
+            while let Some(done) = ready_barriers.pop() {
+                if let Some(next) = sib_next[done]
+                    && (bubble_to_ancestor[done] || in_reordered[done])
+                {
+                    real_indeg[next] -= 1;
+                    if real_indeg[next] == 0 {
+                        ready_real.push(Reverse(next));
+                    }
+                }
+                if let Some(parent) = parent_of[done]
+                    && (bubble_to_ancestor[done] || in_reordered[parent])
+                {
+                    barrier_indeg[parent] -= 1;
+                    if barrier_indeg[parent] == 0 {
+                        ready_barriers.push(parent);
+                    }
+                }
+            }
         }
         debug_assert_eq!(order.len(), len);
         order
@@ -4861,5 +4900,231 @@ impl RuntimeArtboardInstanceHandle {
     /// The tree revision of this instance; see `Artboard::tree_revision`.
     pub fn tree_revision(&self) -> u64 {
         self.with_artboard(|artboard| artboard.tree_revision())
+    }
+}
+
+#[cfg(test)]
+mod attach_order_tests {
+    use super::*;
+    use crate::mechanical_port::source::generated::{
+        node_base::NodeBase, shapes::shape_base::ShapeBase,
+    };
+
+    fn new_obj(id: CommandId, kind: u16, parent: Option<usize>, after: Option<usize>) -> NewObject {
+        NewObject {
+            command: id as usize,
+            id,
+            kind,
+            object: None,
+            handle: None,
+            slot: id as usize,
+            parent: parent.map(Target::New),
+            after: after.map(Target::New),
+            asset: None,
+            physics: None,
+        }
+    }
+
+    fn order_for(creates: Vec<NewObject>) -> Vec<usize> {
+        let plan = Plan {
+            creates,
+            sets: Vec::new(),
+            drops: Vec::new(),
+            dropped: HashSet::new(),
+            leaving_now: HashSet::new(),
+            moves: Vec::new(),
+            motions: artboard_motions::MotionPlan::default(),
+            mark: IdMark::default(),
+        };
+        Artboard::attach_order(&plan)
+    }
+
+    fn pos(order: &[usize], idx: usize) -> usize {
+        order
+            .iter()
+            .position(|&v| v == idx)
+            .unwrap_or_else(|| panic!("index {idx} missing from {order:?}"))
+    }
+
+    /// UNIV-8250 case 2: a layout box `Child` created under a non-layout
+    /// `Node` `H` under `A` (with or without a later layout sibling `X` after
+    /// `H`) must never precede its own parent `H`, and must precede both `X`
+    /// and `A`'s later sibling `B`.
+    #[test]
+    fn univ_8250_attach_order_never_places_child_before_non_layout_parent() {
+        for with_x in [true, false] {
+            let mut creates = vec![
+                new_obj(1, LayoutComponentBase::TYPE_KEY, None, None),
+                new_obj(2, LayoutComponentBase::TYPE_KEY, Some(0), None),
+                new_obj(3, LayoutComponentBase::TYPE_KEY, Some(0), Some(1)),
+                new_obj(4, NodeBase::TYPE_KEY, Some(1), None),
+            ];
+            let x_idx = if with_x {
+                creates.push(new_obj(5, LayoutComponentBase::TYPE_KEY, Some(1), Some(3)));
+                Some(4)
+            } else {
+                None
+            };
+            let child_idx = creates.len();
+            creates.push(new_obj(6, LayoutComponentBase::TYPE_KEY, Some(3), None));
+
+            let order = order_for(creates);
+            assert!(
+                pos(&order, 0) < pos(&order, 1)
+                    && pos(&order, 1) < pos(&order, 3)
+                    && pos(&order, 3) < pos(&order, child_idx)
+                    && pos(&order, child_idx) < pos(&order, 2),
+                "with_x={with_x}: expected P(0) < A(1) < H(3) < Child({child_idx}) < B(2), got {order:?}"
+            );
+            if let Some(x) = x_idx {
+                assert!(
+                    pos(&order, 3) < pos(&order, child_idx)
+                        && pos(&order, child_idx) < pos(&order, x)
+                        && pos(&order, x) < pos(&order, 2),
+                    "with_x=true: expected H(3) < Child({child_idx}) < X({x}) < B(2), got {order:?}"
+                );
+            }
+        }
+    }
+
+    /// UNIV-8250 case 1 and 3 directly on `attach_order`, plus preserving
+    /// trailing non-layout batch order when nothing forces a move.
+    #[test]
+    fn univ_8250_attach_order_cases_and_trailing_preservation() {
+        // Case 1: P, A, B, Shape H under A, Box X under A after H -> [P, A, H, X, B]
+        let order1 = order_for(vec![
+            new_obj(1, LayoutComponentBase::TYPE_KEY, None, None),
+            new_obj(2, LayoutComponentBase::TYPE_KEY, Some(0), None),
+            new_obj(3, LayoutComponentBase::TYPE_KEY, Some(0), Some(1)),
+            new_obj(4, ShapeBase::TYPE_KEY, Some(1), None),
+            new_obj(5, LayoutComponentBase::TYPE_KEY, Some(1), Some(3)),
+        ]);
+        assert_eq!(order1, vec![0, 1, 3, 4, 2]);
+
+        // Case 3: P, A, B, Shape H under A, Box X under A after None -> A < X < B and X < H
+        let order3 = order_for(vec![
+            new_obj(1, LayoutComponentBase::TYPE_KEY, None, None),
+            new_obj(2, LayoutComponentBase::TYPE_KEY, Some(0), None),
+            new_obj(3, LayoutComponentBase::TYPE_KEY, Some(0), Some(1)),
+            new_obj(4, ShapeBase::TYPE_KEY, Some(1), None),
+            new_obj(5, LayoutComponentBase::TYPE_KEY, Some(1), None),
+        ]);
+        assert_eq!(order3, vec![0, 1, 4, 2, 3]);
+
+        // Trailing non-layout records stay in exact batch order when unconstrained.
+        let trailing = order_for(vec![
+            new_obj(1, LayoutComponentBase::TYPE_KEY, None, None),
+            new_obj(2, LayoutComponentBase::TYPE_KEY, Some(0), None),
+            new_obj(3, LayoutComponentBase::TYPE_KEY, Some(0), Some(1)),
+            new_obj(4, ShapeBase::TYPE_KEY, Some(1), None),
+            new_obj(5, ShapeBase::TYPE_KEY, Some(2), None),
+        ]);
+        assert_eq!(trailing, vec![0, 1, 2, 3, 4]);
+    }
+
+    /// UNIV-8250: randomized invariant check over 500 mixed layout/non-layout
+    /// trees with arbitrary `after: None` and `after: sibling` placements.
+    /// Verifies permutation, parent-before-child, exact sibling order, and
+    /// layout-box-before-ancestor-later-sibling simultaneously on every case.
+    #[test]
+    fn univ_8250_attach_order_preserves_all_invariants_on_random_mixed_trees() {
+        let mut seed = 0x8250_u64;
+        let mut next_u64 = || {
+            seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = seed;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+        let kinds = [
+            LayoutComponentBase::TYPE_KEY,
+            LayoutComponentBase::TYPE_KEY,
+            NodeBase::TYPE_KEY,
+            ShapeBase::TYPE_KEY,
+            LayoutComponentStyleBase::TYPE_KEY,
+        ];
+
+        for case in 0..500 {
+            let n = 3 + (next_u64() as usize % 24);
+            let mut creates: Vec<NewObject> = Vec::with_capacity(n);
+            let mut children: Vec<Vec<usize>> = vec![Vec::new(); n];
+            let mut parents: Vec<Option<usize>> = vec![None; n];
+            for idx in 0..n {
+                let kind = kinds[next_u64() as usize % kinds.len()];
+                let parent = if idx == 0 || next_u64() % 8 == 0 {
+                    None
+                } else {
+                    Some(next_u64() as usize % idx)
+                };
+                let after = match parent {
+                    None => None,
+                    Some(p) => {
+                        let sibs = &children[p];
+                        if sibs.is_empty() || next_u64() % 3 == 0 {
+                            None
+                        } else {
+                            Some(sibs[next_u64() as usize % sibs.len()])
+                        }
+                    }
+                };
+                if let Some(p) = parent {
+                    let seat = sibling_seat_index(&children[p], after.as_ref(), |&first| {
+                        let k = creates[first].kind;
+                        k == LayoutComponentStyleBase::TYPE_KEY
+                            || crate::mechanical_port::source::core::Core::has_ancestor(
+                                k,
+                                LayoutComponentStyleBase::TYPE_KEY,
+                            )
+                    });
+                    children[p].insert(seat, idx);
+                }
+                parents[idx] = parent;
+                creates.push(new_obj((idx + 1) as CommandId, kind, parent, after));
+            }
+
+            let kinds_copy: Vec<u16> = creates.iter().map(|c| c.kind).collect();
+            let order = order_for(creates);
+            assert_eq!(order.len(), n, "case {case}: length mismatch");
+            let mut rank = vec![usize::MAX; n];
+            for (r, &idx) in order.iter().enumerate() {
+                assert_eq!(rank[idx], usize::MAX, "case {case}: duplicate {idx}");
+                rank[idx] = r;
+            }
+            for idx in 0..n {
+                // 1. Parent before child.
+                if let Some(p) = parents[idx] {
+                    assert!(
+                        rank[p] < rank[idx],
+                        "case {case}: child {idx} before parent {p} in {order:?}"
+                    );
+                }
+                // 2. Exact sibling order.
+                for pair in children[idx].windows(2) {
+                    assert!(
+                        rank[pair[0]] < rank[pair[1]],
+                        "case {case}: sibling {} after {} under {idx} in {order:?}",
+                        pair[0],
+                        pair[1]
+                    );
+                }
+                // 3. Layout box before every later sibling of every new ancestor.
+                if is_layout_kind(kinds_copy[idx]) {
+                    let mut cur = idx;
+                    while let Some(p) = parents[cur] {
+                        let cur_pos = children[p]
+                            .iter()
+                            .position(|&c| c == cur)
+                            .expect("child in parent");
+                        for &later in &children[p][cur_pos + 1..] {
+                            assert!(
+                                rank[idx] < rank[later],
+                                "case {case}: layout box {idx} after ancestor {cur}'s later sibling {later} in {order:?}"
+                            );
+                        }
+                        cur = p;
+                    }
+                }
+            }
+        }
     }
 }

@@ -1704,3 +1704,304 @@ fn android_hardware_buffer_frames_validate_before_importing() {
         nux_renderer_android_vulkan_free(other);
     }
 }
+
+/// A record of `owner` with each property named.
+fn named_record(owner: &str, properties: Vec<(&str, V)>) -> R {
+    let definition = nuxie_schema::definition_by_name(owner).unwrap();
+    let key = |name: &str| {
+        std::iter::once(definition.name)
+            .chain(definition.ancestors.iter().copied())
+            .filter_map(nuxie_schema::definition_by_name)
+            .flat_map(|definition| definition.properties)
+            .find(|property| property.name == name)
+            .unwrap_or_else(|| panic!("{owner}.{name}"))
+            .key
+            .int
+    };
+    R {
+        type_key: definition.type_key.int,
+        properties: properties
+            .into_iter()
+            .map(|(name, value)| P {
+                key: key(name),
+                value,
+            })
+            .collect(),
+    }
+}
+
+/// A file with a video asset "clip" whose artboard, 200 by 200, holds a box
+/// (1) with its style (2) and a video (3) of "clip" that plays at once; or,
+/// when `empty`, nothing.
+fn clip_scene(empty: bool) -> Vec<u8> {
+    let mut records = vec![
+        named_record("Backboard", vec![]),
+        named_record(
+            "VideoAsset",
+            vec![
+                ("name", V::String("clip".into())),
+                ("sourceKey", V::String("assets/clip.mp4".into())),
+                ("width", V::Double(64.0)),
+                ("height", V::Double(32.0)),
+            ],
+        ),
+        named_record(
+            "Artboard",
+            vec![("width", V::Double(200.0)), ("height", V::Double(200.0))],
+        ),
+    ];
+    if !empty {
+        records.extend([
+            named_record(
+                "LayoutComponent",
+                vec![("parentId", V::Uint(0)), ("styleId", V::Uint(2))],
+            ),
+            named_record("LayoutComponentStyle", vec![("parentId", V::Uint(1))]),
+            named_record(
+                "Video",
+                vec![
+                    ("parentId", V::Uint(1)),
+                    ("assetId", V::Uint(0)),
+                    ("autoplay", V::Uint(1)),
+                ],
+            ),
+        ]);
+    }
+    nuxie_binary::encode_runtime_file(
+        &nuxie_binary::RuntimeFile::from_fixture_records(records).unwrap(),
+    )
+    .unwrap()
+}
+
+/// Command buffers a driver applies to its artboard's root, one in the
+/// first round of each step, with the status of each.
+#[derive(Default)]
+struct Batches {
+    buffers: std::collections::VecDeque<Vec<u8>>,
+    statuses: Vec<NuxStatus>,
+}
+
+unsafe extern "C" fn apply_next_batch(
+    context: *mut c_void,
+    round: *const NuxPlayerDriverRound,
+    writer: *mut NuxSceneWriter,
+) -> NuxStatus {
+    let batches = unsafe { &mut *context.cast::<Batches>() };
+    if unsafe { (*round).index } != 0 {
+        return NuxStatus::Ok;
+    }
+    let Some(bytes) = batches.buffers.pop_front() else {
+        return NuxStatus::Ok;
+    };
+    let root = NuxSceneObject {
+        struct_size: size_of::<NuxSceneObject>() as u32,
+        local_id: 0,
+        path: ptr::null(),
+        path_len: 0,
+        row_keys: ptr::null(),
+        row_key_count: 0,
+        created_id: 0,
+        object_kind: NUX_SCENE_COMMAND_OBJECT_LOADED,
+    };
+    let mut outcome: NuxSceneCommandOutcome = unsafe { std::mem::zeroed() };
+    outcome.struct_size = size_of::<NuxSceneCommandOutcome>() as u32;
+    let status = unsafe {
+        nux_scene_writer_apply_commands(writer, &root, bytes.as_ptr(), bytes.len(), &mut outcome)
+    };
+    batches.statuses.push(status);
+    NuxStatus::Ok
+}
+
+/// What the host reads of a video other than where it is.
+#[derive(Debug, PartialEq)]
+struct Listed {
+    asset: u32,
+    generation: u64,
+    state: u32,
+    wants_play: u32,
+    volume: f32,
+    rate: f32,
+    muted: u32,
+    source_key: String,
+    content_type: String,
+    priority: u32,
+    readiness: u32,
+    source_artboard_index: usize,
+}
+
+unsafe extern "C" fn list_video(data: *mut c_void, info: *const NuxVideoInfo) {
+    let listed = unsafe { &mut *data.cast::<Vec<(usize, Listed)>>() };
+    let info = unsafe { &*info };
+    let text = |view: NuxStringView| {
+        String::from_utf8(
+            unsafe { std::slice::from_raw_parts(view.data.cast::<u8>(), view.len) }.to_vec(),
+        )
+        .unwrap()
+    };
+    listed.push((
+        info.component_id,
+        Listed {
+            asset: info.asset_id,
+            generation: info.generation,
+            state: info.state,
+            wants_play: info.wants_play,
+            volume: info.volume,
+            rate: info.rate,
+            muted: info.muted,
+            source_key: text(info.source_key),
+            content_type: text(info.content_type),
+            priority: info.priority,
+            readiness: info.readiness,
+            source_artboard_index: info.source_artboard_index,
+        },
+    ));
+}
+
+unsafe fn listed_videos(player: *mut NuxPlayer) -> Vec<(usize, Listed)> {
+    let mut listed = Vec::new();
+    assert_eq!(
+        unsafe {
+            nux_player_visit_videos(player, Some(list_video), ptr::from_mut(&mut listed).cast())
+        },
+        NuxStatus::Ok
+    );
+    listed
+}
+
+unsafe fn step_once(player: *mut NuxPlayer) {
+    let step = NuxPlayerStep {
+        elapsed_seconds: 1.0 / 60.0,
+        ..NuxPlayerStep::default()
+    };
+    let mut result = ptr::null_mut();
+    unsafe {
+        assert_eq!(nux_player_step(player, &step, &mut result), NuxStatus::Ok);
+        nux_player_step_result_free(result);
+    }
+}
+
+/// UNIV-8236: a video made by command on the scene writer is listed by
+/// `nux_player_visit_videos` as the same video loaded from a file is, and
+/// takes decoder steps; once its box is dropped it is gone from the list
+/// and its id takes no step or command.
+#[test]
+fn a_video_made_by_command_is_listed_as_the_files_and_leaves_when_dropped() {
+    use nuxie_runtime::page_player::command_buffer::encode_commands;
+    use nuxie_runtime::source::artboard::{Command, CommandValue, ObjectRef};
+    unsafe extern "C" fn discard(_: *mut c_void, _: *const NuxVideoAction) {}
+    let kind = |name: &str| nuxie_schema::definition_by_name(name).unwrap().type_key.int;
+    let key =
+        |owner: &str, name: &str| named_record(owner, vec![(name, V::Uint(0))]).properties[0].key;
+    let made = encode_commands(&[
+        Command::Create {
+            id: 1,
+            kind: kind("LayoutComponent"),
+            parent: Some(ObjectRef::Loaded(0)),
+            after: None,
+        },
+        Command::Create {
+            id: 2,
+            kind: kind("LayoutComponentStyle"),
+            parent: Some(ObjectRef::Id(1)),
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(1),
+            property: key("LayoutComponent", "styleId"),
+            value: CommandValue::Id(ObjectRef::Id(2)),
+        },
+        Command::Create {
+            id: 3,
+            kind: kind("Video"),
+            parent: Some(ObjectRef::Id(1)),
+            after: Some(ObjectRef::Id(2)),
+        },
+        Command::Set {
+            object: ObjectRef::Id(3),
+            property: key("Video", "assetId"),
+            value: CommandValue::Asset("clip".into()),
+        },
+        Command::Set {
+            object: ObjectRef::Id(3),
+            property: key("Video", "autoplay"),
+            value: CommandValue::Unsigned(1),
+        },
+    ])
+    .unwrap();
+    let dropped = encode_commands(&[Command::Drop {
+        exit: None,
+        element: ObjectRef::Id(1),
+    }])
+    .unwrap();
+    let mut batches = Box::new(Batches {
+        buffers: [made, dropped].into(),
+        statuses: Vec::new(),
+    });
+    let mut handles = Vec::new();
+    let mut players = Vec::new();
+    for empty in [false, true] {
+        let bytes = clip_scene(empty);
+        let (mut file, mut artboard, mut player) =
+            (ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
+        unsafe {
+            assert_eq!(
+                import_video(
+                    bytes.as_ptr(),
+                    bytes.len(),
+                    &NuxRenderCallbacks::default(),
+                    &mut file
+                ),
+                NuxStatus::Ok
+            );
+            assert_eq!(
+                nux_artboard_instance_new(file, 0, &mut artboard),
+                NuxStatus::Ok
+            );
+            assert_eq!(nux_player_new_default(artboard, &mut player), NuxStatus::Ok);
+            if empty {
+                let driver = NuxPlayerDriver {
+                    struct_size: size_of::<NuxPlayerDriver>() as u32,
+                    context: (&raw mut *batches).cast::<c_void>(),
+                    drive: Some(apply_next_batch),
+                    release: None,
+                };
+                assert_eq!(nux_player_driver_set(player, &driver), NuxStatus::Ok);
+            }
+            step_once(player);
+        }
+        handles.push((file, artboard));
+        players.push(player);
+    }
+    let (from_file, by_command) = (players[0], players[1]);
+    unsafe {
+        assert_eq!(batches.statuses, [NuxStatus::Ok]);
+        let file_listed = listed_videos(from_file);
+        let made_listed = listed_videos(by_command);
+        assert_eq!(file_listed.len(), 1);
+        assert_eq!(made_listed.len(), 1);
+        assert_eq!(made_listed[0].1, file_listed[0].1);
+        assert_eq!(made_listed[0].1.wants_play, 1);
+        let id = made_listed[0].0;
+        assert_eq!(
+            nux_player_video_step(by_command, id, 0, 0, 0.0, Some(discard), ptr::null_mut()),
+            NuxStatus::Ok
+        );
+
+        step_once(by_command);
+        assert_eq!(batches.statuses, [NuxStatus::Ok, NuxStatus::Ok]);
+        assert!(listed_videos(by_command).is_empty());
+        assert_eq!(
+            nux_player_video_step(by_command, id, 0, 0, 0.0, Some(discard), ptr::null_mut()),
+            NuxStatus::NotFound
+        );
+        assert_eq!(
+            nux_player_video_command(by_command, id, 1, 0.0, 0),
+            NuxStatus::NotFound
+        );
+        for (player, (file, artboard)) in players.into_iter().zip(handles) {
+            assert_eq!(nux_player_free(player), NuxStatus::Ok);
+            assert_eq!(nux_artboard_instance_free(artboard), NuxStatus::Ok);
+            assert_eq!(nux_file_free(file), NuxStatus::Ok);
+        }
+    }
+}

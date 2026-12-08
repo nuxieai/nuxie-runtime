@@ -307,6 +307,35 @@ impl LinearAnimationInstance {
             );
         }
     }
+
+    /// Collect every non-callback property key this exit instance keys on
+    /// `target` that has already reached its first keyframe at `self.time`
+    /// (UNIV-8247).
+    pub(crate) fn collect_active_exit_properties_for(
+        &self,
+        target: &CoreHandle,
+        out: &mut Vec<u32>,
+    ) {
+        let reverse = self.directed_speed() < 0.0;
+        if let Some(targets) = &self.targets {
+            self.animation.collect_active_exit_properties_for(
+                &|slot| targets.resolve(slot),
+                target,
+                self.time,
+                reverse,
+                out,
+            );
+        } else if let Some(artboard) = self.scene.artboard_instance_ref().upgrade() {
+            let root = artboard.core_handle();
+            self.animation.collect_active_exit_properties_for(
+                &|id| root.with_artboard(|a| a.resolve_handle(id)).flatten(),
+                target,
+                self.time,
+                reverse,
+                out,
+            );
+        }
+    }
     pub fn did_loop(&self) -> bool {
         self.did_loop
     }

@@ -5302,3 +5302,294 @@ fn reversed_delayed_exit_holds_live_value_and_end_pose() {
         "box 100 should be dropped at elapsed=0.3"
     );
 }
+
+/// UNIV-8247 round 2 (finding 1): a flex-grown box authored width 100 and
+/// drawn 200 wide whose exit keys CSS width starting after a delay (0.5s) must
+/// hold its grown width 200 through the delay window, then switch to keyed
+/// sizing at 0.5s (even when the first keyframe equals authored 100).
+#[test]
+fn delayed_width_exit_on_flex_grown_box_holds_grown_width_through_delay_then_solves_keyed_width() {
+    use crate::css_layout::keys;
+
+    for (label, frames, samples) in [
+        (
+            "delayed 200 to 0",
+            &[(30u32, 200.0f32), (60, 0.0)][..],
+            &[
+                (0.0f32, 200.0f32),
+                (0.25, 200.0),
+                (0.25, 200.0),
+                (0.25, 100.0),
+            ][..],
+        ),
+        (
+            "delayed authored 100 to 0",
+            &[(30u32, 100.0f32), (60, 0.0)][..],
+            &[
+                (0.0f32, 200.0f32),
+                (0.25, 200.0),
+                (0.25, 100.0),
+                (0.25, 50.0),
+            ][..],
+        ),
+    ] {
+        let live = Live::load(&fixtures::flex_row()).expect("flex row");
+        let mut commands = vec![
+            plain_drop(ObjectRef::Loaded(6)),
+            plain_drop(ObjectRef::Loaded(11)),
+            plain_drop(ObjectRef::Loaded(16)),
+        ];
+        commands.extend(sized_box_commands(
+            10,
+            ObjectRef::Loaded(3),
+            None,
+            Some(200.0),
+            Some(40.0),
+            fixtures::GREEN,
+        ));
+        commands.push(set(
+            12,
+            "LayoutCssStyle",
+            "display",
+            CommandValue::Unsigned(1),
+        ));
+        commands.extend(sized_box_commands(
+            100,
+            ObjectRef::Id(10),
+            None,
+            Some(100.0),
+            Some(40.0),
+            fixtures::RED,
+        ));
+        commands.push(set(
+            102,
+            "LayoutCssStyle",
+            "flexGrow",
+            CommandValue::Number(1.0),
+        ));
+        commands.extend(keyed_double_frames(1000, keys::WIDTH_KIND + 1, frames));
+        live.apply(&commands).expect("setup");
+        live.frame(0.0);
+
+        let before = frame_of(&live.object(100));
+        assert!(
+            (before.2 - 200.0).abs() < 1e-3 && (before.3 - 40.0).abs() < 1e-3,
+            "{label}: expected flex-grown size (200, 40) before leaving, got {before:?}"
+        );
+
+        live.apply(&[exit(ObjectRef::Id(100), 1000, &[Some(ObjectRef::Id(102))])])
+            .expect("100 leaves");
+
+        let mut total = 0.0;
+        for &(dt, expected_w) in samples {
+            total += dt;
+            live.frame(dt);
+            let got = frame_of(&live.object(100));
+            assert!(
+                (got.2 - expected_w).abs() < 1e-3 && (got.3 - 40.0).abs() < 1e-3,
+                "{label} at t={total}: expected width {expected_w} (height 40), got {got:?}"
+            );
+        }
+        live.frame(0.3);
+        assert!(
+            live.instance.command_object(100).is_none(),
+            "{label}: box 100 should drop after 1.0s"
+        );
+    }
+}
+
+/// UNIV-8247 round 2 (finding 2): already-playing `Command::Play` linear
+/// motions and `Animator` state machines skip properties owned by an active
+/// exit during its delay window (matching `apply_follow`), while continuing to
+/// drive properties the exit does not key.
+#[test]
+fn playing_linear_and_animator_motions_skip_exit_owned_properties_during_delay() {
+    let scale_x_key = key("TransformComponent", "scaleX");
+    let scale_x = |object: &CoreHandle| {
+        CoreRegistry::get_double_handle(object, scale_x_key.into()).expect("scaleX")
+    };
+
+    for use_animator in [false, true] {
+        let label = if use_animator { "animator" } else { "linear" };
+        let live = two_boxes();
+        let mut setup = Vec::new();
+        // Motion definition 1000: opacity 0.4 -> 1.0 and scaleX 1.0 -> 2.0 over 1.0s.
+        setup.extend(delayed_double_tracks(
+            1000,
+            60,
+            None,
+            &[
+                (OPACITY, &[(0, 0.4), (60, 1.0)]),
+                (scale_x_key, &[(0, 1.0), (60, 2.0)]),
+            ],
+        ));
+        let play_def = if use_animator {
+            // Animator 1500: one layer, Entry -> AnimationState(1000).
+            setup.extend([
+                part(1500, "StateMachine"),
+                part(1501, "StateMachineLayer"),
+                part(1502, "EntryState"),
+                part(1503, "StateTransition"),
+                set(
+                    1503,
+                    "StateTransition",
+                    "stateToId",
+                    CommandValue::Unsigned(1),
+                ),
+                part(1504, "AnimationState"),
+                set(
+                    1504,
+                    "AnimationState",
+                    "animationId",
+                    CommandValue::Id(ObjectRef::Id(1000)),
+                ),
+            ]);
+            1500
+        } else {
+            1000
+        };
+        // Delayed exit 2000: opacity starts at 0.5s (frame 30: 1.0 -> frame 60: 0.0).
+        setup.extend(delayed_double_tracks(
+            2000,
+            60,
+            None,
+            &[(OPACITY, &[(30, 1.0), (60, 0.0)])],
+        ));
+        live.apply(&setup).expect("setup defs");
+
+        // Start playing the motion/animator on box 100 so opacity = 0.4, scaleX = 1.0.
+        live.apply(&[play(3000, play_def, &[Some(ObjectRef::Id(100))])])
+            .expect("play motion");
+        live.frame(0.0);
+        let obj = live.object(100);
+        assert!(
+            (opacity(&obj) - 0.4).abs() < 1e-4 && (scale_x(&obj) - 1.0).abs() < 1e-4,
+            "{label}: initial pose should be opacity=0.4, scaleX=1.0"
+        );
+
+        // Start delayed exit on box 100 (owns opacity from 0.5s..1.0s).
+        live.apply(&[fade_out(100, 2000)])
+            .expect("start delayed exit");
+
+        // At t = 0.0s and t = 0.25s: opacity stays 0.4 (held), scaleX animates to 1.25.
+        live.frame(0.0);
+        assert!(
+            (opacity(&obj) - 0.4).abs() < 1e-4,
+            "{label} at t=0.0: opacity should hold 0.4, got {}",
+            opacity(&obj)
+        );
+        live.frame(0.25);
+        assert!(
+            (opacity(&obj) - 0.4).abs() < 1e-4,
+            "{label} at t=0.25: opacity should still hold 0.4 during exit delay, got {}",
+            opacity(&obj)
+        );
+        assert!(
+            (scale_x(&obj) - 1.25).abs() < 1e-3,
+            "{label} at t=0.25: unowned scaleX should keep animating to 1.25, got {}",
+            scale_x(&obj)
+        );
+
+        // At t = 0.5s: exit enters its first keyframe (opacity = 1.0).
+        live.frame(0.25);
+        assert!(
+            (opacity(&obj) - 1.0).abs() < 1e-4,
+            "{label} at t=0.5: opacity should reach 1.0, got {}",
+            opacity(&obj)
+        );
+
+        // At t = 0.75s: exit interpolates opacity to 0.5.
+        live.frame(0.25);
+        assert!(
+            (opacity(&obj) - 0.5).abs() < 1e-4,
+            "{label} at t=0.75: opacity should interpolate to 0.5, got {}",
+            opacity(&obj)
+        );
+
+        // At t = 1.0s: exit ends and drops box 100.
+        live.frame(0.25);
+        assert!(
+            live.instance.command_object(100).is_none(),
+            "{label}: box 100 should be dropped at t=1.0"
+        );
+    }
+}
+
+/// UNIV-8247 round 2 (finding 3): a quantized exit whose sole/first keyframe
+/// sits at an f32-underflow terminal frame (e.g. frame 63 at 60 fps, where
+/// `(63.0_f32 / 60.0_f32 * 60.0_f32).floor() == 62.0`) must still apply that
+/// keyframe when the exit reaches frame 63.
+#[test]
+fn quantized_delayed_exit_applies_terminal_key_at_f32_underflow_frame() {
+    let live = Live::load(&fixtures::flex_row()).expect("flex row");
+    let mut commands = Vec::new();
+    // Outer box 100 and inner box 200 under 100.
+    commands.extend(box_commands(
+        100,
+        ObjectRef::Loaded(3),
+        Some(ObjectRef::Loaded(16)),
+        fixtures::BLUE,
+    ));
+    commands.extend(box_commands(
+        200,
+        ObjectRef::Id(100),
+        Some(ObjectRef::Id(103)),
+        fixtures::RED,
+    ));
+    commands.push(set(
+        200,
+        "WorldTransformComponent",
+        "opacity",
+        CommandValue::Number(0.4),
+    ));
+    // Outer exit 1000: 2.0s (120 frames at 60 fps) so inner box 200 remains
+    // observable after its own 63-frame exit ends.
+    commands.extend(delayed_double_tracks(
+        1000,
+        120,
+        None,
+        &[(OPACITY, &[(0, 1.0), (120, 0.0)])],
+    ));
+    // Inner exit 2000: quantized, 60 fps, duration 63, sole key at frame 63 -> 0.0.
+    commands.extend(delayed_double_tracks(
+        2000,
+        63,
+        None,
+        &[(OPACITY, &[(63, 0.0)])],
+    ));
+    commands.push(set(
+        2000,
+        "LinearAnimation",
+        "quantize",
+        CommandValue::Bool(true),
+    ));
+    live.apply(&commands).expect("setup nested quantized exit");
+    live.frame(0.0);
+
+    // Start inner exit first, then outer exit (so inner holds its end pose
+    // until outer ends at 2.0s).
+    live.apply(&[fade_out(200, 2000)]).expect("inner leaves");
+    live.apply(&[fade_out(100, 1000)]).expect("outer leaves");
+
+    let inner = live.object(200);
+    live.frame(0.0);
+    assert!(
+        (opacity(&inner) - 0.4).abs() < 1e-4,
+        "at t=0.0 inner opacity should hold 0.4, got {}",
+        opacity(&inner)
+    );
+    live.frame(1.0);
+    assert!(
+        (opacity(&inner) - 0.4).abs() < 1e-4,
+        "at t=1.0 (frame 60 < 63) inner opacity should hold 0.4, got {}",
+        opacity(&inner)
+    );
+    // Advance past 63/60 = 1.05s: inner exit ends at exact frame 63 and must
+    // apply its terminal key (0.0) instead of underflowing to frame 62.
+    live.frame(0.1);
+    assert!(
+        opacity(&inner).abs() < 1e-4,
+        "at t=1.1 (past frame 63) inner opacity must apply terminal key 0.0, got {}",
+        opacity(&inner)
+    );
+}

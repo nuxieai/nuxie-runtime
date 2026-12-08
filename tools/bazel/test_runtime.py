@@ -24,6 +24,9 @@ class RuntimeBuildTest(unittest.TestCase):
         self.pool_patch = patch.object(runtime, "pool_run_enabled", return_value=False)
         self.pool_patch.start()
         self.addCleanup(self.pool_patch.stop)
+        self.build_pool_patch = patch.object(runtime, "pool_build_enabled", return_value=False)
+        self.build_pool_patch.start()
+        self.addCleanup(self.build_pool_patch.stop)
         self.addCleanup(self.root_patch.stop)
 
     def package(self, name, extra="", library=True):
@@ -156,6 +159,27 @@ class RuntimeBuildTest(unittest.TestCase):
                 self.assertFalse(self.original_pool_run(["bazel"]))
             router.write_text("runtime_run_supported=4\ndef runtime_run_compatible(args): return True\n")
             self.assertFalse(self.original_pool_run(["bazel"]))
+
+    def test_runtime_checks_and_tests_use_installed_pool_without_querying_artifacts(self):
+        for operation, bazel_command in (("check", "build"), ("test", "test")):
+            with self.subTest(operation=operation), \
+                    patch.object(runtime, "packages_from_workspace", return_value={}), \
+                    patch.object(runtime, "materialize", return_value=["//runtime:portable"]), \
+                    patch.object(runtime, "bazel_command", return_value=["bazel", "--nosystem_rc"]), \
+                    patch.object(runtime, "pool_build_enabled", return_value=True), \
+                    patch.object(runtime.subprocess, "run", return_value=SimpleNamespace(returncode=0)) as run, \
+                    patch.object(runtime.subprocess, "check_output") as query, \
+                    patch.dict(os.environ, {"NUXIE_MODAL_OVERFLOW": "0"}, clear=True), \
+                    patch.object(sys, "argv", ["runtime.py", operation, "-p", "runtime"]):
+                self.assertEqual(runtime.main(), 0)
+                arguments = run.call_args.args[0]
+                self.assertTrue(arguments[2].endswith("/nuxie-homelab/rust/route.py"))
+                self.assertEqual(arguments[3:6], ["bazel", "--nosystem_rc", bazel_command])
+                self.assertIn("//runtime:portable", arguments)
+                self.assertNotIn("--test_env=NUXIE_MODAL_OVERFLOW", arguments)
+                self.assertEqual(os.environ["NUXIE_HOMELAB_EXPLICIT_ORACLES"], "1")
+                self.assertEqual(os.environ.get("NUXIE_BAZEL_NATIVE_CHECK"), "1" if operation == "check" else None)
+                query.assert_not_called()
 
     def test_failed_remote_program_still_publishes_its_newly_built_executable(self):
         retained = self.root / "retained/nuxie-codegen__bin"

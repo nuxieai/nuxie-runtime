@@ -7921,6 +7921,12 @@ impl LayoutComponent {
     /// Cascade layout animation and direction from `source` into `target` and
     /// its layout subtree (`cascade_layout_style_occurrence`).
     pub fn cascade_layout_style_from_occurrence(source: &CoreHandle, target: &CoreHandle) -> bool {
+        if !target
+            .with(|object| object.as_layout_component().is_some())
+            .unwrap_or(false)
+        {
+            return false;
+        }
         let Some((interpolation, time, direction)) = source
             .with(|object| {
                 let layout = object.as_layout_component()?;

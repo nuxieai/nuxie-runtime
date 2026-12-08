@@ -148,6 +148,7 @@ def materialize(options, packages):
             fixture_labels=["//:fixtures"], source_owner=owner, examples=authored,
             unit_tests=authored, integration_tests=authored,
             # The pool places a target by its tags (native_contract.platforms).
+            product_tags=["requires-macos"] if requires_macos(graph, name, include_dev=False) else [],
             test_tags=["requires-macos"] if requires_macos(graph, name) else []))
     labels = []
     for name in selected:

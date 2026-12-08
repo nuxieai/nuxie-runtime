@@ -971,6 +971,16 @@ impl File {
                         input.set_file(Some(self.self_handle.clone()));
                     });
                 }
+                crate::script_input_media::ScriptInputImage::TYPE_KEY => {
+                    object.with_downcast_mut::<crate::script_input_media::ScriptInputImage, _>(|input| {
+                        input.set_file(Some(self.self_handle.clone()));
+                    });
+                }
+                crate::script_input_media::ScriptInputVideo::TYPE_KEY => {
+                    object.with_downcast_mut::<crate::script_input_media::ScriptInputVideo, _>(|input| {
+                        input.set_file(Some(self.self_handle.clone()));
+                    });
+                }
                 _ => {}
             }
 

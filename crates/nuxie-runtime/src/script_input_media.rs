@@ -17,7 +17,7 @@ use crate::mechanical_port::source::{
     assets::{
         file_asset_referencer::FileAssetReferencer,
         image_asset::ImageAsset,
-        script_asset::{ScriptInput, ScriptInputBehavior},
+        script_asset::{ScriptAsset, ScriptInput, ScriptInputBehavior},
     },
     component::Component,
     core::{
@@ -27,6 +27,7 @@ use crate::mechanical_port::source::{
     },
     core_context::CoreContext,
     custom_property::CustomProperty,
+    file::RuntimeFileWeakHandle,
     generated::{
         assets::image_asset_base::ImageAssetBase,
         backboard_base::BackboardBase,
@@ -45,11 +46,42 @@ pub const SCRIPT_INPUT_IMAGE_ASSET_ID_PROPERTY_KEY: u16 = 60048;
 /// Property key for `ScriptInputVideo.assetId`.
 pub const SCRIPT_INPUT_VIDEO_ASSET_ID_PROPERTY_KEY: u16 = 60049;
 
+/// Resolve the owning `File` for a media script input on either an artboard
+/// component (imported or command-built) or a non-component scripted owner
+/// (such as `ScriptedDataConverter`).
+fn resolve_file(
+    artboard: Option<&CoreHandle>,
+    stored_file: Option<&RuntimeFileWeakHandle>,
+    scripted_object: Option<&CoreHandle>,
+) -> Option<RuntimeFileWeakHandle> {
+    artboard
+        .and_then(|board| board.with_downcast::<Artboard, _>(Artboard::file))
+        .or_else(|| stored_file.cloned())
+        .or_else(|| {
+            scripted_object
+                .and_then(|owner| {
+                    owner
+                        .with(|owner| {
+                            owner
+                                .as_scripted_object()
+                                .and_then(ScriptedObject::script_asset)
+                        })
+                        .flatten()
+                })
+                .and_then(|asset| {
+                    asset
+                        .with_downcast::<ScriptAsset, _>(ScriptAsset::file)
+                        .flatten()
+                })
+        })
+}
+
 /// Script input supplying an `ImageAsset` of the file to `self[name]`.
 pub struct ScriptInputImage {
     pub base: CustomProperty,
     script_input: ScriptInput,
     file_asset_referencer: FileAssetReferencer,
+    file: Option<RuntimeFileWeakHandle>,
     asset_id: u32,
 }
 
@@ -59,6 +91,7 @@ impl Default for ScriptInputImage {
             base: CustomProperty::default(),
             script_input: ScriptInput::default(),
             file_asset_referencer: FileAssetReferencer::default(),
+            file: None,
             asset_id: u32::MAX,
         }
     }
@@ -82,6 +115,10 @@ impl ScriptInputImage {
 
     pub fn asset(&self) -> Option<CoreHandle> {
         self.file_asset_referencer.asset()
+    }
+
+    pub fn set_file(&mut self, value: Option<RuntimeFileWeakHandle>) {
+        self.file = value;
     }
 
     fn name(&self) -> &str {
@@ -172,19 +209,29 @@ impl ScriptInputImage {
     /// scripted object dirty without rebuilding.
     pub fn set_asset_id_handle(owner: &CoreHandle, value: u32) -> bool {
         let _retained = owner.retain_arena();
-        let Some((current_id, artboard)) =
-            owner.with_downcast::<Self, _>(|input| (input.asset_id, input.base.artboard_handle()))
+        let Some((current_id, artboard, stored_file, scripted_object)) = owner
+            .with_downcast::<Self, _>(|input| {
+                (
+                    input.asset_id,
+                    input.base.artboard_handle(),
+                    input.file.clone(),
+                    input.script_input.scripted_object(),
+                )
+            })
         else {
             return false;
         };
         if current_id == value {
             return true;
         }
-        let resolved_asset = artboard
-            .and_then(|board| board.with_downcast::<Artboard, _>(Artboard::file))
-            .and_then(|file| file.with_file(|file| file.asset(value as usize)))
-            .flatten()
-            .filter(|asset| asset.is_type_of(ImageAssetBase::TYPE_KEY));
+        let resolved_asset = resolve_file(
+            artboard.as_ref(),
+            stored_file.as_ref(),
+            scripted_object.as_ref(),
+        )
+        .and_then(|file| file.with_file(|file| file.asset(value as usize)))
+        .flatten()
+        .filter(|asset| asset.is_type_of(ImageAssetBase::TYPE_KEY));
         let Some(sync) = owner.with_downcast_mut::<Self, _>(|input| {
             input.asset_id = value;
             input
@@ -265,6 +312,7 @@ impl CoreObject for ScriptInputImage {
     fn clone_boxed(&self) -> Option<Box<dyn CoreObject>> {
         let mut cloned = Self::default();
         cloned.asset_id = self.asset_id;
+        cloned.file = self.file.clone();
         let mut callbacks = Component::default();
         cloned.base.base.copy(&self.base.base, &mut callbacks);
         if let Some(asset) = self.file_asset_referencer.asset() {
@@ -504,6 +552,7 @@ pub struct ScriptInputVideo {
     pub base: CustomProperty,
     script_input: ScriptInput,
     file_asset_referencer: FileAssetReferencer,
+    file: Option<RuntimeFileWeakHandle>,
     asset_id: u32,
     playback_video: Option<CoreHandle>,
 }
@@ -514,6 +563,7 @@ impl Default for ScriptInputVideo {
             base: CustomProperty::default(),
             script_input: ScriptInput::default(),
             file_asset_referencer: FileAssetReferencer::default(),
+            file: None,
             asset_id: u32::MAX,
             playback_video: None,
         }
@@ -573,7 +623,8 @@ fn dispose_hidden_video(video: CoreHandle, arena: Option<&CoreArena>) {
             referencer.detach(video.clone());
         }
     });
-    if let Some(arena) = arena {
+    let fallback_arena = arena.is_none().then(|| video.retain_arena()).flatten();
+    if let Some(arena) = arena.or(fallback_arena.as_ref()) {
         drop(arena.remove(&video));
     }
     bump_hidden_video_revision();
@@ -597,6 +648,10 @@ impl ScriptInputVideo {
 
     pub fn asset(&self) -> Option<CoreHandle> {
         self.file_asset_referencer.asset()
+    }
+
+    pub fn set_file(&mut self, value: Option<RuntimeFileWeakHandle>) {
+        self.file = value;
     }
 
     /// The hidden `Video` occurrence owned by this input while live on an
@@ -632,22 +687,17 @@ impl ScriptInputVideo {
         self.playback_video = None;
         let asset = self.file_asset_referencer.asset()?;
         let reader = self.script_input.scripted_object()?;
-        let arena = if let Some(artboard) = self.base.artboard_handle() {
-            let (is_instance, arena) = artboard.with_downcast::<Artboard, _>(|artboard| {
-                (artboard.is_instance(), artboard.core_arena().clone())
-            })?;
-            if !is_instance {
-                return None;
-            }
-            arena
-        } else if reader
-            .with(|object| object.as_component().is_none())
-            .unwrap_or(false)
-        {
-            self.base.handle()?.retain_arena()?
-        } else {
+        // Hidden Video playback is scoped to live artboard instances, which
+        // expose it to host video scanners via `artboard_videos`. Non-artboard
+        // scripted owners (such as `ScriptedDataConverter`) have no artboard or
+        // draw phase and must not allocate undiscoverable hidden videos.
+        let artboard = self.base.artboard_handle()?;
+        let (is_instance, arena) = artboard.with_downcast::<Artboard, _>(|artboard| {
+            (artboard.is_instance(), artboard.core_arena().clone())
+        })?;
+        if !is_instance {
             return None;
-        };
+        }
         let video = spawn_hidden_video(&arena, self.name(), self.asset_id, asset, reader);
         self.playback_video = Some(video.clone());
         Some(video)
@@ -734,27 +784,32 @@ impl ScriptInputVideo {
     /// rebuilding.
     pub fn set_asset_id_handle(owner: &CoreHandle, value: u32) -> bool {
         let _retained = owner.retain_arena();
-        let Some((current_id, artboard)) =
-            owner.with_downcast::<Self, _>(|input| (input.asset_id, input.base.artboard_handle()))
+        let Some((current_id, artboard, stored_file, scripted_object)) = owner
+            .with_downcast::<Self, _>(|input| {
+                (
+                    input.asset_id,
+                    input.base.artboard_handle(),
+                    input.file.clone(),
+                    input.script_input.scripted_object(),
+                )
+            })
         else {
             return false;
         };
         if current_id == value {
             return true;
         }
-        let (resolved_asset, arena) = match artboard.as_ref() {
-            Some(board) => {
-                let (file, arena) = board
-                    .with_downcast::<Artboard, _>(|b| (b.file(), b.core_arena().clone()))
-                    .unzip();
-                let asset = file
-                    .and_then(|file| file.with_file(|file| file.asset(value as usize)))
-                    .flatten()
-                    .filter(|asset| asset.is_type_of(VideoAsset::TYPE_KEY));
-                (asset, arena)
-            }
-            None => (None, None),
-        };
+        let arena = artboard
+            .as_ref()
+            .and_then(|board| board.with_downcast::<Artboard, _>(|b| b.core_arena().clone()));
+        let resolved_asset = resolve_file(
+            artboard.as_ref(),
+            stored_file.as_ref(),
+            scripted_object.as_ref(),
+        )
+        .and_then(|file| file.with_file(|file| file.asset(value as usize)))
+        .flatten()
+        .filter(|asset| asset.is_type_of(VideoAsset::TYPE_KEY));
         let Some((old_video, sync)) = owner.with_downcast_mut::<Self, _>(|input| {
             let old_video = input.playback_video.take();
             input.asset_id = value;
@@ -811,12 +866,10 @@ impl Drop for ScriptInputVideo {
             object.with_mut(|object| object.scripted_object_remove_property(&this));
         }
         if let Some(video) = self.playback_video.take() {
-            // During arena teardown `retain_arena()` returns `None`, so this
-            // disposes without borrowing the tearing-down arena; when dropped
-            // individually from a still-live arena (e.g. a cloned converter),
-            // it removes the hidden slot as well.
-            let arena = video.retain_arena();
-            dispose_hidden_video(video, arena.as_ref());
+            // `dispose_hidden_video` falls back to `video.retain_arena()`, which
+            // returns `None` during arena teardown and removes the hidden slot
+            // when dropped individually from a still-live arena.
+            dispose_hidden_video(video, None);
         }
     }
 }
@@ -849,6 +902,7 @@ impl CoreObject for ScriptInputVideo {
     fn clone_boxed(&self) -> Option<Box<dyn CoreObject>> {
         let mut cloned = Self::default();
         cloned.asset_id = self.asset_id;
+        cloned.file = self.file.clone();
         let mut callbacks = Component::default();
         cloned.base.base.copy(&self.base.base, &mut callbacks);
         if let Some(asset) = self.file_asset_referencer.asset() {
@@ -1069,5 +1123,33 @@ impl CoreCapabilities for ScriptInputVideo {
 
     fn as_component_mut(&mut self) -> Option<&mut Component> {
         Some(&mut self.base.base.base)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mechanical_port::source::scripted::scripted_data_converter::ScriptedDataConverter;
+
+    #[test]
+    fn dispose_hidden_video_removes_slot_when_arena_is_none() {
+        let arena = CoreArena::default();
+        let asset = arena.insert(VideoAsset::default());
+        let reader = arena.insert(ScriptedDataConverter::default());
+        let len_before = arena.len();
+        let video = spawn_hidden_video(&arena, "clip", 0, asset, reader);
+        assert!(video.is_alive());
+        assert_eq!(arena.len(), len_before + 1);
+
+        dispose_hidden_video(video.clone(), None);
+        assert!(
+            !video.is_alive(),
+            "dispose_hidden_video must remove the hidden Video from its arena even when arena=None"
+        );
+        assert_eq!(
+            arena.len(),
+            len_before,
+            "arena must not retain leaked hidden Video slots after dispose_hidden_video(..., None)"
+        );
     }
 }

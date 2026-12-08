@@ -532,9 +532,6 @@ impl ComponentBaseCallbacks for FocusData {
 }
 
 impl Focusable for FocusDataFocusable {
-    fn focus_owner_handle(&self) -> Option<CoreHandle> {
-        self.owner.clone()
-    }
     fn blurs_on_outside_press(&self) -> bool {
         self.owner
             .as_ref()
@@ -739,10 +736,13 @@ impl FocusData {
     pub fn focus_node(&mut self) -> FocusNodeRef {
         if self.focus_node.is_none() {
             let owner = crate::mechanical_port::source::core::CoreObject::core(self).handle();
-            let focusable: FocusableRef = Rc::new(RefCell::new(FocusDataFocusable { owner }));
+            let focusable: FocusableRef = Rc::new(RefCell::new(FocusDataFocusable {
+                owner: owner.clone(),
+            }));
             let node = FocusNode::new(Some(focusable));
             {
                 let mut node_ref = node.borrow_mut();
+                node_ref.set_owner_handle(owner);
                 node_ref
                     .set_can_focus(self.base.focus_flags() & FocusDataBase::CAN_FOCUS_BITMASK != 0);
                 node_ref

@@ -1,4 +1,5 @@
 use crate::mechanical_port::source::{
+    core::CoreHandle,
     input::{
         focus_manager::{RuntimeFocusManagerHandle, RuntimeFocusManagerWeakHandle},
         focusable::{Focusable, Key, KeyModifiers},
@@ -22,6 +23,7 @@ pub enum EdgeBehavior {
 }
 pub struct FocusNode {
     pub(crate) focusable: Option<FocusableRef>,
+    pub(crate) owner_handle: Option<CoreHandle>,
     pub(crate) parent: Weak<RefCell<FocusNode>>,
     pub(crate) manager: RuntimeFocusManagerWeakHandle,
     pub(crate) children: Vec<FocusNodeRef>,
@@ -47,6 +49,7 @@ impl FocusNode {
         };
         Rc::new(RefCell::new(Self {
             focusable,
+            owner_handle: None,
             parent: Weak::new(),
             manager: RuntimeFocusManagerWeakHandle::default(),
             children: Vec::new(),
@@ -75,9 +78,16 @@ impl FocusNode {
     pub fn focusable(&self) -> Option<FocusableRef> {
         self.focusable.clone()
     }
+    pub(crate) fn owner_handle(&self) -> Option<&CoreHandle> {
+        self.owner_handle.as_ref()
+    }
+    pub(crate) fn set_owner_handle(&mut self, owner: Option<CoreHandle>) {
+        self.owner_handle = owner;
+    }
     pub fn set_focusable(&mut self, focusable: Option<FocusableRef>) {
         let backing_changed = self.focusable.is_none() != focusable.is_none();
         self.focusable = focusable;
+        self.owner_handle = None;
         if self.focusable.is_some() {
             self.set_flag(Self::HAD_FOCUSABLE, true);
         }

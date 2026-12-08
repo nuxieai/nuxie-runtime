@@ -1050,15 +1050,23 @@ impl FocusManager {
     }
 
     /// Attach already-detached nodes into `parent` (or `root_nodes` when
-    /// `None`) by merging `sorted_incoming` with the existing sorted children
-    /// according to `cmp` in one linear pass (UNIV-8216).
+    /// `None`) by merging `sorted_incoming` with the existing children in one
+    /// pass (UNIV-8216, UNIV-8249).
+    ///
+    /// `cmp(existing_node, incoming_node)` returns `Some(Ordering)` when
+    /// `existing_node` participates in the same sorted domain as
+    /// `sorted_incoming`, or `None` when `existing_node` is unowned (such as a
+    /// host-created node or another artboard's node in a shared scope). Unowned
+    /// nodes keep their exact sequential-insertion boundaries: each incoming
+    /// node lands immediately before the first owned existing node that
+    /// compares `Greater`, or at the end when none does.
     pub(crate) fn merge_detached_children<F>(
         &mut self,
         parent: Option<FocusNodeRef>,
         sorted_incoming: Vec<FocusNodeRef>,
         mut cmp: F,
     ) where
-        F: FnMut(&FocusNodeRef, &FocusNodeRef) -> std::cmp::Ordering,
+        F: FnMut(&FocusNodeRef, &FocusNodeRef) -> Option<std::cmp::Ordering>,
     {
         if sorted_incoming.is_empty() {
             return;
@@ -1088,43 +1096,75 @@ impl FocusManager {
         cmp: &mut F,
     ) -> Vec<FocusNodeRef>
     where
-        F: FnMut(&FocusNodeRef, &FocusNodeRef) -> std::cmp::Ordering,
+        F: FnMut(&FocusNodeRef, &FocusNodeRef) -> Option<std::cmp::Ordering>,
     {
         if existing.is_empty() {
             return incoming;
         }
-        // Fast path: every incoming node sorts after the last existing node.
+        // Fast path: the last existing node is owned and sorts <= the first
+        // incoming node, so every owned existing node is <= every incoming node.
         if let (Some(last_existing), Some(first_incoming)) = (existing.last(), incoming.first())
-            && cmp(last_existing, first_incoming) != std::cmp::Ordering::Greater
+            && matches!(
+                cmp(last_existing, first_incoming),
+                Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
+            )
         {
             let mut out = existing;
             out.extend(incoming);
             return out;
         }
-        // Fast path for a few incoming nodes: binary search insertion into existing.
+        // Fast path for a few incoming nodes: binary search insertion points
+        // into `existing`. Only commits when every probed slot is owned, which
+        // ensures adjacent boundaries around every insertion point are owned
+        // (no unowned nodes skipped). If any probe hits an unowned node
+        // (`None`), fall back to the linear merge below.
         if incoming.len() * 8 < existing.len() {
-            let mut out = existing;
+            let mut positions = Vec::with_capacity(incoming.len());
             let mut lo = 0usize;
-            for node in incoming {
-                let mut hi = out.len();
+            let mut all_owned = true;
+            for node in &incoming {
+                let mut hi = existing.len();
                 while lo < hi {
                     let mid = lo + (hi - lo) / 2;
-                    if cmp(&out[mid], &node) == std::cmp::Ordering::Greater {
-                        hi = mid;
-                    } else {
-                        lo = mid + 1;
+                    match cmp(&existing[mid], node) {
+                        Some(std::cmp::Ordering::Greater) => hi = mid,
+                        Some(_) => lo = mid + 1,
+                        None => {
+                            all_owned = false;
+                            break;
+                        }
                     }
                 }
-                out.insert(lo, node);
-                lo += 1;
+                if !all_owned {
+                    break;
+                }
+                positions.push(lo);
             }
-            return out;
+            if all_owned {
+                if positions.len() == 1 {
+                    let mut out = existing;
+                    out.insert(positions[0], incoming.into_iter().next().expect("one node"));
+                    return out;
+                }
+                let mut out = Vec::with_capacity(existing.len() + incoming.len());
+                let mut existing_iter = existing.into_iter();
+                let mut emitted = 0usize;
+                for (node, pos) in incoming.into_iter().zip(positions) {
+                    if pos > emitted {
+                        out.extend(existing_iter.by_ref().take(pos - emitted));
+                        emitted = pos;
+                    }
+                    out.push(node);
+                }
+                out.extend(existing_iter);
+                return out;
+            }
         }
         let mut out = Vec::with_capacity(existing.len() + incoming.len());
         let mut a = existing.into_iter().peekable();
         let mut b = incoming.into_iter().peekable();
         while let (Some(ea), Some(eb)) = (a.peek(), b.peek()) {
-            if cmp(ea, eb) == std::cmp::Ordering::Greater {
+            if cmp(ea, eb) == Some(std::cmp::Ordering::Greater) {
                 out.push(b.next().expect("peeked"));
             } else {
                 out.push(a.next().expect("peeked"));
@@ -1615,5 +1655,235 @@ mod selected_text_tests {
         blocked.borrow_mut().clear_focusable();
         manager.process_pending_focus_requests(a);
         assert!(manager.pending_focus_requests.is_empty());
+    }
+
+    #[test]
+    fn merge_sorted_nodes_matches_sequential_insertion_with_unowned_nodes() {
+        use std::collections::HashMap;
+
+        fn make_node(label: &str) -> FocusNodeRef {
+            let node = FocusNode::new(None);
+            node.borrow_mut().name = label.to_owned();
+            node
+        }
+
+        fn labels(nodes: &[FocusNodeRef]) -> Vec<String> {
+            nodes.iter().map(|n| n.borrow().name.clone()).collect()
+        }
+
+        fn run_case(
+            existing_spec: &[(&str, Option<usize>)],
+            incoming_spec: &[(&str, usize)],
+        ) -> Vec<String> {
+            let mut ranks: HashMap<*const RefCell<FocusNode>, usize> = HashMap::new();
+            let existing: Vec<FocusNodeRef> = existing_spec
+                .iter()
+                .map(|(name, rank)| {
+                    let node = make_node(name);
+                    if let Some(rank) = rank {
+                        ranks.insert(Rc::as_ptr(&node), *rank);
+                    }
+                    node
+                })
+                .collect();
+            let incoming: Vec<FocusNodeRef> = incoming_spec
+                .iter()
+                .map(|(name, rank)| {
+                    let node = make_node(name);
+                    ranks.insert(Rc::as_ptr(&node), *rank);
+                    node
+                })
+                .collect();
+
+            // Reference sequential-insertion oracle matching pre-#1595 behavior.
+            let mut expected = existing.clone();
+            for node in &incoming {
+                let at = ranks[&Rc::as_ptr(node)];
+                let idx = expected
+                    .iter()
+                    .position(|sibling| {
+                        ranks
+                            .get(&Rc::as_ptr(sibling))
+                            .is_some_and(|&sibling_at| sibling_at > at)
+                    })
+                    .unwrap_or(expected.len());
+                expected.insert(idx, node.clone());
+            }
+
+            let actual = FocusManager::merge_sorted_nodes(existing, incoming, &mut |a, b| {
+                let ra = ranks.get(&Rc::as_ptr(a))?;
+                let rb = ranks.get(&Rc::as_ptr(b))?;
+                Some(ra.cmp(rb))
+            });
+            let actual_labels = labels(&actual);
+            assert_eq!(actual_labels, labels(&expected));
+            actual_labels
+        }
+
+        // Exact UNIV-8249 failing case: [A, external, C] + [B, D] -> [A, external, B, C, D]
+        assert_eq!(
+            run_case(
+                &[("A", Some(10)), ("external", None), ("C", Some(30))],
+                &[("B", 20), ("D", 40)],
+            ),
+            ["A", "external", "B", "C", "D"],
+        );
+        // Unowned at start
+        assert_eq!(
+            run_case(
+                &[("ext1", None), ("ext2", None), ("B", Some(20))],
+                &[("A", 10), ("C", 30)],
+            ),
+            ["ext1", "ext2", "A", "B", "C"],
+        );
+        // Unowned at end with incoming both smaller and larger than owned
+        assert_eq!(
+            run_case(
+                &[("C", Some(30)), ("ext1", None), ("ext2", None)],
+                &[("A", 10)],
+            ),
+            ["A", "C", "ext1", "ext2"],
+        );
+        assert_eq!(
+            run_case(
+                &[("A", Some(10)), ("ext1", None), ("ext2", None)],
+                &[("B", 20)],
+            ),
+            ["A", "ext1", "ext2", "B"],
+        );
+        // Only unowned nodes
+        assert_eq!(
+            run_case(&[("ext1", None), ("ext2", None)], &[("A", 10), ("B", 20)]),
+            ["ext1", "ext2", "A", "B"],
+        );
+        // Multiple interleaved unowned nodes
+        assert_eq!(
+            run_case(
+                &[
+                    ("ext0", None),
+                    ("A", Some(10)),
+                    ("ext1", None),
+                    ("ext2", None),
+                    ("D", Some(40)),
+                    ("ext3", None),
+                ],
+                &[("B", 20), ("C", 30), ("E", 50)],
+            ),
+            ["ext0", "A", "ext1", "ext2", "B", "C", "D", "ext3", "E"],
+        );
+        // Binary-search fast path sizes (existing.len() > incoming.len() * 8)
+        // with unowned at start, middle, end, and pure owned (1 and 2 incoming).
+        assert_eq!(
+            run_case(
+                &[
+                    ("ext0", None),
+                    ("C", Some(30)),
+                    ("D", Some(40)),
+                    ("E", Some(50)),
+                    ("F", Some(60)),
+                    ("G", Some(70)),
+                    ("H", Some(80)),
+                    ("I", Some(90)),
+                    ("J", Some(100)),
+                    ("K", Some(110)),
+                ],
+                &[("B", 20)],
+            ),
+            ["ext0", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K"],
+        );
+        assert_eq!(
+            run_case(
+                &[
+                    ("A", Some(10)),
+                    ("ext", None),
+                    ("C", Some(30)),
+                    ("D", Some(40)),
+                    ("E", Some(50)),
+                    ("F", Some(60)),
+                    ("G", Some(70)),
+                    ("H", Some(80)),
+                    ("I", Some(90)),
+                    ("J", Some(100)),
+                ],
+                &[("B", 20)],
+            ),
+            ["A", "ext", "B", "C", "D", "E", "F", "G", "H", "I", "J"],
+        );
+        assert_eq!(
+            run_case(
+                &[
+                    ("A", Some(10)),
+                    ("B", Some(20)),
+                    ("C", Some(30)),
+                    ("D", Some(40)),
+                    ("E", Some(50)),
+                    ("F", Some(60)),
+                    ("G", Some(70)),
+                    ("H", Some(80)),
+                    ("I", Some(90)),
+                    ("ext_end", None),
+                ],
+                &[("Z", 999)],
+            ),
+            ["A", "B", "C", "D", "E", "F", "G", "H", "I", "ext_end", "Z"],
+        );
+        assert_eq!(
+            run_case(
+                &[
+                    ("A", Some(10)),
+                    ("B", Some(20)),
+                    ("C", Some(30)),
+                    ("ext", None),
+                    ("E", Some(50)),
+                    ("F", Some(60)),
+                    ("G", Some(70)),
+                    ("H", Some(80)),
+                    ("I", Some(90)),
+                    ("J", Some(100)),
+                    ("K", Some(110)),
+                    ("L", Some(120)),
+                    ("M", Some(130)),
+                    ("N", Some(140)),
+                    ("O", Some(150)),
+                    ("P", Some(160)),
+                    ("Q", Some(170)),
+                ],
+                &[("D", 40), ("R", 180)],
+            ),
+            [
+                "A", "B", "C", "ext", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O",
+                "P", "Q", "R"
+            ],
+        );
+        // Pure owned binary-search fast path with 2 incoming nodes (exercises
+        // the multi-position linear emission without bailing).
+        assert_eq!(
+            run_case(
+                &[
+                    ("A", Some(10)),
+                    ("C", Some(30)),
+                    ("D", Some(40)),
+                    ("E", Some(50)),
+                    ("F", Some(60)),
+                    ("G", Some(70)),
+                    ("H", Some(80)),
+                    ("I", Some(90)),
+                    ("J", Some(100)),
+                    ("K", Some(110)),
+                    ("L", Some(120)),
+                    ("M", Some(130)),
+                    ("N", Some(140)),
+                    ("O", Some(150)),
+                    ("P", Some(160)),
+                    ("Q", Some(170)),
+                    ("S", Some(190)),
+                ],
+                &[("B", 20), ("R", 180)],
+            ),
+            [
+                "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P",
+                "Q", "R", "S"
+            ],
+        );
     }
 }

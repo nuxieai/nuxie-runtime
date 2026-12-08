@@ -17129,6 +17129,193 @@ fn a_created_focus_record_goes_before_a_later_nested_artboards_nodes() {
     );
 }
 
+/// A focusable 40 by 40 yellow box with a given `id`, `name`, and `after` sibling.
+fn named_focus_box(id: CommandId, name: &str, after: ObjectRef) -> Vec<Command> {
+    let mut commands = box_commands(id, ObjectRef::Loaded(3), Some(after), fixtures::YELLOW);
+    commands.extend([
+        Command::Set {
+            object: ObjectRef::Id(id),
+            property: key("LayoutComponent", "name"),
+            value: CommandValue::Text(name.to_owned()),
+        },
+        Command::Create {
+            id: id + 5,
+            kind: kind("FocusData"),
+            parent: Some(ObjectRef::Id(id)),
+            after: Some(ObjectRef::Id(id + 3)),
+        },
+    ]);
+    commands
+}
+
+/// UNIV-8249 (P1): reconciling focus while a host-provided `Focusable` is
+/// mutably borrowed inside `capture_key_input` or `key_input` must not panic
+/// with a `RefCell` `BorrowError`.
+#[test]
+fn reconcile_focus_does_not_panic_inside_focusable_key_input_callback() {
+    use crate::mechanical_port::source::input::{
+        focus_node::FocusNode,
+        focusable::{Focusable, Key, KeyModifiers},
+    };
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    struct CommandOnKey {
+        root: CoreHandle,
+        on_capture: bool,
+        commands: Vec<Command>,
+        ran: bool,
+    }
+    impl Focusable for CommandOnKey {
+        fn capture_key_input(
+            &mut self,
+            _key: Key,
+            _modifiers: KeyModifiers,
+            _is_pressed: bool,
+            _is_repeat: bool,
+        ) -> bool {
+            if self.on_capture {
+                Artboard::apply_commands(&self.root, &self.commands, WriteRoute::default())
+                    .expect("command batch inside capture_key_input");
+                self.ran = true;
+                return true;
+            }
+            false
+        }
+        fn key_input(
+            &mut self,
+            _key: Key,
+            _modifiers: KeyModifiers,
+            _is_pressed: bool,
+            _is_repeat: bool,
+        ) -> bool {
+            if !self.on_capture {
+                Artboard::apply_commands(&self.root, &self.commands, WriteRoute::default())
+                    .expect("command batch inside key_input");
+                self.ran = true;
+                return true;
+            }
+            false
+        }
+        fn text_input(&mut self, _text: &str) -> bool {
+            false
+        }
+        fn focused(&mut self) {}
+        fn blurred(&mut self) {}
+    }
+
+    for on_capture in [false, true] {
+        let live = Live::load(&fixtures::focus_row(false)).expect("focus row");
+        let manager = live
+            .root
+            .with_downcast_mut::<Artboard, _>(Artboard::ensure_focus_manager)
+            .expect("live artboard");
+        live.frame(0.0);
+
+        let commands = named_focus_box(400, "b", ObjectRef::Loaded(6));
+        let host_focusable = Rc::new(RefCell::new(CommandOnKey {
+            root: live.root.clone(),
+            on_capture,
+            commands,
+            ran: false,
+        }));
+        let host_node = FocusNode::new(Some(host_focusable.clone()));
+        host_node.borrow_mut().set_captures_key_input(on_capture);
+        // Place the host focus node between "a" and "c" so merge compares against it.
+        manager.with_focus_manager_mut(|m| {
+            m.add_child(None, host_node.clone(), Some(1));
+            m.set_focus(host_node.clone());
+        });
+
+        let handled = manager.key_input_dispatch(Key::ENTER, KeyModifiers::NONE, true, false);
+        assert!(
+            handled,
+            "callback should handle key (on_capture={on_capture})"
+        );
+        assert!(
+            host_focusable.borrow().ran,
+            "callback should have applied command batch (on_capture={on_capture})"
+        );
+        let roots = manager.with_focus_manager(|m| m.root_nodes().to_vec());
+        assert_eq!(
+            focus_labels(&live, &roots),
+            ["a", "?", "b", "c"],
+            "host node and new focusable should stay in order (on_capture={on_capture})"
+        );
+    }
+}
+
+/// UNIV-8249 (P2): a shared `FocusManager` scope with unowned (host-created)
+/// nodes preserves sequential insertion boundaries when a batch inserts
+/// multiple focusables in tree order.
+#[test]
+fn reconcile_focus_preserves_unowned_node_boundaries_in_shared_scope() {
+    use crate::mechanical_port::source::input::focus_node::FocusNode;
+
+    // Case 1 (exact UNIV-8249 repro): existing = [a, external, c], incoming = [b, d]
+    // -> [a, external, b, c, d].
+    {
+        let live = Live::load(&fixtures::focus_row(false)).expect("focus row");
+        let manager = live
+            .root
+            .with_downcast_mut::<Artboard, _>(Artboard::ensure_focus_manager)
+            .expect("live artboard");
+        live.frame(0.0);
+        let external = FocusNode::make_structural_scope();
+        manager.with_focus_manager_mut(|m| m.add_child(None, external.clone(), Some(1)));
+        let roots = || manager.with_focus_manager(|m| m.root_nodes().to_vec());
+        assert_eq!(focus_labels(&live, &roots()), ["a", "?", "c"]);
+
+        let mut batch = named_focus_box(400, "b", ObjectRef::Loaded(6));
+        batch.extend(named_focus_box(410, "d", ObjectRef::Loaded(12)));
+        live.apply(&batch).expect("insert b and d");
+        assert_eq!(focus_labels(&live, &roots()), ["a", "?", "b", "c", "d"]);
+    }
+
+    // Case 2: unowned at start ([external, a, c]) + incoming [first, d]
+    // -> [external, first, a, c, d].
+    {
+        let live = Live::load(&fixtures::focus_row(false)).expect("focus row");
+        let manager = live
+            .root
+            .with_downcast_mut::<Artboard, _>(Artboard::ensure_focus_manager)
+            .expect("live artboard");
+        live.frame(0.0);
+        let external = FocusNode::make_structural_scope();
+        manager.with_focus_manager_mut(|m| m.add_child(None, external.clone(), Some(0)));
+        let roots = || manager.with_focus_manager(|m| m.root_nodes().to_vec());
+        assert_eq!(focus_labels(&live, &roots()), ["?", "a", "c"]);
+
+        let mut batch = named_focus_box(400, "first", ObjectRef::Loaded(5));
+        batch.extend(named_focus_box(410, "d", ObjectRef::Loaded(12)));
+        live.apply(&batch).expect("insert first and d");
+        assert_eq!(focus_labels(&live, &roots()), ["?", "first", "a", "c", "d"]);
+    }
+
+    // Case 3: unowned at end ([a, c, external]) + incoming [first] -> [first, a, c, external],
+    // then incoming [d] -> [first, a, c, external, d].
+    {
+        let live = Live::load(&fixtures::focus_row(false)).expect("focus row");
+        let manager = live
+            .root
+            .with_downcast_mut::<Artboard, _>(Artboard::ensure_focus_manager)
+            .expect("live artboard");
+        live.frame(0.0);
+        let external = FocusNode::make_structural_scope();
+        manager.with_focus_manager_mut(|m| m.add_child(None, external.clone(), None));
+        let roots = || manager.with_focus_manager(|m| m.root_nodes().to_vec());
+        assert_eq!(focus_labels(&live, &roots()), ["a", "c", "?"]);
+
+        live.apply(&named_focus_box(400, "first", ObjectRef::Loaded(5)))
+            .expect("insert first before a");
+        assert_eq!(focus_labels(&live, &roots()), ["first", "a", "c", "?"]);
+
+        live.apply(&named_focus_box(410, "d", ObjectRef::Loaded(12)))
+            .expect("insert d after c");
+        assert_eq!(focus_labels(&live, &roots()), ["first", "a", "c", "?", "d"]);
+    }
+}
+
 // ---- File assets ----
 
 /// A dropped image leaves the list of referencers on the image asset it

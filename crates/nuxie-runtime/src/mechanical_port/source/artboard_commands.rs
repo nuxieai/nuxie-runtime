@@ -4115,9 +4115,9 @@ impl Artboard {
                 return Some(owner.clone());
             }
             if let Some(direct) = node
-                .borrow()
-                .focusable()
-                .and_then(|focusable| focusable.borrow().focus_owner_handle())
+                .try_borrow()
+                .ok()
+                .and_then(|node| node.owner_handle().cloned())
                 && order.is_in_tree(&direct)
             {
                 return Some(direct);
@@ -4130,14 +4130,15 @@ impl Artboard {
 
         for (target, incoming) in groups {
             manager.with_focus_manager_mut(|manager| {
-                manager.merge_detached_children(target, incoming, |a, b| {
-                    match (owner_of(a, order), owner_of(b, order)) {
-                        (Some(oa), Some(ob)) => order.cmp(&oa, &ob),
-                        (Some(_), None) => std::cmp::Ordering::Less,
-                        (None, Some(_)) => std::cmp::Ordering::Greater,
-                        (None, None) => std::cmp::Ordering::Equal,
-                    }
-                });
+                manager.merge_detached_children(
+                    target,
+                    incoming,
+                    |existing_node, incoming_node| {
+                        let existing_owner = owner_of(existing_node, order)?;
+                        let incoming_owner = owner_of(incoming_node, order)?;
+                        Some(order.cmp(&existing_owner, &incoming_owner))
+                    },
+                );
             });
         }
         set_focus_above(true);

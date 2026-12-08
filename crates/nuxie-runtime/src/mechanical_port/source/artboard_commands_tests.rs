@@ -19798,3 +19798,6 @@ mod rows_by_command_tests;
 // SemanticData isDisabled, isChecked, and isHidden sets by command (UNIV-8201).
 #[path = "artboard_commands_semantic_state_tests.rs"]
 mod semantic_state_tests;
+
+#[path = "artboard_commands_incremental_tests.rs"]
+mod incremental_rebuild_tests;

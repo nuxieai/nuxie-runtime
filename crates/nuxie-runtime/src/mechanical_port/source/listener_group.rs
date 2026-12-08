@@ -565,6 +565,12 @@ impl RuntimeListenerGroupHandle {
         Self(Rc::from(group))
     }
 
+    /// A group already shared, for one that keeps a weak reference to
+    /// itself (`PressGroup::new`).
+    pub(crate) fn from_rc(group: Rc<dyn ListenerGroupBehavior>) -> Self {
+        Self(group)
+    }
+
     pub fn with_group<R>(&self, use_group: impl FnOnce(&dyn ListenerGroupBehavior) -> R) -> R {
         use_group(self.0.as_ref())
     }

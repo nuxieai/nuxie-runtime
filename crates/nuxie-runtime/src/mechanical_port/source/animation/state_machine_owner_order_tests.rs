@@ -1071,7 +1071,7 @@ fn listener_made_opaque_hit_without_opaque_flag_keeps_upstream_early_out() {
         "click listener still hears down"
     );
 
-    let press_group = RuntimeListenerGroupHandle::new(Box::new(PressGroup::new(drawable)));
+    let press_group = PressGroup::new(drawable);
     let press_hit = HitDrawable::new(occurrence.clone(), occurrence, false, false, true);
     press_hit.add_press_group(press_group);
     assert!(press_hit.is_opaque.get(), "press group marks hit opaque");

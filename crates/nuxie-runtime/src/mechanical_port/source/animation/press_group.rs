@@ -17,7 +17,7 @@ use crate::mechanical_port::source::{
     core::CoreHandle,
     drawable::RuntimeDrawableOccurrence,
     gesture_click_phase::GestureClickPhase,
-    listener_group::{ListenerGroup, ListenerGroupBehavior},
+    listener_group::{ListenerGroup, ListenerGroupBehavior, RuntimeListenerGroupHandle},
     listener_type::ListenerType,
     math::vec2d::Vec2D,
     pointer_button::PointerButton,
@@ -30,7 +30,7 @@ use crate::mechanical_port::source::{
 use std::{
     cell::{Cell, RefCell},
     fmt,
-    rc::Rc,
+    rc::{Rc, Weak},
 };
 
 /// What a pressable element took.
@@ -115,16 +115,52 @@ pub struct PressGroup {
     press_look_pointers: RefCell<Vec<i32>>,
     /// Last pressed-look held state synced to `self.element`.
     held: Cell<bool>,
+    /// UNIV-8194: a registration on each semantic data the last press that
+    /// took the look answers to (`activation_semantic_data`), so one of
+    /// them turning disabled or hidden lets the look go at once. Replaced
+    /// by the next press that takes the look, and dropped with the group.
+    look_watch: RefCell<Vec<SemanticRegistration>>,
+    this: Weak<PressGroup>,
 }
 
 impl PressGroup {
-    pub(crate) fn new(element: CoreHandle) -> Self {
-        Self {
+    pub(crate) fn new(element: CoreHandle) -> RuntimeListenerGroupHandle {
+        let group: Rc<PressGroup> = Rc::new_cyclic(|this| Self {
             gesture: ListenerGroup::new_optional(None),
             element,
             press_look_pointers: RefCell::new(Vec::new()),
             held: Cell::new(false),
+            look_watch: RefCell::new(Vec::new()),
+            this: this.clone(),
+        });
+        RuntimeListenerGroupHandle::from_rc(group)
+    }
+
+    /// Hear each of `semantic_data` turn disabled or hidden while this
+    /// press holds the look.
+    fn watch_activation(&self, semantic_data: Vec<CoreHandle>) {
+        let listener: SemanticListenerRef = Rc::new(PressLookListener {
+            group: self.this.clone(),
+        });
+        let watch = semantic_data
+            .into_iter()
+            .map(|data| SemanticRegistration::new(data, listener.clone()))
+            .collect();
+        let previous = self.look_watch.replace(watch);
+        drop(previous);
+    }
+
+    /// The element may no longer act (a semantic data it answers to turned
+    /// disabled or hidden): each pointer holding the look ends its press as
+    /// a cancel does, so its release is no tap, and the look eases back as
+    /// on release. The watch stays: the data that fired is borrowed now.
+    fn drop_press_look(&self) {
+        let pointers = self.press_look_pointers.take();
+        for pointer_id in pointers {
+            self.gesture
+                .cancel_pointer(pointer_id, Vec2D::default(), 0.0);
         }
+        self.sync_pressed_look();
     }
 
     fn sync_pressed_look(&self) {
@@ -262,8 +298,15 @@ impl ListenerGroupBehavior for PressGroup {
                 if pointer.phase.get() != GestureClickPhase::Down {
                     pointer.phase.set(GestureClickPhase::Down);
                     pointer.button.set(button);
-                    if button == PointerButton::Primary && state_machine_instance.claim_press_look()
+                    // A disabled or hidden element takes no look and claims
+                    // none, as its tap is none (`report_tap`).
+                    if button == PointerButton::Primary
+                        && let Some(semantic_data) = StateMachineInstance::activation_semantic_data(
+                            Some(self.element.clone()),
+                        )
+                        && state_machine_instance.claim_press_look()
                     {
+                        self.watch_activation(semantic_data);
                         self.add_press_look_pointer(pointer_id);
                     }
                 }
@@ -293,10 +336,7 @@ impl ListenerGroupBehavior for PressGroup {
 /// A pressable element's registration on its `SemanticData`: a screen
 /// reader's tap there is the element's tap. Made with each tree part, as
 /// the data it is on is the tree's; it takes itself back as it drops.
-pub(crate) struct PressSemantic {
-    semantic_data: CoreHandle,
-    registration: SemanticListenerRef,
-}
+pub(crate) struct PressSemantic(SemanticRegistration);
 
 impl PressSemantic {
     pub(crate) fn new(
@@ -305,11 +345,29 @@ impl PressSemantic {
         queued: Rc<RefCell<Vec<CoreHandle>>>,
         machine: RuntimeStateMachineInstanceWeakHandle,
     ) -> Self {
-        let registration: SemanticListenerRef = Rc::new(PressSemanticListener {
-            element,
-            queued,
-            machine,
-        });
+        Self(SemanticRegistration::new(
+            semantic_data,
+            Rc::new(PressSemanticListener {
+                element,
+                queued,
+                machine,
+            }),
+        ))
+    }
+
+    pub(crate) fn semantic_data(&self) -> &CoreHandle {
+        &self.0.semantic_data
+    }
+}
+
+/// A listener on one semantic data; it takes itself back as it drops.
+struct SemanticRegistration {
+    semantic_data: CoreHandle,
+    registration: SemanticListenerRef,
+}
+
+impl SemanticRegistration {
+    fn new(semantic_data: CoreHandle, registration: SemanticListenerRef) -> Self {
         semantic_data.with_downcast_mut::<SemanticData, _>(|data| {
             data.add_semantic_listener(registration.clone());
         });
@@ -318,13 +376,9 @@ impl PressSemantic {
             registration,
         }
     }
-
-    pub(crate) fn semantic_data(&self) -> &CoreHandle {
-        &self.semantic_data
-    }
 }
 
-impl Drop for PressSemantic {
+impl Drop for SemanticRegistration {
     fn drop(&mut self) {
         self.semantic_data
             .with_downcast_mut::<SemanticData, _>(|data| {
@@ -362,4 +416,31 @@ impl SemanticListener for PressSemanticListener {
     fn on_semantic_increase(&self) {}
 
     fn on_semantic_decrease(&self) {}
+}
+
+/// A held press's watch on a semantic data it answers to (UNIV-8194).
+struct PressLookListener {
+    group: Weak<PressGroup>,
+}
+
+impl fmt::Debug for PressLookListener {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("PressLookListener")
+    }
+}
+
+impl SemanticListener for PressLookListener {
+    fn on_semantic_tap(&self) {}
+
+    fn on_semantic_increase(&self) {}
+
+    fn on_semantic_decrease(&self) {}
+
+    /// The data turned disabled or hidden: the press lets its look go now,
+    /// as Chrome stops matching `:active` the moment an element is disabled.
+    fn on_semantic_activation_blocked(&self) {
+        if let Some(group) = self.group.upgrade() {
+            group.drop_press_look();
+        }
+    }
 }

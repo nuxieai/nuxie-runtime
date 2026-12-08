@@ -5654,23 +5654,38 @@ impl StateMachineInstance {
 
     /// Whether a press on `target` may act: no semantic data on it or above
     /// it, across the artboards it is mounted in, is disabled or hidden. A
-    /// listener's press and a pressable element's tap ask it alike.
-    fn activation_allowed(mut target: Option<CoreHandle>) -> bool {
+    /// listener's press, a pressable element's tap and its pressed look ask
+    /// it alike.
+    fn activation_allowed(target: Option<CoreHandle>) -> bool {
+        Self::activation_semantic_data(target).is_some()
+    }
+
+    /// The semantic data a press on `target` answers to, on it and on each
+    /// ancestor across the artboards it is mounted in, nearest first, when
+    /// the press may act (`activation_allowed`); `None` when one of them is
+    /// disabled or hidden (`SemanticData::blocks_activation`), or when the
+    /// walk meets itself.
+    pub(crate) fn activation_semantic_data(
+        mut target: Option<CoreHandle>,
+    ) -> Option<Vec<CoreHandle>> {
         let mut visited = std::collections::HashSet::new();
+        let mut found = Vec::new();
         while let Some(current) = target {
             if !visited.insert(current.clone()) {
-                return false;
+                return None;
             }
             if let Some(data) = Self::semantic_data_child(&current) {
-                let allowed = data
+                let blocks = data
                     .with(|data| {
-                        let data = data.as_semantic_data().expect("semantic child");
-                        !data.is_disabled() && !data.is_hidden()
+                        data.as_semantic_data()
+                            .expect("semantic child")
+                            .blocks_activation()
                     })
-                    .unwrap_or(false);
-                if !allowed {
-                    return false;
+                    .unwrap_or(true);
+                if blocks {
+                    return None;
                 }
+                found.push(data);
             }
             target = current
                 .with(|current| {
@@ -5680,7 +5695,7 @@ impl StateMachineInstance {
                 })
                 .flatten();
         }
-        true
+        Some(found)
     }
 
     pub fn perform_listener_changes(
@@ -7671,9 +7686,7 @@ impl StateMachineInstance {
             }
             let group = take_kept(&mut previous.presses, |(kept, _)| *kept == element)
                 .map(|(_, group)| group)
-                .unwrap_or_else(|| {
-                    RuntimeListenerGroupHandle::new(Box::new(PressGroup::new(element.clone())))
-                });
+                .unwrap_or_else(|| PressGroup::new(element.clone()));
             let field_hit = text_input_hits
                 .iter()
                 .find(|(field, _)| *field == element)

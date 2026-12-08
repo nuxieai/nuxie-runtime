@@ -161,17 +161,17 @@ class RuntimeBuildTest(unittest.TestCase):
             self.assertFalse(self.original_pool_run(["bazel"]))
 
     def test_runtime_checks_and_tests_use_installed_pool_without_querying_artifacts(self):
-        for operation, bazel_command in (("check", "build"), ("test", "test")):
+        for operation, bazel_command, status in (("check", "build", 0), ("test", "test", 3)):
             with self.subTest(operation=operation), \
                     patch.object(runtime, "packages_from_workspace", return_value={}), \
                     patch.object(runtime, "materialize", return_value=["//runtime:portable"]), \
                     patch.object(runtime, "bazel_command", return_value=["bazel", "--nosystem_rc"]), \
                     patch.object(runtime, "pool_build_enabled", return_value=True), \
-                    patch.object(runtime.subprocess, "run", return_value=SimpleNamespace(returncode=0)) as run, \
+                    patch.object(runtime.subprocess, "run", return_value=SimpleNamespace(returncode=status)) as run, \
                     patch.object(runtime.subprocess, "check_output") as query, \
                     patch.dict(os.environ, {"NUXIE_MODAL_OVERFLOW": "0"}, clear=True), \
                     patch.object(sys, "argv", ["runtime.py", operation, "-p", "runtime"]):
-                self.assertEqual(runtime.main(), 0)
+                self.assertEqual(runtime.main(), status)
                 arguments = run.call_args.args[0]
                 self.assertTrue(arguments[2].endswith("/nuxie-homelab/rust/route.py"))
                 self.assertEqual(arguments[3:6], ["bazel", "--nosystem_rc", bazel_command])

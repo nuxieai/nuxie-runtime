@@ -505,7 +505,9 @@ def main():
         if not remote_run:
             if pool_run:
                 print("Runtime tool runs here using pool-built products; its remote IO contract is not declared.", file=sys.stderr)
-            subprocess.run([*selected_bazel, command, *flags, *labels], cwd=ROOT, check=True)
+            result = subprocess.run([*selected_bazel, command, *flags, *labels], cwd=ROOT, check=not pool_build)
+            if pool_build and result.returncode:
+                return result.returncode
         if command == "test" or options["command"] == "clippy" or (pool_build and options["command"] == "check"):
             return 0
         try:

@@ -188,7 +188,7 @@ impl LegacyVideoOccurrences {
 struct LiveVideoOccurrences {
     ids: std::collections::HashMap<nuxie::CoreHandle, usize>,
     next_id: usize,
-    key: Option<(u64, u64)>,
+    key: Option<(u64, u64, u64)>,
     cached: Vec<LiveVideo>,
     // Control lookup covers retained videos. Enumeration and visibility use
     // only the active projection. All handles are weak identity observations.
@@ -226,6 +226,7 @@ impl LiveVideoOccurrences {
         let key = (
             step,
             nuxie::hosted_scene::membership_revision(&root.native_handle().core_handle()),
+            nuxie::video::hidden_video_revision(),
         );
         if self.key == Some(key) && self.cached.iter().all(|v| v.handle.is_alive()) {
             return Ok(());
@@ -1862,6 +1863,250 @@ mod occurrence_tests {
                     NuxStatus::NotFound
                 );
             }
+
+            nux_player_free(player);
+            nux_artboard_instance_free(artboard);
+            nux_file_free(file);
+        }
+    }
+
+    #[test]
+    fn script_input_video_bound_after_listing_is_listed_immediately_without_advance() {
+        // Hosted-scene root ("$nuxie.page" + "screens" ArtboardComponentList) so
+        // nux_player_visit_videos goes through LiveVideoOccurrences' cache.
+        let records = vec![
+            R {
+                type_key: 23,
+                properties: vec![],
+            },
+            R {
+                type_key: 60000,
+                properties: vec![
+                    P {
+                        key: 204,
+                        value: V::Uint(0),
+                    },
+                    P {
+                        key: 203,
+                        value: V::String("reel".into()),
+                    },
+                    P {
+                        key: 60000,
+                        value: V::String("asset:reel".into()),
+                    },
+                ],
+            },
+            R {
+                type_key: 60000,
+                properties: vec![
+                    P {
+                        key: 204,
+                        value: V::Uint(1),
+                    },
+                    P {
+                        key: 203,
+                        value: V::String("trailer".into()),
+                    },
+                    P {
+                        key: 60000,
+                        value: V::String("asset:trailer".into()),
+                    },
+                ],
+            },
+            // 0: Artboard "$nuxie.page"
+            R {
+                type_key: 1,
+                properties: vec![
+                    P {
+                        key: 4,
+                        value: V::String("$nuxie.page".into()),
+                    },
+                    P {
+                        key: 7,
+                        value: V::Double(200.0),
+                    },
+                    P {
+                        key: 8,
+                        value: V::Double(120.0),
+                    },
+                ],
+            },
+            // 1: ArtboardComponentList "screens" (opts root into hosted_scene)
+            R {
+                type_key: 559,
+                properties: vec![
+                    P {
+                        key: 5,
+                        value: V::Uint(0),
+                    },
+                    P {
+                        key: 4,
+                        value: V::String("screens".into()),
+                    },
+                ],
+            },
+            // 2: ScriptedDrawable
+            R {
+                type_key: 603,
+                properties: vec![P {
+                    key: 5,
+                    value: V::Uint(0),
+                }],
+            },
+            // 3: ScriptInputVideo with no asset bound initially (assetId = u32::MAX)
+            R {
+                type_key: 60009,
+                properties: vec![
+                    P {
+                        key: 5,
+                        value: V::Uint(2),
+                    },
+                    P {
+                        key: 4,
+                        value: V::String("clip".into()),
+                    },
+                    P {
+                        key: 60049,
+                        value: V::Uint(u64::from(u32::MAX)),
+                    },
+                ],
+            },
+        ];
+        let bytes = nuxie_binary::encode_runtime_file(
+            &nuxie_binary::RuntimeFile::from_fixture_records(records).unwrap(),
+        )
+        .unwrap();
+        unsafe extern "C" fn collect(data: *mut c_void, info: *const NuxVideoInfo) {
+            let info = unsafe { &*info };
+            unsafe { &mut *data.cast::<Vec<(usize, u32)>>() }
+                .push((info.component_id, info.asset_id));
+        }
+        let (mut file, mut artboard, mut player, mut result) = (
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+        );
+        let capabilities = NuxVideoPlaybackCapabilities {
+            playback_available: 1,
+            ..Default::default()
+        };
+        unsafe {
+            assert_eq!(
+                nux_file_import_with_video_capabilities(
+                    bytes.as_ptr(),
+                    bytes.len(),
+                    &NuxRenderCallbacks::default(),
+                    &capabilities,
+                    &mut file,
+                    &mut result
+                ),
+                NuxStatus::Ok
+            );
+            nux_capi_result_free(result);
+            assert_eq!(
+                nux_artboard_instance_new(file, 0, &mut artboard),
+                NuxStatus::Ok
+            );
+            assert_eq!(nux_player_new_static(artboard, &mut player), NuxStatus::Ok);
+
+            // First listing in step 0: no video asset is bound yet.
+            let mut before: Vec<(usize, u32)> = Vec::new();
+            assert_eq!(
+                nux_player_visit_videos(player, Some(collect), ptr::from_mut(&mut before).cast()),
+                NuxStatus::Ok
+            );
+            assert!(
+                (&*player)
+                    .artboard
+                    .video_occurrences
+                    .borrow()
+                    .has_live_bookkeeping(),
+                "hosted scene must exercise LiveVideoOccurrences cache"
+            );
+            assert!(before.is_empty(), "unbound video input must not list yet");
+
+            // Bind VideoAsset 0 in the same scene step (no advance).
+            let input = (&*player)
+                .artboard
+                .instance
+                .borrow()
+                .object_handle(3)
+                .expect("ScriptInputVideo handle");
+            assert!(
+                nuxie_runtime::script_input_media::ScriptInputVideo::set_asset_id_handle(&input, 0)
+            );
+
+            // Listing again in the same step must immediately include the newly bound video.
+            let mut after_bind: Vec<(usize, u32)> = Vec::new();
+            assert_eq!(
+                nux_player_visit_videos(
+                    player,
+                    Some(collect),
+                    ptr::from_mut(&mut after_bind).cast()
+                ),
+                NuxStatus::Ok
+            );
+            assert_eq!(
+                after_bind.len(),
+                1,
+                "newly bound ScriptInputVideo must be listed without waiting for an advance"
+            );
+            assert_eq!(after_bind[0].1, 0);
+
+            let mut visible = 0u32;
+            assert_eq!(
+                nux_player_video_is_visible(
+                    player,
+                    after_bind[0].0,
+                    0.0,
+                    0.0,
+                    200.0,
+                    120.0,
+                    &mut visible
+                ),
+                NuxStatus::Ok
+            );
+            assert_eq!(visible, 1);
+
+            // Unbind in the same step: must disappear immediately and reject commands.
+            assert!(
+                nuxie_runtime::script_input_media::ScriptInputVideo::set_asset_id_handle(
+                    &input,
+                    u32::MAX
+                )
+            );
+            let mut after_unbind: Vec<(usize, u32)> = Vec::new();
+            assert_eq!(
+                nux_player_visit_videos(
+                    player,
+                    Some(collect),
+                    ptr::from_mut(&mut after_unbind).cast()
+                ),
+                NuxStatus::Ok
+            );
+            assert!(after_unbind.is_empty());
+            assert_eq!(
+                nux_player_video_command(player, after_bind[0].0, 1, 0.0, 0),
+                NuxStatus::NotFound
+            );
+
+            // Re-bind to VideoAsset 1 in the same step: must appear immediately with asset_id 1.
+            assert!(
+                nuxie_runtime::script_input_media::ScriptInputVideo::set_asset_id_handle(&input, 1)
+            );
+            let mut after_rebind: Vec<(usize, u32)> = Vec::new();
+            assert_eq!(
+                nux_player_visit_videos(
+                    player,
+                    Some(collect),
+                    ptr::from_mut(&mut after_rebind).cast()
+                ),
+                NuxStatus::Ok
+            );
+            assert_eq!(after_rebind.len(), 1);
+            assert_eq!(after_rebind[0].1, 1);
+            assert_ne!(after_rebind[0].0, after_bind[0].0);
 
             nux_player_free(player);
             nux_artboard_instance_free(artboard);

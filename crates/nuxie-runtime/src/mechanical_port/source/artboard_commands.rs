@@ -3253,25 +3253,18 @@ impl Artboard {
         let mut last_child: Vec<Option<usize>> = vec![None; len];
         let mut sib_prev: Vec<Option<usize>> = vec![None; len];
         let mut sib_next: Vec<Option<usize>> = vec![None; len];
+        // Earliest batch index at which `sib_next[u]` became `Some(_)`.
+        let mut first_later_sib_at: Vec<usize> = vec![usize::MAX; len];
         // Inside a subtree whose root was seated before an earlier-created
         // sibling, so its descendants finish before that sibling.
         let mut in_reordered = vec![false; len];
-        // Seated earlier than batch order because a layout box (or an ancestor
-        // of this node) sits under an ancestor whose next sibling already
-        // existed in this batch, so its descendants stay in its run.
-        let mut placed_early = vec![false; len];
-        // Must finish before the next sibling of every new ancestor that has
-        // one (layout boxes, descendants of early-placed boxes, and their
-        // ancestors by upward closure).
-        let mut bubble_to_ancestor = vec![false; len];
         let mut any_reordered = false;
-        let mut any_placed_early = false;
 
         for (index, created) in plan.creates.iter().enumerate() {
             let Some(Target::New(parent)) = created.parent else {
-                bubble_to_ancestor[index] = is_layout_kind(created.kind);
                 continue;
             };
+            debug_assert!(parent < index, "new parent must precede child in batch");
             parent_of[index] = Some(parent);
             let insert_after_sib = match created.after {
                 Some(Target::New(after)) => {
@@ -3297,8 +3290,10 @@ impl Artboard {
                 sib_prev[index] = Some(anchor);
                 sib_next[index] = right;
                 sib_next[anchor] = Some(index);
+                first_later_sib_at[anchor] = first_later_sib_at[anchor].min(index);
                 if let Some(right) = right {
                     sib_prev[right] = Some(index);
+                    first_later_sib_at[index] = first_later_sib_at[index].min(index);
                 } else {
                     last_child[parent] = Some(index);
                 }
@@ -3306,31 +3301,35 @@ impl Artboard {
                 sib_next[index] = Some(first);
                 sib_prev[first] = Some(index);
                 first_child[parent] = Some(index);
+                first_later_sib_at[index] = first_later_sib_at[index].min(index);
             } else {
                 first_child[parent] = Some(index);
                 last_child[parent] = Some(index);
             }
 
-            let layout = is_layout_kind(created.kind);
             if sib_next[index].is_some() || in_reordered[parent] {
                 in_reordered[index] = true;
                 any_reordered = true;
             }
-            let early = if placed_early[parent] {
-                true
-            } else if layout {
-                let mut ancestor = parent;
-                loop {
-                    if sib_next[ancestor].is_some() {
-                        break true;
-                    }
-                    match parent_of[ancestor] {
-                        Some(above) => ancestor = above,
-                        None => break false,
-                    }
+        }
+
+        // Single O(N) top-down pass: a layout box `index` was seated early iff
+        // some strict new ancestor `a` already had `sib_next[a].is_some()` at
+        // creation time (`first_later_sib_at[a] < index`), or an ancestor was
+        // already seated early (UNIV-8250, UNIV-8216).
+        let mut ancestor_later_sib_at = vec![usize::MAX; len];
+        let mut placed_early = vec![false; len];
+        let mut bubble_to_ancestor = vec![false; len];
+        let mut any_placed_early = false;
+        for (index, created) in plan.creates.iter().enumerate() {
+            let layout = is_layout_kind(created.kind);
+            let early = match parent_of[index] {
+                Some(parent) => {
+                    let earliest = ancestor_later_sib_at[parent].min(first_later_sib_at[parent]);
+                    ancestor_later_sib_at[index] = earliest;
+                    placed_early[parent] || (layout && earliest < index)
                 }
-            } else {
-                false
+                None => false,
             };
             if early {
                 placed_early[index] = true;
@@ -5124,6 +5123,55 @@ mod attach_order_tests {
                         cur = p;
                     }
                 }
+            }
+        }
+    }
+
+    /// UNIV-8250 / UNIV-8216: deep single-child layout chain (depth 1,000)
+    /// followed by 20,000 layout children at the bottom (both appended and
+    /// front-inserted with `after: None`) must stay O(N log N) without
+    /// rescanning ancestors per child.
+    #[test]
+    fn univ_8250_attach_order_scales_linearly_on_deep_chain_with_many_bottom_children() {
+        let depth = 1_000usize;
+        let bottom_children = 20_000usize;
+
+        for front_insert in [false, true] {
+            let mut creates = Vec::with_capacity(depth + bottom_children);
+            for i in 0..depth {
+                let parent = (i > 0).then(|| i - 1);
+                creates.push(new_obj(
+                    (i + 1) as CommandId,
+                    LayoutComponentBase::TYPE_KEY,
+                    parent,
+                    None,
+                ));
+            }
+            let leaf = depth - 1;
+            for j in 0..bottom_children {
+                let idx = depth + j;
+                let after = if front_insert || j == 0 {
+                    None
+                } else {
+                    Some(idx - 1)
+                };
+                creates.push(new_obj(
+                    (idx + 1) as CommandId,
+                    LayoutComponentBase::TYPE_KEY,
+                    Some(leaf),
+                    after,
+                ));
+            }
+
+            let order = order_for(creates);
+            assert_eq!(order.len(), depth + bottom_children);
+            assert_eq!(&order[..depth], &(0..depth).collect::<Vec<_>>()[..]);
+            if front_insert {
+                let expected_tail: Vec<usize> = (depth..depth + bottom_children).rev().collect();
+                assert_eq!(&order[depth..], &expected_tail[..]);
+            } else {
+                let expected_tail: Vec<usize> = (depth..depth + bottom_children).collect();
+                assert_eq!(&order[depth..], &expected_tail[..]);
             }
         }
     }

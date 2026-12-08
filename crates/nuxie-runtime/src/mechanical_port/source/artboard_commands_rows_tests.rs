@@ -2793,3 +2793,125 @@ fn timing_small_batch_on_large_tree() {
         );
     }
 }
+
+#[test]
+fn rows_small_batch_workloads_take_incremental_path_and_match_full_rebuild() {
+    let bytes = build_page_bytes(false, LayoutTransitionMode::None);
+    let container = ObjectRef::Loaded(page::CONTAINER as u32);
+    let count = 20usize;
+    let specs: Vec<RowSpec> = (0..count)
+        .map(|i| RowSpec::for_key(&format!("k{i}"), DEFAULT_BADGE_COLOR))
+        .collect();
+    let mut initial_batch = Vec::new();
+    let mut after: Option<ObjectRef> = None;
+    for (i, spec) in specs.iter().enumerate() {
+        let base = FIRST_ROW_ID + (i as CommandId) * ROW_COMMAND_STRIDE;
+        initial_batch.extend(create_row_commands(
+            base,
+            after,
+            spec,
+            LayoutTransitionMode::None,
+        ));
+        after = Some(ObjectRef::Id(base));
+    }
+    let row_ref = |i: usize| ObjectRef::Id(FIRST_ROW_ID + (i as CommandId) * ROW_COMMAND_STRIDE);
+    let swap_batch = vec![
+        Command::Move {
+            id: row_ref(count - 1),
+            parent: container,
+            after: None,
+        },
+        Command::Move {
+            id: row_ref(0),
+            parent: container,
+            after: Some(row_ref(count - 2)),
+        },
+    ];
+    let mut reverse_batch = Vec::with_capacity(count);
+    let mut prev_moved: Option<ObjectRef> = None;
+    for i in (0..count).rev() {
+        let id = row_ref(i);
+        reverse_batch.push(Command::Move {
+            id,
+            parent: container,
+            after: prev_moved,
+        });
+        prev_moved = Some(id);
+    }
+    let extra = RowSpec::for_key("extra", DEFAULT_BADGE_COLOR);
+    let extra_base = FIRST_ROW_ID + (count as CommandId) * ROW_COMMAND_STRIDE;
+    let create_one_batch = create_row_commands(
+        extra_base,
+        Some(row_ref(count - 1)),
+        &extra,
+        LayoutTransitionMode::None,
+    );
+
+    for (name, workload) in [
+        ("two-row swap", swap_batch),
+        ("reverse all rows", reverse_batch),
+        ("create +1 row", create_one_batch),
+    ] {
+        let mut factory_a = PersistentFactory::new(RecordingFactory::new());
+        let file_a = File::import(
+            &bytes,
+            RuntimeFactoryHandle::from_factory(&mut factory_a).expect("factory"),
+            None,
+            None,
+            None,
+        )
+        .expect("import");
+        let ab_a = file_a.with_file(File::artboard_default).expect("artboard");
+        ab_a.advance_default(0.0);
+        ab_a.apply_commands(&initial_batch).expect("initial a");
+        ab_a.advance_default(0.0);
+
+        let mut factory_b = PersistentFactory::new(RecordingFactory::new());
+        let file_b = File::import(
+            &bytes,
+            RuntimeFactoryHandle::from_factory(&mut factory_b).expect("factory"),
+            None,
+            None,
+            None,
+        )
+        .expect("import");
+        let ab_b = file_b.with_file(File::artboard_default).expect("artboard");
+        ab_b.advance_default(0.0);
+        ab_b.apply_commands(&initial_batch).expect("initial b");
+        ab_b.advance_default(0.0);
+
+        let inc_before = super::super::artboard_commands::incremental_rebuild_count();
+        ab_a.apply_commands(&workload).expect("workload a");
+        assert!(
+            super::super::artboard_commands::incremental_rebuild_count() > inc_before,
+            "{name} must take the incremental derived-list path"
+        );
+        ab_a.advance_default(0.0);
+
+        ab_b.apply_commands(&workload).expect("workload b");
+        assert_eq!(
+            crate::mechanical_port::source::artboard::Artboard::rebuild_derived_lists(
+                &ab_b.core_handle(),
+            ),
+            crate::mechanical_port::source::status_code::StatusCode::Ok
+        );
+        ab_b.advance_default(0.0);
+
+        factory_a.borrow_mut().clear();
+        let mut renderer_a = factory_a.borrow().make_renderer();
+        ab_a.draw(&mut renderer_a);
+        let stream_a = factory_a.borrow().canonical_recording().stream().to_owned();
+
+        factory_b.borrow_mut().clear();
+        let mut renderer_b = factory_b.borrow().make_renderer();
+        ab_b.draw(&mut renderer_b);
+        let stream_b = factory_b.borrow().canonical_recording().stream().to_owned();
+
+        let snap_a = super::Snapshot::of(&ab_a.core_handle(), stream_a);
+        let snap_b = super::Snapshot::of(&ab_b.core_handle(), stream_b);
+        assert_eq!(
+            snap_a, snap_b,
+            "{name}: incremental must match full rebuild"
+        );
+    }
+}

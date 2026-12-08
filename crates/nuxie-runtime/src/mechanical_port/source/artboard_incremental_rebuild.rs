@@ -49,8 +49,10 @@ use crate::mechanical_port::source::{
         text::{
             text_follow_path_modifier_base::TextFollowPathModifierBase,
             text_modifier_group_base::TextModifierGroupBase,
+            text_style_axis_base::TextStyleAxisBase,
             text_style_background_base::TextStyleBackgroundBase, text_style_base::TextStyleBase,
-            text_value_run_base::TextValueRunBase,
+            text_style_feature_base::TextStyleFeatureBase,
+            text_style_global_base::TextStyleGlobalBase, text_value_run_base::TextValueRunBase,
         },
     },
     layer_mask::LayerMask,
@@ -96,6 +98,10 @@ pub(super) fn is_non_local_kind(object: &CoreHandle) -> bool {
         || object.is_type_of(NSlicerBase::TYPE_KEY)
         || object.is_type_of(NSlicedNodeBase::TYPE_KEY)
         || object.is_type_of(TextFollowPathModifierBase::TYPE_KEY)
+        || object.is_type_of(TextStyleBackgroundBase::TYPE_KEY)
+        || object.is_type_of(TextStyleAxisBase::TYPE_KEY)
+        || object.is_type_of(TextStyleFeatureBase::TYPE_KEY)
+        || object.is_type_of(TextStyleGlobalBase::TYPE_KEY)
         || object.is_type_of(SoloBase::TYPE_KEY)
         || object.is_type_of(LayoutParticipant::TYPE_KEY)
         || object.is_type_of(NestedArtboardBase::TYPE_KEY)
@@ -108,10 +114,6 @@ pub(super) fn is_non_local_kind(object: &CoreHandle) -> bool {
         || object.is_type_of(ScriptedPathEffectBase::TYPE_KEY)
         || object.is_type_of(ScriptedTransitionBase::TYPE_KEY)
         || object.is_type_of(ScriptedLayoutBase::TYPE_KEY)
-        || crate::source::data_bind::host_data_context_consumer::HostDataContextConsumer::from(
-            object,
-        )
-        .is_some()
 }
 
 /// Whether `parent` is a pure tree container whose children attach at most one
@@ -886,6 +888,7 @@ pub(super) struct IncrementalSession {
     drop_draw_ranges: Vec<(usize, usize, CoreHandle)>,
     drop_advancing: bool,
     drop_prop_transitions: bool,
+    drop_host_consumers: bool,
     drop_has_drawable: bool,
     move_old_parents: Vec<CoreHandle>,
     move_new_parents: Vec<CoreHandle>,
@@ -1116,6 +1119,7 @@ impl IncrementalSession {
             drop_draw_ranges: Vec::new(),
             drop_advancing: false,
             drop_prop_transitions: false,
+            drop_host_consumers: false,
             drop_has_drawable: false,
             move_old_parents: Vec::new(),
             move_new_parents,
@@ -1141,10 +1145,11 @@ impl IncrementalSession {
     fn apply_created_derived(&mut self, plan: &Plan) -> Option<()> {
         let attach_indices = Artboard::attach_order(plan);
 
-        // 1. Append advancing components and property transitions in table-slot
-        //    order (`plan.creates` order).
+        // 1. Append advancing components, property transitions, and host data
+        //    context consumers (Text) in table-slot order (`plan.creates` order).
         let mut new_advancing = Vec::new();
         let mut new_prop_transitions = Vec::new();
+        let mut new_host_consumers = Vec::new();
         for created in &plan.creates {
             let Some(handle) = created.handle.as_ref() else {
                 continue;
@@ -1158,14 +1163,28 @@ impl IncrementalSession {
             {
                 new_advancing.push(AdvancingComponentHandle::classified(handle));
             }
+            if let Some(consumer) =
+                crate::source::data_bind::host_data_context_consumer::HostDataContextConsumer::from(
+                    handle,
+                )
+            {
+                new_host_consumers.push(consumer);
+            }
         }
-        if !new_advancing.is_empty() || !new_prop_transitions.is_empty() {
+        if !new_advancing.is_empty()
+            || !new_prop_transitions.is_empty()
+            || !new_host_consumers.is_empty()
+        {
             self.root.with_downcast_mut::<Artboard, _>(|artboard| {
                 if !new_advancing.is_empty() {
                     Rc::make_mut(&mut artboard.advancing_components).extend(new_advancing);
                 }
                 if !new_prop_transitions.is_empty() {
                     artboard.property_transitions.extend(new_prop_transitions);
+                }
+                if !new_host_consumers.is_empty() {
+                    Rc::make_mut(&mut artboard.host_data_context_consumers)
+                        .extend(new_host_consumers);
                 }
             });
         }
@@ -1472,6 +1491,11 @@ impl IncrementalSession {
             {
                 self.drop_prop_transitions = true;
             }
+            if !self.drop_host_consumers
+                && crate::source::data_bind::host_data_context_consumer::HostDataContextConsumer::from(obj).is_some()
+            {
+                self.drop_host_consumers = true;
+            }
             if !self.drop_has_drawable
                 && (is_authored_drawable(&self.root, obj) || layout_needs_proxy(obj))
             {
@@ -1654,8 +1678,9 @@ impl IncrementalSession {
             });
         }
 
-        // 3. Filter advancing components and property transitions only if needed.
-        if self.drop_advancing || self.drop_prop_transitions {
+        // 3. Filter advancing components, property transitions, and host
+        //    data context consumers only if needed.
+        if self.drop_advancing || self.drop_prop_transitions || self.drop_host_consumers {
             self.root.with_downcast_mut::<Artboard, _>(|artboard| {
                 if self.drop_advancing {
                     Rc::make_mut(&mut artboard.advancing_components)
@@ -1665,6 +1690,10 @@ impl IncrementalSession {
                     artboard
                         .property_transitions
                         .retain(|h| !plan.dropped.contains(h));
+                }
+                if self.drop_host_consumers {
+                    Rc::make_mut(&mut artboard.host_data_context_consumers)
+                        .retain(|c| !plan.dropped.contains(c.owner()));
                 }
             });
         }

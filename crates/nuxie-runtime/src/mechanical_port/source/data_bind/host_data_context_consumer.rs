@@ -23,6 +23,9 @@ impl HostDataContextConsumer {
             global,
         })
     }
+    pub(crate) fn owner(&self) -> &CoreHandle {
+        &self.owner
+    }
     pub fn host_data_context(&self, value: Option<RuntimeDataContextHandle>) {
         if self.global {
             TextStyleGlobal::host_data_context_occurrence(&self.owner, value);

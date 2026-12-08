@@ -4472,7 +4472,7 @@ mod fixtures {
         id
     }
 
-    fn header(width: f32, height: f32) -> Vec<u8> {
+    pub(super) fn header(width: f32, height: f32) -> Vec<u8> {
         header_with(width, height, &[])
     }
 
@@ -19637,3 +19637,7 @@ mod scripted_tests;
 // Stage 7 readiness oracle: keyed list rows against command-built subtrees (UNIV-7604).
 #[path = "artboard_commands_rows_tests.rs"]
 mod rows_by_command_tests;
+
+// SemanticData isDisabled, isChecked, and isHidden sets by command (UNIV-8201).
+#[path = "artboard_commands_semantic_state_tests.rs"]
+mod semantic_state_tests;

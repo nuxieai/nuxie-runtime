@@ -995,7 +995,7 @@ impl FocusManager {
             FocusNode::remove_from_parent(&child);
         } else if previous_manager.is_attached() && !previous_manager.ptr_eq(&manager) {
             previous_manager.erase_root(&child);
-        } else {
+        } else if previous_manager.is_attached() {
             self.erase_root(&child);
         }
         Self::assign_manager(&child, &manager);
@@ -1024,6 +1024,115 @@ impl FocusManager {
         } else {
             self.erase_root(child);
         }
+    }
+
+    /// Detach a batch of nodes without blurring, removing all root-level nodes
+    /// from `root_nodes` in a single linear retain pass (UNIV-8216).
+    pub(crate) fn detach_children_batch(&mut self, children: &[FocusNodeRef]) {
+        if children.is_empty() {
+            return;
+        }
+        self.mark_focusable_content_dirty();
+        let mut root_ptrs: std::collections::HashSet<*const RefCell<FocusNode>> =
+            std::collections::HashSet::new();
+        for child in children {
+            Self::remove_manager(child);
+            if child.borrow().parent().is_some() {
+                FocusNode::remove_from_parent(child);
+            } else {
+                root_ptrs.insert(Rc::as_ptr(child));
+            }
+        }
+        if !root_ptrs.is_empty() {
+            let mut root_nodes = self.root_nodes.borrow_mut();
+            root_nodes.retain(|node| !root_ptrs.contains(&Rc::as_ptr(node)));
+        }
+    }
+
+    /// Attach already-detached nodes into `parent` (or `root_nodes` when
+    /// `None`) by merging `sorted_incoming` with the existing sorted children
+    /// according to `cmp` in one linear pass (UNIV-8216).
+    pub(crate) fn merge_detached_children<F>(
+        &mut self,
+        parent: Option<FocusNodeRef>,
+        sorted_incoming: Vec<FocusNodeRef>,
+        mut cmp: F,
+    ) where
+        F: FnMut(&FocusNodeRef, &FocusNodeRef) -> std::cmp::Ordering,
+    {
+        if sorted_incoming.is_empty() {
+            return;
+        }
+        let manager = self.node_manager_handle();
+        self.mark_focusable_content_dirty();
+        for child in &sorted_incoming {
+            Self::assign_manager(child, &manager);
+        }
+        if let Some(parent) = parent {
+            for child in &sorted_incoming {
+                child.borrow_mut().parent = Rc::downgrade(&parent);
+            }
+            let mut parent_ref = parent.borrow_mut();
+            let existing = std::mem::take(&mut parent_ref.children);
+            parent_ref.children = Self::merge_sorted_nodes(existing, sorted_incoming, &mut cmp);
+        } else {
+            let mut root_nodes = self.root_nodes.borrow_mut();
+            let existing = std::mem::take(&mut *root_nodes);
+            *root_nodes = Self::merge_sorted_nodes(existing, sorted_incoming, &mut cmp);
+        }
+    }
+
+    fn merge_sorted_nodes<F>(
+        existing: Vec<FocusNodeRef>,
+        incoming: Vec<FocusNodeRef>,
+        cmp: &mut F,
+    ) -> Vec<FocusNodeRef>
+    where
+        F: FnMut(&FocusNodeRef, &FocusNodeRef) -> std::cmp::Ordering,
+    {
+        if existing.is_empty() {
+            return incoming;
+        }
+        // Fast path: every incoming node sorts after the last existing node.
+        if let (Some(last_existing), Some(first_incoming)) = (existing.last(), incoming.first())
+            && cmp(last_existing, first_incoming) != std::cmp::Ordering::Greater
+        {
+            let mut out = existing;
+            out.extend(incoming);
+            return out;
+        }
+        // Fast path for a few incoming nodes: binary search insertion into existing.
+        if incoming.len() * 8 < existing.len() {
+            let mut out = existing;
+            let mut lo = 0usize;
+            for node in incoming {
+                let mut hi = out.len();
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    if cmp(&out[mid], &node) == std::cmp::Ordering::Greater {
+                        hi = mid;
+                    } else {
+                        lo = mid + 1;
+                    }
+                }
+                out.insert(lo, node);
+                lo += 1;
+            }
+            return out;
+        }
+        let mut out = Vec::with_capacity(existing.len() + incoming.len());
+        let mut a = existing.into_iter().peekable();
+        let mut b = incoming.into_iter().peekable();
+        while let (Some(ea), Some(eb)) = (a.peek(), b.peek()) {
+            if cmp(ea, eb) == std::cmp::Ordering::Greater {
+                out.push(b.next().expect("peeked"));
+            } else {
+                out.push(a.next().expect("peeked"));
+            }
+        }
+        out.extend(a);
+        out.extend(b);
+        out
     }
 
     fn assign_manager(node: &FocusNodeRef, manager: &RuntimeFocusManagerWeakHandle) {

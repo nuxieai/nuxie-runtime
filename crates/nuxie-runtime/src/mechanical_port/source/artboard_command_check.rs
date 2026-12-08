@@ -55,38 +55,30 @@ struct CheckTables<'a> {
 
 impl Artboard {
     /// Check a batch against the artboard's object table and command ids.
-    /// A batch of `Set`s only reads them, so it borrows them for the check
-    /// (UNIV-7695); any other batch checks against a copy, since a create,
-    /// a drop or a move may run code that reaches the artboard mutably.
+    /// Batches without `Drop` or motion commands only read `root` immutably,
+    /// so they borrow `objects` and `ids` directly without cloning them
+    /// (UNIV-7695, UNIV-8216). Batches with `Drop` or motion commands may call
+    /// `CoreRegistry::get_*_handle` (which takes a mutable borrow on `root`)
+    /// and check against a snapshot.
     pub(super) fn check_commands(
         root: &CoreHandle,
         commands: &[Command],
         origin: Origin,
     ) -> Result<Plan, BatchError> {
-        type Tables<'a> = (
-            usize,
-            Option<&'a HashMap<CommandId, (CoreHandle, usize)>>,
-            IdMark,
-            Vec<CoreHandle>,
-        );
-        // The leaving roots are read here, with the tables, so the check
-        // reads the artboard once, whether it borrows or copies.
-        fn tables(artboard: &Artboard) -> Tables<'_> {
-            let tree = artboard.command_tree.as_deref();
-            (
-                tree.map_or(artboard.objects.len(), |tree| tree.loaded_len),
-                tree.map(|tree| &tree.ids),
-                tree.map(|tree| tree.mark).unwrap_or_default(),
-                tree.map(CommandTree::leaving_roots).unwrap_or_default(),
+        let can_borrow = commands.iter().all(|command| {
+            matches!(
+                command,
+                Command::Create { .. } | Command::Move { .. } | Command::Set { .. }
             )
-        }
-        if commands
-            .iter()
-            .all(|command| matches!(command, Command::Set { .. }))
-        {
+        });
+        if can_borrow {
             return root
                 .with_downcast::<Artboard, _>(|artboard| {
-                    let (loaded_len, ids, mark, leaving_roots) = tables(artboard);
+                    let tree = artboard.command_tree.as_deref();
+                    let loaded_len = tree.map_or(artboard.objects.len(), |tree| tree.loaded_len);
+                    let ids = tree.map(|tree| &tree.ids);
+                    let mark = tree.map(|tree| tree.mark).unwrap_or_default();
+                    let leaving_roots = tree.map(CommandTree::leaving_roots).unwrap_or_default();
                     let no_ids = HashMap::new();
                     Self::check_against(
                         root,
@@ -105,13 +97,13 @@ impl Artboard {
         }
         let (objects, loaded_len, ids, mark, leaving_roots) = root
             .with_downcast::<Artboard, _>(|artboard| {
-                let (loaded_len, ids, mark, leaving_roots) = tables(artboard);
+                let tree = artboard.command_tree.as_deref();
                 (
                     artboard.objects.clone(),
-                    loaded_len,
-                    ids.cloned().unwrap_or_default(),
-                    mark,
-                    leaving_roots,
+                    tree.map_or(artboard.objects.len(), |tree| tree.loaded_len),
+                    tree.map(|tree| tree.ids.clone()).unwrap_or_default(),
+                    tree.map(|tree| tree.mark).unwrap_or_default(),
+                    tree.map(CommandTree::leaving_roots).unwrap_or_default(),
                 )
             })
             .expect("a live artboard");

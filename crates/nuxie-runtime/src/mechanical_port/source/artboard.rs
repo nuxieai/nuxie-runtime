@@ -723,12 +723,12 @@ pub struct Artboard {
     nested_artboards: LazyVector<CoreHandle>,
     component_lists: LazyVector<CoreHandle>,
     // Fixed once the artboard is initialized; shared so walks need no copy.
-    artboard_hosts: Rc<[CoreHandle]>,
+    artboard_hosts: Rc<Vec<CoreHandle>>,
     // Runtime handles execute callback-bearing teardown while the root is
     // still resolvable, before releasing their final Rc.
     drop_callbacks_prepared: bool,
     host_data_context_consumers:
-        Rc<[crate::source::data_bind::host_data_context_consumer::HostDataContextConsumer]>,
+        Rc<Vec<crate::source::data_bind::host_data_context_consumer::HostDataContextConsumer>>,
     joysticks: LazyVector<CoreHandle>,
     // The BitmapCache child, collected in initialize(). None unless the
     // artboard has one; the object itself owns the offscreen render state.
@@ -771,9 +771,9 @@ pub struct Artboard {
             Rc<crate::source::scripted::scripted_interpolator::StatefulScriptedInterpolator>,
         >,
     >,
-    // Replaced, never edited, as initialization adds components; advance
-    // iterates one snapshot.
-    advancing_components: Rc<[AdvancingComponentHandle]>,
+    // Shared so advance iterates one snapshot without copying; edited in place
+    // via `Rc::make_mut` between frames when unshared.
+    advancing_components: Rc<Vec<AdvancingComponentHandle>>,
     // Nuxie: the frames this artboard has advanced (`NEW_FRAME`), so a
     // semantic record's bounds retry can last one frame (UNIV-7008).
     frames_advanced: Cell<u64>,
@@ -900,7 +900,7 @@ impl Default for Artboard {
             split_seen: Cell::default(),
             scripted_objects: LazyVector::default(),
             scripted_interpolators: RefCell::new(HashMap::new()),
-            advancing_components: Rc::new([]),
+            advancing_components: Rc::new(Vec::new()),
             frames_advanced: Cell::new(0),
             instance_value_binds_source: None,
             instance_value_binds_pending: false,
@@ -2794,12 +2794,12 @@ impl Artboard {
         root.with_downcast_mut::<Artboard, _>(|artboard| {
             artboard.nested_artboards.clear();
             artboard.component_lists.clear();
-            artboard.artboard_hosts = Rc::default();
+            artboard.artboard_hosts = Rc::new(Vec::new());
             artboard.joysticks.clear();
             artboard.joysticks_apply_before_update = true;
             artboard.bitmap_cache = None;
-            artboard.advancing_components = Rc::new([]);
-            artboard.host_data_context_consumers = Rc::default();
+            artboard.advancing_components = Rc::new(Vec::new());
+            artboard.host_data_context_consumers = Rc::new(Vec::new());
             artboard.draw_targets.clear();
             artboard.property_transitions.clear();
             artboard.animation_follows.clear();
@@ -2864,19 +2864,19 @@ impl Artboard {
                 );
             }
         } else if object.is_type_of(crate::mechanical_port::source::generated::nested_artboard_base::NestedArtboardBase::TYPE_KEY) {
-            root.with_downcast_mut::<Artboard, _>(|artboard| artboard.nested_artboards.push_back(object.clone()));
             root.with_downcast_mut::<Artboard, _>(|artboard| {
-                artboard.artboard_hosts = artboard.artboard_hosts.iter().cloned().chain([object.clone()]).collect();
+                artboard.nested_artboards.push_back(object.clone());
+                Rc::make_mut(&mut artboard.artboard_hosts).push(object.clone());
             });
         } else if object.is_type_of(crate::mechanical_port::source::generated::artboard_component_list_base::ArtboardComponentListBase::TYPE_KEY) {
-            root.with_downcast_mut::<Artboard, _>(|artboard| artboard.component_lists.push_back(object.clone()));
             root.with_downcast_mut::<Artboard, _>(|artboard| {
-                artboard.artboard_hosts = artboard.artboard_hosts.iter().cloned().chain([object.clone()]).collect();
+                artboard.component_lists.push_back(object.clone());
+                Rc::make_mut(&mut artboard.artboard_hosts).push(object.clone());
             });
         } else if object.is_type_of(crate::source::generated::shapes::paint::paint_image_base::PaintImageBase::TYPE_KEY) {
             if object.with_downcast::<crate::source::shapes::paint::paint_image::PaintImage, _>(|paint| paint.source_artboard().is_some()).unwrap_or(false) {
                 root.with_downcast_mut::<Artboard, _>(|artboard| {
-                    artboard.artboard_hosts = artboard.artboard_hosts.iter().cloned().chain([object.clone()]).collect();
+                    Rc::make_mut(&mut artboard.artboard_hosts).push(object.clone());
                 });
             }
         } else if object.is_type_of(crate::mechanical_port::source::generated::joystick_base::JoystickBase::TYPE_KEY) {
@@ -2904,12 +2904,7 @@ impl Artboard {
         {
             let advancing_component = AdvancingComponentHandle::classified(object);
             root.with_downcast_mut::<Artboard, _>(|artboard| {
-                artboard.advancing_components = artboard
-                    .advancing_components
-                    .iter()
-                    .cloned()
-                    .chain(std::iter::once(advancing_component))
-                    .collect()
+                Rc::make_mut(&mut artboard.advancing_components).push(advancing_component);
             });
         }
         if let Some(consumer) =
@@ -2918,12 +2913,7 @@ impl Artboard {
             )
         {
             root.with_downcast_mut::<Artboard, _>(|artboard| {
-                artboard.host_data_context_consumers = artboard
-                    .host_data_context_consumers
-                    .iter()
-                    .cloned()
-                    .chain([consumer])
-                    .collect();
+                Rc::make_mut(&mut artboard.host_data_context_consumers).push(consumer);
             });
         }
     }
@@ -2998,57 +2988,9 @@ impl Artboard {
         }
 
         let mut layouts = Vec::<CoreHandle>::new();
-        let mut i = 0;
-        while i < drawables.len() {
-            let drawable = drawables[i].clone();
-            let mut current_layout = layouts.last().cloned();
-            let in_current_layout = current_layout.as_ref().is_none_or(|layout| {
-                drawable
-                    .with(|drawable| drawable.is_child_of_layout(layout))
-                    .unwrap_or(false)
-            });
-            if current_layout.is_some() && !in_current_layout {
-                loop {
-                    let layout = current_layout.take().unwrap();
-                    let proxy = layout
-                        .with_mut(|layout| {
-                            layout.as_layout_component_mut().and_then(|layout| {
-                                if layout.needs_drawable_proxy() {
-                                    layout.proxy()
-                                } else {
-                                    None
-                                }
-                            })
-                        })
-                        .flatten();
-                    if let Some(proxy) = proxy {
-                        drawables.insert(i, proxy);
-                        i += 1;
-                    }
-                    layouts.pop();
-                    current_layout = layouts.last().cloned();
-                    if current_layout.is_none()
-                        || current_layout.as_ref().is_some_and(|layout| {
-                            drawable
-                                .with(|drawable| drawable.is_child_of_layout(layout))
-                                .unwrap_or(false)
-                        })
-                    {
-                        break;
-                    }
-                }
-            }
-            if let Some(layout) = drawable.authored_handle().filter(|layout| {
-                layout
-                    .with(|layout| layout.as_layout_component().is_some())
-                    .unwrap_or(false)
-            }) {
-                layouts.push(layout);
-            }
-            i += 1;
-        }
-        while let Some(layout) = layouts.pop() {
-            if let Some(proxy) = layout
+        let mut bracketed = Vec::with_capacity(drawables.len());
+        let layout_proxy = |layout: &CoreHandle| {
+            layout
                 .with_mut(|layout| {
                     layout.as_layout_component_mut().and_then(|layout| {
                         if layout.needs_drawable_proxy() {
@@ -3059,10 +3001,35 @@ impl Artboard {
                     })
                 })
                 .flatten()
-            {
-                drawables.push(proxy);
+        };
+        for drawable in drawables {
+            while let Some(current_layout) = layouts.last() {
+                let in_current = drawable
+                    .with(|drawable| drawable.is_child_of_layout(current_layout))
+                    .unwrap_or(false);
+                if in_current {
+                    break;
+                }
+                let layout = layouts.pop().expect("non-empty layouts stack");
+                if let Some(proxy) = layout_proxy(&layout) {
+                    bracketed.push(proxy);
+                }
+            }
+            if let Some(layout) = drawable.authored_handle().filter(|layout| {
+                layout
+                    .with(|layout| layout.as_layout_component().is_some())
+                    .unwrap_or(false)
+            }) {
+                layouts.push(layout);
+            }
+            bracketed.push(drawable);
+        }
+        while let Some(layout) = layouts.pop() {
+            if let Some(proxy) = layout_proxy(&layout) {
+                bracketed.push(proxy);
             }
         }
+        let drawables = bracketed;
 
         #[cfg(test)]
         let derive_drawables_dur = t_drawables.map(|t| t.elapsed()).unwrap_or_default();
@@ -5021,7 +4988,8 @@ impl Artboard {
 
     fn host_data_context_consumers_handle(
         root: &CoreHandle,
-    ) -> Rc<[crate::source::data_bind::host_data_context_consumer::HostDataContextConsumer]> {
+    ) -> Rc<Vec<crate::source::data_bind::host_data_context_consumer::HostDataContextConsumer>>
+    {
         root.with_downcast::<Artboard, _>(|artboard| {
             Rc::clone(&artboard.host_data_context_consumers)
         })
@@ -10586,7 +10554,7 @@ mod update_receiver_tests {
             nested.referenced_artboard_instance(child.clone());
             parent.with_artboard_mut(|parent| {
                 let owner = parent.core_arena.insert(nested);
-                parent.artboard_hosts = vec![owner].into();
+                parent.artboard_hosts = Rc::new(vec![owner]);
             });
         }
 

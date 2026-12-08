@@ -308,6 +308,11 @@ pub trait Focusable {
     fn focusable_artboard(&self) -> Option<CoreHandle> {
         None
     }
+    /// The `FocusData` (or other component) handle that owns this focusable,
+    /// when backed by an engine object.
+    fn focus_owner_handle(&self) -> Option<CoreHandle> {
+        None
+    }
     fn key_input(
         &mut self,
         key: Key,

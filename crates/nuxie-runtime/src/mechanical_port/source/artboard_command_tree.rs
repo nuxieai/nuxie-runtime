@@ -10,7 +10,7 @@
 //! it reads the live tree: its live reads are private here, and the check
 //! is a sibling of the module that applies a batch, so the apply side's
 //! live helpers are not in its reach either.
-use super::super::artboard_commands::{Target, is_layout_kind, sibling_seat_index};
+use super::super::artboard_commands::{Target, is_layout_kind};
 use crate::keyed_row_artboard::KeyedRowArtboard;
 use crate::mechanical_port::source::{
     artboard_component_list::ArtboardComponentList,
@@ -51,13 +51,184 @@ struct Created {
     after: Option<Place>,
 }
 
+/// Doubly-linked child list for one materialized parent in `TreeAfter`, so
+/// `apply_move` and `place_create` unlink and insert in O(1) without scanning
+/// or shifting a child vector (UNIV-8216).
+#[derive(Default)]
+struct ChildList {
+    places: Vec<Place>,
+    prev: Vec<Option<usize>>,
+    next: Vec<Option<usize>>,
+    alive: Vec<bool>,
+    head: Option<usize>,
+    tail: Option<usize>,
+    /// Last live node index for each `Place` (matching `rposition` in
+    /// `sibling_seat_index`).
+    last_node: HashMap<Place, usize>,
+}
+
+impl ChildList {
+    fn from_places(initial: Vec<Place>) -> Self {
+        let len = initial.len();
+        let mut list = Self {
+            places: Vec::with_capacity(len),
+            prev: Vec::with_capacity(len),
+            next: Vec::with_capacity(len),
+            alive: Vec::with_capacity(len),
+            head: None,
+            tail: None,
+            last_node: HashMap::with_capacity(len),
+        };
+        for place in initial {
+            list.push_back(place);
+        }
+        list
+    }
+
+    fn push_back(&mut self, place: Place) -> usize {
+        let idx = self.places.len();
+        self.places.push(place.clone());
+        self.prev.push(self.tail);
+        self.next.push(None);
+        self.alive.push(true);
+        if let Some(t) = self.tail {
+            self.next[t] = Some(idx);
+        } else {
+            self.head = Some(idx);
+        }
+        self.tail = Some(idx);
+        self.last_node.insert(place, idx);
+        idx
+    }
+
+    fn insert_after_node(&mut self, after_idx: Option<usize>, place: Place) -> usize {
+        let idx = self.places.len();
+        let next_node = match after_idx {
+            Some(a) => self.next[a],
+            None => self.head,
+        };
+        self.places.push(place.clone());
+        self.prev.push(after_idx);
+        self.next.push(next_node);
+        self.alive.push(true);
+        match after_idx {
+            Some(a) => self.next[a] = Some(idx),
+            None => self.head = Some(idx),
+        }
+        match next_node {
+            Some(n) => self.prev[n] = Some(idx),
+            None => self.tail = Some(idx),
+        }
+        self.last_node.insert(place, idx);
+        idx
+    }
+
+    fn seat_place(
+        &mut self,
+        place: Place,
+        after: Option<&Place>,
+        is_style: impl Fn(&Place) -> bool,
+    ) -> Option<usize> {
+        let after_idx = match after {
+            Some(a) => match self.last_node.get(a).copied() {
+                Some(idx) => Some(idx),
+                None => {
+                    return {
+                        let prev_of_inserted = self.tail;
+                        self.push_back(place);
+                        prev_of_inserted
+                    };
+                }
+            },
+            None => self.head.filter(|&h| is_style(&self.places[h])),
+        };
+        self.insert_after_node(after_idx, place);
+        after_idx
+    }
+
+    fn unlink(&mut self, place: &Place) -> Option<Option<usize>> {
+        // Match `iter().position(|child| child == element)` (first live match).
+        let idx = if let Some(&last) = self.last_node.get(place) {
+            // Almost all children are unique; check if there is an earlier live duplicate only if needed.
+            let mut cur = self.head;
+            let mut found = None;
+            while let Some(n) = cur {
+                if &self.places[n] == place {
+                    found = Some(n);
+                    break;
+                }
+                if n == last {
+                    found = Some(last);
+                    break;
+                }
+                cur = self.next[n];
+            }
+            found?
+        } else {
+            return None;
+        };
+        let p = self.prev[idx];
+        let n = self.next[idx];
+        self.alive[idx] = false;
+        match p {
+            Some(pi) => self.next[pi] = n,
+            None => self.head = n,
+        }
+        match n {
+            Some(ni) => self.prev[ni] = p,
+            None => self.tail = p,
+        }
+        if self.last_node.get(place).copied() == Some(idx) {
+            self.last_node.remove(place);
+            // Restore an earlier live duplicate if one exists.
+            let mut back = p;
+            while let Some(b) = back {
+                if &self.places[b] == place {
+                    self.last_node.insert(place.clone(), b);
+                    break;
+                }
+                back = self.prev[b];
+            }
+        }
+        Some(p)
+    }
+
+    /// Unlink the known unique node of `place` in O(1) when moving a box
+    /// (every layout box appears at most once in its parent's children).
+    fn unlink_last(&mut self, place: &Place) -> Option<Option<usize>> {
+        let idx = self.last_node.remove(place)?;
+        let p = self.prev[idx];
+        let n = self.next[idx];
+        self.alive[idx] = false;
+        match p {
+            Some(pi) => self.next[pi] = n,
+            None => self.head = n,
+        }
+        match n {
+            Some(ni) => self.prev[ni] = p,
+            None => self.tail = p,
+        }
+        Some(p)
+    }
+
+    fn collect_places(&self) -> Vec<Place> {
+        let mut out = Vec::new();
+        let mut cur = self.head;
+        while let Some(n) = cur {
+            out.push(self.places[n].clone());
+            cur = self.next[n];
+        }
+        out
+    }
+}
+
 /// The tree as the batch will leave it, recorded so far. A parent's
 /// children are read from the live tree the first time they are asked for.
 #[derive(Default)]
 pub(super) struct TreeAfter {
     creates: Vec<Created>,
     dropped: HashSet<CoreHandle>,
-    children: HashMap<Place, Vec<Place>>,
+    children: HashMap<Place, ChildList>,
     parents: HashMap<Place, Option<Place>>,
     /// Each solo a `Set` of the batch shows another component of, with
     /// that component.
@@ -106,17 +277,9 @@ impl TreeAfter {
         }
     }
 
-    /// Where `place_element` puts a child: right after `after`, or first
-    /// after a leading style.
-    fn place_index(&self, children: &[Place], after: Option<&Place>) -> usize {
-        sibling_seat_index(children, after, |first| {
-            self.is_kind(first, LayoutComponentStyleBase::TYPE_KEY)
-        })
-    }
-
-    fn children(&mut self, parent: &Place) -> &mut Vec<Place> {
+    fn children(&mut self, parent: &Place) -> &mut ChildList {
         if !self.children.contains_key(parent) {
-            let mut children: Vec<Place> = match parent {
+            let initial: Vec<Place> = match parent {
                 Place::Old(handle) => live_children(handle)
                     .into_iter()
                     .filter(|child| !self.dropped.contains(child))
@@ -124,16 +287,30 @@ impl TreeAfter {
                     .collect(),
                 Place::New(_) => Vec::new(),
             };
+            let mut list = ChildList::from_places(initial);
             for (index, created) in self.creates.iter().enumerate() {
                 if created.parent.as_ref() != Some(parent) {
                     continue;
                 }
-                let at = self.place_index(&children, created.after.as_ref());
-                children.insert(at, Place::New(index));
+                let after = created.after.clone();
+                let creates = &self.creates;
+                list.seat_place(Place::New(index), after.as_ref(), |first| {
+                    Self::is_kind_with(creates, first, LayoutComponentStyleBase::TYPE_KEY)
+                });
             }
-            self.children.insert(parent.clone(), children);
+            self.children.insert(parent.clone(), list);
         }
         self.children.get_mut(parent).expect("just read")
+    }
+
+    fn is_kind_with(creates: &[Created], place: &Place, type_key: u16) -> bool {
+        match place {
+            Place::Old(handle) => handle.is_type_of(type_key),
+            Place::New(index) => {
+                let kind = creates[*index].kind;
+                kind == type_key || Core::has_ancestor(kind, type_key)
+            }
+        }
     }
 
     /// The parent of `place`, None at the artboard.
@@ -206,7 +383,7 @@ impl TreeAfter {
             {
                 return Some(self.kind(&node));
             }
-            let children = self.children(&node).clone();
+            let children = self.children(&node).collect_places();
             stack.extend(children);
         }
         None
@@ -267,12 +444,11 @@ impl TreeAfter {
     /// after `after`. Called in batch order, before any move.
     pub(super) fn place_create(&mut self, kind: u16, parent: Place, after: Option<Place>) {
         let index = self.creates.len();
-        if let Some(children) = self.children.get(&parent) {
-            let at = self.place_index(children, after.as_ref());
-            self.children
-                .get_mut(&parent)
-                .expect("just read")
-                .insert(at, Place::New(index));
+        if let Some(list) = self.children.get_mut(&parent) {
+            let creates = &self.creates;
+            list.seat_place(Place::New(index), after.as_ref(), |first| {
+                Self::is_kind_with(creates, first, LayoutComponentStyleBase::TYPE_KEY)
+            });
         }
         self.creates.push(Created {
             kind,
@@ -305,18 +481,19 @@ impl TreeAfter {
         after: Option<&Place>,
     ) -> bool {
         let old_parent = self.parent(element).expect("a moved box has a parent");
-        let old_children = self.children(&old_parent);
-        let was = old_children
-            .iter()
-            .position(|child| child == element)
+        let old_prev = self
+            .children(&old_parent)
+            .unlink_last(element)
             .expect("a child of its parent");
-        old_children.remove(was);
-        let mut children = std::mem::take(self.children(parent));
-        let at = self.place_index(&children, after);
-        children.insert(at, element.clone());
-        self.children.insert(parent.clone(), children);
+        // Ensure `parent`'s list is materialized before borrowing `creates`.
+        let _ = self.children(parent);
+        let creates = &self.creates;
+        let list = self.children.get_mut(parent).expect("just materialized");
+        let new_prev = list.seat_place(element.clone(), after, |first| {
+            Self::is_kind_with(creates, first, LayoutComponentStyleBase::TYPE_KEY)
+        });
         self.parents.insert(element.clone(), Some(parent.clone()));
-        old_parent != *parent || at != was
+        old_parent != *parent || new_prev != old_prev
     }
 }
 

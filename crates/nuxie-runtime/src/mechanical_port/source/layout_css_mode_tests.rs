@@ -27594,6 +27594,99 @@ fn css_flex_taffy_fork_column_items_are_fit_content_wide() {
     assert_taffy_chrome_rows(TAFFY_FORK_SHRINK_TO_FIT_ROW_ITEM_ROWS);
 }
 
+/// Solved margins match Taffy's resolved margins for fixed lengths and
+/// absolute percentage margins (resolved against the containing block's
+/// padding box width), reset when detached out of layout, and stay intact on
+/// a leaving box.
+#[test]
+fn css_solved_margin_reports_fixed_percent_and_reset() {
+    const MARGIN_TOP_PERCENT: u16 = 61041;
+    const MARGIN_RIGHT: u16 = 61043;
+    const MARGIN_RIGHT_PERCENT: u16 = 61044;
+    const MARGIN_BOTTOM_PERCENT: u16 = 61047;
+    const MARGIN_LEFT_PERCENT: u16 = 61050;
+
+    let f = scene(
+        (400.0, 300.0),
+        css(
+            "Frame",
+            [
+                [U(DISPLAY, 1), U(BOX_SIZING, 1), U(POSITION, 1)].as_slice(),
+                &width(400.0),
+                &height(200.0),
+                &padding(20.0),
+                &[
+                    F(BORDER_TOP, 10.0),
+                    F(BORDER_RIGHT, 10.0),
+                    F(BORDER_BOTTOM, 10.0),
+                    F(BORDER_LEFT, 10.0),
+                ],
+            ]
+            .concat(),
+            vec![
+                css(
+                    "Fixed",
+                    [
+                        [
+                            F(MARGIN_TOP, 10.0),
+                            F(MARGIN_RIGHT, 20.0),
+                            F(MARGIN_BOTTOM, 30.0),
+                            F(MARGIN_LEFT, 40.0),
+                        ]
+                        .as_slice(),
+                        &width(60.0),
+                        &height(40.0),
+                    ]
+                    .concat(),
+                    vec![],
+                ),
+                css(
+                    "Pinned",
+                    [
+                        [
+                            U(POSITION, 2),
+                            U(INSET_LEFT_KIND, 1),
+                            F(INSET_LEFT, 0.0),
+                            U(INSET_TOP_KIND, 1),
+                            F(INSET_TOP, 0.0),
+                            F(MARGIN_TOP_PERCENT, 5.0),
+                            F(MARGIN_RIGHT_PERCENT, 25.0),
+                            F(MARGIN_BOTTOM_PERCENT, 20.0),
+                            F(MARGIN_LEFT_PERCENT, 10.0),
+                        ]
+                        .as_slice(),
+                        &width(50.0),
+                        &height(40.0),
+                    ]
+                    .concat(),
+                    vec![],
+                ),
+            ],
+        ),
+    );
+    let margin = |name: &str| {
+        f.named(name)
+            .with_downcast::<LayoutComponent, _>(LayoutComponent::solved_margin)
+            .expect(name)
+    };
+    assert_eq!(margin("Fixed"), [10.0, 20.0, 30.0, 40.0]);
+    // Frame is 400 wide border-box with 10px borders on each side, so its
+    // padding box width is 380 (content box is 340). CSS percentage margins on
+    // an absolute child resolve against the containing block's padding box
+    // width: 5%, 25%, 20%, 10% of 380 = [19, 95, 76, 38].
+    assert_eq!(margin("Pinned"), [19.0, 95.0, 76.0, 38.0]);
+    assert_eq!(f.bounds("Pinned"), [10.0 + 38.0, 10.0 + 19.0, 50.0, 40.0]);
+
+    // Detaching children from layout resets solved_margin on a normal box and
+    // leaves a leaving box untouched.
+    f.named("Pinned")
+        .with_downcast_mut::<LayoutComponent, _>(|layout| layout.leaving = true);
+    f.named("Frame")
+        .with_downcast_mut::<LayoutComponent, _>(LayoutComponent::clear_layout_children);
+    assert_eq!(margin("Fixed"), [0.0, 0.0, 0.0, 0.0]);
+    assert_eq!(margin("Pinned"), [19.0, 95.0, 76.0, 38.0]);
+}
+
 #[path = "layout_flight_hold_tests.rs"]
 pub(crate) mod flight_hold_tests;
 
@@ -28919,5 +29012,9 @@ pub(crate) const EVERY_TEST: &[(&str, fn())] = &[
     (
         "css_flex_taffy_fork_column_items_are_fit_content_wide",
         css_flex_taffy_fork_column_items_are_fit_content_wide,
+    ),
+    (
+        "css_solved_margin_reports_fixed_percent_and_reset",
+        css_solved_margin_reports_fixed_percent_and_reset,
     ),
 ];

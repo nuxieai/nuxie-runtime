@@ -2095,6 +2095,57 @@ fn taffy_relayout_at_size_needs_a_full_layout_first() {
     );
 }
 
+/// A held element keeps its solved margin during flight, while a child with a
+/// percentage margin resolves against the flight size and returns to rest when
+/// the hold ends.
+#[test]
+fn in_place_hold_preserves_solved_margin() {
+    const MARGIN_RIGHT: u16 = 61043;
+    const MARGIN_LEFT_PERCENT: u16 = 61050;
+    let s = upper_with(element_with(
+        (220.0, 100.0),
+        &[
+            F(MARGIN_TOP, 10.0),
+            F(MARGIN_RIGHT, 20.0),
+            F(MARGIN_BOTTOM, 30.0),
+            F(MARGIN_LEFT, 40.0),
+        ],
+        vec![css(
+            "Inner",
+            [
+                [F(MARGIN_LEFT_PERCENT, 10.0)].as_slice(),
+                &width(40.0),
+                &height(20.0),
+            ]
+            .concat(),
+            vec![],
+        )],
+    ));
+    let margin = |name: &str| {
+        s.named(name)
+            .with_downcast::<LayoutComponent, _>(LayoutComponent::solved_margin)
+            .expect(name)
+    };
+    // E is 220 wide border-box with 10px padding on each side, so its content
+    // width is 200 -> Inner's 10% left margin resolves to 20.
+    assert_eq!(margin("E"), [10.0, 20.0, 30.0, 40.0]);
+    assert_eq!(margin("Inner"), [0.0, 0.0, 0.0, 20.0]);
+
+    let e = s.named("E");
+    assert!(begin(&e, (220.0, 100.0)));
+    set_size(&e, (320.0, 100.0));
+    s.advance(1);
+    // At flight width 320 (content width 300), E keeps its solved margin and
+    // Inner's 10% left margin resolves to 30.
+    assert_eq!(margin("E"), [10.0, 20.0, 30.0, 40.0]);
+    assert_eq!(margin("Inner"), [0.0, 0.0, 0.0, 30.0]);
+
+    end(&e);
+    s.advance(1);
+    assert_eq!(margin("E"), [10.0, 20.0, 30.0, 40.0]);
+    assert_eq!(margin("Inner"), [0.0, 0.0, 0.0, 20.0]);
+}
+
 /// Our layer (UNIV-7604): every test in this file, by name, so the oracle for
 /// trees built by command (artboard_commands_tests.rs) can replay the scenes
 /// they build. A test there checks this list against the file.
@@ -2232,5 +2283,9 @@ pub(crate) const EVERY_TEST: &[(&str, fn())] = &[
     (
         "taffy_relayout_at_size_needs_a_full_layout_first",
         taffy_relayout_at_size_needs_a_full_layout_first,
+    ),
+    (
+        "in_place_hold_preserves_solved_margin",
+        in_place_hold_preserves_solved_margin,
     ),
 ];

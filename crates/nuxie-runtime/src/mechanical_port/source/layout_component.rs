@@ -746,6 +746,9 @@ pub struct LayoutComponent {
     /// scroll range (scroll width and height), which CSS mode paints and
     /// scrolls with (docs/CSS_LAYOUT.md, sections 3 and 4).
     solved_border: [f32; 4],
+    /// The solved margin widths (top, right, bottom, left), copied from
+    /// Taffy's layout output.
+    solved_margin: [f32; 4],
     /// CSS mode: the content box size last given to the content layout
     /// resizes, so a padding or border change alone resizes it again.
     propagated_content: Option<Vec2D>,
@@ -826,6 +829,7 @@ impl Default for LayoutComponent {
             virtual_grid: None,
             measured_natural: RefCell::new(Vec::new()),
             solved_border: [0.0; 4],
+            solved_margin: [0.0; 4],
             propagated_content: None,
             css_content_layout: None,
             placed_css_content_box: None,
@@ -5402,6 +5406,7 @@ impl LayoutComponent {
             }
             layout.layout_data.solved_layout = Layout::new(0.0, 0.0, f32::NAN, f32::NAN);
             layout.solved_padding = LayoutPadding::default();
+            layout.solved_margin = [0.0; 4];
         } else if let Some(participant) = object
             .as_any_mut()
             .downcast_mut::<crate::mechanical_port::source::layout::layout_participant::LayoutParticipant>()
@@ -7634,6 +7639,12 @@ impl LayoutComponent {
                 output.border.bottom,
                 output.border.left,
             ];
+            let margin = [
+                output.margin.top,
+                output.margin.right,
+                output.margin.bottom,
+                output.margin.left,
+            ];
             let scroll_range = Vec2D::new(output.scroll_width(), output.scroll_height());
             let grid = (context.kind == LayoutNodeKind::Layout).then(|| {
                 let style = tree.taffy.style(id).expect("solved layout node");
@@ -7679,6 +7690,7 @@ impl LayoutComponent {
                         layout.layout_data.solved_content_layout = content_layout;
                         layout.solved_padding = padding;
                         layout.solved_border = border;
+                        layout.solved_margin = margin;
                         layout.scroll_range = scroll_range;
                         let changed = padding_changed || layout.layout_data.solved_layout != next;
                         layout.layout_data.has_new_layout |= touched || changed;
@@ -7777,6 +7789,10 @@ impl LayoutComponent {
     /// The solved border widths: top, right, bottom, left.
     pub fn solved_border(&self) -> [f32; 4] {
         self.solved_border
+    }
+    /// The solved margin widths: top, right, bottom, left.
+    pub fn solved_margin(&self) -> [f32; 4] {
+        self.solved_margin
     }
     fn refresh_style_display_hidden(&mut self) {
         let hidden = self
@@ -8355,6 +8371,7 @@ impl LayoutComponent {
             group_picture: _,
             measured_natural: _,
             solved_border: _,
+            solved_margin: _,
             propagated_content: _,
             placed_css_content_box: _,
             css_transform_authored: _,

@@ -3217,12 +3217,23 @@ impl Artboard {
 
     /// Our layer (UNIV-7604): the order in which `attach_created` attaches
     /// `plan.creates` and `seat_blocks_batch` seats each new subtree into
-    /// `object_order`. When every child of every new parent arrives in batch
-    /// order, this is exact batch order (preserving interleaved file layouts
-    /// such as rigs or trailing CSS records). When a child under a new parent
-    /// is seated before an earlier sibling via `sibling_seat_index`, it (and
-    /// any descendants later created under it) is placed right before that
-    /// sibling so every parent still attaches before its children and every
+    /// `object_order`. A batch lists what it makes as a file does: in batch
+    /// order, which keeps interleaved file layouts (a rig's parts, skins and
+    /// constraints, CSS records written after the last box). Two kinds of
+    /// object are instead listed at their place in the tree, in their
+    /// parent's run and never past what follows them in the tree, the rule
+    /// `seat_blocks_batch` keeps for a parent that existed before:
+    ///
+    /// - A child seated before an earlier sibling via `sibling_seat_index`
+    ///   goes right before that sibling.
+    /// - A layout box appended to its parent goes right before the next
+    ///   sibling of its nearest new ancestor that has one, its parent
+    ///   included: boxes are laid out, read aloud and focused in tree order,
+    ///   and a box made in a box whose later siblings the batch made first
+    ///   is read before them (UNIV-8199).
+    ///
+    /// Whatever is made in such an object after it is listed in its run as
+    /// well. So every parent still attaches before its children, and every
     /// typed child list (`children`, layout children, paints, paths, stops,
     /// text runs) and `object_order` match the final `after` order.
     fn attach_order(plan: &Plan) -> Vec<usize> {
@@ -3239,7 +3250,8 @@ impl Artboard {
         let mut last_child: Vec<Option<usize>> = vec![None; len];
         let mut sib_prev: Vec<Option<usize>> = vec![None; len];
         let mut sib_next: Vec<Option<usize>> = vec![None; len];
-        let mut reordered = vec![false; len];
+        // Listed at its place in the tree rather than in batch order.
+        let mut placed = vec![false; len];
 
         let order_push_back = |index: usize,
                                head: &mut Option<usize>,
@@ -3321,7 +3333,7 @@ impl Artboard {
             }
 
             if let Some(next_sibling) = sib_next[index] {
-                reordered[index] = true;
+                placed[index] = true;
                 order_insert_before(
                     next_sibling,
                     index,
@@ -3331,21 +3343,28 @@ impl Artboard {
                 );
                 continue;
             }
-            // Appended to its own parent: if an ancestor was seated before a
-            // later sibling, seat this descendant before that sibling too;
-            // otherwise keep exact batch order.
+            // Appended to its own parent. A layout box, or anything made in
+            // a placed ancestor, keeps to its place in the tree: what follows
+            // it there is the next sibling of its nearest new ancestor that
+            // has one (from the placed ancestor up), whether that sibling was
+            // made after the ancestor or the ancestor was seated before it.
+            // Seat it right before that sibling, at the end of the
+            // ancestor's run, which places it. Anything else, or with no
+            // such sibling, keeps exact batch order, and so does what is
+            // made in it later.
+            let mut bound = is_layout_kind(created.kind);
             let mut ancestor = parent;
-            let mut before_sibling = None;
-            loop {
-                if reordered[ancestor] {
-                    before_sibling = sib_next[ancestor];
-                    break;
+            let before_sibling = loop {
+                bound |= placed[ancestor];
+                if bound && let Some(next_sibling) = sib_next[ancestor] {
+                    break Some(next_sibling);
                 }
                 match plan.creates[ancestor].parent {
                     Some(Target::New(above)) => ancestor = above,
-                    _ => break,
+                    _ => break None,
                 }
-            }
+            };
+            placed[index] = before_sibling.is_some();
             if let Some(next_sibling) = before_sibling {
                 order_insert_before(
                     next_sibling,

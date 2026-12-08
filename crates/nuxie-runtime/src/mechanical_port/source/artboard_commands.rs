@@ -1365,7 +1365,7 @@ pub(super) const SET_CLASSES: &[(&str, SetClass, &[&str])] = &[
     ("ScriptInputImage", SetClass::Value, &["assetId"]),
     ("ScriptInputVideo", SetClass::Value, &["assetId"]),
     ("ScrollConstraint", SetClass::Value, &["scrollOffsetX", "scrollOffsetY", "virtualizeBuffer"]),
-    ("SemanticData", SetClass::Value, &["headingLevel", "hint", "label", "role", "stateFlags", "traitFlags", "value"]),
+    ("SemanticData", SetClass::Value, &["headingLevel", "hint", "isChecked", "isDisabled", "isHidden", "label", "role", "stateFlags", "traitFlags", "value"]),
     ("ShapePaint", SetClass::Value, &["additiveAmount", "blendModeValue", "isVisible"]),
     ("SolidColor", SetClass::Value, &["colorValue"]),
     ("Solo", SetClass::Value, &["activeComponentId"]),
@@ -1496,10 +1496,31 @@ pub(super) fn settable_on_existing(kind: u16, property: u16) -> bool {
         && !no_change_callback(kind, property)
 }
 
-/// Whether the file format carries `property` of `kind`: a property its
-/// decoder reads. The others are the runtime's own state.
+/// SemanticData state-flag bitmask passthrough properties accepted by
+/// command `Set` (UNIV-8201): `isChecked`, `isDisabled`, and `isHidden`.
+/// Each writes its bits of `stateFlags` through `CoreRegistry`'s generated
+/// passthrough setter rather than a separate field deserializer.
+pub(super) fn is_command_passthrough_property(kind: u16, property: u16) -> bool {
+    (kind == SemanticDataBase::TYPE_KEY
+        || crate::mechanical_port::source::core::Core::has_ancestor(
+            kind,
+            SemanticDataBase::TYPE_KEY,
+        ))
+        && matches!(
+            property,
+            SemanticDataBase::IS_CHECKED_PROPERTY_KEY
+                | SemanticDataBase::IS_DISABLED_PROPERTY_KEY
+                | SemanticDataBase::IS_HIDDEN_PROPERTY_KEY
+        )
+}
+
+/// Whether a command `Set` can write `property` of `kind`: a property its
+/// decoder reads, or an accepted bitmask passthrough
+/// (`is_command_passthrough_property`). The others are the runtime's own
+/// state or passthroughs not opened to command sets.
 pub(super) fn is_file_property(kind: u16, property: u16) -> bool {
     schema_property(kind, property).is_none_or(|property| property.deserializes)
+        || is_command_passthrough_property(kind, property)
 }
 
 /// Properties that name a file asset by its index in the file, each with
@@ -1865,13 +1886,30 @@ fn encode(value: &CommandValue, id_slot: u32) -> Vec<u8> {
 }
 
 /// Write `value` into `object` as the importer would, with no change
-/// callback. Answers whether the object's decoder took it.
+/// callback; or, for an accepted bitmask passthrough
+/// (`is_command_passthrough_property`), through `CoreRegistry`'s generated
+/// passthrough setter so it writes the same `stateFlags` bits a data bind
+/// writes. Answers whether the object took it.
 pub(super) fn write_field(
     object: &mut dyn CoreObject,
     property: u16,
     value: &CommandValue,
     id_slot: u32,
 ) -> bool {
+    if is_command_passthrough_property(object.core_type(), property) {
+        let field = i32::from(property);
+        return match (CoreRegistry::property_field_id(field), value) {
+            (4, CommandValue::Bool(value)) => {
+                CoreRegistry::set_bool(object, field, *value);
+                true
+            }
+            (0, CommandValue::Unsigned(value)) => {
+                CoreRegistry::set_uint(object, field, *value);
+                true
+            }
+            _ => false,
+        };
+    }
     let bytes = encode(value, id_slot);
     let mut reader = BinaryReader::new(&bytes);
     object.deserialize(property, &mut reader) && !reader.has_error()

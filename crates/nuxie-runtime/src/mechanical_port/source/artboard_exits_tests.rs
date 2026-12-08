@@ -5593,3 +5593,538 @@ fn quantized_delayed_exit_applies_terminal_key_at_f32_underflow_frame() {
         opacity(&inner)
     );
 }
+
+/// UNIV-8247 round 3 (finding 2): a scene-file `LinearAnimation` (`targets:
+/// None`) playing on a loaded box that starts a delayed exit must skip
+/// exit-owned properties during the delay window while continuing to animate
+/// unowned properties.
+#[test]
+fn scene_file_animation_skips_exit_owned_properties_during_delay() {
+    use crate::live_move_fixture::{V, obj, paint_header};
+    use crate::mechanical_port::source::animation::linear_animation_instance::LinearAnimationInstance;
+    use V::{F, S, U};
+
+    let scale_x_key = key("TransformComponent", "scaleX");
+    let scale_x = |object: &CoreHandle| {
+        CoreRegistry::get_double_handle(object, scale_x_key.into()).expect("scaleX")
+    };
+
+    // Build a minimal scene file with loaded box 3 under artboard 0, plus a
+    // scene-file LinearAnimation keying box 3's opacity (0.4 -> 1.0) and
+    // scaleX (1.0 -> 2.0) over 1.0s.
+    let mut bytes = paint_header();
+    obj(&mut bytes, "Backboard", &[]);
+    obj(
+        &mut bytes,
+        "Artboard",
+        &[
+            ("name", S("board")),
+            ("width", F(200.0)),
+            ("height", F(200.0)),
+        ],
+    );
+    obj(&mut bytes, "LayoutComponentStyle", &[("parentId", U(0))]);
+    obj(&mut bytes, "LayoutCssStyle", &[("parentId", U(0))]);
+    // id 3: loaded target box
+    obj(
+        &mut bytes,
+        "LayoutComponent",
+        &[("parentId", U(0)), ("styleId", U(4))],
+    );
+    obj(&mut bytes, "LayoutComponentStyle", &[("parentId", U(3))]);
+    obj(
+        &mut bytes,
+        "LayoutCssStyle",
+        &[("parentId", U(3)), ("width", F(40.0)), ("height", F(40.0))],
+    );
+    obj(
+        &mut bytes,
+        "LinearAnimation",
+        &[
+            ("name", S("file_anim")),
+            ("fps", U(60)),
+            ("duration", U(60)),
+            ("loopValue", U(0)),
+        ],
+    );
+    obj(&mut bytes, "KeyedObject", &[("objectId", U(3))]);
+    obj(
+        &mut bytes,
+        "KeyedProperty",
+        &[("propertyKey", U(u64::from(OPACITY)))],
+    );
+    obj(
+        &mut bytes,
+        "KeyFrameDouble",
+        &[
+            ("frame", U(0)),
+            ("interpolationType", U(1)),
+            ("value", F(0.4)),
+        ],
+    );
+    obj(
+        &mut bytes,
+        "KeyFrameDouble",
+        &[
+            ("frame", U(60)),
+            ("interpolationType", U(1)),
+            ("value", F(1.0)),
+        ],
+    );
+    obj(
+        &mut bytes,
+        "KeyedProperty",
+        &[("propertyKey", U(u64::from(scale_x_key)))],
+    );
+    obj(
+        &mut bytes,
+        "KeyFrameDouble",
+        &[
+            ("frame", U(0)),
+            ("interpolationType", U(1)),
+            ("value", F(1.0)),
+        ],
+    );
+    obj(
+        &mut bytes,
+        "KeyFrameDouble",
+        &[
+            ("frame", U(60)),
+            ("interpolationType", U(1)),
+            ("value", F(2.0)),
+        ],
+    );
+
+    let live = Live::load(&bytes).expect("scene loads");
+    let file_anim_handle = live
+        .root
+        .with_artboard(|artboard| artboard.animation_handle_at(0))
+        .flatten()
+        .expect("scene-file animation");
+    let mut file_anim =
+        LinearAnimationInstance::new(file_anim_handle, live.instance.downgrade(), 1.0);
+    // Initial frame: file_anim sets opacity=0.4, scaleX=1.0 on loaded box 3.
+    file_anim.advance(0.0, None);
+    file_anim.apply(1.0);
+    live.frame(0.0);
+
+    let target = live.loaded(3);
+    assert!((opacity(&target) - 0.4).abs() < 1e-4);
+    assert!((scale_x(&target) - 1.0).abs() < 1e-4);
+
+    // Drop loaded box 3 with a delayed exit keying opacity from 0.5s (1.0 -> 0.0).
+    let mut exit_cmds =
+        delayed_double_tracks(1000, 60, None, &[(OPACITY, &[(30, 1.0), (60, 0.0)])]);
+    exit_cmds.push(exit(
+        ObjectRef::Loaded(3),
+        1000,
+        &[Some(ObjectRef::Loaded(3))],
+    ));
+    live.apply(&exit_cmds)
+        .expect("start delayed exit on loaded box");
+
+    // Step scene-file animation + artboard at t=0.0 and t=0.25 (during delay).
+    for &(dt, expected_scale) in &[(0.0f32, 1.0f32), (0.25, 1.25)] {
+        file_anim.advance(dt, None);
+        file_anim.apply(1.0);
+        live.frame(dt);
+        assert!(
+            (opacity(&target) - 0.4).abs() < 1e-4,
+            "at dt={dt} scene-file anim must not overwrite exit-owned opacity 0.4, got {}",
+            opacity(&target)
+        );
+        assert!(
+            (scale_x(&target) - expected_scale).abs() < 1e-3,
+            "at dt={dt} unowned scaleX should reach {expected_scale}, got {}",
+            scale_x(&target)
+        );
+    }
+
+    // At t=0.5s: exit enters first keyframe (1.0); at t=0.75s: 0.5; at t=1.0s: drops.
+    file_anim.advance(0.25, None);
+    file_anim.apply(1.0);
+    live.frame(0.25);
+    assert!(
+        (opacity(&target) - 1.0).abs() < 1e-4,
+        "at t=0.5 opacity should reach 1.0, got {}",
+        opacity(&target)
+    );
+    file_anim.advance(0.25, None);
+    file_anim.apply(1.0);
+    live.frame(0.25);
+    assert!(
+        (opacity(&target) - 0.5).abs() < 1e-4,
+        "at t=0.75 opacity should interpolate to 0.5, got {}",
+        opacity(&target)
+    );
+    file_anim.advance(0.25, None);
+    file_anim.apply(1.0);
+    live.frame(0.25);
+    assert!(!target.is_alive(), "loaded box 3 should drop at t=1.0");
+}
+
+/// UNIV-8247 round 3 (finding 3): a command `Animator` using a 1D blend state
+/// with `LayerStateFlags::RESET` (`flags = 2`) must not overwrite a leaving
+/// box's exit-owned property via `AnimationReset::seed` -> `BlendAccumulator`
+/// during an exit delay window.
+#[test]
+fn blend_state_1d_reset_seeding_skips_exit_owned_properties_during_delay() {
+    let scale_x_key = key("TransformComponent", "scaleX");
+    let scale_x = |object: &CoreHandle| {
+        CoreRegistry::get_double_handle(object, scale_x_key.into()).expect("scaleX")
+    };
+
+    let live = two_boxes();
+    // Box 100 authored baseline opacity is 1.0 (captured by AnimationReset).
+    assert!((opacity(&live.object(100)) - 1.0).abs() < 1e-4);
+
+    let mut setup = Vec::new();
+    // Anim A (1000, index 0): keys only scaleX 1.0 (baseline).
+    setup.extend(delayed_double_tracks(
+        1000,
+        60,
+        None,
+        &[(scale_x_key, &[(0, 1.0), (60, 1.0)])],
+    ));
+    // Anim B (1100, index 1): keys opacity 0.6 and scaleX 2.0, so
+    // BlendState1D RESET (use_first_as_baseline = true) captures box 100's
+    // authored opacity 1.0 and seeds BlendAccumulator with 1.0 on every apply.
+    setup.extend(delayed_double_tracks(
+        1100,
+        60,
+        None,
+        &[
+            (OPACITY, &[(0, 0.6), (60, 0.6)]),
+            (scale_x_key, &[(0, 2.0), (60, 2.0)]),
+        ],
+    ));
+    // Animator 1500: number input `mix` (index 0, starts at 100.0), layer with
+    // Entry -> BlendState1DInput (flags=2 RESET).
+    setup.extend([
+        part(1500, "StateMachine"),
+        part(1501, "StateMachineNumber"),
+        set(
+            1501,
+            "StateMachineComponent",
+            "name",
+            CommandValue::Text("mix".to_owned()),
+        ),
+        set(
+            1501,
+            "StateMachineNumber",
+            "value",
+            CommandValue::Number(100.0),
+        ),
+        part(1502, "StateMachineLayer"),
+        part(1503, "EntryState"),
+        part(1504, "StateTransition"),
+        set(
+            1504,
+            "StateTransition",
+            "stateToId",
+            CommandValue::Unsigned(1),
+        ),
+        part(1505, "BlendState1DInput"),
+        set(
+            1505,
+            "BlendState1DInput",
+            "inputId",
+            CommandValue::Unsigned(0),
+        ),
+        set(1505, "LayerState", "flags", CommandValue::Unsigned(2)),
+        part(1506, "BlendAnimation1D"),
+        set(
+            1506,
+            "BlendAnimation",
+            "animationId",
+            CommandValue::Id(ObjectRef::Id(1000)),
+        ),
+        set(1506, "BlendAnimation1D", "value", CommandValue::Number(0.0)),
+        part(1507, "BlendAnimation1D"),
+        set(
+            1507,
+            "BlendAnimation",
+            "animationId",
+            CommandValue::Id(ObjectRef::Id(1100)),
+        ),
+        set(
+            1507,
+            "BlendAnimation1D",
+            "value",
+            CommandValue::Number(100.0),
+        ),
+    ]);
+    // Delayed exit 2000: opacity starts at 0.5s (frame 30: 1.0 -> frame 60: 0.0).
+    setup.extend(delayed_double_tracks(
+        2000,
+        60,
+        None,
+        &[(OPACITY, &[(30, 1.0), (60, 0.0)])],
+    ));
+    live.apply(&setup).expect("setup 1D blend animator + exit");
+
+    live.apply(&[play(3000, 1500, &[Some(ObjectRef::Id(100))])])
+        .expect("play 1D blend animator");
+    live.frame(0.0);
+    let obj = live.object(100);
+    assert!(
+        (opacity(&obj) - 0.6).abs() < 1e-4 && (scale_x(&obj) - 2.0).abs() < 1e-4,
+        "at mix=100 expected opacity=0.6, scaleX=2.0, got opacity={} scaleX={}",
+        opacity(&obj),
+        scale_x(&obj)
+    );
+
+    // Start delayed exit on box 100 and move blend input to 50.0.
+    live.apply(&[
+        fade_out(100, 2000),
+        Command::Input {
+            motion: 3000,
+            input: 1501,
+            value: CommandValue::Number(50.0),
+        },
+    ])
+    .expect("start delayed exit and change blend input");
+
+    // During [0, 0.5s): opacity must stay 0.6 (neither reset to 1.0 by
+    // AnimationReset::seed nor blended to 0.4), while unowned scaleX moves to 1.5.
+    live.frame(0.0);
+    assert!(
+        (opacity(&obj) - 0.6).abs() < 1e-4,
+        "at t=0.0 opacity must stay 0.6 (not reset to 1.0), got {}",
+        opacity(&obj)
+    );
+    assert!(
+        (scale_x(&obj) - 1.5).abs() < 1e-3,
+        "at t=0.0 unowned scaleX should blend to 1.5, got {}",
+        scale_x(&obj)
+    );
+    live.frame(0.25);
+    assert!(
+        (opacity(&obj) - 0.6).abs() < 1e-4,
+        "at t=0.25 opacity must stay 0.6, got {}",
+        opacity(&obj)
+    );
+
+    // At t=0.5s: exit applies first keyframe (1.0); at t=0.75s: 0.5; at t=1.0s: drops.
+    live.frame(0.25);
+    assert!(
+        (opacity(&obj) - 1.0).abs() < 1e-4,
+        "at t=0.5 opacity should reach 1.0, got {}",
+        opacity(&obj)
+    );
+    live.frame(0.25);
+    assert!(
+        (opacity(&obj) - 0.5).abs() < 1e-4,
+        "at t=0.75 opacity should interpolate to 0.5, got {}",
+        opacity(&obj)
+    );
+    live.frame(0.25);
+    assert!(live.instance.command_object(100).is_none());
+}
+
+/// UNIV-8247 round 3 (finding 1): overlapping nested exits keying the same
+/// descendant property keep ownership refcounted cleanly, and a wide exit
+/// targeting many descendants alongside a playing motion holds all delayed
+/// properties cleanly in O(1) per lookup.
+#[test]
+fn overlapping_exits_and_wide_descendant_exit_ownership() {
+    let scale_x_key = key("TransformComponent", "scaleX");
+    let scale_x = |object: &CoreHandle| {
+        CoreRegistry::get_double_handle(object, scale_x_key.into()).expect("scaleX")
+    };
+
+    let live = Live::load(&fixtures::flex_row()).expect("flex row");
+    let mut commands = Vec::new();
+    // Outer box 100 holding 40 child boxes (200, 210, ..., 590).
+    commands.extend(box_commands(
+        100,
+        ObjectRef::Loaded(3),
+        Some(ObjectRef::Loaded(16)),
+        fixtures::BLUE,
+    ));
+    let count = 40usize;
+    let mut prev_anchor = ObjectRef::Id(103);
+    for i in 0..count {
+        let id = 200 + (i as CommandId) * 10;
+        commands.extend(box_commands(
+            id,
+            ObjectRef::Id(100),
+            Some(prev_anchor),
+            fixtures::RED,
+        ));
+        commands.push(set(
+            id,
+            "WorldTransformComponent",
+            "opacity",
+            CommandValue::Number(0.4),
+        ));
+        prev_anchor = ObjectRef::Id(id);
+    }
+
+    // Build a wide playing motion (5000) keying opacity (0.4 -> 1.0) and
+    // scaleX (1.0 -> 2.0) on all 40 children, plus a wide delayed exit (6000)
+    // keying opacity (0.5s: 1.0 -> 1.0s: 0.0) on children 1..40 (leaving child 0
+    // for its own nested inner exit so outer exit does not name an already
+    // leaving target).
+    let build_wide = |def_id: CommandId,
+                      slot_count: usize,
+                      opacity_keys: &[(u32, f32)],
+                      scale_keys: Option<&[(u32, f32)]>| {
+        let mut cmds = vec![
+            part(def_id, "LinearAnimation"),
+            set(def_id, "LinearAnimation", "fps", CommandValue::Unsigned(60)),
+            set(
+                def_id,
+                "LinearAnimation",
+                "duration",
+                CommandValue::Unsigned(60),
+            ),
+            set(
+                def_id,
+                "LinearAnimation",
+                "loopValue",
+                CommandValue::Unsigned(0),
+            ),
+        ];
+        let mut next = def_id + 1;
+        for slot in 0..slot_count as u32 {
+            cmds.extend([
+                part(next, "KeyedObject"),
+                set(
+                    next,
+                    "KeyedObject",
+                    "objectId",
+                    CommandValue::Unsigned(slot),
+                ),
+            ]);
+            next += 1;
+            cmds.extend([
+                part(next, "KeyedProperty"),
+                set(
+                    next,
+                    "KeyedProperty",
+                    "propertyKey",
+                    CommandValue::Unsigned(OPACITY.into()),
+                ),
+            ]);
+            next += 1;
+            for &(frame, val) in opacity_keys {
+                cmds.extend([
+                    part(next, "KeyFrameDouble"),
+                    set(
+                        next,
+                        "KeyFrameDouble",
+                        "frame",
+                        CommandValue::Unsigned(frame),
+                    ),
+                    set(
+                        next,
+                        "KeyFrameDouble",
+                        "interpolationType",
+                        CommandValue::Unsigned(1),
+                    ),
+                    set(next, "KeyFrameDouble", "value", CommandValue::Number(val)),
+                ]);
+                next += 1;
+            }
+            if let Some(scale_keys) = scale_keys {
+                cmds.extend([
+                    part(next, "KeyedProperty"),
+                    set(
+                        next,
+                        "KeyedProperty",
+                        "propertyKey",
+                        CommandValue::Unsigned(scale_x_key.into()),
+                    ),
+                ]);
+                next += 1;
+                for &(frame, val) in scale_keys {
+                    cmds.extend([
+                        part(next, "KeyFrameDouble"),
+                        set(
+                            next,
+                            "KeyFrameDouble",
+                            "frame",
+                            CommandValue::Unsigned(frame),
+                        ),
+                        set(
+                            next,
+                            "KeyFrameDouble",
+                            "interpolationType",
+                            CommandValue::Unsigned(1),
+                        ),
+                        set(next, "KeyFrameDouble", "value", CommandValue::Number(val)),
+                    ]);
+                    next += 1;
+                }
+            }
+        }
+        cmds
+    };
+
+    commands.extend(build_wide(
+        5000,
+        count,
+        &[(0, 0.4), (60, 1.0)],
+        Some(&[(0, 1.0), (60, 2.0)]),
+    ));
+    commands.extend(build_wide(6000, count - 1, &[(30, 1.0), (60, 0.0)], None));
+    // Short inner delayed exit (7000) on child 0 (id 200) inside outer box 100.
+    commands.extend(delayed_double_tracks(
+        7000,
+        24,
+        None,
+        &[(OPACITY, &[(12, 0.8), (24, 0.2)])],
+    ));
+    live.apply(&commands).expect("setup wide + nested");
+
+    let all_targets: Vec<Option<ObjectRef>> = (0..count)
+        .map(|i| Some(ObjectRef::Id(200 + (i as CommandId) * 10)))
+        .collect();
+    let outer_targets: Vec<Option<ObjectRef>> = (1..count)
+        .map(|i| Some(ObjectRef::Id(200 + (i as CommandId) * 10)))
+        .collect();
+    live.apply(&[play(8000, 5000, &all_targets)])
+        .expect("play wide motion");
+    live.frame(0.0);
+
+    // Start inner exit on box 200 (0.2s..0.4s) and wide outer exit on box 100 (0.5s..1.0s).
+    live.apply(&[fade_out(200, 7000)]).expect("inner leaves");
+    live.apply(&[exit(ObjectRef::Id(100), 6000, &outer_targets)])
+        .expect("outer leaves");
+
+    // At t=0.1s: both exits are in delay -> all 40 children hold opacity 0.4, scaleX moves to 1.1.
+    live.frame(0.1);
+    for i in 0..count {
+        let child = live.object(200 + (i as CommandId) * 10);
+        assert!(
+            (opacity(&child) - 0.4).abs() < 1e-4,
+            "child {i} at t=0.1 must hold 0.4, got {}",
+            opacity(&child)
+        );
+        assert!(
+            (scale_x(&child) - 1.1).abs() < 1e-3,
+            "child {i} at t=0.1 scaleX should reach 1.1, got {}",
+            scale_x(&child)
+        );
+    }
+
+    // At t=0.45s: inner exit (200) ended at 0.2 (holds 0.2), other 39 still hold 0.4.
+    live.frame(0.35);
+    assert!(
+        (opacity(&live.object(200)) - 0.2).abs() < 1e-4,
+        "child 0 at t=0.45 should hold inner end pose 0.2, got {}",
+        opacity(&live.object(200))
+    );
+    assert!(
+        (opacity(&live.object(210)) - 0.4).abs() < 1e-4,
+        "child 1 at t=0.45 should still hold 0.4, got {}",
+        opacity(&live.object(210))
+    );
+
+    // At t=1.05s: outer exit ends and drops outer + all 40 children; owned map drains cleanly.
+    live.frame(0.6);
+    assert!(!any_leaving(&live));
+    assert!(live.instance.command_object(100).is_none());
+    assert!(live.instance.command_object(200).is_none());
+}

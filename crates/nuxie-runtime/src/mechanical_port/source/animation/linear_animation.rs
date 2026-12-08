@@ -402,16 +402,15 @@ impl LinearAnimationOwner {
         }
     }
 
-    /// Our layer (UNIV-8055): apply like `apply`, skipping properties returned
-    /// by `skip_properties` for each resolved target. Only called by CSS-mode
-    /// follow links/motions when a box is leaving.
+    /// Our layer (UNIV-8055, UNIV-8247): apply like `apply`, skipping any
+    /// `(target, property_key)` for which `skip_property` returns `true`.
     pub(crate) fn apply_skipping(
         &self,
         artboard: &mut dyn crate::mechanical_port::source::animation::keyed_object::KeyedObjectContext,
         mut time: f32,
         mix: f32,
         context: Option<&dyn KeyFrameValueContext>,
-        skip_properties: &dyn Fn(&CoreHandle) -> Vec<u32>,
+        skip_property: &dyn Fn(&CoreHandle, u32) -> bool,
     ) {
         let (objects, cells) = self.with(|animation| {
             time = animation.base.cells().quantized(time);
@@ -429,7 +428,7 @@ impl LinearAnimationOwner {
                         time,
                         mix,
                         context,
-                        skip_properties,
+                        skip_property,
                     );
                 }
                 None => {
@@ -442,7 +441,7 @@ impl LinearAnimationOwner {
                         time,
                         mix,
                         context,
-                        skip_properties,
+                        skip_property,
                     );
                 }
             }
@@ -519,6 +518,43 @@ impl LinearAnimationOwner {
                     && !out.contains(&key)
                 {
                     out.push(key);
+                }
+            }
+        }
+    }
+
+    /// Collect every unique non-callback `(target, property_key)` pair this
+    /// animation keys via `resolve_id` (UNIV-8247: indexed once when an exit
+    /// starts so per-frame ownership checks are O(1)).
+    pub(crate) fn collect_all_keyed_properties(
+        &self,
+        resolve_id: &dyn Fn(u32) -> Option<CoreHandle>,
+        out: &mut Vec<(CoreHandle, u32)>,
+    ) {
+        let (objects, cells) = self.with(|animation| {
+            (
+                animation.keyed_objects.snapshot(),
+                animation.keyed_object_cells.snapshot(),
+            )
+        });
+        let mut seen = std::collections::HashSet::new();
+        for (object, cells) in objects.iter().zip(cells.iter()) {
+            let cells = match cells {
+                Some(cells) => Rc::clone(cells),
+                None => object
+                    .with_downcast::<KeyedObject, _>(|ko| Rc::clone(ko.base.cells()))
+                    .expect("animation retains its KeyedObject"),
+            };
+            let Some(target) = resolve_id(cells.object_id()) else {
+                continue;
+            };
+            for property in cells.properties().iter() {
+                let key = property.cells.property_key();
+                if !crate::mechanical_port::source::generated::core_registry::CoreRegistry::is_callback(
+                    key,
+                ) && seen.insert((target.clone(), key))
+                {
+                    out.push((target.clone(), key));
                 }
             }
         }

@@ -1559,9 +1559,12 @@ impl StateMachineLayerInstance {
                 .artboard_instance
                 .upgrade()
                 .expect("a state-machine layer retains its artboard instance");
-            hold_animation.with_downcast_mut::<LinearAnimation, _>(|animation| {
-                artboard.apply_linear_animation(animation, self.hold_time, self.mix_from, None)
-            });
+            artboard.apply_linear_animation_owner(
+                &LinearAnimationOwner::Authored(hold_animation),
+                self.hold_time,
+                self.mix_from,
+                None,
+            );
             self.hold_animation = None;
         }
         let interpolator = self.transition.as_ref().and_then(|transition| {

@@ -4389,6 +4389,12 @@ fn the_css_scene_lists_name_every_test() {
 
 // ---- Small fixtures ----
 
+/// `fixtures::flex_row`, for the tests beside `Artboard::attach_order`
+/// (`artboard_commands.rs`), which read the plan a batch checks to.
+pub(super) fn flex_row_fixture() -> Vec<u8> {
+    fixtures::flex_row()
+}
+
 mod fixtures {
     use crate::live_move_fixture::{V, obj, paint_header};
 

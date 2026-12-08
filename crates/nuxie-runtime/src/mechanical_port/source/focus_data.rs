@@ -532,6 +532,9 @@ impl ComponentBaseCallbacks for FocusData {
 }
 
 impl Focusable for FocusDataFocusable {
+    fn focus_owner_handle(&self) -> Option<CoreHandle> {
+        self.owner.clone()
+    }
     fn blurs_on_outside_press(&self) -> bool {
         self.owner
             .as_ref()

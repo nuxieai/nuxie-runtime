@@ -2236,6 +2236,9 @@ fn rive_file_structs_match_main_sizes() {
     assert_eq!(size_of::<BlendState1DViewModel>(), 152);
     assert_eq!(size_of::<StateInstance>(), 8);
     assert_eq!(size_of::<RuntimeStateInstanceHandle>(), 16);
-    assert_eq!(size_of::<Artboard>(), 2136);
-    assert_eq!(size_of::<ArtboardInstance>(), 2160);
+    // Storing `artboard_hosts`, `host_data_context_consumers`, and
+    // `advancing_components` as `Rc<Vec<T>>` (8 bytes each) instead of
+    // `Rc<[T]>` (16 bytes each) shrinks `Artboard` by 24 bytes (UNIV-8216).
+    assert_eq!(size_of::<Artboard>(), 2112);
+    assert_eq!(size_of::<ArtboardInstance>(), 2136);
 }

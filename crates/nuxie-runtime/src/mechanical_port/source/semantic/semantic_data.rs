@@ -683,6 +683,14 @@ impl SemanticData {
     }
 
     pub fn state_flags_changed(&mut self) {
+        // Our layer (UNIV-8194): every state write ends here, so a press
+        // held under this data hears it turn disabled or hidden at once,
+        // with or without a semantic node.
+        if self.blocks_activation() {
+            for listener in &self.semantic_listeners {
+                listener.on_semantic_activation_blocked();
+            }
+        }
         let Some(node) = &self.semantic_node else {
             return;
         };
@@ -929,9 +937,14 @@ impl SemanticData {
         }
     }
 
+    /// Whether this data stops a press on its owner, or below it, from
+    /// acting: it is disabled or hidden.
+    pub(crate) fn blocks_activation(&self) -> bool {
+        self.is_disabled() || self.is_hidden()
+    }
+
     pub fn supports_semantic_action(&self, action: u8) -> bool {
-        !self.is_disabled()
-            && !self.is_hidden()
+        !self.blocks_activation()
             && self
                 .semantic_listeners
                 .iter()

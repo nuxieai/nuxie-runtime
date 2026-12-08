@@ -181,6 +181,16 @@ class RuntimeBuildTest(unittest.TestCase):
                 self.assertEqual(os.environ.get("NUXIE_BAZEL_NATIVE_CHECK"), "1" if operation == "check" else None)
                 query.assert_not_called()
 
+    def test_workspace_check_declares_metal_product_placement(self):
+        renderer = self.package('nuxie-renderer', '[features]\ndefault = ["native-metal-experimental"]\nnative-metal-experimental = []\n')
+        portable = self.package('portable')
+        packages = collect_packages([renderer, portable])
+        labels = runtime.materialize(runtime.command_options(['check', '--workspace']), packages)
+        builds = {label.split(':')[-1]: (self.root / label[2:].split(':')[0] / 'BUILD.bazel').read_text()
+                  for label in labels}
+        self.assertIn('name = "nuxie-renderer",\n    tags = ["requires-macos"],', builds['nuxie-renderer'])
+        self.assertNotIn('requires-macos', builds['portable'])
+
     def test_failed_remote_program_still_publishes_its_newly_built_executable(self):
         retained = self.root / "retained/nuxie-codegen__bin"
         retained.parent.mkdir(); retained.write_bytes(b"new remote validator"); retained.chmod(0o755)

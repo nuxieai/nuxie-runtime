@@ -106,7 +106,7 @@ def dependency_expression(dependencies, variant, label_for, registry_prefix, pac
     return " + ".join(pieces) or "[]"
 
 
-def render_package(package, graphs, label_for, registry_prefix="bazel/cargo", registry_repo="@runtime_crates", conditions_repo="", fixture_labels=None, unit_tests=True, integration_tests=True, source_owner=None, examples=False, test_tags=()):
+def render_package(package, graphs, label_for, registry_prefix="bazel/cargo", registry_repo="@runtime_crates", conditions_repo="", fixture_labels=None, unit_tests=True, integration_tests=True, source_owner=None, examples=False, test_tags=(), product_tags=()):
     """Return one BUILD file for the package and named feature graph variants.
 
     graphs maps suffixes to FeatureGraph instances; an empty suffix is Cargo's
@@ -114,7 +114,7 @@ def render_package(package, graphs, label_for, registry_prefix="bazel/cargo", re
     local labels. source_owner can identify an external source-owning package
     (for example @nuxie_runtime//crates/nuxie-runtime), letting a connected graph
     compile those sources against its own registry dependencies. test_tags
-    are the tags each rust_test declares, such as the platform it needs.
+    and product_tags declare the platforms needed by test and product rules.
     """
     fixtures = fixture_labels or []
     lines = [
@@ -178,6 +178,7 @@ def render_package(package, graphs, label_for, registry_prefix="bazel/cargo", re
     registry_package = registry_prefix + "/" + package.name
     env = {"CARGO_PKG_NAME": package.name}
     compiler_env = 'dict(' + quoted(env) + ', CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir)'
+    product_attributes = ['    tags = ' + quoted(sorted(product_tags)) + ','] if product_tags else []
     for variant, graph in graphs.items():
         suffix = "__" + variant if variant else ""
         target = package.name + suffix
@@ -210,7 +211,7 @@ def render_package(package, graphs, label_for, registry_prefix="bazel/cargo", re
             deps += " + " + quoted([":" + target + "__build_script"])
         if has_lib:
             lines.extend([
-                'rust_library(', f'    name = {quoted(target)},',
+                'rust_library(', f'    name = {quoted(target)},', *product_attributes,
                 f'    crate_name = {quoted(lib.get("name", package.name.replace("-", "_")))},',
                 f'    crate_root = {quoted(source(crate_root))},',
                 '    srcs = _sources,', '    compile_data = _compile_data,',
@@ -224,7 +225,7 @@ def render_package(package, graphs, label_for, registry_prefix="bazel/cargo", re
                     continue
                 rule = "rust_static_library" if output == "staticlib" else "rust_shared_library"
                 lines.extend([
-                    rule + '(', f'    name = {quoted(target + "__" + output)},',
+                    rule + '(', f'    name = {quoted(target + "__" + output)},', *product_attributes,
                     f'    crate_name = {quoted(lib.get("name", package.name.replace("-", "_")))},',
                     f'    crate_root = {quoted(source(crate_root))},', '    srcs = _sources,', '    compile_data = _compile_data,',
                     f'    edition = {quoted(package.edition)},', f'    version = {quoted(package.version)},',
@@ -250,7 +251,7 @@ def render_package(package, graphs, label_for, registry_prefix="bazel/cargo", re
             if has_lib:
                 binary_deps += " + " + quoted([":" + target])
             lines.extend([
-                'rust_binary(', f'    name = {quoted(binary_target)},',
+                'rust_binary(', f'    name = {quoted(binary_target)},', *product_attributes,
                 f'    crate_name = {quoted(binary_name.replace("-", "_"))},',
                 f'    crate_root = {quoted(source(binary.get("path", "src/main.rs")))},',
                 '    srcs = _sources,', '    compile_data = _compile_data,',
@@ -274,9 +275,12 @@ def render_package(package, graphs, label_for, registry_prefix="bazel/cargo", re
                 if has_lib:
                     example_deps += " + " + quoted([":" + target])
                 rule = "rust_shared_library" if "cdylib" in example.get("crate-type", []) else "rust_binary"
+                example_tags = set(product_tags) | set(test_tags)
+                if package.name == "nuxie-runtime" and example_name == "text_input_clock_probe":
+                    example_tags.add("manual")
                 lines.extend([
                     rule + '(', f'    name = {quoted(example_name + suffix)},',
-                    *(['    tags = ["manual"],'] if package.name == "nuxie-runtime" and example_name == "text_input_clock_probe" else []),
+                    *(['    tags = ' + quoted(sorted(example_tags)) + ','] if example_tags else []),
                     f'    crate_name = {quoted(example_name.replace("-", "_"))},',
                     f'    crate_root = {quoted(source(example_path))},',
                     '    srcs = _example_sources,', '    compile_data = _compile_data,',

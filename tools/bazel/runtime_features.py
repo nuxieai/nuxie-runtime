@@ -23,11 +23,10 @@ APPLE_ONLY_FEATURES = {
 }
 
 
-def requires_macos(graph, package):
-    """Whether `package`'s tests, built from `graph`, need a Mac: an Apple-only
-    feature is on in the package or in any local package its tests compile."""
+def requires_macos(graph, package, *, include_dev=True):
+    """Whether the selected package reaches an Apple-only feature."""
     seen = {package}
-    pending = [(package, ("dependencies", "dev-dependencies"))]
+    pending = [(package, ("dependencies", "dev-dependencies") if include_dev else ("dependencies",))]
     while pending:
         name, kinds = pending.pop()
         if set(APPLE_ONLY_FEATURES.get(name, ())) & graph.features.get(name, set()):

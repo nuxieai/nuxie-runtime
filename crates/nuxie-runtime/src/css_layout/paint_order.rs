@@ -177,6 +177,7 @@ fn parts(
         paint: Vec::new(),
         children: Vec::new(),
     };
+    let mut child_index: HashMap<CoreHandle, usize> = HashMap::new();
     for item in items {
         match owner_of(&item).and_then(|owner| child_of(container, owner)) {
             // This container is CSS. Its proxy owns its paint, including
@@ -187,9 +188,13 @@ fn parts(
                 result.paint.push(item)
             }
             None => result.top.push(item),
-            Some(child) => match result.children.iter_mut().find(|(key, _)| key == &child) {
-                Some((_, group)) => group.push(item),
-                None => result.children.push((child, vec![item])),
+            Some(child) => match child_index.get(&child).copied() {
+                Some(idx) => result.children[idx].1.push(item),
+                None => {
+                    let idx = result.children.len();
+                    child_index.insert(child.clone(), idx);
+                    result.children.push((child, vec![item]));
+                }
             },
         }
     }
@@ -268,14 +273,19 @@ pub(crate) fn order(
         let mut prefix = Vec::new();
         let mut suffix = Vec::new();
         let mut groups: Vec<(CoreHandle, Vec<RuntimeDrawableOccurrence>)> = Vec::new();
+        let mut group_index: HashMap<CoreHandle, usize> = HashMap::new();
         for item in items {
             match owner_of(&item).and_then(|owner| child_of(container, owner)) {
                 None if is_own_paint(container, &item) => suffix.push(item),
                 None if groups.is_empty() => prefix.push(item),
                 None => suffix.push(item),
-                Some(child) => match groups.iter_mut().find(|(key, _)| key == &child) {
-                    Some((_, group)) => group.push(item),
-                    None => groups.push((child, vec![item])),
+                Some(child) => match group_index.get(&child).copied() {
+                    Some(idx) => groups[idx].1.push(item),
+                    None => {
+                        let idx = groups.len();
+                        group_index.insert(child.clone(), idx);
+                        groups.push((child, vec![item]));
+                    }
                 },
             }
         }

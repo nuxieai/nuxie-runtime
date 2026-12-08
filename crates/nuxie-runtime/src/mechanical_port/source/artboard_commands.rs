@@ -2220,6 +2220,85 @@ enum SeatAfter {
     BatchItem(usize),
 }
 
+/// Stack-local DFS preorder comparator between two objects under `root`
+/// (UNIV-8216). Walks only the ancestor chains of the compared objects and
+/// indexes a container's direct children only when that container is an LCA
+/// of compared objects, avoiding a full-tree `tree_positions` walk.
+struct TreeOrderCmp {
+    root: CoreHandle,
+    child_ranks: HashMap<CoreHandle, HashMap<CoreHandle, usize>>,
+}
+
+impl TreeOrderCmp {
+    fn new(root: &CoreHandle) -> Self {
+        Self {
+            root: root.clone(),
+            child_ranks: HashMap::new(),
+        }
+    }
+
+    fn path_from_root(&self, node: &CoreHandle) -> Option<Vec<CoreHandle>> {
+        let mut path = Vec::new();
+        let mut current = Some(node.clone());
+        while let Some(cur) = current {
+            let at_root = cur == self.root;
+            path.push(cur.clone());
+            if at_root {
+                path.reverse();
+                return Some(path);
+            }
+            current = component_parent(&cur);
+        }
+        None
+    }
+
+    fn is_in_tree(&self, node: &CoreHandle) -> bool {
+        let mut current = Some(node.clone());
+        while let Some(cur) = current {
+            if cur == self.root {
+                return true;
+            }
+            current = component_parent(&cur);
+        }
+        false
+    }
+
+    fn child_rank(&mut self, parent: &CoreHandle, child: &CoreHandle) -> usize {
+        let ranks = self.child_ranks.entry(parent.clone()).or_insert_with(|| {
+            let mut map = HashMap::new();
+            for (idx, c) in children_of(parent).into_iter().enumerate() {
+                map.entry(c).or_insert(idx);
+            }
+            map
+        });
+        ranks.get(child).copied().unwrap_or(usize::MAX)
+    }
+
+    fn cmp(&mut self, a: &CoreHandle, b: &CoreHandle) -> std::cmp::Ordering {
+        if a == b {
+            return std::cmp::Ordering::Equal;
+        }
+        match (self.path_from_root(a), self.path_from_root(b)) {
+            (Some(pa), Some(pb)) => {
+                let common = pa.iter().zip(pb.iter()).take_while(|(x, y)| x == y).count();
+                if common == pa.len() {
+                    std::cmp::Ordering::Less
+                } else if common == pb.len() {
+                    std::cmp::Ordering::Greater
+                } else {
+                    let lca = &pa[common - 1];
+                    let ra = self.child_rank(lca, &pa[common]);
+                    let rb = self.child_rank(lca, &pb[common]);
+                    ra.cmp(&rb)
+                }
+            }
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        }
+    }
+}
+
 /// One top-level element and its block of objects to seat into `object_order`
 /// in a single merge pass.
 struct SeatingItem {
@@ -3745,13 +3824,13 @@ impl Artboard {
             }
         }
         if !records.is_empty() {
-            let tree_order = Self::tree_positions(root);
-            let records = Self::in_final_order(records, &tree_order);
+            let mut order = TreeOrderCmp::new(root);
+            let records = Self::in_final_order(records, &mut order);
             if has_semantics {
                 Self::reconcile_semantics(root, &records, &created);
             }
             if has_focus {
-                Self::reconcile_focus(root, &records, &created, &tree_order);
+                Self::reconcile_focus(root, &records, &created, &mut order);
             }
         }
         if plan.motions.starts_exits() {
@@ -3794,16 +3873,15 @@ impl Artboard {
     /// it, so a record comes after the records of every container above it;
     /// the place of a record alone would not do this, since a container's
     /// records can be written after the boxes it holds.
-    fn in_final_order(
-        mut records: Vec<CoreHandle>,
-        tree_order: &HashMap<CoreHandle, usize>,
-    ) -> Vec<CoreHandle> {
-        let place = |object: &CoreHandle| tree_order.get(object).copied().unwrap_or(usize::MAX);
-        records.sort_by_key(|record| {
-            (
-                component_parent(record).map_or(usize::MAX, |container| place(&container)),
-                place(record),
-            )
+    fn in_final_order(mut records: Vec<CoreHandle>, order: &mut TreeOrderCmp) -> Vec<CoreHandle> {
+        records.sort_by(|a, b| {
+            let parent_ord = match (component_parent(a), component_parent(b)) {
+                (Some(pa), Some(pb)) => order.cmp(&pa, &pb),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            };
+            parent_ord.then_with(|| order.cmp(a, b))
         });
         records
     }
@@ -3907,7 +3985,7 @@ impl Artboard {
         root: &CoreHandle,
         records: &[CoreHandle],
         created: &HashSet<CoreHandle>,
-        tree_order: &HashMap<CoreHandle, usize>,
+        order: &mut TreeOrderCmp,
     ) {
         let (manager, deferred, top) = root
             .with_downcast::<Artboard, _>(|artboard| {
@@ -3947,33 +4025,30 @@ impl Artboard {
             }
         };
         set_focus_above(false);
-        // Every node here goes out first: a moved one can keep its parent and
-        // still change its place among that parent's nodes, and a sibling
-        // left where it was would misplace the nodes that go in beside it.
-        for record in &scopes {
-            if let Some(node) = record
-                .with_downcast::<FocusData, _>(FocusData::existing_focus_node)
-                .flatten()
-            {
-                manager.with_focus_manager_mut(|manager| manager.detach_child(&node));
-            }
+        // Every existing node here goes out first in one batch: a moved one
+        // can keep its parent and still change its place among that parent's
+        // nodes, and a sibling left where it was would misplace the nodes
+        // that go in beside it.
+        let to_detach: Vec<FocusNodeRef> = scopes
+            .iter()
+            .filter_map(|record| {
+                record
+                    .with_downcast::<FocusData, _>(FocusData::existing_focus_node)
+                    .flatten()
+            })
+            .collect();
+        if !to_detach.is_empty() {
+            manager.with_focus_manager_mut(|manager| manager.detach_children_batch(&to_detach));
         }
-        let mut owners = Self::focus_node_owners(root);
-        // Track the maximum tree order among each target scope's current
-        // children so appending scopes in tree order avoids rescanning
-        // `children` on every row.
-        let mut target_max_at: HashMap<
-            Option<*const RefCell<crate::mechanical_port::source::input::focus_node::FocusNode>>,
-            Option<usize>,
-        > = HashMap::new();
-        // In final order, the scope above a record's container has taken its
-        // place, or made its node when the batch created it.
+
+        // Ensure every scope's FocusNode exists before resolving parent scopes
+        // so a newly created child scope finds its newly created parent scope.
+        let mut scope_nodes: Vec<(CoreHandle, FocusNodeRef)> = Vec::with_capacity(scopes.len());
+        let mut known_owners: HashMap<
+            *const RefCell<crate::mechanical_port::source::input::focus_node::FocusNode>,
+            CoreHandle,
+        > = HashMap::with_capacity(scopes.len());
         for record in &scopes {
-            let Some(container) = component_parent(record) else {
-                continue;
-            };
-            // A new scope makes its node now, when the scope above it has
-            // taken its place; a loaded one goes back with the node it had.
             let node = if created.contains(record) {
                 record.with_downcast_mut::<FocusData, _>(FocusData::focus_node)
             } else {
@@ -3981,53 +4056,70 @@ impl Artboard {
                     .with_downcast::<FocusData, _>(FocusData::existing_focus_node)
                     .flatten()
             };
-            let Some(node) = node else {
+            if let Some(node) = node {
+                known_owners.insert(Rc::as_ptr(&node), record.clone());
+                scope_nodes.push((record.clone(), node));
+            }
+        }
+
+        // Group incoming nodes by their target scope, preserving `in_final_order`.
+        type TargetKey =
+            Option<*const RefCell<crate::mechanical_port::source::input::focus_node::FocusNode>>;
+        let mut groups: Vec<(Option<FocusNodeRef>, Vec<FocusNodeRef>)> = Vec::new();
+        let mut group_index: HashMap<TargetKey, usize> = HashMap::new();
+        for (record, node) in scope_nodes {
+            let Some(container) = component_parent(&record) else {
                 continue;
             };
-            owners.insert(Rc::as_ptr(&node), record.clone());
             let target = match component_parent(&container).filter(|_| &container != root) {
                 Some(above) => Self::focus_scope_above(root, &above),
                 None => top.clone(),
             };
-            let at = tree_order.get(record).copied().unwrap_or(usize::MAX);
-            let target_key = target.as_ref().map(Rc::as_ptr);
-            let find_index = |siblings: &[FocusNodeRef], max_at: &mut Option<usize>| -> usize {
-                if max_at.is_none_or(|highest| at >= highest) {
-                    *max_at = Some(max_at.map_or(at, |highest| highest.max(at)));
-                    return siblings.len();
-                }
-                siblings
-                    .iter()
-                    .position(|sibling| {
-                        owners
-                            .get(&Rc::as_ptr(sibling))
-                            .and_then(|owner| tree_order.get(owner))
-                            .is_some_and(|sibling_at| *sibling_at > at)
-                    })
-                    .unwrap_or(siblings.len())
-            };
-            let max_at = target_max_at.entry(target_key).or_insert_with(|| {
-                let compute_max = |siblings: &[FocusNodeRef]| {
-                    siblings
-                        .iter()
-                        .filter_map(|sibling| {
-                            owners
-                                .get(&Rc::as_ptr(sibling))
-                                .and_then(|owner| tree_order.get(owner))
-                                .copied()
-                        })
-                        .max()
-                };
-                match &target {
-                    Some(target) => compute_max(target.borrow().children()),
-                    None => manager.with_focus_manager(|m| compute_max(&m.root_nodes())),
-                }
+            let key = target.as_ref().map(Rc::as_ptr);
+            let idx = *group_index.entry(key).or_insert_with(|| {
+                let next = groups.len();
+                groups.push((target.clone(), Vec::new()));
+                next
             });
-            let index = match &target {
-                Some(target) => find_index(target.borrow().children(), max_at),
-                None => manager.with_focus_manager(|m| find_index(&m.root_nodes(), max_at)),
-            };
-            manager.with_focus_manager_mut(|manager| manager.add_child(target, node, Some(index)));
+            groups[idx].1.push(node);
+        }
+
+        let mut fallback_owners: Option<
+            HashMap<
+                *const RefCell<crate::mechanical_port::source::input::focus_node::FocusNode>,
+                CoreHandle,
+            >,
+        > = None;
+        let mut owner_of = |node: &FocusNodeRef, order: &mut TreeOrderCmp| -> Option<CoreHandle> {
+            let ptr = Rc::as_ptr(node);
+            if let Some(owner) = known_owners.get(&ptr) {
+                return Some(owner.clone());
+            }
+            if let Some(direct) = node
+                .borrow()
+                .focusable()
+                .and_then(|focusable| focusable.borrow().focus_owner_handle())
+                && order.is_in_tree(&direct)
+            {
+                return Some(direct);
+            }
+            fallback_owners
+                .get_or_insert_with(|| Self::focus_node_owners(root))
+                .get(&ptr)
+                .cloned()
+        };
+
+        for (target, incoming) in groups {
+            manager.with_focus_manager_mut(|manager| {
+                manager.merge_detached_children(target, incoming, |a, b| {
+                    match (owner_of(a, order), owner_of(b, order)) {
+                        (Some(oa), Some(ob)) => order.cmp(&oa, &ob),
+                        (Some(_), None) => std::cmp::Ordering::Less,
+                        (None, Some(_)) => std::cmp::Ordering::Greater,
+                        (None, None) => std::cmp::Ordering::Equal,
+                    }
+                });
+            });
         }
         set_focus_above(true);
     }

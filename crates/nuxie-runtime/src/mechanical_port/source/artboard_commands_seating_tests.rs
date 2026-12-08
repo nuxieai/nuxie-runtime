@@ -2259,17 +2259,32 @@ fn assert_reads_alike(actual: &Live, expected: &Live, context: &str) {
     }
 }
 
+/// What `check_reading_scene` compares a batch with.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Compare {
+    /// Everything: what reads and draws (`assert_reads_alike`), every
+    /// record's place in the order list, the typed child lists, layout
+    /// ownership and the whole snapshot, against the file and against one
+    /// box per batch.
+    Everything,
+    /// What reads and draws against one box per batch, and against the
+    /// file only what is read aloud. A box lists its style twice among its
+    /// children (from `styleId` and from `parentId`); with no `after` a box
+    /// made in it goes between the two, where a file that writes the box
+    /// right after the style puts it after both, so its place among its
+    /// parent's children is not one a file gives it.
+    ReadAloud,
+}
+
 /// Build the reading-order scene `boxes` three ways and compare them: the
 /// boxes `made` names are created by command, in that order, on a file
 /// holding the others, once in one batch and once one box per batch; and
 /// the whole scene is loaded from a file. Each created box goes after its
 /// previous sibling box, or after its parent's last record when it has
-/// none, or first when it says so. The batch must read and draw as the file
-/// and as the batches one box each do, and every one of them must read
-/// aloud in tree order. `strict` also compares every record's place in the
-/// order list, the typed child lists, layout ownership and the whole
-/// snapshot.
-fn check_reading_scene(context: &str, boxes: &[ReadBox], made: &[usize], strict: bool) {
+/// none, or first when it says so. Every one of them must read aloud in
+/// tree order, and the batch must read and draw as the batches one box each
+/// do and, as `compare` says, as the file does.
+fn check_reading_scene(context: &str, boxes: &[ReadBox], made: &[usize], compare: Compare) {
     let kept: Vec<bool> = (0..boxes.len())
         .map(|index| !made.contains(&index))
         .collect();
@@ -2380,13 +2395,15 @@ fn check_reading_scene(context: &str, boxes: &[ReadBox], made: &[usize], strict:
         "{context}: the file reads aloud in tree order"
     );
 
-    assert_reads_alike(&batched, &from_file, &format!("{context}: batch vs file"));
+    if compare != Compare::ReadAloud {
+        assert_reads_alike(&batched, &from_file, &format!("{context}: batch vs file"));
+    }
     assert_reads_alike(
         &batched,
         &one_by_one,
         &format!("{context}: batch vs one box per batch"),
     );
-    if strict {
+    if compare == Compare::Everything {
         assert_equivalent(&batched, &from_file, &format!("{context}: batch vs file"));
         assert_equivalent(
             &batched,
@@ -2421,9 +2438,13 @@ fn a_box_created_in_a_box_with_a_later_sibling_is_seated_before_that_sibling() {
         read_box("x", Some(1), true),
         read_box("b", Some(0), true),
     ];
-    check_reading_scene("x made in loaded s", &boxes, &[3], true);
-    check_reading_scene("all made, x last", &boxes, &[0, 1, 2, 4, 3], true);
-    check_reading_scene("s, c and b made, x last", &boxes, &[1, 2, 4, 3], true);
+    for (context, made) in [
+        ("x made in loaded s", &[3][..]),
+        ("all made, x last", &[0, 1, 2, 4, 3]),
+        ("s, c and b made, x last", &[1, 2, 4, 3]),
+    ] {
+        check_reading_scene(context, &boxes, made, Compare::Everything);
+    }
 }
 
 /// UNIV-8199: the same when `x` is a whole subtree (a placed use of a
@@ -2441,20 +2462,17 @@ fn a_subtree_created_in_a_box_with_a_later_sibling_is_seated_before_that_sibling
         read_box("x2a", Some(6), true),
         read_box("b", Some(0), true),
     ];
-    check_reading_scene("x made in loaded s", &boxes, &[3, 4, 5, 6, 7], true);
-    check_reading_scene(
-        "all made, x last",
-        &boxes,
-        &[0, 1, 2, 8, 3, 4, 5, 6, 7],
-        true,
-    );
-    // The subtree's own boxes made after a later sibling of theirs too.
-    check_reading_scene(
-        "all made, x's boxes after b and after x2",
-        &boxes,
-        &[0, 1, 2, 3, 8, 4, 6, 5, 7],
-        true,
-    );
+    for (context, made) in [
+        ("x made in loaded s", &[3, 4, 5, 6, 7][..]),
+        ("all made, x last", &[0, 1, 2, 8, 3, 4, 5, 6, 7]),
+        // The subtree's own boxes made after a later sibling of theirs too.
+        (
+            "all made, x's boxes after b and after x2",
+            &[0, 1, 2, 3, 8, 4, 6, 5, 7],
+        ),
+    ] {
+        check_reading_scene(context, &boxes, made, Compare::Everything);
+    }
 }
 
 /// UNIV-8199: `x` created at the end of `s` (`s` holds no other box), and
@@ -2470,25 +2488,36 @@ fn a_box_created_at_the_end_of_a_nested_box_is_seated_before_each_later_sibling(
         read_box("n1", Some(1), true),
         read_box("n2", Some(0), true),
     ];
-    check_reading_scene("x made in loaded s", &at_end, &[3], true);
-    check_reading_scene("all made, x last", &at_end, &[0, 1, 2, 4, 5, 3], true);
-    check_reading_scene(
-        "q, s, n1 and n2 made, x last",
-        &at_end,
-        &[1, 2, 4, 5, 3],
-        true,
-    );
-    // No `after`: the box goes first in `s`, right after its style. Where
-    // the order list puts `s`'s style then depends on whether `s` was there
-    // before the batch (the box goes before the style) or made in it (after
-    // the style), so only what reads and draws is compared.
+    // No `after`: the box goes first in `s`, right after its style.
     let mut first = at_end;
     first[3].first = true;
-    check_reading_scene("no after, x made in loaded s", &first, &[3], false);
-    check_reading_scene(
-        "no after, all made, x last",
-        &first,
-        &[0, 1, 2, 4, 5, 3],
-        false,
-    );
+    for (context, boxes, made, compare) in [
+        ("x made in loaded s", &at_end, &[3][..], Compare::Everything),
+        (
+            "all made, x last",
+            &at_end,
+            &[0, 1, 2, 4, 5, 3],
+            Compare::Everything,
+        ),
+        (
+            "q, s, n1 and n2 made, x last",
+            &at_end,
+            &[1, 2, 4, 5, 3],
+            Compare::Everything,
+        ),
+        (
+            "no after, x made in loaded s",
+            &first,
+            &[3],
+            Compare::ReadAloud,
+        ),
+        (
+            "no after, all made, x last",
+            &first,
+            &[0, 1, 2, 4, 5, 3],
+            Compare::ReadAloud,
+        ),
+    ] {
+        check_reading_scene(context, boxes, made, compare);
+    }
 }

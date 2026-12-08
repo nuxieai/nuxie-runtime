@@ -920,6 +920,12 @@ impl CommandTree {
         self.motions.has_exits()
     }
 
+    /// O(1) lookup of whether any active exit owns `(target, property_key)`
+    /// (UNIV-8055, UNIV-8247).
+    pub(super) fn exit_owns_property(&self, target: &CoreHandle, property_key: u32) -> bool {
+        self.motions.exit_owns_property(target, property_key)
+    }
+
     /// The leaving roots, from the exit owner: each box that is itself
     /// leaving, outermost or not, until it is dropped. What is in one is
     /// found from them (`CommandTree::objects_within`).

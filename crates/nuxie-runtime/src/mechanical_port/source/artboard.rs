@@ -9631,6 +9631,15 @@ impl crate::mechanical_port::source::animation::animation_reset::AnimationResetT
             CoreRegistry::set_color_handle(&object, property_key as i32, value as i32)
         })
     }
+
+    fn skips_property(&self, object_id: u32, property_key: u32) -> bool {
+        self.command_tree.as_ref().is_some_and(|tree| {
+            tree.has_exits()
+                && self
+                    .resolve_handle(object_id)
+                    .is_some_and(|object| tree.exit_owns_property(&object, property_key))
+        })
+    }
 }
 
 impl AdvancingComponent for Artboard {
@@ -10008,6 +10017,13 @@ impl RuntimeArtboardInstanceHandle {
         context: Option<&dyn crate::mechanical_port::source::animation::interpolating_keyframe::KeyFrameValueContext>,
     ) {
         let root = self.core_handle();
+        if Artboard::has_exits_handle(&root) {
+            let skip = |object: &CoreHandle, key: u32| {
+                Artboard::exit_owns_property_handle(&root, object, key)
+            };
+            self.apply_linear_animation_owner_skipping(animation, time, mix, context, &skip);
+            return;
+        }
         let arena = root
             .retain_arena()
             .expect("live Artboard animation retains its object arena");
@@ -10024,7 +10040,7 @@ impl RuntimeArtboardInstanceHandle {
         time: f32,
         mix: f32,
         context: Option<&dyn crate::mechanical_port::source::animation::interpolating_keyframe::KeyFrameValueContext>,
-        skip_properties: &dyn Fn(&CoreHandle) -> Vec<u32>,
+        skip_property: &dyn Fn(&CoreHandle, u32) -> bool,
     ) {
         let root = self.core_handle();
         let arena = root
@@ -10035,7 +10051,7 @@ impl RuntimeArtboardInstanceHandle {
             root,
             instance: Some(self),
         };
-        animation.apply_skipping(&mut target, time, mix, context, skip_properties);
+        animation.apply_skipping(&mut target, time, mix, context, skip_property);
     }
     pub(crate) fn apply_linear_animation_owner_exit(
         &self,
@@ -10796,6 +10812,10 @@ impl crate::mechanical_port::source::animation::animation_reset::AnimationResetT
             CoreRegistry::set_color_handle(&object, property_key as i32, value as i32)
         })
     }
+
+    fn skips_property(&self, object_id: u32, property_key: u32) -> bool {
+        self.with_artboard(|artboard| artboard.skips_property(object_id, property_key))
+    }
 }
 
 impl crate::mechanical_port::source::animation::animation_reset::AnimationResetTarget
@@ -10820,6 +10840,10 @@ impl crate::mechanical_port::source::animation::animation_reset::AnimationResetT
 
     fn set_color(&mut self, object_id: u32, property_key: u32, value: u32) -> bool {
         self.base.set_color(object_id, property_key, value)
+    }
+
+    fn skips_property(&self, object_id: u32, property_key: u32) -> bool {
+        self.base.skips_property(object_id, property_key)
     }
 }
 

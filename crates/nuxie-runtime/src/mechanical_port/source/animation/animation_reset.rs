@@ -7,6 +7,11 @@ pub trait AnimationResetTarget {
     fn property_field_id(property_key: u32) -> u32;
     fn set_double(&mut self, object_id: u32, property_key: u32, value: f32) -> bool;
     fn set_color(&mut self, object_id: u32, property_key: u32, value: u32) -> bool;
+    /// Our layer (UNIV-8247): whether `property_key` on `object_id` is owned
+    /// by an active exit and must be skipped by both `apply` and `seed`.
+    fn skips_property(&self, _object_id: u32, _property_key: u32) -> bool {
+        false
+    }
 }
 
 #[derive(Default)]
@@ -110,7 +115,9 @@ impl AnimationReset {
 
     pub fn apply<T: AnimationResetTarget>(&self, artboard: &mut T) {
         self.for_each_value(|object_id, property_key, value| {
-            if !Self::applies_to(artboard, object_id) {
+            if !Self::applies_to(artboard, object_id)
+                || artboard.skips_property(object_id, property_key)
+            {
                 return;
             }
             let field_id = T::property_field_id(property_key);
@@ -138,7 +145,9 @@ impl AnimationReset {
 
     pub fn seed<T: AnimationResetTarget>(&self, artboard: &T, accumulator: &mut BlendAccumulator) {
         self.for_each_value(|object_id, property_key, value| {
-            if !Self::applies_to(artboard, object_id) {
+            if !Self::applies_to(artboard, object_id)
+                || artboard.skips_property(object_id, property_key)
+            {
                 return;
             }
             let object = artboard

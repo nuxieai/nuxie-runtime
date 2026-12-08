@@ -628,6 +628,10 @@ mod exits {
         keyed_size_axes: (bool, bool),
         /// Which size axes have already reached their first keyframe.
         active_size_axes: Cell<(bool, bool)>,
+        /// Unique `(target, property_key)` pairs this exit owns, captured once
+        /// at `Exits::start` so `Exits::owned` can maintain O(1) refcounts
+        /// without per-frame scanning (UNIV-8247).
+        owned_entries: Vec<(CoreHandle, u32)>,
     }
 
     impl Exit {
@@ -692,20 +696,6 @@ mod exits {
             !self.ended.get() || self.drops_its_box()
         }
 
-        /// Collect every non-callback property key this exit keys on `target`.
-        pub(in super::super) fn collect_owned_properties(
-            &self,
-            target: &CoreHandle,
-            out: &mut Vec<u32>,
-        ) {
-            if !self.element.is_alive() {
-                return;
-            }
-            if let Ok(instance) = self.instance.try_borrow() {
-                instance.collect_keyed_properties_for(target, out);
-            }
-        }
-
         /// The drop this exit's end asks for: once it ended, if its box is
         /// the outermost leaving one, as its `Drop` named it.
         pub(in super::super) fn drop_at_end(&self) -> Option<Command> {
@@ -720,6 +710,10 @@ mod exits {
     #[derive(Default)]
     pub(in super::super) struct Exits {
         list: Vec<Rc<Exit>>,
+        /// Reference-counted `(target -> (property_key -> active_exit_count))`
+        /// index maintained only on `start` and `dropped` for O(1) per-frame
+        /// ownership lookups (UNIV-8055, UNIV-8247).
+        owned: HashMap<CoreHandle, HashMap<u32, u32>>,
     }
 
     impl Exits {
@@ -743,6 +737,18 @@ mod exits {
                     layout.set_leaving(ExitOwner(()));
                 }
             });
+            let mut owned_entries = Vec::new();
+            instance
+                .borrow()
+                .collect_all_keyed_properties(&mut owned_entries);
+            for (target, key) in &owned_entries {
+                *self
+                    .owned
+                    .entry(target.clone())
+                    .or_default()
+                    .entry(*key)
+                    .or_insert(0) += 1;
+            }
             self.list.push(Rc::new(Exit {
                 element,
                 name,
@@ -752,6 +758,7 @@ mod exits {
                 captured_available_y,
                 keyed_size_axes,
                 active_size_axes: Cell::new(active_size_axes),
+                owned_entries,
             }));
             debug_assert!(
                 self.agrees(objects),
@@ -764,11 +771,42 @@ mod exits {
         /// flag went with the box. `objects` is the instance's table, for
         /// the assertion.
         pub(in super::super) fn dropped(&mut self, objects: &[Option<CoreHandle>]) {
-            self.list.retain(|exit| exit.element.is_alive());
+            let mut idx = 0;
+            while idx < self.list.len() {
+                if self.list[idx].element.is_alive() {
+                    idx += 1;
+                    continue;
+                }
+                let removed = self.list.remove(idx);
+                for (target, key) in &removed.owned_entries {
+                    if let Some(props) = self.owned.get_mut(target) {
+                        if let Some(count) = props.get_mut(key) {
+                            *count -= 1;
+                            if *count == 0 {
+                                props.remove(key);
+                            }
+                        }
+                        if props.is_empty() {
+                            self.owned.remove(target);
+                        }
+                    }
+                }
+            }
             debug_assert!(
                 self.agrees(objects),
                 "the flagged boxes and the exits disagree"
             );
+        }
+
+        /// O(1) check of whether any active exit owns `(target, property_key)`.
+        pub(in super::super) fn owns_property(
+            &self,
+            target: &CoreHandle,
+            property_key: u32,
+        ) -> bool {
+            self.owned
+                .get(target)
+                .is_some_and(|props| props.contains_key(&property_key))
         }
 
         /// Whether the index is not empty: some box of the instance is
@@ -828,7 +866,7 @@ mod exits {
                 .filter(|object| LayoutComponent::is_leaving_box(object))
                 .cloned()
                 .collect();
-            listed_once && flagged == listed
+            listed_once && flagged == listed && (!self.list.is_empty() || self.owned.is_empty())
         }
     }
 }
@@ -909,6 +947,11 @@ impl Motions {
         self.exits.any()
     }
 
+    /// O(1) lookup of whether any active exit owns `(target, property_key)`.
+    pub(super) fn exit_owns_property(&self, target: &CoreHandle, property_key: u32) -> bool {
+        self.exits.owns_property(target, property_key)
+    }
+
     /// The leaving roots, from the exit owner: each box that is itself
     /// leaving, outermost or not, until it is dropped.
     pub(super) fn leaving_roots(&self) -> Vec<CoreHandle> {
@@ -968,8 +1011,7 @@ impl MotionTargets {
         let Some(root) = &self.root else {
             return false;
         };
-        Artboard::has_exits_handle(root)
-            && Artboard::exit_owned_properties(root, object).contains(&property_key)
+        Artboard::exit_owns_property_handle(root, object, property_key)
     }
 
     /// The live object in `slot`, if any.
@@ -1007,7 +1049,9 @@ impl MotionTargets {
     ) {
         let root = artboard.core_handle();
         if Artboard::has_exits_handle(&root) {
-            let skip = |object: &CoreHandle| Artboard::exit_owned_properties(&root, object);
+            let skip = |object: &CoreHandle, key: u32| {
+                Artboard::exit_owns_property_handle(&root, object, key)
+            };
             self.apply_skipping(artboard, animation, time, mix, context, &skip);
             return;
         }
@@ -1022,7 +1066,7 @@ impl MotionTargets {
         animation.apply(&mut target, time, mix, context);
     }
     /// Apply `animation` at `time` to these targets, on `artboard`, skipping
-    /// properties returned by `skip_properties` for each resolved target.
+    /// any `(target, property_key)` for which `skip_property` returns `true`.
     pub(crate) fn apply_skipping(
         &self,
         artboard: &RuntimeArtboardInstanceHandle,
@@ -1030,7 +1074,7 @@ impl MotionTargets {
         time: f32,
         mix: f32,
         context: Option<&dyn KeyFrameValueContext>,
-        skip_properties: &dyn Fn(&CoreHandle) -> Vec<u32>,
+        skip_property: &dyn Fn(&CoreHandle, u32) -> bool,
     ) {
         let root = artboard.core_handle();
         let arena = root
@@ -1041,7 +1085,7 @@ impl MotionTargets {
             root,
             targets: self,
         };
-        animation.apply_skipping(&mut target, time, mix, context, skip_properties);
+        animation.apply_skipping(&mut target, time, mix, context, skip_property);
     }
     /// Apply `animation` at `time` to these targets for a command-mode exit,
     /// skipping any keyed property before its first reached keyframe.
@@ -1112,6 +1156,11 @@ impl AnimationResetTarget for &MotionTargets {
             !self.skips_exit_owned(&object, property_key)
                 && CoreRegistry::set_color_handle(&object, property_key as i32, value as i32)
         })
+    }
+
+    fn skips_property(&self, slot: u32, property_key: u32) -> bool {
+        MotionTargets::resolve(self, slot)
+            .is_some_and(|object| self.skips_exit_owned(&object, property_key))
     }
 }
 
@@ -3020,30 +3069,20 @@ impl Artboard {
         })
     }
 
-    /// Our layer (UNIV-8055, working choice): which property keys active exits
-    /// on `root` own for `target`. Empty unless `target` is a leaving box or
-    /// inside one, and empty when no box on `root` is leaving.
-    pub(crate) fn exit_owned_properties(root: &CoreHandle, target: &CoreHandle) -> Vec<u32> {
-        if !LayoutComponent::is_within_leaving_in_artboard(target) {
-            return Vec::new();
-        }
-        let exits = root
-            .with_downcast::<Artboard, _>(|artboard| {
-                artboard
-                    .command_tree
-                    .as_ref()
-                    .filter(|tree| tree.has_exits())
-                    .map(|tree| tree.motions.exits.exits())
-            })
-            .flatten();
-        let Some(exits) = exits else {
-            return Vec::new();
-        };
-        let mut owned = Vec::new();
-        for exit in &exits {
-            exit.collect_owned_properties(target, &mut owned);
-        }
-        owned
+    /// Our layer (UNIV-8055, UNIV-8247): O(1) lookup of whether any active exit
+    /// on `root` owns `(target, property_key)`.
+    pub(crate) fn exit_owns_property_handle(
+        root: &CoreHandle,
+        target: &CoreHandle,
+        property_key: u32,
+    ) -> bool {
+        root.with_downcast::<Artboard, _>(|artboard| {
+            artboard
+                .command_tree
+                .as_ref()
+                .is_some_and(|tree| tree.exit_owns_property(target, property_key))
+        })
+        .unwrap_or(false)
     }
 
     /// Whether any box on `root` is currently leaving with an exit.

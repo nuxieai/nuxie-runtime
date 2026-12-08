@@ -246,7 +246,8 @@ impl LinearAnimationInstance {
             self.apply(mix);
             return;
         }
-        let skip = |object: &CoreHandle| Artboard::exit_owned_properties(&root, object);
+        let skip =
+            |object: &CoreHandle, key: u32| Artboard::exit_owns_property_handle(&root, object, key);
         match &self.targets {
             Some(targets) => targets.apply_skipping(
                 &artboard,
@@ -290,6 +291,21 @@ impl LinearAnimationInstance {
                 Some(self),
                 reverse,
             ),
+        }
+    }
+
+    /// Collect every unique non-callback `(target, property_key)` pair this
+    /// instance keys (UNIV-8247).
+    pub(crate) fn collect_all_keyed_properties(&self, out: &mut Vec<(CoreHandle, u32)>) {
+        if let Some(targets) = &self.targets {
+            self.animation
+                .collect_all_keyed_properties(&|slot| targets.resolve(slot), out);
+        } else if let Some(artboard) = self.scene.artboard_instance_ref().upgrade() {
+            let root = artboard.core_handle();
+            self.animation.collect_all_keyed_properties(
+                &|id| root.with_artboard(|a| a.resolve_handle(id)).flatten(),
+                out,
+            );
         }
     }
 

@@ -28,8 +28,8 @@
 //!   cross-parent ownership clobbering and transient cycles on ancestry
 //!   reversals.
 use super::{
-    Artboard, CommandValue, CoreHandle, LayoutComponent, RuntimeArtboardObjectContext, children_of,
-    component_parent, write_field,
+    Artboard, CommandValue, CoreHandle, LayoutComponent, PreorderState, PreorderTrack,
+    RuntimeArtboardObjectContext, children_of, component_parent, write_field,
 };
 use crate::mechanical_port::source::generated::{
     component_base::ComponentBase, layout::layout_component_style_base::LayoutComponentStyleBase,
@@ -575,6 +575,12 @@ struct ParentChildList {
     last_node_of: HashMap<CoreHandle, usize>,
     placed_in: HashSet<CoreHandle>,
     moved_out: HashSet<CoreHandle>,
+    /// When tracking preorder style displacement: the leading
+    /// `LayoutComponentStyle` node (`Some(0)`) and the adjacent non-style nodes
+    /// it sits between in `object_order`.
+    style_node: Option<usize>,
+    style_prev: Option<usize>,
+    style_next: Option<usize>,
 }
 
 impl ParentChildList {
@@ -623,7 +629,95 @@ impl ParentChildList {
             last_node_of,
             placed_in: HashSet::new(),
             moved_out: HashSet::new(),
+            style_node: None,
+            style_prev: None,
+            style_next: None,
         }
+    }
+
+    fn init_style_gap(&mut self, style_order_k: usize) -> bool {
+        let len = self.handles.len();
+        if !self
+            .handles
+            .first()
+            .is_some_and(|first| first.is_type_of(LayoutComponentStyleBase::TYPE_KEY))
+        {
+            return style_order_k == 0;
+        }
+        if style_order_k >= len {
+            return false;
+        }
+        self.style_node = Some(0);
+        if style_order_k == 0 {
+            self.style_prev = None;
+            self.style_next = (len > 1).then_some(1);
+        } else {
+            self.style_prev = Some(style_order_k);
+            self.style_next = (style_order_k + 1 < len).then_some(style_order_k + 1);
+        }
+        true
+    }
+
+    fn unlink_with_style(&mut self, node: usize) {
+        if let Some(style) = self.style_node {
+            let p_non_style = self.prev[node].filter(|&x| x != style);
+            let n_non_style = self.next[node];
+            if self.style_prev == Some(node) {
+                self.style_prev = p_non_style;
+            } else if self.style_next == Some(node) {
+                self.style_next = n_non_style;
+            }
+        }
+        self.unlink(node);
+    }
+
+    fn insert_with_style(&mut self, handle: CoreHandle, after: Option<&CoreHandle>) -> usize {
+        let old_first_non_style = match self.style_node {
+            Some(style) => self.next[style],
+            None => self.head,
+        };
+        let (new_node, _) = self.insert(handle, None, after);
+        if let Some(style) = self.style_node {
+            match after {
+                None => {
+                    if self.style_prev.is_none() {
+                        self.style_prev = Some(new_node);
+                        self.style_next = old_first_non_style;
+                    }
+                }
+                Some(after_handle) if after_handle == &self.handles[style] => {
+                    if self.style_prev.is_none() {
+                        self.style_next = Some(new_node);
+                    }
+                }
+                Some(_) => {
+                    let anchor_node = self.prev[new_node];
+                    if self.style_prev == anchor_node {
+                        self.style_prev = Some(new_node);
+                    }
+                }
+            }
+        }
+        new_node
+    }
+
+    fn final_style_order_k(&self) -> usize {
+        let Some(style) = self.style_node else {
+            return 0;
+        };
+        if self.style_prev.is_none() {
+            return 0;
+        }
+        let mut k = 0usize;
+        let mut cur = self.next[style];
+        while let Some(node) = cur {
+            if self.style_next == Some(node) {
+                break;
+            }
+            k += 1;
+            cur = self.next[node];
+        }
+        k
     }
 
     fn unlink(&mut self, node: usize) {
@@ -786,6 +880,370 @@ impl CompressedTree {
     }
 }
 
+/// Fast path for non-nested moves when `object_order` is in tracked
+/// subtree-contiguous preorder (`PreorderTrack::Strict`). Returns `None` to
+/// fall back to the Euler/OrderTree walk without mutating the artboard.
+fn try_apply_moves_preorder(
+    root: &CoreHandle,
+    moves: &[(CoreHandle, CoreHandle, usize, Option<CoreHandle>)],
+) -> Option<Vec<CoreHandle>> {
+    Artboard::ensure_preorder_tracked(root);
+    let mut state: PreorderState = root
+        .with_downcast_mut::<Artboard, _>(|artboard| {
+            let tree = artboard.command_tree.as_deref_mut()?;
+            match std::mem::replace(&mut tree.preorder, PreorderTrack::Unchecked) {
+                PreorderTrack::Strict(state) => Some(state),
+                other => {
+                    tree.preorder = other;
+                    None
+                }
+            }
+        })
+        .flatten()?;
+
+    let mut moved_set: HashSet<CoreHandle> = HashSet::with_capacity(moves.len());
+    for (element, new_parent, _, after) in moves {
+        if element.is_type_of(LayoutComponentStyleBase::TYPE_KEY)
+            || !moved_set.insert(element.clone())
+            || !state.subtree_sizes.contains_key(element)
+            || !state.subtree_sizes.contains_key(new_parent)
+        {
+            return None;
+        }
+        if let Some(after) = after
+            && !state.subtree_sizes.contains_key(after)
+        {
+            return None;
+        }
+    }
+
+    let mut touched_parents: Vec<CoreHandle> = Vec::new();
+    let mut touched_parent_index: HashMap<CoreHandle, usize> = HashMap::new();
+    let mut register_parent = |parent: &CoreHandle| {
+        if !touched_parent_index.contains_key(parent) {
+            let idx = touched_parents.len();
+            touched_parent_index.insert(parent.clone(), idx);
+            touched_parents.push(parent.clone());
+        }
+    };
+    let mut old_parents: Vec<CoreHandle> = Vec::with_capacity(moves.len());
+    for (element, new_parent, _, _) in moves {
+        let old_p = component_parent(element)?;
+        // Reject nested moves (an ancestor of `element` is also moved).
+        let mut cur = Some(old_p.clone());
+        while let Some(anc) = cur {
+            if moved_set.contains(&anc) {
+                return None;
+            }
+            cur = component_parent(&anc);
+        }
+        // Reject moves whose destination is inside a moved subtree.
+        let mut cur = Some(new_parent.clone());
+        while let Some(anc) = cur {
+            if moved_set.contains(&anc) {
+                return None;
+            }
+            cur = component_parent(&anc);
+        }
+        register_parent(&old_p);
+        register_parent(new_parent);
+        old_parents.push(old_p);
+    }
+
+    // Compute pre-move `(old_start, old_len)` grouped by `old_parent`.
+    let mut by_old_parent: Vec<Vec<usize>> = vec![Vec::new(); touched_parents.len()];
+    for (idx, old_p) in old_parents.iter().enumerate() {
+        by_old_parent[touched_parent_index[old_p]].push(idx);
+    }
+    let mut old_starts: Vec<usize> = vec![0; moves.len()];
+    let mut old_lens: Vec<usize> = vec![0; moves.len()];
+    for (p_idx, group) in by_old_parent.iter().enumerate() {
+        if group.is_empty() {
+            continue;
+        }
+        if group.len() <= 4 {
+            for &idx in group {
+                let element = &moves[idx].0;
+                old_starts[idx] = state.preorder_pos(root, element)?;
+                old_lens[idx] = *state.subtree_sizes.get(element)?;
+            }
+        } else {
+            let pos_map = state.child_preorder_positions(root, &touched_parents[p_idx])?;
+            for &idx in group {
+                let element = &moves[idx].0;
+                old_starts[idx] = *pos_map.get(element)?;
+                old_lens[idx] = *state.subtree_sizes.get(element)?;
+            }
+        }
+    }
+
+    // Build touched parents' doubly-linked child lists and replay moves in
+    // exact batch order before mutating any tree object.
+    let empty_map: HashMap<CoreHandle, usize> = HashMap::new();
+    let mut parent_lists: Vec<ParentChildList> = Vec::with_capacity(touched_parents.len());
+    for parent in &touched_parents {
+        let mut list =
+            ParentChildList::new(parent.clone(), children_of(parent), &empty_map, &empty_map);
+        if list.is_dup.iter().any(|&d| d) {
+            return None;
+        }
+        let style_k = state.style_order_pos.get(parent).copied().unwrap_or(0);
+        if !list.init_style_gap(style_k) {
+            return None;
+        }
+        parent_lists.push(list);
+    }
+    let mut element_loc: HashMap<CoreHandle, (usize, usize)> = HashMap::with_capacity(moves.len());
+    for ((element, _, _, _), old_p) in moves.iter().zip(&old_parents) {
+        let p_idx = touched_parent_index[old_p];
+        let &node_idx = parent_lists[p_idx].last_node_of.get(element)?;
+        element_loc.insert(element.clone(), (p_idx, node_idx));
+    }
+    for (element, new_parent, _, after) in moves {
+        let (old_p_idx, old_node_idx) = element_loc.remove(element)?;
+        parent_lists[old_p_idx].unlink_with_style(old_node_idx);
+        let new_p_idx = touched_parent_index[new_parent];
+        if let Some(after_handle) = after
+            && !parent_lists[new_p_idx]
+                .last_node_of
+                .contains_key(after_handle)
+        {
+            return None;
+        }
+        let new_node_idx =
+            parent_lists[new_p_idx].insert_with_style(element.clone(), after.as_ref());
+        element_loc.insert(element.clone(), (new_p_idx, new_node_idx));
+    }
+
+    // All preconditions passed: commit `style_order_pos`, tree links,
+    // `subtree_sizes`, and `object_order`.
+    for list in &parent_lists {
+        let new_k = list.final_style_order_k();
+        if new_k == 0 {
+            state.style_order_pos.remove(&list.parent);
+        } else {
+            state.style_order_pos.insert(list.parent.clone(), new_k);
+        }
+    }
+
+    // Restyle scroll viewports on leaving boxes before changing parents.
+    let mut restyle_lists: Vec<Vec<CoreHandle>> = Vec::with_capacity(moves.len());
+    for (element, _, _, _) in moves {
+        let below = children_of(element);
+        for child in &below {
+            child.with_downcast::<
+                crate::mechanical_port::source::constraints::scrolling::scroll_constraint::ScrollConstraint,
+                _,
+            >(|scroll| scroll.mark_viewport_layout_style_dirty());
+        }
+        restyle_lists.push(below);
+    }
+
+    let arena = root
+        .with_downcast::<Artboard, _>(|artboard| artboard.core_arena.clone())
+        .expect("a live artboard");
+    let mut context = RuntimeArtboardObjectContext {
+        arena,
+        root: root.clone(),
+        instance: None,
+    };
+    for ((element, new_parent, slot, _), old_p) in moves.iter().zip(&old_parents) {
+        if old_p != new_parent {
+            element.with_mut(|object| {
+                let written = write_field(
+                    object,
+                    ComponentBase::PARENT_ID_PROPERTY_KEY,
+                    &CommandValue::Unsigned(*slot as u32),
+                    0,
+                );
+                debug_assert!(written, "every component reads parentId");
+                if let Some(component) = object.as_component_mut() {
+                    component.resolve_parent(&mut context);
+                }
+            });
+        }
+    }
+
+    for list in &parent_lists {
+        let new_children = list.collect_handles();
+        list.parent.with_mut(|object| {
+            if let Some(container) = object.as_container_component_mut() {
+                container.commit_reordered_children(new_children, &list.placed_in, &list.moved_out);
+            }
+        });
+    }
+
+    for (idx, (_, new_parent, _, _)) in moves.iter().enumerate() {
+        let old_p = &old_parents[idx];
+        if old_p != new_parent {
+            let len = old_lens[idx] as isize;
+            state.adjust_ancestors(root, old_p, -len);
+            state.adjust_ancestors(root, new_parent, len);
+        }
+    }
+
+    let mut by_new_parent: Vec<Vec<usize>> = vec![Vec::new(); touched_parents.len()];
+    for (idx, (_, new_parent, _, _)) in moves.iter().enumerate() {
+        by_new_parent[touched_parent_index[new_parent]].push(idx);
+    }
+    let mut final_pos: Vec<usize> = vec![0; moves.len()];
+    for (p_idx, group) in by_new_parent.iter().enumerate() {
+        if group.is_empty() {
+            continue;
+        }
+        if group.len() <= 4 {
+            for &idx in group {
+                final_pos[idx] = state
+                    .preorder_pos(root, &moves[idx].0)
+                    .expect("tracked moved element");
+            }
+        } else {
+            let pos_map = state
+                .child_preorder_positions(root, &touched_parents[p_idx])
+                .expect("tracked new parent");
+            for &idx in group {
+                final_pos[idx] = *pos_map.get(&moves[idx].0).expect("tracked moved element");
+            }
+        }
+    }
+
+    let any_moved = (0..moves.len()).any(|i| old_starts[i] != final_pos[i]);
+    root.with_downcast_mut::<Artboard, _>(|artboard| {
+        if artboard.object_order.is_none() {
+            artboard.seed_object_order();
+        }
+        if any_moved && let Some(order) = artboard.object_order.as_mut() {
+            if moves.len() == 2
+                && old_lens[0] == old_lens[1]
+                && final_pos[0] == old_starts[1]
+                && final_pos[1] == old_starts[0]
+            {
+                let (lo, hi) = if old_starts[0] < old_starts[1] {
+                    (old_starts[0], old_starts[1])
+                } else {
+                    (old_starts[1], old_starts[0])
+                };
+                let len = old_lens[0];
+                let (left, right) = order.split_at_mut(hi);
+                left[lo..lo + len].swap_with_slice(&mut right[..len]);
+            } else if moves.len() <= 8 {
+                let mut by_old: Vec<(usize, usize, usize)> = (0..moves.len())
+                    .map(|i| (old_starts[i], old_lens[i], i))
+                    .collect();
+                by_old.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+                let mut blocks: Vec<Vec<CoreHandle>> = vec![Vec::new(); moves.len()];
+                for (start, len, idx) in by_old {
+                    blocks[idx] = order.drain(start..start + len).collect();
+                }
+                let mut by_final: Vec<(usize, usize)> =
+                    (0..moves.len()).map(|i| (final_pos[i], i)).collect();
+                by_final.sort_unstable();
+                for (pos, idx) in by_final {
+                    order.splice(pos..pos, std::mem::take(&mut blocks[idx]));
+                }
+            } else {
+                let total_len = order.len();
+                let mut old_ranges: Vec<(usize, usize)> = (0..moves.len())
+                    .map(|i| (old_starts[i], old_starts[i] + old_lens[i]))
+                    .collect();
+                old_ranges.sort_unstable();
+                let mut gaps: Vec<(usize, usize)> = Vec::with_capacity(old_ranges.len() + 1);
+                let mut prev_end = 0usize;
+                for (s, e) in old_ranges {
+                    if s > prev_end {
+                        gaps.push((prev_end, s));
+                    }
+                    prev_end = e;
+                }
+                if prev_end < total_len {
+                    gaps.push((prev_end, total_len));
+                }
+                let mut by_final: Vec<(usize, usize, usize)> = (0..moves.len())
+                    .map(|i| (final_pos[i], old_starts[i], old_lens[i]))
+                    .collect();
+                by_final.sort_unstable();
+
+                let mut next_order = Vec::with_capacity(total_len);
+                let mut gap_idx = 0usize;
+                let mut gap_cursor = gaps.first().map_or(0, |g| g.0);
+                for (target_pos, old_start, len) in by_final {
+                    while next_order.len() < target_pos {
+                        let need = target_pos - next_order.len();
+                        let (_, gap_end) = gaps[gap_idx];
+                        let avail = gap_end - gap_cursor;
+                        let take = need.min(avail);
+                        next_order.extend_from_slice(&order[gap_cursor..gap_cursor + take]);
+                        gap_cursor += take;
+                        if gap_cursor == gap_end {
+                            gap_idx += 1;
+                            if gap_idx < gaps.len() {
+                                gap_cursor = gaps[gap_idx].0;
+                            }
+                        }
+                    }
+                    next_order.extend_from_slice(&order[old_start..old_start + len]);
+                }
+                while gap_idx < gaps.len() {
+                    let (_, gap_end) = gaps[gap_idx];
+                    if gap_cursor < gap_end {
+                        next_order.extend_from_slice(&order[gap_cursor..gap_end]);
+                    }
+                    gap_idx += 1;
+                    if gap_idx < gaps.len() {
+                        gap_cursor = gaps[gap_idx].0;
+                    }
+                }
+                debug_assert_eq!(next_order.len(), total_len);
+                *order = next_order;
+            }
+        }
+        if let Some(tree) = artboard.command_tree.as_deref_mut() {
+            tree.preorder = PreorderTrack::Strict(state);
+        }
+    });
+
+    let mut deformed = Vec::new();
+    for (((element, new_parent, _, _), old_p), below) in
+        moves.iter().zip(&old_parents).zip(&restyle_lists)
+    {
+        if old_p != new_parent {
+            deformed.extend(Artboard::derive_from_ancestors_within(element));
+        }
+        LayoutComponent::mark_layout_node_dirty_occurrence(element, false);
+        for child in below {
+            child.with_downcast::<
+                crate::mechanical_port::source::constraints::scrolling::scroll_constraint::ScrollConstraint,
+                _,
+            >(|scroll| scroll.mark_viewport_layout_style_dirty());
+        }
+    }
+
+    let mut containers: Vec<CoreHandle> = Vec::new();
+    let mut seen_containers: HashSet<CoreHandle> = HashSet::new();
+    for parent in &touched_parents {
+        if let Some(container) = Artboard::layout_container_of(parent)
+            && seen_containers.insert(container.clone())
+        {
+            containers.push(container);
+        }
+    }
+    for container in &containers {
+        container.with_mut(|object| {
+            if let Some(layout) = object.as_layout_component_mut() {
+                layout.clear_layout_children();
+            }
+        });
+    }
+    for container in &containers {
+        LayoutComponent::sync_layout_children_occurrence(container);
+    }
+    for container in &containers {
+        LayoutComponent::mark_layout_tree_topology_dirty_occurrence(container);
+    }
+
+    Some(deformed)
+}
+
 /// Apply all planned moves in one unified path. Returns the shapes whose sliced
 /// node changed.
 pub(super) fn apply_moves_unified(
@@ -794,6 +1252,9 @@ pub(super) fn apply_moves_unified(
 ) -> Vec<CoreHandle> {
     if moves.is_empty() {
         return Vec::new();
+    }
+    if let Some(deformed) = try_apply_moves_preorder(root, moves) {
+        return deformed;
     }
 
     // 1. Collect touched parents (old parents first, then new parents,

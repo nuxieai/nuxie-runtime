@@ -728,6 +728,280 @@ struct FollowingMachine {
 }
 
 #[derive(Default)]
+/// Maintained when `object_order[..tree_len]` is a subtree-contiguous preorder
+/// traversal of `root`'s `children` (with any parent's leading
+/// `LayoutComponentStyle` allowed to sit after `k` non-style children when a
+/// child was seated with `after: None`), and any placeless objects (such as
+/// `KeyFrameInterpolator`) trail in `object_order[tree_len..]`.
+pub(super) struct PreorderState {
+    pub(super) subtree_sizes: HashMap<CoreHandle, usize>,
+    /// For parents whose leading `LayoutComponentStyle` (`children[0]`) sits
+    /// after `k > 0` non-style children in `object_order`. Parents not in this
+    /// map have their children in exact `children` order.
+    pub(super) style_order_pos: HashMap<CoreHandle, usize>,
+    pub(super) tree_len: usize,
+}
+
+impl PreorderState {
+    /// Check once whether `order` is a subtree-contiguous preorder of `root`
+    /// (allowing only leading `LayoutComponentStyle` displacement per parent
+    /// and placeless objects after `tree_len`) and compute initial subtree
+    /// sizes in the same pass.
+    pub(super) fn from_tree(root: &CoreHandle, order: &[CoreHandle]) -> Option<Self> {
+        struct Frame {
+            node: CoreHandle,
+            enter: usize,
+            kids: Vec<CoreHandle>,
+            next_kid: usize,
+            displaced_style: Option<CoreHandle>,
+            style_pos: Option<usize>,
+        }
+
+        let mut subtree_sizes: HashMap<CoreHandle, usize> = HashMap::with_capacity(order.len());
+        let mut style_order_pos: HashMap<CoreHandle, usize> = HashMap::new();
+        let mut pos = 0usize;
+
+        let push_node = |node: CoreHandle,
+                         pos: &mut usize,
+                         subtree_sizes: &mut HashMap<CoreHandle, usize>,
+                         stack: &mut Vec<Frame>|
+         -> bool {
+            if subtree_sizes.contains_key(&node) || order.get(*pos) != Some(&node) {
+                return false;
+            }
+            let enter = *pos;
+            *pos += 1;
+            subtree_sizes.insert(node.clone(), 0);
+            let kids = children_of(&node);
+            if kids.is_empty() {
+                subtree_sizes.insert(node, 1);
+                return true;
+            }
+            let displaced_style = if kids.len() > 1
+                && kids[0].is_type_of(LayoutComponentStyleBase::TYPE_KEY)
+                && order.get(*pos) != Some(&kids[0])
+            {
+                Some(kids[0].clone())
+            } else {
+                None
+            };
+            let next_kid = usize::from(displaced_style.is_some());
+            stack.push(Frame {
+                node,
+                enter,
+                kids,
+                next_kid,
+                displaced_style,
+                style_pos: None,
+            });
+            true
+        };
+
+        let mut stack: Vec<Frame> = Vec::new();
+        if !push_node(root.clone(), &mut pos, &mut subtree_sizes, &mut stack) {
+            return None;
+        }
+        while let Some(top) = stack.last_mut() {
+            if top.displaced_style.is_some()
+                && top.style_pos.is_none()
+                && order.get(pos) == top.displaced_style.as_ref()
+            {
+                top.style_pos = Some(top.next_kid - 1);
+                let style = top.displaced_style.clone().expect("checked");
+                if !push_node(style, &mut pos, &mut subtree_sizes, &mut stack) {
+                    return None;
+                }
+                continue;
+            }
+            if top.next_kid < top.kids.len() {
+                let kid = top.kids[top.next_kid].clone();
+                top.next_kid += 1;
+                if !push_node(kid, &mut pos, &mut subtree_sizes, &mut stack) {
+                    return None;
+                }
+                continue;
+            }
+            if top.displaced_style.is_some() && top.style_pos.is_none() {
+                if order.get(pos) != top.displaced_style.as_ref() {
+                    return None;
+                }
+                top.style_pos = Some(top.kids.len() - 1);
+                let style = top.displaced_style.clone().expect("checked");
+                if !push_node(style, &mut pos, &mut subtree_sizes, &mut stack) {
+                    return None;
+                }
+                continue;
+            }
+            let finished = stack.pop().expect("non-empty");
+            subtree_sizes.insert(finished.node.clone(), pos - finished.enter);
+            if let Some(k) = finished.style_pos
+                && k > 0
+            {
+                style_order_pos.insert(finished.node, k);
+            }
+        }
+        let tree_len = pos;
+        if order[tree_len..]
+            .iter()
+            .any(|obj| subtree_sizes.contains_key(obj))
+        {
+            return None;
+        }
+        Some(Self {
+            subtree_sizes,
+            style_order_pos,
+            tree_len,
+        })
+    }
+
+    /// Exact start index of `target` in `object_order` in O(depth + min(idx, len - idx)).
+    pub(super) fn preorder_pos(&self, root: &CoreHandle, target: &CoreHandle) -> Option<usize> {
+        let mut offset = 0usize;
+        let mut cur = target.clone();
+        while cur != *root {
+            let parent = component_parent(&cur)?;
+            let kids = children_of(&parent);
+            let idx = kids.iter().position(|c| c == &cur)?;
+            let style_k = self.style_order_pos.get(&parent).copied().unwrap_or(0);
+            if style_k == 0 || idx > style_k {
+                if idx <= kids.len() / 2 {
+                    offset += 1;
+                    for sib in &kids[..idx] {
+                        offset += *self.subtree_sizes.get(sib)?;
+                    }
+                } else {
+                    let parent_size = *self.subtree_sizes.get(&parent)?;
+                    let mut tail = 0usize;
+                    for sib in &kids[idx..] {
+                        tail += *self.subtree_sizes.get(sib)?;
+                    }
+                    offset += parent_size - tail;
+                }
+            } else if idx == 0 {
+                if style_k <= kids.len().saturating_sub(1 + style_k) {
+                    offset += 1;
+                    for sib in &kids[1..=style_k] {
+                        offset += *self.subtree_sizes.get(sib)?;
+                    }
+                } else {
+                    let parent_size = *self.subtree_sizes.get(&parent)?;
+                    let mut tail = *self.subtree_sizes.get(&kids[0])?;
+                    for sib in &kids[1 + style_k..] {
+                        tail += *self.subtree_sizes.get(sib)?;
+                    }
+                    offset += parent_size - tail;
+                }
+            } else {
+                // `1 <= idx <= style_k`: `kids[0]` sits after `kids[style_k]`.
+                if idx - 1 <= kids.len() - idx {
+                    offset += 1;
+                    for sib in &kids[1..idx] {
+                        offset += *self.subtree_sizes.get(sib)?;
+                    }
+                } else {
+                    let parent_size = *self.subtree_sizes.get(&parent)?;
+                    let mut tail = *self.subtree_sizes.get(&kids[0])?;
+                    for sib in &kids[idx..] {
+                        tail += *self.subtree_sizes.get(sib)?;
+                    }
+                    offset += parent_size - tail;
+                }
+            }
+            cur = parent;
+        }
+        Some(offset)
+    }
+
+    /// Exact start index in `object_order` for every direct child of `parent`
+    /// in one O(children) pass.
+    pub(super) fn child_preorder_positions(
+        &self,
+        root: &CoreHandle,
+        parent: &CoreHandle,
+    ) -> Option<HashMap<CoreHandle, usize>> {
+        let parent_pos = self.preorder_pos(root, parent)?;
+        let kids = children_of(parent);
+        let style_k = self.style_order_pos.get(parent).copied().unwrap_or(0);
+        let mut out = HashMap::with_capacity(kids.len());
+        let mut cursor = parent_pos + 1;
+        if style_k == 0 || style_k >= kids.len() {
+            for kid in &kids {
+                out.insert(kid.clone(), cursor);
+                cursor += *self.subtree_sizes.get(kid)?;
+            }
+        } else {
+            for kid in &kids[1..=style_k] {
+                out.insert(kid.clone(), cursor);
+                cursor += *self.subtree_sizes.get(kid)?;
+            }
+            out.insert(kids[0].clone(), cursor);
+            cursor += *self.subtree_sizes.get(&kids[0])?;
+            for kid in &kids[1 + style_k..] {
+                out.insert(kid.clone(), cursor);
+                cursor += *self.subtree_sizes.get(kid)?;
+            }
+        }
+        Some(out)
+    }
+
+    /// Add `delta` (positive or negative) to `subtree_sizes` for `start` and
+    /// every ancestor up to `root`.
+    pub(super) fn adjust_ancestors(&mut self, root: &CoreHandle, start: &CoreHandle, delta: isize) {
+        let mut cur = Some(start.clone());
+        while let Some(node) = cur {
+            if let Some(size) = self.subtree_sizes.get_mut(&node) {
+                *size = (*size as isize + delta) as usize;
+            }
+            if &node == root {
+                break;
+            }
+            cur = component_parent(&node);
+        }
+    }
+
+    /// Verify that `block` is the exact DFS preorder of `element`'s subtree and
+    /// return the subtree sizes of every object in `block`.
+    pub(super) fn check_block_preorder(
+        element: &CoreHandle,
+        block: &[CoreHandle],
+    ) -> Option<Vec<(CoreHandle, usize)>> {
+        let mut out: Vec<(CoreHandle, usize)> = Vec::with_capacity(block.len());
+        let mut seen: HashSet<CoreHandle> = HashSet::with_capacity(block.len());
+        let mut dfs_len = 0usize;
+        let mut stack: Vec<(CoreHandle, usize, bool)> = vec![(element.clone(), 0, false)];
+        while let Some((node, enter, expanded)) = stack.pop() {
+            if expanded {
+                out.push((node, dfs_len - enter));
+                continue;
+            }
+            if !seen.insert(node.clone()) {
+                return None;
+            }
+            let enter = dfs_len;
+            if block.get(enter) != Some(&node) {
+                return None;
+            }
+            dfs_len += 1;
+            stack.push((node.clone(), enter, true));
+            let mut kids = children_of(&node);
+            kids.reverse();
+            for kid in kids {
+                stack.push((kid, 0, false));
+            }
+        }
+        (dfs_len == block.len()).then_some(out)
+    }
+}
+
+#[derive(Default)]
+pub(super) enum PreorderTrack {
+    #[default]
+    Unchecked,
+    Strict(PreorderState),
+    General,
+}
+
+#[derive(Default)]
 pub(super) struct CommandTree {
     /// Each live object created by command: its handle and table slot.
     pub(super) ids: HashMap<CommandId, (CoreHandle, usize)>,
@@ -741,6 +1015,9 @@ pub(super) struct CommandTree {
     /// Moves by one with each batch that creates, drops or moves anything,
     /// or starts an exit.
     revision: u64,
+    /// Maintained preorder state for `object_order` when the tree is in strict
+    /// DFS preorder (UNIV-8216).
+    pub(super) preorder: PreorderTrack,
     /// The motion definitions made by command, the motions playing and the
     /// exits.
     motions: artboard_motions::Motions,
@@ -2714,6 +2991,7 @@ impl Artboard {
     // ---- Create ----
 
     fn apply_creates(root: &CoreHandle, plan: &mut Plan) -> Result<(), BatchError> {
+        let initial_preorder = Self::compute_initial_preorder(root);
         let arena = root
             .with_downcast::<Artboard, _>(|artboard| artboard.core_arena.clone())
             .expect("a live artboard");
@@ -2808,6 +3086,9 @@ impl Artboard {
                     ..CommandTree::default()
                 })
             });
+            if let Some(track) = initial_preorder {
+                tree.preorder = track;
+            }
             for created in &plan.creates {
                 tree.ids.insert(
                     created.id,
@@ -2917,7 +3198,15 @@ impl Artboard {
                     .collect(),
             })
             .expect("a live artboard");
-        Self::seat_blocks_batch(root, &mut base_order, seating_items);
+        let seated_preorder = Self::try_seat_blocks_preorder(root, &mut base_order, &seating_items);
+        if !seated_preorder {
+            root.with_downcast_mut::<Artboard, _>(|artboard| {
+                if let Some(tree) = artboard.command_tree.as_deref_mut() {
+                    tree.preorder = PreorderTrack::General;
+                }
+            });
+            Self::seat_blocks_batch(root, &mut base_order, seating_items);
+        }
         // A key frame interpolator has no place in the tree; it goes last.
         base_order.extend(placeless);
         root.with_downcast_mut::<Artboard, _>(|artboard| {
@@ -3387,6 +3676,251 @@ impl Artboard {
                 container.place_child(element, index);
             }
         });
+    }
+
+    /// Compute initial `PreorderTrack` without mutating `Artboard` when
+    /// `CommandTree::preorder` has not been checked yet (UNIV-8216).
+    fn compute_initial_preorder(root: &CoreHandle) -> Option<PreorderTrack> {
+        let needs_check = root
+            .with_downcast::<Artboard, _>(|artboard| {
+                artboard
+                    .command_tree
+                    .as_deref()
+                    .is_none_or(|tree| matches!(tree.preorder, PreorderTrack::Unchecked))
+            })
+            .unwrap_or(false);
+        if !needs_check {
+            return None;
+        }
+        let order = root
+            .with_downcast::<Artboard, _>(Artboard::ordered_objects)
+            .expect("a live artboard");
+        Some(match PreorderState::from_tree(root, &order) {
+            Some(state) => PreorderTrack::Strict(state),
+            None => PreorderTrack::General,
+        })
+    }
+
+    /// Initialize `CommandTree::preorder` before a committed structural
+    /// mutation (`apply_drops` or `apply_moves`) modifies `children` or
+    /// `object_order` (UNIV-8216).
+    pub(super) fn ensure_preorder_tracked(root: &CoreHandle) {
+        let Some(track) = Self::compute_initial_preorder(root) else {
+            return;
+        };
+        root.with_downcast_mut::<Artboard, _>(|artboard| {
+            let objects_len = artboard.objects.len();
+            let tree = artboard.command_tree.get_or_insert_with(|| {
+                Box::new(CommandTree {
+                    loaded_len: objects_len,
+                    ..CommandTree::default()
+                })
+            });
+            tree.preorder = track;
+        });
+    }
+
+    /// Seat `items` into `base_order` directly using `PreorderState` when
+    /// `object_order` and every created block are in strict DFS preorder
+    /// (UNIV-8216). Returns `false` if the instance or any block is non-preorder.
+    fn try_seat_blocks_preorder(
+        root: &CoreHandle,
+        base_order: &mut Vec<CoreHandle>,
+        items: &[SeatingItem],
+    ) -> bool {
+        if items.is_empty() {
+            return true;
+        }
+        let is_strict = root
+            .with_downcast::<Artboard, _>(|artboard| {
+                artboard
+                    .command_tree
+                    .as_deref()
+                    .is_some_and(|tree| matches!(tree.preorder, PreorderTrack::Strict(_)))
+            })
+            .unwrap_or(false);
+        if !is_strict {
+            return false;
+        }
+        let mut block_sizes: Vec<Vec<(CoreHandle, usize)>> = Vec::with_capacity(items.len());
+        for item in items {
+            if item.element.is_type_of(LayoutComponentStyleBase::TYPE_KEY) {
+                return false;
+            }
+            let Some(sizes) = PreorderState::check_block_preorder(&item.element, &item.block)
+            else {
+                return false;
+            };
+            block_sizes.push(sizes);
+        }
+        let mut state = root
+            .with_downcast_mut::<Artboard, _>(|artboard| {
+                let tree = artboard.command_tree.as_deref_mut()?;
+                match std::mem::replace(&mut tree.preorder, PreorderTrack::General) {
+                    PreorderTrack::Strict(state) => Some(state),
+                    other => {
+                        tree.preorder = other;
+                        None
+                    }
+                }
+            })
+            .flatten()
+            .expect("checked strict");
+
+        // Group items by parent to update `style_order_pos` and batch-query
+        // child positions without quadratic per-item scans.
+        let mut by_parent: Vec<(CoreHandle, Vec<usize>)> = Vec::new();
+        let mut by_parent_idx: HashMap<CoreHandle, usize> = HashMap::new();
+        for (idx, item) in items.iter().enumerate() {
+            if !state.subtree_sizes.contains_key(&item.parent) {
+                return false;
+            }
+            let g = *by_parent_idx.entry(item.parent.clone()).or_insert_with(|| {
+                let next = by_parent.len();
+                by_parent.push((item.parent.clone(), Vec::new()));
+                next
+            });
+            by_parent[g].1.push(idx);
+        }
+
+        // Compute `before_s` for items whose parent has a leading
+        // `LayoutComponentStyle` so `style_order_pos` matches `seat_blocks_batch`.
+        let mut before_s: Vec<bool> = vec![false; items.len()];
+        let mut new_style_pos: Vec<(CoreHandle, usize)> = Vec::new();
+        for (parent, group) in &by_parent {
+            let kids = children_of(parent);
+            if !kids
+                .first()
+                .is_some_and(|first| first.is_type_of(LayoutComponentStyleBase::TYPE_KEY))
+            {
+                continue;
+            }
+            let style = &kids[0];
+            let old_k = state.style_order_pos.get(parent).copied().unwrap_or(0);
+            let group_set: HashMap<&CoreHandle, usize> = group
+                .iter()
+                .map(|&idx| (&items[idx].element, idx))
+                .collect();
+            let mut old_ns_idx: HashMap<&CoreHandle, usize> =
+                HashMap::with_capacity(kids.len().saturating_sub(1));
+            let mut next_old = 0usize;
+            for kid in &kids[1..] {
+                if !group_set.contains_key(kid) {
+                    old_ns_idx.insert(kid, next_old);
+                    next_old += 1;
+                }
+            }
+            for &idx in group {
+                let is_before = match &items[idx].after {
+                    SeatAfter::None => true,
+                    SeatAfter::Existing(after) if after == style => old_k > 0,
+                    SeatAfter::Existing(after) => match old_ns_idx.get(after) {
+                        Some(&pos) => pos < old_k,
+                        None => return false,
+                    },
+                    SeatAfter::BatchItem(prev) => {
+                        if items[*prev].parent != *parent {
+                            return false;
+                        }
+                        before_s[*prev]
+                    }
+                };
+                before_s[idx] = is_before;
+            }
+            let mut old_seen = 0usize;
+            let mut seen_after = false;
+            let mut added_before = 0usize;
+            for kid in &kids[1..] {
+                if let Some(&idx) = group_set.get(kid) {
+                    if before_s[idx] {
+                        if seen_after {
+                            return false;
+                        }
+                        added_before += 1;
+                    } else {
+                        if old_seen < old_k {
+                            return false;
+                        }
+                        seen_after = true;
+                    }
+                } else {
+                    old_seen += 1;
+                    if old_seen > old_k {
+                        seen_after = true;
+                    }
+                }
+            }
+            let updated_k = old_k + added_before;
+            if updated_k > 0 {
+                new_style_pos.push((parent.clone(), updated_k));
+            }
+        }
+        for (parent, updated_k) in new_style_pos {
+            state.style_order_pos.insert(parent, updated_k);
+        }
+
+        let mut total_added = 0usize;
+        for (item, sizes) in items.iter().zip(block_sizes) {
+            for (handle, sz) in sizes {
+                state.subtree_sizes.insert(handle, sz);
+            }
+            let len = item.block.len();
+            state.adjust_ancestors(root, &item.parent, len as isize);
+            total_added += len;
+        }
+        state.tree_len += total_added;
+
+        let mut scheduled: Vec<(usize, usize)> = Vec::with_capacity(items.len());
+        for (parent, group) in &by_parent {
+            if group.len() <= 4 {
+                for &idx in group {
+                    let Some(final_pos) = state.preorder_pos(root, &items[idx].element) else {
+                        return false;
+                    };
+                    scheduled.push((final_pos, idx));
+                }
+            } else {
+                let Some(pos_map) = state.child_preorder_positions(root, parent) else {
+                    return false;
+                };
+                for &idx in group {
+                    let Some(&final_pos) = pos_map.get(&items[idx].element) else {
+                        return false;
+                    };
+                    scheduled.push((final_pos, idx));
+                }
+            }
+        }
+        scheduled.sort_unstable();
+
+        if scheduled.len() == 1 {
+            let (slot, idx) = scheduled[0];
+            base_order.splice(slot..slot, items[idx].block.iter().cloned());
+        } else {
+            let mut merged = Vec::with_capacity(base_order.len() + total_added);
+            let mut cursor = 0usize;
+            let mut inserted_so_far = 0usize;
+            for (final_pos, idx) in scheduled {
+                let slot = final_pos - inserted_so_far;
+                if slot > cursor {
+                    merged.extend(base_order[cursor..slot].iter().cloned());
+                    cursor = slot;
+                }
+                merged.extend(items[idx].block.iter().cloned());
+                inserted_so_far += items[idx].block.len();
+            }
+            if cursor < base_order.len() {
+                merged.extend(base_order[cursor..].iter().cloned());
+            }
+            *base_order = merged;
+        }
+
+        root.with_downcast_mut::<Artboard, _>(|artboard| {
+            if let Some(tree) = artboard.command_tree.as_deref_mut() {
+                tree.preorder = PreorderTrack::Strict(state);
+            }
+        });
+        true
     }
 
     /// Seat one or more top-level blocks into `base_order` in a single merge
@@ -4129,23 +4663,7 @@ impl Artboard {
     /// Answers every object the drops removed from the table, in table
     /// order, each with the name a command gives it.
     fn apply_drops(root: &CoreHandle, plan: &Plan) -> Vec<(ObjectRef, CoreHandle)> {
-        let (before, names) = root
-            .with_downcast::<Artboard, _>(|artboard| {
-                (
-                    artboard.objects.clone(),
-                    artboard
-                        .command_tree
-                        .as_deref()
-                        .map(|tree| {
-                            tree.ids
-                                .iter()
-                                .map(|(id, (_, slot))| (*slot, *id))
-                                .collect::<HashMap<usize, CommandId>>()
-                        })
-                        .unwrap_or_default(),
-                )
-            })
-            .expect("a live artboard");
+        Self::ensure_preorder_tracked(root);
         let tops: Vec<(CoreHandle, CoreHandle, Option<CoreHandle>)> = plan
             .drops
             .iter()
@@ -4154,7 +4672,7 @@ impl Artboard {
         Self::forget_focus_and_semantics(root, &plan.dropped);
         Self::forget_data_binds(root, &plan.dropped);
         let freed = Self::remove_objects(root, &plan.dropped, &tops);
-        let loaded_len = root
+        let (loaded_len, names) = root
             .with_downcast_mut::<Artboard, _>(|artboard| {
                 let objects_len = artboard.objects.len();
                 let tree = artboard.command_tree.get_or_insert_with(|| {
@@ -4163,23 +4681,30 @@ impl Artboard {
                         ..CommandTree::default()
                     })
                 });
-                tree.ids.retain(|_, (handle, _)| handle.is_alive());
-                tree.loaded_len
+                let mut dead_names: HashMap<usize, CommandId> = HashMap::new();
+                tree.ids.retain(|id, (handle, slot)| {
+                    if handle.is_alive() {
+                        true
+                    } else {
+                        dead_names.insert(*slot, *id);
+                        false
+                    }
+                });
+                (tree.loaded_len, dead_names)
             })
             .expect("a live artboard");
         let named: Vec<(ObjectRef, CoreHandle)> = freed
             .iter()
-            .filter_map(|slot| {
-                let object = before.get(*slot).cloned().flatten()?;
+            .filter_map(|(slot, object)| {
                 let name = command_name(*slot, loaded_len, || names.get(slot).copied())?;
-                Some((name, object))
+                Some((name, object.clone()))
             })
             .collect();
         Self::clear_stale_ids(
             root,
             &freed
                 .into_iter()
-                .filter(|slot| *slot >= loaded_len)
+                .filter_map(|(slot, _)| (slot >= loaded_len).then_some(slot))
                 .collect(),
         );
         named
@@ -4188,14 +4713,79 @@ impl Artboard {
     /// Take `gone` out of the instance: each top element out of its
     /// parent's children, the order list, the table, the artboard's own
     /// sets, the file assets that list them, and the arena; then each old
-    /// parent solves its children again. Answers the table slots it emptied.
-    /// Used by `Drop` and to take back a batch whose attach failed. The
-    /// graph edges and scroll content lists are the rebuild's.
+    /// parent solves its children again. Answers the table slots it emptied
+    /// and the handles removed from them. Used by `Drop` and to take back a
+    /// batch whose attach failed. The graph edges and scroll content lists
+    /// are the rebuild's.
     fn remove_objects(
         root: &CoreHandle,
         gone: &HashSet<CoreHandle>,
         tops: &[(CoreHandle, CoreHandle, Option<CoreHandle>)],
-    ) -> Vec<usize> {
+    ) -> Vec<(usize, CoreHandle)> {
+        // Compute pre-removal preorder slices when `PreorderTrack::Strict` is
+        // active and every top element is tracked (skips attach-rollback).
+        type DropRange = (usize, usize, CoreHandle, usize, Option<usize>);
+        let preorder_ranges: Option<(PreorderState, Vec<DropRange>)> = {
+            let mut state_opt = root
+                .with_downcast_mut::<Artboard, _>(|artboard| {
+                    let tree = artboard.command_tree.as_deref_mut()?;
+                    match std::mem::replace(&mut tree.preorder, PreorderTrack::Unchecked) {
+                        PreorderTrack::Strict(state) => Some(state),
+                        other => {
+                            tree.preorder = other;
+                            None
+                        }
+                    }
+                })
+                .flatten();
+            if let Some(state) = state_opt.take() {
+                let mut ranges: Vec<DropRange> = Vec::with_capacity(tops.len());
+                let mut ok = true;
+                let mut total_size = 0usize;
+                for (element, parent, _) in tops {
+                    if let (Some(&size), Some(start)) = (
+                        state.subtree_sizes.get(element),
+                        state.preorder_pos(root, element),
+                    ) {
+                        let style_child_idx = if state.style_order_pos.contains_key(parent) {
+                            children_of(parent).iter().position(|c| c == element)
+                        } else {
+                            None
+                        };
+                        ranges.push((start, start + size, parent.clone(), size, style_child_idx));
+                        total_size += size;
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok && total_size == gone.len() {
+                    ranges.sort_unstable_by_key(|r| r.0);
+                    if ranges.windows(2).all(|w| w[0].1 <= w[1].0) {
+                        Some((state, ranges))
+                    } else {
+                        None
+                    }
+                } else {
+                    // Attach-rollback calls `remove_objects` before `tops` are
+                    // seated in `state`; restore untouched `state` in that case.
+                    let none_seated = tops
+                        .iter()
+                        .all(|(el, _, _)| !state.subtree_sizes.contains_key(el));
+                    if none_seated {
+                        root.with_downcast_mut::<Artboard, _>(|artboard| {
+                            if let Some(tree) = artboard.command_tree.as_deref_mut() {
+                                tree.preorder = PreorderTrack::Strict(state);
+                            }
+                        });
+                    }
+                    None
+                }
+            } else {
+                None
+            }
+        };
+
         let mut parents: Vec<CoreHandle> = Vec::new();
         for (element, parent, _) in tops {
             parent.with_mut(|object| {
@@ -4207,16 +4797,61 @@ impl Artboard {
                 parents.push(parent.clone());
             }
         }
+        let mut drained_preorder = false;
+        if let Some((mut state, ranges)) = preorder_ranges {
+            let mut style_deltas: HashMap<CoreHandle, (bool, usize)> = HashMap::new();
+            let mut total_removed = 0usize;
+            for &(_, _, ref parent, size, style_child_idx) in &ranges {
+                state.adjust_ancestors(root, parent, -(size as isize));
+                total_removed += size;
+                if let (Some(idx), Some(&k)) = (style_child_idx, state.style_order_pos.get(parent))
+                {
+                    let entry = style_deltas.entry(parent.clone()).or_insert((false, 0));
+                    if idx == 0 {
+                        entry.0 = true;
+                    } else if idx <= k {
+                        entry.1 += 1;
+                    }
+                }
+            }
+            for (parent, (dropped_style, dropped_before)) in style_deltas {
+                if dropped_style {
+                    state.style_order_pos.remove(&parent);
+                } else if let Some(k) = state.style_order_pos.get_mut(&parent) {
+                    *k = k.saturating_sub(dropped_before);
+                    if *k == 0 {
+                        state.style_order_pos.remove(&parent);
+                    }
+                }
+            }
+            for obj in gone {
+                state.subtree_sizes.remove(obj);
+                state.style_order_pos.remove(obj);
+            }
+            state.tree_len = state.tree_len.saturating_sub(total_removed);
+            root.with_downcast_mut::<Artboard, _>(|artboard| {
+                if let Some(order) = artboard.object_order.as_mut() {
+                    for &(start, end, _, _, _) in ranges.iter().rev() {
+                        order.drain(start..end);
+                    }
+                    drained_preorder = true;
+                }
+                if let Some(tree) = artboard.command_tree.as_deref_mut() {
+                    tree.preorder = PreorderTrack::Strict(state);
+                }
+            });
+        }
         let (freed, arena) = root
             .with_downcast_mut::<Artboard, _>(|artboard| {
-                if let Some(order) = artboard.object_order.as_mut() {
+                if !drained_preorder && let Some(order) = artboard.object_order.as_mut() {
                     order.retain(|object| !gone.contains(object));
                 }
                 let mut freed = Vec::new();
                 for (slot, entry) in artboard.objects.iter_mut().enumerate() {
-                    if entry.as_ref().is_some_and(|object| gone.contains(object)) {
-                        *entry = None;
-                        freed.push(slot);
+                    if entry.as_ref().is_some_and(|object| gone.contains(object))
+                        && let Some(object) = entry.take()
+                    {
+                        freed.push((slot, object));
                     }
                 }
                 artboard

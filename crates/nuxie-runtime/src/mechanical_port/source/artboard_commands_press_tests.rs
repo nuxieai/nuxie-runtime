@@ -689,5 +689,242 @@ fn a_file_run_with_a_listener_is_as_before() {
     assert_eq!(presses(&machine), [tap_of(ObjectRef::Loaded(WORDS))]);
 }
 
+/// A pressable text run outside any CSS box still listens to the primary
+/// button (UNIV-8260), while ignoring secondary clicks and leaving
+/// non-pressable runs unresponsive.
+#[test]
+fn a_pressable_run_outside_css_listens_to_primary_button() {
+    use crate::live_move_fixture::paint_header;
+    use V::*;
+    let font: &[u8] = include_bytes!("../../../../../fixtures/fonts/roboto-input.ttf");
+    let mut b = paint_header();
+    obj(&mut b, "Backboard", &[]);
+    obj(
+        &mut b,
+        "FontAsset",
+        &[("name", S("face")), ("assetId", U(0))],
+    );
+    obj(&mut b, "FileAssetContents", &[("bytes", Bytes(font))]);
+    obj(
+        &mut b,
+        "Artboard",
+        &[
+            ("name", S("non_css")),
+            ("width", F(300.0)),
+            ("height", F(100.0)),
+        ],
+    ); // 0
+    obj(&mut b, "Text", &[("parentId", U(0))]); // 1
+    obj(
+        &mut b,
+        "TextStylePaint",
+        &[
+            ("parentId", U(1)),
+            ("fontAssetId", U(0)),
+            ("fontSize", F(16.0)),
+        ],
+    ); // 2
+    obj(&mut b, "Fill", &[("parentId", U(2))]); // 3
+    obj(
+        &mut b,
+        "SolidColor",
+        &[("parentId", U(3)), ("colorValue", Color(0xff33_6699))],
+    ); // 4
+    obj(
+        &mut b,
+        "TextValueRun",
+        &[
+            ("parentId", U(1)),
+            ("styleId", U(2)),
+            ("text", S("Hi ")),
+            ("pressable", B(true)),
+        ],
+    ); // 5
+    obj(
+        &mut b,
+        "TextValueRun",
+        &[("parentId", U(1)), ("styleId", U(2)), ("text", S("there"))],
+    ); // 6
+
+    let (_live, machine) = bound(&b);
+    let on_pressable = Vec2D::new(8.0, 10.0);
+    let on_plain = Vec2D::new(35.0, 10.0);
+    assert_eq!(
+        tapped(&machine, on_pressable.x, on_pressable.y),
+        [tap_of(ObjectRef::Loaded(5))]
+    );
+    assert_eq!(
+        tapped(&machine, on_plain.x, on_plain.y),
+        Vec::<String>::new(),
+        "non-pressable run reports nothing"
+    );
+    machine.with_instance_mut(|machine| {
+        assert!(
+            machine.listens_to_button_at(on_pressable, PointerButton::Primary),
+            "non-CSS pressable run must listen to primary button"
+        );
+        assert!(
+            !machine.listens_to_button_at(on_pressable, PointerButton::Secondary),
+            "pressable run ignores secondary button"
+        );
+        assert!(
+            !machine.listens_to_button_at(on_plain, PointerButton::Primary),
+            "non-pressable run must not listen to primary button"
+        );
+    });
+}
+
+/// A pressable run inside a pressable `Text` (whose `LayoutCssStyle` precedes
+/// the run in object-table order) claims the press and reports its tap before
+/// the enclosing `Text` (UNIV-8260), matching nested pressable CSS boxes.
+#[test]
+fn a_pressable_run_inside_a_pressable_text_takes_the_press_first() {
+    use V::*;
+    let mut b = fixtures::named_assets(false);
+    // Objects 0..=5 are Artboard, its styles, and the flex row (3..=5).
+    let words = 6u32;
+    let words_record = 8u32;
+    obj(
+        &mut b,
+        "LayoutComponent",
+        &[
+            ("name", S("words")),
+            ("parentId", U(3)),
+            ("styleId", U(7)),
+            ("width", F(120.0)),
+            ("height", F(40.0)),
+        ],
+    ); // 6
+    obj(&mut b, "LayoutComponentStyle", &[("parentId", U(6))]); // 7
+    obj(
+        &mut b,
+        "LayoutCssStyle",
+        &[
+            ("parentId", U(6)),
+            ("widthKind", U(1)),
+            ("width", F(120.0)),
+            ("heightKind", U(1)),
+            ("height", F(40.0)),
+        ],
+    ); // 8
+    obj(&mut b, "Fill", &[("parentId", U(6))]); // 9
+    obj(
+        &mut b,
+        "SolidColor",
+        &[("parentId", U(9)), ("colorValue", Color(fixtures::BLUE))],
+    ); // 10
+    let text = 11u32;
+    obj(&mut b, "Text", &[("parentId", U(u64::from(words)))]); // 11
+    // Text's pressable CSS record appears before its child runs in table order.
+    obj(
+        &mut b,
+        "LayoutCssStyle",
+        &[("parentId", U(u64::from(text))), ("pressable", U(1))],
+    ); // 12
+    obj(
+        &mut b,
+        "TextStylePaint",
+        &[
+            ("parentId", U(u64::from(text))),
+            ("fontAssetId", U(2)),
+            ("fontSize", F(16.0)),
+        ],
+    ); // 13
+    obj(&mut b, "Fill", &[("parentId", U(13))]); // 14
+    obj(
+        &mut b,
+        "SolidColor",
+        &[("parentId", U(14)), ("colorValue", Color(0xff33_6699))],
+    ); // 15
+    let pressable_run = 16u32;
+    obj(
+        &mut b,
+        "TextValueRun",
+        &[
+            ("parentId", U(u64::from(text))),
+            ("styleId", U(13)),
+            ("text", S("Hi ")),
+            ("pressable", B(true)),
+        ],
+    ); // 16
+    obj(
+        &mut b,
+        "TextValueRun",
+        &[
+            ("parentId", U(u64::from(text))),
+            ("styleId", U(13)),
+            ("text", S("there")),
+        ],
+    ); // 17
+
+    let (live, machine) = bound(&b);
+    let (rx, ry) = ON_GLYPH;
+    let (px, py) = (35.0, 10.0);
+    assert_eq!(
+        tapped(&machine, rx, ry),
+        [
+            tap_of(ObjectRef::Loaded(pressable_run)),
+            tap_of(ObjectRef::Loaded(text)),
+        ],
+        "child run must report before parent Text"
+    );
+    assert_eq!(
+        tapped(&machine, px, py),
+        [tap_of(ObjectRef::Loaded(text))],
+        "non-pressable sibling run reports only parent Text"
+    );
+
+    // With the enclosing box pressable too, bubbling goes run -> Text -> box.
+    live.apply(&[pressable(ObjectRef::Loaded(words_record), true)])
+        .expect("words made pressable");
+    run_frames(&live, &machine);
+    let words_handle = live.loaded(words as usize);
+    press(&machine, rx, ry, 1);
+    assert!(!look_held(&words_handle), "run claimed the press look");
+    assert_eq!(lift(&machine, rx, ry, 1), Vec::<String>::new());
+    assert_eq!(
+        presses(&machine),
+        [
+            tap_of(ObjectRef::Loaded(pressable_run)),
+            tap_of(ObjectRef::Loaded(text)),
+            tap_of(ObjectRef::Loaded(words)),
+        ]
+    );
+    run_frames(&live, &machine);
+    let (bx, by) = BELOW_TEXT;
+    press(&machine, bx, by, 1);
+    assert!(look_held(&words_handle), "box takes the look beside text");
+    lift(&machine, bx, by, 1);
+    assert_eq!(presses(&machine), [tap_of(ObjectRef::Loaded(words))]);
+
+    // Dragging from the pressable run to the sibling run of the same Text
+    // drops the run's tap while keeping Text and box's taps.
+    run_frames(&live, &machine);
+    press(&machine, rx, ry, 2);
+    lift(&machine, px, py, 2);
+    assert_eq!(
+        presses(&machine),
+        [
+            tap_of(ObjectRef::Loaded(text)),
+            tap_of(ObjectRef::Loaded(words)),
+        ]
+    );
+
+    // Making the second run pressable too covers the opposite hit_components
+    // order: tapping the second run still reports it before parent Text.
+    let second_run = 17u32;
+    live.apply(&[run_pressable(ObjectRef::Loaded(second_run), true)])
+        .expect("second run made pressable");
+    run_frames(&live, &machine);
+    assert_eq!(
+        tapped(&machine, px, py),
+        [
+            tap_of(ObjectRef::Loaded(second_run)),
+            tap_of(ObjectRef::Loaded(text)),
+            tap_of(ObjectRef::Loaded(words)),
+        ]
+    );
+}
+
 #[path = "artboard_commands_router_tests.rs"]
 mod router_tests;

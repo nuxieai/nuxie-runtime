@@ -266,6 +266,33 @@ impl LinearAnimationInstance {
         }
     }
 
+    /// Our layer (UNIV-8247): apply a command-mode exit animation, skipping any
+    /// keyed property whose first reached keyframe has not yet been reached so
+    /// the leaving box holds its live value through an exit delay window.
+    pub(crate) fn apply_exit(&self, mix: f32) {
+        let Some(artboard) = self.scene.artboard_instance_ref().upgrade() else {
+            return;
+        };
+        let reverse = self.directed_speed() < 0.0;
+        match &self.targets {
+            Some(targets) => targets.apply_exit(
+                &artboard,
+                &self.animation,
+                self.time,
+                mix,
+                Some(self),
+                reverse,
+            ),
+            None => artboard.apply_linear_animation_owner_exit(
+                &self.animation,
+                self.time,
+                mix,
+                Some(self),
+                reverse,
+            ),
+        }
+    }
+
     /// Collect every non-callback property key this instance keys on `target`.
     pub(crate) fn collect_keyed_properties_for(&self, target: &CoreHandle, out: &mut Vec<u32>) {
         if let Some(targets) = &self.targets {

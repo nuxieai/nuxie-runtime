@@ -154,6 +154,25 @@ impl KeyedPropertyCells {
         read(&self.frames.borrow())
     }
 
+    /// Our layer (UNIV-8247): whether `seconds` is strictly before this
+    /// property's first reached keyframe for a command-mode exit playback
+    /// (`seconds < frames[0].seconds()` when forward, `seconds >
+    /// frames[last].seconds()` when reversed). Returns `false` if empty.
+    #[inline]
+    pub(crate) fn before_first_reached_key(&self, seconds: f32, reverse: bool) -> bool {
+        self.with_frames(|frames| {
+            if reverse {
+                frames
+                    .last()
+                    .is_some_and(|frame| seconds > frame.cells.seconds())
+            } else {
+                frames
+                    .first()
+                    .is_some_and(|frame| seconds < frame.cells.seconds())
+            }
+        })
+    }
+
     /// Replace the keyframes with the owning KeyedProperty's whole list.
     pub(crate) fn set_frames(&self, frames: std::rc::Rc<[KeyFrameEntry]>) {
         // A frame joins one property; its time changes mark this one stale.

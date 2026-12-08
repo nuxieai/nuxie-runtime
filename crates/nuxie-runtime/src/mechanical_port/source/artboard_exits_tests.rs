@@ -4955,3 +4955,350 @@ fn leaving_growing_auto_height_box_does_not_move_old_siblings() {
         "matches absent after exit ends"
     );
 }
+
+/// Helper to build a 60 fps one-shot `LinearAnimation` definition at `id` with
+/// `duration` frames, optional `speed`, and one or more keyed double tracks on
+/// slot 0.
+fn delayed_double_tracks(
+    id: CommandId,
+    duration: u32,
+    speed: Option<f32>,
+    tracks: &[(u16, &[(u32, f32)])],
+) -> Vec<Command> {
+    let mut commands = vec![
+        part(id, "LinearAnimation"),
+        set(id, "LinearAnimation", "fps", CommandValue::Unsigned(60)),
+        set(
+            id,
+            "LinearAnimation",
+            "duration",
+            CommandValue::Unsigned(duration),
+        ),
+        set(
+            id,
+            "LinearAnimation",
+            "loopValue",
+            CommandValue::Unsigned(0),
+        ),
+    ];
+    if let Some(speed) = speed {
+        commands.push(set(
+            id,
+            "LinearAnimation",
+            "speed",
+            CommandValue::Number(speed),
+        ));
+    }
+    let mut next = id + 1;
+    commands.extend([
+        part(next, "KeyedObject"),
+        set(next, "KeyedObject", "objectId", CommandValue::Unsigned(0)),
+    ]);
+    next += 1;
+    for &(property, keys) in tracks {
+        commands.extend([
+            part(next, "KeyedProperty"),
+            set(
+                next,
+                "KeyedProperty",
+                "propertyKey",
+                CommandValue::Unsigned(property.into()),
+            ),
+        ]);
+        next += 1;
+        for &(frame, value) in keys {
+            commands.extend([
+                part(next, "KeyFrameDouble"),
+                set(
+                    next,
+                    "KeyFrameDouble",
+                    "frame",
+                    CommandValue::Unsigned(frame),
+                ),
+                set(
+                    next,
+                    "KeyFrameDouble",
+                    "interpolationType",
+                    CommandValue::Unsigned(1),
+                ),
+                set(next, "KeyFrameDouble", "value", CommandValue::Number(value)),
+            ]);
+            next += 1;
+        }
+    }
+    commands
+}
+
+/// UNIV-8247: a delayed exit holds a leaving box's live property value until
+/// that property's first keyframe is reached, then interpolates normally and
+/// drops the box at the end.
+#[test]
+fn delayed_exit_holds_live_property_value_until_first_keyframe() {
+    let live = two_boxes();
+    let mut setup = vec![set(
+        100,
+        "WorldTransformComponent",
+        "opacity",
+        CommandValue::Number(0.4),
+    )];
+    // 0.3s at 60 fps; opacity keyframes start at 0.1s (frame 6) from 1.0 -> 0.0 at 0.3s (frame 18).
+    setup.extend(delayed_double_tracks(
+        1000,
+        18,
+        None,
+        &[(OPACITY, &[(6, 1.0), (18, 0.0)])],
+    ));
+    live.apply(&setup).expect("setup live opacity and exit def");
+    live.frame(0.0);
+    assert!(
+        (opacity(&live.object(100)) - 0.4).abs() < 1e-4,
+        "live opacity starts at 0.4"
+    );
+
+    live.apply(&[fade_out(100, 1000)])
+        .expect("start delayed exit");
+
+    // During [0.0, 0.1s), live opacity 0.4 is held instead of clamping to 1.0.
+    live.frame(0.0);
+    assert!(
+        (opacity(&live.object(100)) - 0.4).abs() < 1e-4,
+        "at t=0.0 opacity should hold 0.4, got {}",
+        opacity(&live.object(100))
+    );
+    live.frame(0.05);
+    assert!(
+        (opacity(&live.object(100)) - 0.4).abs() < 1e-4,
+        "at t=0.05 opacity should hold 0.4, got {}",
+        opacity(&live.object(100))
+    );
+
+    // At t=0.1s, the first keyframe applies.
+    live.frame(0.05);
+    assert!(
+        (opacity(&live.object(100)) - 1.0).abs() < 1e-4,
+        "at t=0.1 opacity should reach 1.0, got {}",
+        opacity(&live.object(100))
+    );
+
+    // At t=0.2s, opacity interpolates halfway to 0.5.
+    live.frame(0.1);
+    assert!(
+        (opacity(&live.object(100)) - 0.5).abs() < 1e-4,
+        "at t=0.2 opacity should interpolate to 0.5, got {}",
+        opacity(&live.object(100))
+    );
+
+    // At t=0.3s, exit finishes and box 100 is dropped.
+    live.frame(0.1);
+    assert!(
+        live.instance.command_object(100).is_none(),
+        "box 100 should be dropped at t=0.3"
+    );
+}
+
+/// UNIV-8247: in an exit with one immediate property (first key at t=0) and
+/// one delayed property (first key at t=0.1s), the immediate property applies
+/// from t=0 while the delayed property holds its live value until t=0.1s.
+#[test]
+fn mixed_delayed_and_immediate_exit_properties_apply_independently() {
+    let scale_x_key = key("TransformComponent", "scaleX");
+    let scale_x = |object: &CoreHandle| {
+        CoreRegistry::get_double_handle(object, scale_x_key.into()).expect("scaleX")
+    };
+
+    let live = two_boxes();
+    let mut setup = vec![
+        set(
+            100,
+            "WorldTransformComponent",
+            "opacity",
+            CommandValue::Number(0.4),
+        ),
+        set(
+            100,
+            "TransformComponent",
+            "scaleX",
+            CommandValue::Number(2.0),
+        ),
+    ];
+    setup.extend(delayed_double_tracks(
+        1000,
+        18,
+        None,
+        &[
+            (scale_x_key, &[(0, 1.0), (18, 0.4)]),
+            (OPACITY, &[(6, 1.0), (18, 0.0)]),
+        ],
+    ));
+    live.apply(&setup).expect("setup mixed exit");
+    live.frame(0.0);
+
+    live.apply(&[fade_out(100, 1000)])
+        .expect("start mixed exit");
+
+    // t = 0.0s: scaleX applies immediately (1.0), opacity holds live value (0.4).
+    live.frame(0.0);
+    let obj = live.object(100);
+    assert!(
+        (scale_x(&obj) - 1.0).abs() < 1e-4,
+        "at t=0.0 scaleX should apply 1.0, got {}",
+        scale_x(&obj)
+    );
+    assert!(
+        (opacity(&obj) - 0.4).abs() < 1e-4,
+        "at t=0.0 opacity should hold 0.4, got {}",
+        opacity(&obj)
+    );
+
+    // t = 0.05s: scaleX interpolates (0.9), opacity still holds live value (0.4).
+    live.frame(0.05);
+    assert!(
+        (scale_x(&obj) - 0.9).abs() < 1e-4,
+        "at t=0.05 scaleX should interpolate to 0.9, got {}",
+        scale_x(&obj)
+    );
+    assert!(
+        (opacity(&obj) - 0.4).abs() < 1e-4,
+        "at t=0.05 opacity should hold 0.4, got {}",
+        opacity(&obj)
+    );
+
+    // t = 0.1s: scaleX is 0.8, opacity enters its first keyframe (1.0).
+    live.frame(0.05);
+    assert!(
+        (scale_x(&obj) - 0.8).abs() < 1e-4,
+        "at t=0.1 scaleX should be 0.8, got {}",
+        scale_x(&obj)
+    );
+    assert!(
+        (opacity(&obj) - 1.0).abs() < 1e-4,
+        "at t=0.1 opacity should reach 1.0, got {}",
+        opacity(&obj)
+    );
+
+    // t = 0.2s: both interpolate.
+    live.frame(0.1);
+    assert!(
+        (scale_x(&obj) - 0.6).abs() < 1e-4,
+        "at t=0.2 scaleX should be 0.6, got {}",
+        scale_x(&obj)
+    );
+    assert!(
+        (opacity(&obj) - 0.5).abs() < 1e-4,
+        "at t=0.2 opacity should be 0.5, got {}",
+        opacity(&obj)
+    );
+
+    // t = 0.3s: exit finishes and box drops.
+    live.frame(0.1);
+    assert!(live.instance.command_object(100).is_none());
+}
+
+/// UNIV-8247: normal non-exit `LinearAnimation::apply` (played via
+/// `Command::Play`) preserves upstream Rive behavior and clamps times before
+/// `frames[0]` to `frames[0]`.
+#[test]
+fn normal_non_exit_animation_still_clamps_before_first_keyframe() {
+    let live = two_boxes();
+    let mut setup = vec![set(
+        100,
+        "WorldTransformComponent",
+        "opacity",
+        CommandValue::Number(0.4),
+    )];
+    setup.extend(delayed_double_tracks(
+        1000,
+        18,
+        None,
+        &[(OPACITY, &[(6, 1.0), (18, 0.0)])],
+    ));
+    live.apply(&setup).expect("setup live opacity and anim def");
+    live.frame(0.0);
+
+    live.apply(&[play(2000, 1000, &[Some(ObjectRef::Id(100))])])
+        .expect("play normal motion");
+
+    // Normal playback clamps t < frames[0].seconds() to frames[0] (1.0).
+    live.frame(0.0);
+    assert!(
+        (opacity(&live.object(100)) - 1.0).abs() < 1e-4,
+        "at t=0.0 normal play should clamp to 1.0, got {}",
+        opacity(&live.object(100))
+    );
+    live.frame(0.05);
+    assert!(
+        (opacity(&live.object(100)) - 1.0).abs() < 1e-4,
+        "at t=0.05 normal play should clamp to 1.0, got {}",
+        opacity(&live.object(100))
+    );
+    live.frame(0.15);
+    assert!(
+        (opacity(&live.object(100)) - 0.5).abs() < 1e-4,
+        "at t=0.2 normal play should interpolate to 0.5, got {}",
+        opacity(&live.object(100))
+    );
+    live.frame(0.1);
+    assert!(
+        opacity(&live.object(100)).abs() < 1e-4,
+        "at t=0.3 normal play should reach 0.0, got {}",
+        opacity(&live.object(100))
+    );
+    assert!(live.instance.command_object(100).is_some());
+}
+
+/// UNIV-8247: a reversed delayed exit (`speed < 0`) holds the live property
+/// value while `seconds > frames[last].seconds()` and still holds its end pose
+/// once it passes `frames[0]` (does not release it at the end).
+#[test]
+fn reversed_delayed_exit_holds_live_value_and_end_pose() {
+    let live = two_boxes();
+    let mut setup = vec![set(
+        100,
+        "WorldTransformComponent",
+        "opacity",
+        CommandValue::Number(0.4),
+    )];
+    // Duration 0.3s, speed -1.0: starts at t=0.3s, keys at 0.0s (0.0) and 0.2s (1.0).
+    // Delay window is t in (0.2s, 0.3s], i.e. elapsed in [0.0, 0.1s).
+    setup.extend(delayed_double_tracks(
+        1000,
+        18,
+        Some(-1.0),
+        &[(OPACITY, &[(0, 0.0), (12, 1.0)])],
+    ));
+    live.apply(&setup).expect("setup reversed exit");
+    live.frame(0.0);
+
+    live.apply(&[fade_out(100, 1000)])
+        .expect("start reversed delayed exit");
+
+    live.frame(0.0);
+    assert!(
+        (opacity(&live.object(100)) - 0.4).abs() < 1e-4,
+        "at elapsed=0.0 reversed exit should hold 0.4, got {}",
+        opacity(&live.object(100))
+    );
+    live.frame(0.05);
+    assert!(
+        (opacity(&live.object(100)) - 0.4).abs() < 1e-4,
+        "at elapsed=0.05 reversed exit should hold 0.4, got {}",
+        opacity(&live.object(100))
+    );
+    live.frame(0.05);
+    assert!(
+        (opacity(&live.object(100)) - 1.0).abs() < 1e-4,
+        "at elapsed=0.1 reversed exit should reach 1.0, got {}",
+        opacity(&live.object(100))
+    );
+    live.frame(0.1);
+    assert!(
+        (opacity(&live.object(100)) - 0.5).abs() < 1e-4,
+        "at elapsed=0.2 reversed exit should interpolate to 0.5, got {}",
+        opacity(&live.object(100))
+    );
+    live.frame(0.1);
+    assert!(
+        live.instance.command_object(100).is_none(),
+        "box 100 should be dropped at elapsed=0.3"
+    );
+}

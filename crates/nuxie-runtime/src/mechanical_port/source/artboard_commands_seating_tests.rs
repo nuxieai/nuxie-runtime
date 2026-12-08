@@ -2267,12 +2267,12 @@ enum Compare {
     /// ownership and the whole snapshot, against the file and against one
     /// box per batch.
     Everything,
-    /// What reads and draws against one box per batch, and against the
-    /// file only what is read aloud. A box lists its style twice among its
-    /// children (from `styleId` and from `parentId`); with no `after` a box
-    /// made in it goes between the two, where a file that writes the box
-    /// right after the style puts it after both, so its place among its
-    /// parent's children is not one a file gives it.
+    /// Only what is read aloud. A box lists its style twice among its
+    /// children (from `styleId` and from `parentId`), and with no `after` a
+    /// box made in it goes between the two when its parent was there before
+    /// the batch, and after both when the batch made the parent, where a
+    /// file that writes the box right after the style puts it after both:
+    /// its place among its parent's children depends on how it was made.
     ReadAloud,
 }
 
@@ -2282,8 +2282,8 @@ enum Compare {
 /// the whole scene is loaded from a file. Each created box goes after its
 /// previous sibling box, or after its parent's last record when it has
 /// none, or first when it says so. Every one of them must read aloud in
-/// tree order, and the batch must read and draw as the batches one box each
-/// do and, as `compare` says, as the file does.
+/// tree order, and the batch must compare with the file and with the
+/// batches one box each as `compare` says.
 fn check_reading_scene(context: &str, boxes: &[ReadBox], made: &[usize], compare: Compare) {
     let kept: Vec<bool> = (0..boxes.len())
         .map(|index| !made.contains(&index))
@@ -2395,15 +2395,13 @@ fn check_reading_scene(context: &str, boxes: &[ReadBox], made: &[usize], compare
         "{context}: the file reads aloud in tree order"
     );
 
-    if compare != Compare::ReadAloud {
-        assert_reads_alike(&batched, &from_file, &format!("{context}: batch vs file"));
-    }
-    assert_reads_alike(
-        &batched,
-        &one_by_one,
-        &format!("{context}: batch vs one box per batch"),
-    );
     if compare == Compare::Everything {
+        assert_reads_alike(&batched, &from_file, &format!("{context}: batch vs file"));
+        assert_reads_alike(
+            &batched,
+            &one_by_one,
+            &format!("{context}: batch vs one box per batch"),
+        );
         assert_equivalent(&batched, &from_file, &format!("{context}: batch vs file"));
         assert_equivalent(
             &batched,

@@ -615,9 +615,19 @@ mod exits {
         /// last pose.
         ended: Cell<bool>,
         /// Frozen origin, last border-box size, parent content-box available
-        /// space, and which size axes the exit's animation keys, captured
-        /// before leaving parent layout (UNIV-7799, UNIV-8157).
-        layout_state: crate::mechanical_port::source::layout::layout_tree::LeavingLayoutState,
+        /// space, and currently active axis sizing policy, captured before
+        /// leaving parent layout (UNIV-7799, UNIV-8157, UNIV-8247). A delayed
+        /// width/height axis holds its unkeyed sizing baseline until its first
+        /// keyframe is reached, then switches to `Keyed` and dirties layout.
+        layout_state: Cell<crate::mechanical_port::source::layout::layout_tree::LeavingLayoutState>,
+        /// Parent content-box available height before any `Auto`-height
+        /// unbounded override, restored if a delayed height axis activates as
+        /// `Keyed`.
+        captured_available_y: f32,
+        /// Whether the exit definition keys width and/or height at all.
+        keyed_size_axes: (bool, bool),
+        /// Which size axes have already reached their first keyframe.
+        active_size_axes: Cell<(bool, bool)>,
     }
 
     impl Exit {
@@ -638,6 +648,30 @@ mod exits {
                 }
             }
             instance.apply_exit(1.0);
+            let (w_keyed, h_keyed) = self.keyed_size_axes;
+            let (w_active, h_active) = self.active_size_axes.get();
+            if (w_keyed && !w_active) || (h_keyed && !h_active) {
+                let (now_w, now_h) = Artboard::exit_active_size_axes(&self.element, &instance);
+                let new_w = w_active || now_w;
+                let new_h = h_active || now_h;
+                if (new_w, new_h) != (w_active, h_active) {
+                    self.active_size_axes.set((new_w, new_h));
+                    let mut state = self.layout_state.get();
+                    if new_w {
+                        state.width_sizing =
+                            crate::mechanical_port::source::layout::layout_tree::LeavingAxisSizing::Keyed;
+                    }
+                    if new_h {
+                        state.height_sizing =
+                            crate::mechanical_port::source::layout::layout_tree::LeavingAxisSizing::Keyed;
+                        state.available.y = self.captured_available_y;
+                    }
+                    self.layout_state.set(state);
+                    if self.drops_its_box() {
+                        LayoutComponent::mark_layout_node_dirty_occurrence(&self.element, false);
+                    }
+                }
+            }
             reached_end
         }
 
@@ -700,6 +734,9 @@ mod exits {
             name: ObjectRef,
             instance: RefCell<LinearAnimationInstance>,
             layout_state: crate::mechanical_port::source::layout::layout_tree::LeavingLayoutState,
+            captured_available_y: f32,
+            keyed_size_axes: (bool, bool),
+            active_size_axes: (bool, bool),
         ) {
             element.with_mut(|object| {
                 if let Some(layout) = object.as_layout_component_mut() {
@@ -711,7 +748,10 @@ mod exits {
                 name,
                 instance,
                 ended: Cell::new(false),
-                layout_state,
+                layout_state: Cell::new(layout_state),
+                captured_available_y,
+                keyed_size_axes,
+                active_size_axes: Cell::new(active_size_axes),
             }));
             debug_assert!(
                 self.agrees(objects),
@@ -756,7 +796,7 @@ mod exits {
             self.list
                 .iter()
                 .filter(|exit| dirty.contains(&exit.element) && exit.drops_its_box())
-                .map(|exit| (exit.element.clone(), exit.layout_state))
+                .map(|exit| (exit.element.clone(), exit.layout_state.get()))
                 .collect()
         }
 
@@ -912,14 +952,24 @@ impl Motions {
 /// a public trait; its module and re-export keep it inside the crate.
 #[derive(Debug, Default)]
 pub struct MotionTargets {
+    root: Option<CoreHandle>,
     slots: RefCell<Vec<Option<CoreHandle>>>,
 }
 
 impl MotionTargets {
-    pub(crate) fn new(slots: Vec<Option<CoreHandle>>) -> Self {
+    pub(crate) fn new(root: CoreHandle, slots: Vec<Option<CoreHandle>>) -> Self {
         Self {
+            root: Some(root),
             slots: RefCell::new(slots),
         }
+    }
+
+    fn skips_exit_owned(&self, object: &CoreHandle, property_key: u32) -> bool {
+        let Some(root) = &self.root else {
+            return false;
+        };
+        Artboard::has_exits_handle(root)
+            && Artboard::exit_owned_properties(root, object).contains(&property_key)
     }
 
     /// The live object in `slot`, if any.
@@ -943,6 +993,10 @@ impl MotionTargets {
     }
 
     /// Apply `animation` at `time` to these targets, on `artboard`.
+    /// Our layer (UNIV-8055, UNIV-8247): when any box on `artboard` is leaving
+    /// with an active exit, skip properties owned by active exits (matching
+    /// `apply_follow`) so played motions and animators do not overwrite a
+    /// delayed exit's live values during its delay window.
     pub(crate) fn apply(
         &self,
         artboard: &RuntimeArtboardInstanceHandle,
@@ -952,6 +1006,11 @@ impl MotionTargets {
         context: Option<&dyn KeyFrameValueContext>,
     ) {
         let root = artboard.core_handle();
+        if Artboard::has_exits_handle(&root) {
+            let skip = |object: &CoreHandle| Artboard::exit_owned_properties(&root, object);
+            self.apply_skipping(artboard, animation, time, mix, context, &skip);
+            return;
+        }
         let arena = root
             .retain_arena()
             .expect("live Artboard animation retains its object arena");
@@ -1043,13 +1102,15 @@ impl AnimationResetTarget for &MotionTargets {
 
     fn set_double(&mut self, slot: u32, property_key: u32, value: f32) -> bool {
         MotionTargets::resolve(self, slot).is_some_and(|object| {
-            CoreRegistry::set_double_handle(&object, property_key as i32, value)
+            !self.skips_exit_owned(&object, property_key)
+                && CoreRegistry::set_double_handle(&object, property_key as i32, value)
         })
     }
 
     fn set_color(&mut self, slot: u32, property_key: u32, value: u32) -> bool {
         MotionTargets::resolve(self, slot).is_some_and(|object| {
-            CoreRegistry::set_color_handle(&object, property_key as i32, value as i32)
+            !self.skips_exit_owned(&object, property_key)
+                && CoreRegistry::set_color_handle(&object, property_key as i32, value as i32)
         })
     }
 }
@@ -2685,7 +2746,7 @@ impl Artboard {
                     }
                 }
             }
-            Rc::new(MotionTargets::new(slots))
+            Rc::new(MotionTargets::new(root.clone(), slots))
         };
         for step in &plan.steps {
             // The motion a step names: started by this batch, or playing.
@@ -2818,20 +2879,33 @@ impl Artboard {
             .with_downcast::<Artboard, _>(|artboard| artboard.objects.len())
             .expect("a live artboard");
         // Capture each leaving box's frozen origin, last size, parent content
-        // box, and keyed size axes before borrowing `root` mutably (its parent
-        // may be `root` itself) and before `leave_parent_layout` detaches it.
+        // box, and active keyed size axes before borrowing `root` mutably (its
+        // parent may be `root` itself) and before `leave_parent_layout`
+        // detaches it. Delayed width/height axes start on their unkeyed
+        // baseline and switch to `Keyed` when their first keyframe is reached
+        // (UNIV-8247).
         let leaving_snapshots: Vec<_> = leaving
             .iter()
             .map(|(element, _, animation)| {
-                let (width_keyed, height_keyed) =
-                    Self::exit_keyed_size_axes(element, &animation.borrow());
-                LayoutComponent::leaving_layout_snapshot(element, width_keyed, height_keyed)
+                let anim = animation.borrow();
+                let keyed_axes = Self::exit_keyed_size_axes(element, &anim);
+                let active_axes = Self::exit_active_size_axes(element, &anim);
+                let state =
+                    LayoutComponent::leaving_layout_snapshot(element, active_axes.0, active_axes.1);
+                let captured_available_y = if keyed_axes.1 && !active_axes.1 {
+                    LayoutComponent::leaving_layout_snapshot(element, keyed_axes.0, keyed_axes.1)
+                        .available
+                        .y
+                } else {
+                    state.available.y
+                };
+                (state, captured_available_y, keyed_axes, active_axes)
             })
             .collect();
         let left: Vec<(CoreHandle, bool)> = leaving
             .iter()
             .zip(leaving_snapshots.iter())
-            .map(|((element, _, _), state)| (element.clone(), state.keys_root_size()))
+            .map(|((element, _, _), (state, _, _, _))| (element.clone(), state.keys_root_size()))
             .collect();
         root.with_downcast_mut::<Artboard, _>(|artboard| {
             let tree = artboard.command_tree.get_or_insert_with(|| {
@@ -2846,12 +2920,21 @@ impl Artboard {
             for (animation, follow) in new_follow_defs {
                 tree.motions.follow_definitions.insert(animation, follow);
             }
-            for ((element, name, instance), layout_state) in
-                leaving.into_iter().zip(leaving_snapshots)
+            for (
+                (element, name, instance),
+                (layout_state, captured_available_y, keyed_axes, active_axes),
+            ) in leaving.into_iter().zip(leaving_snapshots)
             {
-                tree.motions
-                    .exits
-                    .start(&artboard.objects, element, name, instance, layout_state);
+                tree.motions.exits.start(
+                    &artboard.objects,
+                    element,
+                    name,
+                    instance,
+                    layout_state,
+                    captured_available_y,
+                    keyed_axes,
+                    active_axes,
+                );
             }
             tree.motions.roster.change(Change::Batch {
                 started,
@@ -2881,18 +2964,17 @@ impl Artboard {
         (played, ended, bound, source_rebound)
     }
 
-    /// Our layer (UNIV-8157): whether `animation` keys the leaving root's own
-    /// width or height axis (either directly on `LayoutComponent` or on its
-    /// `LayoutCssStyle` child).
-    fn exit_keyed_size_axes(
+    /// Shared axis classifier over `collect(target, out)` for width and height
+    /// properties on `element` and its `LayoutCssStyle` child.
+    fn exit_size_axes_with(
         element: &CoreHandle,
-        animation: &LinearAnimationInstance,
+        mut collect: impl FnMut(&CoreHandle, &mut Vec<u32>),
     ) -> (bool, bool) {
         use crate::css_layout::{keys, record};
         use crate::mechanical_port::source::generated::layout_component_base::LayoutComponentBase;
 
         let mut keyed = Vec::new();
-        animation.collect_keyed_properties_for(element, &mut keyed);
+        collect(element, &mut keyed);
         let mut width_keyed = keyed.contains(&u32::from(LayoutComponentBase::WIDTH_PROPERTY_KEY));
         let mut height_keyed = keyed.contains(&u32::from(LayoutComponentBase::HEIGHT_PROPERTY_KEY));
 
@@ -2905,13 +2987,37 @@ impl Artboard {
             .flatten();
         if let Some(css) = css {
             keyed.clear();
-            animation.collect_keyed_properties_for(&css, &mut keyed);
+            collect(&css, &mut keyed);
             let w0 = u32::from(keys::WIDTH_KIND);
             let h0 = u32::from(keys::HEIGHT_KIND);
             width_keyed |= keyed.iter().any(|&key| (w0..w0 + 3).contains(&key));
             height_keyed |= keyed.iter().any(|&key| (h0..h0 + 3).contains(&key));
         }
         (width_keyed, height_keyed)
+    }
+
+    /// Our layer (UNIV-8157): whether `animation` keys the leaving root's own
+    /// width or height axis (either directly on `LayoutComponent` or on its
+    /// `LayoutCssStyle` child).
+    fn exit_keyed_size_axes(
+        element: &CoreHandle,
+        animation: &LinearAnimationInstance,
+    ) -> (bool, bool) {
+        Self::exit_size_axes_with(element, |target, out| {
+            animation.collect_keyed_properties_for(target, out);
+        })
+    }
+
+    /// Our layer (UNIV-8247): whether `animation` has reached its first
+    /// keyframe for the leaving root's own width or height axis at its current
+    /// time.
+    fn exit_active_size_axes(
+        element: &CoreHandle,
+        animation: &LinearAnimationInstance,
+    ) -> (bool, bool) {
+        Self::exit_size_axes_with(element, |target, out| {
+            animation.collect_active_exit_properties_for(target, out);
+        })
     }
 
     /// Our layer (UNIV-8055, working choice): which property keys active exits

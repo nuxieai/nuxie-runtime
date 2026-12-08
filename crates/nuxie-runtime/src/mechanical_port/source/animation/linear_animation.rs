@@ -223,6 +223,28 @@ impl LinearAnimationCells {
         let rate = self.rate();
         (time * rate).floor() / rate
     }
+    /// Our layer (UNIV-8247): `quantized` for command-mode exit playback,
+    /// correcting 1-ULP `f32` underflow when `(frame / rate) * rate` rounds
+    /// just below `frame` (e.g. frame 63 at 60 fps) so terminal quantized
+    /// keys are never suppressed.
+    #[inline]
+    pub(crate) fn quantized_exit(&self, time: f32) -> f32 {
+        if !self.quantize() || !time.is_finite() {
+            return time;
+        }
+        let rate = self.rate();
+        let floored = (time * rate).floor();
+        if !floored.is_finite() {
+            return time;
+        }
+        let lower = floored / rate;
+        if time < lower {
+            (floored - 1.0) / rate
+        } else {
+            let next = (floored + 1.0) / rate;
+            if time >= next { next } else { lower }
+        }
+    }
     pub(crate) fn start_seconds(&self) -> f32 {
         self.start_frame() as f32 / self.rate()
     }
@@ -440,7 +462,7 @@ impl LinearAnimationOwner {
         reverse: bool,
     ) {
         let (objects, cells) = self.with(|animation| {
-            time = animation.base.cells().quantized(time);
+            time = animation.base.cells().quantized_exit(time);
             (
                 animation.keyed_objects.snapshot(),
                 animation.keyed_object_cells.snapshot(),
@@ -456,6 +478,47 @@ impl LinearAnimationOwner {
                         .with_downcast::<KeyedObject, _>(|ko| Rc::clone(ko.base.cells()))
                         .expect("animation application retains its KeyedObject");
                     KeyedObject::apply_cells_exit(&cells, artboard, time, mix, context, reverse);
+                }
+            }
+        }
+    }
+
+    /// Collect every non-callback property key this exit animation keys on
+    /// objects matching `target` via `resolve_id` that has already reached its
+    /// first keyframe at `time` in direction `reverse` (UNIV-8247).
+    pub(crate) fn collect_active_exit_properties_for(
+        &self,
+        resolve_id: &dyn Fn(u32) -> Option<CoreHandle>,
+        target: &CoreHandle,
+        mut time: f32,
+        reverse: bool,
+        out: &mut Vec<u32>,
+    ) {
+        let (objects, cells) = self.with(|animation| {
+            time = animation.base.cells().quantized_exit(time);
+            (
+                animation.keyed_objects.snapshot(),
+                animation.keyed_object_cells.snapshot(),
+            )
+        });
+        for (object, cells) in objects.iter().zip(cells.iter()) {
+            let cells = match cells {
+                Some(cells) => Rc::clone(cells),
+                None => object
+                    .with_downcast::<KeyedObject, _>(|ko| Rc::clone(ko.base.cells()))
+                    .expect("animation retains its KeyedObject"),
+            };
+            if resolve_id(cells.object_id()).as_ref() != Some(target) {
+                continue;
+            }
+            for property in cells.properties().iter() {
+                let key = property.cells.property_key();
+                if !crate::mechanical_port::source::generated::core_registry::CoreRegistry::is_callback(
+                    key,
+                ) && !property.cells.before_first_reached_key(time, reverse)
+                    && !out.contains(&key)
+                {
+                    out.push(key);
                 }
             }
         }

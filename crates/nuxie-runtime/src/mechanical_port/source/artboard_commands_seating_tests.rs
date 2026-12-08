@@ -2519,3 +2519,298 @@ fn a_box_created_at_the_end_of_a_nested_box_is_seated_before_each_later_sibling(
         check_reading_scene(context, boxes, made, compare);
     }
 }
+
+/// Helper: position of `handle` in `list`, panicking if missing.
+fn pos_in(list: &[CoreHandle], handle: &CoreHandle, label: &str) -> usize {
+    list.iter()
+        .position(|each| each == handle)
+        .unwrap_or_else(|| panic!("{label} missing from list"))
+}
+
+/// UNIV-8250 case 1: creating a non-layout `Shape` `H` under new box `A` after
+/// `A`'s later sibling `B`, then creating layout box `X` under `A` with
+/// `after: H`, must keep `H` before `X` in `A`'s children and `object_order`
+/// while still placing `X` (and `H`) before `B`.
+#[test]
+fn univ_8250_layout_box_after_non_layout_sibling_preserves_after_order_and_precedes_ancestor_sibling()
+ {
+    let live = Live::load(&fixtures::flex_row()).expect("flex row");
+    live.frame(0.0);
+
+    let mut commands = Vec::new();
+    // P under Loaded(3)
+    commands.extend(named_box_commands(
+        1000,
+        ObjectRef::Loaded(3),
+        Some(ObjectRef::Loaded(16)),
+        "P",
+        fixtures::BLUE,
+        false,
+    ));
+    // A under P (after P's fill 1003)
+    commands.extend(named_box_commands(
+        1100,
+        ObjectRef::Id(1000),
+        Some(ObjectRef::Id(1003)),
+        "A",
+        fixtures::RED,
+        false,
+    ));
+    // B under P (after A)
+    commands.extend(named_box_commands(
+        1200,
+        ObjectRef::Id(1000),
+        Some(ObjectRef::Id(1100)),
+        "B",
+        fixtures::YELLOW,
+        false,
+    ));
+    // Non-layout Shape H under A (created after B, after A's fill 1103)
+    commands.push(Command::Create {
+        id: 1300,
+        kind: kind("Shape"),
+        parent: Some(ObjectRef::Id(1100)),
+        after: Some(ObjectRef::Id(1103)),
+    });
+    // Layout box X under A with explicit `after: H`
+    commands.extend(named_box_commands(
+        1400,
+        ObjectRef::Id(1100),
+        Some(ObjectRef::Id(1300)),
+        "X",
+        fixtures::RED,
+        false,
+    ));
+
+    live.apply(&commands).expect("batch succeeds");
+    live.frame(0.0);
+
+    let p = live.object(1000);
+    let a = live.object(1100);
+    let b = live.object(1200);
+    let h = live.object(1300);
+    let x = live.object(1400);
+
+    let a_children = children_of_handle(&a);
+    let p_children = children_of_handle(&p);
+    let order = order_list(&live);
+
+    assert!(
+        pos_in(&p_children, &a, "A in P") < pos_in(&p_children, &b, "B in P"),
+        "A must precede B in P's children"
+    );
+    assert!(
+        pos_in(&a_children, &h, "H in A") < pos_in(&a_children, &x, "X in A"),
+        "explicit after: H must keep H before X in A's children"
+    );
+    assert!(
+        pos_in(&order, &p, "P") < pos_in(&order, &a, "A")
+            && pos_in(&order, &a, "A") < pos_in(&order, &h, "H")
+            && pos_in(&order, &h, "H") < pos_in(&order, &x, "X")
+            && pos_in(&order, &x, "X") < pos_in(&order, &b, "B"),
+        "object_order must satisfy P < A < H < X < B; got positions P={} A={} H={} X={} B={}",
+        pos_in(&order, &p, "P"),
+        pos_in(&order, &a, "A"),
+        pos_in(&order, &h, "H"),
+        pos_in(&order, &x, "X"),
+        pos_in(&order, &b, "B"),
+    );
+}
+
+/// UNIV-8250 end-to-end check for a non-layout `Node` `H` under `A` with a
+/// child `Shape` `C` under `H` and a later sibling layout box `X` under `A`
+/// with `after: H`: `H` precedes `C` and `X`, `X` precedes `B`, and `A`'s
+/// children keep `H` before `X`.
+#[test]
+fn univ_8250_non_layout_node_with_child_before_layout_sibling_preserves_parent_and_sibling_order() {
+    let live = Live::load(&fixtures::flex_row()).expect("flex row");
+    live.frame(0.0);
+
+    let mut commands = Vec::new();
+    commands.extend(named_box_commands(
+        1000,
+        ObjectRef::Loaded(3),
+        Some(ObjectRef::Loaded(16)),
+        "P",
+        fixtures::BLUE,
+        false,
+    ));
+    commands.extend(named_box_commands(
+        1100,
+        ObjectRef::Id(1000),
+        Some(ObjectRef::Id(1003)),
+        "A",
+        fixtures::RED,
+        false,
+    ));
+    commands.extend(named_box_commands(
+        1200,
+        ObjectRef::Id(1000),
+        Some(ObjectRef::Id(1100)),
+        "B",
+        fixtures::YELLOW,
+        false,
+    ));
+    commands.push(Command::Create {
+        id: 1300,
+        kind: kind("Node"),
+        parent: Some(ObjectRef::Id(1100)),
+        after: Some(ObjectRef::Id(1103)),
+    });
+    commands.extend(named_box_commands(
+        1400,
+        ObjectRef::Id(1100),
+        Some(ObjectRef::Id(1300)),
+        "X",
+        fixtures::RED,
+        false,
+    ));
+    commands.push(Command::Create {
+        id: 1500,
+        kind: kind("Shape"),
+        parent: Some(ObjectRef::Id(1300)),
+        after: None,
+    });
+
+    live.apply(&commands).expect("batch succeeds");
+    live.frame(0.0);
+
+    let a = live.object(1100);
+    let b = live.object(1200);
+    let h = live.object(1300);
+    let x = live.object(1400);
+    let c = live.object(1500);
+    let a_children = children_of_handle(&a);
+    let h_children = children_of_handle(&h);
+    let order = order_list(&live);
+
+    assert!(
+        pos_in(&a_children, &h, "H in A") < pos_in(&a_children, &x, "X in A"),
+        "H must precede X in A's children"
+    );
+    assert!(h_children.contains(&c), "C must be attached to H");
+    assert!(
+        pos_in(&order, &a, "A") < pos_in(&order, &h, "H")
+            && pos_in(&order, &h, "H") < pos_in(&order, &c, "C")
+            && pos_in(&order, &h, "H") < pos_in(&order, &x, "X")
+            && pos_in(&order, &x, "X") < pos_in(&order, &b, "B"),
+        "object_order must satisfy A < H < X < B and H < C; got A={} H={} C={} X={} B={}",
+        pos_in(&order, &a, "A"),
+        pos_in(&order, &h, "H"),
+        pos_in(&order, &c, "C"),
+        pos_in(&order, &x, "X"),
+        pos_in(&order, &b, "B"),
+    );
+}
+
+/// UNIV-8250 case 3: when non-layout `H` sits under `A` after `B` in batch
+/// order, inserting layout box `X` under `A` with `after: None` must place `X`
+/// before BOTH `H` (in `A`'s children and `object_order`) and `B` (in
+/// `object_order`). Tests both when `A`'s style is already `first_child[A]`
+/// and when `H` itself is `first_child[A]` (with `A`'s style created later).
+#[test]
+fn univ_8250_layout_box_with_no_after_before_non_layout_first_child_precedes_ancestor_sibling() {
+    for style_first in [true, false] {
+        let live = Live::load(&fixtures::flex_row()).expect("flex row");
+        live.frame(0.0);
+
+        let mut commands = Vec::new();
+        commands.extend(named_box_commands(
+            1000,
+            ObjectRef::Loaded(3),
+            Some(ObjectRef::Loaded(16)),
+            "P",
+            fixtures::BLUE,
+            false,
+        ));
+        // Create A (1100); if style_first, attach A's LayoutComponentStyle (1101) now.
+        commands.push(Command::Create {
+            id: 1100,
+            kind: kind("LayoutComponent"),
+            parent: Some(ObjectRef::Id(1000)),
+            after: Some(ObjectRef::Id(1003)),
+        });
+        if style_first {
+            commands.push(Command::Create {
+                id: 1101,
+                kind: kind("LayoutComponentStyle"),
+                parent: Some(ObjectRef::Id(1100)),
+                after: None,
+            });
+            commands.push(Command::Set {
+                object: ObjectRef::Id(1100),
+                property: key("LayoutComponent", "styleId"),
+                value: CommandValue::Id(ObjectRef::Id(1101)),
+            });
+        }
+        // B (1200) under P after A.
+        commands.extend(named_box_commands(
+            1200,
+            ObjectRef::Id(1000),
+            Some(ObjectRef::Id(1100)),
+            "B",
+            fixtures::YELLOW,
+            false,
+        ));
+        // Non-layout Shape H (1300) under A, created after B.
+        commands.push(Command::Create {
+            id: 1300,
+            kind: kind("Shape"),
+            parent: Some(ObjectRef::Id(1100)),
+            after: if style_first {
+                Some(ObjectRef::Id(1101))
+            } else {
+                None
+            },
+        });
+        // Layout box X (1400) under A with `after: None` (goes before H in sib[A]).
+        commands.extend(named_box_commands(
+            1400,
+            ObjectRef::Id(1100),
+            None,
+            "X",
+            fixtures::RED,
+            false,
+        ));
+        if !style_first {
+            commands.push(Command::Create {
+                id: 1500,
+                kind: kind("LayoutComponentStyle"),
+                parent: Some(ObjectRef::Id(1100)),
+                after: None,
+            });
+            commands.push(Command::Set {
+                object: ObjectRef::Id(1100),
+                property: key("LayoutComponent", "styleId"),
+                value: CommandValue::Id(ObjectRef::Id(1500)),
+            });
+        }
+
+        live.apply(&commands)
+            .unwrap_or_else(|err| panic!("style_first={style_first}: batch failed: {err:?}"));
+        live.frame(0.0);
+
+        let a = live.object(1100);
+        let b = live.object(1200);
+        let h = live.object(1300);
+        let x = live.object(1400);
+
+        let a_children = children_of_handle(&a);
+        let order = order_list(&live);
+
+        assert!(
+            pos_in(&a_children, &x, "X in A") < pos_in(&a_children, &h, "H in A"),
+            "style_first={style_first}: after: None must place X before H in A's children"
+        );
+        assert!(
+            pos_in(&order, &a, "A") < pos_in(&order, &x, "X")
+                && pos_in(&order, &x, "X") < pos_in(&order, &b, "B")
+                && pos_in(&order, &x, "X") < pos_in(&order, &h, "H"),
+            "style_first={style_first}: object_order must satisfy A < X < B and X < H; got A={} X={} B={} H={}",
+            pos_in(&order, &a, "A"),
+            pos_in(&order, &x, "X"),
+            pos_in(&order, &b, "B"),
+            pos_in(&order, &h, "H"),
+        );
+    }
+}

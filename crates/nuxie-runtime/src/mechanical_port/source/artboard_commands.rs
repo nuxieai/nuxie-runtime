@@ -1452,6 +1452,8 @@ pub(super) const SET_CLASSES: &[(&str, SetClass, &[&str])] = &[
     // `pressable` (animation/press_group.rs): a batch `Set` rebuilds so
     // bound machines derive their tree part again.
     ("LayoutCssStyle", SetClass::Tree, &["pressable"]),
+    // The same for a text run's own `pressable` (UNIV-8235).
+    ("TextValueRun", SetClass::Tree, &["pressable"]),
     // Not yet shown current without the rebuild (UNIV-7738): no change
     // callback; or an empty one with a reader that keeps what it read
     // (Artboard.viewModelId, ArtboardListMapRule, Image.fit, LayerMask,

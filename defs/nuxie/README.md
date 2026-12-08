@@ -8,8 +8,8 @@ Type keys and property keys are independent namespaces. Allocate both from
 60000–65535. The generator rejects upstream definitions that claim this band
 (including alternate keys), other than properties a Nuxie `augments` file adds
 to them (StateTransition.isHold, 60023; ArtboardComponentList.rowArtboardId,
-60024, and isPageRows, 60026); it also rejects owned keys outside the
-band, and duplicate definitions and keys.
+60024, and isPageRows, 60026; TextValueRun.pressable, 60050); it also rejects
+owned keys outside the band, and duplicate definitions and keys.
 Upstream has not reserved this band; a future overlap blocks adoption until
 resolved explicitly.
 
@@ -25,6 +25,7 @@ resolved explicitly.
 - ScriptInputVideo: type 60009; property 60049.
 - StateTransition (upstream type 65, augmented by `state_transition_hold.json`): property 60023.
 - ArtboardComponentList (upstream type 559, augmented by `artboard_component_list_rows.json`): properties 60024 and 60026.
+- TextValueRun (upstream type 135, augmented by `text_value_run_pressable.json`): property 60050.
 - LayoutCssStyle: type 61000; properties 61000–61082, 61099–61100 and 61106–61113.
 - BoxBorder: type 61001; properties 61083 and 61103.
 - BoxGradient: type 61002; properties 61084–61095.
@@ -103,6 +104,19 @@ its `screens` list keeps that and ignores the flag, and with two flagged
 lists the first in file order is the page's. Like `isHold`, it is a bool on
 the wire, and writers list it in the property ToC as a uint so readers
 without it skip it and see an ordinary keyed list.
+
+TextValueRun's `pressable` (60050), from `text_value_run_pressable.json`,
+makes a text run take presses with no listener object, as a box whose
+`LayoutCssStyle` says `pressable` (61110) does: a bound state machine
+instance derives a press group for the run on its glyphs' hit, and reports
+a tap there by the run's name, not the text box's
+(`crates/nuxie-runtime/src/mechanical_port/source/animation/press_group.rs`).
+A run is the innermost pressable around its glyphs, so it takes a press
+before the pressable boxes it is in. A batch writes it with a `Set`, which
+rebuilds so bound machines derive their presses again; a run made by a batch
+can be pressable, where a listener cannot be made. Like `isHold`, it is a
+bool on the wire, and writers list it in the property ToC as a uint so
+readers without it skip it and see a run heard only through a listener.
 
 KeyedRowArtboard (60003), from `keyed_row_artboard.json`, is a child of a
 keyed list and declares one more artboard its rows may be made from: its

@@ -1,0 +1,11 @@
+{
+  "augments": "text/text_value_run.json",
+  "properties": {
+    "pressable": {
+      "type": "bool",
+      "key": { "int": 60050 },
+      "initialValue": "false",
+      "description": "Nuxie pressable run. The run takes presses with no listener object, as a box whose LayoutCssStyle says pressable does: a bound state machine instance reports a tap on the run's glyphs by the run's name, and as the innermost pressable the run takes a press before the pressable boxes around it. Readers without the key skip it and see a run that takes presses only through a listener."
+    }
+  }
+}

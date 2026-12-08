@@ -636,7 +636,6 @@ impl ParentChildList {
     }
 
     fn init_style_gap(&mut self, style_order_k: usize) -> bool {
-        let len = self.handles.len();
         if !self
             .handles
             .first()
@@ -644,24 +643,54 @@ impl ParentChildList {
         {
             return style_order_k == 0;
         }
-        if style_order_k >= len {
+        self.style_node = Some(0);
+        let mut non_style_count = 0usize;
+        let mut prev_ns: Option<usize> = None;
+        let mut next_ns: Option<usize> = None;
+        let mut cur = self.next[0];
+        while let Some(node) = cur {
+            if !self.is_dup[node] {
+                if non_style_count < style_order_k {
+                    prev_ns = Some(node);
+                } else if next_ns.is_none() {
+                    next_ns = Some(node);
+                }
+                non_style_count += 1;
+            }
+            cur = self.next[node];
+        }
+        if style_order_k > non_style_count {
             return false;
         }
-        self.style_node = Some(0);
-        if style_order_k == 0 {
-            self.style_prev = None;
-            self.style_next = (len > 1).then_some(1);
-        } else {
-            self.style_prev = Some(style_order_k);
-            self.style_next = (style_order_k + 1 < len).then_some(style_order_k + 1);
-        }
+        self.style_prev = prev_ns;
+        self.style_next = next_ns;
         true
     }
 
+    fn prev_non_style(&self, mut node: Option<usize>) -> Option<usize> {
+        while let Some(idx) = node {
+            if Some(idx) != self.style_node && !self.is_dup[idx] {
+                return Some(idx);
+            }
+            node = self.prev[idx];
+        }
+        None
+    }
+
+    fn next_non_style(&self, mut node: Option<usize>) -> Option<usize> {
+        while let Some(idx) = node {
+            if Some(idx) != self.style_node && !self.is_dup[idx] {
+                return Some(idx);
+            }
+            node = self.next[idx];
+        }
+        None
+    }
+
     fn unlink_with_style(&mut self, node: usize) {
-        if let Some(style) = self.style_node {
-            let p_non_style = self.prev[node].filter(|&x| x != style);
-            let n_non_style = self.next[node];
+        if self.style_node.is_some() {
+            let p_non_style = self.prev_non_style(self.prev[node]);
+            let n_non_style = self.next_non_style(self.next[node]);
             if self.style_prev == Some(node) {
                 self.style_prev = p_non_style;
             } else if self.style_next == Some(node) {
@@ -673,7 +702,7 @@ impl ParentChildList {
 
     fn insert_with_style(&mut self, handle: CoreHandle, after: Option<&CoreHandle>) -> usize {
         let old_first_non_style = match self.style_node {
-            Some(style) => self.next[style],
+            Some(style) => self.next_non_style(self.next[style]),
             None => self.head,
         };
         let (new_node, _) = self.insert(handle, None, after);
@@ -691,7 +720,7 @@ impl ParentChildList {
                     }
                 }
                 Some(_) => {
-                    let anchor_node = self.prev[new_node];
+                    let anchor_node = self.prev_non_style(self.prev[new_node]);
                     if self.style_prev == anchor_node {
                         self.style_prev = Some(new_node);
                     }
@@ -714,7 +743,9 @@ impl ParentChildList {
             if self.style_next == Some(node) {
                 break;
             }
-            k += 1;
+            if !self.is_dup[node] {
+                k += 1;
+            }
             cur = self.next[node];
         }
         k
@@ -984,7 +1015,20 @@ fn try_apply_moves_preorder(
     for parent in &touched_parents {
         let mut list =
             ParentChildList::new(parent.clone(), children_of(parent), &empty_map, &empty_map);
-        if list.is_dup.iter().any(|&d| d) {
+        // Every `LayoutComponent` lists its leading `LayoutComponentStyle`
+        // twice (once from `on_added_dirty`, once from the style's `parentId`).
+        // Allow only that duplicate; reject any other duplicated child.
+        let leading_style = list
+            .handles
+            .first()
+            .filter(|first| first.is_type_of(LayoutComponentStyleBase::TYPE_KEY))
+            .cloned();
+        let has_other_dup = list
+            .is_dup
+            .iter()
+            .enumerate()
+            .any(|(idx, &dup)| dup && leading_style.as_ref() != Some(&list.handles[idx]));
+        if has_other_dup {
             return None;
         }
         let style_k = state.style_order_pos.get(parent).copied().unwrap_or(0);
@@ -1003,12 +1047,16 @@ fn try_apply_moves_preorder(
         let (old_p_idx, old_node_idx) = element_loc.remove(element)?;
         parent_lists[old_p_idx].unlink_with_style(old_node_idx);
         let new_p_idx = touched_parent_index[new_parent];
-        if let Some(after_handle) = after
-            && !parent_lists[new_p_idx]
-                .last_node_of
-                .contains_key(after_handle)
-        {
-            return None;
+        if let Some(after_handle) = after {
+            let Some(&after_node) = parent_lists[new_p_idx].last_node_of.get(after_handle) else {
+                return None;
+            };
+            // If `after` explicitly names a duplicated leading style,
+            // `last_node_of` points to its duplicate second entry rather than
+            // index 0; fall back to the general walk.
+            if parent_lists[new_p_idx].is_dup[after_node] {
+                return None;
+            }
         }
         let new_node_idx =
             parent_lists[new_p_idx].insert_with_style(element.clone(), after.as_ref());

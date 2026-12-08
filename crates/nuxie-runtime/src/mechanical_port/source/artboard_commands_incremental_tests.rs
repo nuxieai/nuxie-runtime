@@ -1192,7 +1192,9 @@ fn generate_random_batch(
 
 #[test]
 fn random_batches_incremental_matches_full_rebuild_on_rich_tree() {
+    super::super::artboard_commands::reset_incremental_rebuild_count();
     let mut rng = SplitRng(0x5eed_8216_c0de_f00d);
+    let mut total_batches = 0u64;
     for case in 0..200usize {
         let mut model = build_rich_preorder_fixture(&mut rng, false);
         let actual = Harness::load(&model.bytes);
@@ -1204,6 +1206,7 @@ fn random_batches_incremental_matches_full_rebuild_on_rich_tree() {
             if batch.is_empty() {
                 continue;
             }
+            total_batches += 1;
             actual
                 .apply(&batch)
                 .unwrap_or_else(|e| panic!("case {case} round {round}: actual failed: {e:?}"));
@@ -1222,6 +1225,11 @@ fn random_batches_incremental_matches_full_rebuild_on_rich_tree() {
             );
         }
     }
+    let inc = super::super::artboard_commands::incremental_rebuild_count();
+    assert!(
+        inc >= 200,
+        "expected incremental path to run on preorder random batches (ran {inc} / {total_batches})"
+    );
 }
 
 #[test]
@@ -1308,7 +1316,12 @@ fn press_interaction_after_incremental_swap_and_create_matches_full_rebuild() {
         },
     ];
     actual.apply(&swap_batch).expect("swap actual");
+    let before_swap = super::super::artboard_commands::incremental_rebuild_count();
     expected.apply(&swap_batch).expect("swap expected");
+    assert!(
+        super::super::artboard_commands::incremental_rebuild_count() > before_swap,
+        "two-row swap should take the incremental path"
+    );
     expected.force_full_rebuild();
     assert_full_derived_equal(&actual, &expected, "after swap");
 
@@ -1327,7 +1340,12 @@ fn press_interaction_after_incremental_swap_and_create_matches_full_rebuild() {
         true,
         true,
     );
+    let before_create = super::super::artboard_commands::incremental_rebuild_count();
     actual.apply(&create_one).expect("create +1 actual");
+    assert!(
+        super::super::artboard_commands::incremental_rebuild_count() > before_create,
+        "create +1 row should take the incremental path"
+    );
     expected.apply(&create_one).expect("create +1 expected");
     expected.force_full_rebuild();
     assert_full_derived_equal(&actual, &expected, "after create +1");
@@ -1365,4 +1383,141 @@ fn press_interaction_after_incremental_swap_and_create_matches_full_rebuild() {
         "expected a tap report on swapped row"
     );
     assert_eq!(a_presses, e_presses, "press reports match full rebuild");
+}
+
+#[test]
+fn non_local_batches_fall_back_to_full_rebuild_and_recover_incremental() {
+    use crate::mechanical_port::source::generated::shapes::clipping_shape_base::ClippingShapeBase;
+
+    let mut rng = SplitRng(0x8216_fa11_bac0_0001);
+    let model = build_rich_preorder_fixture(&mut rng, false);
+    let actual = Harness::load(&model.bytes);
+    let expected = Harness::load(&model.bytes);
+    let container = ObjectRef::Loaded(3);
+
+    // 1. Eligible batch runs incrementally.
+    let inc_before = super::super::artboard_commands::incremental_rebuild_count();
+    let row0 = rich_box_commands(
+        10_000,
+        container,
+        None,
+        "row0",
+        0xff33_6699,
+        true,
+        false,
+        false,
+        false,
+        false,
+        false,
+    );
+    actual.apply(&row0).expect("row0 actual");
+    assert!(
+        super::super::artboard_commands::incremental_rebuild_count() > inc_before,
+        "eligible batch should run incrementally"
+    );
+    expected.apply(&row0).expect("row0 expected");
+    expected.force_full_rebuild();
+    assert_full_derived_equal(&actual, &expected, "initial incremental");
+
+    // 2. Adding a box containing a ClippingShape (non-local kind) falls back to full rebuild.
+    let inc_before = super::super::artboard_commands::incremental_rebuild_count();
+    let mut add_clip = rich_box_commands(
+        10_190,
+        container,
+        Some(ObjectRef::Id(10_000)),
+        "clip_holder",
+        0xff88_4422,
+        false,
+        false,
+        true,
+        false,
+        false,
+        false,
+    );
+    // Attach a ClippingShape inside `10_190` referencing its newly created Shape (`10_195`).
+    add_clip.extend([
+        Command::Create {
+            id: 10_202,
+            kind: ClippingShapeBase::TYPE_KEY,
+            parent: Some(ObjectRef::Id(10_190)),
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(10_202),
+            property: ClippingShapeBase::SOURCE_ID_PROPERTY_KEY,
+            value: CommandValue::Id(ObjectRef::Id(10_195)),
+        },
+    ]);
+    actual.apply(&add_clip).expect("add clip actual");
+    assert_eq!(
+        super::super::artboard_commands::incremental_rebuild_count(),
+        inc_before,
+        "adding a ClippingShape must fall back to full rebuild"
+    );
+    expected.apply(&add_clip).expect("add clip expected");
+    expected.force_full_rebuild();
+    assert_full_derived_equal(&actual, &expected, "after adding ClippingShape");
+
+    // 3. Adding a new box while ClippingShape is present stays on full rebuild.
+    let inc_before = super::super::artboard_commands::incremental_rebuild_count();
+    let row_mid = rich_box_commands(
+        10_250,
+        container,
+        Some(ObjectRef::Id(10_000)),
+        "row_mid",
+        0xff44_77aa,
+        true,
+        false,
+        false,
+        false,
+        false,
+        false,
+    );
+    actual.apply(&row_mid).expect("row_mid actual");
+    assert_eq!(
+        super::super::artboard_commands::incremental_rebuild_count(),
+        inc_before,
+        "batch while ClippingShape is live must stay on full rebuild"
+    );
+    expected.apply(&row_mid).expect("row_mid expected");
+    expected.force_full_rebuild();
+    assert_full_derived_equal(&actual, &expected, "while ClippingShape is live");
+
+    // 4. Dropping the box holding the ClippingShape runs full rebuild once,
+    //    then the next eligible batch recovers the incremental path.
+    let drop_non_local = vec![Command::Drop {
+        element: ObjectRef::Id(10_190),
+        exit: None,
+    }];
+    actual
+        .apply(&drop_non_local)
+        .expect("drop non-local actual");
+    expected
+        .apply(&drop_non_local)
+        .expect("drop non-local expected");
+    expected.force_full_rebuild();
+    assert_full_derived_equal(&actual, &expected, "after dropping non-local kinds");
+
+    let inc_before = super::super::artboard_commands::incremental_rebuild_count();
+    let row1 = rich_box_commands(
+        10_300,
+        container,
+        Some(ObjectRef::Id(10_000)),
+        "row1",
+        0xff66_9933,
+        true,
+        false,
+        false,
+        false,
+        false,
+        false,
+    );
+    actual.apply(&row1).expect("row1 actual");
+    assert!(
+        super::super::artboard_commands::incremental_rebuild_count() > inc_before,
+        "dropping all non-local kinds should re-enable incremental rebuilds"
+    );
+    expected.apply(&row1).expect("row1 expected");
+    expected.force_full_rebuild();
+    assert_full_derived_equal(&actual, &expected, "after recovering incremental path");
 }

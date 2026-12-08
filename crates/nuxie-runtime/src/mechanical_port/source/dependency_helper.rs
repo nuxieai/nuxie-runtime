@@ -55,6 +55,10 @@ impl<U: DirtDependent> DependencyHelper<U> {
         self.dependents.erase_if(gone);
     }
 
+    pub(crate) fn set_dependents(&mut self, deps: Vec<ComponentOccurrenceHandle>) {
+        self.dependents.set_values(deps);
+    }
+
     pub fn add_dirt_to_dependents(&mut self, value: ComponentDirt) {
         if self.dependents.empty() {
             return;

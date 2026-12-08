@@ -1690,6 +1690,10 @@ impl Component {
     pub(crate) fn clear_dependents(&mut self) {
         self.dependency_helper.forget_dependents_where(|_| true);
     }
+
+    pub(crate) fn set_dependents(&mut self, deps: Vec<ComponentOccurrenceHandle>) {
+        self.dependency_helper.set_dependents(deps);
+    }
 }
 
 impl DirtDependent for Component {

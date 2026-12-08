@@ -82,6 +82,7 @@ pub(crate) enum Translation {
 /// TransformComponent::update for a Node, Bone or RootBone without
 /// constraints. Its inputs, and its parent's world transform and child
 /// opacity, are all cells, so the update borrows nothing.
+#[derive(Clone)]
 pub(crate) struct PlainTransform {
     pub(crate) cells: Rc<TransformCells>,
     // The parent TransformComponent's handle (for liveness) and cells.

@@ -182,6 +182,9 @@ struct ArtboardDirtyState {
     // command plays on it, or a box of it is leaving
     // (`RuntimeArtboardDirtyHandle::owes_time`).
     owes_time: Cell<bool>,
+    // Our layer (UNIV-8216): whether `Artboard::drawables` has been reordered
+    // by `apply_css_paint_order` since the last full `derive_draw_and_dependency_lists`.
+    drawables_css_sorted: Cell<bool>,
 }
 
 /// One mount relation, shared with the dirty state rather than duplicated in
@@ -222,6 +225,7 @@ impl Default for RuntimeArtboardDirtyHandle {
             quiet_host_row: Cell::new(u32::MAX),
             bound_machines: RefCell::new(Vec::new()),
             owes_time: Cell::new(false),
+            drawables_css_sorted: Cell::new(false),
         }))
     }
 }
@@ -298,6 +302,14 @@ impl RuntimeArtboardDirtyHandle {
     /// mounts owes is not counted here (UNIV-7888).
     pub(crate) fn owes_time(&self) -> bool {
         self.0.owes_time.get()
+    }
+
+    pub(crate) fn set_drawables_css_sorted(&self, sorted: bool) {
+        self.0.drawables_css_sorted.set(sorted);
+    }
+
+    pub(crate) fn drawables_css_sorted(&self) -> bool {
+        self.0.drawables_css_sorted.get()
     }
 
     /// The component this artboard instance is mounted in (a nested
@@ -2676,9 +2688,12 @@ impl Artboard {
                 None => {}
             }
         }
-        root.with_downcast::<Artboard, _>(|artboard| {
+        root.with_downcast_mut::<Artboard, _>(|artboard| {
             artboard.dirty_state.mark_components_dirty();
             artboard.dirty_state.mark_css_draw_order_dirty();
+            if let Some(tree) = artboard.command_tree.as_deref_mut() {
+                tree.invalidate_incremental_derived();
+            }
         });
         #[cfg(test)]
         if let Some(t) = t_owes {
@@ -3037,6 +3052,7 @@ impl Artboard {
         let t_sort_deps = rebuild_timing_now();
         root.with_downcast_mut::<Artboard, _>(|artboard| {
             artboard.drawables = drawables;
+            artboard.dirty_state.set_drawables_css_sorted(false);
             artboard.clipping_shapes.clear();
             for shape in clipping_shapes {
                 artboard.clipping_shapes.push_back(shape);
@@ -3220,6 +3236,7 @@ impl Artboard {
         let kind = self.css_paint_kind();
         let items = std::mem::take(&mut self.drawables);
         self.drawables = paint_order::order(&root, kind, items, &file_order);
+        self.dirty_state.set_drawables_css_sorted(true);
         true
     }
 

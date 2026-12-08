@@ -131,6 +131,39 @@ pub(crate) fn resolve_tree(root: &CoreHandle) {
     resolve(root, hidden);
 }
 
+/// Resolves `node` and its descendants against `node`'s inherited visibility
+/// from its current parent (UNIV-8216).
+pub(crate) fn resolve_subtree(node: &CoreHandle) {
+    let parent = node
+        .with(|object| {
+            object
+                .as_component()
+                .and_then(|component| component.parent_handle())
+        })
+        .flatten();
+    if node.is_type_of(SemanticDataBase::TYPE_KEY) {
+        if let Some(parent) = parent {
+            let parent_is_drawable = parent
+                .with(|object| object.as_drawable().is_some())
+                .unwrap_or(false);
+            let owner_in_place = !parent_is_drawable && is_hidden_in_place(&parent);
+            node.with_downcast_mut::<SemanticData, _>(|data| {
+                data.owner_visibility_resolved(owner_in_place)
+            });
+        }
+        return;
+    }
+    if node.is_type_of(keys::LAYOUT_CSS_STYLE) {
+        if let Some(parent) = parent {
+            resolve_subtree(&parent);
+        }
+        return;
+    }
+    let inherited = parent.is_some_and(|parent| is_hidden_in_place(&parent));
+    let hidden = own_value(&children_of(node)).unwrap_or(inherited);
+    resolve(node, hidden);
+}
+
 /// A drawable's own hidden flag (`drawableFlags`) was written by a batch's
 /// set (UNIV-7695, `Artboard::value_set_reaches`): what reads whether it is
 /// shown and keeps what it found hears of it, as for its bit: a box builds

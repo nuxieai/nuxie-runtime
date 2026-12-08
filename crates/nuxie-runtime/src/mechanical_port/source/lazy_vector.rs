@@ -73,6 +73,13 @@ impl<T: Clone> LazyVector<T> {
             self.writable().clear();
         }
     }
+    pub(crate) fn set_values(&mut self, values: Vec<T>) {
+        if values.is_empty() {
+            self.values = None;
+        } else {
+            self.values = Some(Rc::new(values));
+        }
+    }
 }
 impl<T: Clone + PartialEq> LazyVector<T> {
     pub fn push_unique(&mut self, value: T) {

@@ -49,8 +49,14 @@ use crate::mechanical_port::source::{
 };
 use std::ops::RangeInclusive;
 
+#[path = "artboard_incremental_rebuild.rs"]
+pub(super) mod artboard_incremental_rebuild;
 #[path = "artboard_motions.rs"]
 pub(super) mod artboard_motions;
+#[cfg(test)]
+pub(crate) use artboard_incremental_rebuild::{
+    incremental_rebuild_count, reset_incremental_rebuild_count,
+};
 pub(crate) use artboard_motions::{ExitOwner, MotionTargets};
 
 #[cfg(test)]
@@ -727,26 +733,54 @@ struct FollowingMachine {
     sources: Option<crate::mechanical_port::source::animation::state_machine_instance::TreeSources>,
 }
 
+/// Direct children of `node` with a `LayoutComponent`'s duplicate leading
+/// `LayoutComponentStyle` (added once by `LayoutComponent::on_added_dirty` and
+/// again by `LayoutComponentStyle::on_added_dirty`) collapsed to its first
+/// occurrence at index 0. Matches the first-visit DFS order of `tree_intervals`
+/// and `EulerTree`.
+pub(super) fn unique_children_of(node: &CoreHandle) -> Vec<CoreHandle> {
+    let mut kids = children_of(node);
+    if kids.len() > 1 && kids[0].is_type_of(LayoutComponentStyleBase::TYPE_KEY) {
+        let style = kids[0].clone();
+        let mut seen_style = false;
+        kids.retain(|child| {
+            if child == &style {
+                let keep = !seen_style;
+                seen_style = true;
+                keep
+            } else {
+                true
+            }
+        });
+    }
+    kids
+}
+
 #[derive(Default)]
 /// Maintained when `object_order[..tree_len]` is a subtree-contiguous preorder
 /// traversal of `root`'s `children` (with any parent's leading
 /// `LayoutComponentStyle` allowed to sit after `k` non-style children when a
-/// child was seated with `after: None`), and any placeless objects (such as
-/// `KeyFrameInterpolator`) trail in `object_order[tree_len..]`.
+/// child was seated with `after: None`, and any non-child attached records such
+/// as `PropertyTransition` or `DragSource` trailing at the end of their
+/// parent's slice), and any placeless objects (such as `KeyFrameInterpolator`)
+/// trail in `object_order[tree_len..]`.
 pub(super) struct PreorderState {
     pub(super) subtree_sizes: HashMap<CoreHandle, usize>,
     /// For parents whose leading `LayoutComponentStyle` (`children[0]`) sits
     /// after `k > 0` non-style children in `object_order`. Parents not in this
     /// map have their children in exact `children` order.
     pub(super) style_order_pos: HashMap<CoreHandle, usize>,
+    /// Count of non-child attached records (e.g. `PropertyTransition`,
+    /// `DragSource`) trailing at the end of a parent's contiguous slice.
+    pub(super) trailing_count: HashMap<CoreHandle, usize>,
     pub(super) tree_len: usize,
 }
 
 impl PreorderState {
     /// Check once whether `order` is a subtree-contiguous preorder of `root`
-    /// (allowing only leading `LayoutComponentStyle` displacement per parent
-    /// and placeless objects after `tree_len`) and compute initial subtree
-    /// sizes in the same pass.
+    /// (allowing only leading `LayoutComponentStyle` displacement per parent,
+    /// trailing non-child records, and placeless objects after `tree_len`) and
+    /// compute initial subtree sizes in the same pass.
     pub(super) fn from_tree(root: &CoreHandle, order: &[CoreHandle]) -> Option<Self> {
         struct Frame {
             node: CoreHandle,
@@ -759,6 +793,7 @@ impl PreorderState {
 
         let mut subtree_sizes: HashMap<CoreHandle, usize> = HashMap::with_capacity(order.len());
         let mut style_order_pos: HashMap<CoreHandle, usize> = HashMap::new();
+        let mut trailing_count: HashMap<CoreHandle, usize> = HashMap::new();
         let mut pos = 0usize;
 
         let push_node = |node: CoreHandle,
@@ -772,11 +807,7 @@ impl PreorderState {
             let enter = *pos;
             *pos += 1;
             subtree_sizes.insert(node.clone(), 0);
-            let kids = children_of(&node);
-            if kids.is_empty() {
-                subtree_sizes.insert(node, 1);
-                return true;
-            }
+            let kids = unique_children_of(&node);
             let displaced_style = if kids.len() > 1
                 && kids[0].is_type_of(LayoutComponentStyleBase::TYPE_KEY)
                 && order.get(*pos) != Some(&kids[0])
@@ -833,6 +864,23 @@ impl PreorderState {
                 continue;
             }
             let finished = stack.pop().expect("non-empty");
+            // Consume any leaf non-child records (PropertyTransition, DragSource)
+            // attached directly under `finished.node` at the end of its slice.
+            let mut trailing = 0usize;
+            while let Some(candidate) = order.get(pos) {
+                if subtree_sizes.contains_key(candidate)
+                    || component_parent(candidate).as_ref() != Some(&finished.node)
+                    || !children_of(candidate).is_empty()
+                {
+                    break;
+                }
+                subtree_sizes.insert(candidate.clone(), 1);
+                pos += 1;
+                trailing += 1;
+            }
+            if trailing > 0 {
+                trailing_count.insert(finished.node.clone(), trailing);
+            }
             subtree_sizes.insert(finished.node.clone(), pos - finished.enter);
             if let Some(k) = finished.style_pos
                 && k > 0
@@ -850,6 +898,7 @@ impl PreorderState {
         Some(Self {
             subtree_sizes,
             style_order_pos,
+            trailing_count,
             tree_len,
         })
     }
@@ -860,9 +909,10 @@ impl PreorderState {
         let mut cur = target.clone();
         while cur != *root {
             let parent = component_parent(&cur)?;
-            let kids = children_of(&parent);
+            let kids = unique_children_of(&parent);
             let idx = kids.iter().position(|c| c == &cur)?;
             let style_k = self.style_order_pos.get(&parent).copied().unwrap_or(0);
+            let trailing = self.trailing_count.get(&parent).copied().unwrap_or(0);
             if style_k == 0 || idx > style_k {
                 if idx <= kids.len() / 2 {
                     offset += 1;
@@ -871,7 +921,7 @@ impl PreorderState {
                     }
                 } else {
                     let parent_size = *self.subtree_sizes.get(&parent)?;
-                    let mut tail = 0usize;
+                    let mut tail = trailing;
                     for sib in &kids[idx..] {
                         tail += *self.subtree_sizes.get(sib)?;
                     }
@@ -885,7 +935,7 @@ impl PreorderState {
                     }
                 } else {
                     let parent_size = *self.subtree_sizes.get(&parent)?;
-                    let mut tail = *self.subtree_sizes.get(&kids[0])?;
+                    let mut tail = trailing + *self.subtree_sizes.get(&kids[0])?;
                     for sib in &kids[1 + style_k..] {
                         tail += *self.subtree_sizes.get(sib)?;
                     }
@@ -900,7 +950,7 @@ impl PreorderState {
                     }
                 } else {
                     let parent_size = *self.subtree_sizes.get(&parent)?;
-                    let mut tail = *self.subtree_sizes.get(&kids[0])?;
+                    let mut tail = trailing + *self.subtree_sizes.get(&kids[0])?;
                     for sib in &kids[idx..] {
                         tail += *self.subtree_sizes.get(sib)?;
                     }
@@ -920,7 +970,7 @@ impl PreorderState {
         parent: &CoreHandle,
     ) -> Option<HashMap<CoreHandle, usize>> {
         let parent_pos = self.preorder_pos(root, parent)?;
-        let kids = children_of(parent);
+        let kids = unique_children_of(parent);
         let style_k = self.style_order_pos.get(parent).copied().unwrap_or(0);
         let mut out = HashMap::with_capacity(kids.len());
         let mut cursor = parent_pos + 1;
@@ -959,18 +1009,37 @@ impl PreorderState {
         }
     }
 
-    /// Verify that `block` is the exact DFS preorder of `element`'s subtree and
-    /// return the subtree sizes of every object in `block`.
+    /// Verify that `block` is the exact DFS preorder of `element`'s subtree
+    /// (allowing leaf non-child records such as `PropertyTransition` or
+    /// `DragSource` trailing at the end of their parent's slice) and return
+    /// `(subtree_sizes, trailing_counts)` for `block`.
     pub(super) fn check_block_preorder(
         element: &CoreHandle,
         block: &[CoreHandle],
-    ) -> Option<Vec<(CoreHandle, usize)>> {
+    ) -> Option<(Vec<(CoreHandle, usize)>, Vec<(CoreHandle, usize)>)> {
         let mut out: Vec<(CoreHandle, usize)> = Vec::with_capacity(block.len());
+        let mut trailing_out: Vec<(CoreHandle, usize)> = Vec::new();
         let mut seen: HashSet<CoreHandle> = HashSet::with_capacity(block.len());
         let mut dfs_len = 0usize;
         let mut stack: Vec<(CoreHandle, usize, bool)> = vec![(element.clone(), 0, false)];
         while let Some((node, enter, expanded)) = stack.pop() {
             if expanded {
+                let mut trailing = 0usize;
+                while let Some(candidate) = block.get(dfs_len) {
+                    if seen.contains(candidate)
+                        || component_parent(candidate).as_ref() != Some(&node)
+                        || !children_of(candidate).is_empty()
+                    {
+                        break;
+                    }
+                    seen.insert(candidate.clone());
+                    out.push((candidate.clone(), 1));
+                    dfs_len += 1;
+                    trailing += 1;
+                }
+                if trailing > 0 {
+                    trailing_out.push((node.clone(), trailing));
+                }
                 out.push((node, dfs_len - enter));
                 continue;
             }
@@ -983,13 +1052,13 @@ impl PreorderState {
             }
             dfs_len += 1;
             stack.push((node.clone(), enter, true));
-            let mut kids = children_of(&node);
+            let mut kids = unique_children_of(&node);
             kids.reverse();
             for kid in kids {
                 stack.push((kid, 0, false));
             }
         }
-        (dfs_len == block.len()).then_some(out)
+        (dfs_len == block.len()).then_some((out, trailing_out))
     }
 }
 
@@ -1018,6 +1087,15 @@ pub(super) struct CommandTree {
     /// Maintained preorder state for `object_order` when the tree is in strict
     /// DFS preorder (UNIV-8216).
     pub(super) preorder: PreorderTrack,
+    /// Number of live objects with a non-local dependency or registration kind
+    /// (`None` before first check or after a full rebuild).
+    pub(super) non_local_count: Option<usize>,
+    /// Maintained dependency-order subtree sizes when the incremental derived
+    /// update path is active (UNIV-8216).
+    pub(super) dep_order: Option<artboard_incremental_rebuild::DepOrderState>,
+    /// Maintained raw drawable subtree sizes when `drawables` has not been
+    /// CSS-sorted (UNIV-8216).
+    pub(super) drawable_order: Option<artboard_incremental_rebuild::DrawableOrderState>,
     /// The motion definitions made by command, the motions playing and the
     /// exits.
     motions: artboard_motions::Motions,
@@ -1037,6 +1115,12 @@ pub(super) struct CommandTree {
 }
 
 impl CommandTree {
+    pub(super) fn invalidate_incremental_derived(&mut self) {
+        self.non_local_count = None;
+        self.dep_order = None;
+        self.drawable_order = None;
+    }
+
     pub(super) fn record_served_style(
         &mut self,
         machine: FollowingMachineWeak,
@@ -2698,6 +2782,17 @@ impl Artboard {
             timings.seating_or_move += create_seating;
             timings.create_non_seating = create_total.saturating_sub(create_seating);
         }
+        let mut incremental = if rebuilt {
+            artboard_incremental_rebuild::IncrementalSession::try_begin(
+                root,
+                &plan,
+                plays_motions,
+                binds_targets,
+                exits_started,
+            )
+        } else {
+            None
+        };
         // Nothing after `apply_creates` can fail. Every live machine bound to
         // this artboard comes from its one owner (`ArtboardDirtyState::bound_machines`),
         // pruning any dropped entries on every batch. Tell each before drops
@@ -2737,6 +2832,12 @@ impl Artboard {
                 gone,
             );
         }
+        if !plan.drops.is_empty()
+            && let Some(session) = incremental.as_mut()
+            && !session.before_drops(&plan)
+        {
+            incremental = None;
+        }
         #[cfg(test)]
         let t_drop = batch_timing_now();
         let mut removed = Vec::new();
@@ -2748,6 +2849,18 @@ impl Artboard {
         if let Some(t) = t_drop {
             timings.drop = t.elapsed();
         }
+        if !plan.drops.is_empty()
+            && let Some(session) = incremental.as_mut()
+            && !session.after_drops(&plan)
+        {
+            incremental = None;
+        }
+        if !plan.moves.is_empty()
+            && let Some(session) = incremental.as_mut()
+            && !session.before_moves(&plan)
+        {
+            incremental = None;
+        }
         #[cfg(test)]
         let t_move = batch_timing_now();
         let mut deformed = Vec::new();
@@ -2757,6 +2870,15 @@ impl Artboard {
         #[cfg(test)]
         if let Some(t) = t_move {
             timings.seating_or_move += t.elapsed();
+        }
+        if !plan.moves.is_empty()
+            && let Some(session) = incremental.as_mut()
+            && !session.after_moves(&plan)
+        {
+            incremental = None;
+        }
+        if let Some(session) = incremental.as_mut() {
+            session.before_sets(&plan);
         }
         #[cfg(test)]
         let t_set = batch_timing_now();
@@ -2786,14 +2908,26 @@ impl Artboard {
         }
         #[cfg(test)]
         let t_rebuild = batch_timing_now();
+        let mut ran_incremental = false;
         if rebuilt {
-            let status = Self::rebuild_derived_lists(root);
-            debug_assert_eq!(status, StatusCode::Ok, "a checked instance rebuilds");
+            if let Some(session) = incremental.as_mut()
+                && session.finish(&plan)
+            {
+                ran_incremental = true;
+            } else {
+                let status = Self::rebuild_derived_lists(root);
+                debug_assert_eq!(status, StatusCode::Ok, "a checked instance rebuilds");
+            }
         }
         #[cfg(test)]
         if let Some(t) = t_rebuild {
-            timings.rebuild = t.elapsed();
-            timings.rebuild_phases = last_rebuild_timings();
+            if ran_incremental {
+                timings.rebuild = incremental.as_ref().map_or(t.elapsed(), |s| s.elapsed());
+                timings.rebuild_phases = RebuildPhaseTimings::default();
+            } else {
+                timings.rebuild = t.elapsed();
+                timings.rebuild_phases = last_rebuild_timings();
+            }
             set_record_rebuild_timings(false);
         }
         #[cfg(test)]
@@ -3742,7 +3876,8 @@ impl Artboard {
         if !is_strict {
             return false;
         }
-        let mut block_sizes: Vec<Vec<(CoreHandle, usize)>> = Vec::with_capacity(items.len());
+        let mut block_sizes: Vec<(Vec<(CoreHandle, usize)>, Vec<(CoreHandle, usize)>)> =
+            Vec::with_capacity(items.len());
         for item in items {
             if item.element.is_type_of(LayoutComponentStyleBase::TYPE_KEY) {
                 return false;
@@ -3788,7 +3923,9 @@ impl Artboard {
         let mut before_s: Vec<bool> = vec![false; items.len()];
         let mut new_style_pos: Vec<(CoreHandle, usize)> = Vec::new();
         for (parent, group) in &by_parent {
-            let kids = children_of(parent);
+            let raw_kids = children_of(parent);
+            let kids = unique_children_of(parent);
+            let has_dup_style = raw_kids.len() != kids.len();
             if !kids
                 .first()
                 .is_some_and(|first| first.is_type_of(LayoutComponentStyleBase::TYPE_KEY))
@@ -3813,7 +3950,12 @@ impl Artboard {
             for &idx in group {
                 let is_before = match &items[idx].after {
                     SeatAfter::None => true,
-                    SeatAfter::Existing(after) if after == style => old_k > 0,
+                    SeatAfter::Existing(after) if after == style => {
+                        if has_dup_style {
+                            return false;
+                        }
+                        old_k > 0
+                    }
                     SeatAfter::Existing(after) => match old_ns_idx.get(after) {
                         Some(&pos) => pos < old_k,
                         None => return false,
@@ -3860,9 +4002,12 @@ impl Artboard {
         }
 
         let mut total_added = 0usize;
-        for (item, sizes) in items.iter().zip(block_sizes) {
+        for (item, (sizes, trailings)) in items.iter().zip(block_sizes) {
             for (handle, sz) in sizes {
                 state.subtree_sizes.insert(handle, sz);
+            }
+            for (handle, cnt) in trailings {
+                state.trailing_count.insert(handle, cnt);
             }
             let len = item.block.len();
             state.adjust_ancestors(root, &item.parent, len as isize);
@@ -4748,7 +4893,7 @@ impl Artboard {
                         state.preorder_pos(root, element),
                     ) {
                         let style_child_idx = if state.style_order_pos.contains_key(parent) {
-                            children_of(parent).iter().position(|c| c == element)
+                            unique_children_of(parent).iter().position(|c| c == element)
                         } else {
                             None
                         };
@@ -4827,6 +4972,7 @@ impl Artboard {
             for obj in gone {
                 state.subtree_sizes.remove(obj);
                 state.style_order_pos.remove(obj);
+                state.trailing_count.remove(obj);
             }
             state.tree_len = state.tree_len.saturating_sub(total_removed);
             root.with_downcast_mut::<Artboard, _>(|artboard| {

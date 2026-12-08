@@ -13,10 +13,10 @@
 //! through the tree the batch leaves.
 use super::artboard_commands::{
     CommandTree, ExistingSet, IdMark, IdRead, NewObject, Origin, Plan, PlannedMove, READ_AT_LOAD,
-    SetClass, Target, artboard_motions, asset_named, asset_taken_at_attach, id_read_again,
-    is_file_property, is_layout_kind, is_script_input_kind, listed, names_an_asset,
+    SetClass, Target, artboard_motions, asset_named, asset_taken_at_attach, command_route_property,
+    id_read_again, is_file_property, is_layout_kind, is_script_input_kind, listed, names_an_asset,
     no_change_callback, physics_named, refused_kind, registers_on_named, resolved_only_at_attach,
-    set_class, table_id_keys, value_accepted, value_fits, write_field,
+    set_class, table_id_keys, takes_named_asset, value_accepted, value_fits, write_field,
 };
 use super::*;
 use crate::mechanical_port::source::generated::{
@@ -562,7 +562,7 @@ impl Artboard {
                                 (*property).into(),
                             ),
                         };
-                        if !supported {
+                        if !supported && !command_route_property(kind, *property) {
                             return Err(refuse(BatchProblem::PropertyNotOnKind {
                                 kind,
                                 property: *property,
@@ -677,7 +677,9 @@ impl Artboard {
                                         property: *property,
                                     }));
                                 }
-                                if let Some((_, asset)) = asset {
+                                if let Some((_, asset)) = asset
+                                    && takes_named_asset(kind, *property)
+                                {
                                     creates[index].asset = Some(asset);
                                 }
                                 if let Some(physics) = physics {
@@ -766,6 +768,22 @@ impl Artboard {
                 BatchError {
                     command: created.command,
                     problem: BatchProblem::MissingScriptAsset,
+                },
+                &mut first_error,
+            );
+        }
+        // A new `Video` takes its video from a `Set` of `assetId` in the
+        // same batch, so check for a missing one only once every `Set` in
+        // the batch has been read.
+        if whole
+            && let Some(created) = creates.iter().find(|created| {
+                created.kind == crate::video::Video::TYPE_KEY && created.asset.is_none()
+            })
+        {
+            note(
+                BatchError {
+                    command: created.command,
+                    problem: BatchProblem::MissingVideoAsset,
                 },
                 &mut first_error,
             );

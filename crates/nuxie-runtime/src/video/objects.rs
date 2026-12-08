@@ -267,7 +267,25 @@ impl Video {
         self.showing_poster = true;
         self.refresh_poster();
     }
-    pub(crate) fn resolve_poster(&mut self, assets: &[CoreHandle]) -> bool {
+    /// Resolve what this video names by index among `assets`, its file's
+    /// assets: whether it is whole. Its `assetId` names a `VideoAsset`,
+    /// its starting settings and captions are valid, and it takes the
+    /// poster its `posterAssetId` names (`resolve_poster`). Import asks
+    /// this of a file's video, and a batch of a video it creates.
+    pub(crate) fn resolve_file_assets(&mut self, assets: &[CoreHandle]) -> bool {
+        assets
+            .get(self.asset_id() as usize)
+            .is_some_and(|asset| asset.is_type_of(VideoAsset::TYPE_KEY))
+            && self.playback.settings().valid()
+            && self.captions_valid()
+            && self.resolve_poster(assets)
+    }
+    /// What a file of this format version means for its image
+    /// (`Image::read_format_version`).
+    pub(crate) fn read_format_version(&mut self, major: i32, minor: i32) {
+        self.image.read_format_version(major, minor);
+    }
+    fn resolve_poster(&mut self, assets: &[CoreHandle]) -> bool {
         if self.poster_asset_id == u32::MAX {
             return true;
         }

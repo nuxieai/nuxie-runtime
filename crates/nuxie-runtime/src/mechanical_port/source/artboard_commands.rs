@@ -650,6 +650,17 @@ pub enum BatchProblem {
         property: u16,
         name: String,
     },
+    /// A `Video` names an asset in the file of another kind than the
+    /// property takes: for its `assetId` one that is not a `VideoAsset`,
+    /// for its `posterAssetId` one that is not an `ImageAsset`.
+    VideoAssetOfWrongKind {
+        property: u16,
+        name: String,
+    },
+    /// A `Video` is created in a batch without a `Set` of `assetId` naming
+    /// a `VideoAsset` in the file. A file's video without one is refused at
+    /// import (`Video::resolve_file_assets`).
+    MissingVideoAsset,
 }
 
 /// What a caller does instead of a batch refused as `ExitSplitsReference`.
@@ -1147,6 +1158,10 @@ const READ_WHEN_ATTACHED: &[(&str, &str)] = &[
     ("AnimationFollow", "rangeUnit"),
     ("AnimationFollow", "rangeStart"),
     ("AnimationFollow", "rangeEnd"),
+    // A video reads its autoplay into its playback's starting settings
+    // with its record (`Playback::configure_starting_settings`); a loaded
+    // one has started from them.
+    ("Video", "autoplay"),
 ];
 
 /// Properties read at each use whose change nothing reports: the kind has
@@ -1581,6 +1596,10 @@ pub(super) fn is_file_property(kind: u16, property: u16) -> bool {
 /// asset, so a batch names the asset by name (`CommandValue::Asset`) and a
 /// number is refused (`NamesAnAsset`).
 const ASSET_ID_PROPERTIES: &[(&str, &str, &str)] = &[
+    // A video names the video it plays and the image it shows until its
+    // first frame. Listed before `Image`, which a video is.
+    ("Video", "assetId", "VideoAsset"),
+    ("Video", "posterAssetId", "ImageAsset"),
     ("TextStyle", "fontAssetId", "FontAsset"),
     ("Image", "assetId", "ImageAsset"),
     // A scripted drawable (a scripted layout is one) and a scripted path
@@ -1606,6 +1625,60 @@ pub(super) fn asset_taken_at_attach(kind: u16) -> bool {
             .iter()
             .any(|owner| definition.is_a(owner))
     })
+}
+
+/// Asset properties a kind does not take as the asset it lists itself on
+/// (its `FileAssetReferencer`) but resolves by the index it holds when
+/// attached, as import resolves it: a video's poster
+/// (`Video::resolve_file_assets`).
+const ASSETS_RESOLVED_BY_INDEX: &[(&str, &str)] = &[("Video", "posterAssetId")];
+
+/// Whether an object of `kind` created by a batch takes the asset a `Set`
+/// of `property` names as the asset it lists itself on, before it is
+/// attached (`NewObject::asset`).
+pub(super) fn takes_named_asset(kind: u16, property: u16) -> bool {
+    !listed(ASSETS_RESOLVED_BY_INDEX, kind, property)
+}
+
+/// Properties a kind reads from its record that the registry does not
+/// list as its own or type, so that what files load is unchanged
+/// (`CoreRegistry::object_supports_property`, `property_field_id`): a
+/// batch writes them on the command route only, each a whole number
+/// (`value_fits`). A video's starting settings, read with its record
+/// (`Video::deserialize`).
+const COMMAND_ROUTE_PROPERTIES: &[(&str, &str)] =
+    &[("Video", "autoplay"), ("Video", "posterAssetId")];
+
+/// Whether a `Set` may write `property` of `kind` though the registry does
+/// not list it (`COMMAND_ROUTE_PROPERTIES`).
+pub(super) fn command_route_property(kind: u16, property: u16) -> bool {
+    listed(COMMAND_ROUTE_PROPERTIES, kind, property)
+}
+
+/// The assets of the file `root` was made from, in the file's order: the
+/// indexes a file writes for them.
+pub(super) fn file_assets(root: &CoreHandle) -> Option<Vec<CoreHandle>> {
+    root.with_downcast::<Artboard, _>(Artboard::file)
+        .and_then(|file| file.with_file(|file| file.assets().to_vec()))
+}
+
+/// What a name of an asset of another kind than `property` of `kind` takes
+/// is refused as, for the kinds that say so; for the others the name is
+/// unknown (`UnknownAsset`).
+fn asset_of_wrong_kind(kind: u16, property: u16, name: &str) -> Option<BatchProblem> {
+    let name = name.to_owned();
+    match kind {
+        crate::script_input_media::ScriptInputImage::TYPE_KEY => {
+            Some(BatchProblem::AssetNotImage { property, name })
+        }
+        crate::script_input_media::ScriptInputVideo::TYPE_KEY => {
+            Some(BatchProblem::AssetNotVideo { property, name })
+        }
+        crate::video::Video::TYPE_KEY => {
+            Some(BatchProblem::VideoAssetOfWrongKind { property, name })
+        }
+        _ => None,
+    }
 }
 
 /// The type key of the asset kind `property` of `kind` names, when it
@@ -1638,42 +1711,22 @@ pub(super) fn asset_named(
         name: name.to_owned(),
     };
     let asset_kind = asset_kind_named(kind, property).ok_or_else(unknown)?;
-    let assets = root
-        .with_downcast::<Artboard, _>(Artboard::file)
-        .and_then(|file| file.with_file(|file| file.assets().to_vec()))
-        .ok_or_else(unknown)?;
-    let mut named = assets.iter().enumerate().filter(|(_, asset)| {
-        asset.is_type_of(asset_kind)
-            && CoreRegistry::get_string_handle(asset, i32::from(AssetBase::NAME_PROPERTY_KEY))
-                .is_some_and(|asset_name| asset_name == name)
-    });
+    let assets = file_assets(root).ok_or_else(unknown)?;
+    let is_named = |asset: &CoreHandle| {
+        CoreRegistry::get_string_handle(asset, i32::from(AssetBase::NAME_PROPERTY_KEY))
+            .is_some_and(|asset_name| asset_name == name)
+    };
+    let mut named = assets
+        .iter()
+        .enumerate()
+        .filter(|(_, asset)| asset.is_type_of(asset_kind) && is_named(asset));
     let Some((index, asset)) = named.next() else {
-        if matches!(
-            kind,
-            crate::script_input_media::ScriptInputImage::TYPE_KEY
-                | crate::script_input_media::ScriptInputVideo::TYPE_KEY
-        ) {
-            let has_other_kind = assets.iter().any(|asset| {
-                CoreRegistry::get_string_handle(asset, i32::from(AssetBase::NAME_PROPERTY_KEY))
-                    .is_some_and(|asset_name| asset_name == name)
-            });
-            if has_other_kind {
-                return Err(
-                    if kind == crate::script_input_media::ScriptInputImage::TYPE_KEY {
-                        BatchProblem::AssetNotImage {
-                            property,
-                            name: name.to_owned(),
-                        }
-                    } else {
-                        BatchProblem::AssetNotVideo {
-                            property,
-                            name: name.to_owned(),
-                        }
-                    },
-                );
-            }
-        }
-        return Err(unknown());
+        return Err(assets
+            .iter()
+            .any(is_named)
+            .then(|| asset_of_wrong_kind(kind, property, name))
+            .flatten()
+            .unwrap_or_else(unknown));
     };
     if named.next().is_some() {
         return Err(BatchProblem::AmbiguousAsset {
@@ -1800,7 +1853,6 @@ const REFUSED_KINDS: &[(&str, &str)] = &[
         "belongs to the backboard; a scroll constraint takes it at import",
     ),
     ("AudioEvent", "plays an audio asset, tied at import"),
-    ("Video", "plays a media asset, tied at import"),
     (
         "PaintImage",
         "paints an image asset or an artboard, tied at import",
@@ -1970,7 +2022,13 @@ pub(super) fn write_field(
 
 /// Whether `value` fits property `property` of `kind`.
 pub(super) fn value_fits(kind: u16, property: u16, value: &CommandValue) -> bool {
-    let field = CoreRegistry::property_field_id(property.into());
+    // A property only the command route writes is a whole number, which
+    // the registry does not list, so that what files load is unchanged.
+    let field = if command_route_property(kind, property) {
+        crate::mechanical_port::source::core::field_types::core_uint_type::CoreUintType::ID
+    } else {
+        CoreRegistry::property_field_id(property.into())
+    };
     let declared = schema_property(kind, property).map(|property| property.declared_type);
     let table_id = is_table_id(kind, property);
     // Field kinds: uint and id 0, string and bytes 1, double 2, color 3,
@@ -2706,6 +2764,12 @@ impl Artboard {
         if let Some(image) = object.as_registry_any_mut().downcast_mut::<Image>() {
             image.read_format_version(major, minor);
         }
+        if let Some(video) = object
+            .as_registry_any_mut()
+            .downcast_mut::<crate::video::Video>()
+        {
+            video.read_format_version(major, minor);
+        }
         if let Some(layout) = object.as_layout_component_mut() {
             layout.read_format_version(major, minor);
         }
@@ -2752,6 +2816,28 @@ impl Artboard {
                         asset.clone(),
                     );
                 debug_assert!(taken, "a kind that names an asset takes one");
+            }
+        }
+        // A created video, holding its video, resolves the assets it names
+        // by index as import resolves a file's (its poster among them), from
+        // the same file's assets.
+        let videos: Vec<&CoreHandle> = plan
+            .creates
+            .iter()
+            .filter(|created| created.kind == crate::video::Video::TYPE_KEY)
+            .filter_map(|created| created.handle.as_ref())
+            .collect();
+        if !videos.is_empty() {
+            let assets = file_assets(root).unwrap_or_default();
+            for video in videos {
+                let whole = video.with_downcast_mut::<crate::video::Video, _>(|video| {
+                    video.resolve_file_assets(&assets)
+                });
+                debug_assert_eq!(
+                    whole,
+                    Some(true),
+                    "the check named a video asset and a poster image of the file"
+                );
             }
         }
         // Each scroll constraint a `Set` named physics for takes its own

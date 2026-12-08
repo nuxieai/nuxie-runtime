@@ -10041,7 +10041,6 @@ fn refuses_kinds_tied_at_import() {
         "ViewModelInstance",
         "ElasticScrollPhysics",
         "AudioEvent",
-        "Video",
         "PaintImage",
         "TextStyleGlobal",
     ] {

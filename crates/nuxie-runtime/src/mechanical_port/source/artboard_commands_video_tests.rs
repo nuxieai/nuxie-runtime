@@ -222,6 +222,7 @@ fn a_made_video_with_a_poster_and_autoplay_draws_its_poster_then_plays_as_the_fi
     let (file_snapshots, file_first, _) = file.snapshots_and_first();
     let (live_snapshots, live_first, _) = live.snapshots_and_first();
     assert_eq!(first_difference(&file_snapshots, &live_snapshots), None);
+    assert_eq!(file_first, live_first);
     assert!(
         live_first.contains("drawImage"),
         "the poster draws before any frame: {live_first}"
@@ -261,7 +262,8 @@ fn a_made_video_without_autoplay_stays_paused_on_its_poster() {
     let (actions, state) = open(&live);
     assert_eq!(open(&file), (actions.clone(), state));
     assert!(!actions.contains(&DecoderAction::Play), "{actions:?}");
-    assert_eq!(state, PlaybackState::Paused);
+    // Ready, not playing: the decoder was never asked to play.
+    assert_eq!(state, PlaybackState::Ready);
     let poster = live.frame(0.0);
     assert!(poster.contains("drawImage"), "the poster draws: {poster}");
     for seconds in [0.1, 0.5, 1.0] {

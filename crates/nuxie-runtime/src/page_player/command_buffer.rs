@@ -1142,6 +1142,8 @@ pub fn batch_problem_code(problem: &BatchProblem) -> u32 {
         BatchProblem::MissingScriptAsset => 88,
         BatchProblem::AssetNotImage { .. } => 89,
         BatchProblem::AssetNotVideo { .. } => 90,
+        BatchProblem::VideoAssetOfWrongKind { .. } => 91,
+        BatchProblem::MissingVideoAsset => 92,
     }
 }
 

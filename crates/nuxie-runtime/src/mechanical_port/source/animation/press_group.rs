@@ -6,7 +6,9 @@
 //! (docs/CSS_LAYOUT.md, 4.8). The machine reports what the box took by its
 //! name (`PressReport`): a tap when a press ends as a tap, a screen reader's
 //! tap as the same tap, and for a pressable `TextInput` a change with its
-//! whole text on each edit and a submit on Return.
+//! whole text on each edit and a submit on Return. A text run whose own
+//! `pressable` (60050) is set takes presses the same way, on its glyphs' hit,
+//! and is reported by its own name (UNIV-8235).
 
 use crate::mechanical_port::source::{
     animation::state_machine_instance::{
@@ -26,6 +28,7 @@ use crate::mechanical_port::source::{
         semantic_data::{SemanticData, SemanticListenerRef},
         semantic_listener::SemanticListener,
     },
+    text::text_value_run::TextValueRun,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -73,15 +76,21 @@ impl PressReport {
     }
 }
 
-/// The element a `LayoutCssStyle` record makes pressable: its parent, when
-/// the record says `pressable`.
-pub(crate) fn pressable_element(record: &CoreHandle) -> Option<CoreHandle> {
-    if !says_pressable(record) {
-        return None;
+/// The pressable element `object` names, the one rule of what is pressable:
+/// a `LayoutCssStyle` record's parent, when the record says `pressable`; or
+/// a text run, when the run's own `pressable` is set (UNIV-8235), as a run
+/// cannot hold a CSS record.
+pub(crate) fn pressable_element(object: &CoreHandle) -> Option<CoreHandle> {
+    if says_pressable(object) {
+        return object
+            .with(|record| record.as_component()?.parent_handle())
+            .flatten();
     }
-    record
-        .with(|record| record.as_component()?.parent_handle())
+    let run_pressable = object
+        .with(|object| object.as_text_value_run().map(TextValueRun::pressable))
         .flatten()
+        .unwrap_or(false);
+    run_pressable.then(|| object.clone())
 }
 
 /// Whether `field` is a text input made pressable by its own record.

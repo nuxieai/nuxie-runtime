@@ -1569,6 +1569,33 @@ pub(super) fn is_command_passthrough_property(kind: u16, property: u16) -> bool 
         )
 }
 
+/// Whether a batch's `Set` takes `property` on `object` (of `kind`): a
+/// property the object supports (`CoreRegistry::object_supports_property`),
+/// or one only a batch writes (`is_batch_only_property`).
+pub(super) fn batch_sets_property(
+    object: &dyn crate::mechanical_port::source::generated::core_registry::CoreRegistryObject,
+    kind: u16,
+    property: u16,
+) -> bool {
+    CoreRegistry::object_supports_property(object, property.into())
+        || is_batch_only_property(kind, property)
+}
+
+/// Our layer (UNIV-8235): a property only a batch's `Set` writes, which
+/// `CoreRegistry::object_supports_property` leaves out so a keyed, bound or
+/// driver write of it stays refused, as for Rive-made files: a text run's
+/// `pressable`, which bound machines read only when they derive their
+/// presses again after the batch's rebuild (`SET_CLASSES`).
+fn is_batch_only_property(kind: u16, property: u16) -> bool {
+    use crate::mechanical_port::source::text::text_value_run::TextValueRun;
+    property == TextValueRun::PRESSABLE_PROPERTY_KEY
+        && (kind == TextValueRun::TYPE_KEY
+            || crate::mechanical_port::source::core::Core::has_ancestor(
+                kind,
+                TextValueRun::TYPE_KEY,
+            ))
+}
+
 /// Whether a command `Set` can write `property` of `kind`: a property its
 /// decoder reads, or an accepted bitmask passthrough
 /// (`is_command_passthrough_property`). The others are the runtime's own

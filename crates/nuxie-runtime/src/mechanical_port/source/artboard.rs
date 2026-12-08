@@ -30,6 +30,58 @@ thread_local! {
     static FOCUS_TREE_BUILDS: Cell<u64> = const { Cell::new(0) };
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct RebuildPhaseTimings {
+    pub(crate) forget: std::time::Duration,
+    pub(crate) collect_special: std::time::Duration,
+    pub(crate) clips_and_masks: std::time::Duration,
+    pub(crate) tree_cascades: std::time::Duration,
+    pub(crate) wire_dependencies: std::time::Duration,
+    pub(crate) derive_drawables: std::time::Duration,
+    pub(crate) sort_dependencies: std::time::Duration,
+    pub(crate) draw_targets: std::time::Duration,
+    pub(crate) component_graph: std::time::Duration,
+    pub(crate) owes_build_and_clips: std::time::Duration,
+}
+
+#[cfg(test)]
+thread_local! {
+    static RECORD_REBUILD_TIMINGS: Cell<bool> = const { Cell::new(false) };
+    static LAST_REBUILD_TIMINGS: Cell<RebuildPhaseTimings> =
+        const { Cell::new(RebuildPhaseTimings {
+            forget: std::time::Duration::ZERO,
+            collect_special: std::time::Duration::ZERO,
+            clips_and_masks: std::time::Duration::ZERO,
+            tree_cascades: std::time::Duration::ZERO,
+            wire_dependencies: std::time::Duration::ZERO,
+            derive_drawables: std::time::Duration::ZERO,
+            sort_dependencies: std::time::Duration::ZERO,
+            draw_targets: std::time::Duration::ZERO,
+            component_graph: std::time::Duration::ZERO,
+            owes_build_and_clips: std::time::Duration::ZERO,
+        }) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_record_rebuild_timings(enabled: bool) {
+    RECORD_REBUILD_TIMINGS.with(|flag| flag.set(enabled));
+    if enabled {
+        LAST_REBUILD_TIMINGS.with(|slot| slot.set(RebuildPhaseTimings::default()));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn last_rebuild_timings() -> RebuildPhaseTimings {
+    LAST_REBUILD_TIMINGS.with(Cell::get)
+}
+
+#[cfg(test)]
+#[inline]
+fn rebuild_timing_now() -> Option<std::time::Instant> {
+    RECORD_REBUILD_TIMINGS.with(|flag| flag.get().then(std::time::Instant::now))
+}
+
 use crate::mechanical_port::source::{
     advance_flags::AdvanceFlags,
     advancing_component::{AdvancingComponent, AdvancingComponentHandle, QuietState},
@@ -2479,20 +2531,36 @@ impl Artboard {
             root: root.clone(),
             instance: None,
         };
+        #[cfg(test)]
+        let mut phase_timings = RebuildPhaseTimings::default();
+        #[cfg(test)]
+        let t_forget = rebuild_timing_now();
         let objects: Vec<CoreHandle> = root
             .with_downcast::<Artboard, _>(|artboard| {
                 artboard.objects.iter().flatten().cloned().collect()
             })
             .unwrap_or_default();
         Self::forget_derived_lists(root, &objects);
+        #[cfg(test)]
+        if let Some(t) = t_forget {
+            phase_timings.forget = t.elapsed();
+        }
 
+        #[cfg(test)]
+        let t_special = rebuild_timing_now();
         let mut component_draw_rules = HashMap::<CoreHandle, CoreHandle>::new();
         for object in &objects {
             Self::collect_special_object(root, object, &context, &mut component_draw_rules);
         }
+        #[cfg(test)]
+        if let Some(t) = t_special {
+            phase_timings.collect_special = t.elapsed();
+        }
         // Clipping shapes and layer masks register as their on_added_clean
         // does. Each kind writes its own lists, so clips then masks, each in
         // table order, leaves every list in the order the first build left it.
+        #[cfg(test)]
+        let t_clips = rebuild_timing_now();
         for object in &objects {
             object.with_mut(|object| {
                 if let Some(clip) = object.as_clipping_shape_mut() {
@@ -2507,6 +2575,12 @@ impl Artboard {
                 },
             );
         }
+        #[cfg(test)]
+        if let Some(t) = t_clips {
+            phase_timings.clips_and_masks = t.elapsed();
+        }
+        #[cfg(test)]
+        let t_cascades = rebuild_timing_now();
         let ordered = root
             .with_downcast::<Artboard, _>(Artboard::ordered_objects)
             .unwrap_or_default();
@@ -2519,14 +2593,34 @@ impl Artboard {
         // commits bounds (`update_pass_handle` lays out before `Artboard::update`
         // runs `LAYOUT_STYLE`).
         Self::cascade_layout_style_for(root);
+        #[cfg(test)]
+        if let Some(t) = t_cascades {
+            phase_timings.tree_cascades = t.elapsed();
+        }
+        #[cfg(test)]
+        let t_wire = rebuild_timing_now();
         Self::wire_dependencies_again(&ordered);
+        #[cfg(test)]
+        if let Some(t) = t_wire {
+            phase_timings.wire_dependencies = t.elapsed();
+        }
         Self::derive_draw_and_dependency_lists(root, &component_draw_rules, DependencySort::InFull);
+        #[cfg(test)]
+        if RECORD_REBUILD_TIMINGS.with(Cell::get) {
+            let derived = LAST_REBUILD_TIMINGS.with(Cell::get);
+            phase_timings.derive_drawables = derived.derive_drawables;
+            phase_timings.sort_dependencies = derived.sort_dependencies;
+            phase_timings.draw_targets = derived.draw_targets;
+            phase_timings.component_graph = derived.component_graph;
+        }
         // A path, a path composer or a paint's effects may have put off
         // their build in an earlier update, while their shape was
         // transparent. What the batch attached (a clip source's flag, a
         // follow path's, a paint's color) may forbid putting it off; a file
         // that had it at load never did. Each that owes its build takes
         // path dirt and builds now.
+        #[cfg(test)]
+        let t_owes = rebuild_timing_now();
         for object in &objects {
             if crate::mechanical_port::source::shapes::path::Path::owes_build_occurrence(object) {
                 crate::mechanical_port::source::component::ComponentOccurrenceHandle::Authored(
@@ -2586,6 +2680,11 @@ impl Artboard {
             artboard.dirty_state.mark_components_dirty();
             artboard.dirty_state.mark_css_draw_order_dirty();
         });
+        #[cfg(test)]
+        if let Some(t) = t_owes {
+            phase_timings.owes_build_and_clips = t.elapsed();
+            LAST_REBUILD_TIMINGS.with(|slot| slot.set(phase_timings));
+        }
         StatusCode::Ok
     }
 
@@ -2839,6 +2938,8 @@ impl Artboard {
         component_draw_rules: &HashMap<CoreHandle, CoreHandle>,
         sort: DependencySort,
     ) {
+        #[cfg(test)]
+        let t_drawables = rebuild_timing_now();
         let mut drawables = Vec::new();
         let mut clipping_shapes = Vec::new();
         let mut layer_masks = Vec::new();
@@ -2963,6 +3064,10 @@ impl Artboard {
             }
         }
 
+        #[cfg(test)]
+        let derive_drawables_dur = t_drawables.map(|t| t.elapsed()).unwrap_or_default();
+        #[cfg(test)]
+        let t_sort_deps = rebuild_timing_now();
         root.with_downcast_mut::<Artboard, _>(|artboard| {
             artboard.drawables = drawables;
             artboard.clipping_shapes.clear();
@@ -2975,6 +3080,10 @@ impl Artboard {
             }
             artboard.sort_dependencies(sort);
         });
+        #[cfg(test)]
+        let sort_deps_dur = t_sort_deps.map(|t| t.elapsed()).unwrap_or_default();
+        #[cfg(test)]
+        let t_draw_targets = rebuild_timing_now();
         let rules_list: Vec<CoreHandle> = objects
             .iter()
             .filter_map(|object| component_draw_rules.get(object).cloned())
@@ -3042,6 +3151,10 @@ impl Artboard {
                     )
                 }) { artboard.draw_targets.push_back(target); }
         });
+        #[cfg(test)]
+        let draw_targets_dur = t_draw_targets.map(|t| t.elapsed()).unwrap_or_default();
+        #[cfg(test)]
+        let t_graph = rebuild_timing_now();
         // Every edge is in place now (including the DrawTarget edges above).
         // Build without an Artboard borrow: the order includes the root itself.
         if let Some((order, dirty, pending)) = root.with_downcast::<Artboard, _>(|artboard| {
@@ -3066,6 +3179,18 @@ impl Artboard {
             }
             root.with_downcast_mut::<Artboard, _>(|artboard| {
                 artboard.component_graph = Some(graph);
+            });
+        }
+        #[cfg(test)]
+        if let Some(t) = t_graph {
+            let graph_dur = t.elapsed();
+            LAST_REBUILD_TIMINGS.with(|slot| {
+                let mut timings = slot.get();
+                timings.derive_drawables = derive_drawables_dur;
+                timings.sort_dependencies = sort_deps_dur;
+                timings.draw_targets = draw_targets_dur;
+                timings.component_graph = graph_dur;
+                slot.set(timings);
             });
         }
     }

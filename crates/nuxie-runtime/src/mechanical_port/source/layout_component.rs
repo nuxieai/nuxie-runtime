@@ -167,6 +167,35 @@ pub fn joins_layout_through_container(
         & crate::mechanical_port::source::drawable_flag::DrawableFlag::PARTICIPATES_IN_LAYOUT.0 != 0
 }
 
+/// The layout box that lays out `component`, by the rule the layout pass
+/// collects a box's layout children with (`layout_providers_children_with_solo`),
+/// run upward: its parent when that is a box; else, when it joins through
+/// containers (`joins_layout_through_container`: a list only when flagged),
+/// the nearest box above it through groups and solos
+/// (`is_transparent_layout_container`). None when no box lays it out.
+pub fn layout_parent_of(
+    component: &dyn crate::mechanical_port::source::core::CoreObject,
+) -> Option<CoreHandle> {
+    let direct = component.component_parent_handle()?;
+    if direct.is_type_of(LayoutComponentBase::TYPE_KEY) {
+        return Some(direct);
+    }
+    if !joins_layout_through_container(component) {
+        return None;
+    }
+    let mut parent = Some(direct);
+    while let Some(owner) = parent {
+        if owner.is_type_of(LayoutComponentBase::TYPE_KEY) {
+            return Some(owner);
+        }
+        if !is_transparent_layout_container(&owner) {
+            return None;
+        }
+        parent = owner.with(|owner| owner.component_parent_handle())?;
+    }
+    None
+}
+
 /// A provider, or a transparent container containing one. All Solo options
 /// count, including inactive options, so switching does not change the answer.
 pub fn reaches_layout_provider(component: &CoreHandle) -> bool {
@@ -7916,6 +7945,25 @@ impl LayoutComponent {
                 .unwrap()
                 .set_layout_flag(LayoutComponentFlags::ForceUpdateLayoutBounds, false)
         });
+    }
+
+    /// Our layer (UNIV-8218): the box that passes layout animation and
+    /// direction into `node`, as the layout pass's own cascade reaches it:
+    /// the box that lays it out (`layout_parent_of`) or, for an artboard
+    /// mounted in a host, the box that lays out that host. A host that is no
+    /// layout child at all (a nested artboard without layout) or that no box
+    /// lays out (a list outside layout) passes nothing in, and `node` is its
+    /// own source. A row's first cascade
+    /// (`ArtboardComponentList::host_row_occurrence`) and a batch's
+    /// (`Artboard::cascade_layout_style_for`) both take their source here.
+    pub fn cascade_source_of(node: &CoreHandle) -> CoreHandle {
+        let laid_out = node
+            .with_downcast::<Artboard, _>(Artboard::host)
+            .flatten()
+            .unwrap_or_else(|| node.clone());
+        crate::mechanical_port::source::layout::layout_node_provider::from_component(&laid_out)
+            .and_then(|_| laid_out.with(layout_parent_of).flatten())
+            .unwrap_or_else(|| node.clone())
     }
 
     /// Cascade layout animation and direction from `source` into `target` and

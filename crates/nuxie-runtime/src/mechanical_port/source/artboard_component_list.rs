@@ -93,9 +93,7 @@ use crate::mechanical_port::source::{
         layout_enums::{LayoutDirection, LayoutStyleInterpolation},
         layout_node_provider::{LayoutNodeProvider, LayoutNodeProviderState},
     },
-    layout_component::{
-        LayoutComponent, is_transparent_layout_container, joins_layout_through_container,
-    },
+    layout_component::{LayoutComponent, layout_parent_of},
     math::{aabb::Aabb, mat2d::Mat2D, vec2d::Vec2D},
     renderer::Renderer,
     resetting_component::ResettingComponent,
@@ -2969,10 +2967,7 @@ impl ArtboardComponentList {
             })
             .expect("live ArtboardComponentList");
         // Cascade before the new row's first state-machine advance and layout solve.
-        let from = owner
-            .with_downcast::<Self, _>(Self::layout_parent_handle)
-            .flatten()
-            .unwrap_or_else(|| artboard.core_handle().clone());
+        let from = LayoutComponent::cascade_source_of(&artboard.core_handle());
         LayoutComponent::cascade_layout_style_from_occurrence(&from, &artboard.core_handle());
     }
 
@@ -3526,25 +3521,9 @@ impl ArtboardComponentList {
             .unwrap_or(true)
     }
 
+    /// The box that lays out this list (`layout_parent_of`).
     pub fn layout_parent_handle(&self) -> Option<CoreHandle> {
-        let direct = self.component().parent_handle()?;
-        if direct.is_type_of(crate::mechanical_port::source::generated::layout_component_base::LayoutComponentBase::TYPE_KEY) {
-            return Some(direct);
-        }
-        if !joins_layout_through_container(self) {
-            return None;
-        }
-        let mut parent = Some(direct);
-        while let Some(owner) = parent {
-            if owner.is_type_of(crate::mechanical_port::source::generated::layout_component_base::LayoutComponentBase::TYPE_KEY) {
-                return Some(owner);
-            }
-            if !is_transparent_layout_container(&owner) {
-                return None;
-            }
-            parent = owner.with(|owner| owner.component_parent_handle())?;
-        }
-        None
+        layout_parent_of(self)
     }
 
     fn layout_parent_ref<R>(&self, use_parent: impl FnOnce(&LayoutComponent) -> R) -> Option<R> {

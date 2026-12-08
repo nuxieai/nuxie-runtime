@@ -319,12 +319,14 @@ impl ListenerGroupBehavior for PressGroup {
                         self.add_press_look_pointer(pointer_id);
                     }
                 }
-            } else if hit_event == ListenerType::Up
-                && pointer.phase.get() == GestureClickPhase::Down
-                && pointer.button.get() == button
-            {
-                pointer.phase.set(GestureClickPhase::Clicked);
-                self.remove_press_look_pointer(pointer_id);
+                self.gesture.consume();
+            } else if hit_event == ListenerType::Up {
+                if pointer.phase.get() == GestureClickPhase::Down && pointer.button.get() == button
+                {
+                    pointer.phase.set(GestureClickPhase::Clicked);
+                    self.remove_press_look_pointer(pointer_id);
+                }
+                self.gesture.consume();
             }
         } else if (hit_event == ListenerType::Down || hit_event == ListenerType::Up)
             && (pointer.phase.get() != GestureClickPhase::Down || pointer.button.get() == button)

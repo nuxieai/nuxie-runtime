@@ -2837,6 +2837,19 @@ type HitTextRun = HitExpandable;
 type HitLayout = HitDrawable;
 type HitTextStyleTarget = HitDrawable;
 
+fn component_tree_depth(handle: &CoreHandle) -> usize {
+    let mut depth = 0;
+    let mut current = handle.clone();
+    while let Some(parent) = current
+        .with(|object| object.component_parent_handle())
+        .flatten()
+    {
+        depth += 1;
+        current = parent;
+    }
+    depth
+}
+
 impl HitDrawable {
     fn scroll_proxy_for(
         &self,
@@ -2895,10 +2908,44 @@ impl HitDrawable {
     /// Add a press group and mark this hit as an opaque cover that never
     /// early-outs on pointer moves: one fact for a press group's opacity and
     /// no-early-out, leaving `add_listener` untouched for non-press listeners.
+    ///
+    /// When multiple press groups attach to the same hit (for example a
+    /// pressable `Text` and a pressable `TextValueRun` inside it), keep deeper
+    /// elements ahead of their ancestors so the inner pressable claims the
+    /// press look and reports its tap first, matching nested pressable boxes
+    /// (UNIV-8260).
     fn add_press_group(&self, group: RuntimeListenerGroupHandle) {
         self.add_listener(group);
         self.is_opaque.set(true);
         self.can_early_out.set(false);
+        self.order_last_press_group();
+    }
+
+    fn order_last_press_group(&self) {
+        let mut listeners = self.listeners.borrow_mut();
+        let len = listeners.len();
+        if len < 2 {
+            return;
+        }
+        let Some(new_element) = listeners[len - 1].with_group(|group| group.press_element()) else {
+            return;
+        };
+        let has_earlier_press = listeners[..len - 1]
+            .iter()
+            .any(|group| group.with_group(|group| group.press_element().is_some()));
+        if !has_earlier_press {
+            return;
+        }
+        let new_depth = component_tree_depth(&new_element);
+        let insert_at = listeners[..len - 1].iter().position(|group| {
+            group
+                .with_group(|group| group.press_element())
+                .is_some_and(|existing| component_tree_depth(&existing) < new_depth)
+        });
+        if let Some(index) = insert_at {
+            let group = listeners.pop().expect("len >= 2");
+            listeners.insert(index, group);
+        }
     }
 
     fn add_listener(&self, group: RuntimeListenerGroupHandle) {
@@ -2939,12 +2986,9 @@ impl HitDrawable {
                     .with(|listener| listener.state_machine_listener_listens_to_button(button))
                     .flatten()
                     .unwrap_or(false),
-                // A press group hears the primary button (press_group.rs);
-                // gated on `self.in_css` so non-CSS hits skip the vtable call.
-                None if self.in_css => {
-                    button == PointerButton::Primary && group.press_element().is_some()
-                }
-                None => false,
+                // A press group hears the primary button (press_group.rs),
+                // including a pressable text run outside a CSS box (UNIV-8260).
+                None => button == PointerButton::Primary && group.press_element().is_some(),
             })
         })
     }
@@ -2983,7 +3027,15 @@ impl HitDrawable {
         let mut blocking = false;
         for listener in self.listeners.borrow().clone() {
             if listener.with_group(|listener| {
-                listener.is_consumed() || listener.is_pointer_disabled(pointer_id)
+                listener.is_consumed()
+                    || listener.is_pointer_disabled(pointer_id)
+                    // A press group attached to multiple hits (such as a pressable
+                    // Text across its runs) defers to whichever hit is actually
+                    // hovered so occlusion and child-before-parent order hold
+                    // (UNIV-8260).
+                    || (!self.is_hovered.get()
+                        && listener.press_element().is_some()
+                        && listener.is_pointer_hovered(pointer_id))
             }) {
                 continue;
             }

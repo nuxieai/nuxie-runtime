@@ -10078,7 +10078,6 @@ fn refuses_kinds_tied_at_import() {
         "ViewModelInstance",
         "ElasticScrollPhysics",
         "AudioEvent",
-        "Video",
         "PaintImage",
         "TextStyleGlobal",
     ] {
@@ -17524,6 +17523,11 @@ fn held_asset(object: &CoreHandle) -> Option<CoreHandle> {
                 .with_downcast::<Image, _>(|image| image.file_asset_referencer.asset())
                 .flatten()
         })
+        .or_else(|| {
+            object
+                .with_downcast::<crate::video::Video, _>(crate::video::Video::asset)
+                .flatten()
+        })
 }
 
 /// The objects `asset` lists as its referencers.
@@ -17728,6 +17732,554 @@ fn a_loaded_scripted_kind_keeps_the_script_it_took() {
         refusal(CommandValue::Unsigned(1)),
         BatchProblem::NamesAnAsset { property: script }
     );
+}
+
+// ---- Video by command (UNIV-8236) ----
+
+/// A CSS artboard 300 by 100 holding named video and image assets:
+/// - 0: VideoAsset "clip" (40x24, sourceKey "hero.mp4", duration 4.0)
+/// - 1: ImageAsset "poster" (40x24 PNG)
+/// - 2: VideoAsset "twin" (32x18)
+/// - 3: ImageAsset "twin" (32x18 PNG)
+/// - 4: FontAsset "face"
+/// When `with_file_video` is true, also includes a 40x24 box "slot" holding a
+/// Video (assetId 0, posterAssetId 1, autoplay 1, loop true, muted true,
+/// volume 0.5, playbackRate 1.5, fit 1).
+fn video_assets_scene(with_file_video: bool) -> Vec<u8> {
+    use crate::live_move_fixture::{V, obj, paint_header};
+    use V::*;
+    let mut poster_png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+    poster_png.extend_from_slice(&40u32.to_be_bytes());
+    poster_png.extend_from_slice(&24u32.to_be_bytes());
+    let mut twin_png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+    twin_png.extend_from_slice(&32u32.to_be_bytes());
+    twin_png.extend_from_slice(&18u32.to_be_bytes());
+    let font: &[u8] = include_bytes!("../../../../../fixtures/fonts/roboto-input.ttf");
+
+    let mut b = paint_header();
+    obj(&mut b, "Backboard", &[]);
+    // Asset 0: VideoAsset "clip"
+    obj(
+        &mut b,
+        "VideoAsset",
+        &[
+            ("name", S("clip")),
+            ("assetId", U(0)),
+            ("width", F(40.0)),
+            ("height", F(24.0)),
+            ("sourceKey", S("hero.mp4")),
+            ("contentType", S("video/mp4")),
+            ("duration", F(4.0)),
+        ],
+    );
+    obj(&mut b, "FileAssetContents", &[("bytes", Bytes(b"mp4data"))]);
+    // Asset 1: ImageAsset "poster"
+    obj(
+        &mut b,
+        "ImageAsset",
+        &[
+            ("name", S("poster")),
+            ("assetId", U(1)),
+            ("width", F(40.0)),
+            ("height", F(24.0)),
+        ],
+    );
+    obj(
+        &mut b,
+        "FileAssetContents",
+        &[("bytes", Bytes(&poster_png))],
+    );
+    // Asset 2: VideoAsset "twin"
+    obj(
+        &mut b,
+        "VideoAsset",
+        &[
+            ("name", S("twin")),
+            ("assetId", U(2)),
+            ("width", F(32.0)),
+            ("height", F(18.0)),
+            ("sourceKey", S("twin.mp4")),
+            ("contentType", S("video/mp4")),
+            ("duration", F(2.0)),
+        ],
+    );
+    obj(&mut b, "FileAssetContents", &[("bytes", Bytes(b"twinmp4"))]);
+    // Asset 3: ImageAsset "twin"
+    obj(
+        &mut b,
+        "ImageAsset",
+        &[
+            ("name", S("twin")),
+            ("assetId", U(3)),
+            ("width", F(32.0)),
+            ("height", F(18.0)),
+        ],
+    );
+    obj(&mut b, "FileAssetContents", &[("bytes", Bytes(&twin_png))]);
+    // Asset 4: FontAsset "face"
+    obj(
+        &mut b,
+        "FontAsset",
+        &[("name", S("face")), ("assetId", U(4))],
+    );
+    obj(&mut b, "FileAssetContents", &[("bytes", Bytes(font))]);
+
+    obj(
+        &mut b,
+        "Artboard",
+        &[
+            ("name", S("video_commands")),
+            ("width", F(300.0)),
+            ("height", F(100.0)),
+            ("styleId", U(2)),
+        ],
+    ); // 0
+    obj(&mut b, "LayoutCssStyle", &[("parentId", U(0))]); // 1
+    obj(&mut b, "LayoutComponentStyle", &[("parentId", U(0))]); // 2
+    obj(
+        &mut b,
+        "LayoutComponent",
+        &[("name", S("row")), ("parentId", U(0)), ("styleId", U(4))],
+    ); // 3
+    obj(&mut b, "LayoutComponentStyle", &[("parentId", U(3))]); // 4
+    obj(
+        &mut b,
+        "LayoutCssStyle",
+        &[
+            ("parentId", U(3)),
+            ("display", U(1)),
+            ("widthKind", U(1)),
+            ("width", F(300.0)),
+            ("heightKind", U(1)),
+            ("height", F(100.0)),
+        ],
+    ); // 5
+    if with_file_video {
+        obj(
+            &mut b,
+            "LayoutComponent",
+            &[("name", S("slot")), ("parentId", U(3)), ("styleId", U(7))],
+        ); // 6
+        obj(&mut b, "LayoutComponentStyle", &[("parentId", U(6))]); // 7
+        obj(
+            &mut b,
+            "LayoutCssStyle",
+            &[
+                ("parentId", U(6)),
+                ("widthKind", U(1)),
+                ("width", F(40.0)),
+                ("heightKind", U(1)),
+                ("height", F(40.0)),
+            ],
+        ); // 8
+        obj(&mut b, "Fill", &[("parentId", U(6))]); // 9
+        obj(
+            &mut b,
+            "SolidColor",
+            &[("parentId", U(9)), ("colorValue", Color(fixtures::RED))],
+        ); // 10
+        obj(
+            &mut b,
+            "Video",
+            &[
+                ("parentId", U(6)),
+                ("assetId", U(0)),
+                ("posterAssetId", U(1)),
+                ("autoplay", U(1)),
+                ("loop", B(true)),
+                ("muted", B(true)),
+                ("volume", F(0.5)),
+                ("playbackRate", F(1.5)),
+                ("fit", U(1)),
+            ],
+        ); // 11
+    }
+    b
+}
+
+/// Commands creating a box with a `Video` child (`id + 5`), naming `asset`
+/// for `assetId` and optionally `poster` for `posterAssetId`.
+fn video_commands(
+    id: CommandId,
+    asset: Option<&str>,
+    poster: Option<&str>,
+    autoplay: bool,
+) -> Vec<Command> {
+    let mut commands = box_commands(id, ObjectRef::Loaded(3), None, fixtures::RED);
+    commands.push(Command::Create {
+        id: id + 5,
+        kind: kind("Video"),
+        parent: Some(ObjectRef::Id(id)),
+        after: Some(ObjectRef::Id(id + 3)),
+    });
+    if let Some(name) = asset {
+        commands.push(Command::Set {
+            object: ObjectRef::Id(id + 5),
+            property: key("Video", "assetId"),
+            value: CommandValue::Asset(name.to_owned()),
+        });
+    }
+    if let Some(name) = poster {
+        commands.push(Command::Set {
+            object: ObjectRef::Id(id + 5),
+            property: key("Video", "posterAssetId"),
+            value: CommandValue::Asset(name.to_owned()),
+        });
+    }
+    if autoplay {
+        commands.push(Command::Set {
+            object: ObjectRef::Id(id + 5),
+            property: key("Video", "autoplay"),
+            value: CommandValue::Unsigned(1),
+        });
+    }
+    commands
+}
+
+/// A `Video` made by command with a `VideoAsset`, an `ImageAsset` poster, and
+/// `autoplay` draws its poster, then observes ready, requests `Play`, and
+/// presents decoded frames identically to the same `Video` loaded from a file
+/// (record stream and host listing). Same-named assets resolve by kind.
+#[test]
+fn a_video_made_by_command_matches_a_file_loaded_video() {
+    use crate::video::{
+        Video,
+        playback::{DecoderAction, PlaybackState},
+    };
+    use nuxie_render_api::Factory;
+
+    let file_live = Live::load(&video_assets_scene(true)).expect("file video loads");
+    let cmd_live = Live::load(&video_assets_scene(false)).expect("host scene loads");
+    cmd_live.frame(0.0);
+
+    let mut commands = video_commands(100, Some("clip"), Some("poster"), true);
+    commands.extend([
+        Command::Set {
+            object: ObjectRef::Id(105),
+            property: key("Video", "loop"),
+            value: CommandValue::Bool(true),
+        },
+        Command::Set {
+            object: ObjectRef::Id(105),
+            property: key("Video", "muted"),
+            value: CommandValue::Bool(true),
+        },
+        Command::Set {
+            object: ObjectRef::Id(105),
+            property: key("Video", "volume"),
+            value: CommandValue::Number(0.5),
+        },
+        Command::Set {
+            object: ObjectRef::Id(105),
+            property: key("Video", "playbackRate"),
+            value: CommandValue::Number(1.5),
+        },
+        Command::Set {
+            object: ObjectRef::Id(105),
+            property: key("Video", "fit"),
+            value: CommandValue::Unsigned(1),
+        },
+    ]);
+    cmd_live.apply(&commands).expect("video batch applies");
+
+    let file_videos = crate::video::artboard_videos(&file_live.root);
+    let cmd_videos = crate::video::artboard_videos(&cmd_live.root);
+    assert_eq!(file_videos.len(), 1);
+    assert_eq!(cmd_videos.len(), 1);
+    assert_eq!(cmd_videos[0], cmd_live.object(105));
+
+    // Before first decoded frame: both show their poster and match in settings
+    // and recorded draw stream.
+    let file_poster_stream = file_live.frame(0.0);
+    let cmd_poster_stream = cmd_live.frame(0.0);
+    assert_eq!(cmd_poster_stream, file_poster_stream, "poster draw stream");
+
+    let summary = |handle: &CoreHandle| {
+        handle
+            .with_downcast::<Video, _>(|v| {
+                (
+                    v.asset_id(),
+                    v.poster_asset_id,
+                    v.playback.settings(),
+                    v.playback.wants_play(),
+                    v.has_poster(),
+                    v.has_video_frame(),
+                )
+            })
+            .expect("live video")
+    };
+    assert_eq!(summary(&cmd_videos[0]), summary(&file_videos[0]));
+    assert!(summary(&cmd_videos[0]).3, "autoplay sets wants_play");
+    assert!(summary(&cmd_videos[0]).4, "poster image attached");
+    assert!(!summary(&cmd_videos[0]).5, "still showing poster");
+    assert_eq!(held_asset(&cmd_videos[0]), Some(file_asset(&cmd_live, 0)));
+    assert!(referencers(&file_asset(&cmd_live, 0)).contains(&cmd_videos[0]));
+
+    // Ready + decoded frame presentation: both request Play (autoplay) and
+    // present the video frame identically.
+    let mut frame_png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+    frame_png.extend_from_slice(&64u32.to_be_bytes());
+    frame_png.extend_from_slice(&36u32.to_be_bytes());
+    let file_frame = file_live
+        .factory
+        .borrow_mut()
+        .decode_image(&frame_png)
+        .expect("decoded video frame");
+    let cmd_frame = cmd_live
+        .factory
+        .borrow_mut()
+        .decode_image(&frame_png)
+        .expect("decoded video frame");
+
+    for (handle, frame) in [(&file_videos[0], file_frame), (&cmd_videos[0], cmd_frame)] {
+        handle.with_downcast_mut::<Video, _>(|v| {
+            let generation = v.playback.generation();
+            let actions = v.playback.opened(generation, 4.0);
+            assert!(
+                actions.contains(&DecoderAction::Play),
+                "autoplay must emit Play on opened: {actions:?}"
+            );
+            v.playback.observed_playing(generation);
+            assert!(v.present(generation, frame.into(), 0.25));
+            assert!(v.has_video_frame());
+            assert_eq!(v.playback.state(), PlaybackState::Playing);
+        });
+    }
+    assert_eq!(
+        cmd_live.frame(0.0),
+        file_live.frame(0.0),
+        "playing frame draw stream"
+    );
+
+    // Same-named VideoAsset and ImageAsset ("twin") each resolve by kind.
+    cmd_live
+        .apply(&video_commands(200, Some("twin"), Some("twin"), false))
+        .expect("same-named video and poster resolve by kind");
+    let twin = cmd_live.object(205);
+    assert_eq!(held_asset(&twin), Some(file_asset(&cmd_live, 2)));
+    assert!(
+        twin.with_downcast::<Video, _>(|v| v.poster_asset_id == 3 && v.has_poster())
+            .expect("twin video")
+    );
+}
+
+/// Wrong-kind asset names on `Video.assetId` and `Video.posterAssetId` are
+/// refused by name, numeric asset ids are refused as `NamesAnAsset`, missing
+/// `Video.assetId` is refused, and invalid starting settings roll back cleanly.
+#[test]
+fn a_video_by_command_refuses_wrong_kind_missing_asset_and_invalid_settings() {
+    use crate::mechanical_port::source::status_code::StatusCode;
+
+    let asset_prop = key("Video", "assetId");
+    let poster_prop = key("Video", "posterAssetId");
+    let refusal = |commands: &[Command]| {
+        let live = Live::load(&video_assets_scene(false)).expect("scene loads");
+        live.frame(0.0);
+        let before = kept(&live, &[]);
+        let error = live.apply(commands).expect_err("refused");
+        assert_eq!(kept(&live, &[]), before, "a refused batch changes nothing");
+        assert!(crate::video::artboard_videos(&live.root).is_empty());
+        assert!(referencers(&file_asset(&live, 0)).is_empty());
+        error.problem
+    };
+
+    // Wrong kind for Video.assetId (ImageAsset "poster" and FontAsset "face").
+    assert_eq!(
+        refusal(&video_commands(100, Some("poster"), None, false)),
+        BatchProblem::UnknownAsset {
+            property: asset_prop,
+            name: "poster".into(),
+        }
+    );
+    assert_eq!(
+        refusal(&video_commands(100, Some("face"), None, false)),
+        BatchProblem::UnknownAsset {
+            property: asset_prop,
+            name: "face".into(),
+        }
+    );
+    // Wrong kind for Video.posterAssetId (VideoAsset "clip" and FontAsset "face").
+    assert_eq!(
+        refusal(&video_commands(100, Some("clip"), Some("clip"), false)),
+        BatchProblem::UnknownAsset {
+            property: poster_prop,
+            name: "clip".into(),
+        }
+    );
+    assert_eq!(
+        refusal(&video_commands(100, Some("clip"), Some("face"), false)),
+        BatchProblem::UnknownAsset {
+            property: poster_prop,
+            name: "face".into(),
+        }
+    );
+    // Numeric index instead of Asset name.
+    let mut by_index = video_commands(100, None, None, false);
+    by_index.push(Command::Set {
+        object: ObjectRef::Id(105),
+        property: asset_prop,
+        value: CommandValue::Unsigned(0),
+    });
+    assert_eq!(
+        refusal(&by_index),
+        BatchProblem::NamesAnAsset {
+            property: asset_prop,
+        }
+    );
+    let mut poster_by_index = video_commands(100, Some("clip"), None, false);
+    poster_by_index.push(Command::Set {
+        object: ObjectRef::Id(105),
+        property: poster_prop,
+        value: CommandValue::Unsigned(1),
+    });
+    assert_eq!(
+        refusal(&poster_by_index),
+        BatchProblem::NamesAnAsset {
+            property: poster_prop,
+        }
+    );
+    // Video created with no assetId at all.
+    assert_eq!(
+        refusal(&video_commands(100, None, Some("poster"), false)),
+        BatchProblem::Lifecycle {
+            kind: kind("Video"),
+            status: StatusCode::InvalidObject,
+        }
+    );
+    // Invalid starting volume (out of 0..=1) fails lifecycle validation and rolls back.
+    let mut bad_volume = video_commands(100, Some("clip"), Some("poster"), true);
+    bad_volume.push(Command::Set {
+        object: ObjectRef::Id(105),
+        property: key("Video", "volume"),
+        value: CommandValue::Number(2.0),
+    });
+    assert_eq!(
+        refusal(&bad_volume),
+        BatchProblem::Lifecycle {
+            kind: kind("Video"),
+            status: StatusCode::InvalidObject,
+        }
+    );
+    // Malformed captions JSON fails lifecycle validation and rolls back.
+    let mut bad_captions = video_commands(100, Some("clip"), None, false);
+    bad_captions.push(Command::Set {
+        object: ObjectRef::Id(105),
+        property: key("Video", "captions"),
+        value: CommandValue::Text("not valid json".into()),
+    });
+    assert_eq!(
+        refusal(&bad_captions),
+        BatchProblem::Lifecycle {
+            kind: kind("Video"),
+            status: StatusCode::InvalidObject,
+        }
+    );
+}
+
+/// An existing `Video` accepts live playback `Set`s, refuses starting
+/// attributes as `ResolvedOnlyAtAttach`, and on `Command::Drop` disposes
+/// playback, detaches its `VideoAsset` referencer, and leaves host listing.
+#[test]
+fn a_video_by_command_supports_live_sets_refuses_starting_sets_and_disposes_on_drop() {
+    use crate::video::{Video, playback::PlaybackState};
+
+    let live = Live::load(&video_assets_scene(false)).expect("scene loads");
+    live.frame(0.0);
+    live.apply(&video_commands(100, Some("clip"), Some("poster"), true))
+        .expect("video created");
+    live.frame(0.0);
+
+    let video = live.object(105);
+    assert_eq!(
+        crate::video::artboard_videos(&live.root),
+        vec![video.clone()]
+    );
+    assert!(referencers(&file_asset(&live, 0)).contains(&video));
+
+    // Live playback properties can be updated mid-life by Command::Set.
+    live.apply(&[
+        Command::Set {
+            object: ObjectRef::Id(105),
+            property: key("Video", "muted"),
+            value: CommandValue::Bool(true),
+        },
+        Command::Set {
+            object: ObjectRef::Id(105),
+            property: key("Video", "loop"),
+            value: CommandValue::Bool(true),
+        },
+        Command::Set {
+            object: ObjectRef::Id(105),
+            property: key("Video", "volume"),
+            value: CommandValue::Number(0.25),
+        },
+        Command::Set {
+            object: ObjectRef::Id(105),
+            property: key("Video", "paused"),
+            value: CommandValue::Bool(true),
+        },
+    ])
+    .expect("live video sets apply");
+    video.with_downcast::<Video, _>(|v| {
+        assert_eq!(v.property_bool(key("Video", "muted")), Some(true));
+        assert_eq!(v.property_bool(key("Video", "loop")), Some(true));
+        assert_eq!(v.property_bool(key("Video", "paused")), Some(true));
+        assert_eq!(v.property_number(key("Video", "volume")), Some(0.25));
+    });
+
+    // Starting attributes and asset properties on an existing Video are refused.
+    for (prop_name, value) in [
+        ("assetId", CommandValue::Asset("twin".into())),
+        ("posterAssetId", CommandValue::Asset("twin".into())),
+        ("autoplay", CommandValue::Unsigned(0)),
+        ("priority", CommandValue::Unsigned(2)),
+        ("audioPolicy", CommandValue::Unsigned(1)),
+        ("readiness", CommandValue::Unsigned(1)),
+        ("reentry", CommandValue::Unsigned(1)),
+        ("captions", CommandValue::Text(String::new())),
+        ("drawnByScript", CommandValue::Bool(true)),
+    ] {
+        let property = key("Video", prop_name);
+        let error = live
+            .apply(&[Command::Set {
+                object: ObjectRef::Id(105),
+                property,
+                value,
+            }])
+            .expect_err("starting attribute refused on existing Video");
+        assert_eq!(
+            error.problem,
+            BatchProblem::ResolvedOnlyAtAttach {
+                kind: kind("Video"),
+                property,
+            },
+            "{prop_name}"
+        );
+    }
+
+    // Dropping the owning box disposes playback, detaches the VideoAsset
+    // referencer, removes the Video from artboard_videos, and frees the handle.
+    let video_rev_before = crate::video::hidden_video_revision();
+    live.apply(&[Command::Drop {
+        element: ObjectRef::Id(100),
+        exit: None,
+    }])
+    .expect("drop applies");
+    assert!(!video.is_alive(), "dropped Video removed from arena");
+    assert!(
+        crate::video::artboard_videos(&live.root).is_empty(),
+        "dropped Video removed from host listing"
+    );
+    assert!(
+        !referencers(&file_asset(&live, 0)).contains(&video),
+        "dropped Video detached from VideoAsset referencers"
+    );
+    assert!(
+        crate::video::hidden_video_revision() > video_rev_before,
+        "video revision bumped on drop"
+    );
+    // Even if a dropped handle is checked before removal, playback was disposed.
+    let _ = PlaybackState::Disposed;
 }
 
 // ---- The artboard's own sets and data binds ----

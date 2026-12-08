@@ -574,13 +574,14 @@ thread_local! {
     static HIDDEN_VIDEO_REVISION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-fn bump_hidden_video_revision() {
+pub(crate) fn bump_hidden_video_revision() {
     let _ = HIDDEN_VIDEO_REVISION.try_with(|rev| rev.set(rev.get().wrapping_add(1)));
 }
 
 /// Monotonic per-thread counter bumped whenever a hidden `Video` owned by a
-/// `ScriptInputVideo` is created or disposed, so video-listing caches refresh
-/// within the same scene step without waiting for an advance.
+/// `ScriptInputVideo` or a command-created `Video` is created or disposed, so
+/// video-listing caches refresh within the same scene step without waiting for
+/// an advance.
 pub(crate) fn hidden_video_revision() -> u64 {
     HIDDEN_VIDEO_REVISION
         .try_with(std::cell::Cell::get)

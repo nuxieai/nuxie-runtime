@@ -18,6 +18,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use super::super::artboard_commands::BatchPhaseTimings;
 use super::key;
 use super::kind;
 use super::motions::set;
@@ -2568,6 +2569,227 @@ fn timing_create_and_rebuild_rows() {
         let cmd_objects = 16 + count * 34;
         eprintln!(
             "| {count} | {cmd_objects} | {cn} | {can} | {c1} | {ca1} | {kn} | {kan} | {k1} | {ka1} |"
+        );
+    }
+}
+
+struct SmallBatchTimingSummary {
+    total_us: u128,
+    seating_or_move_us: u128,
+    other_us: u128,
+    rebuild_us: u128,
+    advance_us: u128,
+    check_us: u128,
+    create_non_seating_us: u128,
+    set_and_motion_us: u128,
+    post_rebuild_us: u128,
+    forget_us: u128,
+    collect_special_us: u128,
+    clips_and_masks_us: u128,
+    tree_cascades_us: u128,
+    wire_deps_us: u128,
+    derive_drawables_us: u128,
+    sort_deps_us: u128,
+    draw_targets_us: u128,
+    component_graph_us: u128,
+    owes_build_us: u128,
+}
+
+fn summarize_timings(
+    samples: &[BatchPhaseTimings],
+    advances: Vec<Duration>,
+) -> SmallBatchTimingSummary {
+    let med = |f: fn(&BatchPhaseTimings) -> Duration| -> u128 {
+        median_us(samples.iter().map(f).collect())
+    };
+    SmallBatchTimingSummary {
+        total_us: med(|s| s.total),
+        seating_or_move_us: med(|s| s.seating_or_move),
+        other_us: med(|s| s.other),
+        rebuild_us: med(|s| s.rebuild),
+        advance_us: median_us(advances),
+        check_us: med(|s| s.check),
+        create_non_seating_us: med(|s| s.create_non_seating),
+        set_and_motion_us: med(|s| s.set_and_motion),
+        post_rebuild_us: med(|s| s.post_rebuild),
+        forget_us: med(|s| s.rebuild_phases.forget),
+        collect_special_us: med(|s| s.rebuild_phases.collect_special),
+        clips_and_masks_us: med(|s| s.rebuild_phases.clips_and_masks),
+        tree_cascades_us: med(|s| s.rebuild_phases.tree_cascades),
+        wire_deps_us: med(|s| s.rebuild_phases.wire_dependencies),
+        derive_drawables_us: med(|s| s.rebuild_phases.derive_drawables),
+        sort_deps_us: med(|s| s.rebuild_phases.sort_dependencies),
+        draw_targets_us: med(|s| s.rebuild_phases.draw_targets),
+        component_graph_us: med(|s| s.rebuild_phases.component_graph),
+        owes_build_us: med(|s| s.rebuild_phases.owes_build_and_clips),
+    }
+}
+
+fn time_small_batch_workload(
+    bytes: &[u8],
+    initial_batch: &[Command],
+    workload_batch: &[Command],
+    runs: usize,
+) -> SmallBatchTimingSummary {
+    let mut samples = Vec::with_capacity(runs);
+    let mut advances = Vec::with_capacity(runs);
+    for _ in 0..runs {
+        let mut factory = PersistentFactory::new(RecordingFactory::new());
+        let file = File::import(
+            bytes,
+            RuntimeFactoryHandle::from_factory(&mut factory).expect("factory"),
+            None,
+            None,
+            None,
+        )
+        .expect("import");
+        let artboard = file.with_file(File::artboard_default).expect("artboard");
+        artboard.advance_default(0.0);
+        artboard
+            .apply_commands(initial_batch)
+            .expect("initial rows");
+        artboard.advance_default(0.0);
+
+        let (_, timings) = artboard
+            .apply_commands_timed(workload_batch)
+            .expect("workload batch");
+        samples.push(timings);
+
+        let t_adv = Instant::now();
+        artboard.advance_default(0.0);
+        advances.push(t_adv.elapsed());
+    }
+    summarize_timings(&samples, advances)
+}
+
+#[test]
+#[cfg_attr(not(nuxie_oracle_tests), ignore = "timing: report only")]
+fn timing_small_batch_on_large_tree() {
+    const RUNS: usize = 21;
+    let bytes = build_page_bytes(false, LayoutTransitionMode::None);
+    let container = ObjectRef::Loaded(page::CONTAINER as u32);
+    let extra = RowSpec::for_key("extra", DEFAULT_BADGE_COLOR);
+
+    let mut rows_out: Vec<(usize, usize, &'static str, SmallBatchTimingSummary)> = Vec::new();
+    for count in [50usize, 200, 1000] {
+        let specs: Vec<RowSpec> = (0..count)
+            .map(|i| RowSpec::for_key(&format!("k{i}"), DEFAULT_BADGE_COLOR))
+            .collect();
+        let mut initial_batch = Vec::new();
+        let mut after: Option<ObjectRef> = None;
+        for (i, spec) in specs.iter().enumerate() {
+            let base = FIRST_ROW_ID + (i as CommandId) * ROW_COMMAND_STRIDE;
+            initial_batch.extend(create_row_commands(
+                base,
+                after,
+                spec,
+                LayoutTransitionMode::None,
+            ));
+            after = Some(ObjectRef::Id(base));
+        }
+
+        let row_ref =
+            |i: usize| ObjectRef::Id(FIRST_ROW_ID + (i as CommandId) * ROW_COMMAND_STRIDE);
+
+        // 1. Two-row swap (first and last row) in one batch through apply_moves_unified.
+        let swap_batch = vec![
+            Command::Move {
+                id: row_ref(count - 1),
+                parent: container,
+                after: None,
+            },
+            Command::Move {
+                id: row_ref(0),
+                parent: container,
+                after: Some(row_ref(count - 2)),
+            },
+        ];
+
+        // 2. Reverse all rows in one batch through apply_moves_unified.
+        let mut reverse_batch = Vec::with_capacity(count);
+        let mut prev_moved: Option<ObjectRef> = None;
+        for i in (0..count).rev() {
+            let id = row_ref(i);
+            reverse_batch.push(Command::Move {
+                id,
+                parent: container,
+                after: prev_moved,
+            });
+            prev_moved = Some(id);
+        }
+
+        // 3. One more row created in its own batch.
+        let extra_base = FIRST_ROW_ID + (count as CommandId) * ROW_COMMAND_STRIDE;
+        let create_one_batch = create_row_commands(
+            extra_base,
+            Some(row_ref(count - 1)),
+            &extra,
+            LayoutTransitionMode::None,
+        );
+
+        let objects = 16 + count * 34;
+        rows_out.push((
+            count,
+            objects,
+            "two-row swap",
+            time_small_batch_workload(&bytes, &initial_batch, &swap_batch, RUNS),
+        ));
+        rows_out.push((
+            count,
+            objects,
+            "reverse all rows",
+            time_small_batch_workload(&bytes, &initial_batch, &reverse_batch, RUNS),
+        ));
+        rows_out.push((
+            count,
+            objects,
+            "create +1 row",
+            time_small_batch_workload(&bytes, &initial_batch, &create_one_batch, RUNS),
+        ));
+    }
+
+    eprintln!("\n### Split timings (median of {RUNS}, us)\n");
+    eprintln!(
+        "| Rows | Objects | Workload | Total (us) | Seating/Move walk (us) | Other apply_batch (us) | Rebuild (us) | Next advance (us) |"
+    );
+    eprintln!("| --- | --- | --- | --- | --- | --- | --- | --- |");
+    for (count, objects, name, s) in &rows_out {
+        eprintln!(
+            "| {count} | {objects} | {name} | {} | {} | {} | {} | {} |",
+            s.total_us, s.seating_or_move_us, s.other_us, s.rebuild_us, s.advance_us
+        );
+    }
+
+    eprintln!("\n### Other apply_batch breakdown (median of {RUNS}, us)\n");
+    eprintln!(
+        "| Rows | Workload | Check (us) | Create non-seating (us) | Set+motion (us) | Post-rebuild (us) |"
+    );
+    eprintln!("| --- | --- | --- | --- | --- | --- |");
+    for (count, _, name, s) in &rows_out {
+        eprintln!(
+            "| {count} | {name} | {} | {} | {} | {} |",
+            s.check_us, s.create_non_seating_us, s.set_and_motion_us, s.post_rebuild_us
+        );
+    }
+
+    eprintln!("\n### rebuild_derived_lists breakdown (median of {RUNS}, us)\n");
+    eprintln!(
+        "| Rows | Workload | Forget | Collect special | Clips+masks | Tree cascades | Wire deps | Derive drawables | Sort deps | Draw targets | Component graph | Owes build+clips |"
+    );
+    eprintln!("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |");
+    for (count, _, name, s) in &rows_out {
+        eprintln!(
+            "| {count} | {name} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+            s.forget_us,
+            s.collect_special_us,
+            s.clips_and_masks_us,
+            s.tree_cascades_us,
+            s.wire_deps_us,
+            s.derive_drawables_us,
+            s.sort_deps_us,
+            s.draw_targets_us,
+            s.component_graph_us,
+            s.owes_build_us
         );
     }
 }

@@ -31,6 +31,11 @@ mod buffer_tests;
 #[path = "artboard_commands_seating_tests.rs"]
 mod seating_tests;
 
+// A video made by command against the same video loaded from a file
+// (UNIV-8236).
+#[path = "artboard_commands_video_tests.rs"]
+mod video_tests;
+
 // ---- A live instance ----
 
 /// A file's default artboard, instanced as a player would, drawn into a

@@ -4210,25 +4210,13 @@ impl Artboard {
     ///   `update_pass_handle` lays out and commits bounds). Cascading the
     ///   owning layout subtree here gives children the new style before the
     ///   same frame's layout solve without needing a rebuild (UNIV-8206).
-    /// Cascade layout animation and direction into `target` from its owning
-    /// layout container (or, for a hosted artboard root, its host's layout
-    /// container, matching `ArtboardComponentList::host_row_occurrence`),
-    /// falling back to `target` itself when it has no layout parent (UNIV-8206).
-    pub(super) fn cascade_layout_style_for(root: &CoreHandle, target: &CoreHandle) {
-        let from = if target == root {
-            root.with_downcast::<Artboard, _>(Artboard::host)
-                .flatten()
-                .and_then(|host| {
-                    host.with(|object| object.component_parent_handle())
-                        .flatten()
-                })
-                .and_then(|parent| Self::layout_container_of(&parent))
-                .unwrap_or_else(|| target.clone())
-        } else {
-            component_parent(target)
-                .and_then(|parent| Self::layout_container_of(&parent))
-                .unwrap_or_else(|| target.clone())
-        };
+    /// Cascade layout animation and direction into `target` from the box the
+    /// layout pass's own cascade reaches it from (`LayoutComponent::cascade_source_of`:
+    /// for a hosted artboard root, the box that lays out its host, as when a
+    /// list hosts a row), or from `target` itself when no box lays it out
+    /// (UNIV-8206, UNIV-8218).
+    pub(super) fn cascade_layout_style_for(target: &CoreHandle) {
+        let from = LayoutComponent::cascade_source_of(target);
         LayoutComponent::cascade_layout_style_from_occurrence(&from, target);
     }
 
@@ -4249,7 +4237,7 @@ impl Artboard {
                 | css_keys::DIRECTION
         ) && let Some(owner) = component_parent(&set.object)
         {
-            Self::cascade_layout_style_for(root, &owner);
+            Self::cascade_layout_style_for(&owner);
         }
         LayerMask::mark_enclosing_dirty(root, &set.object);
     }

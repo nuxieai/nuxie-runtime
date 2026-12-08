@@ -2518,7 +2518,7 @@ impl Artboard {
         // through the tree as the batch left it, before the next layout solve
         // commits bounds (`update_pass_handle` lays out before `Artboard::update`
         // runs `LAYOUT_STYLE`).
-        Self::cascade_layout_style_for(root, root);
+        Self::cascade_layout_style_for(root);
         Self::wire_dependencies_again(&ordered);
         Self::derive_draw_and_dependency_lists(root, &component_draw_rules, DependencySort::InFull);
         // A path, a path composer or a paint's effects may have put off

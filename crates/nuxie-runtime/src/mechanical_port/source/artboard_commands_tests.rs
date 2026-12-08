@@ -5165,6 +5165,61 @@ mod fixtures {
         b
     }
 
+    /// UNIV-8218: an RTL flex box "rtl" (id 3) holding a plain Node (id 6)
+    /// that holds a keyed list "rows" (id 7) of the second artboard, taking
+    /// part in layout when `participates`. The row artboard holds a flex row
+    /// "row" (id 3, 160 by 40, no direction of its own) of 40 by 40 boxes
+    /// "a" (id 6) and "b" (id 11), and "c" (id 16) when `with_c`.
+    pub(super) fn rtl_box_node_list(participates: bool, with_c: bool) -> Vec<u8> {
+        use V::*;
+        const RTL: u64 = 2;
+        let mut b = header(300.0, 120.0);
+        let mut next = 3;
+        let mut outer = sized(300.0, 120.0);
+        outer.extend([("display", U(1)), ("direction", U(RTL))]);
+        assert_eq!(css_box(&mut b, &mut next, 0, "rtl", &outer, None), 3);
+        obj(&mut b, "Node", &[("name", S("plain")), ("parentId", U(3))]); // 6
+        let flags = if participates {
+            crate::mechanical_port::source::drawable_flag::DrawableFlag::PARTICIPATES_IN_LAYOUT.0
+                as u64
+        } else {
+            0
+        };
+        obj(
+            &mut b,
+            "ArtboardComponentList",
+            &[
+                ("name", S("rows")),
+                ("parentId", U(6)),
+                ("rowArtboardId", U(1)),
+                ("drawableFlags", U(flags)),
+            ],
+        ); // 7
+        obj(
+            &mut b,
+            "Artboard",
+            &[
+                ("name", S("row_board")),
+                ("width", F(160.0)),
+                ("height", F(40.0)),
+                ("styleId", U(2)),
+            ],
+        );
+        obj(&mut b, "LayoutCssStyle", &[("parentId", U(0))]);
+        obj(&mut b, "LayoutComponentStyle", &[("parentId", U(0))]);
+        let mut next = 3;
+        let mut row = sized(160.0, 40.0);
+        row.push(("display", U(1)));
+        assert_eq!(css_box(&mut b, &mut next, 0, "row", &row, None), 3);
+        let square = sized(40.0, 40.0);
+        assert_eq!(css_box(&mut b, &mut next, 3, "a", &square, Some(RED)), 6);
+        assert_eq!(css_box(&mut b, &mut next, 3, "b", &square, Some(GREEN)), 11);
+        if with_c {
+            assert_eq!(css_box(&mut b, &mut next, 3, "c", &square, None), 16);
+        }
+        b
+    }
+
     /// `flex_row`, with each of the three boxes animating its layout
     /// changes linearly over one second.
     pub(super) fn animated_row() -> Vec<u8> {
@@ -18529,6 +18584,108 @@ fn container_transition_change_after_children_exist_passes_down_to_inherit_child
         (frame_of(&a).0, frame_of(&b).0),
         (0.0, 40.0),
         "children snap once container transition is disabled"
+    );
+}
+
+/// UNIV-8218: the frames of the row's boxes in `fixtures::rtl_box_node_list`
+/// with one mounted row: as loaded with "a" and "b", then after a batch into
+/// the row creates a third box after "b", and as loaded with "c" already in
+/// the row.
+fn row_frames_before_and_after_a_create(
+    participates: bool,
+) -> (
+    Vec<(f32, f32, f32, f32)>,
+    Vec<(f32, f32, f32, f32)>,
+    Vec<(f32, f32, f32, f32)>,
+) {
+    use crate::mechanical_port::source::artboard_component_list::ArtboardComponentList;
+    let mount = |with_c: bool| {
+        let live =
+            Live::load(&fixtures::rtl_box_node_list(participates, with_c)).expect("list loads");
+        let list = live.loaded(7);
+        ArtboardComponentList::mount_keyed_row_occurrence(&list, b"r0", 1).expect("row");
+        ArtboardComponentList::commit_keyed_rows_occurrence(&list);
+        live.frame(0.0);
+        let row = list
+            .with_downcast::<ArtboardComponentList, _>(|list| list.artboard_instance(0))
+            .flatten()
+            .expect("row instance");
+        let row_live = live.for_instance(row);
+        (live, row_live)
+    };
+
+    let (live, row_live) = mount(false);
+    let before = vec![
+        frame_of(&row_live.loaded(6)),
+        frame_of(&row_live.loaded(11)),
+    ];
+    row_live
+        .apply(&create_styled_box(
+            100,
+            ObjectRef::Loaded(3),
+            Some(ObjectRef::Loaded(11)),
+            &[],
+        ))
+        .expect("create a box in the row");
+    live.frame(0.0);
+    let after = vec![
+        frame_of(&row_live.loaded(6)),
+        frame_of(&row_live.loaded(11)),
+        frame_of(&row_live.object(100)),
+    ];
+
+    let (_file_live, file_row) = mount(true);
+    let loaded = vec![
+        frame_of(&file_row.loaded(6)),
+        frame_of(&file_row.loaded(11)),
+        frame_of(&file_row.loaded(16)),
+    ];
+    (before, after, loaded)
+}
+
+/// UNIV-8218: a list that does not take part in layout is laid out by no
+/// box, so an RTL box above the Node holding it passes no direction into its
+/// rows. A batch into a row leaves the row left to right, as loaded.
+#[test]
+fn a_batch_into_a_row_of_a_list_outside_layout_keeps_the_rows_direction() {
+    let (before, after, loaded) = row_frames_before_and_after_a_create(false);
+    assert_eq!(
+        before,
+        vec![(0.0, 0.0, 40.0, 40.0), (40.0, 0.0, 40.0, 40.0)],
+        "the row loads left to right"
+    );
+    assert_eq!(after, loaded, "the batch-built row matches the loaded row");
+    assert_eq!(
+        after,
+        vec![
+            (0.0, 0.0, 40.0, 40.0),
+            (40.0, 0.0, 40.0, 40.0),
+            (80.0, 0.0, 40.0, 40.0),
+        ],
+        "the row stays left to right after the batch"
+    );
+}
+
+/// UNIV-8218: a list that takes part in layout through the Node is laid out
+/// by the RTL box, which passes its direction into the list's rows, both as
+/// loaded and after a batch into a row.
+#[test]
+fn a_batch_into_a_row_of_a_list_in_layout_keeps_its_boxs_direction() {
+    let (before, after, loaded) = row_frames_before_and_after_a_create(true);
+    assert_eq!(
+        before,
+        vec![(120.0, 0.0, 40.0, 40.0), (80.0, 0.0, 40.0, 40.0)],
+        "the row loads right to left"
+    );
+    assert_eq!(after, loaded, "the batch-built row matches the loaded row");
+    assert_eq!(
+        after,
+        vec![
+            (120.0, 0.0, 40.0, 40.0),
+            (80.0, 0.0, 40.0, 40.0),
+            (40.0, 0.0, 40.0, 40.0),
+        ],
+        "the row stays right to left after the batch"
     );
 }
 

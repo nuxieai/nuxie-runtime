@@ -1830,6 +1830,7 @@ fn build_random_tree_fixture(rng: &mut SplitRng) -> RandomTreeFixture {
 #[test]
 fn random_create_and_move_batches_match_one_per_batch() {
     let mut rng = SplitRng(0x5eed_8209_cafe_babe);
+    let mut made_in_a_new_box_with_a_later_new_sibling = 0usize;
     for case in 0..250usize {
         let mut model = build_random_tree_fixture(&mut rng);
         let existing_boxes = model.boxes.clone();
@@ -1853,13 +1854,48 @@ fn random_create_and_move_batches_match_one_per_batch() {
 
         // Creates first (matching batch execution order where creates run before
         // moves, so single-batch and one-op-per-batch run in the same order).
-        // Each top-level create attaches under an existing layout parent (and
-        // may include nested children under the new box in the same op).
+        // Each top-level create attaches under an existing layout parent or,
+        // half the time once there is one, under a box an earlier create of
+        // this case made (and may include nested children under the new box
+        // in the same op). In one batch such a parent and its later siblings
+        // are new together, so a box made under it must still be seated
+        // before those siblings (UNIV-8199).
         for c in 0..create_count {
-            let parent = existing_boxes[rng.usize(existing_boxes.len())];
+            let created: Vec<ObjectRef> = all_boxes[existing_boxes.len()..].to_vec();
+            let under_created = !created.is_empty() && rng.chance(1, 2);
+            let parent = if under_created {
+                created[rng.usize(created.len())]
+            } else {
+                existing_boxes[rng.usize(existing_boxes.len())]
+            };
+            // Whether the new box goes in a box made in this case that is,
+            // or sits in, a made box with a later sibling made in this case.
+            let mut held = parent;
+            while let Some(&up) = model.parents.get(&held).filter(|_| created.contains(&held)) {
+                let siblings = &model.children[&up];
+                let at = siblings
+                    .iter()
+                    .position(|sibling| *sibling == held)
+                    .expect("listed in its parent");
+                if created.contains(&up)
+                    && siblings[at + 1..]
+                        .iter()
+                        .any(|sibling| created.contains(sibling))
+                {
+                    made_in_a_new_box_with_a_later_new_sibling += 1;
+                    break;
+                }
+                held = up;
+            }
             let anchors = model.children.get(&parent).cloned().unwrap_or_default();
-            let after = if anchors.is_empty() || rng.chance(1, 3) {
+            // In a box made in this case the new box always takes an
+            // `after` (with none, a batch seats it after the parent's style
+            // and one create per batch seats it before, which no reader of
+            // the order list tells apart), and half the time goes last.
+            let after = if anchors.is_empty() || (!under_created && rng.chance(1, 3)) {
                 None
+            } else if under_created && rng.chance(1, 2) {
+                anchors.last().copied()
             } else {
                 Some(anchors[rng.usize(anchors.len())])
             };
@@ -1869,20 +1905,27 @@ fn random_create_and_move_batches_match_one_per_batch() {
                 | (0x0010_2030u32
                     .wrapping_add(((case * 17 + c * 31) as u32).wrapping_mul(0x0003_0507))
                     & 0x00ff_ffff);
+            let with_shape = rng.chance(1, 3);
             let mut cmds = named_box_commands(
                 id,
                 parent,
                 after,
                 &format!("new_{case}_{c}"),
                 color,
-                rng.chance(1, 3),
+                with_shape,
             );
             let new_ref = ObjectRef::Id(id);
             let new_style = ObjectRef::Id(id + 1);
             let new_css = ObjectRef::Id(id + 2);
             model.parents.insert(new_ref, parent);
-            model.children.entry(parent).or_default().push(new_ref);
-            model.children.insert(new_ref, vec![new_style, new_css]);
+            seat_in_model(model.children.entry(parent).or_default(), new_ref, after);
+            // Its children in tree order, the fill (and shape) included, so
+            // a later create can go last in it.
+            let mut new_children = vec![new_style, new_css, ObjectRef::Id(id + 3)];
+            if with_shape {
+                new_children.push(ObjectRef::Id(id + 5));
+            }
+            model.children.insert(new_ref, new_children);
             all_boxes.push(new_ref);
 
             // Sometimes attach a nested child box inside the newly created box.
@@ -1903,7 +1946,11 @@ fn random_create_and_move_batches_match_one_per_batch() {
                 ));
                 let sub_ref = ObjectRef::Id(sub_id);
                 model.parents.insert(sub_ref, new_ref);
-                model.children.entry(new_ref).or_default().push(sub_ref);
+                seat_in_model(
+                    model.children.entry(new_ref).or_default(),
+                    sub_ref,
+                    sub_after,
+                );
                 model.children.insert(
                     sub_ref,
                     vec![ObjectRef::Id(sub_id + 1), ObjectRef::Id(sub_id + 2)],
@@ -2018,4 +2065,430 @@ fn random_create_and_move_batches_match_one_per_batch() {
             );
         }
     }
+    assert!(
+        made_in_a_new_box_with_a_later_new_sibling > 0,
+        "no case made a box in a new box with a later new sibling (UNIV-8199)"
+    );
+}
+
+/// Put `child` among `children` (in tree order) where a create with `after`
+/// puts it: right after `after`, or after the leading style with none.
+fn seat_in_model(children: &mut Vec<ObjectRef>, child: ObjectRef, after: Option<ObjectRef>) {
+    let at = match after {
+        Some(after) => {
+            children
+                .iter()
+                .position(|sibling| *sibling == after)
+                .expect("an anchor among the children")
+                + 1
+        }
+        None => children.len().min(1),
+    };
+    children.insert(at, child);
+}
+
+// ---- Reading order of a child created under a box with later siblings (UNIV-8199) ----
+
+/// One box of a reading-order scene: its name, the box it sits in (none for
+/// the artboard), whether it holds a semantic record labelled with its name,
+/// and whether it goes first among its parent's children (a create with no
+/// `after`) rather than after its earlier siblings.
+#[derive(Clone, Copy)]
+struct ReadBox {
+    name: &'static str,
+    parent: Option<usize>,
+    reads: bool,
+    first: bool,
+}
+
+const fn read_box(name: &'static str, parent: Option<usize>, reads: bool) -> ReadBox {
+    ReadBox {
+        name,
+        parent,
+        reads,
+        first: false,
+    }
+}
+
+fn read_box_color(index: usize) -> u32 {
+    [
+        fixtures::RED,
+        fixtures::GREEN,
+        fixtures::BLUE,
+        fixtures::YELLOW,
+    ][index % 4]
+}
+
+/// A CSS artboard file holding the boxes of `boxes` that `kept` keeps, each
+/// written in tree order: the box and its style, then the boxes that go
+/// first in it, then its CSS record, fill, color and semantic record (when
+/// it reads), then its other boxes. Answers the file and each kept box's
+/// slot.
+fn read_scene_file(boxes: &[ReadBox], kept: &[bool]) -> (Vec<u8>, Vec<Option<u32>>) {
+    use V::*;
+    fn write(
+        b: &mut Vec<u8>,
+        boxes: &[ReadBox],
+        kept: &[bool],
+        index: usize,
+        parent_slot: u64,
+        next: &mut u64,
+        slots: &mut [Option<u32>],
+    ) {
+        let read = &boxes[index];
+        let slot = *next;
+        slots[index] = Some(slot as u32);
+        obj(
+            b,
+            "LayoutComponent",
+            &[
+                ("name", S(read.name)),
+                ("parentId", U(parent_slot)),
+                ("styleId", U(slot + 1)),
+            ],
+        );
+        obj(b, "LayoutComponentStyle", &[("parentId", U(slot))]);
+        *next += 2;
+        let children: Vec<usize> = (0..boxes.len())
+            .filter(|&child| kept[child] && boxes[child].parent == Some(index))
+            .collect();
+        for &child in children.iter().filter(|&&child| boxes[child].first) {
+            write(b, boxes, kept, child, slot, next, slots);
+        }
+        obj(
+            b,
+            "LayoutCssStyle",
+            &[
+                ("parentId", U(slot)),
+                ("widthKind", U(1)),
+                ("width", F(40.0)),
+                ("heightKind", U(1)),
+                ("height", F(40.0)),
+            ],
+        );
+        obj(b, "Fill", &[("parentId", U(slot))]);
+        obj(
+            b,
+            "SolidColor",
+            &[
+                ("parentId", U(*next + 1)),
+                ("colorValue", Color(read_box_color(index))),
+            ],
+        );
+        *next += 3;
+        if read.reads {
+            obj(
+                b,
+                "SemanticData",
+                &[("parentId", U(slot)), ("label", S(read.name))],
+            );
+            *next += 1;
+        }
+        for &child in children.iter().filter(|&&child| !boxes[child].first) {
+            write(b, boxes, kept, child, slot, next, slots);
+        }
+    }
+    let mut b = paint_header();
+    obj(&mut b, "Backboard", &[]);
+    obj(
+        &mut b,
+        "Artboard",
+        &[
+            ("name", S("reading")),
+            ("width", F(360.0)),
+            ("height", F(360.0)),
+            ("styleId", U(2)),
+        ],
+    ); // 0
+    obj(
+        &mut b,
+        "LayoutCssStyle",
+        &[
+            ("parentId", U(0)),
+            ("display", U(1)),
+            ("flexDirection", U(2)),
+        ],
+    ); // 1
+    obj(&mut b, "LayoutComponentStyle", &[("parentId", U(0))]); // 2
+    let mut next = 3u64;
+    let mut slots = vec![None; boxes.len()];
+    for index in 0..boxes.len() {
+        if kept[index] && boxes[index].parent.is_none() {
+            write(&mut b, boxes, kept, index, 0, &mut next, &mut slots);
+        }
+    }
+    (b, slots)
+}
+
+/// The labels of the semantic nodes a host reads, in the order it reads
+/// them, from a semantic tree built on `live` as it stands.
+fn read_aloud(live: &Live) -> Vec<String> {
+    let trees = with_trees(live, SemanticTree::Root);
+    let manager = trees.semantic.expect("a semantic tree");
+    manager.with_semantic_manager_mut(|manager| {
+        manager
+            .snapshot()
+            .iter()
+            .map(|node| node.label.clone())
+            .collect()
+    })
+}
+
+/// What reads and draws alike: the order list as far as anything reads it,
+/// by tree place, the tree, the draw list, the solved frames and the draw
+/// stream. Records nothing reads by order (a box's style) are left out,
+/// since where the list puts them depends on how they were made.
+fn assert_reads_alike(actual: &Live, expected: &Live, context: &str) {
+    assert_eq!(
+        order_lists(actual).0,
+        order_lists(expected).0,
+        "{context}: the order list as read differs"
+    );
+    let (actual_snapshots, expected_snapshots) = (actual.snapshots(), expected.snapshots());
+    for (actual, expected) in actual_snapshots.iter().zip(&expected_snapshots) {
+        assert_eq!(actual.tree, expected.tree, "{context}: tree differs");
+        assert_eq!(
+            actual.draw_list, expected.draw_list,
+            "{context}: draw list differs"
+        );
+        assert_eq!(actual.frames, expected.frames, "{context}: frames differ");
+        assert_eq!(
+            actual.stream, expected.stream,
+            "{context}: draw stream differs"
+        );
+    }
+}
+
+/// Build the reading-order scene `boxes` three ways and compare them: the
+/// boxes `made` names are created by command, in that order, on a file
+/// holding the others, once in one batch and once one box per batch; and
+/// the whole scene is loaded from a file. Each created box goes after its
+/// previous sibling box, or after its parent's last record when it has
+/// none, or first when it says so. The batch must read and draw as the file
+/// and as the batches one box each do, and every one of them must read
+/// aloud in tree order. `strict` also compares every record's place in the
+/// order list, the typed child lists, layout ownership and the whole
+/// snapshot.
+fn check_reading_scene(context: &str, boxes: &[ReadBox], made: &[usize], strict: bool) {
+    let kept: Vec<bool> = (0..boxes.len())
+        .map(|index| !made.contains(&index))
+        .collect();
+    let (start, slots) = read_scene_file(boxes, &kept);
+    let (whole, _) = read_scene_file(boxes, &vec![true; boxes.len()]);
+    // Ids rise in the order the boxes are made, as a batch requires.
+    let id_of = |index: usize| {
+        let made_at = made
+            .iter()
+            .position(|&made| made == index)
+            .expect("a made box");
+        1_000 + 16 * made_at as CommandId
+    };
+    let reference = |index: usize| match slots[index] {
+        Some(slot) => ObjectRef::Loaded(slot),
+        None => ObjectRef::Id(id_of(index)),
+    };
+    // A box's last record before the boxes it holds: its semantic record
+    // (written fifth after it), or its fill (third).
+    let last_record = |index: usize| {
+        let offset: u32 = if boxes[index].reads { 5 } else { 3 };
+        match slots[index] {
+            Some(slot) => ObjectRef::Loaded(slot + offset),
+            None => ObjectRef::Id(id_of(index) + CommandId::from(offset)),
+        }
+    };
+    let after = |index: usize| -> Option<ObjectRef> {
+        let read = &boxes[index];
+        if read.first {
+            return None;
+        }
+        let earlier = (0..index)
+            .rev()
+            .find(|&sibling| boxes[sibling].parent == read.parent && !boxes[sibling].first);
+        match (earlier, read.parent) {
+            (Some(sibling), _) => Some(reference(sibling)),
+            (None, Some(parent)) => Some(last_record(parent)),
+            // The artboard's last record, its style.
+            (None, None) => Some(ObjectRef::Loaded(2)),
+        }
+    };
+    let ops: Vec<Vec<Command>> = made
+        .iter()
+        .map(|&index| {
+            let read = &boxes[index];
+            let id = id_of(index);
+            let parent = read.parent.map_or(ObjectRef::Loaded(0), reference);
+            let mut commands = named_box_commands(
+                id,
+                parent,
+                after(index),
+                read.name,
+                read_box_color(index),
+                false,
+            );
+            if read.reads {
+                commands.extend([
+                    Command::Create {
+                        id: id + 5,
+                        kind: kind("SemanticData"),
+                        parent: Some(ObjectRef::Id(id)),
+                        after: Some(ObjectRef::Id(id + 3)),
+                    },
+                    Command::Set {
+                        object: ObjectRef::Id(id + 5),
+                        property: key("SemanticData", "label"),
+                        value: CommandValue::Text(read.name.to_owned()),
+                    },
+                ]);
+            }
+            commands
+        })
+        .collect();
+
+    let batched = Live::load(&start).expect("start file");
+    batched.frame(0.0);
+    batched
+        .apply(&ops.concat())
+        .unwrap_or_else(|err| panic!("{context}: the batch fails: {err:?}"));
+    let one_by_one = Live::load(&start).expect("start file");
+    one_by_one.frame(0.0);
+    for (step, op) in ops.iter().enumerate() {
+        one_by_one
+            .apply(op)
+            .unwrap_or_else(|err| panic!("{context}: box {step} fails: {err:?}"));
+    }
+    let from_file = Live::load(&whole).expect("whole file");
+    from_file.frame(0.0);
+
+    // The names of the boxes that read, in tree order.
+    let mut in_tree_order = Vec::new();
+    let mut stack: Vec<usize> = (0..boxes.len())
+        .filter(|&index| boxes[index].parent.is_none())
+        .rev()
+        .collect();
+    while let Some(index) = stack.pop() {
+        if boxes[index].reads {
+            in_tree_order.push(boxes[index].name.to_owned());
+        }
+        let (first, rest): (Vec<usize>, Vec<usize>) = (0..boxes.len())
+            .filter(|&child| boxes[child].parent == Some(index))
+            .partition(|&child| boxes[child].first);
+        stack.extend(first.into_iter().chain(rest).rev());
+    }
+    assert_eq!(
+        read_aloud(&from_file),
+        in_tree_order,
+        "{context}: the file reads aloud in tree order"
+    );
+
+    assert_reads_alike(&batched, &from_file, &format!("{context}: batch vs file"));
+    assert_reads_alike(
+        &batched,
+        &one_by_one,
+        &format!("{context}: batch vs one box per batch"),
+    );
+    if strict {
+        assert_equivalent(&batched, &from_file, &format!("{context}: batch vs file"));
+        assert_equivalent(
+            &batched,
+            &one_by_one,
+            &format!("{context}: batch vs one box per batch"),
+        );
+    }
+    assert_eq!(
+        read_aloud(&batched),
+        in_tree_order,
+        "{context}: the batch reads aloud in tree order"
+    );
+    assert_eq!(
+        read_aloud(&one_by_one),
+        in_tree_order,
+        "{context}: one box per batch reads aloud in tree order"
+    );
+}
+
+/// UNIV-8199: a box `x` created under a box `s` after `s`'s box `c`, where
+/// `s` (which reads nothing, as a stack does) has a later sibling `b` in
+/// its parent `p`, is seated in `s`'s run of the order list, before `b`:
+/// the same as the file and as one box per batch, and read aloud before
+/// `b`. Whether `s`, `c` and `b` were loaded or made earlier in the same
+/// batch as `x`.
+#[test]
+fn a_box_created_in_a_box_with_a_later_sibling_is_seated_before_that_sibling() {
+    let boxes = [
+        read_box("p", None, true),
+        read_box("s", Some(0), false),
+        read_box("c", Some(1), true),
+        read_box("x", Some(1), true),
+        read_box("b", Some(0), true),
+    ];
+    check_reading_scene("x made in loaded s", &boxes, &[3], true);
+    check_reading_scene("all made, x last", &boxes, &[0, 1, 2, 4, 3], true);
+    check_reading_scene("s, c and b made, x last", &boxes, &[1, 2, 4, 3], true);
+}
+
+/// UNIV-8199: the same when `x` is a whole subtree (a placed use of a
+/// component with several boxes), made in the same batch after `b`.
+#[test]
+fn a_subtree_created_in_a_box_with_a_later_sibling_is_seated_before_that_sibling() {
+    let boxes = [
+        read_box("p", None, true),
+        read_box("s", Some(0), false),
+        read_box("c", Some(1), true),
+        read_box("x", Some(1), true),
+        read_box("x1", Some(3), true),
+        read_box("x1a", Some(4), true),
+        read_box("x2", Some(3), false),
+        read_box("x2a", Some(6), true),
+        read_box("b", Some(0), true),
+    ];
+    check_reading_scene("x made in loaded s", &boxes, &[3, 4, 5, 6, 7], true);
+    check_reading_scene(
+        "all made, x last",
+        &boxes,
+        &[0, 1, 2, 8, 3, 4, 5, 6, 7],
+        true,
+    );
+    // The subtree's own boxes made after a later sibling of theirs too.
+    check_reading_scene(
+        "all made, x's boxes after b and after x2",
+        &boxes,
+        &[0, 1, 2, 3, 8, 4, 6, 5, 7],
+        true,
+    );
+}
+
+/// UNIV-8199: `x` created at the end of `s` (`s` holds no other box), and
+/// with no `after`, where `s` is two levels deep with a later sibling at
+/// each level: `n1` after `s` in `q`, and `n2` after `q` in `p`.
+#[test]
+fn a_box_created_at_the_end_of_a_nested_box_is_seated_before_each_later_sibling() {
+    let at_end = [
+        read_box("p", None, true),
+        read_box("q", Some(0), false),
+        read_box("s", Some(1), false),
+        read_box("x", Some(2), true),
+        read_box("n1", Some(1), true),
+        read_box("n2", Some(0), true),
+    ];
+    check_reading_scene("x made in loaded s", &at_end, &[3], true);
+    check_reading_scene("all made, x last", &at_end, &[0, 1, 2, 4, 5, 3], true);
+    check_reading_scene(
+        "q, s, n1 and n2 made, x last",
+        &at_end,
+        &[1, 2, 4, 5, 3],
+        true,
+    );
+    // No `after`: the box goes first in `s`, right after its style. Where
+    // the order list puts `s`'s style then depends on whether `s` was there
+    // before the batch (the box goes before the style) or made in it (after
+    // the style), so only what reads and draws is compared.
+    let mut first = at_end;
+    first[3].first = true;
+    check_reading_scene("no after, x made in loaded s", &first, &[3], false);
+    check_reading_scene(
+        "no after, all made, x last",
+        &first,
+        &[0, 1, 2, 4, 5, 3],
+        false,
+    );
 }

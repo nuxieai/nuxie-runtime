@@ -649,7 +649,7 @@ impl ScriptedObject {
     fn add_input_dirt(owner: &CoreHandle) {
         use crate::mechanical_port::source::{
             component::ComponentOccurrenceHandle, component_dirt::ComponentDirt,
-            scripted::scripted_data_converter::ScriptedDataConverter,
+            drawable::Drawable, scripted::scripted_data_converter::ScriptedDataConverter,
         };
         let is_component = owner
             .with(|owner| owner.as_component().is_some())
@@ -657,6 +657,7 @@ impl ScriptedObject {
         if is_component {
             ComponentOccurrenceHandle::Authored(owner.clone())
                 .add_dirt(ComponentDirt::SCRIPT_UPDATE, false);
+            Drawable::mark_owning_layer_masks_dirty(owner);
         } else {
             owner.with_downcast_mut::<ScriptedDataConverter, _>(|converter| {
                 converter.add_scripted_dirt(u32::from(ComponentDirt::SCRIPT_UPDATE.0), false);

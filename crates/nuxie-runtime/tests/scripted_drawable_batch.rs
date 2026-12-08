@@ -2330,4 +2330,443 @@ end
             "swapped ScriptInputVideo hidden Video must carry new assetId 3"
         );
     }
+
+    #[test]
+    fn image_input_update_invalidates_owning_layer_mask() {
+        use nuxie_render_api::{
+            ColorInt, DeferredCanvasHost, DeferredCanvasHostHandle, Factory, FillRule,
+            ImageDecodeError, RawPath, RenderBuffer, RenderBufferFlags, RenderBufferType,
+            RenderCanvas, RenderCanvasError, RenderCanvasFrame, RenderCanvasFrameMode,
+            RenderCanvasHandle, RenderImage, RenderImageSizeState, RenderPaint, RenderPath,
+            RenderShader, Renderer,
+        };
+        use nuxie_runtime::script_input_media::ScriptInputImage;
+        use nuxie_runtime::source::assets::image_asset::ImageAsset;
+        use std::any::Any;
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        struct CanvasImage {
+            id: usize,
+            width: u32,
+            height: u32,
+            size_state: RenderImageSizeState,
+            contents: Rc<RefCell<String>>,
+        }
+        impl RenderImage for CanvasImage {
+            fn image_size_state(&self) -> &RenderImageSizeState {
+                &self.size_state
+            }
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn retain_image(&self) -> Rc<dyn RenderImage> {
+                Rc::new(Self {
+                    id: self.id,
+                    width: self.width,
+                    height: self.height,
+                    size_state: RenderImageSizeState::default(),
+                    contents: Rc::clone(&self.contents),
+                })
+            }
+            fn image_identity(&self) -> usize {
+                self.id
+            }
+            fn width(&self) -> u32 {
+                self.size_state.visible_width(self.width)
+            }
+            fn height(&self) -> u32 {
+                self.size_state.visible_height(self.height)
+            }
+        }
+
+        struct Canvas {
+            id: usize,
+            width: u32,
+            height: u32,
+            contents: Rc<RefCell<String>>,
+            active: RefCell<Option<RecordingFactory>>,
+        }
+        impl RenderCanvas for Canvas {
+            fn width(&self) -> u32 {
+                self.width
+            }
+            fn height(&self) -> u32 {
+                self.height
+            }
+            fn is_backed(&self) -> bool {
+                true
+            }
+            fn render_image(&self) -> Rc<dyn RenderImage> {
+                Rc::new(CanvasImage {
+                    id: self.id,
+                    width: self.width,
+                    height: self.height,
+                    size_state: RenderImageSizeState::default(),
+                    contents: Rc::clone(&self.contents),
+                })
+            }
+            fn begin_frame_with_mode(
+                &mut self,
+                _: ColorInt,
+                _: RenderCanvasFrameMode,
+            ) -> Result<Box<dyn RenderCanvasFrame>, RenderCanvasError> {
+                Err(RenderCanvasError::unsupported())
+            }
+        }
+
+        struct MaskHost {
+            next_id: usize,
+            rasterize_count: Rc<Cell<usize>>,
+            canvases: Rc<RefCell<Vec<Rc<RefCell<String>>>>>,
+        }
+        impl DeferredCanvasHost for MaskHost {
+            fn supports_layer_mask(&self) -> bool {
+                true
+            }
+            fn make_content_canvas(
+                &mut self,
+                width: u32,
+                height: u32,
+            ) -> Option<RenderCanvasHandle> {
+                self.next_id += 1;
+                let contents = Rc::new(RefCell::new(String::new()));
+                self.canvases.borrow_mut().push(Rc::clone(&contents));
+                Some(Rc::new(RefCell::new(Box::new(Canvas {
+                    id: self.next_id,
+                    width,
+                    height,
+                    contents,
+                    active: RefCell::new(None),
+                }))))
+            }
+            fn content_canvas_image(
+                &mut self,
+                canvas: &RenderCanvasHandle,
+            ) -> Option<Rc<dyn RenderImage>> {
+                Some(canvas.borrow().render_image())
+            }
+            fn begin_canvas_content(
+                &mut self,
+                canvas: RenderCanvasHandle,
+                _: ColorInt,
+            ) -> Option<Box<dyn Renderer>> {
+                let sub = RecordingFactory::new();
+                let renderer = sub.make_renderer();
+                let canvas_ref = canvas.borrow();
+                let recorded = (&**canvas_ref as &dyn Any)
+                    .downcast_ref::<Canvas>()
+                    .expect("Canvas");
+                *recorded.active.borrow_mut() = Some(sub);
+                Some(Box::new(renderer))
+            }
+            fn end_canvas_content(&mut self, canvas: &RenderCanvasHandle) {
+                let canvas_ref = canvas.borrow();
+                let recorded = (&**canvas_ref as &dyn Any)
+                    .downcast_ref::<Canvas>()
+                    .expect("Canvas");
+                if let Some(sub) = recorded.active.borrow_mut().take() {
+                    *recorded.contents.borrow_mut() = sub.canonical_recording().stream().to_owned();
+                    self.rasterize_count.set(self.rasterize_count.get() + 1);
+                }
+            }
+        }
+
+        struct MaskFactory {
+            inner: RecordingFactory,
+            host: DeferredCanvasHostHandle,
+            rasterize_count: Rc<Cell<usize>>,
+            canvases: Rc<RefCell<Vec<Rc<RefCell<String>>>>>,
+        }
+        impl MaskFactory {
+            fn new() -> Self {
+                let rasterize_count = Rc::new(Cell::new(0));
+                let canvases = Rc::new(RefCell::new(Vec::new()));
+                Self {
+                    inner: RecordingFactory::new(),
+                    host: Rc::new(RefCell::new(MaskHost {
+                        next_id: 1,
+                        rasterize_count: Rc::clone(&rasterize_count),
+                        canvases: Rc::clone(&canvases),
+                    })),
+                    rasterize_count,
+                    canvases,
+                }
+            }
+            fn combined_canvas_streams(&self) -> String {
+                self.canvases
+                    .borrow()
+                    .iter()
+                    .map(|c| c.borrow().clone())
+                    .collect::<Vec<_>>()
+                    .join("\n---\n")
+            }
+        }
+        impl Factory for MaskFactory {
+            fn supports_layer_mask(&self) -> bool {
+                true
+            }
+            fn canvas_content_host(&mut self) -> Option<DeferredCanvasHostHandle> {
+                Some(Rc::clone(&self.host))
+            }
+            fn make_render_buffer(
+                &mut self,
+                buffer_type: RenderBufferType,
+                flags: RenderBufferFlags,
+                size_in_bytes: usize,
+            ) -> Box<dyn RenderBuffer> {
+                self.inner
+                    .make_render_buffer(buffer_type, flags, size_in_bytes)
+            }
+            fn make_linear_gradient(
+                &mut self,
+                sx: f32,
+                sy: f32,
+                ex: f32,
+                ey: f32,
+                colors: &[ColorInt],
+                stops: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner
+                    .make_linear_gradient(sx, sy, ex, ey, colors, stops)
+            }
+            fn make_radial_gradient(
+                &mut self,
+                cx: f32,
+                cy: f32,
+                radius: f32,
+                colors: &[ColorInt],
+                stops: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner
+                    .make_radial_gradient(cx, cy, radius, colors, stops)
+            }
+            fn make_angular_gradient(
+                &mut self,
+                colors: &[ColorInt],
+                stops: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner.make_angular_gradient(colors, stops)
+            }
+            fn make_render_path(
+                &mut self,
+                raw_path: RawPath,
+                fill_rule: FillRule,
+            ) -> Box<dyn RenderPath> {
+                self.inner.make_render_path(raw_path, fill_rule)
+            }
+            fn make_empty_render_path(&mut self) -> Box<dyn RenderPath> {
+                self.inner.make_empty_render_path()
+            }
+            fn make_render_paint(&mut self) -> Box<dyn RenderPaint> {
+                self.inner.make_render_paint()
+            }
+            fn decode_image(
+                &mut self,
+                data: &[u8],
+            ) -> Result<Box<dyn RenderImage>, ImageDecodeError> {
+                self.inner.decode_image(data)
+            }
+        }
+
+        let build_masked_file = |script_as_source: bool| -> Vec<u8> {
+            let script_payload = compile_script_payload(ASSET_UPDATE_IMAGE_SCRIPT);
+            let mut bytes = b"RIVE".to_vec();
+            push_var_uint(&mut bytes, 7);
+            push_var_uint(&mut bytes, 0);
+            push_var_uint(&mut bytes, 991);
+            push_var_uint(&mut bytes, 0);
+            push_object(&mut bytes, "Backboard", |_| {});
+            // Asset 0: starts as 8x6 picture.
+            push_object(&mut bytes, "ImageAsset", |bytes| {
+                push_uint(bytes, "ImageAsset", "assetId", 0);
+                push_string(bytes, "ImageAsset", "name", "portrait");
+                push_f32(bytes, "ImageAsset", "width", 8.0);
+                push_f32(bytes, "ImageAsset", "height", 6.0);
+            });
+            push_object(&mut bytes, "FileAssetContents", |bytes| {
+                push_blob(bytes, "FileAssetContents", "bytes", &png_bytes(8, 6));
+            });
+            // Asset 1: alternate 16x10 picture for direct assetId swap.
+            push_object(&mut bytes, "ImageAsset", |bytes| {
+                push_uint(bytes, "ImageAsset", "assetId", 1);
+                push_string(bytes, "ImageAsset", "name", "banner");
+                push_f32(bytes, "ImageAsset", "width", 16.0);
+                push_f32(bytes, "ImageAsset", "height", 10.0);
+            });
+            push_object(&mut bytes, "FileAssetContents", |bytes| {
+                push_blob(bytes, "FileAssetContents", "bytes", &png_bytes(16, 10));
+            });
+            // Asset 2: script.
+            push_object(&mut bytes, "ScriptAsset", |bytes| {
+                push_uint(bytes, "ScriptAsset", "assetId", 2);
+                push_string(bytes, "ScriptAsset", "name", "media_canvas");
+            });
+            push_object(&mut bytes, "FileAssetContents", |bytes| {
+                push_blob(bytes, "FileAssetContents", "bytes", &script_payload);
+            });
+            // 0: Artboard
+            push_object(&mut bytes, "Artboard", |bytes| {
+                push_string(bytes, "Artboard", "name", "stage");
+                push_f32(bytes, "Artboard", "width", 200.0);
+                push_f32(bytes, "Artboard", "height", 120.0);
+            });
+            // 1: Node "group_a" (holds plain Shape rect)
+            push_object(&mut bytes, "Node", |bytes| {
+                push_string(bytes, "Node", "name", "group_a");
+                push_uint(bytes, "Node", "parentId", 0);
+            });
+            // 2: Shape under group_a
+            push_object(&mut bytes, "Shape", |bytes| {
+                push_uint(bytes, "Shape", "parentId", 1);
+                push_f32(bytes, "Shape", "x", 50.0);
+                push_f32(bytes, "Shape", "y", 30.0);
+            });
+            // 3: Rectangle under Shape
+            push_object(&mut bytes, "Rectangle", |bytes| {
+                push_uint(bytes, "Rectangle", "parentId", 2);
+                push_f32(bytes, "Rectangle", "width", 100.0);
+                push_f32(bytes, "Rectangle", "height", 60.0);
+            });
+            // 4: Fill under Shape
+            push_object(&mut bytes, "Fill", |bytes| {
+                push_uint(bytes, "Fill", "parentId", 2);
+            });
+            // 5: SolidColor under Fill
+            push_object(&mut bytes, "SolidColor", |bytes| {
+                push_uint(bytes, "SolidColor", "parentId", 4);
+                push_color(bytes, "SolidColor", "colorValue", 0xffff_ffff);
+            });
+            // 6: Node "group_b" (holds ScriptedDrawable + ScriptInputImage)
+            push_object(&mut bytes, "Node", |bytes| {
+                push_string(bytes, "Node", "name", "group_b");
+                push_uint(bytes, "Node", "parentId", 0);
+            });
+            // 7: ScriptedDrawable under group_b
+            push_object(&mut bytes, "ScriptedDrawable", |bytes| {
+                push_string(bytes, "ScriptedDrawable", "name", "canvas");
+                push_uint(bytes, "ScriptedDrawable", "parentId", 6);
+                push_uint(bytes, "ScriptedDrawable", "scriptAssetId", 2);
+            });
+            // 8: ScriptInputImage under ScriptedDrawable
+            push_raw_object(&mut bytes, SCRIPT_INPUT_IMAGE_KIND, |bytes| {
+                push_uint(bytes, "Component", "parentId", 7);
+                push_string(bytes, "Component", "name", "art");
+                push_raw_uint(bytes, SCRIPT_INPUT_IMAGE_ASSET_ID, 0);
+            });
+            // 9: LayerMask on either group_b (content role) or group_a (source role)
+            let (mask_parent, mask_source) = if script_as_source { (1, 6) } else { (6, 1) };
+            push_object(&mut bytes, "LayerMask", |bytes| {
+                push_uint(bytes, "LayerMask", "parentId", mask_parent);
+                push_uint(bytes, "LayerMask", "sourceId", mask_source);
+            });
+            bytes
+        };
+
+        for (role, script_as_source) in [("content", false), ("source", true)] {
+            let bytes = build_masked_file(script_as_source);
+            let mut factory = PersistentFactory::new(MaskFactory::new());
+            let vm = RuntimeScriptingVmHandle::new(Box::new(
+                ScriptVm::new_with_execution_limits(ScriptExecutionLimits::default()).expect("vm"),
+            ));
+            let file = File::import(
+                &bytes,
+                RuntimeFactoryHandle::from_factory(&mut factory).expect("factory"),
+                None,
+                None,
+                Some(vm),
+            )
+            .expect("masked scripted file imports");
+            let board = ArtboardInstance::from_native(file.clone(), 0).expect("artboard");
+
+            let draw = |factory: &mut PersistentFactory<MaskFactory>| -> String {
+                board.native_handle().advance_default(1.0 / 60.0);
+                factory.borrow_mut().inner.clear();
+                let mut renderer = factory.borrow().inner.make_renderer();
+                board.native_handle().draw(&mut renderer);
+                factory.borrow().combined_canvas_streams()
+            };
+
+            // Frame 1: LayerMask rasterizes content + source canvases with initial 8x6 picture.
+            let initial = draw(&mut factory);
+            let count_after_initial = factory.borrow().rasterize_count.get();
+            assert_eq!(
+                count_after_initial, 2,
+                "{role}: LayerMask must rasterize both canvases on frame 1"
+            );
+            assert!(
+                initial.contains("drawImage image={id=1,width=8,height=6"),
+                "{role}: initial mask canvas must hold 8x6 picture: {initial}"
+            );
+
+            // Frame 2 with no change: LayerMask must reuse its cached canvases.
+            let _ = draw(&mut factory);
+            assert_eq!(
+                factory.borrow().rasterize_count.get(),
+                count_after_initial,
+                "{role}: steady LayerMask must keep its cached canvases"
+            );
+
+            // Replace ImageAsset 0's RenderImage via set_render_image_occurrence.
+            let asset0 = file.with_file(|file| file.asset(0)).expect("ImageAsset 0");
+            let replacement: Rc<dyn RenderImage> = Rc::from(
+                factory
+                    .borrow_mut()
+                    .decode_image(&png_bytes(12, 9))
+                    .expect("decode replacement png"),
+            );
+            ImageAsset::set_render_image_occurrence(&asset0, Some(replacement));
+
+            let after_replace = draw(&mut factory);
+            let count_after_replace = factory.borrow().rasterize_count.get();
+            assert!(
+                count_after_replace > count_after_initial,
+                "{role}: replacing ImageAsset picture must re-rasterize owning LayerMask \
+                 (before={count_after_initial}, after={count_after_replace})"
+            );
+            assert!(
+                after_replace.contains("drawImage image={id=1,width=12,height=9"),
+                "{role}: LayerMask must show replaced 12x9 picture instead of stale 8x6: {after_replace}"
+            );
+
+            // Decode into borrowed asset + notify via decoded_async (browser async path).
+            let runtime_factory =
+                RuntimeFactoryHandle::from_factory(&mut factory).expect("runtime factory");
+            let decoded = asset0
+                .with_downcast_mut::<ImageAsset, _>(|asset| {
+                    asset.decode(&png_bytes(20, 14), &runtime_factory)
+                })
+                .expect("live ImageAsset");
+            assert!(decoded);
+            ImageAsset::decoded_async(&asset0);
+
+            let after_async = draw(&mut factory);
+            let count_after_async = factory.borrow().rasterize_count.get();
+            assert!(
+                count_after_async > count_after_replace,
+                "{role}: decoded_async must re-rasterize owning LayerMask \
+                 (before={count_after_replace}, after={count_after_async})"
+            );
+            assert!(
+                after_async.contains("drawImage image={id=1,width=20,height=14"),
+                "{role}: LayerMask must show async-decoded 20x14 picture: {after_async}"
+            );
+
+            // Direct ScriptInputImage::set_asset_id_handle to Asset 1 (16x10).
+            let input = board.object_handle(8).expect("ScriptInputImage 8");
+            assert!(ScriptInputImage::set_asset_id_handle(&input, 1));
+
+            let after_swap = draw(&mut factory);
+            let count_after_swap = factory.borrow().rasterize_count.get();
+            assert!(
+                count_after_swap > count_after_async,
+                "{role}: ScriptInputImage::set_asset_id_handle must re-rasterize owning LayerMask \
+                 (before={count_after_async}, after={count_after_swap})"
+            );
+            assert!(
+                after_swap.contains("drawImage image={id=1,width=16,height=10"),
+                "{role}: LayerMask must show swapped 16x10 picture: {after_swap}"
+            );
+        }
+    }
 }

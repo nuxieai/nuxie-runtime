@@ -79,7 +79,15 @@ impl ScriptInput {
 
     pub fn from(component: CoreHandle, type_key: CoreTypeKey) -> Option<CoreHandle> {
         match type_key {
-            621 | 631 | 626 | 611 | 627 | 618 | 612 => Some(component),
+            621
+            | 631
+            | 626
+            | 611
+            | 627
+            | 618
+            | 612
+            | crate::script_input_media::ScriptInputImage::TYPE_KEY
+            | crate::script_input_media::ScriptInputVideo::TYPE_KEY => Some(component),
             _ => None,
         }
     }

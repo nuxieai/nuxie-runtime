@@ -378,6 +378,7 @@ impl Artboard {
                                     parent: None,
                                     after: None,
                                     asset: None,
+                                    poster: None,
                                     physics: None,
                                 });
                             } else {
@@ -490,6 +491,7 @@ impl Artboard {
                             parent: Some(parent_target),
                             after: after_target,
                             asset: None,
+                            poster: None,
                             physics: None,
                         });
                     }
@@ -674,7 +676,11 @@ impl Artboard {
                                     }));
                                 }
                                 if let Some((_, asset)) = asset {
-                                    creates[index].asset = Some(asset);
+                                    if *property == crate::video::properties::POSTER_ASSET_ID {
+                                        creates[index].poster = Some(asset);
+                                    } else {
+                                        creates[index].asset = Some(asset);
+                                    }
                                 }
                                 if let Some(physics) = physics {
                                     creates[index].physics = physics;
@@ -762,6 +768,25 @@ impl Artboard {
                 BatchError {
                     command: created.command,
                     problem: BatchProblem::MissingScriptAsset,
+                },
+                &mut first_error,
+            );
+        }
+        // A new `Video` takes its video asset from a `Set` of `assetId` in the
+        // same batch, matching import (`BackboardImporter::resolve`).
+        if whole
+            && let Some(created) = creates.iter().find(|created| {
+                created.kind == crate::video::Video::TYPE_KEY && created.asset.is_none()
+            })
+        {
+            note(
+                BatchError {
+                    command: created.command,
+                    problem: BatchProblem::Lifecycle {
+                        kind: created.kind,
+                        status:
+                            crate::mechanical_port::source::status_code::StatusCode::InvalidObject,
+                    },
                 },
                 &mut first_error,
             );

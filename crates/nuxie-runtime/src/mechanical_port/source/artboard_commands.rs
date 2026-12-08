@@ -1153,6 +1153,15 @@ const READ_WHEN_ATTACHED: &[(&str, &str)] = &[
     ("AnimationFollow", "rangeUnit"),
     ("AnimationFollow", "rangeStart"),
     ("AnimationFollow", "rangeEnd"),
+    // Video starting attributes are read when the video is constructed;
+    // changing them on a live Video is refused (UNIV-8236).
+    ("Video", "autoplay"),
+    ("Video", "priority"),
+    ("Video", "audioPolicy"),
+    ("Video", "readiness"),
+    ("Video", "reentry"),
+    ("Video", "captions"),
+    ("Video", "drawnByScript"),
 ];
 
 /// Properties read at each use whose change nothing reports: the kind has
@@ -1587,18 +1596,29 @@ pub(super) fn batch_sets_property(
         || is_batch_only_property(kind, property)
 }
 
-/// Our layer (UNIV-8235): a property only a batch's `Set` writes, which
-/// `CoreRegistry::object_supports_property` leaves out so a keyed, bound or
-/// driver write of it stays refused, as for Rive-made files: a text run's
-/// `pressable`, which bound machines read only when they derive their
-/// presses again after the batch's rebuild (`SET_CLASSES`).
+/// Our layer (UNIV-8235, UNIV-8236): properties only a batch's `Set` writes,
+/// which `CoreRegistry::object_supports_property` leaves out so keyed, bound,
+/// and driver writes stay refused: a text run's `pressable` (read when bound
+/// machines derive presses after the batch's rebuild) and a `Video`'s starting
+/// attributes (`autoplay`, `posterAssetId`, etc., written when creating a
+/// `Video` and refused on an existing one via `READ_WHEN_ATTACHED` and
+/// `ASSET_TAKEN_AT_ATTACH`).
 fn is_batch_only_property(kind: u16, property: u16) -> bool {
     use crate::mechanical_port::source::text::text_value_run::TextValueRun;
-    property == TextValueRun::PRESSABLE_PROPERTY_KEY
+    if property == TextValueRun::PRESSABLE_PROPERTY_KEY
         && (kind == TextValueRun::TYPE_KEY
             || crate::mechanical_port::source::core::Core::has_ancestor(
                 kind,
                 TextValueRun::TYPE_KEY,
+            ))
+    {
+        return true;
+    }
+    crate::video::properties::starting_field_id(i32::from(property)).is_some()
+        && (kind == crate::video::Video::TYPE_KEY
+            || crate::mechanical_port::source::core::Core::has_ancestor(
+                kind,
+                crate::video::Video::TYPE_KEY,
             ))
 }
 
@@ -1617,6 +1637,10 @@ pub(super) fn is_file_property(kind: u16, property: u16) -> bool {
 /// number is refused (`NamesAnAsset`).
 const ASSET_ID_PROPERTIES: &[(&str, &str, &str)] = &[
     ("TextStyle", "fontAssetId", "FontAsset"),
+    // Video extends Image, so match Video's VideoAsset and poster ImageAsset
+    // before Image's ImageAsset (UNIV-8236).
+    ("Video", "assetId", "VideoAsset"),
+    ("Video", "posterAssetId", "ImageAsset"),
     ("Image", "assetId", "ImageAsset"),
     // A scripted drawable (a scripted layout is one) and a scripted path
     // effect run the script asset this names.
@@ -1835,7 +1859,6 @@ const REFUSED_KINDS: &[(&str, &str)] = &[
         "belongs to the backboard; a scroll constraint takes it at import",
     ),
     ("AudioEvent", "plays an audio asset, tied at import"),
-    ("Video", "plays a media asset, tied at import"),
     (
         "PaintImage",
         "paints an image asset or an artboard, tied at import",
@@ -2066,6 +2089,9 @@ pub(super) struct NewObject {
     /// The file asset a `Set` named for it, which it takes before it is
     /// attached, as import gives it one.
     pub(super) asset: Option<CoreHandle>,
+    /// The poster `ImageAsset` a `Set` of `Video.posterAssetId` named for it,
+    /// which it takes before it is attached, as `resolve_poster` gives it one.
+    pub(super) poster: Option<CoreHandle>,
     /// The file's scroll physics a `Set` of a scroll constraint's
     /// `physicsId` named for it (`physics_named`), of which it takes a
     /// clone before it is attached, as import gives it one.
@@ -2780,6 +2806,12 @@ impl Artboard {
         // attached, which their copies of the file's carry. The asset lists
         // it among its referencers, which a drop takes back.
         for created in &plan.creates {
+            if let (Some(poster), Some(handle)) = (&created.poster, &created.handle) {
+                let set = handle.with_downcast_mut::<crate::video::Video, _>(|video| {
+                    video.set_poster(poster.clone())
+                });
+                debug_assert_eq!(set, Some(true), "only a Video takes a poster ImageAsset");
+            }
             if let (Some(asset), Some(handle)) = (&created.asset, &created.handle) {
                 let taken =
                     crate::mechanical_port::source::generated::core_registry::file_asset_referencer_set_asset_handle(
@@ -2836,6 +2868,13 @@ impl Artboard {
         }
 
         // Commit the ids and slots.
+        if plan
+            .creates
+            .iter()
+            .any(|created| created.kind == crate::video::Video::TYPE_KEY)
+        {
+            crate::video::bump_video_revision();
+        }
         root.with_downcast_mut::<Artboard, _>(|artboard| {
             let tree = artboard.command_tree.get_or_insert_with(|| {
                 Box::new(CommandTree {
@@ -4330,6 +4369,10 @@ impl Artboard {
             if object.is_type_of(crate::drag_source::DragSource::TYPE_KEY) {
                 crate::drag_source::DragSource::clear_parent_offset_occurrence(object);
             }
+            if object.is_type_of(crate::video::Video::TYPE_KEY) {
+                crate::video::Video::dispose_occurrence(object);
+                crate::video::bump_video_revision();
+            }
             if object.is_type_of(crate::script_input_media::ScriptInputVideo::TYPE_KEY) {
                 crate::script_input_media::ScriptInputVideo::dispose_playback_video_occurrence(
                     object,
@@ -4955,6 +4998,7 @@ mod attach_order_tests {
             parent: parent.map(Target::New),
             after: after.map(Target::New),
             asset: None,
+            poster: None,
             physics: None,
         }
     }

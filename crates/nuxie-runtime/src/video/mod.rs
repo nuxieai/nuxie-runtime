@@ -23,9 +23,13 @@ pub fn script_input_video_playback(
 }
 
 /// Monotonic per-thread counter bumped whenever a hidden `Video` owned by a
-/// `ScriptInputVideo` is created or disposed.
+/// `ScriptInputVideo` or a command-created `Video` is created or disposed.
 pub fn hidden_video_revision() -> u64 {
     crate::script_input_media::hidden_video_revision()
+}
+
+pub(crate) fn bump_video_revision() {
+    crate::script_input_media::bump_hidden_video_revision();
 }
 
 /// Every live `Video` occurrence in `artboard`: authored `Video` scene objects

@@ -231,7 +231,7 @@ impl LiveVideoOccurrences {
         if self.key == Some(key) && self.cached.iter().all(|v| v.handle.is_alive()) {
             return Ok(());
         }
-        let membership_changed = self.key.is_none_or(|old| old.1 != key.1);
+        let membership_changed = self.key.is_none_or(|old| old.1 != key.1 || old.2 != key.2);
         if membership_changed {
             // The index already discovers every retained board on structural
             // edits. Rebuild the control table once, including sleeping rows.
@@ -2107,6 +2107,385 @@ mod occurrence_tests {
             assert_eq!(after_rebind.len(), 1);
             assert_eq!(after_rebind[0].1, 1);
             assert_ne!(after_rebind[0].0, after_bind[0].0);
+
+            nux_player_free(player);
+            nux_artboard_instance_free(artboard);
+            nux_file_free(file);
+        }
+    }
+
+    #[test]
+    fn command_created_video_lists_plays_and_drops_in_same_step() {
+        use crate::player_driver::{
+            NUX_SCENE_COMMAND_OBJECT_LOADED, NuxPlayerDriver, NuxPlayerDriverRound,
+            NuxSceneCommandOutcome, NuxSceneObject, NuxSceneWriter, nux_player_driver_set,
+            nux_scene_writer_apply_commands,
+        };
+        use nuxie::page_player::command_buffer::encode_commands;
+        use nuxie::page_player::{Command, CommandValue, ObjectRef};
+        use nuxie_binary::{FixtureProperty as P, FixtureRecord as R, FixtureValue as V};
+
+        // Hosted-scene root ("$nuxie.page" + "screens" ArtboardComponentList) so
+        // nux_player_visit_videos goes through LiveVideoOccurrences' cache.
+        let records = vec![
+            R {
+                type_key: 23,
+                properties: vec![],
+            },
+            // Asset 0: VideoAsset "clip"
+            R {
+                type_key: 60000,
+                properties: vec![
+                    P {
+                        key: 204,
+                        value: V::Uint(0),
+                    },
+                    P {
+                        key: 203,
+                        value: V::String("clip".into()),
+                    },
+                    P {
+                        key: 60000,
+                        value: V::String("asset:clip".into()),
+                    },
+                ],
+            },
+            R {
+                type_key: 106,
+                properties: vec![P {
+                    key: 212,
+                    value: V::Bytes(b"clipbytes".to_vec()),
+                }],
+            },
+            // Asset 1: ImageAsset "poster"
+            R {
+                type_key: 105,
+                properties: vec![
+                    P {
+                        key: 204,
+                        value: V::Uint(1),
+                    },
+                    P {
+                        key: 203,
+                        value: V::String("poster".into()),
+                    },
+                ],
+            },
+            // 0: Artboard "$nuxie.page"
+            R {
+                type_key: 1,
+                properties: vec![
+                    P {
+                        key: 4,
+                        value: V::String("$nuxie.page".into()),
+                    },
+                    P {
+                        key: 7,
+                        value: V::Double(200.0),
+                    },
+                    P {
+                        key: 8,
+                        value: V::Double(120.0),
+                    },
+                ],
+            },
+            // 1: ArtboardComponentList "screens" (opts root into hosted_scene)
+            R {
+                type_key: 559,
+                properties: vec![
+                    P {
+                        key: 5,
+                        value: V::Uint(0),
+                    },
+                    P {
+                        key: 4,
+                        value: V::String("screens".into()),
+                    },
+                ],
+            },
+        ];
+        let bytes = nuxie_binary::encode_runtime_file(
+            &nuxie_binary::RuntimeFile::from_fixture_records(records).unwrap(),
+        )
+        .unwrap();
+
+        let capabilities = NuxVideoPlaybackCapabilities {
+            playback_available: 1,
+            max_embedded_bytes: 1024,
+            ..Default::default()
+        };
+        let (mut file, mut artboard, mut player, mut result) = (
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+        );
+
+        unsafe extern "C" fn collect(user_data: *mut c_void, info: *const NuxVideoInfo) {
+            let info = unsafe { &*info };
+            let out = unsafe { &mut *(user_data as *mut Vec<(usize, u32, u32, usize)>) };
+            out.push((
+                info.component_id,
+                info.asset_id,
+                info.wants_play,
+                info.embedded_bytes.len,
+            ));
+        }
+
+        unsafe extern "C" fn collect_action(user_data: *mut c_void, action: *const NuxVideoAction) {
+            let action = unsafe { &*action };
+            let out = unsafe { &mut *(user_data as *mut Vec<u32>) };
+            out.push(action.kind);
+        }
+
+        struct DriverState {
+            pending: Option<Vec<u8>>,
+        }
+
+        unsafe extern "C" fn drive(
+            user_data: *mut c_void,
+            _round: *const NuxPlayerDriverRound,
+            writer: *mut NuxSceneWriter,
+        ) -> NuxStatus {
+            let state = unsafe { &mut *user_data.cast::<DriverState>() };
+            let Some(cmd_bytes) = state.pending.take() else {
+                return NuxStatus::Ok;
+            };
+            let target = NuxSceneObject {
+                struct_size: u32::try_from(size_of::<NuxSceneObject>()).unwrap(),
+                local_id: 0,
+                path: ptr::null(),
+                path_len: 0,
+                row_keys: ptr::null(),
+                row_key_count: 0,
+                object_kind: NUX_SCENE_COMMAND_OBJECT_LOADED,
+                created_id: 0,
+            };
+            let mut outcome: NuxSceneCommandOutcome = unsafe { std::mem::zeroed() };
+            outcome.struct_size = u32::try_from(size_of::<NuxSceneCommandOutcome>()).unwrap();
+            unsafe {
+                nux_scene_writer_apply_commands(
+                    writer,
+                    &target,
+                    cmd_bytes.as_ptr(),
+                    cmd_bytes.len(),
+                    &mut outcome,
+                )
+            }
+        }
+
+        let key = |kind_name: &str, prop_name: &str| {
+            let def = nuxie_schema::definition_by_name(kind_name).expect("kind");
+            std::iter::once(def)
+                .chain(
+                    def.ancestors
+                        .iter()
+                        .filter_map(|name| nuxie_schema::definition_by_name(name)),
+                )
+                .flat_map(|d| d.properties.iter())
+                .find(|p| p.name == prop_name)
+                .expect("property")
+                .key
+                .int
+        };
+        let kind_id = |kind_name: &str| {
+            nuxie_schema::definition_by_name(kind_name)
+                .expect("kind")
+                .type_key
+                .int
+        };
+
+        let create_bytes = encode_commands(&[
+            Command::Create {
+                id: 100,
+                kind: kind_id("LayoutComponent"),
+                parent: Some(ObjectRef::Loaded(0)),
+                after: None,
+            },
+            Command::Create {
+                id: 101,
+                kind: kind_id("LayoutComponentStyle"),
+                parent: Some(ObjectRef::Id(100)),
+                after: None,
+            },
+            Command::Set {
+                object: ObjectRef::Id(100),
+                property: key("LayoutComponent", "styleId"),
+                value: CommandValue::Id(ObjectRef::Id(101)),
+            },
+            Command::Create {
+                id: 102,
+                kind: kind_id("LayoutCssStyle"),
+                parent: Some(ObjectRef::Id(100)),
+                after: Some(ObjectRef::Id(101)),
+            },
+            Command::Set {
+                object: ObjectRef::Id(102),
+                property: key("LayoutCssStyle", "widthKind"),
+                value: CommandValue::Unsigned(1),
+            },
+            Command::Set {
+                object: ObjectRef::Id(102),
+                property: key("LayoutCssStyle", "width"),
+                value: CommandValue::Number(40.0),
+            },
+            Command::Set {
+                object: ObjectRef::Id(102),
+                property: key("LayoutCssStyle", "heightKind"),
+                value: CommandValue::Unsigned(1),
+            },
+            Command::Set {
+                object: ObjectRef::Id(102),
+                property: key("LayoutCssStyle", "height"),
+                value: CommandValue::Number(24.0),
+            },
+            Command::Create {
+                id: 103,
+                kind: Video::TYPE_KEY,
+                parent: Some(ObjectRef::Id(100)),
+                after: Some(ObjectRef::Id(102)),
+            },
+            Command::Set {
+                object: ObjectRef::Id(103),
+                property: key("Video", "assetId"),
+                value: CommandValue::Asset("clip".into()),
+            },
+            Command::Set {
+                object: ObjectRef::Id(103),
+                property: key("Video", "posterAssetId"),
+                value: CommandValue::Asset("poster".into()),
+            },
+            Command::Set {
+                object: ObjectRef::Id(103),
+                property: key("Video", "autoplay"),
+                value: CommandValue::Unsigned(1),
+            },
+        ])
+        .expect("create batch encodes");
+        let drop_bytes = encode_commands(&[Command::Drop {
+            element: ObjectRef::Id(100),
+            exit: None,
+        }])
+        .expect("drop batch encodes");
+
+        let mut driver_state = DriverState { pending: None };
+        unsafe {
+            assert_eq!(
+                nux_file_import_with_video_capabilities(
+                    bytes.as_ptr(),
+                    bytes.len(),
+                    &NuxRenderCallbacks::default(),
+                    &capabilities,
+                    &mut file,
+                    &mut result
+                ),
+                NuxStatus::Ok
+            );
+            nux_capi_result_free(result);
+            assert_eq!(
+                nux_artboard_instance_new(file, 0, &mut artboard),
+                NuxStatus::Ok
+            );
+            assert_eq!(nux_player_new_static(artboard, &mut player), NuxStatus::Ok);
+            let driver = NuxPlayerDriver {
+                struct_size: u32::try_from(size_of::<NuxPlayerDriver>()).unwrap(),
+                context: ptr::from_mut(&mut driver_state).cast(),
+                drive: Some(drive),
+                release: None,
+            };
+            assert_eq!(nux_player_driver_set(player, &driver), NuxStatus::Ok);
+
+            // Initial listing populates LiveVideoOccurrences' empty cache.
+            let mut before: Vec<(usize, u32, u32, usize)> = Vec::new();
+            assert_eq!(
+                nux_player_visit_videos(player, Some(collect), ptr::from_mut(&mut before).cast()),
+                NuxStatus::Ok
+            );
+            assert!(
+                (&*player)
+                    .artboard
+                    .video_occurrences
+                    .borrow()
+                    .has_live_bookkeeping(),
+                "hosted scene must exercise LiveVideoOccurrences cache"
+            );
+            assert!(before.is_empty());
+
+            // Apply Video create batch through nux_scene_writer_apply_commands
+            // while holding scene_step constant to verify video revision refresh.
+            let step_before = (&*player).artboard.scene_step.get();
+            driver_state.pending = Some(create_bytes);
+            let step = NuxPlayerStep {
+                elapsed_seconds: 0.0,
+                ..NuxPlayerStep::default()
+            };
+            let mut step_result = ptr::null_mut();
+            assert_eq!(
+                nux_player_step(player, &step, &mut step_result),
+                NuxStatus::Ok
+            );
+            nux_player_step_result_free(step_result);
+            (&*player).artboard.scene_step.set(step_before);
+
+            let mut after_create: Vec<(usize, u32, u32, usize)> = Vec::new();
+            assert_eq!(
+                nux_player_visit_videos(
+                    player,
+                    Some(collect),
+                    ptr::from_mut(&mut after_create).cast()
+                ),
+                NuxStatus::Ok
+            );
+            assert_eq!(after_create.len(), 1);
+            let (occurrence_id, asset_id, wants_play, encoded_len) = after_create[0];
+            assert_eq!(asset_id, 0);
+            assert_eq!(wants_play, 1);
+            assert_eq!(encoded_len, b"clipbytes".len());
+
+            // Observing opened through CAPI emits Play (kind 0) because autoplay was set.
+            let mut action_kinds: Vec<u32> = Vec::new();
+            assert_eq!(
+                nux_player_video_step(
+                    player,
+                    occurrence_id,
+                    1,
+                    0,
+                    3.0,
+                    Some(collect_action),
+                    ptr::from_mut(&mut action_kinds).cast(),
+                ),
+                NuxStatus::Ok
+            );
+            assert!(
+                action_kinds.contains(&0),
+                "autoplay video must emit Play action on opened: {action_kinds:?}"
+            );
+
+            // Drop the owning box through nux_scene_writer_apply_commands, still
+            // holding scene_step constant, and verify immediate removal.
+            driver_state.pending = Some(drop_bytes);
+            let mut step_result = ptr::null_mut();
+            assert_eq!(
+                nux_player_step(player, &step, &mut step_result),
+                NuxStatus::Ok
+            );
+            nux_player_step_result_free(step_result);
+            (&*player).artboard.scene_step.set(step_before);
+
+            let mut after_drop: Vec<(usize, u32, u32, usize)> = Vec::new();
+            assert_eq!(
+                nux_player_visit_videos(
+                    player,
+                    Some(collect),
+                    ptr::from_mut(&mut after_drop).cast()
+                ),
+                NuxStatus::Ok
+            );
+            assert!(after_drop.is_empty());
+            assert_eq!(
+                nux_player_video_command(player, occurrence_id, 1, 0.0, 0),
+                NuxStatus::NotFound
+            );
 
             nux_player_free(player);
             nux_artboard_instance_free(artboard);

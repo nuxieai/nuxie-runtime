@@ -278,6 +278,14 @@ impl Video {
             self.mark_frame_layer_masks_dirty();
         }
     }
+    pub(crate) fn set_poster(&mut self, asset: CoreHandle) -> bool {
+        if !asset.is_type_of(ImageAsset::TYPE_KEY) {
+            return false;
+        }
+        self.poster = Some(asset);
+        self.refresh_poster();
+        true
+    }
     pub(crate) fn resolve_poster(&mut self, assets: &[CoreHandle]) -> bool {
         if self.poster_asset_id == u32::MAX {
             return true;
@@ -285,12 +293,15 @@ impl Video {
         let Some(asset) = assets.get(self.poster_asset_id as usize) else {
             return false;
         };
-        if !asset.is_type_of(ImageAsset::TYPE_KEY) {
-            return false;
-        }
-        self.poster = Some(asset.clone());
-        self.refresh_poster();
-        true
+        self.set_poster(asset.clone())
+    }
+    pub(crate) fn dispose_occurrence(owner: &CoreHandle) {
+        owner.with_downcast_mut::<Self, _>(|video| {
+            video.clear_script_readers();
+            video.poster = None;
+            video.clear_frame();
+            let _ = video.playback.enqueue(super::playback::Command::Dispose);
+        });
     }
     fn poster_image(&self) -> Option<Rc<dyn RenderImage>> {
         self.poster
@@ -594,6 +605,7 @@ impl CoreCapabilities for Video {
             asset.with_downcast::<VideoAsset, _>(|a| (a.base.base.width(), a.base.base.height()))
         {
             self.image.set_runtime_size(width, height);
+            self.image.update_image_scale();
         }
         self.image
             .file_asset_referencer

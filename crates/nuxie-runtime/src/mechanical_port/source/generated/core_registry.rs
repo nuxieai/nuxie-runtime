@@ -11238,7 +11238,9 @@ impl CoreRegistry {
         if let Some(field) = crate::live_move::records::field_id(property_key) {
             return field;
         }
-        if let Some(field) = crate::video::properties::field_id(property_key) {
+        if let Some(field) = crate::video::properties::field_id(property_key)
+            .or_else(|| crate::video::properties::starting_field_id(property_key))
+        {
             return field;
         }
         if crate::css_text::is_property(property_key) {

@@ -1,10 +1,17 @@
 //! Ordinary video properties share playback's validated, ordered decoder queue.
 use super::playback::{Command, Playback, PlaybackError, PlaybackState};
 
+pub const AUTOPLAY: u16 = 60003;
 pub const LOOP: u16 = 60004;
 pub const MUTED: u16 = 60005;
 pub const VOLUME: u16 = 60006;
 pub const RATE: u16 = 60007;
+pub const PRIORITY: u16 = 60008;
+pub const POSTER_ASSET_ID: u16 = 60009;
+pub const AUDIO_POLICY: u16 = 60010;
+pub const READINESS: u16 = 60011;
+pub const REENTRY: u16 = 60012;
+pub const CAPTIONS: u16 = 60013;
 pub const LOOP_START: u16 = 60014;
 pub const LOOP_END: u16 = 60015;
 pub const PAUSED: u16 = 60016;
@@ -23,6 +30,17 @@ pub fn field_id(key: i32) -> Option<i32> {
     match u16::try_from(key).ok()? {
         LOOP | MUTED | PAUSED | ENDED => Some(4),
         VOLUME | RATE | LOOP_START | LOOP_END | POSITION | DURATION | STATE => Some(2),
+        _ => None,
+    }
+}
+
+/// Field kinds for Video's starting attributes (not live, bindable, or keyable
+/// properties, so excluded from `field_id` and `object_supports_property`).
+pub fn starting_field_id(key: i32) -> Option<i32> {
+    match u16::try_from(key).ok()? {
+        AUTOPLAY | PRIORITY | POSTER_ASSET_ID | AUDIO_POLICY | READINESS | REENTRY => Some(0),
+        CAPTIONS => Some(1),
+        DRAWN_BY_SCRIPT => Some(4),
         _ => None,
     }
 }

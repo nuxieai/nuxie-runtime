@@ -390,6 +390,12 @@ pub(crate) struct ScriptAssetSnapshot {
     missing_dependencies: HashSet<String>,
 }
 
+impl ScriptAssetSnapshot {
+    pub(crate) fn had_cached_module(&self) -> bool {
+        self.script_registered || self.replace_cached_module
+    }
+}
+
 pub struct ScriptAsset {
     pub base: ScriptAssetBase,
     optional_methods: OptionalScriptedMethods,

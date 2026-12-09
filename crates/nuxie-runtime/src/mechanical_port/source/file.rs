@@ -83,9 +83,32 @@ pub enum AssetLookup {
     Ambiguous,
 }
 
-/// O(1) index from `(asset_kind, name)` to `{slot -> CoreHandle}`, plus
-/// cross-kind name counts for `has_any_asset_named`. Kept synchronized on
-/// `AssetBase::set_name_value` without re-borrowing `File`.
+fn for_each_asset_type_key(core_type: u16, mut visit: impl FnMut(u16)) {
+    use crate::mechanical_port::source::generated::{
+        assets::drawable_asset_base::DrawableAssetBase, core_type_tree::PARENT_TYPE_KEYS,
+    };
+    visit(core_type);
+    let mut current = if core_type == crate::video::VideoAsset::TYPE_KEY {
+        DrawableAssetBase::TYPE_KEY
+    } else {
+        PARENT_TYPE_KEYS
+            .get(usize::from(core_type))
+            .copied()
+            .unwrap_or(0)
+    };
+    while current != 0 {
+        visit(current);
+        current = PARENT_TYPE_KEYS
+            .get(usize::from(current))
+            .copied()
+            .unwrap_or(0);
+    }
+}
+
+/// O(1) index from `(asset_kind, name)` to `{slot -> CoreHandle}` covering
+/// every `is_type_of` ancestor kind (`DrawableAssetBase`, `FileAssetBase`,
+/// `AssetBase`, etc.), plus cross-kind name counts for `has_any_asset_named`.
+/// Kept synchronized on `AssetBase::set_name_value` without re-borrowing `File`.
 #[derive(Default)]
 pub(crate) struct FileAssetNameIndex {
     by_kind: HashMap<u16, HashMap<String, HashMap<u32, CoreHandle>>>,
@@ -93,60 +116,35 @@ pub(crate) struct FileAssetNameIndex {
 }
 
 impl FileAssetNameIndex {
-    fn insert(
-        &mut self,
-        slot: u32,
-        core_type: u16,
-        is_script_asset: bool,
-        name: &str,
-        handle: &CoreHandle,
-    ) {
-        use crate::mechanical_port::source::generated::assets::script_asset_base::ScriptAssetBase;
-        self.by_kind
-            .entry(core_type)
-            .or_default()
-            .entry(name.to_owned())
-            .or_default()
-            .insert(slot, handle.clone());
-        if is_script_asset && core_type != ScriptAssetBase::TYPE_KEY {
+    fn insert(&mut self, slot: u32, core_type: u16, name: &str, handle: &CoreHandle) {
+        for_each_asset_type_key(core_type, |kind| {
             self.by_kind
-                .entry(ScriptAssetBase::TYPE_KEY)
+                .entry(kind)
                 .or_default()
                 .entry(name.to_owned())
                 .or_default()
                 .insert(slot, handle.clone());
-        }
+        });
         *self.any_name_counts.entry(name.to_owned()).or_insert(0) += 1;
     }
 
-    pub(crate) fn rename(
-        &mut self,
-        slot: u32,
-        core_type: u16,
-        is_script_asset: bool,
-        old_name: &str,
-        new_name: &str,
-    ) {
-        use crate::mechanical_port::source::generated::assets::script_asset_base::ScriptAssetBase;
-        let remove_from =
-            |by_kind: &mut HashMap<u16, HashMap<String, HashMap<u32, CoreHandle>>>,
-             kind: u16|
-             -> Option<CoreHandle> {
-                let names = by_kind.get_mut(&kind)?;
-                let slots = names.get_mut(old_name)?;
-                let handle = slots.remove(&slot);
-                if slots.is_empty() {
-                    names.remove(old_name);
-                }
-                handle
+    pub(crate) fn rename(&mut self, slot: u32, core_type: u16, old_name: &str, new_name: &str) {
+        let mut handle: Option<CoreHandle> = None;
+        for_each_asset_type_key(core_type, |kind| {
+            let Some(names) = self.by_kind.get_mut(&kind) else {
+                return;
             };
-        let handle = remove_from(&mut self.by_kind, core_type);
-        let script_handle = if is_script_asset && core_type != ScriptAssetBase::TYPE_KEY {
-            remove_from(&mut self.by_kind, ScriptAssetBase::TYPE_KEY)
-        } else {
-            None
-        };
-        let Some(handle) = handle.or(script_handle) else {
+            let Some(slots) = names.get_mut(old_name) else {
+                return;
+            };
+            if let Some(removed) = slots.remove(&slot) {
+                handle.get_or_insert(removed);
+            }
+            if slots.is_empty() {
+                names.remove(old_name);
+            }
+        });
+        let Some(handle) = handle else {
             return;
         };
         if let Some(count) = self.any_name_counts.get_mut(old_name) {
@@ -155,7 +153,7 @@ impl FileAssetNameIndex {
                 self.any_name_counts.remove(old_name);
             }
         }
-        self.insert(slot, core_type, is_script_asset, new_name, &handle);
+        self.insert(slot, core_type, new_name, &handle);
     }
 
     fn lookup(&self, asset_kind: u16, name: &str) -> AssetLookup {
@@ -2583,22 +2581,15 @@ impl File {
     }
 
     fn push_file_asset(&mut self, asset: CoreHandle) -> u32 {
-        use crate::mechanical_port::source::generated::assets::{
-            asset_base::AssetBase, script_asset_base::ScriptAssetBase,
-        };
+        use crate::mechanical_port::source::generated::assets::asset_base::AssetBase;
         let index = u32::try_from(self.file_assets.len()).expect("file asset index fits u32");
         if let (Some(core_type), Some(name)) = (
             asset.core_type(),
             CoreRegistry::get_string_handle(&asset, i32::from(AssetBase::NAME_PROPERTY_KEY)),
         ) {
-            let is_script_asset = asset.is_type_of(ScriptAssetBase::TYPE_KEY);
-            self.asset_name_index.borrow_mut().insert(
-                index,
-                core_type,
-                is_script_asset,
-                &name,
-                &asset,
-            );
+            self.asset_name_index
+                .borrow_mut()
+                .insert(index, core_type, &name, &asset);
             let weak_index = Rc::downgrade(&self.asset_name_index);
             asset.with_mut(|object| {
                 if let Some(file_asset) = object.as_file_asset_mut() {
@@ -2607,7 +2598,7 @@ impl File {
                         .base
                         .base
                         .base
-                        .set_name_index_hook(weak_index, index, core_type, is_script_asset);
+                        .set_name_index_hook(weak_index, index, core_type);
                 }
             });
         }

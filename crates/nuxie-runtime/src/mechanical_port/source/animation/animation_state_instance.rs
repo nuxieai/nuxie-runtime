@@ -34,7 +34,14 @@ impl StateInstanceBehavior for AnimationStateInstance {
     }
 
     fn has_remaining_motion(&self) -> bool {
-        self.animation_instance.keep_going()
+        let speed = self
+            .state
+            .with_downcast::<AnimationState, _>(AnimationState::speed)
+            .unwrap_or(1.0);
+        if speed == 0.0 || !speed.is_finite() {
+            return false;
+        }
+        self.animation_instance.keep_going_with_multiplier(speed)
     }
 
     fn clear_spilled_time(&mut self) {

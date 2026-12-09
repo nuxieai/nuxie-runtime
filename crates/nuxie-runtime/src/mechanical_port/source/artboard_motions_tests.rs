@@ -4304,3 +4304,137 @@ fn idle_entry_state_only_animator_settles_at_zero_dt() {
         "idle EntryState-only animator settles immediately at dt == 0.0"
     );
 }
+
+/// UNIV-8289: `AnimationStateInstance::has_remaining_motion` must respect
+/// `AnimationState::speed` (reverse one-shot starts active at `dt == 0.0`,
+/// settles once it reaches start; zero-speed settles immediately at `dt == 0.0`).
+#[test]
+fn reverse_and_zero_speed_animation_states_settle_correctly_at_zero_dt() {
+    // 1. Reverse-playing one-shot (`speed = -1.0`, duration = 12 frames = 0.2s).
+    let live = Live::load(&fixtures::flex_row()).expect("flex row");
+    live.apply(&[
+        part(300, "LinearAnimation"),
+        set(300, "LinearAnimation", "fps", CommandValue::Unsigned(60)),
+        set(
+            300,
+            "LinearAnimation",
+            "duration",
+            CommandValue::Unsigned(12),
+        ),
+        part(301, "KeyedObject"),
+        set(301, "KeyedObject", "objectId", CommandValue::Unsigned(0)),
+        part(302, "KeyedProperty"),
+        set(
+            302,
+            "KeyedProperty",
+            "propertyKey",
+            CommandValue::Unsigned(u32::from(OPACITY)),
+        ),
+        part(303, "KeyFrameDouble"),
+        set(303, "KeyFrame", "frame", CommandValue::Unsigned(0)),
+        set(303, "KeyFrameDouble", "value", CommandValue::Number(0.2)),
+        part(304, "KeyFrameDouble"),
+        set(304, "KeyFrame", "frame", CommandValue::Unsigned(12)),
+        set(304, "KeyFrameDouble", "value", CommandValue::Number(1.0)),
+        part(400, "StateMachine"),
+        part(401, "StateMachineLayer"),
+        part(402, "EntryState"),
+        part(403, "StateTransition"),
+        set(
+            403,
+            "StateTransition",
+            "stateToId",
+            CommandValue::Unsigned(1),
+        ),
+        part(404, "AnimationState"),
+        set(
+            404,
+            "AnimationState",
+            "animationId",
+            CommandValue::Id(ObjectRef::Id(300)),
+        ),
+        set(404, "AnimationState", "speed", CommandValue::Number(-1.0)),
+        play(5001, 400, &[Some(ObjectRef::Loaded(6))]),
+    ])
+    .expect("reverse animator plays");
+
+    // Step 0 (dt == 0.0): transitions into reverse AnimationState at time = duration -> stays active!
+    live.instance.advance_default(0.0);
+    assert!(
+        live.root
+            .artboard_dirty_handle()
+            .is_some_and(|dirty| dirty.owes_time()),
+        "reverse one-shot at duration must stay active across dt == 0.0"
+    );
+    // Repeated dt == 0.0 step must also keep owing time until positive time finishes it.
+    live.instance.advance_default(0.0);
+    assert!(
+        live.root
+            .artboard_dirty_handle()
+            .is_some_and(|dirty| dirty.owes_time()),
+        "reverse one-shot must still owe time on second dt == 0.0 step"
+    );
+
+    // Advance past 0.2s so reverse one-shot reaches start (0.0) and finishes.
+    live.instance.advance_default(0.25);
+    assert!(
+        !live
+            .root
+            .artboard_dirty_handle()
+            .is_some_and(|dirty| dirty.owes_time()),
+        "finished reverse one-shot settles after reaching start"
+    );
+    // Subsequent dt == 0.0 step stays settled.
+    live.instance.advance_default(0.0);
+    assert!(
+        !live
+            .root
+            .artboard_dirty_handle()
+            .is_some_and(|dirty| dirty.owes_time()),
+        "finished reverse one-shot stays settled at dt == 0.0"
+    );
+
+    // 2. Zero-speed AnimationState settles immediately on dt == 0.0 after entering.
+    let zero = Live::load(&fixtures::flex_row()).expect("flex row");
+    zero.apply(&[
+        part(300, "LinearAnimation"),
+        set(300, "LinearAnimation", "fps", CommandValue::Unsigned(60)),
+        set(
+            300,
+            "LinearAnimation",
+            "duration",
+            CommandValue::Unsigned(12),
+        ),
+        part(400, "StateMachine"),
+        part(401, "StateMachineLayer"),
+        part(402, "EntryState"),
+        part(403, "StateTransition"),
+        set(
+            403,
+            "StateTransition",
+            "stateToId",
+            CommandValue::Unsigned(1),
+        ),
+        part(404, "AnimationState"),
+        set(
+            404,
+            "AnimationState",
+            "animationId",
+            CommandValue::Id(ObjectRef::Id(300)),
+        ),
+        set(404, "AnimationState", "speed", CommandValue::Number(0.0)),
+        play(5001, 400, &[]),
+    ])
+    .expect("zero-speed animator plays");
+    // First dt == 0.0 transitions from EntryState -> AnimationState (active = true).
+    zero.instance.advance_default(0.0);
+    // Next dt == 0.0 is now in speed == 0.0 state with no transition -> settles immediately!
+    zero.instance.advance_default(0.0);
+    assert!(
+        !zero
+            .root
+            .artboard_dirty_handle()
+            .is_some_and(|dirty| dirty.owes_time()),
+        "zero-speed AnimationState settles at dt == 0.0"
+    );
+}

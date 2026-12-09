@@ -17,7 +17,7 @@ pub struct AssetBase {
     /// Our layer (UNIV-8295): back-link to the owning `File`'s asset-name
     /// index so renaming via `Asset::set_name` or `CoreRegistry::set_string*`
     /// keeps O(1) name lookups synchronized without re-borrowing `File`.
-    name_index_hook: Option<(Weak<RefCell<FileAssetNameIndex>>, u32, u16, bool)>,
+    name_index_hook: Option<(Weak<RefCell<FileAssetNameIndex>>, u32, u16)>,
 }
 
 impl AssetBase {
@@ -29,9 +29,8 @@ impl AssetBase {
         index: Weak<RefCell<FileAssetNameIndex>>,
         slot: u32,
         core_type: u16,
-        is_script_asset: bool,
     ) {
-        self.name_index_hook = Some((index, slot, core_type, is_script_asset));
+        self.name_index_hook = Some((index, slot, core_type));
     }
 
     pub fn is_type_of(type_key: u16) -> bool {
@@ -63,12 +62,12 @@ impl AssetBase {
             return false;
         }
         let old_name = std::mem::replace(&mut self.name, value);
-        if let Some((weak_index, slot, core_type, is_script_asset)) = &self.name_index_hook
+        if let Some((weak_index, slot, core_type)) = &self.name_index_hook
             && let Some(index) = weak_index.upgrade()
         {
             index
                 .borrow_mut()
-                .rename(*slot, *core_type, *is_script_asset, &old_name, &self.name);
+                .rename(*slot, *core_type, &old_name, &self.name);
         }
         true
     }

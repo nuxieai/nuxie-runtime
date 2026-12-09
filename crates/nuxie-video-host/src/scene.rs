@@ -98,11 +98,13 @@ pub trait Decoder {
     fn apply(&mut self, action: DecoderAction) -> Result<(), Self::Error>;
     fn tick(&mut self, playback: &mut Playback) -> Result<Option<Frame>, Self::Error>;
 }
-fn close_decoder<D: Decoder>(decoder: &mut Option<D>) -> Result<bool, SceneError<D::Error>> {
-    if let Some(value) = decoder.as_mut() {
+fn close_decoder<D: Decoder>(
+    decoder: &mut Option<(u64, D)>,
+) -> Result<Option<u64>, SceneError<D::Error>> {
+    if let Some((_, value)) = decoder.as_mut() {
         value.close().map_err(SceneError::Decoder)?;
     }
-    Ok(decoder.take().is_some())
+    Ok(decoder.take().map(|(generation, _)| generation))
 }
 #[derive(Debug)]
 pub enum SceneError<E> {
@@ -117,7 +119,7 @@ pub struct SceneStatus {
     pub allocation: Allocation,
 }
 pub struct ScenePlayer<D: Decoder> {
-    decoder: Option<D>,
+    decoder: Option<(u64, D)>,
     video: CoreHandle,
     allocation: Allocation,
     gate: Option<FirstFrameGate>,
@@ -191,7 +193,14 @@ impl<D: Decoder> ScenePlayer<D> {
             .video
             .with_downcast_mut::<Video, _>(|video| {
                 let actions = video.playback.update_suspension(reason, suspended);
-                if let Some(decoder) = self.decoder.as_mut() {
+                if let Some((generation, _)) = self.decoder.as_ref()
+                    && *generation != video.playback.generation()
+                {
+                    close_decoder(&mut self.decoder)?;
+                    self.gate = None;
+                    self.gate_generation = None;
+                    self.fallback = false;
+                } else if let Some((_, decoder)) = self.decoder.as_mut() {
                     for action in actions {
                         if let Err(error) = decoder.apply(action) {
                             video.clear_frame();
@@ -214,7 +223,7 @@ impl<D: Decoder> ScenePlayer<D> {
     /// occurrence has been removed. A failed close retains native ownership
     /// and its allocation until a later retry acknowledges disposal.
     pub fn reclaim(&mut self) -> Result<(), SceneError<D::Error>> {
-        let had_decoder = close_decoder(&mut self.decoder)?;
+        let closed_generation = close_decoder(&mut self.decoder)?;
         self.allocation = Allocation::Poster;
         self.gate = None;
         self.gate_generation = None;
@@ -222,7 +231,7 @@ impl<D: Decoder> ScenePlayer<D> {
         let result = self
             .video
             .with_downcast_mut::<Video, _>(|video| {
-                if had_decoder
+                if closed_generation == Some(video.playback.generation())
                     && !matches!(
                         video.playback.state(),
                         PlaybackState::Disposed | PlaybackState::Failed
@@ -246,7 +255,8 @@ impl<D: Decoder> ScenePlayer<D> {
         self.allocation
     }
     pub fn clock(&self) -> Option<MediaClock> {
-        let clock = self.decoder.as_ref()?.clock()?;
+        let (_, decoder) = self.decoder.as_ref()?;
+        let clock = decoder.clock()?;
         self.video
             .with_downcast::<Video, _>(|video| {
                 (clock.generation == video.playback.generation()
@@ -264,7 +274,7 @@ impl<D: Decoder> ScenePlayer<D> {
     }
     #[cfg(target_os = "android")]
     pub(crate) fn decoder(&self) -> Option<&D> {
-        self.decoder.as_ref()
+        self.decoder.as_ref().map(|(_, decoder)| decoder)
     }
     pub fn can_decode(&self) -> bool {
         self.video
@@ -300,14 +310,26 @@ impl<D: Decoder> ScenePlayer<D> {
                     video.playback.state(),
                     PlaybackState::Failed | PlaybackState::Disposed
                 );
+                let current_generation = video.playback.generation();
                 if self
                     .gate_generation
-                    .is_some_and(|g| g != video.playback.generation())
+                    .is_some_and(|g| g != current_generation)
                 {
                     self.fallback = false;
                 }
+                if self
+                    .decoder
+                    .as_ref()
+                    .is_some_and(|(generation, _)| *generation != current_generation)
+                {
+                    close_decoder(&mut self.decoder)?;
+                    self.fallback = false;
+                    video.clear_frame();
+                    self.gate = None;
+                    self.gate_generation = None;
+                }
                 if allocation != self.allocation || terminal {
-                    if close_decoder(&mut self.decoder)? && !terminal {
+                    if close_decoder(&mut self.decoder)? == Some(current_generation) && !terminal {
                         video
                             .playback
                             .reclaim_decoder()
@@ -330,17 +352,18 @@ impl<D: Decoder> ScenePlayer<D> {
                     video.playback.drain_actions();
                 } else {
                     if self.decoder.is_none() {
-                        self.decoder = Some(
-                            open(video.playback.generation(), allocation).map_err(|error| {
-                                video.playback.failed(video.playback.generation());
-                                SceneError::Decoder(error)
-                            })?,
-                        );
+                        let generation = video.playback.generation();
+                        let opened = open(generation, allocation).map_err(|error| {
+                            video.playback.failed(generation);
+                            SceneError::Decoder(error)
+                        })?;
+                        self.decoder = Some((generation, opened));
                     }
                     let result = self
                         .decoder
                         .as_mut()
                         .expect("decoder opened above")
+                        .1
                         .tick(&mut video.playback);
                     match result {
                         Ok(Some(frame)) => {
@@ -803,5 +826,170 @@ mod tests {
                 assert_eq!(v.playback.position(), 0.75);
             })
             .unwrap();
+    }
+
+    #[test]
+    fn reregistering_video_asset_closes_old_decoder_and_opens_new_generation() {
+        use nuxie_render_api::Factory;
+        use std::cell::RefCell;
+
+        struct TrackedDecoder {
+            generation: u64,
+            live: Rc<Cell<usize>>,
+            closed_generations: Rc<RefCell<Vec<u64>>>,
+            opened: bool,
+        }
+        impl Decoder for TrackedDecoder {
+            type Error = ();
+            fn close(&mut self) -> Result<(), ()> {
+                self.closed_generations.borrow_mut().push(self.generation);
+                Ok(())
+            }
+            fn apply(&mut self, _action: DecoderAction) -> Result<(), ()> {
+                Ok(())
+            }
+            fn tick(&mut self, playback: &mut Playback) -> Result<Option<Frame>, ()> {
+                if !self.opened {
+                    self.opened = true;
+                    playback.opened(self.generation, 8.0);
+                }
+                Ok(Some(Frame {
+                    generation: self.generation,
+                    pts: 0.25,
+                    width: 2,
+                    height: 2,
+                    pixels: FramePixels::Rgba(vec![255; 16]),
+                }))
+            }
+        }
+        impl Drop for TrackedDecoder {
+            fn drop(&mut self) {
+                self.live.set(self.live.get() - 1);
+            }
+        }
+
+        let runtime_file = RuntimeFile::from_fixture_records(vec![
+            record("Backboard", &[]),
+            record(
+                "VideoAsset",
+                &[
+                    (203, FixtureValue::String("clip".into())),
+                    (60000, FixtureValue::String("cdn://v1.mp4".into())),
+                ],
+            ),
+            record("Artboard", &[]),
+            record(
+                "Video",
+                &[
+                    (5, FixtureValue::Uint(0)),
+                    (206, FixtureValue::Uint(0)),
+                    (60003, FixtureValue::Uint(1)),
+                    (60011, FixtureValue::Uint(1)),
+                ],
+            ),
+        ])
+        .unwrap();
+        let bytes = encode_runtime_file(&runtime_file).unwrap();
+        let mut factory = PersistentFactory::new(RecordingFactory::new());
+        let file = File::import(
+            &bytes,
+            RuntimeFactoryHandle::from_factory(&mut factory).unwrap(),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let artboard = file.with_file(File::artboard_default).expect("artboard");
+        let video = artboard.with_artboard(|b| {
+            b.objects()
+                .iter()
+                .flatten()
+                .find(|o| o.is_type_of(Video::TYPE_KEY))
+                .cloned()
+                .expect("video handle")
+        });
+
+        let live = Rc::new(Cell::new(0));
+        let opened_generations = Rc::new(RefCell::new(Vec::new()));
+        let closed_generations = Rc::new(RefCell::new(Vec::new()));
+        let mut player = ScenePlayer::new(video.clone(), 1.0, false).unwrap();
+
+        let make_frame = |factory: &mut PersistentFactory<RecordingFactory>| {
+            let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+            png.extend_from_slice(&2u32.to_be_bytes());
+            png.extend_from_slice(&2u32.to_be_bytes());
+            Rc::<dyn RenderImage>::from(
+                factory
+                    .borrow_mut()
+                    .decode_image(&png)
+                    .expect("frame image"),
+            )
+        };
+
+        // Tick 1: opens generation 0 and presents a frame.
+        let status0 = player
+            .tick(
+                Allocation::Hardware,
+                0.0,
+                |generation, _| {
+                    live.set(live.get() + 1);
+                    opened_generations.borrow_mut().push(generation);
+                    Ok(TrackedDecoder {
+                        generation,
+                        live: live.clone(),
+                        closed_generations: closed_generations.clone(),
+                        opened: false,
+                    })
+                },
+                |_| Ok(make_frame(&mut factory)),
+            )
+            .unwrap();
+        assert!(status0.presented);
+        assert_eq!(*opened_generations.borrow(), vec![0]);
+        assert_eq!(live.get(), 1);
+
+        // Re-register the video asset in-place -> bumps generation to 1 and resets to Opening.
+        file.with_file_mut(|f| {
+            f.register_video(
+                "clip",
+                Some(b"ftypmp42-v2"),
+                "cdn://v2.mp4",
+                "video/mp4",
+                120.0,
+                80.0,
+            )
+            .expect("re-register v2");
+        });
+        assert_eq!(
+            video.with_downcast::<Video, _>(|v| (v.playback.generation(), v.playback.state())),
+            Some((1, PlaybackState::Opening))
+        );
+
+        // Tick 2: ScenePlayer closes stale generation-0 decoder, opens generation-1 decoder, and presents!
+        let status1 = player
+            .tick(
+                Allocation::Hardware,
+                0.1,
+                |generation, _| {
+                    live.set(live.get() + 1);
+                    opened_generations.borrow_mut().push(generation);
+                    Ok(TrackedDecoder {
+                        generation,
+                        live: live.clone(),
+                        closed_generations: closed_generations.clone(),
+                        opened: false,
+                    })
+                },
+                |_| Ok(make_frame(&mut factory)),
+            )
+            .unwrap();
+        assert!(status1.presented, "new generation decoder presents frame");
+        assert_eq!(*closed_generations.borrow(), vec![0]);
+        assert_eq!(*opened_generations.borrow(), vec![0, 1]);
+        assert_eq!(live.get(), 1);
+        assert_eq!(
+            video.with_downcast::<Video, _>(|v| (v.playback.generation(), v.has_video_frame())),
+            Some((1, true))
+        );
     }
 }

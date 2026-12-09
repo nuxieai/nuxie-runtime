@@ -385,7 +385,8 @@ mod roster {
             started: Vec<Rc<Motion>>,
             started_follows: Vec<Rc<FollowMotion>>,
             rebinds: Vec<(CommandId, Option<CoreHandle>)>,
-            sleep_motions: Vec<(CommandId, bool)>,
+            sleep_motions: HashMap<CommandId, bool>,
+            woke_follow: &'a mut bool,
             ended: &'a [CommandId],
         },
         /// An advance walked `walked`, the playing list as it was, and
@@ -439,6 +440,7 @@ mod roster {
                     started_follows,
                     rebinds,
                     sleep_motions,
+                    woke_follow,
                     ended,
                 } => {
                     for motion in &started {
@@ -456,11 +458,19 @@ mod roster {
                             *follow.source.borrow_mut() = source;
                         }
                     }
-                    for (motion, asleep) in sleep_motions {
-                        if let Some(playing) = self.playing.iter().find(|m| m.id == motion) {
-                            playing.asleep.set(asleep);
-                        } else if let Some(follow) = self.follows.iter().find(|f| f.id == motion) {
-                            follow.asleep.set(asleep);
+                    if !sleep_motions.is_empty() {
+                        for playing in &self.playing {
+                            if let Some(&asleep) = sleep_motions.get(&playing.id) {
+                                playing.asleep.set(asleep);
+                            }
+                        }
+                        for follow in &self.follows {
+                            if let Some(&asleep) = sleep_motions.get(&follow.id) {
+                                if !asleep && follow.asleep.get() {
+                                    *woke_follow = true;
+                                }
+                                follow.asleep.set(asleep);
+                            }
                         }
                     }
                     self.end(ended);
@@ -2843,7 +2853,7 @@ impl Artboard {
         let mut started: Vec<Rc<Motion>> = Vec::new();
         let mut started_follows = Vec::new();
         let mut rebinds = Vec::new();
-        let mut sleep_motions = Vec::new();
+        let mut sleep_motions: HashMap<CommandId, bool> = HashMap::new();
         let mut leaving = Vec::new();
         // The objects a motion or an exit plays on, by slot, after the marks
         // its keys (`shape`) write on each.
@@ -2987,7 +2997,7 @@ impl Artboard {
                     }
                 }
                 Step::SleepMotion { motion, asleep } => {
-                    sleep_motions.push((*motion, *asleep));
+                    sleep_motions.insert(*motion, *asleep);
                 }
             }
         }
@@ -3057,23 +3067,12 @@ impl Artboard {
                     active_axes,
                 );
             }
-            for &(motion, asleep) in &sleep_motions {
-                if !asleep
-                    && tree
-                        .motions
-                        .roster
-                        .follows()
-                        .iter()
-                        .any(|follow| follow.id == motion && follow.asleep.get())
-                {
-                    source_rebound = true;
-                }
-            }
             tree.motions.roster.change(Change::Batch {
                 started,
                 started_follows,
                 rebinds,
                 sleep_motions,
+                woke_follow: &mut source_rebound,
                 ended: &ended,
             });
         });

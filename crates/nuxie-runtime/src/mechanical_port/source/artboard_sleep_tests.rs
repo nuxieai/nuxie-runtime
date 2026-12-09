@@ -1630,3 +1630,710 @@ fn same_batch_create_sleep_move_and_sleep_then_drop_with_bound_machine() {
     live.frame(1.0);
     assert!(!row_2000.is_alive(), "exit finished and dropped row_2000");
 }
+
+/// 7. P2 #5: When a follow animation's source sits inside a sleeping row while
+/// the follow motion itself stays awake, `sample_follow_source` returns
+/// `FollowSample::Frozen` and `seek_and_apply_follow` holds the target's
+/// current property value instead of resetting to frame 0; waking the source
+/// row resumes live tracking.
+#[test]
+fn sleeping_follow_source_freezes_target_instead_of_resetting_to_zero() {
+    let live = Live::load(&css_stack_scene()).expect("scene loads");
+
+    // Source row (100) holds a ScrollConstraint (150) scrolling vertically
+    // across 100px of overflow; target row (200) is a separate awake box whose
+    // opacity follows the scroll progress from 1.0 down to 0.0.
+    let mut setup = make_row(
+        100,
+        None,
+        "scroll_row",
+        fixtures::RED,
+        200.0,
+        300.0,
+        fixtures::GREEN,
+    );
+    setup.extend([
+        Command::Create {
+            id: 150,
+            kind: kind("ScrollConstraint"),
+            parent: Some(ObjectRef::Id(100)),
+            after: Some(ObjectRef::Id(107)),
+        },
+        Command::Set {
+            object: ObjectRef::Id(150),
+            property: key("ScrollConstraint", "directionValue"),
+            value: CommandValue::Unsigned(1), // vertical
+        },
+    ]);
+    setup.extend(make_row(
+        200,
+        Some(ObjectRef::Id(100)),
+        "awake_target",
+        fixtures::BLUE,
+        40.0,
+        40.0,
+        fixtures::YELLOW,
+    ));
+    setup.extend([
+        Command::Create {
+            id: 1000,
+            kind: kind("LinearAnimation"),
+            parent: None,
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(1000),
+            property: key("LinearAnimation", "fps"),
+            value: CommandValue::Unsigned(60),
+        },
+        Command::Set {
+            object: ObjectRef::Id(1000),
+            property: key("LinearAnimation", "duration"),
+            value: CommandValue::Unsigned(60),
+        },
+        Command::Create {
+            id: 1001,
+            kind: kind("AnimationFollow"),
+            parent: None,
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(1001),
+            property: crate::animation_follow::AXIS_PROPERTY_KEY,
+            value: CommandValue::Unsigned(0), // Y
+        },
+        Command::Set {
+            object: ObjectRef::Id(1001),
+            property: crate::animation_follow::RANGE_UNIT_PROPERTY_KEY,
+            value: CommandValue::Unsigned(0), // Points
+        },
+        Command::Set {
+            object: ObjectRef::Id(1001),
+            property: crate::animation_follow::RANGE_START_PROPERTY_KEY,
+            value: CommandValue::Number(0.0),
+        },
+        Command::Set {
+            object: ObjectRef::Id(1001),
+            property: crate::animation_follow::RANGE_END_PROPERTY_KEY,
+            value: CommandValue::Number(100.0),
+        },
+        Command::Create {
+            id: 1002,
+            kind: kind("KeyedObject"),
+            parent: None,
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(1002),
+            property: key("KeyedObject", "objectId"),
+            value: CommandValue::Unsigned(0),
+        },
+        Command::Create {
+            id: 1003,
+            kind: kind("KeyedProperty"),
+            parent: None,
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(1003),
+            property: key("KeyedProperty", "propertyKey"),
+            value: CommandValue::Unsigned(u32::from(OPACITY_KEY)),
+        },
+        Command::Create {
+            id: 1004,
+            kind: kind("KeyFrameDouble"),
+            parent: None,
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(1004),
+            property: key("KeyFrame", "frame"),
+            value: CommandValue::Unsigned(0),
+        },
+        Command::Set {
+            object: ObjectRef::Id(1004),
+            property: key("InterpolatingKeyFrame", "interpolationType"),
+            value: CommandValue::Unsigned(1),
+        },
+        Command::Set {
+            object: ObjectRef::Id(1004),
+            property: key("KeyFrameDouble", "value"),
+            value: CommandValue::Number(1.0),
+        },
+        Command::Create {
+            id: 1005,
+            kind: kind("KeyFrameDouble"),
+            parent: None,
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(1005),
+            property: key("KeyFrame", "frame"),
+            value: CommandValue::Unsigned(60),
+        },
+        Command::Set {
+            object: ObjectRef::Id(1005),
+            property: key("KeyFrameDouble", "value"),
+            value: CommandValue::Number(0.0),
+        },
+        Command::PlayFollow {
+            motion: 5000,
+            definition: ObjectRef::Id(1000),
+            source: Some(ObjectRef::Id(150)),
+            targets: vec![Some(ObjectRef::Id(200))],
+        },
+    ]);
+    live.apply(&setup).expect("setup follow scene");
+    live.frame(0.0);
+
+    // Scroll source halfway (50px -> opacity 0.5).
+    live.object(150)
+        .with_downcast_mut::<ScrollConstraint, _>(|s| s.set_offset_y(-50.0));
+    live.frame(0.016);
+    let mid_opacity = opacity_of(&live, 200);
+    assert!(
+        (mid_opacity - 0.5).abs() < 0.05,
+        "follow midpoint should set opacity ~0.5, got {mid_opacity}"
+    );
+
+    // Sleep ONLY the source row (100) while keeping follow motion 5000 and
+    // target row (200) awake. Target must stay frozen at ~0.5, NOT reset to 1.0.
+    live.apply(&[Command::Sleep {
+        ids: vec![ObjectRef::Id(100)],
+        asleep: true,
+    }])
+    .expect("sleep source row");
+    for _ in 0..3 {
+        live.frame(0.016);
+    }
+    let frozen_opacity = opacity_of(&live, 200);
+    assert!(
+        (frozen_opacity - mid_opacity).abs() < 0.01,
+        "sleeping follow source must freeze target at {mid_opacity}, not reset to frame 0 (got {frozen_opacity})"
+    );
+
+    // Wake source row and scroll to 80px -> target resumes tracking to ~0.2.
+    live.apply(&[Command::Sleep {
+        ids: vec![ObjectRef::Id(100)],
+        asleep: false,
+    }])
+    .expect("wake source row");
+    live.frame(0.016);
+    live.object(150)
+        .with_downcast_mut::<ScrollConstraint, _>(|s| s.set_offset_y(-80.0));
+    live.frame(0.016);
+    let resumed_opacity = opacity_of(&live, 200);
+    assert!(
+        (resumed_opacity - 0.2).abs() < 0.05,
+        "waking source row must resume follow tracking to ~0.2, got {resumed_opacity}"
+    );
+}
+
+/// 8. P2 #6: Gesture cancellation reads the final post-Move / post-Sleep tree:
+///    - `Sleep(A, true) + Move(B, awake_C)` preserves `B`'s active press;
+///    - `Move(D, sleeping_A)` cancels `D`'s active press.
+#[test]
+fn same_batch_sleep_and_move_out_preserves_gesture_while_move_in_cancels() {
+    let live = Live::load(&css_stack_scene()).expect("scene loads");
+    let sm = super::machine_tests::bind(&live);
+
+    // Row C (100) is awake underneath with pressable child D (107) at (0,0,80x80).
+    // Row A (200) sits on top with pressable child B (207) at (0,0,80x80).
+    let mut setup = make_row(
+        100,
+        None,
+        "row_c",
+        fixtures::BLUE,
+        80.0,
+        80.0,
+        fixtures::YELLOW,
+    );
+    setup.push(Command::Set {
+        object: ObjectRef::Id(109),
+        property: key("LayoutCssStyle", "pressable"),
+        value: CommandValue::Unsigned(1),
+    });
+    setup.extend(make_row(
+        200,
+        Some(ObjectRef::Id(100)),
+        "row_a",
+        fixtures::RED,
+        80.0,
+        80.0,
+        fixtures::GREEN,
+    ));
+    setup.push(Command::Set {
+        object: ObjectRef::Id(209),
+        property: key("LayoutCssStyle", "pressable"),
+        value: CommandValue::Unsigned(1),
+    });
+    live.apply(&setup).expect("setup rows");
+    live.frame(0.0);
+
+    // Press down on child B (207) inside row A (at (20, 20)).
+    let pos_b = Vec2D::new(20.0, 20.0);
+    sm.with_instance_mut(|m| m.pointer_down(pos_b, 1, PointerButton::Primary));
+    live.frame(0.0);
+    let _ = sm.with_instance_mut(|m| m.take_presses());
+
+    // In ONE batch: sleep row A AND move child B into awake row C (after D).
+    live.apply(&[
+        Command::Sleep {
+            ids: vec![ObjectRef::Id(200)],
+            asleep: true,
+        },
+        Command::Move {
+            id: ObjectRef::Id(207),
+            parent: ObjectRef::Id(100),
+            after: Some(ObjectRef::Id(107)),
+        },
+    ])
+    .expect("sleep row A and move child B out to awake row C");
+    live.frame(0.0);
+
+    // Releasing pointer 1 over B's new position in row C completes the
+    // preserved press on B (207) with a Tap!
+    let (bx, by, bw, bh) = layout_bounds(&live, 207);
+    let b_center = Vec2D::new(bx + bw * 0.5, by + bh * 0.5);
+    sm.with_instance_mut(|m| m.pointer_up(b_center, 1, PointerButton::Primary));
+    let presses_b = sm.with_instance_mut(|m| m.take_presses());
+    assert!(
+        presses_b.iter().any(|p| p.object == ObjectRef::Id(207)),
+        "child B moved out of sleeping row A into awake row C must keep its press: {presses_b:?}"
+    );
+
+    // Now press down on child D (107) inside awake row C, then move D into sleeping row A.
+    let (dx, dy, dw, dh) = layout_bounds(&live, 107);
+    let d_center = Vec2D::new(dx + dw * 0.5, dy + dh * 0.5);
+    sm.with_instance_mut(|m| m.pointer_down(d_center, 2, PointerButton::Primary));
+    live.frame(0.0);
+    let _ = sm.with_instance_mut(|m| m.take_presses());
+    live.apply(&[Command::Move {
+        id: ObjectRef::Id(107),
+        parent: ObjectRef::Id(200),
+        after: Some(ObjectRef::Id(206)),
+    }])
+    .expect("move child D into sleeping row A");
+    live.frame(0.0);
+
+    // Pointer up while D sleeps -> cancelled, no tap for D!
+    sm.with_instance_mut(|m| m.pointer_up(d_center, 2, PointerButton::Primary));
+    let presses_d_asleep = sm.with_instance_mut(|m| m.take_presses());
+    assert!(
+        !presses_d_asleep
+            .iter()
+            .any(|p| p.object == ObjectRef::Id(107)),
+        "child D moved into sleeping row A must have its press cancelled: {presses_d_asleep:?}"
+    );
+}
+
+/// 9. P2 #7: A held press inside a mounted `NestedArtboard` under an outer row
+/// is cancelled when the outer row sleeps, so pointer-up while asleep followed
+/// by wake does not leave a stuck pressed state or fire a stale tap.
+#[test]
+fn nested_artboard_held_gesture_is_cancelled_when_outer_row_sleeps() {
+    use V::*;
+    let mut b = paint_header();
+    obj(&mut b, "Backboard", &[]);
+    // Artboard 0 (outer, 200x200)
+    obj(
+        &mut b,
+        "Artboard",
+        &[
+            ("name", S("outer")),
+            ("width", F(200.0)),
+            ("height", F(200.0)),
+            ("styleId", U(2)),
+        ],
+    ); // 0
+    obj(
+        &mut b,
+        "LayoutCssStyle",
+        &[("parentId", U(0)), ("display", U(1))],
+    ); // 1
+    obj(&mut b, "LayoutComponentStyle", &[("parentId", U(0))]); // 2
+    // Row A (slot 3): LayoutComponent holding NestedArtboard (slot 6)
+    obj(
+        &mut b,
+        "LayoutComponent",
+        &[
+            ("name", S("row_a")),
+            ("parentId", U(0)),
+            ("width", F(100.0)),
+            ("height", F(100.0)),
+            ("styleId", U(4)),
+        ],
+    ); // 3
+    obj(&mut b, "LayoutComponentStyle", &[("parentId", U(3))]); // 4
+    obj(
+        &mut b,
+        "LayoutCssStyle",
+        &[
+            ("parentId", U(3)),
+            ("widthKind", U(1)),
+            ("width", F(100.0)),
+            ("heightKind", U(1)),
+            ("height", F(100.0)),
+        ],
+    ); // 5
+    obj(
+        &mut b,
+        "NestedArtboard",
+        &[
+            ("name", S("nested_host")),
+            ("parentId", U(3)),
+            ("artboardId", U(1)),
+        ],
+    ); // 6
+    obj(
+        &mut b,
+        "NestedStateMachine",
+        &[("parentId", U(6)), ("animationId", U(0))],
+    ); // 7
+    obj(&mut b, "StateMachine", &[("name", S("outer_sm"))]);
+    obj(&mut b, "StateMachineLayer", &[]);
+    for state in ["EntryState", "AnyState", "ExitState"] {
+        obj(&mut b, state, &[]);
+    }
+
+    // Artboard 1 (inner, 100x100) with a pressable CSS LayoutComponent and StateMachine.
+    obj(
+        &mut b,
+        "Artboard",
+        &[
+            ("name", S("inner")),
+            ("width", F(100.0)),
+            ("height", F(100.0)),
+            ("styleId", U(2)),
+        ],
+    ); // 0
+    obj(
+        &mut b,
+        "LayoutCssStyle",
+        &[("parentId", U(0)), ("display", U(1))],
+    ); // 1
+    obj(&mut b, "LayoutComponentStyle", &[("parentId", U(0))]); // 2
+    obj(
+        &mut b,
+        "LayoutComponent",
+        &[
+            ("name", S("inner_btn")),
+            ("parentId", U(0)),
+            ("width", F(100.0)),
+            ("height", F(100.0)),
+            ("styleId", U(4)),
+        ],
+    ); // 3
+    obj(&mut b, "LayoutComponentStyle", &[("parentId", U(3))]); // 4
+    obj(
+        &mut b,
+        "LayoutCssStyle",
+        &[
+            ("parentId", U(3)),
+            ("widthKind", U(1)),
+            ("width", F(100.0)),
+            ("heightKind", U(1)),
+            ("height", F(100.0)),
+            ("pressable", U(1)),
+        ],
+    ); // 5
+    obj(&mut b, "Fill", &[("parentId", U(3))]); // 6
+    obj(
+        &mut b,
+        "SolidColor",
+        &[("parentId", U(6)), ("colorValue", Color(fixtures::RED))],
+    ); // 7
+    obj(&mut b, "StateMachine", &[("name", S("inner_sm"))]);
+    obj(&mut b, "StateMachineLayer", &[]);
+    for state in ["EntryState", "AnyState", "ExitState"] {
+        obj(&mut b, state, &[]);
+    }
+
+    let live = Live::load(&b).expect("nested scene loads");
+    let outer_sm = super::machine_tests::bind(&live);
+    super::machine_tests::run_frames(&live, &outer_sm);
+
+    // Locate the mounted inner artboard and its bound StateMachineInstance.
+    let inner_board = live
+        .loaded(6)
+        .with(|o| o.as_artboard_host().and_then(|h| h.artboard_instance(0)))
+        .flatten()
+        .expect("mounted inner artboard");
+    let inner_machines = inner_board
+        .core_handle()
+        .artboard_dirty_handle()
+        .expect("inner dirty handle")
+        .live_bound_machines();
+    assert_eq!(inner_machines.len(), 1, "one nested state machine bound");
+    let inner_sm = inner_machines[0].clone();
+
+    // Pointer-down inside the nested artboard's pressable box.
+    let hit = Vec2D::new(50.0, 50.0);
+    let down_hit = outer_sm.with_instance_mut(|m| m.pointer_down(hit, 1, PointerButton::Primary));
+    assert_ne!(
+        down_hit,
+        crate::mechanical_port::source::hit_result::HitResult::None,
+        "pointer down must hit the nested pressable box"
+    );
+    super::machine_tests::run_frames(&live, &outer_sm);
+
+    // Sleep outer row_a (Loaded(3)): nested state machine must cancel held pointers.
+    live.apply(&[Command::Sleep {
+        ids: vec![ObjectRef::Loaded(3)],
+        asleep: true,
+    }])
+    .expect("sleep outer row_a");
+    super::machine_tests::run_frames(&live, &outer_sm);
+
+    // Release pointer 1 while outer row_a is sleeping (nested board never sees it).
+    outer_sm.with_instance_mut(|m| m.pointer_up(hit, 1, PointerButton::Primary));
+    super::machine_tests::run_frames(&live, &outer_sm);
+
+    // Wake outer row_a.
+    live.apply(&[Command::Sleep {
+        ids: vec![ObjectRef::Loaded(3)],
+        asleep: false,
+    }])
+    .expect("wake outer row_a");
+    super::machine_tests::run_frames(&live, &outer_sm);
+
+    // A stale pointer-up for pointer 1 after wake must NOT fire a Tap because
+    // pointer 1 was cancelled when outer row_a slept.
+    outer_sm.with_instance_mut(|m| m.pointer_up(hit, 1, PointerButton::Primary));
+    let stale_presses = inner_sm.borrow_mut().take_presses();
+    assert!(
+        stale_presses.is_empty(),
+        "woken nested machine must not keep stale held pointer state: {stale_presses:?}"
+    );
+
+    // A fresh pointer-down + pointer-up after wake must fire a Tap cleanly.
+    outer_sm.with_instance_mut(|m| {
+        m.pointer_down(hit, 2, PointerButton::Primary);
+        m.pointer_up(hit, 2, PointerButton::Primary);
+    });
+    let fresh_presses = inner_sm.borrow_mut().take_presses();
+    assert_eq!(
+        fresh_presses.len(),
+        1,
+        "fresh tap on woken nested artboard must succeed cleanly: {fresh_presses:?}"
+    );
+}
+
+/// 10. P1 #1/#2/#3: Bulk sleeping and waking many sibling rows under one parent
+/// layout container together with many clock and follow motions succeeds
+/// cleanly in one batch without quadratic blowup.
+#[test]
+fn bulk_sleep_and_wake_of_many_sibling_rows_and_motions_succeeds_linearly() {
+    let live = Live::load(&css_stack_scene()).expect("scene loads");
+
+    const ROW_COUNT: u64 = 80;
+    const FOLLOW_COUNT: u64 = 40;
+    let mut setup = Vec::new();
+    // Create one scroll source row (id 50) for follow motions.
+    setup.extend(make_row(
+        50,
+        None,
+        "bulk_scroll",
+        fixtures::RED,
+        200.0,
+        300.0,
+        fixtures::GREEN,
+    ));
+    setup.extend([
+        Command::Create {
+            id: 70,
+            kind: kind("ScrollConstraint"),
+            parent: Some(ObjectRef::Id(50)),
+            after: Some(ObjectRef::Id(57)),
+        },
+        Command::Set {
+            object: ObjectRef::Id(70),
+            property: key("ScrollConstraint", "directionValue"),
+            value: CommandValue::Unsigned(1),
+        },
+    ]);
+
+    let mut row_ids = Vec::with_capacity(ROW_COUNT as usize);
+    let mut prev = ObjectRef::Id(50);
+    for i in 0..ROW_COUNT {
+        let base = 100 + i * 20;
+        setup.extend(make_row(
+            base,
+            Some(prev),
+            &format!("row_{i}"),
+            fixtures::BLUE,
+            20.0,
+            20.0,
+            fixtures::YELLOW,
+        ));
+        row_ids.push(ObjectRef::Id(base));
+        prev = ObjectRef::Id(base);
+    }
+
+    let def_base = 100 + ROW_COUNT * 20 + 100;
+    setup.extend(linear_opacity_def(def_base, 1.0, 0.0));
+    let follow_def = def_base + 100;
+    setup.extend([
+        Command::Create {
+            id: follow_def,
+            kind: kind("LinearAnimation"),
+            parent: None,
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(follow_def),
+            property: key("LinearAnimation", "fps"),
+            value: CommandValue::Unsigned(60),
+        },
+        Command::Set {
+            object: ObjectRef::Id(follow_def),
+            property: key("LinearAnimation", "duration"),
+            value: CommandValue::Unsigned(60),
+        },
+        Command::Create {
+            id: follow_def + 1,
+            kind: kind("AnimationFollow"),
+            parent: None,
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(follow_def + 1),
+            property: crate::animation_follow::AXIS_PROPERTY_KEY,
+            value: CommandValue::Unsigned(0),
+        },
+        Command::Set {
+            object: ObjectRef::Id(follow_def + 1),
+            property: crate::animation_follow::RANGE_UNIT_PROPERTY_KEY,
+            value: CommandValue::Unsigned(0),
+        },
+        Command::Set {
+            object: ObjectRef::Id(follow_def + 1),
+            property: crate::animation_follow::RANGE_START_PROPERTY_KEY,
+            value: CommandValue::Number(0.0),
+        },
+        Command::Set {
+            object: ObjectRef::Id(follow_def + 1),
+            property: crate::animation_follow::RANGE_END_PROPERTY_KEY,
+            value: CommandValue::Number(100.0),
+        },
+        Command::Create {
+            id: follow_def + 2,
+            kind: kind("KeyedObject"),
+            parent: None,
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(follow_def + 2),
+            property: key("KeyedObject", "objectId"),
+            value: CommandValue::Unsigned(0),
+        },
+        Command::Create {
+            id: follow_def + 3,
+            kind: kind("KeyedProperty"),
+            parent: None,
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(follow_def + 3),
+            property: key("KeyedProperty", "propertyKey"),
+            value: CommandValue::Unsigned(u32::from(OPACITY_KEY)),
+        },
+        Command::Create {
+            id: follow_def + 4,
+            kind: kind("KeyFrameDouble"),
+            parent: None,
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(follow_def + 4),
+            property: key("KeyFrame", "frame"),
+            value: CommandValue::Unsigned(0),
+        },
+        Command::Set {
+            object: ObjectRef::Id(follow_def + 4),
+            property: key("InterpolatingKeyFrame", "interpolationType"),
+            value: CommandValue::Unsigned(1),
+        },
+        Command::Set {
+            object: ObjectRef::Id(follow_def + 4),
+            property: key("KeyFrameDouble", "value"),
+            value: CommandValue::Number(1.0),
+        },
+        Command::Create {
+            id: follow_def + 5,
+            kind: kind("KeyFrameDouble"),
+            parent: None,
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(follow_def + 5),
+            property: key("KeyFrame", "frame"),
+            value: CommandValue::Unsigned(60),
+        },
+        Command::Set {
+            object: ObjectRef::Id(follow_def + 5),
+            property: key("KeyFrameDouble", "value"),
+            value: CommandValue::Number(0.0),
+        },
+    ]);
+
+    let motion_base = follow_def + 100;
+    let mut motion_ids = Vec::with_capacity((ROW_COUNT + FOLLOW_COUNT) as usize);
+    for i in 0..ROW_COUNT {
+        let mid = motion_base + i;
+        setup.push(Command::Play {
+            motion: mid,
+            definition: ObjectRef::Id(def_base),
+            targets: vec![Some(row_ids[i as usize])],
+        });
+        motion_ids.push(ObjectRef::Id(mid));
+    }
+    for i in 0..FOLLOW_COUNT {
+        let mid = motion_base + ROW_COUNT + i;
+        setup.push(Command::PlayFollow {
+            motion: mid,
+            definition: ObjectRef::Id(follow_def),
+            source: Some(ObjectRef::Id(70)),
+            targets: vec![Some(row_ids[i as usize])],
+        });
+        motion_ids.push(ObjectRef::Id(mid));
+    }
+
+    live.apply(&setup).expect("bulk setup");
+    live.frame(0.1);
+
+    let mut all_ids = row_ids.clone();
+    all_ids.extend(motion_ids.iter().copied());
+
+    live.apply(&[Command::Sleep {
+        ids: all_ids.clone(),
+        asleep: true,
+    }])
+    .expect("bulk sleep");
+    live.frame(0.25);
+
+    live.root.with_downcast::<Artboard, _>(|board| {
+        for i in 0..ROW_COUNT {
+            assert!(board.is_box_sleeping(&live.object(100 + i * 20)));
+        }
+        for i in 0..(ROW_COUNT + FOLLOW_COUNT) {
+            assert!(board.is_motion_sleeping(motion_base + i));
+        }
+    });
+
+    live.apply(&[Command::Sleep {
+        ids: all_ids,
+        asleep: false,
+    }])
+    .expect("bulk wake");
+    live.frame(0.1);
+
+    live.root.with_downcast::<Artboard, _>(|board| {
+        for i in 0..ROW_COUNT {
+            assert!(!board.is_box_sleeping(&live.object(100 + i * 20)));
+        }
+        for i in 0..(ROW_COUNT + FOLLOW_COUNT) {
+            assert!(!board.is_motion_sleeping(motion_base + i));
+        }
+    });
+}

@@ -47,6 +47,9 @@ impl VideoAsset {
     pub fn set_encoded_bytes(&mut self, bytes: Arc<[u8]>) {
         self.encoded = Some(bytes);
     }
+    pub fn clear_encoded_bytes(&mut self) {
+        self.encoded = None;
+    }
     fn subtype(key: u16) -> bool {
         key == Self::TYPE_KEY || DrawableAssetBase::is_type_of(key)
     }

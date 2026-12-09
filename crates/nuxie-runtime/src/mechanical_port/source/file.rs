@@ -2856,6 +2856,8 @@ impl File {
                     }
                     if let Some(bytes) = encoded {
                         asset.set_encoded_bytes(bytes);
+                    } else if !source_key.is_empty() {
+                        asset.clear_encoded_bytes();
                     }
                     asset.file_asset_base().file_asset_referencers().to_vec()
                 })

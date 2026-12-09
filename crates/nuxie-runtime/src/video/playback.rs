@@ -142,6 +142,10 @@ pub struct Playback {
     /// so its pictures are refused until ready seeks it there.
     reopening: bool,
     generation: u64,
+    /// Monotonic revision incremented whenever an open decoder must be torn
+    /// down (`replace_source` or `reclaim_decoder`), never on ordinary seeks
+    /// or loop wraps.
+    decoder_generation: u64,
     /// Monotonic revision incremented only when the media source itself is
     /// replaced (`replace_source`), never on ordinary seeks, loop wraps, or
     /// decoder reclaims.
@@ -211,6 +215,7 @@ impl Playback {
             ready: false,
             reopening: false,
             generation: 0,
+            decoder_generation: 0,
             source_generation: 0,
             position: 0.0,
             duration: None,
@@ -242,6 +247,10 @@ impl Playback {
     }
     fn replace_source_inner(&mut self, settings: PlaybackSettings) -> Result<u64, PlaybackError> {
         let generation = self.validate_source_replacement(settings)?;
+        let decoder_generation = self
+            .decoder_generation
+            .checked_add(1)
+            .ok_or(PlaybackError::InvalidValue)?;
         let source_generation = self
             .source_generation
             .checked_add(1)
@@ -249,6 +258,7 @@ impl Playback {
         let suspension_reasons = self.suspension_reasons;
         *self = Self::new(settings);
         self.generation = generation;
+        self.decoder_generation = decoder_generation;
         self.source_generation = source_generation;
         self.suspension_reasons = suspension_reasons;
         self.emit(PlaybackEvent::State(PlaybackState::Opening));
@@ -266,6 +276,9 @@ impl Playback {
         if !settings.valid() {
             return Err(PlaybackError::InvalidValue);
         }
+        self.decoder_generation
+            .checked_add(1)
+            .ok_or(PlaybackError::InvalidValue)?;
         self.source_generation
             .checked_add(1)
             .ok_or(PlaybackError::InvalidValue)?;
@@ -289,10 +302,16 @@ impl Playback {
                 PlaybackError::Failed
             });
         }
-        self.generation = self
+        let next_generation = self
             .generation
             .checked_add(1)
             .ok_or(PlaybackError::InvalidValue)?;
+        let next_decoder_generation = self
+            .decoder_generation
+            .checked_add(1)
+            .ok_or(PlaybackError::InvalidValue)?;
+        self.generation = next_generation;
+        self.decoder_generation = next_decoder_generation;
         self.ready = false;
         self.reopening = true;
         self.pending_actions.clear();
@@ -308,6 +327,11 @@ impl Playback {
     }
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+    /// Monotonic counter incremented on `replace_source` and `reclaim_decoder`,
+    /// never on ordinary seeks or loop wraps.
+    pub fn decoder_generation(&self) -> u64 {
+        self.decoder_generation
     }
     /// Monotonic counter incremented only when the occurrence's media source
     /// is replaced (`replace_source`), never on seeks, loops, or reclaims.

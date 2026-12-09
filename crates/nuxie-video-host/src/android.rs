@@ -487,7 +487,10 @@ pub struct AndroidScenePlayer {
     context: GlobalRef,
     source: String,
     source_generation: u64,
+    last_asset: Option<crate::scene::VideoAssetSource>,
+    has_host_resolved_external: bool,
     embedded_cache: Option<(std::path::PathBuf, usize)>,
+    source_resolver: Option<crate::scene::SourceResolver>,
     max_frame_bytes: usize,
     audio_policy: u32,
     source_lease: Option<crate::source::EmbeddedFile>,
@@ -503,6 +506,26 @@ impl AndroidScenePlayer {
 
     pub fn clock(&self) -> Option<crate::scene::MediaClock> {
         self.scene.clock()
+    }
+
+    pub fn set_embedded_cache(
+        &mut self,
+        directory: impl Into<std::path::PathBuf>,
+        max_source_bytes: usize,
+    ) {
+        self.embedded_cache = Some((directory.into(), max_source_bytes));
+    }
+
+    pub fn clear_embedded_cache(&mut self) {
+        self.embedded_cache = None;
+    }
+
+    pub fn set_source_resolver(&mut self, resolver: impl FnMut(&str) -> Option<String> + 'static) {
+        self.source_resolver = Some(Box::new(resolver));
+    }
+
+    pub fn clear_source_resolver(&mut self) {
+        self.source_resolver = None;
     }
 
     pub fn open(
@@ -530,12 +553,20 @@ impl AndroidScenePlayer {
         let source_generation = scene
             .source_generation()
             .ok_or(AndroidError::InvalidCommand)?;
+        let last_asset = crate::scene::read_video_asset_source(scene.video());
+        let has_host_resolved_external = !source.is_empty()
+            && last_asset
+                .as_ref()
+                .is_none_or(|asset| asset.source_key != source);
         Ok(Self {
             scene,
             context: env.new_global_ref(context)?,
             source: source.into(),
             source_generation,
+            last_asset,
+            has_host_resolved_external,
             embedded_cache: None,
+            source_resolver: None,
             max_frame_bytes,
             audio_policy,
             source_lease: None,
@@ -572,6 +603,7 @@ impl AndroidScenePlayer {
             optional,
         )?;
         result.embedded_cache = Some((directory.to_path_buf(), max_source_bytes));
+        result.has_host_resolved_external = false;
         result.source_lease = Some(lease);
         Ok(result)
     }
@@ -605,6 +637,11 @@ impl AndroidScenePlayer {
             .scene
             .source_generation()
             .ok_or(AndroidError::InvalidCommand)?;
+        self.last_asset = crate::scene::read_video_asset_source(self.scene.video());
+        self.has_host_resolved_external = self
+            .last_asset
+            .as_ref()
+            .is_none_or(|asset| asset.source_key != source);
         self.audio_policy = settings.audio_policy;
         self.source_lease = None;
         Ok(generation)
@@ -625,15 +662,20 @@ impl AndroidScenePlayer {
             })?;
         match crate::source::refresh_file_backed_source(
             self.scene.video(),
+            &self.source,
+            self.source_lease.is_some(),
+            &mut self.last_asset,
+            &mut self.has_host_resolved_external,
             self.embedded_cache
                 .as_ref()
                 .map(|(dir, max)| (dir.as_path(), *max)),
+            self.source_resolver.as_mut(),
         ) {
-            Ok(Some((source, lease))) => {
+            Ok(crate::source::RefreshedFileSource::Replace(source, lease)) => {
                 self.source = source;
                 self.source_lease = lease;
             }
-            Ok(None) => {}
+            Ok(crate::source::RefreshedFileSource::KeepExisting) => {}
             Err(crate::source::RefreshError::MaterializationFailed) => {
                 self.scene.fail_current_generation();
                 self.source_generation = current;

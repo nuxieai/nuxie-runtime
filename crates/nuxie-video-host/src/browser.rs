@@ -537,11 +537,22 @@ pub struct BrowserScenePlayer {
     scene: crate::scene::ScenePlayer<BrowserPlayer>,
     source: crate::scene::MediaSource,
     source_generation: u64,
+    last_asset: Option<crate::scene::VideoAssetSource>,
+    has_host_resolved_external: bool,
+    source_resolver: Option<crate::scene::SourceResolver>,
     max_frame_bytes: usize,
 }
 impl BrowserScenePlayer {
     pub fn clock(&self) -> Option<crate::scene::MediaClock> {
         self.scene.clock()
+    }
+
+    pub fn set_source_resolver(&mut self, resolver: impl FnMut(&str) -> Option<String> + 'static) {
+        self.source_resolver = Some(Box::new(resolver));
+    }
+
+    pub fn clear_source_resolver(&mut self) {
+        self.source_resolver = None;
     }
 
     pub fn open(
@@ -556,10 +567,18 @@ impl BrowserScenePlayer {
         let source_generation = scene
             .source_generation()
             .ok_or_else(|| JsValue::from_str("invalid video occurrence"))?;
+        let last_asset = crate::scene::read_video_asset_source(scene.video());
+        let has_host_resolved_external = !source.is_empty()
+            && last_asset
+                .as_ref()
+                .is_none_or(|asset| asset.source_key != source);
         Ok(Self {
             scene,
             source: crate::scene::MediaSource::External(source.into()),
             source_generation,
+            last_asset,
+            has_host_resolved_external,
+            source_resolver: None,
             max_frame_bytes,
         })
     }
@@ -583,6 +602,7 @@ impl BrowserScenePlayer {
             .ok_or_else(|| JsValue::from_str("missing video content type"))?;
         let mut result = Self::open(video, "", max_frame_bytes, timeout, optional)?;
         result.source = crate::scene::MediaSource::Embedded(bytes, mime);
+        result.has_host_resolved_external = false;
         Ok(result)
     }
     /// Call from lifecycle callbacks even when frame updates are stopped.
@@ -612,6 +632,11 @@ impl BrowserScenePlayer {
             .scene
             .source_generation()
             .ok_or_else(|| JsValue::from_str("invalid video occurrence"))?;
+        self.last_asset = crate::scene::read_video_asset_source(self.scene.video());
+        self.has_host_resolved_external = self
+            .last_asset
+            .as_ref()
+            .is_none_or(|asset| asset.source_key != source);
         Ok(generation)
     }
     fn refresh_source_if_replaced(&mut self) -> Result<(), JsValue> {
@@ -628,7 +653,12 @@ impl BrowserScenePlayer {
                 crate::scene::SceneError::Decoder(error) => error,
                 other => JsValue::from_str(&format!("{other:?}")),
             })?;
-        if !self.source.refresh_from_video(self.scene.video()) {
+        if !self.source.refresh_from_video(
+            self.scene.video(),
+            &mut self.last_asset,
+            &mut self.has_host_resolved_external,
+            self.source_resolver.as_mut(),
+        ) {
             self.scene.fail_current_generation();
             self.source_generation = current;
             return Err(JsValue::from_str("missing replacement video source"));

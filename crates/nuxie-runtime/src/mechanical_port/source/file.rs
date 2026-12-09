@@ -2355,7 +2355,51 @@ impl File {
                 became_absent
             };
 
+        // Order a batch of waiter indices in iterative DFS post-order over
+        // `remaining_deps` so every prerequisite `F` in `batch` is enqueued
+        // before any dependent `E` (including diamond DAGs and regardless of
+        // BFS discovery or asset registration order).
+        let order_dependencies_first = |batch: &[usize],
+                                        waiters: &[PendingWaiter],
+                                        module_waiters_by_name: &HashMap<String, Vec<usize>>|
+         -> Vec<usize> {
+            if batch.len() <= 1 {
+                return batch.to_vec();
+            }
+            let member: HashSet<usize> = batch.iter().copied().collect();
+            let mut visited: HashSet<usize> = HashSet::with_capacity(batch.len());
+            let mut ordered: Vec<usize> = Vec::with_capacity(batch.len());
+            for &root in batch {
+                if visited.contains(&root) {
+                    continue;
+                }
+                let mut stack: Vec<(usize, bool)> = vec![(root, false)];
+                while let Some((node, expanded)) = stack.pop() {
+                    if expanded {
+                        ordered.push(node);
+                        continue;
+                    }
+                    if !visited.insert(node) {
+                        continue;
+                    }
+                    stack.push((node, true));
+                    for dep in &waiters[node].remaining_deps {
+                        let Some(dep_indices) = module_waiters_by_name.get(dep) else {
+                            continue;
+                        };
+                        for &dep_idx in dep_indices {
+                            if member.contains(&dep_idx) && !visited.contains(&dep_idx) {
+                                stack.push((dep_idx, false));
+                            }
+                        }
+                    }
+                }
+            }
+            ordered
+        };
+
         loop {
+            let mut newly_deferred: Vec<usize> = Vec::new();
             while let Some(avail) = available_queue.pop_front() {
                 if let Some(indices) = probed_by.remove(&avail) {
                     for idx in indices {
@@ -2391,13 +2435,27 @@ impl File {
                             script.module_details_mut().clear_missing_dependency(&avail);
                             script.module_details_mut().set_blocking_dependency(None);
                         });
-                        let phase = if has_pending_probed_dep(waiter, &pending_module_names) {
-                            ReadyPhase::Deferred
+                        if has_pending_probed_dep(waiter, &pending_module_names) {
+                            newly_deferred.push(idx);
                         } else {
-                            ReadyPhase::Full
-                        };
-                        queues.enqueue(waiter, idx, phase, &replacement_deps);
+                            queues.enqueue(waiter, idx, ReadyPhase::Full, &replacement_deps);
+                        }
                     }
+                }
+            }
+            if !newly_deferred.is_empty() {
+                for idx in
+                    order_dependencies_first(&newly_deferred, &waiters, &module_waiters_by_name)
+                {
+                    if waiters[idx].done || !waiters[idx].unblocked {
+                        continue;
+                    }
+                    let phase = if has_pending_probed_dep(&waiters[idx], &pending_module_names) {
+                        ReadyPhase::Deferred
+                    } else {
+                        ReadyPhase::Full
+                    };
+                    queues.enqueue(&mut waiters[idx], idx, phase, &replacement_deps);
                 }
             }
 
@@ -2486,6 +2544,8 @@ impl File {
                     }
                     if expand_prereqs {
                         let mut bfs: VecDeque<String> = VecDeque::new();
+                        let mut newly_promoted: Vec<usize> = Vec::new();
+                        let mut seen_promoted: HashSet<usize> = HashSet::new();
                         for dep in &waiters[idx].remaining_deps {
                             if replacement_deps.insert(dep.clone()) {
                                 bfs.push_back(dep.clone());
@@ -2494,20 +2554,11 @@ impl File {
                         while let Some(dep_name) = bfs.pop_front() {
                             if let Some(indices) = module_waiters_by_name.get(&dep_name) {
                                 for &other_idx in indices {
-                                    // Immediately promote any already-queued waiter
-                                    // discovered as a new replacement prerequisite
-                                    // (e.g. `ReadyModule -> ReadyReplacementPrereq`,
-                                    // `DeferredModule -> DeferredReplacementPrereq`)
-                                    // so it drains ahead of `deferred_replacements`.
-                                    if let Some(current_slot) = waiters[other_idx].queued_slot
+                                    if waiters[other_idx].queued_slot.is_some()
                                         && !waiters[other_idx].done
+                                        && seen_promoted.insert(other_idx)
                                     {
-                                        queues.enqueue(
-                                            &mut waiters[other_idx],
-                                            other_idx,
-                                            current_slot.phase(),
-                                            &replacement_deps,
-                                        );
+                                        newly_promoted.push(other_idx);
                                     }
                                     for transitive in &waiters[other_idx].remaining_deps {
                                         if replacement_deps.insert(transitive.clone()) {
@@ -2515,6 +2566,26 @@ impl File {
                                         }
                                     }
                                 }
+                            }
+                        }
+                        // Enqueue promoted waiters in dependency-first (DFS
+                        // post-order) order so transitive deferred prereqs `F`
+                        // run before dependents `E` instead of parent-first BFS
+                        // order reversing them.
+                        for promoted_idx in order_dependencies_first(
+                            &newly_promoted,
+                            &waiters,
+                            &module_waiters_by_name,
+                        ) {
+                            if let Some(current_slot) = waiters[promoted_idx].queued_slot
+                                && !waiters[promoted_idx].done
+                            {
+                                queues.enqueue(
+                                    &mut waiters[promoted_idx],
+                                    promoted_idx,
+                                    current_slot.phase(),
+                                    &replacement_deps,
+                                );
                             }
                         }
                     }

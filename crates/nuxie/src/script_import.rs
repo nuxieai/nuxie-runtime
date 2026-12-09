@@ -2329,6 +2329,142 @@ return { total = res.v + 1 }
         );
         assert_eq!(read_module_field("wrapped", "total"), 42);
     }
+
+    #[test]
+    fn retry_pending_dependents_promotes_dynamically_discovered_replacement_prereq() {
+        use nuxie_render_api::{PersistentFactory, RecordingFactory};
+
+        fn compile_luau_envelope(source: &[u8]) -> Vec<u8> {
+            luaur_common::set_all_flags(true);
+            let mut output_size = 0;
+            let output = luaur_compiler::functions::luau_compile::luau_compile(
+                source.as_ptr().cast(),
+                source.len(),
+                std::ptr::null_mut(),
+                &mut output_size,
+            );
+            assert!(!output.is_null());
+            // SAFETY: luaur returns a valid buffer of `output_size` bytes.
+            let bytecode = unsafe { std::slice::from_raw_parts(output.cast::<u8>(), output_size) };
+            let mut envelope = Vec::with_capacity(output_size.saturating_add(1));
+            envelope.push(0);
+            envelope.extend_from_slice(bytecode);
+            envelope
+        }
+
+        let mut factory = PersistentFactory::new(RecordingFactory::new());
+        let file = crate::new_empty_native(&mut factory, 64.0, 64.0, None).expect("empty file");
+        let scripted = ScriptedFile::attach_to_file(
+            file.clone(),
+            Arc::new(NoopScriptHostExtension),
+            ScriptExecutionLimits::new(),
+            None,
+            None,
+        )
+        .expect("attach ScriptedFile");
+
+        let register_module = |name: &str, bytes: &[u8]| -> CoreHandle {
+            let index = file.with_file_mut(|inner| {
+                // SAFETY: test-owned compiled Luau bytecode.
+                let (idx, _) =
+                    unsafe { inner.register_script_with_host_authorization(name, bytes) }
+                        .expect("insert module slot");
+                let slot = usize::try_from(idx).expect("slot fits usize");
+                let handle = inner.assets().get(slot).cloned().expect("module handle");
+                handle.with_downcast_mut::<ScriptAsset, _>(|script| script.set_is_module(true));
+                idx
+            });
+            // SAFETY: test-owned compiled Luau bytecode.
+            unsafe {
+                scripted
+                    .register_script_with_host_authorization(name, bytes)
+                    .expect("register module");
+            }
+            let slot = usize::try_from(index).expect("slot fits usize");
+            file.with_file(|inner| inner.assets().get(slot).cloned())
+                .expect("module handle")
+        };
+
+        let read_module_field = |module_name: &str, field: &str| -> i64 {
+            match scripted
+                .vm()
+                .registered_module(module_name)
+                .expect("read _MODULES")
+            {
+                nuxie_scripting::luau::Value::Table(table) => {
+                    table.raw_get::<i64>(field).expect("table field")
+                }
+                other => panic!("expected table for _MODULES['{module_name}'], got {other:?}"),
+            }
+        };
+
+        // - `util_a` (earliest slot): requires `gate_c` then `util_b`
+        // - `util_b` v1: cached (`version = 1`)
+        // - `mod_d`: requires `gate_c` THEN `mod_e` (so `mod_e` is discovered
+        //   dynamically ONLY after `gate_c` arrives!)
+        // - `mod_e`: requires `gate_c` (initially queued in `ready_modules`)
+        // - `util_b` v2: probes `pcall(require, 'mod_d')` then requires `gate_c`
+        //
+        // When `gate_c` arrives:
+        //   1. `mod_d` runs first, fails on `mod_e`, and BFS promotes already-queued
+        //      `mod_e` from `ready_modules` -> `ready_replacement_prereqs`!
+        //   2. `mod_e` runs BEFORE deferred `util_b` v2 -> unlocks `mod_d`.
+        //   3. `mod_d` completes (`bonus == 200`) -> promotes `util_b` v2 to
+        //      `ready_replacements`.
+        //   4. `util_b` v2 runs and observes `mod_d` (`version == 202`, NOT fallback `12`).
+        //   5. `util_a` runs last and observes `util_b` v2 (`seen == 204`).
+        let util_a = compile_luau_envelope(
+            b"local c = require('gate_c'); local b = require('util_b'); return { seen = b.version + c.val }",
+        );
+        let util_b_v1 = compile_luau_envelope(b"return { version = 1 }");
+        let mod_d = compile_luau_envelope(
+            b"local c = require('gate_c'); local e = require('mod_e'); return { bonus = c.val * e.factor }",
+        );
+        let mod_e =
+            compile_luau_envelope(b"local c = require('gate_c'); return { factor = c.val * 50 }");
+        let util_b_v2 = compile_luau_envelope(
+            br#"
+local ok, d = pcall(require, 'mod_d')
+local c = require('gate_c')
+return { version = (ok and d.bonus or 10) + c.val }
+"#,
+        );
+        let gate_c = compile_luau_envelope(b"return { val = 2 }");
+
+        let a_handle = register_module("util_a", &util_a);
+        let _b_handle = register_module("util_b", &util_b_v1);
+        let d_handle = register_module("mod_d", &mod_d);
+        let e_handle = register_module("mod_e", &mod_e);
+        assert_eq!(
+            d_handle.with_downcast::<ScriptAsset, _>(ScriptAsset::is_script_registered),
+            Some(false)
+        );
+        assert_eq!(
+            e_handle.with_downcast::<ScriptAsset, _>(ScriptAsset::is_script_registered),
+            Some(false)
+        );
+        // SAFETY: test-owned compiled Luau bytecode.
+        unsafe {
+            scripted
+                .register_script_with_host_authorization("util_b", &util_b_v2)
+                .expect("util_b v2 waits on gate_c");
+        }
+        assert_eq!(read_module_field("util_b", "version"), 1);
+
+        let _ = register_module("gate_c", &gate_c);
+        assert_eq!(read_module_field("mod_e", "factor"), 100);
+        assert_eq!(read_module_field("mod_d", "bonus"), 200);
+        assert_eq!(
+            read_module_field("util_b", "version"),
+            202,
+            "dynamically discovered prereq mod_e must be promoted ahead of deferred replacement util_b v2"
+        );
+        assert_eq!(
+            a_handle.with_downcast::<ScriptAsset, _>(ScriptAsset::is_script_registered),
+            Some(true)
+        );
+        assert_eq!(read_module_field("util_a", "seen"), 204);
+    }
 }
 
 struct ScriptEffectTransaction {

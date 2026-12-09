@@ -2086,6 +2086,37 @@ impl File {
             Deferred,
         }
 
+        /// Priority-ordered queue slot for an unblocked waiter (smaller variant
+        /// = higher priority). Storing the active slot on each waiter lets
+        /// promotions (`Deferred -> Full` or `Module -> ReplacementPrereq`) push
+        /// a higher-priority entry and skip the superseded entry in O(1).
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+        enum ReadySlot {
+            ReadyReplacement,
+            ReadyReplacementPrereq,
+            DeferredReplacementPrereq,
+            DeferredReplacement,
+            ReadyModule,
+            ReadyProtocol,
+            DeferredModule,
+            DeferredProtocol,
+        }
+
+        impl ReadySlot {
+            fn phase(self) -> ReadyPhase {
+                match self {
+                    Self::ReadyReplacement
+                    | Self::ReadyReplacementPrereq
+                    | Self::ReadyModule
+                    | Self::ReadyProtocol => ReadyPhase::Full,
+                    Self::DeferredReplacementPrereq
+                    | Self::DeferredReplacement
+                    | Self::DeferredModule
+                    | Self::DeferredProtocol => ReadyPhase::Deferred,
+                }
+            }
+        }
+
         struct PendingWaiter {
             name: String,
             bytes: Vec<u8>,
@@ -2096,7 +2127,7 @@ impl File {
             remaining_deps: HashSet<String>,
             indexed_probed: HashSet<String>,
             unblocked: bool,
-            queued_phase: Option<ReadyPhase>,
+            queued_slot: Option<ReadySlot>,
             done: bool,
         }
 
@@ -2134,7 +2165,7 @@ impl File {
                             remaining_deps,
                             indexed_probed,
                             unblocked: false,
-                            queued_phase: None,
+                            queued_slot: None,
                             done: false,
                         })
                     })
@@ -2221,78 +2252,90 @@ impl File {
                 phase: ReadyPhase,
                 replacement_deps: &HashSet<String>,
             ) {
-                if waiter.queued_phase == Some(ReadyPhase::Full)
-                    || waiter.queued_phase == Some(phase)
-                {
-                    return;
-                }
-                waiter.queued_phase = Some(phase);
                 let is_replacement_prereq =
                     waiter.is_module && replacement_deps.contains(&waiter.name);
-                match phase {
+                let slot = match phase {
                     ReadyPhase::Full => {
                         if waiter.is_module && waiter.replace_cached_module {
-                            self.ready_replacements.push_back(idx);
+                            ReadySlot::ReadyReplacement
                         } else if is_replacement_prereq {
-                            self.ready_replacement_prereqs.push_back(idx);
+                            ReadySlot::ReadyReplacementPrereq
                         } else if waiter.is_module {
-                            self.ready_modules.push_back(idx);
+                            ReadySlot::ReadyModule
                         } else {
-                            self.ready_protocols.push_back(idx);
+                            ReadySlot::ReadyProtocol
                         }
                     }
                     ReadyPhase::Deferred => {
                         if waiter.is_module && waiter.replace_cached_module {
-                            self.deferred_replacements.push_back(idx);
+                            ReadySlot::DeferredReplacement
                         } else if is_replacement_prereq {
-                            self.deferred_replacement_prereqs.push_back(idx);
+                            ReadySlot::DeferredReplacementPrereq
                         } else if waiter.is_module {
-                            self.deferred_modules.push_back(idx);
+                            ReadySlot::DeferredModule
                         } else {
-                            self.deferred_protocols.push_back(idx);
+                            ReadySlot::DeferredProtocol
                         }
                     }
+                };
+                if waiter.queued_slot.is_some_and(|current| current <= slot) {
+                    return;
+                }
+                waiter.queued_slot = Some(slot);
+                match slot {
+                    ReadySlot::ReadyReplacement => self.ready_replacements.push_back(idx),
+                    ReadySlot::ReadyReplacementPrereq => {
+                        self.ready_replacement_prereqs.push_back(idx)
+                    }
+                    ReadySlot::DeferredReplacementPrereq => {
+                        self.deferred_replacement_prereqs.push_back(idx)
+                    }
+                    ReadySlot::DeferredReplacement => self.deferred_replacements.push_back(idx),
+                    ReadySlot::ReadyModule => self.ready_modules.push_back(idx),
+                    ReadySlot::ReadyProtocol => self.ready_protocols.push_back(idx),
+                    ReadySlot::DeferredModule => self.deferred_modules.push_back(idx),
+                    ReadySlot::DeferredProtocol => self.deferred_protocols.push_back(idx),
                 }
             }
 
-            fn pop_next(&mut self) -> Option<(usize, ReadyPhase)> {
+            fn pop_next(&mut self) -> Option<(usize, ReadySlot)> {
                 self.ready_replacements
                     .pop_front()
-                    .map(|idx| (idx, ReadyPhase::Full))
+                    .map(|idx| (idx, ReadySlot::ReadyReplacement))
                     .or_else(|| {
                         self.ready_replacement_prereqs
                             .pop_front()
-                            .map(|idx| (idx, ReadyPhase::Full))
+                            .map(|idx| (idx, ReadySlot::ReadyReplacementPrereq))
                     })
                     .or_else(|| {
                         self.deferred_replacement_prereqs
                             .pop_front()
-                            .map(|idx| (idx, ReadyPhase::Deferred))
+                            .map(|idx| (idx, ReadySlot::DeferredReplacementPrereq))
                     })
                     .or_else(|| {
                         self.deferred_replacements
                             .pop_front()
-                            .map(|idx| (idx, ReadyPhase::Deferred))
+                            .map(|idx| (idx, ReadySlot::DeferredReplacement))
                     })
                     .or_else(|| {
                         self.ready_modules
                             .pop_front()
-                            .map(|idx| (idx, ReadyPhase::Full))
+                            .map(|idx| (idx, ReadySlot::ReadyModule))
                     })
                     .or_else(|| {
                         self.ready_protocols
                             .pop_front()
-                            .map(|idx| (idx, ReadyPhase::Full))
+                            .map(|idx| (idx, ReadySlot::ReadyProtocol))
                     })
                     .or_else(|| {
                         self.deferred_modules
                             .pop_front()
-                            .map(|idx| (idx, ReadyPhase::Deferred))
+                            .map(|idx| (idx, ReadySlot::DeferredModule))
                     })
                     .or_else(|| {
                         self.deferred_protocols
                             .pop_front()
-                            .map(|idx| (idx, ReadyPhase::Deferred))
+                            .map(|idx| (idx, ReadySlot::DeferredProtocol))
                     })
             }
         }
@@ -2325,7 +2368,8 @@ impl File {
                             script.module_details_mut().clear_missing_dependency(&avail);
                         });
                         if waiter.unblocked
-                            && waiter.queued_phase == Some(ReadyPhase::Deferred)
+                            && waiter.queued_slot.map(ReadySlot::phase)
+                                == Some(ReadyPhase::Deferred)
                             && !has_pending_probed_dep(waiter, &pending_module_names)
                         {
                             queues.enqueue(waiter, idx, ReadyPhase::Full, &replacement_deps);
@@ -2357,14 +2401,14 @@ impl File {
                 }
             }
 
-            let Some((idx, expected_phase)) = queues.pop_next() else {
+            let Some((idx, expected_slot)) = queues.pop_next() else {
                 break;
             };
             let waiter = &mut waiters[idx];
-            if waiter.done || waiter.queued_phase != Some(expected_phase) {
+            if waiter.done || waiter.queued_slot != Some(expected_slot) {
                 continue;
             }
-            waiter.queued_phase = None;
+            waiter.queued_slot = None;
             waiter.unblocked = false;
             let previous_module = if waiter.is_module && waiter.replace_cached_module {
                 vm.with_vm_mut(|vm| vm.clear_cached_module(&waiter.name))
@@ -2450,6 +2494,21 @@ impl File {
                         while let Some(dep_name) = bfs.pop_front() {
                             if let Some(indices) = module_waiters_by_name.get(&dep_name) {
                                 for &other_idx in indices {
+                                    // Immediately promote any already-queued waiter
+                                    // discovered as a new replacement prerequisite
+                                    // (e.g. `ReadyModule -> ReadyReplacementPrereq`,
+                                    // `DeferredModule -> DeferredReplacementPrereq`)
+                                    // so it drains ahead of `deferred_replacements`.
+                                    if let Some(current_slot) = waiters[other_idx].queued_slot
+                                        && !waiters[other_idx].done
+                                    {
+                                        queues.enqueue(
+                                            &mut waiters[other_idx],
+                                            other_idx,
+                                            current_slot.phase(),
+                                            &replacement_deps,
+                                        );
+                                    }
                                     for transitive in &waiters[other_idx].remaining_deps {
                                         if replacement_deps.insert(transitive.clone()) {
                                             bfs.push_back(transitive.clone());
@@ -2470,7 +2529,8 @@ impl File {
                             let other = &mut waiters[other_idx];
                             if !other.done
                                 && other.unblocked
-                                && other.queued_phase == Some(ReadyPhase::Deferred)
+                                && other.queued_slot.map(ReadySlot::phase)
+                                    == Some(ReadyPhase::Deferred)
                                 && !has_pending_probed_dep(other, &pending_module_names)
                             {
                                 queues.enqueue(

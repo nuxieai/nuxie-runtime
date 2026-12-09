@@ -170,6 +170,30 @@ fn every_kind() -> Vec<Command> {
             ids: vec![],
             asleep: false,
         },
+        Command::BeginFlights {
+            flights: vec![
+                SurfaceFlight {
+                    record: ObjectRef::Id(6001),
+                    element: ObjectRef::Id(100),
+                    from: ObjectRef::Id(100),
+                    to: ObjectRef::Id(200),
+                    anchor: ObjectRef::Id(200),
+                    from_row_root: Some(ObjectRef::Id(10)),
+                    to_row_root: Some(ObjectRef::Id(20)),
+                },
+                SurfaceFlight {
+                    record: ObjectRef::Id(6002),
+                    element: ObjectRef::Id(200),
+                    from: ObjectRef::Id(100),
+                    to: ObjectRef::Id(200),
+                    anchor: ObjectRef::Id(200),
+                    from_row_root: None,
+                    to_row_root: None,
+                },
+            ],
+        },
+        Command::BeginFlights { flights: vec![] },
+        Command::EndFlights,
     ]
 }
 
@@ -195,11 +219,13 @@ fn form(command: &Command) -> &'static str {
         Command::Input { .. } => "input",
         Command::Fire { .. } => "fire",
         Command::Sleep { .. } => "sleep",
+        Command::BeginFlights { .. } => "begin flights",
+        Command::EndFlights => "end flights",
     }
 }
 
 /// Every form `form` names.
-const FORMS: [&str; 14] = [
+const FORMS: [&str; 16] = [
     "create",
     "definition part",
     "set",
@@ -214,6 +240,8 @@ const FORMS: [&str; 14] = [
     "input",
     "fire",
     "sleep",
+    "begin flights",
+    "end flights",
 ];
 
 /// The forms `commands` holds.

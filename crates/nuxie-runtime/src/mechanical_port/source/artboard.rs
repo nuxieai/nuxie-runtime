@@ -11792,7 +11792,7 @@ mod artboard_commands;
 pub use artboard_commands::{
     BatchApplied, BatchError, BatchProblem, Command, CommandId, CommandValue,
     INSTEAD_OF_A_BOX_UNDER_A_SHAPE, INSTEAD_OF_A_MOVE_OUTSIDE_LAYOUT,
-    INSTEAD_OF_AN_EXIT_SPLITTING_A_REFERENCE, ObjectRef,
+    INSTEAD_OF_AN_EXIT_SPLITTING_A_REFERENCE, ObjectRef, SurfaceFlight,
 };
 pub(crate) use artboard_commands::{ExitOwner, MotionTargets, whole_number_accepted};
 

@@ -12,18 +12,21 @@
 //! private: the check has no way to read the live tree's ancestry but
 //! through the tree the batch leaves.
 use super::artboard_commands::{
-    CommandTree, ExistingSet, IdMark, IdRead, MISSING_ID, NewObject, Origin, Plan, PlannedMove,
-    PlannedPhysics, PlannedSleep, READ_AT_LOAD, SetClass, Target, allows_empty_asset_clear,
-    artboard_motions, asset_named, asset_taken_at_attach, batch_sets_property, id_read_again,
-    is_file_property, is_layout_kind, is_script_input_kind, is_scroll_physics_kind, listed,
-    names_an_asset, no_change_callback, physics_named, refused_kind, registers_on_named,
-    resolved_only_at_attach, set_class, table_id_keys, value_accepted, value_fits, write_field,
+    CommandTree, ExistingSet, IdMark, IdRead, MISSING_ID, NewObject, Origin, Plan, PlannedFlightOp,
+    PlannedMove, PlannedPhysics, PlannedSleep, PlannedSurfaceFlight, READ_AT_LOAD, SetClass,
+    Target, allows_empty_asset_clear, artboard_motions, asset_named, asset_taken_at_attach,
+    batch_sets_property, id_read_again, is_file_property, is_layout_kind, is_script_input_kind,
+    is_scroll_physics_kind, listed, names_an_asset, no_change_callback, physics_named,
+    refused_kind, registers_on_named, resolved_only_at_attach, set_class, table_id_keys,
+    value_accepted, value_fits, write_field,
 };
 use super::*;
 use crate::mechanical_port::source::generated::{
     component_base::ComponentBase,
     constraints::scrolling::scroll_constraint_base::ScrollConstraintBase,
-    scripted::scripted_drawable_base::ScriptedDrawableBase, solo_base::SoloBase,
+    nested_artboard_base::NestedArtboardBase,
+    scripted::scripted_drawable_base::ScriptedDrawableBase, shapes::image_base::ImageBase,
+    solo_base::SoloBase, text::text_base::TextBase,
 };
 
 #[path = "artboard_command_tree.rs"]
@@ -207,14 +210,17 @@ impl Artboard {
                 note(refuse(problem), &mut first_error);
                 continue;
             };
+            let is_droppable_live_flight = exit.is_none()
+                && handle.core_type() == Some(crate::live_move::records::LiveFlight::TYPE_KEY);
             if &handle == root {
                 note(refuse(BatchProblem::DropRoot), &mut first_error);
-            } else if !handle.is_type_of(LayoutComponentBase::TYPE_KEY) {
+            } else if !handle.is_type_of(LayoutComponentBase::TYPE_KEY) && !is_droppable_live_flight
+            {
                 note(
                     refuse(BatchProblem::DropNotLayoutBox(*element)),
                     &mut first_error,
                 );
-            } else if tree.shape_above(&Place::Old(handle.clone())) {
+            } else if !is_droppable_live_flight && tree.shape_above(&Place::Old(handle.clone())) {
                 note(
                     refuse(BatchProblem::ShapeAboveBox {
                         element: *element,
@@ -431,6 +437,12 @@ impl Artboard {
                                 return Err(refuse(BatchProblem::ParentNotScriptedDrawable(
                                     *parent,
                                 )));
+                            }
+                        } else if *kind == crate::live_move::records::LiveFlight::TYPE_KEY {
+                            // `LiveFlight` (62003) lives directly under the root artboard.
+                            let allowed = matches!(&parent_target, Target::Existing(handle, _) if handle == root);
+                            if !allowed {
+                                return Err(refuse(BatchProblem::ParentNotNew(*parent)));
                             }
                         } else if is_scroll_physics_kind(*kind) {
                             // Allow creating `ScrollPhysics` under the root
@@ -772,6 +784,8 @@ impl Artboard {
                     Command::Drop { .. }
                     | Command::Move { .. }
                     | Command::Sleep { .. }
+                    | Command::BeginFlights { .. }
+                    | Command::EndFlights
                     | Command::End { .. }
                     | Command::BindSource { .. }
                     | Command::Bind { .. }
@@ -898,6 +912,20 @@ impl Artboard {
                 Vec::new()
             }
         };
+        let flight_ops = match Self::check_flights(
+            root,
+            &commands[..reached],
+            &target_at,
+            &creates,
+            &motions,
+            &tree,
+        ) {
+            Ok(ops) => ops,
+            Err(error) => {
+                note(error, &mut first_error);
+                Vec::new()
+            }
+        };
         if let Some(error) = first_error {
             return Err(error);
         }
@@ -909,9 +937,223 @@ impl Artboard {
             leaving_now,
             moves,
             sleeps,
+            flight_ops,
             motions,
             mark,
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_flights(
+        root: &CoreHandle,
+        commands: &[Command],
+        target_at: &dyn Fn(ObjectRef, usize) -> Result<Target, BatchProblem>,
+        creates: &[NewObject],
+        motions: &artboard_motions::MotionPlan,
+        tree: &TreeAfter,
+    ) -> Result<Vec<PlannedFlightOp>, BatchError> {
+        if !commands
+            .iter()
+            .any(|command| matches!(command, Command::BeginFlights { .. } | Command::EndFlights))
+        {
+            return Ok(Vec::new());
+        }
+        let is_surface_root = root
+            .with_downcast::<Artboard, _>(|b| b.host().is_none() && b.parent_artboard().is_none())
+            .unwrap_or(false)
+            && root
+                .runtime_arena_owner()
+                .is_some_and(|instance| crate::hosted_scene::page_list(&instance).is_none());
+        let kind_of = |target: &Target| -> Option<u16> {
+            match target {
+                Target::Existing(handle, _) => handle.core_type(),
+                Target::New(index) => Some(creates[*index].kind),
+            }
+        };
+        let has_new_child = |parent: &Place, child_kind: u16| -> bool {
+            creates.iter().any(|created| {
+                (created.kind == child_kind
+                    || crate::mechanical_port::source::core::Core::has_ancestor(
+                        created.kind,
+                        child_kind,
+                    ))
+                    && created
+                        .parent
+                        .as_ref()
+                        .is_some_and(|p| Place::of(p) == *parent)
+            })
+        };
+        let is_component = |target: &Target| -> bool {
+            match target {
+                Target::Existing(handle, _) => handle
+                    .with(|object| object.as_component().is_some())
+                    .unwrap_or(false),
+                Target::New(index) => creates[*index]
+                    .object
+                    .as_ref()
+                    .is_some_and(|object| object.as_component().is_some()),
+            }
+        };
+        let is_flyable = |target: &Target| -> bool {
+            use crate::mechanical_port::source::layout::layout_participant::LayoutParticipant;
+            let place = Place::of(target);
+            match target {
+                Target::Existing(handle, _) => {
+                    if handle == root {
+                        return false;
+                    }
+                    if handle.is_type_of(LayoutComponentBase::TYPE_KEY) {
+                        let css = handle
+                            .with(|object| {
+                                object
+                                    .as_layout_component()
+                                    .is_some_and(|l| l.is_css_mode() && !l.is_artboard())
+                            })
+                            .unwrap_or(false);
+                        css || has_new_child(&place, crate::css_layout::keys::LAYOUT_CSS_STYLE)
+                    } else if handle.is_type_of(ImageBase::TYPE_KEY)
+                        || handle.is_type_of(TextBase::TYPE_KEY)
+                    {
+                        let has_existing = handle
+                            .with(|object| {
+                                object.as_container_component().is_some_and(|c| {
+                                    c.children()
+                                        .iter()
+                                        .any(|child| child.is_type_of(LayoutParticipant::TYPE_KEY))
+                                })
+                            })
+                            .unwrap_or(false);
+                        has_existing || has_new_child(&place, LayoutParticipant::TYPE_KEY)
+                    } else if handle.is_type_of(NestedArtboardBase::TYPE_KEY) {
+                        crate::live_move::in_place::Flying::of(handle).is_ok()
+                    } else {
+                        false
+                    }
+                }
+                Target::New(index) => {
+                    let kind = creates[*index].kind;
+                    if is_layout_kind(kind) {
+                        has_new_child(&place, crate::css_layout::keys::LAYOUT_CSS_STYLE)
+                    } else if kind == ImageBase::TYPE_KEY
+                        || crate::mechanical_port::source::core::Core::has_ancestor(
+                            kind,
+                            ImageBase::TYPE_KEY,
+                        )
+                        || kind == TextBase::TYPE_KEY
+                        || crate::mechanical_port::source::core::Core::has_ancestor(
+                            kind,
+                            TextBase::TYPE_KEY,
+                        )
+                    {
+                        has_new_child(&place, LayoutParticipant::TYPE_KEY)
+                    } else {
+                        false
+                    }
+                }
+            }
+        };
+        let mut ops = Vec::new();
+        for (position, command) in commands.iter().enumerate() {
+            let refuse = |problem| BatchError {
+                command: position,
+                problem,
+            };
+            let invalid = |msg: &'static str| refuse(BatchProblem::InvalidFlight(msg));
+            match command {
+                Command::EndFlights => {
+                    if !is_surface_root {
+                        return Err(invalid("surface flights require a page-list-less root"));
+                    }
+                    ops.push(PlannedFlightOp::End { command: position });
+                }
+                Command::BeginFlights { flights } => {
+                    if !is_surface_root {
+                        return Err(invalid("surface flights require a page-list-less root"));
+                    }
+                    let resolve_component = |reference: ObjectRef| -> Result<Target, BatchError> {
+                        let target = target_at(reference, position);
+                        if motions.is_definition_part(reference, target.as_ref().ok(), creates) {
+                            return Err(invalid("flight cannot target a motion part"));
+                        }
+                        let target = target.map_err(refuse)?;
+                        if matches!(&target, Target::Existing(handle, _) if handle == root) {
+                            return Err(invalid("flight cannot target root artboard"));
+                        }
+                        if !is_component(&target) {
+                            return Err(invalid("flight target must be a component"));
+                        }
+                        Ok(target)
+                    };
+                    let mut seen_records: Vec<Place> = Vec::with_capacity(flights.len());
+                    let mut seen_elements: Vec<Place> = Vec::with_capacity(flights.len());
+                    let mut used_places: Vec<Place> = Vec::with_capacity(flights.len() * 3);
+                    let mut planned = Vec::with_capacity(flights.len());
+                    for flight in flights {
+                        let record = resolve_component(flight.record)?;
+                        if kind_of(&record) != Some(crate::live_move::records::LiveFlight::TYPE_KEY)
+                        {
+                            return Err(invalid("flight record must be a LiveFlight"));
+                        }
+                        if let Target::Existing(handle, _) = &record
+                            && !crate::live_move::in_place::InPlaceFlight::record_controls_finite(
+                                handle,
+                            )
+                        {
+                            return Err(invalid("non-finite flight controls"));
+                        }
+                        let record_place = Place::of(&record);
+                        if seen_records.contains(&record_place) {
+                            return Err(invalid("duplicate flight record"));
+                        }
+                        seen_records.push(record_place);
+                        let element = resolve_component(flight.element)?;
+                        let from = resolve_component(flight.from)?;
+                        let to = resolve_component(flight.to)?;
+                        let anchor = resolve_component(flight.anchor)?;
+                        let from_row_root =
+                            flight.from_row_root.map(&resolve_component).transpose()?;
+                        let to_row_root = flight.to_row_root.map(&resolve_component).transpose()?;
+                        let element_place = Place::of(&element);
+                        if seen_elements.contains(&element_place) {
+                            return Err(invalid("duplicate lifted element"));
+                        }
+                        seen_elements.push(element_place.clone());
+                        if !is_flyable(&element) || !is_flyable(&from) || !is_flyable(&to) {
+                            return Err(invalid("flight target is not flyable"));
+                        }
+                        for p in [element_place, Place::of(&from), Place::of(&to)] {
+                            if !used_places.contains(&p) {
+                                used_places.push(p);
+                            }
+                        }
+                        planned.push(PlannedSurfaceFlight {
+                            record,
+                            element,
+                            from,
+                            to,
+                            anchor,
+                            from_row_root,
+                            to_row_root,
+                        });
+                    }
+                    for a in &used_places {
+                        if let Some(parent) = tree.parent(a)
+                            && used_places
+                                .iter()
+                                .any(|b| b != a && tree.is_within(&parent, b))
+                        {
+                            return Err(invalid("a flight inside another flight"));
+                        }
+                    }
+                    ops.push(PlannedFlightOp::Begin {
+                        command: position,
+                        flights: planned,
+                    });
+                }
+                _ => {}
+            }
+        }
+        Ok(ops)
     }
 
     /// Check each `Move` in batch order against the tree as the batch will

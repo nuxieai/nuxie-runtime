@@ -93,7 +93,7 @@ pub(super) fn flight_records(objects: &[CoreHandle]) -> Vec<(u32, CoreHandle)> {
 /// is identity. Only a box paints a box of its own, so only a box draws a
 /// flight's corners and shadow.
 #[derive(Clone)]
-pub(super) struct Flying {
+pub(crate) struct Flying {
     element: CoreHandle,
     shape: Shape,
 }
@@ -146,7 +146,7 @@ impl Flying {
     /// admitted once an in-place page with it as the keyed element ran
     /// through the equivalence test. A key on anything else is refused by
     /// name.
-    pub(super) fn of(element: &CoreHandle) -> Result<Self> {
+    pub(crate) fn of(element: &CoreHandle) -> Result<Self> {
         use crate::source::generated::{shapes::image_base::ImageBase, text::text_base::TextBase};
         // A video is an image too.
         let admitted = element
@@ -268,7 +268,7 @@ impl Flying {
 
     /// The size the box draws at now, which layout interpolation moves
     /// toward its rest over time.
-    fn drawn_size(&self) -> Vec2D {
+    pub(super) fn drawn_size(&self) -> Vec2D {
         use crate::source::layout::layout_participant::LayoutParticipant;
         let size = match &self.shape {
             Shape::Css => self
@@ -482,15 +482,66 @@ fn offset_in(parent: Mat2D, world: Mat2D) -> Option<Vec2D> {
 /// One end: the element's box placed in its parent without its own
 /// transform, so its own turn, scale and offset stay inside its draw. Its
 /// opacity is its parent's child opacity times the fades the boxes above it
-/// hold out of it.
-pub(super) fn end(flying: &Flying) -> Result<End> {
-    let parent = flying.parent()?;
-    let (_, _, child_opacity) = draw_pose(&parent)?;
+/// hold out of it, or when `stop_before` names a row root box whose own
+/// crossfade opacity must be excluded, the product of ancestor own opacities
+/// strictly below `stop_before` (avoiding divide-by-zero when the row root's
+/// opacity is 0).
+pub(super) fn end_for(flying: &Flying, stop_before: Option<&CoreHandle>) -> Result<End> {
+    let opacity = match stop_before {
+        Some(stop_before) => ancestor_opacity_below(&flying.element, stop_before),
+        None => {
+            let parent = flying.parent()?;
+            let (_, _, child_opacity) = draw_pose(&parent)?;
+            child_opacity * crate::css_layout::group_opacity::held_above(&flying.element)
+        }
+    };
     Ok(End {
         place: flying.place(When::Live)?,
         size: flying.resting_size(),
-        opacity: child_opacity * crate::css_layout::group_opacity::held_above(&flying.element),
+        opacity,
     })
+}
+
+pub(super) fn end(flying: &Flying) -> Result<End> {
+    end_for(flying, None)
+}
+
+/// Product of own effective opacities of `element`'s ancestors up to (and
+/// excluding) `stop_before` or the enclosing `Artboard`. Used on empty
+/// surfaces so a row root box's own crossfade (`0 -> 1` or `1 -> 0`) does not
+/// zero out or divide-by-zero a lifted element's opacity while inner ancestor
+/// opacities stay intact.
+fn ancestor_opacity_below(element: &CoreHandle, stop_before: &CoreHandle) -> f32 {
+    let mut opacity = 1.0;
+    let mut current = element
+        .with(|object| object.component_parent_handle())
+        .flatten();
+    while let Some(node) = current {
+        if node == *stop_before {
+            break;
+        }
+        let Some((own, next)) = node
+            .with(|object| {
+                if object.as_artboard().is_some() {
+                    return None;
+                }
+                let own = if let Some(layout) = object.as_layout_component() {
+                    layout.effective_own_opacity()
+                } else if let Some(transform) = object.as_world_transform_component() {
+                    transform.opacity()
+                } else {
+                    1.0
+                };
+                Some((own, object.component_parent_handle()))
+            })
+            .flatten()
+        else {
+            break;
+        };
+        opacity *= own;
+        current = next;
+    }
+    opacity
 }
 
 /// An element's end, its place and resting size, for tests outside
@@ -536,6 +587,18 @@ pub struct InPlaceFlight {
     /// Each end as last read, kept for a Screen asleep mid-step.
     from_end: Cell<Option<End>>,
     to_end: Cell<Option<End>>,
+    /// Captured mid-flight pose used as `from` when interrupting an active
+    /// surface flight so the redirected/reversed flight takes off smoothly
+    /// without snapping to rest.
+    from_override: Option<End>,
+    /// Optional `(from_row_root, to_row_root)` on a command-built surface:
+    /// ancestor opacity for each end walks parents up to (excluding) its row
+    /// root box so the row's own crossfade opacity is excluded.
+    row_opacity_roots: Option<(Option<CoreHandle>, Option<CoreHandle>)>,
+    /// The last projected pose (`place` without own transform, live blended
+    /// size, and blended ancestor opacity) for seamless mid-flight
+    /// interruption.
+    live_end: Cell<Option<End>>,
     /// The lift's last transform, kept while it can't be solved.
     last: Cell<Mat2D>,
     /// A unit that transfers: the one instance it carries.
@@ -792,7 +855,9 @@ impl Carried {
 
 impl InPlaceFlight {
     /// A copy of a step unit, read before anything is marked. `anchor` is
-    /// the upper Screen's own copy.
+    /// the upper Screen's own copy (or explicit paint-order anchor on a
+    /// surface).
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         record: CoreHandle,
         element: CoreHandle,
@@ -800,6 +865,7 @@ impl InPlaceFlight {
         (from, from_row): (CoreHandle, CoreHandle),
         (to, to_row): (CoreHandle, CoreHandle),
         board: CoreHandle,
+        anchor: CoreHandle,
         zoomed: bool,
     ) -> Result<Self> {
         let flying = Flying::of(&element)?;
@@ -807,11 +873,6 @@ impl InPlaceFlight {
         let size_mode = match Self::values_of(&record)?.size_mode {
             1 => SizeMode::Layout,
             _ => SizeMode::Scale,
-        };
-        let anchor = if to_row == board {
-            to.clone()
-        } else {
-            from.clone()
         };
         let departure = flying.resting_size();
         // A zoomed version is held at its departure size: its hold begins
@@ -846,10 +907,30 @@ impl InPlaceFlight {
             held,
             from_end: Cell::new(None),
             to_end: Cell::new(None),
+            from_override: None,
+            row_opacity_roots: None,
+            live_end: Cell::new(None),
             last: Cell::new(Mat2D::identity()),
             carried: None,
             copied,
         })
+    }
+
+    pub(super) fn with_from_override(mut self, from_override: Option<End>) -> Self {
+        self.from_override = from_override;
+        self
+    }
+
+    pub(super) fn with_row_opacity_roots(
+        mut self,
+        roots: Option<(Option<CoreHandle>, Option<CoreHandle>)>,
+    ) -> Self {
+        self.row_opacity_roots = roots;
+        self
+    }
+
+    pub(super) fn live_end(&self) -> Option<End> {
+        self.live_end.get()
     }
 
     /// The arriving copy of a transferring unit, the only copy it flies.
@@ -904,6 +985,10 @@ impl InPlaceFlight {
         Ok(())
     }
 
+    pub(crate) fn record_controls_finite(record: &CoreHandle) -> bool {
+        Self::values_of(record).is_ok_and(|values| FlightFrame::check_controls(&values).is_ok())
+    }
+
     pub(super) fn values_of(record: &CoreHandle) -> Result<Values> {
         record
             .with_downcast::<LiveFlight, _>(|record| record.values.clone())
@@ -912,18 +997,27 @@ impl InPlaceFlight {
 
     /// Both ends, read live for an awake Screen and kept for one asleep.
     fn ends(&self, active: Option<&HashSet<CoreHandle>>) -> Result<(End, End)> {
-        let read = |element: &Flying, row: &CoreHandle, kept: &Cell<Option<End>>| match kept.get() {
+        let read = |element: &Flying,
+                    row: &CoreHandle,
+                    kept: &Cell<Option<End>>,
+                    stop_before: Option<&CoreHandle>| match kept.get() {
             Some(end) if active.is_some_and(|active| !active.contains(row)) => Ok(end),
             _ => {
-                let end = end(element)?;
+                let end = end_for(element, stop_before)?;
                 kept.set(Some(end));
                 Ok::<_, anyhow::Error>(end)
             }
         };
-        Ok((
-            read(&self.from_box, &self.from_row, &self.from_end)?,
-            read(&self.to_box, &self.to_row, &self.to_end)?,
-        ))
+        let (from_root, to_root) = match &self.row_opacity_roots {
+            Some((from_root, to_root)) => (from_root.as_ref(), to_root.as_ref()),
+            None => (None, None),
+        };
+        let from_end = match self.from_override {
+            Some(end) => end,
+            None => read(&self.from_box, &self.from_row, &self.from_end, from_root)?,
+        };
+        let to_end = read(&self.to_box, &self.to_row, &self.to_end, to_root)?;
+        Ok((from_end, to_end))
     }
 
     /// The Size barrier's read: the controls and both ends' resting sizes.
@@ -1008,13 +1102,19 @@ impl InPlaceFlight {
         let (upper, _, _) = draw_pose(&self.board)?;
         let (row, _, _) = draw_pose(&self.row)?;
         let t = frame.progress;
-        let opacity = (a.opacity + (b.opacity - a.opacity) * t) * frame.fade();
+        let ancestor_opacity = a.opacity + (b.opacity - a.opacity) * t;
+        let opacity = ancestor_opacity * frame.fade();
         ensure!(opacity.is_finite(), "non-finite flight opacity");
         let matrix = lift_matrix(upper, pose, inner, own, row)
             .filter(|matrix| matrix.values().iter().all(|v| v.is_finite()));
         Ok(match matrix {
             Some(matrix) => {
                 self.last.set(matrix);
+                self.live_end.set(Some(End {
+                    place: pose,
+                    size: frame.blended_size(),
+                    opacity: ancestor_opacity,
+                }));
                 (matrix, opacity)
             }
             None => (self.last.get(), 0.0),
@@ -1174,6 +1274,7 @@ impl InPlaceFlight {
         // carried instance, reads as the root it lays out; one refilled or
         // swapped during the flight no longer does, and the step cancels
         // before that root, retired, is read.
+        let anchor = self.lift.0.borrow().anchor.clone();
         self.flying.still_reads()
             && self.from_box.still_reads()
             && self.to_box.still_reads()
@@ -1181,13 +1282,14 @@ impl InPlaceFlight {
             && rows.contains(&self.board)
             && rows.contains(&self.from_row)
             && rows.contains(&self.to_row)
-            && [&self.element, &self.from, &self.to].iter().all(|element| {
-                element
-                    .with(|object| object.as_component().and_then(|c| c.artboard_handle()))
-                    .flatten()
-                    .is_some()
-            })
-            && self.record.with(|_| ()).is_some()
+            && [&self.element, &self.from, &self.to, &anchor, &self.record]
+                .iter()
+                .all(|element| {
+                    element
+                        .with(|object| object.as_component().and_then(|c| c.artboard_handle()))
+                        .flatten()
+                        .is_some()
+                })
     }
 
     /// The Screens the copy lays out in: its two ends' and its own.

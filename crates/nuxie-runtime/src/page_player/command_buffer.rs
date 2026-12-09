@@ -97,7 +97,7 @@
 //! never refused).
 use super::{CommandRefusal, SceneObject, SceneWriteError, SceneWriter};
 use crate::mechanical_port::source::artboard::{
-    BatchApplied, BatchProblem, Command, CommandId, CommandValue, ObjectRef,
+    BatchApplied, BatchProblem, Command, CommandId, CommandValue, ObjectRef, SurfaceFlight,
 };
 
 /// The first four bytes of every buffer.
@@ -134,6 +134,13 @@ const INPUT_PREFIX_LEN: usize = RECORD_HEADER_LEN + 8 + 8 + 4;
 const FIRE_LEN: usize = RECORD_HEADER_LEN + 8 + 8;
 /// A `Sleep` record before its ids: header, asleep bool (`u32`) and id count (`u32`).
 const SLEEP_PREFIX_LEN: usize = RECORD_HEADER_LEN + 4 + 4;
+/// A `BeginFlights` record before its flights: header and flight count (`u32`).
+const BEGIN_FLIGHTS_PREFIX_LEN: usize = RECORD_HEADER_LEN + 4;
+/// One `SurfaceFlight` entry: 7 object references (`record`, `element`,
+/// `from`, `to`, `anchor`, `from_row_root`, `to_row_root`).
+const SURFACE_FLIGHT_LEN: usize = 7 * REFERENCE_LEN;
+/// An `EndFlights` record: header only.
+const END_FLIGHTS_LEN: usize = RECORD_HEADER_LEN;
 
 /// Record tags.
 pub const TAG_CREATE: u16 = 1;
@@ -148,6 +155,8 @@ pub const TAG_BIND: u16 = 9;
 pub const TAG_INPUT: u16 = 10;
 pub const TAG_FIRE: u16 = 11;
 pub const TAG_SLEEP: u16 = 12;
+pub const TAG_BEGIN_FLIGHTS: u16 = 13;
+pub const TAG_END_FLIGHTS: u16 = 14;
 
 /// Reference kinds: none (only where a command takes none), an object the
 /// instance was loaded with by table index, an object created by its id.
@@ -350,6 +359,23 @@ pub fn encode_commands(commands: &[Command]) -> Result<Vec<u8>, EncodeError> {
                 for &id in ids {
                     put_reference(&mut out, Some(id));
                 }
+            }
+            Command::BeginFlights { flights } => {
+                put_record_header(&mut out, TAG_BEGIN_FLIGHTS);
+                let count = u32::try_from(flights.len()).map_err(|_| too_long)?;
+                out.extend_from_slice(&count.to_le_bytes());
+                for flight in flights {
+                    put_reference(&mut out, Some(flight.record));
+                    put_reference(&mut out, Some(flight.element));
+                    put_reference(&mut out, Some(flight.from));
+                    put_reference(&mut out, Some(flight.to));
+                    put_reference(&mut out, Some(flight.anchor));
+                    put_reference(&mut out, flight.from_row_root);
+                    put_reference(&mut out, flight.to_row_root);
+                }
+            }
+            Command::EndFlights => {
+                put_record_header(&mut out, TAG_END_FLIGHTS);
             }
         }
         let length = u32::try_from(out.len() - start).map_err(|_| too_long)?;
@@ -998,6 +1024,41 @@ pub fn decode_commands(bytes: &[u8]) -> Result<Vec<Command>, DecodeError> {
                 }
                 Command::Sleep { ids, asleep }
             }
+            TAG_BEGIN_FLIGHTS => {
+                if size < BEGIN_FLIGHTS_PREFIX_LEN {
+                    return Err(wrong_length(&reader, BEGIN_FLIGHTS_PREFIX_LEN));
+                }
+                let count = record.u32()?;
+                let expected = (BEGIN_FLIGHTS_PREFIX_LEN as u64)
+                    .checked_add(u64::from(count) * SURFACE_FLIGHT_LEN as u64)
+                    .unwrap_or(u64::MAX);
+                if size as u64 != expected {
+                    return Err(record.fail(
+                        length_at,
+                        DecodeProblem::RecordLength {
+                            declared: length,
+                            expected,
+                        },
+                    ));
+                }
+                let mut flights = Vec::with_capacity(count as usize);
+                for _ in 0..count {
+                    flights.push(SurfaceFlight {
+                        record: record.object()?,
+                        element: record.object()?,
+                        from: record.object()?,
+                        to: record.object()?,
+                        anchor: record.object()?,
+                        from_row_root: record.reference(true)?,
+                        to_row_root: record.reference(true)?,
+                    });
+                }
+                Command::BeginFlights { flights }
+            }
+            TAG_END_FLIGHTS => {
+                expect(&reader, END_FLIGHTS_LEN)?;
+                Command::EndFlights
+            }
             tag => return Err(reader.fail(start, DecodeProblem::UnknownTag(tag))),
         };
         debug_assert_eq!(record.at, start + size, "a record is read to its end");
@@ -1188,6 +1249,7 @@ pub fn batch_problem_code(problem: &BatchProblem) -> u32 {
         BatchProblem::AssetNotVideo { .. } => 90,
         BatchProblem::SleepNotLayoutBox(_) => 91,
         BatchProblem::SleepRoot => 92,
+        BatchProblem::InvalidFlight(_) => 93,
     }
 }
 

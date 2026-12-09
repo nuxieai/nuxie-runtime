@@ -2593,7 +2593,9 @@ impl MotionPlan {
                 Command::Create { .. }
                 | Command::Set { .. }
                 | Command::Drop { .. }
-                | Command::Move { .. } => {}
+                | Command::Move { .. }
+                | Command::BeginFlights { .. }
+                | Command::EndFlights => {}
             }
         }
         Ok(())

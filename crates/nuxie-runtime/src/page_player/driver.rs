@@ -21,6 +21,7 @@ use crate::mechanical_port::source::animation::{
 /// refusals (`SceneWriter::apply_commands`).
 pub use crate::mechanical_port::source::artboard::{
     BatchApplied, BatchError, BatchProblem, Command, CommandId, CommandValue, ObjectRef,
+    SurfaceFlight,
 };
 use crate::mechanical_port::source::artboard_component_list::{
     ArtboardComponentList, KeyedRowRefusal,
@@ -618,7 +619,10 @@ impl<'a> SceneWriter<'a> {
         };
         let receipt =
             Artboard::apply_commands(&root, commands, route).map_err(CommandRefusal::Batch)?;
-        if receipt.rebuilt || receipt.written > 0 || receipt.source_rebound {
+        let has_flight_op = commands
+            .iter()
+            .any(|command| matches!(command, Command::BeginFlights { .. } | Command::EndFlights));
+        if receipt.rebuilt || receipt.written > 0 || receipt.source_rebound || has_flight_op {
             self.changes += 1;
         }
         let created = root

@@ -4861,3 +4861,258 @@ fn empty_surface_content_height_c_query_tracks_layout_and_sleep_without_changing
         assert_eq!(nux_file_free(riv_file), NuxStatus::Ok);
     }
 }
+
+/// Stage 8 (UNIV-8345): `Command::BeginFlights` (tag 13) and
+/// `Command::EndFlights` (tag 14) round-trip through the NXCB command buffer,
+/// reject malformed lengths, and apply cleanly through `nux_scene_writer_apply_commands`
+/// on an empty surface.
+#[test]
+fn surface_flight_commands_round_trip_and_apply_through_c_api() {
+    use crate::*;
+    use nuxie::live_move::records::{LiveFlight, RECORD_KEY, RECORD_PROGRESS, RECORD_SIZE_MODE};
+    use nuxie::page_player::SurfaceFlight;
+    use nuxie::page_player::command_buffer::{
+        DecodeProblem, TAG_BEGIN_FLIGHTS, TAG_END_FLIGHTS, batch_problem_code, decode_commands,
+    };
+
+    assert_eq!(NUX_SCENE_COMMAND_TAG_BEGIN_FLIGHTS, 13);
+    assert_eq!(NUX_SCENE_COMMAND_TAG_END_FLIGHTS, 14);
+    assert_eq!(TAG_BEGIN_FLIGHTS, 13);
+    assert_eq!(TAG_END_FLIGHTS, 14);
+    assert_eq!(
+        batch_problem_code(&nuxie::page_player::BatchProblem::InvalidFlight("")),
+        93
+    );
+
+    let round_trip_cmds = vec![
+        Command::BeginFlights {
+            flights: vec![
+                SurfaceFlight {
+                    record: ObjectRef::Id(300),
+                    element: ObjectRef::Id(200),
+                    from: ObjectRef::Id(100),
+                    to: ObjectRef::Id(200),
+                    anchor: ObjectRef::Id(200),
+                    from_row_root: Some(ObjectRef::Id(90)),
+                    to_row_root: None,
+                },
+                SurfaceFlight {
+                    record: ObjectRef::Id(301),
+                    element: ObjectRef::Id(100),
+                    from: ObjectRef::Id(100),
+                    to: ObjectRef::Id(200),
+                    anchor: ObjectRef::Id(200),
+                    from_row_root: None,
+                    to_row_root: Some(ObjectRef::Id(190)),
+                },
+            ],
+        },
+        Command::EndFlights,
+    ];
+    let encoded = encode_commands(&round_trip_cmds).expect("encode flight commands");
+    let decoded = decode_commands(&encoded).expect("decode flight commands");
+    assert_eq!(decoded, round_trip_cmds);
+
+    // Malformed BeginFlights: declared count (1) disagrees with record length (12 bytes).
+    let mut bad_begin = encode_commands(&[Command::BeginFlights { flights: vec![] }]).unwrap();
+    // Header is 24 bytes; record header is 8 bytes; count is at offset 32..36.
+    bad_begin[32..36].copy_from_slice(&1u32.to_le_bytes());
+    let err = decode_commands(&bad_begin).expect_err("count mismatch must fail");
+    assert!(matches!(err.problem, DecodeProblem::RecordLength { .. }));
+
+    // Malformed EndFlights: extra 4 bytes past 8-byte header.
+    let mut bad_end = encode_commands(&[Command::EndFlights]).unwrap();
+    bad_end.extend_from_slice(&0u32.to_le_bytes());
+    let new_total = bad_end.len() as u64;
+    bad_end[8..16].copy_from_slice(&new_total.to_le_bytes());
+    bad_end[28..32].copy_from_slice(&12u32.to_le_bytes());
+    let err = decode_commands(&bad_end).expect_err("oversized EndFlights must fail");
+    assert!(matches!(err.problem, DecodeProblem::RecordLength { .. }));
+
+    // End-to-end C API empty-surface flight round.
+    let callbacks = NuxRenderCallbacks::default();
+    let mut file = std::ptr::null_mut();
+    let mut instance = std::ptr::null_mut();
+    let mut player = std::ptr::null_mut();
+    unsafe {
+        assert_eq!(
+            nux_file_new_empty(400.0, 400.0, &callbacks, &mut file),
+            NuxStatus::Ok
+        );
+        assert_eq!(
+            nux_artboard_instance_new(file, 0, &mut instance),
+            NuxStatus::Ok
+        );
+        assert_eq!(nux_player_new_default(instance, &mut player), NuxStatus::Ok);
+
+        let mut driver = Driver::default();
+        let table = NuxPlayerDriver {
+            struct_size: size_of_u32::<NuxPlayerDriver>(),
+            context: (&raw mut driver).cast(),
+            drive: Some(drive),
+            release: None,
+        };
+        assert_eq!(nux_player_driver_set(player, &table), NuxStatus::Ok);
+
+        let make_box = |base: u64, after: Option<ObjectRef>, left: f32, top: f32| {
+            vec![
+                Command::Create {
+                    id: base,
+                    kind: kind("LayoutComponent"),
+                    parent: Some(ObjectRef::Loaded(0)),
+                    after,
+                },
+                Command::Create {
+                    id: base + 1,
+                    kind: kind("LayoutComponentStyle"),
+                    parent: Some(ObjectRef::Id(base)),
+                    after: None,
+                },
+                Command::Create {
+                    id: base + 2,
+                    kind: kind("LayoutCssStyle"),
+                    parent: Some(ObjectRef::Id(base)),
+                    after: Some(ObjectRef::Id(base + 1)),
+                },
+                Command::Set {
+                    object: ObjectRef::Id(base),
+                    property: key("LayoutComponent", "styleId"),
+                    value: CommandValue::Id(ObjectRef::Id(base + 1)),
+                },
+                Command::Set {
+                    object: ObjectRef::Id(base + 2),
+                    property: key("LayoutCssStyle", "position"),
+                    value: CommandValue::Unsigned(2),
+                },
+                Command::Set {
+                    object: ObjectRef::Id(base + 2),
+                    property: key("LayoutCssStyle", "insetLeftKind"),
+                    value: CommandValue::Unsigned(1),
+                },
+                Command::Set {
+                    object: ObjectRef::Id(base + 2),
+                    property: key("LayoutCssStyle", "insetLeft"),
+                    value: CommandValue::Number(left),
+                },
+                Command::Set {
+                    object: ObjectRef::Id(base + 2),
+                    property: key("LayoutCssStyle", "insetTopKind"),
+                    value: CommandValue::Unsigned(1),
+                },
+                Command::Set {
+                    object: ObjectRef::Id(base + 2),
+                    property: key("LayoutCssStyle", "insetTop"),
+                    value: CommandValue::Number(top),
+                },
+                Command::Set {
+                    object: ObjectRef::Id(base + 2),
+                    property: key("LayoutCssStyle", "widthKind"),
+                    value: CommandValue::Unsigned(1),
+                },
+                Command::Set {
+                    object: ObjectRef::Id(base + 2),
+                    property: key("LayoutCssStyle", "width"),
+                    value: CommandValue::Number(80.0),
+                },
+                Command::Set {
+                    object: ObjectRef::Id(base + 2),
+                    property: key("LayoutCssStyle", "heightKind"),
+                    value: CommandValue::Unsigned(1),
+                },
+                Command::Set {
+                    object: ObjectRef::Id(base + 2),
+                    property: key("LayoutCssStyle", "height"),
+                    value: CommandValue::Number(40.0),
+                },
+            ]
+        };
+
+        let mut start = make_box(100, None, 10.0, 20.0);
+        start.extend(make_box(200, Some(ObjectRef::Id(100)), 180.0, 140.0));
+        start.extend([
+            Command::Create {
+                id: 300,
+                kind: LiveFlight::TYPE_KEY,
+                parent: Some(ObjectRef::Loaded(0)),
+                after: None,
+            },
+            Command::Set {
+                object: ObjectRef::Id(300),
+                property: RECORD_KEY,
+                value: CommandValue::Unsigned(1),
+            },
+            Command::Set {
+                object: ObjectRef::Id(300),
+                property: RECORD_SIZE_MODE,
+                value: CommandValue::Unsigned(1),
+            },
+            Command::Set {
+                object: ObjectRef::Id(300),
+                property: RECORD_PROGRESS,
+                value: CommandValue::Number(0.5),
+            },
+            Command::BeginFlights {
+                flights: vec![SurfaceFlight {
+                    record: ObjectRef::Id(300),
+                    element: ObjectRef::Id(200),
+                    from: ObjectRef::Id(100),
+                    to: ObjectRef::Id(200),
+                    anchor: ObjectRef::Id(200),
+                    from_row_root: None,
+                    to_row_root: None,
+                }],
+            },
+        ]);
+
+        // Also send a bad BeginFlights (naming box 100 as record) to verify refusal code 93.
+        let bad_flight = vec![Command::BeginFlights {
+            flights: vec![SurfaceFlight {
+                record: ObjectRef::Id(100),
+                element: ObjectRef::Id(200),
+                from: ObjectRef::Id(100),
+                to: ObjectRef::Id(200),
+                anchor: ObjectRef::Id(200),
+                from_row_root: None,
+                to_row_root: None,
+            }],
+        }];
+
+        driver.calls = vec![
+            Call::Apply {
+                bytes: encode_commands(&start).expect("encode start"),
+                path: Vec::new(),
+            },
+            Call::Apply {
+                bytes: encode_commands(&bad_flight).expect("encode bad flight"),
+                path: Vec::new(),
+            },
+        ];
+        step(player);
+        assert_eq!(driver.read.len(), 2);
+        assert_eq!(driver.read[0].refusal, NUX_SCENE_COMMAND_REFUSAL_NONE);
+        assert_eq!(driver.read[1].refusal, NUX_SCENE_COMMAND_REFUSAL_COMMAND);
+        assert_eq!(driver.read[1].problem, 93);
+
+        // EndFlights + Drop LiveFlight applies cleanly.
+        driver.calls = vec![Call::Apply {
+            bytes: encode_commands(&[
+                Command::EndFlights,
+                Command::Drop {
+                    element: ObjectRef::Id(300),
+                    exit: None,
+                },
+            ])
+            .expect("encode end + drop"),
+            path: Vec::new(),
+        }];
+        driver.read.clear();
+        step(player);
+        assert_eq!(driver.read.len(), 1);
+        assert_eq!(driver.read[0].refusal, NUX_SCENE_COMMAND_REFUSAL_NONE);
+
+        assert_eq!(nux_player_driver_clear(player), NuxStatus::Ok);
+        assert_eq!(nux_player_free(player), NuxStatus::Ok);
+        assert_eq!(nux_artboard_instance_free(instance), NuxStatus::Ok);
+        assert_eq!(nux_file_free(file), NuxStatus::Ok);
+    }
+}

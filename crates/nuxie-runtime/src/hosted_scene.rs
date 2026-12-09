@@ -23,7 +23,7 @@ pub(crate) struct PageList {
 // no global route, revision or retained-handle store to sweep later.
 pub(crate) struct SceneState {
     root: CoreHandle,
-    pub(crate) page: PageList,
+    pub(crate) page: Option<PageList>,
     // Classification belongs to this Page occurrence, not shared definitions.
     screen_names: HashSet<String>,
     /// On a driver page, each element a step carries one instance through:
@@ -147,9 +147,28 @@ impl SceneState {
         };
         let state = std::rc::Rc::new(Self {
             root,
-            page,
+            page: Some(page),
             screen_names,
             carry_keys,
+            revision: Cell::new(0),
+            reconciled_revision: Cell::new(None),
+            plan: RefCell::new(Default::default()),
+            index: RefCell::new(Default::default()),
+            loans: RefCell::new(HashMap::new()),
+            unit_vm_storage: RefCell::new(HashMap::new()),
+        });
+        #[cfg(feature = "test-support")]
+        SCENES.with(|s| s.borrow_mut().push(std::rc::Rc::downgrade(&state)));
+        state
+    }
+    /// A page-list-less surface scene for command-built empty surfaces that
+    /// run `InPlaceFlight` live moves directly on artboard 0.
+    pub(crate) fn new_surface(root: CoreHandle) -> std::rc::Rc<Self> {
+        let state = std::rc::Rc::new(Self {
+            root,
+            page: None,
+            screen_names: HashSet::new(),
+            carry_keys: HashSet::new(),
             revision: Cell::new(0),
             reconciled_revision: Cell::new(None),
             plan: RefCell::new(Default::default()),
@@ -215,11 +234,11 @@ pub(crate) fn scene_for_operation(owner: &CoreHandle) -> Option<std::rc::Rc<Scen
 /// Whether `list` is its page's list: the root's `screens` list, or on a
 /// driver page the keyed list marked `isPageRows`.
 pub(crate) fn is_page_list(list: &CoreHandle) -> bool {
-    scene_for(list).is_some_and(|scene| scene.page.list == *list)
+    scene_for(list).is_some_and(|scene| scene.page.as_ref().is_some_and(|page| page.list == *list))
 }
 /// The page list of a page root: None for a root that is not a page.
 pub(crate) fn page_list(root: &RuntimeArtboardInstanceHandle) -> Option<PageList> {
-    root_scene(root).map(|scene| scene.page.clone())
+    root_scene(root).and_then(|scene| scene.page.clone())
 }
 pub(crate) fn is_screen(board: &CoreHandle) -> bool {
     let Some(scene) = scene_for(board) else {
@@ -323,7 +342,10 @@ fn in_page_row(host: &CoreHandle, key: u32) -> bool {
     let Some(scene) = scene_for(&board) else {
         return false;
     };
-    let named = if scene.page.keyed {
+    let Some(page) = scene.page.as_ref() else {
+        return false;
+    };
+    let named = if page.keyed {
         board
             .with_downcast::<Artboard, _>(|b| {
                 scene.carry_keys.contains(&(b.name().to_owned(), key))
@@ -333,7 +355,7 @@ fn in_page_row(host: &CoreHandle, key: u32) -> bool {
         is_screen(&board)
     };
     named
-        && scene.page.list == list
+        && page.list == list
         && list
             .with_downcast::<ArtboardComponentList, _>(|list| {
                 (0..list.artboard_count()).any(|i| {
@@ -375,13 +397,21 @@ pub(crate) fn batch_applied(root: &CoreHandle, receipt: &crate::source::artboard
         .hosts
         .iter()
         .any(|host| receipt.removed.contains(host));
+    let has_lifted = !scene.plan.borrow().lifted.is_empty();
     if removed_host {
         scene
             .index
             .borrow_mut()
             .hosts
             .retain(|host| !receipt.removed.contains(host));
+    }
+    if removed_host || has_lifted {
         scene.revision.set(scene.revision.get().wrapping_add(1));
+    }
+    if has_lifted {
+        // Land/cancel any active flight whose element, endpoint, anchor or
+        // LiveFlight record was dropped by this batch so no stale lift remains.
+        let _ = scene.prepare();
     }
 }
 /// True exactly when applying data binds would change the `screens` list's
@@ -706,6 +736,25 @@ pub(crate) fn root_scene(root: &RuntimeArtboardInstanceHandle) -> Option<std::rc
     let scene = page.map(|page| SceneState::new(root.core_handle(), page));
     root.with_artboard_mut(|b| b.live_move_scene = Some(scene.clone()));
     scene
+}
+/// Opts a page-list-less root artboard into a surface `SceneState` for
+/// command-driven `InPlaceFlight` live moves. Ordinary non-page files never
+/// call this, so `root_scene` keeps returning `None` with zero overhead.
+pub(crate) fn ensure_surface_scene(
+    root: &RuntimeArtboardInstanceHandle,
+) -> anyhow::Result<std::rc::Rc<SceneState>> {
+    let is_root = root.with_artboard(|b| b.host().is_none() && b.parent_artboard().is_none());
+    anyhow::ensure!(is_root, "surface flights require a root artboard");
+    if let Some(scene) = root_scene(root) {
+        anyhow::ensure!(
+            scene.page.is_none(),
+            "surface flights require a page-list-less root artboard"
+        );
+        return Ok(scene);
+    }
+    let scene = SceneState::new_surface(root.core_handle());
+    root.with_artboard_mut(|b| b.live_move_scene = Some(Some(scene.clone())));
+    Ok(scene)
 }
 pub(crate) fn is_active_artboard(board: &CoreHandle) -> bool {
     board

@@ -153,6 +153,28 @@ pub enum CommandValue {
     Asset(String),
 }
 
+/// One in-place flight begun by [`Command::BeginFlights`] on a command-built
+/// page-list-less surface.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SurfaceFlight {
+    /// Command-created `LiveFlight` (62003) whose controls drive this flight.
+    pub record: ObjectRef,
+    /// Lifted copy (`from` or `to`).
+    pub element: ObjectRef,
+    /// Outgoing endpoint.
+    pub from: ObjectRef,
+    /// Incoming endpoint.
+    pub to: ObjectRef,
+    /// Upper row's copy (paint-order anchor on the root artboard).
+    pub anchor: ObjectRef,
+    /// Outgoing row root box whose own crossfade opacity is excluded when
+    /// computing `from`'s ancestor opacity, or `None`.
+    pub from_row_root: Option<ObjectRef>,
+    /// Incoming row root box whose own crossfade opacity is excluded when
+    /// computing `to`'s ancestor opacity, or `None`.
+    pub to_row_root: Option<ObjectRef>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     /// Make an object of `kind` (a type key) under `parent`, right after its
@@ -248,6 +270,11 @@ pub enum Command {
     /// active video listing while keeping its last frames; a sleeping motion
     /// freezes its clock (or follow seek) until woken.
     Sleep { ids: Vec<ObjectRef>, asleep: bool },
+    /// Begin (or interrupt and redirect) in-place flights directly on a
+    /// command-built page-list-less root artboard.
+    BeginFlights { flights: Vec<SurfaceFlight> },
+    /// Land all active in-place flights on a command-built root artboard.
+    EndFlights,
 }
 
 /// A batch that was refused, or that failed while attaching what it made.
@@ -664,6 +691,9 @@ pub enum BatchProblem {
     SleepNotLayoutBox(ObjectRef),
     /// The artboard itself cannot be put to sleep.
     SleepRoot,
+    /// A `BeginFlights` or `EndFlights` command cannot apply on this target or
+    /// with these objects.
+    InvalidFlight(&'static str),
 }
 
 /// What a caller does instead of a batch refused as `ExitSplitsReference`.
@@ -1367,6 +1397,8 @@ const ACCEPTED_VALUES: &[(u16, &[RangeInclusive<u32>])] = &[
         StateMachineFireActionBase::OCCURS_VALUE_PROPERTY_KEY,
         &[0..=1],
     ),
+    // LiveFlight::sizeMode: 0 scaled, 1 laid out at the flight size.
+    (crate::live_move::records::RECORD_SIZE_MODE, &[0..=1]),
 ];
 
 /// Whether a whole-number `value` is one `property` takes, or a number value
@@ -1934,10 +1966,6 @@ const REFUSED_KINDS: &[(&str, &str)] = &[
         "LiveStepUnit",
         "live moves are read from the file when it loads",
     ),
-    (
-        "LiveFlight",
-        "live moves are read from the file when it loads",
-    ),
     ("ScriptedLayout", "runs a script asset, tied at import"),
     ("ScriptedTransition", "runs a script asset, tied at import"),
     ("ScriptedPathEffect", "runs a script asset, tied at import"),
@@ -2251,6 +2279,26 @@ pub(super) struct PlannedSleep {
     pub(super) asleep: bool,
 }
 
+pub(super) struct PlannedSurfaceFlight {
+    pub(super) record: Target,
+    pub(super) element: Target,
+    pub(super) from: Target,
+    pub(super) to: Target,
+    pub(super) anchor: Target,
+    pub(super) from_row_root: Option<Target>,
+    pub(super) to_row_root: Option<Target>,
+}
+
+pub(super) enum PlannedFlightOp {
+    Begin {
+        command: usize,
+        flights: Vec<PlannedSurfaceFlight>,
+    },
+    End {
+        command: usize,
+    },
+}
+
 pub(super) struct Plan {
     pub(super) creates: Vec<NewObject>,
     pub(super) sets: Vec<ExistingSet>,
@@ -2265,6 +2313,8 @@ pub(super) struct Plan {
     pub(super) moves: Vec<PlannedMove>,
     /// Each element sleep/wake in batch order.
     pub(super) sleeps: Vec<PlannedSleep>,
+    /// Each `BeginFlights` / `EndFlights` in batch order.
+    pub(super) flight_ops: Vec<PlannedFlightOp>,
     /// The motion definitions the batch makes, and its plays and ends.
     pub(super) motions: artboard_motions::MotionPlan,
     /// The instance's id mark once the batch applies: the highest id it
@@ -2822,6 +2872,57 @@ impl Artboard {
             source_rebound,
         };
         crate::hosted_scene::batch_applied(root, &receipt);
+        if !plan.flight_ops.is_empty() {
+            let root_instance = root.runtime_arena_owner().ok_or(BatchError {
+                command: 0,
+                problem: BatchProblem::NotAnInstance,
+            })?;
+            let resolve_target = |target: &Target| -> CoreHandle {
+                match target {
+                    Target::Existing(handle, _) => handle.clone(),
+                    Target::New(index) => plan.creates[*index]
+                        .handle
+                        .clone()
+                        .expect("created object inserted"),
+                }
+            };
+            let mut moves = crate::live_move::LiveMoves::default();
+            for op in &plan.flight_ops {
+                match op {
+                    PlannedFlightOp::Begin { command, flights } => {
+                        let resolved = flights
+                            .iter()
+                            .map(|flight| crate::live_move::plan::ResolvedSurfaceFlight {
+                                record: resolve_target(&flight.record),
+                                element: resolve_target(&flight.element),
+                                from: resolve_target(&flight.from),
+                                to: resolve_target(&flight.to),
+                                anchor: resolve_target(&flight.anchor),
+                                from_row_root: flight.from_row_root.as_ref().map(&resolve_target),
+                                to_row_root: flight.to_row_root.as_ref().map(&resolve_target),
+                            })
+                            .collect();
+                        moves
+                            .begin_surface_flights(&root_instance, resolved)
+                            .map_err(|_| BatchError {
+                                command: *command,
+                                problem: BatchProblem::InvalidFlight("surface flight failed"),
+                            })?;
+                    }
+                    PlannedFlightOp::End { command } => {
+                        moves
+                            .end_surface_flights(&root_instance)
+                            .map_err(|_| BatchError {
+                                command: *command,
+                                problem: BatchProblem::InvalidFlight("surface flight end failed"),
+                            })?;
+                    }
+                }
+            }
+            if let Some(dirty) = root.artboard_dirty_handle() {
+                dirty.changed();
+            }
+        }
         if follows && !batch_machines.is_empty() {
             crate::mechanical_port::source::animation::state_machine_instance::StateMachineInstance::follow_batch(
                 &batch_machines,

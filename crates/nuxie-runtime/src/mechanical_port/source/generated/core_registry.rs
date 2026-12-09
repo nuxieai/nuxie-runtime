@@ -9418,6 +9418,18 @@ impl CoreRegistry {
         ) {
             return;
         }
+        // Nuxie LiveFlight uint properties (`key`, `sizeMode`).
+        if property_key == i32::from(crate::live_move::records::RECORD_KEY)
+            || property_key == i32::from(crate::live_move::records::RECORD_SIZE_MODE)
+        {
+            crate::live_move::records::set_uint(
+                object.as_registry_any_mut(),
+                property_key,
+                value,
+                completion,
+            );
+            return;
+        }
         if crate::css_text::is_property(property_key)
             && let Some(record) = object
                 .as_registry_any_mut()
@@ -10247,6 +10259,12 @@ impl CoreRegistry {
             crate::drag_source::DragSource::uint_property(object.as_registry_any(), property_key)
         {
             return value;
+        }
+        // Nuxie LiveFlight uint properties (`key`, `sizeMode`).
+        if property_key == i32::from(crate::live_move::records::RECORD_KEY)
+            || property_key == i32::from(crate::live_move::records::RECORD_SIZE_MODE)
+        {
+            return crate::live_move::records::get_uint(object.as_registry_any(), property_key);
         }
         // Nuxie ScriptInputImage.assetId and ScriptInputVideo.assetId.
         if let Some(value) = crate::script_input_media::ScriptInputImage::uint_property(

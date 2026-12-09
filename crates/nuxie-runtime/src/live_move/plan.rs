@@ -154,10 +154,23 @@ impl Plan {
             ));
             return Ok(());
         }
-        // Ordinary upstream files never acquire a page-host requirement.
+        // Ordinary upstream files never acquire a page-host requirement; a
+        // command-built surface scene has `page == None` and runs its flights
+        // directly on `root`.
         if page.is_none() {
             ensure!(self.steps.is_empty(), "live steps require a screens list");
-            self.revision = Some(revision);
+            if !self.lifted.is_empty() {
+                let mut rows = HashSet::new();
+                rows.insert(root.core_handle());
+                let lost_copy = self.lifted.iter().any(|flight| !flight.is_whole(&rows));
+                if lost_copy {
+                    self.settle(&rows)?;
+                }
+            }
+            self.index.active(root);
+            self.revision = Some(crate::hosted_scene::membership_revision(
+                &root.core_handle(),
+            ));
             return Ok(());
         }
         self.rows = screen_rows(root)?;
@@ -487,6 +500,103 @@ impl Plan {
         self.prepare(root)?;
         Ok(())
     }
+    /// Begins (or interrupts and redirects) in-place flights directly on a
+    /// command-built page-list-less root artboard.
+    pub(crate) fn begin_surface_flights(
+        &mut self,
+        root: &RuntimeArtboardInstanceHandle,
+        specs: Vec<ResolvedSurfaceFlight>,
+    ) -> Result<()> {
+        use super::in_place::InPlaceFlight;
+
+        self.prepare(root)?;
+        let board = root.core_handle();
+
+        // Capture live visual poses of any currently-flying elements before
+        // clearing the interrupted step so redirected/reversed flights take
+        // off from the exact mid-flight pose without snapping to rest.
+        let live_ends: Vec<(CoreHandle, CoreHandle, super::in_place::End)> = self
+            .lifted
+            .iter()
+            .filter_map(|active| {
+                Some((
+                    active.element.clone(),
+                    active.to.clone(),
+                    active.live_end()?,
+                ))
+            })
+            .collect();
+
+        if !self.lifted.is_empty() {
+            let mut old_lifted = std::mem::take(&mut self.lifted);
+            self.pairs.clear();
+            for flight in &mut old_lifted {
+                flight.release_values();
+                flight.clear();
+            }
+        }
+        // Settle layout so newly created boxes and previously-held boxes have
+        // fresh resting geometry before reading ends and starting holds.
+        settle_frame(std::slice::from_ref(&board));
+
+        if specs.is_empty() {
+            self.active = None;
+            return Ok(());
+        }
+
+        let mut flights = Vec::with_capacity(specs.len());
+        for spec in specs {
+            let from_override = live_ends
+                .iter()
+                .find(|(el, _, _)| *el == spec.from)
+                .or_else(|| live_ends.iter().find(|(_, to, _)| *to == spec.from))
+                .map(|(_, _, end)| *end);
+            let row_opacity_roots = (spec.from_row_root.is_some() || spec.to_row_root.is_some())
+                .then_some((spec.from_row_root, spec.to_row_root));
+            let flight = InPlaceFlight::new(
+                spec.record,
+                spec.element,
+                board.clone(),
+                (spec.from, board.clone()),
+                (spec.to, board.clone()),
+                board.clone(),
+                spec.anchor,
+                false,
+            )?
+            .with_from_override(from_override)
+            .with_row_opacity_roots(row_opacity_roots);
+            flights.push(flight);
+        }
+        for flight in &flights {
+            flight.project(&flight.size_frame(None)?, None)?;
+        }
+
+        sort_flights_by_record_order(&mut flights);
+
+        for flight in &flights {
+            flight.mark(crate::css_layout::lift::OpacityRoot::Own);
+        }
+        self.lifted = flights;
+        self.pairs.clear();
+        if let Err(error) = self.after_advance(root) {
+            let _ = self.land(root);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Lands all active flights on a command-built surface (no-op when none
+    /// are active).
+    pub(crate) fn end_surface_flights(
+        &mut self,
+        root: &RuntimeArtboardInstanceHandle,
+    ) -> Result<()> {
+        if self.lifted.is_empty() {
+            return Ok(());
+        }
+        self.land(root)
+    }
+
     pub fn after_advance(&mut self, root: &RuntimeArtboardInstanceHandle) -> Result<bool> {
         self.prepare(root)?;
         if self.lifted.is_empty() {
@@ -825,6 +935,22 @@ fn check_rows(
 /// flight records are read from, in the order they are looked in: on a
 /// `screens` page both of its Screens, the leaving one first, and on a
 /// driver page the upper row alone.
+fn sort_flights_by_record_order(flights: &mut [super::in_place::InPlaceFlight]) {
+    flights.sort_by_key(|flight| {
+        let pos = flight
+            .board
+            .with_downcast::<Artboard, _>(|board| {
+                board
+                    .objects()
+                    .iter()
+                    .position(|o| o.as_ref() == Some(&flight.record))
+            })
+            .flatten()
+            .unwrap_or(0);
+        std::cmp::Reverse(pos)
+    });
+}
+
 fn take_off(
     root: &RuntimeArtboardInstanceHandle,
     step: &Step,
@@ -853,6 +979,11 @@ fn take_off(
             let carried = Carried::read((&from, &outgoing.board), &to)?;
             let (board, record) = record(unit.incoming_flight_key)?;
             boards.insert(board.clone());
+            let anchor = if arriving.board == board {
+                to.clone()
+            } else {
+                from.clone()
+            };
             flights.push(
                 InPlaceFlight::new(
                     record,
@@ -861,6 +992,7 @@ fn take_off(
                     (from.clone(), outgoing.board.clone()),
                     (to.clone(), arriving.board.clone()),
                     board,
+                    anchor,
                     false,
                 )?
                 .carrying(carried),
@@ -877,6 +1009,11 @@ fn take_off(
         ] {
             let (board, record) = record(key)?;
             boards.insert(board.clone());
+            let anchor = if arriving.board == board {
+                to.clone()
+            } else {
+                from.clone()
+            };
             flights.push(InPlaceFlight::new(
                 record,
                 copy.clone(),
@@ -884,6 +1021,7 @@ fn take_off(
                 (from.clone(), outgoing.board.clone()),
                 (to.clone(), arriving.board.clone()),
                 board,
+                anchor,
                 rule.is_some(),
             )?);
         }
@@ -907,19 +1045,7 @@ fn take_off(
     // Screen settles once, as after any carry. Then mark. Lifts that share
     // an anchor draw by their records' order, a later record on top, so a
     // later record is placed first.
-    let order = |flight: &InPlaceFlight| {
-        flight
-            .board
-            .with_downcast::<Artboard, _>(|board| {
-                board
-                    .objects()
-                    .iter()
-                    .position(|o| o.as_ref() == Some(&flight.record))
-            })
-            .flatten()
-            .unwrap_or(0)
-    };
-    flights.sort_by_key(|flight| std::cmp::Reverse(order(flight)));
+    sort_flights_by_record_order(&mut flights);
     for flight in &mut flights {
         if let Some(carried) = &mut flight.carried {
             super::transport::move_to_flight(&carried.from, &carried.to, &mut carried.values)?;
@@ -1142,11 +1268,26 @@ fn settle_slot(slot: &CoreHandle) -> Result<()> {
     Ok(())
 }
 
+/// Resolved handles for one surface flight begun by `Command::BeginFlights`.
+pub(crate) struct ResolvedSurfaceFlight {
+    pub(crate) record: CoreHandle,
+    pub(crate) element: CoreHandle,
+    pub(crate) from: CoreHandle,
+    pub(crate) to: CoreHandle,
+    pub(crate) anchor: CoreHandle,
+    pub(crate) from_row_root: Option<CoreHandle>,
+    pub(crate) to_row_root: Option<CoreHandle>,
+}
+
 /// A step named by Screen on a driver page is refused, before anything
 /// runs: its rows are named by key, a nameless step's arriving row
 /// (`step_begin_row`) or a named step's two rows (`step_begin_between`).
 fn refuse_driver_page(scene: &crate::hosted_scene::SceneState) -> Result<()> {
-    ensure!(!scene.page.keyed, "a driver page names its rows by key");
+    let page = scene
+        .page
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("root is not a live-move page"))?;
+    ensure!(!page.keyed, "a driver page names its rows by key");
     Ok(())
 }
 /// The list item and the artboard of the row of `list` mounted by `key`,
@@ -1204,11 +1345,16 @@ fn row_screen(board: &CoreHandle) -> Screen {
 /// A row step needs a driver page: its rows are named by key.
 fn driver_page(
     root: &RuntimeArtboardInstanceHandle,
-) -> Result<std::rc::Rc<crate::hosted_scene::SceneState>> {
+) -> Result<(std::rc::Rc<crate::hosted_scene::SceneState>, CoreHandle)> {
     let scene = crate::hosted_scene::root_scene(root)
         .ok_or_else(|| anyhow::anyhow!("root is not a live-move page"))?;
-    ensure!(scene.page.keyed, "a row step needs a driver page");
-    Ok(scene)
+    let page = scene
+        .page
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("root is not a live-move page"))?;
+    ensure!(page.keyed, "a row step needs a driver page");
+    let list = page.list.clone();
+    Ok((scene, list))
 }
 
 /// Stateless scene dispatcher. All plans, flights and caches belong to the
@@ -1284,8 +1430,7 @@ impl LiveMoves {
         // Every refusal comes before the flush, so it leaves the occurrence
         // usable: a driver's row operations commit once per round, so the
         // flush mounts and removes no row.
-        let scene = driver_page(root)?;
-        let list = scene.page.list.clone();
+        let (scene, list) = driver_page(root)?;
         ensure!(!scene.plan.borrow().step_running(), "step already active");
         let (_, board) = arriving_row(&list, incoming_key)?;
         self.flush_membership(root)?;
@@ -1302,8 +1447,7 @@ impl LiveMoves {
         root: &RuntimeArtboardInstanceHandle,
         incoming_key: &[u8],
     ) -> Result<()> {
-        let scene = driver_page(root)?;
-        let list = scene.page.list.clone();
+        let (scene, list) = driver_page(root)?;
         scene.plan.borrow().holds_row(&list, incoming_key)?;
         self.flush_membership(root)?;
         scene
@@ -1327,8 +1471,7 @@ impl LiveMoves {
         // (`check_rows`) comes before the flush, as a row step's does, so it
         // leaves the occurrence usable. Only what reads layout is refused
         // after it, at take-off.
-        let scene = driver_page(root)?;
-        let list = scene.page.list.clone();
+        let (scene, list) = driver_page(root)?;
         let arriving = {
             let mut plan = scene.plan.borrow_mut();
             ensure!(!plan.step_running(), "step already active");
@@ -1352,8 +1495,7 @@ impl LiveMoves {
         incoming_key: &[u8],
         name: &str,
     ) -> Result<()> {
-        let scene = driver_page(root)?;
-        let list = scene.page.list.clone();
+        let (scene, list) = driver_page(root)?;
         scene
             .plan
             .borrow()
@@ -1363,6 +1505,27 @@ impl LiveMoves {
             .plan
             .borrow_mut()
             .step_end_between(root, &list, outgoing_key, incoming_key, name)
+    }
+    pub(crate) fn begin_surface_flights(
+        &mut self,
+        root: &RuntimeArtboardInstanceHandle,
+        flights: Vec<ResolvedSurfaceFlight>,
+    ) -> Result<()> {
+        let scene = crate::hosted_scene::ensure_surface_scene(root)?;
+        scene.plan.borrow_mut().begin_surface_flights(root, flights)
+    }
+    pub(crate) fn end_surface_flights(
+        &mut self,
+        root: &RuntimeArtboardInstanceHandle,
+    ) -> Result<()> {
+        let Some(scene) = crate::hosted_scene::root_scene(root) else {
+            return Ok(());
+        };
+        ensure!(
+            scene.page.is_none(),
+            "surface flights require a page-list-less root artboard"
+        );
+        scene.plan.borrow_mut().end_surface_flights(root)
     }
     pub fn after_advance(&mut self, root: &RuntimeArtboardInstanceHandle) -> Result<bool> {
         let Some(scene) = crate::hosted_scene::root_scene(root) else {
@@ -1429,7 +1592,6 @@ impl LiveMoves {
     /// copy's entries under the upper Screen's page matrix and the lift's
     /// transform, where its own Screen's draw puts them under its own page
     /// matrix, so the part's draw is U · M · L⁻¹ · `drawn`.
-    #[cfg(feature = "test-support")]
     pub fn drawn_now(
         &self,
         root: &RuntimeArtboardInstanceHandle,
@@ -1465,6 +1627,59 @@ impl LiveMoves {
         let mut row_inverse = crate::source::math::mat2d::Mat2D::identity();
         ensure!(row.invert(&mut row_inverse), "singular Screen matrix");
         Ok(upper * matrix * row_inverse * own)
+    }
+    /// Mid-flight visual bounds in root drawing coordinates for a component
+    /// that is currently lifted (or lies inside a lifted element). Returns
+    /// `None` when no active lift covers `component`.
+    pub fn lifted_bounds(
+        &self,
+        root: &RuntimeArtboardInstanceHandle,
+        component: &CoreHandle,
+    ) -> Option<crate::source::math::aabb::Aabb> {
+        let scene = crate::hosted_scene::root_scene(root)?;
+        let is_lifted = {
+            let plan = scene.plan.borrow();
+            let under = |element: &CoreHandle| {
+                let mut node = Some(component.clone());
+                while let Some(current) = node {
+                    if current == *element {
+                        return true;
+                    }
+                    node = current
+                        .with(|o| match o.as_artboard() {
+                            Some(board) => board.host(),
+                            None => o.component_parent_handle(),
+                        })
+                        .flatten();
+                }
+                false
+            };
+            plan.lifted.iter().any(|flight| under(&flight.element))
+        };
+        if !is_lifted {
+            return None;
+        }
+        let transform = self.drawn_now(root, component).ok()?;
+        let size = super::in_place::Flying::read(component)
+            .map(|flying| flying.drawn_size())
+            .or_else(|| {
+                component
+                    .with(|o| {
+                        o.as_layout_component().map(|l| {
+                            crate::source::math::vec2d::Vec2D::new(
+                                l.layout_width(),
+                                l.layout_height(),
+                            )
+                        })
+                    })
+                    .flatten()
+            })?;
+        Some(crate::source::math::aabb::Aabb::from_points(&[
+            transform * crate::source::math::vec2d::Vec2D::new(0.0, 0.0),
+            transform * crate::source::math::vec2d::Vec2D::new(size.x, 0.0),
+            transform * crate::source::math::vec2d::Vec2D::new(0.0, size.y),
+            transform * crate::source::math::vec2d::Vec2D::new(size.x, size.y),
+        ]))
     }
     /// Each copy flying in place in the active step: its element, its
     /// Screen and its flight record, in placing order.

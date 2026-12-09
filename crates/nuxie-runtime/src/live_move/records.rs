@@ -194,6 +194,7 @@ impl ComponentBaseCallbacks for NoCallbacks {
     fn notify_property_changed(&mut self, _: u16) {}
 }
 impl<const TYPE: u16> LiveRecord<TYPE> {
+    pub const TYPE_KEY: u16 = TYPE;
     fn owns(key: u16) -> bool {
         match TYPE {
             62001 => (62006..=62008).contains(&key) || key == FLIGHT_ANIMATION_ID,
@@ -309,6 +310,41 @@ pub(crate) fn owner(key: u32) -> Option<u16> {
         62009..=62012 | 62026 | 62029 => Some(62002),
         62031..=62047 => Some(62003),
         _ => None,
+    }
+}
+pub(crate) fn set_uint(
+    object: &mut dyn Any,
+    key: i32,
+    value: u32,
+    completion: &mut PropertySetterCompletion,
+) {
+    let Ok(key) = u16::try_from(key) else {
+        return;
+    };
+    let Some(record) = object.downcast_mut::<LiveFlight>() else {
+        return;
+    };
+    let target = match key {
+        RECORD_KEY => &mut record.values.key,
+        RECORD_SIZE_MODE => &mut record.values.size_mode,
+        _ => return,
+    };
+    if *target != value {
+        *target = value;
+        completion.record(CoreObject::core(record), key);
+    }
+}
+pub(crate) fn get_uint(object: &dyn Any, key: i32) -> u32 {
+    let Ok(key) = u16::try_from(key) else {
+        return 0;
+    };
+    let Some(record) = object.downcast_ref::<LiveFlight>() else {
+        return 0;
+    };
+    match key {
+        RECORD_KEY => record.values.key,
+        RECORD_SIZE_MODE => record.values.size_mode,
+        _ => 0,
     }
 }
 pub(crate) fn set_double(

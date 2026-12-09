@@ -210,6 +210,16 @@ pub struct NuxViewModelCatalog {
 }
 
 impl NuxViewModelCatalog {
+    pub(super) fn empty() -> Self {
+        Self {
+            schemas: Vec::new(),
+            properties: Vec::new(),
+            instances: Vec::new(),
+            enum_labels: Vec::new(),
+            value_policy: Rc::new(RefCell::new(None)),
+        }
+    }
+
     #[cfg(feature = "scripting")]
     pub(super) fn global_schema_name(&self, index: usize) -> Option<&str> {
         std::str::from_utf8(&self.schemas.get(index)?.name).ok()

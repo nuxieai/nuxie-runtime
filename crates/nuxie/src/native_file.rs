@@ -26,6 +26,24 @@ pub fn import_native(
     import(bytes, factory, loader, None, limits)
 }
 
+/// Construct an empty CSS-mode runtime file with one default artboard ("main")
+/// and one default state machine ("main") without importing `.riv` bytes.
+pub fn new_empty_native(
+    factory: &mut dyn Factory,
+    width: f32,
+    height: f32,
+    loader: Option<FileAssetLoaderRef>,
+) -> Result<RuntimeFileHandle> {
+    let factory = RuntimeFactoryHandle::from_factory(factory).ok_or_else(|| {
+        anyhow::anyhow!(
+            "runtime surface creation requires a retained renderer factory; wrap the factory in PersistentFactory"
+        )
+    })?;
+    Ok(SourceFile::new_empty_surface(
+        factory, width, height, loader,
+    ))
+}
+
 pub(crate) fn import(
     bytes: &[u8],
     factory: &mut dyn Factory,

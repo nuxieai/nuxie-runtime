@@ -300,6 +300,13 @@ impl DraggableProxy for ViewportDraggableProxy {
             .with_downcast::<ScrollConstraint, _>(ScrollConstraint::is_scrolling)
             .expect("live ScrollConstraint occurrence")
     }
+    fn has_active_scroll_motion(&mut self) -> bool {
+        self.constraint
+            .with_downcast::<ScrollConstraint, _>(|c| {
+                c.is_scrolling() || c.is_dragging() || physics_running(c)
+            })
+            .expect("live ScrollConstraint occurrence")
+    }
     fn scroll(&mut self, event: &ScrollEvent, time_stamp: f32) -> bool {
         self.constraint
             .with_downcast_mut::<ScrollConstraint, _>(|c| {

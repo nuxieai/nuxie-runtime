@@ -33,6 +33,10 @@ nux_file_import
 nux_file_import_trusted_with_host_commands
 nux_file_import_with_result
 nux_file_import_with_video_capabilities
+nux_file_new_empty
+nux_file_register_font
+nux_file_register_image
+nux_file_register_video
 nux_file_set_rule_groups
 nux_file_set_value_markers
 nux_file_set_value_rules

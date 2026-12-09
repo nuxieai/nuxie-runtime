@@ -149,6 +149,9 @@ pub trait DraggableProxy {
     fn is_scroll_gesture_active(&mut self) -> bool {
         false
     }
+    fn has_active_scroll_motion(&mut self) -> bool {
+        self.is_scroll_gesture_active()
+    }
     fn scroll(&mut self, _event: &ScrollEvent, _time_stamp: f32) -> bool {
         false
     }

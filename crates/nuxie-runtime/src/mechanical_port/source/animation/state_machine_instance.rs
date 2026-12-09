@@ -6647,7 +6647,7 @@ impl StateMachineInstance {
                 g.has_tracked_pointers()
                     || g.has_active_drag()
                     || g.scroll_proxy()
-                        .is_some_and(|p| p.borrow_mut().is_scroll_gesture_active())
+                        .is_some_and(|p| p.borrow_mut().has_active_scroll_motion())
             })
         };
         let has_machine_active = self.scroll_latch.is_some()
@@ -10868,6 +10868,7 @@ impl StateMachineInstance {
         timestamp: f32,
         button: PointerButton,
     ) -> HitResult {
+        self.drain_deferred_gesture_cancel();
         if Self::live_capture_machines() == 0 {
             return HitResult::None;
         }

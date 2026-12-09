@@ -75,6 +75,40 @@ pub enum ImportResult {
     Malformed,
 }
 
+/// Result of an O(1) lookup by `(kind, name)` against a file's registered or
+/// imported assets.
+pub enum AssetLookup {
+    Found(u32, CoreHandle),
+    Missing,
+    Ambiguous,
+}
+
+/// Errors returned when registering host-provided assets directly on a `File`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AssetRegisterError {
+    EmptyName,
+    InvalidDimensions,
+    EmptyBytes,
+    DecodeFailed,
+    AmbiguousAsset,
+    LimitExceeded,
+}
+
+impl std::fmt::Display for AssetRegisterError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::EmptyName => f.write_str("asset name must not be empty"),
+            Self::InvalidDimensions => f.write_str("asset dimensions must be finite and valid"),
+            Self::EmptyBytes => f.write_str("asset bytes must not be empty"),
+            Self::DecodeFailed => f.write_str("asset bytes could not be decoded"),
+            Self::AmbiguousAsset => f.write_str("multiple assets of the same kind share that name"),
+            Self::LimitExceeded => f.write_str("file asset table capacity exceeded"),
+        }
+    }
+}
+
+impl std::error::Error for AssetRegisterError {}
+
 /// Explicit host resource admission. Ordinary upstream imports do not install
 /// this policy. Checks observe source-accepted objects and precede asset loaders
 /// and decoders; rejection aborts import without registering scripts.
@@ -280,6 +314,9 @@ pub struct File {
     backboard: Option<CoreHandle>,
     selection_styles: Vec<CoreHandle>,
     file_assets: Vec<CoreHandle>,
+    /// Our layer (Stage 8): O(1) index from `AssetBase::name` to `(index, handle)`
+    /// across imported and host-registered file assets.
+    asset_name_index: HashMap<String, Vec<(u32, CoreHandle)>>,
     data_converters: Vec<CoreHandle>,
     keyframe_interpolators: Vec<CoreHandle>,
     scripted_interpolators: Vec<CoreHandle>,
@@ -373,6 +410,7 @@ impl File {
             backboard: None,
             selection_styles: Vec::new(),
             file_assets: Vec::new(),
+            asset_name_index: HashMap::new(),
             data_converters: Vec::new(),
             keyframe_interpolators: Vec::new(),
             scripted_interpolators: Vec::new(),
@@ -400,6 +438,169 @@ impl File {
             has_audio: false,
             require_signed_scripts: false,
         }
+    }
+
+    /// Construct an empty CSS-mode runtime file with one default artboard
+    /// ("main") and one default empty state machine ("main"), without parsing
+    /// any `.riv` scene bytes. Hosts can register fonts, images, videos, and
+    /// blobs directly on the returned file and build the tree via scene
+    /// commands.
+    pub fn new_empty_surface(
+        factory: RuntimeFactoryHandle,
+        width: f32,
+        height: f32,
+        asset_loader: Option<FileAssetLoaderRef>,
+    ) -> RuntimeFileHandle {
+        use crate::mechanical_port::source::generated::{
+            animation::{animation_base::AnimationBase, state_machine_base::StateMachineBase},
+            component_base::ComponentBase,
+            layout::layout_component_style_base::LayoutComponentStyleBase,
+            layout_component_base::LayoutComponentBase,
+        };
+        let width = if width.is_finite() && width > 0.0 {
+            width
+        } else {
+            0.0
+        };
+        let height = if height.is_finite() && height > 0.0 {
+            height
+        } else {
+            0.0
+        };
+        let file = RuntimeFileHandle::new(File::new(factory, asset_loader));
+        file.with_file_mut(|file| {
+            let mut import_stack = ImportStack::default();
+            import_stack.set_version(Self::MAJOR_VERSION, Self::MINOR_VERSION);
+
+            let backboard = file
+                .core_arena
+                .insert_boxed(crate::make_core(BackboardBase::TYPE_KEY as i32).expect("Backboard"));
+            let _ = backboard.set_source_global_id(0);
+            let backboard_import = backboard
+                .with_mut(|object| object.import(&mut import_stack))
+                .unwrap_or(StatusCode::MissingObject);
+            debug_assert_eq!(backboard_import, StatusCode::Ok);
+            file.backboard = Some(backboard.clone());
+            let mut backboard_importer = Box::new(BackboardImporter::new(backboard));
+            backboard_importer.set_file(
+                file.self_handle.clone(),
+                file.view_models.clone(),
+                file.view_model_instances.clone(),
+            );
+            let pushed =
+                import_stack.make_latest(BackboardBase::TYPE_KEY, Some(backboard_importer));
+            debug_assert_eq!(pushed, StatusCode::Ok);
+
+            let artboard = file
+                .core_arena
+                .insert_boxed(crate::make_core(ArtboardBase::TYPE_KEY as i32).expect("Artboard"));
+            let _ = artboard.set_source_global_id(1);
+            CoreRegistry::set_string_handle(
+                &artboard,
+                i32::from(ComponentBase::NAME_PROPERTY_KEY),
+                "main".to_owned(),
+            );
+            CoreRegistry::set_double_handle(
+                &artboard,
+                i32::from(LayoutComponentBase::WIDTH_PROPERTY_KEY),
+                width,
+            );
+            CoreRegistry::set_double_handle(
+                &artboard,
+                i32::from(LayoutComponentBase::HEIGHT_PROPERTY_KEY),
+                height,
+            );
+            CoreRegistry::set_uint_handle(
+                &artboard,
+                i32::from(LayoutComponentBase::STYLE_ID_PROPERTY_KEY),
+                2,
+            );
+            CoreRegistry::set_uint_handle(
+                &artboard,
+                i32::from(ArtboardBase::DEFAULT_STATE_MACHINE_ID_PROPERTY_KEY),
+                0,
+            );
+            let artboard_import = artboard
+                .with_mut(|object| object.import(&mut import_stack))
+                .unwrap_or(StatusCode::MissingObject);
+            debug_assert_eq!(artboard_import, StatusCode::Ok);
+            let factory = file.factory.clone();
+            artboard.with_downcast_mut::<Artboard, _>(|board| {
+                board.set_core_arena(file.core_arena.clone());
+                board.set_factory(factory);
+                board.set_file(file.self_handle.clone());
+                board.set_scripting_vm(file.scripting_vm.clone());
+                #[cfg(feature = "artboard-replace")]
+                board.initialize_instance_count();
+            });
+            file.artboards.push(artboard.clone());
+            let pushed = import_stack.make_latest(
+                ArtboardBase::TYPE_KEY,
+                Some(Box::new(ArtboardImporter::new(artboard))),
+            );
+            debug_assert_eq!(pushed, StatusCode::Ok);
+
+            let css_style = file.core_arena.insert_boxed(
+                crate::make_core(crate::css_layout::LayoutCssStyle::TYPE_KEY as i32)
+                    .expect("LayoutCssStyle"),
+            );
+            let _ = css_style.set_source_global_id(2);
+            CoreRegistry::set_uint_handle(
+                &css_style,
+                i32::from(ComponentBase::PARENT_ID_PROPERTY_KEY),
+                0,
+            );
+            import_stack
+                .latest::<ArtboardImporter>(ArtboardBase::TYPE_KEY)
+                .expect("ArtboardImporter active")
+                .add_component(Some(css_style.clone()));
+            let css_import = css_style
+                .with_mut(|object| object.import(&mut import_stack))
+                .unwrap_or(StatusCode::MissingObject);
+            debug_assert_eq!(css_import, StatusCode::Ok);
+
+            let comp_style = file.core_arena.insert_boxed(
+                crate::make_core(LayoutComponentStyleBase::TYPE_KEY as i32)
+                    .expect("LayoutComponentStyle"),
+            );
+            let _ = comp_style.set_source_global_id(3);
+            CoreRegistry::set_uint_handle(
+                &comp_style,
+                i32::from(ComponentBase::PARENT_ID_PROPERTY_KEY),
+                0,
+            );
+            import_stack
+                .latest::<ArtboardImporter>(ArtboardBase::TYPE_KEY)
+                .expect("ArtboardImporter active")
+                .add_component(Some(comp_style.clone()));
+            let style_import = comp_style
+                .with_mut(|object| object.import(&mut import_stack))
+                .unwrap_or(StatusCode::MissingObject);
+            debug_assert_eq!(style_import, StatusCode::Ok);
+
+            let state_machine = file.core_arena.insert_boxed(
+                crate::make_core(StateMachineBase::TYPE_KEY as i32).expect("StateMachine"),
+            );
+            let _ = state_machine.set_source_global_id(4);
+            CoreRegistry::set_string_handle(
+                &state_machine,
+                i32::from(AnimationBase::NAME_PROPERTY_KEY),
+                "main".to_owned(),
+            );
+            let sm_import = state_machine
+                .with_mut(|object| object.import(&mut import_stack))
+                .unwrap_or(StatusCode::MissingObject);
+            debug_assert_eq!(sm_import, StatusCode::Ok);
+            let pushed = import_stack.make_latest(
+                StateMachineBase::TYPE_KEY,
+                Some(Box::new(StateMachineImporter::new(state_machine))),
+            );
+            debug_assert_eq!(pushed, StatusCode::Ok);
+
+            let resolved = import_stack.resolve();
+            debug_assert_eq!(resolved, StatusCode::Ok);
+        });
+        file
     }
 
     pub fn import(
@@ -721,7 +922,7 @@ impl File {
                     | crate::mechanical_port::source::generated::assets::script_asset_base::ScriptAssetBase::TYPE_KEY
                     | crate::mechanical_port::source::generated::assets::script_module_asset_base::ScriptModuleAssetBase::TYPE_KEY
                     | crate::mechanical_port::source::generated::assets::shader_asset_base::ShaderAssetBase::TYPE_KEY => {
-                        self.file_assets.push(object.clone());
+                        self.push_file_asset(object.clone());
                         if object_type
                             == crate::mechanical_port::source::generated::assets::audio_asset_base::AudioAssetBase::TYPE_KEY
                         {
@@ -2282,6 +2483,385 @@ impl File {
 
     pub fn assets(&self) -> &[CoreHandle] {
         &self.file_assets
+    }
+
+    fn push_file_asset(&mut self, asset: CoreHandle) -> u32 {
+        use crate::mechanical_port::source::generated::assets::asset_base::AssetBase;
+        let index = u32::try_from(self.file_assets.len()).expect("file asset index fits u32");
+        if let Some(name) =
+            CoreRegistry::get_string_handle(&asset, i32::from(AssetBase::NAME_PROPERTY_KEY))
+        {
+            self.asset_name_index
+                .entry(name)
+                .or_default()
+                .push((index, asset.clone()));
+        }
+        self.file_assets.push(asset);
+        index
+    }
+
+    /// O(1) lookup for a file asset of type `asset_kind` named `name`.
+    pub fn lookup_asset_named(&self, asset_kind: u16, name: &str) -> AssetLookup {
+        let Some(entries) = self.asset_name_index.get(name) else {
+            return AssetLookup::Missing;
+        };
+        let mut found: Option<(u32, &CoreHandle)> = None;
+        for (index, handle) in entries {
+            if !handle.is_type_of(asset_kind) {
+                continue;
+            }
+            if found.is_some() {
+                return AssetLookup::Ambiguous;
+            }
+            found = Some((*index, handle));
+        }
+        match found {
+            Some((index, handle)) => AssetLookup::Found(index, handle.clone()),
+            None => AssetLookup::Missing,
+        }
+    }
+
+    /// O(1) check whether any asset of any kind has `name`.
+    pub fn has_any_asset_named(&self, name: &str) -> bool {
+        self.asset_name_index
+            .get(name)
+            .is_some_and(|entries| !entries.is_empty())
+    }
+
+    /// Register or update a decoded font asset by `name`. Returns `(index, is_new)`.
+    pub fn register_font(
+        &mut self,
+        name: &str,
+        bytes: &[u8],
+    ) -> Result<(u32, bool), AssetRegisterError> {
+        use crate::mechanical_port::source::{
+            assets::font_asset::FontAsset,
+            generated::assets::{asset_base::AssetBase, font_asset_base::FontAssetBase},
+            text::font_hb::HbFont,
+        };
+        if name.is_empty() {
+            return Err(AssetRegisterError::EmptyName);
+        }
+        if bytes.is_empty() {
+            return Err(AssetRegisterError::EmptyBytes);
+        }
+        let existing = match self.lookup_asset_named(FontAssetBase::TYPE_KEY, name) {
+            AssetLookup::Ambiguous => return Err(AssetRegisterError::AmbiguousAsset),
+            AssetLookup::Found(index, handle) => Some((index, handle)),
+            AssetLookup::Missing => None,
+        };
+        let font = self
+            .factory
+            .with_factory_mut(|factory| {
+                factory
+                    .decode_font(bytes)
+                    .ok()
+                    .and_then(|decoded| HbFont::decode(decoded.bytes()))
+            })
+            .ok_or(AssetRegisterError::DecodeFailed)?;
+        if let Some((index, handle)) = existing {
+            FontAsset::set_font_occurrence(&handle, Some(font));
+            return Ok((index, false));
+        }
+        let index =
+            u32::try_from(self.file_assets.len()).map_err(|_| AssetRegisterError::LimitExceeded)?;
+        let handle = self
+            .core_arena
+            .insert_boxed(crate::make_core(FontAssetBase::TYPE_KEY as i32).expect("FontAsset"));
+        CoreRegistry::set_string_handle(
+            &handle,
+            i32::from(AssetBase::NAME_PROPERTY_KEY),
+            name.to_owned(),
+        );
+        CoreRegistry::set_uint_handle(
+            &handle,
+            i32::from(FileAssetBase::ASSET_ID_PROPERTY_KEY),
+            index,
+        );
+        FontAsset::set_font_occurrence(&handle, Some(font));
+        let pushed = self.push_file_asset(handle);
+        debug_assert_eq!(pushed, index);
+        Ok((index, true))
+    }
+
+    /// Register or update an image asset by `name`. When `bytes` is empty,
+    /// `width` and `height` must both be positive to register a sized
+    /// placeholder whose picture can arrive in a later call. Returns `(index, is_new)`.
+    pub fn register_image(
+        &mut self,
+        name: &str,
+        bytes: &[u8],
+        width: f32,
+        height: f32,
+    ) -> Result<(u32, bool), AssetRegisterError> {
+        use crate::mechanical_port::source::{
+            assets::image_asset::ImageAsset,
+            generated::assets::{
+                asset_base::AssetBase, drawable_asset_base::DrawableAssetBase,
+                image_asset_base::ImageAssetBase,
+            },
+        };
+        if name.is_empty() {
+            return Err(AssetRegisterError::EmptyName);
+        }
+        if !width.is_finite() || !height.is_finite() || width < 0.0 || height < 0.0 {
+            return Err(AssetRegisterError::InvalidDimensions);
+        }
+        if bytes.is_empty() && (width == 0.0 || height == 0.0) {
+            return Err(AssetRegisterError::InvalidDimensions);
+        }
+        let existing = match self.lookup_asset_named(ImageAssetBase::TYPE_KEY, name) {
+            AssetLookup::Ambiguous => return Err(AssetRegisterError::AmbiguousAsset),
+            AssetLookup::Found(index, handle) => Some((index, handle)),
+            AssetLookup::Missing => None,
+        };
+        let mut decoded = if bytes.is_empty() {
+            None
+        } else {
+            let image = self
+                .factory
+                .with_factory_mut(|factory| factory.decode_image(bytes).ok())
+                .ok_or(AssetRegisterError::DecodeFailed)?;
+            Some(image)
+        };
+        let resolved_width = if width > 0.0 {
+            width
+        } else {
+            decoded.as_ref().map_or(0.0, |image| image.width() as f32)
+        };
+        let resolved_height = if height > 0.0 {
+            height
+        } else {
+            decoded.as_ref().map_or(0.0, |image| image.height() as f32)
+        };
+        if let Some((index, handle)) = existing {
+            let prev = handle.with_downcast::<ImageAsset, _>(|asset| {
+                (asset.base.base.width(), asset.base.base.height())
+            });
+            if resolved_width > 0.0 {
+                CoreRegistry::set_double_handle(
+                    &handle,
+                    i32::from(DrawableAssetBase::WIDTH_PROPERTY_KEY),
+                    resolved_width,
+                );
+            }
+            if resolved_height > 0.0 {
+                CoreRegistry::set_double_handle(
+                    &handle,
+                    i32::from(DrawableAssetBase::HEIGHT_PROPERTY_KEY),
+                    resolved_height,
+                );
+            }
+            if let Some(mut image) = decoded.take() {
+                #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+                {
+                    let this = handle.clone();
+                    image.set_decoded_async_callback(Some(Rc::new(move || {
+                        ImageAsset::decoded_async(&this);
+                    })));
+                }
+                ImageAsset::set_render_image_occurrence(&handle, Some(Rc::from(image)));
+            } else if prev != Some((resolved_width, resolved_height)) {
+                ImageAsset::decoded_async(&handle);
+            }
+            return Ok((index, false));
+        }
+        let index =
+            u32::try_from(self.file_assets.len()).map_err(|_| AssetRegisterError::LimitExceeded)?;
+        let handle = self
+            .core_arena
+            .insert_boxed(crate::make_core(ImageAssetBase::TYPE_KEY as i32).expect("ImageAsset"));
+        CoreRegistry::set_string_handle(
+            &handle,
+            i32::from(AssetBase::NAME_PROPERTY_KEY),
+            name.to_owned(),
+        );
+        CoreRegistry::set_uint_handle(
+            &handle,
+            i32::from(FileAssetBase::ASSET_ID_PROPERTY_KEY),
+            index,
+        );
+        CoreRegistry::set_double_handle(
+            &handle,
+            i32::from(DrawableAssetBase::WIDTH_PROPERTY_KEY),
+            resolved_width,
+        );
+        CoreRegistry::set_double_handle(
+            &handle,
+            i32::from(DrawableAssetBase::HEIGHT_PROPERTY_KEY),
+            resolved_height,
+        );
+        if let Some(mut image) = decoded.take() {
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            {
+                let this = handle.clone();
+                image.set_decoded_async_callback(Some(Rc::new(move || {
+                    ImageAsset::decoded_async(&this);
+                })));
+            }
+            ImageAsset::set_render_image_occurrence(&handle, Some(Rc::from(image)));
+        }
+        let pushed = self.push_file_asset(handle);
+        debug_assert_eq!(pushed, index);
+        Ok((index, true))
+    }
+
+    /// Register or update a video asset by `name`. Returns `(index, is_new)`.
+    pub fn register_video(
+        &mut self,
+        name: &str,
+        bytes: Option<&[u8]>,
+        source_key: &str,
+        content_type: &str,
+        width: f32,
+        height: f32,
+    ) -> Result<(u32, bool), AssetRegisterError> {
+        use crate::mechanical_port::source::generated::{
+            assets::{asset_base::AssetBase, drawable_asset_base::DrawableAssetBase},
+            core_registry::FileAssetCapability,
+        };
+        use crate::video::VideoAsset;
+        use std::sync::Arc;
+        if name.is_empty() {
+            return Err(AssetRegisterError::EmptyName);
+        }
+        if !width.is_finite() || !height.is_finite() || width < 0.0 || height < 0.0 {
+            return Err(AssetRegisterError::InvalidDimensions);
+        }
+        let encoded = bytes.filter(|data| !data.is_empty()).map(Arc::<[u8]>::from);
+        if encoded.is_none() && source_key.is_empty() && (width == 0.0 || height == 0.0) {
+            return Err(AssetRegisterError::EmptyBytes);
+        }
+        let existing = match self.lookup_asset_named(VideoAsset::TYPE_KEY, name) {
+            AssetLookup::Ambiguous => return Err(AssetRegisterError::AmbiguousAsset),
+            AssetLookup::Found(index, handle) => Some((index, handle)),
+            AssetLookup::Missing => None,
+        };
+        if let Some((index, handle)) = existing {
+            if width > 0.0 {
+                CoreRegistry::set_double_handle(
+                    &handle,
+                    i32::from(DrawableAssetBase::WIDTH_PROPERTY_KEY),
+                    width,
+                );
+            }
+            if height > 0.0 {
+                CoreRegistry::set_double_handle(
+                    &handle,
+                    i32::from(DrawableAssetBase::HEIGHT_PROPERTY_KEY),
+                    height,
+                );
+            }
+            let referencers = handle
+                .with_downcast_mut::<VideoAsset, _>(|asset| {
+                    if !source_key.is_empty() {
+                        asset.source_key = source_key.to_owned();
+                    }
+                    if !content_type.is_empty() {
+                        asset.content_type = content_type.to_owned();
+                    }
+                    if let Some(bytes) = encoded {
+                        asset.set_encoded_bytes(bytes);
+                    }
+                    asset.file_asset_base().file_asset_referencers().to_vec()
+                })
+                .unwrap_or_default();
+            for referencer in referencers {
+                let _ = referencer.with_mut(|r| r.file_asset_referencer_asset_updated());
+            }
+            crate::video::bump_video_revision();
+            return Ok((index, false));
+        }
+        let index =
+            u32::try_from(self.file_assets.len()).map_err(|_| AssetRegisterError::LimitExceeded)?;
+        let handle = self
+            .core_arena
+            .insert_boxed(crate::make_core(VideoAsset::TYPE_KEY as i32).expect("VideoAsset"));
+        CoreRegistry::set_string_handle(
+            &handle,
+            i32::from(AssetBase::NAME_PROPERTY_KEY),
+            name.to_owned(),
+        );
+        CoreRegistry::set_uint_handle(
+            &handle,
+            i32::from(FileAssetBase::ASSET_ID_PROPERTY_KEY),
+            index,
+        );
+        CoreRegistry::set_double_handle(
+            &handle,
+            i32::from(DrawableAssetBase::WIDTH_PROPERTY_KEY),
+            width,
+        );
+        CoreRegistry::set_double_handle(
+            &handle,
+            i32::from(DrawableAssetBase::HEIGHT_PROPERTY_KEY),
+            height,
+        );
+        handle.with_downcast_mut::<VideoAsset, _>(|asset| {
+            if !source_key.is_empty() {
+                asset.source_key = source_key.to_owned();
+            }
+            if !content_type.is_empty() {
+                asset.content_type = content_type.to_owned();
+            }
+            if let Some(bytes) = encoded {
+                asset.set_encoded_bytes(bytes);
+            }
+        });
+        let pushed = self.push_file_asset(handle);
+        debug_assert_eq!(pushed, index);
+        crate::video::bump_video_revision();
+        Ok((index, true))
+    }
+
+    /// Register or update a blob asset by `name`. Returns `(index, is_new)`.
+    pub fn register_blob(
+        &mut self,
+        name: &str,
+        bytes: &[u8],
+    ) -> Result<(u32, bool), AssetRegisterError> {
+        use crate::mechanical_port::source::{
+            assets::blob_asset::BlobAsset,
+            generated::assets::{asset_base::AssetBase, blob_asset_base::BlobAssetBase},
+        };
+        if name.is_empty() {
+            return Err(AssetRegisterError::EmptyName);
+        }
+        let existing = match self.lookup_asset_named(BlobAssetBase::TYPE_KEY, name) {
+            AssetLookup::Ambiguous => return Err(AssetRegisterError::AmbiguousAsset),
+            AssetLookup::Found(index, handle) => Some((index, handle)),
+            AssetLookup::Missing => None,
+        };
+        let factory = self.factory.clone();
+        if let Some((index, handle)) = existing {
+            let mut owned = bytes.to_vec();
+            handle.with_downcast_mut::<BlobAsset, _>(|blob| {
+                blob.decode(&mut owned, &factory);
+            });
+            return Ok((index, false));
+        }
+        let index =
+            u32::try_from(self.file_assets.len()).map_err(|_| AssetRegisterError::LimitExceeded)?;
+        let handle = self
+            .core_arena
+            .insert_boxed(crate::make_core(BlobAssetBase::TYPE_KEY as i32).expect("BlobAsset"));
+        CoreRegistry::set_string_handle(
+            &handle,
+            i32::from(AssetBase::NAME_PROPERTY_KEY),
+            name.to_owned(),
+        );
+        CoreRegistry::set_uint_handle(
+            &handle,
+            i32::from(FileAssetBase::ASSET_ID_PROPERTY_KEY),
+            index,
+        );
+        let mut owned = bytes.to_vec();
+        handle.with_downcast_mut::<BlobAsset, _>(|blob| {
+            blob.decode(&mut owned, &factory);
+        });
+        let pushed = self.push_file_asset(handle);
+        debug_assert_eq!(pushed, index);
+        Ok((index, true))
     }
 
     /// The scroll physics the file holds at `index`, in the order the file

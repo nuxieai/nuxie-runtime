@@ -100,6 +100,24 @@ impl Live {
         })
     }
 
+    pub(super) fn empty(width: f32, height: f32) -> Self {
+        let mut factory = PersistentFactory::new(RecordingFactory::new());
+        let runtime_factory =
+            RuntimeFactoryHandle::from_factory(&mut factory).expect("retained factory");
+        let file = File::new_empty_surface(runtime_factory, width, height, None);
+        let instance = file
+            .with_file(File::artboard_default)
+            .expect("empty surface has default artboard");
+        let root = instance.core_handle();
+        Self {
+            factory,
+            _file: file,
+            instance,
+            root,
+            ids: std::cell::RefCell::default(),
+        }
+    }
+
     /// Wrap an existing sub-artboard instance (such as a list row) for machine
     /// oracle comparison.
     pub(super) fn for_instance(&self, instance: RuntimeArtboardInstanceHandle) -> Self {
@@ -20728,3 +20746,7 @@ mod rows_by_command_tests;
 // SemanticData isDisabled, isChecked, and isHidden sets by command (UNIV-8201).
 #[path = "artboard_commands_semantic_state_tests.rs"]
 mod semantic_state_tests;
+
+// Stage 8: empty command-built surface, host asset registration, and LayoutCssStyle.flightKey.
+#[path = "artboard_empty_surface_tests.rs"]
+mod empty_surface_tests;

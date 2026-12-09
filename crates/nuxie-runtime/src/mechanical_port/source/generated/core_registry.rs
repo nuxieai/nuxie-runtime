@@ -9447,10 +9447,10 @@ impl CoreRegistry {
             return;
         }
         if matches!(crate::css_layout::keys::field_id(property_key), Some(0 | 2)) {
-            crate::css_layout::record::set_property(
+            crate::css_layout::record::set_uint_property(
                 object.as_registry_any_mut(),
                 property_key as u16,
-                value as f32,
+                value,
                 completion,
             );
             return;
@@ -10065,7 +10065,7 @@ impl CoreRegistry {
             crate::css_layout::record::set_property(
                 object.as_registry_any_mut(),
                 property_key as u16,
-                value as f32,
+                value,
                 completion,
             );
             return;
@@ -10276,11 +10276,11 @@ impl CoreRegistry {
             return decoration.line();
         }
         if matches!(crate::css_layout::keys::field_id(property_key), Some(0 | 2)) {
-            return crate::css_layout::record::get_property(
+            return crate::css_layout::record::get_uint_property(
                 object.as_registry_any(),
                 property_key as u16,
             )
-            .map_or(0, |value| value.max(0.0) as u32);
+            .unwrap_or(0);
         }
         let field = match property_key {
             459 => CoreField::LayerMaskSourceId,

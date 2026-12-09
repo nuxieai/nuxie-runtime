@@ -3209,6 +3209,74 @@ NuxStatus nux_file_import_with_video_capabilities(const uint8_t *bytes,
                                                   struct NuxCapiResult **out_result);
 
 /**
+ * Construct an empty CSS-mode file with one default artboard ("main") and one
+ * default state machine ("main") backed by callback rendering, without
+ * importing `.riv` scene bytes.
+ */
+NuxStatus nux_file_new_empty(float width,
+                             float height,
+                             const struct NuxRenderCallbacks *callbacks,
+                             struct NuxFile **out_file);
+
+#if defined(NUX_CAPI_ANDROID_VULKAN)
+/**
+ * Construct an empty CSS-mode file in this renderer's retained Vulkan factory
+ * domain, with one default artboard ("main") and one default state machine
+ * ("main") and without importing `.riv` scene bytes.
+ */
+NuxStatus nux_file_new_empty_android_vulkan(struct NuxAndroidVulkanRenderer *renderer,
+                                            float width,
+                                            float height,
+                                            struct NuxFile **out_file,
+                                            struct NuxCapiResult **out_result);
+#endif
+
+#if (defined(NUX_CAPI_APPLE_METAL) && (defined(__APPLE__) || defined(__APPLE__)))
+/**
+ * Construct an empty CSS-mode file in this renderer's retained Metal factory
+ * domain, with one default artboard ("main") and one default state machine
+ * ("main") and without importing `.riv` scene bytes.
+ */
+NuxStatus nux_file_new_empty_metal(struct NuxRenderer *renderer,
+                                   float width,
+                                   float height,
+                                   struct NuxFile **out_file,
+                                   struct NuxCapiResult **out_result);
+#endif
+
+/**
+ * Register or update a decoded font asset by name directly on `file`.
+ */
+NuxStatus nux_file_register_font(struct NuxFile *file,
+                                 struct NuxStringView name,
+                                 const uint8_t *bytes,
+                                 size_t len);
+
+/**
+ * Register or update an image asset by name directly on `file`. Passing empty
+ * bytes with positive `width` and `height` registers a sized placeholder whose
+ * picture can be supplied in a later call.
+ */
+NuxStatus nux_file_register_image(struct NuxFile *file,
+                                  struct NuxStringView name,
+                                  const uint8_t *bytes,
+                                  size_t len,
+                                  float width,
+                                  float height);
+
+/**
+ * Register or update a video asset by name directly on `file`.
+ */
+NuxStatus nux_file_register_video(struct NuxFile *file,
+                                  struct NuxStringView name,
+                                  const uint8_t *bytes,
+                                  size_t len,
+                                  struct NuxStringView source_key,
+                                  struct NuxStringView content_type,
+                                  float width,
+                                  float height);
+
+/**
  * Atomically replace computed groups; NULL+0 removes them. Install rules and
  * markers first, before the first step or mutation. Invalid names, kinds,
  * duplicate outputs or output/input conflicts reject the entire table.

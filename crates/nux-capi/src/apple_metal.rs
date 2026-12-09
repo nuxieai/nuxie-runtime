@@ -120,6 +120,87 @@ unsafe fn import_metal_file_with_authority(
     })
 }
 
+/// Construct an empty CSS-mode file in this renderer's retained Metal factory
+/// domain, with one default artboard ("main") and one default state machine
+/// ("main") and without importing `.riv` scene bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nux_file_new_empty_metal(
+    renderer: *mut NuxRenderer,
+    width: f32,
+    height: f32,
+    out_file: *mut *mut NuxFile,
+    out_result: *mut *mut NuxCapiResult,
+) -> NuxStatus {
+    ffi_guard_with_handle_result(out_file, out_result, HandleKind::File, || {
+        if out_file.is_null() || out_result.is_null() {
+            if !out_result.is_null() {
+                publish_result(
+                    out_result,
+                    NuxStatus::NullArgument,
+                    "an output pointer is null",
+                );
+            }
+            return NuxStatus::NullArgument;
+        }
+        let _renderer_call = match enter_handle(renderer, HandleKind::Renderer) {
+            Ok(guard) => guard,
+            Err(status) => {
+                publish_result(out_result, status, "renderer handle is unavailable");
+                return status;
+            }
+        };
+        let Some(renderer) = (unsafe { renderer.as_ref() }) else {
+            publish_result(out_result, NuxStatus::NullArgument, "renderer is null");
+            return NuxStatus::NullArgument;
+        };
+        let state = match renderer.state.try_borrow() {
+            Ok(state) => state,
+            Err(_) => {
+                publish_result(out_result, NuxStatus::ReentrantCall, "renderer is active");
+                return NuxStatus::ReentrantCall;
+            }
+        };
+        if !state.attached {
+            publish_result(
+                out_result,
+                NuxStatus::InvalidArgument,
+                "renderer is detached",
+            );
+            return NuxStatus::InvalidArgument;
+        }
+        let mut factory = state.factory.clone();
+        let generation = renderer.domain.generation.load(Ordering::Relaxed);
+        drop(state);
+        match super::create_empty_file_with_factory(
+            width,
+            height,
+            &mut factory,
+            RendererDomainBinding::Metal {
+                domain: Arc::clone(&renderer.domain),
+                generation,
+            },
+        ) {
+            Ok(file) => {
+                let handle = Box::into_raw(Box::new(file));
+                register_handle(handle, HandleKind::File, thread::current().id());
+                unsafe {
+                    *out_file = handle;
+                }
+                publish_result(out_result, NuxStatus::Ok, "");
+                NuxStatus::Ok
+            }
+            Err(status) => {
+                publish_result(
+                    out_result,
+                    status,
+                    "empty Metal file dimensions are invalid",
+                );
+                status
+            }
+        }
+    })
+}
+
 /// Imports a file into this renderer's retained factory domain. The returned
 /// file and every occurrence created from it remain bound to this exact Metal
 /// renderer generation.

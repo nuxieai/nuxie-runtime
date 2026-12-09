@@ -2923,6 +2923,12 @@ impl<T: ScriptingVm + ?Sized> ScriptingVm for Rc<T> {
     fn register_module(&self, name: &str, payload: &[u8]) -> Result<(), ScriptError> {
         (**self).register_module(name, payload)
     }
+    fn clear_cached_module(&self, name: &str) -> Option<Box<dyn std::any::Any>> {
+        (**self).clear_cached_module(name)
+    }
+    fn restore_cached_module(&self, name: &str, previous: Box<dyn std::any::Any>) {
+        (**self).restore_cached_module(name, previous)
+    }
     fn register_script_assets(
         &self,
         scripts: &[ScriptAssetRegistration<'_>],
@@ -3011,6 +3017,17 @@ pub trait ScriptingVm {
     fn install_rive_globals(&self) -> Result<(), ScriptError>;
 
     fn register_module(&self, name: &str, payload: &[u8]) -> Result<(), ScriptError>;
+
+    /// Snapshot and clear a cached utility module before re-registering an
+    /// updated `ScriptAsset` (`is_module == true`). Returns an opaque token
+    /// that restores the prior cached value if passed to
+    /// [`Self::restore_cached_module`].
+    fn clear_cached_module(&self, _name: &str) -> Option<Box<dyn std::any::Any>> {
+        None
+    }
+
+    /// Restore a cached utility module saved by [`Self::clear_cached_module`].
+    fn restore_cached_module(&self, _name: &str, _previous: Box<dyn std::any::Any>) {}
 
     fn register_script_assets(
         &self,

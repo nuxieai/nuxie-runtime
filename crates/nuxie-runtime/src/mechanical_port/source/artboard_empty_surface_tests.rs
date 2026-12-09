@@ -2088,7 +2088,7 @@ fn empty_surface_registers_scripts_and_shaders_with_verification_and_rollback() 
                 f.register_shader_with_host_authorization("fx.wgsl", &rstb_v1),
                 Ok((1, true))
             );
-            // Rollback of a newly inserted script removes it from assets and name index.
+            // Rollback of a newly inserted script removes it from assets, name index, and core_arena.
             let (temp_idx, is_new, temp_rb) = f
                 .register_script_with_host_authorization_with_rollback(
                     "transient.luau",
@@ -2096,11 +2096,17 @@ fn empty_surface_registers_scripts_and_shaders_with_verification_and_rollback() 
                 )
                 .expect("transient script inserts");
             assert_eq!((temp_idx, is_new), (2, true));
-            assert!(matches!(
-                f.lookup_asset_named(ScriptAssetBase::TYPE_KEY, "transient.luau"),
-                AssetLookup::Found(2, _)
-            ));
+            let temp_handle =
+                match f.lookup_asset_named(ScriptAssetBase::TYPE_KEY, "transient.luau") {
+                    AssetLookup::Found(2, handle) => handle,
+                    _ => panic!("expected transient.luau at slot 2"),
+                };
+            assert!(temp_handle.is_alive());
             f.rollback_script_registration(temp_rb);
+            assert!(
+                !temp_handle.is_alive(),
+                "rolled-back ScriptAsset must be removed from core_arena"
+            );
             assert!(matches!(
                 f.lookup_asset_named(ScriptAssetBase::TYPE_KEY, "transient.luau"),
                 AssetLookup::Missing
@@ -2268,4 +2274,35 @@ fn empty_surface_registers_scripts_and_shaders_with_verification_and_rollback() 
         vec!["draw.luau".to_owned(), "draw.luau".to_owned()]
     );
     assert_eq!(*asset_syncs.borrow(), 3);
+
+    // sync_script_asset registers ONLY the targeted index, leaving an unrelated
+    // unregistered script untouched.
+    live._file.with_file_mut(|f| {
+        // SAFETY: test-owned synthetic script bytes.
+        unsafe {
+            assert_eq!(
+                f.register_script_with_host_authorization("unrelated.luau", &unsigned_script),
+                Ok((2, true))
+            );
+            assert_eq!(
+                f.register_script_with_host_authorization("targeted.luau", &unsigned_script_v2),
+                Ok((3, true))
+            );
+        }
+    });
+    File::sync_script_asset(&live._file, 3).expect("targeted sync succeeds");
+    assert_eq!(
+        *registered_names.borrow(),
+        vec![
+            "draw.luau".to_owned(),
+            "draw.luau".to_owned(),
+            "targeted.luau".to_owned()
+        ],
+        "targeted sync must not execute unrelated unregistered scripts"
+    );
+    assert_eq!(
+        *asset_syncs.borrow(),
+        3,
+        "targeted script sync must not rescan file assets"
+    );
 }

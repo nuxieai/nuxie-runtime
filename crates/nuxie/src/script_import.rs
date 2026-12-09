@@ -18,7 +18,13 @@ use nuxie_runtime::{
 };
 use nuxie_scripting::host_commands::{HostCommand, HostCommandLimits};
 use nuxie_scripting::vm::{ScriptExecutionLimits, ScriptVm};
-use std::{any::Any, cell::RefCell, collections::BTreeMap, rc::Rc, sync::Arc};
+use std::{
+    any::Any,
+    cell::RefCell,
+    collections::{BTreeMap, HashMap},
+    rc::Rc,
+    sync::Arc,
+};
 
 /// The native File plus the one VM and host extension installed before import.
 /// Cloning its native File handle also retains that installed host through the
@@ -89,7 +95,7 @@ impl ScriptedFile {
         let host = extension.install(&vm)?;
         let installed = Rc::new(InstalledScripts {
             host,
-            shader_authorities: RefCell::new(Vec::new()),
+            shader_authorities: RefCell::new(HashMap::new()),
             vm,
             program_adapter,
         });
@@ -147,39 +153,80 @@ impl ScriptedFile {
     pub unsafe fn authorize_native_shader_bytes(&self, payload: &[u8]) {
         if let Some(proof) = mint_shader_provenance(true, "ShaderAsset", Some(payload)) {
             let owned: Arc<[u8]> = Arc::from(payload);
-            {
-                let mut authorities = self.installed.shader_authorities.borrow_mut();
-                if let Some((_, existing)) = authorities
-                    .iter_mut()
-                    .find(|(bytes, _)| bytes.as_ref() == payload)
-                {
-                    *existing = proof.clone();
-                } else {
-                    authorities.push((owned.clone(), proof.clone()));
-                }
-            }
+            self.installed
+                .shader_authorities
+                .borrow_mut()
+                .insert(owned.clone(), proof.clone());
             self.installed.vm.add_native_shader_authority(owned, proof);
         }
     }
 
-    /// Register or update a verified script asset by `name` and synchronize it
-    /// into this file's `ScriptVm`. Rolls back the asset mutation if VM
-    /// synchronization fails.
+    fn sync_single_script_with_rollback(
+        &self,
+        index: u32,
+        rollback: nuxie_runtime::mechanical_port::source::file::ScriptRegistrationRollback,
+    ) -> Result<()> {
+        self.begin_script_cycle();
+        struct SyncCycle<'a>(&'a ScriptedFile);
+        impl Drop for SyncCycle<'_> {
+            fn drop(&mut self) {
+                self.0.end_script_cycle();
+            }
+        }
+        let cycle = SyncCycle(self);
+        let sync_result = nuxie_runtime::File::sync_script_asset_with_rollback(&self.file, index);
+        let resource_result = self
+            .installed
+            .vm
+            .resource_guard()
+            .reject_if_tripped()
+            .map_err(|error| anyhow::anyhow!(error.to_string()));
+        drop(cycle);
+        match (sync_result, resource_result) {
+            (Ok(_), Ok(())) => Ok(()),
+            (Ok(previous_module), Err(error)) => {
+                if let Some((module_name, previous)) = previous_module {
+                    ScriptingVm::restore_cached_module(&*self.installed.vm, &module_name, previous);
+                }
+                self.file
+                    .with_file_mut(|inner| inner.rollback_script_registration(rollback));
+                Err(error)
+            }
+            (Err(error), _) => {
+                self.file
+                    .with_file_mut(|inner| inner.rollback_script_registration(rollback));
+                Err(anyhow::anyhow!(error))
+            }
+        }
+    }
+
+    /// Synchronize a single shader asset at `index` into this file's `ScriptVm`
+    /// in O(1), without rescanning unrelated shaders or running scripts.
+    pub fn sync_shader_asset(&self, index: u32) {
+        let Some(handle) = usize::try_from(index).ok().and_then(|slot| {
+            self.file
+                .with_file(|inner| inner.assets().get(slot).cloned())
+        }) else {
+            return;
+        };
+        self.installed.vm.sync_native_shader_asset(&handle);
+    }
+
+    /// Register or update a verified script asset by `name` and synchronize
+    /// only that script into this file's `ScriptVm`. Rolls back both the `File`
+    /// asset mutation and any `_MODULES` cache update if VM registration fails.
     pub fn register_script(&self, name: &str, bytes: &[u8]) -> Result<(u32, bool)> {
         let (index, is_new, rollback) = self
             .file
             .with_file_mut(|inner| inner.register_script_with_rollback(name, bytes))?;
-        if let Err(error) = self.sync_assets() {
-            self.file
-                .with_file_mut(|inner| inner.rollback_script_registration(rollback));
-            return Err(error);
-        }
+        self.sync_single_script_with_rollback(index, rollback)?;
         Ok((index, is_new))
     }
 
     /// Register or update a host-authorized script asset by `name` and
-    /// synchronize it into this file's `ScriptVm`. Rolls back the asset
-    /// mutation if VM synchronization fails.
+    /// synchronize only that script into this file's `ScriptVm`. Rolls back
+    /// both the `File` asset mutation and any `_MODULES` cache update if VM
+    /// registration fails.
     ///
     /// # Safety
     /// The caller must have authorized execution of these exact enveloped Luau
@@ -193,27 +240,23 @@ impl ScriptedFile {
             // SAFETY: caller upholds the host authorization contract above.
             unsafe { inner.register_script_with_host_authorization_with_rollback(name, bytes) }
         })?;
-        if let Err(error) = self.sync_assets() {
-            self.file
-                .with_file_mut(|inner| inner.rollback_script_registration(rollback));
-            return Err(error);
-        }
+        self.sync_single_script_with_rollback(index, rollback)?;
         Ok((index, is_new))
     }
 
-    /// Register or update a verified shader asset by `name` and synchronize it
-    /// into this file's `ScriptVm`.
+    /// Register or update a verified shader asset by `name` and synchronize
+    /// only that shader into this file's `ScriptVm` in O(1).
     pub fn register_shader(&self, name: &str, bytes: &[u8]) -> Result<(u32, bool)> {
-        let registered = self
+        let (index, is_new) = self
             .file
             .with_file_mut(|inner| inner.register_shader(name, bytes))?;
-        self.sync_assets()?;
-        Ok(registered)
+        self.sync_shader_asset(index);
+        Ok((index, is_new))
     }
 
     /// Register or update a host-authorized shader asset by `name`, optionally
-    /// minting native Metal/Vulkan shader provenance, and synchronize it into
-    /// this file's `ScriptVm`.
+    /// minting native Metal/Vulkan shader provenance, and synchronize only that
+    /// shader into this file's `ScriptVm` in O(1).
     ///
     /// # Safety
     /// The caller must have authorized these exact enveloped RSTB shader bytes.
@@ -225,7 +268,7 @@ impl ScriptedFile {
         bytes: &[u8],
         authorize_native_shader: bool,
     ) -> Result<(u32, bool)> {
-        let registered = self.file.with_file_mut(|inner| {
+        let (index, is_new) = self.file.with_file_mut(|inner| {
             // SAFETY: caller upholds the host authorization contract above.
             unsafe { inner.register_shader_with_host_authorization(name, bytes) }
         })?;
@@ -233,8 +276,8 @@ impl ScriptedFile {
             // SAFETY: caller asserted trusted native shader compiler provenance.
             unsafe { self.authorize_native_shader_bytes(bytes) };
         }
-        self.sync_assets()?;
-        Ok(registered)
+        self.sync_shader_asset(index);
+        Ok((index, is_new))
     }
 }
 
@@ -281,7 +324,7 @@ pub fn import_scripted(
     let host = capability.extension.install(&vm)?;
     let installed = Rc::new(InstalledScripts {
         host,
-        shader_authorities: RefCell::new(Vec::new()),
+        shader_authorities: RefCell::new(HashMap::new()),
         vm,
         program_adapter: capability.program_adapter.clone(),
     });
@@ -343,7 +386,7 @@ pub fn import_unsigned_scripted(
 struct InstalledScripts {
     // The host can own Lua values; release it before the concrete VM.
     host: Box<dyn ScriptHostExtensionInstance>,
-    shader_authorities: RefCell<Vec<(Arc<[u8]>, GpuCanvasShaderProvenance)>>,
+    shader_authorities: RefCell<HashMap<Arc<[u8]>, GpuCanvasShaderProvenance>>,
     vm: Rc<ScriptVm>,
     program_adapter: Option<Arc<dyn nuxie_runtime::ScriptProgramAdapter>>,
 }
@@ -390,7 +433,7 @@ impl FileAssetLoader for AdmittedCodeAssetLoader {
                     self.installed
                         .shader_authorities
                         .borrow_mut()
-                        .push((Arc::from(bytes), proof));
+                        .insert(Arc::from(bytes), proof);
                 }
             }
             return true;
@@ -438,6 +481,12 @@ impl ScriptingVm for InstalledScripts {
     }
     fn register_module(&self, name: &str, payload: &[u8]) -> std::result::Result<(), ScriptError> {
         ScriptingVm::register_module(&*self.vm, name, payload)
+    }
+    fn clear_cached_module(&self, name: &str) -> Option<Box<dyn std::any::Any>> {
+        ScriptingVm::clear_cached_module(&*self.vm, name)
+    }
+    fn restore_cached_module(&self, name: &str, previous: Box<dyn std::any::Any>) {
+        ScriptingVm::restore_cached_module(&*self.vm, name, previous);
     }
     fn register_script_assets(
         &self,
@@ -999,7 +1048,7 @@ mod registration_tests {
         for handled in cases {
             let installed = InstalledScripts {
                 host: Box::new(NoopScriptHostExtensionInstance),
-                shader_authorities: RefCell::new(Vec::new()),
+                shader_authorities: RefCell::new(HashMap::new()),
                 vm: Rc::new(ScriptVm::new()),
                 program_adapter: handled.map(|names| {
                     Arc::new(Adapter {
@@ -1255,6 +1304,178 @@ end
             "expected ScriptedDrawable drawPath after resolving context:shader, got {}",
             factory.borrow().stream()
         );
+    }
+
+    #[test]
+    fn utility_module_update_refreshes_modules_cache_and_rolls_back_on_failure() {
+        use nuxie_render_api::{PersistentFactory, RecordingFactory};
+
+        fn compile_luau_envelope(source: &[u8]) -> Vec<u8> {
+            luaur_common::set_all_flags(true);
+            let mut output_size = 0;
+            let output = luaur_compiler::functions::luau_compile::luau_compile(
+                source.as_ptr().cast(),
+                source.len(),
+                std::ptr::null_mut(),
+                &mut output_size,
+            );
+            assert!(!output.is_null());
+            // SAFETY: luaur returns a valid buffer of `output_size` bytes.
+            let bytecode = unsafe { std::slice::from_raw_parts(output.cast::<u8>(), output_size) };
+            let mut envelope = Vec::with_capacity(output_size.saturating_add(1));
+            envelope.push(0);
+            envelope.extend_from_slice(bytecode);
+            envelope
+        }
+
+        fn rstb_envelope(wgsl: &str) -> Vec<u8> {
+            let put_str = |buf: &mut Vec<u8>, s: &str| {
+                let len = u16::try_from(s.len()).expect("short entry name");
+                buf.extend_from_slice(&len.to_le_bytes());
+                buf.extend_from_slice(s.as_bytes());
+            };
+            let mut source = vec![2, 0];
+            put_str(&mut source, "vs_main");
+            put_str(&mut source, "vs_main");
+            source.push(1);
+            put_str(&mut source, "fs_main");
+            put_str(&mut source, "fs_main");
+            let wgsl_len = u32::try_from(wgsl.len()).expect("wgsl length");
+            source.extend_from_slice(&wgsl_len.to_le_bytes());
+            source.extend_from_slice(wgsl.as_bytes());
+            let binding_map: &[u8] = &[
+                0x03, 0x02, 0x0e, 0x00, 0x01, 0x00, 0x00, 0x00, 9, 0, 0, 0, 0x00, 0x00, 0x00, 0x02,
+                0x00, 0xff, 0xff, 0x00, 0x00, 0xff, 0xff, 0x00, 0x00, 0x00,
+            ];
+            let source_len = u32::try_from(source.len()).expect("source length");
+            let map_len = u32::try_from(binding_map.len()).expect("map length");
+            let mut payload = vec![0];
+            payload.extend_from_slice(&0x5253_5442u32.to_le_bytes());
+            payload.extend_from_slice(&4u16.to_le_bytes());
+            payload.extend_from_slice(&[2, 0, 0]);
+            payload.extend_from_slice(&0u32.to_le_bytes());
+            payload.extend_from_slice(&source_len.to_le_bytes());
+            payload.push(16);
+            payload.extend_from_slice(&source_len.to_le_bytes());
+            payload.extend_from_slice(&map_len.to_le_bytes());
+            payload.extend(source);
+            payload.extend_from_slice(binding_map);
+            payload
+        }
+
+        let util_v1 = compile_luau_envelope(b"return { value = 1 }");
+        let util_v2 = compile_luau_envelope(b"return { value = 2 }");
+        let util_runtime_err = compile_luau_envelope(b"error('boom')");
+        let util_bad_return = compile_luau_envelope(b"return 42");
+        let util_infinite_loop = compile_luau_envelope(b"while true do end");
+        let broken_bytecode = [0u8, 0xff, 0xfe, 0xfd];
+        let shader_bytes = rstb_envelope(
+            "@vertex fn vs_main() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); } @fragment fn fs_main() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }",
+        );
+        let reader_script = compile_luau_envelope(
+            br#"
+local util = require("util")
+return function()
+    return {
+        init = function(self) return util.value == 2 end,
+        draw = function(self, renderer) end,
+    }
+end
+"#,
+        );
+
+        let mut factory = PersistentFactory::new(RecordingFactory::new());
+        let file = crate::new_empty_native(&mut factory, 64.0, 64.0, None).expect("empty file");
+        // Seed a utility module (`is_module == true`) named "util" returning `{ value = 1 }`.
+        file.with_file_mut(|inner| {
+            // SAFETY: test-owned compiled Luau bytecode.
+            let (idx, is_new) =
+                unsafe { inner.register_script_with_host_authorization("util", &util_v1) }
+                    .expect("register util v1");
+            assert_eq!((idx, is_new), (0, true));
+            let handle = inner.assets().first().cloned().expect("util asset");
+            handle.with_downcast_mut::<ScriptAsset, _>(|script| script.set_is_module(true));
+        });
+
+        let scripted = ScriptedFile::attach_to_file(
+            file.clone(),
+            Arc::new(NoopScriptHostExtension),
+            ScriptExecutionLimits::new().with_max_interrupts_per_callback(64),
+            None,
+            None,
+        )
+        .expect("attach ScriptedFile");
+
+        let read_util_value = || -> i64 {
+            let value = scripted
+                .vm()
+                .registered_module("util")
+                .expect("read _MODULES['util']");
+            match value {
+                nuxie_scripting::luau::Value::Table(table) => {
+                    table.raw_get::<i64>("value").expect("util.value")
+                }
+                other => panic!("expected table in _MODULES['util'], got {other:?}"),
+            }
+        };
+        assert_eq!(read_util_value(), 1);
+
+        // Updating "util" replaces the cached `_MODULES["util"]` table in place.
+        // SAFETY: test-owned compiled Luau bytecode.
+        unsafe {
+            assert_eq!(
+                scripted
+                    .register_script_with_host_authorization("util", &util_v2)
+                    .expect("update util to v2"),
+                (0, false)
+            );
+        }
+        assert_eq!(read_util_value(), 2);
+
+        // Every failing update rolls back both `File` and `_MODULES["util"]` (stays 2).
+        for bad in [
+            broken_bytecode.as_slice(),
+            util_runtime_err.as_slice(),
+            util_bad_return.as_slice(),
+            util_infinite_loop.as_slice(),
+        ] {
+            // SAFETY: test-owned synthetic/compiled Luau payloads.
+            let res = unsafe { scripted.register_script_with_host_authorization("util", bad) };
+            assert!(res.is_err(), "failing update must return Err");
+            assert_eq!(
+                read_util_value(),
+                2,
+                "failed module update must restore previous _MODULES['util']"
+            );
+        }
+
+        // Inject an unrelated broken unregistered script directly on `File`:
+        // neither `register_shader` nor targeted `register_script` should fail
+        // because of it, and `require("util")` sees v2 (`value == 2`).
+        file.with_file_mut(|inner| {
+            // SAFETY: test-owned synthetic bytes.
+            let (idx, is_new) = unsafe {
+                inner.register_script_with_host_authorization("unrelated_broken", &broken_bytecode)
+            }
+            .expect("raw File insert");
+            assert_eq!((idx, is_new), (1, true));
+        });
+        // SAFETY: test-owned compiled Luau and RSTB payloads.
+        unsafe {
+            assert_eq!(
+                scripted
+                    .register_shader_with_host_authorization("fx.wgsl", &shader_bytes, false)
+                    .expect("shader sync must not fail due to unrelated broken script"),
+                (2, true)
+            );
+            assert_eq!(
+                scripted
+                    .register_script_with_host_authorization("reader.luau", &reader_script)
+                    .expect("targeted script sync must not fail due to unrelated broken script"),
+                (3, true)
+            );
+        }
+        assert_eq!(read_util_value(), 2);
     }
 }
 

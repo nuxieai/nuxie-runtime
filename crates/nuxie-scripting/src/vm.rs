@@ -1049,12 +1049,8 @@ pub struct ScriptVm {
     #[cfg(feature = "tools")]
     audio_tools_state: lua_audio::ScriptedAudioToolsState,
     gpu_canvas_shaders: ImportedGpuCanvasShaderAssets,
-    gpu_canvas_shader_by_handle: RefCell<
-        std::collections::HashMap<
-            nuxie_runtime::source::core::CoreHandle,
-            crate::gpu_canvas::ImportedGpuCanvasShaderAssetOwner,
-        >,
-    >,
+    gpu_canvas_shader_by_handle:
+        RefCell<std::collections::HashMap<nuxie_runtime::source::core::CoreHandle, usize>>,
     native_shader_authorities:
         RefCell<std::collections::HashMap<Arc<[u8]>, nuxie_render_api::GpuCanvasShaderProvenance>>,
     logging: LoggingScriptingContext,
@@ -2629,29 +2625,30 @@ impl ScriptVm {
         }) else {
             return;
         };
-        if let Some(owner) = self
-            .gpu_canvas_shader_by_handle
-            .borrow()
-            .get(asset)
-            .cloned()
-        {
-            owner.borrow_mut().update_provenance(provenance);
-            return;
+        if let Some(&entry_index) = self.gpu_canvas_shader_by_handle.borrow().get(asset) {
+            let mut shaders = self.gpu_canvas_shaders.borrow_mut();
+            if let Some(entry) = shaders.get_mut(entry_index) {
+                entry.name = name;
+                entry.short_name = short_name;
+                entry.owner.borrow_mut().update_provenance(provenance);
+                return;
+            }
         }
         let owner = Rc::new(RefCell::new(RegisteredGpuCanvasShaderAsset::from_native(
             asset.clone(),
             provenance,
         )));
+        let mut shaders = self.gpu_canvas_shaders.borrow_mut();
+        let entry_index = shaders.len();
+        shaders.push(ImportedGpuCanvasShaderAssetEntry {
+            name,
+            short_name,
+            owner,
+        });
+        drop(shaders);
         self.gpu_canvas_shader_by_handle
             .borrow_mut()
-            .insert(asset.clone(), Rc::clone(&owner));
-        self.gpu_canvas_shaders
-            .borrow_mut()
-            .push(ImportedGpuCanvasShaderAssetEntry {
-                name,
-                short_name,
-                owner,
-            });
+            .insert(asset.clone(), entry_index);
     }
 
     pub fn set_default_context_view_model(&mut self, view_model: Option<ScriptViewModel>) {
@@ -3299,14 +3296,16 @@ impl RuntimeScriptingVm for ScriptVm {
     }
 
     fn clear_cached_module(&self, name: &str) -> Option<Box<dyn std::any::Any>> {
-        self.set_registered_module(name, Value::Nil)
-            .ok()
-            .map(|previous| Box::new(previous) as Box<dyn std::any::Any>)
+        let value = self.set_registered_module(name, Value::Nil).ok()?;
+        let processor_bytecode = lua_audio_processors::replace_module(&self.lua, name, None);
+        Some(Box::new((value, processor_bytecode)))
     }
 
     fn restore_cached_module(&self, name: &str, previous: Box<dyn std::any::Any>) {
-        if let Ok(previous) = previous.downcast::<Value>() {
-            let _ = self.set_registered_module(name, *previous);
+        if let Ok(previous) = previous.downcast::<(Value, Option<Arc<[u8]>>)>() {
+            let (value, processor_bytecode) = *previous;
+            let _ = self.set_registered_module(name, value);
+            let _ = lua_audio_processors::replace_module(&self.lua, name, processor_bytecode);
         }
     }
 
@@ -6353,6 +6352,27 @@ mod native_file_asset_tests {
         assert!(
             !Rc::ptr_eq(&entries[0].owner, &entries[1].owner),
             "owners must be keyed by handle identity, not name"
+        );
+        drop(entries);
+
+        // Renaming one ShaderAsset handle and re-syncing refreshes its catalog
+        // `(name, short_name)` in place without adding a duplicate entry.
+        let second_handle = dup_file.with_file(|inner| inner.assets()[1].clone());
+        CoreRegistry::set_string_handle(
+            &second_handle,
+            i32::from(AssetBase::NAME_PROPERTY_KEY),
+            "renamed_shader".to_owned(),
+        );
+        vm.sync_native_shader_asset(&second_handle);
+        let entries = vm.gpu_canvas_shaders.borrow();
+        assert_eq!(entries.len(), 2, "rename must update in place");
+        assert_eq!(
+            (entries[0].name.as_str(), entries[0].short_name.as_str()),
+            ("dup", "dup")
+        );
+        assert_eq!(
+            (entries[1].name.as_str(), entries[1].short_name.as_str()),
+            ("renamed_shader", "renamed_shader")
         );
     }
 }

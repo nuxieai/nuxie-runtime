@@ -234,14 +234,37 @@ struct ProcessorModules(RefCell<BTreeMap<String, Arc<[u8]>>>);
 /// Register trusted, validated bytecode; validation is performed by ScriptVm.
 /// The bytes, never main-VM Lua handles, are copied into each isolated processor.
 pub(super) fn register_module(lua: &Lua, name: &str, bytecode: Arc<[u8]>) -> Result<()> {
-    if let Some(modules) = lua.app_data_ref::<ProcessorModules>() {
-        modules.0.borrow_mut().insert(name.to_owned(), bytecode);
-        return Ok(());
-    }
-    let modules = ProcessorModules::default();
-    modules.0.borrow_mut().insert(name.to_owned(), bytecode);
-    lua.set_app_data(modules);
+    let _ = replace_module(lua, name, Some(bytecode));
     Ok(())
+}
+
+/// Replace or remove a processor module's bytecode snapshot, returning any
+/// previous bytes stored under `name` so failed module updates can roll back.
+pub(super) fn replace_module(
+    lua: &Lua,
+    name: &str,
+    bytecode: Option<Arc<[u8]>>,
+) -> Option<Arc<[u8]>> {
+    match bytecode {
+        Some(bytecode) => {
+            if let Some(modules) = lua.app_data_ref::<ProcessorModules>() {
+                return modules.0.borrow_mut().insert(name.to_owned(), bytecode);
+            }
+            let modules = ProcessorModules::default();
+            modules.0.borrow_mut().insert(name.to_owned(), bytecode);
+            lua.set_app_data(modules);
+            None
+        }
+        None => lua
+            .app_data_ref::<ProcessorModules>()
+            .and_then(|modules| modules.0.borrow_mut().remove(name)),
+    }
+}
+
+#[cfg(test)]
+pub(super) fn module_bytecode(lua: &Lua, name: &str) -> Option<Arc<[u8]>> {
+    lua.app_data_ref::<ProcessorModules>()
+        .and_then(|modules| modules.0.borrow().get(name).cloned())
 }
 
 struct ScriptedProcessor(ProcessorHandle);
@@ -1149,6 +1172,66 @@ mod tests {
         let modules = vm.lua().app_data_ref::<ProcessorModules>().unwrap();
         assert!(modules.0.borrow().contains_key(""));
         assert!(modules.0.borrow().contains_key("embedded\0key"));
+    }
+
+    #[test]
+    fn utility_module_replace_and_rollback_keep_processor_modules_in_sync() {
+        let vm = ScriptVm::new();
+        let v1 = compile("return { v = 1 }");
+        let v2 = compile("return { v = 2 }");
+
+        let r1 = nuxie_runtime::ScriptingVm::register_script_assets(
+            &vm,
+            &[nuxie_runtime::ScriptAssetRegistration {
+                name: "proc_mod",
+                bytecode: &v1,
+                is_protocol: false,
+                missing_dependencies: Vec::new(),
+            }],
+        );
+        assert!(r1[0].completed, "v1 registers cleanly: {:?}", r1[0].error);
+        assert_eq!(
+            module_bytecode(vm.lua(), "proc_mod").as_deref(),
+            Some(v1.as_slice()),
+            "initial utility module registration populates ProcessorModules"
+        );
+
+        let prev_v1 = nuxie_runtime::ScriptingVm::clear_cached_module(&vm, "proc_mod")
+            .expect("v1 rollback token");
+        assert!(module_bytecode(vm.lua(), "proc_mod").is_none());
+        let r2 = nuxie_runtime::ScriptingVm::register_script_assets(
+            &vm,
+            &[nuxie_runtime::ScriptAssetRegistration {
+                name: "proc_mod",
+                bytecode: &v2,
+                is_protocol: false,
+                missing_dependencies: Vec::new(),
+            }],
+        );
+        assert!(r2[0].completed, "v2 registers cleanly: {:?}", r2[0].error);
+        assert_eq!(
+            module_bytecode(vm.lua(), "proc_mod").as_deref(),
+            Some(v2.as_slice()),
+            "replacing a utility module refreshes ProcessorModules"
+        );
+        drop(prev_v1);
+
+        let prev_v2 = nuxie_runtime::ScriptingVm::clear_cached_module(&vm, "proc_mod")
+            .expect("v2 rollback token");
+        assert!(module_bytecode(vm.lua(), "proc_mod").is_none());
+        nuxie_runtime::ScriptingVm::restore_cached_module(&vm, "proc_mod", prev_v2);
+        assert_eq!(
+            module_bytecode(vm.lua(), "proc_mod").as_deref(),
+            Some(v2.as_slice()),
+            "rollback must restore ProcessorModules to v2"
+        );
+        match vm
+            .registered_module("proc_mod")
+            .expect("_MODULES['proc_mod']")
+        {
+            Value::Table(t) => assert_eq!(t.raw_get::<i64>("v").expect("v"), 2),
+            other => panic!("expected restored table, got {other:?}"),
+        }
     }
 
     #[test]

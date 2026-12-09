@@ -103,6 +103,7 @@ pub(super) fn register(
         let error = vm.script_error(error);
         for result in &mut results {
             if !result.completed {
+                result.blocking_dependency = None;
                 result.error = Some(error.clone());
             }
         }
@@ -300,6 +301,7 @@ fn attempt(
         Ok(program) => {
             result.completed = true;
             result.program = program;
+            result.blocking_dependency = None;
             result.error = None;
             for candidate in scripts {
                 let deps: Table = dependencies.raw_get(candidate.name)?;
@@ -307,9 +309,39 @@ fn attempt(
             }
             pending.remove(&index);
         }
-        Err(error) => result.error = Some(vm.script_error(error)),
+        Err(error) => {
+            let script_error = vm.script_error(error);
+            let deps: Table = dependencies.raw_get(script.name)?;
+            result.blocking_dependency = if script_error.resource_code().is_none() {
+                uncaught_blocking_dependency(script_error.message(), &deps)?
+            } else {
+                None
+            };
+            result.error = Some(script_error);
+        }
     }
     Ok(())
+}
+
+const MISSING_SCRIPT_ERROR_PREFIX: &str = "require could not find a script named ";
+
+/// Extract the uncaught missing `require(...)` module name that actually halted
+/// `attempt`. Verified against `deps` (populated only by `require_registered_module`)
+/// so caught `pcall(require, ...)` probes followed by unrelated errors and forged
+/// `error(...)` strings never masquerade as blocking dependencies.
+fn uncaught_blocking_dependency(error_message: &str, deps: &Table) -> Result<Option<String>> {
+    let head = error_message
+        .split("\nstack traceback:")
+        .next()
+        .unwrap_or(error_message);
+    let Some((_, candidate)) = head.rsplit_once(MISSING_SCRIPT_ERROR_PREFIX) else {
+        return Ok(None);
+    };
+    if matches!(deps.raw_get::<Value>(candidate)?, Value::Boolean(true)) {
+        Ok(Some(candidate.to_owned()))
+    } else {
+        Ok(None)
+    }
 }
 
 #[cfg(test)]

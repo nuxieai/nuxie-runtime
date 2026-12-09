@@ -41,12 +41,14 @@ impl ScriptProgramAdapter for ProjectDataScriptProgramAdapter {
                 completed: true,
                 program: Some(RuntimeScriptProgram::from_backend(program)),
                 missing_dependencies: Vec::new(),
+                blocking_dependency: None,
                 error: None,
             }),
             Err(error) => Some(ScriptAssetRegistrationResult {
                 completed: false,
                 program: None,
                 missing_dependencies: Vec::new(),
+                blocking_dependency: None,
                 error: Some(ScriptError::new(error.to_string())),
             }),
         }

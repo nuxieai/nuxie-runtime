@@ -1271,10 +1271,7 @@ const NO_CHANGE_CALLBACK: &[(&str, &str)] = &[
 /// a created object never runs, or by a pass over the loaded file. A value
 /// written by command, on a created object or an existing one, is never
 /// read.
-pub(super) const READ_AT_LOAD: &[(&str, &str)] = &[
-    // The live move plan reads each box's flight key when the file loads.
-    ("LayoutCssStyle", "flightKey"),
-];
+pub(super) const READ_AT_LOAD: &[(&str, &str)] = &[];
 
 /// The blend modes `Drawable::blend_mode` and a shape paint's blend mode
 /// read: source over, additive, and screen through luminosity.
@@ -1499,7 +1496,7 @@ pub(super) const SET_CLASSES: &[(&str, SetClass, &[&str])] = &[
     ("Joystick", SetClass::Value, &["height", "originX", "originY", "posX", "posY", "width", "x", "y"]),
     ("LayoutComponent", SetClass::Value, &["fractionalHeight", "fractionalWidth", "height", "width"]),
     ("LayoutComponentStyle", SetClass::Value, &["aspectRatio", "borderBottom", "borderBottomUnitsValue", "borderLeft", "borderLeftUnitsValue", "borderRight", "borderRightUnitsValue", "borderTop", "borderTopUnitsValue", "cornerRadiusBL", "cornerRadiusBR", "cornerRadiusTL", "cornerRadiusTR", "directionValue", "flexBasis", "flexDirectionValue", "flexWrapValue", "gapHorizontal", "gapHorizontalUnitsValue", "gapVertical", "gapVerticalUnitsValue", "interpolationTime", "intrinsicallySizedValue", "justifyItemsValue", "layoutAlignmentType", "layoutTypeValue", "linkCornerRadius", "marginBottom", "marginBottomUnitsValue", "marginLeft", "marginLeftUnitsValue", "marginRight", "marginRightUnitsValue", "marginTop", "marginTopUnitsValue", "overflowValue", "paddingBottom", "paddingBottomUnitsValue", "paddingLeft", "paddingLeftUnitsValue", "paddingRight", "paddingRightUnitsValue", "paddingTop", "paddingTopUnitsValue", "positionBottom", "positionBottomUnitsValue", "positionLeft", "positionLeftUnitsValue", "positionRight", "positionRightUnitsValue", "positionTop", "positionTopUnitsValue", "positionTypeValue"]),
-    ("LayoutCssStyle", SetClass::Value, &["aboveRank", "alignContent", "alignItems", "alignSelf", "aspectRatio", "borderBottom", "borderLeft", "borderRight", "borderTop", "boxSizing", "columnGap", "columnGapPercent", "direction", "display", "fadeOutside", "flexBasis", "flexBasisKind", "flexBasisPercent", "flexDirection", "flexGrow", "flexShrink", "flexWrap", "gridAutoFlow", "height", "heightKind", "heightPercent", "insetBottom", "insetBottomKind", "insetBottomPercent", "insetLeft", "insetLeftKind", "insetLeftPercent", "insetRight", "insetRightKind", "insetRightPercent", "insetTop", "insetTopKind", "insetTopPercent", "justifyContent", "justifyItems", "justifySelf", "marginBottom", "marginBottomKind", "marginBottomPercent", "marginLeft", "marginLeftKind", "marginLeftPercent", "marginRight", "marginRightKind", "marginRightPercent", "marginTop", "marginTopKind", "marginTopPercent", "maxHeight", "maxHeightKind", "maxHeightPercent", "maxWidth", "maxWidthKind", "maxWidthPercent", "minHeight", "minHeightKind", "minHeightPercent", "minWidth", "minWidthKind", "minWidthPercent", "overflowX", "overflowY", "paddingBottom", "paddingBottomPercent", "paddingLeft", "paddingLeftPercent", "paddingRight", "paddingRightPercent", "paddingTop", "paddingTopPercent", "position", "pressBackgroundColor", "pressOpacity", "pressScale", "radiusBottomLeftPercent", "radiusBottomRightPercent", "radiusTopLeftPercent", "radiusTopRightPercent", "rowGap", "rowGapPercent", "visibility", "width", "widthKind", "widthPercent", "zIndex", "zIndexKind"]),
+    ("LayoutCssStyle", SetClass::Value, &["aboveRank", "alignContent", "alignItems", "alignSelf", "aspectRatio", "borderBottom", "borderLeft", "borderRight", "borderTop", "boxSizing", "columnGap", "columnGapPercent", "direction", "display", "fadeOutside", "flexBasis", "flexBasisKind", "flexBasisPercent", "flexDirection", "flexGrow", "flexShrink", "flexWrap", "flightKey", "gridAutoFlow", "height", "heightKind", "heightPercent", "insetBottom", "insetBottomKind", "insetBottomPercent", "insetLeft", "insetLeftKind", "insetLeftPercent", "insetRight", "insetRightKind", "insetRightPercent", "insetTop", "insetTopKind", "insetTopPercent", "justifyContent", "justifyItems", "justifySelf", "marginBottom", "marginBottomKind", "marginBottomPercent", "marginLeft", "marginLeftKind", "marginLeftPercent", "marginRight", "marginRightKind", "marginRightPercent", "marginTop", "marginTopKind", "marginTopPercent", "maxHeight", "maxHeightKind", "maxHeightPercent", "maxWidth", "maxWidthKind", "maxWidthPercent", "minHeight", "minHeightKind", "minHeightPercent", "minWidth", "minWidthKind", "minWidthPercent", "overflowX", "overflowY", "paddingBottom", "paddingBottomPercent", "paddingLeft", "paddingLeftPercent", "paddingRight", "paddingRightPercent", "paddingTop", "paddingTopPercent", "position", "pressBackgroundColor", "pressOpacity", "pressScale", "radiusBottomLeftPercent", "radiusBottomRightPercent", "radiusTopLeftPercent", "radiusTopRightPercent", "rowGap", "rowGapPercent", "visibility", "width", "widthKind", "widthPercent", "zIndex", "zIndexKind"]),
     ("LayoutNodeStyle", SetClass::Value, &["fractionalHeight", "fractionalWidth", "height", "width"]),
     ("LayoutSizingStyle", SetClass::Value, &["displayValue", "heightUnitsValue", "justifySelfValue", "layoutHeightScaleType", "layoutWidthScaleType", "maxHeight", "maxHeightUnitsValue", "maxWidth", "maxWidthUnitsValue", "minHeight", "minHeightUnitsValue", "minWidth", "minWidthUnitsValue", "widthUnitsValue"]),
     ("LinearGradient", SetClass::Value, &["endX", "endY", "opacity", "startX", "startY", "transformRotation", "transformScaleX", "transformScaleY", "transformX", "transformY"]),
@@ -1778,30 +1775,35 @@ pub(super) fn asset_named(
     property: u16,
     name: &str,
 ) -> Result<(u32, CoreHandle), BatchProblem> {
+    use crate::mechanical_port::source::file::AssetLookup;
     let unknown = || BatchProblem::UnknownAsset {
         property,
         name: name.to_owned(),
     };
     let asset_kind = asset_kind_named(kind, property).ok_or_else(unknown)?;
-    let assets = root
+    let file = root
         .with_downcast::<Artboard, _>(Artboard::file)
-        .and_then(|file| file.with_file(|file| file.assets().to_vec()))
         .ok_or_else(unknown)?;
-    let mut named = assets.iter().enumerate().filter(|(_, asset)| {
-        asset.is_type_of(asset_kind)
-            && CoreRegistry::get_string_handle(asset, i32::from(AssetBase::NAME_PROPERTY_KEY))
-                .is_some_and(|asset_name| asset_name == name)
-    });
-    let Some((index, asset)) = named.next() else {
-        if matches!(
-            kind,
-            crate::script_input_media::ScriptInputImage::TYPE_KEY
-                | crate::script_input_media::ScriptInputVideo::TYPE_KEY
-        ) {
-            let has_other_kind = assets.iter().any(|asset| {
-                CoreRegistry::get_string_handle(asset, i32::from(AssetBase::NAME_PROPERTY_KEY))
-                    .is_some_and(|asset_name| asset_name == name)
-            });
+    let (lookup, has_other_kind) = file
+        .with_file(|file| {
+            let lookup = file.lookup_asset_named(asset_kind, name);
+            let has_other_kind = matches!(lookup, AssetLookup::Missing)
+                && matches!(
+                    kind,
+                    crate::script_input_media::ScriptInputImage::TYPE_KEY
+                        | crate::script_input_media::ScriptInputVideo::TYPE_KEY
+                )
+                && file.has_any_asset_named(name);
+            (lookup, has_other_kind)
+        })
+        .ok_or_else(unknown)?;
+    match lookup {
+        AssetLookup::Found(index, asset) => Ok((index, asset)),
+        AssetLookup::Ambiguous => Err(BatchProblem::AmbiguousAsset {
+            property,
+            name: name.to_owned(),
+        }),
+        AssetLookup::Missing => {
             if has_other_kind {
                 return Err(
                     if kind == crate::script_input_media::ScriptInputImage::TYPE_KEY {
@@ -1817,17 +1819,9 @@ pub(super) fn asset_named(
                     },
                 );
             }
+            Err(unknown())
         }
-        return Err(unknown());
-    };
-    if named.next().is_some() {
-        return Err(BatchProblem::AmbiguousAsset {
-            property,
-            name: name.to_owned(),
-        });
     }
-    let index = u32::try_from(index).map_err(|_| unknown())?;
-    Ok((index, asset.clone()))
 }
 
 /// What a `Set` of `property` to `value` names among the scroll physics of

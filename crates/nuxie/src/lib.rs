@@ -26,7 +26,7 @@ pub use runtime::{
     command_queue, command_server,
     core::CoreHandle,
     factory::RuntimeFactoryHandle,
-    file::{File, ImportResult, RuntimeFileHandle, RuntimeFileWeakHandle},
+    file::{AssetRegisterError, File, ImportResult, RuntimeFileHandle, RuntimeFileWeakHandle},
     file_asset_loader::{FileAssetLoader, FileAssetLoaderRef},
     lua::scripting_vm::RuntimeScriptingVmHandle,
     math::{aabb::Aabb, mat2d::Mat2D, path_types::PathVerb, raw_path::RawPath, vec2d::Vec2D},
@@ -131,7 +131,7 @@ pub use runtime::scripted::scripted_drawable::ScriptedDrawable;
 mod import_limits;
 mod native_file;
 pub use import_limits::FileImportLimits;
-pub use native_file::import_native;
+pub use native_file::{import_native, new_empty_native};
 
 #[cfg(feature = "scripting")]
 mod checked_value_script;

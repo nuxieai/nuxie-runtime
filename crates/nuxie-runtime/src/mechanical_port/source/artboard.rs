@@ -187,7 +187,8 @@ struct ArtboardDirtyState {
     // via `has_deferred_gesture_cancel` on machine entry and flushed on wake.
     has_deferred_gesture_cancel: Cell<bool>,
     deferred_gesture_cancels: RefCell<
-        Vec<
+        HashMap<
+            usize,
             std::rc::Weak<
                 RefCell<
                     crate::mechanical_port::source::animation::state_machine_instance::StateMachineInstance,
@@ -236,7 +237,7 @@ impl Default for RuntimeArtboardDirtyHandle {
             bound_machines: RefCell::new(Vec::new()),
             owes_time: Cell::new(false),
             has_deferred_gesture_cancel: Cell::new(false),
-            deferred_gesture_cancels: RefCell::new(Vec::new()),
+            deferred_gesture_cancels: RefCell::new(HashMap::new()),
         }))
     }
 }
@@ -305,11 +306,8 @@ impl RuntimeArtboardDirtyHandle {
         >,
     ) {
         let mut pending = self.0.deferred_gesture_cancels.borrow_mut();
-        pending.retain(|known| known.strong_count() > 0);
-        if !pending.iter().any(|known| known.ptr_eq(&machine)) {
-            pending.push(machine);
-        }
-        self.0.has_deferred_gesture_cancel.set(!pending.is_empty());
+        pending.insert(std::rc::Weak::as_ptr(&machine) as usize, machine);
+        self.0.has_deferred_gesture_cancel.set(true);
     }
     /// Our layer (UNIV-8279): consume any deferred gesture cancel queued for
     /// `machine`, returning whether it should cancel active gestures now.
@@ -325,18 +323,10 @@ impl RuntimeArtboardDirtyHandle {
             return false;
         }
         let mut pending = self.0.deferred_gesture_cancels.borrow_mut();
-        let mut matched = false;
-        pending.retain(|known| {
-            if known.strong_count() == 0 {
-                return false;
-            }
-            if known.ptr_eq(machine) {
-                matched = true;
-                false
-            } else {
-                true
-            }
-        });
+        let key = std::rc::Weak::as_ptr(machine) as usize;
+        let matched = pending
+            .remove(&key)
+            .is_some_and(|known| known.ptr_eq(machine) && known.strong_count() > 0);
         self.0.has_deferred_gesture_cancel.set(!pending.is_empty());
         matched
     }
@@ -356,7 +346,7 @@ impl RuntimeArtboardDirtyHandle {
             let mut pending = self.0.deferred_gesture_cancels.borrow_mut();
             let taken = std::mem::take(&mut *pending);
             self.0.has_deferred_gesture_cancel.set(false);
-            taken.into_iter().filter_map(|w| w.upgrade()).collect()
+            taken.into_values().filter_map(|w| w.upgrade()).collect()
         };
         let mut still_borrowed = Vec::new();
         for machine in candidates {
@@ -369,9 +359,7 @@ impl RuntimeArtboardDirtyHandle {
         if !still_borrowed.is_empty() {
             let mut pending = self.0.deferred_gesture_cancels.borrow_mut();
             for weak in still_borrowed {
-                if !pending.iter().any(|known| known.ptr_eq(&weak)) {
-                    pending.push(weak);
-                }
+                pending.insert(std::rc::Weak::as_ptr(&weak) as usize, weak);
             }
             self.0.has_deferred_gesture_cancel.set(!pending.is_empty());
         }

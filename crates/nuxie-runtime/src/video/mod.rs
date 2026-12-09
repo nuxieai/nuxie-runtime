@@ -72,14 +72,16 @@ pub fn sleeping_boards_and_objects(
     let mut board_sleeping: HashMap<CoreHandle, bool> = HashMap::with_capacity(boards.len());
     let mut objects_cache: HashMap<CoreHandle, HashSet<CoreHandle>> = HashMap::new();
     let mut chain: Vec<(CoreHandle, CoreHandle, CoreHandle)> = Vec::new();
+    let mut chain_set: HashSet<CoreHandle> = HashSet::new();
 
     for board in boards {
         if board_sleeping.contains_key(board) {
             continue;
         }
         chain.clear();
+        chain_set.clear();
         let mut current = board.clone();
-        let mut base_sleeping = false;
+        let base_sleeping;
         loop {
             if let Some(&known) = board_sleeping.get(&current) {
                 base_sleeping = known;
@@ -102,11 +104,12 @@ pub fn sleeping_boards_and_objects(
                 break;
             };
             // Break cycles defensively if host ancestry ever looped.
-            if parent_board == current || chain.iter().any(|(seen, _, _)| *seen == parent_board) {
+            if parent_board == current || chain_set.contains(&parent_board) {
                 board_sleeping.insert(current, false);
                 base_sleeping = false;
                 break;
             }
+            chain_set.insert(current.clone());
             chain.push((current, host, parent_board.clone()));
             current = parent_board;
         }

@@ -618,6 +618,12 @@ impl CoreCapabilities for Video {
         Some(&mut self.image.file_asset_referencer)
     }
     fn file_asset_referencer_asset_updated(&mut self) -> bool {
+        if let Some((width, height)) = self.image.file_asset_referencer.asset().and_then(|asset| {
+            asset.with_downcast::<VideoAsset, _>(|a| (a.base.base.width(), a.base.base.height()))
+        }) {
+            self.image.set_runtime_size(width, height);
+        }
+        self.image.asset_updated();
         true
     }
     fn drawable_draw(&mut self, renderer: &mut Renderer) -> bool {

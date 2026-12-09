@@ -125,6 +125,15 @@ impl<const TYPE: u16> CssRecord<TYPE> {
     pub fn flight_key(&self) -> u32 {
         self.flight_key
     }
+    /// Write `LayoutCssStyle`'s `flightKey` (61108) cleanly outside numeric
+    /// slots so command batches can assign or clear a box's flight key.
+    pub(crate) fn set_flight_key(&mut self, value: u32, completion: &mut PropertySetterCompletion) {
+        if TYPE != keys::LAYOUT_CSS_STYLE || self.flight_key == value {
+            return;
+        }
+        self.flight_key = value;
+        completion.record(CoreObject::core(self), keys::FLIGHT_KEY);
+    }
     /// `LayoutCssStyle`'s pressed-look background color (ARGB), or `None` when
     /// unset (UNIV-7604).
     pub fn press_background_color(&self) -> Option<u32> {
@@ -589,6 +598,31 @@ pub(crate) fn get_property(object: &dyn Any, key: u16) -> Option<f32> {
     }
     try_get!(LayoutCssStyle, BoxBorder, BoxGradient, BoxShadow, BoxPaint);
     None
+}
+
+pub(crate) fn set_uint_property(
+    object: &mut dyn Any,
+    key: u16,
+    value: u32,
+    completion: &mut PropertySetterCompletion,
+) -> bool {
+    if key == keys::FLIGHT_KEY {
+        if let Some(record) = object.downcast_mut::<LayoutCssStyle>() {
+            record.set_flight_key(value, completion);
+            return true;
+        }
+        return false;
+    }
+    set_property(object, key, value as f32, completion)
+}
+
+pub(crate) fn get_uint_property(object: &dyn Any, key: u16) -> Option<u32> {
+    if key == keys::FLIGHT_KEY {
+        return object
+            .downcast_ref::<LayoutCssStyle>()
+            .map(LayoutCssStyle::flight_key);
+    }
+    get_property(object, key).map(|value| value.max(0.0) as u32)
 }
 
 pub(crate) fn set_color_property(

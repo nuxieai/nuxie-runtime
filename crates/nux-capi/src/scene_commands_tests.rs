@@ -2858,3 +2858,448 @@ fn driver_report_projects_mounted_row_motion_ended_and_command_events() {
         driver.reports
     );
 }
+
+#[test]
+fn empty_file_capi_surface_registers_assets_builds_tree_handles_press_draws_and_visits_videos() {
+    use crate::*;
+    use nuxie::page_player::ObjectRef;
+
+    fn prop(type_name: &str, name: &str) -> u16 {
+        let def = nuxie_schema::definition_by_name(type_name)
+            .unwrap_or_else(|| panic!("type {type_name}"));
+        std::iter::once(def)
+            .chain(
+                def.ancestors
+                    .iter()
+                    .filter_map(|ancestor| nuxie_schema::definition_by_name(ancestor)),
+            )
+            .flat_map(|d| d.properties)
+            .find(|p| p.name == name)
+            .unwrap_or_else(|| panic!("property {type_name}.{name}"))
+            .key
+            .int
+    }
+
+    unsafe extern "C" fn decode_stub_image(
+        _user_data: *mut c_void,
+        data: *const u8,
+        len: usize,
+        out_width: *mut u32,
+        out_height: *mut u32,
+    ) -> u64 {
+        if data.is_null() || len < 4 {
+            return 0;
+        }
+        unsafe {
+            *out_width = 48;
+            *out_height = 32;
+        }
+        77
+    }
+
+    unsafe extern "C" fn log_draw_image(
+        user_data: *mut c_void,
+        image: u64,
+        _sampler: NuxImageSampler,
+        _blend_mode: u8,
+        _opacity: f32,
+    ) {
+        let log = unsafe { &*user_data.cast::<DrawLog>() };
+        log.borrow_mut().push(format!("image({image})"));
+    }
+
+    unsafe extern "C" fn collect_videos(user_data: *mut c_void, info: *const NuxVideoInfo) {
+        let seen = unsafe { &mut *user_data.cast::<Vec<(usize, String)>>() };
+        let info = unsafe { &*info };
+        let key = if info.source_key.data.is_null() || info.source_key.len == 0 {
+            String::new()
+        } else {
+            let bytes = unsafe {
+                std::slice::from_raw_parts(info.source_key.data.cast::<u8>(), info.source_key.len)
+            };
+            String::from_utf8_lossy(bytes).into_owned()
+        };
+        seen.push((info.component_id, key));
+    }
+
+    let font_bytes: &[u8] = include_bytes!("../../../fixtures/fonts/roboto-input.ttf");
+    let log = Box::new(DrawLog::default());
+    let callbacks = NuxRenderCallbacks {
+        user_data: std::ptr::from_ref::<DrawLog>(&log).cast_mut().cast(),
+        save: Some(log_save),
+        restore: Some(log_restore),
+        transform: Some(log_transform),
+        modulate_opacity: Some(log_opacity),
+        render_paint_color: Some(log_color),
+        draw_path: Some(log_draw),
+        decode_image: Some(decode_stub_image),
+        draw_image: Some(log_draw_image),
+        ..NuxRenderCallbacks::default()
+    };
+
+    let mut file = std::ptr::null_mut();
+    let mut instance = std::ptr::null_mut();
+    let mut player = std::ptr::null_mut();
+    unsafe {
+        // Invalid dimensions refused.
+        assert_eq!(
+            nux_file_new_empty(-1.0, 100.0, &callbacks, &mut file),
+            NuxStatus::InvalidArgument
+        );
+        assert!(file.is_null());
+
+        // Construct empty CSS-mode file with zero .riv bytes.
+        assert_eq!(
+            nux_file_new_empty(320.0, 200.0, &callbacks, &mut file),
+            NuxStatus::Ok
+        );
+        assert!(!file.is_null());
+
+        let mut board_count = 0;
+        assert_eq!(
+            nux_file_artboard_count(file, &mut board_count),
+            NuxStatus::Ok
+        );
+        assert_eq!(board_count, 1);
+
+        let mut sm_count = 0;
+        assert_eq!(
+            nux_file_artboard_state_machine_count(file, 0, &mut sm_count),
+            NuxStatus::Ok
+        );
+        assert_eq!(sm_count, 1);
+
+        // Register font, placeholder image, and video directly on NuxFile.
+        assert_eq!(
+            nux_file_register_font(
+                file,
+                NuxStringView::from_static("sans"),
+                font_bytes.as_ptr(),
+                font_bytes.len(),
+            ),
+            NuxStatus::Ok
+        );
+        assert_eq!(
+            nux_file_register_image(
+                file,
+                NuxStringView::from_static("pic"),
+                std::ptr::null(),
+                0,
+                48.0,
+                32.0,
+            ),
+            NuxStatus::Ok
+        );
+        let mp4 = b"ftypmp42";
+        assert_eq!(
+            nux_file_register_video(
+                file,
+                NuxStringView::from_static("vid"),
+                mp4.as_ptr(),
+                mp4.len(),
+                NuxStringView::from_static("cdn://vid.mp4"),
+                NuxStringView::from_static("video/mp4"),
+                120.0,
+                80.0,
+            ),
+            NuxStatus::Ok
+        );
+        let mut asset_count = 0;
+        assert_eq!(nux_file_asset_count(file, &mut asset_count), NuxStatus::Ok);
+        assert_eq!(asset_count, 3);
+
+        // Late-arriving image bytes update "pic" in place without adding a 4th asset.
+        let fake_png = b"\x89PNG";
+        assert_eq!(
+            nux_file_register_image(
+                file,
+                NuxStringView::from_static("pic"),
+                fake_png.as_ptr(),
+                fake_png.len(),
+                48.0,
+                32.0,
+            ),
+            NuxStatus::Ok
+        );
+        assert_eq!(nux_file_asset_count(file, &mut asset_count), NuxStatus::Ok);
+        assert_eq!(asset_count, 3);
+
+        assert_eq!(
+            nux_artboard_instance_new(file, 0, &mut instance),
+            NuxStatus::Ok
+        );
+        assert_eq!(nux_player_new_default(instance, &mut player), NuxStatus::Ok);
+        assert_eq!(
+            nux_player_layout_size_set(player, 320.0, 200.0),
+            NuxStatus::Ok
+        );
+        assert_eq!(nux_player_enable_semantics(player), NuxStatus::Ok);
+
+        let build = vec![
+            Command::Create {
+                id: 10,
+                kind: kind("LayoutComponent"),
+                parent: Some(ObjectRef::Loaded(0)),
+                after: None,
+            },
+            Command::Create {
+                id: 11,
+                kind: kind("LayoutComponentStyle"),
+                parent: Some(ObjectRef::Id(10)),
+                after: None,
+            },
+            Command::Create {
+                id: 12,
+                kind: kind("LayoutCssStyle"),
+                parent: Some(ObjectRef::Id(10)),
+                after: Some(ObjectRef::Id(11)),
+            },
+            Command::Set {
+                object: ObjectRef::Id(10),
+                property: prop("LayoutComponent", "styleId"),
+                value: CommandValue::Id(ObjectRef::Id(11)),
+            },
+            Command::Set {
+                object: ObjectRef::Id(12),
+                property: prop("LayoutCssStyle", "display"),
+                value: CommandValue::Unsigned(1),
+            },
+            Command::Set {
+                object: ObjectRef::Id(12),
+                property: prop("LayoutCssStyle", "flexDirection"),
+                value: CommandValue::Unsigned(2),
+            },
+            Command::Set {
+                object: ObjectRef::Id(12),
+                property: prop("LayoutCssStyle", "width"),
+                value: CommandValue::Number(320.0),
+            },
+            Command::Set {
+                object: ObjectRef::Id(12),
+                property: prop("LayoutCssStyle", "widthKind"),
+                value: CommandValue::Unsigned(1),
+            },
+            Command::Set {
+                object: ObjectRef::Id(12),
+                property: prop("LayoutCssStyle", "height"),
+                value: CommandValue::Number(200.0),
+            },
+            Command::Set {
+                object: ObjectRef::Id(12),
+                property: prop("LayoutCssStyle", "heightKind"),
+                value: CommandValue::Unsigned(1),
+            },
+            // Pressable button with flightKey set via Command::Set
+            Command::Create {
+                id: 20,
+                kind: kind("LayoutComponent"),
+                parent: Some(ObjectRef::Id(10)),
+                after: None,
+            },
+            Command::Create {
+                id: 21,
+                kind: kind("LayoutComponentStyle"),
+                parent: Some(ObjectRef::Id(20)),
+                after: None,
+            },
+            Command::Create {
+                id: 22,
+                kind: kind("LayoutCssStyle"),
+                parent: Some(ObjectRef::Id(20)),
+                after: Some(ObjectRef::Id(21)),
+            },
+            Command::Set {
+                object: ObjectRef::Id(20),
+                property: prop("LayoutComponent", "styleId"),
+                value: CommandValue::Id(ObjectRef::Id(21)),
+            },
+            Command::Set {
+                object: ObjectRef::Id(22),
+                property: prop("LayoutCssStyle", "width"),
+                value: CommandValue::Number(100.0),
+            },
+            Command::Set {
+                object: ObjectRef::Id(22),
+                property: prop("LayoutCssStyle", "widthKind"),
+                value: CommandValue::Unsigned(1),
+            },
+            Command::Set {
+                object: ObjectRef::Id(22),
+                property: prop("LayoutCssStyle", "height"),
+                value: CommandValue::Number(40.0),
+            },
+            Command::Set {
+                object: ObjectRef::Id(22),
+                property: prop("LayoutCssStyle", "heightKind"),
+                value: CommandValue::Unsigned(1),
+            },
+            Command::Set {
+                object: ObjectRef::Id(22),
+                property: prop("LayoutCssStyle", "pressable"),
+                value: CommandValue::Unsigned(1),
+            },
+            Command::Set {
+                object: ObjectRef::Id(22),
+                property: prop("LayoutCssStyle", "flightKey"),
+                value: CommandValue::Unsigned(99),
+            },
+            Command::Create {
+                id: 23,
+                kind: kind("Fill"),
+                parent: Some(ObjectRef::Id(20)),
+                after: Some(ObjectRef::Id(22)),
+            },
+            Command::Create {
+                id: 24,
+                kind: kind("SolidColor"),
+                parent: Some(ObjectRef::Id(23)),
+                after: None,
+            },
+            Command::Set {
+                object: ObjectRef::Id(24),
+                property: prop("SolidColor", "colorValue"),
+                value: CommandValue::Color(0xFFFF_0000),
+            },
+            // Image using registered "pic"
+            Command::Create {
+                id: 30,
+                kind: kind("Image"),
+                parent: Some(ObjectRef::Id(10)),
+                after: Some(ObjectRef::Id(20)),
+            },
+            Command::Set {
+                object: ObjectRef::Id(30),
+                property: prop("Image", "assetId"),
+                value: CommandValue::Asset("pic".to_owned()),
+            },
+            // Video using registered "vid"
+            Command::Create {
+                id: 40,
+                kind: kind("Video"),
+                parent: Some(ObjectRef::Id(10)),
+                after: Some(ObjectRef::Id(30)),
+            },
+            Command::Set {
+                object: ObjectRef::Id(40),
+                property: prop("Video", "assetId"),
+                value: CommandValue::Asset("vid".to_owned()),
+            },
+        ];
+
+        let mut driver = Driver {
+            calls: vec![Call::Apply {
+                bytes: encode_commands(&build).expect("encode build"),
+                path: Vec::new(),
+            }],
+            ..Driver::default()
+        };
+        let table = NuxPlayerDriver {
+            struct_size: size_of_u32::<NuxPlayerDriver>(),
+            context: (&raw mut driver).cast(),
+            drive: Some(drive),
+            release: None,
+        };
+        assert_eq!(nux_player_driver_set(player, &table), NuxStatus::Ok);
+
+        // Step 0: build tree & draw.
+        let mut step_result = std::ptr::null_mut();
+        assert_eq!(
+            nux_player_step(player, &NuxPlayerStep::default(), &mut step_result),
+            NuxStatus::Ok
+        );
+        nux_player_step_result_free(step_result);
+        assert_eq!(driver.read.len(), 1);
+        assert_eq!(driver.read[0].refusal, NUX_SCENE_COMMAND_REFUSAL_NONE);
+
+        assert_eq!(nux_artboard_instance_draw(instance), NuxStatus::Ok);
+        let ops = log.borrow();
+        assert!(
+            ops.iter().any(|op| op.starts_with("draw")),
+            "expected button fill draw, got {:?}",
+            *ops
+        );
+        assert!(
+            ops.iter().any(|op| op == "image(77)"),
+            "expected registered image draw, got {:?}",
+            *ops
+        );
+        drop(ops);
+
+        // Videos enumerated through nux_player_visit_videos.
+        let mut videos: Vec<(usize, String)> = Vec::new();
+        assert_eq!(
+            nux_player_visit_videos(player, Some(collect_videos), (&raw mut videos).cast()),
+            NuxStatus::Ok
+        );
+        assert_eq!(videos.len(), 1);
+        assert_eq!(videos[0].1, "cdn://vid.mp4");
+
+        // Tap on the command-built pressable button (50, 20).
+        let pointers = [
+            NuxPlayerPointerEvent {
+                kind: NUX_PLAYER_POINTER_KIND_DOWN,
+                x: 50.0,
+                y: 20.0,
+                pointer_id: 0,
+                timestamp_seconds: 0.0,
+            },
+            NuxPlayerPointerEvent {
+                kind: NUX_PLAYER_POINTER_KIND_UP,
+                x: 50.0,
+                y: 20.0,
+                pointer_id: 0,
+                timestamp_seconds: 0.05,
+            },
+        ];
+        let step_tap = NuxPlayerStep {
+            pointers: pointers.as_ptr(),
+            pointer_count: pointers.len(),
+            ..NuxPlayerStep::default()
+        };
+        let mut tap_result = std::ptr::null_mut();
+        assert_eq!(
+            nux_player_step(player, &step_tap, &mut tap_result),
+            NuxStatus::Ok
+        );
+        let mut info = NuxPlayerStepInfo::default();
+        assert_eq!(
+            nux_player_step_result_info(tap_result, &mut info),
+            NuxStatus::Ok
+        );
+        assert!(
+            info.press_count >= 1,
+            "expected tap press on empty-surface button"
+        );
+        nux_player_step_result_free(tap_result);
+
+        // Sleep the container row via command buffer -> video leaves nux_player_visit_videos.
+        driver.calls = vec![Call::Apply {
+            bytes: encode_commands(&[Command::Sleep {
+                ids: vec![ObjectRef::Id(10)],
+                asleep: true,
+            }])
+            .expect("encode sleep"),
+            path: Vec::new(),
+        }];
+        let mut sleep_result = std::ptr::null_mut();
+        assert_eq!(
+            nux_player_step(player, &NuxPlayerStep::default(), &mut sleep_result),
+            NuxStatus::Ok
+        );
+        nux_player_step_result_free(sleep_result);
+        videos.clear();
+        assert_eq!(
+            nux_player_visit_videos(player, Some(collect_videos), (&raw mut videos).cast()),
+            NuxStatus::Ok
+        );
+        assert!(
+            videos.is_empty(),
+            "sleeping container drops video from visitor"
+        );
+
+        assert_eq!(nux_player_driver_clear(player), NuxStatus::Ok);
+        assert_eq!(nux_player_free(player), NuxStatus::Ok);
+        assert_eq!(nux_artboard_instance_free(instance), NuxStatus::Ok);
+        assert_eq!(nux_file_free(file), NuxStatus::Ok);
+    }
+}

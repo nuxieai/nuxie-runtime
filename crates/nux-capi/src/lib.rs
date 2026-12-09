@@ -2184,6 +2184,331 @@ fn import_callback_file(
     })
 }
 
+fn empty_surface_metadata() -> FileMetadataCatalog {
+    FileMetadataCatalog {
+        artboards: vec![ArtboardMetadata {
+            name: b"main".to_vec().into_boxed_slice(),
+            animations: Vec::new(),
+            state_machines: vec![b"main".to_vec().into_boxed_slice()],
+        }],
+        assets: Vec::new(),
+    }
+}
+
+fn check_renderer_domain_current(domain: &RendererDomainBinding) -> Result<(), NuxStatus> {
+    match domain {
+        RendererDomainBinding::Callbacks { .. } => Ok(()),
+        #[cfg(all(feature = "apple-metal", any(target_os = "ios", target_os = "macos")))]
+        RendererDomainBinding::Metal { domain, generation } => {
+            if domain.generation.load(std::sync::atomic::Ordering::Relaxed) != *generation {
+                Err(NuxStatus::InvalidArgument)
+            } else {
+                Ok(())
+            }
+        }
+        #[cfg(feature = "android-vulkan")]
+        RendererDomainBinding::AndroidVulkan { domain, generation } => {
+            if domain.generation.load(std::sync::atomic::Ordering::Relaxed) != *generation {
+                Err(NuxStatus::InvalidArgument)
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
+fn map_asset_register_error(error: nuxie::AssetRegisterError) -> NuxStatus {
+    match error {
+        nuxie::AssetRegisterError::EmptyName
+        | nuxie::AssetRegisterError::InvalidDimensions
+        | nuxie::AssetRegisterError::EmptyBytes
+        | nuxie::AssetRegisterError::AmbiguousAsset => NuxStatus::InvalidArgument,
+        nuxie::AssetRegisterError::DecodeFailed => NuxStatus::ImportError,
+        nuxie::AssetRegisterError::LimitExceeded => NuxStatus::LimitExceeded,
+    }
+}
+
+#[cfg(any(
+    all(feature = "apple-metal", any(target_os = "ios", target_os = "macos")),
+    feature = "android-vulkan"
+))]
+pub(crate) fn create_empty_file_with_factory(
+    width: f32,
+    height: f32,
+    factory: &mut dyn nuxie::Factory,
+    renderer_domain: RendererDomainBinding,
+) -> Result<NuxFile, NuxStatus> {
+    if !width.is_finite() || !height.is_finite() || width < 0.0 || height < 0.0 {
+        return Err(NuxStatus::InvalidArgument);
+    }
+    let file = nuxie::new_empty_native(factory, width, height, None)
+        .map_err(|_| NuxStatus::RuntimeError)?;
+    Ok(NuxFile {
+        file,
+        metadata: empty_surface_metadata(),
+        view_model_catalog: Arc::new(NuxViewModelCatalog::empty()),
+        #[cfg(feature = "scripting")]
+        scripted: None,
+        owner_thread: thread::current().id(),
+        data_binding_provenance: Arc::new(()),
+        renderer_domain,
+        #[cfg(any(
+            all(feature = "apple-metal", any(target_os = "ios", target_os = "macos")),
+            feature = "android-vulkan"
+        ))]
+        asset_hooks: None,
+    })
+}
+
+fn create_empty_callback_file(
+    width: f32,
+    height: f32,
+    callbacks: NuxRenderCallbacks,
+) -> Result<NuxFile, NuxStatus> {
+    if !width.is_finite() || !height.is_finite() || width < 0.0 || height < 0.0 {
+        return Err(NuxStatus::InvalidArgument);
+    }
+    let table = Arc::new(callbacks);
+    let mut factory = PersistentFactory::new(CallbackFactory::new(callbacks));
+    let file = nuxie::new_empty_native(&mut factory, width, height, None)
+        .map_err(|_| NuxStatus::RuntimeError)?;
+    Ok(NuxFile {
+        file,
+        metadata: empty_surface_metadata(),
+        view_model_catalog: Arc::new(NuxViewModelCatalog::empty()),
+        #[cfg(feature = "scripting")]
+        scripted: None,
+        owner_thread: thread::current().id(),
+        data_binding_provenance: Arc::new(()),
+        renderer_domain: RendererDomainBinding::Callbacks { table, factory },
+        #[cfg(any(
+            all(feature = "apple-metal", any(target_os = "ios", target_os = "macos")),
+            feature = "android-vulkan"
+        ))]
+        asset_hooks: None,
+    })
+}
+
+/// Construct an empty CSS-mode file with one default artboard ("main") and one
+/// default state machine ("main") backed by callback rendering, without
+/// importing `.riv` scene bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nux_file_new_empty(
+    width: f32,
+    height: f32,
+    callbacks: *const NuxRenderCallbacks,
+    out_file: *mut *mut NuxFile,
+) -> NuxStatus {
+    ffi_guard(NuxStatus::RuntimeError, || {
+        if out_file.is_null() {
+            return NuxStatus::NullArgument;
+        }
+        unsafe {
+            *out_file = ptr::null_mut();
+        }
+        let callbacks = match unsafe { read_render_callbacks(callbacks) } {
+            Ok(callbacks) => callbacks,
+            Err(status) => return status,
+        };
+        match create_empty_callback_file(width, height, callbacks) {
+            Ok(file) => {
+                let handle = Box::into_raw(Box::new(file));
+                register_handle(handle, HandleKind::File, thread::current().id());
+                unsafe {
+                    *out_file = handle;
+                }
+                NuxStatus::Ok
+            }
+            Err(status) => status,
+        }
+    })
+}
+
+/// Register or update a decoded font asset by name directly on `file`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nux_file_register_font(
+    file: *mut NuxFile,
+    name: NuxStringView,
+    bytes: *const u8,
+    len: usize,
+) -> NuxStatus {
+    ffi_guard(NuxStatus::RuntimeError, || {
+        let _file_call = enter_status_handle!(file, HandleKind::File);
+        let Some(file) = (unsafe { file.as_mut() }) else {
+            return NuxStatus::NullArgument;
+        };
+        if let Err(status) = check_renderer_domain_current(&file.renderer_domain) {
+            return status;
+        }
+        if bytes.is_null() && len != 0 {
+            return NuxStatus::NullArgument;
+        }
+        let bytes = if len == 0 {
+            &[]
+        } else {
+            unsafe { slice::from_raw_parts(bytes, len) }
+        };
+        match with_utf8_view(name, |name| {
+            let (index, is_new) = file
+                .file
+                .with_file_mut(|inner| inner.register_font(name, bytes))
+                .map_err(map_asset_register_error)?;
+            if is_new {
+                file.metadata.assets.push(FileAssetMetadata {
+                    ordinal: index as usize,
+                    kind: NUX_FILE_ASSET_KIND_FONT,
+                    authored_id: Some(index),
+                    name: name.as_bytes().to_vec().into_boxed_slice(),
+                    file_extension: b"ttf".to_vec().into_boxed_slice(),
+                    is_embedded: true,
+                    has_contents_record: true,
+                    required_provider_flags: 0,
+                });
+            }
+            Ok(())
+        }) {
+            Ok(Ok(())) => NuxStatus::Ok,
+            Ok(Err(status)) | Err(status) => status,
+        }
+    })
+}
+
+/// Register or update an image asset by name directly on `file`. Passing empty
+/// bytes with positive `width` and `height` registers a sized placeholder whose
+/// picture can be supplied in a later call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nux_file_register_image(
+    file: *mut NuxFile,
+    name: NuxStringView,
+    bytes: *const u8,
+    len: usize,
+    width: f32,
+    height: f32,
+) -> NuxStatus {
+    ffi_guard(NuxStatus::RuntimeError, || {
+        let _file_call = enter_status_handle!(file, HandleKind::File);
+        let Some(file) = (unsafe { file.as_mut() }) else {
+            return NuxStatus::NullArgument;
+        };
+        if let Err(status) = check_renderer_domain_current(&file.renderer_domain) {
+            return status;
+        }
+        if bytes.is_null() && len != 0 {
+            return NuxStatus::NullArgument;
+        }
+        let bytes = if len == 0 {
+            &[]
+        } else {
+            unsafe { slice::from_raw_parts(bytes, len) }
+        };
+        match with_utf8_view(name, |name| {
+            let (index, is_new) = file
+                .file
+                .with_file_mut(|inner| inner.register_image(name, bytes, width, height))
+                .map_err(map_asset_register_error)?;
+            let has_bytes = !bytes.is_empty();
+            let provider_flags = NUX_FILE_ASSET_PROVIDER_IMAGE_DECODE
+                | if has_bytes {
+                    0
+                } else {
+                    NUX_FILE_ASSET_PROVIDER_EXTERNAL_BYTES
+                };
+            if is_new {
+                file.metadata.assets.push(FileAssetMetadata {
+                    ordinal: index as usize,
+                    kind: NUX_FILE_ASSET_KIND_IMAGE,
+                    authored_id: Some(index),
+                    name: name.as_bytes().to_vec().into_boxed_slice(),
+                    file_extension: b"png".to_vec().into_boxed_slice(),
+                    is_embedded: has_bytes,
+                    has_contents_record: has_bytes,
+                    required_provider_flags: provider_flags,
+                });
+            } else if has_bytes && let Some(entry) = file.metadata.assets.get_mut(index as usize) {
+                entry.is_embedded = true;
+                entry.has_contents_record = true;
+                entry.required_provider_flags = NUX_FILE_ASSET_PROVIDER_IMAGE_DECODE;
+            }
+            Ok(())
+        }) {
+            Ok(Ok(())) => NuxStatus::Ok,
+            Ok(Err(status)) | Err(status) => status,
+        }
+    })
+}
+
+/// Register or update a video asset by name directly on `file`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nux_file_register_video(
+    file: *mut NuxFile,
+    name: NuxStringView,
+    bytes: *const u8,
+    len: usize,
+    source_key: NuxStringView,
+    content_type: NuxStringView,
+    width: f32,
+    height: f32,
+) -> NuxStatus {
+    ffi_guard(NuxStatus::RuntimeError, || {
+        let _file_call = enter_status_handle!(file, HandleKind::File);
+        let Some(file) = (unsafe { file.as_mut() }) else {
+            return NuxStatus::NullArgument;
+        };
+        if let Err(status) = check_renderer_domain_current(&file.renderer_domain) {
+            return status;
+        }
+        if bytes.is_null() && len != 0 {
+            return NuxStatus::NullArgument;
+        }
+        let bytes = if len == 0 {
+            None
+        } else {
+            Some(unsafe { slice::from_raw_parts(bytes, len) })
+        };
+        match with_utf8_view(name, |name| {
+            with_utf8_view(source_key, |source_key| {
+                with_utf8_view(content_type, |content_type| {
+                    let (index, is_new) = file
+                        .file
+                        .with_file_mut(|inner| {
+                            inner.register_video(
+                                name,
+                                bytes,
+                                source_key,
+                                content_type,
+                                width,
+                                height,
+                            )
+                        })
+                        .map_err(map_asset_register_error)?;
+                    let has_bytes = bytes.is_some();
+                    if is_new {
+                        file.metadata.assets.push(FileAssetMetadata {
+                            ordinal: index as usize,
+                            kind: NUX_FILE_ASSET_KIND_VIDEO,
+                            authored_id: Some(index),
+                            name: name.as_bytes().to_vec().into_boxed_slice(),
+                            file_extension: b"mp4".to_vec().into_boxed_slice(),
+                            is_embedded: has_bytes,
+                            has_contents_record: has_bytes,
+                            required_provider_flags: NUX_FILE_ASSET_PROVIDER_VIDEO_PLAYBACK,
+                        });
+                    } else if has_bytes
+                        && let Some(entry) = file.metadata.assets.get_mut(index as usize)
+                    {
+                        entry.is_embedded = true;
+                        entry.has_contents_record = true;
+                    }
+                    Ok(())
+                })
+            })
+        }) {
+            Ok(Ok(Ok(Ok(())))) => NuxStatus::Ok,
+            Ok(Ok(Ok(Err(status)))) | Ok(Ok(Err(status))) | Ok(Err(status)) | Err(status) => status,
+        }
+    })
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nux_file_import(
     bytes: *const u8,

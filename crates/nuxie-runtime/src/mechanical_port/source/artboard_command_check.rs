@@ -623,7 +623,7 @@ impl Artboard {
                         let mut physics = physics_named(root, *property, value)
                             .transpose()
                             .map_err(refuse)?
-                            .map(|found| found.map(PlannedPhysics::Handle));
+                            .map(|found| found.map(|handle| PlannedPhysics::Handle(handle, 0)));
                         if listed(READ_AT_LOAD, kind, *property) {
                             return Err(refuse(BatchProblem::ReadOnlyAtLoad {
                                 property: *property,
@@ -653,7 +653,7 @@ impl Artboard {
                                     }
                                     physics = Some(Some(match &named {
                                         Target::Existing(handle, _) => {
-                                            PlannedPhysics::Handle(handle.clone())
+                                            PlannedPhysics::Handle(handle.clone(), sets.len())
                                         }
                                         Target::New(index) => PlannedPhysics::New(*index),
                                     }));

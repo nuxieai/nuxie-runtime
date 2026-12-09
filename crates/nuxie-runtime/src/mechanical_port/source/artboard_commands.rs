@@ -2168,11 +2168,12 @@ pub(super) enum Target {
 }
 
 /// The scroll physics a created `ScrollConstraint`'s `physicsId` resolved to:
-/// either a live handle (from the file's backboard or an existing command-created
-/// `ScrollPhysics`) or a `ScrollPhysics` created in this same batch.
+/// either a live handle (from the file's backboard with `set_limit == 0`, or an
+/// existing command-created `ScrollPhysics` snapshotted after `plan.sets[..set_limit]`)
+/// or a `ScrollPhysics` created in this same batch.
 #[derive(Clone, Debug)]
 pub(super) enum PlannedPhysics {
-    Handle(CoreHandle),
+    Handle(CoreHandle, usize),
     New(usize),
 }
 
@@ -2982,12 +2983,66 @@ impl Artboard {
         // Each scroll constraint a `Set` named physics for takes its own
         // clone of the named physics (from the file or from a command-created
         // `ScrollPhysics`), before it is attached, as import clones the one it
-        // names. A drop of the constraint, the take-back below among them,
-        // removes the clone with it.
+        // names. When a batch updates an existing `ScrollPhysics` template and
+        // attaches a new `ScrollConstraint` to it in the same batch, advance a
+        // shadow copy through `plan.sets[..set_limit]` in a single O(C + S)
+        // pass so each constraint sees the template state at its own command
+        // point while leaving the live template untouched if attach rolls back.
+        let mut staged_by_limit: Vec<Vec<usize>> = Vec::new();
+        let mut referenced_existing_physics: HashSet<CoreHandle> = HashSet::new();
+        for (index, created) in plan.creates.iter().enumerate() {
+            if let Some(PlannedPhysics::Handle(source, set_limit)) = &created.physics
+                && *set_limit > 0
+            {
+                if staged_by_limit.is_empty() {
+                    staged_by_limit.resize_with(plan.sets.len() + 1, Vec::new);
+                }
+                referenced_existing_physics.insert(source.clone());
+                staged_by_limit[*set_limit].push(index);
+            }
+        }
+        let mut shadow_physics: HashMap<CoreHandle, CoreHandle> = HashMap::new();
+        if !staged_by_limit.is_empty() {
+            for (set_index, set) in plan.sets.iter().enumerate() {
+                if referenced_existing_physics.contains(&set.object) {
+                    let shadow = shadow_physics.entry(set.object.clone()).or_insert_with(|| {
+                        set.object
+                            .clone_occurrence()
+                            .expect("scroll physics is cloneable")
+                    });
+                    let written = shadow
+                        .with_mut(|object| {
+                            write_field(object, set.property, &set.value, set.id_slot)
+                        })
+                        .unwrap_or(false);
+                    debug_assert!(written, "checked Set on ScrollPhysics must write");
+                }
+                for &create_index in &staged_by_limit[set_index + 1] {
+                    let created = &plan.creates[create_index];
+                    if let (Some(PlannedPhysics::Handle(source, _)), Some(handle)) =
+                        (&created.physics, &created.handle)
+                    {
+                        let effective = shadow_physics.get(source).unwrap_or(source);
+                        let clone = effective
+                            .clone_occurrence()
+                            .expect("scroll physics is cloneable");
+                        let set = handle.with_downcast_mut::<
+                            crate::mechanical_port::source::constraints::scrolling::scroll_constraint::ScrollConstraint,
+                            _,
+                        >(|scroll| scroll.set_physics(clone));
+                        debug_assert!(set.is_some(), "only a scroll constraint names physics");
+                    }
+                }
+            }
+            for (_, shadow) in shadow_physics {
+                shadow.remove_occurrence();
+            }
+        }
         for created in &plan.creates {
             if let (Some(physics), Some(handle)) = (&created.physics, &created.handle) {
                 let source = match physics {
-                    PlannedPhysics::Handle(handle) => handle,
+                    PlannedPhysics::Handle(_, set_limit) if *set_limit > 0 => continue,
+                    PlannedPhysics::Handle(handle, _) => handle,
                     PlannedPhysics::New(index) => plan.creates[*index]
                         .handle
                         .as_ref()

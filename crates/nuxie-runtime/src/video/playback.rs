@@ -142,6 +142,10 @@ pub struct Playback {
     /// so its pictures are refused until ready seeks it there.
     reopening: bool,
     generation: u64,
+    /// Monotonic revision incremented only when the media source itself is
+    /// replaced (`replace_source`), never on ordinary seeks, loop wraps, or
+    /// decoder reclaims.
+    source_generation: u64,
     position: f64,
     duration: Option<f64>,
     first_frame: bool,
@@ -207,6 +211,7 @@ impl Playback {
             ready: false,
             reopening: false,
             generation: 0,
+            source_generation: 0,
             position: 0.0,
             duration: None,
             first_frame: false,
@@ -237,9 +242,14 @@ impl Playback {
     }
     fn replace_source_inner(&mut self, settings: PlaybackSettings) -> Result<u64, PlaybackError> {
         let generation = self.validate_source_replacement(settings)?;
+        let source_generation = self
+            .source_generation
+            .checked_add(1)
+            .ok_or(PlaybackError::InvalidValue)?;
         let suspension_reasons = self.suspension_reasons;
         *self = Self::new(settings);
         self.generation = generation;
+        self.source_generation = source_generation;
         self.suspension_reasons = suspension_reasons;
         self.emit(PlaybackEvent::State(PlaybackState::Opening));
         Ok(generation)
@@ -256,6 +266,9 @@ impl Playback {
         if !settings.valid() {
             return Err(PlaybackError::InvalidValue);
         }
+        self.source_generation
+            .checked_add(1)
+            .ok_or(PlaybackError::InvalidValue)?;
         self.generation
             .checked_add(1)
             .ok_or(PlaybackError::InvalidValue)
@@ -295,6 +308,11 @@ impl Playback {
     }
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+    /// Monotonic counter incremented only when the occurrence's media source
+    /// is replaced (`replace_source`), never on seeks, loops, or reclaims.
+    pub fn source_generation(&self) -> u64 {
+        self.source_generation
     }
     pub fn position(&self) -> f64 {
         self.position

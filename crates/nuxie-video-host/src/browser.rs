@@ -535,12 +535,9 @@ impl crate::scene::Decoder for BrowserPlayer {
 /// are recreated only after readmission; encoded source bytes remain shared.
 pub struct BrowserScenePlayer {
     scene: crate::scene::ScenePlayer<BrowserPlayer>,
-    source: BrowserSource,
+    source: crate::scene::MediaSource,
+    source_generation: u64,
     max_frame_bytes: usize,
-}
-enum BrowserSource {
-    External(String),
-    Embedded(std::sync::Arc<[u8]>, String),
 }
 impl BrowserScenePlayer {
     pub fn clock(&self) -> Option<crate::scene::MediaClock> {
@@ -554,10 +551,15 @@ impl BrowserScenePlayer {
         timeout: f64,
         optional: bool,
     ) -> Result<Self, JsValue> {
+        let scene = crate::scene::ScenePlayer::new(video, timeout, optional)
+            .map_err(|e| JsValue::from_str(&format!("{e:?}")))?;
+        let source_generation = scene
+            .source_generation()
+            .ok_or_else(|| JsValue::from_str("invalid video occurrence"))?;
         Ok(Self {
-            scene: crate::scene::ScenePlayer::new(video, timeout, optional)
-                .map_err(|e| JsValue::from_str(&format!("{e:?}")))?,
-            source: BrowserSource::External(source.into()),
+            scene,
+            source: crate::scene::MediaSource::External(source.into()),
+            source_generation,
             max_frame_bytes,
         })
     }
@@ -580,7 +582,7 @@ impl BrowserScenePlayer {
             .with_downcast::<VideoAsset, _>(|a| a.content_type.clone())
             .ok_or_else(|| JsValue::from_str("missing video content type"))?;
         let mut result = Self::open(video, "", max_frame_bytes, timeout, optional)?;
-        result.source = BrowserSource::Embedded(bytes, mime);
+        result.source = crate::scene::MediaSource::Embedded(bytes, mime);
         Ok(result)
     }
     /// Call from lifecycle callbacks even when frame updates are stopped.
@@ -605,8 +607,34 @@ impl BrowserScenePlayer {
             .scene
             .replace_source(settings)
             .map_err(|e| JsValue::from_str(&format!("{e:?}")))?;
-        self.source = BrowserSource::External(source.into());
+        self.source = crate::scene::MediaSource::External(source.into());
+        self.source_generation = self
+            .scene
+            .source_generation()
+            .ok_or_else(|| JsValue::from_str("invalid video occurrence"))?;
         Ok(generation)
+    }
+    fn refresh_source_if_replaced(&mut self) -> Result<(), JsValue> {
+        let current = self
+            .scene
+            .source_generation()
+            .ok_or_else(|| JsValue::from_str("invalid video occurrence"))?;
+        if current == self.source_generation {
+            return Ok(());
+        }
+        self.scene
+            .close_stale_decoder()
+            .map_err(|error| match error {
+                crate::scene::SceneError::Decoder(error) => error,
+                other => JsValue::from_str(&format!("{other:?}")),
+            })?;
+        if !self.source.refresh_from_video(self.scene.video()) {
+            self.scene.fail_current_generation();
+            self.source_generation = current;
+            return Err(JsValue::from_str("missing replacement video source"));
+        }
+        self.source_generation = current;
+        Ok(())
     }
     pub fn tick(
         &mut self,
@@ -623,15 +651,20 @@ impl BrowserScenePlayer {
                 "HTMLVideoElement requires platform-managed decoding",
             ));
         }
+        if allocation != nuxie_runtime::video::resources::Allocation::Poster
+            && self.scene.can_decode()
+        {
+            self.refresh_source_if_replaced()?;
+        }
         self.scene
             .tick(
                 allocation,
                 now,
                 |generation, _| match &self.source {
-                    BrowserSource::External(url) => {
+                    crate::scene::MediaSource::External(url) => {
                         BrowserPlayer::open(url, generation, self.max_frame_bytes)
                     }
-                    BrowserSource::Embedded(bytes, mime) => {
+                    crate::scene::MediaSource::Embedded(bytes, mime) => {
                         BrowserPlayer::open_embedded(bytes, mime, generation, self.max_frame_bytes)
                     }
                 },

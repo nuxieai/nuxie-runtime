@@ -66,6 +66,60 @@ impl Drop for EmbeddedFile {
     }
 }
 
+#[cfg(any(
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "tvos",
+    target_os = "visionos",
+    test
+))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RefreshError {
+    InvalidSource,
+    MaterializationFailed,
+}
+
+/// Resolve an updated source path (and optional materialized embedded-file
+/// lease) from the video's current `VideoAsset` after an external source
+/// replacement such as `File::register_video`.
+#[cfg(any(
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "tvos",
+    target_os = "visionos",
+    test
+))]
+pub(crate) fn refresh_file_backed_source(
+    video: &nuxie_runtime::source::core::CoreHandle,
+    embedded_cache: Option<(&Path, usize)>,
+) -> Result<Option<(String, Option<EmbeddedFile>)>, RefreshError> {
+    let Some(asset) = crate::scene::read_video_asset_source(video) else {
+        return Err(RefreshError::InvalidSource);
+    };
+    if let Some(bytes) = asset.encoded {
+        if let Some((directory, max_source_bytes)) = embedded_cache {
+            let lease = EmbeddedFile::materialize(directory, &bytes, max_source_bytes)
+                .map_err(|_| RefreshError::MaterializationFailed)?;
+            let path = lease
+                .path()
+                .to_str()
+                .ok_or(RefreshError::InvalidSource)?
+                .to_owned();
+            return Ok(Some((path, Some(lease))));
+        }
+        if !asset.source_key.is_empty() {
+            return Ok(Some((asset.source_key, None)));
+        }
+        return Err(RefreshError::MaterializationFailed);
+    }
+    if !asset.source_key.is_empty() {
+        return Ok(Some((asset.source_key, None)));
+    }
+    Ok(None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

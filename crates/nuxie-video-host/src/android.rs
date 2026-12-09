@@ -486,6 +486,8 @@ pub struct AndroidScenePlayer {
     scene: crate::scene::ScenePlayer<AndroidPlayer>,
     context: GlobalRef,
     source: String,
+    source_generation: u64,
+    embedded_cache: Option<(std::path::PathBuf, usize)>,
     max_frame_bytes: usize,
     audio_policy: u32,
     source_lease: Option<crate::source::EmbeddedFile>,
@@ -523,11 +525,17 @@ impl AndroidScenePlayer {
                 &[],
             )?
             .l()?;
+        let scene = crate::scene::ScenePlayer::new(video, timeout, optional)
+            .map_err(|_| AndroidError::InvalidCommand)?;
+        let source_generation = scene
+            .source_generation()
+            .ok_or(AndroidError::InvalidCommand)?;
         Ok(Self {
-            scene: crate::scene::ScenePlayer::new(video, timeout, optional)
-                .map_err(|_| AndroidError::InvalidCommand)?,
+            scene,
             context: env.new_global_ref(context)?,
             source: source.into(),
+            source_generation,
+            embedded_cache: None,
             max_frame_bytes,
             audio_policy,
             source_lease: None,
@@ -563,6 +571,7 @@ impl AndroidScenePlayer {
             timeout,
             optional,
         )?;
+        result.embedded_cache = Some((directory.to_path_buf(), max_source_bytes));
         result.source_lease = Some(lease);
         Ok(result)
     }
@@ -592,9 +601,54 @@ impl AndroidScenePlayer {
             .replace_source(settings)
             .map_err(|_| AndroidError::InvalidCommand)?;
         self.source = source.into();
+        self.source_generation = self
+            .scene
+            .source_generation()
+            .ok_or(AndroidError::InvalidCommand)?;
         self.audio_policy = settings.audio_policy;
         self.source_lease = None;
         Ok(generation)
+    }
+    fn refresh_source_if_replaced(&mut self) -> Result<(), AndroidError> {
+        let current = self
+            .scene
+            .source_generation()
+            .ok_or(AndroidError::InvalidCommand)?;
+        if current == self.source_generation {
+            return Ok(());
+        }
+        self.scene
+            .close_stale_decoder()
+            .map_err(|error| match error {
+                crate::scene::SceneError::Decoder(error) => error,
+                _ => AndroidError::InvalidCommand,
+            })?;
+        match crate::source::refresh_file_backed_source(
+            self.scene.video(),
+            self.embedded_cache
+                .as_ref()
+                .map(|(dir, max)| (dir.as_path(), *max)),
+        ) {
+            Ok(Some((source, lease))) => {
+                self.source = source;
+                self.source_lease = lease;
+            }
+            Ok(None) => {}
+            Err(crate::source::RefreshError::MaterializationFailed) => {
+                self.scene.fail_current_generation();
+                self.source_generation = current;
+                return Err(AndroidError::Media(
+                    "failed to materialize replacement video source".into(),
+                ));
+            }
+            Err(crate::source::RefreshError::InvalidSource) => {
+                self.scene.fail_current_generation();
+                self.source_generation = current;
+                return Err(AndroidError::InvalidCommand);
+            }
+        }
+        self.source_generation = current;
+        Ok(())
     }
     pub fn tick(
         &mut self,
@@ -609,6 +663,11 @@ impl AndroidScenePlayer {
                 | nuxie_runtime::video::resources::Allocation::Poster
         ) {
             return Err(AndroidError::UnsupportedDecodeMode);
+        }
+        if allocation != nuxie_runtime::video::resources::Allocation::Poster
+            && self.scene.can_decode()
+        {
+            self.refresh_source_if_replaced()?;
         }
         self.scene
             .tick(

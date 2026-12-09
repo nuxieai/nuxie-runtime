@@ -356,6 +356,8 @@ pub fn pump_run_loop(seconds: f64) -> Result<(), AppleError> {
 pub struct AppleScenePlayer {
     scene: crate::scene::ScenePlayer<ApplePlayer>,
     source: String,
+    source_generation: u64,
+    embedded_cache: Option<(std::path::PathBuf, usize)>,
     policy: AudioPolicy,
     ownership: AudioSessionOwnership,
     max_frame_bytes: usize,
@@ -396,10 +398,14 @@ impl AppleScenePlayer {
             3 => AudioPolicy::Exclusive,
             _ => return Err(AppleError::InvalidSource),
         };
+        let scene = crate::scene::ScenePlayer::new(video, 5.0, true)
+            .map_err(|_| AppleError::InvalidSource)?;
+        let source_generation = scene.source_generation().ok_or(AppleError::InvalidSource)?;
         Ok(Self {
-            scene: crate::scene::ScenePlayer::new(video, 5.0, true)
-                .map_err(|_| AppleError::InvalidSource)?,
+            scene,
             source: source.to_owned(),
+            source_generation,
+            embedded_cache: None,
             policy,
             ownership,
             max_frame_bytes,
@@ -430,6 +436,7 @@ impl AppleScenePlayer {
             max_frame_bytes,
             ownership,
         )?;
+        player.embedded_cache = Some((directory.to_path_buf(), max_source_bytes));
         player.source_lease = Some(lease);
         Ok(player)
     }
@@ -467,10 +474,58 @@ impl AppleScenePlayer {
             .replace_source(settings)
             .map_err(|_| AppleError::InvalidSource)?;
         self.source = source.into();
+        self.source_generation = self
+            .scene
+            .source_generation()
+            .ok_or(AppleError::InvalidSource)?;
         self.policy = policy;
         // The old decoder has closed before its extracted source is removed.
         self.source_lease = None;
         Ok(generation)
+    }
+    fn refresh_source_if_replaced(&mut self) -> Result<(), AppleError> {
+        let current = self
+            .scene
+            .source_generation()
+            .ok_or(AppleError::InvalidSource)?;
+        if current == self.source_generation {
+            return Ok(());
+        }
+        self.scene
+            .close_stale_decoder()
+            .map_err(|error| match error {
+                crate::scene::SceneError::Decoder(error) => error,
+                _ => AppleError::InvalidSource,
+            })?;
+        match crate::source::refresh_file_backed_source(
+            self.scene.video(),
+            self.embedded_cache
+                .as_ref()
+                .map(|(dir, max)| (dir.as_path(), *max)),
+        ) {
+            Ok(Some((source, lease))) => {
+                if source.as_bytes().contains(&0) {
+                    self.scene.fail_current_generation();
+                    self.source_generation = current;
+                    return Err(AppleError::InvalidSource);
+                }
+                self.source = source;
+                self.source_lease = lease;
+            }
+            Ok(None) => {}
+            Err(crate::source::RefreshError::MaterializationFailed) => {
+                self.scene.fail_current_generation();
+                self.source_generation = current;
+                return Err(AppleError::SourceMaterializationFailed);
+            }
+            Err(crate::source::RefreshError::InvalidSource) => {
+                self.scene.fail_current_generation();
+                self.source_generation = current;
+                return Err(AppleError::InvalidSource);
+            }
+        }
+        self.source_generation = current;
+        Ok(())
     }
     pub fn tick(
         &mut self,
@@ -495,6 +550,11 @@ impl AppleScenePlayer {
                 | nuxie_runtime::video::resources::Allocation::Poster
         ) {
             return Err(AppleError::UnsupportedDecodeMode);
+        }
+        if allocation != nuxie_runtime::video::resources::Allocation::Poster
+            && self.scene.can_decode()
+        {
+            self.refresh_source_if_replaced()?;
         }
         self.scene
             .tick(
@@ -551,5 +611,133 @@ impl crate::pool::ManagedPlayer for AppleScenePlayer {
             crate::scene::SceneError::Decoder(error) => error,
             _ => AppleError::InvalidSource,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nuxie_binary::{
+        FixtureProperty, FixtureRecord, FixtureValue, RuntimeFile, encode_runtime_file,
+    };
+    use nuxie_render_api::{PersistentFactory, RecordingFactory};
+    use nuxie_runtime::{
+        File, RuntimeFactoryHandle,
+        video::{Video, playback::PlaybackSettings},
+    };
+
+    fn record(name: &str, values: &[(u16, FixtureValue)]) -> FixtureRecord {
+        FixtureRecord {
+            type_key: nuxie_schema::definition_by_name(name).unwrap().type_key.int,
+            properties: values
+                .iter()
+                .map(|(key, value)| FixtureProperty {
+                    key: *key,
+                    value: value.clone(),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn apple_scene_player_refreshes_embedded_file_on_register_video_and_preserves_replace_source() {
+        let runtime_file = RuntimeFile::from_fixture_records(vec![
+            record("Backboard", &[]),
+            record(
+                "VideoAsset",
+                &[
+                    (203, FixtureValue::String("clip".into())),
+                    (60000, FixtureValue::String("cdn://v1.mp4".into())),
+                ],
+            ),
+            record("Artboard", &[]),
+            record(
+                "Video",
+                &[
+                    (5, FixtureValue::Uint(0)),
+                    (206, FixtureValue::Uint(0)),
+                    (60003, FixtureValue::Uint(1)),
+                    (60011, FixtureValue::Uint(1)),
+                ],
+            ),
+        ])
+        .unwrap();
+        let bytes = encode_runtime_file(&runtime_file).unwrap();
+        let mut factory = PersistentFactory::new(RecordingFactory::new());
+        let file = File::import(
+            &bytes,
+            RuntimeFactoryHandle::from_factory(&mut factory).unwrap(),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        file.with_file_mut(|f| {
+            f.register_video(
+                "clip",
+                Some(b"ftypmp42-apple-v1"),
+                "cdn://v1.mp4",
+                "video/mp4",
+                120.0,
+                80.0,
+            )
+            .expect("register v1");
+        });
+        let artboard = file.with_file(File::artboard_default).expect("artboard");
+        let video = artboard.with_artboard(|b| {
+            b.objects()
+                .iter()
+                .flatten()
+                .find(|o| o.is_type_of(Video::TYPE_KEY))
+                .cloned()
+                .expect("video handle")
+        });
+
+        let dir = std::env::temp_dir();
+        let mut player = AppleScenePlayer::open_embedded(
+            video.clone(),
+            &dir,
+            1024,
+            1024 * 1024,
+            AudioSessionOwnership::HostManaged,
+        )
+        .unwrap();
+        let v1_path = std::path::PathBuf::from(&player.source);
+        assert_eq!(std::fs::read(&v1_path).unwrap(), b"ftypmp42-apple-v1");
+
+        // Re-registering the asset with new bytes updates source_generation.
+        file.with_file_mut(|f| {
+            f.register_video(
+                "clip",
+                Some(b"ftypmp42-apple-v2"),
+                "cdn://v2.mp4",
+                "video/mp4",
+                120.0,
+                80.0,
+            )
+            .expect("register v2");
+        });
+        player.refresh_source_if_replaced().unwrap();
+        let v2_path = std::path::PathBuf::from(&player.source);
+        assert_ne!(v2_path, v1_path);
+        assert!(!v1_path.exists(), "old materialized file removed");
+        assert_eq!(
+            std::fs::read(&v2_path).unwrap(),
+            b"ftypmp42-apple-v2",
+            "AppleScenePlayer materialized new asset bytes"
+        );
+
+        // Explicit replace_source updates source_generation so
+        // refresh_source_if_replaced does not overwrite the explicit URL.
+        player
+            .replace_source(
+                "https://override.example/v3.mp4",
+                PlaybackSettings::default(),
+            )
+            .unwrap();
+        assert!(!v2_path.exists());
+        player.refresh_source_if_replaced().unwrap();
+        assert_eq!(player.source, "https://override.example/v3.mp4");
+        assert!(player.source_lease.is_none());
     }
 }

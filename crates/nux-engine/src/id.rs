@@ -295,3 +295,98 @@ impl SemanticId {
         self.0 as usize
     }
 }
+
+/// Dense 32-bit index into [`crate::RigTable`]'s bone pool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(transparent)]
+pub struct BoneId(pub u32);
+
+impl BoneId {
+    pub const NONE: Self = Self(u32::MAX);
+
+    #[inline]
+    pub const fn is_some(self) -> bool {
+        self.0 != u32::MAX
+    }
+
+    #[inline]
+    pub const fn as_usize(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// Dense 32-bit index into [`crate::RigTable`]'s skin pool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(transparent)]
+pub struct SkinId(pub u32);
+
+impl SkinId {
+    pub const NONE: Self = Self(u32::MAX);
+
+    #[inline]
+    pub const fn is_some(self) -> bool {
+        self.0 != u32::MAX
+    }
+
+    #[inline]
+    pub const fn as_usize(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// Dense 32-bit index into [`crate::RigTable`]'s tendon pool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(transparent)]
+pub struct TendonId(pub u32);
+
+impl TendonId {
+    pub const NONE: Self = Self(u32::MAX);
+
+    #[inline]
+    pub const fn is_some(self) -> bool {
+        self.0 != u32::MAX
+    }
+
+    #[inline]
+    pub const fn as_usize(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// Dense 32-bit index into [`crate::RigTable`]'s constraint pool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(transparent)]
+pub struct ConstraintId(pub u32);
+
+impl ConstraintId {
+    pub const NONE: Self = Self(u32::MAX);
+
+    #[inline]
+    pub const fn is_some(self) -> bool {
+        self.0 != u32::MAX
+    }
+
+    #[inline]
+    pub const fn as_usize(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// Dense 32-bit index into [`crate::ShapeTable`]'s path-vertex pool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(transparent)]
+pub struct VertexId(pub u32);
+
+impl VertexId {
+    pub const NONE: Self = Self(u32::MAX);
+
+    #[inline]
+    pub const fn is_some(self) -> bool {
+        self.0 != u32::MAX
+    }
+
+    #[inline]
+    pub const fn as_usize(self) -> usize {
+        self.0 as usize
+    }
+}

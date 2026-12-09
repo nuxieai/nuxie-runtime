@@ -12,18 +12,21 @@ use nuxie_render_api::{Factory, FillRule, RenderImage, Renderer, StrokeCap, Stro
 
 use crate::draw_order::{DrawOrder, DrawStats};
 use crate::id::{
-    BoxId, CommandId, DragId, ImageId, NodeId, NodeIdx, ObjectRef, PaintId, PathId, ScrollId,
-    SemanticId, ShapeId, StackingCtxId, TextId, TextInputId, TextRunId, TextStyleId,
+    BoneId, BoxId, CommandId, ConstraintId, DragId, ImageId, NodeId, NodeIdx, ObjectRef, PaintId,
+    PathId, ScrollId, SemanticId, ShapeId, SkinId, StackingCtxId, TendonId, TextId, TextInputId,
+    TextRunId, TextStyleId, VertexId,
 };
 use crate::input::{InputTable, PointerOutcome};
 use crate::layout::{LayoutRect, LayoutSolveStats, LayoutTable};
 use crate::media::MediaTable;
 use crate::motion::{MotionAdvanceStats, MotionPart, MotionTable, MotionValue, PropertyWrite};
 use crate::nxcb::{BorrowedValue, CommandRecord, CommandStream, DecodeError};
+use crate::rig::{ConstraintKind, RigSolveStats, RigTable, TYPE_IK_CONSTRAINT, TYPE_ROOT_BONE};
 use crate::scroll::{ScrollAdvanceStats, ScrollTable};
 use crate::semantics::{SemanticNodeSnapshot, SemanticsTable};
 use crate::shape::{
     PaintKind, PaintOwner, PathKind, ShapeRebuildStats, ShapeTable, TYPE_FILL, TYPE_STROKE,
+    VertexKind,
 };
 use crate::text::{TextRebuildStats, TextTable};
 use crate::transform::TransformTable;
@@ -70,6 +73,7 @@ pub struct AdvanceStats {
     pub motion: MotionAdvanceStats,
     pub scroll: ScrollAdvanceStats,
     pub layout: LayoutSolveStats,
+    pub rig: RigSolveStats,
     pub transforms_updated: usize,
     pub owes_time: bool,
 }
@@ -225,6 +229,7 @@ pub struct Scene {
     pub scrolls: ScrollTable,
     pub input: InputTable,
     pub semantics: SemanticsTable,
+    pub rigs: RigTable,
     pub draw_order: DrawOrder,
     id_to_node: HashMap<CommandId, NodeId>,
     id_mark: CommandId,
@@ -264,6 +269,7 @@ impl Scene {
             scrolls: ScrollTable::new(),
             input: InputTable::new(),
             semantics: SemanticsTable::new(),
+            rigs: RigTable::new(),
             draw_order: DrawOrder::new(),
             id_to_node: HashMap::new(),
             id_mark: 0,
@@ -532,7 +538,7 @@ impl Scene {
     ) -> FrameDrawStats {
         let shapes = self
             .shapes
-            .rebuild_dirty(&self.tree, &self.transforms, factory);
+            .rebuild_dirty(&self.tree, &self.transforms, &self.rigs, factory);
         let texts = self.texts.rebuild_dirty(factory);
         let draw = self.draw_order.draw(
             &self.tree,
@@ -658,13 +664,34 @@ impl Scene {
                 .offsets_applied
                 .saturating_add(scroll_after.offsets_applied);
         }
+        let bones_synced = if self.rigs.is_empty() {
+            0
+        } else {
+            self.rigs
+                .sync_bone_offsets(&mut self.tree, &mut self.transforms)
+        };
         let transforms_updated = self
             .transforms
             .update_dirty(&mut self.tree, &mut self.walk_scratch);
+        let mut rig = if self.rigs.is_empty() {
+            RigSolveStats::default()
+        } else {
+            let stats = self.rigs.solve_constraints_and_skins(
+                &mut self.tree,
+                &mut self.transforms,
+                &mut self.walk_scratch,
+            );
+            if stats.skins_updated > 0 {
+                self.shapes.mark_skinned_shapes_dirty(&self.rigs);
+            }
+            stats
+        };
+        rig.bones_synced = bones_synced;
         AdvanceStats {
             motion,
             scroll,
             layout,
+            rig,
             transforms_updated,
             owes_time: motion.owes_time || scroll.owes_time,
         }
@@ -1277,6 +1304,51 @@ impl Scene {
                                 flags.insert(NodeFlags::HAS_SEMANTICS);
                             }
                         }
+                        NodeKind::Bone => {
+                            let is_root = kind == TYPE_ROOT_BONE;
+                            let parent_bone = self.rigs.bone_for_node(parent_idx);
+                            let bone_id = self.rigs.alloc_bone(node_id.idx, is_root, parent_bone);
+                            self.tree.set_payload(node_id.idx, bone_id.0);
+                        }
+                        NodeKind::Skin => {
+                            let skin_id = self.rigs.alloc_skin(node_id.idx, parent_idx);
+                            self.tree.set_payload(node_id.idx, skin_id.0);
+                        }
+                        NodeKind::Tendon => {
+                            if self.tree.kind(parent_idx) == NodeKind::Skin {
+                                let skin_id = SkinId(self.tree.payload(parent_idx));
+                                let tendon_id = self.rigs.alloc_tendon(node_id.idx, skin_id);
+                                self.tree.set_payload(node_id.idx, tendon_id.0);
+                            }
+                        }
+                        NodeKind::Weight => {
+                            let wid = self.rigs.alloc_weight(node_id.idx, parent_idx);
+                            self.tree.set_payload(node_id.idx, wid);
+                        }
+                        NodeKind::Constraint => {
+                            let ckind = if kind == TYPE_IK_CONSTRAINT {
+                                let owner_bone =
+                                    self.rigs.bone_for_node(parent_idx).unwrap_or(BoneId::NONE);
+                                ConstraintKind::Ik {
+                                    owner_bone,
+                                    parent_bone_count: 0,
+                                    invert_direction: false,
+                                }
+                            } else {
+                                ConstraintKind::Transform
+                            };
+                            let cid = self.rigs.alloc_constraint(node_id.idx, parent_idx, ckind);
+                            self.tree.set_payload(node_id.idx, cid.0);
+                        }
+                        NodeKind::PathVertex => {
+                            if self.tree.kind(parent_idx) == NodeKind::Path
+                                && let Some(vkind) = VertexKind::from_type_key(kind)
+                            {
+                                let path_id = PathId(self.tree.payload(parent_idx));
+                                let vid = self.shapes.alloc_vertex(path_id, node_id.idx, vkind);
+                                self.tree.set_payload(node_id.idx, vid.0);
+                            }
+                        }
                         _ => {}
                     }
                     self.id_to_node.insert(id, node_id);
@@ -1508,6 +1580,26 @@ impl Scene {
                     self.semantics
                         .retire_semantic(SemanticId(self.tree.payload(r_idx)));
                 }
+                NodeKind::Bone => {
+                    self.rigs.retire_bone(BoneId(self.tree.payload(r_idx)));
+                }
+                NodeKind::Skin => {
+                    self.rigs.retire_skin(SkinId(self.tree.payload(r_idx)));
+                }
+                NodeKind::Tendon => {
+                    self.rigs.retire_tendon(TendonId(self.tree.payload(r_idx)));
+                }
+                NodeKind::Weight => {
+                    self.rigs.retire_weight(self.tree.payload(r_idx));
+                }
+                NodeKind::Constraint => {
+                    self.rigs
+                        .retire_constraint(ConstraintId(self.tree.payload(r_idx)));
+                }
+                NodeKind::PathVertex => {
+                    self.shapes
+                        .retire_vertex(VertexId(self.tree.payload(r_idx)));
+                }
                 _ => {}
             }
             if let Some(cid) = maybe_cid {
@@ -1658,6 +1750,62 @@ impl Scene {
                     {
                         flags.set(NodeFlags::HAS_FOCUS, self.semantics.is_focusable(sem_id));
                     }
+                    return true;
+                }
+            }
+            NodeKind::Bone => {
+                let bone_id = BoneId(self.tree.payload(idx));
+                if self.rigs.set_bone_property(
+                    bone_id,
+                    property,
+                    value,
+                    &mut self.transforms,
+                    &mut self.tree,
+                ) {
+                    return true;
+                }
+            }
+            NodeKind::Skin => {
+                let skin_id = SkinId(self.tree.payload(idx));
+                if self.rigs.set_skin_property(skin_id, property, value) {
+                    return true;
+                }
+            }
+            NodeKind::Tendon => {
+                let tendon_id = TendonId(self.tree.payload(idx));
+                let resolved_target = match value {
+                    BorrowedValue::Id(r) => self.resolve_ref(r),
+                    _ => None,
+                };
+                if self
+                    .rigs
+                    .set_tendon_property(tendon_id, property, value, resolved_target)
+                {
+                    return true;
+                }
+            }
+            NodeKind::Weight => {
+                let wid = self.tree.payload(idx);
+                if self.rigs.set_weight_property(wid, property, value) {
+                    return true;
+                }
+            }
+            NodeKind::Constraint => {
+                let cid = ConstraintId(self.tree.payload(idx));
+                let resolved_target = match value {
+                    BorrowedValue::Id(r) => self.resolve_ref(r),
+                    _ => None,
+                };
+                if self
+                    .rigs
+                    .set_constraint_property(cid, property, value, resolved_target)
+                {
+                    return true;
+                }
+            }
+            NodeKind::PathVertex => {
+                let vid = VertexId(self.tree.payload(idx));
+                if self.shapes.set_vertex_property(vid, property, value) {
                     return true;
                 }
             }
@@ -3061,5 +3209,116 @@ mod tests {
         assert_eq!(scene.text_input_value(ObjectRef::Id(5)), Some("HelloWor"));
         assert!(scene.backspace());
         assert_eq!(scene.text_input_value(ObjectRef::Id(5)), Some("HelloWo"));
+    }
+
+    #[test]
+    fn stage4_sparse_rig_two_bone_ik_and_skinned_points_path() {
+        use crate::rig::{
+            PROP_BONE_LENGTH, PROP_CONSTRAINT_STRENGTH, PROP_IK_PARENT_BONE_COUNT,
+            PROP_ROOT_BONE_X, PROP_ROOT_BONE_Y, PROP_TARGETED_TARGET_ID, PROP_TENDON_BONE_ID,
+            PROP_WEIGHT_INDICES, PROP_WEIGHT_VALUES, TYPE_BONE, TYPE_IK_CONSTRAINT, TYPE_ROOT_BONE,
+            TYPE_SKIN, TYPE_TENDON, TYPE_WEIGHT,
+        };
+        use crate::shape::{
+            PROP_PATH_IS_CLOSED, PROP_SOLID_COLOR_VALUE, PROP_VERTEX_X, PROP_VERTEX_Y, TYPE_FILL,
+            TYPE_POINTS_PATH, TYPE_SHAPE, TYPE_SOLID_COLOR, TYPE_STRAIGHT_VERTEX,
+        };
+        use nuxie_render_api::RecordingFactory;
+
+        // 1. Plain UI scene keeps RigTable completely empty (0 work).
+        let mut plain = Scene::with_size(200.0, 200.0);
+        assert!(plain.rigs.is_empty());
+        let plain_stats = plain.advance(0.016);
+        assert_eq!(plain_stats.rig.bones_synced, 0);
+        assert_eq!(plain_stats.rig.constraints_solved, 0);
+        assert_eq!(plain_stats.rig.skins_updated, 0);
+
+        // 2. Rigged 2-bone IK chain (L1=100, L2=100) targeting (100, 100) + skinned PointsPath.
+        let mut scene = Scene::with_size(400.0, 400.0);
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            // Target node at (100, 100)
+            .create(2, 2, Some(ObjectRef::Id(1)), None) // Node
+            .set_number(ObjectRef::Id(2), PROP_NODE_X, 100.0)
+            .set_number(ObjectRef::Id(2), PROP_NODE_Y, 100.0)
+            // RootBone at (0, 0) length 100 -> child Bone length 100 -> IKConstraint
+            .create(3, TYPE_ROOT_BONE, Some(ObjectRef::Id(1)), None)
+            .set_number(ObjectRef::Id(3), PROP_ROOT_BONE_X, 0.0)
+            .set_number(ObjectRef::Id(3), PROP_ROOT_BONE_Y, 0.0)
+            .set_number(ObjectRef::Id(3), PROP_BONE_LENGTH, 100.0)
+            .create(4, TYPE_BONE, Some(ObjectRef::Id(3)), None)
+            .set_number(ObjectRef::Id(4), PROP_BONE_LENGTH, 100.0)
+            .create(5, TYPE_IK_CONSTRAINT, Some(ObjectRef::Id(4)), None)
+            .set_id(ObjectRef::Id(5), PROP_TARGETED_TARGET_ID, ObjectRef::Id(2))
+            .set_unsigned(ObjectRef::Id(5), PROP_IK_PARENT_BONE_COUNT, 1)
+            .set_number(ObjectRef::Id(5), PROP_CONSTRAINT_STRENGTH, 1.0)
+            // Shape -> PointsPath -> 3 StraightVertex + Skin + Tendon bound to Bone 4
+            .create(10, TYPE_SHAPE, Some(ObjectRef::Id(1)), None)
+            .create(11, TYPE_POINTS_PATH, Some(ObjectRef::Id(10)), None)
+            .set_bool(ObjectRef::Id(11), PROP_PATH_IS_CLOSED, true)
+            .create(12, TYPE_STRAIGHT_VERTEX, Some(ObjectRef::Id(11)), None)
+            .set_number(ObjectRef::Id(12), PROP_VERTEX_X, 0.0)
+            .set_number(ObjectRef::Id(12), PROP_VERTEX_Y, 0.0)
+            .create(13, TYPE_WEIGHT, Some(ObjectRef::Id(12)), None)
+            .set_unsigned(ObjectRef::Id(13), PROP_WEIGHT_INDICES, 1) // tendon 0 -> matrix index 1
+            .set_unsigned(ObjectRef::Id(13), PROP_WEIGHT_VALUES, 255)
+            .create(
+                14,
+                TYPE_STRAIGHT_VERTEX,
+                Some(ObjectRef::Id(11)),
+                Some(ObjectRef::Id(12)),
+            )
+            .set_number(ObjectRef::Id(14), PROP_VERTEX_X, 100.0)
+            .set_number(ObjectRef::Id(14), PROP_VERTEX_Y, 0.0)
+            .create(15, TYPE_WEIGHT, Some(ObjectRef::Id(14)), None)
+            .set_unsigned(ObjectRef::Id(15), PROP_WEIGHT_INDICES, 1)
+            .set_unsigned(ObjectRef::Id(15), PROP_WEIGHT_VALUES, 255)
+            .create(
+                16,
+                TYPE_STRAIGHT_VERTEX,
+                Some(ObjectRef::Id(11)),
+                Some(ObjectRef::Id(14)),
+            )
+            .set_number(ObjectRef::Id(16), PROP_VERTEX_X, 50.0)
+            .set_number(ObjectRef::Id(16), PROP_VERTEX_Y, 20.0)
+            .create(17, TYPE_WEIGHT, Some(ObjectRef::Id(16)), None)
+            .set_unsigned(ObjectRef::Id(17), PROP_WEIGHT_INDICES, 1)
+            .set_unsigned(ObjectRef::Id(17), PROP_WEIGHT_VALUES, 255)
+            .create(18, TYPE_SKIN, Some(ObjectRef::Id(11)), None)
+            .create(19, TYPE_TENDON, Some(ObjectRef::Id(18)), None)
+            .set_id(ObjectRef::Id(19), PROP_TENDON_BONE_ID, ObjectRef::Id(4))
+            .create(20, TYPE_FILL, Some(ObjectRef::Id(10)), None)
+            .create(21, TYPE_SOLID_COLOR, Some(ObjectRef::Id(20)), None)
+            .set_color(ObjectRef::Id(21), PROP_SOLID_COLOR_VALUE, 0xff11_2233);
+
+        scene.apply_command_buffer(&b.finish()).expect("rig batch");
+        assert!(!scene.rigs.is_empty());
+
+        let stats = scene.advance(0.016);
+        assert_eq!(stats.rig.bones_synced, 1);
+        assert_eq!(stats.rig.constraints_solved, 1);
+        assert_eq!(stats.rig.skins_updated, 1);
+
+        // Verify lower bone tip (100, 0) in bone 4 local space reaches target (100, 100)!
+        let bone4 = scene.resolve_ref(ObjectRef::Id(4)).expect("bone 4");
+        let tip = scene.transforms.world(bone4) * nux_kernels::math::vec2d::Vec2D::new(100.0, 0.0);
+        assert!(
+            (tip.x - 100.0).abs() < 1e-2 && (tip.y - 100.0).abs() < 1e-2,
+            "2-bone IK tip must reach (100, 100), got ({}, {})",
+            tip.x,
+            tip.y
+        );
+
+        // Verify skinned PointsPath draws cleanly into RecordingFactory.
+        let mut factory = RecordingFactory::new();
+        let mut renderer = factory.make_renderer();
+        let draw_stats = scene.draw(&mut renderer, &mut factory);
+        assert_eq!(draw_stats.shapes.shapes_rebuilt, 1);
+        assert_eq!(draw_stats.draw.shapes_drawn, 1);
+        let rec = factory.canonical_recording().stream().to_owned();
+        assert!(
+            rec.contains("drawPath ") && rec.contains("color=0xff112233"),
+            "expected skinned PointsPath drawPath:\n{rec}"
+        );
     }
 }

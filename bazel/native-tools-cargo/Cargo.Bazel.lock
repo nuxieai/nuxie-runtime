@@ -1,5 +1,5 @@
 {
-  "checksum": "440e8156c739a7c43d10c2921c794535245cd553277c8eca647a8b4e37cc6939",
+  "checksum": "d39c6080bbc74d622e7d9ff376435ec4493d2e22ccfc3abd5c724a6a385f2e43",
   "conditions": {
     "aarch64-apple-darwin": [
       "aarch64-apple-darwin"
@@ -6003,6 +6003,23 @@
         {
           "Library": {
             "crate_name": "nux_kernels",
+            "crate_root": "lib.rs"
+          }
+        }
+      ],
+      "version": "0.1.0"
+    },
+    "nux-riv-convert 0.1.0": {
+      "common_attrs": {
+        "edition": "2024"
+      },
+      "library_target_name": "nux_riv_convert",
+      "name": "nux-riv-convert",
+      "repository": null,
+      "targets": [
+        {
+          "Library": {
+            "crate_name": "nux_riv_convert",
             "crate_root": "lib.rs"
           }
         }
@@ -13517,6 +13534,7 @@
     "nux-capi 1.2.0": "bazel/native-tools-cargo/nux-capi",
     "nux-engine 0.1.0": "bazel/native-tools-cargo/nux-engine",
     "nux-kernels 0.1.0": "bazel/native-tools-cargo/nux-kernels",
+    "nux-riv-convert 0.1.0": "bazel/native-tools-cargo/nux-riv-convert",
     "nuxie 0.1.0": "bazel/native-tools-cargo/nuxie",
     "nuxie-audio 0.1.0": "bazel/native-tools-cargo/nuxie-audio",
     "nuxie-binary 0.1.0": "bazel/native-tools-cargo/nuxie-binary",

@@ -1,0 +1,768 @@
+//! Offline / import-time `.riv` → `NXCB` command-tree converter (`nux-riv-convert`).
+//!
+//! Decodes legacy `.riv` files using `nuxie-binary` and lowers their embedded
+//! assets, scene graphs (shapes, paths, vertices, paints, text, images, bones,
+//! skins, IK/transform constraints, layout boxes, scroll/semantics), linear
+//! animations, and input-driven state machines into standalone `NXCB` command
+//! buffers ready for [`nux_engine::Scene::apply_command_buffer`].
+//!
+//! Zero dependency on `mechanical_port`: retired `.riv`-only constructs
+//! (`ViewModel*`, `DataBind*`, `DataConverter*`, `StateMachineListener*`,
+//! `ArtboardComponentList`, `NestedArtboard`, `KeyedRowHost`) are skipped with
+//! explicit [`ConvertDiagnostic`] entries.
+
+use std::collections::{HashMap, HashSet};
+
+use nux_engine::motion::{
+    MotionPart, PROP_KEYED_OBJECT_ID, TYPE_LINEAR_ANIMATION, TYPE_STATE_MACHINE,
+};
+use nux_engine::nxcb::NxcbBuilder;
+use nux_engine::scene::{
+    PROP_LAYOUT_HEIGHT, PROP_LAYOUT_WIDTH, PROP_PARENT_ID, TYPE_LAYOUT_COMPONENT,
+};
+use nux_engine::{CommandId, ObjectRef};
+use nux_kernels::css_layout::keys as css_keys;
+use nuxie_binary::{FieldValue, RuntimeFile, RuntimeObject};
+use nuxie_schema::{FieldKind, definition_by_type_key, property_by_key_in_hierarchy};
+
+/// Options controlling `.riv` → `NXCB` conversion.
+#[derive(Clone, Debug, Default)]
+pub struct ConvertOptions {
+    /// Convert only this artboard index, or all artboards when `None`.
+    pub artboard_index: Option<usize>,
+    /// Emit a `Play` command for the first `LinearAnimation` in each artboard.
+    pub auto_play_first_animation: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiagnosticSeverity {
+    /// A retired `.riv`-only object kind was skipped.
+    SkippedRetired,
+    /// An object or property could not be mapped to `NXCB` and was skipped.
+    SkippedUnsupported,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConvertDiagnostic {
+    pub severity: DiagnosticSeverity,
+    pub artboard_index: usize,
+    pub object_index: Option<usize>,
+    pub type_name: String,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConvertedAsset {
+    pub asset_id: u32,
+    pub type_key: u16,
+    pub type_name: String,
+    pub name: String,
+    pub extension: Option<String>,
+    /// Embedded asset bytes when bundled inside the `.riv`, or `None` for host-resolved assets.
+    pub bytes: Option<Vec<u8>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MotionKind {
+    LinearAnimation,
+    StateMachine,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConvertedMotion {
+    pub name: String,
+    pub kind: MotionKind,
+    pub definition_id: CommandId,
+    /// Ordered target `CommandId`s corresponding to remapped `KeyedObject::objectId` slots `0..N`.
+    pub targets: Vec<CommandId>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ConvertedArtboard {
+    pub name: String,
+    pub width: f32,
+    pub height: f32,
+    /// `CommandId` of the root `LayoutComponent` wrapper created under `ObjectRef::Loaded(0)`.
+    pub wrapper_id: CommandId,
+    /// Valid `NXCB` command buffer ready for `nux_engine::Scene::apply_command_buffer`.
+    pub nxcb: Vec<u8>,
+    pub animations: Vec<ConvertedMotion>,
+    pub state_machines: Vec<ConvertedMotion>,
+    pub object_count: usize,
+    pub diagnostics: Vec<ConvertDiagnostic>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ConvertedRiv {
+    pub major_version: u64,
+    pub minor_version: u64,
+    pub assets: Vec<ConvertedAsset>,
+    pub artboards: Vec<ConvertedArtboard>,
+}
+
+#[derive(Debug)]
+pub enum ConvertError {
+    DecodeRiv(String),
+    ArtboardOutOfRange { index: usize, count: usize },
+}
+
+impl std::fmt::Display for ConvertError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::DecodeRiv(msg) => write!(f, "failed to decode .riv: {msg}"),
+            Self::ArtboardOutOfRange { index, count } => {
+                write!(f, "artboard index {index} out of range (count {count})")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ConvertError {}
+
+/// Decode `.riv` bytes via `nuxie-binary` and convert to assets + `NXCB` command trees.
+pub fn convert_riv_bytes(
+    bytes: &[u8],
+    options: &ConvertOptions,
+) -> Result<ConvertedRiv, ConvertError> {
+    let file = nuxie_binary::read_runtime_file(bytes)
+        .map_err(|err| ConvertError::DecodeRiv(err.to_string()))?;
+    convert_runtime_file(&file, options)
+}
+
+/// Convert an already-decoded [`RuntimeFile`] to assets + `NXCB` command trees.
+pub fn convert_runtime_file(
+    file: &RuntimeFile,
+    options: &ConvertOptions,
+) -> Result<ConvertedRiv, ConvertError> {
+    let assets = extract_assets(file);
+    let total_artboards = file.artboards().len();
+    let indices: Vec<usize> = match options.artboard_index {
+        Some(idx) => {
+            if idx >= total_artboards {
+                return Err(ConvertError::ArtboardOutOfRange {
+                    index: idx,
+                    count: total_artboards,
+                });
+            }
+            vec![idx]
+        }
+        None => (0..total_artboards).collect(),
+    };
+
+    let mut artboards = Vec::with_capacity(indices.len());
+    for ab_idx in indices {
+        if let Some(converted) = convert_artboard(file, ab_idx, options) {
+            artboards.push(converted);
+        }
+    }
+
+    Ok(ConvertedRiv {
+        major_version: file.header.major_version,
+        minor_version: file.header.minor_version,
+        assets,
+        artboards,
+    })
+}
+
+fn extract_assets(file: &RuntimeFile) -> Vec<ConvertedAsset> {
+    let mut out = Vec::new();
+    for asset in file.imported_file_assets_with_contents() {
+        let obj = asset.asset;
+        let asset_id = obj
+            .property("assetId")
+            .and_then(|p| match p.value {
+                FieldValue::Uint(v) => Some(v as u32),
+                FieldValue::Int(v) if v >= 0 => Some(v as u32),
+                _ => None,
+            })
+            .unwrap_or(obj.id);
+        let name = obj.string_property("name").unwrap_or_default().to_string();
+        let extension = file.file_asset_extension_for_type(obj.type_key);
+        out.push(ConvertedAsset {
+            asset_id,
+            type_key: obj.type_key,
+            type_name: obj.type_name.to_string(),
+            name,
+            extension,
+            bytes: asset.bytes().map(|b| b.to_vec()),
+        });
+    }
+    out
+}
+
+trait AssetExtHelper {
+    fn file_asset_extension_for_type(&self, type_key: u16) -> Option<String>;
+}
+
+impl AssetExtHelper for RuntimeFile {
+    fn file_asset_extension_for_type(&self, type_key: u16) -> Option<String> {
+        let def = definition_by_type_key(type_key)?;
+        if def.is_a("FontAsset") {
+            Some("ttf".to_string())
+        } else if def.is_a("ImageAsset") {
+            Some("png".to_string())
+        } else if def.is_a("AudioAsset") {
+            Some("wav".to_string())
+        } else {
+            None
+        }
+    }
+}
+
+const RETIRED_KINDS: &[&str] = &[
+    "NestedArtboard",
+    "ArtboardComponentList",
+    "KeyedRowHost",
+    "DataBind",
+    "DataConverter",
+    "StateMachineListener",
+    "ListenerAction",
+    "ListenerInputType",
+];
+
+fn is_retired_kind(type_key: u16) -> Option<&'static str> {
+    let def = definition_by_type_key(type_key)?;
+    if def.name.starts_with("ViewModel") {
+        return Some("view models are retired in nux-engine");
+    }
+    for &name in RETIRED_KINDS {
+        if def.is_a(name) {
+            return Some("retired .riv-only construct");
+        }
+    }
+    None
+}
+
+fn read_f32_prop(obj: &RuntimeObject, key: u16) -> Option<f32> {
+    obj.properties
+        .iter()
+        .rev()
+        .find(|p| p.key == key)
+        .and_then(|p| match p.value {
+            FieldValue::Double(v) => Some(v),
+            _ => None,
+        })
+}
+
+fn read_u32_prop(obj: &RuntimeObject, key: u16) -> Option<u32> {
+    obj.properties
+        .iter()
+        .rev()
+        .find(|p| p.key == key)
+        .and_then(|p| match p.value {
+            FieldValue::Uint(v) => Some(v as u32),
+            FieldValue::Int(v) if v >= 0 => Some(v as u32),
+            _ => None,
+        })
+}
+
+fn convert_artboard(
+    file: &RuntimeFile,
+    artboard_index: usize,
+    options: &ConvertOptions,
+) -> Option<ConvertedArtboard> {
+    let slots = file.artboard_local_object_slots(artboard_index)?;
+    let artboard = slots.first().copied().flatten()?;
+    let name = artboard
+        .string_property("name")
+        .unwrap_or_default()
+        .to_string();
+    let width = read_f32_prop(artboard, PROP_LAYOUT_WIDTH).unwrap_or(0.0);
+    let height = read_f32_prop(artboard, PROP_LAYOUT_HEIGHT).unwrap_or(0.0);
+
+    let mut diagnostics = Vec::new();
+    let mut builder = NxcbBuilder::new();
+    let mut next_id: CommandId = 1;
+    let mut alloc_id = || {
+        let id = next_id;
+        next_id = next_id.saturating_add(1);
+        id
+    };
+
+    // Wrap artboard contents inside a root LayoutComponent box (id = 1) so all
+    // non-layout children satisfy NXCB's `ParentNotNew` batch invariant cleanly.
+    let wrapper_id = alloc_id();
+    let wrapper_css_id = alloc_id();
+    builder
+        .create(
+            wrapper_id,
+            TYPE_LAYOUT_COMPONENT,
+            Some(ObjectRef::Loaded(0)),
+            None,
+        )
+        .create(
+            wrapper_css_id,
+            css_keys::LAYOUT_CSS_STYLE,
+            Some(ObjectRef::Id(wrapper_id)),
+            None,
+        );
+    if width.is_finite() && width > 0.0 {
+        builder
+            .set_unsigned(ObjectRef::Id(wrapper_css_id), css_keys::WIDTH_KIND, 1)
+            .set_number(
+                ObjectRef::Id(wrapper_css_id),
+                css_keys::WIDTH_KIND + 1,
+                width,
+            );
+    }
+    if height.is_finite() && height > 0.0 {
+        builder
+            .set_unsigned(ObjectRef::Id(wrapper_css_id), css_keys::HEIGHT_KIND, 1)
+            .set_number(
+                ObjectRef::Id(wrapper_css_id),
+                css_keys::HEIGHT_KIND + 1,
+                height,
+            );
+    }
+
+    // Classify every artboard-local object (`slots[1..]`).
+    let mut component_children: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut motion_indices: Vec<usize> = Vec::new();
+    let mut retired_slots: HashSet<usize> = HashSet::new();
+
+    for (local_idx, slot) in slots.iter().enumerate().skip(1) {
+        let Some(obj) = slot else {
+            continue;
+        };
+        if let Some(reason) = is_retired_kind(obj.type_key) {
+            retired_slots.insert(local_idx);
+            diagnostics.push(ConvertDiagnostic {
+                severity: DiagnosticSeverity::SkippedRetired,
+                artboard_index,
+                object_index: Some(local_idx),
+                type_name: obj.type_name.to_string(),
+                message: reason.to_string(),
+            });
+            continue;
+        }
+        if MotionPart::from_type_key(obj.type_key).is_some() {
+            motion_indices.push(local_idx);
+            continue;
+        }
+        let is_component =
+            definition_by_type_key(obj.type_key).is_some_and(|def| def.is_a("Component"));
+        if !is_component {
+            retired_slots.insert(local_idx);
+            diagnostics.push(ConvertDiagnostic {
+                severity: DiagnosticSeverity::SkippedUnsupported,
+                artboard_index,
+                object_index: Some(local_idx),
+                type_name: obj.type_name.to_string(),
+                message: "non-component object is not created as a scene node".to_string(),
+            });
+            continue;
+        }
+        let parent_local = read_u32_prop(obj, PROP_PARENT_ID).unwrap_or(0) as usize;
+        component_children
+            .entry(parent_local)
+            .or_default()
+            .push(local_idx);
+    }
+
+    // 1. Emit scene components topologically starting from local slot 0 (Artboard -> wrapper_id).
+    let mut local_to_cmd: HashMap<usize, CommandId> = HashMap::new();
+    local_to_cmd.insert(0, wrapper_id);
+    let mut emitted_components: Vec<(usize, CommandId)> = Vec::new();
+
+    let mut stack: Vec<(usize, CommandId)> = vec![(0, wrapper_id)];
+    while let Some((parent_local, parent_cmd)) = stack.pop() {
+        let Some(children) = component_children.get(&parent_local) else {
+            continue;
+        };
+        let mut prev_sibling: Option<ObjectRef> = None;
+        let mut child_frames = Vec::with_capacity(children.len());
+        for &child_local in children {
+            if retired_slots.contains(&child_local) {
+                continue;
+            }
+            let Some(obj) = slots.get(child_local).copied().flatten() else {
+                continue;
+            };
+            // Ensure `LayoutComponent` children have a layout-box parent (skip otherwise).
+            let child_is_box =
+                definition_by_type_key(obj.type_key).is_some_and(|d| d.is_a("LayoutComponent"));
+            if child_is_box {
+                let parent_is_box = parent_local == 0
+                    || slots
+                        .get(parent_local)
+                        .copied()
+                        .flatten()
+                        .and_then(|p| definition_by_type_key(p.type_key))
+                        .is_some_and(|d| d.is_a("LayoutComponent") || d.is_a("Artboard"));
+                if !parent_is_box {
+                    diagnostics.push(ConvertDiagnostic {
+                        severity: DiagnosticSeverity::SkippedUnsupported,
+                        artboard_index,
+                        object_index: Some(child_local),
+                        type_name: obj.type_name.to_string(),
+                        message: "LayoutComponent parent is not a layout box".to_string(),
+                    });
+                    continue;
+                }
+            }
+            let cmd_id = alloc_id();
+            builder.create(
+                cmd_id,
+                obj.type_key,
+                Some(ObjectRef::Id(parent_cmd)),
+                prev_sibling,
+            );
+            prev_sibling = Some(ObjectRef::Id(cmd_id));
+            local_to_cmd.insert(child_local, cmd_id);
+            emitted_components.push((child_local, cmd_id));
+            child_frames.push((child_local, cmd_id));
+        }
+        // Push in reverse so DFS visits children in original order.
+        for frame in child_frames.into_iter().rev() {
+            stack.push(frame);
+        }
+    }
+
+    // 2. Emit `Set` commands for all emitted components (after all `Create`s so forward ID refs resolve!).
+    for &(local_idx, cmd_id) in &emitted_components {
+        let Some(obj) = slots.get(local_idx).copied().flatten() else {
+            continue;
+        };
+        emit_object_properties(
+            &mut builder,
+            obj,
+            cmd_id,
+            &local_to_cmd,
+            artboard_index,
+            local_idx,
+            &mut diagnostics,
+        );
+    }
+
+    // 3. Emit motion definitions (`Interpolator`s first, then `LinearAnimation`s & `StateMachine`s).
+    let mut interp_local_to_cmd: HashMap<usize, CommandId> = HashMap::new();
+    for &local_idx in &motion_indices {
+        let Some(obj) = slots.get(local_idx).copied().flatten() else {
+            continue;
+        };
+        let Some(part) = MotionPart::from_type_key(obj.type_key) else {
+            continue;
+        };
+        if matches!(
+            part,
+            MotionPart::CubicEase
+                | MotionPart::CubicValue
+                | MotionPart::Elastic
+                | MotionPart::Spring
+        ) {
+            let cmd_id = alloc_id();
+            builder.create(cmd_id, obj.type_key, None, None);
+            interp_local_to_cmd.insert(local_idx, cmd_id);
+            emit_motion_properties(&mut builder, obj, cmd_id, &interp_local_to_cmd, None);
+        }
+    }
+
+    // Group sequential motion streams (in `.riv`, KeyedObject/KeyedProperty/KeyFrame follow
+    // their owning LinearAnimation; Layers/States/Transitions follow their owning StateMachine).
+    let mut animations: Vec<ConvertedMotion> = Vec::new();
+    let mut state_machines: Vec<ConvertedMotion> = Vec::new();
+    let mut current_anim_targets: Option<(usize, HashMap<CommandId, u32>)> = None;
+
+    for &local_idx in &motion_indices {
+        let Some(obj) = slots.get(local_idx).copied().flatten() else {
+            continue;
+        };
+        let Some(part) = MotionPart::from_type_key(obj.type_key) else {
+            continue;
+        };
+        if matches!(
+            part,
+            MotionPart::CubicEase
+                | MotionPart::CubicValue
+                | MotionPart::Elastic
+                | MotionPart::Spring
+        ) {
+            continue;
+        }
+        let cmd_id = alloc_id();
+        builder.create(cmd_id, obj.type_key, None, None);
+
+        let mut keyed_object_slot_override: Option<u32> = None;
+        if obj.type_key == TYPE_LINEAR_ANIMATION {
+            let anim_name = obj.string_property("name").unwrap_or_default().to_string();
+            let anim_idx = animations.len();
+            animations.push(ConvertedMotion {
+                name: anim_name,
+                kind: MotionKind::LinearAnimation,
+                definition_id: cmd_id,
+                targets: Vec::new(),
+            });
+            current_anim_targets = Some((anim_idx, HashMap::new()));
+        } else if obj.type_key == TYPE_STATE_MACHINE {
+            let sm_name = obj.string_property("name").unwrap_or_default().to_string();
+            state_machines.push(ConvertedMotion {
+                name: sm_name,
+                kind: MotionKind::StateMachine,
+                definition_id: cmd_id,
+                targets: Vec::new(),
+            });
+            current_anim_targets = None;
+        } else if part == MotionPart::KeyedObject
+            && let Some((anim_idx, ref mut target_map)) = current_anim_targets
+        {
+            let target_local = read_u32_prop(obj, PROP_KEYED_OBJECT_ID).unwrap_or(0) as usize;
+            if let Some(&target_cmd) = local_to_cmd.get(&target_local) {
+                let slot = if let Some(&existing) = target_map.get(&target_cmd) {
+                    existing
+                } else {
+                    let s = animations[anim_idx].targets.len() as u32;
+                    animations[anim_idx].targets.push(target_cmd);
+                    target_map.insert(target_cmd, s);
+                    s
+                };
+                keyed_object_slot_override = Some(slot);
+            }
+        }
+
+        // Track motion IDs too so state-machine cross-references can resolve.
+        interp_local_to_cmd.insert(local_idx, cmd_id);
+        emit_motion_properties(
+            &mut builder,
+            obj,
+            cmd_id,
+            &interp_local_to_cmd,
+            keyed_object_slot_override,
+        );
+    }
+
+    // Optional auto-play of the first animation.
+    if options.auto_play_first_animation
+        && let Some(first_anim) = animations.first()
+    {
+        let play_id = alloc_id();
+        let target_refs: Vec<Option<ObjectRef>> = first_anim
+            .targets
+            .iter()
+            .map(|&cid| Some(ObjectRef::Id(cid)))
+            .collect();
+        builder.play(
+            play_id,
+            ObjectRef::Id(first_anim.definition_id),
+            &target_refs,
+        );
+    }
+
+    Some(ConvertedArtboard {
+        name,
+        width,
+        height,
+        wrapper_id,
+        nxcb: builder.finish(),
+        animations,
+        state_machines,
+        object_count: emitted_components.len() + 2,
+        diagnostics,
+    })
+}
+
+fn emit_object_properties(
+    builder: &mut NxcbBuilder,
+    obj: &RuntimeObject,
+    cmd_id: CommandId,
+    local_to_cmd: &HashMap<usize, CommandId>,
+    artboard_index: usize,
+    local_idx: usize,
+    diagnostics: &mut Vec<ConvertDiagnostic>,
+) {
+    let target = ObjectRef::Id(cmd_id);
+    for prop in &obj.properties {
+        if prop.key == PROP_PARENT_ID {
+            continue;
+        }
+        let Some((_, schema_prop)) = property_by_key_in_hierarchy(obj.type_key, prop.key) else {
+            diagnostics.push(ConvertDiagnostic {
+                severity: DiagnosticSeverity::SkippedUnsupported,
+                artboard_index,
+                object_index: Some(local_idx),
+                type_name: obj.type_name.to_string(),
+                message: format!("property {} ({}) not on schema kind", prop.key, prop.name),
+            });
+            continue;
+        };
+        let is_id_prop =
+            schema_prop.declared_type == "Id" && nuxie_schema::is_id_property_key(prop.key);
+
+        match &prop.value {
+            FieldValue::Double(v) => {
+                if v.is_finite() && matches!(schema_prop.runtime_type, FieldKind::Double) {
+                    builder.set_number(target, prop.key, *v);
+                }
+            }
+            FieldValue::Bool(v) => {
+                if matches!(schema_prop.runtime_type, FieldKind::Bool) {
+                    builder.set_bool(target, prop.key, *v);
+                }
+            }
+            FieldValue::Color(v) => {
+                if matches!(schema_prop.runtime_type, FieldKind::Color) {
+                    builder.set_color(target, prop.key, *v);
+                }
+            }
+            FieldValue::String(s) => {
+                if matches!(schema_prop.runtime_type, FieldKind::String)
+                    && let Some(text) = s.as_str()
+                {
+                    builder.set_text(target, prop.key, text);
+                }
+            }
+            FieldValue::Bytes(b) => {
+                if matches!(schema_prop.runtime_type, FieldKind::Bytes) {
+                    builder.set_bytes(target, prop.key, b.as_bytes());
+                }
+            }
+            FieldValue::Uint(v) => {
+                if is_id_prop {
+                    if let Some(&mapped) = local_to_cmd.get(&(*v as usize)) {
+                        builder.set_id(target, prop.key, ObjectRef::Id(mapped));
+                    }
+                } else if matches!(schema_prop.runtime_type, FieldKind::Uint | FieldKind::Int) {
+                    builder.set_unsigned(target, prop.key, *v as u32);
+                }
+            }
+            FieldValue::Int(v) => {
+                if is_id_prop {
+                    if *v >= 0
+                        && let Some(&mapped) = local_to_cmd.get(&(*v as usize))
+                    {
+                        builder.set_id(target, prop.key, ObjectRef::Id(mapped));
+                    }
+                } else if matches!(schema_prop.runtime_type, FieldKind::Uint | FieldKind::Int) {
+                    builder.set_unsigned(target, prop.key, *v as u32);
+                }
+            }
+            FieldValue::Callback => {}
+        }
+    }
+}
+
+fn emit_motion_properties(
+    builder: &mut NxcbBuilder,
+    obj: &RuntimeObject,
+    cmd_id: CommandId,
+    motion_local_to_cmd: &HashMap<usize, CommandId>,
+    keyed_object_slot_override: Option<u32>,
+) {
+    let target = ObjectRef::Id(cmd_id);
+    if let Some(slot) = keyed_object_slot_override {
+        builder.set_unsigned(target, PROP_KEYED_OBJECT_ID, slot);
+    }
+    for prop in &obj.properties {
+        if prop.key == PROP_PARENT_ID {
+            continue;
+        }
+        if prop.key == PROP_KEYED_OBJECT_ID && keyed_object_slot_override.is_some() {
+            continue;
+        }
+        let is_id_prop =
+            property_by_key_in_hierarchy(obj.type_key, prop.key).is_some_and(|(_, sp)| {
+                sp.declared_type == "Id" && nuxie_schema::is_id_property_key(prop.key)
+            });
+        match &prop.value {
+            FieldValue::Double(v) => {
+                if v.is_finite() {
+                    builder.set_number(target, prop.key, *v);
+                }
+            }
+            FieldValue::Bool(v) => {
+                builder.set_bool(target, prop.key, *v);
+            }
+            FieldValue::Color(v) => {
+                builder.set_color(target, prop.key, *v);
+            }
+            FieldValue::String(s) => {
+                if let Some(text) = s.as_str() {
+                    builder.set_text(target, prop.key, text);
+                }
+            }
+            FieldValue::Bytes(b) => {
+                builder.set_bytes(target, prop.key, b.as_bytes());
+            }
+            FieldValue::Uint(v) => {
+                if is_id_prop && let Some(&mapped) = motion_local_to_cmd.get(&(*v as usize)) {
+                    builder.set_id(target, prop.key, ObjectRef::Id(mapped));
+                } else {
+                    builder.set_unsigned(target, prop.key, *v as u32);
+                }
+            }
+            FieldValue::Int(v) => {
+                if is_id_prop
+                    && *v >= 0
+                    && let Some(&mapped) = motion_local_to_cmd.get(&(*v as usize))
+                {
+                    builder.set_id(target, prop.key, ObjectRef::Id(mapped));
+                } else {
+                    builder.set_unsigned(target, prop.key, *v as u32);
+                }
+            }
+            FieldValue::Callback => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nux_engine::Scene;
+    use nuxie_render_api::RecordingFactory;
+
+    #[test]
+    fn converts_real_android_gpu_canvas_riv_to_nxcb_and_renders_in_nux_engine() {
+        let riv_bytes = include_bytes!("../tests/fixtures/android-gpu-canvas.riv");
+        let converted = convert_riv_bytes(
+            riv_bytes,
+            &ConvertOptions {
+                artboard_index: None,
+                auto_play_first_animation: true,
+            },
+        )
+        .expect("convert android-gpu-canvas.riv");
+
+        assert!(
+            !converted.artboards.is_empty(),
+            "expected at least one converted artboard"
+        );
+        let ab = &converted.artboards[0];
+        assert!(ab.width > 0.0 && ab.height > 0.0);
+        assert!(ab.object_count > 2);
+
+        let mut scene = Scene::with_size(ab.width, ab.height);
+        let receipt = scene
+            .apply_command_buffer(&ab.nxcb)
+            .expect("converted NXCB must validate and apply cleanly in nux-engine");
+        assert!(receipt.structural_changed);
+        assert!(!receipt.created.is_empty());
+
+        scene.advance(0.016);
+        let mut factory = RecordingFactory::new();
+        let mut renderer = factory.make_renderer();
+        let draw = scene.draw(&mut renderer, &mut factory);
+        assert!(
+            draw.draw.shapes_drawn > 0 || draw.draw.boxes_drawn > 0 || draw.draw.texts_drawn > 0,
+            "expected converted .riv scene to emit draw calls: {draw:?}"
+        );
+    }
+
+    #[test]
+    fn converts_real_published_font_metrics_riv_and_extracts_asset_manifest() {
+        let riv_bytes = include_bytes!("../tests/fixtures/published-font-metrics-screen.riv");
+        let converted = convert_riv_bytes(riv_bytes, &ConvertOptions::default())
+            .expect("convert published-font-metrics/screen.riv");
+
+        assert!(!converted.artboards.is_empty());
+        assert!(
+            !converted.assets.is_empty(),
+            "expected font/media asset manifest entries to be extracted"
+        );
+        let ab = &converted.artboards[0];
+        let mut scene = Scene::with_size(ab.width.max(300.0), ab.height.max(300.0));
+        scene
+            .apply_command_buffer(&ab.nxcb)
+            .expect("converted published-font-metrics NXCB must apply cleanly");
+        scene.advance(0.016);
+    }
+}

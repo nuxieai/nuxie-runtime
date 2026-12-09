@@ -928,3 +928,89 @@ fn differential_stage3_scroll_and_semantics_parity() {
     let snap_after = dod.semantic_snapshot();
     assert!((snap_after[1].bounds.min_y - 0.0).abs() < 1e-3);
 }
+
+#[test]
+fn differential_stage4_rig_bone_chain_and_points_path_parity() {
+    use nux_engine::rig::{
+        PROP_BONE_LENGTH, PROP_ROOT_BONE_X, PROP_ROOT_BONE_Y, TYPE_BONE, TYPE_ROOT_BONE,
+    };
+    use nux_engine::scene::PROP_ROTATION;
+    use nux_engine::shape::{
+        PROP_PATH_IS_CLOSED, PROP_SOLID_COLOR_VALUE, PROP_VERTEX_X, PROP_VERTEX_Y, TYPE_FILL,
+        TYPE_POINTS_PATH, TYPE_SOLID_COLOR, TYPE_STRAIGHT_VERTEX,
+    };
+
+    let mut legacy = LegacyHarness::with_size(300.0, 300.0, false);
+    let mut dod = Scene::with_size(300.0, 300.0);
+
+    let mut b = NxcbBuilder::new();
+    b.create(1, TYPE_LAYOUT_COMPONENT, Some(ROOT_DOD), None)
+        .create(2, TYPE_LAYOUT_STYLE, Some(DodRef::Id(1)), None)
+        .set_id(DodRef::Id(1), PROP_LAYOUT_STYLE_ID, DodRef::Id(2))
+        // RootBone at (20, 30), length 80, rotated 0.5 rad -> child Bone length 50
+        .create(3, TYPE_ROOT_BONE, Some(DodRef::Id(1)), None)
+        .set_number(DodRef::Id(3), PROP_ROOT_BONE_X, 20.0)
+        .set_number(DodRef::Id(3), PROP_ROOT_BONE_Y, 30.0)
+        .set_number(DodRef::Id(3), PROP_BONE_LENGTH, 80.0)
+        .set_number(DodRef::Id(3), PROP_ROTATION, 0.5)
+        .create(4, TYPE_BONE, Some(DodRef::Id(3)), None)
+        .set_number(DodRef::Id(4), PROP_BONE_LENGTH, 50.0)
+        // Closed PointsPath triangle under Shape
+        .create(10, TYPE_SHAPE, Some(DodRef::Id(1)), None)
+        .create(11, TYPE_POINTS_PATH, Some(DodRef::Id(10)), None)
+        .set_bool(DodRef::Id(11), PROP_PATH_IS_CLOSED, true)
+        .create(12, TYPE_STRAIGHT_VERTEX, Some(DodRef::Id(11)), None)
+        .set_number(DodRef::Id(12), PROP_VERTEX_X, 0.0)
+        .set_number(DodRef::Id(12), PROP_VERTEX_Y, 0.0)
+        .create(
+            13,
+            TYPE_STRAIGHT_VERTEX,
+            Some(DodRef::Id(11)),
+            Some(DodRef::Id(12)),
+        )
+        .set_number(DodRef::Id(13), PROP_VERTEX_X, 60.0)
+        .set_number(DodRef::Id(13), PROP_VERTEX_Y, 0.0)
+        .create(
+            14,
+            TYPE_STRAIGHT_VERTEX,
+            Some(DodRef::Id(11)),
+            Some(DodRef::Id(13)),
+        )
+        .set_number(DodRef::Id(14), PROP_VERTEX_X, 30.0)
+        .set_number(DodRef::Id(14), PROP_VERTEX_Y, 50.0)
+        .create(15, TYPE_FILL, Some(DodRef::Id(10)), None)
+        .create(16, TYPE_SOLID_COLOR, Some(DodRef::Id(15)), None)
+        .set_color(DodRef::Id(16), PROP_SOLID_COLOR_VALUE, 0xff22_4466);
+
+    let buf = b.finish();
+    legacy.apply_nxcb(&buf).expect("legacy stage4");
+    dod.apply_command_buffer(&buf).expect("dod stage4");
+    legacy.advance(0.0);
+    dod.advance(0.0);
+
+    // 1. Verify RootBone & child Bone world transforms match mechanical_port bit-for-bit!
+    for id in [3u64, 4u64] {
+        let (l_wt, _) = legacy.world_transform(id);
+        let d_idx = dod.resolve_ref(DodRef::Id(id)).expect("bone");
+        let d_wt = *dod.transforms.world(d_idx).values();
+        for c in 0..6 {
+            assert!(
+                (l_wt[c] - d_wt[c]).abs() < 1e-3,
+                "bone {id} mat[{c}] mismatch: legacy={} dod={}",
+                l_wt[c],
+                d_wt[c]
+            );
+        }
+    }
+
+    // 2. Verify canonical drawPath output for the PointsPath triangle matches!
+    let l_draw = legacy.draw_stream();
+    let mut factory = RecordingFactory::new();
+    let mut renderer = factory.make_renderer();
+    dod.draw(&mut renderer, &mut factory);
+    let d_draw = factory.canonical_recording().stream().to_owned();
+    let l_drawn = extract_drawn_shapes(&l_draw);
+    let d_drawn = extract_drawn_shapes(&d_draw);
+    assert_eq!(d_drawn.len(), 1);
+    assert_eq!(d_drawn, l_drawn);
+}

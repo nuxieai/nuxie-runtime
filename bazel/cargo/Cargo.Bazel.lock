@@ -1,5 +1,5 @@
 {
-  "checksum": "5855f7fb569312d88e0ba28e986b9bc9c08d692343918059f5659e979157b5f4",
+  "checksum": "128554298a915f1e92ea19b9bd8ef839dab2f68fc54ae8c018fcb3fc73cef792",
   "conditions": {
     "aarch64-apple-darwin": [
       "aarch64-apple-darwin"
@@ -5327,6 +5327,23 @@
         {
           "Library": {
             "crate_name": "nux_kernels",
+            "crate_root": "lib.rs"
+          }
+        }
+      ],
+      "version": "0.1.0"
+    },
+    "nux-riv-convert 0.1.0": {
+      "common_attrs": {
+        "edition": "2024"
+      },
+      "library_target_name": "nux_riv_convert",
+      "name": "nux-riv-convert",
+      "repository": null,
+      "targets": [
+        {
+          "Library": {
+            "crate_name": "nux_riv_convert",
             "crate_root": "lib.rs"
           }
         }
@@ -12084,6 +12101,7 @@
     "nux-capi 1.2.0": "bazel/cargo/nux-capi",
     "nux-engine 0.1.0": "bazel/cargo/nux-engine",
     "nux-kernels 0.1.0": "bazel/cargo/nux-kernels",
+    "nux-riv-convert 0.1.0": "bazel/cargo/nux-riv-convert",
     "nuxie 0.1.0": "bazel/cargo/nuxie",
     "nuxie-audio 0.1.0": "bazel/cargo/nuxie-audio",
     "nuxie-binary 0.1.0": "bazel/cargo/nuxie-binary",

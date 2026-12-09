@@ -1233,6 +1233,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "nux-riv-convert"
+version = "0.1.0"
+dependencies = [
+ "nux-engine",
+ "nux-kernels",
+ "nuxie-binary",
+ "nuxie-render-api",
+ "nuxie-schema",
+]
+
+[[package]]
 name = "nuxie"
 version = "0.1.0"
 dependencies = [

@@ -900,6 +900,16 @@ impl NxcbBuilder {
         self
     }
 
+    pub fn set_bytes(&mut self, object: ObjectRef, property: u16, value: &[u8]) -> &mut Self {
+        let start = self.begin_record(TAG_SET);
+        self.put_ref(Some(object));
+        self.out.extend_from_slice(&property.to_le_bytes());
+        self.out.extend_from_slice(&[VALUE_BYTES, 0]);
+        self.put_bytes(value);
+        self.finish_record(start);
+        self
+    }
+
     pub fn set_id(&mut self, object: ObjectRef, property: u16, target: ObjectRef) -> &mut Self {
         let start = self.begin_record(TAG_SET);
         self.put_ref(Some(object));

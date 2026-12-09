@@ -1062,6 +1062,13 @@ impl RegisteredGpuCanvasShaderAsset {
             prepared_module: None,
         }
     }
+    pub(crate) fn update_provenance(&mut self, provenance: Option<GpuCanvasShaderProvenance>) {
+        if self.provenance != provenance {
+            self.provenance = provenance;
+            self.decoded = None;
+            self.prepared_module = None;
+        }
+    }
     pub(crate) fn new(
         name: &str,
         payload: &[u8],

@@ -156,6 +156,32 @@ impl FileAssetNameIndex {
         self.insert(slot, core_type, new_name, &handle);
     }
 
+    fn remove(&mut self, slot: u32, core_type: u16, name: &str) {
+        let mut removed_any = false;
+        for_each_asset_type_key(core_type, |kind| {
+            let Some(names) = self.by_kind.get_mut(&kind) else {
+                return;
+            };
+            let Some(slots) = names.get_mut(name) else {
+                return;
+            };
+            if slots.remove(&slot).is_some() {
+                removed_any = true;
+            }
+            if slots.is_empty() {
+                names.remove(name);
+            }
+        });
+        if removed_any {
+            if let Some(count) = self.any_name_counts.get_mut(name) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    self.any_name_counts.remove(name);
+                }
+            }
+        }
+    }
+
     fn lookup(&self, asset_kind: u16, name: &str) -> AssetLookup {
         match self
             .by_kind
@@ -184,6 +210,7 @@ pub enum AssetRegisterError {
     InvalidDimensions,
     EmptyBytes,
     DecodeFailed,
+    UnverifiedAsset,
     AmbiguousAsset,
     LimitExceeded,
 }
@@ -195,6 +222,7 @@ impl std::fmt::Display for AssetRegisterError {
             Self::InvalidDimensions => f.write_str("asset dimensions must be finite and valid"),
             Self::EmptyBytes => f.write_str("asset bytes must not be empty"),
             Self::DecodeFailed => f.write_str("asset bytes could not be decoded"),
+            Self::UnverifiedAsset => f.write_str("asset signature did not verify"),
             Self::AmbiguousAsset => f.write_str("multiple assets of the same kind share that name"),
             Self::LimitExceeded => f.write_str("file asset table capacity exceeded"),
         }
@@ -202,6 +230,26 @@ impl std::fmt::Display for AssetRegisterError {
 }
 
 impl std::error::Error for AssetRegisterError {}
+
+/// Rollback token returned by [`File::register_script_with_rollback`] and
+/// [`File::register_script_with_host_authorization_with_rollback`]. Pass to
+/// [`File::rollback_script_registration`] if subsequent scripting VM
+/// synchronization fails.
+pub struct ScriptRegistrationRollback {
+    kind: ScriptRegistrationRollbackKind,
+}
+
+enum ScriptRegistrationRollbackKind {
+    Inserted {
+        index: u32,
+        core_type: u16,
+        name: String,
+    },
+    Updated {
+        handle: CoreHandle,
+        previous: crate::mechanical_port::source::assets::script_asset::ScriptAssetSnapshot,
+    },
+}
 
 /// Explicit host resource admission. Ordinary upstream imports do not install
 /// this policy. Checks observe source-accepted objects and precede asset loaders
@@ -1660,6 +1708,17 @@ impl File {
         file: &RuntimeFileHandle,
         make_vm: Option<&mut dyn FnMut(RuntimeFactoryHandle) -> RuntimeScriptingVmHandle>,
     ) {
+        let _ = Self::sync_scripting_assets(file, make_vm);
+    }
+
+    /// Synchronize registered scripts and native assets (shaders, images,
+    /// fonts, audio, blobs) on `file` with its scripting VM. If `file` has
+    /// admitted scripts and no VM yet, invokes `make_vm` to lazily construct
+    /// and install one on the file, its artboards, and its script assets.
+    pub fn sync_scripting_assets(
+        file: &RuntimeFileHandle,
+        make_vm: Option<&mut dyn FnMut(RuntimeFactoryHandle) -> RuntimeScriptingVmHandle>,
+    ) -> Result<(), String> {
         let require_signed_scripts = file.with_file(|file| file.require_signed_scripts);
         let (assets, mut vm, interpolators, models) = file.with_file(|file| {
             (
@@ -1689,29 +1748,31 @@ impl File {
             .cloned()
             .collect();
         if scripts.is_empty() {
-            return;
+            if let Some(vm) = vm {
+                let factory = file.with_file(|file| file.factory.clone());
+                vm.with_vm_mut(|vm| {
+                    factory.with_factory_mut(|factory| vm.route_to_import_factory(factory))
+                });
+                if let Err(error) =
+                    vm.with_vm_mut(|vm| vm.install_native_file_assets(file.downgrade()))
+                {
+                    eprintln!("{error}");
+                    return Err(error.to_string());
+                }
+            }
+            return Ok(());
         }
         if vm.is_none() {
             if let Some(make_vm) = make_vm {
                 let created = make_vm(file.with_file(|file| file.factory.clone()));
                 file.with_file_mut(|file| {
                     file.set_scripting_vm(Some(created.clone()));
-                    for artboard in &file.artboards {
-                        artboard.with_downcast_mut::<Artboard, _>(|artboard| {
-                            artboard.set_scripting_vm(Some(created.clone()))
-                        });
-                    }
-                    for asset in &file.file_assets {
-                        asset.with_downcast_mut::<ScriptAsset, _>(|script| {
-                            script.set_scripting_vm(Some(created.clone()))
-                        });
-                    }
                 });
                 vm = Some(created);
             }
         }
         let Some(vm) = vm else {
-            return;
+            return Ok(());
         };
         let factory = file.with_file(|file| file.factory.clone());
         vm.with_vm_mut(|vm| {
@@ -1719,6 +1780,7 @@ impl File {
         });
         if let Err(error) = vm.with_vm_mut(|vm| vm.install_native_file_assets(file.downgrade())) {
             eprintln!("{error}");
+            return Err(error.to_string());
         }
         if !vm.with_vm_mut(|vm| vm.initializes_data_global_externally()) {
             let mut definitions = std::collections::BTreeMap::new();
@@ -1746,6 +1808,9 @@ impl File {
                         if !Self::accepts_script(require_signed_scripts, script_asset.verified()) {
                             return None;
                         }
+                        if script_asset.is_script_registered() {
+                            return None;
+                        }
                         Some((
                             script_asset.module_name(),
                             script_asset.module_bytecode().to_vec(),
@@ -1761,42 +1826,48 @@ impl File {
                     .flatten()
             })
             .collect();
-        let modules: Vec<_> = owned_modules
-            .iter()
-            .map(
-                |(name, bytes, _, is_module, dependencies)| ScriptAssetRegistration {
-                    name,
-                    bytecode: bytes,
-                    is_protocol: !is_module,
-                    missing_dependencies: dependencies.clone(),
-                },
-            )
-            .collect();
-        let results = vm.with_vm_mut(|vm| vm.register_script_assets(&modules));
-        assert_eq!(
-            results.len(),
-            owned_modules.len(),
-            "registration returns each asset's result"
-        );
-        for ((name, _, script, _, _), result) in owned_modules.iter().zip(results) {
-            if let Some(error) = &result.error {
-                eprintln!("{name}: {error}");
+        let mut first_error: Option<String> = None;
+        if !owned_modules.is_empty() {
+            let modules: Vec<_> = owned_modules
+                .iter()
+                .map(
+                    |(name, bytes, _, is_module, dependencies)| ScriptAssetRegistration {
+                        name,
+                        bytecode: bytes,
+                        is_protocol: !is_module,
+                        missing_dependencies: dependencies.clone(),
+                    },
+                )
+                .collect();
+            let results = vm.with_vm_mut(|vm| vm.register_script_assets(&modules));
+            assert_eq!(
+                results.len(),
+                owned_modules.len(),
+                "registration returns each asset's result"
+            );
+            for ((name, _, script, _, _), result) in owned_modules.iter().zip(results) {
+                if let Some(error) = &result.error {
+                    eprintln!("{name}: {error}");
+                    if result.missing_dependencies.is_empty() && first_error.is_none() {
+                        first_error = Some(format!("{name}: {error}"));
+                    }
+                }
+                script.with_downcast_mut::<ScriptAsset, _>(|script| {
+                    for dependency in script.module_details().missing_dependencies() {
+                        script
+                            .module_details_mut()
+                            .clear_missing_dependency(&dependency);
+                    }
+                    for dependency in result.missing_dependencies {
+                        script
+                            .module_details_mut()
+                            .add_missing_dependency(dependency);
+                    }
+                    if result.completed {
+                        script.registration_complete_native(result.program);
+                    }
+                });
             }
-            script.with_downcast_mut::<ScriptAsset, _>(|script| {
-                for dependency in script.module_details().missing_dependencies() {
-                    script
-                        .module_details_mut()
-                        .clear_missing_dependency(&dependency);
-                }
-                for dependency in result.missing_dependencies {
-                    script
-                        .module_details_mut()
-                        .add_missing_dependency(dependency);
-                }
-                if result.completed {
-                    script.registration_complete_native(result.program);
-                }
-            });
         }
 
         for interpolator in interpolators {
@@ -1818,6 +1889,10 @@ impl File {
                 ScriptedObject::initialize_occurrence(&interpolator, &properties, &mut host);
             }
         }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     pub fn set_scripting_vm(&mut self, vm: Option<RuntimeScriptingVmHandle>) {
@@ -1825,7 +1900,14 @@ impl File {
         if let Some(previous) = self.scripting_vm.as_ref() {
             previous.dispose_orphan_scripted_properties(false);
         }
-        self.scripting_vm = vm;
+        self.scripting_vm = vm.clone();
+        for artboard in &self.artboards {
+            artboard
+                .with_downcast_mut::<Artboard, _>(|artboard| artboard.set_scripting_vm(vm.clone()));
+        }
+        for asset in &self.file_assets {
+            asset.with_downcast_mut::<ScriptAsset, _>(|script| script.set_scripting_vm(vm.clone()));
+        }
     }
 
     pub fn accepts_script(require_signed_scripts: bool, verified: bool) -> bool {
@@ -2958,6 +3040,331 @@ impl File {
         handle.with_downcast_mut::<BlobAsset, _>(|blob| {
             blob.decode(&mut owned, &factory);
         });
+        let pushed = self.push_file_asset(handle);
+        debug_assert_eq!(pushed, index);
+        Ok((index, true))
+    }
+
+    /// Register or update a verified script asset by `name`. Enforces the same
+    /// `SignedContentHeader` signature and `File::accepts_script` verification
+    /// policy as `.riv` import. Call [`File::sync_scripting_assets`] afterwards
+    /// to load newly registered or updated scripts into the scripting VM.
+    /// Returns `(index, is_new)`.
+    pub fn register_script(
+        &mut self,
+        name: &str,
+        bytes: &[u8],
+    ) -> Result<(u32, bool), AssetRegisterError> {
+        self.register_script_inner(name, bytes, false)
+            .map(|(index, is_new, _)| (index, is_new))
+    }
+
+    /// Register or update a verified script asset by `name`, returning a
+    /// rollback token that restores the previous state if subsequent VM
+    /// synchronization fails.
+    pub fn register_script_with_rollback(
+        &mut self,
+        name: &str,
+        bytes: &[u8],
+    ) -> Result<(u32, bool, ScriptRegistrationRollback), AssetRegisterError> {
+        self.register_script_inner(name, bytes, false)
+    }
+
+    /// Register or update a script asset by `name` with bytes explicitly
+    /// authorized by the host, matching `ScriptAsset::decode_with_host_authorization`.
+    /// Call [`File::sync_scripting_assets`] afterwards to load newly registered
+    /// or updated scripts into the scripting VM. Returns `(index, is_new)`.
+    ///
+    /// # Safety
+    /// The caller must have authorized execution of these exact enveloped Luau
+    /// bytecode bytes according to its product trust policy.
+    pub unsafe fn register_script_with_host_authorization(
+        &mut self,
+        name: &str,
+        bytes: &[u8],
+    ) -> Result<(u32, bool), AssetRegisterError> {
+        self.register_script_inner(name, bytes, true)
+            .map(|(index, is_new, _)| (index, is_new))
+    }
+
+    /// Register or update a host-authorized script asset by `name`, returning a
+    /// rollback token that restores the previous state if subsequent VM
+    /// synchronization fails.
+    ///
+    /// # Safety
+    /// The caller must have authorized execution of these exact enveloped Luau
+    /// bytecode bytes according to its product trust policy.
+    pub unsafe fn register_script_with_host_authorization_with_rollback(
+        &mut self,
+        name: &str,
+        bytes: &[u8],
+    ) -> Result<(u32, bool, ScriptRegistrationRollback), AssetRegisterError> {
+        self.register_script_inner(name, bytes, true)
+    }
+
+    /// Undo a prior [`File::register_script_with_rollback`] or
+    /// [`File::register_script_with_host_authorization_with_rollback`] mutation
+    /// when scripting VM synchronization fails.
+    pub fn rollback_script_registration(&mut self, rollback: ScriptRegistrationRollback) {
+        match rollback.kind {
+            ScriptRegistrationRollbackKind::Inserted {
+                index,
+                core_type,
+                name,
+            } => {
+                if self.file_assets.len() == index as usize + 1 {
+                    let _ = self.file_assets.pop();
+                    self.asset_name_index
+                        .borrow_mut()
+                        .remove(index, core_type, &name);
+                }
+            }
+            ScriptRegistrationRollbackKind::Updated { handle, previous } => {
+                let _ = handle.with_downcast_mut::<ScriptAsset, _>(|script| {
+                    script.restore_registration_snapshot(previous);
+                });
+            }
+        }
+    }
+
+    fn register_script_inner(
+        &mut self,
+        name: &str,
+        bytes: &[u8],
+        host_authorized: bool,
+    ) -> Result<(u32, bool, ScriptRegistrationRollback), AssetRegisterError> {
+        use crate::mechanical_port::source::{
+            generated::assets::{asset_base::AssetBase, script_asset_base::ScriptAssetBase},
+            importers::text_asset_importer::verifies_content_signature,
+            signed_content_header::SignedContentHeader,
+        };
+        if name.is_empty() {
+            return Err(AssetRegisterError::EmptyName);
+        }
+        if bytes.is_empty() {
+            return Err(AssetRegisterError::EmptyBytes);
+        }
+        let existing = match self.lookup_asset_named(ScriptAssetBase::TYPE_KEY, name) {
+            AssetLookup::Ambiguous => return Err(AssetRegisterError::AmbiguousAsset),
+            AssetLookup::Found(index, handle) => Some((index, handle)),
+            AssetLookup::Missing => None,
+        };
+        let next_index = if existing.is_none() {
+            Some(
+                u32::try_from(self.file_assets.len())
+                    .map_err(|_| AssetRegisterError::LimitExceeded)?,
+            )
+        } else {
+            None
+        };
+        let header = SignedContentHeader::new(bytes);
+        if !header.is_valid() || header.content().is_empty() {
+            return Err(AssetRegisterError::DecodeFailed);
+        }
+        if !host_authorized {
+            let verified = if header.is_signed() {
+                if !verifies_content_signature(header.signature(), header.content()) {
+                    return Err(AssetRegisterError::UnverifiedAsset);
+                }
+                true
+            } else {
+                false
+            };
+            if !Self::accepts_script(self.require_signed_scripts, verified) {
+                return Err(AssetRegisterError::UnverifiedAsset);
+            }
+        }
+        let factory = self.factory.clone();
+        let file_handle = self.self_handle.clone();
+        let vm = self.scripting_vm.clone();
+        let decode_into = |script: &mut ScriptAsset| -> (
+            bool,
+            crate::mechanical_port::source::assets::script_asset::ScriptAssetSnapshot,
+        ) {
+            let mut owned = bytes.to_vec();
+            let previous = script.take_registration_snapshot();
+            script.set_file(Some(file_handle.clone()));
+            script.set_scripting_vm(vm.clone());
+            let decoded = if host_authorized {
+                // SAFETY: caller asserted host authorization on `register_script_with_host_authorization`.
+                unsafe { script.decode_with_host_authorization(&mut owned, &factory) }
+            } else {
+                script.bytecode(&mut owned)
+            };
+            (decoded, previous)
+        };
+        if let Some((index, handle)) = existing {
+            let Some((decoded, previous)) = handle.with_downcast_mut::<ScriptAsset, _>(decode_into)
+            else {
+                return Err(AssetRegisterError::DecodeFailed);
+            };
+            if !decoded {
+                let _ = handle.with_downcast_mut::<ScriptAsset, _>(|script| {
+                    script.restore_registration_snapshot(previous);
+                });
+                return Err(AssetRegisterError::DecodeFailed);
+            }
+            return Ok((
+                index,
+                false,
+                ScriptRegistrationRollback {
+                    kind: ScriptRegistrationRollbackKind::Updated { handle, previous },
+                },
+            ));
+        }
+        let index = next_index.expect("checked missing");
+        let handle = self
+            .core_arena
+            .insert_boxed(crate::make_core(ScriptAssetBase::TYPE_KEY as i32).expect("ScriptAsset"));
+        CoreRegistry::set_string_handle(
+            &handle,
+            i32::from(AssetBase::NAME_PROPERTY_KEY),
+            name.to_owned(),
+        );
+        CoreRegistry::set_uint_handle(
+            &handle,
+            i32::from(FileAssetBase::ASSET_ID_PROPERTY_KEY),
+            index,
+        );
+        let decoded = handle
+            .with_downcast_mut::<ScriptAsset, _>(|script| decode_into(script).0)
+            .unwrap_or(false);
+        debug_assert!(decoded);
+        let core_type = handle.core_type().unwrap_or(ScriptAssetBase::TYPE_KEY);
+        let pushed = self.push_file_asset(handle);
+        debug_assert_eq!(pushed, index);
+        Ok((
+            index,
+            true,
+            ScriptRegistrationRollback {
+                kind: ScriptRegistrationRollbackKind::Inserted {
+                    index,
+                    core_type,
+                    name: name.to_owned(),
+                },
+            },
+        ))
+    }
+
+    /// Register or update a verified shader asset by `name`. Enforces the same
+    /// `SignedContentHeader` signature, `File::accepts_script`, and RSTB
+    /// indexing validation as `.riv` import. Call [`File::sync_scripting_assets`]
+    /// afterwards to expose newly registered or updated shaders to an already
+    /// attached scripting VM. Returns `(index, is_new)`.
+    pub fn register_shader(
+        &mut self,
+        name: &str,
+        bytes: &[u8],
+    ) -> Result<(u32, bool), AssetRegisterError> {
+        self.register_shader_inner(name, bytes, false)
+    }
+
+    /// Register or update a shader asset by `name` with bytes explicitly
+    /// authorized by the host, matching `ShaderAsset::decode_with_host_authorization`.
+    /// This validates the envelope and RSTB table; native Metal/Vulkan shader
+    /// provenance remains gated separately by `GpuCanvasShaderProvenance`.
+    /// Returns `(index, is_new)`.
+    ///
+    /// # Safety
+    /// The caller must have authorized these exact enveloped RSTB shader bytes
+    /// according to its product trust policy.
+    pub unsafe fn register_shader_with_host_authorization(
+        &mut self,
+        name: &str,
+        bytes: &[u8],
+    ) -> Result<(u32, bool), AssetRegisterError> {
+        self.register_shader_inner(name, bytes, true)
+    }
+
+    fn register_shader_inner(
+        &mut self,
+        name: &str,
+        bytes: &[u8],
+        host_authorized: bool,
+    ) -> Result<(u32, bool), AssetRegisterError> {
+        use crate::mechanical_port::source::{
+            assets::shader_asset::ShaderAsset,
+            generated::assets::{asset_base::AssetBase, shader_asset_base::ShaderAssetBase},
+            importers::text_asset_importer::verifies_content_signature,
+            signed_content_header::SignedContentHeader,
+        };
+        if name.is_empty() {
+            return Err(AssetRegisterError::EmptyName);
+        }
+        if bytes.is_empty() {
+            return Err(AssetRegisterError::EmptyBytes);
+        }
+        let existing = match self.lookup_asset_named(ShaderAssetBase::TYPE_KEY, name) {
+            AssetLookup::Ambiguous => return Err(AssetRegisterError::AmbiguousAsset),
+            AssetLookup::Found(index, handle) => Some((index, handle)),
+            AssetLookup::Missing => None,
+        };
+        let next_index = if existing.is_none() {
+            Some(
+                u32::try_from(self.file_assets.len())
+                    .map_err(|_| AssetRegisterError::LimitExceeded)?,
+            )
+        } else {
+            None
+        };
+        let envelope = SignedContentHeader::new(bytes);
+        if !envelope.is_valid() || envelope.content().is_empty() {
+            return Err(AssetRegisterError::DecodeFailed);
+        }
+        if !host_authorized
+            && envelope.is_signed()
+            && !verifies_content_signature(envelope.signature(), envelope.content())
+        {
+            return Err(AssetRegisterError::UnverifiedAsset);
+        }
+        let factory = self.factory.clone();
+        let mut candidate = ShaderAsset::default();
+        candidate.imported_with(self.require_signed_scripts);
+        let decoded = if host_authorized {
+            // SAFETY: caller asserted host authorization on `register_shader_with_host_authorization`.
+            unsafe { candidate.decode_with_host_authorization(bytes, &factory) }
+        } else {
+            candidate.decode(bytes, &factory)
+        };
+        if candidate.refused() {
+            return Err(AssetRegisterError::UnverifiedAsset);
+        }
+        if !decoded || candidate.rstb().is_empty() {
+            return Err(AssetRegisterError::DecodeFailed);
+        }
+        candidate.finish_import();
+
+        if let Some((index, handle)) = existing {
+            let updated = handle
+                .with_downcast_mut::<ShaderAsset, _>(|shader| {
+                    shader.imported_with(self.require_signed_scripts);
+                    let ok = if host_authorized {
+                        // SAFETY: validated above on `candidate`.
+                        unsafe { shader.decode_with_host_authorization(bytes, &factory) }
+                    } else {
+                        shader.decode(bytes, &factory)
+                    };
+                    shader.finish_import();
+                    ok && !shader.refused() && !shader.rstb().is_empty()
+                })
+                .unwrap_or(false);
+            if !updated {
+                return Err(AssetRegisterError::DecodeFailed);
+            }
+            return Ok((index, false));
+        }
+        let index = next_index.expect("checked missing");
+        let handle = self.core_arena.insert(candidate);
+        CoreRegistry::set_string_handle(
+            &handle,
+            i32::from(AssetBase::NAME_PROPERTY_KEY),
+            name.to_owned(),
+        );
+        CoreRegistry::set_uint_handle(
+            &handle,
+            i32::from(FileAssetBase::ASSET_ID_PROPERTY_KEY),
+            index,
+        );
         let pushed = self.push_file_asset(handle);
         debug_assert_eq!(pushed, index);
         Ok((index, true))

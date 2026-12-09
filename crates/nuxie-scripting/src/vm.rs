@@ -2591,6 +2591,22 @@ impl ScriptVm {
         *self.native_shader_authorities.borrow_mut() = entries;
     }
 
+    pub fn add_native_shader_authority(
+        &self,
+        payload: Arc<[u8]>,
+        provenance: nuxie_render_api::GpuCanvasShaderProvenance,
+    ) {
+        let mut entries = self.native_shader_authorities.borrow_mut();
+        if let Some((_, existing)) = entries
+            .iter_mut()
+            .find(|(bytes, _)| bytes.as_ref() == payload.as_ref())
+        {
+            *existing = provenance;
+        } else {
+            entries.push((payload, provenance));
+        }
+    }
+
     pub fn set_default_context_view_model(&mut self, view_model: Option<ScriptViewModel>) {
         self.default_context_view_model = view_model;
         self.default_context_parent_view_models.clear();
@@ -3198,15 +3214,6 @@ impl RuntimeScriptingVm for ScriptVm {
                     };
                     (name, short_name)
                 }) {
-                    let already_registered = self
-                        .gpu_canvas_shaders
-                        .borrow()
-                        .iter()
-                        .take(registered_before)
-                        .any(|entry| entry.name == name && entry.short_name == short_name);
-                    if already_registered {
-                        continue;
-                    }
                     let provenance = asset
                         .with_downcast::<nuxie_runtime::mechanical_port::source::assets::shader_asset::ShaderAsset, _>(|asset| {
                             self.native_shader_authorities
@@ -3216,6 +3223,17 @@ impl RuntimeScriptingVm for ScriptVm {
                                 .map(|(_, proof)| proof.clone())
                         })
                         .flatten();
+                    let existing_owner = self
+                        .gpu_canvas_shaders
+                        .borrow()
+                        .iter()
+                        .take(registered_before)
+                        .find(|entry| entry.name == name && entry.short_name == short_name)
+                        .map(|entry| Rc::clone(&entry.owner));
+                    if let Some(owner) = existing_owner {
+                        owner.borrow_mut().update_provenance(provenance);
+                        continue;
+                    }
                     self.gpu_canvas_shaders.borrow_mut().push(ImportedGpuCanvasShaderAssetEntry {
                         name, short_name,
                         owner:Rc::new(RefCell::new(RegisteredGpuCanvasShaderAsset::from_native(asset.clone(),provenance))),

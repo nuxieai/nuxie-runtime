@@ -3265,6 +3265,34 @@ NuxStatus nux_file_register_image(struct NuxFile *file,
                                   float height);
 
 /**
+ * Register or update caller-authenticated enveloped Luau script bytecode by
+ * name directly on `file`. Lazily attaches a bounded scripting VM with no host
+ * command module and no native shader provenance if `file` does not already
+ * have one. Register scripts before creating artboard instances or players
+ * from `file` so the scripting VM is attached to those instances.
+ *
+ * This function performs no package/signature authentication; choosing this
+ * explicit registration path is the caller's trust assertion for `bytes`.
+ * Returns `NuxStatus::ImportError` when `nux-capi` was built without the
+ * `scripting` feature or when bytecode registration fails.
+ */
+NuxStatus nux_file_register_script(struct NuxFile *file,
+                                   struct NuxStringView name,
+                                   const uint8_t *bytes,
+                                   size_t len);
+
+/**
+ * Register or update caller-authenticated enveloped RSTB shader bytes by name
+ * directly on `file`. Portable shader profiles (WebGPU/WebGL2) decode safely
+ * without native shader provenance; this entrypoint never mints trusted native
+ * Metal MSL or Android Vulkan SPIR-V provenance.
+ */
+NuxStatus nux_file_register_shader(struct NuxFile *file,
+                                   struct NuxStringView name,
+                                   const uint8_t *bytes,
+                                   size_t len);
+
+/**
  * Register or update a video asset by name directly on `file`.
  */
 NuxStatus nux_file_register_video(struct NuxFile *file,

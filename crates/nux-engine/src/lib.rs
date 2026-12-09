@@ -8,6 +8,7 @@ pub mod draw_order;
 pub mod id;
 pub mod layout;
 pub mod media;
+pub mod motion;
 pub mod nxcb;
 pub mod scene;
 pub mod shape;
@@ -22,6 +23,10 @@ pub use id::{
 };
 pub use layout::{LayoutRect, LayoutSolveStats, LayoutTable};
 pub use media::{ImageFit, MediaTable};
+pub use motion::{
+    InterpolatorDef, LoopMode, MotionAdvanceStats, MotionPart, MotionTable, MotionValue,
+    PropertyWrite, SpringTransition,
+};
 pub use nxcb::{
     BorrowedValue, CommandIter, CommandRecord, CommandStream, DecodeError, DecodeProblem,
     NxcbBuilder, SCHEMA_DIGEST, TargetSlice,

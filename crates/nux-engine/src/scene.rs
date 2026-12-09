@@ -17,6 +17,7 @@ use crate::id::{
 };
 use crate::layout::{LayoutRect, LayoutSolveStats, LayoutTable};
 use crate::media::MediaTable;
+use crate::motion::{MotionAdvanceStats, MotionPart, MotionTable, MotionValue, PropertyWrite};
 use crate::nxcb::{BorrowedValue, CommandRecord, CommandStream, DecodeError};
 use crate::shape::{
     PaintKind, PaintOwner, PathKind, ShapeRebuildStats, ShapeTable, TYPE_FILL, TYPE_STROKE,
@@ -63,6 +64,7 @@ pub struct BatchReceipt {
 /// Statistics returned by [`Scene::advance`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AdvanceStats {
+    pub motion: MotionAdvanceStats,
     pub layout: LayoutSolveStats,
     pub transforms_updated: usize,
     pub owes_time: bool,
@@ -215,12 +217,18 @@ pub struct Scene {
     pub shapes: ShapeTable,
     pub texts: TextTable,
     pub media: MediaTable,
+    pub motions: MotionTable,
     pub draw_order: DrawOrder,
     id_to_node: HashMap<CommandId, NodeId>,
     id_mark: CommandId,
     revision: u64,
+    next_internal_motion_id: CommandId,
+    /// Follow-source live `(pos_x, travel_x, pos_y, travel_y)` samples keyed by source `NodeIdx`.
+    follow_sources: HashMap<NodeIdx, (f32, f32, f32, f32)>,
     walk_scratch: Vec<(NodeIdx, bool, bool)>,
     retire_scratch: Vec<(NodeIdx, Option<CommandId>)>,
+    motion_writes_scratch: Vec<PropertyWrite>,
+    completed_exits_scratch: Vec<NodeIdx>,
 }
 
 impl Scene {
@@ -245,13 +253,43 @@ impl Scene {
             shapes: ShapeTable::new(),
             texts: TextTable::new(),
             media: MediaTable::new(),
+            motions: MotionTable::new(),
             draw_order: DrawOrder::new(),
             id_to_node: HashMap::new(),
             id_mark: 0,
             revision: 0,
+            next_internal_motion_id: 1u64 << 62,
+            follow_sources: HashMap::new(),
             walk_scratch: Vec::new(),
             retire_scratch: Vec::new(),
+            motion_writes_scratch: Vec::new(),
+            completed_exits_scratch: Vec::new(),
         }
+    }
+
+    /// Update a live scroll/drag follow source's `(position, travel)` for `axis` (`0=Y, 1=X`).
+    pub fn set_follow_source_sample(
+        &mut self,
+        source: ObjectRef,
+        axis: u8,
+        position: f32,
+        travel: f32,
+    ) -> bool {
+        let Some(idx) = self.resolve_ref(source) else {
+            return false;
+        };
+        let entry = self
+            .follow_sources
+            .entry(idx)
+            .or_insert((0.0, 0.0, 0.0, 0.0));
+        if axis == 1 {
+            entry.0 = position;
+            entry.1 = travel;
+        } else {
+            entry.2 = position;
+            entry.3 = travel;
+        }
+        true
     }
 
     /// Register a decoded font for `asset_id` in [`TextTable`].
@@ -384,9 +422,56 @@ impl Scene {
 
     /// Advance the scene by `dt` seconds.
     ///
-    /// Solves incremental Taffy layout only when styles/children/size changed,
-    /// then updates only dirty, awake, non-collapsed transform subtrees.
-    pub fn advance(&mut self, _dt: f32) -> AdvanceStats {
+    /// Runs active motions (`LinearAnimation`, `AnimationFollow`, `StateMachine`,
+    /// exits, spring flights), drops completed exits, solves incremental Taffy
+    /// layout only when dirty, and updates only dirty transform subtrees.
+    pub fn advance(&mut self, dt: f32) -> AdvanceStats {
+        let follow_sources = &self.follow_sources;
+        let tree_ref = &self.tree;
+        let motion = self.motions.advance(
+            dt,
+            |src_node, axis| {
+                if !tree_ref.is_idx_alive(src_node)
+                    || tree_ref.flags(src_node).intersects(NodeFlags::ASLEEP)
+                {
+                    return None;
+                }
+                let &(px, tx, py, ty) = follow_sources.get(&src_node)?;
+                if axis == 1 {
+                    Some((px, tx))
+                } else {
+                    Some((py, ty))
+                }
+            },
+            &mut self.motion_writes_scratch,
+            &mut self.completed_exits_scratch,
+        );
+
+        let writes_len = self.motion_writes_scratch.len();
+        for i in 0..writes_len {
+            let w = self.motion_writes_scratch[i];
+            if !self.tree.is_idx_alive(w.target) {
+                continue;
+            }
+            let val = match w.value {
+                MotionValue::Number(n) => BorrowedValue::Number(n),
+                MotionValue::Color(c) => BorrowedValue::Color(c),
+                MotionValue::Bool(b) => BorrowedValue::Bool(b),
+                MotionValue::Unsigned(u) => BorrowedValue::Unsigned(u),
+            };
+            self.apply_property(w.target, w.property, val);
+        }
+
+        let exits_len = self.completed_exits_scratch.len();
+        for i in 0..exits_len {
+            let exit_node = self.completed_exits_scratch[i];
+            if self.tree.is_idx_alive(exit_node) {
+                let mut dropped_tmp = Vec::new();
+                self.drop_node_subtree(exit_node, &mut dropped_tmp);
+                self.revision = self.revision.saturating_add(1);
+            }
+        }
+
         let layout = self.layout.solve(
             &mut self.tree,
             &mut self.transforms,
@@ -397,9 +482,10 @@ impl Scene {
             .transforms
             .update_dirty(&mut self.tree, &mut self.walk_scratch);
         AdvanceStats {
+            motion,
             layout,
             transforms_updated,
-            owes_time: false,
+            owes_time: motion.owes_time,
         }
     }
 
@@ -407,6 +493,10 @@ impl Scene {
         let mut batch_mark = self.id_mark;
         // New objects created in this batch: CommandId -> (schema_type_key, NodeKind, parent_ref)
         let mut batch_created: HashMap<CommandId, (u16, NodeKind, ObjectRef)> = HashMap::new();
+        // New motion definition parts created in this batch: CommandId -> (schema_type_key, MotionPart)
+        let mut batch_defs: HashMap<CommandId, (u16, MotionPart)> = HashMap::new();
+        // Motions started in this batch (for validating Bind/Input/Fire/End in the same batch).
+        let mut batch_motions: HashSet<CommandId> = HashSet::new();
         // Existing nodes dropped by this batch (by root NodeIdx and original ObjectRef).
         let mut dropped_roots: Vec<(NodeIdx, ObjectRef)> = Vec::new();
         let mut dropped_set: HashSet<NodeIdx> = HashSet::new();
@@ -481,6 +571,21 @@ impl Scene {
                             mark: batch_mark,
                         }));
                     }
+                    // Motion definition part (`Create` with no parent or parented under a motion part).
+                    let parent_is_motion_def = match parent {
+                        None => true,
+                        Some(ObjectRef::Id(pid)) => {
+                            batch_defs.contains_key(&pid) || self.motions.is_definition_id(pid)
+                        }
+                        Some(ObjectRef::Loaded(_)) => false,
+                    };
+                    if let Some(part) = MotionPart::from_type_key(kind)
+                        && parent_is_motion_def
+                    {
+                        batch_mark = id;
+                        batch_defs.insert(id, (kind, part));
+                        continue;
+                    }
                     let Some(node_kind) = NodeKind::from_schema_type_key(kind) else {
                         return Err(err(BatchProblem::UnknownKind(kind)));
                     };
@@ -538,6 +643,16 @@ impl Scene {
                     property,
                     value,
                 } => {
+                    if let ObjectRef::Id(cid) = object
+                        && (batch_defs.contains_key(&cid) || self.motions.is_definition_id(cid))
+                    {
+                        if let BorrowedValue::Number(v) = value
+                            && !v.is_finite()
+                        {
+                            return Err(err(BatchProblem::NotFinite { property }));
+                        }
+                        continue;
+                    }
                     let (_, tk, _, _) =
                         resolve_existing_or_new(object, &batch_created, &dropped_roots)
                             .map_err(err)?;
@@ -561,8 +676,22 @@ impl Scene {
                     }
                 }
                 CommandRecord::Drop { element, exit } => {
-                    if exit.is_some() {
-                        return Err(err(BatchProblem::UnsupportedCommand("Drop with exit")));
+                    if let Some((def_ref, targets)) = exit {
+                        let valid_def = match def_ref {
+                            ObjectRef::Id(cid) => {
+                                batch_defs.get(&cid).is_some_and(|&(_, p)| {
+                                    matches!(p, MotionPart::Animation | MotionPart::StateMachine)
+                                }) || self.motions.is_playable_definition(cid)
+                            }
+                            ObjectRef::Loaded(_) => false,
+                        };
+                        if !valid_def {
+                            return Err(err(BatchProblem::NoSuchObject(def_ref)));
+                        }
+                        for target in targets.iter().flatten() {
+                            let _ = resolve_existing_or_new(target, &batch_created, &dropped_roots)
+                                .map_err(err)?;
+                        }
                     }
                     if let ObjectRef::Id(id) = element
                         && batch_created.contains_key(&id)
@@ -585,7 +714,9 @@ impl Scene {
                         return Err(err(BatchProblem::DropNotLayoutBox(element)));
                     }
                     dropped_set.insert(idx);
-                    dropped_roots.push((idx, element));
+                    if exit.is_none() {
+                        dropped_roots.push((idx, element));
+                    }
                 }
                 CommandRecord::Move { id, parent, after } => {
                     if let ObjectRef::Id(cid) = id
@@ -649,14 +780,105 @@ impl Scene {
                     }
                     moved_parents.insert(idx, parent);
                 }
-                CommandRecord::Play { .. }
-                | CommandRecord::PlayFollow { .. }
-                | CommandRecord::BindSource { .. }
-                | CommandRecord::End { .. }
-                | CommandRecord::Bind { .. }
-                | CommandRecord::Input { .. }
-                | CommandRecord::Fire { .. } => {
-                    return Err(err(BatchProblem::UnsupportedCommand("motion")));
+                CommandRecord::Play {
+                    motion,
+                    definition,
+                    targets,
+                } => {
+                    if motion <= batch_mark {
+                        return Err(err(BatchProblem::IdNotAboveMark {
+                            id: motion,
+                            mark: batch_mark,
+                        }));
+                    }
+                    let valid_def = match definition {
+                        ObjectRef::Id(cid) => {
+                            batch_defs.get(&cid).is_some_and(|&(_, p)| {
+                                matches!(p, MotionPart::Animation | MotionPart::StateMachine)
+                            }) || self.motions.is_playable_definition(cid)
+                        }
+                        ObjectRef::Loaded(_) => false,
+                    };
+                    if !valid_def {
+                        return Err(err(BatchProblem::NoSuchObject(definition)));
+                    }
+                    for target in targets.iter().flatten() {
+                        let _ = resolve_existing_or_new(target, &batch_created, &dropped_roots)
+                            .map_err(err)?;
+                    }
+                    batch_mark = motion;
+                    batch_motions.insert(motion);
+                }
+                CommandRecord::PlayFollow {
+                    motion,
+                    definition,
+                    targets,
+                    source,
+                } => {
+                    if motion <= batch_mark {
+                        return Err(err(BatchProblem::IdNotAboveMark {
+                            id: motion,
+                            mark: batch_mark,
+                        }));
+                    }
+                    let valid_def = match definition {
+                        ObjectRef::Id(cid) => {
+                            batch_defs
+                                .get(&cid)
+                                .is_some_and(|&(_, p)| p == MotionPart::Animation)
+                                || self.motions.is_playable_definition(cid)
+                        }
+                        ObjectRef::Loaded(_) => false,
+                    };
+                    if !valid_def {
+                        return Err(err(BatchProblem::NoSuchObject(definition)));
+                    }
+                    if let Some(src) = source {
+                        let _ = resolve_existing_or_new(src, &batch_created, &dropped_roots)
+                            .map_err(err)?;
+                    }
+                    for target in targets.iter().flatten() {
+                        let _ = resolve_existing_or_new(target, &batch_created, &dropped_roots)
+                            .map_err(err)?;
+                    }
+                    batch_mark = motion;
+                    batch_motions.insert(motion);
+                }
+                CommandRecord::BindSource { motion, source } => {
+                    if !batch_motions.contains(&motion) && !self.motions.is_active_motion(motion) {
+                        return Err(err(BatchProblem::NoSuchObject(ObjectRef::Id(motion))));
+                    }
+                    if let Some(src) = source {
+                        let _ = resolve_existing_or_new(src, &batch_created, &dropped_roots)
+                            .map_err(err)?;
+                    }
+                }
+                CommandRecord::End { motion } => {
+                    if !batch_motions.remove(&motion) && !self.motions.is_active_motion(motion) {
+                        return Err(err(BatchProblem::NoSuchObject(ObjectRef::Id(motion))));
+                    }
+                }
+                CommandRecord::Bind { motion, object, .. } => {
+                    if !batch_motions.contains(&motion) && !self.motions.is_active_motion(motion) {
+                        return Err(err(BatchProblem::NoSuchObject(ObjectRef::Id(motion))));
+                    }
+                    let _ = resolve_existing_or_new(object, &batch_created, &dropped_roots)
+                        .map_err(err)?;
+                }
+                CommandRecord::Input { motion, value, .. } => {
+                    if !batch_motions.contains(&motion) && !self.motions.is_active_motion(motion) {
+                        return Err(err(BatchProblem::NoSuchObject(ObjectRef::Id(motion))));
+                    }
+                    if let BorrowedValue::Number(v) = value
+                        && !v.is_finite()
+                    {
+                        return Err(err(BatchProblem::NotFinite { property: 0 }));
+                    }
+                }
+                CommandRecord::Fire { motion, .. } => {
+                    if !batch_motions.contains(&motion) && !self.motions.is_active_motion(motion) {
+                        return Err(err(BatchProblem::NoSuchObject(ObjectRef::Id(motion))));
+                    }
                 }
             }
         }
@@ -676,6 +898,23 @@ impl Scene {
                     parent,
                     after,
                 } => {
+                    let parent_def_id = match parent {
+                        None => Some(None),
+                        Some(ObjectRef::Id(pid)) if self.motions.is_definition_id(pid) => {
+                            Some(Some(pid))
+                        }
+                        _ => None,
+                    };
+                    if let Some(part) = MotionPart::from_type_key(kind)
+                        && let Some(pdef) = parent_def_id
+                    {
+                        self.motions.create_part(id, part, pdef);
+                        if id > self.id_mark {
+                            self.id_mark = id;
+                        }
+                        receipt.created.push(id);
+                        continue;
+                    }
                     let Some(parent_idx) = parent.and_then(|p| self.resolve_ref(p)) else {
                         continue;
                     };
@@ -837,6 +1076,12 @@ impl Scene {
                     property,
                     value,
                 } => {
+                    if let ObjectRef::Id(cid) = object
+                        && self.motions.is_definition_id(cid)
+                    {
+                        self.motions.set_part_property(cid, property, value);
+                        continue;
+                    }
                     let Some(idx) = self.resolve_ref(object) else {
                         continue;
                     };
@@ -845,72 +1090,27 @@ impl Scene {
                         receipt.written = receipt.written.saturating_add(1);
                     }
                 }
-                CommandRecord::Drop { element, .. } => {
+                CommandRecord::Drop { element, exit } => {
                     let Some(idx) = self.resolve_ref(element) else {
                         continue;
                     };
-                    let parent_idx = self.tree.parent(idx);
-                    let ctx = self.tree.stacking_ctx(idx);
-                    self.retire_scratch.clear();
-                    self.tree.drop_subtree(idx, &mut self.retire_scratch);
-                    if parent_idx.is_some() && self.tree.kind(parent_idx).is_layout_box() {
-                        self.layout
-                            .mark_children_dirty(BoxId(self.tree.payload(parent_idx)));
-                    }
-                    for &(r_idx, maybe_cid) in &self.retire_scratch {
-                        match self.tree.kind(r_idx) {
-                            NodeKind::Box => {
-                                self.layout.retire_box(BoxId(self.tree.payload(r_idx)));
-                            }
-                            NodeKind::Shape => {
-                                self.shapes.retire_shape(ShapeId(self.tree.payload(r_idx)));
-                            }
-                            NodeKind::Path => {
-                                self.shapes.retire_path(PathId(self.tree.payload(r_idx)));
-                            }
-                            NodeKind::Paint => {
-                                let paint_id = PaintId(self.tree.payload(r_idx));
-                                if let Some(owner) = self.shapes.retire_paint(paint_id) {
-                                    match owner {
-                                        PaintOwner::TextStyle(style_id) => {
-                                            self.texts.detach_style_paint(style_id, paint_id);
-                                        }
-                                        PaintOwner::Box(box_id) => {
-                                            self.layout.detach_box_paint(box_id, paint_id);
-                                        }
-                                        PaintOwner::Shape(_) => {}
-                                    }
-                                }
-                            }
-                            NodeKind::Text => {
-                                self.layout.retire_leaf(r_idx);
-                                self.texts.retire_text(TextId(self.tree.payload(r_idx)));
-                            }
-                            NodeKind::TextStyle => {
-                                self.texts
-                                    .retire_style(TextStyleId(self.tree.payload(r_idx)));
-                            }
-                            NodeKind::TextRun => {
-                                self.texts.retire_run(TextRunId(self.tree.payload(r_idx)));
-                            }
-                            NodeKind::TextStyleAxis => {
-                                self.texts.retire_axis(self.tree.payload(r_idx));
-                            }
-                            NodeKind::TextStyleFeature => {
-                                self.texts.retire_feature(self.tree.payload(r_idx));
-                            }
-                            NodeKind::Image => {
-                                self.layout.retire_leaf(r_idx);
-                                self.media.retire_image(ImageId(self.tree.payload(r_idx)));
-                            }
-                            _ => {}
+                    if let Some((ObjectRef::Id(def_cid), targets)) = exit {
+                        if let Some(flags) = self.tree.flags.get_mut(idx.as_usize()) {
+                            flags.insert(NodeFlags::LEAVING);
                         }
-                        if let Some(cid) = maybe_cid {
-                            self.id_to_node.remove(&cid);
-                            receipt.dropped.push(ObjectRef::Id(cid));
-                        }
+                        let resolved: Vec<Option<NodeIdx>> = targets
+                            .iter()
+                            .map(|t| t.and_then(|r| self.resolve_ref(r)))
+                            .collect();
+                        let exit_motion_id = self.next_internal_motion_id;
+                        self.next_internal_motion_id =
+                            self.next_internal_motion_id.saturating_add(1);
+                        self.motions
+                            .play(exit_motion_id, def_cid, resolved, Some(idx));
+                        receipt.structural_changed = true;
+                        continue;
                     }
-                    self.mark_stacking_ctx_dirty(ctx);
+                    self.drop_node_subtree(idx, &mut receipt.dropped);
                     receipt.structural_changed = true;
                 }
                 CommandRecord::Move { id, parent, after } => {
@@ -943,7 +1143,72 @@ impl Scene {
                         receipt.structural_changed = true;
                     }
                 }
-                _ => {}
+                CommandRecord::Play {
+                    motion,
+                    definition,
+                    targets,
+                } => {
+                    if let ObjectRef::Id(def_cid) = definition {
+                        let resolved: Vec<Option<NodeIdx>> = targets
+                            .iter()
+                            .map(|t| t.and_then(|r| self.resolve_ref(r)))
+                            .collect();
+                        if self.motions.play(motion, def_cid, resolved, None) {
+                            if motion > self.id_mark {
+                                self.id_mark = motion;
+                            }
+                            receipt.played.push(motion);
+                        }
+                    }
+                }
+                CommandRecord::PlayFollow {
+                    motion,
+                    definition,
+                    targets,
+                    source,
+                } => {
+                    if let ObjectRef::Id(def_cid) = definition {
+                        let resolved: Vec<Option<NodeIdx>> = targets
+                            .iter()
+                            .map(|t| t.and_then(|r| self.resolve_ref(r)))
+                            .collect();
+                        let src_idx = source.and_then(|s| self.resolve_ref(s));
+                        if self.motions.play_follow(motion, def_cid, resolved, src_idx) {
+                            if motion > self.id_mark {
+                                self.id_mark = motion;
+                            }
+                            receipt.played.push(motion);
+                        }
+                    }
+                }
+                CommandRecord::BindSource { motion, source } => {
+                    let src_idx = source.and_then(|s| self.resolve_ref(s));
+                    self.motions.bind_source(motion, src_idx);
+                }
+                CommandRecord::End { motion } => {
+                    if self.motions.end_motion(motion) {
+                        receipt.ended.push(motion);
+                    }
+                }
+                CommandRecord::Bind {
+                    motion,
+                    slot,
+                    object,
+                } => {
+                    if let Some(idx) = self.resolve_ref(object) {
+                        self.motions.bind_slot(motion, slot, idx);
+                    }
+                }
+                CommandRecord::Input {
+                    motion,
+                    input,
+                    value,
+                } => {
+                    self.motions.set_input(motion, input, value);
+                }
+                CommandRecord::Fire { motion, input } => {
+                    self.motions.fire_trigger(motion, input);
+                }
             }
         }
 
@@ -952,6 +1217,72 @@ impl Scene {
         }
         receipt.revision = self.revision;
         receipt
+    }
+
+    fn drop_node_subtree(&mut self, idx: NodeIdx, out_dropped: &mut Vec<ObjectRef>) {
+        let parent_idx = self.tree.parent(idx);
+        let ctx = self.tree.stacking_ctx(idx);
+        self.retire_scratch.clear();
+        self.tree.drop_subtree(idx, &mut self.retire_scratch);
+        if parent_idx.is_some() && self.tree.kind(parent_idx).is_layout_box() {
+            self.layout
+                .mark_children_dirty(BoxId(self.tree.payload(parent_idx)));
+        }
+        for &(r_idx, maybe_cid) in &self.retire_scratch {
+            self.follow_sources.remove(&r_idx);
+            match self.tree.kind(r_idx) {
+                NodeKind::Box => {
+                    self.layout.retire_box(BoxId(self.tree.payload(r_idx)));
+                }
+                NodeKind::Shape => {
+                    self.shapes.retire_shape(ShapeId(self.tree.payload(r_idx)));
+                }
+                NodeKind::Path => {
+                    self.shapes.retire_path(PathId(self.tree.payload(r_idx)));
+                }
+                NodeKind::Paint => {
+                    let paint_id = PaintId(self.tree.payload(r_idx));
+                    if let Some(owner) = self.shapes.retire_paint(paint_id) {
+                        match owner {
+                            PaintOwner::TextStyle(style_id) => {
+                                self.texts.detach_style_paint(style_id, paint_id);
+                            }
+                            PaintOwner::Box(box_id) => {
+                                self.layout.detach_box_paint(box_id, paint_id);
+                            }
+                            PaintOwner::Shape(_) => {}
+                        }
+                    }
+                }
+                NodeKind::Text => {
+                    self.layout.retire_leaf(r_idx);
+                    self.texts.retire_text(TextId(self.tree.payload(r_idx)));
+                }
+                NodeKind::TextStyle => {
+                    self.texts
+                        .retire_style(TextStyleId(self.tree.payload(r_idx)));
+                }
+                NodeKind::TextRun => {
+                    self.texts.retire_run(TextRunId(self.tree.payload(r_idx)));
+                }
+                NodeKind::TextStyleAxis => {
+                    self.texts.retire_axis(self.tree.payload(r_idx));
+                }
+                NodeKind::TextStyleFeature => {
+                    self.texts.retire_feature(self.tree.payload(r_idx));
+                }
+                NodeKind::Image => {
+                    self.layout.retire_leaf(r_idx);
+                    self.media.retire_image(ImageId(self.tree.payload(r_idx)));
+                }
+                _ => {}
+            }
+            if let Some(cid) = maybe_cid {
+                self.id_to_node.remove(&cid);
+                out_dropped.push(ObjectRef::Id(cid));
+            }
+        }
+        self.mark_stacking_ctx_dirty(ctx);
     }
 
     fn mark_stacking_ctx_dirty(&mut self, ctx: StackingCtxId) {
@@ -1824,5 +2155,318 @@ mod tests {
         assert_eq!(stats.draw.clips_pushed, 1);
         assert_eq!(stats.draw.images_drawn, 1);
         assert!(factory.stream().contains("drawImage "));
+    }
+
+    #[test]
+    fn linear_animation_cubic_spring_and_color_lerp() {
+        use crate::motion::{
+            PROP_ANIM_DURATION, PROP_ANIM_FPS, PROP_ANIM_LOOP, PROP_KEYED_OBJECT_ID,
+            PROP_KEYED_PROPERTY_KEY, PROP_KEYFRAME_COLOR_VALUE, PROP_KEYFRAME_DOUBLE_VALUE,
+            PROP_KEYFRAME_FRAME, PROP_KEYFRAME_INTERP_ID, PROP_KEYFRAME_INTERP_TYPE,
+            PROP_SPRING_BOUNCE, TYPE_KEYED_OBJECT, TYPE_KEYED_PROPERTY, TYPE_KEYFRAME_COLOR,
+            TYPE_KEYFRAME_DOUBLE, TYPE_LINEAR_ANIMATION, TYPE_SPRING_INTERPOLATOR,
+        };
+        use crate::shape::{
+            PROP_PATH_HEIGHT, PROP_PATH_WIDTH, PROP_SOLID_COLOR_VALUE, TYPE_FILL, TYPE_RECTANGLE,
+            TYPE_SHAPE, TYPE_SOLID_COLOR,
+        };
+
+        let mut scene = Scene::with_size(400.0, 400.0);
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ROOT), None)
+            .create(2, TYPE_SHAPE, Some(ObjectRef::Id(1)), None)
+            .create(3, TYPE_RECTANGLE, Some(ObjectRef::Id(2)), None)
+            .set_number(ObjectRef::Id(3), PROP_PATH_WIDTH, 40.0)
+            .set_number(ObjectRef::Id(3), PROP_PATH_HEIGHT, 40.0)
+            .create(4, TYPE_FILL, Some(ObjectRef::Id(2)), None)
+            .create(5, TYPE_SOLID_COLOR, Some(ObjectRef::Id(4)), None)
+            .set_color(ObjectRef::Id(5), PROP_SOLID_COLOR_VALUE, 0xFF00_0000)
+            // Spring interpolator (bounce = 0.0 -> critically damped duration spring)
+            .create(10, TYPE_SPRING_INTERPOLATOR, None, None)
+            .set_number(ObjectRef::Id(10), PROP_SPRING_BOUNCE, 0.0)
+            // OneShot 1.0s (60 frames @ 60fps) animation driving slot 0 (shape.x) and slot 1 (color)
+            .create(11, TYPE_LINEAR_ANIMATION, None, None)
+            .set_unsigned(ObjectRef::Id(11), PROP_ANIM_FPS, 60)
+            .set_unsigned(ObjectRef::Id(11), PROP_ANIM_DURATION, 60)
+            .set_unsigned(ObjectRef::Id(11), PROP_ANIM_LOOP, 0)
+            .create(12, TYPE_KEYED_OBJECT, Some(ObjectRef::Id(11)), None)
+            .set_unsigned(ObjectRef::Id(12), PROP_KEYED_OBJECT_ID, 0)
+            .create(13, TYPE_KEYED_PROPERTY, Some(ObjectRef::Id(12)), None)
+            .set_unsigned(
+                ObjectRef::Id(13),
+                PROP_KEYED_PROPERTY_KEY,
+                u32::from(PROP_NODE_X),
+            )
+            .create(14, TYPE_KEYFRAME_DOUBLE, Some(ObjectRef::Id(13)), None)
+            .set_unsigned(ObjectRef::Id(14), PROP_KEYFRAME_FRAME, 0)
+            .set_unsigned(ObjectRef::Id(14), PROP_KEYFRAME_INTERP_TYPE, 2)
+            .set_id(
+                ObjectRef::Id(14),
+                PROP_KEYFRAME_INTERP_ID,
+                ObjectRef::Id(10),
+            )
+            .set_number(ObjectRef::Id(14), PROP_KEYFRAME_DOUBLE_VALUE, 0.0)
+            .create(15, TYPE_KEYFRAME_DOUBLE, Some(ObjectRef::Id(13)), None)
+            .set_unsigned(ObjectRef::Id(15), PROP_KEYFRAME_FRAME, 60)
+            .set_number(ObjectRef::Id(15), PROP_KEYFRAME_DOUBLE_VALUE, 100.0)
+            .create(16, TYPE_KEYED_OBJECT, Some(ObjectRef::Id(11)), None)
+            .set_unsigned(ObjectRef::Id(16), PROP_KEYED_OBJECT_ID, 1)
+            .create(17, TYPE_KEYED_PROPERTY, Some(ObjectRef::Id(16)), None)
+            .set_unsigned(
+                ObjectRef::Id(17),
+                PROP_KEYED_PROPERTY_KEY,
+                u32::from(PROP_SOLID_COLOR_VALUE),
+            )
+            .create(18, TYPE_KEYFRAME_COLOR, Some(ObjectRef::Id(17)), None)
+            .set_unsigned(ObjectRef::Id(18), PROP_KEYFRAME_FRAME, 0)
+            .set_unsigned(ObjectRef::Id(18), PROP_KEYFRAME_INTERP_TYPE, 1)
+            .set_color(ObjectRef::Id(18), PROP_KEYFRAME_COLOR_VALUE, 0xFF00_0000)
+            .create(19, TYPE_KEYFRAME_COLOR, Some(ObjectRef::Id(17)), None)
+            .set_unsigned(ObjectRef::Id(19), PROP_KEYFRAME_FRAME, 60)
+            .set_color(ObjectRef::Id(19), PROP_KEYFRAME_COLOR_VALUE, 0xFFFF_FFFE)
+            .play(
+                20,
+                ObjectRef::Id(11),
+                &[Some(ObjectRef::Id(2)), Some(ObjectRef::Id(5))],
+            );
+        let receipt = scene.apply_command_buffer(&b.finish()).expect("anim batch");
+        assert_eq!(receipt.played, vec![20]);
+
+        let s_mid = scene.advance(0.5);
+        assert!(s_mid.owes_time);
+        let idx2 = scene.resolve_ref(ObjectRef::Id(2)).expect("shape");
+        let x_mid = scene.transforms.world(idx2)[4];
+        assert!(
+            x_mid > 75.0 && x_mid < 100.0,
+            "critically damped spring at t=0.5 should be past midpoint: {x_mid}"
+        );
+        let paint_id = PaintId(
+            scene
+                .tree
+                .payload(scene.resolve_ref(ObjectRef::Id(5)).expect("c")),
+        );
+        let c_mid = scene.shapes.paint(paint_id).expect("paint").color;
+        assert_eq!(c_mid, 0xFF80_807F);
+
+        let s_end = scene.advance(0.5);
+        assert!(
+            !s_end.owes_time,
+            "OneShot finished -> owes_time must be false"
+        );
+        assert_eq!(scene.transforms.world(idx2)[4], 100.0);
+        assert_eq!(
+            scene.shapes.paint(paint_id).expect("paint").color,
+            0xFFFF_FFFE
+        );
+    }
+
+    #[test]
+    fn state_machine_inputs_triggers_and_crossfade_blend() {
+        use crate::motion::{
+            PROP_ANIM_DURATION, PROP_ANIM_FPS, PROP_ANIM_LOOP, PROP_ANIM_STATE_ANIMATION_ID,
+            PROP_CONDITION_INPUT_ID, PROP_CONDITION_OP, PROP_KEYED_OBJECT_ID,
+            PROP_KEYED_PROPERTY_KEY, PROP_KEYFRAME_DOUBLE_VALUE, PROP_KEYFRAME_FRAME,
+            PROP_TRANSITION_DURATION, PROP_TRANSITION_STATE_TO_ID, TYPE_ANIMATION_STATE,
+            TYPE_ENTRY_STATE, TYPE_KEYED_OBJECT, TYPE_KEYED_PROPERTY, TYPE_KEYFRAME_DOUBLE,
+            TYPE_LINEAR_ANIMATION, TYPE_STATE_MACHINE, TYPE_STATE_MACHINE_BOOL,
+            TYPE_STATE_MACHINE_LAYER, TYPE_STATE_TRANSITION, TYPE_TRANSITION_BOOL_CONDITION,
+        };
+
+        let mut scene = Scene::with_size(400.0, 400.0);
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ROOT), None)
+            // Anim A: holds x = 0.0
+            .create(10, TYPE_LINEAR_ANIMATION, None, None)
+            .set_unsigned(ObjectRef::Id(10), PROP_ANIM_FPS, 60)
+            .set_unsigned(ObjectRef::Id(10), PROP_ANIM_DURATION, 60)
+            .set_unsigned(ObjectRef::Id(10), PROP_ANIM_LOOP, 1)
+            .create(11, TYPE_KEYED_OBJECT, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(11), PROP_KEYED_OBJECT_ID, 0)
+            .create(12, TYPE_KEYED_PROPERTY, Some(ObjectRef::Id(11)), None)
+            .set_unsigned(
+                ObjectRef::Id(12),
+                PROP_KEYED_PROPERTY_KEY,
+                u32::from(PROP_NODE_X),
+            )
+            .create(13, TYPE_KEYFRAME_DOUBLE, Some(ObjectRef::Id(12)), None)
+            .set_unsigned(ObjectRef::Id(13), PROP_KEYFRAME_FRAME, 0)
+            .set_number(ObjectRef::Id(13), PROP_KEYFRAME_DOUBLE_VALUE, 0.0)
+            // Anim B: holds x = 200.0
+            .create(20, TYPE_LINEAR_ANIMATION, None, None)
+            .set_unsigned(ObjectRef::Id(20), PROP_ANIM_FPS, 60)
+            .set_unsigned(ObjectRef::Id(20), PROP_ANIM_DURATION, 60)
+            .set_unsigned(ObjectRef::Id(20), PROP_ANIM_LOOP, 1)
+            .create(21, TYPE_KEYED_OBJECT, Some(ObjectRef::Id(20)), None)
+            .set_unsigned(ObjectRef::Id(21), PROP_KEYED_OBJECT_ID, 0)
+            .create(22, TYPE_KEYED_PROPERTY, Some(ObjectRef::Id(21)), None)
+            .set_unsigned(
+                ObjectRef::Id(22),
+                PROP_KEYED_PROPERTY_KEY,
+                u32::from(PROP_NODE_X),
+            )
+            .create(23, TYPE_KEYFRAME_DOUBLE, Some(ObjectRef::Id(22)), None)
+            .set_unsigned(ObjectRef::Id(23), PROP_KEYFRAME_FRAME, 0)
+            .set_number(ObjectRef::Id(23), PROP_KEYFRAME_DOUBLE_VALUE, 200.0)
+            // StateMachine: Entry -> State A --(active == true, 200ms blend)--> State B
+            .create(30, TYPE_STATE_MACHINE, None, None)
+            .create(31, TYPE_STATE_MACHINE_BOOL, Some(ObjectRef::Id(30)), None)
+            .create(32, TYPE_STATE_MACHINE_LAYER, Some(ObjectRef::Id(30)), None)
+            .create(33, TYPE_ENTRY_STATE, Some(ObjectRef::Id(32)), None)
+            .create(34, TYPE_ANIMATION_STATE, Some(ObjectRef::Id(32)), None)
+            .set_id(
+                ObjectRef::Id(34),
+                PROP_ANIM_STATE_ANIMATION_ID,
+                ObjectRef::Id(10),
+            )
+            .create(35, TYPE_ANIMATION_STATE, Some(ObjectRef::Id(32)), None)
+            .set_id(
+                ObjectRef::Id(35),
+                PROP_ANIM_STATE_ANIMATION_ID,
+                ObjectRef::Id(20),
+            )
+            // Entry -> State A
+            .create(36, TYPE_STATE_TRANSITION, Some(ObjectRef::Id(33)), None)
+            .set_id(
+                ObjectRef::Id(36),
+                PROP_TRANSITION_STATE_TO_ID,
+                ObjectRef::Id(34),
+            )
+            // State A -> State B (duration 200ms, active == true)
+            .create(37, TYPE_STATE_TRANSITION, Some(ObjectRef::Id(34)), None)
+            .set_id(
+                ObjectRef::Id(37),
+                PROP_TRANSITION_STATE_TO_ID,
+                ObjectRef::Id(35),
+            )
+            .set_unsigned(ObjectRef::Id(37), PROP_TRANSITION_DURATION, 200)
+            .create(
+                38,
+                TYPE_TRANSITION_BOOL_CONDITION,
+                Some(ObjectRef::Id(37)),
+                None,
+            )
+            .set_id(
+                ObjectRef::Id(38),
+                PROP_CONDITION_INPUT_ID,
+                ObjectRef::Id(31),
+            )
+            .set_unsigned(ObjectRef::Id(38), PROP_CONDITION_OP, 0)
+            .play(40, ObjectRef::Id(30), &[Some(ObjectRef::Id(1))]);
+        scene.apply_command_buffer(&b.finish()).expect("sm batch");
+
+        let idx1 = scene.resolve_ref(ObjectRef::Id(1)).expect("box 1");
+        scene.advance(0.016);
+        assert_eq!(scene.transforms.world(idx1)[4], 0.0);
+
+        // Set bool input active = true and advance 100ms (halfway through 200ms crossfade -> x = 100.0)
+        let mut inp = NxcbBuilder::new();
+        inp.input_bool(40, 31, true);
+        scene.apply_command_buffer(&inp.finish()).expect("input");
+        scene.advance(0.1);
+        assert!(
+            (scene.transforms.world(idx1)[4] - 100.0).abs() < 1e-3,
+            "expected midpoint crossfade x=100, got {}",
+            scene.transforms.world(idx1)[4]
+        );
+
+        // Advance another 100ms -> settled on State B (x = 200.0)
+        scene.advance(0.1);
+        assert!((scene.transforms.world(idx1)[4] - 200.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn animation_follow_scroll_scrub_and_drop_with_exit() {
+        use crate::motion::{
+            PROP_ANIM_DURATION, PROP_ANIM_FPS, PROP_ANIM_LOOP, PROP_FOLLOW_AXIS,
+            PROP_FOLLOW_RANGE_END, PROP_FOLLOW_RANGE_START, PROP_FOLLOW_RANGE_UNIT,
+            PROP_KEYED_OBJECT_ID, PROP_KEYED_PROPERTY_KEY, PROP_KEYFRAME_DOUBLE_VALUE,
+            PROP_KEYFRAME_FRAME, PROP_KEYFRAME_INTERP_TYPE, TYPE_ANIMATION_FOLLOW,
+            TYPE_KEYED_OBJECT, TYPE_KEYED_PROPERTY, TYPE_KEYFRAME_DOUBLE, TYPE_LINEAR_ANIMATION,
+        };
+
+        let mut scene = Scene::with_size(400.0, 400.0);
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ROOT), None) // scroll source
+            .create(2, TYPE_LAYOUT_COMPONENT, Some(ROOT), Some(ObjectRef::Id(1))) // scrubbed & exiting box
+            // Follow animation: y goes 0 -> 100 over scroll y in [0, 200]
+            .create(10, TYPE_LINEAR_ANIMATION, None, None)
+            .set_unsigned(ObjectRef::Id(10), PROP_ANIM_FPS, 60)
+            .set_unsigned(ObjectRef::Id(10), PROP_ANIM_DURATION, 60)
+            .create(11, TYPE_ANIMATION_FOLLOW, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(11), PROP_FOLLOW_AXIS, 0)
+            .set_unsigned(ObjectRef::Id(11), PROP_FOLLOW_RANGE_UNIT, 0)
+            .set_number(ObjectRef::Id(11), PROP_FOLLOW_RANGE_START, 0.0)
+            .set_number(ObjectRef::Id(11), PROP_FOLLOW_RANGE_END, 200.0)
+            .create(12, TYPE_KEYED_OBJECT, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(12), PROP_KEYED_OBJECT_ID, 0)
+            .create(13, TYPE_KEYED_PROPERTY, Some(ObjectRef::Id(12)), None)
+            .set_unsigned(
+                ObjectRef::Id(13),
+                PROP_KEYED_PROPERTY_KEY,
+                u32::from(PROP_NODE_Y),
+            )
+            .create(14, TYPE_KEYFRAME_DOUBLE, Some(ObjectRef::Id(13)), None)
+            .set_unsigned(ObjectRef::Id(14), PROP_KEYFRAME_FRAME, 0)
+            .set_unsigned(ObjectRef::Id(14), PROP_KEYFRAME_INTERP_TYPE, 1)
+            .set_number(ObjectRef::Id(14), PROP_KEYFRAME_DOUBLE_VALUE, 0.0)
+            .create(15, TYPE_KEYFRAME_DOUBLE, Some(ObjectRef::Id(13)), None)
+            .set_unsigned(ObjectRef::Id(15), PROP_KEYFRAME_FRAME, 60)
+            .set_number(ObjectRef::Id(15), PROP_KEYFRAME_DOUBLE_VALUE, 100.0)
+            // Exit animation: opacity 1 -> 0 over 0.25s (15 frames @ 60fps)
+            .create(20, TYPE_LINEAR_ANIMATION, None, None)
+            .set_unsigned(ObjectRef::Id(20), PROP_ANIM_FPS, 60)
+            .set_unsigned(ObjectRef::Id(20), PROP_ANIM_DURATION, 15)
+            .set_unsigned(ObjectRef::Id(20), PROP_ANIM_LOOP, 0)
+            .create(21, TYPE_KEYED_OBJECT, Some(ObjectRef::Id(20)), None)
+            .set_unsigned(ObjectRef::Id(21), PROP_KEYED_OBJECT_ID, 0)
+            .create(22, TYPE_KEYED_PROPERTY, Some(ObjectRef::Id(21)), None)
+            .set_unsigned(
+                ObjectRef::Id(22),
+                PROP_KEYED_PROPERTY_KEY,
+                u32::from(PROP_OPACITY),
+            )
+            .create(23, TYPE_KEYFRAME_DOUBLE, Some(ObjectRef::Id(22)), None)
+            .set_unsigned(ObjectRef::Id(23), PROP_KEYFRAME_FRAME, 0)
+            .set_unsigned(ObjectRef::Id(23), PROP_KEYFRAME_INTERP_TYPE, 1)
+            .set_number(ObjectRef::Id(23), PROP_KEYFRAME_DOUBLE_VALUE, 1.0)
+            .create(24, TYPE_KEYFRAME_DOUBLE, Some(ObjectRef::Id(22)), None)
+            .set_unsigned(ObjectRef::Id(24), PROP_KEYFRAME_FRAME, 15)
+            .set_number(ObjectRef::Id(24), PROP_KEYFRAME_DOUBLE_VALUE, 0.0)
+            .play_follow(
+                30,
+                Some(ObjectRef::Id(1)),
+                ObjectRef::Id(10),
+                &[Some(ObjectRef::Id(2))],
+            );
+        scene
+            .apply_command_buffer(&b.finish())
+            .expect("follow batch");
+
+        let idx2 = scene.resolve_ref(ObjectRef::Id(2)).expect("box 2");
+        scene.set_follow_source_sample(ObjectRef::Id(1), 0, 100.0, 400.0);
+        scene.advance(0.016);
+        assert!((scene.transforms.world(idx2)[5] - 50.0).abs() < 1e-3);
+
+        // Drop box 2 with exit animation -> stays alive with LEAVING until 0.25s completes.
+        let mut drop_b = NxcbBuilder::new();
+        drop_b.drop_with_exit(
+            ObjectRef::Id(2),
+            ObjectRef::Id(20),
+            &[Some(ObjectRef::Id(2))],
+        );
+        scene.apply_command_buffer(&drop_b.finish()).expect("exit");
+        assert!(scene.tree.flags(idx2).contains(NodeFlags::LEAVING));
+
+        let mid = scene.advance(0.125);
+        assert!(mid.owes_time);
+        assert!(scene.resolve_ref(ObjectRef::Id(2)).is_some());
+        assert!((scene.transforms.render_opacity(idx2) - 0.5).abs() < 1e-2);
+
+        let end = scene.advance(0.125);
+        assert_eq!(end.motion.exits_completed, 1);
+        assert!(
+            scene.resolve_ref(ObjectRef::Id(2)).is_none(),
+            "exited element dropped"
+        );
     }
 }

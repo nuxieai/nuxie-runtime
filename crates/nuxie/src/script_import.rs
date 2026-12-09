@@ -2465,6 +2465,143 @@ return { version = (ok and d.bonus or 10) + c.val }
         );
         assert_eq!(read_module_field("util_a", "seen"), 204);
     }
+
+    #[test]
+    fn retry_pending_dependents_promotes_transitive_deferred_prereqs_dependency_first() {
+        use nuxie_render_api::{PersistentFactory, RecordingFactory};
+
+        fn compile_luau_envelope(source: &[u8]) -> Vec<u8> {
+            luaur_common::set_all_flags(true);
+            let mut output_size = 0;
+            let output = luaur_compiler::functions::luau_compile::luau_compile(
+                source.as_ptr().cast(),
+                source.len(),
+                std::ptr::null_mut(),
+                &mut output_size,
+            );
+            assert!(!output.is_null());
+            // SAFETY: luaur returns a valid buffer of `output_size` bytes.
+            let bytecode = unsafe { std::slice::from_raw_parts(output.cast::<u8>(), output_size) };
+            let mut envelope = Vec::with_capacity(output_size.saturating_add(1));
+            envelope.push(0);
+            envelope.extend_from_slice(bytecode);
+            envelope
+        }
+
+        let mut factory = PersistentFactory::new(RecordingFactory::new());
+        let file = crate::new_empty_native(&mut factory, 64.0, 64.0, None).expect("empty file");
+        let scripted = ScriptedFile::attach_to_file(
+            file.clone(),
+            Arc::new(NoopScriptHostExtension),
+            ScriptExecutionLimits::new(),
+            None,
+            None,
+        )
+        .expect("attach ScriptedFile");
+
+        let register_module = |name: &str, bytes: &[u8]| -> CoreHandle {
+            let index = file.with_file_mut(|inner| {
+                // SAFETY: test-owned compiled Luau bytecode.
+                let (idx, _) =
+                    unsafe { inner.register_script_with_host_authorization(name, bytes) }
+                        .expect("insert module slot");
+                let slot = usize::try_from(idx).expect("slot fits usize");
+                let handle = inner.assets().get(slot).cloned().expect("module handle");
+                handle.with_downcast_mut::<ScriptAsset, _>(|script| script.set_is_module(true));
+                idx
+            });
+            // SAFETY: test-owned compiled Luau bytecode.
+            unsafe {
+                scripted
+                    .register_script_with_host_authorization(name, bytes)
+                    .expect("register module");
+            }
+            let slot = usize::try_from(index).expect("slot fits usize");
+            file.with_file(|inner| inner.assets().get(slot).cloned())
+                .expect("module handle")
+        };
+
+        let read_module_field = |module_name: &str, field: &str| -> i64 {
+            match scripted
+                .vm()
+                .registered_module(module_name)
+                .expect("read _MODULES")
+            {
+                nuxie_scripting::luau::Value::Table(table) => {
+                    table.raw_get::<i64>(field).expect("table field")
+                }
+                other => panic!("expected table for _MODULES['{module_name}'], got {other:?}"),
+            }
+        };
+
+        // Transitive deferred prerequisite chain + diamond:
+        // - `mod_g`: blocked on permanently missing `missing_h`
+        // - `mod_f`: `pcall(require, 'mod_g'); require('gate_c')` -> returns `42`
+        // - `mod_m`: `pcall(require, 'mod_f'); require('gate_c')` -> returns `f.val + 10` (52)
+        // - `mod_e`: `pcall(require, 'mod_f'); pcall(require, 'mod_m'); require('gate_c')`
+        //            -> returns `f.val + m.val` (94)
+        // - `mod_d`: `require('gate_c'); require('mod_e')` -> returns `e.val` (94)
+        // - `util_b` v1: cached (`val = 1`)
+        // - `util_b` v2: `pcall(require, 'mod_d'); require('gate_c')` -> returns `d.val` (94, NOT fallback 0)
+        //
+        // When `gate_c` arrives, `mod_d` runs first, fails on `mod_e`, and BFS
+        // discovers `mod_e -> {mod_f, mod_m}`, `mod_m -> mod_f`. Dependency-first
+        // DFS post-order must enqueue `mod_f` before `mod_m` and `mod_m` before
+        // `mod_e` into `deferred_replacement_prereqs` so `mod_e`, `mod_d`, and
+        // `util_b` v2 all observe `mod_f = 42` and `mod_m = 52` (`94`).
+        let mod_g = compile_luau_envelope(b"local h = require('missing_h'); return { val = h.v }");
+        let mod_f = compile_luau_envelope(
+            b"local ok, g = pcall(require, 'mod_g'); local _ = require('gate_c'); return { val = ok and g.val or 42 }",
+        );
+        let mod_m = compile_luau_envelope(
+            b"local ok, f = pcall(require, 'mod_f'); local _ = require('gate_c'); return { val = (ok and f.val or 0) + 10 }",
+        );
+        let mod_e = compile_luau_envelope(
+            br#"
+local ok_f, f = pcall(require, 'mod_f')
+local ok_m, m = pcall(require, 'mod_m')
+local _ = require('gate_c')
+return { val = (ok_f and f.val or 0) + (ok_m and m.val or 0) }
+"#,
+        );
+        let mod_d = compile_luau_envelope(
+            b"local _ = require('gate_c'); local e = require('mod_e'); return { val = e.val }",
+        );
+        let util_b_v1 = compile_luau_envelope(b"return { val = 1 }");
+        let util_b_v2 = compile_luau_envelope(
+            b"local ok, d = pcall(require, 'mod_d'); local _ = require('gate_c'); return { val = ok and d.val or 0 }",
+        );
+        let gate_c = compile_luau_envelope(b"return { ok = true }");
+
+        let _g = register_module("mod_g", &mod_g);
+        let _f = register_module("mod_f", &mod_f);
+        let _m = register_module("mod_m", &mod_m);
+        let _e = register_module("mod_e", &mod_e);
+        let _d = register_module("mod_d", &mod_d);
+        let _b = register_module("util_b", &util_b_v1);
+        // SAFETY: test-owned compiled Luau bytecode.
+        unsafe {
+            scripted
+                .register_script_with_host_authorization("util_b", &util_b_v2)
+                .expect("util_b v2 waits on gate_c");
+        }
+        assert_eq!(read_module_field("util_b", "val"), 1);
+
+        let _c = register_module("gate_c", &gate_c);
+        assert_eq!(read_module_field("mod_f", "val"), 42);
+        assert_eq!(read_module_field("mod_m", "val"), 52);
+        assert_eq!(
+            read_module_field("mod_e", "val"),
+            94,
+            "transitive deferred prereqs mod_f and mod_m must run before mod_e"
+        );
+        assert_eq!(read_module_field("mod_d", "val"), 94);
+        assert_eq!(
+            read_module_field("util_b", "val"),
+            94,
+            "deferred replacement util_b v2 must observe mod_d populated from mod_e -> mod_m -> mod_f"
+        );
+    }
 }
 
 struct ScriptEffectTransaction {

@@ -219,3 +219,79 @@ impl ImageId {
         self.0 as usize
     }
 }
+
+/// Dense 32-bit index into [`crate::ScrollTable`]'s scroll container pool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(transparent)]
+pub struct ScrollId(pub u32);
+
+impl ScrollId {
+    pub const NONE: Self = Self(u32::MAX);
+
+    #[inline]
+    pub const fn is_some(self) -> bool {
+        self.0 != u32::MAX
+    }
+
+    #[inline]
+    pub const fn as_usize(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// Dense 32-bit index into [`crate::ScrollTable`]'s drag source pool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(transparent)]
+pub struct DragId(pub u32);
+
+impl DragId {
+    pub const NONE: Self = Self(u32::MAX);
+
+    #[inline]
+    pub const fn is_some(self) -> bool {
+        self.0 != u32::MAX
+    }
+
+    #[inline]
+    pub const fn as_usize(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// Dense 32-bit index into [`crate::InputTable`]'s text input pool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(transparent)]
+pub struct TextInputId(pub u32);
+
+impl TextInputId {
+    pub const NONE: Self = Self(u32::MAX);
+
+    #[inline]
+    pub const fn is_some(self) -> bool {
+        self.0 != u32::MAX
+    }
+
+    #[inline]
+    pub const fn as_usize(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// Dense 32-bit index into [`crate::SemanticsTable`]'s semantic node pool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(transparent)]
+pub struct SemanticId(pub u32);
+
+impl SemanticId {
+    pub const NONE: Self = Self(u32::MAX);
+
+    #[inline]
+    pub const fn is_some(self) -> bool {
+        self.0 != u32::MAX
+    }
+
+    #[inline]
+    pub const fn as_usize(self) -> usize {
+        self.0 as usize
+    }
+}

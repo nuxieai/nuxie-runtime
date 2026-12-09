@@ -176,6 +176,28 @@ impl LayoutTable {
         self.press_bg_color.get(id.as_usize()).copied().flatten()
     }
 
+    #[inline]
+    pub fn press_opacity(&self, id: BoxId) -> Option<f32> {
+        let v = self.css_slot_value(id, keys::PRESS_OPACITY);
+        (v >= 0.0).then_some(v.clamp(0.0, 1.0))
+    }
+
+    #[inline]
+    pub fn press_scale(&self, id: BoxId) -> Option<f32> {
+        let v = self.css_slot_value(id, keys::PRESS_SCALE);
+        (v > 0.0).then_some(v)
+    }
+
+    #[inline]
+    pub fn is_pressable(&self, id: BoxId) -> bool {
+        self.css_slot_value(id, keys::PRESSABLE) > 0.5
+    }
+
+    #[inline]
+    pub fn is_css_hidden(&self, id: BoxId) -> bool {
+        self.css_slot_value(id, keys::VISIBILITY) > 0.5
+    }
+
     /// Allocate a 1:1 Taffy node for `node` with `role`, reusing freed slots.
     pub fn alloc_box(&mut self, node: NodeIdx, role: CssRole) -> BoxId {
         let tid = self

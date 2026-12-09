@@ -309,7 +309,7 @@ impl FocusData {
         if self
             .component()
             .parent_handle()
-            .is_some_and(|parent| LayoutComponent::is_within_leaving(&parent))
+            .is_some_and(|parent| LayoutComponent::is_within_leaving_or_sleeping(&parent))
         {
             return false;
         }

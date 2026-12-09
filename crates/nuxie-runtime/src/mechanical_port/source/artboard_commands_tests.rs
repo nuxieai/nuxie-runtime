@@ -31,6 +31,10 @@ mod buffer_tests;
 #[path = "artboard_commands_seating_tests.rs"]
 mod seating_tests;
 
+// Stage 8: `Command::Sleep` — sleeping row subtrees and frozen motions.
+#[path = "artboard_sleep_tests.rs"]
+mod sleep_tests;
+
 // ---- A live instance ----
 
 /// A file's default artboard, instanced as a player would, drawn into a

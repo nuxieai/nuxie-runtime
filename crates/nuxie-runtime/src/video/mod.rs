@@ -28,6 +28,12 @@ pub fn hidden_video_revision() -> u64 {
     crate::script_input_media::hidden_video_revision()
 }
 
+/// Whether `handle` is inside a row subtree currently put to sleep by
+/// `Command::Sleep`.
+pub fn is_within_sleeping(handle: &crate::source::core::CoreHandle) -> bool {
+    crate::source::layout_component::LayoutComponent::is_within_sleeping_in_artboard(handle)
+}
+
 pub(crate) fn bump_video_revision() {
     crate::script_input_media::bump_hidden_video_revision();
 }
@@ -44,6 +50,10 @@ pub fn artboard_videos(
     };
     let mut videos = Vec::new();
     for handle in objects.into_iter().flatten() {
+        if crate::source::layout_component::LayoutComponent::is_within_sleeping_in_artboard(&handle)
+        {
+            continue;
+        }
         if handle.is_type_of(Video::TYPE_KEY) {
             videos.push(handle);
         } else if let Some(hidden) = script_input_video_playback(&handle) {

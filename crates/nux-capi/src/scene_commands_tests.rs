@@ -2433,3 +2433,115 @@ fn nux_player_set_drag_start_distance_controls_threshold_and_refuses_bad_input()
         assert_eq!(nux_file_free(file), NuxStatus::Ok);
     }
 }
+
+/// Stage 8 `Command::Sleep` (tag 12) and its refusals (`SleepNotLayoutBox` 91,
+/// `SleepRoot` 92) work through `nux_scene_writer_apply_commands` and match the
+/// in-process values route frame for frame.
+#[test]
+fn a_sleep_batch_through_the_c_function_equals_the_batch_as_values() {
+    assert_eq!(NUX_SCENE_COMMAND_TAG_SLEEP, 12);
+    let box_id = ObjectRef::Id(4000);
+
+    let mut start = vec![
+        Command::Create {
+            id: 4000,
+            kind: kind("LayoutComponent"),
+            parent: Some(ObjectRef::Loaded(0)),
+            after: None,
+        },
+        Command::Create {
+            id: 4001,
+            kind: kind("LayoutComponentStyle"),
+            parent: Some(box_id),
+            after: None,
+        },
+        Command::Set {
+            object: box_id,
+            property: key("LayoutComponent", "styleId"),
+            value: CommandValue::Id(ObjectRef::Id(4001)),
+        },
+    ];
+    start.extend(fade(4500, 0));
+    start.push(Command::Play {
+        motion: 5001,
+        definition: ObjectRef::Id(4500),
+        targets: vec![Some(box_id)],
+    });
+    let steps: Vec<Vec<Vec<Command>>> = vec![
+        vec![start],
+        vec![
+            vec![Command::Sleep {
+                ids: vec![box_id, ObjectRef::Id(5001)],
+                asleep: true,
+            }],
+            vec![Command::Sleep {
+                ids: vec![ObjectRef::Id(4500)],
+                asleep: true,
+            }],
+            vec![Command::Sleep {
+                ids: vec![ObjectRef::Loaded(0)],
+                asleep: true,
+            }],
+        ],
+        vec![vec![Command::Sleep {
+            ids: vec![box_id, ObjectRef::Id(5001)],
+            asleep: false,
+        }]],
+    ];
+
+    let by_bytes = Twin::new();
+    let by_values = Twin::new();
+    let mut driver = Driver::default();
+    let table = NuxPlayerDriver {
+        struct_size: size_of_u32::<NuxPlayerDriver>(),
+        context: (&raw mut driver).cast(),
+        drive: Some(drive),
+        release: None,
+    };
+    let pending: Rc<RefCell<Vec<Vec<Command>>>> = Rc::default();
+    let answers: Rc<RefCell<Vec<Result<nuxie::page_player::BatchApplied, CommandRefusal>>>> =
+        Rc::default();
+    let values_driver = ValuesDriver {
+        pending: Rc::clone(&pending),
+        answers: Rc::clone(&answers),
+    };
+    unsafe {
+        assert_eq!(
+            nux_player_driver_set(by_bytes.player, &table),
+            NuxStatus::Ok
+        );
+        (*by_values.player)
+            .page_player
+            .set_driver(Some(Box::new(values_driver)))
+            .expect("the values driver is set");
+    }
+
+    let mut seen_problems = Vec::new();
+    for batches in steps {
+        driver.calls = batches
+            .iter()
+            .map(|batch| Call::Apply {
+                bytes: encode_commands(batch).expect("encodes"),
+                path: Vec::new(),
+            })
+            .collect();
+        *pending.borrow_mut() = batches;
+        let (b_ended, b_draw) = by_bytes.step(0.25);
+        let (v_ended, v_draw) = by_values.step(0.25);
+        assert_eq!(b_ended, v_ended);
+        assert_eq!(b_draw, v_draw);
+        let b_out: Vec<Answer> = driver.read.drain(..).map(|r| Answer::of(&r)).collect();
+        let v_out: Vec<Answer> = answers
+            .borrow_mut()
+            .drain(..)
+            .map(|a| Answer::in_process(&a))
+            .collect();
+        assert_eq!(b_out, v_out);
+        for answer in &b_out {
+            if answer.refusal != NUX_SCENE_COMMAND_REFUSAL_NONE {
+                seen_problems.push(answer.problem);
+            }
+        }
+    }
+    assert_eq!(seen_problems, vec![91, 92]);
+}

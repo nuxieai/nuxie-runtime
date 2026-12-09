@@ -2477,9 +2477,11 @@ impl Artboard {
                 object.component_build_dependencies();
             });
         }
+        let no_sleeping = HashSet::new();
         Self::derive_draw_and_dependency_lists(
             root,
             &component_draw_rules,
+            &no_sleeping,
             DependencySort::MayReplaySource,
         );
         Self::init_follow_links_handle(root);
@@ -2542,6 +2544,7 @@ impl Artboard {
                 artboard.objects.iter().flatten().cloned().collect()
             })
             .unwrap_or_default();
+        let sleeping = Self::collect_sleeping_objects(root, &objects);
         Self::forget_derived_lists(root, &objects);
         #[cfg(test)]
         if let Some(t) = t_forget {
@@ -2552,6 +2555,9 @@ impl Artboard {
         let t_special = rebuild_timing_now();
         let mut component_draw_rules = HashMap::<CoreHandle, CoreHandle>::new();
         for object in &objects {
+            if sleeping.contains(object) {
+                continue;
+            }
             Self::collect_special_object(root, object, &context, &mut component_draw_rules);
         }
         #[cfg(test)]
@@ -2564,6 +2570,9 @@ impl Artboard {
         #[cfg(test)]
         let t_clips = rebuild_timing_now();
         for object in &objects {
+            if sleeping.contains(object) {
+                continue;
+            }
             object.with_mut(|object| {
                 if let Some(clip) = object.as_clipping_shape_mut() {
                     let _ = clip.register();
@@ -2571,6 +2580,9 @@ impl Artboard {
             });
         }
         for object in &objects {
+            if sleeping.contains(object) {
+                continue;
+            }
             object.with_downcast_mut::<crate::mechanical_port::source::layer_mask::LayerMask, _>(
                 |mask| {
                     let _ = mask.register();
@@ -2601,12 +2613,17 @@ impl Artboard {
         }
         #[cfg(test)]
         let t_wire = rebuild_timing_now();
-        Self::wire_dependencies_again(&ordered);
+        Self::wire_dependencies_again(&ordered, &sleeping);
         #[cfg(test)]
         if let Some(t) = t_wire {
             phase_timings.wire_dependencies = t.elapsed();
         }
-        Self::derive_draw_and_dependency_lists(root, &component_draw_rules, DependencySort::InFull);
+        Self::derive_draw_and_dependency_lists(
+            root,
+            &component_draw_rules,
+            &sleeping,
+            DependencySort::InFull,
+        );
         #[cfg(test)]
         if RECORD_REBUILD_TIMINGS.with(Cell::get) {
             let derived = LAST_REBUILD_TIMINGS.with(Cell::get);
@@ -2624,6 +2641,9 @@ impl Artboard {
         #[cfg(test)]
         let t_owes = rebuild_timing_now();
         for object in &objects {
+            if sleeping.contains(object) {
+                continue;
+            }
             if crate::mechanical_port::source::shapes::path::Path::owes_build_occurrence(object) {
                 crate::mechanical_port::source::component::ComponentOccurrenceHandle::Authored(
                     object.clone(),
@@ -2659,6 +2679,9 @@ impl Artboard {
         // that existed flags it for a world path, which its composer builds
         // only on path dirt, as a file's composer does at load.
         for object in &objects {
+            if sleeping.contains(object) {
+                continue;
+            }
             let shapes = object.with_downcast::<ClippingShape, _>(|clip| clip.shapes().to_vec());
             match shapes {
                 Some(shapes) if shapes.is_empty() => {
@@ -2753,25 +2776,57 @@ impl Artboard {
     /// `build_dependencies`), then every object runs `build_dependencies`,
     /// where each scroll constraint registers on its content children as
     /// they are now. The draw rules' edges follow in the derive.
-    fn wire_dependencies_again(ordered: &[CoreHandle]) {
+    /// Our layer (UNIV-7604, stage 8): every live object under a sleeping row
+    /// root, left out of every derived list during `rebuild_derived_lists`.
+    fn collect_sleeping_objects(root: &CoreHandle, objects: &[CoreHandle]) -> HashSet<CoreHandle> {
+        if !Self::has_sleeping_handle(root) {
+            return HashSet::new();
+        }
+        objects
+            .iter()
+            .filter(|object| {
+                *object != root && LayoutComponent::is_within_sleeping_in_artboard(object)
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn wire_dependencies_again(ordered: &[CoreHandle], sleeping: &HashSet<CoreHandle>) {
         for object in ordered {
+            let is_sleeping = sleeping.contains(object);
             object.with_mut(|object| {
                 if let Some(component) = object.as_component_mut() {
                     component.clear_dependents();
+                    if is_sleeping {
+                        component.unbind_graph_dirt();
+                    }
                 }
                 if let Some(shape) = object.as_shape_mut() {
                     shape
                         .path_composer_mut()
                         .occurrence()
-                        .with_component_mut(Component::clear_dependents);
+                        .with_component_mut(|component| {
+                            component.clear_dependents();
+                            if is_sleeping {
+                                component.unbind_graph_dirt();
+                            }
+                        });
                 }
                 if let Some(layout) = object.as_layout_component_mut() {
                     layout.clear_interaction_target();
                 }
             });
+            if is_sleeping {
+                object.unbind_component_graph();
+            }
             object.with_downcast::<TextStyle, _>(|style| {
                 if let Some(helper) = style.variation_helper() {
-                    helper.with_mut(|helper| helper.component.clear_dependents());
+                    helper.with_mut(|helper| {
+                        helper.component.clear_dependents();
+                        if is_sleeping {
+                            helper.component.unbind_graph_dirt();
+                        }
+                    });
                 }
             });
             object.with_downcast_mut::<crate::mechanical_port::source::constraints::scrolling::scroll_constraint::ScrollConstraint, _>(
@@ -2779,11 +2834,17 @@ impl Artboard {
             );
         }
         for object in ordered {
+            if sleeping.contains(object) {
+                continue;
+            }
             object.with_downcast::<crate::mechanical_port::source::constraints::ik_constraint::IKConstraint, _>(
                 |constraint| constraint.wire_chain_dependents(),
             );
         }
         for object in ordered {
+            if sleeping.contains(object) {
+                continue;
+            }
             object.with_mut(|object| {
                 object.component_build_dependencies();
             });
@@ -2928,6 +2989,7 @@ impl Artboard {
     fn derive_draw_and_dependency_lists(
         root: &CoreHandle,
         component_draw_rules: &HashMap<CoreHandle, CoreHandle>,
+        sleeping: &HashSet<CoreHandle>,
         sort: DependencySort,
     ) {
         #[cfg(test)]
@@ -2935,10 +2997,14 @@ impl Artboard {
         let mut drawables = Vec::new();
         let mut clipping_shapes = Vec::new();
         let mut layer_masks = Vec::new();
-        // Table order, or the order list when this instance has one.
-        let objects = root
+        // Table order, or the order list when this instance has one, leaving
+        // out sleeping row subtrees (UNIV-7604, stage 8).
+        let objects: Vec<CoreHandle> = root
             .with_downcast::<Artboard, _>(Artboard::ordered_objects)
-            .unwrap();
+            .unwrap()
+            .into_iter()
+            .filter(|object| !sleeping.contains(object))
+            .collect();
         for object in objects.iter().cloned() {
             let is_drawable = object
                 .with(|object| object.as_drawable().is_some())
@@ -5355,7 +5421,7 @@ impl Artboard {
             || root
                 .with_downcast::<Artboard, _>(Artboard::updates_own_layout)
                 .unwrap_or(false))
-            && !LayoutComponent::is_within_leaving(root);
+            && !LayoutComponent::is_within_leaving_or_sleeping(root);
         if !can_solve {
             return;
         }
@@ -5437,6 +5503,7 @@ impl Artboard {
             return false;
         }
         let own_exits = Self::has_exits_handle(root);
+        let own_sleeping = Self::has_sleeping_handle(root);
         let mut main_updated = false;
         let mut own_leaving = HashSet::new();
         let mut deferred_leaving = Vec::new();
@@ -5444,6 +5511,9 @@ impl Artboard {
             if &layout == root {
                 LayoutComponent::sync_style_with_parent_style_occurrence(root, parent_style);
                 main_updated = true;
+                continue;
+            }
+            if !layout.is_alive() {
                 continue;
             }
             if let Some(updates_own) =
@@ -5457,6 +5527,9 @@ impl Artboard {
                         collect_leaving,
                         &mut child_leaving,
                     );
+                    if own_sleeping && LayoutComponent::is_within_sleeping_in_artboard(&layout) {
+                        continue;
+                    }
                     if !collect_leaving
                         && layout
                             .with_downcast::<Artboard, _>(|ab| !ab.dirty_layout.is_empty())
@@ -5493,6 +5566,9 @@ impl Artboard {
                 }
             } else {
                 LayoutComponent::sync_style_with_parent_style_occurrence(&layout, parent_style);
+            }
+            if own_sleeping && LayoutComponent::is_within_sleeping_in_artboard(&layout) {
+                continue;
             }
             if own_exits {
                 match LayoutComponent::leaving_membership_in_artboard(&layout, root) {
@@ -5831,6 +5907,21 @@ impl Artboard {
             .is_some_and(|tree| tree.has_exits())
     }
 
+    /// Our layer (UNIV-7604, stage 8): whether any box of this artboard
+    /// instance is currently sleeping.
+    pub(crate) fn has_sleeping(&self) -> bool {
+        self.command_tree
+            .as_ref()
+            .is_some_and(|tree| tree.has_sleeping())
+    }
+
+    /// Our layer (UNIV-7604, stage 8): whether any box of `root` is currently
+    /// sleeping.
+    pub(crate) fn has_sleeping_handle(root: &CoreHandle) -> bool {
+        root.with_downcast::<Artboard, _>(Artboard::has_sleeping)
+            .unwrap_or(false)
+    }
+
     pub fn hit_test(&mut self, info: &mut HitInfo, transform: &Mat2D) -> Option<CoreHandle> {
         let mut matrix = *transform;
         if self.frame_origin {
@@ -5847,14 +5938,15 @@ impl Artboard {
         {
             last = Some(previous);
         }
-        // Our layer (UNIV-7710): a leaving element takes no presses, nor
-        // anything it mounts: the walk skips a host in it, so it never
-        // enters that host's artboard.
-        let leaving = self.has_exits();
+        // Our layer (UNIV-7710, stage 8): a leaving or sleeping element takes
+        // no presses, nor anything it mounts: the walk skips a host in it, so
+        // it never enters that host's artboard.
+        let excluded = self.has_exits() || self.has_sleeping();
         let mut drawable = last;
         while let Some(current) = drawable {
-            let left = leaving && LayoutComponent::drawable_is_within_leaving_in_artboard(&current);
-            if !current.is_hidden() && !left {
+            let skip = excluded
+                && LayoutComponent::drawable_is_within_leaving_or_sleeping_in_artboard(&current);
+            if !current.is_hidden() && !skip {
                 if let Some(core) = current.hit_test(info, &matrix) {
                     return Some(core);
                 }

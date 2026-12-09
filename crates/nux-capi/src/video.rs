@@ -113,6 +113,9 @@ impl LegacyVideoOccurrences {
                 let Some(handle) = handle else {
                     continue;
                 };
+                if nuxie::video::is_within_sleeping(&handle) {
+                    continue;
+                }
                 if handle.is_type_of(Video::TYPE_KEY) {
                     let identity = handle.identity_key();
                     live.insert(identity);
@@ -296,8 +299,14 @@ impl LiveVideoOccurrences {
                 .filter_map(|(i, h)| h.map(|h| (i, h)))
             {
                 let (video_handle, use_root_slot) = if handle.is_type_of(Video::TYPE_KEY) {
+                    if _record_walk && nuxie::video::is_within_sleeping(&handle) {
+                        continue;
+                    }
                     (handle, *board == root.native_handle().core_handle())
                 } else if let Some(video) = nuxie::video::script_input_video_playback(&handle) {
+                    if _record_walk && nuxie::video::is_within_sleeping(&handle) {
+                        continue;
+                    }
                     (video, false)
                 } else {
                     continue;
@@ -2362,6 +2371,16 @@ mod occurrence_tests {
             },
         ])
         .expect("create batch encodes");
+        let sleep_bytes = encode_commands(&[Command::Sleep {
+            ids: vec![ObjectRef::Id(100)],
+            asleep: true,
+        }])
+        .expect("sleep batch encodes");
+        let wake_bytes = encode_commands(&[Command::Sleep {
+            ids: vec![ObjectRef::Id(100)],
+            asleep: false,
+        }])
+        .expect("wake batch encodes");
         let drop_bytes = encode_commands(&[Command::Drop {
             element: ObjectRef::Id(100),
             exit: None,
@@ -2460,6 +2479,72 @@ mod occurrence_tests {
                 action_kinds.contains(&0),
                 "autoplay video must emit Play action on opened: {action_kinds:?}"
             );
+
+            // Sleep the owning box: the video leaves active listings and reports
+            // invisible while staying addressable for host control, then returns
+            // under the same occurrence id when woken.
+            driver_state.pending = Some(sleep_bytes);
+            let mut step_result = ptr::null_mut();
+            assert_eq!(
+                nux_player_step(player, &step, &mut step_result),
+                NuxStatus::Ok
+            );
+            nux_player_step_result_free(step_result);
+            (&*player).artboard.scene_step.set(step_before);
+
+            let mut while_sleeping: Vec<(usize, u32, u32, usize)> = Vec::new();
+            assert_eq!(
+                nux_player_visit_videos(
+                    player,
+                    Some(collect),
+                    ptr::from_mut(&mut while_sleeping).cast()
+                ),
+                NuxStatus::Ok
+            );
+            assert!(
+                while_sleeping.is_empty(),
+                "sleeping video must leave active listing: {while_sleeping:?}"
+            );
+            let mut visible = 99u32;
+            assert_eq!(
+                nux_player_video_is_visible(
+                    player,
+                    occurrence_id,
+                    0.0,
+                    0.0,
+                    400.0,
+                    400.0,
+                    &mut visible
+                ),
+                NuxStatus::Ok
+            );
+            assert_eq!(visible, 0, "sleeping video must report invisible");
+            assert_eq!(
+                nux_player_video_command(player, occurrence_id, 1, 0.0, 0),
+                NuxStatus::Ok,
+                "sleeping video must remain addressable for control"
+            );
+
+            driver_state.pending = Some(wake_bytes);
+            let mut step_result = ptr::null_mut();
+            assert_eq!(
+                nux_player_step(player, &step, &mut step_result),
+                NuxStatus::Ok
+            );
+            nux_player_step_result_free(step_result);
+            (&*player).artboard.scene_step.set(step_before);
+
+            let mut after_wake: Vec<(usize, u32, u32, usize)> = Vec::new();
+            assert_eq!(
+                nux_player_visit_videos(
+                    player,
+                    Some(collect),
+                    ptr::from_mut(&mut after_wake).cast()
+                ),
+                NuxStatus::Ok
+            );
+            assert_eq!(after_wake.len(), 1);
+            assert_eq!(after_wake[0].0, occurrence_id);
 
             // Drop the owning box through nux_scene_writer_apply_commands, still
             // holding scene_step constant, and verify immediate removal.

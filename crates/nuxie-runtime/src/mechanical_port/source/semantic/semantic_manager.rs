@@ -215,7 +215,7 @@ impl SemanticManager {
                     .unwrap_or(false)
                     // Our layer (UNIV-7710): a mounted artboard in a
                     // leaving element is out of the tree, with all it holds.
-                    || LayoutComponent::is_within_leaving(artboard)
+                    || LayoutComponent::is_within_leaving_or_sleeping(artboard)
             })
         } else {
             // Our layer: a node left out only by its owner's `visibility:

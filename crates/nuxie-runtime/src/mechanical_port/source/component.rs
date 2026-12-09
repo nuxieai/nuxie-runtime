@@ -1084,6 +1084,13 @@ impl SharedDirt {
         }
     }
 
+    fn unbind_graph(&self) {
+        let current = self.get();
+        self.inline.set(current);
+        *self.later.borrow_mut() = None;
+        self.rebound.set(true);
+    }
+
     pub(crate) fn graph_binding(
         &self,
     ) -> Option<(
@@ -1247,6 +1254,19 @@ impl Component {
             dirt: graph.dirt_binding(index),
             graph,
         });
+    }
+
+    /// Move this member's dirt back into inline storage when a rebuild leaves
+    /// it out of the active `ComponentGraph` (for example, while asleep).
+    pub(crate) fn unbind_graph_dirt(&mut self) {
+        match &self.dirt {
+            ComponentDirtStorage::Artboard(_) | ComponentDirtStorage::Inline(_) => {}
+            ComponentDirtStorage::Shared(shared) => shared.unbind_graph(),
+            ComponentDirtStorage::Graph(_) => {
+                let current = self.dirt();
+                self.dirt = ComponentDirtStorage::Inline(current);
+            }
+        }
     }
 
     pub(crate) fn graph_binding(

@@ -812,6 +812,13 @@ impl CoreHandle {
         self.identity.slot.component_graph.set(Some(graph));
     }
 
+    /// Detach a live component from its current `ComponentGraph` when a rebuild
+    /// leaves it out (for example, while its row subtree is asleep).
+    pub(crate) fn unbind_component_graph(&self) {
+        self.identity.slot.component_graph.set(None);
+        self.identity.slot.component_graph_order.set(None);
+    }
+
     /// The graph and graph order of a live member, read without borrowing
     /// the payload.
     #[inline]

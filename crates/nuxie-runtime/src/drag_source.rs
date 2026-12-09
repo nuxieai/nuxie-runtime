@@ -253,7 +253,7 @@ impl DragSource {
         let Some(parent) = self.parent_layout_box() else {
             return false;
         };
-        !LayoutComponent::is_within_leaving_in_artboard(&parent)
+        !LayoutComponent::is_within_leaving_or_sleeping_in_artboard(&parent)
     }
 
     /// Draggable proxy registered with the state machine's listener provider.

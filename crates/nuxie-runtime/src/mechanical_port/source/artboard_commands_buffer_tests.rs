@@ -158,6 +158,18 @@ fn every_kind() -> Vec<Command> {
             motion: 5003,
             input: 1003,
         },
+        Command::Sleep {
+            ids: vec![
+                ObjectRef::Loaded(7),
+                ObjectRef::Id(100),
+                ObjectRef::Id(5001),
+            ],
+            asleep: true,
+        },
+        Command::Sleep {
+            ids: vec![],
+            asleep: false,
+        },
     ]
 }
 
@@ -182,11 +194,12 @@ fn form(command: &Command) -> &'static str {
         Command::Bind { .. } => "bind",
         Command::Input { .. } => "input",
         Command::Fire { .. } => "fire",
+        Command::Sleep { .. } => "sleep",
     }
 }
 
 /// Every form `form` names.
-const FORMS: [&str; 13] = [
+const FORMS: [&str; 14] = [
     "create",
     "definition part",
     "set",
@@ -200,6 +213,7 @@ const FORMS: [&str; 13] = [
     "bind",
     "input",
     "fire",
+    "sleep",
 ];
 
 /// The forms `commands` holds.
@@ -273,7 +287,7 @@ fn every_command_and_value_kind_round_trips() {
         lengths,
         [
             44, 44, 28, 28, 28, 28, 28, 28, 28, 28, 28, 32, 32, 32, 40, 28, 32, 36, 36, 36, 28, 32,
-            20, 20, 44, 44, 44, 44, 32, 68, 16, 16, 36, 60, 44, 80, 28, 28, 32, 32, 32, 24
+            20, 20, 44, 44, 44, 44, 32, 68, 16, 16, 36, 60, 44, 80, 28, 28, 32, 32, 32, 24, 52, 16
         ]
     );
     let empty = encode_commands(&[]).expect("encodes");
@@ -572,10 +586,10 @@ fn malformations() -> Vec<(&'static str, Mutation, usize, Option<usize>, DecodeP
         ),
         (
             "an unknown tag",
-            |bytes| put_u16(bytes, 24, 12),
+            |bytes| put_u16(bytes, 24, 13),
             24,
             Some(0),
-            DecodeProblem::UnknownTag(12),
+            DecodeProblem::UnknownTag(13),
         ),
         (
             "a reserved record byte",
@@ -963,10 +977,10 @@ fn motion_malformations() -> Vec<(&'static str, Mutation, usize, Option<usize>, 
         ),
         (
             "an unknown tag past the motion, follow and animator records",
-            |bytes| put_u16(bytes, 124, 12),
+            |bytes| put_u16(bytes, 124, 13),
             124,
             Some(2),
-            DecodeProblem::UnknownTag(12),
+            DecodeProblem::UnknownTag(13),
         ),
     ]
 }
@@ -1578,6 +1592,10 @@ fn a_mutated_buffer_is_refused_whole_or_applied_whole() {
             element: ObjectRef::Loaded(6),
             exit: None,
         },
+        Command::Sleep {
+            ids: vec![ObjectRef::Loaded(16), ObjectRef::Id(5004)],
+            asleep: true,
+        },
     ]);
     assert_eq!(forms(&motions), BTreeSet::from(FORMS));
     Live::load(&fixtures::flex_row())
@@ -1913,7 +1931,18 @@ fn every_form_scenario() -> Vec<(Vec<Command>, Vec<f32>)> {
                     property: OPACITY,
                     value: CommandValue::Number(0.5),
                 },
+                Command::Sleep {
+                    ids: vec![ObjectRef::Loaded(16), ObjectRef::Id(5005)],
+                    asleep: true,
+                },
             ],
+            frames.clone(),
+        ),
+        (
+            vec![Command::Sleep {
+                ids: vec![ObjectRef::Loaded(16), ObjectRef::Id(5005)],
+                asleep: false,
+            }],
             frames.clone(),
         ),
         (
@@ -2160,6 +2189,79 @@ fn bind_input_and_fire_records_round_trip_and_refuse_malformed_bytes() {
         DecodeProblem::RecordLength {
             declared: 28,
             expected: 24,
+        }
+    );
+}
+
+/// Stage 8 `Sleep` record (tag 12): round-trips through bytes and values, and
+/// refuses malformed bytes (wrong length, non-canonical bool, missing object
+/// reference, overflowed count) at the offending byte.
+#[test]
+fn sleep_record_round_trips_and_refuses_malformed_bytes() {
+    use crate::page_player::command_buffer::{TAG_SLEEP, batch_problem_code};
+    assert_eq!(TAG_SLEEP, 12);
+    assert_eq!(
+        batch_problem_code(&BatchProblem::SleepNotLayoutBox(ObjectRef::Id(1))),
+        91
+    );
+    assert_eq!(batch_problem_code(&BatchProblem::SleepRoot), 92);
+
+    let batch = vec![
+        Command::Sleep {
+            ids: vec![
+                ObjectRef::Loaded(6),
+                ObjectRef::Id(100),
+                ObjectRef::Id(5001),
+            ],
+            asleep: true,
+        },
+        Command::Sleep {
+            ids: vec![],
+            asleep: false,
+        },
+    ];
+    let bytes = encode_commands(&batch).expect("encodes");
+    assert_eq!(decode_commands(&bytes).expect("decodes"), batch);
+
+    // Non-canonical bool in `asleep` field (offset 24 + 8).
+    let mut bad_bool = encode_commands(&[batch[0].clone()]).expect("encodes");
+    put_u32(&mut bad_bool, 24 + 8, 2);
+    let err = decode_commands(&bad_bool).expect_err("non-canonical bool refused");
+    assert_eq!(err.offset, 24 + 8);
+    assert_eq!(err.problem, DecodeProblem::BoolNotCanonical(2));
+
+    // Missing object reference (kind 0) in `ids` (offset 24 + 16).
+    let mut bad_ref = encode_commands(&[batch[0].clone()]).expect("encodes");
+    put_u32(&mut bad_ref, 24 + 16, 0);
+    let err = decode_commands(&bad_ref).expect_err("missing reference refused");
+    assert_eq!(err.offset, 24 + 16);
+    assert_eq!(err.problem, DecodeProblem::MissingReference);
+
+    // Over-long count (u32::MAX) refused before allocating.
+    let mut bad_count = encode_commands(&[batch[1].clone()]).expect("encodes");
+    put_u32(&mut bad_count, 24 + 12, u32::MAX);
+    let err = decode_commands(&bad_count).expect_err("count mismatch refused");
+    assert_eq!(err.offset, 24 + 4);
+    assert_eq!(
+        err.problem,
+        DecodeProblem::RecordLength {
+            declared: 16,
+            expected: 16 + 12 * u64::from(u32::MAX),
+        }
+    );
+
+    // Short record (12 bytes < 16 byte prefix).
+    let mut short = encode_commands(&[batch[1].clone()]).expect("encodes");
+    short.truncate(24 + 12);
+    put_u32(&mut short, 24 + 4, 12);
+    fix_length(&mut short);
+    let err = decode_commands(&short).expect_err("short sleep record refused");
+    assert_eq!(err.offset, 24 + 4);
+    assert_eq!(
+        err.problem,
+        DecodeProblem::RecordLength {
+            declared: 12,
+            expected: 16,
         }
     );
 }

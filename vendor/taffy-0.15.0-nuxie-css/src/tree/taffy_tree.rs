@@ -1009,6 +1009,27 @@ impl<NodeContext> TaffyTree<NodeContext> {
         Ok(())
     }
 
+    /// nuxie-css: updates the stored layout of `node_id` at `(Definite(available_width), MaxContent)`
+    /// while positioning any out-of-flow candidates bubbled to `node_id` against `node_id`'s
+    /// padding-box width and an indefinite (`MaxContent`) vertical containing block.
+    pub fn compute_layout_with_indefinite_root_oof_height<MeasureFunction>(
+        &mut self,
+        node_id: NodeId,
+        available_width: f32,
+        measure_function: MeasureFunction,
+    ) -> Result<(), TaffyError>
+    where
+        MeasureFunction: FnMut(LayoutInput, NodeId, Option<&mut NodeContext>, &Style) -> LayoutOutput,
+    {
+        let use_rounding = self.config.use_rounding;
+        let mut taffy_view = TaffyView { taffy: self, measure_function };
+        crate::compute::compute_root_layout_indefinite_oof_height(&mut taffy_view, node_id, available_width);
+        if use_rounding {
+            round_layout(&mut taffy_view, node_id);
+        }
+        Ok(())
+    }
+
     // nuxie-css: lays a node out again as its parent last asked, at another size.
     /// Lays `node_id` out again with the input of its last full layout (as its parent sent it in
     /// the last [`compute_layout_with_measure`](Self::compute_layout_with_measure)), its known

@@ -1300,3 +1300,137 @@ fn empty_surface_content_height_measures_direct_anonymous_text_under_artboard_ze
         "direct anonymous text must wrap taller at narrower width: wide={wide}, narrow={narrow}"
     );
 }
+
+#[test]
+fn empty_surface_content_height_absolute_column_wrap_respects_max_height() {
+    let mut factory = PersistentFactory::new(RecordingFactory::new());
+    let file = File::new_empty_surface(
+        RuntimeFactoryHandle::from_factory(&mut factory).expect("factory"),
+        390.0,
+        400.0,
+        None,
+    );
+    let mut board = ArtboardInstance::from_native(file, 0).expect("empty surface artboard");
+    let machine = board
+        .default_state_machine_instance()
+        .expect("empty surface includes default state machine");
+    let mut playback = Playback::StateMachine(Box::new(machine));
+
+    let pending: Rc<RefCell<Vec<Vec<Command>>>> = Rc::new(RefCell::new(Vec::new()));
+    let player = PagePlayer::default();
+    player
+        .set_driver(Some(Box::new(BatchDriver {
+            pending: pending.clone(),
+        })))
+        .expect("set driver");
+
+    // Absolute-only sheet: display: flex; flex-flow: column wrap; max-height: 300px;
+    // left: 0; right: 0 containing 80pt + 160pt children. Must NOT receive Definite(0)
+    // from a zero-height scratch root (which would wrap into two columns and return 160pt);
+    // instead wraps against max-height: 300px and returns 80 + 160 = 240pt.
+    let mut cmds = column_commands(100, ObjectRef::Loaded(0), None, 0.0, 0.0, &[80.0, 160.0]);
+    cmds.extend([
+        Command::Set {
+            object: ObjectRef::Id(102),
+            property: prop("LayoutCssStyle", "position"),
+            value: CommandValue::Unsigned(2), // Position::Absolute
+        },
+        Command::Set {
+            object: ObjectRef::Id(102),
+            property: prop("LayoutCssStyle", "flexWrap"),
+            value: CommandValue::Unsigned(1), // FlexWrap::Wrap
+        },
+        Command::Set {
+            object: ObjectRef::Id(102),
+            property: prop("LayoutCssStyle", "maxHeightKind"),
+            value: CommandValue::Unsigned(1), // length
+        },
+        Command::Set {
+            object: ObjectRef::Id(102),
+            property: prop("LayoutCssStyle", "maxHeight"),
+            value: CommandValue::Number(300.0),
+        },
+        Command::Set {
+            object: ObjectRef::Id(102),
+            property: prop("LayoutCssStyle", "insetLeftKind"),
+            value: CommandValue::Unsigned(1),
+        },
+        Command::Set {
+            object: ObjectRef::Id(102),
+            property: prop("LayoutCssStyle", "insetLeft"),
+            value: CommandValue::Number(0.0),
+        },
+        Command::Set {
+            object: ObjectRef::Id(102),
+            property: prop("LayoutCssStyle", "insetRightKind"),
+            value: CommandValue::Unsigned(1),
+        },
+        Command::Set {
+            object: ObjectRef::Id(102),
+            property: prop("LayoutCssStyle", "insetRight"),
+            value: CommandValue::Number(0.0),
+        },
+    ]);
+    pending.borrow_mut().push(cmds);
+    player
+        .step(&mut board, &mut playback, Step::default(), &[], None)
+        .expect("settle column-wrap absolute sheet");
+
+    let height = player
+        .content_height(&board)
+        .expect("column-wrap absolute sheet height");
+    assert!(
+        (height - 240.0).abs() < 0.05,
+        "absolute column-wrap sheet with max-height 300 and 80+160 children must return 240, not 160: got {height}"
+    );
+
+    // Adding a 3rd 100pt child (80 + 160 + 100 = 340 > 300) must genuinely wrap at
+    // max-height: 300px into columns [80+160=240, 100] and stay 240pt (not 340pt).
+    let third_child = vec![
+        Command::Create {
+            id: 200,
+            kind: kind("LayoutComponent"),
+            parent: Some(ObjectRef::Id(100)),
+            after: Some(ObjectRef::Id(113)),
+        },
+        Command::Create {
+            id: 201,
+            kind: kind("LayoutComponentStyle"),
+            parent: Some(ObjectRef::Id(200)),
+            after: None,
+        },
+        Command::Create {
+            id: 202,
+            kind: kind("LayoutCssStyle"),
+            parent: Some(ObjectRef::Id(200)),
+            after: Some(ObjectRef::Id(201)),
+        },
+        Command::Set {
+            object: ObjectRef::Id(200),
+            property: prop("LayoutComponent", "styleId"),
+            value: CommandValue::Id(ObjectRef::Id(201)),
+        },
+        Command::Set {
+            object: ObjectRef::Id(202),
+            property: prop("LayoutCssStyle", "heightKind"),
+            value: CommandValue::Unsigned(1),
+        },
+        Command::Set {
+            object: ObjectRef::Id(202),
+            property: prop("LayoutCssStyle", "height"),
+            value: CommandValue::Number(100.0),
+        },
+    ];
+    pending.borrow_mut().push(third_child);
+    player
+        .step(&mut board, &mut playback, Step::default(), &[], None)
+        .expect("settle third child");
+
+    let wrapped_height = player
+        .content_height(&board)
+        .expect("wrapped column-wrap height");
+    assert!(
+        (wrapped_height - 240.0).abs() < 0.05,
+        "3rd 100pt child must wrap at max-height 300 (expected 240, not 340): got {wrapped_height}"
+    );
+}

@@ -1094,3 +1094,696 @@ fn asset_name_index_supports_ancestor_kinds_and_cross_subclass_ambiguity() {
         ));
     });
 }
+
+fn empty_surface_scroll_commands(
+    base: CommandId,
+    physics_parent: ObjectRef,
+    physics_id: CommandId,
+    set_physics_props_after_link: bool,
+) -> Vec<Command> {
+    let view = base;
+    let view_style = base + 1;
+    let view_css = base + 2;
+    let content = base + 3;
+    let content_style = base + 4;
+    let content_css = base + 5;
+    let scroll = base + 6;
+    let mut commands = vec![
+        // Viewport (100x100, overflowY = scroll)
+        Command::Create {
+            id: view,
+            kind: kind("LayoutComponent"),
+            parent: Some(ObjectRef::Loaded(0)),
+            after: None,
+        },
+        Command::Create {
+            id: view_style,
+            kind: kind("LayoutComponentStyle"),
+            parent: Some(ObjectRef::Id(view)),
+            after: None,
+        },
+        Command::Create {
+            id: view_css,
+            kind: kind("LayoutCssStyle"),
+            parent: Some(ObjectRef::Id(view)),
+            after: Some(ObjectRef::Id(view_style)),
+        },
+        Command::Set {
+            object: ObjectRef::Id(view),
+            property: key("LayoutComponent", "styleId"),
+            value: CommandValue::Id(ObjectRef::Id(view_style)),
+        },
+        Command::Set {
+            object: ObjectRef::Id(view_css),
+            property: key("LayoutCssStyle", "widthKind"),
+            value: CommandValue::Unsigned(1),
+        },
+        Command::Set {
+            object: ObjectRef::Id(view_css),
+            property: key("LayoutCssStyle", "width"),
+            value: CommandValue::Number(100.0),
+        },
+        Command::Set {
+            object: ObjectRef::Id(view_css),
+            property: key("LayoutCssStyle", "heightKind"),
+            value: CommandValue::Unsigned(1),
+        },
+        Command::Set {
+            object: ObjectRef::Id(view_css),
+            property: key("LayoutCssStyle", "height"),
+            value: CommandValue::Number(100.0),
+        },
+        Command::Set {
+            object: ObjectRef::Id(view_css),
+            property: key("LayoutCssStyle", "overflowY"),
+            value: CommandValue::Unsigned(2), // scroll
+        },
+        // Content column (100 wide, 4x 40px items = 160px tall)
+        Command::Create {
+            id: content,
+            kind: kind("LayoutComponent"),
+            parent: Some(ObjectRef::Id(view)),
+            after: Some(ObjectRef::Id(view_css)),
+        },
+        Command::Create {
+            id: content_style,
+            kind: kind("LayoutComponentStyle"),
+            parent: Some(ObjectRef::Id(content)),
+            after: None,
+        },
+        Command::Create {
+            id: content_css,
+            kind: kind("LayoutCssStyle"),
+            parent: Some(ObjectRef::Id(content)),
+            after: Some(ObjectRef::Id(content_style)),
+        },
+        Command::Set {
+            object: ObjectRef::Id(content),
+            property: key("LayoutComponent", "styleId"),
+            value: CommandValue::Id(ObjectRef::Id(content_style)),
+        },
+        Command::Set {
+            object: ObjectRef::Id(content_css),
+            property: key("LayoutCssStyle", "display"),
+            value: CommandValue::Unsigned(1),
+        },
+        Command::Set {
+            object: ObjectRef::Id(content_css),
+            property: key("LayoutCssStyle", "flexDirection"),
+            value: CommandValue::Unsigned(2), // column
+        },
+        Command::Set {
+            object: ObjectRef::Id(content_css),
+            property: key("LayoutCssStyle", "widthKind"),
+            value: CommandValue::Unsigned(1),
+        },
+        Command::Set {
+            object: ObjectRef::Id(content_css),
+            property: key("LayoutCssStyle", "width"),
+            value: CommandValue::Number(100.0),
+        },
+        // ScrollConstraint on content
+        Command::Create {
+            id: scroll,
+            kind: kind("ScrollConstraint"),
+            parent: Some(ObjectRef::Id(content)),
+            after: Some(ObjectRef::Id(content_css)),
+        },
+        Command::Set {
+            object: ObjectRef::Id(scroll),
+            property: key("DraggableConstraint", "directionValue"),
+            value: CommandValue::Unsigned(1), // vertical
+        },
+        Command::Create {
+            id: physics_id,
+            kind: kind("ElasticScrollPhysics"),
+            parent: Some(physics_parent),
+            after: None,
+        },
+    ];
+    let physics_props = [
+        Command::Set {
+            object: ObjectRef::Id(physics_id),
+            property: key("ElasticScrollPhysics", "elasticFactor"),
+            value: CommandValue::Number(0.55),
+        },
+        Command::Set {
+            object: ObjectRef::Id(physics_id),
+            property: key("ElasticScrollPhysics", "friction"),
+            value: CommandValue::Number(9.0),
+        },
+        Command::Set {
+            object: ObjectRef::Id(physics_id),
+            property: key("ElasticScrollPhysics", "speedMultiplier"),
+            value: CommandValue::Number(1.2),
+        },
+    ];
+    let link_physics = Command::Set {
+        object: ObjectRef::Id(scroll),
+        property: key("ScrollConstraint", "physicsId"),
+        value: CommandValue::Id(ObjectRef::Id(physics_id)),
+    };
+    if set_physics_props_after_link {
+        commands.push(link_physics);
+        commands.extend(physics_props);
+    } else {
+        commands.extend(physics_props);
+        commands.push(link_physics);
+    }
+    let mut prev = if physics_parent == ObjectRef::Id(content) {
+        physics_id
+    } else {
+        scroll
+    };
+    for (i, color) in [
+        fixtures::RED,
+        fixtures::GREEN,
+        fixtures::BLUE,
+        fixtures::YELLOW,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let item = base + 20 + (i as CommandId) * 5;
+        commands.extend(css_box_commands(
+            item,
+            ObjectRef::Id(content),
+            Some(ObjectRef::Id(prev)),
+            &fixtures::sized(100.0, 40.0),
+            Some(color),
+        ));
+        prev = item;
+    }
+    commands
+}
+
+#[test]
+fn empty_surface_scroll_constraint_with_command_elastic_physics_scrolls_bounces_resets_and_drops() {
+    use crate::mechanical_port::source::constraints::scrolling::{
+        elastic_scroll_physics::ElasticScrollPhysics, scroll_constraint::ScrollConstraint,
+    };
+    use crate::page_player::{
+        DriverFault, DriverRound, HostDriver, PagePlayer, Playback, SceneObject, SceneWriter,
+    };
+
+    let live = Live::empty(100.0, 100.0);
+    // Parent ElasticScrollPhysics (id 107) directly under ScrollConstraint (id 106),
+    // and set its elastic properties AFTER linking `ScrollConstraint.physicsId`.
+    let commands = empty_surface_scroll_commands(100, ObjectRef::Id(106), 107, true);
+    live.apply(&commands)
+        .expect("file-less scroll with command ElasticScrollPhysics applies");
+
+    let scroll = live.object(106);
+    let template_physics = live.object(107);
+    let attached_physics = scroll
+        .with_downcast::<ScrollConstraint, _>(ScrollConstraint::physics)
+        .flatten()
+        .expect("ScrollConstraint took a clone of command ElasticScrollPhysics");
+    assert_ne!(
+        attached_physics, template_physics,
+        "ScrollConstraint owns an independent physics clone"
+    );
+    assert_eq!(
+        scroll.with_downcast::<ScrollConstraint, _>(|s| s.physics_id()),
+        Some(u32::MAX),
+        "command-linked physicsId does not alias a file backboard index"
+    );
+    attached_physics
+        .with_downcast::<ElasticScrollPhysics, _>(|p| {
+            assert_eq!(p.base.elastic_factor(), 0.55);
+            assert_eq!(p.base.friction(), 9.0);
+            assert_eq!(p.base.speed_multiplier(), 1.2);
+        })
+        .expect("attached physics is ElasticScrollPhysics");
+
+    // End-to-end scroll drag + fling + elastic overscroll bounce on empty surface.
+    let first_trace = scroll_script(&live, &scroll);
+    let min_fling = first_trace
+        .iter()
+        .filter(|(part, _)| *part == "fling")
+        .map(|(_, y)| *y)
+        .fold(0.0_f32, f32::min);
+    let max_overscroll = first_trace
+        .iter()
+        .filter(|(part, _)| *part == "overscroll")
+        .map(|(_, y)| *y)
+        .fold(0.0_f32, f32::max);
+    let final_overscroll = first_trace
+        .iter()
+        .rev()
+        .find(|(part, _)| *part == "overscroll")
+        .map(|(_, y)| *y)
+        .unwrap_or(f32::NAN);
+    assert!(min_fling < -10.0, "fling scrolled content: {min_fling}");
+    assert!(
+        max_overscroll > 1.0,
+        "elastic physics overscrolled past 0: {max_overscroll}"
+    );
+    assert!(
+        final_overscroll.abs() < 0.5,
+        "elastic physics sprang back to 0: {final_overscroll}"
+    );
+
+    let wheel_end = first_trace
+        .iter()
+        .rev()
+        .find(|(part, _)| *part == "wheel")
+        .map(|(_, y)| *y);
+    let offset_before_reset = scroll
+        .with_downcast::<ScrollConstraint, _>(ScrollConstraint::offset_y)
+        .unwrap();
+    assert!(
+        offset_before_reset != 0.0,
+        "expected wheel to leave scroll moved: offset={offset_before_reset}, wheel_end={wheel_end:?}, last5={:?}",
+        &first_trace[first_trace.len().saturating_sub(5)..]
+    );
+    // even with no `.riv` file backboard physics.
+    struct ResetOnce(bool);
+    impl HostDriver for ResetOnce {
+        fn drive(
+            &mut self,
+            _round: DriverRound<'_>,
+            scene: &mut SceneWriter<'_>,
+        ) -> Result<(), DriverFault> {
+            if !self.0 {
+                self.0 = true;
+                let changed = scene
+                    .reset(&SceneObject::created(Vec::new(), Vec::new(), 106))
+                    .expect("reset succeeds");
+                assert!(changed, "scroll had moved before reset");
+            }
+            Ok(())
+        }
+    }
+    let player = PagePlayer::default();
+    player.set_driver(Some(Box::new(ResetOnce(false)))).unwrap();
+    let mut board =
+        crate::ArtboardInstance::from_native_handle(live._file.clone(), 0, live.instance.clone());
+    let mut playback = Playback::StaticArtboard;
+    player
+        .step(
+            &mut board,
+            &mut playback,
+            crate::page_player::Step::default(),
+            &[],
+            None,
+        )
+        .expect("reset step");
+    let rebuilt_physics = scroll
+        .with_downcast::<ScrollConstraint, _>(ScrollConstraint::physics)
+        .flatten()
+        .expect("reset preserves command ElasticScrollPhysics");
+    assert_ne!(
+        rebuilt_physics, attached_physics,
+        "reset makes a fresh clone"
+    );
+    rebuilt_physics
+        .with_downcast::<ElasticScrollPhysics, _>(|p| {
+            assert_eq!(p.base.elastic_factor(), 0.55);
+            assert_eq!(p.base.friction(), 9.0);
+            assert_eq!(p.base.speed_multiplier(), 1.2);
+        })
+        .expect("rebuilt physics retains custom parameters");
+    assert_eq!(scroll_script(&live, &scroll), first_trace);
+
+    // Dropping the scroll viewport removes the ScrollConstraint, its private
+    // physics clone, AND the command-created ElasticScrollPhysics template.
+    live.apply(&[Command::Drop {
+        element: ObjectRef::Id(100),
+        exit: None,
+    }])
+    .expect("drop viewport cleans up scroll and physics");
+    assert!(live.instance.command_object(106).is_none());
+    assert!(live.instance.command_object(107).is_none());
+    assert!(!scroll.is_alive());
+    assert!(!template_physics.is_alive());
+    assert!(!rebuilt_physics.is_alive());
+}
+
+#[test]
+fn empty_surface_shared_root_physics_and_clamped_physics_work_across_batches() {
+    use crate::mechanical_port::source::constraints::scrolling::{
+        clamped_scroll_physics::ClampedScrollPhysics, elastic_scroll_physics::ElasticScrollPhysics,
+        scroll_constraint::ScrollConstraint,
+    };
+
+    let live = Live::empty(100.0, 100.0);
+
+    // Batch 1: create a shared ElasticScrollPhysics directly under root (Loaded(0)).
+    live.apply(&[
+        Command::Create {
+            id: 1,
+            kind: kind("ElasticScrollPhysics"),
+            parent: Some(ObjectRef::Loaded(0)),
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(1),
+            property: key("ElasticScrollPhysics", "elasticFactor"),
+            value: CommandValue::Number(0.42),
+        },
+    ])
+    .expect("root-parented ElasticScrollPhysics applies");
+
+    // Batch 2: create a ScrollConstraint referencing the existing root physics (id 1)
+    // and another ScrollConstraint referencing a same-batch ClampedScrollPhysics
+    // parented under its content box.
+    live.apply(&[
+        Command::Create {
+            id: 10,
+            kind: kind("LayoutComponent"),
+            parent: Some(ObjectRef::Loaded(0)),
+            after: None,
+        },
+        Command::Create {
+            id: 11,
+            kind: kind("LayoutComponentStyle"),
+            parent: Some(ObjectRef::Id(10)),
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(10),
+            property: key("LayoutComponent", "styleId"),
+            value: CommandValue::Id(ObjectRef::Id(11)),
+        },
+        Command::Create {
+            id: 12,
+            kind: kind("ScrollConstraint"),
+            parent: Some(ObjectRef::Id(10)),
+            after: Some(ObjectRef::Id(11)),
+        },
+        Command::Set {
+            object: ObjectRef::Id(12),
+            property: key("ScrollConstraint", "physicsId"),
+            value: CommandValue::Id(ObjectRef::Id(1)),
+        },
+        Command::Create {
+            id: 20,
+            kind: kind("LayoutComponent"),
+            parent: Some(ObjectRef::Loaded(0)),
+            after: Some(ObjectRef::Id(10)),
+        },
+        Command::Create {
+            id: 21,
+            kind: kind("LayoutComponentStyle"),
+            parent: Some(ObjectRef::Id(20)),
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(20),
+            property: key("LayoutComponent", "styleId"),
+            value: CommandValue::Id(ObjectRef::Id(21)),
+        },
+        Command::Create {
+            id: 22,
+            kind: kind("ClampedScrollPhysics"),
+            parent: Some(ObjectRef::Id(20)),
+            after: Some(ObjectRef::Id(21)),
+        },
+        Command::Create {
+            id: 23,
+            kind: kind("ScrollConstraint"),
+            parent: Some(ObjectRef::Id(20)),
+            after: Some(ObjectRef::Id(22)),
+        },
+        Command::Set {
+            object: ObjectRef::Id(23),
+            property: key("ScrollConstraint", "physicsTypeValue"),
+            value: CommandValue::Unsigned(1), // clamped
+        },
+        Command::Set {
+            object: ObjectRef::Id(23),
+            property: key("ScrollConstraint", "physicsId"),
+            value: CommandValue::Id(ObjectRef::Id(22)),
+        },
+    ])
+    .expect("shared root ElasticScrollPhysics and ClampedScrollPhysics attach");
+
+    live.frame(0.0);
+    let elastic = live
+        .object(12)
+        .with_downcast::<ScrollConstraint, _>(ScrollConstraint::physics)
+        .flatten()
+        .expect("elastic physics attached");
+    assert_eq!(
+        elastic.with_downcast::<ElasticScrollPhysics, _>(|p| p.base.elastic_factor()),
+        Some(0.42)
+    );
+    let clamped = live
+        .object(23)
+        .with_downcast::<ScrollConstraint, _>(ScrollConstraint::physics)
+        .flatten()
+        .expect("clamped physics attached");
+    assert!(
+        clamped
+            .with_downcast::<ClampedScrollPhysics, _>(|_| ())
+            .is_some()
+    );
+
+    // Dropping box 20 drops its ClampedScrollPhysics while leaving root physics 1
+    // and box 10's ScrollConstraint untouched.
+    live.apply(&[Command::Drop {
+        element: ObjectRef::Id(20),
+        exit: None,
+    }])
+    .expect("drop clamped scroll box");
+    assert!(live.instance.command_object(22).is_none());
+    assert!(live.instance.command_object(1).is_some());
+    assert!(live.object(12).is_alive());
+}
+
+#[test]
+fn scroll_constraint_command_physics_id_refusals() {
+    use crate::mechanical_port::source::constraints::scrolling::scroll_constraint::ScrollConstraint;
+
+    let live = Live::empty(100.0, 100.0);
+    let physics_prop = key("ScrollConstraint", "physicsId");
+
+    // 1. WrongKind: passing a LayoutComponent id to ScrollConstraint.physicsId.
+    let err = live
+        .apply(&[
+            Command::Create {
+                id: 10,
+                kind: kind("LayoutComponent"),
+                parent: Some(ObjectRef::Loaded(0)),
+                after: None,
+            },
+            Command::Create {
+                id: 11,
+                kind: kind("LayoutComponentStyle"),
+                parent: Some(ObjectRef::Id(10)),
+                after: None,
+            },
+            Command::Set {
+                object: ObjectRef::Id(10),
+                property: key("LayoutComponent", "styleId"),
+                value: CommandValue::Id(ObjectRef::Id(11)),
+            },
+            Command::Create {
+                id: 12,
+                kind: kind("ScrollConstraint"),
+                parent: Some(ObjectRef::Id(10)),
+                after: Some(ObjectRef::Id(11)),
+            },
+            Command::Set {
+                object: ObjectRef::Id(12),
+                property: physics_prop,
+                value: CommandValue::Id(ObjectRef::Id(10)),
+            },
+        ])
+        .expect_err("LayoutComponent is not ScrollPhysics");
+    assert_eq!(
+        err.problem,
+        BatchProblem::WrongKind {
+            property: physics_prop,
+            kind: kind("LayoutComponent"),
+        }
+    );
+
+    // 2. NoSuchObject: missing physics id.
+    let err = live
+        .apply(&[
+            Command::Create {
+                id: 10,
+                kind: kind("LayoutComponent"),
+                parent: Some(ObjectRef::Loaded(0)),
+                after: None,
+            },
+            Command::Create {
+                id: 11,
+                kind: kind("LayoutComponentStyle"),
+                parent: Some(ObjectRef::Id(10)),
+                after: None,
+            },
+            Command::Set {
+                object: ObjectRef::Id(10),
+                property: key("LayoutComponent", "styleId"),
+                value: CommandValue::Id(ObjectRef::Id(11)),
+            },
+            Command::Create {
+                id: 12,
+                kind: kind("ScrollConstraint"),
+                parent: Some(ObjectRef::Id(10)),
+                after: Some(ObjectRef::Id(11)),
+            },
+            Command::Set {
+                object: ObjectRef::Id(12),
+                property: physics_prop,
+                value: CommandValue::Id(ObjectRef::Id(999)),
+            },
+        ])
+        .expect_err("missing physics id");
+    assert_eq!(err.problem, BatchProblem::NoSuchObject(ObjectRef::Id(999)));
+
+    // 3. NamesItself: ScrollConstraint naming itself as physicsId.
+    let err = live
+        .apply(&[
+            Command::Create {
+                id: 10,
+                kind: kind("LayoutComponent"),
+                parent: Some(ObjectRef::Loaded(0)),
+                after: None,
+            },
+            Command::Create {
+                id: 11,
+                kind: kind("LayoutComponentStyle"),
+                parent: Some(ObjectRef::Id(10)),
+                after: None,
+            },
+            Command::Set {
+                object: ObjectRef::Id(10),
+                property: key("LayoutComponent", "styleId"),
+                value: CommandValue::Id(ObjectRef::Id(11)),
+            },
+            Command::Create {
+                id: 12,
+                kind: kind("ScrollConstraint"),
+                parent: Some(ObjectRef::Id(10)),
+                after: Some(ObjectRef::Id(11)),
+            },
+            Command::Set {
+                object: ObjectRef::Id(12),
+                property: physics_prop,
+                value: CommandValue::Id(ObjectRef::Id(12)),
+            },
+        ])
+        .expect_err("self-referential physicsId");
+    assert_eq!(
+        err.problem,
+        BatchProblem::NamesItself {
+            property: physics_prop,
+        }
+    );
+
+    // 4. Unsigned index 0 on an empty surface -> NoSuchPhysics.
+    let err = live
+        .apply(&[
+            Command::Create {
+                id: 10,
+                kind: kind("LayoutComponent"),
+                parent: Some(ObjectRef::Loaded(0)),
+                after: None,
+            },
+            Command::Create {
+                id: 11,
+                kind: kind("LayoutComponentStyle"),
+                parent: Some(ObjectRef::Id(10)),
+                after: None,
+            },
+            Command::Set {
+                object: ObjectRef::Id(10),
+                property: key("LayoutComponent", "styleId"),
+                value: CommandValue::Id(ObjectRef::Id(11)),
+            },
+            Command::Create {
+                id: 12,
+                kind: kind("ScrollConstraint"),
+                parent: Some(ObjectRef::Id(10)),
+                after: Some(ObjectRef::Id(11)),
+            },
+            Command::Set {
+                object: ObjectRef::Id(12),
+                property: physics_prop,
+                value: CommandValue::Unsigned(0),
+            },
+        ])
+        .expect_err("empty surface has no file physics 0");
+    assert_eq!(err.problem, BatchProblem::NoSuchPhysics { index: 0 });
+
+    // 5. Clearing a command-linked physics with Unsigned(u32::MAX) leaves physics = None,
+    // and mutating physicsId on an existing ScrollConstraint is refused with ResolvedOnlyAtAttach.
+    live.apply(&[
+        Command::Create {
+            id: 1,
+            kind: kind("ElasticScrollPhysics"),
+            parent: Some(ObjectRef::Loaded(0)),
+            after: None,
+        },
+        Command::Create {
+            id: 10,
+            kind: kind("LayoutComponent"),
+            parent: Some(ObjectRef::Loaded(0)),
+            after: None,
+        },
+        Command::Create {
+            id: 11,
+            kind: kind("LayoutComponentStyle"),
+            parent: Some(ObjectRef::Id(10)),
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(10),
+            property: key("LayoutComponent", "styleId"),
+            value: CommandValue::Id(ObjectRef::Id(11)),
+        },
+        Command::Create {
+            id: 12,
+            kind: kind("ScrollConstraint"),
+            parent: Some(ObjectRef::Id(10)),
+            after: Some(ObjectRef::Id(11)),
+        },
+        Command::Set {
+            object: ObjectRef::Id(12),
+            property: physics_prop,
+            value: CommandValue::Id(ObjectRef::Id(1)),
+        },
+        Command::Set {
+            object: ObjectRef::Id(12),
+            property: physics_prop,
+            value: CommandValue::Unsigned(u32::MAX),
+        },
+    ])
+    .expect("u32::MAX clears command-linked physics");
+    assert!(
+        live.object(12)
+            .with_downcast::<ScrollConstraint, _>(ScrollConstraint::physics)
+            .flatten()
+            .is_none()
+    );
+
+    let err = live
+        .apply(&[Command::Set {
+            object: ObjectRef::Id(12),
+            property: physics_prop,
+            value: CommandValue::Id(ObjectRef::Id(1)),
+        }])
+        .expect_err("existing ScrollConstraint cannot change physicsId");
+    assert_eq!(
+        err.problem,
+        BatchProblem::ResolvedOnlyAtAttach {
+            kind: kind("ScrollConstraint"),
+            property: physics_prop,
+        }
+    );
+
+    // 6. Existing non-root box cannot parent a newly created ElasticScrollPhysics.
+    let err = live
+        .apply(&[Command::Create {
+            id: 50,
+            kind: kind("ElasticScrollPhysics"),
+            parent: Some(ObjectRef::Id(10)),
+            after: None,
+        }])
+        .expect_err("non-root existing parent refused");
+    assert_eq!(err.problem, BatchProblem::ParentNotNew(ObjectRef::Id(10)));
+}

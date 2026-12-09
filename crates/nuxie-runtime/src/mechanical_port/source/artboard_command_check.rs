@@ -12,16 +12,18 @@
 //! private: the check has no way to read the live tree's ancestry but
 //! through the tree the batch leaves.
 use super::artboard_commands::{
-    CommandTree, ExistingSet, IdMark, IdRead, NewObject, Origin, Plan, PlannedMove, PlannedSleep,
-    READ_AT_LOAD, SetClass, Target, artboard_motions, asset_named, asset_taken_at_attach,
-    batch_sets_property, id_read_again, is_file_property, is_layout_kind, is_script_input_kind,
-    listed, names_an_asset, no_change_callback, physics_named, refused_kind, registers_on_named,
-    resolved_only_at_attach, set_class, table_id_keys, value_accepted, value_fits, write_field,
+    CommandTree, ExistingSet, IdMark, IdRead, MISSING_ID, NewObject, Origin, Plan, PlannedMove,
+    PlannedPhysics, PlannedSleep, READ_AT_LOAD, SetClass, Target, artboard_motions, asset_named,
+    asset_taken_at_attach, batch_sets_property, id_read_again, is_file_property, is_layout_kind,
+    is_script_input_kind, is_scroll_physics_kind, listed, names_an_asset, no_change_callback,
+    physics_named, refused_kind, registers_on_named, resolved_only_at_attach, set_class,
+    table_id_keys, value_accepted, value_fits, write_field,
 };
 use super::*;
 use crate::mechanical_port::source::generated::{
-    component_base::ComponentBase, scripted::scripted_drawable_base::ScriptedDrawableBase,
-    solo_base::SoloBase,
+    component_base::ComponentBase,
+    constraints::scrolling::scroll_constraint_base::ScrollConstraintBase,
+    scripted::scripted_drawable_base::ScriptedDrawableBase, solo_base::SoloBase,
 };
 
 #[path = "artboard_command_tree.rs"]
@@ -430,6 +432,20 @@ impl Artboard {
                                     *parent,
                                 )));
                             }
+                        } else if is_scroll_physics_kind(*kind) {
+                            // Allow creating `ScrollPhysics` under the root
+                            // `Artboard` (`Loaded(0)`) for shared file-less
+                            // physics, or under a newly created object in this
+                            // batch (e.g. the scroll content `LayoutComponent`
+                            // or the `ScrollConstraint` itself) so dropping the
+                            // scroll box drops its physics with it.
+                            let allowed = match &parent_target {
+                                Target::Existing(handle, _) => handle == root,
+                                Target::New(_) => true,
+                            };
+                            if !allowed {
+                                return Err(refuse(BatchProblem::ParentNotNew(*parent)));
+                            }
                         } else if matches!(parent_target, Target::Existing(..)) {
                             return Err(refuse(BatchProblem::ParentNotNew(*parent)));
                         } else if *kind == crate::drag_source::DragSource::TYPE_KEY {
@@ -602,10 +618,12 @@ impl Artboard {
                             _ => None,
                         };
                         // A scroll constraint's physics, named by its index
-                        // in the file: None when this is not `physicsId`.
-                        let physics = physics_named(root, *property, value)
+                        // in the file or by `CommandValue::Id` below: None
+                        // when this is not `physicsId`.
+                        let mut physics = physics_named(root, *property, value)
                             .transpose()
-                            .map_err(refuse)?;
+                            .map_err(refuse)?
+                            .map(|found| found.map(PlannedPhysics::Handle));
                         if listed(READ_AT_LOAD, kind, *property) {
                             return Err(refuse(BatchProblem::ReadOnlyAtLoad {
                                 property: *property,
@@ -620,16 +638,38 @@ impl Artboard {
                                         property: *property,
                                     }));
                                 }
-                                if matches!(target, Target::New(_))
-                                    && matches!(named, Target::Existing(..))
-                                    && registers_on_named(kind, *property)
-                                {
-                                    return Err(refuse(BatchProblem::RegistersOnExisting {
-                                        property: *property,
+                                if *property == ScrollConstraintBase::PHYSICS_ID_PROPERTY_KEY {
+                                    let named_kind = match &named {
+                                        Target::Existing(handle, _) => {
+                                            handle.core_type().unwrap_or_default()
+                                        }
+                                        Target::New(index) => creates[*index].kind,
+                                    };
+                                    if !is_scroll_physics_kind(named_kind) {
+                                        return Err(refuse(BatchProblem::WrongKind {
+                                            property: *property,
+                                            kind: named_kind,
+                                        }));
+                                    }
+                                    physics = Some(Some(match &named {
+                                        Target::Existing(handle, _) => {
+                                            PlannedPhysics::Handle(handle.clone())
+                                        }
+                                        Target::New(index) => PlannedPhysics::New(*index),
                                     }));
+                                    MISSING_ID
+                                } else {
+                                    if matches!(target, Target::New(_))
+                                        && matches!(named, Target::Existing(..))
+                                        && registers_on_named(kind, *property)
+                                    {
+                                        return Err(refuse(BatchProblem::RegistersOnExisting {
+                                            property: *property,
+                                        }));
+                                    }
+                                    named_place = Some(Place::of(&named));
+                                    slot_of(&named, &creates) as u32
                                 }
-                                named_place = Some(Place::of(&named));
-                                slot_of(&named, &creates) as u32
                             }
                             _ => asset.as_ref().map_or(0, |(index, _)| *index),
                         };

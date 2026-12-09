@@ -2306,3 +2306,155 @@ fn empty_surface_registers_scripts_and_shaders_with_verification_and_rollback() 
         "targeted script sync must not rescan file assets"
     );
 }
+
+/// UNIV-8019: an `Image` on an empty command-built surface can start cleared
+/// (`CommandValue::Asset("")`), bind live to a registered runtime `ImageAsset`,
+/// rebind live to a second `ImageAsset` with different dimensions (updating
+/// referencers, intrinsic size, and CSS replaced-element layout), clear back to
+/// `""` (detaching referencer and drawing nothing), and clear a same-batch
+/// `Set` on a newly created `Image`.
+#[test]
+fn image_asset_id_live_rebind_and_empty_clear_updates_referencers_and_layout() {
+    use crate::mechanical_port::source::shapes::image::Image;
+
+    let live = Live::empty(320.0, 240.0);
+    let pic_a = minimal_png(200, 100);
+    let pic_b = minimal_png(80, 160);
+    let (idx_a, idx_b) = live._file.with_file_mut(|f| {
+        let (a, _) = f
+            .register_image("https://cdn.nuxie.ai/a.png", &pic_a, 200.0, 100.0)
+            .expect("register pic_a");
+        let (b, _) = f
+            .register_image("https://cdn.nuxie.ai/b.png", &pic_b, 80.0, 160.0)
+            .expect("register pic_b");
+        (a, b)
+    });
+    let asset_a = live._file.with_file(|f| f.asset(idx_a as usize)).unwrap();
+    let asset_b = live._file.with_file(|f| f.asset(idx_b as usize)).unwrap();
+
+    // 1. Create Image starting cleared via CommandValue::Asset("") (and verify
+    //    a same-batch Set(a) followed by Set("") ends cleared).
+    live.apply(&[
+        Command::Create {
+            id: 10,
+            kind: kind("LayoutComponent"),
+            parent: Some(ObjectRef::Loaded(0)),
+            after: None,
+        },
+        Command::Create {
+            id: 11,
+            kind: kind("LayoutComponentStyle"),
+            parent: Some(ObjectRef::Id(10)),
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(10),
+            property: key("LayoutComponent", "styleId"),
+            value: CommandValue::Id(ObjectRef::Id(11)),
+        },
+        Command::Create {
+            id: 12,
+            kind: kind("Image"),
+            parent: Some(ObjectRef::Id(10)),
+            after: Some(ObjectRef::Id(11)),
+        },
+        Command::Set {
+            object: ObjectRef::Id(12),
+            property: key("Image", "assetId"),
+            value: CommandValue::Asset("https://cdn.nuxie.ai/a.png".into()),
+        },
+        Command::Set {
+            object: ObjectRef::Id(12),
+            property: key("Image", "assetId"),
+            value: CommandValue::Asset(String::new()),
+        },
+        Command::Create {
+            id: 13,
+            kind: kind("LayoutParticipant"),
+            parent: Some(ObjectRef::Id(12)),
+            after: None,
+        },
+    ])
+    .expect("create cleared Image");
+    live.frame(0.0);
+
+    let img = live.object(12);
+    img.with_downcast::<Image, _>(|i| {
+        assert_eq!(i.image_asset(), None);
+        assert!(!i.will_draw());
+        assert_eq!(i.base.asset_id(), u32::MAX);
+    })
+    .unwrap();
+    assert!(!referencers(&asset_a).contains(&img));
+
+    // 2. Bind live to pic_a (200x100).
+    live.apply(&[Command::Set {
+        object: ObjectRef::Id(12),
+        property: key("Image", "assetId"),
+        value: CommandValue::Asset("https://cdn.nuxie.ai/a.png".into()),
+    }])
+    .expect("bind live to pic_a");
+    live.frame(0.0);
+
+    img.with_downcast::<Image, _>(|i| {
+        assert_eq!(i.image_asset(), Some(asset_a.clone()));
+        assert!(i.will_draw());
+        assert_eq!(i.width(), 200.0);
+        assert_eq!(i.height(), 100.0);
+    })
+    .unwrap();
+    assert!(referencers(&asset_a).contains(&img));
+    assert!(!referencers(&asset_b).contains(&img));
+
+    // 3. Rebind live to pic_b (80x160): detaches from pic_a, attaches to pic_b, updates size.
+    live.apply(&[Command::Set {
+        object: ObjectRef::Id(12),
+        property: key("Image", "assetId"),
+        value: CommandValue::Asset("https://cdn.nuxie.ai/b.png".into()),
+    }])
+    .expect("rebind live to pic_b");
+    live.frame(0.0);
+
+    img.with_downcast::<Image, _>(|i| {
+        assert_eq!(i.image_asset(), Some(asset_b.clone()));
+        assert!(i.will_draw());
+        assert_eq!(i.width(), 80.0);
+        assert_eq!(i.height(), 160.0);
+    })
+    .unwrap();
+    assert!(!referencers(&asset_a).contains(&img));
+    assert!(referencers(&asset_b).contains(&img));
+
+    // 4. Clear back to "": detaches from pic_b and stops drawing.
+    live.apply(&[Command::Set {
+        object: ObjectRef::Id(12),
+        property: key("Image", "assetId"),
+        value: CommandValue::Asset(String::new()),
+    }])
+    .expect("clear Image back to empty");
+    live.frame(0.0);
+
+    img.with_downcast::<Image, _>(|i| {
+        assert_eq!(i.image_asset(), None);
+        assert!(!i.will_draw());
+        assert_eq!(i.base.asset_id(), u32::MAX);
+    })
+    .unwrap();
+    assert!(!referencers(&asset_b).contains(&img));
+
+    // 5. Unknown non-empty asset name is still refused without changing state.
+    let err = live
+        .apply(&[Command::Set {
+            object: ObjectRef::Id(12),
+            property: key("Image", "assetId"),
+            value: CommandValue::Asset("https://cdn.nuxie.ai/missing.png".into()),
+        }])
+        .expect_err("unknown image asset must fail");
+    assert_eq!(
+        err.problem,
+        BatchProblem::UnknownAsset {
+            property: key("Image", "assetId"),
+            name: "https://cdn.nuxie.ai/missing.png".into(),
+        }
+    );
+}

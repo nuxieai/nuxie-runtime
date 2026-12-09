@@ -2557,6 +2557,7 @@ fn timed_by_hand(timing: &[(&'static str, V)]) -> Vec<u8> {
 #[test]
 fn a_file_with_no_time_holds_its_pose() {
     use crate::ArtboardInstance;
+    use crate::live_move_fixture::paint_header;
     use crate::page_player::{PagePlayer, Playback};
     use V::*;
     let rotation = u32::from(key("LayoutComponent", "rotation"));
@@ -2723,6 +2724,7 @@ fn a_file_whose_work_area_is_one_f32_holds_its_pose() {
 #[test]
 fn a_files_animation_keying_its_own_interpolator_plays() {
     use crate::ArtboardInstance;
+    use crate::live_move_fixture::paint_header;
     use crate::page_player::{PagePlayer, Playback};
     use V::*;
     let mut bytes = fixtures::flex_row();
@@ -2786,6 +2788,7 @@ fn a_files_animation_keying_its_own_interpolator_plays() {
 #[test]
 fn a_huge_frame_rate_times_keys_and_clock_alike_in_file_and_batch() {
     use crate::ArtboardInstance;
+    use crate::live_move_fixture::paint_header;
     use crate::page_player::{PagePlayer, Playback};
     use V::*;
     let half = 1u32 << 31;
@@ -3621,5 +3624,654 @@ fn command_event_and_fire_event_refusals() {
     assert_eq!(
         err.problem,
         BatchProblem::DefinitionIsFixed(ObjectRef::Id(200))
+    );
+}
+
+/// UNIV-8289 [P1]: zero-time frames (`dt == 0.0`) must never mark an active
+/// command animator settled, and multiple events fired in one step resolve
+/// their local indices cleanly via the O(N) lookup table.
+#[test]
+fn command_animator_survives_zero_time_frame_without_settling() {
+    use crate::ArtboardInstance;
+    use crate::mechanical_port::source::artboard::QuietState;
+    use crate::page_player::{PagePlayer, Playback};
+
+    let live = Live::load(&fixtures::flex_row()).expect("flex row");
+    let mut board =
+        ArtboardInstance::from_native_handle(live._file.clone(), 0, live.instance.clone());
+    let mut playback = Playback::StaticArtboard;
+    let player = PagePlayer::default();
+
+    // 30-frame (0.5s @ 60fps) animation with opacity 1.0 -> 0.0 and TWO cue
+    // events at frame 15 (0.25s) to also cover the multi-event index map path.
+    let commands = vec![
+        part(900, "Event"),
+        set(
+            900,
+            "Component",
+            "name",
+            CommandValue::Text("zero.cue.a".into()),
+        ),
+        part(901, "Event"),
+        set(
+            901,
+            "Component",
+            "name",
+            CommandValue::Text("zero.cue.b".into()),
+        ),
+        part(1000, "LinearAnimation"),
+        set(1000, "LinearAnimation", "fps", CommandValue::Unsigned(60)),
+        set(
+            1000,
+            "LinearAnimation",
+            "duration",
+            CommandValue::Unsigned(30),
+        ),
+        part(1001, "KeyedObject"),
+        set(1001, "KeyedObject", "objectId", CommandValue::Unsigned(0)),
+        part(1002, "KeyedProperty"),
+        set(
+            1002,
+            "KeyedProperty",
+            "propertyKey",
+            CommandValue::Unsigned(u32::from(OPACITY)),
+        ),
+        part(1003, "KeyFrameDouble"),
+        set(1003, "KeyFrame", "frame", CommandValue::Unsigned(0)),
+        set(1003, "KeyFrameDouble", "value", CommandValue::Number(1.0)),
+        set(
+            1003,
+            "InterpolatingKeyFrame",
+            "interpolationType",
+            CommandValue::Unsigned(1),
+        ),
+        part(1004, "KeyFrameDouble"),
+        set(1004, "KeyFrame", "frame", CommandValue::Unsigned(30)),
+        set(1004, "KeyFrameDouble", "value", CommandValue::Number(0.0)),
+        part(1005, "KeyedObject"),
+        set(1005, "KeyedObject", "objectId", CommandValue::Unsigned(1)),
+        part(1006, "KeyedProperty"),
+        set(
+            1006,
+            "KeyedProperty",
+            "propertyKey",
+            CommandValue::Unsigned(u32::from(key("Event", "trigger"))),
+        ),
+        part(1007, "KeyFrameCallback"),
+        set(1007, "KeyFrame", "frame", CommandValue::Unsigned(15)),
+        part(1008, "KeyedObject"),
+        set(1008, "KeyedObject", "objectId", CommandValue::Unsigned(2)),
+        part(1009, "KeyedProperty"),
+        set(
+            1009,
+            "KeyedProperty",
+            "propertyKey",
+            CommandValue::Unsigned(u32::from(key("Event", "trigger"))),
+        ),
+        part(1010, "KeyFrameCallback"),
+        set(1010, "KeyFrame", "frame", CommandValue::Unsigned(15)),
+        part(1200, "StateMachine"),
+        part(1201, "StateMachineLayer"),
+        part(1202, "EntryState"),
+        part(1203, "StateTransition"),
+        set(
+            1203,
+            "StateTransition",
+            "stateToId",
+            CommandValue::Unsigned(1),
+        ),
+        part(1204, "AnimationState"),
+        set(
+            1204,
+            "AnimationState",
+            "animationId",
+            CommandValue::Id(ObjectRef::Id(1000)),
+        ),
+        play(
+            6100,
+            1200,
+            &[
+                Some(ObjectRef::Loaded(6)),
+                Some(ObjectRef::Id(900)),
+                Some(ObjectRef::Id(901)),
+            ],
+        ),
+    ];
+    live.apply(&commands).expect("animator plays");
+
+    // Two consecutive zero-time frames (initial entry + subsequent zero-time
+    // layout/settle tick) must keep the unfinished animator unsettled and
+    // owing time.
+    for tick in 0..2 {
+        let out = player_step(&player, &mut board, &mut playback, 0.0);
+        assert!(
+            Artboard::has_playing_motions(&live.root),
+            "zero-time tick {tick} must not settle active command animator"
+        );
+        assert_eq!(
+            live.root
+                .with_downcast::<Artboard, _>(Artboard::row_quiet_state),
+            Some(QuietState::Busy),
+            "zero-time tick {tick} must keep owes_time busy"
+        );
+        assert!(
+            out.keep_going && !out.settled,
+            "zero-time tick {tick} must keep_going and stay unsettled"
+        );
+    }
+
+    // Subsequent positive-time frame advances past frame 15 and fires both cues
+    // with distinct valid local indices.
+    let s_mid = player_step(&player, &mut board, &mut playback, 0.30);
+    let mid_events: Vec<(String, usize)> = s_mid
+        .events
+        .iter()
+        .filter(|e| e.motion_ended.is_none())
+        .map(|e| {
+            (
+                String::from_utf8_lossy(e.name.as_deref().unwrap_or_default()).into_owned(),
+                e.event_local_index,
+            )
+        })
+        .collect();
+    assert_eq!(mid_events.len(), 2, "both cues fired: {mid_events:?}");
+    assert_eq!(mid_events[0].0, "zero.cue.a");
+    assert_eq!(mid_events[1].0, "zero.cue.b");
+    assert_ne!(mid_events[0].1, usize::MAX);
+    assert_ne!(mid_events[1].1, usize::MAX);
+    assert_ne!(mid_events[0].1, mid_events[1].1);
+    assert!(
+        opacity(&live.loaded(6)) < 0.6,
+        "opacity moved after zero-time frames: {}",
+        opacity(&live.loaded(6))
+    );
+    assert!(s_mid.keep_going && !s_mid.settled);
+
+    // Finish the 0.5s animation and verify it settles cleanly.
+    let mut settled = false;
+    for _ in 0..4 {
+        let out = player_step(&player, &mut board, &mut playback, 0.25);
+        if out.settled && !out.keep_going {
+            settled = true;
+            break;
+        }
+    }
+    assert!(settled, "animator settles once positive time finishes it");
+    assert!(!Artboard::has_playing_motions(&live.root));
+    assert_eq!(
+        live.root
+            .with_downcast::<Artboard, _>(Artboard::row_quiet_state),
+        Some(QuietState::Quiet)
+    );
+    assert!((opacity(&live.loaded(6)) - 0.0).abs() < 1e-4);
+}
+
+/// UNIV-8289 [P2]: `visit_live_artboards` must not drain queued completions or
+/// command-motion events from a hosted `NestedArtboard` whose ancestor is
+/// sleeping via `Command::Sleep` (even while an awake sibling host is active),
+/// and must preserve and drain them once the ancestor wakes.
+#[test]
+fn sleeping_nested_host_preserves_motion_reports_until_wake() {
+    use crate::ArtboardInstance;
+    use crate::live_move_fixture::paint_header;
+    use crate::page_player::{PagePlayer, Playback};
+    use V::*;
+
+    let mut b = paint_header();
+    obj(&mut b, "Backboard", &[]);
+    // Artboard 0 (outer, 200x200) with two sibling LayoutComponents:
+    // - row_a (slot 3) -> nested_a (slot 6)
+    // - row_b (slot 7) -> nested_b (slot 10)
+    obj(
+        &mut b,
+        "Artboard",
+        &[
+            ("name", S("outer")),
+            ("width", F(200.0)),
+            ("height", F(200.0)),
+            ("styleId", U(2)),
+        ],
+    ); // 0
+    obj(
+        &mut b,
+        "LayoutCssStyle",
+        &[("parentId", U(0)), ("display", U(1))],
+    ); // 1
+    obj(&mut b, "LayoutComponentStyle", &[("parentId", U(0))]); // 2
+    // row_a (slot 3)
+    obj(
+        &mut b,
+        "LayoutComponent",
+        &[
+            ("name", S("row_a")),
+            ("parentId", U(0)),
+            ("width", F(100.0)),
+            ("height", F(100.0)),
+            ("styleId", U(4)),
+        ],
+    ); // 3
+    obj(&mut b, "LayoutComponentStyle", &[("parentId", U(3))]); // 4
+    obj(
+        &mut b,
+        "LayoutCssStyle",
+        &[
+            ("parentId", U(3)),
+            ("widthKind", U(1)),
+            ("width", F(100.0)),
+            ("heightKind", U(1)),
+            ("height", F(100.0)),
+        ],
+    ); // 5
+    obj(
+        &mut b,
+        "NestedArtboard",
+        &[
+            ("name", S("nested_a")),
+            ("parentId", U(3)),
+            ("artboardId", U(1)),
+        ],
+    ); // 6
+    // row_b (slot 7)
+    obj(
+        &mut b,
+        "LayoutComponent",
+        &[
+            ("name", S("row_b")),
+            ("parentId", U(0)),
+            ("width", F(100.0)),
+            ("height", F(100.0)),
+            ("styleId", U(8)),
+        ],
+    ); // 7
+    obj(&mut b, "LayoutComponentStyle", &[("parentId", U(7))]); // 8
+    obj(
+        &mut b,
+        "LayoutCssStyle",
+        &[
+            ("parentId", U(7)),
+            ("widthKind", U(1)),
+            ("width", F(100.0)),
+            ("heightKind", U(1)),
+            ("height", F(100.0)),
+        ],
+    ); // 9
+    obj(
+        &mut b,
+        "NestedArtboard",
+        &[
+            ("name", S("nested_b")),
+            ("parentId", U(7)),
+            ("artboardId", U(1)),
+        ],
+    ); // 10
+
+    // Artboard 1 (inner, 100x100) with one LayoutComponent target (slot 3).
+    obj(
+        &mut b,
+        "Artboard",
+        &[
+            ("name", S("inner")),
+            ("width", F(100.0)),
+            ("height", F(100.0)),
+            ("styleId", U(2)),
+        ],
+    ); // 0
+    obj(
+        &mut b,
+        "LayoutCssStyle",
+        &[("parentId", U(0)), ("display", U(1))],
+    ); // 1
+    obj(&mut b, "LayoutComponentStyle", &[("parentId", U(0))]); // 2
+    obj(
+        &mut b,
+        "LayoutComponent",
+        &[
+            ("name", S("target")),
+            ("parentId", U(0)),
+            ("width", F(100.0)),
+            ("height", F(100.0)),
+            ("styleId", U(4)),
+        ],
+    ); // 3
+    obj(&mut b, "LayoutComponentStyle", &[("parentId", U(3))]); // 4
+    obj(
+        &mut b,
+        "LayoutCssStyle",
+        &[
+            ("parentId", U(3)),
+            ("widthKind", U(1)),
+            ("width", F(100.0)),
+            ("heightKind", U(1)),
+            ("height", F(100.0)),
+        ],
+    ); // 5
+
+    let live = Live::load(&b).expect("two-host nested fixture");
+    let mut board =
+        ArtboardInstance::from_native_handle(live._file.clone(), 0, live.instance.clone());
+    let mut playback = Playback::StaticArtboard;
+    let player = PagePlayer::default();
+
+    let nested_instance = |slot: usize| {
+        live.loaded(slot)
+            .with(|o| o.as_nested_artboard()?.artboard_instance_default())
+            .flatten()
+            .expect("mounted nested artboard")
+    };
+    let child_a = nested_instance(6);
+    let child_b = nested_instance(10);
+
+    let play_cue_motion = |motion_id: CommandId, cue_name: &str| {
+        vec![
+            part(900, "Event"),
+            set(
+                900,
+                "Component",
+                "name",
+                CommandValue::Text(cue_name.into()),
+            ),
+            part(1000, "LinearAnimation"),
+            set(1000, "LinearAnimation", "fps", CommandValue::Unsigned(60)),
+            set(
+                1000,
+                "LinearAnimation",
+                "duration",
+                CommandValue::Unsigned(12),
+            ),
+            part(1001, "KeyedObject"),
+            set(1001, "KeyedObject", "objectId", CommandValue::Unsigned(0)),
+            part(1002, "KeyedProperty"),
+            set(
+                1002,
+                "KeyedProperty",
+                "propertyKey",
+                CommandValue::Unsigned(u32::from(OPACITY)),
+            ),
+            part(1003, "KeyFrameDouble"),
+            set(1003, "KeyFrame", "frame", CommandValue::Unsigned(0)),
+            set(1003, "KeyFrameDouble", "value", CommandValue::Number(1.0)),
+            part(1004, "KeyFrameDouble"),
+            set(1004, "KeyFrame", "frame", CommandValue::Unsigned(12)),
+            set(1004, "KeyFrameDouble", "value", CommandValue::Number(0.2)),
+            part(1005, "KeyedObject"),
+            set(1005, "KeyedObject", "objectId", CommandValue::Unsigned(1)),
+            part(1006, "KeyedProperty"),
+            set(
+                1006,
+                "KeyedProperty",
+                "propertyKey",
+                CommandValue::Unsigned(u32::from(key("Event", "trigger"))),
+            ),
+            part(1007, "KeyFrameCallback"),
+            set(1007, "KeyFrame", "frame", CommandValue::Unsigned(6)),
+            play(
+                motion_id,
+                1000,
+                &[Some(ObjectRef::Loaded(3)), Some(ObjectRef::Id(900))],
+            ),
+        ]
+    };
+
+    child_a
+        .apply_commands(&play_cue_motion(7101, "sleep.a"))
+        .expect("child_a motion plays");
+    child_b
+        .apply_commands(&play_cue_motion(7102, "awake.b"))
+        .expect("child_b motion plays");
+
+    // Pre-queue a completion and a command-motion event on child_a, then put
+    // its ancestor row_a (slot 3) to sleep while row_b stays awake.
+    Artboard::advance_motions_handle(
+        &child_a.core_handle(),
+        0.25,
+        crate::mechanical_port::source::advance_flags::AdvanceFlags::NEW_FRAME,
+    );
+    assert_eq!(Artboard::ended_motion_count(&child_a.core_handle()), 1);
+    assert!(Artboard::has_command_motion_events_in_tree(
+        &child_a.core_handle()
+    ));
+
+    live.apply(&[Command::Sleep {
+        ids: vec![ObjectRef::Loaded(3)],
+        asleep: true,
+    }])
+    .expect("row_a sleeps");
+
+    // Step outer board: awake sibling child_b finishes and drains BOTH its cue
+    // event and completion, while sleeping child_a's queued reports are NOT
+    // drained and do not block outer settlement.
+    let s_asleep = player_step(&player, &mut board, &mut playback, 0.25);
+    let asleep_cues: Vec<String> = s_asleep
+        .events
+        .iter()
+        .filter(|e| e.motion_ended.is_none())
+        .filter_map(|e| e.name.as_deref())
+        .map(|n| String::from_utf8_lossy(n).into_owned())
+        .collect();
+    let asleep_ended: Vec<CommandId> = s_asleep
+        .events
+        .iter()
+        .filter_map(|e| e.motion_ended)
+        .collect();
+    assert_eq!(asleep_cues, vec!["awake.b"]);
+    assert_eq!(asleep_ended, vec![7102]);
+    assert!(
+        s_asleep.settled,
+        "sleeping host's queued reports must not keep outer board unsettled (settled={}, keep_going={})",
+        s_asleep.settled, s_asleep.keep_going
+    );
+    // A subsequent idle step while row_a is still asleep stays completely quiet
+    // and settled without draining child_a's preserved reports.
+    let s_still_asleep = player_step(&player, &mut board, &mut playback, 0.016);
+    assert!(s_still_asleep.events.is_empty());
+    assert!(
+        s_still_asleep.settled && !s_still_asleep.keep_going,
+        "outer board stays quiet while sleeping host holds reports (settled={}, keep_going={})",
+        s_still_asleep.settled,
+        s_still_asleep.keep_going
+    );
+    assert_eq!(
+        Artboard::ended_motion_count(&child_a.core_handle()),
+        1,
+        "sleeping child_a completion must remain preserved"
+    );
+    assert!(
+        Artboard::has_command_motion_events_in_tree(&child_a.core_handle()),
+        "sleeping child_a command motion event must remain preserved"
+    );
+
+    // Wake row_a: preserved reports from child_a now drain with slot 6 path.
+    live.apply(&[Command::Sleep {
+        ids: vec![ObjectRef::Loaded(3)],
+        asleep: false,
+    }])
+    .expect("row_a wakes");
+    let s_awake = player_step(&player, &mut board, &mut playback, 0.0);
+    let awake_cues: Vec<(String, usize)> = s_awake
+        .events
+        .iter()
+        .filter(|e| e.motion_ended.is_none())
+        .map(|e| {
+            (
+                String::from_utf8_lossy(e.name.as_deref().unwrap_or_default()).into_owned(),
+                e.context.as_ref().expect("nested context").path()[0].local_id,
+            )
+        })
+        .collect();
+    let awake_ended: Vec<(CommandId, usize)> = s_awake
+        .events
+        .iter()
+        .filter_map(|e| {
+            Some((
+                e.motion_ended?,
+                e.context.as_ref().expect("nested context").path()[0].local_id,
+            ))
+        })
+        .collect();
+    assert_eq!(awake_cues, vec![("sleep.a".to_owned(), 6)]);
+    assert_eq!(awake_ended, vec![(7101, 6)]);
+    assert_eq!(Artboard::ended_motion_count(&child_a.core_handle()), 0);
+    assert!(!Artboard::has_command_motion_events_in_tree(
+        &child_a.core_handle()
+    ));
+    let s_after_wake = player_step(&player, &mut board, &mut playback, 0.016);
+    assert!(s_after_wake.events.is_empty());
+    assert!(
+        s_after_wake.settled && !s_after_wake.keep_going,
+        "outer board settles once woken reports drain (settled={}, keep_going={})",
+        s_after_wake.settled,
+        s_after_wake.keep_going
+    );
+}
+
+/// UNIV-8289 [P2]: a mounted keyed row whose row key alone exceeds
+/// `MAX_PLAYER_STEP_RESULT_BYTES` cannot fit even an empty step budget. Its
+/// un-deliverable completion must be drained without deadlocking settlement
+/// or starving a subsequent normal sibling row's completion.
+#[test]
+fn oversized_mounted_row_completion_does_not_deadlock_or_starve_sibling() {
+    use crate::ArtboardInstance;
+    use crate::keyed_rows_fixture::{Cards, keyed_plans_fixture, page as keyed_page};
+    use crate::page_player::{
+        DriverFault, DriverRound, HostDriver, PagePlayer, Playback, SceneObject, SceneWriter,
+    };
+
+    let bytes = keyed_plans_fixture(Cards::Keyed);
+    let live = Live::load(&bytes).expect("keyed plans fixture");
+    let mut board =
+        ArtboardInstance::from_native_handle(live._file.clone(), 0, live.instance.clone());
+    let mut playback = Playback::StaticArtboard;
+    let player = PagePlayer::default();
+    let page_global_id =
+        crate::host_semantics::source_artboard_global_id(&live.instance).expect("page global id");
+
+    let huge_key = vec![b'k'; 8 * 1024 * 1024 + 64];
+    let normal_key = b"ok-sibling".to_vec();
+
+    struct TwoRowDriver {
+        mounted: bool,
+        page_global_id: u32,
+        huge_key: Vec<u8>,
+        normal_key: Vec<u8>,
+    }
+
+    impl HostDriver for TwoRowDriver {
+        fn drive(
+            &mut self,
+            _round: DriverRound<'_>,
+            scene: &mut SceneWriter<'_>,
+        ) -> Result<(), DriverFault> {
+            if self.mounted {
+                return Ok(());
+            }
+            self.mounted = true;
+            let list = SceneObject::root(keyed_page::CARDS);
+            scene
+                .mount_row(&list, &self.huge_key)
+                .expect("mounts huge row");
+            scene
+                .mount_row(&list, &self.normal_key)
+                .expect("mounts normal row");
+
+            let start_motion = |scene: &mut SceneWriter<'_>, key: &[u8], motion_id: CommandId| {
+                let row_path = vec![crate::RuntimeGeometryHitPathSegment {
+                    artboard_global_id: self.page_global_id,
+                    local_id: keyed_page::CARDS,
+                }];
+                let row_keys = vec![crate::RuntimeListRowKey {
+                    artboard_global_id: self.page_global_id,
+                    host_local_id: keyed_page::CARDS,
+                    key: key.to_vec().into_boxed_slice(),
+                }];
+                let row_root = SceneObject::in_rows(row_path, row_keys, 0);
+                let batch = vec![
+                    Command::Create {
+                        id: 100,
+                        kind: kind("LayoutComponent"),
+                        parent: Some(ObjectRef::Loaded(0)),
+                        after: None,
+                    },
+                    Command::Create {
+                        id: 101,
+                        kind: kind("LayoutComponentStyle"),
+                        parent: Some(ObjectRef::Id(100)),
+                        after: None,
+                    },
+                    set(
+                        100,
+                        "LayoutComponent",
+                        "styleId",
+                        CommandValue::Id(ObjectRef::Id(101)),
+                    ),
+                    part(300, "LinearAnimation"),
+                    set(300, "LinearAnimation", "fps", CommandValue::Unsigned(60)),
+                    set(
+                        300,
+                        "LinearAnimation",
+                        "duration",
+                        CommandValue::Unsigned(6),
+                    ),
+                    part(301, "KeyedObject"),
+                    set(301, "KeyedObject", "objectId", CommandValue::Unsigned(0)),
+                    part(302, "KeyedProperty"),
+                    set(
+                        302,
+                        "KeyedProperty",
+                        "propertyKey",
+                        CommandValue::Unsigned(u32::from(OPACITY)),
+                    ),
+                    part(303, "KeyFrameDouble"),
+                    set(303, "KeyFrame", "frame", CommandValue::Unsigned(0)),
+                    set(303, "KeyFrameDouble", "value", CommandValue::Number(1.0)),
+                    part(304, "KeyFrameDouble"),
+                    set(304, "KeyFrame", "frame", CommandValue::Unsigned(6)),
+                    set(304, "KeyFrameDouble", "value", CommandValue::Number(0.5)),
+                    play(motion_id, 300, &[Some(ObjectRef::Id(100))]),
+                ];
+                scene
+                    .apply_commands(&row_root, &batch)
+                    .expect("row batch applies");
+            };
+            start_motion(scene, &self.huge_key, 7201);
+            start_motion(scene, &self.normal_key, 7202);
+            Ok(())
+        }
+    }
+
+    player
+        .set_driver(Some(Box::new(TwoRowDriver {
+            mounted: false,
+            page_global_id,
+            huge_key,
+            normal_key: normal_key.clone(),
+        })))
+        .expect("driver set");
+
+    // Step 1 mounts both rows and starts both 0.1s motions.
+    let _s1 = player_step(&player, &mut board, &mut playback, 0.0);
+    // Step 2 advances past 0.1s: huge row's un-deliverable completion is
+    // discarded while normal sibling row's completion is still delivered.
+    let s2 = player_step(&player, &mut board, &mut playback, 0.20);
+    let delivered: Vec<(CommandId, Vec<u8>)> = s2
+        .events
+        .iter()
+        .filter_map(|e| {
+            Some((
+                e.motion_ended?,
+                e.context.as_ref()?.rows().first()?.key.to_vec(),
+            ))
+        })
+        .collect();
+    assert_eq!(delivered, vec![(7202, normal_key)]);
+    assert!(
+        !Artboard::has_ended_motions_in_tree(&live.root),
+        "oversized completion must not remain stuck in ended queue"
+    );
+    // One more step delivers the carried sibling report to the driver and
+    // settles the page completely.
+    let s3 = player_step(&player, &mut board, &mut playback, 0.0);
+    assert!(
+        s3.settled && !s3.keep_going,
+        "page must settle cleanly after oversized completion is discarded"
     );
 }

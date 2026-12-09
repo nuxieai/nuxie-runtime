@@ -1686,13 +1686,13 @@ impl Artboard {
         root: &CoreHandle,
         predicate: &impl Fn(&Artboard) -> bool,
     ) -> bool {
-        let mut visited: Option<Vec<(usize, usize, u64)>> = None;
+        let mut visited: Option<HashSet<(usize, usize, u64)>> = None;
         Self::walk_live_artboards(root, &mut visited, predicate)
     }
 
     fn walk_live_artboards(
         root: &CoreHandle,
-        visited: &mut Option<Vec<(usize, usize, u64)>>,
+        visited: &mut Option<HashSet<(usize, usize, u64)>>,
         predicate: &impl Fn(&Artboard) -> bool,
     ) -> bool {
         let (own, has_hosts) = root
@@ -1709,12 +1709,10 @@ impl Artboard {
         if !has_hosts {
             return false;
         }
-        let seen = visited.get_or_insert_with(Vec::new);
-        let key = root.identity_key();
-        if seen.contains(&key) {
+        let seen = visited.get_or_insert_with(HashSet::new);
+        if !seen.insert(root.identity_key()) {
             return false;
         }
-        seen.push(key);
         let (nested_artboards, component_lists) = root
             .with_downcast::<Artboard, _>(|artboard| {
                 (

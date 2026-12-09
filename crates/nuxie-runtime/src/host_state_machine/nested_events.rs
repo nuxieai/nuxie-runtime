@@ -1,6 +1,7 @@
 //! Observe the live occurrence tree without consuming native listener queues.
 use super::{StateMachineEventContext, StateMachineReportedEvent};
 use crate::host_semantics::{retained_occurrence_identity, source_artboard_global_id};
+use crate::mechanical_port::source::core::CoreHandle;
 use crate::mechanical_port::source::{
     animation::{
         nested_state_machine::NestedStateMachine,
@@ -10,7 +11,7 @@ use crate::mechanical_port::source::{
     artboard_component_list::ArtboardComponentList,
 };
 use crate::{RuntimeGeometryHitOccurrence, RuntimeGeometryHitPathSegment, RuntimeListRowKey};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 type Child = (
     RuntimeArtboardInstanceHandle,
@@ -300,8 +301,8 @@ pub(super) fn collect_presses(
 /// Walk `root` and every live hosted `NestedArtboard` and non-sleeping
 /// `ArtboardComponentList` row beneath it in O(N), yielding each artboard with
 /// its path, occurrence list, and keyed row list. Returning `false` from
-/// `visit` stops the walk early. Leaf artboards with no nested hosts skip
-/// scanning `artboard.base.objects()`.
+/// `visit` stops the walk early. Leaf artboards with no live hosts skip
+/// scanning `artboard.base.objects()` and allocate nothing.
 pub(crate) fn visit_live_artboards(
     root: &RuntimeArtboardInstanceHandle,
     mut visit: impl FnMut(
@@ -311,93 +312,151 @@ pub(crate) fn visit_live_artboards(
         &[RuntimeListRowKey],
     ) -> bool,
 ) {
-    type Node = (
-        RuntimeArtboardInstanceHandle,
-        Vec<RuntimeGeometryHitPathSegment>,
-        Vec<RuntimeGeometryHitOccurrence>,
-        Vec<RuntimeListRowKey>,
+    let mut visited: Option<HashSet<(usize, usize, u64)>> = None;
+    let mut path = Vec::new();
+    let mut occurrence = Vec::new();
+    let mut rows = Vec::new();
+    let _ = visit_live_artboards_dfs(
+        root,
+        &mut visited,
+        &mut path,
+        &mut occurrence,
+        &mut rows,
+        &mut visit,
     );
-    let mut pending: Vec<Node> = vec![(root.clone(), Vec::new(), Vec::new(), Vec::new())];
-    let mut visited = HashSet::new();
-    while let Some((artboard, path, occurrence, rows)) = pending.pop() {
-        if !visited.insert(artboard.core_handle().identity_key()) {
-            continue;
+}
+
+fn visit_live_artboards_dfs(
+    artboard: &RuntimeArtboardInstanceHandle,
+    visited: &mut Option<HashSet<(usize, usize, u64)>>,
+    path: &mut Vec<RuntimeGeometryHitPathSegment>,
+    occurrence: &mut Vec<RuntimeGeometryHitOccurrence>,
+    rows: &mut Vec<RuntimeListRowKey>,
+    visit: &mut impl FnMut(
+        &RuntimeArtboardInstanceHandle,
+        &[RuntimeGeometryHitPathSegment],
+        &[RuntimeGeometryHitOccurrence],
+        &[RuntimeListRowKey],
+    ) -> bool,
+) -> bool {
+    let key = artboard.core_handle().identity_key();
+    if let Some(seen) = visited.as_mut()
+        && !seen.insert(key)
+    {
+        return true;
+    }
+    if !visit(artboard, path, occurrence, rows) {
+        return false;
+    }
+    // `nested_artboards()` and `artboard_component_lists()` are derived lists
+    // maintained by `rebuild_derived_lists` that already exclude hosts inside
+    // command-sleeping subtrees (`Command::Sleep`). Filtering `base.objects()`
+    // through this set keeps traversal consistent with `any_live_artboard` and
+    // prevents draining reports from sleeping hosts.
+    let live_hosts: HashSet<CoreHandle> = artboard.with_artboard(|artboard| {
+        let nested = artboard.nested_artboards();
+        let lists = artboard.artboard_component_lists();
+        if nested.is_empty() && lists.is_empty() {
+            return HashSet::new();
         }
-        if !visit(&artboard, &path, &occurrence, &rows) {
-            return;
-        }
-        let has_hosts = artboard.with_artboard(|artboard| {
-            !artboard.nested_artboards().is_empty()
-                || !artboard.artboard_component_lists().is_empty()
-        });
-        if !has_hosts {
-            continue;
-        }
-        let Some(artboard_global_id) = source_artboard_global_id(&artboard) else {
+        let mut hosts = HashSet::with_capacity(nested.len() + lists.len());
+        hosts.extend(nested.iter().cloned());
+        hosts.extend(lists.iter().cloned());
+        hosts
+    });
+    if live_hosts.is_empty() {
+        return true;
+    }
+    let Some(artboard_global_id) = source_artboard_global_id(artboard) else {
+        return true;
+    };
+    if visited.is_none() {
+        visited.get_or_insert_with(HashSet::new).insert(key);
+    }
+    let objects = artboard.with_artboard(|artboard| artboard.base.objects().to_vec());
+    for (local_id, object) in objects.into_iter().enumerate() {
+        let Some(object) = object else {
             continue;
         };
-        let objects = artboard.with_artboard(|artboard| artboard.base.objects().to_vec());
-        let mut children: Vec<Node> = Vec::new();
-        for (local_id, object) in objects.into_iter().enumerate() {
-            let Some(object) = object else {
-                continue;
-            };
-            if let Some(child) = object
-                .with(|object| {
-                    object
-                        .as_nested_artboard()
-                        .and_then(|nested| nested.artboard_instance_default())
-                })
-                .flatten()
-            {
-                let mut child_path = path.clone();
-                child_path.push(RuntimeGeometryHitPathSegment {
-                    artboard_global_id,
-                    local_id,
-                });
-                children.push((child, child_path, occurrence.clone(), rows.clone()));
-                continue;
+        if !live_hosts.contains(&object) {
+            continue;
+        }
+        if let Some(child) = object
+            .with(|object| {
+                object
+                    .as_nested_artboard()
+                    .and_then(|nested| nested.artboard_instance_default())
+            })
+            .flatten()
+        {
+            path.push(RuntimeGeometryHitPathSegment {
+                artboard_global_id,
+                local_id,
+            });
+            let keep_going =
+                visit_live_artboards_dfs(&child, visited, path, occurrence, rows, visit);
+            path.pop();
+            if !keep_going {
+                return false;
             }
-            object.with_downcast::<ArtboardComponentList, _>(|list| {
-                let mut child_path = path.clone();
-                child_path.push(RuntimeGeometryHitPathSegment {
-                    artboard_global_id,
-                    local_id,
-                });
-                for &item_index in list.live_move_frame_indices() {
-                    let Ok(index) = usize::try_from(item_index) else {
-                        continue;
-                    };
-                    let (Some(child), Some(item)) = (
-                        list.artboard_instance(item_index),
-                        list.list_item(item_index),
-                    ) else {
-                        continue;
-                    };
-                    let mut child_occurrence = occurrence.clone();
-                    child_occurrence.push(RuntimeGeometryHitOccurrence {
-                        artboard_global_id,
-                        host_local_id: local_id,
-                        item_index: index,
-                        occurrence_identity: retained_occurrence_identity(&item),
-                    });
-                    let mut child_rows = rows.clone();
-                    if let Some(key) = list.key_of_row(&item) {
-                        child_rows.push(RuntimeListRowKey {
+            continue;
+        }
+        let list_children: Vec<(
+            RuntimeArtboardInstanceHandle,
+            RuntimeGeometryHitOccurrence,
+            Option<RuntimeListRowKey>,
+        )> = object
+            .with_downcast::<ArtboardComponentList, _>(|list| {
+                list.live_move_frame_indices()
+                    .iter()
+                    .filter_map(|&item_index| {
+                        let index = usize::try_from(item_index).ok()?;
+                        let child = list.artboard_instance(item_index)?;
+                        let item = list.list_item(item_index)?;
+                        let occ = RuntimeGeometryHitOccurrence {
+                            artboard_global_id,
+                            host_local_id: local_id,
+                            item_index: index,
+                            occurrence_identity: retained_occurrence_identity(&item),
+                        };
+                        let row = list.key_of_row(&item).map(|key| RuntimeListRowKey {
                             artboard_global_id,
                             host_local_id: local_id,
                             key: key.into(),
                         });
-                    }
-                    children.push((child, child_path.clone(), child_occurrence, child_rows));
-                }
+                        Some((child, occ, row))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !list_children.is_empty() {
+            path.push(RuntimeGeometryHitPathSegment {
+                artboard_global_id,
+                local_id,
             });
-        }
-        // Push in reverse so tree walk visits hosts and rows in natural order.
-        for child in children.into_iter().rev() {
-            pending.push(child);
+            for (child, occ, row) in list_children {
+                occurrence.push(occ);
+                let pushed_row = if let Some(row) = row {
+                    rows.push(row);
+                    true
+                } else {
+                    false
+                };
+                let keep_going =
+                    visit_live_artboards_dfs(&child, visited, path, occurrence, rows, visit);
+                if pushed_row {
+                    rows.pop();
+                }
+                occurrence.pop();
+                if !keep_going {
+                    path.pop();
+                    return false;
+                }
+            }
+            path.pop();
         }
     }
+    true
 }
 
 /// Drain authored events fired by command-played motions (`KeyFrameCallback`
@@ -425,10 +484,31 @@ pub(crate) fn collect_command_motion_events(
                 view_model_instance_id: None,
             })
         };
+        let index_by_handle: Option<HashMap<CoreHandle, usize>> = (reports.len() > 1).then(|| {
+            artboard.with_artboard(|a| {
+                let mut map = HashMap::with_capacity(a.base.objects().len());
+                for (index, object) in a.base.objects().iter().enumerate() {
+                    if let Some(handle) = object {
+                        map.entry(handle.clone()).or_insert(index);
+                    }
+                }
+                map
+            })
+        });
         for report in reports {
-            if let Some(event) =
-                StateMachineReportedEvent::from_native(report, artboard, context.clone())
-            {
+            let local_index = match (&index_by_handle, report.event.as_ref()) {
+                (Some(map), Some(event)) => map.get(event).copied(),
+                (None, Some(event)) => {
+                    artboard.with_artboard(|a| usize::try_from(a.base.object_index(event)).ok())
+                }
+                (_, None) => None,
+            };
+            if let Some(event) = StateMachineReportedEvent::from_native_with_local_index(
+                report,
+                artboard,
+                local_index,
+                context.clone(),
+            ) {
                 events.push(event);
             }
         }

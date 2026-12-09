@@ -2257,6 +2257,18 @@ impl StepEventBudget {
         Ok(())
     }
 
+    /// Charge a report's context byte cost when computed directly from borrowed
+    /// traversal slices before materializing an owned `StateMachineEventContext`.
+    fn admit_context_bytes(
+        &mut self,
+        context_bytes: Option<Option<usize>>,
+    ) -> Result<(), BudgetFailure> {
+        if let Some(bytes) = context_bytes {
+            self.charge(bytes, "runtime event context exceeds step bound")?;
+        }
+        Ok(())
+    }
+
     /// Charge one report's deep copy: its context, then its strings. The
     /// Vec headers and source address are in the structural size already.
     fn admit_event(
@@ -2264,12 +2276,7 @@ impl StepEventBudget {
         context: Option<&StateMachineEventContext>,
         strings: impl IntoIterator<Item = usize>,
     ) -> Result<(), BudgetFailure> {
-        if let Some(context) = context {
-            self.charge(
-                context.owned_bytes(),
-                "runtime event context exceeds step bound",
-            )?;
-        }
+        self.admit_context_bytes(context.map(StateMachineEventContext::owned_bytes))?;
         let strings = strings
             .into_iter()
             .try_fold(0usize, |total, bytes| total.checked_add(bytes));
@@ -2501,6 +2508,27 @@ fn own_motion_reports(
                 return true;
             }
             let is_root = path.is_empty() && occurrence.is_empty() && rows.is_empty();
+            let context_bytes = (!is_root)
+                .then(|| StateMachineEventContext::owned_bytes_parts(path, occurrence, rows));
+            let fits_empty = StepEventBudget::new(0, 0, 0).is_ok_and(|mut empty| {
+                empty.admit_batch(1, std::iter::once(0)).is_ok()
+                    && empty.admit_context_bytes(context_bytes).is_ok()
+            });
+            if !fits_empty {
+                // A single completion on this board exceeds `MAX_PLAYER_STEP_RESULT_BYTES`
+                // even on an empty budget, so no future step could ever admit it.
+                // Drain the un-deliverable completions so they neither deadlock
+                // `completion_queued` / settlement nor starve later boards.
+                let _ = crate::Artboard::take_ended_motions(&core, waiting);
+                return true;
+            }
+            let admitted = budget.admit_waiting(waiting, |_, budget| {
+                budget.admit_batch(1, std::iter::once(0))?;
+                budget.admit_context_bytes(context_bytes)
+            });
+            if admitted == 0 {
+                return false;
+            }
             let context = (!is_root).then(|| {
                 StateMachineEventContext::new(path.to_vec(), occurrence.to_vec())
                     .with_rows(rows.to_vec())
@@ -2508,10 +2536,6 @@ fn own_motion_reports(
             let source_artboard_global_id = (!is_root)
                 .then(|| crate::host_semantics::source_artboard_global_id(instance))
                 .flatten();
-            let admitted = budget.admit_waiting(waiting, |_, budget| {
-                budget.admit_batch(1, std::iter::once(0))?;
-                budget.admit_event(context.as_ref(), std::iter::empty())
-            });
             for motion in crate::Artboard::take_ended_motions(&core, admitted) {
                 reports.push(OwnedPlayerEvent {
                     context: context.clone(),

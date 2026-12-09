@@ -3368,9 +3368,17 @@ impl Artboard {
                     if new_frame || elapsed_seconds != 0.0 {
                         let active =
                             machine.advance_animator(elapsed_seconds, new_frame, &motion.targets);
-                        let was_settled = motion.settled.replace(!active);
-                        if was_settled != !active {
-                            settled_changed = true;
+                        // A zero-time advance can return `false` via
+                        // `keep_going_with_multiplier(0.0)` while an active
+                        // state still has time remaining. Only mark the
+                        // animator settled when positive time actually
+                        // advanced; wake it immediately whenever `active` is
+                        // true (including a zero-time state transition).
+                        if active || elapsed_seconds > 0.0 {
+                            let next_settled = !active;
+                            if motion.settled.replace(next_settled) != next_settled {
+                                settled_changed = true;
+                            }
                         }
                         keep_going |= active;
                         fired_events.extend(machine.take_animator_reported_events());

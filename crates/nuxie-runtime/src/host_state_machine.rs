@@ -207,22 +207,28 @@ impl StateMachineEventContext {
     /// Heap bytes retained by the owned path, occurrence and row records,
     /// row keys included.
     #[doc(hidden)]
-    pub fn owned_bytes(&self) -> Option<usize> {
-        let rows = self.rows.iter().try_fold(
-            self.rows
-                .len()
+    pub(crate) fn owned_bytes_parts(
+        path: &[RuntimeGeometryHitPathSegment],
+        occurrence: &[RuntimeGeometryHitOccurrence],
+        rows: &[RuntimeListRowKey],
+    ) -> Option<usize> {
+        let rows = rows.iter().try_fold(
+            rows.len()
                 .checked_mul(std::mem::size_of::<RuntimeListRowKey>())?,
             |total, row| total.checked_add(row.key.len()),
         )?;
-        self.path
-            .len()
+        path.len()
             .checked_mul(std::mem::size_of::<RuntimeGeometryHitPathSegment>())?
             .checked_add(
-                self.occurrence
+                occurrence
                     .len()
                     .checked_mul(std::mem::size_of::<RuntimeGeometryHitOccurrence>())?,
             )?
             .checked_add(rows)
+    }
+
+    pub fn owned_bytes(&self) -> Option<usize> {
+        Self::owned_bytes_parts(&self.path, &self.occurrence, &self.rows)
     }
 }
 
@@ -256,13 +262,23 @@ impl StateMachineReportedEvent {
         artboard: &RuntimeArtboardInstanceHandle,
         context: Option<StateMachineEventContext>,
     ) -> Option<Self> {
+        let local_index = report.event.as_ref().and_then(|event| {
+            artboard.with_artboard(|a| usize::try_from(a.base.object_index(event)).ok())
+        });
+        Self::from_native_with_local_index(report, artboard, local_index, context)
+    }
+
+    pub(crate) fn from_native_with_local_index(
+        report: EventReport,
+        artboard: &RuntimeArtboardInstanceHandle,
+        local_index: Option<usize>,
+        context: Option<StateMachineEventContext>,
+    ) -> Option<Self> {
         let event = report.event?;
         let core_type = event.core_type()?;
         let listener_target_local_id = report
             .listener_target
             .and_then(|target| usize::try_from(target).ok());
-        let local_index =
-            artboard.with_artboard(|a| usize::try_from(a.base.object_index(&event)).ok());
         let name =
             CoreRegistry::get_string_handle(&event, i32::from(ComponentBase::NAME_PROPERTY_KEY))
                 .filter(|name| !name.is_empty());

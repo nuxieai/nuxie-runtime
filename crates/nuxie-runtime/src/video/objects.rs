@@ -303,6 +303,17 @@ impl Video {
             let _ = video.playback.enqueue(super::playback::Command::Dispose);
         });
     }
+    /// Reset playback generation, readiness, duration, and displayed frame when
+    /// the underlying `VideoAsset` source is replaced in-place via host
+    /// registration.
+    pub(crate) fn reset_for_asset_update(owner: &CoreHandle) {
+        owner.with_downcast_mut::<Self, _>(|video| {
+            let settings = video.playback.settings();
+            let _ = video.playback.replace_source(settings);
+            video.clear_frame();
+        });
+        Self::flush_property_changes(owner);
+    }
     fn poster_image(&self) -> Option<Rc<dyn RenderImage>> {
         self.poster
             .as_ref()

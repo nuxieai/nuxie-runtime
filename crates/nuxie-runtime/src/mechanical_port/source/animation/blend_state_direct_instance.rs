@@ -36,6 +36,10 @@ where
         self.base.keep_going()
     }
 
+    fn has_remaining_motion(&self) -> bool {
+        self.base.has_remaining_motion()
+    }
+
     fn clear_spilled_time(&mut self) {
         self.base.clear_spilled_time();
     }

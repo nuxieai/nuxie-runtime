@@ -87,6 +87,14 @@ pub(crate) struct Plan {
     projection: Option<(u64, Vec<CoreHandle>, std::rc::Rc<super::frame::Projection>)>,
 }
 impl Plan {
+    #[cfg(test)]
+    pub(crate) fn screen_keyed_elements(&self, screen: &str) -> Vec<(u32, CoreHandle)> {
+        self.rows
+            .get(screen)
+            .map(|row| row.elements.clone())
+            .unwrap_or_default()
+    }
+
     pub fn prepare(&mut self, root: &RuntimeArtboardInstanceHandle) -> Result<()> {
         if let Some(scene) = crate::hosted_scene::root_scene(root) {
             scene.reconcile();

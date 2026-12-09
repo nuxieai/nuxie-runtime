@@ -330,6 +330,25 @@ impl RuntimeArtboardDirtyHandle {
         self.0.has_deferred_gesture_cancel.set(!pending.is_empty());
         matched
     }
+    /// Our layer (UNIV-8279): remove a dropped machine's deferred gesture
+    /// cancel entry in O(1) so dead `Weak` entries do not linger when a
+    /// deferred machine is dropped before flushing.
+    pub(crate) fn forget_deferred_gesture_cancel(
+        &self,
+        machine: &std::rc::Weak<
+            RefCell<
+                crate::mechanical_port::source::animation::state_machine_instance::StateMachineInstance,
+            >,
+        >,
+    ) {
+        if !self.0.has_deferred_gesture_cancel.get() {
+            return;
+        }
+        let mut pending = self.0.deferred_gesture_cancels.borrow_mut();
+        let key = std::rc::Weak::as_ptr(machine) as usize;
+        pending.remove(&key);
+        self.0.has_deferred_gesture_cancel.set(!pending.is_empty());
+    }
     /// Our layer (UNIV-8279): attempt to execute any deferred gesture cancels
     /// whose borrows have now been released (e.g. when a sleeping row wakes).
     pub(crate) fn flush_deferred_gesture_cancels(&self) {

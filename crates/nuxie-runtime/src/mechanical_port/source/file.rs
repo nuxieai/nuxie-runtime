@@ -83,6 +83,102 @@ pub enum AssetLookup {
     Ambiguous,
 }
 
+/// O(1) index from `(asset_kind, name)` to `{slot -> CoreHandle}`, plus
+/// cross-kind name counts for `has_any_asset_named`. Kept synchronized on
+/// `AssetBase::set_name_value` without re-borrowing `File`.
+#[derive(Default)]
+pub(crate) struct FileAssetNameIndex {
+    by_kind: HashMap<u16, HashMap<String, HashMap<u32, CoreHandle>>>,
+    any_name_counts: HashMap<String, usize>,
+}
+
+impl FileAssetNameIndex {
+    fn insert(
+        &mut self,
+        slot: u32,
+        core_type: u16,
+        is_script_asset: bool,
+        name: &str,
+        handle: &CoreHandle,
+    ) {
+        use crate::mechanical_port::source::generated::assets::script_asset_base::ScriptAssetBase;
+        self.by_kind
+            .entry(core_type)
+            .or_default()
+            .entry(name.to_owned())
+            .or_default()
+            .insert(slot, handle.clone());
+        if is_script_asset && core_type != ScriptAssetBase::TYPE_KEY {
+            self.by_kind
+                .entry(ScriptAssetBase::TYPE_KEY)
+                .or_default()
+                .entry(name.to_owned())
+                .or_default()
+                .insert(slot, handle.clone());
+        }
+        *self.any_name_counts.entry(name.to_owned()).or_insert(0) += 1;
+    }
+
+    pub(crate) fn rename(
+        &mut self,
+        slot: u32,
+        core_type: u16,
+        is_script_asset: bool,
+        old_name: &str,
+        new_name: &str,
+    ) {
+        use crate::mechanical_port::source::generated::assets::script_asset_base::ScriptAssetBase;
+        let remove_from =
+            |by_kind: &mut HashMap<u16, HashMap<String, HashMap<u32, CoreHandle>>>,
+             kind: u16|
+             -> Option<CoreHandle> {
+                let names = by_kind.get_mut(&kind)?;
+                let slots = names.get_mut(old_name)?;
+                let handle = slots.remove(&slot);
+                if slots.is_empty() {
+                    names.remove(old_name);
+                }
+                handle
+            };
+        let handle = remove_from(&mut self.by_kind, core_type);
+        let script_handle = if is_script_asset && core_type != ScriptAssetBase::TYPE_KEY {
+            remove_from(&mut self.by_kind, ScriptAssetBase::TYPE_KEY)
+        } else {
+            None
+        };
+        let Some(handle) = handle.or(script_handle) else {
+            return;
+        };
+        if let Some(count) = self.any_name_counts.get_mut(old_name) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.any_name_counts.remove(old_name);
+            }
+        }
+        self.insert(slot, core_type, is_script_asset, new_name, &handle);
+    }
+
+    fn lookup(&self, asset_kind: u16, name: &str) -> AssetLookup {
+        match self
+            .by_kind
+            .get(&asset_kind)
+            .and_then(|by_name| by_name.get(name))
+        {
+            None => AssetLookup::Missing,
+            Some(slots) if slots.is_empty() => AssetLookup::Missing,
+            Some(slots) if slots.len() == 1 => {
+                let (&index, handle) = slots.iter().next().unwrap();
+                AssetLookup::Found(index, handle.clone())
+            }
+            Some(_) => AssetLookup::Ambiguous,
+        }
+    }
+
+    fn has_any(&self, name: &str) -> bool {
+        self.any_name_counts.get(name).copied().unwrap_or(0) > 0
+    }
+}
+
 /// Errors returned when registering host-provided assets directly on a `File`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AssetRegisterError {
@@ -314,9 +410,10 @@ pub struct File {
     backboard: Option<CoreHandle>,
     selection_styles: Vec<CoreHandle>,
     file_assets: Vec<CoreHandle>,
-    /// Our layer (Stage 8): O(1) index from `AssetBase::name` to `(index, handle)`
-    /// across imported and host-registered file assets.
-    asset_name_index: HashMap<String, Vec<(u32, CoreHandle)>>,
+    /// Our layer (Stage 8, UNIV-8295): O(1) index from `(asset_kind, name)` to
+    /// `{slot -> handle}` across imported and host-registered file assets,
+    /// kept synchronized on asset rename.
+    asset_name_index: Rc<RefCell<FileAssetNameIndex>>,
     data_converters: Vec<CoreHandle>,
     keyframe_interpolators: Vec<CoreHandle>,
     scripted_interpolators: Vec<CoreHandle>,
@@ -410,7 +507,7 @@ impl File {
             backboard: None,
             selection_styles: Vec::new(),
             file_assets: Vec::new(),
-            asset_name_index: HashMap::new(),
+            asset_name_index: Rc::new(RefCell::new(FileAssetNameIndex::default())),
             data_converters: Vec::new(),
             keyframe_interpolators: Vec::new(),
             scripted_interpolators: Vec::new(),
@@ -2486,15 +2583,33 @@ impl File {
     }
 
     fn push_file_asset(&mut self, asset: CoreHandle) -> u32 {
-        use crate::mechanical_port::source::generated::assets::asset_base::AssetBase;
+        use crate::mechanical_port::source::generated::assets::{
+            asset_base::AssetBase, script_asset_base::ScriptAssetBase,
+        };
         let index = u32::try_from(self.file_assets.len()).expect("file asset index fits u32");
-        if let Some(name) =
-            CoreRegistry::get_string_handle(&asset, i32::from(AssetBase::NAME_PROPERTY_KEY))
-        {
-            self.asset_name_index
-                .entry(name)
-                .or_default()
-                .push((index, asset.clone()));
+        if let (Some(core_type), Some(name)) = (
+            asset.core_type(),
+            CoreRegistry::get_string_handle(&asset, i32::from(AssetBase::NAME_PROPERTY_KEY)),
+        ) {
+            let is_script_asset = asset.is_type_of(ScriptAssetBase::TYPE_KEY);
+            self.asset_name_index.borrow_mut().insert(
+                index,
+                core_type,
+                is_script_asset,
+                &name,
+                &asset,
+            );
+            let weak_index = Rc::downgrade(&self.asset_name_index);
+            asset.with_mut(|object| {
+                if let Some(file_asset) = object.as_file_asset_mut() {
+                    file_asset
+                        .file_asset_base_mut()
+                        .base
+                        .base
+                        .base
+                        .set_name_index_hook(weak_index, index, core_type, is_script_asset);
+                }
+            });
         }
         self.file_assets.push(asset);
         index
@@ -2502,30 +2617,12 @@ impl File {
 
     /// O(1) lookup for a file asset of type `asset_kind` named `name`.
     pub fn lookup_asset_named(&self, asset_kind: u16, name: &str) -> AssetLookup {
-        let Some(entries) = self.asset_name_index.get(name) else {
-            return AssetLookup::Missing;
-        };
-        let mut found: Option<(u32, &CoreHandle)> = None;
-        for (index, handle) in entries {
-            if !handle.is_type_of(asset_kind) {
-                continue;
-            }
-            if found.is_some() {
-                return AssetLookup::Ambiguous;
-            }
-            found = Some((*index, handle));
-        }
-        match found {
-            Some((index, handle)) => AssetLookup::Found(index, handle.clone()),
-            None => AssetLookup::Missing,
-        }
+        self.asset_name_index.borrow().lookup(asset_kind, name)
     }
 
     /// O(1) check whether any asset of any kind has `name`.
     pub fn has_any_asset_named(&self, name: &str) -> bool {
-        self.asset_name_index
-            .get(name)
-            .is_some_and(|entries| !entries.is_empty())
+        self.asset_name_index.borrow().has_any(name)
     }
 
     /// Register or update a decoded font asset by `name`. Returns `(index, is_new)`.
@@ -2622,6 +2719,10 @@ impl File {
                 .factory
                 .with_factory_mut(|factory| factory.decode_image(bytes).ok())
                 .ok_or(AssetRegisterError::DecodeFailed)?;
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            if image.width() == 0 || image.height() == 0 {
+                return Err(AssetRegisterError::DecodeFailed);
+            }
             Some(image)
         };
         let resolved_width = if width > 0.0 {
@@ -2752,6 +2853,8 @@ impl File {
                     height,
                 );
             }
+            let source_replaced =
+                !source_key.is_empty() || !content_type.is_empty() || encoded.is_some();
             let referencers = handle
                 .with_downcast_mut::<VideoAsset, _>(|asset| {
                     if !source_key.is_empty() {
@@ -2767,6 +2870,9 @@ impl File {
                 })
                 .unwrap_or_default();
             for referencer in referencers {
+                if source_replaced && referencer.is_type_of(crate::video::Video::TYPE_KEY) {
+                    crate::video::Video::reset_for_asset_update(&referencer);
+                }
                 let _ = referencer.with_mut(|r| r.file_asset_referencer_asset_updated());
             }
             crate::video::bump_video_revision();

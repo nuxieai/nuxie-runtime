@@ -108,6 +108,12 @@ where
         self.keep_going
     }
 
+    pub fn has_remaining_motion(&self) -> bool {
+        self.animation_instances
+            .iter()
+            .any(|animation| animation.animation_instance.keep_going())
+    }
+
     pub fn advance(&mut self, seconds: f32, state_machine_instance: &mut StateMachineInstance) {
         for animation in &mut self.animation_instances {
             if animation.animation_instance.keep_going() {

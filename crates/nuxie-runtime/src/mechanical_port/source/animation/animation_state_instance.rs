@@ -33,6 +33,10 @@ impl StateInstanceBehavior for AnimationStateInstance {
         Self::keep_going(self)
     }
 
+    fn has_remaining_motion(&self) -> bool {
+        self.animation_instance.keep_going()
+    }
+
     fn clear_spilled_time(&mut self) {
         Self::clear_spilled_time(self);
     }

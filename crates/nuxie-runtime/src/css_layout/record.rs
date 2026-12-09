@@ -132,6 +132,7 @@ impl<const TYPE: u16> CssRecord<TYPE> {
             return;
         }
         self.flight_key = value;
+        crate::hosted_scene::membership_changed(self);
         completion.record(CoreObject::core(self), keys::FLIGHT_KEY);
     }
     /// `LayoutCssStyle`'s pressed-look background color (ARGB), or `None` when
@@ -461,6 +462,9 @@ impl<const TYPE: u16> CssRecord<TYPE> {
         // is read by this walk, whichever loads first.
         if self.values().visibility_hidden() {
             super::visibility::resolve(&parent, true);
+        }
+        if self.flight_key != 0 {
+            crate::hosted_scene::membership_changed(self);
         }
         mark_owner_dirty(&parent);
         StatusCode::Ok

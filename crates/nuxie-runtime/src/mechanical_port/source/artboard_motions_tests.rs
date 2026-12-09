@@ -4275,3 +4275,32 @@ fn oversized_mounted_row_completion_does_not_deadlock_or_starve_sibling() {
         "page must settle cleanly after oversized completion is discarded"
     );
 }
+
+/// UNIV-8289: a genuinely idle command animator (for example, an `EntryState`
+/// with no outgoing transitions) must settle immediately on a `0.0`-second
+/// advance instead of keeping `owes_time` true indefinitely.
+#[test]
+fn idle_entry_state_only_animator_settles_at_zero_dt() {
+    let live = Live::load(&fixtures::flex_row()).expect("flex row");
+    live.apply(&[
+        part(400, "StateMachine"),
+        part(401, "StateMachineLayer"),
+        part(402, "EntryState"),
+        play(5001, 400, &[]),
+    ])
+    .expect("idle EntryState-only animator plays");
+    assert!(
+        live.root
+            .artboard_dirty_handle()
+            .is_some_and(|dirty| dirty.owes_time()),
+        "newly played animator owes its initial frame"
+    );
+    live.instance.advance_default(0.0);
+    assert!(
+        !live
+            .root
+            .artboard_dirty_handle()
+            .is_some_and(|dirty| dirty.owes_time()),
+        "idle EntryState-only animator settles immediately at dt == 0.0"
+    );
+}

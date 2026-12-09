@@ -96,6 +96,9 @@ impl LegacyVideoOccurrences {
             if visited.len() > MAX_VIDEO_SCENE_OBJECTS {
                 return Err(NuxStatus::LimitExceeded);
             }
+            if nuxie::video::board_is_within_sleeping(&artboard.core_handle()) {
+                continue;
+            }
             let source = artboard.with_artboard(|artboard| artboard.base.artboard_source_handle());
             let source_artboard_index = sources
                 .iter()
@@ -109,11 +112,14 @@ impl LegacyVideoOccurrences {
             if object_count > MAX_VIDEO_SCENE_OBJECTS {
                 return Err(NuxStatus::LimitExceeded);
             }
+            let live_objects: Vec<nuxie::CoreHandle> = objects.iter().flatten().cloned().collect();
+            let sleeping =
+                nuxie::video::sleeping_objects_in_artboard(&artboard.core_handle(), &live_objects);
             for (source_component_id, handle) in objects.into_iter().enumerate() {
                 let Some(handle) = handle else {
                     continue;
                 };
-                if nuxie::video::is_within_sleeping(&handle) {
+                if sleeping.contains(&handle) {
                     continue;
                 }
                 if handle.is_type_of(Video::TYPE_KEY) {
@@ -275,6 +281,9 @@ impl LiveVideoOccurrences {
         let mut output = Vec::new();
         let mut count = 0usize;
         for board in boards {
+            if _record_walk && nuxie::video::board_is_within_sleeping(board) {
+                continue;
+            }
             #[cfg(feature = "test-support")]
             if _record_walk && *board != root.native_handle().core_handle() {
                 nuxie::hosted_scene::record_walk(nuxie::hosted_scene::Walk::VideoEnumeration);
@@ -293,18 +302,25 @@ impl LiveVideoOccurrences {
             if count > MAX_VIDEO_SCENE_OBJECTS {
                 return Err(NuxStatus::LimitExceeded);
             }
+            let sleeping = if _record_walk {
+                let live_objects: Vec<nuxie::CoreHandle> =
+                    objects.iter().flatten().cloned().collect();
+                nuxie::video::sleeping_objects_in_artboard(board, &live_objects)
+            } else {
+                std::collections::HashSet::new()
+            };
             for (source_component_id, handle) in objects
                 .into_iter()
                 .enumerate()
                 .filter_map(|(i, h)| h.map(|h| (i, h)))
             {
                 let (video_handle, use_root_slot) = if handle.is_type_of(Video::TYPE_KEY) {
-                    if _record_walk && nuxie::video::is_within_sleeping(&handle) {
+                    if _record_walk && sleeping.contains(&handle) {
                         continue;
                     }
                     (handle, *board == root.native_handle().core_handle())
                 } else if let Some(video) = nuxie::video::script_input_video_playback(&handle) {
-                    if _record_walk && nuxie::video::is_within_sleeping(&handle) {
+                    if _record_walk && sleeping.contains(&handle) {
                         continue;
                     }
                     (video, false)
@@ -2571,6 +2587,398 @@ mod occurrence_tests {
                 nux_player_video_command(player, occurrence_id, 1, 0.0, 0),
                 NuxStatus::NotFound
             );
+
+            nux_player_free(player);
+            nux_artboard_instance_free(artboard);
+            nux_file_free(file);
+        }
+    }
+
+    #[test]
+    fn nested_artboard_video_inside_sleeping_row_hides_and_wakes() {
+        use crate::player_driver::{
+            NUX_SCENE_COMMAND_OBJECT_LOADED, NuxPlayerDriver, NuxPlayerDriverRound,
+            NuxSceneCommandOutcome, NuxSceneObject, NuxSceneWriter, nux_player_driver_set,
+            nux_scene_writer_apply_commands,
+        };
+        use nuxie::page_player::command_buffer::encode_commands;
+        use nuxie::page_player::{Command, ObjectRef};
+        use nuxie_binary::{FixtureProperty as P, FixtureRecord as R, FixtureValue as V};
+
+        // Hosted-scene root ("$nuxie.page" + "screens") with a LayoutComponent
+        // row (slot 2) holding a NestedArtboard (slot 4) that mounts artboard 1,
+        // which contains a Video (type 60001) referencing VideoAsset 0.
+        let records = vec![
+            R {
+                type_key: 23,
+                properties: vec![],
+            },
+            // Asset 0: VideoAsset "clip"
+            R {
+                type_key: 60000,
+                properties: vec![
+                    P {
+                        key: 204,
+                        value: V::Uint(0),
+                    },
+                    P {
+                        key: 203,
+                        value: V::String("clip".into()),
+                    },
+                    P {
+                        key: 60000,
+                        value: V::String("asset:clip".into()),
+                    },
+                    P {
+                        key: 207,
+                        value: V::Double(120.0),
+                    },
+                    P {
+                        key: 208,
+                        value: V::Double(200.0),
+                    },
+                ],
+            },
+            R {
+                type_key: 106,
+                properties: vec![P {
+                    key: 212,
+                    value: V::Bytes(b"nestedclip".to_vec()),
+                }],
+            },
+            // Artboard 0: "$nuxie.page"
+            R {
+                type_key: 1,
+                properties: vec![
+                    P {
+                        key: 4,
+                        value: V::String("$nuxie.page".into()),
+                    },
+                    P {
+                        key: 7,
+                        value: V::Double(200.0),
+                    },
+                    P {
+                        key: 8,
+                        value: V::Double(120.0),
+                    },
+                ],
+            },
+            // 1: ArtboardComponentList "screens"
+            R {
+                type_key: 559,
+                properties: vec![
+                    P {
+                        key: 5,
+                        value: V::Uint(0),
+                    },
+                    P {
+                        key: 4,
+                        value: V::String("screens".into()),
+                    },
+                ],
+            },
+            // 2: LayoutComponent row_a
+            R {
+                type_key: 409,
+                properties: vec![
+                    P {
+                        key: 5,
+                        value: V::Uint(0),
+                    },
+                    P {
+                        key: 4,
+                        value: V::String("row_a".into()),
+                    },
+                    P {
+                        key: 7,
+                        value: V::Double(200.0),
+                    },
+                    P {
+                        key: 8,
+                        value: V::Double(120.0),
+                    },
+                    P {
+                        key: 494,
+                        value: V::Uint(3),
+                    },
+                ],
+            },
+            // 3: LayoutComponentStyle for row_a
+            R {
+                type_key: 407,
+                properties: vec![P {
+                    key: 5,
+                    value: V::Uint(2),
+                }],
+            },
+            // 4: NestedArtboard inside row_a mounting artboard 1
+            R {
+                type_key: 92,
+                properties: vec![
+                    P {
+                        key: 5,
+                        value: V::Uint(2),
+                    },
+                    P {
+                        key: 4,
+                        value: V::String("nested_video_host".into()),
+                    },
+                    P {
+                        key: 197,
+                        value: V::Uint(1),
+                    },
+                ],
+            },
+            // Artboard 1: child artboard holding a Video (type 60001)
+            R {
+                type_key: 1,
+                properties: vec![
+                    P {
+                        key: 4,
+                        value: V::String("child_video_board".into()),
+                    },
+                    P {
+                        key: 7,
+                        value: V::Double(200.0),
+                    },
+                    P {
+                        key: 8,
+                        value: V::Double(120.0),
+                    },
+                ],
+            },
+            R {
+                type_key: 60001,
+                properties: vec![
+                    P {
+                        key: 5,
+                        value: V::Uint(0),
+                    },
+                    P {
+                        key: 4,
+                        value: V::String("nested_video".into()),
+                    },
+                    P {
+                        key: 206,
+                        value: V::Uint(0),
+                    },
+                ],
+            },
+        ];
+        let bytes = nuxie_binary::encode_runtime_file(
+            &nuxie_binary::RuntimeFile::from_fixture_records(records).unwrap(),
+        )
+        .unwrap();
+
+        let capabilities = NuxVideoPlaybackCapabilities {
+            playback_available: 1,
+            max_embedded_bytes: 1024,
+            ..Default::default()
+        };
+        let (mut file, mut artboard, mut player, mut result) = (
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+        );
+
+        unsafe extern "C" fn collect(user_data: *mut c_void, info: *const NuxVideoInfo) {
+            let info = unsafe { &*info };
+            let out = unsafe { &mut *(user_data as *mut Vec<(usize, u32, usize)>) };
+            out.push((info.component_id, info.asset_id, info.embedded_bytes.len));
+        }
+
+        struct DriverState {
+            pending: Option<Vec<u8>>,
+        }
+
+        unsafe extern "C" fn drive(
+            user_data: *mut c_void,
+            _round: *const NuxPlayerDriverRound,
+            writer: *mut NuxSceneWriter,
+        ) -> NuxStatus {
+            let state = unsafe { &mut *user_data.cast::<DriverState>() };
+            let Some(cmd_bytes) = state.pending.take() else {
+                return NuxStatus::Ok;
+            };
+            let target = NuxSceneObject {
+                struct_size: u32::try_from(size_of::<NuxSceneObject>()).unwrap(),
+                local_id: 0,
+                path: ptr::null(),
+                path_len: 0,
+                row_keys: ptr::null(),
+                row_key_count: 0,
+                object_kind: NUX_SCENE_COMMAND_OBJECT_LOADED,
+                created_id: 0,
+            };
+            let mut outcome: NuxSceneCommandOutcome = unsafe { std::mem::zeroed() };
+            outcome.struct_size = u32::try_from(size_of::<NuxSceneCommandOutcome>()).unwrap();
+            unsafe {
+                nux_scene_writer_apply_commands(
+                    writer,
+                    &target,
+                    cmd_bytes.as_ptr(),
+                    cmd_bytes.len(),
+                    &mut outcome,
+                )
+            }
+        }
+
+        let sleep_bytes = encode_commands(&[Command::Sleep {
+            ids: vec![ObjectRef::Loaded(2)],
+            asleep: true,
+        }])
+        .expect("sleep batch encodes");
+        let wake_bytes = encode_commands(&[Command::Sleep {
+            ids: vec![ObjectRef::Loaded(2)],
+            asleep: false,
+        }])
+        .expect("wake batch encodes");
+
+        let mut driver_state = DriverState { pending: None };
+        unsafe {
+            assert_eq!(
+                nux_file_import_with_video_capabilities(
+                    bytes.as_ptr(),
+                    bytes.len(),
+                    &NuxRenderCallbacks::default(),
+                    &capabilities,
+                    &mut file,
+                    &mut result
+                ),
+                NuxStatus::Ok
+            );
+            nux_capi_result_free(result);
+            assert_eq!(
+                nux_artboard_instance_new(file, 0, &mut artboard),
+                NuxStatus::Ok
+            );
+            assert_eq!(nux_player_new_static(artboard, &mut player), NuxStatus::Ok);
+            let driver = NuxPlayerDriver {
+                struct_size: u32::try_from(size_of::<NuxPlayerDriver>()).unwrap(),
+                context: ptr::from_mut(&mut driver_state).cast(),
+                drive: Some(drive),
+                release: None,
+            };
+            assert_eq!(nux_player_driver_set(player, &driver), NuxStatus::Ok);
+
+            let step = NuxPlayerStep {
+                elapsed_seconds: 0.0,
+                ..NuxPlayerStep::default()
+            };
+            let mut step_result = ptr::null_mut();
+            assert_eq!(
+                nux_player_step(player, &step, &mut step_result),
+                NuxStatus::Ok
+            );
+            nux_player_step_result_free(step_result);
+
+            // Initially awake: nested artboard's video is listed and visible.
+            let mut before: Vec<(usize, u32, usize)> = Vec::new();
+            assert_eq!(
+                nux_player_visit_videos(player, Some(collect), ptr::from_mut(&mut before).cast()),
+                NuxStatus::Ok
+            );
+            assert_eq!(before.len(), 1, "nested video must be active initially");
+            let occurrence_id = before[0].0;
+            assert_eq!(before[0].1, 0);
+            assert_eq!(before[0].2, b"nestedclip".len());
+            let mut visible = 99u32;
+            assert_eq!(
+                nux_player_video_is_visible(
+                    player,
+                    occurrence_id,
+                    0.0,
+                    0.0,
+                    200.0,
+                    120.0,
+                    &mut visible
+                ),
+                NuxStatus::Ok
+            );
+            assert_eq!(visible, 1, "awake nested video must report visible");
+
+            // Sleep row_a (holding scene_step constant to verify immediate revision refresh).
+            let step_before = (&*player).artboard.scene_step.get();
+            driver_state.pending = Some(sleep_bytes);
+            let mut step_result = ptr::null_mut();
+            assert_eq!(
+                nux_player_step(player, &step, &mut step_result),
+                NuxStatus::Ok
+            );
+            nux_player_step_result_free(step_result);
+            (&*player).artboard.scene_step.set(step_before);
+
+            let mut while_sleeping: Vec<(usize, u32, usize)> = Vec::new();
+            assert_eq!(
+                nux_player_visit_videos(
+                    player,
+                    Some(collect),
+                    ptr::from_mut(&mut while_sleeping).cast()
+                ),
+                NuxStatus::Ok
+            );
+            assert!(
+                while_sleeping.is_empty(),
+                "nested video under sleeping row must leave active listing: {while_sleeping:?}"
+            );
+            assert_eq!(
+                nux_player_video_is_visible(
+                    player,
+                    occurrence_id,
+                    0.0,
+                    0.0,
+                    200.0,
+                    120.0,
+                    &mut visible
+                ),
+                NuxStatus::Ok
+            );
+            assert_eq!(
+                visible, 0,
+                "nested video under sleeping row must report invisible"
+            );
+            assert_eq!(
+                nux_player_video_command(player, occurrence_id, 1, 0.0, 0),
+                NuxStatus::Ok,
+                "nested video under sleeping row must remain addressable"
+            );
+
+            // Wake row_a: nested video returns under the same occurrence_id and reports visible.
+            driver_state.pending = Some(wake_bytes);
+            let mut step_result = ptr::null_mut();
+            assert_eq!(
+                nux_player_step(player, &step, &mut step_result),
+                NuxStatus::Ok
+            );
+            nux_player_step_result_free(step_result);
+            (&*player).artboard.scene_step.set(step_before);
+
+            let mut after_wake: Vec<(usize, u32, usize)> = Vec::new();
+            assert_eq!(
+                nux_player_visit_videos(
+                    player,
+                    Some(collect),
+                    ptr::from_mut(&mut after_wake).cast()
+                ),
+                NuxStatus::Ok
+            );
+            assert_eq!(after_wake.len(), 1);
+            assert_eq!(after_wake[0].0, occurrence_id);
+            assert_eq!(
+                nux_player_video_is_visible(
+                    player,
+                    occurrence_id,
+                    0.0,
+                    0.0,
+                    200.0,
+                    120.0,
+                    &mut visible
+                ),
+                NuxStatus::Ok
+            );
+            assert_eq!(visible, 1, "woken nested video must report visible again");
 
             nux_player_free(player);
             nux_artboard_instance_free(artboard);

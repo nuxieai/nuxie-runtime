@@ -2776,19 +2776,71 @@ impl Artboard {
     /// `build_dependencies`), then every object runs `build_dependencies`,
     /// where each scroll constraint registers on its content children as
     /// they are now. The draw rules' edges follow in the derive.
-    /// Our layer (UNIV-7604, stage 8): every live object under a sleeping row
-    /// root, left out of every derived list during `rebuild_derived_lists`.
-    fn collect_sleeping_objects(root: &CoreHandle, objects: &[CoreHandle]) -> HashSet<CoreHandle> {
-        if !Self::has_sleeping_handle(root) {
+    /// Our layer (UNIV-7604, stage 8): collect every object in `objects` whose
+    /// ancestry in `root` passes through any box in `roots`, in a single O(N)
+    /// memoized pass (visiting each object's parent link at most once).
+    pub(crate) fn collect_objects_under_roots(
+        root: &CoreHandle,
+        objects: &[CoreHandle],
+        roots: &HashSet<CoreHandle>,
+    ) -> HashSet<CoreHandle> {
+        if roots.is_empty() {
             return HashSet::new();
+        }
+        let mut memo: HashMap<CoreHandle, bool> = HashMap::with_capacity(objects.len() + 1);
+        memo.insert(root.clone(), false);
+        for target in roots {
+            memo.insert(target.clone(), true);
+        }
+        let mut chain: Vec<CoreHandle> = Vec::new();
+        for object in objects {
+            if memo.contains_key(object) {
+                continue;
+            }
+            chain.clear();
+            let mut current = Some(object.clone());
+            let under = loop {
+                let Some(node) = current else {
+                    break false;
+                };
+                if let Some(&known) = memo.get(&node) {
+                    break known;
+                }
+                let parent = node.with(|entry| entry.component_parent_handle()).flatten();
+                chain.push(node);
+                current = parent;
+            };
+            for node in chain.drain(..) {
+                memo.insert(node, under);
+            }
         }
         objects
             .iter()
-            .filter(|object| {
-                *object != root && LayoutComponent::is_within_sleeping_in_artboard(object)
-            })
+            .filter(|object| *object != root && memo.get(*object).copied().unwrap_or(false))
             .cloned()
             .collect()
+    }
+
+    /// Our layer (UNIV-7604, stage 8): every live object under a sleeping row
+    /// root, left out of every derived list during `rebuild_derived_lists`.
+    /// O(1) when the artboard has no sleeping roots; O(N) memoized otherwise.
+    pub(crate) fn collect_sleeping_objects(
+        root: &CoreHandle,
+        objects: &[CoreHandle],
+    ) -> HashSet<CoreHandle> {
+        let sleeping_roots = root
+            .with_downcast::<Artboard, _>(|artboard| {
+                artboard
+                    .command_tree
+                    .as_ref()
+                    .filter(|tree| tree.has_sleeping())
+                    .map(|tree| tree.sleeping_roots_cloned())
+            })
+            .flatten();
+        let Some(sleeping_roots) = sleeping_roots else {
+            return HashSet::new();
+        };
+        Self::collect_objects_under_roots(root, objects, &sleeping_roots)
     }
 
     fn wire_dependencies_again(ordered: &[CoreHandle], sleeping: &HashSet<CoreHandle>) {

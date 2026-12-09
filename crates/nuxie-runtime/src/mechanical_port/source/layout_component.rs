@@ -1316,9 +1316,19 @@ impl LayoutComponent {
     }
     /// Our layer (UNIV-7604, stage 8): whether `object` is a sleeping box or in
     /// one across the artboards it is mounted in.
-    #[allow(dead_code)]
     pub(crate) fn is_within_sleeping(object: &CoreHandle) -> bool {
         Self::flag_across_artboards(object, |layout| layout.is_sleeping())
+    }
+    /// Our layer (UNIV-7604, stage 8): whether `artboard` itself is mounted
+    /// inside a sleeping box in any enclosing artboard.
+    pub(crate) fn is_artboard_within_sleeping(artboard: &CoreHandle) -> bool {
+        let Some(host) = artboard
+            .artboard_dirty_handle()
+            .and_then(|state| state.host())
+        else {
+            return false;
+        };
+        Self::is_within_sleeping(&host)
     }
     /// Our layer (UNIV-7604, stage 8): whether `object` is a leaving or sleeping
     /// box (or inside one) across the artboards it is mounted in.

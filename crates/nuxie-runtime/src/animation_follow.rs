@@ -88,6 +88,9 @@ impl FollowRangeUnit {
 pub enum FollowSample {
     /// Source is collapsed, leaving, dropped, or unbound.
     Absent,
+    /// Source sits inside a sleeping row subtree; hold the target's current
+    /// values until the source wakes instead of seeking back to progress 0.
+    Frozen,
     /// Source is live and does not move on the requested axis.
     Unconstrained,
     /// Source is live and moves on the requested axis (both values in points).
@@ -262,8 +265,11 @@ pub(crate) fn sample_follow_source(source: Option<&CoreHandle>, axis: FollowAxis
     if !handle.is_alive() {
         return FollowSample::Absent;
     }
-    if LayoutComponent::is_within_leaving_or_sleeping_in_artboard(handle) {
+    if LayoutComponent::is_within_leaving_in_artboard(handle) {
         return FollowSample::Absent;
+    }
+    if LayoutComponent::is_within_sleeping_in_artboard(handle) {
+        return FollowSample::Frozen;
     }
     if handle
         .with(|object| object.component_is_collapsed())
@@ -376,6 +382,9 @@ pub(crate) fn seek_and_apply_follow(
         Some(axis) => sample_follow_source(source, axis),
         None => FollowSample::Unconstrained,
     };
+    if matches!(sample, FollowSample::Frozen) {
+        return;
+    }
     let progress = follow_progress(
         sample,
         FollowRangeUnit::from_u32(range_unit),

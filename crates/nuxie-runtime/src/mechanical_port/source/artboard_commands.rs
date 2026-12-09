@@ -940,6 +940,11 @@ impl CommandTree {
         !self.sleeping_roots.is_empty()
     }
 
+    /// Snapshot of currently sleeping layout-box roots for O(N) memoized scans.
+    pub(super) fn sleeping_roots_cloned(&self) -> HashSet<CoreHandle> {
+        self.sleeping_roots.clone()
+    }
+
     /// Update `element`'s sleeping flag and `sleeping_roots` together. Returns
     /// whether the box's sleeping flag changed.
     pub(super) fn set_sleeping_root(
@@ -2538,13 +2543,19 @@ impl Artboard {
         // children change, as for a drop. A box whose sleep state changes
         // leaves or rejoins the derived lists and parent layout.
         let exits_started = plan.motions.starts_exits();
-        let (element_sleep_changed, newly_sleeping_existing) =
-            Self::preview_element_sleeps(&plan.sleeps);
-        let move_was_sleeping: Vec<bool> = plan
-            .moves
-            .iter()
-            .map(|planned| LayoutComponent::is_within_sleeping_in_artboard(&planned.element))
-            .collect();
+        let element_sleep_changed = Self::preview_element_sleeps(&plan.sleeps);
+        let was_sleeping_before = if Self::has_sleeping_handle(root)
+            && (!plan.sleeps.is_empty() || !plan.moves.is_empty())
+        {
+            let pre_objects: Vec<CoreHandle> = root
+                .with_downcast::<Artboard, _>(|artboard| {
+                    artboard.objects.iter().flatten().cloned().collect()
+                })
+                .unwrap_or_default();
+            Self::collect_sleeping_objects(root, &pre_objects)
+        } else {
+            HashSet::new()
+        };
         let tree_changed = !plan.creates.is_empty()
             || !plan.drops.is_empty()
             || !plan.moves.is_empty()
@@ -2597,21 +2608,12 @@ impl Artboard {
                     (0..batch_machines.len()).map(|_| None).collect()
                 };
             });
-            let newly_sleeping_objects = Self::collect_newly_sleeping_objects(
-                root,
-                &newly_sleeping_existing,
-                &plan,
-                &move_was_sleeping,
-            );
-            let gone_combined;
-            let gone = if plan.leaving_now.is_empty() && newly_sleeping_objects.is_empty() {
+            let gone_or_leaving;
+            let gone = if plan.leaving_now.is_empty() {
                 &plan.dropped
             } else {
-                let mut combined = plan.dropped.clone();
-                combined.extend(plan.leaving_now.iter().cloned());
-                combined.extend(newly_sleeping_objects);
-                gone_combined = combined;
-                &gone_combined
+                gone_or_leaving = plan.dropped.union(&plan.leaving_now).cloned().collect();
+                &gone_or_leaving
             };
             crate::mechanical_port::source::animation::state_machine_instance::StateMachineInstance::before_batch_changes(
                 &batch_machines,
@@ -2663,8 +2665,30 @@ impl Artboard {
             Self::apply_motions(root, &mut plan.motions, &plan.creates);
         debug_assert_eq!(!played.is_empty(), plays_motions);
         debug_assert_eq!(bound, binds_targets);
-        let (woke_roots, sleep_boundary_changed) =
-            Self::apply_sleeps(root, &plan, &move_was_sleeping);
+        let (woke_roots, sleep_boundary_changed, now_sleeping) =
+            Self::apply_sleeps(root, &plan, &was_sleeping_before);
+        // Cancel held gestures on objects that actually entered sleep in the
+        // final post-Move / post-Sleep tree (preserving gestures on children
+        // moved out of a sleeping parent into an awake destination, cancelling
+        // gestures on children moved into a sleeping parent, and cancelling
+        // gestures inside mounted NestedArtboards under sleeping rows).
+        if !now_sleeping.is_empty() {
+            let newly_sleeping: HashSet<CoreHandle> = now_sleeping
+                .iter()
+                .filter(|handle| !was_sleeping_before.contains(*handle))
+                .cloned()
+                .collect();
+            if !newly_sleeping.is_empty() {
+                if follows && !batch_machines.is_empty() {
+                    crate::mechanical_port::source::animation::state_machine_instance::StateMachineInstance::cancel_gone_for_batch(
+                        &batch_machines,
+                        &mut batch_sources,
+                        &newly_sleeping,
+                    );
+                }
+                Self::cancel_nested_artboard_gestures(&newly_sleeping);
+            }
+        }
         #[cfg(test)]
         if let Some(t) = t_set {
             timings.set_and_motion = t.elapsed();
@@ -2687,7 +2711,7 @@ impl Artboard {
             Self::init_created_scripted_objects(&plan.creates, &hydrated_live);
         }
         if !woke_roots.is_empty() {
-            Self::woke_after_rebuild(root, &woke_roots);
+            Self::woke_after_rebuild(root, &woke_roots, &now_sleeping);
         }
         // A `Value` set that changed a value marks the artboard changed, as
         // `Artboard::changed` does (src/artboard.cpp:5104-5120): its content
@@ -4017,12 +4041,10 @@ impl Artboard {
     // ---- Sleep ----
 
     /// Compute before mutating the tree whether `plan.sleeps` changes any
-    /// element's sleep state, and which currently-awake existing boxes will
-    /// transition into sleep (so bound state machines can cancel active
-    /// gestures on them in `before_batch_changes`).
-    fn preview_element_sleeps(sleeps: &[PlannedSleep]) -> (bool, Vec<CoreHandle>) {
+    /// element's sleep state.
+    fn preview_element_sleeps(sleeps: &[PlannedSleep]) -> bool {
         if sleeps.is_empty() {
-            return (false, Vec::new());
+            return false;
         }
         let mut final_existing: HashMap<CoreHandle, bool> = HashMap::new();
         let mut final_new: HashMap<usize, bool> = HashMap::new();
@@ -4036,101 +4058,79 @@ impl Artboard {
                 }
             }
         }
-        let mut changed = final_new.values().any(|&asleep| asleep);
-        let mut newly_sleeping = Vec::new();
-        for (handle, asleep) in final_existing {
-            let was = LayoutComponent::is_sleeping_box(&handle);
-            if was != asleep {
-                changed = true;
-            }
-            if asleep && !LayoutComponent::is_within_sleeping_in_artboard(&handle) {
-                newly_sleeping.push(handle);
-            }
+        if final_new.values().any(|&asleep| asleep) {
+            return true;
         }
-        (changed, newly_sleeping)
+        final_existing
+            .into_iter()
+            .any(|(handle, asleep)| LayoutComponent::is_sleeping_box(&handle) != asleep)
     }
 
-    /// Collect all live objects currently under `newly_sleeping_existing` or
-    /// being moved from an awake place into a sleeping parent, so active
-    /// pointer/drag/scroll gestures are cleanly cancelled before sleep.
-    /// Runs before `apply_creates`, so newly-created targets are resolved
-    /// through `plan.creates` rather than `Self::handle_of`.
-    fn collect_newly_sleeping_objects(
-        root: &CoreHandle,
-        newly_sleeping_existing: &[CoreHandle],
-        plan: &Plan,
-        move_was_sleeping: &[bool],
-    ) -> HashSet<CoreHandle> {
-        let mut roots: Vec<CoreHandle> = newly_sleeping_existing.to_vec();
-        let mut sleep_overrides_existing: HashMap<CoreHandle, bool> = HashMap::new();
-        let mut sleep_overrides_new: HashMap<usize, bool> = HashMap::new();
-        for sleep in &plan.sleeps {
-            match &sleep.target {
-                Target::Existing(handle, _) => {
-                    sleep_overrides_existing.insert(handle.clone(), sleep.asleep);
-                }
-                Target::New(index) => {
-                    sleep_overrides_new.insert(*index, sleep.asleep);
-                }
-            }
-        }
-        let will_sleep = |start: &Target| -> bool {
-            let mut current: Option<Target> = Some(start.clone());
-            while let Some(target) = current {
-                match target {
-                    Target::New(index) => {
-                        if sleep_overrides_new.get(&index).copied().unwrap_or(false) {
-                            return true;
-                        }
-                        current = plan.creates[index].parent.clone();
+    /// Recursively cancel held pointer, press, drag, and scroll gestures on
+    /// every live `StateMachineInstance` bound to any artboard mounted inside
+    /// an `ArtboardHost` (`NestedArtboard` or `ArtboardComponentList`) that
+    /// just entered sleep.
+    fn cancel_nested_artboard_gestures(newly_sleeping: &HashSet<CoreHandle>) {
+        use crate::mechanical_port::source::animation::state_machine_instance::StateMachineInstance;
+        let mut pending_boards: Vec<CoreHandle> = Vec::new();
+        let mut visited_boards: HashSet<CoreHandle> = HashSet::new();
+        let enqueue_host_children =
+            |host: &CoreHandle,
+             visited: &mut HashSet<CoreHandle>,
+             pending: &mut Vec<CoreHandle>| {
+                let children: Vec<CoreHandle> = host
+                    .with(|object| {
+                        let host = object.as_artboard_host()?;
+                        Some(
+                            (0..host.artboard_count())
+                                .filter_map(|i| host.artboard_instance(i as i32))
+                                .map(|inst| inst.core_handle())
+                                .collect(),
+                        )
+                    })
+                    .flatten()
+                    .unwrap_or_default();
+                for child in children {
+                    if visited.insert(child.clone()) {
+                        pending.push(child);
                     }
-                    Target::Existing(node, _) => {
-                        if &node == root {
-                            return false;
-                        }
-                        let asleep = sleep_overrides_existing
-                            .get(&node)
-                            .copied()
-                            .unwrap_or_else(|| LayoutComponent::is_sleeping_box(&node));
-                        if asleep {
-                            return true;
-                        }
-                        current = component_parent(&node).map(|parent| Target::Existing(parent, 0));
+                }
+            };
+        for handle in newly_sleeping {
+            enqueue_host_children(handle, &mut visited_boards, &mut pending_boards);
+        }
+        if pending_boards.is_empty() {
+            return;
+        }
+        let mut machines: Vec<Rc<RefCell<StateMachineInstance>>> = Vec::new();
+        while let Some(board) = pending_boards.pop() {
+            if let Some(row) = board.artboard_dirty_handle() {
+                for machine in row.live_bound_machines() {
+                    if !machines.iter().any(|known| Rc::ptr_eq(known, &machine)) {
+                        machines.push(machine);
                     }
                 }
             }
-            false
-        };
-        for (planned, &was_sleeping) in plan.moves.iter().zip(move_was_sleeping) {
-            if !was_sleeping && will_sleep(&planned.parent) {
-                roots.push(planned.element.clone());
+            let hosts: Vec<CoreHandle> = board
+                .with_downcast::<Artboard, _>(|artboard| {
+                    artboard
+                        .objects
+                        .iter()
+                        .flatten()
+                        .filter(|h| h.with(|o| o.as_artboard_host().is_some()).unwrap_or(false))
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            for host in &hosts {
+                enqueue_host_children(host, &mut visited_boards, &mut pending_boards);
             }
         }
-        if roots.is_empty() {
-            return HashSet::new();
+        for machine in machines {
+            if let Ok(mut instance) = machine.try_borrow_mut() {
+                instance.cancel_all_active_gestures();
+            }
         }
-        let root_set: HashSet<CoreHandle> = roots.into_iter().collect();
-        let objects: Vec<CoreHandle> = root
-            .with_downcast::<Artboard, _>(|artboard| {
-                artboard.objects.iter().flatten().cloned().collect()
-            })
-            .unwrap_or_default();
-        objects
-            .into_iter()
-            .filter(|object| {
-                let mut current = Some(object.clone());
-                while let Some(node) = current {
-                    if root_set.contains(&node) {
-                        return true;
-                    }
-                    if &node == root {
-                        return false;
-                    }
-                    current = component_parent(&node);
-                }
-                false
-            })
-            .collect()
     }
 
     fn forget_dropped_sleeps(root: &CoreHandle) {
@@ -4142,16 +4142,18 @@ impl Artboard {
     }
 
     /// Apply planned element `Command::Sleep` updates in batch order, resync
-    /// parent layouts for any box whose sleep flag changed, and identify
-    /// subtrees that woke up (either via `Sleep(_, false)` or via a `Move` out
-    /// of a sleeping row into an awake parent).
+    /// each affected parent layout container once, and identify subtrees that
+    /// woke up (either via `Sleep(_, false)` or via a `Move` out of a sleeping
+    /// row into an awake parent) plus the final post-batch sleeping object set.
     fn apply_sleeps(
         root: &CoreHandle,
         plan: &Plan,
-        move_was_sleeping: &[bool],
-    ) -> (Vec<CoreHandle>, bool) {
+        was_sleeping_before: &HashSet<CoreHandle>,
+    ) -> (Vec<CoreHandle>, bool, HashSet<CoreHandle>) {
         let mut changed_roots = Vec::new();
         let mut woke_roots = Vec::new();
+        let mut per_box_initial: HashMap<CoreHandle, bool> = HashMap::new();
+        let mut per_box_final: HashMap<CoreHandle, bool> = HashMap::new();
         if !plan.sleeps.is_empty() {
             let resolved: Vec<(CoreHandle, bool)> = plan
                 .sleeps
@@ -4163,8 +4165,6 @@ impl Artboard {
             let table_len = root
                 .with_downcast::<Artboard, _>(|artboard| artboard.objects.len())
                 .expect("a live artboard");
-            let mut per_box_initial: HashMap<CoreHandle, bool> = HashMap::new();
-            let mut per_box_final: HashMap<CoreHandle, bool> = HashMap::new();
             for (handle, asleep) in &resolved {
                 per_box_initial
                     .entry(handle.clone())
@@ -4182,29 +4182,60 @@ impl Artboard {
                     tree.set_sleeping_root(handle, asleep, &artboard.objects);
                 }
             });
+        }
+        let now_sleeping = if Self::has_sleeping_handle(root)
+            && (!plan.sleeps.is_empty() || !plan.moves.is_empty())
+        {
+            let post_objects: Vec<CoreHandle> = root
+                .with_downcast::<Artboard, _>(|artboard| {
+                    artboard.objects.iter().flatten().cloned().collect()
+                })
+                .unwrap_or_default();
+            Self::collect_sleeping_objects(root, &post_objects)
+        } else {
+            HashSet::new()
+        };
+        if !per_box_final.is_empty() {
             for (handle, final_asleep) in per_box_final {
                 let was = per_box_initial.get(&handle).copied().unwrap_or(false);
                 if was != final_asleep {
                     changed_roots.push(handle.clone());
-                    if !final_asleep && !LayoutComponent::is_within_sleeping_in_artboard(&handle) {
+                    if !final_asleep && !now_sleeping.contains(&handle) {
                         woke_roots.push(handle);
                     }
                 }
             }
+            // Deduplicate parent layout containers so sleeping or waking N
+            // sibling rows under one container syncs its layout children once.
+            let mut containers_seen: HashSet<CoreHandle> = HashSet::new();
+            let mut containers: Vec<CoreHandle> = Vec::new();
             for handle in &changed_roots {
-                Self::leave_parent_layout(handle);
+                if let Some(parent) = component_parent(handle)
+                    && let Some(container) = Self::layout_container_of(&parent)
+                    && containers_seen.insert(container.clone())
+                {
+                    containers.push(container);
+                }
+            }
+            for container in &containers {
+                LayoutComponent::sync_layout_children_occurrence(container);
+                LayoutComponent::mark_layout_tree_topology_dirty_occurrence(container);
             }
         }
         let mut moved_sleep_boundary = false;
-        for (planned, &was_sleeping) in plan.moves.iter().zip(move_was_sleeping) {
-            if !planned.element.is_alive() || LayoutComponent::is_leaving_box(&planned.element) {
-                continue;
-            }
-            let now_sleeping = LayoutComponent::is_within_sleeping_in_artboard(&planned.element);
-            if was_sleeping != now_sleeping {
-                moved_sleep_boundary = true;
-                if was_sleeping && !now_sleeping && !woke_roots.contains(&planned.element) {
-                    woke_roots.push(planned.element.clone());
+        if !plan.moves.is_empty() && (!was_sleeping_before.is_empty() || !now_sleeping.is_empty()) {
+            for planned in &plan.moves {
+                if !planned.element.is_alive() || LayoutComponent::is_leaving_box(&planned.element)
+                {
+                    continue;
+                }
+                let was_sleeping = was_sleeping_before.contains(&planned.element);
+                let is_sleeping = now_sleeping.contains(&planned.element);
+                if was_sleeping != is_sleeping {
+                    moved_sleep_boundary = true;
+                    if was_sleeping && !is_sleeping && !woke_roots.contains(&planned.element) {
+                        woke_roots.push(planned.element.clone());
+                    }
                 }
             }
         }
@@ -4220,20 +4251,22 @@ impl Artboard {
             crate::video::bump_video_revision();
             Self::note_owed_time(root);
         }
-        (woke_roots, sleep_boundary_changed)
+        (woke_roots, sleep_boundary_changed, now_sleeping)
     }
 
     /// After `rebuild_derived_lists`, propagate any dirt accumulated inside
     /// woken subtrees while they were asleep (when their dependents were
     /// cleared) and mark their layout boxes dirty so every write made while
     /// asleep lands on the very first frame after wake.
-    fn woke_after_rebuild(root: &CoreHandle, woke_roots: &[CoreHandle]) {
+    fn woke_after_rebuild(
+        root: &CoreHandle,
+        woke_roots: &[CoreHandle],
+        now_sleeping: &HashSet<CoreHandle>,
+    ) {
         use crate::mechanical_port::source::component::ComponentOccurrenceHandle;
         let awake_roots: Vec<CoreHandle> = woke_roots
             .iter()
-            .filter(|handle| {
-                handle.is_alive() && !LayoutComponent::is_within_sleeping_in_artboard(handle)
-            })
+            .filter(|handle| handle.is_alive() && !now_sleeping.contains(*handle))
             .cloned()
             .collect();
         if awake_roots.is_empty() {
@@ -4245,27 +4278,11 @@ impl Artboard {
                 artboard.objects.iter().flatten().cloned().collect()
             })
             .unwrap_or_default();
-        let mut woken_objects = Vec::new();
-        for object in objects {
-            if &object == root || LayoutComponent::is_within_sleeping_in_artboard(&object) {
-                continue;
-            }
-            let mut current = Some(object.clone());
-            let mut in_woken = false;
-            while let Some(node) = current {
-                if root_set.contains(&node) {
-                    in_woken = true;
-                    break;
-                }
-                if &node == root {
-                    break;
-                }
-                current = component_parent(&node);
-            }
-            if in_woken {
-                woken_objects.push(object);
-            }
-        }
+        let under_woken = Self::collect_objects_under_roots(root, &objects, &root_set);
+        let woken_objects: Vec<CoreHandle> = objects
+            .into_iter()
+            .filter(|object| under_woken.contains(object) && !now_sleeping.contains(object))
+            .collect();
         for object in &woken_objects {
             let (dirt, dependents) = object
                 .with(|object| {

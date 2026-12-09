@@ -6590,6 +6590,110 @@ impl StateMachineInstance {
         }
     }
 
+    /// Our layer (UNIV-7604, stage 8): cancel held gestures on objects in
+    /// `gone` after `apply_moves` and `apply_sleeps` have settled the final
+    /// post-batch tree (and before `follow_batch` re-derives hits).
+    pub(crate) fn cancel_gone_for_batch(
+        machines: &[Rc<RefCell<StateMachineInstance>>],
+        sources: &mut [Option<TreeSources>],
+        gone: &std::collections::HashSet<CoreHandle>,
+    ) {
+        if gone.is_empty() {
+            return;
+        }
+        for (machine, machine_sources) in machines.iter().zip(sources.iter_mut()) {
+            machine
+                .try_borrow_mut()
+                .expect("no bound state machine instance is borrowed while a batch applies")
+                .cancel_gone_in_batch(machine_sources, gone);
+        }
+    }
+
+    /// Our layer (UNIV-7604, stage 8): cancel every held pointer, press, drag,
+    /// and scroll gesture on this machine when an enclosing row puts its
+    /// mounted artboard to sleep. Leaves state machine layers and inputs
+    /// intact so the nested artboard resumes cleanly on wake without stuck
+    /// pressed or dragging state.
+    pub(crate) fn cancel_all_active_gestures(&mut self) {
+        let mut had_active = false;
+        if let Some(latch) = self.scroll_latch.take() {
+            latch.cancel_scroll();
+            had_active = true;
+        }
+        let claims =
+            std::cell::RefMut::filter_map(self.input_extras.borrow_mut(), Sidecar::get_mut)
+                .map(|mut extras| std::mem::take(&mut extras.pointer_claims))
+                .unwrap_or_default();
+        if !claims.is_empty() {
+            had_active = true;
+            for claim in &claims {
+                for hit in &claim.hits {
+                    hit.enable_pointer_events(claim.pointer_id);
+                }
+                for group in &claim.capture_groups {
+                    group.with_group(|group| group.enable(claim.pointer_id));
+                }
+            }
+        }
+        let mut groups: Vec<RuntimeListenerGroupHandle> = Vec::new();
+        let push_unique = |list: &mut Vec<RuntimeListenerGroupHandle>,
+                           group: &RuntimeListenerGroupHandle| {
+            if !list.iter().any(|known| known.ptr_eq(group)) {
+                list.push(group.clone());
+            }
+        };
+        for group in &self.listener_groups {
+            push_unique(&mut groups, group);
+        }
+        if let Some(extras) = self.input_extras() {
+            for group in &extras.capture_groups {
+                push_unique(&mut groups, group);
+            }
+        }
+        for hit in &self.hit_components {
+            if let Some(drawable) = hit.as_hit_drawable() {
+                for group in drawable.listeners.borrow().iter() {
+                    push_unique(&mut groups, group);
+                }
+            }
+        }
+        let mut drag_ended = Vec::new();
+        for group in &groups {
+            if let Some(proxy) = group.with_group(|g| g.scroll_proxy()) {
+                proxy.borrow_mut().cancel_scroll();
+            }
+            let tracked =
+                group.with_group(|g| !g.tracked_pointer_ids().is_empty() || g.has_active_drag());
+            if tracked {
+                had_active = true;
+            }
+            group.with_group(|g| g.cancel_pointers(Vec2D::default(), 0.0, &mut drag_ended));
+            group.with_group(|g| g.release_all_pointers());
+        }
+        for (pointer_id, _) in &drag_ended {
+            self.enable_pointer_events(*pointer_id);
+        }
+        if !self.css_drag_owners.is_empty()
+            || !self.drag_holders.is_empty()
+            || !self.scroll_taken_presses.is_empty()
+            || !self.disabled_pointer_ids.is_empty()
+            || self.press_look_claimed
+        {
+            had_active = true;
+        }
+        let disabled: Vec<i32> = std::mem::take(&mut self.disabled_pointer_ids);
+        for pointer_id in disabled {
+            self.enable_pointer_events(pointer_id);
+        }
+        self.css_drag_owners.clear();
+        self.drag_holders.clear();
+        self.scroll_taken_presses.clear();
+        self.press_look_claimed = false;
+        if had_active {
+            self.mark_needs_advance();
+        }
+    }
+
     /// Our layer (UNIV-7709): every state machine instance bound to the
     /// instance derives its tree part again, after a batch of commands edited
     /// that tree (`Artboard::apply_commands`).
@@ -6644,9 +6748,18 @@ impl StateMachineInstance {
             }
         }
         sources.pending_batch_claims = claims;
+        self.cancel_gone_in_batch(sources_slot, gone);
+    }
+
+    fn cancel_gone_in_batch(
+        &mut self,
+        sources_slot: &mut Option<TreeSources>,
+        gone: &std::collections::HashSet<CoreHandle>,
+    ) {
         if gone.is_empty() {
             return;
         }
+        let sources = self.ensure_tree_sources(sources_slot);
         if let Some(latch) = self.scroll_latch.clone() {
             if hierarchy_component(latch.as_ref())
                 .is_some_and(|component| gone.contains(&component))
@@ -6770,6 +6883,32 @@ impl StateMachineInstance {
         for (pointer_id, _) in &drag_ended {
             self.drag_holders.retain(|&pid| pid != *pointer_id);
             self.enable_pointer_events(*pointer_id);
+        }
+        let mut hosted_gone_owners: Vec<usize> = Vec::new();
+        for hit in &self.hit_components {
+            if hit.is_hosted_hit()
+                && hierarchy_component(hit.as_ref())
+                    .is_some_and(|component| gone.contains(&component))
+            {
+                hosted_gone_owners.push(Rc::as_ptr(hit) as *const () as usize);
+            }
+        }
+        if !hosted_gone_owners.is_empty() {
+            let mut freed_pointers = Vec::new();
+            self.css_drag_owners.retain(|&(pid, owner)| {
+                if hosted_gone_owners.contains(&owner) {
+                    if !freed_pointers.contains(&pid) {
+                        freed_pointers.push(pid);
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
+            for pid in freed_pointers {
+                self.drag_holders.retain(|&id| id != pid);
+                self.enable_pointer_events(pid);
+            }
         }
         for group in &to_cancel {
             group.with_group(|group| group.release_all_pointers());

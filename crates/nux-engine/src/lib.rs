@@ -6,11 +6,14 @@
 
 pub mod draw_order;
 pub mod id;
+pub mod input;
 pub mod layout;
 pub mod media;
 pub mod motion;
 pub mod nxcb;
 pub mod scene;
+pub mod scroll;
+pub mod semantics;
 pub mod shape;
 pub mod text;
 pub mod transform;
@@ -18,9 +21,10 @@ pub mod tree;
 
 pub use draw_order::{DrawOp, DrawOrder, DrawStats};
 pub use id::{
-    BoxId, CommandId, ImageId, NodeId, NodeIdx, ObjectRef, PaintId, PathId, ShapeId, StackingCtxId,
-    TextId, TextRunId, TextStyleId,
+    BoxId, CommandId, DragId, ImageId, NodeId, NodeIdx, ObjectRef, PaintId, PathId, ScrollId,
+    SemanticId, ShapeId, StackingCtxId, TextId, TextInputId, TextRunId, TextStyleId,
 };
+pub use input::{InputTable, PointerOutcome, PressedLook, TextInputEntry};
 pub use layout::{LayoutRect, LayoutSolveStats, LayoutTable};
 pub use media::{ImageFit, MediaTable};
 pub use motion::{
@@ -34,6 +38,8 @@ pub use nxcb::{
 pub use scene::{
     AdvanceStats, ApplyError, BatchError, BatchProblem, BatchReceipt, FrameDrawStats, Scene,
 };
+pub use scroll::{DragEntry, ScrollAdvanceStats, ScrollDirection, ScrollEntry, ScrollTable};
+pub use semantics::{SemanticEntry, SemanticNodeSnapshot, SemanticsTable};
 pub use shape::{PaintKind, PaintOwner, PathKind, ShapeRebuildStats, ShapeTable};
 pub use text::{TextRebuildStats, TextTable};
 pub use transform::TransformTable;

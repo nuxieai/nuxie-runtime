@@ -832,3 +832,99 @@ fn differential_linear_animation_and_spring_parity() {
         }
     }
 }
+
+#[test]
+fn differential_stage3_scroll_and_semantics_parity() {
+    use nux_engine::scroll::{PROP_DRAG_DIRECTION, TYPE_SCROLL_CONSTRAINT};
+    use nux_engine::semantics::{
+        PROP_SEMANTIC_LABEL, PROP_SEMANTIC_ROLE, PROP_SEMANTIC_TRAIT_FLAGS, TRAIT_BIT_FOCUSABLE,
+        TYPE_SEMANTIC_DATA,
+    };
+
+    let mut legacy = LegacyHarness::with_size(320.0, 200.0, false);
+    let mut dod = Scene::with_size(320.0, 200.0);
+
+    let mut b = NxcbBuilder::new();
+    // Scroll container 320x120 with 3 rows of 80px each (total content 240, max_scroll_y 120)
+    // and SemanticData on row 0.
+    b.create(1, TYPE_LAYOUT_COMPONENT, Some(ROOT_DOD), None)
+        .create(2, TYPE_LAYOUT_STYLE, Some(DodRef::Id(1)), None)
+        .set_id(DodRef::Id(1), PROP_LAYOUT_STYLE_ID, DodRef::Id(2))
+        .create(3, css_keys::LAYOUT_CSS_STYLE, Some(DodRef::Id(1)), None)
+        .set_unsigned(DodRef::Id(3), css_keys::FLEX_DIRECTION, 2)
+        .set_unsigned(DodRef::Id(3), css_keys::WIDTH_KIND, 1)
+        .set_number(DodRef::Id(3), css_keys::WIDTH_KIND + 1, 320.0)
+        .set_unsigned(DodRef::Id(3), css_keys::HEIGHT_KIND, 1)
+        .set_number(DodRef::Id(3), css_keys::HEIGHT_KIND + 1, 120.0)
+        .set_unsigned(DodRef::Id(3), css_keys::OVERFLOW_Y, 3)
+        .create(4, TYPE_SCROLL_CONSTRAINT, Some(DodRef::Id(1)), None)
+        .set_unsigned(DodRef::Id(4), PROP_DRAG_DIRECTION, 1);
+
+    let mut id = 10u64;
+    let mut row_ids = Vec::new();
+    let mut prev_row: Option<DodRef> = None;
+    for i in 0..3 {
+        let row = id;
+        let ls = id + 1;
+        let css = id + 2;
+        let sem = id + 3;
+        id += 4;
+        row_ids.push(row);
+        b.create(row, TYPE_LAYOUT_COMPONENT, Some(DodRef::Id(1)), prev_row)
+            .create(ls, TYPE_LAYOUT_STYLE, Some(DodRef::Id(row)), None)
+            .set_id(DodRef::Id(row), PROP_LAYOUT_STYLE_ID, DodRef::Id(ls))
+            .create(css, css_keys::LAYOUT_CSS_STYLE, Some(DodRef::Id(row)), None)
+            .set_unsigned(DodRef::Id(css), css_keys::WIDTH_KIND, 1)
+            .set_number(DodRef::Id(css), css_keys::WIDTH_KIND + 1, 320.0)
+            .set_unsigned(DodRef::Id(css), css_keys::HEIGHT_KIND, 1)
+            .set_number(DodRef::Id(css), css_keys::HEIGHT_KIND + 1, 80.0)
+            .set_number(DodRef::Id(css), css_keys::FLEX_SHRINK, 0.0)
+            .set_unsigned(DodRef::Id(css), css_keys::PRESSABLE, 1)
+            .create(sem, TYPE_SEMANTIC_DATA, Some(DodRef::Id(row)), None)
+            .set_unsigned(DodRef::Id(sem), PROP_SEMANTIC_ROLE, 1)
+            .set_text(DodRef::Id(sem), PROP_SEMANTIC_LABEL, &format!("Row {i}"))
+            .set_unsigned(
+                DodRef::Id(sem),
+                PROP_SEMANTIC_TRAIT_FLAGS,
+                TRAIT_BIT_FOCUSABLE,
+            );
+        prev_row = Some(DodRef::Id(row));
+    }
+
+    let buf = b.finish();
+    legacy.apply_nxcb(&buf).expect("legacy stage3");
+    dod.apply_command_buffer(&buf).expect("dod stage3");
+    legacy.advance(0.0);
+    dod.advance(0.0);
+
+    // 1. Verify initial layout & world transforms match mechanical_port on all rows.
+    for &row in &row_ids {
+        let (l_wt, _) = legacy.world_transform(row);
+        let d_idx = dod.resolve_ref(DodRef::Id(row)).expect("row");
+        let d_wt = *dod.transforms.world(d_idx).values();
+        for c in 0..6 {
+            assert!(
+                (l_wt[c] - d_wt[c]).abs() < 1e-3,
+                "row {row} mat[{c}] mismatch: legacy={} dod={}",
+                l_wt[c],
+                d_wt[c]
+            );
+        }
+    }
+
+    // 2. Verify semantics snapshot matches row world bounds and hit-test finds row 1 at y=90.
+    let snap = dod.semantic_snapshot();
+    assert_eq!(snap.len(), 3);
+    assert_eq!(snap[0].label, "Row 0");
+    assert!((snap[1].bounds.min_y - 80.0).abs() < 1e-3);
+    assert!((snap[1].bounds.max_y - 160.0).abs() < 1e-3);
+    let r1 = dod.resolve_ref(DodRef::Id(row_ids[1])).unwrap();
+    assert_eq!(dod.hit_test(100.0, 90.0), Some(r1));
+
+    // 3. Scroll down by 80px -> row 1 moves to y=0..80, hit_test(100, 10) now hits row 1!
+    assert!(dod.scroll_wheel(100.0, 60.0, 0.0, 80.0));
+    dod.advance(0.016);
+    assert_eq!(dod.hit_test(100.0, 10.0), Some(r1));
+    let snap_after = dod.semantic_snapshot();
+    assert!((snap_after[1].bounds.min_y - 0.0).abs() < 1e-3);
+}

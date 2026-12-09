@@ -12,13 +12,16 @@ use nuxie_render_api::{Factory, FillRule, RenderImage, Renderer, StrokeCap, Stro
 
 use crate::draw_order::{DrawOrder, DrawStats};
 use crate::id::{
-    BoxId, CommandId, ImageId, NodeId, NodeIdx, ObjectRef, PaintId, PathId, ShapeId, StackingCtxId,
-    TextId, TextRunId, TextStyleId,
+    BoxId, CommandId, DragId, ImageId, NodeId, NodeIdx, ObjectRef, PaintId, PathId, ScrollId,
+    SemanticId, ShapeId, StackingCtxId, TextId, TextInputId, TextRunId, TextStyleId,
 };
+use crate::input::{InputTable, PointerOutcome};
 use crate::layout::{LayoutRect, LayoutSolveStats, LayoutTable};
 use crate::media::MediaTable;
 use crate::motion::{MotionAdvanceStats, MotionPart, MotionTable, MotionValue, PropertyWrite};
 use crate::nxcb::{BorrowedValue, CommandRecord, CommandStream, DecodeError};
+use crate::scroll::{ScrollAdvanceStats, ScrollTable};
+use crate::semantics::{SemanticNodeSnapshot, SemanticsTable};
 use crate::shape::{
     PaintKind, PaintOwner, PathKind, ShapeRebuildStats, ShapeTable, TYPE_FILL, TYPE_STROKE,
 };
@@ -65,6 +68,7 @@ pub struct BatchReceipt {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AdvanceStats {
     pub motion: MotionAdvanceStats,
+    pub scroll: ScrollAdvanceStats,
     pub layout: LayoutSolveStats,
     pub transforms_updated: usize,
     pub owes_time: bool,
@@ -218,12 +222,15 @@ pub struct Scene {
     pub texts: TextTable,
     pub media: MediaTable,
     pub motions: MotionTable,
+    pub scrolls: ScrollTable,
+    pub input: InputTable,
+    pub semantics: SemanticsTable,
     pub draw_order: DrawOrder,
     id_to_node: HashMap<CommandId, NodeId>,
     id_mark: CommandId,
     revision: u64,
     next_internal_motion_id: CommandId,
-    /// Follow-source live `(pos_x, travel_x, pos_y, travel_y)` samples keyed by source `NodeIdx`.
+    /// Optional manual follow-source overrides `(pos_x, travel_x, pos_y, travel_y)` keyed by source `NodeIdx`.
     follow_sources: HashMap<NodeIdx, (f32, f32, f32, f32)>,
     walk_scratch: Vec<(NodeIdx, bool, bool)>,
     retire_scratch: Vec<(NodeIdx, Option<CommandId>)>,
@@ -254,6 +261,9 @@ impl Scene {
             texts: TextTable::new(),
             media: MediaTable::new(),
             motions: MotionTable::new(),
+            scrolls: ScrollTable::new(),
+            input: InputTable::new(),
+            semantics: SemanticsTable::new(),
             draw_order: DrawOrder::new(),
             id_to_node: HashMap::new(),
             id_mark: 0,
@@ -381,6 +391,138 @@ impl Scene {
         true
     }
 
+    /// Reverse paint-order hit-test at artboard point `(x, y)`.
+    pub fn hit_test(&self, x: f32, y: f32) -> Option<NodeIdx> {
+        InputTable::hit_test(&self.tree, &self.transforms, &self.layout, x, y)
+    }
+
+    /// Dispatch pointer down at `(x, y)`.
+    pub fn pointer_down(&mut self, x: f32, y: f32) -> PointerOutcome {
+        self.input.pointer_down(
+            &self.tree,
+            &self.transforms,
+            &self.layout,
+            &mut self.scrolls,
+            x,
+            y,
+        )
+    }
+
+    /// Dispatch pointer move at `(x, y)` with frame step `dt`.
+    pub fn pointer_move(&mut self, x: f32, y: f32, dt: f32) -> PointerOutcome {
+        self.input.pointer_move(
+            &self.tree,
+            &self.transforms,
+            &self.layout,
+            &mut self.scrolls,
+            x,
+            y,
+            dt,
+        )
+    }
+
+    /// Dispatch pointer up at `(x, y)`.
+    pub fn pointer_up(&mut self, x: f32, y: f32) -> PointerOutcome {
+        self.input.pointer_up(
+            &self.tree,
+            &self.transforms,
+            &self.layout,
+            &mut self.scrolls,
+            x,
+            y,
+        )
+    }
+
+    /// Cancel any active pointer gesture.
+    pub fn pointer_cancel(&mut self) -> PointerOutcome {
+        self.input.pointer_cancel(&mut self.scrolls)
+    }
+
+    /// Dispatch a wheel scroll delta `(dx, dy)` at `(x, y)` to the nearest interactive scroll ancestor.
+    pub fn scroll_wheel(&mut self, x: f32, y: f32, dx: f32, dy: f32) -> bool {
+        let Some(mut cursor) = self.hit_test(x, y) else {
+            return false;
+        };
+        while cursor.is_some() {
+            if let Some(sid) = self.scrolls.scroll_for_node(cursor)
+                && self.scrolls.scroll_wheel(sid, dx, dy)
+            {
+                return true;
+            }
+            cursor = self.tree.parent(cursor);
+        }
+        false
+    }
+
+    /// Focus a target node (or clear focus with `None`).
+    pub fn set_focus(&mut self, target: Option<ObjectRef>) -> Option<NodeIdx> {
+        let idx = target.and_then(|r| self.resolve_ref(r));
+        self.input.set_focus(&self.tree, idx)
+    }
+
+    /// Move keyboard focus to the next (or previous) focusable node.
+    pub fn advance_focus(&mut self, reverse: bool) -> Option<NodeIdx> {
+        self.input.advance_focus(&self.tree, reverse)
+    }
+
+    /// Insert UTF-8 text into the currently focused `TextInput`.
+    pub fn insert_text(&mut self, text: &str) -> bool {
+        let Some(node) = self.input.focused_node() else {
+            return false;
+        };
+        if self.tree.kind(node) != NodeKind::TextInput {
+            return false;
+        }
+        let id = TextInputId(self.tree.payload(node));
+        self.input
+            .text_input_mut(id)
+            .is_some_and(|ti| ti.insert_str(text))
+    }
+
+    /// Apply backspace to the currently focused `TextInput`.
+    pub fn backspace(&mut self) -> bool {
+        let Some(node) = self.input.focused_node() else {
+            return false;
+        };
+        if self.tree.kind(node) != NodeKind::TextInput {
+            return false;
+        }
+        let id = TextInputId(self.tree.payload(node));
+        self.input
+            .text_input_mut(id)
+            .is_some_and(|ti| ti.backspace())
+    }
+
+    /// Apply forward delete to the currently focused `TextInput`.
+    pub fn delete_forward(&mut self) -> bool {
+        let Some(node) = self.input.focused_node() else {
+            return false;
+        };
+        if self.tree.kind(node) != NodeKind::TextInput {
+            return false;
+        }
+        let id = TextInputId(self.tree.payload(node));
+        self.input
+            .text_input_mut(id)
+            .is_some_and(|ti| ti.delete_forward())
+    }
+
+    /// Read the current text value of a `TextInput` node.
+    pub fn text_input_value(&self, target: ObjectRef) -> Option<&str> {
+        let idx = self.resolve_ref(target)?;
+        if self.tree.kind(idx) != NodeKind::TextInput {
+            return None;
+        }
+        let id = TextInputId(self.tree.payload(idx));
+        self.input.text_input(id).map(|ti| ti.text.as_str())
+    }
+
+    /// Build a flat preorder accessibility snapshot for platform bridges.
+    pub fn semantic_snapshot(&self) -> Vec<SemanticNodeSnapshot> {
+        self.semantics
+            .build_snapshot(&self.tree, &self.transforms, &self.layout, &self.input)
+    }
+
     /// Rebuild dirty vector geometry/paints/text outlines (O(dirty)) and emit
     /// draw commands directly into `renderer` via per-stacking-context [`DrawOrder`].
     pub fn draw(
@@ -399,6 +541,7 @@ impl Scene {
             &mut self.shapes,
             &self.texts,
             &self.media,
+            &self.input,
             renderer,
             factory,
         );
@@ -422,11 +565,24 @@ impl Scene {
 
     /// Advance the scene by `dt` seconds.
     ///
-    /// Runs active motions (`LinearAnimation`, `AnimationFollow`, `StateMachine`,
-    /// exits, spring flights), drops completed exits, solves incremental Taffy
-    /// layout only when dirty, and updates only dirty transform subtrees.
+    /// Solves incremental Taffy layout when dirty, advances scroll inertia and
+    /// child scroll offsets, runs active motions (`LinearAnimation`,
+    /// `AnimationFollow` sampling live scroll/drag sources, `StateMachine`,
+    /// exits, spring flights), drops completed exits, re-solves layout if
+    /// motions mutated styles, and updates only dirty transform subtrees.
     pub fn advance(&mut self, dt: f32) -> AdvanceStats {
+        let mut layout = self.layout.solve(
+            &mut self.tree,
+            &mut self.transforms,
+            &mut self.texts,
+            &mut self.media,
+        );
+        let mut scroll =
+            self.scrolls
+                .sync_and_advance(dt, &mut self.tree, &self.layout, &mut self.transforms);
+
         let follow_sources = &self.follow_sources;
+        let scrolls_ref = &self.scrolls;
         let tree_ref = &self.tree;
         let motion = self.motions.advance(
             dt,
@@ -435,6 +591,9 @@ impl Scene {
                     || tree_ref.flags(src_node).intersects(NodeFlags::ASLEEP)
                 {
                     return None;
+                }
+                if let Some(sample) = scrolls_ref.sample_follow_source(src_node, axis) {
+                    return Some(sample);
                 }
                 let &(px, tx, py, ty) = follow_sources.get(&src_node)?;
                 if axis == 1 {
@@ -472,20 +631,42 @@ impl Scene {
             }
         }
 
-        let layout = self.layout.solve(
+        let layout_after = self.layout.solve(
             &mut self.tree,
             &mut self.transforms,
             &mut self.texts,
             &mut self.media,
         );
+        if layout_after.taffy_ran {
+            layout.styles_synced = layout
+                .styles_synced
+                .saturating_add(layout_after.styles_synced);
+            layout.children_synced = layout
+                .children_synced
+                .saturating_add(layout_after.children_synced);
+            layout.rects_changed = layout
+                .rects_changed
+                .saturating_add(layout_after.rects_changed);
+            layout.taffy_ran = true;
+            let scroll_after = self.scrolls.sync_and_advance(
+                0.0,
+                &mut self.tree,
+                &self.layout,
+                &mut self.transforms,
+            );
+            scroll.offsets_applied = scroll
+                .offsets_applied
+                .saturating_add(scroll_after.offsets_applied);
+        }
         let transforms_updated = self
             .transforms
             .update_dirty(&mut self.tree, &mut self.walk_scratch);
         AdvanceStats {
             motion,
+            scroll,
             layout,
             transforms_updated,
-            owes_time: motion.owes_time,
+            owes_time: motion.owes_time || scroll.owes_time,
         }
     }
 
@@ -1060,6 +1241,42 @@ impl Scene {
                                     .mark_children_dirty(BoxId(self.tree.payload(parent_idx)));
                             }
                         }
+                        NodeKind::ScrollConstraint => {
+                            let mut cursor = parent_idx;
+                            while cursor.is_some() && !self.tree.kind(cursor).is_layout_box() {
+                                cursor = self.tree.parent(cursor);
+                            }
+                            if cursor.is_some() {
+                                let owner_box = BoxId(self.tree.payload(cursor));
+                                let scroll_id =
+                                    self.scrolls.alloc_scroll(node_id.idx, owner_box, cursor);
+                                self.tree.set_payload(node_id.idx, scroll_id.0);
+                                if let Some(flags) = self.tree.flags.get_mut(cursor.as_usize()) {
+                                    flags.insert(NodeFlags::HAS_SCROLL);
+                                }
+                            }
+                        }
+                        NodeKind::DraggableConstraint => {
+                            let drag_id = self.scrolls.alloc_drag(node_id.idx, parent_idx);
+                            self.tree.set_payload(node_id.idx, drag_id.0);
+                            if let Some(flags) = self.tree.flags.get_mut(parent_idx.as_usize()) {
+                                flags.insert(NodeFlags::HAS_DRAG);
+                            }
+                        }
+                        NodeKind::TextInput => {
+                            let ti_id = self.input.alloc_text_input(node_id.idx);
+                            self.tree.set_payload(node_id.idx, ti_id.0);
+                            if let Some(flags) = self.tree.flags.get_mut(node_id.idx.as_usize()) {
+                                flags.insert(NodeFlags::HAS_FOCUS);
+                            }
+                        }
+                        NodeKind::SemanticData => {
+                            let sem_id = self.semantics.alloc_semantic(node_id.idx, parent_idx);
+                            self.tree.set_payload(node_id.idx, sem_id.0);
+                            if let Some(flags) = self.tree.flags.get_mut(parent_idx.as_usize()) {
+                                flags.insert(NodeFlags::HAS_SEMANTICS);
+                            }
+                        }
                         _ => {}
                     }
                     self.id_to_node.insert(id, node_id);
@@ -1230,6 +1447,7 @@ impl Scene {
         }
         for &(r_idx, maybe_cid) in &self.retire_scratch {
             self.follow_sources.remove(&r_idx);
+            self.input.on_node_retired(r_idx);
             match self.tree.kind(r_idx) {
                 NodeKind::Box => {
                     self.layout.retire_box(BoxId(self.tree.payload(r_idx)));
@@ -1275,6 +1493,21 @@ impl Scene {
                     self.layout.retire_leaf(r_idx);
                     self.media.retire_image(ImageId(self.tree.payload(r_idx)));
                 }
+                NodeKind::ScrollConstraint => {
+                    self.scrolls
+                        .retire_scroll(ScrollId(self.tree.payload(r_idx)));
+                }
+                NodeKind::DraggableConstraint => {
+                    self.scrolls.retire_drag(DragId(self.tree.payload(r_idx)));
+                }
+                NodeKind::TextInput => {
+                    self.input
+                        .retire_text_input(TextInputId(self.tree.payload(r_idx)));
+                }
+                NodeKind::SemanticData => {
+                    self.semantics
+                        .retire_semantic(SemanticId(self.tree.payload(r_idx)));
+                }
                 _ => {}
             }
             if let Some(cid) = maybe_cid {
@@ -1294,9 +1527,37 @@ impl Scene {
             NodeKind::CssStyle => {
                 let owner_box = BoxId(self.tree.payload(idx));
                 let changed = self.layout.set_css_property(owner_box, property, value);
-                if changed && matches!(property, css_keys::OVERFLOW_X | css_keys::OVERFLOW_Y) {
-                    let ctx = self.tree.stacking_ctx(idx);
-                    self.mark_stacking_ctx_dirty(ctx);
+                if changed {
+                    if matches!(
+                        property,
+                        css_keys::OVERFLOW_X
+                            | css_keys::OVERFLOW_Y
+                            | css_keys::PRESS_BACKGROUND_COLOR
+                    ) {
+                        let ctx = self.tree.stacking_ctx(idx);
+                        self.mark_stacking_ctx_dirty(ctx);
+                    }
+                    if property == css_keys::PRESSABLE {
+                        let owner_node = self.tree.parent(idx);
+                        if owner_node.is_some()
+                            && let Some(flags) = self.tree.flags.get_mut(owner_node.as_usize())
+                        {
+                            flags.set(NodeFlags::PRESSABLE, self.layout.is_pressable(owner_box));
+                        }
+                    }
+                    if property == css_keys::VISIBILITY {
+                        let owner_node = self.tree.parent(idx);
+                        if owner_node.is_some()
+                            && let Some(flags) = self.tree.flags.get_mut(owner_node.as_usize())
+                        {
+                            flags.set(
+                                NodeFlags::HIDDEN_IN_PLACE,
+                                self.layout.is_css_hidden(owner_box),
+                            );
+                        }
+                        let ctx = self.tree.stacking_ctx(idx);
+                        self.mark_stacking_ctx_dirty(ctx);
+                    }
                 }
                 return changed;
             }
@@ -1368,6 +1629,35 @@ impl Scene {
                 let image_id = ImageId(self.tree.payload(idx));
                 if self.media.set_image_property(image_id, property, value) {
                     self.layout.mark_leaf_dirty(idx);
+                    return true;
+                }
+            }
+            NodeKind::ScrollConstraint => {
+                let scroll_id = ScrollId(self.tree.payload(idx));
+                if self.scrolls.set_scroll_property(scroll_id, property, value) {
+                    return true;
+                }
+            }
+            NodeKind::DraggableConstraint => {
+                let drag_id = DragId(self.tree.payload(idx));
+                if self.scrolls.set_drag_property(drag_id, property, value) {
+                    return true;
+                }
+            }
+            NodeKind::TextInput => {
+                let ti_id = TextInputId(self.tree.payload(idx));
+                if self.input.set_text_input_property(ti_id, property, value) {
+                    return true;
+                }
+            }
+            NodeKind::SemanticData => {
+                let sem_id = SemanticId(self.tree.payload(idx));
+                if self.semantics.set_property(sem_id, property, value) {
+                    if let Some(owner) = self.semantics.owner_node(sem_id)
+                        && let Some(flags) = self.tree.flags.get_mut(owner.as_usize())
+                    {
+                        flags.set(NodeFlags::HAS_FOCUS, self.semantics.is_focusable(sem_id));
+                    }
                     return true;
                 }
             }
@@ -2468,5 +2758,308 @@ mod tests {
             scene.resolve_ref(ObjectRef::Id(2)).is_none(),
             "exited element dropped"
         );
+    }
+
+    #[test]
+    fn stage3_hit_test_pressable_and_rounded_clip() {
+        use nuxie_render_api::RecordingFactory;
+
+        let mut scene = Scene::with_size(400.0, 400.0);
+        let mut b = NxcbBuilder::new();
+        // Clipped rounded container 100x100 at (0, 0) with border-radius 50% (circle)
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::OVERFLOW_X, 2)
+            .set_unsigned(ObjectRef::Id(2), css_keys::OVERFLOW_Y, 2)
+            .set_number(ObjectRef::Id(2), css_keys::RADIUS_TOP_LEFT_PERCENT, 50.0)
+            .set_number(
+                ObjectRef::Id(2),
+                css_keys::RADIUS_TOP_LEFT_PERCENT + 1,
+                50.0,
+            )
+            .set_number(
+                ObjectRef::Id(2),
+                css_keys::RADIUS_TOP_LEFT_PERCENT + 2,
+                50.0,
+            )
+            .set_number(
+                ObjectRef::Id(2),
+                css_keys::RADIUS_TOP_LEFT_PERCENT + 3,
+                50.0,
+            )
+            // Back pressable button covering 100x100
+            .create(3, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+            .create(4, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(3)), None)
+            .set_unsigned(ObjectRef::Id(4), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(4), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(4), css_keys::WIDTH_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(4), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(4), css_keys::HEIGHT_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(4), css_keys::PRESSABLE, 1)
+            .set_color(
+                ObjectRef::Id(4),
+                css_keys::PRESS_BACKGROUND_COLOR,
+                0x80ff_0000,
+            )
+            .set_number(ObjectRef::Id(4), css_keys::PRESS_OPACITY, 0.5)
+            .set_number(ObjectRef::Id(4), css_keys::PRESS_SCALE, 0.9)
+            // Front pressable button at (40, 40) size 40x40 (after box 3 so painted on top)
+            .create(
+                5,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Id(1)),
+                Some(ObjectRef::Id(3)),
+            )
+            .create(6, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(5)), None)
+            .set_unsigned(ObjectRef::Id(6), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(6), css_keys::INSET_TOP_KIND, 1)
+            .set_number(ObjectRef::Id(6), css_keys::INSET_TOP_KIND + 1, 40.0)
+            .set_unsigned(ObjectRef::Id(6), css_keys::INSET_TOP_KIND + 9, 1)
+            .set_number(ObjectRef::Id(6), css_keys::INSET_TOP_KIND + 10, 40.0)
+            .set_unsigned(ObjectRef::Id(6), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(6), css_keys::WIDTH_KIND + 1, 40.0)
+            .set_unsigned(ObjectRef::Id(6), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(6), css_keys::HEIGHT_KIND + 1, 40.0)
+            .set_unsigned(ObjectRef::Id(6), css_keys::PRESSABLE, 1);
+        scene.apply_command_buffer(&b.finish()).expect("stage3 hit");
+        scene.advance(0.0);
+
+        let idx3 = scene.resolve_ref(ObjectRef::Id(3)).expect("back");
+        let idx5 = scene.resolve_ref(ObjectRef::Id(5)).expect("front");
+
+        // Corner (2, 2) is clipped out by 50% circular border-radius!
+        assert_eq!(scene.hit_test(2.0, 2.0), None);
+        // Center (50, 50) hits front box 5 in reverse paint order.
+        assert_eq!(scene.hit_test(50.0, 50.0), Some(idx5));
+        // Inside circle but outside front box hits back box 3.
+        assert_eq!(scene.hit_test(25.0, 50.0), Some(idx3));
+
+        // Press down on back box -> pressed_node is Some(idx3), draws pressed overlay.
+        let down = scene.pointer_down(25.0, 50.0);
+        assert_eq!(down.pressed_node, Some(idx3));
+
+        let mut factory = RecordingFactory::new();
+        let mut renderer = factory.make_renderer();
+        let draw_pressed = scene.draw(&mut renderer, &mut factory);
+        assert_eq!(draw_pressed.draw.boxes_drawn, 1);
+        let rec = factory.canonical_recording().stream().to_owned();
+        assert!(
+            rec.contains("drawPath "),
+            "expected pressed background overlay draw:\n{rec}"
+        );
+
+        // Dragging outside clears pressed visual, dragging back restores it, pointer_up clicks.
+        let moved_out = scene.pointer_move(200.0, 200.0, 0.016);
+        assert_eq!(moved_out.pressed_node, None);
+        let moved_in = scene.pointer_move(25.0, 50.0, 0.016);
+        assert_eq!(moved_in.pressed_node, Some(idx3));
+        let up = scene.pointer_up(25.0, 50.0);
+        assert_eq!(up.clicked_node, Some(idx3));
+        assert_eq!(up.pressed_node, None);
+
+        // CSS visibility: hidden excludes box 5 from hit-testing!
+        let mut hide = NxcbBuilder::new();
+        hide.set_unsigned(ObjectRef::Id(6), css_keys::VISIBILITY, 1);
+        scene.apply_command_buffer(&hide.finish()).expect("hide");
+        assert_eq!(scene.hit_test(50.0, 50.0), Some(idx3));
+    }
+
+    #[test]
+    fn stage3_scroll_drag_inertia_and_live_follow() {
+        use crate::motion::{
+            PROP_ANIM_DURATION, PROP_ANIM_FPS, PROP_FOLLOW_AXIS, PROP_FOLLOW_RANGE_END,
+            PROP_FOLLOW_RANGE_START, PROP_FOLLOW_RANGE_UNIT, PROP_KEYED_OBJECT_ID,
+            PROP_KEYED_PROPERTY_KEY, PROP_KEYFRAME_DOUBLE_VALUE, PROP_KEYFRAME_FRAME,
+            PROP_KEYFRAME_INTERP_TYPE, TYPE_ANIMATION_FOLLOW, TYPE_KEYED_OBJECT,
+            TYPE_KEYED_PROPERTY, TYPE_KEYFRAME_DOUBLE, TYPE_LINEAR_ANIMATION,
+        };
+        use crate::scroll::{PROP_DRAG_DIRECTION, TYPE_SCROLL_CONSTRAINT};
+
+        let mut scene = Scene::with_size(300.0, 300.0);
+        let mut b = NxcbBuilder::new();
+        // Scrollable viewport 300x100 with 4 vertical rows of 100px -> max_scroll_y = 300.
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::FLEX_DIRECTION, 2)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 300.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::OVERFLOW_Y, 3)
+            .create(3, TYPE_SCROLL_CONSTRAINT, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(3), PROP_DRAG_DIRECTION, 1);
+
+        let mut next_id = 10u64;
+        let first_row_id = next_id;
+        let mut prev_row: Option<ObjectRef> = None;
+        for _ in 0..4 {
+            let row = next_id;
+            let style = next_id + 1;
+            next_id += 2;
+            b.create(row, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), prev_row)
+                .create(
+                    style,
+                    css_keys::LAYOUT_CSS_STYLE,
+                    Some(ObjectRef::Id(row)),
+                    None,
+                )
+                .set_unsigned(ObjectRef::Id(style), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(style), css_keys::WIDTH_KIND + 1, 300.0)
+                .set_unsigned(ObjectRef::Id(style), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(style), css_keys::HEIGHT_KIND + 1, 100.0)
+                .set_number(ObjectRef::Id(style), css_keys::FLEX_SHRINK, 0.0);
+            prev_row = Some(ObjectRef::Id(row));
+        }
+
+        // Progress indicator box driven live by AnimationFollow bound to scroll box 1!
+        let indicator_id = 50u64;
+        b.create(
+            indicator_id,
+            TYPE_LAYOUT_COMPONENT,
+            Some(ObjectRef::Loaded(0)),
+            None,
+        )
+        .create(60, TYPE_LINEAR_ANIMATION, None, None)
+        .set_unsigned(ObjectRef::Id(60), PROP_ANIM_FPS, 60)
+        .set_unsigned(ObjectRef::Id(60), PROP_ANIM_DURATION, 60)
+        .create(61, TYPE_ANIMATION_FOLLOW, None, None)
+        .set_unsigned(ObjectRef::Id(61), PROP_FOLLOW_AXIS, 0)
+        .set_unsigned(ObjectRef::Id(61), PROP_FOLLOW_RANGE_UNIT, 1) // Fraction 0..1
+        .set_number(ObjectRef::Id(61), PROP_FOLLOW_RANGE_START, 0.0)
+        .set_number(ObjectRef::Id(61), PROP_FOLLOW_RANGE_END, 1.0)
+        .create(62, TYPE_KEYED_OBJECT, None, None)
+        .set_unsigned(ObjectRef::Id(62), PROP_KEYED_OBJECT_ID, 0)
+        .create(63, TYPE_KEYED_PROPERTY, None, None)
+        .set_unsigned(
+            ObjectRef::Id(63),
+            PROP_KEYED_PROPERTY_KEY,
+            u32::from(PROP_NODE_X),
+        )
+        .create(64, TYPE_KEYFRAME_DOUBLE, None, None)
+        .set_unsigned(ObjectRef::Id(64), PROP_KEYFRAME_FRAME, 0)
+        .set_unsigned(ObjectRef::Id(64), PROP_KEYFRAME_INTERP_TYPE, 1)
+        .set_number(ObjectRef::Id(64), PROP_KEYFRAME_DOUBLE_VALUE, 0.0)
+        .create(65, TYPE_KEYFRAME_DOUBLE, None, None)
+        .set_unsigned(ObjectRef::Id(65), PROP_KEYFRAME_FRAME, 60)
+        .set_number(ObjectRef::Id(65), PROP_KEYFRAME_DOUBLE_VALUE, 300.0)
+        .play_follow(
+            70,
+            Some(ObjectRef::Id(1)),
+            ObjectRef::Id(60),
+            &[Some(ObjectRef::Id(indicator_id))],
+        );
+
+        scene.apply_command_buffer(&b.finish()).expect("scroll");
+        scene.advance(0.0);
+
+        let scroll_box = scene.resolve_ref(ObjectRef::Id(1)).expect("scroll box");
+        let first_row = scene
+            .resolve_ref(ObjectRef::Id(first_row_id))
+            .expect("row 0");
+        let indicator = scene.resolve_ref(ObjectRef::Id(indicator_id)).expect("ind");
+        let sid = scene
+            .scrolls
+            .scroll_for_node(scroll_box)
+            .expect("scroll id");
+        assert!((scene.scrolls.scroll(sid).unwrap().max_scroll_y() - 300.0).abs() < 1e-3);
+
+        // Drag upward by 60px over 0.05s -> offset_y = 60, velocity_y = 1200 px/s.
+        scene.pointer_down(50.0, 80.0);
+        let mv = scene.pointer_move(50.0, 20.0, 0.05);
+        assert_eq!(mv.scroll_active, Some(sid));
+        scene.advance(0.016);
+        let offset_after_drag = scene.scrolls.scroll(sid).unwrap().offset_y;
+        assert!((offset_after_drag - 60.0).abs() < 1e-2);
+        assert!((scene.transforms.world(first_row)[5] + 60.0).abs() < 1e-2);
+        assert!(
+            (scene.transforms.world(indicator)[4] - 60.0).abs() < 1e-2,
+            "AnimationFollow must sample live ScrollConstraint directly"
+        );
+
+        // Release -> inertia glides forward and reports owes_time = true.
+        scene.pointer_up(50.0, 20.0);
+        let glide = scene.advance(0.05);
+        assert!(glide.owes_time);
+        assert!(scene.scrolls.scroll(sid).unwrap().offset_y > offset_after_drag + 20.0);
+
+        // Wheel scroll clamps cleanly to max_scroll_y = 300.
+        assert!(scene.scroll_wheel(50.0, 50.0, 0.0, 500.0));
+        scene.advance(0.016);
+        assert!((scene.scrolls.scroll(sid).unwrap().offset_y - 300.0).abs() < 1e-3);
+        assert!((scene.transforms.world(indicator)[4] - 300.0).abs() < 1e-2);
+    }
+
+    #[test]
+    fn stage3_focus_text_input_and_semantics_snapshot() {
+        use crate::input::{
+            PROP_TEXT_INPUT_MAX_CHARS, PROP_TEXT_INPUT_MULTILINE,
+            PROP_TEXT_INPUT_SELECT_ALL_ON_FOCUS, PROP_TEXT_INPUT_TEXT, TYPE_TEXT_INPUT,
+        };
+        use crate::semantics::{
+            PROP_SEMANTIC_IS_FOCUSABLE, PROP_SEMANTIC_IS_HIDDEN, PROP_SEMANTIC_LABEL,
+            PROP_SEMANTIC_ROLE, STATE_BIT_FOCUSED, TYPE_SEMANTIC_DATA,
+        };
+
+        let mut scene = Scene::with_size(400.0, 200.0);
+        let mut b = NxcbBuilder::new();
+        // Focusable button with SemanticData
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 120.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 40.0)
+            .create(3, TYPE_SEMANTIC_DATA, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(3), PROP_SEMANTIC_ROLE, 1)
+            .set_text(ObjectRef::Id(3), PROP_SEMANTIC_LABEL, "Submit")
+            .set_bool(ObjectRef::Id(3), PROP_SEMANTIC_IS_FOCUSABLE, true)
+            // TextInput field (after box 1 so focus order is btn -> ti)
+            .create(
+                4,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Loaded(0)),
+                Some(ObjectRef::Id(1)),
+            )
+            .create(5, TYPE_TEXT_INPUT, Some(ObjectRef::Id(4)), None)
+            .set_text(ObjectRef::Id(5), PROP_TEXT_INPUT_TEXT, "Hi")
+            .set_bool(ObjectRef::Id(5), PROP_TEXT_INPUT_MULTILINE, false)
+            .set_unsigned(ObjectRef::Id(5), PROP_TEXT_INPUT_MAX_CHARS, 8)
+            .set_bool(ObjectRef::Id(5), PROP_TEXT_INPUT_SELECT_ALL_ON_FOCUS, true)
+            // Hidden semantic node (must be excluded from snapshot)
+            .create(
+                6,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Loaded(0)),
+                Some(ObjectRef::Id(4)),
+            )
+            .create(7, TYPE_SEMANTIC_DATA, Some(ObjectRef::Id(6)), None)
+            .set_text(ObjectRef::Id(7), PROP_SEMANTIC_LABEL, "Secret")
+            .set_bool(ObjectRef::Id(7), PROP_SEMANTIC_IS_HIDDEN, true);
+        scene.apply_command_buffer(&b.finish()).expect("sem");
+        scene.advance(0.0);
+
+        let btn = scene.resolve_ref(ObjectRef::Id(1)).expect("btn");
+        let ti = scene.resolve_ref(ObjectRef::Id(5)).expect("ti");
+
+        // Tab -> button focused -> snapshot includes Submit with live focused flag & bounds.
+        assert_eq!(scene.advance_focus(false), Some(btn));
+        let snap = scene.semantic_snapshot();
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].label, "Submit");
+        assert!(snap[0].focused);
+        assert_ne!(snap[0].state_flags & STATE_BIT_FOCUSED, 0);
+        assert!((snap[0].bounds.max_x - 120.0).abs() < 1e-3);
+        assert!((snap[0].bounds.max_y - 40.0).abs() < 1e-3);
+
+        // Tab -> TextInput focused with select_all_on_focus; typing replaces & respects max_chars.
+        assert_eq!(scene.advance_focus(false), Some(ti));
+        assert!(scene.insert_text("Hello\nWorld"));
+        assert_eq!(scene.text_input_value(ObjectRef::Id(5)), Some("HelloWor"));
+        assert!(scene.backspace());
+        assert_eq!(scene.text_input_value(ObjectRef::Id(5)), Some("HelloWo"));
     }
 }

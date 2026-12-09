@@ -29,6 +29,9 @@ pub enum NodeKind {
     CssStyle = 16,
     PaintColor = 17,
     TextStyleFeature = 18,
+    DraggableConstraint = 19,
+    TextInput = 20,
+    SemanticData = 21,
 }
 
 impl NodeKind {
@@ -49,6 +52,15 @@ impl NodeKind {
         }
         if def.is_a("ScrollConstraint") {
             return Some(Self::ScrollConstraint);
+        }
+        if def.is_a("DraggableConstraint") || def.is_a("DragSource") {
+            return Some(Self::DraggableConstraint);
+        }
+        if def.is_a("SemanticData") {
+            return Some(Self::SemanticData);
+        }
+        if def.is_a("TextInput") {
+            return Some(Self::TextInput);
         }
         if def.is_a("LayoutParticipant") {
             return Some(Self::LayoutParticipant);

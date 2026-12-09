@@ -4,12 +4,16 @@
 //! `Rc`/`RefCell`, zero full-scene rebuilds when only one stacking context
 //! changed.
 
-use nuxie_render_api::{Factory, Mat2D as RenderMat2D, Renderer};
+use nux_kernels::math::mat2d::Mat2D;
+use nuxie_render_api::{
+    BlendMode, Factory, Mat2D as RenderMat2D, RenderPaint, RenderPaintStyle, Renderer,
+};
 
 use crate::id::{BoxId, ImageId, NodeIdx, ShapeId, StackingCtxId, TextId};
+use crate::input::InputTable;
 use crate::layout::LayoutTable;
 use crate::media::MediaTable;
-use crate::shape::ShapeTable;
+use crate::shape::{ShapeTable, color_modulate_opacity};
 use crate::text::TextTable;
 use crate::transform::TransformTable;
 use crate::tree::{NodeFlags, NodeKind, TreeTable};
@@ -54,6 +58,7 @@ pub struct DrawStats {
 pub struct DrawOrder {
     ctxs: Vec<StackingCtx>,
     dirty_ctxs: Vec<StackingCtxId>,
+    pressed_overlay_paint: Option<Box<dyn RenderPaint>>,
 }
 
 impl DrawOrder {
@@ -65,6 +70,7 @@ impl DrawOrder {
                 dirty: true,
             }],
             dirty_ctxs: vec![StackingCtxId::ROOT],
+            pressed_overlay_paint: None,
         }
     }
 
@@ -132,6 +138,7 @@ impl DrawOrder {
         shapes: &mut ShapeTable,
         texts: &TextTable,
         media: &MediaTable,
+        input: &InputTable,
         renderer: &mut dyn Renderer,
         factory: &mut dyn Factory,
     ) -> DrawStats {
@@ -148,6 +155,7 @@ impl DrawOrder {
             shapes,
             texts,
             media,
+            input,
             renderer,
             factory,
             &mut stats,
@@ -165,6 +173,7 @@ impl DrawOrder {
         shapes: &mut ShapeTable,
         texts: &TextTable,
         media: &MediaTable,
+        input: &InputTable,
         renderer: &mut dyn Renderer,
         factory: &mut dyn Factory,
         stats: &mut DrawStats,
@@ -190,12 +199,23 @@ impl DrawOrder {
                     {
                         continue;
                     }
-                    let opacity = transforms.render_opacity(node);
+                    let pressed = input.pressed_node() == Some(node);
+                    let press_opacity = if pressed {
+                        layout.press_opacity(box_id).unwrap_or(1.0)
+                    } else {
+                        1.0
+                    };
+                    let opacity = transforms.render_opacity(node) * press_opacity;
                     if opacity <= 0.0 {
                         continue;
                     }
+                    let press_bg = if pressed {
+                        layout.press_bg_color(box_id)
+                    } else {
+                        None
+                    };
                     let paint_count = layout.box_paints(box_id).len();
-                    if paint_count == 0 {
+                    if paint_count == 0 && press_bg.is_none() {
                         continue;
                     }
                     for pi in 0..paint_count {
@@ -205,7 +225,18 @@ impl DrawOrder {
                             shapes.ensure_paint_opacity(paint_id, opacity, factory);
                         }
                     }
-                    let world = transforms.world(node);
+                    let mut world = transforms.world(node);
+                    if pressed
+                        && let Some(ps) = layout.press_scale(box_id)
+                        && (ps - 1.0).abs() > 1e-6
+                    {
+                        let rect = layout.solved_rect(box_id);
+                        let cx = rect.width * 0.5;
+                        let cy = rect.height * 0.5;
+                        let scale_about_center =
+                            Mat2D::new(ps, 0.0, 0.0, ps, cx * (1.0 - ps), cy * (1.0 - ps));
+                        world = world * scale_about_center;
+                    }
                     layout.ensure_box_render_path(box_id, factory);
                     let Some(render_path) = layout.box_render_path(box_id) else {
                         continue;
@@ -224,6 +255,19 @@ impl DrawOrder {
                         renderer.save();
                         renderer.transform(RenderMat2D(*world.values()));
                         renderer.draw_path(render_path, render_paint);
+                        renderer.restore();
+                        drew_any = true;
+                    }
+                    if let Some(bg_color) = press_bg {
+                        let overlay = self
+                            .pressed_overlay_paint
+                            .get_or_insert_with(|| factory.make_render_paint());
+                        overlay.style(RenderPaintStyle::Fill);
+                        overlay.color(color_modulate_opacity(bg_color, opacity));
+                        overlay.blend_mode(BlendMode::SrcOver);
+                        renderer.save();
+                        renderer.transform(RenderMat2D(*world.values()));
+                        renderer.draw_path(render_path, overlay.as_ref());
                         renderer.restore();
                         drew_any = true;
                     }
@@ -392,7 +436,7 @@ impl DrawOrder {
                 }
                 DrawOp::ChildCtx(child_ctx) => {
                     self.draw_ctx(
-                        child_ctx, tree, transforms, layout, shapes, texts, media, renderer,
+                        child_ctx, tree, transforms, layout, shapes, texts, media, input, renderer,
                         factory, stats,
                     );
                 }
@@ -428,7 +472,9 @@ fn collect_subtree_ops(
                         || layout.box_clips_overflow(BoxId(tree.payload(child))));
                 if kind == NodeKind::Box {
                     let box_id = BoxId(tree.payload(child));
-                    if !layout.box_paints(box_id).is_empty() {
+                    if !layout.box_paints(box_id).is_empty()
+                        || layout.press_bg_color(box_id).is_some()
+                    {
                         out.push(DrawOp::BoxPaint {
                             node: child,
                             box_id,
@@ -476,6 +522,9 @@ fn collect_subtree_ops(
                         | NodeKind::TextStyleAxis
                         | NodeKind::TextStyleFeature
                         | NodeKind::Image
+                        | NodeKind::ScrollConstraint
+                        | NodeKind::DraggableConstraint
+                        | NodeKind::SemanticData
                 ) {
                     collect_subtree_ops(tree, layout, child, current_ctx, out);
                 }

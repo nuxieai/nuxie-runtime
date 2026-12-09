@@ -6236,14 +6236,23 @@ impl LayoutComponent {
         Some(height)
     }
 
-    /// Our layer (Stage 8): measure the intrinsic height of an empty-surface
-    /// root artboard's active top content at `width`.
+    /// Our layer (Stage 8, UNIV-8344): measure the intrinsic height of an
+    /// empty-surface root artboard's active top content at `width`.
     ///
-    /// - When awake layout children exist, measures ONLY the topmost (last)
-    ///   awake layout child inside a scratch BFC wrapper matching the root's
-    ///   block container at `(width, auto)`, normalizing a `position: absolute`
-    ///   sheet root into flow so its content height is preserved and stacked
-    ///   lower rows never sum into the result.
+    /// - Filters awake layout children by excluding `Display::None` nodes.
+    /// - If the topmost (last) visible awake layout child is `Position::Absolute`,
+    ///   measures ONLY that topmost overlay/sheet child inside a scratch BFC
+    ///   wrapper matching artboard 0 at `(width, auto)`, converting it to
+    ///   `Position::Relative` while preserving horizontal `inset` (`left`/`right`)
+    ///   constraints on `width: auto` roots so wrapping content wraps at the
+    ///   inset width and vertical `top`/`bottom` insets do not distort intrinsic
+    ///   height.
+    /// - If the topmost visible awake layout child is in-flow (`Position::Relative`),
+    ///   measures the contiguous trailing run of visible awake in-flow children
+    ///   inside the scratch BFC wrapper so multi-root sheets (e.g. sibling header
+    ///   and body boxes) sum their flow height accurately.
+    /// - If awake layout children exist but every one is `Display::None`, returns
+    ///   `Height(0.0)` (matching a `.riv` Screen whose content is hidden).
     /// - When no awake layout children exist, falls back to anonymous measured
     ///   CSS content directly under the root (e.g. a direct `Text` child) when
     ///   `has_css_content_item` is true; otherwise reports `Empty`.
@@ -6252,8 +6261,9 @@ impl LayoutComponent {
         width: f32,
     ) -> EmptySurfaceContentHeight {
         use taffy::geometry::Point;
-        use taffy::prelude::{Position, Rect, TaffyTree};
+        use taffy::prelude::{Display, LengthPercentageAuto, Position, Rect, TaffyTree};
         use taffy::style::Overflow;
+        use taffy::util::MaybeResolve;
 
         let providers = Self::layout_providers_nested_with_solo(root_owner, false, None);
         if providers.is_empty() {
@@ -6311,7 +6321,7 @@ impl LayoutComponent {
         enum Prepared {
             Cached(f32),
             Scratch {
-                top_child_id: taffy::prelude::NodeId,
+                cache_id: taffy::prelude::NodeId,
                 scratch: TaffyTree<crate::source::layout::layout_tree::LayoutNodeContext>,
                 scratch_root: taffy::prelude::NodeId,
             },
@@ -6325,19 +6335,27 @@ impl LayoutComponent {
                     .get_node_context(tree.root)
                     .map(|ctx| ctx.virtual_items.as_slice())
                     .unwrap_or(&[]);
-                let top_child_id = tree
+                let visible_children: Vec<taffy::prelude::NodeId> = tree
                     .taffy
                     .children(tree.root)
                     .ok()?
                     .into_iter()
-                    .rev()
-                    .find(|child| {
+                    .filter(|child| {
                         !virtual_items.contains(child)
                             && tree
                                 .taffy
                                 .get_node_context(*child)
                                 .is_none_or(|ctx| ctx.kind != LayoutNodeKind::Content)
-                    })?;
+                            && tree
+                                .taffy
+                                .style(*child)
+                                .is_ok_and(|style| style.display != Display::None)
+                    })
+                    .collect();
+                let Some(&top_child_id) = visible_children.last() else {
+                    // Awake layout children exist, but every one currently has display: none.
+                    return Some(Prepared::Cached(0.0));
+                };
                 if let Some((_, _, h)) = tree
                     .intrinsic_height
                     .filter(|(id, w, _)| *id == top_child_id && *w == width.to_bits())
@@ -6345,12 +6363,15 @@ impl LayoutComponent {
                     return Some(Prepared::Cached(h));
                 }
 
+                let top_is_absolute =
+                    tree.taffy.style(top_child_id).ok()?.position == Position::Absolute;
+
                 let mut scratch = TaffyTree::new();
                 scratch.disable_rounding();
                 let mut root_style = tree.taffy.style(tree.root).ok()?.clone();
                 Self::intrinsic_height_root_style(&mut root_style, width);
-                // Establish a BFC so the top child's vertical margins contribute
-                // to the wrapper's solved height instead of collapsing out.
+                // Establish a BFC so the active sheet's outer vertical margins
+                // contribute to the wrapper's solved height instead of collapsing out.
                 root_style.overflow = Point {
                     x: Overflow::Hidden,
                     y: Overflow::Hidden,
@@ -6361,16 +6382,61 @@ impl LayoutComponent {
                         .ok()?,
                     None => scratch.new_leaf(root_style).ok()?,
                 };
-                let child_node = Self::copy_taffy_subtree(&tree.taffy, top_child_id, &mut scratch)?;
-                let mut child_style = scratch.style(child_node).ok()?.clone();
-                if child_style.position == Position::Absolute {
+
+                let scratch_children = if top_is_absolute {
+                    let child_node =
+                        Self::copy_taffy_subtree(&tree.taffy, top_child_id, &mut scratch)?;
+                    let mut child_style = scratch.style(child_node).ok()?.clone();
+                    let calc = |_: *const (), _: f32| 0.0;
+                    if child_style.size.width.is_auto() {
+                        let left_inset = child_style.inset.left.maybe_resolve(Some(width), calc);
+                        let right_inset = child_style.inset.right.maybe_resolve(Some(width), calc);
+                        if left_inset.is_some() || right_inset.is_some() {
+                            let m_left = child_style
+                                .margin
+                                .left
+                                .maybe_resolve(Some(width), calc)
+                                .unwrap_or(0.0);
+                            let m_right = child_style
+                                .margin
+                                .right
+                                .maybe_resolve(Some(width), calc)
+                                .unwrap_or(0.0);
+                            if let Some(l) = left_inset {
+                                child_style.margin.left = LengthPercentageAuto::length(l + m_left);
+                            }
+                            if let Some(r) = right_inset {
+                                child_style.margin.right =
+                                    LengthPercentageAuto::length(r + m_right);
+                            }
+                        }
+                    }
                     child_style.position = Position::Relative;
                     child_style.inset = Rect::auto();
                     scratch.set_style(child_node, child_style).ok()?;
-                }
-                scratch.set_children(scratch_root, &[child_node]).ok()?;
+                    vec![child_node]
+                } else {
+                    // Measure the contiguous trailing run of visible awake in-flow
+                    // children so multi-root sheets sum their flow height accurately.
+                    let run_start = visible_children
+                        .iter()
+                        .rposition(|child| {
+                            tree.taffy
+                                .style(*child)
+                                .is_ok_and(|style| style.position == Position::Absolute)
+                        })
+                        .map_or(0, |pos| pos + 1);
+                    visible_children[run_start..]
+                        .iter()
+                        .map(|&child_id| {
+                            Self::copy_taffy_subtree(&tree.taffy, child_id, &mut scratch)
+                        })
+                        .collect::<Option<Vec<_>>>()?
+                };
+
+                scratch.set_children(scratch_root, &scratch_children).ok()?;
                 Some(Prepared::Scratch {
-                    top_child_id,
+                    cache_id: top_child_id,
                     scratch,
                     scratch_root,
                 })
@@ -6380,12 +6446,12 @@ impl LayoutComponent {
         match prepared {
             Some(Prepared::Cached(height)) => EmptySurfaceContentHeight::Height(height),
             Some(Prepared::Scratch {
-                top_child_id,
+                cache_id,
                 scratch,
                 scratch_root,
             }) => match Self::solve_scratch_intrinsic_height(
                 root_owner,
-                top_child_id,
+                cache_id,
                 scratch,
                 scratch_root,
                 width,

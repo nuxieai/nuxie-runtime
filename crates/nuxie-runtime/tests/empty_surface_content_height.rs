@@ -476,7 +476,7 @@ fn empty_surface_content_height_tracks_awake_roots_scroll_sleep_and_resize() {
 }
 
 #[test]
-fn empty_surface_content_height_measures_top_awake_row_not_sum_and_handles_absolute_and_margins() {
+fn empty_surface_content_height_handles_multi_root_absolute_overlays_display_none_and_margins() {
     let mut factory = PersistentFactory::new(RecordingFactory::new());
     let file = File::new_empty_surface(
         RuntimeFactoryHandle::from_factory(&mut factory).expect("factory"),
@@ -484,6 +484,9 @@ fn empty_surface_content_height_measures_top_awake_row_not_sum_and_handles_absol
         400.0,
         None,
     );
+    file.with_file_mut(|f| {
+        assert_eq!(f.register_font("body-font", FONT), Ok((0, true)));
+    });
     let mut board = ArtboardInstance::from_native(file, 0).expect("empty surface artboard");
     let root = board.native_handle();
     let machine = board
@@ -499,10 +502,10 @@ fn empty_surface_content_height_measures_top_awake_row_not_sum_and_handles_absol
         })))
         .expect("set driver");
 
-    // 1. Two awake stacked rows simultaneously (bottom = 600, top = 160):
-    //    content_height must return the topmost awake row (160), NOT their sum (760).
-    let mut stacked = column_commands(100, ObjectRef::Loaded(0), None, 0.0, 0.0, &[600.0]);
-    stacked.extend(column_commands(
+    // 1. Multi-root in-flow sheet (80pt header + 160pt body under artboard 0):
+    //    both in-flow sibling roots contribute to the sheet's height (80 + 160 = 240).
+    let mut multi_root = column_commands(100, ObjectRef::Loaded(0), None, 0.0, 0.0, &[80.0]);
+    multi_root.extend(column_commands(
         200,
         ObjectRef::Loaded(0),
         Some(ObjectRef::Id(100)),
@@ -510,56 +513,57 @@ fn empty_surface_content_height_measures_top_awake_row_not_sum_and_handles_absol
         12.0,
         &[40.0, 60.0],
     ));
-    pending.borrow_mut().push(stacked);
+    pending.borrow_mut().push(multi_root);
     player
         .step(&mut board, &mut playback, Step::default(), &[], None)
-        .expect("settle two awake rows");
+        .expect("settle multi-root sheet");
 
     let serial = root.with_artboard(|b| b.change_serial());
-    let top_height = player.content_height(&board).expect("top awake height");
+    let multi_height = player.content_height(&board).expect("multi-root height");
     assert!(
-        (top_height - 160.0).abs() < 0.05,
-        "must measure only the topmost awake row (160), not sum (760): got {top_height}"
+        (multi_height - 240.0).abs() < 0.05,
+        "multi-root in-flow sheet must measure 80 + 160 = 240, not 160: got {multi_height}"
     );
     assert_eq!(root.with_artboard(|b| b.change_serial()), serial);
 
-    // Moving the 600pt row to the top makes it the measured row.
-    pending.borrow_mut().push(vec![Command::Move {
-        id: ObjectRef::Id(100),
-        parent: ObjectRef::Loaded(0),
-        after: Some(ObjectRef::Id(200)),
-    }]);
+    // 2. Trailing display: none root after visible in-flow content:
+    //    must skip display: none and still measure 240 (not 0).
+    let mut hidden_trailing = column_commands(
+        250,
+        ObjectRef::Loaded(0),
+        Some(ObjectRef::Id(200)),
+        0.0,
+        0.0,
+        &[50.0],
+    );
+    hidden_trailing.push(Command::Set {
+        object: ObjectRef::Id(252),
+        property: prop("LayoutCssStyle", "display"),
+        value: CommandValue::Unsigned(3), // Display::None
+    });
+    pending.borrow_mut().push(hidden_trailing);
     player
         .step(&mut board, &mut playback, Step::default(), &[], None)
-        .expect("move 600pt row to top");
-    let moved_height = player.content_height(&board).expect("moved top height");
+        .expect("settle trailing display: none");
+    let with_hidden = player
+        .content_height(&board)
+        .expect("height ignoring trailing display: none");
     assert!(
-        (moved_height - 600.0).abs() < 0.05,
-        "after moving 600pt row to top, expected 600: got {moved_height}"
+        (with_hidden - 240.0).abs() < 0.05,
+        "trailing display: none root must be ignored (expected 240): got {with_hidden}"
     );
 
-    // Sleeping the top 600pt row reveals the 160pt row beneath it.
-    pending.borrow_mut().push(vec![Command::Sleep {
-        ids: vec![ObjectRef::Id(100)],
-        asleep: true,
-    }]);
-    player
-        .step(&mut board, &mut playback, Step::default(), &[], None)
-        .expect("sleep 600pt row");
-    let revealed = player.content_height(&board).expect("revealed height");
-    assert!((revealed - 160.0).abs() < 0.05, "{revealed}");
-
-    // 2. Lone position: absolute sheet root (inset: 0) with 160pt of content:
-    //    must return 160, NOT 0.
-    let mut abs_cmds = column_commands(
+    // 3. Awake position: absolute top sheet (160pt, inset: 0) over awake in-flow
+    //    rows beneath it (240pt): measures ONLY the topmost absolute sheet (160, not 400).
+    let mut abs_top = column_commands(
         300,
         ObjectRef::Loaded(0),
-        Some(ObjectRef::Id(100)),
+        Some(ObjectRef::Id(250)),
         24.0,
         12.0,
         &[40.0, 60.0],
     );
-    abs_cmds.extend([
+    abs_top.extend([
         Command::Set {
             object: ObjectRef::Id(302),
             property: prop("LayoutCssStyle", "position"),
@@ -605,24 +609,79 @@ fn empty_surface_content_height_measures_top_awake_row_not_sum_and_handles_absol
             property: prop("LayoutCssStyle", "insetRight"),
             value: CommandValue::Number(0.0),
         },
-        Command::Sleep {
-            ids: vec![ObjectRef::Id(200)],
-            asleep: true,
-        },
     ]);
-    pending.borrow_mut().push(abs_cmds);
+    pending.borrow_mut().push(abs_top);
     player
         .step(&mut board, &mut playback, Step::default(), &[], None)
-        .expect("settle lone absolute sheet");
-    let abs_height = player
+        .expect("settle absolute top sheet over awake in-flow rows");
+    let abs_over_inflow = player
         .content_height(&board)
-        .expect("absolute sheet height");
+        .expect("absolute top sheet height");
     assert!(
-        (abs_height - 160.0).abs() < 0.05,
-        "lone position: absolute sheet must measure 160, not 0: got {abs_height}"
+        (abs_over_inflow - 160.0).abs() < 0.05,
+        "awake absolute top sheet over awake in-flow rows must measure 160: got {abs_over_inflow}"
     );
 
-    // 3. Top sheet root with vertical margins (12 top + 132 content + 16 bottom = 160).
+    // Push a second awake position: absolute sheet (600pt) on top: measures 600, not 760.
+    let mut abs_tall = column_commands(
+        350,
+        ObjectRef::Loaded(0),
+        Some(ObjectRef::Id(300)),
+        0.0,
+        0.0,
+        &[600.0],
+    );
+    abs_tall.push(Command::Set {
+        object: ObjectRef::Id(352),
+        property: prop("LayoutCssStyle", "position"),
+        value: CommandValue::Unsigned(2), // absolute
+    });
+    pending.borrow_mut().push(abs_tall);
+    player
+        .step(&mut board, &mut playback, Step::default(), &[], None)
+        .expect("settle second absolute sheet on top");
+    let abs_tall_height = player
+        .content_height(&board)
+        .expect("topmost absolute sheet height");
+    assert!(
+        (abs_tall_height - 600.0).abs() < 0.05,
+        "topmost absolute sheet must measure 600: got {abs_tall_height}"
+    );
+
+    // Moving the 160pt absolute sheet back to top makes it the measured row again.
+    pending.borrow_mut().push(vec![Command::Move {
+        id: ObjectRef::Id(300),
+        parent: ObjectRef::Loaded(0),
+        after: Some(ObjectRef::Id(350)),
+    }]);
+    player
+        .step(&mut board, &mut playback, Step::default(), &[], None)
+        .expect("move 160pt absolute sheet to top");
+    let moved_abs = player
+        .content_height(&board)
+        .expect("moved absolute height");
+    assert!((moved_abs - 160.0).abs() < 0.05, "{moved_abs}");
+
+    // Sleep all lower roots so the 160pt absolute sheet is the lone awake root: still 160 (not 0).
+    pending.borrow_mut().push(vec![Command::Sleep {
+        ids: vec![
+            ObjectRef::Id(100),
+            ObjectRef::Id(200),
+            ObjectRef::Id(250),
+            ObjectRef::Id(350),
+        ],
+        asleep: true,
+    }]);
+    player
+        .step(&mut board, &mut playback, Step::default(), &[], None)
+        .expect("sleep lower roots leaving lone absolute sheet");
+    let lone_abs = player.content_height(&board).expect("lone absolute height");
+    assert!(
+        (lone_abs - 160.0).abs() < 0.05,
+        "lone position: absolute sheet must measure 160, not 0: got {lone_abs}"
+    );
+
+    // 4. Top sheet root with vertical margins (12 top + 132 content + 16 bottom = 160).
     let mut margin_cmds = column_commands(
         400,
         ObjectRef::Loaded(0),
@@ -663,6 +722,205 @@ fn empty_surface_content_height_measures_top_awake_row_not_sum_and_handles_absol
     assert!(
         (margin_height - 160.0).abs() < 0.05,
         "top sheet vertical margins must be included (12 + 132 + 16 = 160): got {margin_height}"
+    );
+
+    // 5. Awake root that is only display: none (no visible awake siblings) returns 0.0.
+    pending.borrow_mut().push(vec![
+        Command::Sleep {
+            ids: vec![ObjectRef::Id(300), ObjectRef::Id(400)],
+            asleep: true,
+        },
+        Command::Sleep {
+            ids: vec![ObjectRef::Id(250)],
+            asleep: false,
+        },
+    ]);
+    player
+        .step(&mut board, &mut playback, Step::default(), &[], None)
+        .expect("settle only display: none root");
+    let only_hidden = player
+        .content_height(&board)
+        .expect("only display: none root returns 0");
+    assert!(only_hidden.abs() < 0.05, "{only_hidden}");
+
+    // 6. position: absolute sheet with horizontal insets (left: 48px, right: 48px, width: auto)
+    //    on a 390pt surface must wrap text at 294pt (NOT 390pt).
+    let sample_text =
+        "One two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen.";
+    let make_text_box = |base: u64, after: ObjectRef, extra: Vec<Command>| {
+        let mut cmds = vec![
+            Command::Create {
+                id: base,
+                kind: kind("LayoutComponent"),
+                parent: Some(ObjectRef::Loaded(0)),
+                after: Some(after),
+            },
+            Command::Create {
+                id: base + 1,
+                kind: kind("LayoutComponentStyle"),
+                parent: Some(ObjectRef::Id(base)),
+                after: None,
+            },
+            Command::Create {
+                id: base + 2,
+                kind: kind("LayoutCssStyle"),
+                parent: Some(ObjectRef::Id(base)),
+                after: Some(ObjectRef::Id(base + 1)),
+            },
+            Command::Set {
+                object: ObjectRef::Id(base),
+                property: prop("LayoutComponent", "styleId"),
+                value: CommandValue::Id(ObjectRef::Id(base + 1)),
+            },
+            Command::Create {
+                id: base + 3,
+                kind: kind("Text"),
+                parent: Some(ObjectRef::Id(base)),
+                after: Some(ObjectRef::Id(base + 2)),
+            },
+            Command::Set {
+                object: ObjectRef::Id(base + 3),
+                property: prop("Text", "sizingValue"),
+                value: CommandValue::Unsigned(1), // autoHeight
+            },
+            Command::Create {
+                id: base + 4,
+                kind: kind("TextStylePaint"),
+                parent: Some(ObjectRef::Id(base + 3)),
+                after: None,
+            },
+            Command::Set {
+                object: ObjectRef::Id(base + 4),
+                property: prop("TextStyle", "fontSize"),
+                value: CommandValue::Number(18.0),
+            },
+            Command::Set {
+                object: ObjectRef::Id(base + 4),
+                property: prop("TextStyle", "fontAssetId"),
+                value: CommandValue::Asset("body-font".to_owned()),
+            },
+            Command::Create {
+                id: base + 5,
+                kind: kind("TextValueRun"),
+                parent: Some(ObjectRef::Id(base + 3)),
+                after: Some(ObjectRef::Id(base + 4)),
+            },
+            Command::Set {
+                object: ObjectRef::Id(base + 5),
+                property: prop("TextValueRun", "styleId"),
+                value: CommandValue::Id(ObjectRef::Id(base + 4)),
+            },
+            Command::Set {
+                object: ObjectRef::Id(base + 5),
+                property: prop("TextValueRun", "text"),
+                value: CommandValue::Text(sample_text.to_owned()),
+            },
+        ];
+        cmds.extend(extra);
+        cmds
+    };
+
+    // Baseline A: full 390pt width.
+    let full_text = make_text_box(600, ObjectRef::Id(400), vec![]);
+    pending.borrow_mut().push(full_text);
+    player
+        .step(&mut board, &mut playback, Step::default(), &[], None)
+        .expect("settle full-width text baseline");
+    let full_390_height = player.content_height(&board).expect("390pt text height");
+
+    // Baseline B: explicit 294pt width (390 - 48 - 48).
+    let ref_294 = make_text_box(
+        620,
+        ObjectRef::Id(600),
+        vec![
+            Command::Set {
+                object: ObjectRef::Id(622),
+                property: prop("LayoutCssStyle", "widthKind"),
+                value: CommandValue::Unsigned(1),
+            },
+            Command::Set {
+                object: ObjectRef::Id(622),
+                property: prop("LayoutCssStyle", "width"),
+                value: CommandValue::Number(294.0),
+            },
+            Command::Sleep {
+                ids: vec![ObjectRef::Id(600)],
+                asleep: true,
+            },
+        ],
+    );
+    pending.borrow_mut().push(ref_294);
+    player
+        .step(&mut board, &mut playback, Step::default(), &[], None)
+        .expect("settle 294pt text reference");
+    let ref_294_height = player.content_height(&board).expect("294pt text height");
+    assert!(
+        ref_294_height > full_390_height + 10.0,
+        "fixture text must wrap taller at 294pt than 390pt: 390={full_390_height}, 294={ref_294_height}"
+    );
+
+    // Subject: position: absolute; width: auto; left: 48px; right: 48px; top: 0; bottom: 0.
+    let inset_abs = make_text_box(
+        640,
+        ObjectRef::Id(620),
+        vec![
+            Command::Set {
+                object: ObjectRef::Id(642),
+                property: prop("LayoutCssStyle", "position"),
+                value: CommandValue::Unsigned(2), // absolute
+            },
+            Command::Set {
+                object: ObjectRef::Id(642),
+                property: prop("LayoutCssStyle", "insetLeftKind"),
+                value: CommandValue::Unsigned(1),
+            },
+            Command::Set {
+                object: ObjectRef::Id(642),
+                property: prop("LayoutCssStyle", "insetLeft"),
+                value: CommandValue::Number(48.0),
+            },
+            Command::Set {
+                object: ObjectRef::Id(642),
+                property: prop("LayoutCssStyle", "insetRightKind"),
+                value: CommandValue::Unsigned(1),
+            },
+            Command::Set {
+                object: ObjectRef::Id(642),
+                property: prop("LayoutCssStyle", "insetRight"),
+                value: CommandValue::Number(48.0),
+            },
+            Command::Set {
+                object: ObjectRef::Id(642),
+                property: prop("LayoutCssStyle", "insetTopKind"),
+                value: CommandValue::Unsigned(1),
+            },
+            Command::Set {
+                object: ObjectRef::Id(642),
+                property: prop("LayoutCssStyle", "insetTop"),
+                value: CommandValue::Number(0.0),
+            },
+            Command::Set {
+                object: ObjectRef::Id(642),
+                property: prop("LayoutCssStyle", "insetBottomKind"),
+                value: CommandValue::Unsigned(1),
+            },
+            Command::Set {
+                object: ObjectRef::Id(642),
+                property: prop("LayoutCssStyle", "insetBottom"),
+                value: CommandValue::Number(0.0),
+            },
+        ],
+    );
+    pending.borrow_mut().push(inset_abs);
+    player
+        .step(&mut board, &mut playback, Step::default(), &[], None)
+        .expect("settle inset absolute sheet");
+    let inset_abs_height = player
+        .content_height(&board)
+        .expect("inset absolute sheet height");
+    assert!(
+        (inset_abs_height - ref_294_height).abs() < 0.05,
+        "position: absolute; left: 48; right: 48 on 390pt surface must wrap at 294pt ({ref_294_height}), not 390pt ({full_390_height}): got {inset_abs_height}"
     );
 }
 

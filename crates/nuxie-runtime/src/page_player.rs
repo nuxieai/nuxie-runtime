@@ -1985,9 +1985,10 @@ impl PagePlayer {
     /// Intrinsic height in points of the top expanded Screen at the page
     /// width: the last awake row of the page's list (`screens` or a driver
     /// page's keyed list), or, on a command-built empty surface
-    /// (`File::new_empty_surface`), the topmost awake layout child (or direct
-    /// anonymous measured content under the root artboard when no layout
-    /// children are awake).
+    /// (`File::new_empty_surface`), the active top sheet content (the topmost
+    /// visible awake `position: absolute` child, or the trailing run of visible
+    /// awake in-flow children, or direct anonymous measured content under the
+    /// root artboard when no layout children are awake).
     pub fn content_height(&self, artboard: &ArtboardInstance) -> Result<f32, Error> {
         use source::{
             artboard_component_list::ArtboardComponentList,

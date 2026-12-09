@@ -355,18 +355,16 @@ pub fn pump_run_loop(seconds: f64) -> Result<(), AppleError> {
 /// Upload must use the same persistent factory used to import the scene.
 pub struct AppleScenePlayer {
     scene: crate::scene::ScenePlayer<ApplePlayer>,
-    source: String,
     source_generation: u64,
-    last_asset: Option<crate::scene::VideoAssetSource>,
-    has_host_resolved_external: bool,
     embedded_cache: Option<(std::path::PathBuf, usize)>,
     source_resolver: Option<crate::scene::SourceResolver>,
     policy: AudioPolicy,
     ownership: AudioSessionOwnership,
     max_frame_bytes: usize,
     clock: std::time::Instant,
-    // Declared after player so the decoder closes before the file is removed.
-    source_lease: Option<crate::source::EmbeddedFile>,
+    // Declared after `scene` so the decoder closes before any embedded
+    // file lease inside `source` is removed.
+    source: crate::source::CommittedFileSource,
 }
 impl AppleScenePlayer {
     pub fn clock(&self) -> Option<crate::scene::MediaClock> {
@@ -424,24 +422,18 @@ impl AppleScenePlayer {
         let scene = crate::scene::ScenePlayer::new(video, 5.0, true)
             .map_err(|_| AppleError::InvalidSource)?;
         let source_generation = scene.source_generation().ok_or(AppleError::InvalidSource)?;
-        let last_asset = crate::scene::read_video_asset_source(scene.video());
-        let has_host_resolved_external = !source.is_empty()
-            && last_asset
-                .as_ref()
-                .is_none_or(|asset| asset.source_key != source);
+        let asset = crate::scene::read_video_asset_source(scene.video());
+        let source = crate::source::CommittedFileSource::from_external(source.to_owned(), asset);
         Ok(Self {
             scene,
-            source: source.to_owned(),
             source_generation,
-            last_asset,
-            has_host_resolved_external,
             embedded_cache: None,
             source_resolver: None,
             policy,
             ownership,
             max_frame_bytes,
             clock: std::time::Instant::now(),
-            source_lease: None,
+            source,
         })
     }
     pub fn open_embedded(
@@ -461,15 +453,12 @@ impl AppleScenePlayer {
             .ok_or(AppleError::InvalidSource)?;
         let lease = crate::source::EmbeddedFile::materialize(directory, &bytes, max_source_bytes)
             .map_err(|_| AppleError::SourceMaterializationFailed)?;
-        let mut player = Self::open_with_audio(
-            video,
-            lease.path().to_str().ok_or(AppleError::InvalidSource)?,
-            max_frame_bytes,
-            ownership,
-        )?;
+        let committed = crate::source::CommittedFileSource::from_embedded(bytes, lease)
+            .map_err(|_| AppleError::InvalidSource)?;
+        let mut player =
+            Self::open_with_audio(video, committed.path(), max_frame_bytes, ownership)?;
         player.embedded_cache = Some((directory.to_path_buf(), max_source_bytes));
-        player.has_host_resolved_external = false;
-        player.source_lease = Some(lease);
+        player.source = committed;
         Ok(player)
     }
     /// Call from lifecycle callbacks even when frame updates are stopped.
@@ -505,19 +494,14 @@ impl AppleScenePlayer {
             .scene
             .replace_source(settings)
             .map_err(|_| AppleError::InvalidSource)?;
-        self.source = source.into();
+        let asset = crate::scene::read_video_asset_source(self.scene.video());
+        // The old decoder has closed before any extracted file lease in `self.source` is removed.
+        self.source = crate::source::CommittedFileSource::from_external(source.into(), asset);
         self.source_generation = self
             .scene
             .source_generation()
             .ok_or(AppleError::InvalidSource)?;
-        self.last_asset = crate::scene::read_video_asset_source(self.scene.video());
-        self.has_host_resolved_external = self
-            .last_asset
-            .as_ref()
-            .is_none_or(|asset| asset.source_key != source);
         self.policy = policy;
-        // The old decoder has closed before its extracted source is removed.
-        self.source_lease = None;
         Ok(generation)
     }
     fn refresh_source_if_replaced(&mut self) -> Result<(), AppleError> {
@@ -534,40 +518,34 @@ impl AppleScenePlayer {
                 crate::scene::SceneError::Decoder(error) => error,
                 _ => AppleError::InvalidSource,
             })?;
-        match crate::source::refresh_file_backed_source(
+        match self.source.resolve_replacement(
             self.scene.video(),
-            &self.source,
-            self.source_lease.is_some(),
-            &mut self.last_asset,
-            &mut self.has_host_resolved_external,
             self.embedded_cache
                 .as_ref()
                 .map(|(dir, max)| (dir.as_path(), *max)),
             self.source_resolver.as_mut(),
+            |path| !path.as_bytes().contains(&0),
         ) {
-            Ok(crate::source::RefreshedFileSource::Replace(source, lease)) => {
-                if source.as_bytes().contains(&0) {
-                    self.scene.fail_current_generation();
-                    self.source_generation = current;
-                    return Err(AppleError::InvalidSource);
-                }
-                self.source = source;
-                self.source_lease = lease;
+            Ok(Some(next)) => {
+                self.source = next;
+                self.source_generation = current;
+                Ok(())
             }
-            Ok(crate::source::RefreshedFileSource::KeepExisting) => {}
+            Ok(None) => {
+                self.source_generation = current;
+                Ok(())
+            }
             Err(crate::source::RefreshError::MaterializationFailed) => {
                 self.scene.fail_current_generation();
                 self.source_generation = current;
-                return Err(AppleError::SourceMaterializationFailed);
+                Err(AppleError::SourceMaterializationFailed)
             }
             Err(crate::source::RefreshError::InvalidSource) => {
                 self.scene.fail_current_generation();
                 self.source_generation = current;
-                return Err(AppleError::InvalidSource);
+                Err(AppleError::InvalidSource)
             }
         }
-        self.source_generation = current;
-        Ok(())
     }
     pub fn tick(
         &mut self,
@@ -604,7 +582,7 @@ impl AppleScenePlayer {
                 self.clock.elapsed().as_secs_f64(),
                 |generation, _| {
                     ApplePlayer::open_with_audio(
-                        &self.source,
+                        self.source.path(),
                         generation,
                         self.max_frame_bytes,
                         self.policy,
@@ -744,7 +722,7 @@ mod tests {
             AudioSessionOwnership::HostManaged,
         )
         .unwrap();
-        let v1_path = std::path::PathBuf::from(&player.source);
+        let v1_path = std::path::PathBuf::from(player.source.path());
         assert_eq!(std::fs::read(&v1_path).unwrap(), b"ftypmp42-apple-v1");
 
         // Re-registering the asset with new bytes updates source_generation.
@@ -760,7 +738,7 @@ mod tests {
             .expect("register v2");
         });
         player.refresh_source_if_replaced().unwrap();
-        let v2_path = std::path::PathBuf::from(&player.source);
+        let v2_path = std::path::PathBuf::from(player.source.path());
         assert_ne!(v2_path, v1_path);
         assert!(!v1_path.exists(), "old materialized file removed");
         assert_eq!(
@@ -779,8 +757,8 @@ mod tests {
             .unwrap();
         assert!(!v2_path.exists());
         player.refresh_source_if_replaced().unwrap();
-        assert_eq!(player.source, "https://override.example/v3.mp4");
-        assert!(player.source_lease.is_none());
+        assert_eq!(player.source.path(), "https://override.example/v3.mp4");
+        assert!(!player.source.has_lease());
     }
 
     #[test]
@@ -855,7 +833,7 @@ mod tests {
             .expect("re-register identical bytes");
         });
         player.refresh_source_if_replaced().unwrap();
-        assert_eq!(player.source, "/app/ext/clip-v1.mp4");
+        assert_eq!(player.source.path(), "/app/ext/clip-v1.mp4");
 
         // 2. Replacing with NEW bytes without embedded_cache or resolver fails
         // cleanly instead of reopening stale v1 or substituting raw source_key.
@@ -874,7 +852,7 @@ mod tests {
             player.refresh_source_if_replaced(),
             Err(AppleError::SourceMaterializationFailed)
         ));
-        assert_eq!(player.source, "/app/ext/clip-v1.mp4");
+        assert_eq!(player.source.path(), "/app/ext/clip-v1.mp4");
 
         // 3. Configuring embedded_cache on an externally opened player lets it
         // materialize replacement bytes cleanly!
@@ -892,9 +870,9 @@ mod tests {
             .expect("register v3 bytes");
         });
         player.refresh_source_if_replaced().unwrap();
-        let v3_path = std::path::PathBuf::from(&player.source);
+        let v3_path = std::path::PathBuf::from(player.source.path());
         assert_eq!(std::fs::read(&v3_path).unwrap(), b"ftypmp42-ext-v3");
-        assert!(player.source_lease.is_some());
+        assert!(player.source.has_lease());
 
         // 4. External source_key replacement without bytes uses the host
         // resolver instead of substituting raw "cdn://clip-v4", and preserves
@@ -909,8 +887,8 @@ mod tests {
         });
         player.refresh_source_if_replaced().unwrap();
         assert!(!v3_path.exists());
-        assert_eq!(player.source, "https://signed.example/clip-v4.mp4");
-        assert!(player.source_lease.is_none());
+        assert_eq!(player.source.path(), "https://signed.example/clip-v4.mp4");
+        assert!(!player.source.has_lease());
 
         // Metadata-only update with resolver cleared still preserves the
         // host-resolved URL instead of overwriting it with raw "cdn://clip-v4"!
@@ -920,7 +898,7 @@ mod tests {
                 .expect("metadata-only update");
         });
         player.refresh_source_if_replaced().unwrap();
-        assert_eq!(player.source, "https://signed.example/clip-v4.mp4");
+        assert_eq!(player.source.path(), "https://signed.example/clip-v4.mp4");
 
         // New source_key with no resolver fails cleanly instead of substituting
         // raw "cdn://clip-v5".
@@ -932,6 +910,173 @@ mod tests {
             player.refresh_source_if_replaced(),
             Err(AppleError::InvalidSource)
         ));
-        assert_eq!(player.source, "https://signed.example/clip-v4.mp4");
+        assert_eq!(player.source.path(), "https://signed.example/clip-v4.mp4");
+    }
+
+    #[test]
+    fn apple_open_with_small_embedded_cache_preserves_host_path_on_mime_only_update() {
+        let runtime_file = RuntimeFile::from_fixture_records(vec![
+            record("Backboard", &[]),
+            record(
+                "VideoAsset",
+                &[
+                    (203, FixtureValue::String("clip".into())),
+                    (60000, FixtureValue::String("cdn://clip-v1".into())),
+                ],
+            ),
+            record("Artboard", &[]),
+            record(
+                "Video",
+                &[
+                    (5, FixtureValue::Uint(0)),
+                    (206, FixtureValue::Uint(0)),
+                    (60003, FixtureValue::Uint(1)),
+                    (60011, FixtureValue::Uint(1)),
+                ],
+            ),
+        ])
+        .unwrap();
+        let bytes = encode_runtime_file(&runtime_file).unwrap();
+        let mut factory = PersistentFactory::new(RecordingFactory::new());
+        let file = File::import(
+            &bytes,
+            RuntimeFactoryHandle::from_factory(&mut factory).unwrap(),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        file.with_file_mut(|f| {
+            f.register_video(
+                "clip",
+                Some(b"ftypmp42-larger-than-four-bytes"),
+                "cdn://clip-v1",
+                "video/mp4",
+                120.0,
+                80.0,
+            )
+            .expect("seed v1");
+        });
+        let artboard = file.with_file(File::artboard_default).expect("artboard");
+        let video = artboard.with_artboard(|b| {
+            b.objects()
+                .iter()
+                .flatten()
+                .find(|o| o.is_type_of(Video::TYPE_KEY))
+                .cloned()
+                .expect("video handle")
+        });
+
+        let mut player =
+            AppleScenePlayer::open(video.clone(), "/app/ext/clip-v1.mp4", 1024 * 1024).unwrap();
+        // Configure an embedded cache whose budget (4 bytes) is smaller than
+        // the unchanged v1 payload.
+        let dir = std::env::temp_dir();
+        player.set_embedded_cache(&dir, 4);
+
+        // MIME-only register_video leaves bytes and source_key unchanged:
+        // must keep existing host-resolved path without materializing or failing!
+        file.with_file_mut(|f| {
+            f.register_video("clip", None, "", "video/webm", 120.0, 80.0)
+                .expect("mime-only update");
+        });
+        player.refresh_source_if_replaced().unwrap();
+        assert_eq!(player.source.path(), "/app/ext/clip-v1.mp4");
+        assert!(!player.source.has_lease());
+        assert_ne!(
+            video.with_downcast::<Video, _>(|v| v.playback.state()),
+            Some(nuxie_runtime::video::playback::PlaybackState::Failed)
+        );
+    }
+
+    #[test]
+    fn apple_nul_resolver_result_leaves_committed_source_untouched_for_retry() {
+        use std::{cell::Cell, rc::Rc};
+
+        let runtime_file = RuntimeFile::from_fixture_records(vec![
+            record("Backboard", &[]),
+            record(
+                "VideoAsset",
+                &[
+                    (203, FixtureValue::String("clip".into())),
+                    (60000, FixtureValue::String("cdn://clip-v1".into())),
+                ],
+            ),
+            record("Artboard", &[]),
+            record(
+                "Video",
+                &[
+                    (5, FixtureValue::Uint(0)),
+                    (206, FixtureValue::Uint(0)),
+                    (60003, FixtureValue::Uint(1)),
+                    (60011, FixtureValue::Uint(1)),
+                ],
+            ),
+        ])
+        .unwrap();
+        let bytes = encode_runtime_file(&runtime_file).unwrap();
+        let mut factory = PersistentFactory::new(RecordingFactory::new());
+        let file = File::import(
+            &bytes,
+            RuntimeFactoryHandle::from_factory(&mut factory).unwrap(),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let artboard = file.with_file(File::artboard_default).expect("artboard");
+        let video = artboard.with_artboard(|b| {
+            b.objects()
+                .iter()
+                .flatten()
+                .find(|o| o.is_type_of(Video::TYPE_KEY))
+                .cloned()
+                .expect("video handle")
+        });
+
+        let mut player = AppleScenePlayer::open(
+            video.clone(),
+            "https://signed.example/clip-v1.mp4",
+            1024 * 1024,
+        )
+        .unwrap();
+
+        let calls = Rc::new(Cell::new(0usize));
+        let calls_for_resolver = calls.clone();
+        player.set_source_resolver(move |key| {
+            let attempt = calls_for_resolver.get();
+            calls_for_resolver.set(attempt + 1);
+            if attempt == 0 {
+                // First attempt returns an invalid NUL-containing URL.
+                Some(format!("https://signed.example/\0{key}.mp4"))
+            } else {
+                key.strip_prefix("cdn://")
+                    .map(|id| format!("https://signed.example/{id}.mp4"))
+            }
+        });
+
+        // 1. Register "cdn://clip-v2": resolver returns NUL URL -> fails
+        // InvalidSource WITHOUT mutating committed source_key!
+        file.with_file_mut(|f| {
+            f.register_video("clip", None, "cdn://clip-v2", "video/mp4", 120.0, 80.0)
+                .expect("register v2");
+        });
+        assert!(matches!(
+            player.refresh_source_if_replaced(),
+            Err(AppleError::InvalidSource)
+        ));
+        assert_eq!(calls.get(), 1);
+        assert_eq!(player.source.path(), "https://signed.example/clip-v1.mp4");
+
+        // 2. Follow-up register_video with the SAME key "cdn://clip-v2" must
+        // re-invoke the resolver (not treat committed state as already v2 and
+        // silently reopen v1)!
+        file.with_file_mut(|f| {
+            f.register_video("clip", None, "cdn://clip-v2", "video/mp4", 120.0, 80.0)
+                .expect("retry register v2");
+        });
+        player.refresh_source_if_replaced().unwrap();
+        assert_eq!(calls.get(), 2);
+        assert_eq!(player.source.path(), "https://signed.example/clip-v2.mp4");
     }
 }

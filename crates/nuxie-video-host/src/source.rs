@@ -88,14 +88,12 @@ pub(crate) enum RefreshError {
     target_os = "visionos",
     test
 ))]
-pub(crate) enum RefreshedFileSource {
-    KeepExisting,
-    Replace(String, Option<EmbeddedFile>),
+fn same_bytes(a: &std::sync::Arc<[u8]>, b: &std::sync::Arc<[u8]>) -> bool {
+    std::sync::Arc::ptr_eq(a, b) || a.as_ref() == b.as_ref()
 }
 
-/// Resolve an updated source path (and optional materialized embedded-file
-/// lease) from the video's current `VideoAsset` after an external source
-/// replacement such as `File::register_video`.
+/// Validated, atomically committed media source for file-backed platform
+/// adapters (`AppleScenePlayer` and `AndroidScenePlayer`).
 #[cfg(any(
     target_os = "android",
     target_os = "macos",
@@ -104,86 +102,249 @@ pub(crate) enum RefreshedFileSource {
     target_os = "visionos",
     test
 ))]
-pub(crate) fn refresh_file_backed_source(
-    video: &nuxie_runtime::source::core::CoreHandle,
-    current_source: &str,
-    has_lease: bool,
-    last_asset: &mut Option<crate::scene::VideoAssetSource>,
-    has_host_resolved_external: &mut bool,
-    embedded_cache: Option<(&Path, usize)>,
-    resolver: Option<&mut crate::scene::SourceResolver>,
-) -> Result<RefreshedFileSource, RefreshError> {
-    let Some(asset) = crate::scene::read_video_asset_source(video) else {
-        return Err(RefreshError::InvalidSource);
-    };
-    let same_bytes = last_asset
-        .as_ref()
-        .is_some_and(|prev| prev.same_encoded(&asset));
-    let same_key = last_asset
-        .as_ref()
-        .is_some_and(|prev| prev.source_key == asset.source_key);
+pub(crate) enum CommittedFileSource {
+    /// Embedded bytes materialized by this adapter into an owned file lease.
+    MaterializedEmbedded {
+        path: String,
+        bytes: std::sync::Arc<[u8]>,
+        _lease: EmbeddedFile,
+    },
+    /// Host-provided path or URL opened while the asset carried embedded bytes.
+    HostProvidedWithEmbedded {
+        path: String,
+        bytes: std::sync::Arc<[u8]>,
+        source_key: String,
+        host_resolved: bool,
+    },
+    /// External URL or local file path (no embedded bytes on the committed asset).
+    External {
+        path: String,
+        source_key: String,
+        host_resolved: bool,
+    },
+}
 
-    let outcome = if let Some(bytes) = &asset.encoded {
-        if let Some((directory, max_source_bytes)) = embedded_cache {
-            if same_bytes && has_lease && !current_source.is_empty() {
-                Ok(RefreshedFileSource::KeepExisting)
-            } else {
-                let lease = EmbeddedFile::materialize(directory, bytes, max_source_bytes)
+#[cfg(any(
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "tvos",
+    target_os = "visionos",
+    test
+))]
+impl CommittedFileSource {
+    pub(crate) fn from_embedded(
+        bytes: std::sync::Arc<[u8]>,
+        lease: EmbeddedFile,
+    ) -> Result<Self, RefreshError> {
+        let path = lease
+            .path()
+            .to_str()
+            .ok_or(RefreshError::InvalidSource)?
+            .to_owned();
+        Ok(Self::MaterializedEmbedded {
+            path,
+            bytes,
+            _lease: lease,
+        })
+    }
+
+    pub(crate) fn from_external(
+        path: String,
+        asset: Option<crate::scene::VideoAssetSource>,
+    ) -> Self {
+        match asset {
+            Some(asset) if asset.encoded.is_some() => {
+                let bytes = asset.encoded.expect("checked is_some");
+                let host_resolved = !path.is_empty() && asset.source_key != path;
+                Self::HostProvidedWithEmbedded {
+                    path,
+                    bytes,
+                    source_key: asset.source_key,
+                    host_resolved,
+                }
+            }
+            Some(asset) => {
+                let host_resolved = !path.is_empty() && asset.source_key != path;
+                Self::External {
+                    path,
+                    source_key: asset.source_key,
+                    host_resolved,
+                }
+            }
+            None => {
+                let host_resolved = !path.is_empty();
+                Self::External {
+                    path,
+                    source_key: String::new(),
+                    host_resolved,
+                }
+            }
+        }
+    }
+
+    pub(crate) fn path(&self) -> &str {
+        match self {
+            Self::MaterializedEmbedded { path, .. }
+            | Self::HostProvidedWithEmbedded { path, .. }
+            | Self::External { path, .. } => path.as_str(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_lease(&self) -> bool {
+        matches!(self, Self::MaterializedEmbedded { .. })
+    }
+
+    /// Purely resolve a replacement source for `video`'s current `VideoAsset`,
+    /// running `validate_path` before returning the replacement. Never mutates
+    /// `self`; callers commit the returned value atomically.
+    ///
+    /// Returns `Ok(None)` when `self` already matches the incoming asset.
+    pub(crate) fn resolve_replacement(
+        &self,
+        video: &nuxie_runtime::source::core::CoreHandle,
+        embedded_cache: Option<(&Path, usize)>,
+        resolver: Option<&mut crate::scene::SourceResolver>,
+        validate_path: impl Fn(&str) -> bool,
+    ) -> Result<Option<Self>, RefreshError> {
+        let Some(asset) = crate::scene::read_video_asset_source(video) else {
+            return Err(RefreshError::InvalidSource);
+        };
+
+        // 1. Incoming asset carries embedded bytes.
+        if let Some(new_bytes) = asset.encoded {
+            // If our committed source already matches the incoming bytes/key,
+            // keep it before touching `embedded_cache` (so metadata/MIME-only
+            // re-registrations never re-materialize or fail a tight budget).
+            match self {
+                Self::MaterializedEmbedded { bytes, .. } if same_bytes(bytes, &new_bytes) => {
+                    return Ok(None);
+                }
+                Self::HostProvidedWithEmbedded {
+                    path,
+                    bytes,
+                    source_key,
+                    ..
+                } if !path.is_empty()
+                    && same_bytes(bytes, &new_bytes)
+                    && *source_key == asset.source_key =>
+                {
+                    return Ok(None);
+                }
+                _ => {}
+            }
+
+            if let Some((directory, max_source_bytes)) = embedded_cache {
+                let lease = EmbeddedFile::materialize(directory, &new_bytes, max_source_bytes)
                     .map_err(|_| RefreshError::MaterializationFailed)?;
                 let path = lease
                     .path()
                     .to_str()
                     .ok_or(RefreshError::InvalidSource)?
                     .to_owned();
-                *has_host_resolved_external = false;
-                Ok(RefreshedFileSource::Replace(path, Some(lease)))
-            }
-        } else if same_bytes && same_key && !current_source.is_empty() {
-            Ok(RefreshedFileSource::KeepExisting)
-        } else if !asset.source_key.is_empty() {
-            if let Some(resolve) = resolver {
-                match resolve(&asset.source_key) {
-                    Some(resolved) if !resolved.is_empty() => {
-                        *has_host_resolved_external = resolved != asset.source_key;
-                        Ok(RefreshedFileSource::Replace(resolved, None))
-                    }
-                    _ => Err(RefreshError::MaterializationFailed),
+                if !validate_path(&path) {
+                    return Err(RefreshError::InvalidSource);
                 }
-            } else if !*has_host_resolved_external && !has_lease {
-                Ok(RefreshedFileSource::Replace(asset.source_key.clone(), None))
-            } else {
-                Err(RefreshError::MaterializationFailed)
+                return Ok(Some(Self::MaterializedEmbedded {
+                    path,
+                    bytes: new_bytes,
+                    _lease: lease,
+                }));
             }
-        } else {
-            Err(RefreshError::MaterializationFailed)
-        }
-    } else if same_key && !has_lease && !current_source.is_empty() {
-        Ok(RefreshedFileSource::KeepExisting)
-    } else if !asset.source_key.is_empty() {
-        if let Some(resolve) = resolver {
-            match resolve(&asset.source_key) {
-                Some(resolved) if !resolved.is_empty() => {
-                    *has_host_resolved_external = resolved != asset.source_key;
-                    Ok(RefreshedFileSource::Replace(resolved, None))
-                }
-                _ => Err(RefreshError::InvalidSource),
-            }
-        } else if *has_host_resolved_external {
-            Err(RefreshError::InvalidSource)
-        } else {
-            *has_host_resolved_external = false;
-            Ok(RefreshedFileSource::Replace(asset.source_key.clone(), None))
-        }
-    } else if !has_lease && !current_source.is_empty() {
-        Ok(RefreshedFileSource::KeepExisting)
-    } else {
-        Err(RefreshError::InvalidSource)
-    };
 
-    if outcome.is_ok() {
-        *last_asset = Some(asset);
+            if !asset.source_key.is_empty() {
+                if let Some(resolve) = resolver {
+                    let resolved = resolve(&asset.source_key)
+                        .filter(|p| !p.is_empty())
+                        .ok_or(RefreshError::MaterializationFailed)?;
+                    if !validate_path(&resolved) {
+                        return Err(RefreshError::InvalidSource);
+                    }
+                    let host_resolved = resolved != asset.source_key;
+                    return Ok(Some(Self::HostProvidedWithEmbedded {
+                        path: resolved,
+                        bytes: new_bytes,
+                        source_key: asset.source_key,
+                        host_resolved,
+                    }));
+                }
+                if matches!(
+                    self,
+                    Self::External {
+                        host_resolved: false,
+                        ..
+                    } | Self::HostProvidedWithEmbedded {
+                        host_resolved: false,
+                        ..
+                    }
+                ) {
+                    if !validate_path(&asset.source_key) {
+                        return Err(RefreshError::InvalidSource);
+                    }
+                    return Ok(Some(Self::HostProvidedWithEmbedded {
+                        path: asset.source_key.clone(),
+                        bytes: new_bytes,
+                        source_key: asset.source_key,
+                        host_resolved: false,
+                    }));
+                }
+            }
+
+            return Err(RefreshError::MaterializationFailed);
+        }
+
+        // 2. Incoming asset is external (`encoded == None`).
+        if let Self::External {
+            path, source_key, ..
+        } = self
+            && !path.is_empty()
+            && (*source_key == asset.source_key || asset.source_key.is_empty())
+        {
+            return Ok(None);
+        }
+
+        if asset.source_key.is_empty() {
+            return Err(RefreshError::InvalidSource);
+        }
+
+        if let Some(resolve) = resolver {
+            let resolved = resolve(&asset.source_key)
+                .filter(|p| !p.is_empty())
+                .ok_or(RefreshError::InvalidSource)?;
+            if !validate_path(&resolved) {
+                return Err(RefreshError::InvalidSource);
+            }
+            let host_resolved = resolved != asset.source_key;
+            return Ok(Some(Self::External {
+                path: resolved,
+                source_key: asset.source_key,
+                host_resolved,
+            }));
+        }
+
+        if matches!(
+            self,
+            Self::External {
+                host_resolved: true,
+                ..
+            } | Self::HostProvidedWithEmbedded {
+                host_resolved: true,
+                ..
+            }
+        ) {
+            return Err(RefreshError::InvalidSource);
+        }
+
+        if !validate_path(&asset.source_key) {
+            return Err(RefreshError::InvalidSource);
+        }
+        Ok(Some(Self::External {
+            path: asset.source_key.clone(),
+            source_key: asset.source_key,
+            host_resolved: false,
+        }))
     }
-    outcome
 }
 
 #[cfg(test)]

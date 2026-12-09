@@ -968,3 +968,129 @@ fn dropped_deferred_machine_clears_deferred_gesture_cancel_entry() {
         "dropping a deferred machine clears its deferred cancel entry in O(1)"
     );
 }
+
+#[test]
+fn asset_name_index_supports_ancestor_kinds_and_cross_subclass_ambiguity() {
+    use crate::mechanical_port::source::{
+        file::AssetLookup,
+        generated::assets::{
+            asset_base::AssetBase, drawable_asset_base::DrawableAssetBase,
+            file_asset_base::FileAssetBase, font_asset_base::FontAssetBase,
+            image_asset_base::ImageAssetBase,
+        },
+    };
+    use crate::video::VideoAsset;
+
+    let font_bytes: &[u8] = include_bytes!("../../../../../fixtures/fonts/roboto-input.ttf");
+    let png_bytes = minimal_png(24, 24);
+    let live = Live::empty(200.0, 200.0);
+
+    live._file.with_file_mut(|f| {
+        assert_eq!(
+            f.register_image("media", &png_bytes, 24.0, 24.0),
+            Ok((0, true))
+        );
+    });
+
+    // Unique ImageAsset is found through concrete and ancestor kinds.
+    live._file.with_file(|f| {
+        assert!(matches!(
+            f.lookup_asset_named(ImageAssetBase::TYPE_KEY, "media"),
+            AssetLookup::Found(0, _)
+        ));
+        assert!(matches!(
+            f.lookup_asset_named(DrawableAssetBase::TYPE_KEY, "media"),
+            AssetLookup::Found(0, _)
+        ));
+        assert!(matches!(
+            f.lookup_asset_named(FileAssetBase::TYPE_KEY, "media"),
+            AssetLookup::Found(0, _)
+        ));
+        assert!(matches!(
+            f.lookup_asset_named(AssetBase::TYPE_KEY, "media"),
+            AssetLookup::Found(0, _)
+        ));
+    });
+
+    // Adding a same-name VideoAsset makes DrawableAsset/FileAsset/Asset ambiguous
+    // while keeping ImageAsset and VideoAsset individually unambiguous.
+    live._file.with_file_mut(|f| {
+        assert_eq!(
+            f.register_video(
+                "media",
+                Some(b"ftypmp42"),
+                "cdn://m.mp4",
+                "video/mp4",
+                64.0,
+                36.0,
+            ),
+            Ok((1, true))
+        );
+        assert_eq!(f.register_font("only-font", font_bytes), Ok((2, true)));
+    });
+    live._file.with_file(|f| {
+        assert!(matches!(
+            f.lookup_asset_named(ImageAssetBase::TYPE_KEY, "media"),
+            AssetLookup::Found(0, _)
+        ));
+        assert!(matches!(
+            f.lookup_asset_named(VideoAsset::TYPE_KEY, "media"),
+            AssetLookup::Found(1, _)
+        ));
+        assert!(matches!(
+            f.lookup_asset_named(DrawableAssetBase::TYPE_KEY, "media"),
+            AssetLookup::Ambiguous
+        ));
+        assert!(matches!(
+            f.lookup_asset_named(FileAssetBase::TYPE_KEY, "media"),
+            AssetLookup::Ambiguous
+        ));
+        assert!(matches!(
+            f.lookup_asset_named(AssetBase::TYPE_KEY, "media"),
+            AssetLookup::Ambiguous
+        ));
+        assert!(matches!(
+            f.lookup_asset_named(FontAssetBase::TYPE_KEY, "only-font"),
+            AssetLookup::Found(2, _)
+        ));
+        assert!(matches!(
+            f.lookup_asset_named(FileAssetBase::TYPE_KEY, "only-font"),
+            AssetLookup::Found(2, _)
+        ));
+        assert!(matches!(
+            f.lookup_asset_named(DrawableAssetBase::TYPE_KEY, "only-font"),
+            AssetLookup::Missing
+        ));
+    });
+
+    // Renaming the VideoAsset clears ambiguity under DrawableAsset/FileAsset/Asset
+    // for "media" and indexes the renamed VideoAsset under all ancestor kinds.
+    let video_asset = live._file.with_file(|f| f.asset(1).expect("video asset"));
+    assert!(CoreRegistry::set_string_handle(
+        &video_asset,
+        i32::from(AssetBase::NAME_PROPERTY_KEY),
+        "media-video".to_owned(),
+    ));
+    live._file.with_file(|f| {
+        assert!(matches!(
+            f.lookup_asset_named(DrawableAssetBase::TYPE_KEY, "media"),
+            AssetLookup::Found(0, _)
+        ));
+        assert!(matches!(
+            f.lookup_asset_named(FileAssetBase::TYPE_KEY, "media"),
+            AssetLookup::Found(0, _)
+        ));
+        assert!(matches!(
+            f.lookup_asset_named(DrawableAssetBase::TYPE_KEY, "media-video"),
+            AssetLookup::Found(1, _)
+        ));
+        assert!(matches!(
+            f.lookup_asset_named(FileAssetBase::TYPE_KEY, "media-video"),
+            AssetLookup::Found(1, _)
+        ));
+        assert!(matches!(
+            f.lookup_asset_named(AssetBase::TYPE_KEY, "media-video"),
+            AssetLookup::Found(1, _)
+        ));
+    });
+}

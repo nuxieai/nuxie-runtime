@@ -2457,4 +2457,32 @@ fn image_asset_id_live_rebind_and_empty_clear_updates_referencers_and_layout() {
             name: "https://cdn.nuxie.ai/missing.png".into(),
         }
     );
+
+    // 6. Ordinary Rive numeric setter (e.g. DataBindContextValueNumber -> CoreRegistry::set_uint_handle)
+    //    must keep upstream behavior and NOT rebind or clear Image's live ImageAsset.
+    live.apply(&[Command::Set {
+        object: ObjectRef::Id(12),
+        property: key("Image", "assetId"),
+        value: CommandValue::Asset("https://cdn.nuxie.ai/a.png".into()),
+    }])
+    .expect("rebind back to pic_a");
+    let asset_id_key = i32::from(key("Image", "assetId"));
+    assert!(CoreRegistry::set_uint_handle(&img, asset_id_key, 1));
+    img.with_downcast::<Image, _>(|i| {
+        assert_eq!(
+            i.image_asset(),
+            Some(asset_a.clone()),
+            "numeric CoreRegistry::set_uint_handle must not rebind ImageAsset"
+        );
+    })
+    .unwrap();
+    assert!(CoreRegistry::set_uint_handle(&img, asset_id_key, u32::MAX));
+    img.with_downcast::<Image, _>(|i| {
+        assert_eq!(
+            i.image_asset(),
+            Some(asset_a.clone()),
+            "numeric CoreRegistry::set_uint_handle(u32::MAX) must not clear ImageAsset"
+        );
+    })
+    .unwrap();
 }

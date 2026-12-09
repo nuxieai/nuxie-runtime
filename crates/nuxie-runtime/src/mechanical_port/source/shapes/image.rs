@@ -234,61 +234,14 @@ impl Image {
                 (image.mesh.clone(), image.render_image(), is_instance)
             })
             .expect("retained Image");
-        if !is_instance && let (Some(mesh), Some(image)) = (mesh, image) {
-            mesh.with_mut(|mesh| mesh.mesh_drawable_on_asset_loaded(image.as_ref()));
+        if let (Some(mesh), Some(image)) = (mesh, image) {
+            if is_instance {
+                mesh.with_mut(|mesh| mesh.mesh_drawable_uv_transform_changed(image.uv_transform()));
+            } else {
+                mesh.with_mut(|mesh| mesh.mesh_drawable_on_asset_loaded(image.as_ref()));
+            }
         }
         owner.with_downcast_mut::<Self, _>(Self::asset_updated);
-    }
-
-    fn keyed_image_asset(&self) -> Option<CoreHandle> {
-        let asset_id = self.base.asset_id();
-        if asset_id == u32::MAX {
-            return None;
-        }
-        let file = self.base.artboard_handle().and_then(|artboard| {
-            artboard.with_downcast::<crate::mechanical_port::source::artboard::Artboard, _>(
-                crate::mechanical_port::source::artboard::Artboard::file,
-            )
-        })?;
-        file.with_file(|file| file.asset(asset_id as usize))
-            .flatten()
-            .filter(|asset| {
-                asset.is_type_of(
-                    crate::mechanical_port::source::generated::assets::image_asset_base::ImageAssetBase::TYPE_KEY,
-                )
-            })
-    }
-
-    pub(crate) fn asset_id_changed_occurrence(owner: &CoreHandle) {
-        let resolved = owner
-            .with_downcast::<Self, _>(|image| {
-                if image.base.asset_id() == u32::MAX {
-                    Some(None)
-                } else {
-                    image.keyed_image_asset().map(Some)
-                }
-            })
-            .flatten();
-        if let Some(asset) = resolved {
-            Self::set_asset_occurrence(owner, asset);
-        }
-    }
-
-    pub fn asset_id_changed(&mut self) {
-        let asset = if self.base.asset_id() == u32::MAX {
-            None
-        } else {
-            let Some(asset) = self.keyed_image_asset() else {
-                return;
-            };
-            Some(asset)
-        };
-        if let Some(owner) = self.base.handle() {
-            self.file_asset_referencer.set_asset(owner, asset);
-        } else {
-            self.file_asset_referencer.set_asset_unattached(asset);
-        }
-        self.asset_updated();
     }
 
     pub fn draw(&mut self, renderer: &mut Renderer) {

@@ -418,11 +418,9 @@ impl Mesh {
     }
 
     fn build_uv_and_index_buffers(&mut self, uv_transform: nuxie_render_api::Mat2D) {
-        let factory = self
-            .base
-            .with_artboard(|a| a.factory())
-            .flatten()
-            .expect("Mesh factory");
+        let Some(factory) = self.base.with_artboard(|a| a.factory()).flatten() else {
+            return;
+        };
         self.mesh.uv_render_buffer =
             Some(Rc::new(RefCell::new(factory.with_factory_mut(|factory| {
                 factory.make_render_buffer(
@@ -755,6 +753,173 @@ mod source_owner_tests {
             dependent.with(|object| object.as_component().unwrap().dirt()),
             Some(ComponentDirt::NONE)
         );
+    }
+
+    #[derive(Clone)]
+    struct FlippableTestImage {
+        id: Rc<()>,
+        size: nuxie_render_api::RenderImageSizeState,
+        uv: nuxie_render_api::Mat2D,
+    }
+    impl RenderImage for FlippableTestImage {
+        fn image_size_state(&self) -> &nuxie_render_api::RenderImageSizeState {
+            &self.size
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn retain_image(&self) -> Rc<dyn RenderImage> {
+            Rc::new(self.clone())
+        }
+        fn image_identity(&self) -> usize {
+            Rc::as_ptr(&self.id) as usize
+        }
+        fn width(&self) -> u32 {
+            self.size.visible_width(64)
+        }
+        fn height(&self) -> u32 {
+            self.size.visible_height(64)
+        }
+        fn uv_transform(&self) -> nuxie_render_api::Mat2D {
+            self.uv
+        }
+    }
+
+    #[test]
+    fn image_asset_id_rebind_on_instance_refreshes_mesh_uv_buffer() {
+        use crate::mechanical_port::source::{
+            artboard::Artboard, assets::image_asset::ImageAsset, factory::RuntimeFactoryHandle,
+            shapes::mesh_vertex::MeshVertex,
+        };
+        use nuxie_render_api::PersistentFactory;
+
+        let mut factory = PersistentFactory::new(NullFactory::new());
+        let factory_handle =
+            RuntimeFactoryHandle::from_factory(&mut factory).expect("retained factory");
+        let arena = CoreArena::default();
+
+        // Build a source artboard containing an Image (id 1), Mesh (id 2), and
+        // three MeshVertex children (ids 3..=5).
+        let mut board = Artboard::default();
+        board.set_core_arena(arena.clone());
+        board.set_factory(factory_handle.clone());
+        let source_board = arena.insert(board);
+
+        let mut image_obj = Image::default();
+        image_obj.base.set_name_value("hero".to_string());
+        image_obj.base.set_parent_id_value(0);
+        let source_image = arena.insert(image_obj);
+
+        let mut mesh_obj = Mesh::default();
+        mesh_obj.base.set_name_value("hero_mesh".to_string());
+        mesh_obj.base.set_parent_id_value(1);
+        mesh_obj.decode_triangle_index_bytes(&[0, 1, 2]);
+        let source_mesh = arena.insert(mesh_obj);
+
+        let make_vertex = |u: f32, v: f32| {
+            let mut vtx = MeshVertex::default();
+            vtx.base.set_parent_id_value(2);
+            vtx.base.set_u_value(u);
+            vtx.base.set_v_value(v);
+            arena.insert(vtx)
+        };
+        let v0 = make_vertex(0.0, 0.25);
+        let v1 = make_vertex(1.0, 0.25);
+        let v2 = make_vertex(0.5, 0.75);
+
+        source_board
+            .with_downcast_mut::<Artboard, _>(|b| {
+                b.add_object(Some(source_board.clone()));
+                b.add_object(Some(source_image.clone()));
+                b.add_object(Some(source_mesh.clone()));
+                b.add_object(Some(v0));
+                b.add_object(Some(v1));
+                b.add_object(Some(v2));
+            })
+            .unwrap();
+        assert_eq!(Artboard::initialize_handle(&source_board), StatusCode::Ok);
+
+        let make_image_asset = |uv: nuxie_render_api::Mat2D| {
+            let asset_handle = arena.insert(ImageAsset::default());
+            let render_img: Rc<dyn RenderImage> = Rc::new(FlippableTestImage {
+                id: Rc::new(()),
+                size: Default::default(),
+                uv,
+            });
+            ImageAsset::set_render_image_occurrence(&asset_handle, Some(render_img));
+            asset_handle
+        };
+        let asset_identity = make_image_asset(nuxie_render_api::Mat2D::IDENTITY);
+        let asset_flipped =
+            make_image_asset(nuxie_render_api::Mat2D([1.0, 0.0, 0.0, -1.0, 0.0, 1.0]));
+
+        let read_uvs = |mesh_handle: &CoreHandle| -> (usize, Vec<(f32, f32)>) {
+            mesh_handle
+                .with_downcast::<Mesh, _>(|m| {
+                    let buf = m
+                        .mesh
+                        .uv_render_buffer
+                        .as_ref()
+                        .expect("uv_render_buffer populated");
+                    let ptr = Rc::as_ptr(buf) as usize;
+                    let mut guard = buf.borrow_mut();
+                    let pairs = guard
+                        .map_mut()
+                        .chunks_exact(8)
+                        .map(|chunk| {
+                            let u = f32::from_ne_bytes(chunk[..4].try_into().unwrap());
+                            let v = f32::from_ne_bytes(chunk[4..].try_into().unwrap());
+                            (u, v)
+                        })
+                        .collect();
+                    guard.unmap();
+                    (ptr, pairs)
+                })
+                .unwrap()
+        };
+
+        // 1. Bind identity UV image on the source artboard and instantiate it.
+        Image::set_asset_occurrence(&source_image, Some(asset_identity));
+        let (source_ptr_before, source_uvs_before) = read_uvs(&source_mesh);
+        assert_eq!(
+            source_uvs_before,
+            vec![(0.0, 0.25), (1.0, 0.25), (0.5, 0.75)]
+        );
+
+        let instance =
+            Artboard::instance_from_handle_with_factory(&source_board, Some(factory_handle))
+                .expect("artboard instance");
+        assert!(instance.with_artboard(|b| b.is_instance()));
+        let instance_image = instance
+            .with_artboard(|b| b.find_handle::<Image>("hero"))
+            .expect("instance image");
+        let instance_mesh = instance
+            .with_artboard(|b| b.find_handle::<Mesh>("hero_mesh"))
+            .expect("instance mesh");
+
+        // Cloned instance initially shares the source Mesh's UV buffer.
+        let (inst_ptr_before, inst_uvs_before) = read_uvs(&instance_mesh);
+        assert_eq!(inst_ptr_before, source_ptr_before);
+        assert_eq!(inst_uvs_before, source_uvs_before);
+
+        // 2. Rebind to flipped-V UV image on the live instance Image: instance
+        //    Mesh must allocate a fresh UV buffer with transformed UVs while
+        //    leaving the source Mesh's shared UV buffer untouched.
+        Image::set_asset_occurrence(&instance_image, Some(asset_flipped));
+        let (inst_ptr_after, inst_uvs_after) = read_uvs(&instance_mesh);
+        assert_ne!(
+            inst_ptr_after, source_ptr_before,
+            "rebind must allocate a fresh UV buffer rather than mutating the shared source buffer"
+        );
+        assert_eq!(
+            inst_uvs_after,
+            vec![(0.0, 0.75), (1.0, 0.75), (0.5, 0.25)],
+            "instance Image rebind must refresh Mesh UV buffer for flipped uv_transform()"
+        );
+
+        let (source_ptr_after, source_uvs_after) = read_uvs(&source_mesh);
+        assert_eq!(source_ptr_after, source_ptr_before);
+        assert_eq!(source_uvs_after, source_uvs_before);
     }
     struct MeshContext<'a> {
         arena: &'a CoreArena,

@@ -1570,7 +1570,7 @@ pub(super) const SET_CLASSES: &[(&str, SetClass, &[&str])] = &[
     ("CustomProperty", SetClass::Tree, &["nameId"]),
     ("CustomPropertyEnum", SetClass::Tree, &["enumId"]),
     ("ElasticScrollPhysics", SetClass::Tree, &["elasticFactor", "friction", "speedMultiplier"]),
-    ("Image", SetClass::Tree, &["alignmentX", "alignmentY", "fit", "samplerFilter", "samplerWrapX", "samplerWrapY"]),
+    ("Image", SetClass::Tree, &["alignmentX", "alignmentY", "assetId", "fit", "samplerFilter", "samplerWrapX", "samplerWrapY"]),
     ("Joystick", SetClass::Tree, &["joystickFlags"]),
     ("LayerMask", SetClass::Tree, &["boundsHeight", "boundsWidth", "boundsX", "boundsY", "maskFlags", "resolution"]),
     ("LayoutComponentStyle", SetClass::Tree, &["animationStyleType", "aspectRatioAxisValue", "flexBasisUnitsValue", "interpolationType"]),
@@ -1734,11 +1734,22 @@ const ASSET_ID_PROPERTIES: &[(&str, &str, &str)] = &[
     ("ScriptInputVideo", "assetId", "VideoAsset"),
 ];
 
-/// Kinds that take the asset they name only when attached (an image its
-/// picture, a scripted drawable or path effect its script) and do nothing
-/// when that property changes after: on an existing one, a `Set` naming
-/// another asset is refused (`ResolvedOnlyAtAttach`).
-const ASSET_TAKEN_AT_ATTACH: &[&str] = &["Image", "ScriptedDrawable", "ScriptedPathEffect"];
+/// Kinds that take the asset they name only when attached (a video its clip or
+/// poster, a scripted drawable or path effect its script) and do nothing when
+/// that property changes after: on an existing one, a `Set` naming another
+/// asset is refused (`ResolvedOnlyAtAttach`). Plain `Image` (`assetId`) is
+/// excluded here so runtime-addressed pictures can bind, rebind, and clear
+/// (`CommandValue::Asset("")`) live (UNIV-8019).
+const ASSET_TAKEN_AT_ATTACH: &[&str] = &["Video", "ScriptedDrawable", "ScriptedPathEffect"];
+
+/// Whether `property` on `kind` accepts `CommandValue::Asset("")` to clear its
+/// bound asset (leaving `assetId = u32::MAX` and drawing nothing): plain
+/// `Image.assetId` only, never `Video` or other asset-holding kinds (UNIV-8019).
+pub(super) fn allows_empty_asset_clear(kind: u16, property: u16) -> bool {
+    kind == crate::mechanical_port::source::generated::shapes::image_base::ImageBase::TYPE_KEY
+        && property
+            == crate::mechanical_port::source::generated::shapes::image_base::ImageBase::ASSET_ID_PROPERTY_KEY
+}
 
 /// Whether an existing object of `kind` keeps the asset it took when
 /// attached (`ASSET_TAKEN_AT_ATTACH`).
@@ -2205,6 +2216,10 @@ pub(super) struct ExistingSet {
     pub(super) property: u16,
     pub(super) value: CommandValue,
     pub(super) id_slot: u32,
+    /// For `CommandValue::Asset` on an existing object: `Some(Some(handle))`
+    /// binds that file asset, `Some(None)` clears `Image.assetId`, and `None`
+    /// means this set is not an asset property.
+    pub(super) asset: Option<Option<CoreHandle>>,
     pub(super) class: SetClass,
 }
 
@@ -5173,7 +5188,30 @@ impl Artboard {
         };
         let written = write_existing(route, object, set.property, value);
         debug_assert!(written.is_some(), "a checked set reads its property");
-        written.is_some_and(|written| written.changed)
+        let mut changed = written.is_some_and(|written| written.changed);
+        // When an existing `.riv`-loaded Image held a non-sequential authored
+        // `assetId` equal to the new file-asset table index, `set_asset_id_value`
+        // may report unchanged even though the bound `ImageAsset` handle differs.
+        if let Some(target_asset) = &set.asset
+            && object.core_type()
+                == Some(crate::mechanical_port::source::generated::shapes::image_base::ImageBase::TYPE_KEY)
+            && set.property
+                == crate::mechanical_port::source::generated::shapes::image_base::ImageBase::ASSET_ID_PROPERTY_KEY
+        {
+            let current = object
+                .with_downcast::<crate::mechanical_port::source::shapes::image::Image, _>(
+                    crate::mechanical_port::source::shapes::image::Image::image_asset,
+                )
+                .flatten();
+            if current != *target_asset {
+                crate::mechanical_port::source::shapes::image::Image::set_asset_occurrence(
+                    object,
+                    target_asset.clone(),
+                );
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// What a `Value` set that changed its value reaches beyond its

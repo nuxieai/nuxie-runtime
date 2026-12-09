@@ -3785,3 +3785,246 @@ end
         }
     }
 }
+
+/// UNIV-8019: CAPI end-to-end runtime image flow on an empty surface:
+/// register placeholder (`bytes = NULL`) -> bind `Image.assetId` (draws nothing)
+/// -> late-arriving bytes decode via `nux_file_register_image` (draws image 101)
+/// -> live rebind to a second URL (draws image 202) -> clear via
+/// `CommandValue::Asset("")` (draws nothing).
+#[test]
+fn capi_empty_surface_image_live_rebind_and_clear() {
+    use crate::*;
+    use nuxie::page_player::ObjectRef;
+
+    fn prop(type_name: &str, name: &str) -> u16 {
+        let def = nuxie_schema::definition_by_name(type_name)
+            .unwrap_or_else(|| panic!("type {type_name}"));
+        std::iter::once(def)
+            .chain(
+                def.ancestors
+                    .iter()
+                    .filter_map(|ancestor| nuxie_schema::definition_by_name(ancestor)),
+            )
+            .flat_map(|d| d.properties)
+            .find(|p| p.name == name)
+            .unwrap_or_else(|| panic!("property {type_name}.{name}"))
+            .key
+            .int
+    }
+
+    unsafe extern "C" fn decode_by_len(
+        _user_data: *mut c_void,
+        data: *const u8,
+        len: usize,
+        out_width: *mut u32,
+        out_height: *mut u32,
+    ) -> u64 {
+        if data.is_null() || len < 4 {
+            return 0;
+        }
+        unsafe {
+            *out_width = if len == 6 { 100 } else { 60 };
+            *out_height = if len == 6 { 50 } else { 90 };
+        }
+        if len == 6 { 101 } else { 202 }
+    }
+
+    unsafe extern "C" fn log_draw_image(
+        user_data: *mut c_void,
+        image: u64,
+        _sampler: NuxImageSampler,
+        _blend_mode: u8,
+        _opacity: f32,
+    ) {
+        let log = unsafe { &*user_data.cast::<DrawLog>() };
+        log.borrow_mut().push(format!("image({image})"));
+    }
+
+    let log = Box::new(DrawLog::default());
+    let callbacks = NuxRenderCallbacks {
+        user_data: std::ptr::from_ref::<DrawLog>(&log).cast_mut().cast(),
+        save: Some(log_save),
+        restore: Some(log_restore),
+        transform: Some(log_transform),
+        modulate_opacity: Some(log_opacity),
+        render_paint_color: Some(log_color),
+        draw_path: Some(log_draw),
+        decode_image: Some(decode_by_len),
+        draw_image: Some(log_draw_image),
+        ..NuxRenderCallbacks::default()
+    };
+
+    let mut file = std::ptr::null_mut();
+    let mut instance = std::ptr::null_mut();
+    let mut player = std::ptr::null_mut();
+    let png_a = b"\x89PNG-a"; // len 6 -> handle 101
+    let png_b = b"\x89PNG-bb"; // len 7 -> handle 202
+    let url_a = "https://cdn.nuxie.ai/runtime-a.png";
+    let url_b = "https://cdn.nuxie.ai/runtime-b.png";
+
+    unsafe {
+        assert_eq!(
+            nux_file_new_empty(320.0, 200.0, &callbacks, &mut file),
+            NuxStatus::Ok
+        );
+        // 1. Register placeholder for url_a before applying the command buffer.
+        assert_eq!(
+            nux_file_register_image(
+                file,
+                NuxStringView::from_static(url_a),
+                std::ptr::null(),
+                0,
+                1.0,
+                1.0,
+            ),
+            NuxStatus::Ok
+        );
+        assert_eq!(
+            nux_artboard_instance_new(file, 0, &mut instance),
+            NuxStatus::Ok
+        );
+        assert_eq!(nux_player_new_default(instance, &mut player), NuxStatus::Ok);
+        assert_eq!(
+            nux_player_layout_size_set(player, 320.0, 200.0),
+            NuxStatus::Ok
+        );
+
+        let build = vec![
+            Command::Create {
+                id: 10,
+                kind: kind("LayoutComponent"),
+                parent: Some(ObjectRef::Loaded(0)),
+                after: None,
+            },
+            Command::Create {
+                id: 11,
+                kind: kind("LayoutComponentStyle"),
+                parent: Some(ObjectRef::Id(10)),
+                after: None,
+            },
+            Command::Set {
+                object: ObjectRef::Id(10),
+                property: prop("LayoutComponent", "styleId"),
+                value: CommandValue::Id(ObjectRef::Id(11)),
+            },
+            Command::Create {
+                id: 12,
+                kind: kind("Image"),
+                parent: Some(ObjectRef::Id(10)),
+                after: Some(ObjectRef::Id(11)),
+            },
+            Command::Set {
+                object: ObjectRef::Id(12),
+                property: prop("Image", "assetId"),
+                value: CommandValue::Asset(url_a.to_owned()),
+            },
+        ];
+        let mut driver = Driver {
+            calls: vec![Call::Apply {
+                bytes: encode_commands(&build).expect("encode image build"),
+                path: Vec::new(),
+            }],
+            ..Driver::default()
+        };
+        let table = NuxPlayerDriver {
+            struct_size: size_of_u32::<NuxPlayerDriver>(),
+            context: (&raw mut driver).cast(),
+            drive: Some(drive),
+            release: None,
+        };
+        assert_eq!(nux_player_driver_set(player, &table), NuxStatus::Ok);
+        step(player);
+        assert_eq!(driver.read[0].refusal, NUX_SCENE_COMMAND_REFUSAL_NONE);
+
+        // Placeholder draws no image pixels yet.
+        log.borrow_mut().clear();
+        assert_eq!(nux_artboard_instance_draw(instance), NuxStatus::Ok);
+        assert!(
+            !log.borrow().iter().any(|op| op.starts_with("image(")),
+            "placeholder must draw no image before bytes arrive: {:?}",
+            *log.borrow()
+        );
+
+        // 2. Late-arriving bytes for url_a decode and draw image(101).
+        assert_eq!(
+            nux_file_register_image(
+                file,
+                NuxStringView::from_static(url_a),
+                png_a.as_ptr(),
+                png_a.len(),
+                100.0,
+                50.0,
+            ),
+            NuxStatus::Ok
+        );
+        step(player);
+        log.borrow_mut().clear();
+        assert_eq!(nux_artboard_instance_draw(instance), NuxStatus::Ok);
+        assert!(
+            log.borrow().iter().any(|op| op == "image(101)"),
+            "expected image(101) after late bytes for url_a: {:?}",
+            *log.borrow()
+        );
+
+        // 3. Register url_b and live-rebind existing Image -> url_b: draws image(202).
+        assert_eq!(
+            nux_file_register_image(
+                file,
+                NuxStringView::from_static(url_b),
+                png_b.as_ptr(),
+                png_b.len(),
+                60.0,
+                90.0,
+            ),
+            NuxStatus::Ok
+        );
+        driver.calls.push(Call::Apply {
+            bytes: encode_commands(&[Command::Set {
+                object: ObjectRef::Id(12),
+                property: prop("Image", "assetId"),
+                value: CommandValue::Asset(url_b.to_owned()),
+            }])
+            .expect("encode live rebind"),
+            path: Vec::new(),
+        });
+        step(player);
+        assert_eq!(driver.read[1].refusal, NUX_SCENE_COMMAND_REFUSAL_NONE);
+        log.borrow_mut().clear();
+        assert_eq!(nux_artboard_instance_draw(instance), NuxStatus::Ok);
+        assert!(
+            log.borrow().iter().any(|op| op == "image(202)"),
+            "expected image(202) after live rebind to url_b: {:?}",
+            *log.borrow()
+        );
+        assert!(
+            !log.borrow().iter().any(|op| op == "image(101)"),
+            "old image(101) must not draw after live rebind: {:?}",
+            *log.borrow()
+        );
+
+        // 4. Clear Image live via CommandValue::Asset(""): draws nothing.
+        driver.calls.push(Call::Apply {
+            bytes: encode_commands(&[Command::Set {
+                object: ObjectRef::Id(12),
+                property: prop("Image", "assetId"),
+                value: CommandValue::Asset(String::new()),
+            }])
+            .expect("encode live clear"),
+            path: Vec::new(),
+        });
+        step(player);
+        assert_eq!(driver.read[2].refusal, NUX_SCENE_COMMAND_REFUSAL_NONE);
+        log.borrow_mut().clear();
+        assert_eq!(nux_artboard_instance_draw(instance), NuxStatus::Ok);
+        assert!(
+            !log.borrow().iter().any(|op| op.starts_with("image(")),
+            "cleared Image must draw nothing: {:?}",
+            *log.borrow()
+        );
+
+        assert_eq!(nux_player_driver_clear(player), NuxStatus::Ok);
+        assert_eq!(nux_player_free(player), NuxStatus::Ok);
+        assert_eq!(nux_artboard_instance_free(instance), NuxStatus::Ok);
+        assert_eq!(nux_file_free(file), NuxStatus::Ok);
+    }
+}

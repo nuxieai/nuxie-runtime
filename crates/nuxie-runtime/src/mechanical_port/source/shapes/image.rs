@@ -204,16 +204,20 @@ impl Image {
     }
 
     pub fn set_asset_occurrence(owner: &CoreHandle, asset: Option<CoreHandle>) {
-        let Some(asset) =
-            asset.filter(|asset| asset.is_type_of(crate::mechanical_port::source::generated::assets::image_asset_base::ImageAssetBase::TYPE_KEY))
-        else {
-            return;
+        let asset = match asset {
+            Some(asset)
+                if asset.is_type_of(
+                    crate::mechanical_port::source::generated::assets::image_asset_base::ImageAssetBase::TYPE_KEY,
+                ) =>
+            {
+                Some(asset)
+            }
+            Some(_) => return,
+            None => None,
         };
         let (mesh, image, is_instance) = owner
             .with_downcast_mut::<Self, _>(|image| {
-                image
-                    .file_asset_referencer
-                    .set_asset(owner.clone(), Some(asset));
+                image.file_asset_referencer.set_asset(owner.clone(), asset);
                 let is_instance = image.mesh.is_some()
                     && image
                         .base
@@ -226,14 +230,65 @@ impl Image {
                             })
                         })
                         .flatten()
-                        .expect("Image artboard");
+                        .unwrap_or(false);
                 (image.mesh.clone(), image.render_image(), is_instance)
             })
             .expect("retained Image");
         if !is_instance && let (Some(mesh), Some(image)) = (mesh, image) {
             mesh.with_mut(|mesh| mesh.mesh_drawable_on_asset_loaded(image.as_ref()));
         }
-        owner.with_downcast_mut::<Self, _>(Self::update_image_scale);
+        owner.with_downcast_mut::<Self, _>(Self::asset_updated);
+    }
+
+    fn keyed_image_asset(&self) -> Option<CoreHandle> {
+        let asset_id = self.base.asset_id();
+        if asset_id == u32::MAX {
+            return None;
+        }
+        let file = self.base.artboard_handle().and_then(|artboard| {
+            artboard.with_downcast::<crate::mechanical_port::source::artboard::Artboard, _>(
+                crate::mechanical_port::source::artboard::Artboard::file,
+            )
+        })?;
+        file.with_file(|file| file.asset(asset_id as usize))
+            .flatten()
+            .filter(|asset| {
+                asset.is_type_of(
+                    crate::mechanical_port::source::generated::assets::image_asset_base::ImageAssetBase::TYPE_KEY,
+                )
+            })
+    }
+
+    pub(crate) fn asset_id_changed_occurrence(owner: &CoreHandle) {
+        let resolved = owner
+            .with_downcast::<Self, _>(|image| {
+                if image.base.asset_id() == u32::MAX {
+                    Some(None)
+                } else {
+                    image.keyed_image_asset().map(Some)
+                }
+            })
+            .flatten();
+        if let Some(asset) = resolved {
+            Self::set_asset_occurrence(owner, asset);
+        }
+    }
+
+    pub fn asset_id_changed(&mut self) {
+        let asset = if self.base.asset_id() == u32::MAX {
+            None
+        } else {
+            let Some(asset) = self.keyed_image_asset() else {
+                return;
+            };
+            Some(asset)
+        };
+        if let Some(owner) = self.base.handle() {
+            self.file_asset_referencer.set_asset(owner, asset);
+        } else {
+            self.file_asset_referencer.set_asset_unattached(asset);
+        }
+        self.asset_updated();
     }
 
     pub fn draw(&mut self, renderer: &mut Renderer) {
@@ -476,8 +531,15 @@ impl Image {
     pub fn asset_updated(&mut self) {
         self.update_image_scale();
         self.base.mark_world_transform_dirty();
-        // A decoded image changes both participant and enclosing leaf measurements.
+        // A decoded or rebound image changes both participant and enclosing leaf measurements.
         self.base.mark_layout_node_dirty();
+        if self.picture_uses_css_layout() {
+            for child in self.base.children().to_vec() {
+                child.with_downcast_mut::<LayoutParticipant, _>(|participant| {
+                    participant.mark_layout_node_dirty_from_host(self, false);
+                });
+            }
+        }
         self.measured_geometry_changed();
     }
 
@@ -679,9 +741,15 @@ impl Image {
     pub(crate) fn update_image_scale(&mut self) {
         let css = self.picture_uses_css_layout();
         if self.image_asset().is_none() && self.runtime_size.is_none() {
-            if self.layout_offset_x != 0.0 || self.layout_offset_y != 0.0 {
+            if self.layout_offset_x != 0.0
+                || self.layout_offset_y != 0.0
+                || self.layout_scale_x != 1.0
+                || self.layout_scale_y != 1.0
+            {
                 self.layout_offset_x = 0.0;
                 self.layout_offset_y = 0.0;
+                self.layout_scale_x = 1.0;
+                self.layout_scale_y = 1.0;
                 self.base.mark_transform_dirty();
             }
             return;

@@ -46082,7 +46082,16 @@ impl CoreRegistryObject for crate::mechanical_port::source::shapes::image::Image
             }
             CoreField::ImageAssetId => {
                 if self.base.set_asset_id_value(value) {
-                    <crate::mechanical_port::source::shapes::image::Image as crate::mechanical_port::source::generated::shapes::image_base::ImageBaseCallbacks>::asset_id_changed(self);
+                    if completion.is_borrowed_setter() {
+                        <crate::mechanical_port::source::shapes::image::Image as crate::mechanical_port::source::generated::shapes::image_base::ImageBaseCallbacks>::asset_id_changed(self);
+                    } else if let Some(owner) =
+                        crate::mechanical_port::source::core::CoreObject::core(self).handle()
+                    {
+                        completion.before_notification(
+                            owner,
+                            crate::mechanical_port::source::shapes::image::Image::asset_id_changed_occurrence,
+                        );
+                    }
                     completion.record(crate::mechanical_port::source::core::CoreObject::core(self), crate::mechanical_port::source::generated::shapes::image_base::ImageBase::ASSET_ID_PROPERTY_KEY);
                 }
             }
@@ -86183,6 +86192,9 @@ impl crate::mechanical_port::source::generated::component_base::ComponentBaseCal
 impl crate::mechanical_port::source::generated::shapes::image_base::ImageBaseCallbacks
     for crate::mechanical_port::source::shapes::image::Image
 {
+    fn asset_id_changed(&mut self) {
+        crate::mechanical_port::source::shapes::image::Image::asset_id_changed(self);
+    }
     fn origin_x_changed(&mut self) {
         crate::mechanical_port::source::shapes::image::Image::measured_geometry_changed(self);
     }

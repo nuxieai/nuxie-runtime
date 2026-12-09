@@ -17638,9 +17638,9 @@ fn two_styles_naming_one_face_share_it_and_dropping_both_releases_it() {
 
 /// A name the file does not list for the kind the property takes is
 /// refused, naming the property and the name; a name two assets of that
-/// kind share is refused as ambiguous; a number is refused as before. A
-/// loaded image keeps the asset import gave it (`ResolvedOnlyAtAttach`),
-/// and a loaded text style takes another font by name.
+/// kind share is refused as ambiguous; a number is refused as before. Both
+/// a loaded image and a loaded text style can rebind their asset by name,
+/// and a loaded image clears its asset with `CommandValue::Asset("")`.
 #[test]
 fn an_asset_name_is_resolved_by_kind_or_refused_with_its_name() {
     let font = key("TextStylePaint", "fontAssetId");
@@ -17676,6 +17676,18 @@ fn an_asset_name_is_resolved_by_kind_or_refused_with_its_name() {
             name: "twin".into(),
         }
     );
+    // Empty asset name clears only Image.assetId, never TextStyle.fontAssetId.
+    assert_eq!(
+        refusal(&[Command::Set {
+            object: ObjectRef::Loaded(18),
+            property: font,
+            value: CommandValue::Asset(String::new()),
+        }]),
+        BatchProblem::UnknownAsset {
+            property: font,
+            name: String::new(),
+        }
+    );
     let mut by_index = picture_commands(100, None, "photo");
     by_index.pop();
     by_index.push(Command::Set {
@@ -17687,20 +17699,31 @@ fn an_asset_name_is_resolved_by_kind_or_refused_with_its_name() {
         refusal(&by_index),
         BatchProblem::NamesAnAsset { property: image }
     );
-    assert_eq!(
-        refusal(&[Command::Set {
-            object: ObjectRef::Loaded(11),
-            property: image,
-            value: CommandValue::Asset("face".into()),
-        }]),
-        BatchProblem::ResolvedOnlyAtAttach {
-            kind: kind("Image"),
-            property: image,
-        }
-    );
 
     let live = Live::load(&fixtures::named_assets(true)).expect("the file");
     live.frame(0.0);
+    let loaded_image = live.loaded(11);
+    let initial_image_asset = held_asset(&loaded_image).expect("loaded image starts with asset");
+    live.apply(&[Command::Set {
+        object: ObjectRef::Loaded(11),
+        property: image,
+        value: CommandValue::Asset("face".into()),
+    }])
+    .expect("a loaded image rebinds to another image asset by name");
+    let face_image = held_asset(&loaded_image).expect("rebound image asset");
+    assert_ne!(face_image, initial_image_asset);
+    assert!(!referencers(&initial_image_asset).contains(&loaded_image));
+    assert!(referencers(&face_image).contains(&loaded_image));
+
+    live.apply(&[Command::Set {
+        object: ObjectRef::Loaded(11),
+        property: image,
+        value: CommandValue::Asset(String::new()),
+    }])
+    .expect("a loaded image clears its asset with an empty name");
+    assert_eq!(held_asset(&loaded_image), None);
+    assert!(!referencers(&face_image).contains(&loaded_image));
+
     let style = live.loaded(18);
     live.apply(&[Command::Set {
         object: ObjectRef::Loaded(18),

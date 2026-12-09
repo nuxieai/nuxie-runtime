@@ -13,11 +13,11 @@
 //! through the tree the batch leaves.
 use super::artboard_commands::{
     CommandTree, ExistingSet, IdMark, IdRead, MISSING_ID, NewObject, Origin, Plan, PlannedMove,
-    PlannedPhysics, PlannedSleep, READ_AT_LOAD, SetClass, Target, artboard_motions, asset_named,
-    asset_taken_at_attach, batch_sets_property, id_read_again, is_file_property, is_layout_kind,
-    is_script_input_kind, is_scroll_physics_kind, listed, names_an_asset, no_change_callback,
-    physics_named, refused_kind, registers_on_named, resolved_only_at_attach, set_class,
-    table_id_keys, value_accepted, value_fits, write_field,
+    PlannedPhysics, PlannedSleep, READ_AT_LOAD, SetClass, Target, allows_empty_asset_clear,
+    artboard_motions, asset_named, asset_taken_at_attach, batch_sets_property, id_read_again,
+    is_file_property, is_layout_kind, is_script_input_kind, is_scroll_physics_kind, listed,
+    names_an_asset, no_change_callback, physics_named, refused_kind, registers_on_named,
+    resolved_only_at_attach, set_class, table_id_keys, value_accepted, value_fits, write_field,
 };
 use super::*;
 use crate::mechanical_port::source::generated::{
@@ -606,7 +606,14 @@ impl Artboard {
                                 property: *property,
                             }));
                         }
+                        let mut clear_asset = false;
                         let asset = match value {
+                            CommandValue::Asset(name)
+                                if name.is_empty() && allows_empty_asset_clear(kind, *property) =>
+                            {
+                                clear_asset = true;
+                                None
+                            }
                             CommandValue::Asset(name) => {
                                 Some(asset_named(root, kind, *property, name).map_err(refuse)?)
                             }
@@ -671,13 +678,14 @@ impl Artboard {
                                     slot_of(&named, &creates) as u32
                                 }
                             }
+                            _ if clear_asset => MISSING_ID,
                             _ => asset.as_ref().map_or(0, |(index, _)| *index),
                         };
-                        // An image or a scripted kind takes its asset when
+                        // A video or scripted kind takes its asset when
                         // attached, and a change of the property does nothing
                         // after: it would keep what it took.
                         if matches!(target, Target::Existing(..))
-                            && asset.is_some()
+                            && (asset.is_some() || clear_asset)
                             && asset_taken_at_attach(kind)
                         {
                             return Err(refuse(BatchProblem::ResolvedOnlyAtAttach {
@@ -719,7 +727,9 @@ impl Artboard {
                                         property: *property,
                                     }));
                                 }
-                                if let Some((_, asset)) = asset {
+                                if clear_asset {
+                                    creates[index].asset = None;
+                                } else if let Some((_, asset)) = asset {
                                     if *property == crate::video::properties::POSTER_ASSET_ID {
                                         creates[index].poster = Some(asset);
                                     } else {
@@ -736,11 +746,17 @@ impl Artboard {
                                         property: *property,
                                     }));
                                 }
+                                let resolved_asset = if clear_asset {
+                                    Some(None)
+                                } else {
+                                    asset.map(|(_, handle)| Some(handle))
+                                };
                                 sets.push(ExistingSet {
                                     object: handle,
                                     property: *property,
                                     value: value.clone(),
                                     id_slot,
+                                    asset: resolved_asset,
                                     class: set_class(kind, *property).unwrap_or(SetClass::Tree),
                                 });
                             }

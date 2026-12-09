@@ -6,10 +6,15 @@
 use std::collections::{HashMap, HashSet};
 
 use nux_kernels::css_layout::style::CssRole;
+use nuxie_render_api::{Factory, FillRule, Renderer, StrokeCap, StrokeJoin};
 
-use crate::id::{BoxId, CommandId, NodeId, NodeIdx, ObjectRef, StackingCtxId};
+use crate::draw_order::{DrawOrder, DrawStats};
+use crate::id::{
+    BoxId, CommandId, NodeId, NodeIdx, ObjectRef, PaintId, PathId, ShapeId, StackingCtxId,
+};
 use crate::layout::{LayoutRect, LayoutSolveStats, LayoutTable};
 use crate::nxcb::{BorrowedValue, CommandRecord, CommandStream, DecodeError};
+use crate::shape::{PaintKind, PathKind, ShapeRebuildStats, ShapeTable, TYPE_FILL, TYPE_STROKE};
 use crate::transform::TransformTable;
 use crate::tree::{DirtyBits, NodeFlags, NodeKind, TreeTable};
 
@@ -54,6 +59,13 @@ pub struct AdvanceStats {
     pub layout: LayoutSolveStats,
     pub transforms_updated: usize,
     pub owes_time: bool,
+}
+
+/// Statistics returned by [`Scene::draw`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FrameDrawStats {
+    pub shapes: ShapeRebuildStats,
+    pub draw: DrawStats,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -192,10 +204,11 @@ pub struct Scene {
     pub tree: TreeTable,
     pub transforms: TransformTable,
     pub layout: LayoutTable,
+    pub shapes: ShapeTable,
+    pub draw_order: DrawOrder,
     id_to_node: HashMap<CommandId, NodeId>,
     id_mark: CommandId,
     revision: u64,
-    dirty_stacking_ctxs: Vec<bool>,
     walk_scratch: Vec<(NodeIdx, bool, bool)>,
     retire_scratch: Vec<(NodeIdx, Option<CommandId>)>,
 }
@@ -219,10 +232,11 @@ impl Scene {
             tree: TreeTable::new(TYPE_ARTBOARD),
             transforms,
             layout: LayoutTable::new(),
+            shapes: ShapeTable::new(),
+            draw_order: DrawOrder::new(),
             id_to_node: HashMap::new(),
             id_mark: 0,
             revision: 0,
-            dirty_stacking_ctxs: vec![true],
             walk_scratch: Vec::new(),
             retire_scratch: Vec::new(),
         }
@@ -272,17 +286,7 @@ impl Scene {
     /// Check whether a stacking context has pending paint-order work.
     #[inline]
     pub fn is_stacking_ctx_dirty(&self, ctx: StackingCtxId) -> bool {
-        self.dirty_stacking_ctxs
-            .get(ctx.as_usize())
-            .copied()
-            .unwrap_or(false)
-    }
-
-    /// Mark a stacking context clean after its paint order has been rebuilt.
-    pub fn clear_stacking_ctx_dirty(&mut self, ctx: StackingCtxId) {
-        if let Some(flag) = self.dirty_stacking_ctxs.get_mut(ctx.as_usize()) {
-            *flag = false;
-        }
+        self.draw_order.is_dirty(ctx)
     }
 
     /// Put a subtree to sleep (or wake it) in O(1).
@@ -290,8 +294,31 @@ impl Scene {
         let Some(idx) = self.resolve_ref(reference) else {
             return false;
         };
+        let ctx = self.tree.stacking_ctx(idx);
         self.tree.set_sleep(idx, asleep);
+        self.draw_order.mark_dirty(ctx);
         true
+    }
+
+    /// Rebuild dirty vector geometry/paints (O(dirty)) and emit draw commands
+    /// directly into `renderer` via per-stacking-context [`DrawOrder`].
+    pub fn draw(
+        &mut self,
+        renderer: &mut dyn Renderer,
+        factory: &mut dyn Factory,
+    ) -> FrameDrawStats {
+        let shapes = self
+            .shapes
+            .rebuild_dirty(&self.tree, &self.transforms, factory);
+        let draw = self.draw_order.draw(
+            &self.tree,
+            &self.transforms,
+            &self.layout,
+            &mut self.shapes,
+            renderer,
+            factory,
+        );
+        FrameDrawStats { shapes, draw }
     }
 
     /// Validate and apply an `NXCB` command buffer atomically.
@@ -625,6 +652,50 @@ impl Scene {
                                 self.tree.set_payload(node_id.idx, owner_box.0);
                             }
                         }
+                        NodeKind::Shape => {
+                            let shape_id = self.shapes.alloc_shape(node_id.idx);
+                            self.tree.set_payload(node_id.idx, shape_id.0);
+                        }
+                        NodeKind::Path => {
+                            if let Some(owner_shape) =
+                                ShapeTable::find_enclosing_shape(&self.tree, parent_idx)
+                                && let Some(path_kind) = PathKind::from_type_key(kind)
+                            {
+                                let path_id =
+                                    self.shapes.alloc_path(owner_shape, node_id.idx, path_kind);
+                                self.tree.set_payload(node_id.idx, path_id.0);
+                            }
+                        }
+                        NodeKind::Paint => {
+                            if let Some(owner_shape) =
+                                ShapeTable::find_enclosing_shape(&self.tree, parent_idx)
+                            {
+                                let paint_kind = match kind {
+                                    TYPE_STROKE => PaintKind::Stroke {
+                                        thickness: 1.0,
+                                        cap: StrokeCap::Butt,
+                                        join: StrokeJoin::Miter,
+                                        transform_affects_stroke: true,
+                                    },
+                                    TYPE_FILL => PaintKind::Fill {
+                                        fill_rule: FillRule::NonZero,
+                                    },
+                                    _ => PaintKind::Fill {
+                                        fill_rule: FillRule::NonZero,
+                                    },
+                                };
+                                let paint_id =
+                                    self.shapes
+                                        .alloc_paint(owner_shape, node_id.idx, paint_kind);
+                                self.tree.set_payload(node_id.idx, paint_id.0);
+                            }
+                        }
+                        NodeKind::PaintColor => {
+                            if self.tree.kind(parent_idx) == NodeKind::Paint {
+                                self.tree
+                                    .set_payload(node_id.idx, self.tree.payload(parent_idx));
+                            }
+                        }
                         _ => {}
                     }
                     self.id_to_node.insert(id, node_id);
@@ -662,8 +733,20 @@ impl Scene {
                             .mark_children_dirty(BoxId(self.tree.payload(parent_idx)));
                     }
                     for &(r_idx, maybe_cid) in &self.retire_scratch {
-                        if self.tree.kind(r_idx) == NodeKind::Box {
-                            self.layout.retire_box(BoxId(self.tree.payload(r_idx)));
+                        match self.tree.kind(r_idx) {
+                            NodeKind::Box => {
+                                self.layout.retire_box(BoxId(self.tree.payload(r_idx)));
+                            }
+                            NodeKind::Shape => {
+                                self.shapes.retire_shape(ShapeId(self.tree.payload(r_idx)));
+                            }
+                            NodeKind::Path => {
+                                self.shapes.retire_path(PathId(self.tree.payload(r_idx)));
+                            }
+                            NodeKind::Paint => {
+                                self.shapes.retire_paint(PaintId(self.tree.payload(r_idx)));
+                            }
+                            _ => {}
                         }
                         if let Some(cid) = maybe_cid {
                             self.id_to_node.remove(&cid);
@@ -715,31 +798,39 @@ impl Scene {
     }
 
     fn mark_stacking_ctx_dirty(&mut self, ctx: StackingCtxId) {
-        let i = ctx.as_usize();
-        if i >= self.dirty_stacking_ctxs.len() {
-            self.dirty_stacking_ctxs.resize(i.saturating_add(1), false);
-        }
-        if let Some(flag) = self.dirty_stacking_ctxs.get_mut(i) {
-            *flag = true;
-        }
+        self.draw_order.mark_dirty(ctx);
     }
 
     fn apply_property(&mut self, idx: NodeIdx, property: u16, value: BorrowedValue<'_>) -> bool {
-        if self.tree.kind(idx) == NodeKind::CssStyle {
-            let owner_box = BoxId(self.tree.payload(idx));
-            return self.layout.set_css_property(owner_box, property, value);
+        match self.tree.kind(idx) {
+            NodeKind::CssStyle => {
+                let owner_box = BoxId(self.tree.payload(idx));
+                return self.layout.set_css_property(owner_box, property, value);
+            }
+            NodeKind::Paint | NodeKind::PaintColor => {
+                let paint_id = PaintId(self.tree.payload(idx));
+                return self.shapes.set_paint_property(paint_id, property, value);
+            }
+            NodeKind::Path => {
+                let path_id = PathId(self.tree.payload(idx));
+                if self.shapes.set_path_property(path_id, property, value) {
+                    return true;
+                }
+            }
+            _ => {}
         }
         let i = idx.as_usize();
-        match (property, value) {
+        let changed = match (property, value) {
             (PROP_NODE_X | PROP_NODE_X_ALT, BorrowedValue::Number(v)) => {
                 if let Some(slot) = self.transforms.x.get_mut(i)
                     && slot.to_bits() != v.to_bits()
                 {
                     *slot = v;
                     self.tree.mark_dirty(idx, DirtyBits::LOCAL_TRANSFORM);
-                    return true;
+                    true
+                } else {
+                    false
                 }
-                false
             }
             (PROP_NODE_Y | PROP_NODE_Y_ALT, BorrowedValue::Number(v)) => {
                 if let Some(slot) = self.transforms.y.get_mut(i)
@@ -747,9 +838,10 @@ impl Scene {
                 {
                     *slot = v;
                     self.tree.mark_dirty(idx, DirtyBits::LOCAL_TRANSFORM);
-                    return true;
+                    true
+                } else {
+                    false
                 }
-                false
             }
             (PROP_ROTATION, BorrowedValue::Number(v)) => {
                 if let Some(slot) = self.transforms.rotation.get_mut(i)
@@ -757,9 +849,10 @@ impl Scene {
                 {
                     *slot = v;
                     self.tree.mark_dirty(idx, DirtyBits::LOCAL_TRANSFORM);
-                    return true;
+                    true
+                } else {
+                    false
                 }
-                false
             }
             (PROP_SCALE_X, BorrowedValue::Number(v)) => {
                 if let Some(slot) = self.transforms.scale_x.get_mut(i)
@@ -767,9 +860,10 @@ impl Scene {
                 {
                     *slot = v;
                     self.tree.mark_dirty(idx, DirtyBits::LOCAL_TRANSFORM);
-                    return true;
+                    true
+                } else {
+                    false
                 }
-                false
             }
             (PROP_SCALE_Y, BorrowedValue::Number(v)) => {
                 if let Some(slot) = self.transforms.scale_y.get_mut(i)
@@ -777,9 +871,10 @@ impl Scene {
                 {
                     *slot = v;
                     self.tree.mark_dirty(idx, DirtyBits::LOCAL_TRANSFORM);
-                    return true;
+                    true
+                } else {
+                    false
                 }
-                false
             }
             (PROP_ARTBOARD_ORIGIN_X, BorrowedValue::Number(v)) => {
                 if let Some(slot) = self.transforms.origin_x.get_mut(i)
@@ -787,9 +882,10 @@ impl Scene {
                 {
                     *slot = v;
                     self.tree.mark_dirty(idx, DirtyBits::LOCAL_TRANSFORM);
-                    return true;
+                    true
+                } else {
+                    false
                 }
-                false
             }
             (PROP_ARTBOARD_ORIGIN_Y, BorrowedValue::Number(v)) => {
                 if let Some(slot) = self.transforms.origin_y.get_mut(i)
@@ -797,9 +893,10 @@ impl Scene {
                 {
                     *slot = v;
                     self.tree.mark_dirty(idx, DirtyBits::LOCAL_TRANSFORM);
-                    return true;
+                    true
+                } else {
+                    false
                 }
-                false
             }
             (PROP_LAYOUT_WIDTH, BorrowedValue::Number(v)) => {
                 if let Some(slot) = self.transforms.width.get_mut(i)
@@ -810,9 +907,10 @@ impl Scene {
                     if idx == NodeIdx::ROOT {
                         self.layout.mark_style_dirty(BoxId::ROOT);
                     }
-                    return true;
+                    true
+                } else {
+                    false
                 }
-                false
             }
             (PROP_LAYOUT_HEIGHT, BorrowedValue::Number(v)) => {
                 if let Some(slot) = self.transforms.height.get_mut(i)
@@ -823,9 +921,10 @@ impl Scene {
                     if idx == NodeIdx::ROOT {
                         self.layout.mark_style_dirty(BoxId::ROOT);
                     }
-                    return true;
+                    true
+                } else {
+                    false
                 }
-                false
             }
             (PROP_OPACITY, BorrowedValue::Number(v)) => {
                 if let Some(slot) = self.transforms.opacity.get_mut(i)
@@ -833,9 +932,10 @@ impl Scene {
                 {
                     *slot = v;
                     self.tree.mark_dirty(idx, DirtyBits::OPACITY);
-                    return true;
+                    true
+                } else {
+                    false
                 }
-                false
             }
             (PROP_LAYOUT_CLIP, BorrowedValue::Bool(v)) => {
                 if let Some(flags) = self.tree.flags.get_mut(i) {
@@ -844,10 +944,13 @@ impl Scene {
                         flags.set(NodeFlags::CLIPS, v);
                         let ctx = self.tree.stacking_ctx(idx);
                         self.mark_stacking_ctx_dirty(ctx);
-                        return true;
+                        true
+                    } else {
+                        false
                     }
+                } else {
+                    false
                 }
-                false
             }
             (PROP_DRAWABLE_FLAGS, BorrowedValue::Unsigned(bits)) => {
                 let hidden = (bits & 1) != 0;
@@ -857,17 +960,23 @@ impl Scene {
                         flags.set(NodeFlags::HIDDEN_IN_PLACE, hidden);
                         let ctx = self.tree.stacking_ctx(idx);
                         self.mark_stacking_ctx_dirty(ctx);
-                        return true;
+                        true
+                    } else {
+                        false
                     }
+                } else {
+                    false
                 }
-                false
             }
-            _ => {
-                // Stage 1+ typed tables (LayoutTable, ShapeTable, TextTable, PaintTable, MediaTable)
-                // will consume their domain properties directly here.
-                false
-            }
+            _ => false,
+        };
+        if changed
+            && self.tree.kind(idx) == NodeKind::Path
+            && let Some(owner_shape) = ShapeTable::find_enclosing_shape(&self.tree, idx)
+        {
+            self.shapes.mark_shape_dirty(owner_shape);
         }
+        changed
     }
 }
 
@@ -1161,5 +1270,66 @@ mod tests {
         assert_eq!(scene.layout_rect(ObjectRef::Id(30)).expect("r30").y, 12.0);
         assert_eq!(scene.layout_rect(ObjectRef::Id(20)).expect("r20").y, 70.0);
         assert_eq!(scene.layout_rect(ObjectRef::Id(10)).expect("r10").y, 128.0);
+    }
+
+    #[test]
+    fn draw_shapes_rebuilds_only_dirty_and_skips_sleeping() {
+        use crate::shape::{
+            PROP_PATH_HEIGHT, PROP_PATH_WIDTH, PROP_RECT_CORNER_TL, PROP_SOLID_COLOR_VALUE,
+            TYPE_ELLIPSE, TYPE_FILL, TYPE_RECTANGLE, TYPE_SHAPE, TYPE_SOLID_COLOR,
+        };
+        use nuxie_render_api::RecordingFactory;
+
+        let mut scene = Scene::with_size(200.0, 200.0);
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ROOT), None)
+            .create(2, TYPE_SHAPE, Some(ObjectRef::Id(1)), None)
+            .create(3, TYPE_RECTANGLE, Some(ObjectRef::Id(2)), None)
+            .set_number(ObjectRef::Id(3), PROP_PATH_WIDTH, 80.0)
+            .set_number(ObjectRef::Id(3), PROP_PATH_HEIGHT, 40.0)
+            .set_number(ObjectRef::Id(3), PROP_RECT_CORNER_TL, 6.0)
+            .create(4, TYPE_FILL, Some(ObjectRef::Id(2)), None)
+            .create(5, TYPE_SOLID_COLOR, Some(ObjectRef::Id(4)), None)
+            .set_color(ObjectRef::Id(5), PROP_SOLID_COLOR_VALUE, 0xFFFF_0000)
+            .create(6, TYPE_LAYOUT_COMPONENT, Some(ROOT), Some(ObjectRef::Id(1)))
+            .create(7, TYPE_SHAPE, Some(ObjectRef::Id(6)), None)
+            .create(8, TYPE_ELLIPSE, Some(ObjectRef::Id(7)), None)
+            .set_number(ObjectRef::Id(8), PROP_PATH_WIDTH, 30.0)
+            .set_number(ObjectRef::Id(8), PROP_PATH_HEIGHT, 30.0)
+            .create(9, TYPE_FILL, Some(ObjectRef::Id(7)), None)
+            .create(10, TYPE_SOLID_COLOR, Some(ObjectRef::Id(9)), None)
+            .set_color(ObjectRef::Id(10), PROP_SOLID_COLOR_VALUE, 0xFF00_FF00);
+        scene.apply_command_buffer(&b.finish()).expect("build");
+        scene.advance(1.0 / 60.0);
+
+        let mut factory = RecordingFactory::new();
+        let mut renderer = factory.make_renderer();
+        let s1 = scene.draw(&mut renderer, &mut factory);
+        assert_eq!(s1.shapes.shapes_rebuilt, 2);
+        assert_eq!(s1.shapes.paints_synced, 2);
+        assert_eq!(s1.draw.ctxs_rebuilt, 1);
+        assert_eq!(s1.draw.shapes_drawn, 2);
+
+        // Second draw with no changes rebuilds 0 shapes, 0 paints, 0 stacking contexts!
+        let s2 = scene.draw(&mut renderer, &mut factory);
+        assert_eq!(s2.shapes.shapes_rebuilt, 0);
+        assert_eq!(s2.shapes.paints_synced, 0);
+        assert_eq!(s2.draw.ctxs_rebuilt, 0);
+        assert_eq!(s2.draw.shapes_drawn, 2);
+
+        // Editing color on shape 1 syncs ONLY 1 paint and rebuilds 0 shapes & 0 contexts!
+        let mut b = NxcbBuilder::new();
+        b.set_color(ObjectRef::Id(5), PROP_SOLID_COLOR_VALUE, 0xFF00_00FF);
+        scene.apply_command_buffer(&b.finish()).expect("recolor");
+        let s3 = scene.draw(&mut renderer, &mut factory);
+        assert_eq!(s3.shapes.shapes_rebuilt, 0);
+        assert_eq!(s3.shapes.paints_synced, 1);
+        assert_eq!(s3.draw.ctxs_rebuilt, 0);
+        assert_eq!(s3.draw.shapes_drawn, 2);
+
+        // Putting box 6 asleep skips shape 7 at draw time!
+        assert!(scene.set_sleep(ObjectRef::Id(6), true));
+        let s4 = scene.draw(&mut renderer, &mut factory);
+        assert_eq!(s4.draw.shapes_drawn, 1);
     }
 }

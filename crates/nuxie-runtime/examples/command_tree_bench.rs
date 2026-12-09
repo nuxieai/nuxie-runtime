@@ -20,10 +20,11 @@ use std::time::{Duration, Instant};
 
 use nux_engine::nxcb::{BorrowedValue, NxcbBuilder};
 use nux_engine::scene::TYPE_LAYOUT_COMPONENT;
+use nux_engine::shape::{PROP_PATH_HEIGHT, PROP_PATH_WIDTH, PROP_SOLID_COLOR_VALUE};
 use nux_engine::{ObjectRef as DodRef, Scene};
 use nux_kernels::css_layout::keys as css_keys;
 use nuxie_binary::BinaryWriter;
-use nuxie_render_api::{PersistentFactory, RecordingFactory};
+use nuxie_render_api::{NullFactory, PersistentFactory};
 use nuxie_runtime::page_player::{
     DriverFault, DriverRound, HostDriver, PagePlayer, Playback, SceneObject, SceneWriter, Step,
 };
@@ -76,7 +77,7 @@ fn minimal_empty_riv() -> Vec<u8> {
 }
 
 struct LegacyBench {
-    _factory: PersistentFactory<RecordingFactory>,
+    factory: PersistentFactory<NullFactory>,
     _file: RuntimeFileHandle,
     board: ArtboardInstance,
     playback: Playback,
@@ -85,7 +86,7 @@ struct LegacyBench {
 
 impl LegacyBench {
     fn new() -> Self {
-        let mut factory = PersistentFactory::new(RecordingFactory::new());
+        let mut factory = PersistentFactory::new(NullFactory);
         let file = File::import(
             &minimal_empty_riv(),
             RuntimeFactoryHandle::from_factory(&mut factory).expect("factory"),
@@ -96,7 +97,7 @@ impl LegacyBench {
         .expect("riv");
         let board = ArtboardInstance::from_native(file.clone(), 0).expect("artboard");
         Self {
-            _factory: factory,
+            factory,
             _file: file,
             board,
             playback: Playback::StaticArtboard,
@@ -104,7 +105,7 @@ impl LegacyBench {
         }
     }
 
-    fn apply_and_advance(&mut self, bytes: &[u8]) {
+    fn apply_advance_and_draw(&mut self, bytes: &[u8]) {
         struct ApplyOnce {
             buf: RefCell<Option<Vec<u8>>>,
         }
@@ -142,10 +143,17 @@ impl LegacyBench {
             )
             .expect("step");
         self.player.set_driver(None).expect("clear");
+        let mut renderer = self.factory.borrow().make_renderer();
+        self.board.native_handle().draw(&mut renderer);
     }
 
     fn advance_idle(&mut self) {
         self.board.native_handle().advance_default(1.0 / 60.0);
+    }
+
+    fn draw_only(&mut self) {
+        let mut renderer = self.factory.borrow().make_renderer();
+        self.board.native_handle().draw(&mut renderer);
     }
 }
 
@@ -186,8 +194,11 @@ fn append_compiled_row(
         .create(participant, TYPE_LAYOUT_PARTICIPANT, Some(row_ref), None)
         .create(shape, TYPE_SHAPE, Some(row_ref), None)
         .create(rect, TYPE_RECTANGLE, Some(DodRef::Id(shape)), None)
+        .set_number(DodRef::Id(rect), PROP_PATH_WIDTH, 366.0)
+        .set_number(DodRef::Id(rect), PROP_PATH_HEIGHT, 56.0)
         .create(fill, TYPE_FILL, Some(DodRef::Id(shape)), None)
         .create(color, TYPE_SOLID_COLOR, Some(DodRef::Id(fill)), None)
+        .set_color(DodRef::Id(color), PROP_SOLID_COLOR_VALUE, 0xFF24_283B)
         .create(text, TYPE_TEXT, Some(row_ref), None)
         .create(text_style, TYPE_TEXT_STYLE, Some(DodRef::Id(text)), None)
         .create(
@@ -286,18 +297,21 @@ fn main() {
         build_buf.len() / 1024
     );
 
-    // 1. Cold build
+    // 1. Cold build + advance + draw (full frame)
     let mut legacy = LegacyBench::new();
     let t0 = Instant::now();
-    legacy.apply_and_advance(&build_buf);
+    legacy.apply_advance_and_draw(&build_buf);
     let legacy_build = t0.elapsed();
 
     let mut dod = Scene::with_size(390.0, 844.0);
+    let mut dod_factory = NullFactory;
+    let mut dod_renderer = dod_factory.make_renderer();
     dod.set_root_css_property(css_keys::DISPLAY, BorrowedValue::Unsigned(1));
     dod.set_root_css_property(css_keys::FLEX_DIRECTION, BorrowedValue::Unsigned(2));
     let t0 = Instant::now();
     dod.apply_command_buffer(&build_buf).expect("dod build");
     dod.advance(1.0 / 60.0);
+    dod.draw(&mut dod_renderer, &mut dod_factory);
     let dod_build = t0.elapsed();
 
     println!(
@@ -307,7 +321,7 @@ fn main() {
         legacy_build.as_secs_f64() / dod_build.as_secs_f64().max(1e-9)
     );
 
-    // 2. Two-row swap (repeated `iters` times)
+    // 2. Two-row swap + advance + draw (repeated `iters` times)
     let first = row_ids[0];
     let last = row_ids[rows - 1];
     let second_last = row_ids[rows - 2];
@@ -337,12 +351,13 @@ fn main() {
     for i in 0..iters {
         let buf = if i % 2 == 0 { &swap_a_buf } else { &swap_b_buf };
         let t0 = Instant::now();
-        legacy.apply_and_advance(buf);
+        legacy.apply_advance_and_draw(buf);
         legacy_swap_min = legacy_swap_min.min(t0.elapsed());
 
         let t0 = Instant::now();
         dod.apply_command_buffer(buf).expect("dod swap");
         dod.advance(1.0 / 60.0);
+        dod.draw(&mut dod_renderer, &mut dod_factory);
         dod_swap_min = dod_swap_min.min(t0.elapsed());
     }
     println!(
@@ -352,7 +367,7 @@ fn main() {
         legacy_swap_min.as_secs_f64() / dod_swap_min.as_secs_f64().max(1e-9)
     );
 
-    // 3. +1 row append & drop 1 row
+    // 3. +1 row append & drop 1 row (full frame including draw)
     let mut add_b = NxcbBuilder::new();
     let extra_row = append_compiled_row(
         &mut add_b,
@@ -368,11 +383,12 @@ fn main() {
     let drop_buf = drop_b.finish();
 
     let t0 = Instant::now();
-    legacy.apply_and_advance(&add_buf);
+    legacy.apply_advance_and_draw(&add_buf);
     let legacy_add = t0.elapsed();
     let t0 = Instant::now();
     dod.apply_command_buffer(&add_buf).expect("dod add");
     dod.advance(1.0 / 60.0);
+    dod.draw(&mut dod_renderer, &mut dod_factory);
     let dod_add = t0.elapsed();
     println!(
         "+1 row:       mechanical_port = {:>22} | nux-engine = {:>22} | speedup = {:.1}x",
@@ -382,11 +398,12 @@ fn main() {
     );
 
     let t0 = Instant::now();
-    legacy.apply_and_advance(&drop_buf);
+    legacy.apply_advance_and_draw(&drop_buf);
     let legacy_drop = t0.elapsed();
     let t0 = Instant::now();
     dod.apply_command_buffer(&drop_buf).expect("dod drop");
     dod.advance(1.0 / 60.0);
+    dod.draw(&mut dod_renderer, &mut dod_factory);
     let dod_drop = t0.elapsed();
     println!(
         "Drop 1 row:   mechanical_port = {:>22} | nux-engine = {:>22} | speedup = {:.1}x",
@@ -395,7 +412,26 @@ fn main() {
         legacy_drop.as_secs_f64() / dod_drop.as_secs_f64().max(1e-9)
     );
 
-    // 4. Idle frame (settled tree)
+    // 4. Steady-state draw-only (1,000 shapes)
+    let mut legacy_draw_min = Duration::MAX;
+    let mut dod_draw_min = Duration::MAX;
+    for _ in 0..iters {
+        let t0 = Instant::now();
+        legacy.draw_only();
+        legacy_draw_min = legacy_draw_min.min(t0.elapsed());
+
+        let t0 = Instant::now();
+        dod.draw(&mut dod_renderer, &mut dod_factory);
+        dod_draw_min = dod_draw_min.min(t0.elapsed());
+    }
+    println!(
+        "Draw (1k):    mechanical_port = {:>22} | nux-engine = {:>22} | speedup = {:.1}x",
+        fmt_us(legacy_draw_min),
+        fmt_us(dod_draw_min),
+        legacy_draw_min.as_secs_f64() / dod_draw_min.as_secs_f64().max(1e-9)
+    );
+
+    // 5. Idle frame (advance only, settled tree)
     let mut legacy_idle_min = Duration::MAX;
     let mut dod_idle_min = Duration::MAX;
     for _ in 0..iters {
@@ -409,7 +445,7 @@ fn main() {
         dod_idle_min = dod_idle_min.min(t0.elapsed());
     }
     println!(
-        "Idle frame:   mechanical_port = {:>22} | nux-engine = {:>22} | speedup = {:.1}x",
+        "Idle advance: mechanical_port = {:>22} | nux-engine = {:>22} | speedup = {:.1}x",
         fmt_us(legacy_idle_min),
         fmt_us(dod_idle_min),
         legacy_idle_min.as_secs_f64() / dod_idle_min.as_secs_f64().max(1e-9)

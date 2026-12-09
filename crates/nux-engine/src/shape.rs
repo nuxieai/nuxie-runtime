@@ -1,0 +1,1079 @@
+//! Flat typed pools for vector shapes, parametric paths, and shape paints
+//! (`ShapeTable`).
+//!
+//! Single source of truth: no `Box<dyn CoreObject>`, no `Rc<RefCell<Vertex>>`,
+//! and no shadow `ShapeCells`/`PaintCells` mirrors. Rebuilds visit only
+//! `dirty_shapes` and `dirty_paints` in O(dirty).
+
+use nux_kernels::math::{
+    aabb::Aabb, circle_constant::CIRCLE_CONSTANT, mat2d::Mat2D, raw_path::RawPath, vec2d::Vec2D,
+};
+use nuxie_render_api::{
+    BlendMode, ColorInt, Factory, FillRule, RenderPaint, RenderPaintStyle, RenderPath, StrokeCap,
+    StrokeJoin,
+};
+
+use crate::id::{NodeIdx, PaintId, PathId, ShapeId};
+use crate::nxcb::BorrowedValue;
+use crate::transform::TransformTable;
+use crate::tree::{NodeKind, TreeTable};
+
+/// Schema type keys for vector geometry and paints.
+pub const TYPE_SHAPE: u16 = 3;
+pub const TYPE_ELLIPSE: u16 = 4;
+pub const TYPE_RECTANGLE: u16 = 7;
+pub const TYPE_TRIANGLE: u16 = 8;
+pub const TYPE_SOLID_COLOR: u16 = 18;
+pub const TYPE_FILL: u16 = 20;
+pub const TYPE_STROKE: u16 = 24;
+pub const TYPE_POLYGON: u16 = 51;
+pub const TYPE_STAR: u16 = 52;
+
+/// Schema property keys for parametric paths and shape paints.
+pub const PROP_PATH_WIDTH: u16 = 20;
+pub const PROP_PATH_HEIGHT: u16 = 21;
+pub const PROP_PATH_ORIGIN_X: u16 = 123;
+pub const PROP_PATH_ORIGIN_Y: u16 = 124;
+pub const PROP_RECT_CORNER_TL: u16 = 31;
+pub const PROP_RECT_CORNER_TR: u16 = 161;
+pub const PROP_RECT_CORNER_BL: u16 = 162;
+pub const PROP_RECT_CORNER_BR: u16 = 163;
+pub const PROP_RECT_LINK_CORNER: u16 = 164;
+pub const PROP_SOLID_COLOR_VALUE: u16 = 37;
+pub const PROP_FILL_RULE: u16 = 40;
+pub const PROP_PAINT_IS_VISIBLE: u16 = 41;
+pub const PROP_STROKE_THICKNESS: u16 = 47;
+pub const PROP_STROKE_CAP: u16 = 48;
+pub const PROP_STROKE_JOIN: u16 = 49;
+pub const PROP_STROKE_TRANSFORM_AFFECTS: u16 = 50;
+pub const PROP_PAINT_BLEND_MODE: u16 = 747;
+pub const PROP_POLYGON_POINTS: u16 = 125;
+pub const PROP_POLYGON_CORNER_RADIUS: u16 = 126;
+pub const PROP_STAR_INNER_RADIUS: u16 = 127;
+
+/// Default solid color matching upstream `SolidColorBase::default()`.
+pub const DEFAULT_SOLID_COLOR: u32 = 0xFF74_7474;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PathKind {
+    Rectangle {
+        width: f32,
+        height: f32,
+        origin_x: f32,
+        origin_y: f32,
+        link_corner_radius: bool,
+        corner_tl: f32,
+        corner_tr: f32,
+        corner_bl: f32,
+        corner_br: f32,
+    },
+    Ellipse {
+        width: f32,
+        height: f32,
+        origin_x: f32,
+        origin_y: f32,
+    },
+    Triangle {
+        width: f32,
+        height: f32,
+        origin_x: f32,
+        origin_y: f32,
+    },
+    Polygon {
+        width: f32,
+        height: f32,
+        origin_x: f32,
+        origin_y: f32,
+        points: u32,
+        corner_radius: f32,
+    },
+    Star {
+        width: f32,
+        height: f32,
+        origin_x: f32,
+        origin_y: f32,
+        points: u32,
+        corner_radius: f32,
+        inner_radius: f32,
+    },
+}
+
+impl PathKind {
+    pub fn from_type_key(type_key: u16) -> Option<Self> {
+        match type_key {
+            TYPE_RECTANGLE => Some(Self::Rectangle {
+                width: 0.0,
+                height: 0.0,
+                origin_x: 0.5,
+                origin_y: 0.5,
+                link_corner_radius: true,
+                corner_tl: 0.0,
+                corner_tr: 0.0,
+                corner_bl: 0.0,
+                corner_br: 0.0,
+            }),
+            TYPE_ELLIPSE => Some(Self::Ellipse {
+                width: 0.0,
+                height: 0.0,
+                origin_x: 0.5,
+                origin_y: 0.5,
+            }),
+            TYPE_TRIANGLE => Some(Self::Triangle {
+                width: 0.0,
+                height: 0.0,
+                origin_x: 0.5,
+                origin_y: 0.5,
+            }),
+            TYPE_POLYGON => Some(Self::Polygon {
+                width: 0.0,
+                height: 0.0,
+                origin_x: 0.5,
+                origin_y: 0.5,
+                points: 5,
+                corner_radius: 0.0,
+            }),
+            TYPE_STAR => Some(Self::Star {
+                width: 0.0,
+                height: 0.0,
+                origin_x: 0.5,
+                origin_y: 0.5,
+                points: 5,
+                corner_radius: 0.0,
+                inner_radius: 0.5,
+            }),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PaintKind {
+    Fill {
+        fill_rule: FillRule,
+    },
+    Stroke {
+        thickness: f32,
+        cap: StrokeCap,
+        join: StrokeJoin,
+        transform_affects_stroke: bool,
+    },
+}
+
+pub struct ShapeEntry {
+    pub alive: bool,
+    pub node: NodeIdx,
+    pub paths: Vec<PathId>,
+    pub paints: Vec<PaintId>,
+    pub composed: RawPath,
+    pub render_path: Option<Box<dyn RenderPath>>,
+    pub bounds: Aabb,
+    queued: bool,
+}
+
+pub struct PathEntry {
+    pub alive: bool,
+    pub owner_shape: ShapeId,
+    pub node: NodeIdx,
+    pub kind: PathKind,
+}
+
+pub struct PaintEntry {
+    pub alive: bool,
+    pub owner_shape: ShapeId,
+    pub node: NodeIdx,
+    pub kind: PaintKind,
+    pub visible: bool,
+    pub color: ColorInt,
+    pub blend_mode: BlendMode,
+    pub render_paint: Option<Box<dyn RenderPaint>>,
+    pub last_rendered_opacity: f32,
+    queued: bool,
+}
+
+/// Statistics returned by [`ShapeTable::rebuild_dirty`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShapeRebuildStats {
+    pub shapes_rebuilt: usize,
+    pub paints_synced: usize,
+}
+
+/// Flat typed pools for shapes, paths, and paints.
+pub struct ShapeTable {
+    shapes: Vec<ShapeEntry>,
+    paths: Vec<PathEntry>,
+    paints: Vec<PaintEntry>,
+    dirty_shapes: Vec<ShapeId>,
+    dirty_paints: Vec<PaintId>,
+    free_shapes: Vec<ShapeId>,
+    free_paths: Vec<PathId>,
+    free_paints: Vec<PaintId>,
+    temp_path: RawPath,
+}
+
+impl ShapeTable {
+    pub fn new() -> Self {
+        Self {
+            shapes: Vec::new(),
+            paths: Vec::new(),
+            paints: Vec::new(),
+            dirty_shapes: Vec::new(),
+            dirty_paints: Vec::new(),
+            free_shapes: Vec::new(),
+            free_paths: Vec::new(),
+            free_paints: Vec::new(),
+            temp_path: RawPath::default(),
+        }
+    }
+
+    #[inline]
+    pub fn shape(&self, id: ShapeId) -> Option<&ShapeEntry> {
+        self.shapes.get(id.as_usize()).filter(|s| s.alive)
+    }
+
+    #[inline]
+    pub fn paint(&self, id: PaintId) -> Option<&PaintEntry> {
+        self.paints.get(id.as_usize()).filter(|p| p.alive)
+    }
+
+    #[inline]
+    pub fn paint_mut(&mut self, id: PaintId) -> Option<&mut PaintEntry> {
+        self.paints.get_mut(id.as_usize()).filter(|p| p.alive)
+    }
+
+    pub fn alloc_shape(&mut self, node: NodeIdx) -> ShapeId {
+        let id = if let Some(reused) = self.free_shapes.pop() {
+            if let Some(entry) = self.shapes.get_mut(reused.as_usize()) {
+                entry.alive = true;
+                entry.node = node;
+                entry.paths.clear();
+                entry.paints.clear();
+                entry.composed.rewind();
+                entry.bounds = Aabb::default();
+                entry.queued = false;
+            }
+            reused
+        } else {
+            let id = ShapeId(self.shapes.len() as u32);
+            self.shapes.push(ShapeEntry {
+                alive: true,
+                node,
+                paths: Vec::new(),
+                paints: Vec::new(),
+                composed: RawPath::default(),
+                render_path: None,
+                bounds: Aabb::default(),
+                queued: false,
+            });
+            id
+        };
+        self.mark_shape_dirty(id);
+        id
+    }
+
+    pub fn alloc_path(&mut self, owner_shape: ShapeId, node: NodeIdx, kind: PathKind) -> PathId {
+        let id = if let Some(reused) = self.free_paths.pop() {
+            if let Some(entry) = self.paths.get_mut(reused.as_usize()) {
+                entry.alive = true;
+                entry.owner_shape = owner_shape;
+                entry.node = node;
+                entry.kind = kind;
+            }
+            reused
+        } else {
+            let id = PathId(self.paths.len() as u32);
+            self.paths.push(PathEntry {
+                alive: true,
+                owner_shape,
+                node,
+                kind,
+            });
+            id
+        };
+        if let Some(shape) = self.shapes.get_mut(owner_shape.as_usize())
+            && shape.alive
+        {
+            shape.paths.push(id);
+        }
+        self.mark_shape_dirty(owner_shape);
+        id
+    }
+
+    pub fn alloc_paint(&mut self, owner_shape: ShapeId, node: NodeIdx, kind: PaintKind) -> PaintId {
+        let id = if let Some(reused) = self.free_paints.pop() {
+            if let Some(entry) = self.paints.get_mut(reused.as_usize()) {
+                entry.alive = true;
+                entry.owner_shape = owner_shape;
+                entry.node = node;
+                entry.kind = kind;
+                entry.visible = true;
+                entry.color = DEFAULT_SOLID_COLOR;
+                entry.blend_mode = BlendMode::SrcOver;
+                entry.last_rendered_opacity = f32::NAN;
+                entry.queued = false;
+            }
+            reused
+        } else {
+            let id = PaintId(self.paints.len() as u32);
+            self.paints.push(PaintEntry {
+                alive: true,
+                owner_shape,
+                node,
+                kind,
+                visible: true,
+                color: DEFAULT_SOLID_COLOR,
+                blend_mode: BlendMode::SrcOver,
+                render_paint: None,
+                last_rendered_opacity: f32::NAN,
+                queued: false,
+            });
+            id
+        };
+        if let Some(shape) = self.shapes.get_mut(owner_shape.as_usize())
+            && shape.alive
+        {
+            shape.paints.push(id);
+        }
+        self.mark_paint_dirty(id);
+        id
+    }
+
+    pub fn retire_shape(&mut self, id: ShapeId) {
+        if let Some(entry) = self.shapes.get_mut(id.as_usize())
+            && entry.alive
+        {
+            entry.alive = false;
+            entry.paths.clear();
+            entry.paints.clear();
+            entry.composed.rewind();
+            entry.queued = false;
+            self.free_shapes.push(id);
+        }
+    }
+
+    pub fn retire_path(&mut self, id: PathId) {
+        let owner = if let Some(entry) = self.paths.get_mut(id.as_usize())
+            && entry.alive
+        {
+            entry.alive = false;
+            let owner = entry.owner_shape;
+            self.free_paths.push(id);
+            Some(owner)
+        } else {
+            None
+        };
+        if let Some(owner) = owner
+            && let Some(shape) = self.shapes.get_mut(owner.as_usize())
+            && shape.alive
+        {
+            shape.paths.retain(|&p| p != id);
+            self.mark_shape_dirty(owner);
+        }
+    }
+
+    pub fn retire_paint(&mut self, id: PaintId) {
+        let owner = if let Some(entry) = self.paints.get_mut(id.as_usize())
+            && entry.alive
+        {
+            entry.alive = false;
+            entry.queued = false;
+            let owner = entry.owner_shape;
+            self.free_paints.push(id);
+            Some(owner)
+        } else {
+            None
+        };
+        if let Some(owner) = owner
+            && let Some(shape) = self.shapes.get_mut(owner.as_usize())
+            && shape.alive
+        {
+            shape.paints.retain(|&p| p != id);
+        }
+    }
+
+    #[inline]
+    pub fn mark_shape_dirty(&mut self, id: ShapeId) {
+        if let Some(entry) = self.shapes.get_mut(id.as_usize())
+            && entry.alive
+            && !entry.queued
+        {
+            entry.queued = true;
+            self.dirty_shapes.push(id);
+        }
+    }
+
+    #[inline]
+    pub fn mark_paint_dirty(&mut self, id: PaintId) {
+        if let Some(entry) = self.paints.get_mut(id.as_usize())
+            && entry.alive
+            && !entry.queued
+        {
+            entry.queued = true;
+            self.dirty_paints.push(id);
+        }
+    }
+
+    /// Write a property on a [`PathId`]. Returns `true` if the value changed.
+    pub fn set_path_property(
+        &mut self,
+        id: PathId,
+        property: u16,
+        value: BorrowedValue<'_>,
+    ) -> bool {
+        let Some(entry) = self.paths.get_mut(id.as_usize()) else {
+            return false;
+        };
+        if !entry.alive {
+            return false;
+        }
+        let owner = entry.owner_shape;
+        let changed = match (&mut entry.kind, property, value) {
+            (
+                PathKind::Rectangle { width, .. }
+                | PathKind::Ellipse { width, .. }
+                | PathKind::Triangle { width, .. }
+                | PathKind::Polygon { width, .. }
+                | PathKind::Star { width, .. },
+                PROP_PATH_WIDTH,
+                BorrowedValue::Number(v),
+            ) => set_f32(width, v),
+            (
+                PathKind::Rectangle { height, .. }
+                | PathKind::Ellipse { height, .. }
+                | PathKind::Triangle { height, .. }
+                | PathKind::Polygon { height, .. }
+                | PathKind::Star { height, .. },
+                PROP_PATH_HEIGHT,
+                BorrowedValue::Number(v),
+            ) => set_f32(height, v),
+            (
+                PathKind::Rectangle { origin_x, .. }
+                | PathKind::Ellipse { origin_x, .. }
+                | PathKind::Triangle { origin_x, .. }
+                | PathKind::Polygon { origin_x, .. }
+                | PathKind::Star { origin_x, .. },
+                PROP_PATH_ORIGIN_X,
+                BorrowedValue::Number(v),
+            ) => set_f32(origin_x, v),
+            (
+                PathKind::Rectangle { origin_y, .. }
+                | PathKind::Ellipse { origin_y, .. }
+                | PathKind::Triangle { origin_y, .. }
+                | PathKind::Polygon { origin_y, .. }
+                | PathKind::Star { origin_y, .. },
+                PROP_PATH_ORIGIN_Y,
+                BorrowedValue::Number(v),
+            ) => set_f32(origin_y, v),
+            (
+                PathKind::Rectangle { corner_tl, .. },
+                PROP_RECT_CORNER_TL,
+                BorrowedValue::Number(v),
+            ) => set_f32(corner_tl, v),
+            (
+                PathKind::Rectangle { corner_tr, .. },
+                PROP_RECT_CORNER_TR,
+                BorrowedValue::Number(v),
+            ) => set_f32(corner_tr, v),
+            (
+                PathKind::Rectangle { corner_bl, .. },
+                PROP_RECT_CORNER_BL,
+                BorrowedValue::Number(v),
+            ) => set_f32(corner_bl, v),
+            (
+                PathKind::Rectangle { corner_br, .. },
+                PROP_RECT_CORNER_BR,
+                BorrowedValue::Number(v),
+            ) => set_f32(corner_br, v),
+            (
+                PathKind::Rectangle {
+                    link_corner_radius, ..
+                },
+                PROP_RECT_LINK_CORNER,
+                BorrowedValue::Bool(v),
+            ) => {
+                if *link_corner_radius != v {
+                    *link_corner_radius = v;
+                    true
+                } else {
+                    false
+                }
+            }
+            (
+                PathKind::Polygon { points, .. } | PathKind::Star { points, .. },
+                PROP_POLYGON_POINTS,
+                BorrowedValue::Unsigned(v),
+            ) => {
+                if *points != v {
+                    *points = v;
+                    true
+                } else {
+                    false
+                }
+            }
+            (
+                PathKind::Polygon { corner_radius, .. } | PathKind::Star { corner_radius, .. },
+                PROP_POLYGON_CORNER_RADIUS,
+                BorrowedValue::Number(v),
+            ) => set_f32(corner_radius, v),
+            (
+                PathKind::Star { inner_radius, .. },
+                PROP_STAR_INNER_RADIUS,
+                BorrowedValue::Number(v),
+            ) => set_f32(inner_radius, v),
+            _ => false,
+        };
+        if changed {
+            self.mark_shape_dirty(owner);
+        }
+        changed
+    }
+
+    /// Write a property on a [`PaintId`] (including `SolidColor::colorValue`).
+    pub fn set_paint_property(
+        &mut self,
+        id: PaintId,
+        property: u16,
+        value: BorrowedValue<'_>,
+    ) -> bool {
+        let Some(entry) = self.paints.get_mut(id.as_usize()) else {
+            return false;
+        };
+        if !entry.alive {
+            return false;
+        }
+        let changed = match (property, value) {
+            (PROP_SOLID_COLOR_VALUE, BorrowedValue::Color(c)) => {
+                if entry.color != c {
+                    entry.color = c;
+                    true
+                } else {
+                    false
+                }
+            }
+            (PROP_PAINT_IS_VISIBLE, BorrowedValue::Bool(v)) => {
+                if entry.visible != v {
+                    entry.visible = v;
+                    true
+                } else {
+                    false
+                }
+            }
+            (PROP_PAINT_BLEND_MODE, BorrowedValue::Unsigned(v)) => {
+                let next = decode_blend_mode(v);
+                if entry.blend_mode != next {
+                    entry.blend_mode = next;
+                    true
+                } else {
+                    false
+                }
+            }
+            (PROP_FILL_RULE, BorrowedValue::Unsigned(v)) => {
+                if let PaintKind::Fill { fill_rule } = &mut entry.kind {
+                    let next = if v == 1 {
+                        FillRule::EvenOdd
+                    } else {
+                        FillRule::NonZero
+                    };
+                    if *fill_rule != next {
+                        *fill_rule = next;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            }
+            (PROP_STROKE_THICKNESS, BorrowedValue::Number(v)) => {
+                if let PaintKind::Stroke { thickness, .. } = &mut entry.kind {
+                    set_f32(thickness, v)
+                } else {
+                    false
+                }
+            }
+            (PROP_STROKE_CAP, BorrowedValue::Unsigned(v)) => {
+                if let PaintKind::Stroke { cap, .. } = &mut entry.kind {
+                    let next = match v {
+                        1 => StrokeCap::Round,
+                        2 => StrokeCap::Square,
+                        _ => StrokeCap::Butt,
+                    };
+                    if *cap != next {
+                        *cap = next;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            }
+            (PROP_STROKE_JOIN, BorrowedValue::Unsigned(v)) => {
+                if let PaintKind::Stroke { join, .. } = &mut entry.kind {
+                    let next = match v {
+                        1 => StrokeJoin::Round,
+                        2 => StrokeJoin::Bevel,
+                        _ => StrokeJoin::Miter,
+                    };
+                    if *join != next {
+                        *join = next;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            }
+            (PROP_STROKE_TRANSFORM_AFFECTS, BorrowedValue::Bool(v)) => {
+                if let PaintKind::Stroke {
+                    transform_affects_stroke,
+                    ..
+                } = &mut entry.kind
+                {
+                    if *transform_affects_stroke != v {
+                        *transform_affects_stroke = v;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        };
+        if changed {
+            self.mark_paint_dirty(id);
+        }
+        changed
+    }
+
+    /// Rebuild only dirty shapes' geometry & GPU paths, and sync only dirty paints.
+    pub fn rebuild_dirty(
+        &mut self,
+        tree: &TreeTable,
+        transforms: &TransformTable,
+        factory: &mut dyn Factory,
+    ) -> ShapeRebuildStats {
+        let mut stats = ShapeRebuildStats::default();
+
+        // 1. Rebuild only dirty shapes.
+        let mut idx = 0usize;
+        while idx < self.dirty_shapes.len() {
+            let Some(&shape_id) = self.dirty_shapes.get(idx) else {
+                break;
+            };
+            idx = idx.saturating_add(1);
+            let si = shape_id.as_usize();
+            let (alive, shape_node) = match self.shapes.get_mut(si) {
+                Some(s) => {
+                    s.queued = false;
+                    (s.alive, s.node)
+                }
+                None => continue,
+            };
+            if !alive {
+                continue;
+            }
+
+            // Build composed RawPath from child paths in local shape space.
+            let mut composed = match self.shapes.get_mut(si) {
+                Some(s) => std::mem::take(&mut s.composed),
+                None => continue,
+            };
+            composed.rewind();
+
+            let path_ids_len = self.shapes.get(si).map_or(0, |s| s.paths.len());
+            for pi in 0..path_ids_len {
+                let Some(path_id) = self.shapes.get(si).and_then(|s| s.paths.get(pi).copied())
+                else {
+                    continue;
+                };
+                let Some(path_entry) = self.paths.get(path_id.as_usize()) else {
+                    continue;
+                };
+                if !path_entry.alive {
+                    continue;
+                }
+                self.temp_path.rewind();
+                build_parametric_path(path_entry.kind, &mut self.temp_path);
+                let rel_xform =
+                    compute_path_relative_transform(tree, transforms, path_entry.node, shape_node);
+                if rel_xform == Mat2D::default() {
+                    composed.add_path(&self.temp_path, None);
+                } else {
+                    composed.add_path(&self.temp_path, Some(&rel_xform));
+                }
+            }
+
+            let bounds = composed.bounds();
+            let fill_rule = self
+                .shapes
+                .get(si)
+                .and_then(|s| s.paints.first().copied())
+                .and_then(|pid| self.paints.get(pid.as_usize()))
+                .and_then(|p| match p.kind {
+                    PaintKind::Fill { fill_rule } => Some(fill_rule),
+                    PaintKind::Stroke { .. } => None,
+                })
+                .unwrap_or(FillRule::Clockwise);
+
+            if let Some(shape) = self.shapes.get_mut(si) {
+                let rp = shape
+                    .render_path
+                    .get_or_insert_with(|| factory.make_empty_render_path());
+                rp.rewind();
+                rp.fill_rule(fill_rule);
+                rp.add_raw_path(composed.as_render_path_ref());
+                shape.composed = composed;
+                shape.bounds = bounds;
+            }
+            stats.shapes_rebuilt = stats.shapes_rebuilt.saturating_add(1);
+        }
+        self.dirty_shapes.clear();
+
+        // 2. Sync only dirty paints.
+        let mut pidx = 0usize;
+        while pidx < self.dirty_paints.len() {
+            let Some(&paint_id) = self.dirty_paints.get(pidx) else {
+                break;
+            };
+            pidx = pidx.saturating_add(1);
+            let pi = paint_id.as_usize();
+            let Some(paint) = self.paints.get_mut(pi) else {
+                continue;
+            };
+            paint.queued = false;
+            if !paint.alive {
+                continue;
+            }
+            let owner_node = self
+                .shapes
+                .get(paint.owner_shape.as_usize())
+                .map_or(NodeIdx::NONE, |s| s.node);
+            let opacity = if owner_node.is_some() {
+                transforms.render_opacity(owner_node)
+            } else {
+                1.0
+            };
+            sync_render_paint(paint, opacity, factory);
+            stats.paints_synced = stats.paints_synced.saturating_add(1);
+        }
+        self.dirty_paints.clear();
+
+        stats
+    }
+
+    /// Ensure a paint's GPU `RenderPaint` reflects the shape's current `render_opacity`.
+    pub fn ensure_paint_opacity(
+        &mut self,
+        id: PaintId,
+        render_opacity: f32,
+        factory: &mut dyn Factory,
+    ) {
+        let Some(paint) = self.paints.get_mut(id.as_usize()) else {
+            return;
+        };
+        if !paint.alive {
+            return;
+        }
+        if paint.render_paint.is_none()
+            || paint.last_rendered_opacity.to_bits() != render_opacity.to_bits()
+        {
+            sync_render_paint(paint, render_opacity, factory);
+        }
+    }
+
+    /// Find the enclosing `ShapeId` above `parent_idx` (walking up from `parent_idx`).
+    pub fn find_enclosing_shape(tree: &TreeTable, mut cursor: NodeIdx) -> Option<ShapeId> {
+        while cursor.is_some() {
+            if tree.kind(cursor) == NodeKind::Shape {
+                return Some(ShapeId(tree.payload(cursor)));
+            }
+            cursor = tree.parent(cursor);
+        }
+        None
+    }
+}
+
+impl Default for ShapeTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[inline]
+fn set_f32(slot: &mut f32, value: f32) -> bool {
+    if slot.to_bits() != value.to_bits() {
+        *slot = value;
+        true
+    } else {
+        false
+    }
+}
+
+#[inline]
+pub fn color_modulate_opacity(value: ColorInt, opacity: f32) -> ColorInt {
+    let base_alpha = ((value >> 24) & 0xFF) as f32 / 255.0;
+    let modulated = (base_alpha * opacity * 255.0).round().clamp(0.0, 255.0) as u32;
+    (value & 0x00FF_FFFF) | (modulated << 24)
+}
+
+fn decode_blend_mode(value: u32) -> BlendMode {
+    match value {
+        3 => BlendMode::SrcOver,
+        12 => BlendMode::Screen,
+        13 => BlendMode::Overlay,
+        14 => BlendMode::Darken,
+        15 => BlendMode::Lighten,
+        16 => BlendMode::ColorDodge,
+        17 => BlendMode::ColorBurn,
+        18 => BlendMode::HardLight,
+        19 => BlendMode::SoftLight,
+        20 => BlendMode::Difference,
+        21 => BlendMode::Exclusion,
+        22 => BlendMode::Multiply,
+        23 => BlendMode::Hue,
+        24 => BlendMode::Saturation,
+        25 => BlendMode::Color,
+        26 => BlendMode::Luminosity,
+        _ => BlendMode::SrcOver,
+    }
+}
+
+fn sync_render_paint(paint: &mut PaintEntry, opacity: f32, factory: &mut dyn Factory) {
+    let rp = paint
+        .render_paint
+        .get_or_insert_with(|| factory.make_render_paint());
+    match paint.kind {
+        PaintKind::Fill { .. } => {
+            rp.style(RenderPaintStyle::Fill);
+        }
+        PaintKind::Stroke {
+            thickness,
+            cap,
+            join,
+            ..
+        } => {
+            rp.style(RenderPaintStyle::Stroke);
+            rp.thickness(thickness);
+            rp.cap(cap);
+            rp.join(join);
+        }
+    }
+    rp.color(color_modulate_opacity(paint.color, opacity));
+    rp.blend_mode(paint.blend_mode);
+    paint.last_rendered_opacity = opacity;
+}
+
+fn compute_path_relative_transform(
+    tree: &TreeTable,
+    transforms: &TransformTable,
+    path_node: NodeIdx,
+    shape_node: NodeIdx,
+) -> Mat2D {
+    let mut acc = transforms.local(path_node);
+    let mut cursor = tree.parent(path_node);
+    while cursor.is_some() && cursor != shape_node {
+        acc = transforms.local(cursor) * acc;
+        cursor = tree.parent(cursor);
+    }
+    acc
+}
+
+fn build_parametric_path(kind: PathKind, out: &mut RawPath) {
+    match kind {
+        PathKind::Rectangle {
+            width,
+            height,
+            origin_x,
+            origin_y,
+            link_corner_radius,
+            corner_tl,
+            corner_tr,
+            corner_bl,
+            corner_br,
+        } => {
+            let ox = -origin_x * width;
+            let oy = -origin_y * height;
+            let r_tl = corner_tl;
+            let r_tr = if link_corner_radius { r_tl } else { corner_tr };
+            let r_br = if link_corner_radius { r_tl } else { corner_br };
+            let r_bl = if link_corner_radius { r_tl } else { corner_bl };
+            let verts = [
+                (Vec2D::new(ox, oy), r_tl),
+                (Vec2D::new(ox + width, oy), r_tr),
+                (Vec2D::new(ox + width, oy + height), r_br),
+                (Vec2D::new(ox, oy + height), r_bl),
+            ];
+            build_closed_straight_polygon(&verts, out);
+        }
+        PathKind::Ellipse {
+            width,
+            height,
+            origin_x,
+            origin_y,
+        } => {
+            let rx = width / 2.0;
+            let ry = height / 2.0;
+            let ox = -origin_x * width + rx;
+            let oy = -origin_y * height + ry;
+            let cx = rx * CIRCLE_CONSTANT;
+            let cy = ry * CIRCLE_CONSTANT;
+
+            let p0 = Vec2D::new(ox, oy - ry);
+            let p1 = Vec2D::new(ox + rx, oy);
+            let p2 = Vec2D::new(ox, oy + ry);
+            let p3 = Vec2D::new(ox - rx, oy);
+
+            out.move_to_point(p0);
+            out.cubic_to_points(
+                Vec2D::new(ox + cx, oy - ry),
+                Vec2D::new(ox + rx, oy - cy),
+                p1,
+            );
+            out.cubic_to_points(
+                Vec2D::new(ox + rx, oy + cy),
+                Vec2D::new(ox + cx, oy + ry),
+                p2,
+            );
+            out.cubic_to_points(
+                Vec2D::new(ox - cx, oy + ry),
+                Vec2D::new(ox - rx, oy + cy),
+                p3,
+            );
+            out.cubic_to_points(
+                Vec2D::new(ox - rx, oy - cy),
+                Vec2D::new(ox - cx, oy - ry),
+                p0,
+            );
+            out.close();
+        }
+        PathKind::Triangle {
+            width,
+            height,
+            origin_x,
+            origin_y,
+        } => {
+            let ox = -origin_x * width;
+            let oy = -origin_y * height;
+            let verts = [
+                (Vec2D::new(ox + width * 0.5, oy), 0.0),
+                (Vec2D::new(ox + width, oy + height), 0.0),
+                (Vec2D::new(ox, oy + height), 0.0),
+            ];
+            build_closed_straight_polygon(&verts, out);
+        }
+        PathKind::Polygon {
+            width,
+            height,
+            origin_x,
+            origin_y,
+            points,
+            corner_radius,
+        } => {
+            let n = points.max(3) as usize;
+            let rx = width * 0.5;
+            let ry = height * 0.5;
+            let ox = -origin_x * width + rx;
+            let oy = -origin_y * height + ry;
+            let mut verts = Vec::with_capacity(n);
+            let step = std::f32::consts::TAU / (n as f32);
+            let mut angle = -std::f32::consts::FRAC_PI_2;
+            for _ in 0..n {
+                verts.push((
+                    Vec2D::new(ox + angle.cos() * rx, oy + angle.sin() * ry),
+                    corner_radius,
+                ));
+                angle += step;
+            }
+            build_closed_straight_polygon(&verts, out);
+        }
+        PathKind::Star {
+            width,
+            height,
+            origin_x,
+            origin_y,
+            points,
+            corner_radius,
+            inner_radius,
+        } => {
+            let n = points.max(3) as usize;
+            let total = n.saturating_mul(2);
+            let rx = width * 0.5;
+            let ry = height * 0.5;
+            let ox = -origin_x * width + rx;
+            let oy = -origin_y * height + ry;
+            let mut verts = Vec::with_capacity(total);
+            let step = std::f32::consts::TAU / (total as f32);
+            let mut angle = -std::f32::consts::FRAC_PI_2;
+            for i in 0..total {
+                let scale = if i % 2 == 0 { 1.0 } else { inner_radius };
+                verts.push((
+                    Vec2D::new(ox + angle.cos() * rx * scale, oy + angle.sin() * ry * scale),
+                    corner_radius,
+                ));
+                angle += step;
+            }
+            build_closed_straight_polygon(&verts, out);
+        }
+    }
+}
+
+fn compute_ideal_control_point_distance(to_prev: Vec2D, to_next: Vec2D, radius: f32) -> f32 {
+    let dot = Vec2D::dot(to_prev, to_next).clamp(-1.0, 1.0);
+    let angle = dot.acos();
+    let half = angle * 0.5;
+    let tan_half = half.tan();
+    if tan_half.abs() < 1e-6 {
+        return radius * CIRCLE_CONSTANT;
+    }
+    // Matches Rive's StraightVertex rounding control point distance.
+    let circle_radius = radius * tan_half;
+    let arc_angle = std::f32::consts::PI - angle;
+    let handle = (4.0 / 3.0) * (arc_angle / 4.0).tan() * circle_radius;
+    handle.min(radius)
+}
+
+fn build_closed_straight_polygon(verts: &[(Vec2D, f32)], out: &mut RawPath) {
+    let len = verts.len();
+    if len < 2 {
+        return;
+    }
+    let mut start_point = Vec2D::default();
+    for i in 0..len {
+        let Some(&(pos, radius)) = verts.get(i) else {
+            break;
+        };
+        if radius != 0.0 {
+            let prev_idx = if i == 0 { len - 1 } else { i - 1 };
+            let next_idx = (i + 1) % len;
+            let prev_pos = verts.get(prev_idx).map_or(pos, |v| v.0);
+            let next_pos = verts.get(next_idx).map_or(pos, |v| v.0);
+            let mut to_prev = prev_pos - pos;
+            let prev_len = to_prev.normalize_length();
+            let mut to_next = next_pos - pos;
+            let next_len = to_next.normalize_length();
+            let render_radius = (prev_len * 0.5).min((next_len * 0.5).min(radius.abs()));
+            let ideal = compute_ideal_control_point_distance(to_prev, to_next, render_radius);
+            let corner_start = Vec2D::scale_and_add(pos, to_prev, render_radius);
+            let c1 = Vec2D::scale_and_add(pos, to_prev, render_radius - ideal);
+            let c2 = Vec2D::scale_and_add(pos, to_next, render_radius - ideal);
+            let corner_end = Vec2D::scale_and_add(pos, to_next, render_radius);
+            if i == 0 {
+                start_point = corner_start;
+                out.move_to_point(corner_start);
+            } else {
+                out.line_to_point(corner_start);
+            }
+            out.cubic_to_points(c1, c2, corner_end);
+        } else if i == 0 {
+            start_point = pos;
+            out.move_to_point(pos);
+        } else {
+            out.line_to_point(pos);
+        }
+    }
+    out.line_to_point(start_point);
+    out.close();
+}

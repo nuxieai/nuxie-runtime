@@ -86,3 +86,60 @@ impl BoxId {
         self.0 as usize
     }
 }
+
+/// Dense 32-bit index into [`crate::ShapeTable`]'s shape pool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(transparent)]
+pub struct ShapeId(pub u32);
+
+impl ShapeId {
+    pub const NONE: Self = Self(u32::MAX);
+
+    #[inline]
+    pub const fn is_some(self) -> bool {
+        self.0 != u32::MAX
+    }
+
+    #[inline]
+    pub const fn as_usize(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// Dense 32-bit index into [`crate::ShapeTable`]'s path pool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(transparent)]
+pub struct PathId(pub u32);
+
+impl PathId {
+    pub const NONE: Self = Self(u32::MAX);
+
+    #[inline]
+    pub const fn is_some(self) -> bool {
+        self.0 != u32::MAX
+    }
+
+    #[inline]
+    pub const fn as_usize(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// Dense 32-bit index into [`crate::ShapeTable`]'s paint pool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(transparent)]
+pub struct PaintId(pub u32);
+
+impl PaintId {
+    pub const NONE: Self = Self(u32::MAX);
+
+    #[inline]
+    pub const fn is_some(self) -> bool {
+        self.0 != u32::MAX
+    }
+
+    #[inline]
+    pub const fn as_usize(self) -> usize {
+        self.0 as usize
+    }
+}

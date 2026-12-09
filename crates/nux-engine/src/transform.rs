@@ -1,0 +1,260 @@
+//! Single-source-of-truth SoA transform & opacity table (`TransformTable`).
+//!
+//! Indexed 1-to-1 by [`NodeIdx`]. Dirty-subtree propagation skips sleeping,
+//! collapsed, and clean subtrees without allocating or touching untouched nodes.
+
+use nux_kernels::math::mat2d::Mat2D;
+
+use crate::id::NodeIdx;
+use crate::tree::{DirtyBits, NodeFlags, TreeTable};
+
+/// Contiguous Structure-of-Arrays transform inputs and outputs.
+pub struct TransformTable {
+    pub x: Vec<f32>,
+    pub y: Vec<f32>,
+    pub rotation: Vec<f32>,
+    pub scale_x: Vec<f32>,
+    pub scale_y: Vec<f32>,
+    pub origin_x: Vec<f32>,
+    pub origin_y: Vec<f32>,
+    pub width: Vec<f32>,
+    pub height: Vec<f32>,
+    pub opacity: Vec<f32>,
+    pub local: Vec<Mat2D>,
+    pub world: Vec<Mat2D>,
+    pub render_opacity: Vec<f32>,
+}
+
+impl TransformTable {
+    /// Create a transform table with slot `0` initialized for the root artboard.
+    pub fn new() -> Self {
+        let mut table = Self {
+            x: Vec::new(),
+            y: Vec::new(),
+            rotation: Vec::new(),
+            scale_x: Vec::new(),
+            scale_y: Vec::new(),
+            origin_x: Vec::new(),
+            origin_y: Vec::new(),
+            width: Vec::new(),
+            height: Vec::new(),
+            opacity: Vec::new(),
+            local: Vec::new(),
+            world: Vec::new(),
+            render_opacity: Vec::new(),
+        };
+        table.ensure_and_reset_slot(NodeIdx::ROOT);
+        table
+    }
+
+    /// Ensure slot `idx` exists and reset it to identity defaults.
+    pub fn ensure_and_reset_slot(&mut self, idx: NodeIdx) {
+        let i = idx.as_usize();
+        if i >= self.x.len() {
+            let new_len = i.saturating_add(1);
+            self.x.resize(new_len, 0.0);
+            self.y.resize(new_len, 0.0);
+            self.rotation.resize(new_len, 0.0);
+            self.scale_x.resize(new_len, 1.0);
+            self.scale_y.resize(new_len, 1.0);
+            self.origin_x.resize(new_len, 0.0);
+            self.origin_y.resize(new_len, 0.0);
+            self.width.resize(new_len, 0.0);
+            self.height.resize(new_len, 0.0);
+            self.opacity.resize(new_len, 1.0);
+            self.local.resize(new_len, Mat2D::default());
+            self.world.resize(new_len, Mat2D::default());
+            self.render_opacity.resize(new_len, 1.0);
+        } else {
+            if let Some(v) = self.x.get_mut(i) {
+                *v = 0.0;
+            }
+            if let Some(v) = self.y.get_mut(i) {
+                *v = 0.0;
+            }
+            if let Some(v) = self.rotation.get_mut(i) {
+                *v = 0.0;
+            }
+            if let Some(v) = self.scale_x.get_mut(i) {
+                *v = 1.0;
+            }
+            if let Some(v) = self.scale_y.get_mut(i) {
+                *v = 1.0;
+            }
+            if let Some(v) = self.origin_x.get_mut(i) {
+                *v = 0.0;
+            }
+            if let Some(v) = self.origin_y.get_mut(i) {
+                *v = 0.0;
+            }
+            if let Some(v) = self.width.get_mut(i) {
+                *v = 0.0;
+            }
+            if let Some(v) = self.height.get_mut(i) {
+                *v = 0.0;
+            }
+            if let Some(v) = self.opacity.get_mut(i) {
+                *v = 1.0;
+            }
+            if let Some(v) = self.local.get_mut(i) {
+                *v = Mat2D::default();
+            }
+            if let Some(v) = self.world.get_mut(i) {
+                *v = Mat2D::default();
+            }
+            if let Some(v) = self.render_opacity.get_mut(i) {
+                *v = 1.0;
+            }
+        }
+    }
+
+    #[inline]
+    pub fn world(&self, idx: NodeIdx) -> Mat2D {
+        self.world
+            .get(idx.as_usize())
+            .copied()
+            .unwrap_or(Mat2D::default())
+    }
+
+    #[inline]
+    pub fn local(&self, idx: NodeIdx) -> Mat2D {
+        self.local
+            .get(idx.as_usize())
+            .copied()
+            .unwrap_or(Mat2D::default())
+    }
+
+    #[inline]
+    pub fn render_opacity(&self, idx: NodeIdx) -> f32 {
+        self.render_opacity
+            .get(idx.as_usize())
+            .copied()
+            .unwrap_or(1.0)
+    }
+
+    /// Update only dirty, awake, non-collapsed subtrees using `stack` as scratch
+    /// memory (zero per-frame heap allocation).
+    ///
+    /// Returns the number of nodes whose local, world, or opacity values were
+    /// recomputed during this pass.
+    pub fn update_dirty(
+        &mut self,
+        tree: &mut TreeTable,
+        stack: &mut Vec<(NodeIdx, bool, bool)>,
+    ) -> usize {
+        stack.clear();
+        let root_dirty = tree.dirty(NodeIdx::ROOT);
+        let root_flags = tree.flags(NodeIdx::ROOT);
+        if root_flags.intersects(NodeFlags::ASLEEP)
+            || root_flags.intersects(NodeFlags::COLLAPSED)
+            || !root_dirty.intersects(DirtyBits::TRANSFORM_MASK)
+        {
+            return 0;
+        }
+
+        stack.push((NodeIdx::ROOT, false, false));
+        let mut updated = 0usize;
+
+        while let Some((idx, parent_world_dirty, parent_opacity_dirty)) = stack.pop() {
+            let flags = tree.flags(idx);
+            if flags.intersects(NodeFlags::ASLEEP) || flags.intersects(NodeFlags::COLLAPSED) {
+                continue;
+            }
+
+            let dirty = tree.dirty(idx);
+            let local_dirty = dirty.contains(DirtyBits::LOCAL_TRANSFORM);
+            let world_dirty =
+                parent_world_dirty || local_dirty || dirty.contains(DirtyBits::WORLD_TRANSFORM);
+            let opacity_dirty = parent_opacity_dirty || dirty.contains(DirtyBits::OPACITY);
+            let subtree_dirty = dirty.contains(DirtyBits::SUBTREE_DIRTY);
+
+            if !world_dirty && !opacity_dirty && !subtree_dirty {
+                continue;
+            }
+
+            let i = idx.as_usize();
+            if local_dirty {
+                let x = self.x.get(i).copied().unwrap_or(0.0);
+                let y = self.y.get(i).copied().unwrap_or(0.0);
+                let rotation = self.rotation.get(i).copied().unwrap_or(0.0);
+                let scale_x = self.scale_x.get(i).copied().unwrap_or(1.0);
+                let scale_y = self.scale_y.get(i).copied().unwrap_or(1.0);
+
+                // Matches TransformComponent::update_transform_state bit-for-bit.
+                let mut local = Mat2D::from_rotation(rotation);
+                local[4] = x;
+                local[5] = y;
+                local.scale_by_values(scale_x, scale_y);
+                if let Some(slot) = self.local.get_mut(i) {
+                    *slot = local;
+                }
+            }
+
+            if world_dirty {
+                let local = self.local.get(i).copied().unwrap_or(Mat2D::default());
+                let parent = tree.parent(idx);
+                let world = if parent.is_some() {
+                    self.world
+                        .get(parent.as_usize())
+                        .copied()
+                        .unwrap_or(Mat2D::default())
+                        * local
+                } else {
+                    local
+                };
+                if let Some(slot) = self.world.get_mut(i) {
+                    *slot = world;
+                }
+            }
+
+            if opacity_dirty {
+                let own_opacity = self.opacity.get(i).copied().unwrap_or(1.0);
+                let parent = tree.parent(idx);
+                let render_opacity = if parent.is_some() {
+                    self.render_opacity
+                        .get(parent.as_usize())
+                        .copied()
+                        .unwrap_or(1.0)
+                        * own_opacity
+                } else {
+                    own_opacity
+                };
+                if let Some(slot) = self.render_opacity.get_mut(i) {
+                    *slot = render_opacity;
+                }
+            }
+
+            if world_dirty || opacity_dirty {
+                updated = updated.saturating_add(1);
+            }
+
+            if let Some(slot) = tree.dirty.get_mut(i) {
+                slot.remove(DirtyBits::TRANSFORM_MASK);
+            }
+
+            if world_dirty || opacity_dirty || subtree_dirty {
+                // Push children in reverse sibling order so the stack visits them
+                // in forward sibling order.
+                let mut child = tree.last_child(idx);
+                while child.is_some() {
+                    let prev = tree.prev_sibling(child);
+                    if world_dirty
+                        || opacity_dirty
+                        || tree.dirty(child).intersects(DirtyBits::TRANSFORM_MASK)
+                    {
+                        stack.push((child, world_dirty, opacity_dirty));
+                    }
+                    child = prev;
+                }
+            }
+        }
+
+        updated
+    }
+}
+
+impl Default for TransformTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}

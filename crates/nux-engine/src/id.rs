@@ -1,0 +1,63 @@
+//! External and internal identity types for `nux-engine`.
+
+/// Monotonically increasing 64-bit external command identifier.
+///
+/// Ids are never reused over the lifetime of a [`crate::Scene`].
+pub type CommandId = u64;
+
+/// Reference to an object carried in an `NXCB` command record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ObjectRef {
+    /// Object created by command, addressed by its [`CommandId`].
+    Id(CommandId),
+    /// Loaded object addressed by table index (root artboard is `0`).
+    Loaded(u32),
+}
+
+/// Dense 32-bit slot index into [`crate::TreeTable`] and [`crate::TransformTable`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[repr(transparent)]
+pub struct NodeIdx(pub u32);
+
+impl NodeIdx {
+    /// Sentinel representing no node (`u32::MAX`).
+    pub const NONE: Self = Self(u32::MAX);
+    /// Fixed slot index of the root artboard.
+    pub const ROOT: Self = Self(0);
+
+    #[inline]
+    pub const fn is_none(self) -> bool {
+        self.0 == u32::MAX
+    }
+
+    #[inline]
+    pub const fn is_some(self) -> bool {
+        self.0 != u32::MAX
+    }
+
+    #[inline]
+    pub const fn as_usize(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// Generational internal handle to a node in [`crate::TreeTable`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct NodeId {
+    pub idx: NodeIdx,
+    pub generation: u32,
+}
+
+/// Index into the scene's per-stacking-context table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(transparent)]
+pub struct StackingCtxId(pub u32);
+
+impl StackingCtxId {
+    pub const ROOT: Self = Self(0);
+
+    #[inline]
+    pub const fn as_usize(self) -> usize {
+        self.0 as usize
+    }
+}

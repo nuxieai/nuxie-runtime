@@ -1,0 +1,383 @@
+//! Real compiled command-tree benchmark comparing `mechanical_port`
+//! (`ArtboardInstance` via `PagePlayer`) vs `nux-engine` (DOD SoA core) on
+//! identical `NXCB` binary buffers.
+//!
+//! Uses a realistic compiled list structure:
+//! - Root Artboard (`Loaded(0)`)
+//! - List container (`LayoutComponent` + `LayoutComponentStyle` + `ScrollConstraint`)
+//! - `N` rows (default 1,000), each containing:
+//!   - `LayoutComponent` (row box)
+//!   - `LayoutComponentStyle`
+//!   - `LayoutParticipant`
+//!   - `Shape` + `Rectangle` + `Fill` + `SolidColor`
+//!   - `Text` + `TextStyle` + `TextStyleAxis` + `TextValueRun`
+//!
+//! Run with:
+//! `python3 tools/bazel/runtime.py run --release -p nuxie-runtime --example command_tree_bench`
+
+use std::cell::RefCell;
+use std::time::{Duration, Instant};
+
+use nux_engine::nxcb::NxcbBuilder;
+use nux_engine::scene::{PROP_NODE_X, PROP_NODE_Y, TYPE_LAYOUT_COMPONENT};
+use nux_engine::{ObjectRef as DodRef, Scene};
+use nuxie_binary::BinaryWriter;
+use nuxie_render_api::{PersistentFactory, RecordingFactory};
+use nuxie_runtime::page_player::{
+    DriverFault, DriverRound, HostDriver, PagePlayer, Playback, SceneObject, SceneWriter, Step,
+};
+use nuxie_runtime::{ArtboardInstance, File, RuntimeFactoryHandle, RuntimeFileHandle};
+
+const ROOT: DodRef = DodRef::Loaded(0);
+const TYPE_LAYOUT_STYLE: u16 = 420;
+const TYPE_SCROLL_CONSTRAINT: u16 = 521;
+const TYPE_LAYOUT_PARTICIPANT: u16 = 1066;
+const TYPE_SHAPE: u16 = 3;
+const TYPE_RECTANGLE: u16 = 7;
+const TYPE_FILL: u16 = 20;
+const TYPE_SOLID_COLOR: u16 = 18;
+const TYPE_TEXT: u16 = 134;
+const TYPE_TEXT_RUN: u16 = 135;
+const TYPE_TEXT_STYLE: u16 = 573;
+const TYPE_TEXT_STYLE_AXIS: u16 = 144;
+const PROP_LAYOUT_STYLE_ID: u16 = 494;
+const PROP_TEXT_RUN_TEXT: u16 = 268;
+const PROP_TEXT_RUN_STYLE_ID: u16 = 272;
+
+fn minimal_empty_riv() -> Vec<u8> {
+    let mut bytes = Vec::new();
+    {
+        let mut w = BinaryWriter::new(&mut bytes);
+        w.write_bytes(b"RIVE");
+        w.write_var_uint64(7);
+        w.write_var_uint64(0);
+        w.write_var_uint64(0);
+        w.write_var_uint32(0);
+        w.write_var_uint32(23);
+        w.write_var_uint32(0);
+        w.write_var_uint32(1);
+        w.write_var_uint32(7);
+        w.write_f32(390.0);
+        w.write_var_uint32(8);
+        w.write_f32(844.0);
+        w.write_var_uint32(0);
+    }
+    bytes
+}
+
+struct LegacyBench {
+    _factory: PersistentFactory<RecordingFactory>,
+    _file: RuntimeFileHandle,
+    board: ArtboardInstance,
+    playback: Playback,
+    player: PagePlayer,
+}
+
+impl LegacyBench {
+    fn new() -> Self {
+        let mut factory = PersistentFactory::new(RecordingFactory::new());
+        let file = File::import(
+            &minimal_empty_riv(),
+            RuntimeFactoryHandle::from_factory(&mut factory).expect("factory"),
+            None,
+            None,
+            None,
+        )
+        .expect("riv");
+        let board = ArtboardInstance::from_native(file.clone(), 0).expect("artboard");
+        Self {
+            _factory: factory,
+            _file: file,
+            board,
+            playback: Playback::StaticArtboard,
+            player: PagePlayer::default(),
+        }
+    }
+
+    fn apply_and_advance(&mut self, bytes: &[u8]) {
+        struct ApplyOnce {
+            buf: RefCell<Option<Vec<u8>>>,
+        }
+        impl HostDriver for ApplyOnce {
+            fn drive(
+                &mut self,
+                round: DriverRound<'_>,
+                scene: &mut SceneWriter<'_>,
+            ) -> Result<(), DriverFault> {
+                if round.index == 0
+                    && let Some(buf) = self.buf.borrow_mut().take()
+                {
+                    scene
+                        .apply_command_buffer(&SceneObject::root(0), &buf)
+                        .expect("legacy apply");
+                }
+                Ok(())
+            }
+        }
+        self.player
+            .set_driver(Some(Box::new(ApplyOnce {
+                buf: RefCell::new(Some(bytes.to_vec())),
+            })))
+            .expect("driver");
+        self.player
+            .step(
+                &mut self.board,
+                &mut self.playback,
+                Step {
+                    elapsed_seconds: 1.0 / 60.0,
+                    ..Step::default()
+                },
+                &[],
+                None,
+            )
+            .expect("step");
+        self.player.set_driver(None).expect("clear");
+    }
+
+    fn advance_idle(&mut self) {
+        self.board.native_handle().advance_default(1.0 / 60.0);
+    }
+}
+
+fn append_compiled_row(
+    b: &mut NxcbBuilder,
+    next_id: &mut u64,
+    list_id: u64,
+    after: Option<DodRef>,
+    row_index: usize,
+) -> u64 {
+    let mut alloc = || {
+        let id = *next_id;
+        *next_id += 1;
+        id
+    };
+    let row = alloc();
+    let style = alloc();
+    let participant = alloc();
+    let shape = alloc();
+    let rect = alloc();
+    let fill = alloc();
+    let color = alloc();
+    let text = alloc();
+    let text_style = alloc();
+    let text_axis = alloc();
+    let text_run = alloc();
+
+    let row_ref = DodRef::Id(row);
+    b.create(row, TYPE_LAYOUT_COMPONENT, Some(DodRef::Id(list_id)), after)
+        .set_number(row_ref, PROP_NODE_X, 0.0)
+        .set_number(row_ref, PROP_NODE_Y, (row_index as f32) * 56.0)
+        .create(style, TYPE_LAYOUT_STYLE, Some(row_ref), None)
+        .set_id(row_ref, PROP_LAYOUT_STYLE_ID, DodRef::Id(style))
+        .create(participant, TYPE_LAYOUT_PARTICIPANT, Some(row_ref), None)
+        .create(shape, TYPE_SHAPE, Some(row_ref), None)
+        .create(rect, TYPE_RECTANGLE, Some(DodRef::Id(shape)), None)
+        .create(fill, TYPE_FILL, Some(DodRef::Id(shape)), None)
+        .create(color, TYPE_SOLID_COLOR, Some(DodRef::Id(fill)), None)
+        .create(text, TYPE_TEXT, Some(row_ref), None)
+        .create(text_style, TYPE_TEXT_STYLE, Some(DodRef::Id(text)), None)
+        .create(
+            text_axis,
+            TYPE_TEXT_STYLE_AXIS,
+            Some(DodRef::Id(text_style)),
+            None,
+        )
+        .create(text_run, TYPE_TEXT_RUN, Some(DodRef::Id(text)), None)
+        .set_id(
+            DodRef::Id(text_run),
+            PROP_TEXT_RUN_STYLE_ID,
+            DodRef::Id(text_style),
+        )
+        .set_text(DodRef::Id(text_run), PROP_TEXT_RUN_TEXT, "Row item");
+    row
+}
+
+fn fmt_us(d: Duration) -> String {
+    format!(
+        "{:.2} us ({:.3} ms)",
+        d.as_secs_f64() * 1e6,
+        d.as_secs_f64() * 1e3
+    )
+}
+
+fn main() {
+    let rows: usize = std::env::args()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1_000);
+    let iters: usize = std::env::args()
+        .nth(2)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(10);
+
+    let mut next_id = 1u64;
+    let list_id = next_id;
+    next_id += 1;
+    let list_style = next_id;
+    next_id += 1;
+    let scroll_id = next_id;
+    next_id += 1;
+
+    let mut build = NxcbBuilder::new();
+    build
+        .create(list_id, TYPE_LAYOUT_COMPONENT, Some(ROOT), None)
+        .create(
+            list_style,
+            TYPE_LAYOUT_STYLE,
+            Some(DodRef::Id(list_id)),
+            None,
+        )
+        .set_id(
+            DodRef::Id(list_id),
+            PROP_LAYOUT_STYLE_ID,
+            DodRef::Id(list_style),
+        )
+        .create(
+            scroll_id,
+            TYPE_SCROLL_CONSTRAINT,
+            Some(DodRef::Id(list_id)),
+            None,
+        );
+
+    let mut row_ids = Vec::with_capacity(rows);
+    let mut prev: Option<DodRef> = None;
+    for i in 0..rows {
+        let rid = append_compiled_row(&mut build, &mut next_id, list_id, prev, i);
+        row_ids.push(rid);
+        prev = Some(DodRef::Id(rid));
+    }
+    let build_buf = build.finish();
+    let total_objects = next_id - 1;
+
+    println!(
+        "=== Real Compiled Command-Tree Benchmark ({rows} rows, {total_objects} objects, {} KB NXCB) ===",
+        build_buf.len() / 1024
+    );
+
+    // 1. Cold build
+    let mut legacy = LegacyBench::new();
+    let t0 = Instant::now();
+    legacy.apply_and_advance(&build_buf);
+    let legacy_build = t0.elapsed();
+
+    let mut dod = Scene::new();
+    let t0 = Instant::now();
+    dod.apply_command_buffer(&build_buf).expect("dod build");
+    dod.advance(1.0 / 60.0);
+    let dod_build = t0.elapsed();
+
+    println!(
+        "Cold build:   mechanical_port = {:>22} | nux-engine = {:>22} | speedup = {:.1}x",
+        fmt_us(legacy_build),
+        fmt_us(dod_build),
+        legacy_build.as_secs_f64() / dod_build.as_secs_f64().max(1e-9)
+    );
+
+    // 2. Two-row swap (repeated `iters` times)
+    let first = row_ids[0];
+    let last = row_ids[rows - 1];
+    let second_last = row_ids[rows - 2];
+
+    let mut swap_a = NxcbBuilder::new();
+    swap_a
+        .move_element(DodRef::Id(last), DodRef::Id(list_id), None)
+        .move_element(
+            DodRef::Id(first),
+            DodRef::Id(list_id),
+            Some(DodRef::Id(second_last)),
+        );
+    let swap_a_buf = swap_a.finish();
+
+    let mut swap_b = NxcbBuilder::new();
+    swap_b
+        .move_element(DodRef::Id(first), DodRef::Id(list_id), None)
+        .move_element(
+            DodRef::Id(last),
+            DodRef::Id(list_id),
+            Some(DodRef::Id(second_last)),
+        );
+    let swap_b_buf = swap_b.finish();
+
+    let mut legacy_swap_min = Duration::MAX;
+    let mut dod_swap_min = Duration::MAX;
+    for i in 0..iters {
+        let buf = if i % 2 == 0 { &swap_a_buf } else { &swap_b_buf };
+        let t0 = Instant::now();
+        legacy.apply_and_advance(buf);
+        legacy_swap_min = legacy_swap_min.min(t0.elapsed());
+
+        let t0 = Instant::now();
+        dod.apply_command_buffer(buf).expect("dod swap");
+        dod.advance(1.0 / 60.0);
+        dod_swap_min = dod_swap_min.min(t0.elapsed());
+    }
+    println!(
+        "2-row swap:   mechanical_port = {:>22} | nux-engine = {:>22} | speedup = {:.1}x",
+        fmt_us(legacy_swap_min),
+        fmt_us(dod_swap_min),
+        legacy_swap_min.as_secs_f64() / dod_swap_min.as_secs_f64().max(1e-9)
+    );
+
+    // 3. +1 row append & drop 1 row
+    let mut add_b = NxcbBuilder::new();
+    let extra_row = append_compiled_row(
+        &mut add_b,
+        &mut next_id,
+        list_id,
+        Some(DodRef::Id(last)),
+        rows,
+    );
+    let add_buf = add_b.finish();
+
+    let mut drop_b = NxcbBuilder::new();
+    drop_b.drop_element(DodRef::Id(extra_row));
+    let drop_buf = drop_b.finish();
+
+    let t0 = Instant::now();
+    legacy.apply_and_advance(&add_buf);
+    let legacy_add = t0.elapsed();
+    let t0 = Instant::now();
+    dod.apply_command_buffer(&add_buf).expect("dod add");
+    dod.advance(1.0 / 60.0);
+    let dod_add = t0.elapsed();
+    println!(
+        "+1 row:       mechanical_port = {:>22} | nux-engine = {:>22} | speedup = {:.1}x",
+        fmt_us(legacy_add),
+        fmt_us(dod_add),
+        legacy_add.as_secs_f64() / dod_add.as_secs_f64().max(1e-9)
+    );
+
+    let t0 = Instant::now();
+    legacy.apply_and_advance(&drop_buf);
+    let legacy_drop = t0.elapsed();
+    let t0 = Instant::now();
+    dod.apply_command_buffer(&drop_buf).expect("dod drop");
+    dod.advance(1.0 / 60.0);
+    let dod_drop = t0.elapsed();
+    println!(
+        "Drop 1 row:   mechanical_port = {:>22} | nux-engine = {:>22} | speedup = {:.1}x",
+        fmt_us(legacy_drop),
+        fmt_us(dod_drop),
+        legacy_drop.as_secs_f64() / dod_drop.as_secs_f64().max(1e-9)
+    );
+
+    // 4. Idle frame (settled tree)
+    let mut legacy_idle_min = Duration::MAX;
+    let mut dod_idle_min = Duration::MAX;
+    for _ in 0..iters {
+        let t0 = Instant::now();
+        legacy.advance_idle();
+        legacy_idle_min = legacy_idle_min.min(t0.elapsed());
+
+        let t0 = Instant::now();
+        let stats = dod.advance(1.0 / 60.0);
+        debug_assert_eq!(stats.transforms_updated, 0);
+        dod_idle_min = dod_idle_min.min(t0.elapsed());
+    }
+    println!(
+        "Idle frame:   mechanical_port = {:>22} | nux-engine = {:>22} | speedup = {:.1}x",
+        fmt_us(legacy_idle_min),
+        fmt_us(dod_idle_min),
+        legacy_idle_min.as_secs_f64() / dod_idle_min.as_secs_f64().max(1e-9)
+    );
+}

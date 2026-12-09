@@ -1,5 +1,5 @@
 {
-  "checksum": "9765670fab051ba52d1589bc2bc806230560d7d86da0a183800e6e9badd64e8d",
+  "checksum": "e0a0c13adf3f0e2a53b88ca6ccb2b53965ee9f4e99fc2575a08811f0b84499ba",
   "conditions": {
     "aarch64-apple-darwin": [
       "aarch64-apple-darwin"
@@ -5938,6 +5938,23 @@
         }
       ],
       "version": "1.2.0"
+    },
+    "nux-engine 0.1.0": {
+      "common_attrs": {
+        "edition": "2024"
+      },
+      "library_target_name": "nux_engine",
+      "name": "nux-engine",
+      "repository": null,
+      "targets": [
+        {
+          "Library": {
+            "crate_name": "nux_engine",
+            "crate_root": "lib.rs"
+          }
+        }
+      ],
+      "version": "0.1.0"
     },
     "nux-kernels 0.1.0": {
       "common_attrs": {
@@ -13482,6 +13499,7 @@
     "luaur-compiler 0.1.8": "bazel/native-tools-cargo/luaur-compiler",
     "nux-apple-product-extension 1.2.0": "bazel/native-tools-cargo/nux-apple-product-extension",
     "nux-capi 1.2.0": "bazel/native-tools-cargo/nux-capi",
+    "nux-engine 0.1.0": "bazel/native-tools-cargo/nux-engine",
     "nux-kernels 0.1.0": "bazel/native-tools-cargo/nux-kernels",
     "nuxie 0.1.0": "bazel/native-tools-cargo/nuxie",
     "nuxie-audio 0.1.0": "bazel/native-tools-cargo/nuxie-audio",

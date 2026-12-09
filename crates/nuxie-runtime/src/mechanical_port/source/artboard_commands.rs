@@ -2880,12 +2880,20 @@ impl Artboard {
     /// and command-edited trees (`Create`, `Set`, `Move`, `Drop`) are copied by
     /// compacting live objects into canonical tree order and remapping stored
     /// table-id properties (`canonical_tree_order` + `remap_cloned_table_ids`).
-    /// Copying is still refused while an exit animation holds leaving boxes in
-    /// flight so half-exited ghosts are never cloned into a fresh instance.
+    /// Copying is refused while an exit animation holds leaving boxes in flight
+    /// so half-exited ghosts are never cloned into a fresh instance, and for
+    /// tree-edited (`tree_revision() > 0`) instances whose authored animations
+    /// or non-empty state machines carry slot-indexed `KeyedObject.objectId`
+    /// targets that slot compaction would invalidate.
     pub fn is_copyable(&self) -> bool {
-        self.command_tree
+        if !self
+            .command_tree
             .as_ref()
             .is_none_or(|tree| tree.leaving_roots().is_empty())
+        {
+            return false;
+        }
+        self.tree_revision() == 0 || !self.has_authored_slot_targets()
     }
 
     /// Collect every live object in `root.objects` in canonical parent-before-child
@@ -3230,7 +3238,7 @@ impl Artboard {
                 if referenced_existing_physics.contains(&set.object) {
                     let shadow = shadow_physics.entry(set.object.clone()).or_insert_with(|| {
                         set.object
-                            .clone_occurrence()
+                            .clone_occurrence_into(&arena)
                             .expect("scroll physics is cloneable")
                     });
                     let written = shadow
@@ -3247,7 +3255,7 @@ impl Artboard {
                     {
                         let effective = shadow_physics.get(source).unwrap_or(source);
                         let clone = effective
-                            .clone_occurrence()
+                            .clone_occurrence_into(&arena)
                             .expect("scroll physics is cloneable");
                         let set = handle.with_downcast_mut::<
                             crate::mechanical_port::source::constraints::scrolling::scroll_constraint::ScrollConstraint,
@@ -3272,7 +3280,7 @@ impl Artboard {
                         .expect("created scroll physics is inserted"),
                 };
                 let clone = source
-                    .clone_occurrence()
+                    .clone_occurrence_into(&arena)
                     .expect("scroll physics is cloneable");
                 let set = handle.with_downcast_mut::<
                     crate::mechanical_port::source::constraints::scrolling::scroll_constraint::ScrollConstraint,

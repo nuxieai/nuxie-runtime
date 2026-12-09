@@ -15,3 +15,4 @@ path = "lib.rs"
 [dependencies]
 "nux-kernels" = { "path" = "../nux-kernels" }
 "nuxie-schema" = { "path" = "../nuxie-schema" }
+"taffy" = { "version" = "=0.15.0", "default-features" = false, "features" = ["block_layout", "content_size", "detailed_layout_info", "flexbox", "grid", "std", "taffy_tree"], "path" = "../taffy" }

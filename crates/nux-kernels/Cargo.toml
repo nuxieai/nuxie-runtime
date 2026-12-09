@@ -14,9 +14,13 @@ tools = []
 [dependencies]
 bytemuck = { version = "1.24", features = ["derive"] }
 nuxie-render-api = { path = "../nuxie-render-api" }
+taffy = { version = "=0.15.0", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid", "block_layout", "content_size", "detailed_layout_info"] }
 
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
 libc = "0.2"
+
+[dev-dependencies]
+nuxie-schema = { path = "../nuxie-schema" }
 
 [lints]
 workspace = true

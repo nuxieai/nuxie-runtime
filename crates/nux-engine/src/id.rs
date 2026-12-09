@@ -61,3 +61,28 @@ impl StackingCtxId {
         self.0 as usize
     }
 }
+
+/// Dense 32-bit index into [`crate::LayoutTable`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(transparent)]
+pub struct BoxId(pub u32);
+
+impl BoxId {
+    pub const NONE: Self = Self(u32::MAX);
+    pub const ROOT: Self = Self(0);
+
+    #[inline]
+    pub const fn is_none(self) -> bool {
+        self.0 == u32::MAX
+    }
+
+    #[inline]
+    pub const fn is_some(self) -> bool {
+        self.0 != u32::MAX
+    }
+
+    #[inline]
+    pub const fn as_usize(self) -> usize {
+        self.0 as usize
+    }
+}

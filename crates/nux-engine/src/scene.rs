@@ -5,7 +5,10 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::id::{CommandId, NodeId, NodeIdx, ObjectRef, StackingCtxId};
+use nux_kernels::css_layout::style::CssRole;
+
+use crate::id::{BoxId, CommandId, NodeId, NodeIdx, ObjectRef, StackingCtxId};
+use crate::layout::{LayoutRect, LayoutSolveStats, LayoutTable};
 use crate::nxcb::{BorrowedValue, CommandRecord, CommandStream, DecodeError};
 use crate::transform::TransformTable;
 use crate::tree::{DirtyBits, NodeFlags, NodeKind, TreeTable};
@@ -48,6 +51,7 @@ pub struct BatchReceipt {
 /// Statistics returned by [`Scene::advance`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AdvanceStats {
+    pub layout: LayoutSolveStats,
     pub transforms_updated: usize,
     pub owes_time: bool,
 }
@@ -187,6 +191,7 @@ fn value_fits_property(kind: u16, property: u16, value: &BorrowedValue<'_>) -> b
 pub struct Scene {
     pub tree: TreeTable,
     pub transforms: TransformTable,
+    pub layout: LayoutTable,
     id_to_node: HashMap<CommandId, NodeId>,
     id_mark: CommandId,
     revision: u64,
@@ -198,9 +203,22 @@ pub struct Scene {
 impl Scene {
     /// Create a new command-tree scene with an empty root artboard (`Loaded(0)`).
     pub fn new() -> Self {
+        Self::with_size(0.0, 0.0)
+    }
+
+    /// Create a new command-tree scene with a sized root artboard (`Loaded(0)`).
+    pub fn with_size(width: f32, height: f32) -> Self {
+        let mut transforms = TransformTable::new();
+        if let Some(w) = transforms.width.get_mut(NodeIdx::ROOT.as_usize()) {
+            *w = width;
+        }
+        if let Some(h) = transforms.height.get_mut(NodeIdx::ROOT.as_usize()) {
+            *h = height;
+        }
         Self {
             tree: TreeTable::new(TYPE_ARTBOARD),
-            transforms: TransformTable::new(),
+            transforms,
+            layout: LayoutTable::new(),
             id_to_node: HashMap::new(),
             id_mark: 0,
             revision: 0,
@@ -208,6 +226,24 @@ impl Scene {
             walk_scratch: Vec::new(),
             retire_scratch: Vec::new(),
         }
+    }
+
+    /// Attach a `LayoutCssStyle` to the root artboard and set a CSS property on it.
+    pub fn set_root_css_property(&mut self, key: u16, value: BorrowedValue<'_>) -> bool {
+        self.layout.attach_css_style(BoxId::ROOT);
+        self.layout.set_css_property(BoxId::ROOT, key, value)
+    }
+
+    /// Read the solved border-box layout rectangle for a live box (`Root` or `LayoutComponent`).
+    pub fn layout_rect(&self, reference: ObjectRef) -> Option<LayoutRect> {
+        let idx = self.resolve_ref(reference)?;
+        if !self.tree.kind(idx).is_layout_box() {
+            return None;
+        }
+        let box_id = BoxId(self.tree.payload(idx));
+        self.layout
+            .is_alive(box_id)
+            .then(|| self.layout.solved_rect(box_id))
     }
 
     #[inline]
@@ -271,12 +307,15 @@ impl Scene {
 
     /// Advance the scene by `dt` seconds.
     ///
-    /// Runs only dirty, awake, non-collapsed subtrees — O(1) when settled.
+    /// Solves incremental Taffy layout only when styles/children/size changed,
+    /// then updates only dirty, awake, non-collapsed transform subtrees.
     pub fn advance(&mut self, _dt: f32) -> AdvanceStats {
+        let layout = self.layout.solve(&mut self.tree, &mut self.transforms);
         let transforms_updated = self
             .transforms
             .update_dirty(&mut self.tree, &mut self.walk_scratch);
         AdvanceStats {
+            layout,
             transforms_updated,
             owes_time: false,
         }
@@ -570,6 +609,24 @@ impl Scene {
                         stacking_ctx,
                     );
                     self.transforms.ensure_and_reset_slot(node_id.idx);
+                    match node_kind {
+                        NodeKind::Box => {
+                            let box_id = self.layout.alloc_box(node_id.idx, CssRole::Box);
+                            self.tree.set_payload(node_id.idx, box_id.0);
+                            if self.tree.kind(parent_idx).is_layout_box() {
+                                self.layout
+                                    .mark_children_dirty(BoxId(self.tree.payload(parent_idx)));
+                            }
+                        }
+                        NodeKind::CssStyle => {
+                            if self.tree.kind(parent_idx).is_layout_box() {
+                                let owner_box = BoxId(self.tree.payload(parent_idx));
+                                self.layout.attach_css_style(owner_box);
+                                self.tree.set_payload(node_id.idx, owner_box.0);
+                            }
+                        }
+                        _ => {}
+                    }
                     self.id_to_node.insert(id, node_id);
                     if id > self.id_mark {
                         self.id_mark = id;
@@ -596,10 +653,18 @@ impl Scene {
                     let Some(idx) = self.resolve_ref(element) else {
                         continue;
                     };
+                    let parent_idx = self.tree.parent(idx);
                     let ctx = self.tree.stacking_ctx(idx);
                     self.retire_scratch.clear();
                     self.tree.drop_subtree(idx, &mut self.retire_scratch);
-                    for &(_, maybe_cid) in &self.retire_scratch {
+                    if parent_idx.is_some() && self.tree.kind(parent_idx).is_layout_box() {
+                        self.layout
+                            .mark_children_dirty(BoxId(self.tree.payload(parent_idx)));
+                    }
+                    for &(r_idx, maybe_cid) in &self.retire_scratch {
+                        if self.tree.kind(r_idx) == NodeKind::Box {
+                            self.layout.retire_box(BoxId(self.tree.payload(r_idx)));
+                        }
                         if let Some(cid) = maybe_cid {
                             self.id_to_node.remove(&cid);
                             receipt.dropped.push(ObjectRef::Id(cid));
@@ -615,11 +680,22 @@ impl Scene {
                         continue;
                     };
                     let after_idx = after.and_then(|a| self.resolve_ref(a));
+                    let old_parent = self.tree.parent(idx);
                     let old_ctx = self.tree.stacking_ctx(idx);
                     let new_ctx = self.tree.stacking_ctx(parent_idx);
                     if self.tree.move_node(idx, parent_idx, after_idx) {
                         if let Some(slot) = self.tree.stacking_ctx.get_mut(idx.as_usize()) {
                             *slot = new_ctx;
+                        }
+                        if self.tree.kind(idx) == NodeKind::Box {
+                            if old_parent.is_some() && self.tree.kind(old_parent).is_layout_box() {
+                                self.layout
+                                    .mark_children_dirty(BoxId(self.tree.payload(old_parent)));
+                            }
+                            if self.tree.kind(parent_idx).is_layout_box() {
+                                self.layout
+                                    .mark_children_dirty(BoxId(self.tree.payload(parent_idx)));
+                            }
                         }
                         self.mark_stacking_ctx_dirty(old_ctx);
                         self.mark_stacking_ctx_dirty(new_ctx);
@@ -649,6 +725,10 @@ impl Scene {
     }
 
     fn apply_property(&mut self, idx: NodeIdx, property: u16, value: BorrowedValue<'_>) -> bool {
+        if self.tree.kind(idx) == NodeKind::CssStyle {
+            let owner_box = BoxId(self.tree.payload(idx));
+            return self.layout.set_css_property(owner_box, property, value);
+        }
         let i = idx.as_usize();
         match (property, value) {
             (PROP_NODE_X | PROP_NODE_X_ALT, BorrowedValue::Number(v)) => {
@@ -727,6 +807,9 @@ impl Scene {
                 {
                     *slot = v;
                     self.tree.mark_dirty(idx, DirtyBits::LAYOUT_STYLE);
+                    if idx == NodeIdx::ROOT {
+                        self.layout.mark_style_dirty(BoxId::ROOT);
+                    }
                     return true;
                 }
                 false
@@ -737,6 +820,9 @@ impl Scene {
                 {
                     *slot = v;
                     self.tree.mark_dirty(idx, DirtyBits::LAYOUT_STYLE);
+                    if idx == NodeIdx::ROOT {
+                        self.layout.mark_style_dirty(BoxId::ROOT);
+                    }
                     return true;
                 }
                 false
@@ -973,5 +1059,107 @@ mod tests {
                 problem: DecodeProblem::TooShort { length: 4 }
             })
         ));
+    }
+
+    #[test]
+    fn css_flexbox_layout_and_incremental_swap() {
+        use nux_kernels::css_layout::keys;
+
+        let mut scene = Scene::with_size(400.0, 800.0);
+        scene.set_root_css_property(keys::DISPLAY, BorrowedValue::Unsigned(1)); // Flex
+        scene.set_root_css_property(keys::FLEX_DIRECTION, BorrowedValue::Unsigned(2)); // Column
+
+        // List container with padding=12, row_gap=8, width=100%, border-box + 3 fixed-height rows.
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ROOT), None)
+            .create(2, keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), keys::DISPLAY, 1) // Flex
+            .set_unsigned(ObjectRef::Id(2), keys::BOX_SIZING, 1) // BorderBox
+            .set_unsigned(ObjectRef::Id(2), keys::FLEX_DIRECTION, 2) // Column
+            .set_unsigned(ObjectRef::Id(2), keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), keys::WIDTH_KIND + 2, 100.0) // 100%
+            .set_number(ObjectRef::Id(2), keys::PADDING_TOP, 12.0)
+            .set_number(ObjectRef::Id(2), keys::PADDING_TOP + 2, 12.0)
+            .set_number(ObjectRef::Id(2), keys::PADDING_TOP + 4, 12.0)
+            .set_number(ObjectRef::Id(2), keys::PADDING_TOP + 6, 12.0)
+            .set_number(ObjectRef::Id(2), keys::ROW_GAP, 8.0);
+
+        // Rows 10, 20, 30 with equal height 50px.
+        let mut after: Option<ObjectRef> = None;
+        for row_id in [10u64, 20, 30] {
+            let css_id = row_id + 1;
+            b.create(row_id, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), after)
+                .create(
+                    css_id,
+                    keys::LAYOUT_CSS_STYLE,
+                    Some(ObjectRef::Id(row_id)),
+                    None,
+                )
+                .set_unsigned(ObjectRef::Id(css_id), keys::DISPLAY, 1)
+                .set_unsigned(ObjectRef::Id(css_id), keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(css_id), keys::HEIGHT_KIND + 1, 50.0);
+            after = Some(ObjectRef::Id(row_id));
+        }
+
+        scene.apply_command_buffer(&b.finish()).expect("build list");
+        let stats = scene.advance(1.0 / 60.0);
+        assert!(stats.layout.taffy_ran);
+
+        let r10 = scene.layout_rect(ObjectRef::Id(10)).expect("r10");
+        let r20 = scene.layout_rect(ObjectRef::Id(20)).expect("r20");
+        let r30 = scene.layout_rect(ObjectRef::Id(30)).expect("r30");
+        assert_eq!(
+            r10,
+            LayoutRect {
+                x: 12.0,
+                y: 12.0,
+                width: 376.0,
+                height: 50.0
+            }
+        );
+        assert_eq!(
+            r20,
+            LayoutRect {
+                x: 12.0,
+                y: 70.0,
+                width: 376.0,
+                height: 50.0
+            }
+        );
+        assert_eq!(
+            r30,
+            LayoutRect {
+                x: 12.0,
+                y: 128.0,
+                width: 376.0,
+                height: 50.0
+            }
+        );
+
+        // World transform picks up layout (x, y) automatically.
+        let idx30 = scene.resolve_ref(ObjectRef::Id(30)).expect("idx30");
+        assert_eq!(scene.transforms.world(idx30)[4], 12.0);
+        assert_eq!(scene.transforms.world(idx30)[5], 128.0);
+
+        // Idle frame skips Taffy completely.
+        let idle = scene.advance(1.0 / 60.0);
+        assert!(!idle.layout.taffy_ran);
+        assert_eq!(idle.transforms_updated, 0);
+
+        // Swap row 10 and row 30 -> only 1 container children sync, 0 style syncs, 2 changed rects!
+        let mut swap = NxcbBuilder::new();
+        swap.move_element(ObjectRef::Id(30), ObjectRef::Id(1), None)
+            .move_element(ObjectRef::Id(10), ObjectRef::Id(1), Some(ObjectRef::Id(20)));
+        scene.apply_command_buffer(&swap.finish()).expect("swap");
+        let s = scene.advance(1.0 / 60.0);
+        assert!(s.layout.taffy_ran);
+        assert_eq!(s.layout.styles_synced, 0);
+        assert_eq!(s.layout.children_synced, 1);
+        assert_eq!(s.layout.rects_changed, 2);
+        assert_eq!(s.transforms_updated, 2);
+
+        assert_eq!(scene.layout_rect(ObjectRef::Id(30)).expect("r30").y, 12.0);
+        assert_eq!(scene.layout_rect(ObjectRef::Id(20)).expect("r20").y, 70.0);
+        assert_eq!(scene.layout_rect(ObjectRef::Id(10)).expect("r10").y, 128.0);
     }
 }

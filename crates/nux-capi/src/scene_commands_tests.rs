@@ -4028,3 +4028,322 @@ fn capi_empty_surface_image_live_rebind_and_clear() {
         assert_eq!(nux_file_free(file), NuxStatus::Ok);
     }
 }
+
+/// C API end-to-end `ScriptInputArtboard` command flow: load a multi-artboard
+/// file, create `ScriptedDrawable` + `ScriptInputArtboard` bound by name via
+/// `CommandValue::Asset`, draw, live rebind to a second artboard, clear via
+/// `CommandValue::Asset("")`, and reject an unknown artboard name with code 43.
+#[test]
+fn capi_script_input_artboard_bind_rebind_and_clear() {
+    use crate::*;
+    use nuxie::page_player::ObjectRef;
+
+    fn prop(type_name: &str, name: &str) -> u16 {
+        let def = nuxie_schema::definition_by_name(type_name)
+            .unwrap_or_else(|| panic!("type {type_name}"));
+        std::iter::once(def)
+            .chain(
+                def.ancestors
+                    .iter()
+                    .filter_map(|ancestor| nuxie_schema::definition_by_name(ancestor)),
+            )
+            .flat_map(|d| d.properties)
+            .find(|p| p.name == name)
+            .unwrap_or_else(|| panic!("property {type_name}.{name}"))
+            .key
+            .int
+    }
+    fn push_var_uint(bytes: &mut Vec<u8>, mut value: u64) {
+        loop {
+            let mut byte = (value & 0x7f) as u8;
+            value >>= 7;
+            if value != 0 {
+                byte |= 0x80;
+            }
+            bytes.push(byte);
+            if value == 0 {
+                break;
+            }
+        }
+    }
+    fn push_object(bytes: &mut Vec<u8>, type_name: &str, props: impl FnOnce(&mut Vec<u8>)) {
+        push_var_uint(bytes, u64::from(kind(type_name)));
+        props(bytes);
+        push_var_uint(bytes, 0);
+    }
+    fn push_uint(bytes: &mut Vec<u8>, type_name: &str, name: &str, value: u64) {
+        push_var_uint(bytes, u64::from(prop(type_name, name)));
+        push_var_uint(bytes, value);
+    }
+    fn push_f32(bytes: &mut Vec<u8>, type_name: &str, name: &str, value: f32) {
+        push_var_uint(bytes, u64::from(prop(type_name, name)));
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    fn push_color(bytes: &mut Vec<u8>, type_name: &str, name: &str, value: u32) {
+        push_var_uint(bytes, u64::from(prop(type_name, name)));
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    fn push_blob(bytes: &mut Vec<u8>, type_name: &str, name: &str, value: &[u8]) {
+        push_var_uint(bytes, u64::from(prop(type_name, name)));
+        push_var_uint(bytes, value.len() as u64);
+        bytes.extend_from_slice(value);
+    }
+    fn push_string(bytes: &mut Vec<u8>, type_name: &str, name: &str, value: &str) {
+        push_blob(bytes, type_name, name, value.as_bytes());
+    }
+    fn push_card(bytes: &mut Vec<u8>, name: &str, width: f32, height: f32, color: u32) {
+        push_object(bytes, "Artboard", |b| {
+            push_string(b, "Artboard", "name", name);
+            push_f32(b, "Artboard", "width", width);
+            push_f32(b, "Artboard", "height", height);
+        });
+        push_object(bytes, "Shape", |b| {
+            push_uint(b, "Shape", "parentId", 0);
+        });
+        push_object(bytes, "Rectangle", |b| {
+            push_uint(b, "Rectangle", "parentId", 1);
+            push_f32(b, "Rectangle", "width", width);
+            push_f32(b, "Rectangle", "height", height);
+        });
+        push_object(bytes, "Fill", |b| {
+            push_uint(b, "Fill", "parentId", 1);
+        });
+        push_object(bytes, "SolidColor", |b| {
+            push_uint(b, "SolidColor", "parentId", 3);
+            push_color(b, "SolidColor", "colorValue", color);
+        });
+    }
+
+    fn compile_luau_envelope(source: &[u8]) -> Vec<u8> {
+        luaur_common::set_all_flags(true);
+        let mut output_size = 0;
+        let output = luaur_compiler::functions::luau_compile::luau_compile(
+            source.as_ptr().cast(),
+            source.len(),
+            std::ptr::null_mut(),
+            &mut output_size,
+        );
+        assert!(!output.is_null());
+        // SAFETY: luaur returns a valid buffer of `output_size` bytes.
+        let bytecode = unsafe { std::slice::from_raw_parts(output.cast::<u8>(), output_size) };
+        let mut envelope = Vec::with_capacity(output_size + 1);
+        envelope.push(0);
+        envelope.extend_from_slice(bytecode);
+        envelope
+    }
+
+    let script_source = br#"
+type Host = {
+    card: Input<Artboard>,
+}
+function draw(self: Host, renderer: Renderer)
+    if self.card ~= nil then
+        self.card:advance(0)
+        self.card:draw(renderer)
+    end
+end
+return function(): Node<Host>
+    return { card = late(), draw = draw }
+end
+"#;
+    let bytecode = compile_luau_envelope(script_source);
+
+    let mut riv = b"RIVE".to_vec();
+    push_var_uint(&mut riv, 7);
+    push_var_uint(&mut riv, 0);
+    push_var_uint(&mut riv, 991);
+    push_var_uint(&mut riv, 0);
+    push_object(&mut riv, "Backboard", |_| {});
+    push_object(&mut riv, "Artboard", |b| {
+        push_string(b, "Artboard", "name", "stage");
+        push_f32(b, "Artboard", "width", 200.0);
+        push_f32(b, "Artboard", "height", 120.0);
+        push_uint(b, "Artboard", "styleId", 1);
+    });
+    push_object(&mut riv, "LayoutComponentStyle", |b| {
+        push_uint(b, "LayoutComponentStyle", "parentId", 0);
+    });
+    push_object(&mut riv, "LayoutCssStyle", |b| {
+        push_uint(b, "LayoutCssStyle", "parentId", 0);
+    });
+    push_card(&mut riv, "card_a", 40.0, 30.0, 0xffff_0000);
+    push_card(&mut riv, "card_b", 80.0, 50.0, 0xff00_00ff);
+
+    let log: DrawLog = std::cell::RefCell::new(Vec::new());
+    let callbacks = NuxRenderCallbacks {
+        struct_size: size_of_u32::<NuxRenderCallbacks>(),
+        user_data: std::ptr::from_ref::<DrawLog>(&log).cast_mut().cast(),
+        save: Some(log_save),
+        restore: Some(log_restore),
+        transform: Some(log_transform),
+        modulate_opacity: Some(log_opacity),
+        render_paint_color: Some(log_color),
+        draw_path: Some(log_draw),
+        ..NuxRenderCallbacks::default()
+    };
+
+    let mut file = std::ptr::null_mut();
+    let mut instance = std::ptr::null_mut();
+    let mut player = std::ptr::null_mut();
+    unsafe {
+        assert_eq!(
+            nux_file_import(riv.as_ptr(), riv.len(), &callbacks, &mut file),
+            NuxStatus::Ok
+        );
+        assert_eq!(
+            nux_file_register_script(
+                file,
+                NuxStringView::from_static("assets/host.luau"),
+                bytecode.as_ptr(),
+                bytecode.len(),
+            ),
+            NuxStatus::Ok
+        );
+        assert_eq!(
+            nux_artboard_instance_new(file, 0, &mut instance),
+            NuxStatus::Ok
+        );
+        assert_eq!(nux_player_new_default(instance, &mut player), NuxStatus::Ok);
+
+        let build = vec![
+            Command::Create {
+                id: 1,
+                kind: kind("LayoutComponent"),
+                parent: Some(ObjectRef::Loaded(0)),
+                after: None,
+            },
+            Command::Create {
+                id: 2,
+                kind: kind("LayoutComponentStyle"),
+                parent: Some(ObjectRef::Id(1)),
+                after: None,
+            },
+            Command::Set {
+                object: ObjectRef::Id(1),
+                property: prop("LayoutComponent", "styleId"),
+                value: CommandValue::Id(ObjectRef::Id(2)),
+            },
+            Command::Create {
+                id: 10,
+                kind: kind("ScriptedDrawable"),
+                parent: Some(ObjectRef::Id(1)),
+                after: Some(ObjectRef::Id(2)),
+            },
+            Command::Set {
+                object: ObjectRef::Id(10),
+                property: prop("ScriptedDrawable", "scriptAssetId"),
+                value: CommandValue::Asset("assets/host.luau".to_owned()),
+            },
+            Command::Create {
+                id: 11,
+                kind: kind("ScriptInputArtboard"),
+                parent: Some(ObjectRef::Id(10)),
+                after: None,
+            },
+            Command::Set {
+                object: ObjectRef::Id(11),
+                property: prop("ScriptInputArtboard", "name"),
+                value: CommandValue::Text("card".to_owned()),
+            },
+            Command::Set {
+                object: ObjectRef::Id(11),
+                property: prop("ScriptInputArtboard", "artboardId"),
+                value: CommandValue::Asset("card_a".to_owned()),
+            },
+        ];
+        let mut driver = Driver {
+            calls: vec![Call::Apply {
+                bytes: encode_commands(&build).expect("encode build"),
+                path: Vec::new(),
+            }],
+            ..Driver::default()
+        };
+        let table = NuxPlayerDriver {
+            struct_size: size_of_u32::<NuxPlayerDriver>(),
+            context: (&raw mut driver).cast(),
+            drive: Some(drive),
+            release: None,
+        };
+        assert_eq!(nux_player_driver_set(player, &table), NuxStatus::Ok);
+        log.borrow_mut().clear();
+        step(player);
+        assert_eq!(driver.read[0].refusal, NUX_SCENE_COMMAND_REFUSAL_NONE);
+
+        assert_eq!(nux_artboard_instance_draw(instance), NuxStatus::Ok);
+        assert!(
+            log.borrow().iter().any(|op| op == "color 0 0xffff0000"),
+            "expected card_a red color: {:?}",
+            *log.borrow()
+        );
+        assert!(
+            log.borrow().iter().any(|op| op.starts_with("draw ")),
+            "expected card_a draw op: {:?}",
+            *log.borrow()
+        );
+
+        // Live rebind to card_b
+        driver.calls.push(Call::Apply {
+            bytes: encode_commands(&[Command::Set {
+                object: ObjectRef::Id(11),
+                property: prop("ScriptInputArtboard", "artboardId"),
+                value: CommandValue::Asset("card_b".to_owned()),
+            }])
+            .expect("encode rebind"),
+            path: Vec::new(),
+        });
+        log.borrow_mut().clear();
+        step(player);
+        assert_eq!(driver.read[1].refusal, NUX_SCENE_COMMAND_REFUSAL_NONE);
+        assert_eq!(nux_artboard_instance_draw(instance), NuxStatus::Ok);
+        assert!(
+            log.borrow().iter().any(|op| op == "color 0 0xff0000ff"),
+            "expected card_b blue color after live rebind: {:?}",
+            *log.borrow()
+        );
+        assert!(
+            log.borrow().iter().any(|op| op.starts_with("draw ")),
+            "expected card_b draw op: {:?}",
+            *log.borrow()
+        );
+        assert!(!log.borrow().iter().any(|op| op == "color 0 0xffff0000"));
+
+        // Clear via Asset("") -> draws nothing
+        driver.calls.push(Call::Apply {
+            bytes: encode_commands(&[Command::Set {
+                object: ObjectRef::Id(11),
+                property: prop("ScriptInputArtboard", "artboardId"),
+                value: CommandValue::Asset(String::new()),
+            }])
+            .expect("encode clear"),
+            path: Vec::new(),
+        });
+        log.borrow_mut().clear();
+        step(player);
+        assert_eq!(driver.read[2].refusal, NUX_SCENE_COMMAND_REFUSAL_NONE);
+        assert_eq!(nux_artboard_instance_draw(instance), NuxStatus::Ok);
+        assert!(
+            !log.borrow().iter().any(|op| op.starts_with("draw")),
+            "cleared ScriptInputArtboard must draw nothing: {:?}",
+            *log.borrow()
+        );
+
+        // Unknown artboard name refused with UnknownAsset (code 43)
+        driver.calls.push(Call::Apply {
+            bytes: encode_commands(&[Command::Set {
+                object: ObjectRef::Id(11),
+                property: prop("ScriptInputArtboard", "artboardId"),
+                value: CommandValue::Asset("does_not_exist".to_owned()),
+            }])
+            .expect("encode unknown"),
+            path: Vec::new(),
+        });
+        step(player);
+        assert_eq!(driver.read[3].refusal, NUX_SCENE_COMMAND_REFUSAL_COMMAND);
+        assert_eq!(driver.read[3].problem, 43);
+
+        assert_eq!(nux_player_driver_clear(player), NuxStatus::Ok);
+        assert_eq!(nux_player_free(player), NuxStatus::Ok);
+        assert_eq!(nux_artboard_instance_free(instance), NuxStatus::Ok);
+        assert_eq!(nux_file_free(file), NuxStatus::Ok);
+    }
+}

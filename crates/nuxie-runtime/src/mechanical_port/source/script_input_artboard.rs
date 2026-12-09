@@ -1,6 +1,7 @@
 use crate::mechanical_port::source::{
+    artboard::Artboard,
     artboard_referencer::{ArtboardReferencer, ArtboardReferencerBehavior, CoreArtboardReferencer},
-    assets::script_asset::{ScriptInput, ScriptInputBehavior},
+    assets::script_asset::{ScriptAsset, ScriptInput, ScriptInputBehavior},
     core::{Core, CoreHandle},
     core_context::CoreContext,
     file::RuntimeFileWeakHandle,
@@ -9,8 +10,36 @@ use crate::mechanical_port::source::{
         script_input_artboard_base::ScriptInputArtboardBaseCallbacks,
     },
     importers::{backboard_importer::BackboardImporter, import_stack::ImportStack},
+    scripted::scripted_object::ScriptedObject,
     status_code::StatusCode,
 };
+
+fn resolve_file(
+    artboard: Option<&CoreHandle>,
+    stored_file: Option<&RuntimeFileWeakHandle>,
+    scripted_object: Option<&CoreHandle>,
+) -> Option<RuntimeFileWeakHandle> {
+    artboard
+        .and_then(|board| board.with_downcast::<Artboard, _>(Artboard::file))
+        .or_else(|| stored_file.cloned())
+        .or_else(|| {
+            scripted_object
+                .and_then(|owner| {
+                    owner
+                        .with(|owner| {
+                            owner
+                                .as_scripted_object()
+                                .and_then(ScriptedObject::script_asset)
+                        })
+                        .flatten()
+                })
+                .and_then(|asset| {
+                    asset
+                        .with_downcast::<ScriptAsset, _>(ScriptAsset::file)
+                        .flatten()
+                })
+        })
+}
 
 pub struct ScriptInputArtboard {
     pub base: ScriptInputArtboardBase,
@@ -155,23 +184,116 @@ impl ScriptInputArtboard {
         let mut twin_base = std::mem::take(&mut twin.base);
         twin_base.copy(&self.base, &mut twin);
         twin.base = twin_base;
+        twin.file = self.file.clone();
         if let Some(referenced_artboard) = self.artboard_referencer.referenced_artboard() {
             twin.artboard_referencer
                 .set_referenced_artboard(Some(referenced_artboard));
-            twin.file = self.file.clone();
         }
         twin
     }
 
-    pub fn artboard_id_changed(&mut self) {
-        let Some(file) = self.file.as_ref() else {
-            return;
+    /// Update `artboardId` on a live `ScriptInputArtboard`, resolving or
+    /// clearing its referenced artboard outside any borrow of this input,
+    /// syncing `self[name]` (a fresh `ScriptedArtboard` or `nil`), and
+    /// triggering deferred hydration/init when binding an initially-unbound
+    /// input.
+    pub fn set_artboard_id_handle(owner: &CoreHandle, value: u32) -> bool {
+        let _retained = owner.retain_arena();
+        let Some((current_id, current_artboard, artboard, stored_file, scripted_object)) =
+            owner.with_downcast::<Self, _>(|input| {
+                (
+                    input.base.artboard_id(),
+                    input.artboard_referencer.referenced_artboard(),
+                    input.base.artboard_handle(),
+                    input.file.clone(),
+                    input.script_input.scripted_object(),
+                )
+            })
+        else {
+            return false;
         };
-        self.artboard_referencer.set_referenced_artboard(
-            file.with_file(|file| file.artboard_handle(self.base.artboard_id() as usize))
-                .flatten(),
+        let resolved_file = resolve_file(
+            artboard.as_ref(),
+            stored_file.as_ref(),
+            scripted_object.as_ref(),
         );
-        self.sync_referenced_artboard();
+        let resolved_artboard = if value == u32::MAX {
+            None
+        } else {
+            resolved_file
+                .as_ref()
+                .and_then(|file| file.with_file(|file| file.artboard_handle(value as usize)))
+                .flatten()
+        };
+        if current_id == value && current_artboard == resolved_artboard {
+            return true;
+        }
+        let Some(sync) = owner.with_downcast_mut::<Self, _>(|input| {
+            input.base.set_artboard_id_value(value);
+            if input.file.is_none() {
+                input.file = resolved_file;
+            }
+            input
+                .artboard_referencer
+                .set_referenced_artboard(resolved_artboard.clone());
+            input
+                .script_input
+                .scripted_object()
+                .map(|object| (object, input.name().to_owned(), resolved_artboard))
+        }) else {
+            return false;
+        };
+        if let Some((object, name, artboard)) = sync {
+            match artboard {
+                Some(source) => {
+                    let needs_initial_hydration = object
+                        .with(|owner| {
+                            owner.as_scripted_object().is_some_and(|scripted| {
+                                scripted.script_asset().is_some() && !scripted.inputs_hydrated()
+                            })
+                        })
+                        .unwrap_or(false);
+                    if needs_initial_hydration {
+                        Artboard::init_one_scripted_object(&object);
+                    } else {
+                        ScriptedObject::set_artboard_input_occurrence(&object, name, source);
+                    }
+                }
+                None => {
+                    ScriptedObject::clear_artboard_input_occurrence(&object, name);
+                }
+            }
+        }
+        owner.notify_property_changed(ScriptInputArtboardBase::ARTBOARD_ID_PROPERTY_KEY);
+        true
+    }
+
+    pub fn artboard_id_changed(&mut self) {
+        let artboard_id = self.base.artboard_id();
+        let resolved_artboard = if artboard_id == u32::MAX {
+            None
+        } else {
+            let file = resolve_file(
+                self.base.artboard_handle().as_ref(),
+                self.file.as_ref(),
+                self.script_input.scripted_object().as_ref(),
+            );
+            let Some(file) = file else {
+                return;
+            };
+            if self.file.is_none() {
+                self.file = Some(file.clone());
+            }
+            file.with_file(|file| file.artboard_handle(artboard_id as usize))
+                .flatten()
+        };
+        self.artboard_referencer
+            .set_referenced_artboard(resolved_artboard.clone());
+        if resolved_artboard.is_some() {
+            self.sync_referenced_artboard();
+        } else if let Some(object) = self.script_input.scripted_object() {
+            ScriptedObject::clear_artboard_input_occurrence(&object, self.name().to_owned());
+        }
     }
 
     pub fn update_artboard(&mut self, view_model_instance_artboard: Option<CoreHandle>) {

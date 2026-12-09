@@ -10899,6 +10899,14 @@ impl CoreRegistry {
         {
             return crate::script_input_media::ScriptInputVideo::set_asset_id_handle(handle, value);
         }
+        use crate::source::generated::script_input_artboard_base::ScriptInputArtboardBase;
+        if property_key == i32::from(ScriptInputArtboardBase::ARTBOARD_ID_PROPERTY_KEY)
+            && handle.is_type_of(ScriptInputArtboardBase::TYPE_KEY)
+        {
+            return crate::source::script_input_artboard::ScriptInputArtboard::set_artboard_id_handle(
+                handle, value,
+            );
+        }
         let mut completion = crate::source::core::PropertySetterCompletion::default();
         let setter = crate::source::core::SetterInProgress::new(
             handle,

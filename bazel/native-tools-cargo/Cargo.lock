@@ -1379,6 +1379,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "nux-engine"
+version = "0.1.0"
+dependencies = [
+ "nux-kernels",
+ "nuxie-schema",
+]
+
+[[package]]
 name = "nux-kernels"
 version = "0.1.0"
 dependencies = [
@@ -1569,6 +1577,7 @@ dependencies = [
  "libc",
  "luaur-common",
  "luaur-compiler",
+ "nux-engine",
  "nux-kernels",
  "nuxie-audio",
  "nuxie-binary",

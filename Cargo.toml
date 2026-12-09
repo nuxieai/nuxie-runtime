@@ -15,6 +15,7 @@ members = [
     "crates/nuxie-project-data-scripting",
     "crates/nux-apple-product-extension",
     "crates/nux-capi",
+    "crates/nux-engine",
     "crates/nux-kernels",
     "crates/nuxie-runtime",
     "crates/nuxie-schema",

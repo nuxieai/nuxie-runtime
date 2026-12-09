@@ -496,6 +496,10 @@ pub struct File {
     manifest: Option<CoreHandle>,
     has_audio: bool,
     require_signed_scripts: bool,
+    /// Our layer (Stage 8): true only for files created by
+    /// `File::new_empty_surface` (zero `.riv` scene bytes), whose root artboard
+    /// hosts command-built content directly without a `.riv` page list.
+    is_empty_surface: bool,
 }
 
 impl Drop for File {
@@ -590,7 +594,12 @@ impl File {
             manifest: None,
             has_audio: false,
             require_signed_scripts: false,
+            is_empty_surface: false,
         }
+    }
+
+    pub(crate) fn is_empty_surface(&self) -> bool {
+        self.is_empty_surface
     }
 
     fn ensure_backboard(&mut self) -> CoreHandle {
@@ -767,6 +776,7 @@ impl File {
         };
         let file = RuntimeFileHandle::new(File::new(factory, asset_loader));
         file.with_file_mut(|file| {
+            file.is_empty_surface = true;
             file.append_empty_css_artboard("main", width, height);
         });
         file

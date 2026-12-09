@@ -8,12 +8,18 @@
 
 use nux_kernels::css_layout::{
     keys,
+    paint::{Radii, add_rounded_rect, border_radii},
     style::{self as css_style, CssRole, CssValues},
 };
+use nux_kernels::math::{aabb::Aabb, raw_path::RawPath};
+use nuxie_render_api::{Factory, FillRule, RenderPath};
 use taffy::prelude::{AvailableSpace, Dimension, Size, Style, TaffyTree};
+use taffy::tree::LayoutOutput;
 
-use crate::id::{BoxId, NodeIdx};
+use crate::id::{BoxId, ImageId, NodeIdx, PaintId, TextId};
+use crate::media::MediaTable;
 use crate::nxcb::BorrowedValue;
+use crate::text::TextTable;
 use crate::transform::TransformTable;
 use crate::tree::{DirtyBits, NodeFlags, NodeKind, TreeTable};
 
@@ -53,6 +59,18 @@ pub struct LayoutTable {
     solved_content_rect: Vec<LayoutRect>,
     style_queued: Vec<bool>,
     children_queued: Vec<bool>,
+    /// Paints (`Fill`/`Stroke`) attached directly to a CSS box.
+    box_paints: Vec<Vec<PaintId>>,
+    /// Corner radii in pixels `[tl, tr, br, bl]` for CSS box paint/clip.
+    box_corner_radii_px: Vec<[f32; 4]>,
+    /// Reused GPU border-box path per box (populated lazily only if painted/clipped).
+    box_render_path: Vec<Option<Box<dyn RenderPath>>>,
+    box_path_dirty: Vec<bool>,
+    box_path_scratch: RawPath,
+    /// Persistent 1:1 Taffy leaf nodes for `Text` and `Image` nodes, indexed by `NodeIdx`.
+    leaf_taffy: Vec<Option<taffy::NodeId>>,
+    /// Last solved rect for leaf nodes (`Text`/`Image`), indexed by `NodeIdx`.
+    leaf_solved_rect: Vec<LayoutRect>,
 
     /// Contiguous flat slab of `f32` CSS property slots (`css_stride` floats per entry).
     css_slab: Vec<f32>,
@@ -100,6 +118,13 @@ impl LayoutTable {
             solved_content_rect: vec![LayoutRect::default()],
             style_queued: vec![true],
             children_queued: vec![false],
+            box_paints: vec![Vec::new()],
+            box_corner_radii_px: vec![[0.0; 4]],
+            box_render_path: vec![None],
+            box_path_dirty: vec![true],
+            box_path_scratch: RawPath::default(),
+            leaf_taffy: Vec::new(),
+            leaf_solved_rect: Vec::new(),
             css_slab: Vec::new(),
             css_free_list: Vec::new(),
             dirty_styles: vec![BoxId::ROOT],
@@ -193,6 +218,15 @@ impl LayoutTable {
             if let Some(v) = self.children_queued.get_mut(i) {
                 *v = false;
             }
+            if let Some(v) = self.box_paints.get_mut(i) {
+                v.clear();
+            }
+            if let Some(v) = self.box_corner_radii_px.get_mut(i) {
+                *v = [0.0; 4];
+            }
+            if let Some(v) = self.box_path_dirty.get_mut(i) {
+                *v = true;
+            }
             reused
         } else {
             let id = BoxId(self.alive.len() as u32);
@@ -207,11 +241,177 @@ impl LayoutTable {
             self.solved_content_rect.push(LayoutRect::default());
             self.style_queued.push(false);
             self.children_queued.push(false);
+            self.box_paints.push(Vec::new());
+            self.box_corner_radii_px.push([0.0; 4]);
+            self.box_render_path.push(None);
+            self.box_path_dirty.push(true);
             id
         };
 
         self.mark_style_dirty(id);
         id
+    }
+
+    /// Allocate a 1:1 Taffy leaf node for a `Text` or `Image` node.
+    pub fn alloc_leaf(&mut self, node: NodeIdx) {
+        let ni = node.as_usize();
+        if ni >= self.leaf_taffy.len() {
+            self.leaf_taffy.resize(ni + 1, None);
+            self.leaf_solved_rect.resize(ni + 1, LayoutRect::default());
+        }
+        if let Some(old) = self.leaf_taffy[ni].take() {
+            let _ = self.taffy.remove(old);
+        }
+        let tid = self
+            .taffy
+            .new_leaf_with_context(Style::default(), node)
+            .unwrap_or_else(|_| unreachable!("taffy leaf allocation cannot fail"));
+        self.leaf_taffy[ni] = Some(tid);
+        self.leaf_solved_rect[ni] = LayoutRect::default();
+        self.layout_dirty = true;
+    }
+
+    /// Mark a `Text` or `Image` leaf dirty in Taffy so its intrinsic measure re-runs.
+    pub fn mark_leaf_dirty(&mut self, node: NodeIdx) {
+        if let Some(Some(tid)) = self.leaf_taffy.get(node.as_usize()).copied() {
+            let _ = self.taffy.mark_dirty(tid);
+            self.layout_dirty = true;
+        }
+    }
+
+    /// Retire a `Text` or `Image` Taffy leaf node.
+    pub fn retire_leaf(&mut self, node: NodeIdx) {
+        let ni = node.as_usize();
+        if let Some(slot) = self.leaf_taffy.get_mut(ni)
+            && let Some(tid) = slot.take()
+        {
+            let _ = self.taffy.remove(tid);
+            self.layout_dirty = true;
+        }
+    }
+
+    /// Solved layout rectangle for a `Text` or `Image` leaf node.
+    #[inline]
+    pub fn leaf_solved_rect(&self, node: NodeIdx) -> LayoutRect {
+        self.leaf_solved_rect
+            .get(node.as_usize())
+            .copied()
+            .unwrap_or_default()
+    }
+
+    pub fn attach_box_paint(&mut self, id: BoxId, paint_id: PaintId) {
+        if let Some(paints) = self.box_paints.get_mut(id.as_usize()) {
+            paints.push(paint_id);
+        }
+        if let Some(dirty) = self.box_path_dirty.get_mut(id.as_usize()) {
+            *dirty = true;
+        }
+    }
+
+    pub fn detach_box_paint(&mut self, id: BoxId, paint_id: PaintId) {
+        if let Some(paints) = self.box_paints.get_mut(id.as_usize()) {
+            paints.retain(|&p| p != paint_id);
+        }
+    }
+
+    #[inline]
+    pub fn box_paints(&self, id: BoxId) -> &[PaintId] {
+        self.box_paints
+            .get(id.as_usize())
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// Set pixel corner radii `[tl, tr, br, bl]` on a box and mark its border path dirty.
+    pub fn set_box_corner_radii_px(&mut self, id: BoxId, radii: [f32; 4]) {
+        let bi = id.as_usize();
+        if let Some(slot) = self.box_corner_radii_px.get_mut(bi)
+            && *slot != radii
+        {
+            *slot = radii;
+            if let Some(dirty) = self.box_path_dirty.get_mut(bi) {
+                *dirty = true;
+            }
+        }
+    }
+
+    /// Read a CSS numeric slot value for `id` (falling back to the key's default).
+    #[inline]
+    fn css_slot_value(&self, id: BoxId, key: u16) -> f32 {
+        let bi = id.as_usize();
+        let slot_idx = self.css_slot_idx.get(bi).copied().unwrap_or(u32::MAX);
+        if slot_idx == u32::MAX {
+            return keys::default_value(key);
+        }
+        let Some(offset) = key.checked_sub(self.css_first_key) else {
+            return keys::default_value(key);
+        };
+        let flat = (slot_idx as usize)
+            .saturating_mul(self.css_stride)
+            .saturating_add(usize::from(offset));
+        self.css_slab
+            .get(flat)
+            .copied()
+            .unwrap_or_else(|| keys::default_value(key))
+    }
+
+    /// Compute the CSS elliptical border radii for `id` at its solved border box size.
+    pub fn box_radii(&self, id: BoxId) -> Radii {
+        let rect = self.solved_rect(id);
+        let points = self
+            .box_corner_radii_px
+            .get(id.as_usize())
+            .copied()
+            .unwrap_or([0.0; 4]);
+        let percents = [
+            self.css_slot_value(id, keys::RADIUS_TOP_LEFT_PERCENT),
+            self.css_slot_value(id, keys::RADIUS_TOP_LEFT_PERCENT + 1),
+            self.css_slot_value(id, keys::RADIUS_TOP_LEFT_PERCENT + 2),
+            self.css_slot_value(id, keys::RADIUS_TOP_LEFT_PERCENT + 3),
+        ];
+        border_radii(rect.width, rect.height, points, percents)
+    }
+
+    /// Whether `id`'s CSS `overflow-x` or `overflow-y` clips its children.
+    pub fn box_clips_overflow(&self, id: BoxId) -> bool {
+        let ox = self.css_slot_value(id, keys::OVERFLOW_X) as u8;
+        let oy = self.css_slot_value(id, keys::OVERFLOW_Y) as u8;
+        // 0 = visible; 1 = clip, 2 = hidden, 3 = scroll.
+        ox != 0 || oy != 0
+    }
+
+    /// Ensure the cached border-box `RenderPath` for `id` is up to date (O(1) when clean).
+    pub fn ensure_box_render_path(&mut self, id: BoxId, factory: &mut dyn Factory) {
+        let bi = id.as_usize();
+        if !self.is_alive(id) {
+            return;
+        }
+        let dirty = self.box_path_dirty.get(bi).copied().unwrap_or(true);
+        let needs_alloc = self.box_render_path.get(bi).is_some_and(Option::is_none);
+        if dirty || needs_alloc {
+            let rect = self.solved_rect(id);
+            let radii = self.box_radii(id);
+            self.box_path_scratch.rewind();
+            add_rounded_rect(
+                &mut self.box_path_scratch,
+                Aabb::new(0.0, 0.0, rect.width, rect.height),
+                radii,
+            );
+            let Some(slot) = self.box_render_path.get_mut(bi) else {
+                return;
+            };
+            let rp = slot.get_or_insert_with(|| factory.make_empty_render_path());
+            rp.rewind();
+            rp.fill_rule(FillRule::NonZero);
+            rp.add_raw_path(self.box_path_scratch.as_render_path_ref());
+            if let Some(flag) = self.box_path_dirty.get_mut(bi) {
+                *flag = false;
+            }
+        }
+    }
+
+    #[inline]
+    pub fn box_render_path(&self, id: BoxId) -> Option<&dyn RenderPath> {
+        self.box_render_path.get(id.as_usize())?.as_deref()
     }
 
     /// Attach an inline `LayoutCssStyle` slot block to `id` (idempotent).
@@ -304,6 +504,11 @@ impl LayoutTable {
             && cell.to_bits() != numeric.to_bits()
         {
             *cell = numeric;
+            if (keys::RADIUS_TOP_LEFT_PERCENT..keys::RADIUS_TOP_LEFT_PERCENT + 4).contains(&key)
+                && let Some(dirty) = self.box_path_dirty.get_mut(bi)
+            {
+                *dirty = true;
+            }
             if keys::reaches_layout(key) {
                 self.mark_style_dirty(id);
             }
@@ -366,16 +571,25 @@ impl LayoutTable {
         if let Some(v) = self.children_queued.get_mut(i) {
             *v = false;
         }
+        if let Some(v) = self.box_paints.get_mut(i) {
+            v.clear();
+        }
+        if let Some(v) = self.box_path_dirty.get_mut(i) {
+            *v = true;
+        }
         self.free_list.push(id);
         self.layout_dirty = true;
     }
 
-    /// Incrementally sync dirty styles & children to Taffy, run Taffy layout,
-    /// and write changed `(x, y)` locations directly into [`TransformTable`].
+    /// Incrementally sync dirty styles & children to Taffy, run Taffy layout with
+    /// intrinsic `Text`/`Image` leaf measurement, and write changed `(x, y)`
+    /// locations directly into [`TransformTable`].
     pub fn solve(
         &mut self,
         tree: &mut TreeTable,
         transforms: &mut TransformTable,
+        texts: &mut TextTable,
+        media: &mut MediaTable,
     ) -> LayoutSolveStats {
         let root_w = transforms
             .width
@@ -448,13 +662,22 @@ impl LayoutTable {
             self.children_scratch.clear();
             let mut child = tree.first_child(owner_node);
             while child.is_some() {
-                if tree.kind(child) == NodeKind::Box {
-                    let child_box = BoxId(tree.payload(child));
-                    if self.is_alive(child_box)
-                        && let Some(&child_tid) = self.taffy_node.get(child_box.as_usize())
-                    {
-                        self.children_scratch.push(child_tid);
+                match tree.kind(child) {
+                    NodeKind::Box => {
+                        let child_box = BoxId(tree.payload(child));
+                        if self.is_alive(child_box)
+                            && let Some(&child_tid) = self.taffy_node.get(child_box.as_usize())
+                        {
+                            self.children_scratch.push(child_tid);
+                        }
                     }
+                    NodeKind::Text | NodeKind::Image => {
+                        if let Some(Some(leaf_tid)) = self.leaf_taffy.get(child.as_usize()).copied()
+                        {
+                            self.children_scratch.push(leaf_tid);
+                        }
+                    }
+                    _ => {}
                 }
                 child = tree.next_sibling(child);
             }
@@ -479,7 +702,37 @@ impl LayoutTable {
                 AvailableSpace::MaxContent
             },
         };
-        let _ = self.taffy.compute_layout(root_tid, available);
+        let _ = self.taffy.compute_layout_with_measure(
+            root_tid,
+            available,
+            |inputs, _tid, node_ctx, style| {
+                let Some(&mut node) = node_ctx else {
+                    return taffy::compute_leaf_layout(
+                        inputs,
+                        style,
+                        |_, _| 0.0,
+                        |_, _| Size::ZERO,
+                    );
+                };
+                match tree.kind(node) {
+                    NodeKind::Image => LayoutOutput::from_outer_size(media.measure_for_taffy(
+                        ImageId(tree.payload(node)),
+                        style,
+                        inputs,
+                    )),
+                    NodeKind::Text => {
+                        let text_id = TextId(tree.payload(node));
+                        taffy::compute_leaf_layout(
+                            inputs,
+                            style,
+                            |_, _| 0.0,
+                            |known, avail| texts.measure_for_taffy(text_id, known, avail),
+                        )
+                    }
+                    _ => taffy::compute_leaf_layout(inputs, style, |_, _| 0.0, |_, _| Size::ZERO),
+                }
+            },
+        );
         stats.taffy_ran = true;
         self.last_root_size = (root_w, root_h);
         self.layout_dirty = false;
@@ -492,74 +745,134 @@ impl LayoutTable {
             if flags.intersects(NodeFlags::ASLEEP) || flags.intersects(NodeFlags::COLLAPSED) {
                 continue;
             }
-            let box_id = BoxId(tree.payload(node));
-            let bi = box_id.as_usize();
-            if self.is_alive(box_id)
-                && let Some(&tid) = self.taffy_node.get(bi)
-                && let Ok(layout) = self.taffy.layout(tid)
-            {
-                let new_rect = LayoutRect {
-                    x: layout.location.x,
-                    y: layout.location.y,
-                    width: layout.size.width,
-                    height: layout.size.height,
-                };
-                let prev = self.solved_rect.get(bi).copied().unwrap_or_default();
-                if prev.x.to_bits() != new_rect.x.to_bits()
-                    || prev.y.to_bits() != new_rect.y.to_bits()
-                    || prev.width.to_bits() != new_rect.width.to_bits()
-                    || prev.height.to_bits() != new_rect.height.to_bits()
+            let kind = tree.kind(node);
+            if kind.is_layout_box() {
+                let box_id = BoxId(tree.payload(node));
+                let bi = box_id.as_usize();
+                if self.is_alive(box_id)
+                    && let Some(&tid) = self.taffy_node.get(bi)
+                    && let Ok(layout) = self.taffy.layout(tid)
                 {
-                    if let Some(slot) = self.solved_rect.get_mut(bi) {
-                        *slot = new_rect;
-                    }
-                    let content_x = layout.padding.left + layout.border.left;
-                    let content_y = layout.padding.top + layout.border.top;
-                    let content_w = (layout.size.width
-                        - layout.padding.left
-                        - layout.padding.right
-                        - layout.border.left
-                        - layout.border.right)
-                        .max(0.0);
-                    let content_h = (layout.size.height
-                        - layout.padding.top
-                        - layout.padding.bottom
-                        - layout.border.top
-                        - layout.border.bottom)
-                        .max(0.0);
-                    if let Some(slot) = self.solved_content_rect.get_mut(bi) {
-                        *slot = LayoutRect {
-                            x: content_x,
-                            y: content_y,
-                            width: content_w,
-                            height: content_h,
-                        };
-                    }
-                    stats.rects_changed = stats.rects_changed.saturating_add(1);
-
-                    // Root artboard stays at origin (0, 0); child boxes apply solved (x, y).
-                    if node != NodeIdx::ROOT
-                        && (prev.x.to_bits() != new_rect.x.to_bits()
-                            || prev.y.to_bits() != new_rect.y.to_bits())
+                    let new_rect = LayoutRect {
+                        x: layout.location.x,
+                        y: layout.location.y,
+                        width: layout.size.width,
+                        height: layout.size.height,
+                    };
+                    let prev = self.solved_rect.get(bi).copied().unwrap_or_default();
+                    if prev.x.to_bits() != new_rect.x.to_bits()
+                        || prev.y.to_bits() != new_rect.y.to_bits()
+                        || prev.width.to_bits() != new_rect.width.to_bits()
+                        || prev.height.to_bits() != new_rect.height.to_bits()
                     {
-                        let ni = node.as_usize();
-                        if let Some(lx) = transforms.layout_x.get_mut(ni) {
-                            *lx = new_rect.x;
+                        if prev.width.to_bits() != new_rect.width.to_bits()
+                            || prev.height.to_bits() != new_rect.height.to_bits()
+                        {
+                            if let Some(dirty) = self.box_path_dirty.get_mut(bi) {
+                                *dirty = true;
+                            }
                         }
-                        if let Some(ly) = transforms.layout_y.get_mut(ni) {
-                            *ly = new_rect.y;
+                        if let Some(slot) = self.solved_rect.get_mut(bi) {
+                            *slot = new_rect;
                         }
-                        tree.mark_dirty(node, DirtyBits::WORLD_TRANSFORM);
+                        let content_x = layout.padding.left + layout.border.left;
+                        let content_y = layout.padding.top + layout.border.top;
+                        let content_w = (layout.size.width
+                            - layout.padding.left
+                            - layout.padding.right
+                            - layout.border.left
+                            - layout.border.right)
+                            .max(0.0);
+                        let content_h = (layout.size.height
+                            - layout.padding.top
+                            - layout.padding.bottom
+                            - layout.border.top
+                            - layout.border.bottom)
+                            .max(0.0);
+                        if let Some(slot) = self.solved_content_rect.get_mut(bi) {
+                            *slot = LayoutRect {
+                                x: content_x,
+                                y: content_y,
+                                width: content_w,
+                                height: content_h,
+                            };
+                        }
+                        stats.rects_changed = stats.rects_changed.saturating_add(1);
+
+                        // Root artboard stays at origin (0, 0); child boxes apply solved (x, y).
+                        if node != NodeIdx::ROOT
+                            && (prev.x.to_bits() != new_rect.x.to_bits()
+                                || prev.y.to_bits() != new_rect.y.to_bits())
+                        {
+                            let ni = node.as_usize();
+                            if let Some(lx) = transforms.layout_x.get_mut(ni) {
+                                *lx = new_rect.x;
+                            }
+                            if let Some(ly) = transforms.layout_y.get_mut(ni) {
+                                *ly = new_rect.y;
+                            }
+                            tree.mark_dirty(node, DirtyBits::WORLD_TRANSFORM);
+                        }
                     }
                 }
-            }
 
-            let mut child = tree.last_child(node);
-            while child.is_some() {
-                if tree.kind(child) == NodeKind::Box {
-                    self.walk_scratch.push(child);
+                let mut child = tree.last_child(node);
+                while child.is_some() {
+                    if matches!(
+                        tree.kind(child),
+                        NodeKind::Box | NodeKind::Text | NodeKind::Image
+                    ) {
+                        self.walk_scratch.push(child);
+                    }
+                    child = tree.prev_sibling(child);
                 }
-                child = tree.prev_sibling(child);
+            } else if matches!(kind, NodeKind::Text | NodeKind::Image) {
+                let ni = node.as_usize();
+                if let Some(Some(tid)) = self.leaf_taffy.get(ni).copied()
+                    && let Ok(layout) = self.taffy.layout(tid)
+                {
+                    let new_rect = LayoutRect {
+                        x: layout.location.x,
+                        y: layout.location.y,
+                        width: layout.size.width,
+                        height: layout.size.height,
+                    };
+                    let prev = self.leaf_solved_rect.get(ni).copied().unwrap_or_default();
+                    if prev.x.to_bits() != new_rect.x.to_bits()
+                        || prev.y.to_bits() != new_rect.y.to_bits()
+                        || prev.width.to_bits() != new_rect.width.to_bits()
+                        || prev.height.to_bits() != new_rect.height.to_bits()
+                    {
+                        if let Some(slot) = self.leaf_solved_rect.get_mut(ni) {
+                            *slot = new_rect;
+                        }
+                        if prev.x.to_bits() != new_rect.x.to_bits()
+                            || prev.y.to_bits() != new_rect.y.to_bits()
+                        {
+                            if let Some(lx) = transforms.layout_x.get_mut(ni) {
+                                *lx = new_rect.x;
+                            }
+                            if let Some(ly) = transforms.layout_y.get_mut(ni) {
+                                *ly = new_rect.y;
+                            }
+                            tree.mark_dirty(node, DirtyBits::WORLD_TRANSFORM);
+                        }
+                        if kind == NodeKind::Text {
+                            texts.set_solved_size(
+                                TextId(tree.payload(node)),
+                                new_rect.width,
+                                new_rect.height,
+                            );
+                        } else {
+                            media.set_solved_size(
+                                ImageId(tree.payload(node)),
+                                new_rect.width,
+                                new_rect.height,
+                            );
+                        }
+                        stats.rects_changed = stats.rects_changed.saturating_add(1);
+                    }
+                }
             }
         }
 

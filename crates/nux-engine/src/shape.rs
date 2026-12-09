@@ -13,7 +13,7 @@ use nuxie_render_api::{
     StrokeJoin,
 };
 
-use crate::id::{NodeIdx, PaintId, PathId, ShapeId};
+use crate::id::{BoxId, NodeIdx, PaintId, PathId, ShapeId, TextStyleId};
 use crate::nxcb::BorrowedValue;
 use crate::transform::TransformTable;
 use crate::tree::{NodeKind, TreeTable};
@@ -177,9 +177,18 @@ pub struct PathEntry {
     pub kind: PathKind,
 }
 
+/// Which scene entity owns a [`PaintEntry`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaintOwner {
+    Shape(ShapeId),
+    TextStyle(TextStyleId),
+    Box(BoxId),
+}
+
 pub struct PaintEntry {
     pub alive: bool,
-    pub owner_shape: ShapeId,
+    pub owner: PaintOwner,
+    pub owner_node: NodeIdx,
     pub node: NodeIdx,
     pub kind: PaintKind,
     pub visible: bool,
@@ -298,11 +307,18 @@ impl ShapeTable {
         id
     }
 
-    pub fn alloc_paint(&mut self, owner_shape: ShapeId, node: NodeIdx, kind: PaintKind) -> PaintId {
+    pub fn alloc_paint(
+        &mut self,
+        owner: PaintOwner,
+        owner_node: NodeIdx,
+        node: NodeIdx,
+        kind: PaintKind,
+    ) -> PaintId {
         let id = if let Some(reused) = self.free_paints.pop() {
             if let Some(entry) = self.paints.get_mut(reused.as_usize()) {
                 entry.alive = true;
-                entry.owner_shape = owner_shape;
+                entry.owner = owner;
+                entry.owner_node = owner_node;
                 entry.node = node;
                 entry.kind = kind;
                 entry.visible = true;
@@ -316,7 +332,8 @@ impl ShapeTable {
             let id = PaintId(self.paints.len() as u32);
             self.paints.push(PaintEntry {
                 alive: true,
-                owner_shape,
+                owner,
+                owner_node,
                 node,
                 kind,
                 visible: true,
@@ -328,7 +345,8 @@ impl ShapeTable {
             });
             id
         };
-        if let Some(shape) = self.shapes.get_mut(owner_shape.as_usize())
+        if let PaintOwner::Shape(owner_shape) = owner
+            && let Some(shape) = self.shapes.get_mut(owner_shape.as_usize())
             && shape.alive
         {
             shape.paints.push(id);
@@ -370,24 +388,25 @@ impl ShapeTable {
         }
     }
 
-    pub fn retire_paint(&mut self, id: PaintId) {
+    pub fn retire_paint(&mut self, id: PaintId) -> Option<PaintOwner> {
         let owner = if let Some(entry) = self.paints.get_mut(id.as_usize())
             && entry.alive
         {
             entry.alive = false;
             entry.queued = false;
-            let owner = entry.owner_shape;
+            let owner = entry.owner;
             self.free_paints.push(id);
             Some(owner)
         } else {
             None
         };
-        if let Some(owner) = owner
-            && let Some(shape) = self.shapes.get_mut(owner.as_usize())
+        if let Some(PaintOwner::Shape(owner_shape)) = owner
+            && let Some(shape) = self.shapes.get_mut(owner_shape.as_usize())
             && shape.alive
         {
             shape.paints.retain(|&p| p != id);
         }
+        owner
     }
 
     #[inline]
@@ -747,10 +766,7 @@ impl ShapeTable {
             if !paint.alive {
                 continue;
             }
-            let owner_node = self
-                .shapes
-                .get(paint.owner_shape.as_usize())
-                .map_or(NodeIdx::NONE, |s| s.node);
+            let owner_node = paint.owner_node;
             let opacity = if owner_node.is_some() {
                 transforms.render_opacity(owner_node)
             } else {
@@ -782,6 +798,38 @@ impl ShapeTable {
         {
             sync_render_paint(paint, render_opacity, factory);
         }
+    }
+
+    /// Find the enclosing paint owner (`Shape`, `TextStyle`, or `Box`) above `parent_idx`.
+    pub fn find_paint_owner(
+        tree: &TreeTable,
+        mut cursor: NodeIdx,
+    ) -> Option<(PaintOwner, NodeIdx)> {
+        while cursor.is_some() {
+            match tree.kind(cursor) {
+                NodeKind::Shape => {
+                    return Some((PaintOwner::Shape(ShapeId(tree.payload(cursor))), cursor));
+                }
+                NodeKind::TextStyle => {
+                    let style_id = TextStyleId(tree.payload(cursor));
+                    // Opacity lives on the enclosing Text node (or style's parent).
+                    let owner_node = tree.parent(cursor);
+                    return Some((
+                        PaintOwner::TextStyle(style_id),
+                        if owner_node.is_some() {
+                            owner_node
+                        } else {
+                            cursor
+                        },
+                    ));
+                }
+                NodeKind::Box | NodeKind::Root => {
+                    return Some((PaintOwner::Box(BoxId(tree.payload(cursor))), cursor));
+                }
+                _ => cursor = tree.parent(cursor),
+            }
+        }
+        None
     }
 
     /// Find the enclosing `ShapeId` above `parent_idx` (walking up from `parent_idx`).

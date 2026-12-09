@@ -1,5 +1,5 @@
 {
-  "checksum": "e0a0c13adf3f0e2a53b88ca6ccb2b53965ee9f4e99fc2575a08811f0b84499ba",
+  "checksum": "440e8156c739a7c43d10c2921c794535245cd553277c8eca647a8b4e37cc6939",
   "conditions": {
     "aarch64-apple-darwin": [
       "aarch64-apple-darwin"
@@ -5967,6 +5967,22 @@
             {
               "id": "bytemuck 1.25.0",
               "target": "bytemuck"
+            },
+            {
+              "id": "harfrust 0.12.0",
+              "target": "harfrust"
+            },
+            {
+              "id": "unicode-bidi 0.3.18",
+              "target": "unicode_bidi"
+            },
+            {
+              "id": "unicode-properties 0.1.4",
+              "target": "unicode_properties"
+            },
+            {
+              "id": "unicode-script 0.5.8",
+              "target": "unicode_script"
             }
           ],
           "selects": {

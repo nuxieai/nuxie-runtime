@@ -4,17 +4,24 @@
 //! Disjoint struct fields replace per-object `RefCell` / `BorrowScope` entirely.
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
-use nux_kernels::css_layout::style::CssRole;
-use nuxie_render_api::{Factory, FillRule, Renderer, StrokeCap, StrokeJoin};
+use nux_kernels::css_layout::{keys as css_keys, style::CssRole};
+use nux_kernels::text::text_engine::FontRef;
+use nuxie_render_api::{Factory, FillRule, RenderImage, Renderer, StrokeCap, StrokeJoin};
 
 use crate::draw_order::{DrawOrder, DrawStats};
 use crate::id::{
-    BoxId, CommandId, NodeId, NodeIdx, ObjectRef, PaintId, PathId, ShapeId, StackingCtxId,
+    BoxId, CommandId, ImageId, NodeId, NodeIdx, ObjectRef, PaintId, PathId, ShapeId, StackingCtxId,
+    TextId, TextRunId, TextStyleId,
 };
 use crate::layout::{LayoutRect, LayoutSolveStats, LayoutTable};
+use crate::media::MediaTable;
 use crate::nxcb::{BorrowedValue, CommandRecord, CommandStream, DecodeError};
-use crate::shape::{PaintKind, PathKind, ShapeRebuildStats, ShapeTable, TYPE_FILL, TYPE_STROKE};
+use crate::shape::{
+    PaintKind, PaintOwner, PathKind, ShapeRebuildStats, ShapeTable, TYPE_FILL, TYPE_STROKE,
+};
+use crate::text::{TextRebuildStats, TextTable};
 use crate::transform::TransformTable;
 use crate::tree::{DirtyBits, NodeFlags, NodeKind, TreeTable};
 
@@ -65,6 +72,7 @@ pub struct AdvanceStats {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FrameDrawStats {
     pub shapes: ShapeRebuildStats,
+    pub texts: TextRebuildStats,
     pub draw: DrawStats,
 }
 
@@ -205,6 +213,8 @@ pub struct Scene {
     pub transforms: TransformTable,
     pub layout: LayoutTable,
     pub shapes: ShapeTable,
+    pub texts: TextTable,
+    pub media: MediaTable,
     pub draw_order: DrawOrder,
     id_to_node: HashMap<CommandId, NodeId>,
     id_mark: CommandId,
@@ -233,6 +243,8 @@ impl Scene {
             transforms,
             layout: LayoutTable::new(),
             shapes: ShapeTable::new(),
+            texts: TextTable::new(),
+            media: MediaTable::new(),
             draw_order: DrawOrder::new(),
             id_to_node: HashMap::new(),
             id_mark: 0,
@@ -242,22 +254,53 @@ impl Scene {
         }
     }
 
+    /// Register a decoded font for `asset_id` in [`TextTable`].
+    pub fn register_font(&mut self, asset_id: u32, font: FontRef) {
+        self.texts.register_font(asset_id, font);
+        self.mark_all_text_leaves_dirty();
+    }
+
+    /// Set the default fallback font used when a `TextStyle`'s `font_asset_id` is unset.
+    pub fn set_default_font(&mut self, font: FontRef) {
+        self.texts.set_default_font(font);
+        self.mark_all_text_leaves_dirty();
+    }
+
+    /// Register a decoded GPU `RenderImage` for `asset_id` in [`MediaTable`].
+    pub fn register_image(&mut self, asset_id: u32, image: Rc<dyn RenderImage>) {
+        self.media.register_image(asset_id, image);
+    }
+
+    fn mark_all_text_leaves_dirty(&mut self) {
+        for raw_idx in 0..self.tree.slot_count() {
+            let idx = NodeIdx(raw_idx as u32);
+            if self.tree.is_idx_alive(idx) && self.tree.kind(idx) == NodeKind::Text {
+                self.layout.mark_leaf_dirty(idx);
+            }
+        }
+    }
+
     /// Attach a `LayoutCssStyle` to the root artboard and set a CSS property on it.
     pub fn set_root_css_property(&mut self, key: u16, value: BorrowedValue<'_>) -> bool {
         self.layout.attach_css_style(BoxId::ROOT);
         self.layout.set_css_property(BoxId::ROOT, key, value)
     }
 
-    /// Read the solved border-box layout rectangle for a live box (`Root` or `LayoutComponent`).
+    /// Read the solved border-box layout rectangle for a live box (`Root` or `LayoutComponent`)
+    /// or intrinsic leaf (`Text` or `Image`).
     pub fn layout_rect(&self, reference: ObjectRef) -> Option<LayoutRect> {
         let idx = self.resolve_ref(reference)?;
-        if !self.tree.kind(idx).is_layout_box() {
-            return None;
+        let kind = self.tree.kind(idx);
+        if kind.is_layout_box() {
+            let box_id = BoxId(self.tree.payload(idx));
+            self.layout
+                .is_alive(box_id)
+                .then(|| self.layout.solved_rect(box_id))
+        } else if matches!(kind, NodeKind::Text | NodeKind::Image) {
+            Some(self.layout.leaf_solved_rect(idx))
+        } else {
+            None
         }
-        let box_id = BoxId(self.tree.payload(idx));
-        self.layout
-            .is_alive(box_id)
-            .then(|| self.layout.solved_rect(box_id))
     }
 
     #[inline]
@@ -300,8 +343,8 @@ impl Scene {
         true
     }
 
-    /// Rebuild dirty vector geometry/paints (O(dirty)) and emit draw commands
-    /// directly into `renderer` via per-stacking-context [`DrawOrder`].
+    /// Rebuild dirty vector geometry/paints/text outlines (O(dirty)) and emit
+    /// draw commands directly into `renderer` via per-stacking-context [`DrawOrder`].
     pub fn draw(
         &mut self,
         renderer: &mut dyn Renderer,
@@ -310,15 +353,22 @@ impl Scene {
         let shapes = self
             .shapes
             .rebuild_dirty(&self.tree, &self.transforms, factory);
+        let texts = self.texts.rebuild_dirty(factory);
         let draw = self.draw_order.draw(
             &self.tree,
             &self.transforms,
-            &self.layout,
+            &mut self.layout,
             &mut self.shapes,
+            &self.texts,
+            &self.media,
             renderer,
             factory,
         );
-        FrameDrawStats { shapes, draw }
+        FrameDrawStats {
+            shapes,
+            texts,
+            draw,
+        }
     }
 
     /// Validate and apply an `NXCB` command buffer atomically.
@@ -337,7 +387,12 @@ impl Scene {
     /// Solves incremental Taffy layout only when styles/children/size changed,
     /// then updates only dirty, awake, non-collapsed transform subtrees.
     pub fn advance(&mut self, _dt: f32) -> AdvanceStats {
-        let layout = self.layout.solve(&mut self.tree, &mut self.transforms);
+        let layout = self.layout.solve(
+            &mut self.tree,
+            &mut self.transforms,
+            &mut self.texts,
+            &mut self.media,
+        );
         let transforms_updated = self
             .transforms
             .update_dirty(&mut self.tree, &mut self.walk_scratch);
@@ -667,8 +722,8 @@ impl Scene {
                             }
                         }
                         NodeKind::Paint => {
-                            if let Some(owner_shape) =
-                                ShapeTable::find_enclosing_shape(&self.tree, parent_idx)
+                            if let Some((owner, owner_node)) =
+                                ShapeTable::find_paint_owner(&self.tree, parent_idx)
                             {
                                 let paint_kind = match kind {
                                     TYPE_STROKE => PaintKind::Stroke {
@@ -684,9 +739,21 @@ impl Scene {
                                         fill_rule: FillRule::NonZero,
                                     },
                                 };
-                                let paint_id =
-                                    self.shapes
-                                        .alloc_paint(owner_shape, node_id.idx, paint_kind);
+                                let paint_id = self.shapes.alloc_paint(
+                                    owner,
+                                    owner_node,
+                                    node_id.idx,
+                                    paint_kind,
+                                );
+                                match owner {
+                                    PaintOwner::TextStyle(style_id) => {
+                                        self.texts.attach_style_paint(style_id, paint_id);
+                                    }
+                                    PaintOwner::Box(box_id) => {
+                                        self.layout.attach_box_paint(box_id, paint_id);
+                                    }
+                                    PaintOwner::Shape(_) => {}
+                                }
                                 self.tree.set_payload(node_id.idx, paint_id.0);
                             }
                         }
@@ -694,6 +761,64 @@ impl Scene {
                             if self.tree.kind(parent_idx) == NodeKind::Paint {
                                 self.tree
                                     .set_payload(node_id.idx, self.tree.payload(parent_idx));
+                            }
+                        }
+                        NodeKind::Text => {
+                            let text_id = self.texts.alloc_text(node_id.idx);
+                            self.tree.set_payload(node_id.idx, text_id.0);
+                            self.layout.alloc_leaf(node_id.idx);
+                            if self.tree.kind(parent_idx).is_layout_box() {
+                                self.layout
+                                    .mark_children_dirty(BoxId(self.tree.payload(parent_idx)));
+                            }
+                        }
+                        NodeKind::TextStyle => {
+                            if let Some(owner_text) =
+                                TextTable::find_enclosing_text(&self.tree, parent_idx)
+                            {
+                                let style_id = self.texts.alloc_style(owner_text, node_id.idx);
+                                self.tree.set_payload(node_id.idx, style_id.0);
+                                if let Some(text_node) = self.texts.text(owner_text).map(|t| t.node)
+                                {
+                                    self.layout.mark_leaf_dirty(text_node);
+                                }
+                            }
+                        }
+                        NodeKind::TextRun => {
+                            if let Some(owner_text) =
+                                TextTable::find_enclosing_text(&self.tree, parent_idx)
+                            {
+                                let run_id = self.texts.alloc_run(owner_text, node_id.idx);
+                                self.tree.set_payload(node_id.idx, run_id.0);
+                                if let Some(text_node) = self.texts.text(owner_text).map(|t| t.node)
+                                {
+                                    self.layout.mark_leaf_dirty(text_node);
+                                }
+                            }
+                        }
+                        NodeKind::TextStyleAxis => {
+                            if let Some(owner_style) =
+                                TextTable::find_enclosing_style(&self.tree, parent_idx)
+                            {
+                                let axis_id = self.texts.alloc_axis(owner_style, node_id.idx);
+                                self.tree.set_payload(node_id.idx, axis_id);
+                            }
+                        }
+                        NodeKind::TextStyleFeature => {
+                            if let Some(owner_style) =
+                                TextTable::find_enclosing_style(&self.tree, parent_idx)
+                            {
+                                let feat_id = self.texts.alloc_feature(owner_style, node_id.idx);
+                                self.tree.set_payload(node_id.idx, feat_id);
+                            }
+                        }
+                        NodeKind::Image => {
+                            let image_id = self.media.alloc_image(node_id.idx);
+                            self.tree.set_payload(node_id.idx, image_id.0);
+                            self.layout.alloc_leaf(node_id.idx);
+                            if self.tree.kind(parent_idx).is_layout_box() {
+                                self.layout
+                                    .mark_children_dirty(BoxId(self.tree.payload(parent_idx)));
                             }
                         }
                         _ => {}
@@ -744,7 +869,39 @@ impl Scene {
                                 self.shapes.retire_path(PathId(self.tree.payload(r_idx)));
                             }
                             NodeKind::Paint => {
-                                self.shapes.retire_paint(PaintId(self.tree.payload(r_idx)));
+                                let paint_id = PaintId(self.tree.payload(r_idx));
+                                if let Some(owner) = self.shapes.retire_paint(paint_id) {
+                                    match owner {
+                                        PaintOwner::TextStyle(style_id) => {
+                                            self.texts.detach_style_paint(style_id, paint_id);
+                                        }
+                                        PaintOwner::Box(box_id) => {
+                                            self.layout.detach_box_paint(box_id, paint_id);
+                                        }
+                                        PaintOwner::Shape(_) => {}
+                                    }
+                                }
+                            }
+                            NodeKind::Text => {
+                                self.layout.retire_leaf(r_idx);
+                                self.texts.retire_text(TextId(self.tree.payload(r_idx)));
+                            }
+                            NodeKind::TextStyle => {
+                                self.texts
+                                    .retire_style(TextStyleId(self.tree.payload(r_idx)));
+                            }
+                            NodeKind::TextRun => {
+                                self.texts.retire_run(TextRunId(self.tree.payload(r_idx)));
+                            }
+                            NodeKind::TextStyleAxis => {
+                                self.texts.retire_axis(self.tree.payload(r_idx));
+                            }
+                            NodeKind::TextStyleFeature => {
+                                self.texts.retire_feature(self.tree.payload(r_idx));
+                            }
+                            NodeKind::Image => {
+                                self.layout.retire_leaf(r_idx);
+                                self.media.retire_image(ImageId(self.tree.payload(r_idx)));
                             }
                             _ => {}
                         }
@@ -805,7 +962,12 @@ impl Scene {
         match self.tree.kind(idx) {
             NodeKind::CssStyle => {
                 let owner_box = BoxId(self.tree.payload(idx));
-                return self.layout.set_css_property(owner_box, property, value);
+                let changed = self.layout.set_css_property(owner_box, property, value);
+                if changed && matches!(property, css_keys::OVERFLOW_X | css_keys::OVERFLOW_Y) {
+                    let ctx = self.tree.stacking_ctx(idx);
+                    self.mark_stacking_ctx_dirty(ctx);
+                }
+                return changed;
             }
             NodeKind::Paint | NodeKind::PaintColor => {
                 let paint_id = PaintId(self.tree.payload(idx));
@@ -814,6 +976,67 @@ impl Scene {
             NodeKind::Path => {
                 let path_id = PathId(self.tree.payload(idx));
                 if self.shapes.set_path_property(path_id, property, value) {
+                    return true;
+                }
+            }
+            NodeKind::Text => {
+                let text_id = TextId(self.tree.payload(idx));
+                if self.texts.set_text_property(text_id, property, value) {
+                    self.layout.mark_leaf_dirty(idx);
+                    return true;
+                }
+            }
+            NodeKind::TextStyle => {
+                let style_id = TextStyleId(self.tree.payload(idx));
+                if let Some(owner_text) = self.texts.set_style_property(style_id, property, value) {
+                    if let Some(text_node) = self.texts.text(owner_text).map(|t| t.node) {
+                        self.layout.mark_leaf_dirty(text_node);
+                    }
+                    return true;
+                }
+            }
+            NodeKind::TextRun => {
+                let run_id = TextRunId(self.tree.payload(idx));
+                let resolved_style = match value {
+                    BorrowedValue::Id(style_ref) => self
+                        .resolve_ref(style_ref)
+                        .filter(|&sidx| self.tree.kind(sidx) == NodeKind::TextStyle)
+                        .map(|sidx| TextStyleId(self.tree.payload(sidx))),
+                    _ => None,
+                };
+                if let Some(owner_text) =
+                    self.texts
+                        .set_run_property(run_id, property, value, resolved_style)
+                {
+                    if let Some(text_node) = self.texts.text(owner_text).map(|t| t.node) {
+                        self.layout.mark_leaf_dirty(text_node);
+                    }
+                    return true;
+                }
+            }
+            NodeKind::TextStyleAxis => {
+                let axis_id = self.tree.payload(idx);
+                if let Some(owner_text) = self.texts.set_axis_property(axis_id, property, value) {
+                    if let Some(text_node) = self.texts.text(owner_text).map(|t| t.node) {
+                        self.layout.mark_leaf_dirty(text_node);
+                    }
+                    return true;
+                }
+            }
+            NodeKind::TextStyleFeature => {
+                let feat_id = self.tree.payload(idx);
+                if let Some(owner_text) = self.texts.set_feature_property(feat_id, property, value)
+                {
+                    if let Some(text_node) = self.texts.text(owner_text).map(|t| t.node) {
+                        self.layout.mark_leaf_dirty(text_node);
+                    }
+                    return true;
+                }
+            }
+            NodeKind::Image => {
+                let image_id = ImageId(self.tree.payload(idx));
+                if self.media.set_image_property(image_id, property, value) {
+                    self.layout.mark_leaf_dirty(idx);
                     return true;
                 }
             }
@@ -1331,5 +1554,275 @@ mod tests {
         assert!(scene.set_sleep(ObjectRef::Id(6), true));
         let s4 = scene.draw(&mut renderer, &mut factory);
         assert_eq!(s4.draw.shapes_drawn, 1);
+    }
+
+    #[test]
+    fn text_shapes_once_across_taffy_width_probes_and_draws_glyphs() {
+        use std::any::Any;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use nux_kernels::css_layout::keys as css_keys;
+        use nux_kernels::math::{raw_path::RawPath, vec2d::Vec2D};
+        use nux_kernels::text::text_engine::{
+            Axis, Coord, Feature, Font, FontBase, FontRef, GlyphId, GlyphRun, LineMetrics,
+            Paragraph, TextRun, Unichar,
+        };
+        use nuxie_render_api::RecordingFactory;
+
+        use crate::shape::{PROP_SOLID_COLOR_VALUE, TYPE_FILL, TYPE_SOLID_COLOR};
+        use crate::text::{
+            PROP_TEXT_RUN_STYLE_ID, PROP_TEXT_RUN_TEXT, PROP_TEXT_STYLE_FONT_SIZE, TYPE_TEXT,
+            TYPE_TEXT_RUN, TYPE_TEXT_STYLE,
+        };
+
+        struct CountingMonoFont {
+            base: FontBase,
+            shape_calls: Arc<AtomicUsize>,
+        }
+
+        impl Font for CountingMonoFont {
+            fn base(&self) -> &FontBase {
+                &self.base
+            }
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn get_weight(&self) -> u16 {
+                400
+            }
+            fn is_italic(&self) -> bool {
+                false
+            }
+            fn features(&self) -> Vec<u32> {
+                Vec::new()
+            }
+            fn has_glyph(&self, _value: Unichar) -> bool {
+                true
+            }
+            fn codepoints(&self) -> Vec<Unichar> {
+                Vec::new()
+            }
+            fn get_axis(&self, _index: u16) -> Axis {
+                Axis {
+                    tag: 0,
+                    min: 0.0,
+                    def: 0.0,
+                    max: 0.0,
+                }
+            }
+            fn get_axis_count(&self) -> u16 {
+                0
+            }
+            fn get_axis_value(&self, _axis_tag: u32) -> f32 {
+                0.0
+            }
+            fn get_feature_value(&self, _feature_tag: u32) -> u32 {
+                0
+            }
+            fn with_options(&self, _coords: &[Coord], _features: &[Feature]) -> FontRef {
+                Arc::new(Self {
+                    base: FontBase::new(*self.base.line_metrics()),
+                    shape_calls: Arc::clone(&self.shape_calls),
+                })
+            }
+            fn get_path(&self, _glyph: GlyphId) -> RawPath {
+                let mut p = RawPath::default();
+                p.move_to(0.0, -0.7);
+                p.line_to(0.5, -0.7);
+                p.line_to(0.5, 0.0);
+                p.line_to(0.0, 0.0);
+                p.close();
+                p
+            }
+            fn on_shape_text(
+                &self,
+                text: &[Unichar],
+                runs: &[TextRun],
+                _text_direction_flag: i32,
+            ) -> Vec<Paragraph> {
+                self.shape_calls.fetch_add(1, Ordering::Relaxed);
+                let Some(first) = runs.first() else {
+                    return Vec::new();
+                };
+                let mut gr = GlyphRun::new(text.len());
+                gr.font = first.font.clone();
+                gr.size = first.size;
+                gr.line_height = first.line_height;
+                gr.letter_spacing = first.letter_spacing;
+                gr.style_id = first.style_id;
+                let adv = first.size * 0.5;
+                let mut x = 0.0f32;
+                gr.xpos[0] = 0.0;
+                for (i, &cp) in text.iter().enumerate() {
+                    gr.glyphs[i] = (cp as u16).max(1);
+                    gr.text_indices[i] = i as u32;
+                    gr.advances[i] = adv;
+                    gr.offsets[i] = Vec2D::default();
+                    x += adv;
+                    gr.xpos[i + 1] = x;
+                }
+                vec![Paragraph {
+                    runs: vec![gr],
+                    level: 0,
+                }]
+            }
+        }
+
+        let shape_calls = Arc::new(AtomicUsize::new(0));
+        let font: FontRef = Arc::new(CountingMonoFont {
+            base: FontBase::new(LineMetrics {
+                ascent: -0.8,
+                descent: 0.2,
+                cap_height: 0.7,
+                x_height: 0.5,
+            }),
+            shape_calls: Arc::clone(&shape_calls),
+        });
+
+        let mut scene = Scene::with_size(120.0, 400.0);
+        scene.set_default_font(font);
+        scene.set_root_css_property(css_keys::DISPLAY, BorrowedValue::Unsigned(1));
+        scene.set_root_css_property(css_keys::FLEX_DIRECTION, BorrowedValue::Unsigned(2));
+
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ROOT), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(2), css_keys::FLEX_DIRECTION, 2)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 100.0)
+            .create(3, TYPE_TEXT, Some(ObjectRef::Id(1)), None)
+            .create(4, TYPE_TEXT_STYLE, Some(ObjectRef::Id(3)), None)
+            .set_number(ObjectRef::Id(4), PROP_TEXT_STYLE_FONT_SIZE, 20.0)
+            .create(5, TYPE_FILL, Some(ObjectRef::Id(4)), None)
+            .create(6, TYPE_SOLID_COLOR, Some(ObjectRef::Id(5)), None)
+            .set_color(ObjectRef::Id(6), PROP_SOLID_COLOR_VALUE, 0xFF11_2233)
+            .create(7, TYPE_TEXT_RUN, Some(ObjectRef::Id(3)), None)
+            .set_id(ObjectRef::Id(7), PROP_TEXT_RUN_STYLE_ID, ObjectRef::Id(4))
+            .set_text(
+                ObjectRef::Id(7),
+                PROP_TEXT_RUN_TEXT,
+                "hello world wraps cleanly",
+            );
+        scene.apply_command_buffer(&b.finish()).expect("build text");
+
+        // Layout probes Text across widths, yet HarfRust/shaping runs EXACTLY ONCE!
+        scene.advance(1.0 / 60.0);
+        assert_eq!(shape_calls.load(Ordering::Relaxed), 1);
+        let r_narrow = scene.layout_rect(ObjectRef::Id(3)).expect("text rect");
+        assert!(r_narrow.width <= 100.0 + 0.01);
+        assert!(
+            r_narrow.height >= 40.0,
+            "wrapped text should span multiple lines: {r_narrow:?}"
+        );
+
+        let mut factory = RecordingFactory::new();
+        let mut renderer = factory.make_renderer();
+        let d1 = scene.draw(&mut renderer, &mut factory);
+        assert_eq!(d1.texts.texts_rebuilt, 1);
+        assert_eq!(d1.draw.texts_drawn, 1);
+        assert_eq!(shape_calls.load(Ordering::Relaxed), 1);
+
+        // Widen parent container from 100px -> 300px: re-wraps WITHOUT re-shaping!
+        let mut widen = NxcbBuilder::new();
+        widen.set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 300.0);
+        scene.apply_command_buffer(&widen.finish()).expect("widen");
+        scene.advance(1.0 / 60.0);
+        let r_wide = scene.layout_rect(ObjectRef::Id(3)).expect("wide text rect");
+        assert!(
+            r_wide.height < r_narrow.height,
+            "widening container should reduce wrapped height: narrow={r_narrow:?} wide={r_wide:?}"
+        );
+        assert_eq!(
+            shape_calls.load(Ordering::Relaxed),
+            1,
+            "resizing container must NOT re-run shaping"
+        );
+    }
+
+    #[test]
+    fn css_box_paint_and_image_replaced_layout_and_draw() {
+        use std::any::Any;
+        use std::rc::Rc;
+
+        use nux_kernels::css_layout::keys as css_keys;
+        use nuxie_render_api::{RecordingFactory, RenderImage, RenderImageSizeState};
+
+        use crate::media::{PROP_IMAGE_ASSET_ID, PROP_IMAGE_FIT, TYPE_IMAGE};
+        use crate::shape::{PROP_SOLID_COLOR_VALUE, TYPE_FILL, TYPE_SOLID_COLOR};
+
+        struct StubImage {
+            size: RenderImageSizeState,
+            w: u32,
+            h: u32,
+        }
+        impl StubImage {
+            fn new(w: u32, h: u32) -> Rc<Self> {
+                Rc::new(Self {
+                    size: RenderImageSizeState::default(),
+                    w,
+                    h,
+                })
+            }
+        }
+        impl RenderImage for StubImage {
+            fn image_size_state(&self) -> &RenderImageSizeState {
+                &self.size
+            }
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn retain_image(&self) -> Rc<dyn RenderImage> {
+                Self::new(self.w, self.h)
+            }
+            fn image_identity(&self) -> usize {
+                (self.w as usize) << 16 | (self.h as usize)
+            }
+            fn width(&self) -> u32 {
+                self.w
+            }
+            fn height(&self) -> u32 {
+                self.h
+            }
+        }
+
+        let mut scene = Scene::with_size(240.0, 240.0);
+        scene.register_image(42, StubImage::new(200, 100));
+        scene.set_root_css_property(css_keys::DISPLAY, BorrowedValue::Unsigned(1));
+        scene.set_root_css_property(css_keys::FLEX_DIRECTION, BorrowedValue::Unsigned(2));
+
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ROOT), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(2), css_keys::OVERFLOW_X, 2) // hidden clip
+            .set_number(ObjectRef::Id(2), css_keys::RADIUS_TOP_LEFT_PERCENT, 10.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 120.0)
+            .create(3, TYPE_FILL, Some(ObjectRef::Id(1)), None)
+            .create(4, TYPE_SOLID_COLOR, Some(ObjectRef::Id(3)), None)
+            .set_color(ObjectRef::Id(4), PROP_SOLID_COLOR_VALUE, 0xFFAA_BBCC)
+            .create(5, TYPE_IMAGE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(5), PROP_IMAGE_ASSET_ID, 42)
+            .set_unsigned(ObjectRef::Id(5), PROP_IMAGE_FIT, 1); // Contain
+        scene.apply_command_buffer(&b.finish()).expect("box+img");
+        scene.advance(1.0 / 60.0);
+
+        // Flex Row (`align-items: stretch` default) stretches height to 120px and
+        // `resolve_replaced_size` transfers the 2:1 natural aspect ratio -> 240x120.
+        let img_rect = scene.layout_rect(ObjectRef::Id(5)).expect("img rect");
+        assert_eq!(img_rect.width, 240.0);
+        assert_eq!(img_rect.height, 120.0);
+
+        let mut factory = RecordingFactory::new();
+        let mut renderer = factory.make_renderer();
+        let stats = scene.draw(&mut renderer, &mut factory);
+        assert_eq!(stats.draw.boxes_drawn, 1);
+        assert_eq!(stats.draw.clips_pushed, 1);
+        assert_eq!(stats.draw.images_drawn, 1);
+        assert!(factory.stream().contains("drawImage "));
     }
 }

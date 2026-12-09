@@ -5,12 +5,14 @@
 //! dependency on `mechanical_port`.
 
 pub mod id;
+pub mod layout;
 pub mod nxcb;
 pub mod scene;
 pub mod transform;
 pub mod tree;
 
-pub use id::{CommandId, NodeId, NodeIdx, ObjectRef, StackingCtxId};
+pub use id::{BoxId, CommandId, NodeId, NodeIdx, ObjectRef, StackingCtxId};
+pub use layout::{LayoutRect, LayoutSolveStats, LayoutTable};
 pub use nxcb::{
     BorrowedValue, CommandIter, CommandRecord, CommandStream, DecodeError, DecodeProblem,
     NxcbBuilder, SCHEMA_DIGEST, TargetSlice,

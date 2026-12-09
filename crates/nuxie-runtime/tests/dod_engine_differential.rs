@@ -5,12 +5,13 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use nux_engine::nxcb::{DecodeError, NxcbBuilder};
+use nux_engine::nxcb::{BorrowedValue, DecodeError, NxcbBuilder};
 use nux_engine::scene::{
     ApplyError, PROP_NODE_X, PROP_NODE_Y, PROP_OPACITY, PROP_PARENT_ID, PROP_ROTATION,
     PROP_SCALE_X, PROP_SCALE_Y, TYPE_LAYOUT_COMPONENT,
 };
-use nux_engine::{ObjectRef as DodRef, Scene};
+use nux_engine::{LayoutRect, ObjectRef as DodRef, Scene};
+use nux_kernels::css_layout::keys as css_keys;
 use nuxie_binary::BinaryWriter;
 use nuxie_render_api::{PersistentFactory, RecordingFactory};
 use nuxie_runtime::page_player::command_buffer::{
@@ -28,28 +29,40 @@ const TYPE_LAYOUT_STYLE: u16 = 420;
 const PROP_LAYOUT_STYLE_ID: u16 = 494;
 const ROOT_DOD: DodRef = DodRef::Loaded(0);
 
-/// Build a minimal valid `.riv` file containing a Backboard (23) and a single
-/// empty Artboard (1) sized 400x800.
-fn minimal_empty_riv() -> Vec<u8> {
+/// Build a minimal valid `.riv` file containing a Backboard (23), an Artboard (1)
+/// sized `w x h`, and (when `css_root` is true) a `LayoutCssStyle` (61000) attached
+/// to the Artboard with `display: flex; flex-direction: column`.
+fn minimal_riv(w: f32, h: f32, css_root: bool) -> Vec<u8> {
     let mut bytes = Vec::new();
     {
-        let mut w = BinaryWriter::new(&mut bytes);
-        w.write_bytes(b"RIVE");
-        w.write_var_uint64(7);
-        w.write_var_uint64(0);
-        w.write_var_uint64(0);
+        let mut wtr = BinaryWriter::new(&mut bytes);
+        wtr.write_bytes(b"RIVE");
+        wtr.write_var_uint64(7);
+        wtr.write_var_uint64(0);
+        wtr.write_var_uint64(0);
         // Header property table terminator.
-        w.write_var_uint32(0);
+        wtr.write_var_uint32(0);
         // Backboard (type_key = 23), no properties.
-        w.write_var_uint32(23);
-        w.write_var_uint32(0);
-        // Artboard (type_key = 1): width(7)=400, height(8)=800.
-        w.write_var_uint32(1);
-        w.write_var_uint32(7);
-        w.write_f32(400.0);
-        w.write_var_uint32(8);
-        w.write_f32(800.0);
-        w.write_var_uint32(0);
+        wtr.write_var_uint32(23);
+        wtr.write_var_uint32(0);
+        // Artboard (type_key = 1): width(7)=w, height(8)=h.
+        wtr.write_var_uint32(1);
+        wtr.write_var_uint32(7);
+        wtr.write_f32(w);
+        wtr.write_var_uint32(8);
+        wtr.write_f32(h);
+        wtr.write_var_uint32(0);
+        if css_root {
+            // LayoutCssStyle (61000) on Artboard (parentId = 0): display=Flex(1), flexDirection=Column(2).
+            wtr.write_var_uint32(u32::from(css_keys::LAYOUT_CSS_STYLE));
+            wtr.write_var_uint32(5); // parentId
+            wtr.write_var_uint64(0);
+            wtr.write_var_uint32(u32::from(css_keys::DISPLAY));
+            wtr.write_var_uint64(1);
+            wtr.write_var_uint32(u32::from(css_keys::FLEX_DIRECTION));
+            wtr.write_var_uint64(2);
+            wtr.write_var_uint32(0);
+        }
     }
     bytes
 }
@@ -64,9 +77,13 @@ struct LegacyHarness {
 
 impl LegacyHarness {
     fn new() -> Self {
+        Self::with_size(400.0, 800.0, false)
+    }
+
+    fn with_size(w: f32, h: f32, css_root: bool) -> Self {
         let mut factory = PersistentFactory::new(RecordingFactory::new());
         let file = File::import(
-            &minimal_empty_riv(),
+            &minimal_riv(w, h, css_root),
             RuntimeFactoryHandle::from_factory(&mut factory).expect("factory"),
             None,
             None,
@@ -141,6 +158,26 @@ impl LegacyHarness {
                     .expect("world transform component");
                 let m = wt.world_transform();
                 ([m[0], m[1], m[2], m[3], m[4], m[5]], tc.render_opacity())
+            })
+            .expect("handle readable")
+    }
+
+    fn layout_rect(&self, id: u64) -> LayoutRect {
+        let handle = self
+            .board
+            .native_handle()
+            .command_object(id)
+            .expect("live command object");
+        handle
+            .with(|obj| {
+                let lc = obj.as_layout_component().expect("layout component");
+                let b = lc.layout_bounds();
+                LayoutRect {
+                    x: b.min_x,
+                    y: b.min_y,
+                    width: b.width(),
+                    height: b.height(),
+                }
             })
             .expect("handle readable")
     }
@@ -365,4 +402,139 @@ fn differential_create_set_move_drop_and_transforms() {
     d_dropped.sort_unstable();
     assert_eq!(d_dropped, l_dropped);
     assert_eq!(d_dropped, vec![1, 2, 3, 4]);
+}
+
+#[test]
+fn differential_css_flexbox_layout_swap_resize_and_drop() {
+    let mut legacy = LegacyHarness::with_size(400.0, 800.0, true);
+    let mut dod = Scene::with_size(400.0, 800.0);
+    dod.set_root_css_property(css_keys::DISPLAY, BorrowedValue::Unsigned(1));
+    dod.set_root_css_property(css_keys::FLEX_DIRECTION, BorrowedValue::Unsigned(2));
+
+    let assert_parity = |label: &str, legacy: &LegacyHarness, dod: &Scene, ids: &[u64]| {
+        for &id in ids {
+            let lr = legacy.layout_rect(id);
+            let dr = dod.layout_rect(DodRef::Id(id)).expect("dod rect");
+            assert!(
+                (dr.x - lr.x).abs() < 1e-4
+                    && (dr.y - lr.y).abs() < 1e-4
+                    && (dr.width - lr.width).abs() < 1e-4
+                    && (dr.height - lr.height).abs() < 1e-4,
+                "{label} id {id} layout_rect mismatch: dod={dr:?} legacy={lr:?}"
+            );
+            let (lm, _) = legacy.world_transform(id);
+            let idx = dod.resolve_ref(DodRef::Id(id)).expect("dod idx");
+            let dm = dod.transforms.world(idx);
+            for k in 0..6 {
+                assert!(
+                    (dm[k] - lm[k]).abs() < 1e-4,
+                    "{label} id {id} world[{k}] mismatch: dod={} legacy={}",
+                    dm[k],
+                    lm[k]
+                );
+            }
+        }
+    };
+
+    // Build a CSS flex column list (padding=12, row_gap=8, width=100%, border-box)
+    // with 4 rows of varying heights, and a nested flex row inside row 10 (flexGrow=1 + fixed 80px).
+    let mut b1 = NxcbBuilder::new();
+    b1.create(1, TYPE_LAYOUT_COMPONENT, Some(ROOT_DOD), None)
+        .create(2, TYPE_LAYOUT_STYLE, Some(DodRef::Id(1)), None)
+        .set_id(DodRef::Id(1), PROP_LAYOUT_STYLE_ID, DodRef::Id(2))
+        .create(3, css_keys::LAYOUT_CSS_STYLE, Some(DodRef::Id(1)), None)
+        .set_unsigned(DodRef::Id(3), css_keys::DISPLAY, 1)
+        .set_unsigned(DodRef::Id(3), css_keys::BOX_SIZING, 1)
+        .set_unsigned(DodRef::Id(3), css_keys::FLEX_DIRECTION, 2)
+        .set_unsigned(DodRef::Id(3), css_keys::WIDTH_KIND, 1)
+        .set_number(DodRef::Id(3), css_keys::WIDTH_KIND + 2, 100.0)
+        .set_number(DodRef::Id(3), css_keys::PADDING_TOP, 12.0)
+        .set_number(DodRef::Id(3), css_keys::PADDING_TOP + 2, 12.0)
+        .set_number(DodRef::Id(3), css_keys::PADDING_TOP + 4, 12.0)
+        .set_number(DodRef::Id(3), css_keys::PADDING_TOP + 6, 12.0)
+        .set_number(DodRef::Id(3), css_keys::ROW_GAP, 8.0);
+
+    let rows = [(10u64, 50.0f32), (20, 60.0), (30, 50.0), (40, 70.0)];
+    let mut after: Option<DodRef> = None;
+    for (row_id, h) in rows {
+        let style_id = row_id + 1;
+        let css_id = row_id + 2;
+        b1.create(row_id, TYPE_LAYOUT_COMPONENT, Some(DodRef::Id(1)), after)
+            .create(style_id, TYPE_LAYOUT_STYLE, Some(DodRef::Id(row_id)), None)
+            .set_id(
+                DodRef::Id(row_id),
+                PROP_LAYOUT_STYLE_ID,
+                DodRef::Id(style_id),
+            )
+            .create(
+                css_id,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(DodRef::Id(row_id)),
+                None,
+            )
+            .set_unsigned(DodRef::Id(css_id), css_keys::DISPLAY, 1)
+            .set_unsigned(DodRef::Id(css_id), css_keys::FLEX_DIRECTION, 0) // Row
+            .set_unsigned(DodRef::Id(css_id), css_keys::HEIGHT_KIND, 1)
+            .set_number(DodRef::Id(css_id), css_keys::HEIGHT_KIND + 1, h)
+            .set_number(DodRef::Id(css_id), css_keys::COLUMN_GAP, 10.0);
+        after = Some(DodRef::Id(row_id));
+    }
+
+    // Two nested flex-row children inside row 10: grow(100) + fixed 80px(110).
+    b1.create(100, TYPE_LAYOUT_COMPONENT, Some(DodRef::Id(10)), None)
+        .create(101, TYPE_LAYOUT_STYLE, Some(DodRef::Id(100)), None)
+        .set_id(DodRef::Id(100), PROP_LAYOUT_STYLE_ID, DodRef::Id(101))
+        .create(102, css_keys::LAYOUT_CSS_STYLE, Some(DodRef::Id(100)), None)
+        .set_unsigned(DodRef::Id(102), css_keys::DISPLAY, 1)
+        .set_number(DodRef::Id(102), css_keys::FLEX_GROW, 1.0)
+        .create(
+            110,
+            TYPE_LAYOUT_COMPONENT,
+            Some(DodRef::Id(10)),
+            Some(DodRef::Id(100)),
+        )
+        .create(111, TYPE_LAYOUT_STYLE, Some(DodRef::Id(110)), None)
+        .set_id(DodRef::Id(110), PROP_LAYOUT_STYLE_ID, DodRef::Id(111))
+        .create(112, css_keys::LAYOUT_CSS_STYLE, Some(DodRef::Id(110)), None)
+        .set_unsigned(DodRef::Id(112), css_keys::DISPLAY, 1)
+        .set_unsigned(DodRef::Id(112), css_keys::WIDTH_KIND, 1)
+        .set_number(DodRef::Id(112), css_keys::WIDTH_KIND + 1, 80.0);
+
+    let buf1 = b1.finish();
+    legacy.apply_nxcb(&buf1).expect("legacy css b1");
+    dod.apply_command_buffer(&buf1).expect("dod css b1");
+    legacy.advance(1.0 / 60.0);
+    dod.advance(1.0 / 60.0);
+    assert_parity("initial", &legacy, &dod, &[1, 10, 20, 30, 40, 100, 110]);
+
+    // Batch 2: swap row 10 and row 40.
+    let mut b2 = NxcbBuilder::new();
+    b2.move_element(DodRef::Id(40), DodRef::Id(1), None)
+        .move_element(DodRef::Id(10), DodRef::Id(1), Some(DodRef::Id(30)));
+    let buf2 = b2.finish();
+    legacy.apply_nxcb(&buf2).expect("legacy swap");
+    dod.apply_command_buffer(&buf2).expect("dod swap");
+    legacy.advance(1.0 / 60.0);
+    dod.advance(1.0 / 60.0);
+    assert_parity("post-swap", &legacy, &dod, &[1, 10, 20, 30, 40, 100, 110]);
+
+    // Batch 3: resize row 20 height from 60 -> 100 via LayoutCssStyle Set.
+    let mut b3 = NxcbBuilder::new();
+    b3.set_number(DodRef::Id(22), css_keys::HEIGHT_KIND + 1, 100.0);
+    let buf3 = b3.finish();
+    legacy.apply_nxcb(&buf3).expect("legacy resize");
+    dod.apply_command_buffer(&buf3).expect("dod resize");
+    legacy.advance(1.0 / 60.0);
+    dod.advance(1.0 / 60.0);
+    assert_parity("post-resize", &legacy, &dod, &[1, 10, 20, 30, 40, 100, 110]);
+
+    // Batch 4: drop row 20.
+    let mut b4 = NxcbBuilder::new();
+    b4.drop_element(DodRef::Id(20));
+    let buf4 = b4.finish();
+    legacy.apply_nxcb(&buf4).expect("legacy drop");
+    dod.apply_command_buffer(&buf4).expect("dod drop");
+    legacy.advance(1.0 / 60.0);
+    dod.advance(1.0 / 60.0);
+    assert_parity("post-drop", &legacy, &dod, &[1, 10, 30, 40, 100, 110]);
 }

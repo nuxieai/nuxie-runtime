@@ -18,9 +18,10 @@
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
-use nux_engine::nxcb::NxcbBuilder;
-use nux_engine::scene::{PROP_NODE_X, PROP_NODE_Y, TYPE_LAYOUT_COMPONENT};
+use nux_engine::nxcb::{BorrowedValue, NxcbBuilder};
+use nux_engine::scene::TYPE_LAYOUT_COMPONENT;
 use nux_engine::{ObjectRef as DodRef, Scene};
+use nux_kernels::css_layout::keys as css_keys;
 use nuxie_binary::BinaryWriter;
 use nuxie_render_api::{PersistentFactory, RecordingFactory};
 use nuxie_runtime::page_player::{
@@ -60,6 +61,15 @@ fn minimal_empty_riv() -> Vec<u8> {
         w.write_f32(390.0);
         w.write_var_uint32(8);
         w.write_f32(844.0);
+        w.write_var_uint32(0);
+        // LayoutCssStyle (61000) on Artboard (parentId=0): Flex Column.
+        w.write_var_uint32(u32::from(css_keys::LAYOUT_CSS_STYLE));
+        w.write_var_uint32(5);
+        w.write_var_uint64(0);
+        w.write_var_uint32(u32::from(css_keys::DISPLAY));
+        w.write_var_uint64(1);
+        w.write_var_uint32(u32::from(css_keys::FLEX_DIRECTION));
+        w.write_var_uint64(2);
         w.write_var_uint32(0);
     }
     bytes
@@ -144,7 +154,7 @@ fn append_compiled_row(
     next_id: &mut u64,
     list_id: u64,
     after: Option<DodRef>,
-    row_index: usize,
+    _row_index: usize,
 ) -> u64 {
     let mut alloc = || {
         let id = *next_id;
@@ -153,6 +163,7 @@ fn append_compiled_row(
     };
     let row = alloc();
     let style = alloc();
+    let css = alloc();
     let participant = alloc();
     let shape = alloc();
     let rect = alloc();
@@ -165,10 +176,13 @@ fn append_compiled_row(
 
     let row_ref = DodRef::Id(row);
     b.create(row, TYPE_LAYOUT_COMPONENT, Some(DodRef::Id(list_id)), after)
-        .set_number(row_ref, PROP_NODE_X, 0.0)
-        .set_number(row_ref, PROP_NODE_Y, (row_index as f32) * 56.0)
         .create(style, TYPE_LAYOUT_STYLE, Some(row_ref), None)
         .set_id(row_ref, PROP_LAYOUT_STYLE_ID, DodRef::Id(style))
+        .create(css, css_keys::LAYOUT_CSS_STYLE, Some(row_ref), None)
+        .set_unsigned(DodRef::Id(css), css_keys::DISPLAY, 1) // Flex
+        .set_unsigned(DodRef::Id(css), css_keys::BOX_SIZING, 1) // BorderBox
+        .set_unsigned(DodRef::Id(css), css_keys::HEIGHT_KIND, 1)
+        .set_number(DodRef::Id(css), css_keys::HEIGHT_KIND + 1, 56.0)
         .create(participant, TYPE_LAYOUT_PARTICIPANT, Some(row_ref), None)
         .create(shape, TYPE_SHAPE, Some(row_ref), None)
         .create(rect, TYPE_RECTANGLE, Some(DodRef::Id(shape)), None)
@@ -215,6 +229,8 @@ fn main() {
     next_id += 1;
     let list_style = next_id;
     next_id += 1;
+    let list_css = next_id;
+    next_id += 1;
     let scroll_id = next_id;
     next_id += 1;
 
@@ -232,6 +248,22 @@ fn main() {
             PROP_LAYOUT_STYLE_ID,
             DodRef::Id(list_style),
         )
+        .create(
+            list_css,
+            css_keys::LAYOUT_CSS_STYLE,
+            Some(DodRef::Id(list_id)),
+            None,
+        )
+        .set_unsigned(DodRef::Id(list_css), css_keys::DISPLAY, 1)
+        .set_unsigned(DodRef::Id(list_css), css_keys::BOX_SIZING, 1)
+        .set_unsigned(DodRef::Id(list_css), css_keys::FLEX_DIRECTION, 2)
+        .set_unsigned(DodRef::Id(list_css), css_keys::WIDTH_KIND, 1)
+        .set_number(DodRef::Id(list_css), css_keys::WIDTH_KIND + 2, 100.0)
+        .set_number(DodRef::Id(list_css), css_keys::PADDING_TOP, 12.0)
+        .set_number(DodRef::Id(list_css), css_keys::PADDING_TOP + 2, 12.0)
+        .set_number(DodRef::Id(list_css), css_keys::PADDING_TOP + 4, 12.0)
+        .set_number(DodRef::Id(list_css), css_keys::PADDING_TOP + 6, 12.0)
+        .set_number(DodRef::Id(list_css), css_keys::ROW_GAP, 8.0)
         .create(
             scroll_id,
             TYPE_SCROLL_CONSTRAINT,
@@ -260,7 +292,9 @@ fn main() {
     legacy.apply_and_advance(&build_buf);
     let legacy_build = t0.elapsed();
 
-    let mut dod = Scene::new();
+    let mut dod = Scene::with_size(390.0, 844.0);
+    dod.set_root_css_property(css_keys::DISPLAY, BorrowedValue::Unsigned(1));
+    dod.set_root_css_property(css_keys::FLEX_DIRECTION, BorrowedValue::Unsigned(2));
     let t0 = Instant::now();
     dod.apply_command_buffer(&build_buf).expect("dod build");
     dod.advance(1.0 / 60.0);

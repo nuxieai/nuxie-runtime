@@ -26,11 +26,15 @@ pub enum NodeKind {
     LayoutParticipant = 13,
     Clip = 14,
     Other = 15,
+    CssStyle = 16,
 }
 
 impl NodeKind {
     /// Classify a schema type key into a compact [`NodeKind`].
     pub fn from_schema_type_key(type_key: u16) -> Option<Self> {
+        if type_key == nux_kernels::css_layout::keys::LAYOUT_CSS_STYLE {
+            return Some(Self::CssStyle);
+        }
         let def = nuxie_schema::definition_by_type_key(type_key)?;
         if def.is_a("Artboard") {
             return Some(Self::Root);
@@ -332,6 +336,18 @@ impl TreeTable {
     #[inline]
     pub fn command_id(&self, idx: NodeIdx) -> Option<CommandId> {
         self.command_id.get(idx.as_usize()).copied().flatten()
+    }
+
+    #[inline]
+    pub fn payload(&self, idx: NodeIdx) -> u32 {
+        self.payload.get(idx.as_usize()).copied().unwrap_or(0)
+    }
+
+    #[inline]
+    pub fn set_payload(&mut self, idx: NodeIdx, value: u32) {
+        if let Some(slot) = self.payload.get_mut(idx.as_usize()) {
+            *slot = value;
+        }
     }
 
     #[inline]

@@ -6,7 +6,7 @@
 use nux_kernels::math::mat2d::Mat2D;
 
 use crate::id::NodeIdx;
-use crate::tree::{DirtyBits, NodeFlags, TreeTable};
+use crate::tree::{DirtyBits, NodeFlags, NodeKind, TreeTable};
 
 /// Contiguous Structure-of-Arrays transform inputs and outputs.
 pub struct TransformTable {
@@ -19,6 +19,8 @@ pub struct TransformTable {
     pub origin_y: Vec<f32>,
     pub width: Vec<f32>,
     pub height: Vec<f32>,
+    pub layout_x: Vec<f32>,
+    pub layout_y: Vec<f32>,
     pub opacity: Vec<f32>,
     pub local: Vec<Mat2D>,
     pub world: Vec<Mat2D>,
@@ -38,6 +40,8 @@ impl TransformTable {
             origin_y: Vec::new(),
             width: Vec::new(),
             height: Vec::new(),
+            layout_x: Vec::new(),
+            layout_y: Vec::new(),
             opacity: Vec::new(),
             local: Vec::new(),
             world: Vec::new(),
@@ -61,6 +65,8 @@ impl TransformTable {
             self.origin_y.resize(new_len, 0.0);
             self.width.resize(new_len, 0.0);
             self.height.resize(new_len, 0.0);
+            self.layout_x.resize(new_len, 0.0);
+            self.layout_y.resize(new_len, 0.0);
             self.opacity.resize(new_len, 1.0);
             self.local.resize(new_len, Mat2D::default());
             self.world.resize(new_len, Mat2D::default());
@@ -91,6 +97,12 @@ impl TransformTable {
                 *v = 0.0;
             }
             if let Some(v) = self.height.get_mut(i) {
+                *v = 0.0;
+            }
+            if let Some(v) = self.layout_x.get_mut(i) {
+                *v = 0.0;
+            }
+            if let Some(v) = self.layout_y.get_mut(i) {
                 *v = 0.0;
             }
             if let Some(v) = self.opacity.get_mut(i) {
@@ -157,7 +169,10 @@ impl TransformTable {
 
         while let Some((idx, parent_world_dirty, parent_opacity_dirty)) = stack.pop() {
             let flags = tree.flags(idx);
-            if flags.intersects(NodeFlags::ASLEEP) || flags.intersects(NodeFlags::COLLAPSED) {
+            if flags.intersects(NodeFlags::ASLEEP)
+                || flags.intersects(NodeFlags::COLLAPSED)
+                || matches!(tree.kind(idx), NodeKind::CssStyle | NodeKind::LayoutStyle)
+            {
                 continue;
             }
 
@@ -191,16 +206,18 @@ impl TransformTable {
             }
 
             if world_dirty {
-                let local = self.local.get(i).copied().unwrap_or(Mat2D::default());
+                let mut placed = self.local.get(i).copied().unwrap_or(Mat2D::default());
+                placed[4] += self.layout_x.get(i).copied().unwrap_or(0.0);
+                placed[5] += self.layout_y.get(i).copied().unwrap_or(0.0);
                 let parent = tree.parent(idx);
                 let world = if parent.is_some() {
                     self.world
                         .get(parent.as_usize())
                         .copied()
                         .unwrap_or(Mat2D::default())
-                        * local
+                        * placed
                 } else {
-                    local
+                    placed
                 };
                 if let Some(slot) = self.world.get_mut(i) {
                     *slot = world;

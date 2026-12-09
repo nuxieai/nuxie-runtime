@@ -1212,6 +1212,7 @@ version = "0.1.0"
 dependencies = [
  "nux-kernels",
  "nuxie-schema",
+ "taffy",
 ]
 
 [[package]]
@@ -1221,6 +1222,8 @@ dependencies = [
  "bytemuck",
  "libc",
  "nuxie-render-api",
+ "nuxie-schema",
+ "taffy",
 ]
 
 [[package]]

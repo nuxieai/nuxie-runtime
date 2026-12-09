@@ -1,0 +1,603 @@
+//! 1:1 persistent `TaffyTree` layout table with inline CSS style storage
+//! (`LayoutTable`).
+//!
+//! Every `Artboard` / `LayoutComponent` owns one dense [`BoxId`] with a stable
+//! `taffy::NodeId` and inline CSS slot range in a single flat `f32` slab —
+//! zero per-box heap allocations, zero child scans (`find_in`), zero
+//! `CoreHandle` or `Rc<DirtyQueue>`.
+
+use nux_kernels::css_layout::{
+    keys,
+    style::{self as css_style, CssRole, CssValues},
+};
+use taffy::prelude::{AvailableSpace, Dimension, Size, Style, TaffyTree};
+
+use crate::id::{BoxId, NodeIdx};
+use crate::nxcb::BorrowedValue;
+use crate::transform::TransformTable;
+use crate::tree::{DirtyBits, NodeFlags, NodeKind, TreeTable};
+
+/// Solved layout rectangle in parent coordinates.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LayoutRect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+/// Statistics returned by [`LayoutTable::solve`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LayoutSolveStats {
+    pub styles_synced: usize,
+    pub children_synced: usize,
+    pub taffy_ran: bool,
+    pub rects_changed: usize,
+}
+
+/// Persistent 1:1 Taffy layout table indexed by [`BoxId`].
+pub struct LayoutTable {
+    taffy: TaffyTree<NodeIdx>,
+    css_first_key: u16,
+    css_stride: usize,
+    css_defaults: Vec<f32>,
+
+    alive: Vec<bool>,
+    node: Vec<NodeIdx>,
+    taffy_node: Vec<taffy::NodeId>,
+    role: Vec<CssRole>,
+    css_slot_idx: Vec<u32>,
+    flight_key: Vec<u32>,
+    press_bg_color: Vec<Option<u32>>,
+    solved_rect: Vec<LayoutRect>,
+    solved_content_rect: Vec<LayoutRect>,
+    style_queued: Vec<bool>,
+    children_queued: Vec<bool>,
+
+    /// Contiguous flat slab of `f32` CSS property slots (`css_stride` floats per entry).
+    css_slab: Vec<f32>,
+    css_free_list: Vec<u32>,
+
+    dirty_styles: Vec<BoxId>,
+    dirty_children: Vec<BoxId>,
+    free_list: Vec<BoxId>,
+    children_scratch: Vec<taffy::NodeId>,
+    walk_scratch: Vec<NodeIdx>,
+
+    last_root_size: (f32, f32),
+    layout_dirty: bool,
+}
+
+impl LayoutTable {
+    /// Create a layout table with [`BoxId::ROOT`] bound to [`NodeIdx::ROOT`].
+    pub fn new() -> Self {
+        let mut taffy = TaffyTree::new();
+        taffy.disable_rounding();
+
+        let (css_first_key, css_stride) =
+            keys::range(keys::LAYOUT_CSS_STYLE).unwrap_or((keys::FIRST_KEY, 0));
+        let css_defaults: Vec<f32> = (0..css_stride)
+            .map(|offset| keys::default_value(css_first_key.saturating_add(offset as u16)))
+            .collect();
+
+        let root_taffy = taffy
+            .new_leaf_with_context(Style::default(), NodeIdx::ROOT)
+            .unwrap_or_else(|_| unreachable!("taffy leaf allocation cannot fail"));
+
+        Self {
+            taffy,
+            css_first_key,
+            css_stride,
+            css_defaults,
+            alive: vec![true],
+            node: vec![NodeIdx::ROOT],
+            taffy_node: vec![root_taffy],
+            role: vec![CssRole::Artboard],
+            css_slot_idx: vec![u32::MAX],
+            flight_key: vec![0],
+            press_bg_color: vec![None],
+            solved_rect: vec![LayoutRect::default()],
+            solved_content_rect: vec![LayoutRect::default()],
+            style_queued: vec![true],
+            children_queued: vec![false],
+            css_slab: Vec::new(),
+            css_free_list: Vec::new(),
+            dirty_styles: vec![BoxId::ROOT],
+            dirty_children: Vec::new(),
+            free_list: Vec::new(),
+            children_scratch: Vec::new(),
+            walk_scratch: Vec::new(),
+            last_root_size: (f32::NAN, f32::NAN),
+            layout_dirty: true,
+        }
+    }
+
+    #[inline]
+    pub fn is_alive(&self, id: BoxId) -> bool {
+        id.is_some() && self.alive.get(id.as_usize()).copied().unwrap_or(false)
+    }
+
+    #[inline]
+    pub fn has_css_style(&self, id: BoxId) -> bool {
+        self.css_slot_idx
+            .get(id.as_usize())
+            .copied()
+            .is_some_and(|slot| slot != u32::MAX)
+    }
+
+    #[inline]
+    pub fn solved_rect(&self, id: BoxId) -> LayoutRect {
+        self.solved_rect
+            .get(id.as_usize())
+            .copied()
+            .unwrap_or_default()
+    }
+
+    #[inline]
+    pub fn solved_content_rect(&self, id: BoxId) -> LayoutRect {
+        self.solved_content_rect
+            .get(id.as_usize())
+            .copied()
+            .unwrap_or_default()
+    }
+
+    #[inline]
+    pub fn flight_key(&self, id: BoxId) -> u32 {
+        self.flight_key.get(id.as_usize()).copied().unwrap_or(0)
+    }
+
+    #[inline]
+    pub fn press_bg_color(&self, id: BoxId) -> Option<u32> {
+        self.press_bg_color.get(id.as_usize()).copied().flatten()
+    }
+
+    /// Allocate a 1:1 Taffy node for `node` with `role`, reusing freed slots.
+    pub fn alloc_box(&mut self, node: NodeIdx, role: CssRole) -> BoxId {
+        let tid = self
+            .taffy
+            .new_leaf_with_context(Style::default(), node)
+            .unwrap_or_else(|_| unreachable!("taffy leaf allocation cannot fail"));
+
+        let id = if let Some(reused) = self.free_list.pop() {
+            let i = reused.as_usize();
+            if let Some(v) = self.alive.get_mut(i) {
+                *v = true;
+            }
+            if let Some(v) = self.node.get_mut(i) {
+                *v = node;
+            }
+            if let Some(v) = self.taffy_node.get_mut(i) {
+                *v = tid;
+            }
+            if let Some(v) = self.role.get_mut(i) {
+                *v = role;
+            }
+            if let Some(v) = self.css_slot_idx.get_mut(i) {
+                *v = u32::MAX;
+            }
+            if let Some(v) = self.flight_key.get_mut(i) {
+                *v = 0;
+            }
+            if let Some(v) = self.press_bg_color.get_mut(i) {
+                *v = None;
+            }
+            if let Some(v) = self.solved_rect.get_mut(i) {
+                *v = LayoutRect::default();
+            }
+            if let Some(v) = self.solved_content_rect.get_mut(i) {
+                *v = LayoutRect::default();
+            }
+            if let Some(v) = self.style_queued.get_mut(i) {
+                *v = false;
+            }
+            if let Some(v) = self.children_queued.get_mut(i) {
+                *v = false;
+            }
+            reused
+        } else {
+            let id = BoxId(self.alive.len() as u32);
+            self.alive.push(true);
+            self.node.push(node);
+            self.taffy_node.push(tid);
+            self.role.push(role);
+            self.css_slot_idx.push(u32::MAX);
+            self.flight_key.push(0);
+            self.press_bg_color.push(None);
+            self.solved_rect.push(LayoutRect::default());
+            self.solved_content_rect.push(LayoutRect::default());
+            self.style_queued.push(false);
+            self.children_queued.push(false);
+            id
+        };
+
+        self.mark_style_dirty(id);
+        id
+    }
+
+    /// Attach an inline `LayoutCssStyle` slot block to `id` (idempotent).
+    pub fn attach_css_style(&mut self, id: BoxId) {
+        if !self.is_alive(id) || self.has_css_style(id) {
+            return;
+        }
+        let slot_idx = if let Some(reused) = self.css_free_list.pop() {
+            let start = (reused as usize).saturating_mul(self.css_stride);
+            let end = start.saturating_add(self.css_stride);
+            if let Some(slice) = self.css_slab.get_mut(start..end) {
+                slice.copy_from_slice(&self.css_defaults);
+            }
+            reused
+        } else {
+            let idx = (self.css_slab.len() / self.css_stride.max(1)) as u32;
+            self.css_slab.extend_from_slice(&self.css_defaults);
+            idx
+        };
+        if let Some(slot) = self.css_slot_idx.get_mut(id.as_usize()) {
+            *slot = slot_idx;
+        }
+        self.mark_style_dirty(id);
+    }
+
+    /// Write a `LayoutCssStyle` property directly into `id`'s inline CSS slab.
+    ///
+    /// Returns `true` if the stored value changed.
+    pub fn set_css_property(&mut self, id: BoxId, key: u16, value: BorrowedValue<'_>) -> bool {
+        if !self.is_alive(id) {
+            return false;
+        }
+        if !self.has_css_style(id) {
+            self.attach_css_style(id);
+        }
+        let bi = id.as_usize();
+        if key == keys::FLIGHT_KEY {
+            if let BorrowedValue::Unsigned(v) = value
+                && let Some(slot) = self.flight_key.get_mut(bi)
+                && *slot != v
+            {
+                *slot = v;
+                return true;
+            }
+            return false;
+        }
+        if key == keys::PRESS_BACKGROUND_COLOR {
+            if let BorrowedValue::Color(v) = value
+                && let Some(slot) = self.press_bg_color.get_mut(bi)
+                && *slot != Some(v)
+            {
+                *slot = Some(v);
+                return true;
+            }
+            return false;
+        }
+
+        let Some(offset) = key.checked_sub(self.css_first_key) else {
+            return false;
+        };
+        let offset = usize::from(offset);
+        if offset >= self.css_stride
+            || keys::owner(key).is_none_or(|(owner, _)| owner != keys::LAYOUT_CSS_STYLE)
+            || keys::field(key).is_none()
+        {
+            return false;
+        }
+
+        let numeric = match value {
+            BorrowedValue::Number(v) => v,
+            BorrowedValue::Unsigned(v) => v as f32,
+            BorrowedValue::Bool(v) => {
+                if v {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            _ => return false,
+        };
+
+        let slot_idx = self.css_slot_idx.get(bi).copied().unwrap_or(u32::MAX);
+        if slot_idx == u32::MAX {
+            return false;
+        }
+        let flat = (slot_idx as usize)
+            .saturating_mul(self.css_stride)
+            .saturating_add(offset);
+        if let Some(cell) = self.css_slab.get_mut(flat)
+            && cell.to_bits() != numeric.to_bits()
+        {
+            *cell = numeric;
+            if keys::reaches_layout(key) {
+                self.mark_style_dirty(id);
+            }
+            return true;
+        }
+        false
+    }
+
+    #[inline]
+    pub fn mark_style_dirty(&mut self, id: BoxId) {
+        if !self.is_alive(id) {
+            return;
+        }
+        let i = id.as_usize();
+        if let Some(queued) = self.style_queued.get_mut(i)
+            && !*queued
+        {
+            *queued = true;
+            self.dirty_styles.push(id);
+        }
+        self.layout_dirty = true;
+    }
+
+    #[inline]
+    pub fn mark_children_dirty(&mut self, id: BoxId) {
+        if !self.is_alive(id) {
+            return;
+        }
+        let i = id.as_usize();
+        if let Some(queued) = self.children_queued.get_mut(i)
+            && !*queued
+        {
+            *queued = true;
+            self.dirty_children.push(id);
+        }
+        self.layout_dirty = true;
+    }
+
+    /// Retire a box and its persistent Taffy node in O(1).
+    pub fn retire_box(&mut self, id: BoxId) {
+        if !self.is_alive(id) || id == BoxId::ROOT {
+            return;
+        }
+        let i = id.as_usize();
+        if let Some(v) = self.alive.get_mut(i) {
+            *v = false;
+        }
+        if let Some(&tid) = self.taffy_node.get(i) {
+            let _ = self.taffy.remove(tid);
+        }
+        if let Some(slot) = self.css_slot_idx.get_mut(i)
+            && *slot != u32::MAX
+        {
+            self.css_free_list.push(*slot);
+            *slot = u32::MAX;
+        }
+        if let Some(v) = self.style_queued.get_mut(i) {
+            *v = false;
+        }
+        if let Some(v) = self.children_queued.get_mut(i) {
+            *v = false;
+        }
+        self.free_list.push(id);
+        self.layout_dirty = true;
+    }
+
+    /// Incrementally sync dirty styles & children to Taffy, run Taffy layout,
+    /// and write changed `(x, y)` locations directly into [`TransformTable`].
+    pub fn solve(
+        &mut self,
+        tree: &mut TreeTable,
+        transforms: &mut TransformTable,
+    ) -> LayoutSolveStats {
+        let root_w = transforms
+            .width
+            .get(NodeIdx::ROOT.as_usize())
+            .copied()
+            .unwrap_or(0.0);
+        let root_h = transforms
+            .height
+            .get(NodeIdx::ROOT.as_usize())
+            .copied()
+            .unwrap_or(0.0);
+
+        let root_size_changed = self.last_root_size.0.to_bits() != root_w.to_bits()
+            || self.last_root_size.1.to_bits() != root_h.to_bits();
+
+        if root_size_changed {
+            self.mark_style_dirty(BoxId::ROOT);
+        }
+
+        if !self.layout_dirty && !root_size_changed {
+            return LayoutSolveStats::default();
+        }
+
+        let mut stats = LayoutSolveStats::default();
+
+        // 1. Push ONLY dirty styles to Taffy.
+        let mut idx = 0usize;
+        while idx < self.dirty_styles.len() {
+            let Some(&box_id) = self.dirty_styles.get(idx) else {
+                break;
+            };
+            idx = idx.saturating_add(1);
+            let bi = box_id.as_usize();
+            if let Some(q) = self.style_queued.get_mut(bi) {
+                *q = false;
+            }
+            if !self.is_alive(box_id) {
+                continue;
+            }
+            let Some(&tid) = self.taffy_node.get(bi) else {
+                continue;
+            };
+            let style = self.build_taffy_style(box_id, root_w, root_h);
+            let _ = self.taffy.set_style(tid, style);
+            stats.styles_synced = stats.styles_synced.saturating_add(1);
+        }
+        self.dirty_styles.clear();
+
+        // 2. Push ONLY dirty containers' direct box children to Taffy.
+        let mut cidx = 0usize;
+        while cidx < self.dirty_children.len() {
+            let Some(&box_id) = self.dirty_children.get(cidx) else {
+                break;
+            };
+            cidx = cidx.saturating_add(1);
+            let bi = box_id.as_usize();
+            if let Some(q) = self.children_queued.get_mut(bi) {
+                *q = false;
+            }
+            if !self.is_alive(box_id) {
+                continue;
+            }
+            let Some(&tid) = self.taffy_node.get(bi) else {
+                continue;
+            };
+            let Some(&owner_node) = self.node.get(bi) else {
+                continue;
+            };
+
+            self.children_scratch.clear();
+            let mut child = tree.first_child(owner_node);
+            while child.is_some() {
+                if tree.kind(child) == NodeKind::Box {
+                    let child_box = BoxId(tree.payload(child));
+                    if self.is_alive(child_box)
+                        && let Some(&child_tid) = self.taffy_node.get(child_box.as_usize())
+                    {
+                        self.children_scratch.push(child_tid);
+                    }
+                }
+                child = tree.next_sibling(child);
+            }
+            let _ = self.taffy.set_children(tid, &self.children_scratch);
+            stats.children_synced = stats.children_synced.saturating_add(1);
+        }
+        self.dirty_children.clear();
+
+        // 3. Solve layout (Taffy's built-in cache skips clean sibling subtrees).
+        let Some(&root_tid) = self.taffy_node.get(BoxId::ROOT.as_usize()) else {
+            return stats;
+        };
+        let available = Size {
+            width: if root_w.is_finite() && root_w > 0.0 {
+                AvailableSpace::Definite(root_w)
+            } else {
+                AvailableSpace::MaxContent
+            },
+            height: if root_h.is_finite() && root_h > 0.0 {
+                AvailableSpace::Definite(root_h)
+            } else {
+                AvailableSpace::MaxContent
+            },
+        };
+        let _ = self.taffy.compute_layout(root_tid, available);
+        stats.taffy_ran = true;
+        self.last_root_size = (root_w, root_h);
+        self.layout_dirty = false;
+
+        // 4. Write back solved rects; only mark TransformTable dirty where (x, y) moved.
+        self.walk_scratch.clear();
+        self.walk_scratch.push(NodeIdx::ROOT);
+        while let Some(node) = self.walk_scratch.pop() {
+            let flags = tree.flags(node);
+            if flags.intersects(NodeFlags::ASLEEP) || flags.intersects(NodeFlags::COLLAPSED) {
+                continue;
+            }
+            let box_id = BoxId(tree.payload(node));
+            let bi = box_id.as_usize();
+            if self.is_alive(box_id)
+                && let Some(&tid) = self.taffy_node.get(bi)
+                && let Ok(layout) = self.taffy.layout(tid)
+            {
+                let new_rect = LayoutRect {
+                    x: layout.location.x,
+                    y: layout.location.y,
+                    width: layout.size.width,
+                    height: layout.size.height,
+                };
+                let prev = self.solved_rect.get(bi).copied().unwrap_or_default();
+                if prev.x.to_bits() != new_rect.x.to_bits()
+                    || prev.y.to_bits() != new_rect.y.to_bits()
+                    || prev.width.to_bits() != new_rect.width.to_bits()
+                    || prev.height.to_bits() != new_rect.height.to_bits()
+                {
+                    if let Some(slot) = self.solved_rect.get_mut(bi) {
+                        *slot = new_rect;
+                    }
+                    let content_x = layout.padding.left + layout.border.left;
+                    let content_y = layout.padding.top + layout.border.top;
+                    let content_w = (layout.size.width
+                        - layout.padding.left
+                        - layout.padding.right
+                        - layout.border.left
+                        - layout.border.right)
+                        .max(0.0);
+                    let content_h = (layout.size.height
+                        - layout.padding.top
+                        - layout.padding.bottom
+                        - layout.border.top
+                        - layout.border.bottom)
+                        .max(0.0);
+                    if let Some(slot) = self.solved_content_rect.get_mut(bi) {
+                        *slot = LayoutRect {
+                            x: content_x,
+                            y: content_y,
+                            width: content_w,
+                            height: content_h,
+                        };
+                    }
+                    stats.rects_changed = stats.rects_changed.saturating_add(1);
+
+                    // Root artboard stays at origin (0, 0); child boxes apply solved (x, y).
+                    if node != NodeIdx::ROOT
+                        && (prev.x.to_bits() != new_rect.x.to_bits()
+                            || prev.y.to_bits() != new_rect.y.to_bits())
+                    {
+                        let ni = node.as_usize();
+                        if let Some(lx) = transforms.layout_x.get_mut(ni) {
+                            *lx = new_rect.x;
+                        }
+                        if let Some(ly) = transforms.layout_y.get_mut(ni) {
+                            *ly = new_rect.y;
+                        }
+                        tree.mark_dirty(node, DirtyBits::WORLD_TRANSFORM);
+                    }
+                }
+            }
+
+            let mut child = tree.last_child(node);
+            while child.is_some() {
+                if tree.kind(child) == NodeKind::Box {
+                    self.walk_scratch.push(child);
+                }
+                child = tree.prev_sibling(child);
+            }
+        }
+
+        stats
+    }
+
+    fn build_taffy_style(&self, id: BoxId, root_w: f32, root_h: f32) -> Style {
+        let mut style = Style::default();
+        let bi = id.as_usize();
+        let role = self.role.get(bi).copied().unwrap_or(CssRole::Box);
+
+        if role == CssRole::Artboard {
+            if root_w.is_finite() && root_w > 0.0 {
+                style.size.width = Dimension::length(root_w);
+            }
+            if root_h.is_finite() && root_h > 0.0 {
+                style.size.height = Dimension::length(root_h);
+            }
+        }
+
+        let slot_idx = self.css_slot_idx.get(bi).copied().unwrap_or(u32::MAX);
+        if slot_idx != u32::MAX {
+            let start = (slot_idx as usize).saturating_mul(self.css_stride);
+            let end = start.saturating_add(self.css_stride);
+            if let Some(values_slice) = self.css_slab.get(start..end) {
+                let values = CssValues {
+                    first: self.css_first_key,
+                    values: values_slice,
+                };
+                css_style::apply(values, &mut style, role, true);
+            }
+        }
+        style
+    }
+}
+
+impl Default for LayoutTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}

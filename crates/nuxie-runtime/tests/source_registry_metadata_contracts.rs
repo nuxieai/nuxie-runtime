@@ -39,6 +39,8 @@ fn supported_new_native_fields_have_schema_and_owner_metadata() {
     for (owner, key, field_type) in [
         (&text, TextInputBase::ALIGN_VALUE_PROPERTY_KEY, 0),
         (&text, TextInputBase::VERTICAL_ALIGN_VALUE_PROPERTY_KEY, 0),
+        (&text, TextInputBase::MAX_CHARACTERS_PROPERTY_KEY, 0),
+        (&text, TextInputBase::MAX_LINES_PROPERTY_KEY, 0),
         (&text, TextInputBase::OBSCURED_PROPERTY_KEY, 4),
         (&script, ScriptModuleAssetBase::LANGUAGE_PROPERTY_KEY, 0),
     ] {

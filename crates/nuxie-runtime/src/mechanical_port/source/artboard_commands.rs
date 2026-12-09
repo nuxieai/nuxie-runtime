@@ -1594,7 +1594,7 @@ pub(super) const SET_CLASSES: &[(&str, SetClass, &[&str])] = &[
     ("ScrollConstraint", SetClass::Tree, &["dragMultiplier", "interactive", "physicsTypeValue", "scrollFlags", "snap", "threshold"]),
     ("ScrollPhysics", SetClass::Tree, &["constraintId"]),
     ("Text", SetClass::Tree, &["fitFromBaseline", "textRunListSource", "verticalAlignValue", "wrapValue"]),
-    ("TextInput", SetClass::Tree, &["alignValue", "multiline", "obscured", "selectAllOnFocus", "selectionRadius", "text", "verticalAlignValue"]),
+    ("TextInput", SetClass::Tree, &["alignValue", "maxCharacters", "maxLines", "multiline", "obscured", "selectAllOnFocus", "selectionRadius", "text", "verticalAlignValue"]),
     ("TextStyle", SetClass::Tree, &["fontAssetId"]),
     ("TextStyleFeature", SetClass::Tree, &["featureValue", "tag"]),
     ("TextStyleGlobal", SetClass::Tree, &["artboardId"]),

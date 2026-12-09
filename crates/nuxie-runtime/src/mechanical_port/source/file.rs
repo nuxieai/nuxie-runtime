@@ -231,6 +231,18 @@ impl std::fmt::Display for AssetRegisterError {
 
 impl std::error::Error for AssetRegisterError {}
 
+/// Outcome of [`File::sync_script_asset_with_rollback`].
+pub struct SyncedScriptAsset {
+    /// Name of the utility module (`is_module == true`) that completed during
+    /// this call, if any. Pass to [`File::retry_pending_script_dependents`]
+    /// once the registration is committed.
+    pub completed_module: Option<String>,
+    /// Previous cached module state (`_MODULES` and processor bytecode) when a
+    /// utility module was replaced, allowing the caller to restore it if a
+    /// post-call resource guard trips.
+    pub previous_module: Option<(String, Box<dyn std::any::Any>)>,
+}
+
 /// Rollback token returned by [`File::register_script_with_rollback`] and
 /// [`File::register_script_with_host_authorization_with_rollback`]. Pass to
 /// [`File::rollback_script_registration`] if subsequent scripting VM
@@ -1916,14 +1928,14 @@ impl File {
 
     /// Synchronize a single script asset at `index` on `file` with its
     /// already-attached scripting VM without executing unrelated scripts or
-    /// rescanning shaders. Returns an optional `(module_name, previous_value)`
-    /// rollback token when a utility module's `_MODULES` entry was replaced,
-    /// allowing the caller to restore `_MODULES` if post-call resource limits
-    /// trip.
+    /// rescanning shaders. Returns a [`SyncedScriptAsset`] containing any
+    /// completed utility module name (for [`Self::retry_pending_script_dependents`])
+    /// and an optional rollback token if a utility module's cached state was
+    /// replaced.
     pub fn sync_script_asset_with_rollback(
         file: &RuntimeFileHandle,
         index: u32,
-    ) -> Result<Option<(String, Box<dyn std::any::Any>)>, String> {
+    ) -> Result<SyncedScriptAsset, String> {
         let (require_signed_scripts, vm, factory, script) = file.with_file(|file| {
             (
                 file.require_signed_scripts,
@@ -1932,11 +1944,15 @@ impl File {
                 file.file_assets.get(index as usize).cloned(),
             )
         });
+        let empty = || SyncedScriptAsset {
+            completed_module: None,
+            previous_module: None,
+        };
         let Some(vm) = vm else {
-            return Ok(None);
+            return Ok(empty());
         };
         let Some(script) = script else {
-            return Ok(None);
+            return Ok(empty());
         };
         let Some((name, bytes, is_module, dependencies)) = script
             .with_downcast::<ScriptAsset, _>(|script_asset| {
@@ -1959,7 +1975,7 @@ impl File {
             })
             .flatten()
         else {
-            return Ok(None);
+            return Ok(empty());
         };
         vm.with_vm_mut(|vm| {
             factory.with_factory_mut(|factory| vm.route_to_import_factory(factory))
@@ -2003,7 +2019,7 @@ impl File {
                         .add_missing_dependency(dependency);
                 }
             });
-            return Ok(None);
+            return Ok(empty());
         }
         script.with_downcast_mut::<ScriptAsset, _>(|script| {
             for dependency in script.module_details().missing_dependencies() {
@@ -2018,13 +2034,122 @@ impl File {
             }
             script.registration_complete_native(result.program);
         });
-        Ok(previous_module.map(|previous| (name, previous)))
+        Ok(SyncedScriptAsset {
+            completed_module: is_module.then(|| name.clone()),
+            previous_module: previous_module.map(|previous| (name, previous)),
+        })
+    }
+
+    /// Best-effort retry of pending scripts whose `missing_dependencies` waited
+    /// on `available_module` (and transitively on any utility modules unlocked
+    /// by those retries). Never touches unrelated unregistered scripts with no
+    /// missing dependencies.
+    pub fn retry_pending_script_dependents(file: &RuntimeFileHandle, available_module: &str) {
+        let (require_signed_scripts, vm, factory) = file.with_file(|file| {
+            (
+                file.require_signed_scripts,
+                file.scripting_vm.clone(),
+                file.factory.clone(),
+            )
+        });
+        let Some(vm) = vm else {
+            return;
+        };
+        vm.with_vm_mut(|vm| {
+            factory.with_factory_mut(|factory| vm.route_to_import_factory(factory))
+        });
+        let mut newly_available = vec![available_module.to_owned()];
+        while !newly_available.is_empty() {
+            let candidates: Vec<(String, Vec<u8>, CoreHandle, bool, Vec<String>)> =
+                file.with_file(|file| {
+                    file.file_assets
+                        .iter()
+                        .filter_map(|asset| {
+                            asset
+                                .with_downcast::<ScriptAsset, _>(|script_asset| {
+                                    if !Self::accepts_script(
+                                        require_signed_scripts,
+                                        script_asset.verified(),
+                                    ) || script_asset.is_script_registered()
+                                    {
+                                        return None;
+                                    }
+                                    let deps = script_asset.module_details().missing_dependencies();
+                                    if deps.is_empty()
+                                        || !newly_available.iter().any(|avail| deps.contains(avail))
+                                    {
+                                        return None;
+                                    }
+                                    Some((
+                                        script_asset.module_name(),
+                                        script_asset.module_bytecode().to_vec(),
+                                        asset.clone(),
+                                        script_asset.is_module(),
+                                        deps.into_iter().collect(),
+                                    ))
+                                })
+                                .flatten()
+                        })
+                        .collect()
+                });
+            newly_available.clear();
+            if candidates.is_empty() {
+                break;
+            }
+            let modules: Vec<_> = candidates
+                .iter()
+                .map(
+                    |(dep_name, dep_bytes, _, dep_is_module, deps)| ScriptAssetRegistration {
+                        name: dep_name,
+                        bytecode: dep_bytes,
+                        is_protocol: !dep_is_module,
+                        missing_dependencies: deps.clone(),
+                    },
+                )
+                .collect();
+            let results = vm.with_vm_mut(|vm| vm.register_script_assets(&modules));
+            assert_eq!(
+                results.len(),
+                candidates.len(),
+                "registration returns each pending dependent's result"
+            );
+            for ((dep_name, _, dep_script, dep_is_module, _), dep_result) in
+                candidates.into_iter().zip(results)
+            {
+                if let Some(error) = &dep_result.error {
+                    eprintln!("{dep_name}: {error}");
+                }
+                dep_script.with_downcast_mut::<ScriptAsset, _>(|script| {
+                    for dependency in script.module_details().missing_dependencies() {
+                        script
+                            .module_details_mut()
+                            .clear_missing_dependency(&dependency);
+                    }
+                    for dependency in dep_result.missing_dependencies {
+                        script
+                            .module_details_mut()
+                            .add_missing_dependency(dependency);
+                    }
+                    if dep_result.completed {
+                        script.registration_complete_native(dep_result.program);
+                    }
+                });
+                if dep_result.completed && dep_is_module {
+                    newly_available.push(dep_name);
+                }
+            }
+        }
     }
 
     /// Synchronize a single script asset at `index` on `file` with its
-    /// already-attached scripting VM.
+    /// already-attached scripting VM, then retry any pending dependents
+    /// unlocked if it was a utility module.
     pub fn sync_script_asset(file: &RuntimeFileHandle, index: u32) -> Result<(), String> {
-        Self::sync_script_asset_with_rollback(file, index).map(|_| ())
+        let synced = Self::sync_script_asset_with_rollback(file, index)?;
+        if let Some(module_name) = synced.completed_module {
+            Self::retry_pending_script_dependents(file, &module_name);
+        }
+        Ok(())
     }
 
     pub fn set_scripting_vm(&mut self, vm: Option<RuntimeScriptingVmHandle>) {

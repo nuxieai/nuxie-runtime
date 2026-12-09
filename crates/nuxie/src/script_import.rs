@@ -183,9 +183,16 @@ impl ScriptedFile {
             .map_err(|error| anyhow::anyhow!(error.to_string()));
         drop(cycle);
         match (sync_result, resource_result) {
-            (Ok(_), Ok(())) => Ok(()),
-            (Ok(previous_module), Err(error)) => {
-                if let Some((module_name, previous)) = previous_module {
+            (Ok(synced), Ok(())) => {
+                if let Some(module_name) = synced.completed_module {
+                    self.begin_script_cycle();
+                    let _retry_cycle = SyncCycle(self);
+                    nuxie_runtime::File::retry_pending_script_dependents(&self.file, &module_name);
+                }
+                Ok(())
+            }
+            (Ok(synced), Err(error)) => {
+                if let Some((module_name, previous)) = synced.previous_module {
                     ScriptingVm::restore_cached_module(&*self.installed.vm, &module_name, previous);
                 }
                 self.file
@@ -1476,6 +1483,65 @@ end
             );
         }
         assert_eq!(read_util_value(), 2);
+
+        // Registering a dependent script before its utility module leaves it
+        // pending, and registering the utility module later retries and
+        // completes the pending dependent automatically.
+        let dep_consumer = compile_luau_envelope(
+            br#"
+local late_mod = require("late_mod")
+return function()
+    return {
+        init = function(self) return late_mod.ready == true end,
+        draw = function(self, renderer) end,
+    }
+end
+"#,
+        );
+        let late_mod_bytes = compile_luau_envelope(b"return { ready = true }");
+        // SAFETY: test-owned compiled Luau payloads.
+        unsafe {
+            assert_eq!(
+                scripted
+                    .register_script_with_host_authorization("consumer.luau", &dep_consumer)
+                    .expect("pending consumer registers without error"),
+                (4, true)
+            );
+        }
+        let consumer_handle = file
+            .with_file(|inner| inner.assets().get(4).cloned())
+            .expect("consumer");
+        assert!(
+            consumer_handle.with_downcast::<ScriptAsset, _>(
+                |s| !s.is_script_registered() && !s.has_generator()
+            ) == Some(true),
+            "consumer must wait while late_mod is missing"
+        );
+        // Seed `late_mod` as a utility module (`is_module == true`) and sync it.
+        file.with_file_mut(|inner| {
+            // SAFETY: test-owned compiled Luau bytecode.
+            let (idx, is_new) =
+                unsafe { inner.register_script_with_host_authorization("late_mod", &util_v1) }
+                    .expect("insert late_mod slot");
+            assert_eq!((idx, is_new), (5, true));
+            let handle = inner.assets().get(5).cloned().expect("late_mod asset");
+            handle.with_downcast_mut::<ScriptAsset, _>(|script| script.set_is_module(true));
+        });
+        // SAFETY: test-owned compiled Luau bytecode.
+        unsafe {
+            assert_eq!(
+                scripted
+                    .register_script_with_host_authorization("late_mod", &late_mod_bytes)
+                    .expect("registering late_mod succeeds and unlocks consumer"),
+                (5, false)
+            );
+        }
+        assert!(
+            consumer_handle
+                .with_downcast::<ScriptAsset, _>(|s| s.is_script_registered() && s.has_generator())
+                == Some(true),
+            "registering late_mod must retry and complete pending dependent consumer.luau"
+        );
     }
 }
 

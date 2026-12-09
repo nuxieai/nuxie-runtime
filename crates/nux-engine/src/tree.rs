@@ -27,6 +27,7 @@ pub enum NodeKind {
     Clip = 14,
     Other = 15,
     CssStyle = 16,
+    PaintColor = 17,
 }
 
 impl NodeKind {
@@ -60,7 +61,10 @@ impl NodeKind {
         if def.is_a("Path") {
             return Some(Self::Path);
         }
-        if def.is_a("ShapePaint") || def.is_a("SolidColor") || def.is_a("LinearGradient") {
+        if def.is_a("SolidColor") {
+            return Some(Self::PaintColor);
+        }
+        if def.is_a("ShapePaint") || def.is_a("LinearGradient") {
             return Some(Self::Paint);
         }
         if def.is_a("TextValueRun") {

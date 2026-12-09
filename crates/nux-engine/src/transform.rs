@@ -195,11 +195,17 @@ impl TransformTable {
                 let scale_x = self.scale_x.get(i).copied().unwrap_or(1.0);
                 let scale_y = self.scale_y.get(i).copied().unwrap_or(1.0);
 
-                // Matches TransformComponent::update_transform_state bit-for-bit.
-                let mut local = Mat2D::from_rotation(rotation);
-                local[4] = x;
-                local[5] = y;
-                local.scale_by_values(scale_x, scale_y);
+                // Matches TransformComponent::update_transform_state bit-for-bit,
+                // with a zero-rotation fast path that avoids trig and `-0.0`.
+                let local = if rotation == 0.0 {
+                    Mat2D::new(scale_x, 0.0, 0.0, scale_y, x, y)
+                } else {
+                    let mut m = Mat2D::from_rotation(rotation);
+                    m[4] = x;
+                    m[5] = y;
+                    m.scale_by_values(scale_x, scale_y);
+                    m
+                };
                 if let Some(slot) = self.local.get_mut(i) {
                     *slot = local;
                 }

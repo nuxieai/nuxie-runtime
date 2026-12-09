@@ -10,6 +10,10 @@ use nux_engine::scene::{
     ApplyError, PROP_NODE_X, PROP_NODE_Y, PROP_OPACITY, PROP_PARENT_ID, PROP_ROTATION,
     PROP_SCALE_X, PROP_SCALE_Y, TYPE_LAYOUT_COMPONENT,
 };
+use nux_engine::shape::{
+    PROP_PATH_HEIGHT, PROP_PATH_WIDTH, PROP_SOLID_COLOR_VALUE, PROP_STROKE_THICKNESS, TYPE_ELLIPSE,
+    TYPE_FILL, TYPE_RECTANGLE, TYPE_SHAPE, TYPE_SOLID_COLOR, TYPE_STROKE,
+};
 use nux_engine::{LayoutRect, ObjectRef as DodRef, Scene};
 use nux_kernels::css_layout::keys as css_keys;
 use nuxie_binary::BinaryWriter;
@@ -68,7 +72,7 @@ fn minimal_riv(w: f32, h: f32, css_root: bool) -> Vec<u8> {
 }
 
 struct LegacyHarness {
-    _factory: PersistentFactory<RecordingFactory>,
+    factory: PersistentFactory<RecordingFactory>,
     _file: RuntimeFileHandle,
     board: ArtboardInstance,
     playback: Playback,
@@ -92,7 +96,7 @@ impl LegacyHarness {
         .expect("minimal riv imports");
         let board = ArtboardInstance::from_native(file.clone(), 0).expect("artboard 0");
         Self {
-            _factory: factory,
+            factory,
             _file: file,
             board,
             playback: Playback::StaticArtboard,
@@ -180,6 +184,17 @@ impl LegacyHarness {
                 }
             })
             .expect("handle readable")
+    }
+
+    fn draw_stream(&mut self) -> String {
+        self.factory.borrow_mut().clear();
+        let mut renderer = self.factory.borrow().make_renderer();
+        self.board.native_handle().draw(&mut renderer);
+        self.factory
+            .borrow()
+            .canonical_recording()
+            .stream()
+            .to_owned()
     }
 }
 
@@ -537,4 +552,127 @@ fn differential_css_flexbox_layout_swap_resize_and_drop() {
     legacy.advance(1.0 / 60.0);
     dod.advance(1.0 / 60.0);
     assert_parity("post-drop", &legacy, &dod, &[1, 10, 30, 40, 100, 110]);
+}
+
+/// Strip monotonic canonical resource `id=<n>,` prefixes inside `path={id=...,`
+/// and `paint={id=...,` so legacy's artboard-clip path ID offset doesn't mask
+/// exact geometry/paint/fillRule equality.
+fn strip_canonical_ids(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(idx) = rest.find("{id=") {
+        out.push_str(&rest[..idx + 1]);
+        let after = &rest[idx + 4..];
+        if let Some(comma) = after.find(',') {
+            rest = &after[comma + 1..];
+        } else {
+            out.push_str("id=");
+            rest = after;
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Extract the canonical drawn `(transform, drawPath)` sequence from a
+/// `RecordingFactory::canonical_recording()` stream.
+///
+/// Each `drawPath` line carries the full resolved path (`fillRule`, verbs, control points)
+/// and paint (`style`, `color`, `thickness`, `join`, `cap`, `feather`, `blendMode`, `shader`).
+fn extract_drawn_shapes(canonical_stream: &str) -> Vec<(String, String)> {
+    let mut current_transform = String::from("identity");
+    let mut stack: Vec<String> = Vec::new();
+    let mut drawn = Vec::new();
+
+    for line in canonical_stream.lines() {
+        let line = line.trim();
+        if line == "save" {
+            stack.push(current_transform.clone());
+        } else if line == "restore" {
+            if let Some(prev) = stack.pop() {
+                current_transform = prev;
+            }
+        } else if line.starts_with("transform ") {
+            current_transform = line.to_string();
+        } else if line.starts_with("drawPath ") {
+            drawn.push((current_transform.clone(), strip_canonical_ids(line)));
+        }
+    }
+    drawn
+}
+
+#[test]
+fn differential_shape_draw_stream_parity() {
+    let mut legacy = LegacyHarness::with_size(400.0, 400.0, true);
+    let mut dod = Scene::with_size(400.0, 400.0);
+    dod.set_root_css_property(css_keys::DISPLAY, BorrowedValue::Unsigned(1));
+    dod.set_root_css_property(css_keys::FLEX_DIRECTION, BorrowedValue::Unsigned(2));
+
+    // Build two CSS-laid-out boxes, each holding a Shape (filled Rectangle + stroked Ellipse).
+    let mut b = NxcbBuilder::new();
+    b.create(1, TYPE_LAYOUT_COMPONENT, Some(ROOT_DOD), None)
+        .create(2, TYPE_LAYOUT_STYLE, Some(DodRef::Id(1)), None)
+        .set_id(DodRef::Id(1), PROP_LAYOUT_STYLE_ID, DodRef::Id(2))
+        .create(3, css_keys::LAYOUT_CSS_STYLE, Some(DodRef::Id(1)), None)
+        .set_unsigned(DodRef::Id(3), css_keys::DISPLAY, 1)
+        .set_unsigned(DodRef::Id(3), css_keys::HEIGHT_KIND, 1)
+        .set_number(DodRef::Id(3), css_keys::HEIGHT_KIND + 1, 80.0)
+        .create(4, TYPE_SHAPE, Some(DodRef::Id(1)), None)
+        .set_number(DodRef::Id(4), PROP_NODE_X, 50.0)
+        .set_number(DodRef::Id(4), PROP_NODE_Y, 40.0)
+        .set_number(DodRef::Id(4), PROP_OPACITY, 0.5)
+        .create(5, TYPE_RECTANGLE, Some(DodRef::Id(4)), None)
+        .set_number(DodRef::Id(5), PROP_PATH_WIDTH, 100.0)
+        .set_number(DodRef::Id(5), PROP_PATH_HEIGHT, 40.0)
+        .create(6, TYPE_FILL, Some(DodRef::Id(4)), None)
+        .create(7, TYPE_SOLID_COLOR, Some(DodRef::Id(6)), None)
+        .set_color(DodRef::Id(7), PROP_SOLID_COLOR_VALUE, 0xFFFF_3366)
+        .create(
+            10,
+            TYPE_LAYOUT_COMPONENT,
+            Some(ROOT_DOD),
+            Some(DodRef::Id(1)),
+        )
+        .create(11, TYPE_LAYOUT_STYLE, Some(DodRef::Id(10)), None)
+        .set_id(DodRef::Id(10), PROP_LAYOUT_STYLE_ID, DodRef::Id(11))
+        .create(12, css_keys::LAYOUT_CSS_STYLE, Some(DodRef::Id(10)), None)
+        .set_unsigned(DodRef::Id(12), css_keys::DISPLAY, 1)
+        .set_unsigned(DodRef::Id(12), css_keys::HEIGHT_KIND, 1)
+        .set_number(DodRef::Id(12), css_keys::HEIGHT_KIND + 1, 60.0)
+        .create(13, TYPE_SHAPE, Some(DodRef::Id(10)), None)
+        .set_number(DodRef::Id(13), PROP_NODE_X, 30.0)
+        .set_number(DodRef::Id(13), PROP_NODE_Y, 30.0)
+        .create(14, TYPE_ELLIPSE, Some(DodRef::Id(13)), None)
+        .set_number(DodRef::Id(14), PROP_PATH_WIDTH, 40.0)
+        .set_number(DodRef::Id(14), PROP_PATH_HEIGHT, 20.0)
+        .create(15, TYPE_STROKE, Some(DodRef::Id(13)), None)
+        .set_number(DodRef::Id(15), PROP_STROKE_THICKNESS, 3.0)
+        .create(16, TYPE_SOLID_COLOR, Some(DodRef::Id(15)), None)
+        .set_color(DodRef::Id(16), PROP_SOLID_COLOR_VALUE, 0xFF11_88FF);
+
+    let buf = b.finish();
+    legacy.apply_nxcb(&buf).expect("legacy shapes");
+    dod.apply_command_buffer(&buf).expect("dod shapes");
+    legacy.advance(1.0 / 60.0);
+    dod.advance(1.0 / 60.0);
+
+    let legacy_stream = legacy.draw_stream();
+    let mut dod_factory = RecordingFactory::new();
+    let mut dod_renderer = dod_factory.make_renderer();
+    let draw_stats = dod.draw(&mut dod_renderer, &mut dod_factory);
+    assert_eq!(draw_stats.draw.shapes_drawn, 2);
+    let dod_stream = dod_factory.canonical_recording().stream().to_owned();
+
+    let legacy_drawn = extract_drawn_shapes(&legacy_stream);
+    let dod_drawn = extract_drawn_shapes(&dod_stream);
+    assert_eq!(
+        dod_drawn.len(),
+        legacy_drawn.len(),
+        "draw count mismatch:\ndod={dod_drawn:#?}\nlegacy={legacy_drawn:#?}"
+    );
+    assert_eq!(
+        dod_drawn, legacy_drawn,
+        "draw stream mismatch:\ndod={dod_drawn:#?}\nlegacy={legacy_drawn:#?}"
+    );
 }

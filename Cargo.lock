@@ -1211,6 +1211,7 @@ name = "nux-engine"
 version = "0.1.0"
 dependencies = [
  "nux-kernels",
+ "nuxie-render-api",
  "nuxie-schema",
  "taffy",
 ]

@@ -446,7 +446,8 @@ pub(crate) struct OofBoxLayout {
 pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
     tree: &mut Tree,
     candidate: OofCandidate,
-    area_size: Size<f32>,
+    area_width: f32,
+    area_height: Option<f32>,
     area_offset: Point<f32>,
     direction: Direction,
     container_overflow: Point<Overflow>,
@@ -459,13 +460,13 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
     // grid area determined by its grid-placement properties (which falls back to the passed
     // area for `auto` placement)
     #[cfg(feature = "grid")]
-    let (area_size, area_offset) = match grid_owner.map(|owner| tree.get_detailed_layout_info(owner)) {
+    let (area_width, area_height, area_offset) = match grid_owner.map(|owner| tree.get_detailed_layout_info(owner)) {
         Some(DetailedLayoutInfo::Grid(grid_info)) => {
             let area_rect = Rect {
                 left: area_offset.x,
-                right: area_offset.x + area_size.width,
+                right: area_offset.x + area_width,
                 top: area_offset.y,
-                bottom: area_offset.y + area_size.height,
+                bottom: area_offset.y + area_height.unwrap_or(0.0),
             };
             let grid_area = grid_info.resolve_absolute_grid_area(
                 child_style.grid_row(),
@@ -474,14 +475,14 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
                 area_rect,
             );
             (
-                Size { width: grid_area.right - grid_area.left, height: grid_area.bottom - grid_area.top },
+                grid_area.right - grid_area.left,
+                area_height.map(|_| grid_area.bottom - grid_area.top),
                 Point { x: grid_area.left, y: grid_area.top },
             )
         }
-        _ => (area_size, area_offset),
+        _ => (area_width, area_height, area_offset),
     };
-    let area_width = area_size.width;
-    let area_height = area_size.height;
+    let resolve_area = Size { width: Some(area_width), height: area_height };
 
     let margin =
         child_style.margin().map(|margin| margin.resolve_to_option(area_width, |val, basis| tree.calc(val, basis)));
@@ -494,17 +495,22 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
     // Resolve inset
     let left = child_style.inset().left.maybe_resolve(area_width, |val, basis| tree.calc(val, basis));
     let right = child_style.inset().right.maybe_resolve(area_width, |val, basis| tree.calc(val, basis));
-    let top = child_style.inset().top.maybe_resolve(area_height, |val, basis| tree.calc(val, basis));
-    let bottom = child_style.inset().bottom.maybe_resolve(area_height, |val, basis| tree.calc(val, basis));
+    let top = area_height.and_then(|h| child_style.inset().top.maybe_resolve(h, |val, basis| tree.calc(val, basis)));
+    let bottom =
+        area_height.and_then(|h| child_style.inset().bottom.maybe_resolve(h, |val, basis| tree.calc(val, basis)));
 
     // Compute known dimensions from min/max/inherent size styles
     let size_style = child_style.size();
     // nuxie-css: the sizes go through the ratio (`compute::ratio`), as an in-flow box's do. A
     // height the ratio derives is a floor the content can pass when `min-height` is `auto`.
-    let raw_min_size =
-        child_style.min_size().maybe_resolve(area_size, |val, basis| tree.calc(val, basis)).maybe_add(box_sizing_adjustment);
-    let raw_max_size =
-        child_style.max_size().maybe_resolve(area_size, |val, basis| tree.calc(val, basis)).maybe_add(box_sizing_adjustment);
+    let raw_min_size = child_style
+        .min_size()
+        .maybe_resolve(resolve_area, |val, basis| tree.calc(val, basis))
+        .maybe_add(box_sizing_adjustment);
+    let raw_max_size = child_style
+        .max_size()
+        .maybe_resolve(resolve_area, |val, basis| tree.calc(val, basis))
+        .maybe_add(box_sizing_adjustment);
     let ratio = Ratio::of(&child_style, padding_border_sum);
     let floor_height = floors_height(&child_style);
     let through_ratio = |given: Size<Option<f32>>, ratio: Option<Ratio>| {
@@ -513,7 +519,7 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
         (size.maybe_clamp(min_size, max_size), min_size, max_size)
     };
     let (mut known_dimensions, mut min_size, max_size) = through_ratio(
-        size_style.maybe_resolve(area_size, |val, basis| tree.calc(val, basis)).maybe_add(box_sizing_adjustment),
+        size_style.maybe_resolve(resolve_area, |val, basis| tree.calc(val, basis)).maybe_add(box_sizing_adjustment),
         ratio,
     );
 
@@ -535,7 +541,7 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
     drop(child_style);
     // nuxie-css: a ratio box with a height and no width is at least as wide as its content
     // (`ratio::minimum_ratio_width`).
-    if let Some(min) = crate::compute::ratio::minimum_ratio_width(tree, candidate.node, area_size.map(Some), None) {
+    if let Some(min) = crate::compute::ratio::minimum_ratio_width(tree, candidate.node, resolve_area, None) {
         min_size.width = Some(min).maybe_max(min_size.width);
     }
 
@@ -563,8 +569,8 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
         reversed: direction.is_rtl(),
         is_scroll_axis: container_overflow.x.is_scroll_container(),
     };
-    let vertical = OofAxis {
-        cb_size: area_height,
+    let vertical = area_height.map(|cb_height| OofAxis {
+        cb_size: cb_height,
         inset: Line { start: top, end: bottom },
         margin: Line { start: margin.top, end: margin.bottom },
         static_position: static_position.y,
@@ -573,20 +579,28 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
         is_inline: false,
         reversed: false,
         is_scroll_axis: container_overflow.y.is_scroll_container(),
-    };
-    let stretch_fit_size = Size { width: horizontal.stretch_fit_size(), height: vertical.stretch_fit_size() };
+    });
+    let stretch_fit_width = horizontal.stretch_fit_size();
+    let stretch_fit_height = vertical.map(|v| v.stretch_fit_size());
     // The space available to the box's border box is its stretch-fit size (the IMCB minus its
     // non-auto margins). The available space for a table never exceeds that of the containing
     // block (minus the margins) <https://www.w3.org/TR/css-tables-3/#abspos>
-    let mut available_space = stretch_fit_size;
+    let mut available_width = stretch_fit_width;
+    let mut available_height = stretch_fit_height;
     if is_table {
         let non_auto_margin = margin.map(|m| m.unwrap_or(0.0));
-        available_space = available_space.f32_min(Size {
-            width: f32_max(area_width - non_auto_margin.horizontal_axis_sum(), 0.0),
-            height: f32_max(area_height - non_auto_margin.vertical_axis_sum(), 0.0),
-        });
+        available_width = available_width.min(f32_max(area_width - non_auto_margin.horizontal_axis_sum(), 0.0));
+        if let (Some(avail_h), Some(cb_h)) = (available_height.as_mut(), area_height) {
+            *avail_h = (*avail_h).min(f32_max(cb_h - non_auto_margin.vertical_axis_sum(), 0.0));
+        }
     }
-    let available_space = available_space.maybe_clamp(min_size, max_size).map(AvailableSpace::Definite);
+    let available_space = Size {
+        width: AvailableSpace::Definite(available_width.maybe_clamp(min_size.width, max_size.width)),
+        height: match available_height {
+            Some(h) => AvailableSpace::Definite(h.maybe_clamp(min_size.height, max_size.height)),
+            None => AvailableSpace::MaxContent,
+        },
+    };
 
     // Resolve any sizing keywords (min-content, max-content, fit-content, fit-content(...),
     // stretch) in the size styles. An explicitly sized axis takes precedence over the
@@ -597,7 +611,7 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
             candidate.node,
             &mut known_dimensions,
             size_style,
-            area_size,
+            resolve_area,
             Rect { left, right, top, bottom },
             margin,
             SizingMode::ContentSize,
@@ -622,16 +636,16 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
     let ratio_gives_height = ratio.is_some() && floor_height && known_dimensions.width.is_some();
     let stretch_height = known_dimensions.height.is_none()
         && !ratio_gives_height
-        && vertical.is_stretch_sized(is_replaced, is_table);
+        && vertical.is_some_and(|v| v.is_stretch_sized(is_replaced, is_table));
     let both_explicit_stretch =
-        horizontal.alignment == OofAlignment::Stretch && vertical.alignment == OofAlignment::Stretch;
+        horizontal.alignment == OofAlignment::Stretch && vertical.is_some_and(|v| v.alignment == OofAlignment::Stretch);
     let stretch_ratio = if stretch_width && stretch_height && both_explicit_stretch { None } else { ratio };
     if stretch_width {
         if is_table {
             // A table cannot be stretched smaller than its content: stretch-fit is a minimum
-            min_size.width = Some(f32_max(min_size.width.unwrap_or(0.0), stretch_fit_size.width));
+            min_size.width = Some(f32_max(min_size.width.unwrap_or(0.0), stretch_fit_width));
         } else {
-            known_dimensions.width = Some(stretch_fit_size.width);
+            known_dimensions.width = Some(stretch_fit_width);
             let (size, min, _) = through_ratio(known_dimensions, stretch_ratio);
             known_dimensions = size;
             min_size.height = min.height;
@@ -640,25 +654,27 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
     let stretch_height =
         stretch_height && !(stretch_ratio.is_some() && floor_height && known_dimensions.width.is_some());
     if known_dimensions.height.is_none() && stretch_height {
-        if is_table {
-            min_size.height = Some(f32_max(min_size.height.unwrap_or(0.0), stretch_fit_size.height));
-        } else {
-            // An explicitly stretched height stays as stretched.
-            let width_is_from_ratio = known_dimensions.width.is_none()
-                && stretch_ratio.is_some()
-                && vertical.alignment != OofAlignment::Stretch;
-            known_dimensions.height = Some(stretch_fit_size.height);
-            // A height that is now given takes no minimum from `min-width`.
-            let (size, min, _) = through_ratio(known_dimensions, stretch_ratio);
-            known_dimensions = size;
-            min_size.height = min.height;
-            // nuxie-css: a width the stretched height gives through the ratio is clamped by
-            // min/max-width, and the clamped width gives the height back (Chrome).
-            if let (Some(width), Some(ratio)) = (known_dimensions.width.filter(|_| width_is_from_ratio), stretch_ratio) {
-                if width != ratio.width(stretch_fit_size.height) {
-                    let (size, min, _) = through_ratio(Size { width: Some(width), height: None }, stretch_ratio);
-                    known_dimensions = size;
-                    min_size.height = min.height;
+        if let (Some(vertical), Some(stretch_fit_height)) = (vertical, stretch_fit_height) {
+            if is_table {
+                min_size.height = Some(f32_max(min_size.height.unwrap_or(0.0), stretch_fit_height));
+            } else {
+                // An explicitly stretched height stays as stretched.
+                let width_is_from_ratio = known_dimensions.width.is_none()
+                    && stretch_ratio.is_some()
+                    && vertical.alignment != OofAlignment::Stretch;
+                known_dimensions.height = Some(stretch_fit_height);
+                // A height that is now given takes no minimum from `min-width`.
+                let (size, min, _) = through_ratio(known_dimensions, stretch_ratio);
+                known_dimensions = size;
+                min_size.height = min.height;
+                // nuxie-css: a width the stretched height gives through the ratio is clamped by
+                // min/max-width, and the clamped width gives the height back (Chrome).
+                if let (Some(width), Some(ratio)) = (known_dimensions.width.filter(|_| width_is_from_ratio), stretch_ratio) {
+                    if width != ratio.width(stretch_fit_height) {
+                        let (size, min, _) = through_ratio(Size { width: Some(width), height: None }, stretch_ratio);
+                        known_dimensions = size;
+                        min_size.height = min.height;
+                    }
                 }
             }
         }
@@ -683,7 +699,7 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
                     LayoutInput {
                         known_dimensions,
                         known_dimensions_are_definite: Size { width: true, height: true },
-                        parent_size: area_size.map(Some),
+                        parent_size: resolve_area,
                         available_space,
                         sizing_mode: SizingMode::ContentSize,
                         axis: RequestedAxis::Both,
@@ -709,7 +725,7 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
     let layout_input = LayoutInput {
         known_dimensions: final_size.map(Some),
         known_dimensions_are_definite: Size { width: true, height: height_is_definite },
-        parent_size: area_size.map(Some),
+        parent_size: resolve_area,
         available_space,
         sizing_mode: SizingMode::ContentSize,
         axis: RequestedAxis::Both,
@@ -721,7 +737,10 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
 
     // Resolve auto margins <https://www.w3.org/TR/css-position-3/#abspos-margins>
     let horizontal_margin = horizontal.resolve_margins(final_size.width);
-    let vertical_margin = vertical.resolve_margins(final_size.height);
+    let vertical_margin = match vertical {
+        Some(v) => v.resolve_margins(final_size.height),
+        None => Line { start: margin.top.unwrap_or(0.0), end: margin.bottom.unwrap_or(0.0) },
+    };
     let resolved_margin = Rect {
         left: horizontal_margin.start,
         right: horizontal_margin.end,
@@ -732,7 +751,10 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
     // Align the margin box within the IMCB <https://www.w3.org/TR/css-position-3/#abspos-alignment>
     let location = Point {
         x: horizontal.position(final_size.width, horizontal_margin) + area_offset.x,
-        y: vertical.position(final_size.height, vertical_margin) + area_offset.y,
+        y: match vertical {
+            Some(v) => v.position(final_size.height, vertical_margin) + area_offset.y,
+            None => area_offset.y + vertical_margin.start,
+        },
     };
 
     // Note: axis intentionally switched here as scrollbars take up space in the opposite axis
@@ -800,6 +822,38 @@ pub(crate) fn perform_oof_layout(
     hoisted: &mut Vec<NodeId>,
     unclaimed: &mut OofCandidates,
 ) -> Rect<f32> {
+    perform_oof_layout_with_optional_height(
+        tree,
+        node_id,
+        candidates,
+        area_size.width,
+        Some(area_size.height),
+        area_offset,
+        direction,
+        claims,
+        container_overflow,
+        hoisted,
+        unclaimed,
+    )
+}
+
+/// Lay out out-of-flow candidates against an area whose width is definite and whose height may be
+/// indefinite (`None`, offering `AvailableSpace::MaxContent` vertically so intrinsic-height probes
+/// do not feed `Definite(0.0)` into out-of-flow boxes).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn perform_oof_layout_with_optional_height(
+    tree: &mut impl LayoutContainingBlock,
+    node_id: NodeId,
+    candidates: &[OofCandidate],
+    area_width: f32,
+    area_height: Option<f32>,
+    area_offset: Point<f32>,
+    direction: Direction,
+    claims: ContainingBlockClaims,
+    container_overflow: Point<Overflow>,
+    hoisted: &mut Vec<NodeId>,
+    unclaimed: &mut OofCandidates,
+) -> Rect<f32> {
     #[cfg_attr(not(feature = "content_size"), allow(unused_mut))]
     let mut absolute_overflow_rect = Rect::ZERO;
 
@@ -841,7 +895,8 @@ pub(crate) fn perform_oof_layout(
         } = layout_oof_box(
             tree,
             candidate,
-            area_size,
+            area_width,
+            area_height,
             area_offset,
             direction,
             container_overflow,
@@ -871,7 +926,7 @@ pub(crate) fn perform_oof_layout(
             // Location is measured from the scroll origin (the inline-start edge: right side in RTL)
             let relative_location = if direction.is_rtl() {
                 Point {
-                    x: area_size.width - (location.x - area_offset.x) - final_size.width,
+                    x: area_width - (location.x - area_offset.x) - final_size.width,
                     y: location.y - area_offset.y,
                 }
             } else {

@@ -67,39 +67,43 @@ pub(crate) fn resolve_absolute_sizing_keywords(
     node: NodeId,
     known_dimensions: &mut Size<Option<f32>>,
     size_style: Size<Dimension>,
-    area_size: Size<f32>,
+    area_size: Size<Option<f32>>,
     inset: Rect<Option<f32>>,
     margin: Rect<Option<f32>>,
     sizing_mode: SizingMode,
 ) {
     let stretch_size = Size {
-        width: f32_max(
-            area_size.width
-                - inset.left.unwrap_or(0.0)
-                - inset.right.unwrap_or(0.0)
-                - margin.left.unwrap_or(0.0)
-                - margin.right.unwrap_or(0.0),
-            0.0,
-        ),
-        height: f32_max(
-            area_size.height
-                - inset.top.unwrap_or(0.0)
-                - inset.bottom.unwrap_or(0.0)
-                - margin.top.unwrap_or(0.0)
-                - margin.bottom.unwrap_or(0.0),
-            0.0,
-        ),
+        width: area_size.width.map(|width| {
+            f32_max(
+                width
+                    - inset.left.unwrap_or(0.0)
+                    - inset.right.unwrap_or(0.0)
+                    - margin.left.unwrap_or(0.0)
+                    - margin.right.unwrap_or(0.0),
+                0.0,
+            )
+        }),
+        height: area_size.height.map(|height| {
+            f32_max(
+                height
+                    - inset.top.unwrap_or(0.0)
+                    - inset.bottom.unwrap_or(0.0)
+                    - margin.top.unwrap_or(0.0)
+                    - margin.bottom.unwrap_or(0.0),
+                0.0,
+            )
+        }),
     };
 
     let keyword_width = if known_dimensions.width.is_none() {
-        resolve_sizing_keyword(size_style.width, Some(stretch_size.width), Some(area_size.width), |val, basis| {
+        resolve_sizing_keyword(size_style.width, stretch_size.width, area_size.width, |val, basis| {
             tree.calc(val, basis)
         })
     } else {
         None
     };
     let keyword_height = if known_dimensions.height.is_none() {
-        resolve_sizing_keyword(size_style.height, Some(stretch_size.height), Some(area_size.height), |val, basis| {
+        resolve_sizing_keyword(size_style.height, stretch_size.height, area_size.height, |val, basis| {
             tree.calc(val, basis)
         })
     } else {
@@ -115,7 +119,7 @@ pub(crate) fn resolve_absolute_sizing_keywords(
             let measured_size = tree.measure_child_size_both(
                 node,
                 Size::NONE,
-                area_size.map(Some),
+                area_size,
                 Size { width: available_width, height: available_height },
                 sizing_mode,
                 Line::FALSE,
@@ -129,8 +133,11 @@ pub(crate) fn resolve_absolute_sizing_keywords(
                     SizingKeywordResolution::Measure(available_width) => tree.measure_child_size(
                         node,
                         *known_dimensions,
-                        area_size.map(Some),
-                        Size { width: available_width, height: AvailableSpace::Definite(stretch_size.height) },
+                        area_size,
+                        Size {
+                            width: available_width,
+                            height: stretch_size.height.map_or(AvailableSpace::MaxContent, AvailableSpace::Definite),
+                        },
                         sizing_mode,
                         AbsoluteAxis::Horizontal,
                         Line::FALSE,
@@ -143,12 +150,12 @@ pub(crate) fn resolve_absolute_sizing_keywords(
                     SizingKeywordResolution::Measure(available_height) => tree.measure_child_size(
                         node,
                         *known_dimensions,
-                        area_size.map(Some),
+                        area_size,
                         Size {
                             width: known_dimensions
                                 .width
-                                .map(AvailableSpace::Definite)
-                                .unwrap_or(AvailableSpace::Definite(stretch_size.width)),
+                                .or(stretch_size.width)
+                                .map_or(AvailableSpace::MaxContent, AvailableSpace::Definite),
                             height: available_height,
                         },
                         sizing_mode,

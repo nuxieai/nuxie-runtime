@@ -119,7 +119,8 @@ pub fn compute_root_layout(
         let oof::OofBoxLayout { layout, surfaced, .. } = oof::layout_oof_box(
             tree,
             candidate,
-            area_size,
+            area_size.width,
+            Some(area_size.height),
             Point::ZERO,
             direction,
             // The initial containing block is not a scroll container
@@ -172,6 +173,54 @@ pub fn compute_root_layout(
             area_offset,
             direction,
             // The root is the initial containing block and claims all remaining candidates
+            ContainingBlockClaims::ALL,
+            overflow,
+            &mut hoisted,
+            &mut unclaimed,
+        );
+        debug_assert!(unclaimed.is_empty(), "the root positioning pass must claim all remaining candidates");
+        if !root_is_cached {
+            tree.add_hoisted_children(root, &hoisted);
+        }
+    }
+}
+
+/// nuxie-css: lay out `root` at `(Definite(available_width), MaxContent)` and position any
+/// out-of-flow candidates bubbled to `root` against `root`'s padding-box width with an
+/// indefinite (`MaxContent`) vertical containing block instead of `root`'s zero flow height.
+pub fn compute_root_layout_indefinite_oof_height(
+    tree: &mut (impl crate::tree::LayoutContainingBlock + CacheTree),
+    root: NodeId,
+    available_width: f32,
+) {
+    let direction = tree.get_core_container_style(root).direction();
+    let mut root_is_cached = false;
+    let available_space =
+        Size { width: AvailableSpace::Definite(available_width), height: AvailableSpace::MaxContent };
+    let (layout, candidates) = compute_in_flow_root_layout(tree, root, available_space, &mut root_is_cached);
+
+    if !candidates.is_empty() {
+        let overflow = tree.get_core_container_style(root).overflow();
+        let area_inset = layout.border
+            + crate::geometry::Rect {
+                left: 0.0,
+                right: layout.scrollbar_size.width,
+                top: 0.0,
+                bottom: layout.scrollbar_size.height,
+            };
+        let area_width = (layout.size.width - area_inset.horizontal_axis_sum()).max(0.0);
+        let area_offset = Point { x: area_inset.left, y: area_inset.top };
+
+        let mut hoisted: Vec<NodeId> = Vec::new();
+        let mut unclaimed = OofCandidates::new();
+        oof::perform_oof_layout_with_optional_height(
+            tree,
+            root,
+            candidates.as_slice(),
+            area_width,
+            None,
+            area_offset,
+            direction,
             ContainingBlockClaims::ALL,
             overflow,
             &mut hoisted,

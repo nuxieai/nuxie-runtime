@@ -790,6 +790,13 @@ impl PagePlayer {
                 }
             };
         runtime_dirty |= ticked.wrote;
+        if advances {
+            reported_events.extend(
+                crate::host_state_machine::nested_events::collect_command_motion_events(
+                    &artboard.native_handle(),
+                ),
+            );
+        }
 
         #[cfg(feature = "test-support")]
         live_timer.mark("follow");
@@ -1645,14 +1652,14 @@ impl PagePlayer {
     fn owed(&self, artboard: &ArtboardInstance) -> Owed {
         let root = artboard.native_handle().core_handle();
         Owed {
-            motion_playing: crate::Artboard::has_playing_motions(&root),
+            motion_playing: crate::Artboard::has_any_playing_motions(&root),
             drag_spring_back: crate::Artboard::has_springing_drag_sources(&root),
             pressed_look_easing: crate::Artboard::has_easing_pressed_looks(&root),
             transition_running: self
                 .transitions
                 .try_borrow()
                 .map_or(true, |transitions| transitions.is_running()),
-            completion_queued: crate::Artboard::ended_motion_count(&root) > 0,
+            completion_queued: crate::Artboard::has_ended_motions_in_tree(&root),
             report_carried: self
                 .undelivered_reports
                 .try_borrow()
@@ -1732,10 +1739,15 @@ impl PagePlayer {
                 None => StateMachineInstance::settle_within_frame(artboard, None)
                     .map(|changed| (changed, Vec::new())),
             };
-            let (changed, reported) = settled.map_err(|error| Error {
+            let (changed, mut reported) = settled.map_err(|error| Error {
                 kind: ErrorKind::RuntimeError,
                 message: format!("player driver settle failed: {error:#}"),
             })?;
+            reported.extend(
+                crate::host_state_machine::nested_events::collect_command_motion_events(
+                    &artboard.native_handle(),
+                ),
+            );
             drive.changed |= changed;
             round_start = events.len();
             events
@@ -2474,30 +2486,53 @@ fn own_motion_reports(
     artboard: &ArtboardInstance,
     budget: &mut StepEventBudget,
 ) -> Vec<OwnedPlayerEvent> {
-    let root = artboard.native_handle().core_handle();
-    // A motion's report has no properties and owns nothing beyond its
-    // structural size.
-    let admitted = budget.admit_waiting(crate::Artboard::ended_motion_count(&root), |_, budget| {
-        budget.admit_batch(1, std::iter::once(0))
-    });
-    crate::Artboard::take_ended_motions(&root, admitted)
-        .into_iter()
-        .map(|motion| OwnedPlayerEvent {
-            context: None,
-            source_artboard_global_id: None,
-            event_local_index: usize::MAX,
-            event_core_type: 0,
-            name: None,
-            url: None,
-            target: None,
-            seconds_delay: 0.0,
-            properties: Vec::new(),
-            view_model_instance_id: None,
-            listener_target_local_id: None,
-            field_text: None,
-            motion_ended: Some(motion),
-        })
-        .collect()
+    let root_instance = artboard.native_handle();
+    let root = root_instance.core_handle();
+    if !crate::Artboard::has_ended_motions_in_tree(&root) {
+        return Vec::new();
+    }
+    let mut reports = Vec::new();
+    crate::host_state_machine::nested_events::visit_live_artboards(
+        &root_instance,
+        |instance, path, occurrence, rows| {
+            let core = instance.core_handle();
+            let waiting = crate::Artboard::ended_motion_count(&core);
+            if waiting == 0 {
+                return true;
+            }
+            let is_root = path.is_empty() && occurrence.is_empty() && rows.is_empty();
+            let context = (!is_root).then(|| {
+                StateMachineEventContext::new(path.to_vec(), occurrence.to_vec())
+                    .with_rows(rows.to_vec())
+            });
+            let source_artboard_global_id = (!is_root)
+                .then(|| crate::host_semantics::source_artboard_global_id(instance))
+                .flatten();
+            let admitted = budget.admit_waiting(waiting, |_, budget| {
+                budget.admit_batch(1, std::iter::once(0))?;
+                budget.admit_event(context.as_ref(), std::iter::empty())
+            });
+            for motion in crate::Artboard::take_ended_motions(&core, admitted) {
+                reports.push(OwnedPlayerEvent {
+                    context: context.clone(),
+                    source_artboard_global_id,
+                    event_local_index: usize::MAX,
+                    event_core_type: 0,
+                    name: None,
+                    url: None,
+                    target: None,
+                    seconds_delay: 0.0,
+                    properties: Vec::new(),
+                    view_model_instance_id: None,
+                    listener_target_local_id: None,
+                    field_text: None,
+                    motion_ended: Some(motion),
+                });
+            }
+            admitted == waiting
+        },
+    );
+    reports
 }
 
 /// The delay a step publishes: how long before the end of the step the event

@@ -4878,6 +4878,19 @@ impl RuntimeStateMachineInstanceHandle {
     /// many as `advance_and_apply_view_models` takes.
     const ANIMATOR_STATE_CHANGES: usize = 5;
 
+    /// Nuxie: drain events reported by an animator during `advance_animator`
+    /// (`StateMachineFireEvent` and keyed `KeyFrameCallback`s on `Event`).
+    pub(crate) fn take_animator_reported_events(&self) -> Vec<EventReport> {
+        let Ok(mut machine) = self.0.try_borrow_mut() else {
+            return Vec::new();
+        };
+        machine
+            .reporting
+            .get_mut()
+            .map(|reporting| std::mem::take(&mut reporting.reported_events))
+            .unwrap_or_default()
+    }
+
     /// Nuxie: slot `slot` of an animator's targets was bound (a `Bind`).
     /// Upstream has no bind, so there is no hook of its to match. The one
     /// place that rebuilds what an animator built from its targets: a reset

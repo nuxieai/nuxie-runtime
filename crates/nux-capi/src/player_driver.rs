@@ -198,11 +198,22 @@ pub struct NuxPlayerDriverReport {
     /// The text in the field the reporting listener is on, as it stood when
     /// the event was reported. Valid only during the `drive` call.
     pub field_text: NuxStringView,
+    /// Whether this report is a command-played one-shot motion reaching its
+    /// end (`Play`), rather than a scene event. A report whose `struct_size`
+    /// ends before `has_motion_ended` carries no motion-ended id.
+    pub has_motion_ended: bool,
+    /// The `CommandId` given to `Play` for the one-shot motion that reached
+    /// its end, valid when `has_motion_ended` is true (`0` otherwise).
+    pub motion_ended: u64,
 }
 
 /// The size of a `NuxPlayerDriverReport` that carries field text.
 pub const NUX_PLAYER_DRIVER_REPORT_FIELD_TEXT_SIZE: usize =
     std::mem::offset_of!(NuxPlayerDriverReport, field_text) + std::mem::size_of::<NuxStringView>();
+
+/// The size of a `NuxPlayerDriverReport` that carries `motion_ended`.
+pub const NUX_PLAYER_DRIVER_REPORT_MOTION_ENDED_SIZE: usize =
+    std::mem::offset_of!(NuxPlayerDriverReport, motion_ended) + std::mem::size_of::<u64>();
 
 /// One round of a step. `reports` holds `report_count` reports,
 /// `report_stride` bytes apart: in round 0 the step's own reports and any the
@@ -368,6 +379,8 @@ fn report_views(events: &[OwnedPlayerEvent]) -> ReportViews {
                 row_key_count: rows.len(),
                 has_field_text: event.field_text.is_some(),
                 field_text: optional_byte_view(event.field_text.as_ref().map(FieldText::as_bytes)),
+                has_motion_ended: event.motion_ended.is_some(),
+                motion_ended: event.motion_ended.unwrap_or(0),
             },
         )
         .collect();
@@ -1445,8 +1458,17 @@ mod tests {
             offset_of!(NuxPlayerDriverReport, field_text)
                 > offset_of!(NuxPlayerDriverReport, has_field_text)
         );
+        assert!(NUX_PLAYER_DRIVER_REPORT_FIELD_TEXT_SIZE <= size_of::<NuxPlayerDriverReport>());
+        assert!(
+            offset_of!(NuxPlayerDriverReport, has_motion_ended)
+                >= NUX_PLAYER_DRIVER_REPORT_FIELD_TEXT_SIZE
+        );
+        assert!(
+            offset_of!(NuxPlayerDriverReport, motion_ended)
+                > offset_of!(NuxPlayerDriverReport, has_motion_ended)
+        );
         assert_eq!(
-            NUX_PLAYER_DRIVER_REPORT_FIELD_TEXT_SIZE,
+            NUX_PLAYER_DRIVER_REPORT_MOTION_ENDED_SIZE,
             size_of::<NuxPlayerDriverReport>()
         );
     }

@@ -1418,6 +1418,17 @@ typedef struct NuxPlayerDriverReport {
    * the event was reported. Valid only during the `drive` call.
    */
   struct NuxStringView field_text;
+  /**
+   * Whether this report is a command-played one-shot motion reaching its
+   * end (`Play`), rather than a scene event. A report whose `struct_size`
+   * ends before `has_motion_ended` carries no motion-ended id.
+   */
+  bool has_motion_ended;
+  /**
+   * The `CommandId` given to `Play` for the one-shot motion that reached
+   * its end, valid when `has_motion_ended` is true (`0` otherwise).
+   */
+  uint64_t motion_ended;
 } NuxPlayerDriverReport;
 
 /**

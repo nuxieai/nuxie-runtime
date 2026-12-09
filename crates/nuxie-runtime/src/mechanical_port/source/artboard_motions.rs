@@ -37,10 +37,14 @@ use crate::mechanical_port::source::{
         linear_animation_instance::LinearAnimationInstance,
         r#loop::Loop,
         state_machine::StateMachine,
-        state_machine_instance::{RuntimeStateMachineInstanceHandle, StateMachineInstance},
+        state_machine_instance::{
+            EventReport, RuntimeStateMachineInstanceHandle, StateMachineInstance,
+        },
         state_transition::StateTransition,
     },
+    core::field_types::core_callback_type::{CallbackContext, CallbackData},
     core_context::CoreContext,
+    event::Event,
     generated::animation::{
         any_state_base::AnyStateBase, blend_state_1d_input_base::BlendState1DInputBase,
         entry_state_base::EntryStateBase, exit_state_base::ExitStateBase,
@@ -56,6 +60,7 @@ use crate::mechanical_port::source::{
         layer_state_importer::LayerStateImporter,
         linear_animation_importer::{note_keyed_property, reset_keyed_callbacks},
         state_machine_importer::StateMachineImporter,
+        state_machine_layer_component_importer::StateMachineLayerComponentImporter,
         state_machine_layer_importer::StateMachineLayerImporter,
         state_transition_importer::StateTransitionImporter,
     },
@@ -76,6 +81,9 @@ pub(crate) enum Part {
     /// Takes a table slot, as at import, and is made with the tree's new
     /// objects; a key frame names it by that slot.
     Interpolator,
+    /// An authored `Event` (type 128) taking a table slot, as at import, so
+    /// `StateMachineFireEvent` and keyed `KeyFrameCallback`s name it by slot.
+    Event,
     /// `AnimationFollow` part directly under a `LinearAnimation` definition.
     Follow,
     /// An animator's StateMachine.
@@ -91,11 +99,13 @@ pub(crate) enum Part {
     Condition,
     /// A blend state's animation.
     BlendAnimation,
+    /// A state's or transition's `StateMachineFireEvent` action.
+    FireEvent,
 }
 
 /// The kinds that make a part of an animator's definition, by name. Abstract
 /// kinds make none, nor do those that read listeners, view models, data
-/// binds, scripts or events, which an animator does not have.
+/// binds or scripts, which an animator does not have.
 const ANIMATOR_PARTS: &[(&str, Part)] = &[
     ("StateMachine", Part::Machine),
     ("StateMachineBool", Part::Input),
@@ -115,12 +125,16 @@ const ANIMATOR_PARTS: &[(&str, Part)] = &[
     ("TransitionTriggerCondition", Part::Condition),
     ("BlendAnimation1D", Part::BlendAnimation),
     ("BlendAnimationDirect", Part::BlendAnimation),
+    ("StateMachineFireEvent", Part::FireEvent),
 ];
 
 /// The part `kind` makes, if it makes one: the kinds a `Create` with no
 /// parent makes.
 pub(crate) fn definition_part(kind: u16) -> Option<Part> {
     let definition = nuxie_schema::definition_by_type_key(kind)?;
+    if definition.name == "Event" {
+        return Some(Part::Event);
+    }
     if let Some((_, part)) = ANIMATOR_PARTS
         .iter()
         .find(|(name, _)| definition.name == *name)
@@ -151,6 +165,8 @@ const LEVELS: usize = 7;
 /// animation's keyed object or follow link, a keyed object's property, a
 /// property's key frame; a machine's input or layer, a layer's state, a
 /// state's transition or blend animation, a transition's condition.
+/// `Part::FireEvent` belongs to the open transition if any, else the open
+/// state (`MotionPlan::create`).
 fn owner_level(part: Part) -> Option<usize> {
     match part {
         Part::KeyedObject | Part::Follow => Some(0),
@@ -160,16 +176,18 @@ fn owner_level(part: Part) -> Option<usize> {
         Part::State => Some(4),
         Part::Transition | Part::BlendAnimation => Some(5),
         Part::Condition => Some(6),
-        Part::Animation | Part::Interpolator | Part::Machine => None,
+        Part::Animation | Part::Interpolator | Part::Event | Part::Machine | Part::FireEvent => {
+            None
+        }
     }
 }
 
-/// A part's own level in its stack; an interpolator is outside both. A
+/// A part's own level in its stack; an interpolator or event is outside both. A
 /// part's own parts follow it in a batch, up to the next part of its stack
 /// at its level or above, since making that part moves the stack past it.
 /// A part of the other stack, or one that holds nothing of the machine
-/// stack (an input, a condition, a blend animation), does not end the
-/// walk: the two stacks are kept apart, as import's are.
+/// stack (an input, a condition, a blend animation, a fire event), does not end
+/// the walk: the two stacks are kept apart, as import's are.
 fn level(part: Part) -> Option<(bool, usize)> {
     let machine = matches!(
         part,
@@ -180,6 +198,7 @@ fn level(part: Part) -> Option<(bool, usize)> {
             | Part::Transition
             | Part::Condition
             | Part::BlendAnimation
+            | Part::FireEvent
     );
     let level = match part {
         Part::Follow => Some(1),
@@ -203,9 +222,11 @@ fn own_level(part: Part) -> Option<usize> {
         Part::Follow
         | Part::KeyFrame
         | Part::Interpolator
+        | Part::Event
         | Part::Input
         | Part::Condition
-        | Part::BlendAnimation => None,
+        | Part::BlendAnimation
+        | Part::FireEvent => None,
     }
 }
 
@@ -217,8 +238,8 @@ const BLEND_OWNERS: &[(&str, &str)] = &[
 ];
 
 /// Table-id properties of a definition part that must name an object of a
-/// kind: a key frame's or a transition's interpolator, which its attach
-/// resolves and would otherwise answer missing.
+/// kind: a key frame's or a transition's interpolator, or a fire action's
+/// event, which attach or playback resolves.
 const ID_KINDS: &[(&str, &str, &str)] = &[
     (
         "InterpolatingKeyFrame",
@@ -226,6 +247,7 @@ const ID_KINDS: &[(&str, &str, &str)] = &[
         "KeyFrameInterpolator",
     ),
     ("StateTransition", "interpolatorId", "KeyFrameInterpolator"),
+    ("StateMachineFireEvent", "eventId", "Event"),
 ];
 
 /// Properties of an animator's parts that name the LinearAnimation they
@@ -274,6 +296,10 @@ pub(super) struct Motion {
     playing: Playing,
     /// Whether `Command::Sleep` has frozen this motion's clock.
     asleep: Cell<bool>,
+    /// Whether an animator has settled (its last advance returned
+    /// `keep_going == false`). Cleared on `Bind`, `Input`, `Fire`, or wake
+    /// from sleep so settled animators do not hold `owes_time` at rest.
+    settled: Cell<bool>,
 }
 
 /// What plays a motion.
@@ -461,6 +487,9 @@ mod roster {
                     if !sleep_motions.is_empty() {
                         for playing in &self.playing {
                             if let Some(&asleep) = sleep_motions.get(&playing.id) {
+                                if !asleep && playing.asleep.get() {
+                                    playing.settled.set(false);
+                                }
                                 playing.asleep.set(asleep);
                             }
                         }
@@ -926,6 +955,9 @@ pub(super) struct Motions {
     /// One-shot motions that reached their end, in that order, until the
     /// player takes them from the front.
     ended: VecDeque<CommandId>,
+    /// Authored events fired by command-played motions (keyed `KeyFrameCallback`
+    /// on `Event` and `StateMachineFireEvent`), drained by `PagePlayer`.
+    events: VecDeque<EventReport>,
     /// The leaving boxes and their exits, kept together with the boxes'
     /// flags.
     exits: Exits,
@@ -1008,6 +1040,7 @@ impl Motions {
             follow_definitions: self.follow_definitions.clone(),
             roster: self.roster.clone(),
             ended: VecDeque::new(),
+            events: VecDeque::new(),
             exits: Exits::default(),
         }
     }
@@ -1440,6 +1473,35 @@ impl MotionPlan {
         {
             return true;
         }
+        let placeless_part = |kind: u16| {
+            matches!(
+                definition_part(kind),
+                Some(Part::Interpolator | Part::Event)
+            )
+        };
+        match target {
+            Some(Target::Existing(handle, slot)) => {
+                *slot >= self.loaded_len && handle.core_type().is_some_and(placeless_part)
+            }
+            Some(Target::New(index)) => placeless_part(creates[*index].kind),
+            None => false,
+        }
+    }
+
+    /// Like [`Self::is_definition_part`], except command-created `Part::Event`s
+    /// are valid targets for `Play` and `Bind` (keyed `KeyFrameCallback` on
+    /// `Event.trigger`).
+    fn is_fixed_motion_part(
+        &self,
+        object: ObjectRef,
+        target: Option<&Target>,
+        creates: &[NewObject],
+    ) -> bool {
+        if let ObjectRef::Id(id) = object
+            && (self.by_id.contains_key(&id) || self.before.definitions.contains_key(&id))
+        {
+            return true;
+        }
         let interpolator = |kind: u16| definition_part(kind) == Some(Part::Interpolator);
         match target {
             Some(Target::Existing(handle, slot)) => {
@@ -1492,9 +1554,17 @@ impl MotionPlan {
         part: Part,
         object: Box<dyn CoreObject>,
     ) -> Result<(), BatchProblem> {
-        let owner = match owner_level(part) {
-            Some(level) => Some(self.latest[level].ok_or(BatchProblem::NoOwner { kind })?),
-            None => None,
+        let owner = if part == Part::FireEvent {
+            Some(
+                self.latest[6]
+                    .or(self.latest[5])
+                    .ok_or(BatchProblem::NoOwner { kind })?,
+            )
+        } else {
+            match owner_level(part) {
+                Some(level) => Some(self.latest[level].ok_or(BatchProblem::NoOwner { kind })?),
+                None => None,
+            }
         };
         if part == Part::Follow
             && let Some(owner_index) = owner
@@ -2229,8 +2299,11 @@ impl MotionPlan {
                             named
                                 .map(|named| {
                                     let found = target(named, position);
-                                    if self.is_definition_part(named, found.as_ref().ok(), creates)
-                                    {
+                                    if self.is_fixed_motion_part(
+                                        named,
+                                        found.as_ref().ok(),
+                                        creates,
+                                    ) {
                                         return Err(BatchProblem::DefinitionIsFixed(named));
                                     }
                                     found
@@ -2411,7 +2484,7 @@ impl MotionPlan {
                     // part is fixed, and a leaving object is named by nothing
                     // (`target` refuses it as `Leaving`, as a `Set`'s).
                     let found = target(*object, position);
-                    if self.is_definition_part(*object, found.as_ref().ok(), creates) {
+                    if self.is_fixed_motion_part(*object, found.as_ref().ok(), creates) {
                         return Err(refuse(BatchProblem::DefinitionIsFixed(*object)));
                     }
                     let bound = found.map_err(refuse)?;
@@ -2730,7 +2803,7 @@ impl Artboard {
                     let animation = handle(part.owner.expect("checked"));
                     new_follow_defs.push((animation, this));
                 }
-                Part::Interpolator | Part::Machine => {}
+                Part::Interpolator | Part::Event | Part::Machine => {}
                 Part::Input => {
                     StateMachineImporter::new(handle(part.owner.expect("checked")))
                         .add_input(Some(this));
@@ -2775,6 +2848,10 @@ impl Artboard {
                             })
                         });
                     }
+                }
+                Part::FireEvent => {
+                    StateMachineLayerComponentImporter::new(handle(part.owner.expect("checked")))
+                        .add_fire_event(this);
                 }
             }
         }
@@ -2910,6 +2987,7 @@ impl Artboard {
                         shape: shape.clone(),
                         playing,
                         asleep: Cell::new(false),
+                        settled: Cell::new(false),
                     }));
                     played.push(*motion);
                 }
@@ -2972,6 +3050,7 @@ impl Artboard {
                         }
                     }
                     motion.targets.bind(*slot, object);
+                    motion.settled.set(false);
                     if let Playing::Animator(machine) = &motion.playing {
                         machine.targets_changed(&motion.targets, *slot);
                     }
@@ -2982,7 +3061,9 @@ impl Artboard {
                     index,
                     value,
                 } => {
-                    if let Playing::Animator(machine) = &find(&started, *motion).playing {
+                    let found = find(&started, *motion);
+                    found.settled.set(false);
+                    if let Playing::Animator(machine) = &found.playing {
                         let set = match value {
                             InputValue::Bool(value) => machine.set_bool_at(*index, *value),
                             InputValue::Number(value) => machine.set_number_at(*index, *value),
@@ -2991,7 +3072,9 @@ impl Artboard {
                     }
                 }
                 Step::Fire { motion, index } => {
-                    if let Playing::Animator(machine) = &find(&started, *motion).playing {
+                    let found = find(&started, *motion);
+                    found.settled.set(false);
+                    if let Playing::Animator(machine) = &found.playing {
                         let fired = machine.fire_at(*index);
                         debug_assert!(fired.is_some(), "a checked input is a trigger");
                     }
@@ -3253,21 +3336,27 @@ impl Artboard {
         // ends by itself.
         let mut still = Vec::with_capacity(playing.len());
         let mut ended = Vec::new();
+        let mut fired_events: Vec<EventReport> = Vec::new();
         let mut keep_going = false;
-        let mut any_awake_motion = false;
+        let mut any_awake_linear = false;
+        let mut settled_changed = false;
         for motion in &playing {
             if motion.asleep.get() {
                 still.push(motion.clone());
                 continue;
             }
-            any_awake_motion = true;
             match &motion.playing {
                 Playing::Linear(instance) => {
+                    any_awake_linear = true;
                     let Ok(mut instance) = instance.try_borrow_mut() else {
                         still.push(motion.clone());
                         continue;
                     };
-                    instance.advance_and_report_to_self(elapsed_seconds);
+                    let mut reporter = LinearMotionCallbackReporter {
+                        targets: &motion.targets,
+                        events: &mut fired_events,
+                    };
+                    instance.advance(elapsed_seconds, Some(&mut reporter));
                     instance.apply(1.0);
                     if instance.keep_going() {
                         still.push(motion.clone());
@@ -3277,24 +3366,38 @@ impl Artboard {
                 }
                 Playing::Animator(machine) => {
                     if new_frame || elapsed_seconds != 0.0 {
-                        keep_going |=
+                        let active =
                             machine.advance_animator(elapsed_seconds, new_frame, &motion.targets);
+                        let was_settled = motion.settled.replace(!active);
+                        if was_settled != !active {
+                            settled_changed = true;
+                        }
+                        keep_going |= active;
+                        fired_events.extend(machine.take_animator_reported_events());
                     }
                     still.push(motion.clone());
                 }
             }
         }
-        if !ended.is_empty() {
+        let any_ended = !ended.is_empty();
+        if any_ended || !fired_events.is_empty() {
             root.with_downcast_mut::<Artboard, _>(|artboard| {
                 if let Some(tree) = artboard.command_tree.as_mut() {
-                    tree.motions.roster.change(Change::Advanced {
-                        walked: &playing,
-                        still,
-                        ended: &ended,
-                    });
-                    tree.motions.ended.extend(ended);
+                    if any_ended {
+                        tree.motions.roster.change(Change::Advanced {
+                            walked: &playing,
+                            still,
+                            ended: &ended,
+                        });
+                        tree.motions.ended.extend(ended);
+                    }
+                    if !fired_events.is_empty() {
+                        tree.motions.events.extend(fired_events);
+                    }
                 }
             });
+        }
+        if any_ended || settled_changed {
             Self::note_owed_time(root);
         }
         // Our layer (UNIV-7710): the one place the order between played
@@ -3318,7 +3421,7 @@ impl Artboard {
         if exit_ended {
             Self::note_owed_time(root);
         }
-        ((any_awake_motion || any_awake_exit) && elapsed_seconds != 0.0) || keep_going
+        ((any_awake_linear || any_awake_exit) && elapsed_seconds != 0.0) || keep_going
     }
 
     /// Whether a motion plays on the instance `root`, or a box of it is
@@ -3326,11 +3429,17 @@ impl Artboard {
     /// next advance): a page with no clock of its own (a static page) takes
     /// the step's elapsed time while one does, and every page stays
     /// unsettled. Read from the instance's own state
-    /// (`RuntimeArtboardDirtyHandle::owes_time`). What an instance it
-    /// mounts owes is not counted (UNIV-7888).
+    /// (`RuntimeArtboardDirtyHandle::owes_time`).
     pub(crate) fn has_playing_motions(root: &CoreHandle) -> bool {
         root.with_downcast::<Artboard, _>(|artboard| artboard.dirty_state.owes_time())
             .unwrap_or(false)
+    }
+
+    /// Whether `root` or any advancing hosted nested artboard or live
+    /// component-list row beneath it owes time for a command motion or leaving
+    /// exit. Zero allocation when no hosted artboards or lists are present.
+    pub(crate) fn has_any_playing_motions(root: &CoreHandle) -> bool {
+        Self::any_advancing_artboard(root, &|artboard| artboard.dirty_state.owes_time())
     }
 
     /// Our layer (UNIV-7710, stage 8): after the motions, exits or sleeps of
@@ -3348,7 +3457,7 @@ impl Artboard {
                             .roster
                             .playing()
                             .iter()
-                            .any(|motion| !motion.asleep.get()),
+                            .any(|motion| !motion.asleep.get() && !motion.settled.get()),
                         tree.motions.exits.exits(),
                     )
                 })
@@ -3416,6 +3525,42 @@ impl Artboard {
         .unwrap_or(0)
     }
 
+    /// Whether `root` or any live hosted nested artboard or non-sleeping
+    /// component-list row beneath it has ended command motions waiting to be
+    /// reported. Zero allocation when no hosted artboards or lists are present.
+    pub(crate) fn has_ended_motions_in_tree(root: &CoreHandle) -> bool {
+        Self::any_live_artboard(root, &|artboard| {
+            artboard
+                .command_tree
+                .as_ref()
+                .is_some_and(|tree| !tree.motions.ended.is_empty())
+        })
+    }
+
+    /// Whether `root` or any live hosted nested artboard or non-sleeping
+    /// component-list row beneath it has command-motion events waiting to be
+    /// drained. Zero allocation when no hosted artboards or lists are present.
+    pub(crate) fn has_command_motion_events_in_tree(root: &CoreHandle) -> bool {
+        Self::any_live_artboard(root, &|artboard| {
+            artboard
+                .command_tree
+                .as_ref()
+                .is_some_and(|tree| !tree.motions.events.is_empty())
+        })
+    }
+
+    /// Drain all authored events fired by command-played motions on `root`.
+    pub(crate) fn take_command_motion_events(root: &CoreHandle) -> Vec<EventReport> {
+        root.with_downcast_mut::<Artboard, _>(|artboard| {
+            artboard
+                .command_tree
+                .as_mut()
+                .map(|tree| tree.motions.events.drain(..).collect())
+        })
+        .flatten()
+        .unwrap_or_default()
+    }
+
     /// The first `at_most` of the one-shot motions that reached their end
     /// since the last take, in that order. The rest stay queued, ahead of
     /// any that end later, for the next take. Costs what it takes, not the
@@ -3475,6 +3620,61 @@ impl Artboard {
                 .chain(tree.motions.roster.follows().iter().map(|follow| follow.id))
                 .collect()
         })
+    }
+}
+
+/// Keyed callback reporter for a command-played `LinearAnimation`, resolving
+/// targets through its `MotionTargets` by slot and capturing fired `Event`s for
+/// `PagePlayer`.
+struct LinearMotionCallbackReporter<'a> {
+    targets: &'a MotionTargets,
+    events: &'a mut Vec<EventReport>,
+}
+
+impl LinearMotionCallbackReporter<'_> {
+    fn push_event(&mut self, event: CoreHandle, seconds_delay: f32) {
+        self.events.push(EventReport {
+            event: Some(event),
+            seconds_delay,
+            ..EventReport::default()
+        });
+    }
+}
+
+impl CallbackContext for LinearMotionCallbackReporter<'_> {
+    fn report_event(&mut self, event: &mut Event, seconds_delay: f32) {
+        if let Some(handle) = event.base.handle() {
+            self.push_event(handle, seconds_delay);
+        }
+    }
+}
+
+impl crate::mechanical_port::source::animation::keyed_callback_reporter::KeyedCallbackReporter
+    for LinearMotionCallbackReporter<'_>
+{
+    fn report_keyed_callback(&mut self, object_id: u32, property_key: u32, elapsed_seconds: f32) {
+        if let Some(target) = self.targets.resolve(object_id) {
+            #[cfg(test)]
+            crate::mechanical_port::source::animation::linear_animation_instance::record_keyed_callback(
+                target.clone(),
+                property_key,
+                elapsed_seconds,
+            );
+            if Event::trigger_builtin_occurrence(
+                &target,
+                property_key,
+                self,
+                elapsed_seconds,
+                LinearMotionCallbackReporter::push_event,
+            ) {
+                return;
+            }
+            CoreRegistry::set_callback_handle(
+                &target,
+                property_key as i32,
+                CallbackData::new(Some(self), elapsed_seconds),
+            );
+        }
     }
 }
 

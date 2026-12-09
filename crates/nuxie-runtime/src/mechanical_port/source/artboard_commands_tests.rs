@@ -11214,6 +11214,7 @@ fn the_ids_resolved_only_at_attach_are_every_table_id_but_three() {
             "activeComponentId",
             "boneId",
             "drawableId",
+            "eventId",
             "handleSourceId",
             "interpolatorId",
             "nestedInputId",

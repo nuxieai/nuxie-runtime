@@ -1574,7 +1574,12 @@ fn a_set_on_a_new_definition_part_is_refused_or_read_back() {
                 }
                 (commands, 9)
             }
-            Part::Animation | Part::Interpolator => (vec![made], 9),
+            Part::Animation | Part::Interpolator | Part::Event => (vec![made], 9),
+            Part::FireEvent => {
+                let mut commands = machine(None);
+                commands.push(made);
+                (commands, 9)
+            }
             Part::KeyedObject => (vec![part(1, "LinearAnimation"), made], 9),
             Part::Follow => (
                 vec![
@@ -2969,3 +2974,652 @@ pub(super) mod exits;
 // Stage 3c: animators by command.
 #[path = "artboard_animators_tests.rs"]
 mod animators;
+
+/// Stage 4d: a command-played `LinearAnimation` with a `KeyFrameCallback`
+/// targeting a command-created `Part::Event` (`Event.trigger`) fires that
+/// authored event through `PagePlayer` at the cue frame and reports
+/// `motion_ended` when the one-shot animation finishes.
+#[test]
+fn command_linear_animation_callback_event_reports_through_page_player() {
+    use crate::ArtboardInstance;
+    use crate::page_player::{PagePlayer, Playback};
+
+    let live = Live::load(&fixtures::flex_row()).expect("flex row");
+    let mut board =
+        ArtboardInstance::from_native_handle(live._file.clone(), 0, live.instance.clone());
+    let mut playback = Playback::StaticArtboard;
+    let player = PagePlayer::default();
+
+    let mut commands = vec![
+        part(900, "Event"),
+        set(
+            900,
+            "Component",
+            "name",
+            CommandValue::Text("cue.hit".into()),
+        ),
+        part(1000, "LinearAnimation"),
+        set(1000, "LinearAnimation", "fps", CommandValue::Unsigned(60)),
+        set(
+            1000,
+            "LinearAnimation",
+            "duration",
+            CommandValue::Unsigned(60),
+        ),
+        part(1001, "KeyedObject"),
+        set(1001, "KeyedObject", "objectId", CommandValue::Unsigned(0)),
+        part(1002, "KeyedProperty"),
+        set(
+            1002,
+            "KeyedProperty",
+            "propertyKey",
+            CommandValue::Unsigned(u32::from(OPACITY)),
+        ),
+        part(1003, "KeyFrameDouble"),
+        set(1003, "KeyFrame", "frame", CommandValue::Unsigned(0)),
+        set(1003, "KeyFrameDouble", "value", CommandValue::Number(1.0)),
+        set(
+            1003,
+            "InterpolatingKeyFrame",
+            "interpolationType",
+            CommandValue::Unsigned(1),
+        ),
+        part(1004, "KeyFrameDouble"),
+        set(1004, "KeyFrame", "frame", CommandValue::Unsigned(60)),
+        set(1004, "KeyFrameDouble", "value", CommandValue::Number(0.0)),
+        part(1005, "KeyedObject"),
+        set(1005, "KeyedObject", "objectId", CommandValue::Unsigned(1)),
+        part(1006, "KeyedProperty"),
+        set(
+            1006,
+            "KeyedProperty",
+            "propertyKey",
+            CommandValue::Unsigned(u32::from(key("Event", "trigger"))),
+        ),
+        part(1007, "KeyFrameCallback"),
+        set(1007, "KeyFrame", "frame", CommandValue::Unsigned(30)),
+    ];
+    commands.push(play(
+        5001,
+        1000,
+        &[Some(ObjectRef::Loaded(6)), Some(ObjectRef::Id(900))],
+    ));
+    live.apply(&commands).expect("callback motion plays");
+
+    // Step 1: 0.25s (frame 15) — before the cue at frame 30.
+    let s1 = player_step(&player, &mut board, &mut playback, 0.25);
+    assert!(
+        s1.events.is_empty(),
+        "no cue before frame 30: {:?}",
+        s1.events
+    );
+    assert!(s1.keep_going && !s1.settled);
+
+    // Step 2: 0.50s (frame 30) — crosses cue, animation still running.
+    let s2 = player_step(&player, &mut board, &mut playback, 0.30);
+    let cue_names: Vec<String> = s2
+        .events
+        .iter()
+        .filter(|event| event.motion_ended.is_none())
+        .filter_map(|event| event.name.as_deref())
+        .map(|name| String::from_utf8_lossy(name).into_owned())
+        .collect();
+    assert_eq!(cue_names, vec!["cue.hit"]);
+    assert_eq!(s2.events[0].event_core_type, u32::from(kind("Event")));
+    assert!(s2.keep_going && !s2.settled);
+
+    // Step 3: finish the 1.0s animation — `motion_ended` fires and page settles.
+    let s3 = player_step(&player, &mut board, &mut playback, 0.50);
+    let ended: Vec<CommandId> = s3.events.iter().filter_map(|e| e.motion_ended).collect();
+    assert_eq!(ended, vec![5001]);
+    assert!(s3.settled);
+}
+
+/// Stage 4d: a command-played `StateMachine` animator with `StateMachineFireEvent`
+/// (`on enter`) fires its event through `PagePlayer`, settles to
+/// `owes_time == false` / `QuietState::Quiet` once its one-shot state finishes,
+/// and wakes back to `owes_time == true` on `Command::Fire` to transition and
+/// fire the next state's event before settling again.
+#[test]
+fn command_animator_fire_event_and_settle_wake_lifecycle() {
+    use crate::ArtboardInstance;
+    use crate::mechanical_port::source::artboard::QuietState;
+    use crate::page_player::{PagePlayer, Playback};
+
+    let live = Live::load(&fixtures::flex_row()).expect("flex row");
+    let mut board =
+        ArtboardInstance::from_native_handle(live._file.clone(), 0, live.instance.clone());
+    let mut playback = Playback::StaticArtboard;
+    let player = PagePlayer::default();
+
+    // Two short one-shot timelines (0.2s each) and two events.
+    let mut commands = vec![
+        part(900, "Event"),
+        set(
+            900,
+            "Component",
+            "name",
+            CommandValue::Text("entered.idle".into()),
+        ),
+        part(901, "Event"),
+        set(
+            901,
+            "Component",
+            "name",
+            CommandValue::Text("entered.active".into()),
+        ),
+        // Animation 1000: 12 frames at 60fps (0.2s), opacity 1 -> 0.5
+        part(1000, "LinearAnimation"),
+        set(1000, "LinearAnimation", "fps", CommandValue::Unsigned(60)),
+        set(
+            1000,
+            "LinearAnimation",
+            "duration",
+            CommandValue::Unsigned(12),
+        ),
+        part(1001, "KeyedObject"),
+        set(1001, "KeyedObject", "objectId", CommandValue::Unsigned(0)),
+        part(1002, "KeyedProperty"),
+        set(
+            1002,
+            "KeyedProperty",
+            "propertyKey",
+            CommandValue::Unsigned(u32::from(OPACITY)),
+        ),
+        part(1003, "KeyFrameDouble"),
+        set(1003, "KeyFrame", "frame", CommandValue::Unsigned(0)),
+        set(1003, "KeyFrameDouble", "value", CommandValue::Number(1.0)),
+        set(
+            1003,
+            "InterpolatingKeyFrame",
+            "interpolationType",
+            CommandValue::Unsigned(1),
+        ),
+        part(1004, "KeyFrameDouble"),
+        set(1004, "KeyFrame", "frame", CommandValue::Unsigned(12)),
+        set(1004, "KeyFrameDouble", "value", CommandValue::Number(0.5)),
+        // Animation 1100: 12 frames at 60fps (0.2s), opacity 0.5 -> 0.1
+        part(1100, "LinearAnimation"),
+        set(1100, "LinearAnimation", "fps", CommandValue::Unsigned(60)),
+        set(
+            1100,
+            "LinearAnimation",
+            "duration",
+            CommandValue::Unsigned(12),
+        ),
+        part(1101, "KeyedObject"),
+        set(1101, "KeyedObject", "objectId", CommandValue::Unsigned(0)),
+        part(1102, "KeyedProperty"),
+        set(
+            1102,
+            "KeyedProperty",
+            "propertyKey",
+            CommandValue::Unsigned(u32::from(OPACITY)),
+        ),
+        part(1103, "KeyFrameDouble"),
+        set(1103, "KeyFrame", "frame", CommandValue::Unsigned(0)),
+        set(1103, "KeyFrameDouble", "value", CommandValue::Number(0.5)),
+        set(
+            1103,
+            "InterpolatingKeyFrame",
+            "interpolationType",
+            CommandValue::Unsigned(1),
+        ),
+        part(1104, "KeyFrameDouble"),
+        set(1104, "KeyFrame", "frame", CommandValue::Unsigned(12)),
+        set(1104, "KeyFrameDouble", "value", CommandValue::Number(0.1)),
+        // Animator StateMachine 1200 with trigger input 1201
+        part(1200, "StateMachine"),
+        part(1201, "StateMachineTrigger"),
+        part(1202, "StateMachineLayer"),
+        // State 0: Entry -> State 1 (Idle)
+        part(1203, "EntryState"),
+        part(1204, "StateTransition"),
+        set(
+            1204,
+            "StateTransition",
+            "stateToId",
+            CommandValue::Unsigned(1),
+        ),
+        // State 1: Idle (fires "entered.idle" AtStart, transitions to State 2 on trigger 0)
+        part(1205, "AnimationState"),
+        set(
+            1205,
+            "AnimationState",
+            "animationId",
+            CommandValue::Id(ObjectRef::Id(1000)),
+        ),
+        part(1206, "StateMachineFireEvent"),
+        set(
+            1206,
+            "StateMachineFireEvent",
+            "eventId",
+            CommandValue::Id(ObjectRef::Id(900)),
+        ),
+        set(
+            1206,
+            "StateMachineFireAction",
+            "occursValue",
+            CommandValue::Unsigned(0),
+        ),
+        part(1207, "StateTransition"),
+        set(
+            1207,
+            "StateTransition",
+            "stateToId",
+            CommandValue::Unsigned(2),
+        ),
+        part(1208, "TransitionTriggerCondition"),
+        set(
+            1208,
+            "TransitionInputCondition",
+            "inputId",
+            CommandValue::Unsigned(0),
+        ),
+        // State 2: Active (fires "entered.active" AtStart)
+        part(1209, "AnimationState"),
+        set(
+            1209,
+            "AnimationState",
+            "animationId",
+            CommandValue::Id(ObjectRef::Id(1100)),
+        ),
+        part(1210, "StateMachineFireEvent"),
+        set(
+            1210,
+            "StateMachineFireEvent",
+            "eventId",
+            CommandValue::Id(ObjectRef::Id(901)),
+        ),
+        set(
+            1210,
+            "StateMachineFireAction",
+            "occursValue",
+            CommandValue::Unsigned(0),
+        ),
+    ];
+    commands.push(play(6001, 1200, &[Some(ObjectRef::Loaded(6))]));
+    live.apply(&commands).expect("animator plays");
+    assert!(Artboard::has_playing_motions(&live.root));
+
+    let names_of = |output: &crate::page_player::Output| -> Vec<String> {
+        output
+            .events
+            .iter()
+            .filter_map(|e| e.name.as_deref())
+            .map(|n| String::from_utf8_lossy(n).into_owned())
+            .collect()
+    };
+
+    // First step enters Idle and fires "entered.idle".
+    let s1 = player_step(&player, &mut board, &mut playback, 0.1);
+    assert_eq!(names_of(&s1), vec!["entered.idle"]);
+    assert!(s1.keep_going && !s1.settled);
+
+    // Advance past Idle's 0.2s duration until settled.
+    let mut settled = false;
+    for _ in 0..5 {
+        let out = player_step(&player, &mut board, &mut playback, 0.15);
+        assert!(names_of(&out).is_empty());
+        if out.settled && !out.keep_going {
+            settled = true;
+            break;
+        }
+    }
+    assert!(settled, "settled command animator must stop owing time");
+    assert!(!Artboard::has_playing_motions(&live.root));
+    assert_eq!(
+        live.root
+            .with_downcast::<Artboard, _>(Artboard::row_quiet_state),
+        Some(QuietState::Quiet)
+    );
+
+    // Fire trigger 1201: wakes `owes_time` immediately and transitions to Active.
+    live.apply(&[Command::Fire {
+        motion: 6001,
+        input: 1201,
+    }])
+    .expect("trigger fires");
+    assert!(Artboard::has_playing_motions(&live.root));
+    assert_eq!(
+        live.root
+            .with_downcast::<Artboard, _>(Artboard::row_quiet_state),
+        Some(QuietState::Busy)
+    );
+
+    let s_wake = player_step(&player, &mut board, &mut playback, 0.1);
+    assert_eq!(names_of(&s_wake), vec!["entered.active"]);
+    assert!(s_wake.keep_going && !s_wake.settled);
+
+    // Active finishes and settles back to Quiet.
+    let mut settled_again = false;
+    for _ in 0..5 {
+        let out = player_step(&player, &mut board, &mut playback, 0.15);
+        if out.settled && !out.keep_going {
+            settled_again = true;
+            break;
+        }
+    }
+    assert!(
+        settled_again,
+        "animator settles again after Active finishes"
+    );
+    assert!(!Artboard::has_playing_motions(&live.root));
+    assert!((opacity(&live.loaded(6)) - 0.1).abs() < 1e-4);
+}
+
+/// Stage 4d: command motions played on a mounted `ArtboardComponentList` row
+/// report `KeyFrameCallback`, `StateMachineFireEvent`, and `motion_ended`
+/// through `PagePlayer` with the row's path, occurrence, and keyed row bytes.
+#[test]
+fn mounted_row_command_motion_ended_and_events_report_with_row_context() {
+    use crate::ArtboardInstance;
+    use crate::keyed_rows_fixture::{Cards, keyed_plans_fixture, page as keyed_page};
+    use crate::page_player::{
+        DriverFault, DriverRound, HostDriver, PagePlayer, Playback, SceneObject, SceneWriter,
+    };
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let bytes = keyed_plans_fixture(Cards::Keyed);
+    let live = Live::load(&bytes).expect("keyed plans fixture");
+    let mut board =
+        ArtboardInstance::from_native_handle(live._file.clone(), 0, live.instance.clone());
+    let mut playback = Playback::StaticArtboard;
+    let player = PagePlayer::default();
+    let page_global_id =
+        crate::host_semantics::source_artboard_global_id(&live.instance).expect("page global id");
+
+    let row_key = b"row-motion".to_vec();
+    let seen: Rc<RefCell<Vec<(Option<String>, Option<CommandId>, Vec<u8>)>>> =
+        Rc::new(RefCell::new(Vec::new()));
+
+    struct RowMotionDriver {
+        mounted: bool,
+        page_global_id: u32,
+        row_key: Vec<u8>,
+        seen: Rc<RefCell<Vec<(Option<String>, Option<CommandId>, Vec<u8>)>>>,
+    }
+
+    impl HostDriver for RowMotionDriver {
+        fn drive(
+            &mut self,
+            round: DriverRound<'_>,
+            scene: &mut SceneWriter<'_>,
+        ) -> Result<(), DriverFault> {
+            for report in round.reports {
+                let key_bytes = report
+                    .context
+                    .as_ref()
+                    .and_then(|c| c.rows().first())
+                    .map(|r| r.key.to_vec())
+                    .unwrap_or_default();
+                let name = report
+                    .name
+                    .as_deref()
+                    .map(|n| String::from_utf8_lossy(n).into_owned());
+                self.seen
+                    .borrow_mut()
+                    .push((name, report.motion_ended, key_bytes));
+            }
+            if self.mounted {
+                return Ok(());
+            }
+            self.mounted = true;
+            let list = SceneObject::root(keyed_page::CARDS);
+            scene
+                .mount_row(&list, &self.row_key)
+                .expect("mounts keyed row");
+            let row_path = vec![crate::RuntimeGeometryHitPathSegment {
+                artboard_global_id: self.page_global_id,
+                local_id: keyed_page::CARDS,
+            }];
+            let row_keys = vec![crate::RuntimeListRowKey {
+                artboard_global_id: self.page_global_id,
+                host_local_id: keyed_page::CARDS,
+                key: self.row_key.clone().into_boxed_slice(),
+            }];
+            let row_root = SceneObject::in_rows(row_path, row_keys, 0);
+            // Create a box, two events, a one-shot linear animation with cue,
+            // and an animator with StateMachineFireEvent inside the mounted row.
+            let batch = vec![
+                Command::Create {
+                    id: 100,
+                    kind: kind("LayoutComponent"),
+                    parent: Some(ObjectRef::Loaded(0)),
+                    after: None,
+                },
+                Command::Create {
+                    id: 101,
+                    kind: kind("LayoutComponentStyle"),
+                    parent: Some(ObjectRef::Id(100)),
+                    after: None,
+                },
+                set(
+                    100,
+                    "LayoutComponent",
+                    "styleId",
+                    CommandValue::Id(ObjectRef::Id(101)),
+                ),
+                part(200, "Event"),
+                set(
+                    200,
+                    "Component",
+                    "name",
+                    CommandValue::Text("row.cue".into()),
+                ),
+                part(201, "Event"),
+                set(
+                    201,
+                    "Component",
+                    "name",
+                    CommandValue::Text("row.entered".into()),
+                ),
+                // Linear animation 300: 0.4s (24 frames @ 60fps), cue at frame 12 (0.2s)
+                part(300, "LinearAnimation"),
+                set(300, "LinearAnimation", "fps", CommandValue::Unsigned(60)),
+                set(
+                    300,
+                    "LinearAnimation",
+                    "duration",
+                    CommandValue::Unsigned(24),
+                ),
+                part(301, "KeyedObject"),
+                set(301, "KeyedObject", "objectId", CommandValue::Unsigned(0)),
+                part(302, "KeyedProperty"),
+                set(
+                    302,
+                    "KeyedProperty",
+                    "propertyKey",
+                    CommandValue::Unsigned(u32::from(OPACITY)),
+                ),
+                part(303, "KeyFrameDouble"),
+                set(303, "KeyFrame", "frame", CommandValue::Unsigned(0)),
+                set(303, "KeyFrameDouble", "value", CommandValue::Number(1.0)),
+                part(304, "KeyFrameDouble"),
+                set(304, "KeyFrame", "frame", CommandValue::Unsigned(24)),
+                set(304, "KeyFrameDouble", "value", CommandValue::Number(0.2)),
+                part(305, "KeyedObject"),
+                set(305, "KeyedObject", "objectId", CommandValue::Unsigned(1)),
+                part(306, "KeyedProperty"),
+                set(
+                    306,
+                    "KeyedProperty",
+                    "propertyKey",
+                    CommandValue::Unsigned(u32::from(key("Event", "trigger"))),
+                ),
+                part(307, "KeyFrameCallback"),
+                set(307, "KeyFrame", "frame", CommandValue::Unsigned(12)),
+                // Animator 400: Entry -> State(anim 310, 0.2s) firing "row.entered"
+                part(310, "LinearAnimation"),
+                set(310, "LinearAnimation", "fps", CommandValue::Unsigned(60)),
+                set(
+                    310,
+                    "LinearAnimation",
+                    "duration",
+                    CommandValue::Unsigned(12),
+                ),
+                part(400, "StateMachine"),
+                part(401, "StateMachineLayer"),
+                part(402, "EntryState"),
+                part(403, "StateTransition"),
+                set(
+                    403,
+                    "StateTransition",
+                    "stateToId",
+                    CommandValue::Unsigned(1),
+                ),
+                part(404, "AnimationState"),
+                set(
+                    404,
+                    "AnimationState",
+                    "animationId",
+                    CommandValue::Id(ObjectRef::Id(310)),
+                ),
+                part(405, "StateMachineFireEvent"),
+                set(
+                    405,
+                    "StateMachineFireEvent",
+                    "eventId",
+                    CommandValue::Id(ObjectRef::Id(201)),
+                ),
+                play(
+                    5001,
+                    300,
+                    &[Some(ObjectRef::Id(100)), Some(ObjectRef::Id(200))],
+                ),
+                play(5002, 400, &[]),
+            ];
+            scene
+                .apply_commands(&row_root, &batch)
+                .expect("row batch applies");
+            Ok(())
+        }
+    }
+
+    player
+        .set_driver(Some(Box::new(RowMotionDriver {
+            mounted: false,
+            page_global_id,
+            row_key: row_key.clone(),
+            seen: Rc::clone(&seen),
+        })))
+        .expect("driver set");
+
+    let mut step_events = Vec::new();
+    let mut settled = false;
+    for _ in 0..8 {
+        let out = player_step(&player, &mut board, &mut playback, 0.15);
+        for event in &out.events {
+            let ctx = event.context.as_ref().expect("mounted row carries context");
+            assert_eq!(ctx.path().len(), 1);
+            assert_eq!(ctx.path()[0].local_id, keyed_page::CARDS);
+            assert_eq!(ctx.rows().len(), 1);
+            assert_eq!(ctx.rows()[0].key.as_ref(), row_key.as_slice());
+            assert!(event.source_artboard_global_id.is_some());
+            step_events.push((
+                event
+                    .name
+                    .as_deref()
+                    .map(|n| String::from_utf8_lossy(n).into_owned()),
+                event.motion_ended,
+            ));
+        }
+        if out.settled && !out.keep_going && step_events.iter().any(|(_, end)| *end == Some(5001)) {
+            settled = true;
+            break;
+        }
+    }
+    assert!(settled, "mounted row motions settle cleanly");
+    assert!(
+        step_events.contains(&(Some("row.entered".into()), None)),
+        "animator StateMachineFireEvent missing: {step_events:?}"
+    );
+    assert!(
+        step_events.contains(&(Some("row.cue".into()), None)),
+        "linear KeyFrameCallback cue missing: {step_events:?}"
+    );
+    assert!(
+        step_events.contains(&(None, Some(5001))),
+        "mounted row motion_ended missing: {step_events:?}"
+    );
+    // Driver also received all three reports tagged with `row_key`.
+    let driver_seen = seen.borrow();
+    assert!(driver_seen.contains(&(Some("row.entered".into()), None, row_key.clone())));
+    assert!(driver_seen.contains(&(Some("row.cue".into()), None, row_key.clone())));
+    assert!(driver_seen.contains(&(None, Some(5001), row_key)));
+}
+
+/// Stage 4d validation: `Part::Event` and `Part::FireEvent` enforce parentless
+/// creation, fixed definitions, owner presence, and `Event` target typing.
+#[test]
+fn command_event_and_fire_event_refusals() {
+    let live = Live::load(&fixtures::flex_row()).expect("flex row");
+
+    // 1. Event with a parent -> DefinitionHasParent
+    let err = live
+        .apply(&[Command::Create {
+            id: 100,
+            kind: kind("Event"),
+            parent: Some(ObjectRef::Loaded(0)),
+            after: None,
+        }])
+        .expect_err("Event cannot have a parent");
+    assert_eq!(err.problem, BatchProblem::DefinitionHasParent);
+
+    // 2. StateMachineFireEvent with no state/transition owner -> NoOwner
+    let err = live
+        .apply(&[
+            part(101, "StateMachine"),
+            part(102, "StateMachineFireEvent"),
+        ])
+        .expect_err("FireEvent requires a state or transition owner");
+    assert_eq!(
+        err.problem,
+        BatchProblem::NoOwner {
+            kind: kind("StateMachineFireEvent")
+        }
+    );
+
+    // 3. StateMachineFireEvent.eventId naming a LayoutComponent -> WrongKind
+    let err = live
+        .apply(&[
+            part(103, "StateMachine"),
+            part(104, "StateMachineLayer"),
+            part(105, "EntryState"),
+            part(106, "StateMachineFireEvent"),
+            set(
+                106,
+                "StateMachineFireEvent",
+                "eventId",
+                CommandValue::Id(ObjectRef::Loaded(6)),
+            ),
+        ])
+        .expect_err("eventId must name an Event");
+    assert_eq!(
+        err.problem,
+        BatchProblem::WrongKind {
+            property: key("StateMachineFireEvent", "eventId"),
+            kind: kind("LayoutComponent"),
+        }
+    );
+
+    // 4. Set on an Event created in an earlier batch -> DefinitionIsFixed
+    live.apply(&[
+        part(200, "Event"),
+        set(200, "Component", "name", CommandValue::Text("fixed".into())),
+    ])
+    .expect("Event created");
+    let err = live
+        .apply(&[set(
+            200,
+            "Component",
+            "name",
+            CommandValue::Text("mutated".into()),
+        )])
+        .expect_err("existing Event is fixed");
+    assert_eq!(
+        err.problem,
+        BatchProblem::DefinitionIsFixed(ObjectRef::Id(200))
+    );
+}

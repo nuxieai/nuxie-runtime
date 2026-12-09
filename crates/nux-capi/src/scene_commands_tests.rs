@@ -2545,3 +2545,316 @@ fn a_sleep_batch_through_the_c_function_equals_the_batch_as_values() {
     }
     assert_eq!(seen_problems, vec![91, 92]);
 }
+
+/// Stage 4d C API contract: a mounted keyed list row playing a command
+/// `LinearAnimation` (with a `KeyFrameCallback` cue `Event`) and a command
+/// `StateMachine` animator (with `StateMachineFireEvent`) delivers the cue
+/// event, state-enter event, and `motion_ended` through `NuxPlayerDriverReport`
+/// with `has_motion_ended`, `motion_ended`, `path`, and `row_keys` populated.
+#[test]
+fn driver_report_projects_mounted_row_motion_ended_and_command_events() {
+    use crate::{
+        NuxByteView, NuxPlayerDriver, NuxPlayerDriverReport, NuxPlayerDriverRound, NuxPlayerStep,
+        NuxSceneObject, NuxScenePathSegment, NuxSceneRowKey, NuxSceneWriter,
+        nux_artboard_instance_free, nux_artboard_instance_new, nux_file_free, nux_file_import,
+        nux_player_driver_clear, nux_player_driver_set, nux_player_free, nux_player_new_static,
+        nux_player_step, nux_player_step_result_free, nux_scene_writer_apply_commands,
+        nux_scene_writer_mount_row,
+    };
+    use nuxie_runtime::keyed_rows_fixture::{Cards, keyed_plans_fixture, page as keyed_page};
+
+    #[derive(Default)]
+    struct CapiMotionDriver {
+        mounted: bool,
+        reports: Vec<(Option<String>, bool, u64, usize, Vec<u8>)>,
+    }
+
+    unsafe extern "C" fn drive(
+        context: *mut std::ffi::c_void,
+        round: *const NuxPlayerDriverRound,
+        writer: *mut NuxSceneWriter,
+    ) -> NuxStatus {
+        let state = unsafe { &mut *context.cast::<CapiMotionDriver>() };
+        let round = unsafe { &*round };
+        for index in 0..round.report_count {
+            let report = unsafe {
+                &*(round
+                    .reports
+                    .cast::<u8>()
+                    .add(index * round.report_stride)
+                    .cast::<NuxPlayerDriverReport>())
+            };
+            assert!(
+                usize::try_from(report.struct_size).unwrap_or(0)
+                    >= crate::NUX_PLAYER_DRIVER_REPORT_MOTION_ENDED_SIZE
+            );
+            let name = (!report.name.data.is_null() && report.name.len > 0).then(|| {
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(report.name.data.cast::<u8>(), report.name.len)
+                };
+                String::from_utf8_lossy(bytes).into_owned()
+            });
+            let row_key = if report.row_key_count > 0 && !report.row_keys.is_null() {
+                let first = unsafe { &*report.row_keys };
+                unsafe { std::slice::from_raw_parts(first.key.data, first.key.len) }.to_vec()
+            } else {
+                Vec::new()
+            };
+            state.reports.push((
+                name,
+                report.has_motion_ended,
+                report.motion_ended,
+                report.path_len,
+                row_key,
+            ));
+        }
+        if state.mounted {
+            return NuxStatus::Ok;
+        }
+        state.mounted = true;
+
+        let list = NuxSceneObject {
+            struct_size: size_of_u32::<NuxSceneObject>(),
+            local_id: keyed_page::CARDS,
+            path: std::ptr::null(),
+            path_len: 0,
+            row_keys: std::ptr::null(),
+            row_key_count: 0,
+            created_id: 0,
+            object_kind: 0,
+        };
+        let row_key = b"capi-row";
+        let key_view = NuxByteView {
+            data: row_key.as_ptr(),
+            len: row_key.len(),
+        };
+        let mut changed = false;
+        let status = unsafe { nux_scene_writer_mount_row(writer, &list, key_view, &mut changed) };
+        if status != NuxStatus::Ok {
+            return status;
+        }
+        // In keyed_plans_fixture: 0=Backboard, 1=FontAsset, 2=FileAssetContents, 3=Plans Artboard.
+        let page_global_id: u32 = 3;
+        let path = [NuxScenePathSegment {
+            artboard_global_id: page_global_id,
+            local_id: keyed_page::CARDS,
+        }];
+        let row_keys = [NuxSceneRowKey {
+            artboard_global_id: page_global_id,
+            host_local_id: keyed_page::CARDS,
+            key: key_view,
+        }];
+        let row_target = NuxSceneObject {
+            struct_size: size_of_u32::<NuxSceneObject>(),
+            local_id: 0,
+            path: path.as_ptr(),
+            path_len: path.len(),
+            row_keys: row_keys.as_ptr(),
+            row_key_count: row_keys.len(),
+            created_id: 0,
+            object_kind: 0,
+        };
+        let part = |id, name| Command::Create {
+            id,
+            kind: kind(name),
+            parent: None,
+            after: None,
+        };
+        let set = |id, owner, prop, value| Command::Set {
+            object: ObjectRef::Id(id),
+            property: key(owner, prop),
+            value,
+        };
+        let batch = vec![
+            Command::Create {
+                id: 100,
+                kind: kind("LayoutComponent"),
+                parent: Some(ObjectRef::Loaded(0)),
+                after: None,
+            },
+            Command::Create {
+                id: 101,
+                kind: kind("LayoutComponentStyle"),
+                parent: Some(ObjectRef::Id(100)),
+                after: None,
+            },
+            set(
+                100,
+                "LayoutComponent",
+                "styleId",
+                CommandValue::Id(ObjectRef::Id(101)),
+            ),
+            part(200, "Event"),
+            set(
+                200,
+                "Component",
+                "name",
+                CommandValue::Text("capi.cue".into()),
+            ),
+            part(201, "Event"),
+            set(
+                201,
+                "Component",
+                "name",
+                CommandValue::Text("capi.state".into()),
+            ),
+            // Linear animation 300: 0.3s (18 frames @ 60fps), cue at frame 6 (0.1s)
+            part(300, "LinearAnimation"),
+            set(300, "LinearAnimation", "fps", CommandValue::Unsigned(60)),
+            set(
+                300,
+                "LinearAnimation",
+                "duration",
+                CommandValue::Unsigned(18),
+            ),
+            part(301, "KeyedObject"),
+            set(301, "KeyedObject", "objectId", CommandValue::Unsigned(0)),
+            part(302, "KeyedProperty"),
+            set(
+                302,
+                "KeyedProperty",
+                "propertyKey",
+                CommandValue::Unsigned(u32::from(key("WorldTransformComponent", "opacity"))),
+            ),
+            part(303, "KeyFrameDouble"),
+            set(303, "KeyFrame", "frame", CommandValue::Unsigned(0)),
+            set(303, "KeyFrameDouble", "value", CommandValue::Number(1.0)),
+            part(304, "KeyFrameDouble"),
+            set(304, "KeyFrame", "frame", CommandValue::Unsigned(18)),
+            set(304, "KeyFrameDouble", "value", CommandValue::Number(0.0)),
+            part(305, "KeyedObject"),
+            set(305, "KeyedObject", "objectId", CommandValue::Unsigned(1)),
+            part(306, "KeyedProperty"),
+            set(
+                306,
+                "KeyedProperty",
+                "propertyKey",
+                CommandValue::Unsigned(u32::from(key("Event", "trigger"))),
+            ),
+            part(307, "KeyFrameCallback"),
+            set(307, "KeyFrame", "frame", CommandValue::Unsigned(6)),
+            // Animator 400: Entry -> State(anim 310) firing "capi.state"
+            part(310, "LinearAnimation"),
+            set(310, "LinearAnimation", "fps", CommandValue::Unsigned(60)),
+            set(
+                310,
+                "LinearAnimation",
+                "duration",
+                CommandValue::Unsigned(6),
+            ),
+            part(400, "StateMachine"),
+            part(401, "StateMachineLayer"),
+            part(402, "EntryState"),
+            part(403, "StateTransition"),
+            set(
+                403,
+                "StateTransition",
+                "stateToId",
+                CommandValue::Unsigned(1),
+            ),
+            part(404, "AnimationState"),
+            set(
+                404,
+                "AnimationState",
+                "animationId",
+                CommandValue::Id(ObjectRef::Id(310)),
+            ),
+            part(405, "StateMachineFireEvent"),
+            set(
+                405,
+                "StateMachineFireEvent",
+                "eventId",
+                CommandValue::Id(ObjectRef::Id(201)),
+            ),
+            Command::Play {
+                motion: 5001,
+                definition: ObjectRef::Id(300),
+                targets: vec![Some(ObjectRef::Id(100)), Some(ObjectRef::Id(200))],
+            },
+            Command::Play {
+                motion: 5002,
+                definition: ObjectRef::Id(400),
+                targets: Vec::new(),
+            },
+        ];
+        let encoded = encode_commands(&batch).expect("encodes batch");
+        let mut outcome = empty_outcome();
+        let status = unsafe {
+            nux_scene_writer_apply_commands(
+                writer,
+                &row_target,
+                encoded.as_ptr(),
+                encoded.len(),
+                &mut outcome,
+            )
+        };
+        if status != NuxStatus::Ok {
+            return status;
+        }
+        assert_eq!(outcome.refusal, NUX_SCENE_COMMAND_REFUSAL_NONE);
+        NuxStatus::Ok
+    }
+
+    let bytes = keyed_plans_fixture(Cards::Keyed);
+    let mut file = std::ptr::null_mut();
+    let mut instance = std::ptr::null_mut();
+    let mut player = std::ptr::null_mut();
+    let mut driver = CapiMotionDriver::default();
+    let table = NuxPlayerDriver {
+        struct_size: size_of_u32::<NuxPlayerDriver>(),
+        context: (&raw mut driver).cast(),
+        drive: Some(drive),
+        release: None,
+    };
+    unsafe {
+        assert_eq!(
+            nux_file_import(
+                bytes.as_ptr(),
+                bytes.len(),
+                &crate::NuxRenderCallbacks::default(),
+                &mut file
+            ),
+            NuxStatus::Ok
+        );
+        assert_eq!(
+            nux_artboard_instance_new(file, 0, &mut instance),
+            NuxStatus::Ok
+        );
+        assert_eq!(nux_player_new_static(instance, &mut player), NuxStatus::Ok);
+        assert_eq!(nux_player_driver_set(player, &table), NuxStatus::Ok);
+        for _ in 0..6 {
+            let step = NuxPlayerStep {
+                elapsed_seconds: 0.15,
+                ..NuxPlayerStep::default()
+            };
+            let mut result = std::ptr::null_mut();
+            assert_eq!(nux_player_step(player, &step, &mut result), NuxStatus::Ok);
+            assert_eq!(nux_player_step_result_free(result), NuxStatus::Ok);
+        }
+        assert_eq!(nux_player_driver_clear(player), NuxStatus::Ok);
+        assert_eq!(nux_player_free(player), NuxStatus::Ok);
+        assert_eq!(nux_artboard_instance_free(instance), NuxStatus::Ok);
+        assert_eq!(nux_file_free(file), NuxStatus::Ok);
+    }
+
+    let key = b"capi-row".to_vec();
+    assert!(
+        driver
+            .reports
+            .contains(&(Some("capi.state".into()), false, 0, 1, key.clone())),
+        "missing capi.state report: {:?}",
+        driver.reports
+    );
+    assert!(
+        driver
+            .reports
+            .contains(&(Some("capi.cue".into()), false, 0, 1, key.clone())),
+        "missing capi.cue report: {:?}",
+        driver.reports
+    );
+    assert!(
+        driver.reports.contains(&(None, true, 5001, 1, key)),
+        "missing mounted-row motion_ended report: {:?}",
+        driver.reports
+    );
+}

@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+
 use crate::mechanical_port::source::{
     artboard::Artboard,
     artboard_referencer::{ArtboardReferencer, ArtboardReferencerBehavior, CoreArtboardReferencer},
@@ -39,6 +41,51 @@ fn resolve_file(
                         .flatten()
                 })
         })
+}
+
+thread_local! {
+    static DEFERRED_COLD_HYDRATION: RefCell<Vec<Vec<CoreHandle>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Scoped guard used by command batch application (`UNIV-8332`) to defer cold
+/// hydration/init of `ScriptedObject`s whose `ScriptInputArtboard` became bound
+/// during `set_existing` until every `Set` in the batch has applied.
+pub(crate) struct DeferredColdHydrationGuard {
+    active: bool,
+}
+
+impl DeferredColdHydrationGuard {
+    pub(crate) fn new() -> Self {
+        DEFERRED_COLD_HYDRATION.with(|stack| stack.borrow_mut().push(Vec::new()));
+        Self { active: true }
+    }
+
+    pub(crate) fn take(mut self) -> Vec<CoreHandle> {
+        self.active = false;
+        DEFERRED_COLD_HYDRATION.with(|stack| stack.borrow_mut().pop().unwrap_or_default())
+    }
+}
+
+impl Drop for DeferredColdHydrationGuard {
+    fn drop(&mut self) {
+        if self.active {
+            DEFERRED_COLD_HYDRATION.with(|stack| {
+                stack.borrow_mut().pop();
+            });
+        }
+    }
+}
+
+fn defer_cold_hydration_if_batched(object: &CoreHandle) -> bool {
+    DEFERRED_COLD_HYDRATION.with(|stack| {
+        let mut stack = stack.borrow_mut();
+        if let Some(frame) = stack.last_mut() {
+            frame.push(object.clone());
+            true
+        } else {
+            false
+        }
+    })
 }
 
 pub struct ScriptInputArtboard {
@@ -254,7 +301,9 @@ impl ScriptInputArtboard {
                         })
                         .unwrap_or(false);
                     if needs_initial_hydration {
-                        Artboard::init_one_scripted_object(&object);
+                        if !defer_cold_hydration_if_batched(&object) {
+                            Artboard::init_one_scripted_object(&object);
+                        }
                     } else {
                         ScriptedObject::set_artboard_input_occurrence(&object, name, source);
                     }

@@ -162,7 +162,7 @@ impl ScriptArtboard for NativeScriptArtboard {
             .with_artboard(|artboard| artboard.base.is_copyable())
         {
             return Err(ScriptError::new(
-                "an artboard whose tree was changed by command is not copied",
+                "an artboard with active exit animations cannot be copied",
             ));
         }
         let artboard = Artboard::instance_from_handle(&self.owner.artboard.core_handle())

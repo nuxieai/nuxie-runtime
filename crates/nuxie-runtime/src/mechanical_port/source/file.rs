@@ -595,23 +595,167 @@ impl File {
         }
     }
 
-    /// Construct an empty CSS-mode runtime file with one default artboard
-    /// ("main") and one default empty state machine ("main"), without parsing
-    /// any `.riv` scene bytes. Hosts can register fonts, images, videos, and
-    /// blobs directly on the returned file and build the tree via scene
-    /// commands.
-    pub fn new_empty_surface(
-        factory: RuntimeFactoryHandle,
-        width: f32,
-        height: f32,
-        asset_loader: Option<FileAssetLoaderRef>,
-    ) -> RuntimeFileHandle {
+    fn ensure_backboard(&mut self) -> CoreHandle {
+        if let Some(backboard) = self.backboard.clone() {
+            return backboard;
+        }
+        let mut import_stack = ImportStack::default();
+        import_stack.set_version(Self::MAJOR_VERSION, Self::MINOR_VERSION);
+        let backboard = self
+            .core_arena
+            .insert_boxed(crate::make_core(BackboardBase::TYPE_KEY as i32).expect("Backboard"));
+        let _ = backboard.set_source_global_id(0);
+        let backboard_import = backboard
+            .with_mut(|object| object.import(&mut import_stack))
+            .unwrap_or(StatusCode::MissingObject);
+        debug_assert_eq!(backboard_import, StatusCode::Ok);
+        self.backboard = Some(backboard.clone());
+        backboard
+    }
+
+    fn append_empty_css_artboard(&mut self, name: &str, width: f32, height: f32) -> u32 {
         use crate::mechanical_port::source::generated::{
             animation::{animation_base::AnimationBase, state_machine_base::StateMachineBase},
             component_base::ComponentBase,
             layout::layout_component_style_base::LayoutComponentStyleBase,
             layout_component_base::LayoutComponentBase,
         };
+        let backboard = self.ensure_backboard();
+        let mut import_stack = ImportStack::default();
+        import_stack.set_version(Self::MAJOR_VERSION, Self::MINOR_VERSION);
+        let mut backboard_importer = Box::new(BackboardImporter::new(backboard));
+        backboard_importer.set_file(
+            self.self_handle.clone(),
+            self.view_models.clone(),
+            self.view_model_instances.clone(),
+        );
+        let pushed = import_stack.make_latest(BackboardBase::TYPE_KEY, Some(backboard_importer));
+        debug_assert_eq!(pushed, StatusCode::Ok);
+
+        let base_global_id = (self.core_arena.len() as u32).max(1);
+        let artboard = self
+            .core_arena
+            .insert_boxed(crate::make_core(ArtboardBase::TYPE_KEY as i32).expect("Artboard"));
+        let _ = artboard.set_source_global_id(base_global_id);
+        CoreRegistry::set_string_handle(
+            &artboard,
+            i32::from(ComponentBase::NAME_PROPERTY_KEY),
+            name.to_owned(),
+        );
+        CoreRegistry::set_double_handle(
+            &artboard,
+            i32::from(LayoutComponentBase::WIDTH_PROPERTY_KEY),
+            width,
+        );
+        CoreRegistry::set_double_handle(
+            &artboard,
+            i32::from(LayoutComponentBase::HEIGHT_PROPERTY_KEY),
+            height,
+        );
+        CoreRegistry::set_uint_handle(
+            &artboard,
+            i32::from(LayoutComponentBase::STYLE_ID_PROPERTY_KEY),
+            2,
+        );
+        CoreRegistry::set_uint_handle(
+            &artboard,
+            i32::from(ArtboardBase::DEFAULT_STATE_MACHINE_ID_PROPERTY_KEY),
+            0,
+        );
+        let artboard_import = artboard
+            .with_mut(|object| object.import(&mut import_stack))
+            .unwrap_or(StatusCode::MissingObject);
+        debug_assert_eq!(artboard_import, StatusCode::Ok);
+        let factory = self.factory.clone();
+        artboard.with_downcast_mut::<Artboard, _>(|board| {
+            board.set_core_arena(self.core_arena.clone());
+            board.set_factory(factory);
+            board.set_file(self.self_handle.clone());
+            board.set_scripting_vm(self.scripting_vm.clone());
+            #[cfg(feature = "artboard-replace")]
+            board.initialize_instance_count();
+        });
+        let index = self.artboards.len() as u32;
+        self.artboards.push(artboard.clone());
+        let pushed = import_stack.make_latest(
+            ArtboardBase::TYPE_KEY,
+            Some(Box::new(ArtboardImporter::new(artboard))),
+        );
+        debug_assert_eq!(pushed, StatusCode::Ok);
+
+        let css_style = self.core_arena.insert_boxed(
+            crate::make_core(crate::css_layout::LayoutCssStyle::TYPE_KEY as i32)
+                .expect("LayoutCssStyle"),
+        );
+        let _ = css_style.set_source_global_id(base_global_id + 1);
+        CoreRegistry::set_uint_handle(
+            &css_style,
+            i32::from(ComponentBase::PARENT_ID_PROPERTY_KEY),
+            0,
+        );
+        import_stack
+            .latest::<ArtboardImporter>(ArtboardBase::TYPE_KEY)
+            .expect("ArtboardImporter active")
+            .add_component(Some(css_style.clone()));
+        let css_import = css_style
+            .with_mut(|object| object.import(&mut import_stack))
+            .unwrap_or(StatusCode::MissingObject);
+        debug_assert_eq!(css_import, StatusCode::Ok);
+
+        let comp_style = self.core_arena.insert_boxed(
+            crate::make_core(LayoutComponentStyleBase::TYPE_KEY as i32)
+                .expect("LayoutComponentStyle"),
+        );
+        let _ = comp_style.set_source_global_id(base_global_id + 2);
+        CoreRegistry::set_uint_handle(
+            &comp_style,
+            i32::from(ComponentBase::PARENT_ID_PROPERTY_KEY),
+            0,
+        );
+        import_stack
+            .latest::<ArtboardImporter>(ArtboardBase::TYPE_KEY)
+            .expect("ArtboardImporter active")
+            .add_component(Some(comp_style.clone()));
+        let style_import = comp_style
+            .with_mut(|object| object.import(&mut import_stack))
+            .unwrap_or(StatusCode::MissingObject);
+        debug_assert_eq!(style_import, StatusCode::Ok);
+
+        let state_machine = self.core_arena.insert_boxed(
+            crate::make_core(StateMachineBase::TYPE_KEY as i32).expect("StateMachine"),
+        );
+        let _ = state_machine.set_source_global_id(base_global_id + 3);
+        CoreRegistry::set_string_handle(
+            &state_machine,
+            i32::from(AnimationBase::NAME_PROPERTY_KEY),
+            "main".to_owned(),
+        );
+        let sm_import = state_machine
+            .with_mut(|object| object.import(&mut import_stack))
+            .unwrap_or(StatusCode::MissingObject);
+        debug_assert_eq!(sm_import, StatusCode::Ok);
+        let pushed = import_stack.make_latest(
+            StateMachineBase::TYPE_KEY,
+            Some(Box::new(StateMachineImporter::new(state_machine))),
+        );
+        debug_assert_eq!(pushed, StatusCode::Ok);
+
+        let resolved = import_stack.resolve();
+        debug_assert_eq!(resolved, StatusCode::Ok);
+        index
+    }
+
+    /// Construct an empty CSS-mode runtime file with one default artboard
+    /// ("main") and one default empty state machine ("main"), without parsing
+    /// any `.riv` scene bytes. Hosts can register fonts, images, videos,
+    /// scripts, shaders, blobs, and component artboards directly on the
+    /// returned file and build trees via scene commands.
+    pub fn new_empty_surface(
+        factory: RuntimeFactoryHandle,
+        width: f32,
+        height: f32,
+        asset_loader: Option<FileAssetLoaderRef>,
+    ) -> RuntimeFileHandle {
         let width = if width.is_finite() && width > 0.0 {
             width
         } else {
@@ -624,138 +768,97 @@ impl File {
         };
         let file = RuntimeFileHandle::new(File::new(factory, asset_loader));
         file.with_file_mut(|file| {
-            let mut import_stack = ImportStack::default();
-            import_stack.set_version(Self::MAJOR_VERSION, Self::MINOR_VERSION);
-
-            let backboard = file
-                .core_arena
-                .insert_boxed(crate::make_core(BackboardBase::TYPE_KEY as i32).expect("Backboard"));
-            let _ = backboard.set_source_global_id(0);
-            let backboard_import = backboard
-                .with_mut(|object| object.import(&mut import_stack))
-                .unwrap_or(StatusCode::MissingObject);
-            debug_assert_eq!(backboard_import, StatusCode::Ok);
-            file.backboard = Some(backboard.clone());
-            let mut backboard_importer = Box::new(BackboardImporter::new(backboard));
-            backboard_importer.set_file(
-                file.self_handle.clone(),
-                file.view_models.clone(),
-                file.view_model_instances.clone(),
-            );
-            let pushed =
-                import_stack.make_latest(BackboardBase::TYPE_KEY, Some(backboard_importer));
-            debug_assert_eq!(pushed, StatusCode::Ok);
-
-            let artboard = file
-                .core_arena
-                .insert_boxed(crate::make_core(ArtboardBase::TYPE_KEY as i32).expect("Artboard"));
-            let _ = artboard.set_source_global_id(1);
-            CoreRegistry::set_string_handle(
-                &artboard,
-                i32::from(ComponentBase::NAME_PROPERTY_KEY),
-                "main".to_owned(),
-            );
-            CoreRegistry::set_double_handle(
-                &artboard,
-                i32::from(LayoutComponentBase::WIDTH_PROPERTY_KEY),
-                width,
-            );
-            CoreRegistry::set_double_handle(
-                &artboard,
-                i32::from(LayoutComponentBase::HEIGHT_PROPERTY_KEY),
-                height,
-            );
-            CoreRegistry::set_uint_handle(
-                &artboard,
-                i32::from(LayoutComponentBase::STYLE_ID_PROPERTY_KEY),
-                2,
-            );
-            CoreRegistry::set_uint_handle(
-                &artboard,
-                i32::from(ArtboardBase::DEFAULT_STATE_MACHINE_ID_PROPERTY_KEY),
-                0,
-            );
-            let artboard_import = artboard
-                .with_mut(|object| object.import(&mut import_stack))
-                .unwrap_or(StatusCode::MissingObject);
-            debug_assert_eq!(artboard_import, StatusCode::Ok);
-            let factory = file.factory.clone();
-            artboard.with_downcast_mut::<Artboard, _>(|board| {
-                board.set_core_arena(file.core_arena.clone());
-                board.set_factory(factory);
-                board.set_file(file.self_handle.clone());
-                board.set_scripting_vm(file.scripting_vm.clone());
-                #[cfg(feature = "artboard-replace")]
-                board.initialize_instance_count();
-            });
-            file.artboards.push(artboard.clone());
-            let pushed = import_stack.make_latest(
-                ArtboardBase::TYPE_KEY,
-                Some(Box::new(ArtboardImporter::new(artboard))),
-            );
-            debug_assert_eq!(pushed, StatusCode::Ok);
-
-            let css_style = file.core_arena.insert_boxed(
-                crate::make_core(crate::css_layout::LayoutCssStyle::TYPE_KEY as i32)
-                    .expect("LayoutCssStyle"),
-            );
-            let _ = css_style.set_source_global_id(2);
-            CoreRegistry::set_uint_handle(
-                &css_style,
-                i32::from(ComponentBase::PARENT_ID_PROPERTY_KEY),
-                0,
-            );
-            import_stack
-                .latest::<ArtboardImporter>(ArtboardBase::TYPE_KEY)
-                .expect("ArtboardImporter active")
-                .add_component(Some(css_style.clone()));
-            let css_import = css_style
-                .with_mut(|object| object.import(&mut import_stack))
-                .unwrap_or(StatusCode::MissingObject);
-            debug_assert_eq!(css_import, StatusCode::Ok);
-
-            let comp_style = file.core_arena.insert_boxed(
-                crate::make_core(LayoutComponentStyleBase::TYPE_KEY as i32)
-                    .expect("LayoutComponentStyle"),
-            );
-            let _ = comp_style.set_source_global_id(3);
-            CoreRegistry::set_uint_handle(
-                &comp_style,
-                i32::from(ComponentBase::PARENT_ID_PROPERTY_KEY),
-                0,
-            );
-            import_stack
-                .latest::<ArtboardImporter>(ArtboardBase::TYPE_KEY)
-                .expect("ArtboardImporter active")
-                .add_component(Some(comp_style.clone()));
-            let style_import = comp_style
-                .with_mut(|object| object.import(&mut import_stack))
-                .unwrap_or(StatusCode::MissingObject);
-            debug_assert_eq!(style_import, StatusCode::Ok);
-
-            let state_machine = file.core_arena.insert_boxed(
-                crate::make_core(StateMachineBase::TYPE_KEY as i32).expect("StateMachine"),
-            );
-            let _ = state_machine.set_source_global_id(4);
-            CoreRegistry::set_string_handle(
-                &state_machine,
-                i32::from(AnimationBase::NAME_PROPERTY_KEY),
-                "main".to_owned(),
-            );
-            let sm_import = state_machine
-                .with_mut(|object| object.import(&mut import_stack))
-                .unwrap_or(StatusCode::MissingObject);
-            debug_assert_eq!(sm_import, StatusCode::Ok);
-            let pushed = import_stack.make_latest(
-                StateMachineBase::TYPE_KEY,
-                Some(Box::new(StateMachineImporter::new(state_machine))),
-            );
-            debug_assert_eq!(pushed, StatusCode::Ok);
-
-            let resolved = import_stack.resolve();
-            debug_assert_eq!(resolved, StatusCode::Ok);
+            file.append_empty_css_artboard("main", width, height);
         });
         file
+    }
+
+    /// Register or update an empty CSS-mode component artboard by `name`
+    /// directly on this file, without `.riv` bytes. Returns `(index, is_new)`.
+    ///
+    /// If an artboard with `name` already exists uniquely, its dimensions are
+    /// updated in place and `(existing_index, false)` is returned. Newly
+    /// registered artboards start with a `LayoutCssStyle`,
+    /// `LayoutComponentStyle`, and default empty `"main"` state machine, and
+    /// can be populated via commands and committed with
+    /// [`Self::commit_artboard_instance`].
+    pub fn register_empty_artboard(
+        &mut self,
+        name: &str,
+        width: f32,
+        height: f32,
+    ) -> Result<(u32, bool), AssetRegisterError> {
+        use crate::mechanical_port::source::generated::layout_component_base::LayoutComponentBase;
+        if name.is_empty() {
+            return Err(AssetRegisterError::EmptyName);
+        }
+        if !width.is_finite() || !height.is_finite() || width < 0.0 || height < 0.0 {
+            return Err(AssetRegisterError::InvalidDimensions);
+        }
+        match self.lookup_artboard_named(name) {
+            AssetLookup::Ambiguous => return Err(AssetRegisterError::AmbiguousAsset),
+            AssetLookup::Found(index, existing) => {
+                CoreRegistry::set_double_handle(
+                    &existing,
+                    i32::from(LayoutComponentBase::WIDTH_PROPERTY_KEY),
+                    width,
+                );
+                CoreRegistry::set_double_handle(
+                    &existing,
+                    i32::from(LayoutComponentBase::HEIGHT_PROPERTY_KEY),
+                    height,
+                );
+                return Ok((index, false));
+            }
+            AssetLookup::Missing => {}
+        }
+        let Ok(next_index) = u32::try_from(self.artboards.len()) else {
+            return Err(AssetRegisterError::LimitExceeded);
+        };
+        if next_index == u32::MAX {
+            return Err(AssetRegisterError::LimitExceeded);
+        }
+        let index = self.append_empty_css_artboard(name, width, height);
+        Ok((index, true))
+    }
+
+    /// Commit a command-built `ArtboardInstance` back into `self.artboards[index]`
+    /// as a compacted, tree-ordered source `Artboard` so subsequent instances
+    /// (including `ScriptInputArtboard` bindings and Luau `:instance()` calls)
+    /// clone the command-built tree.
+    pub fn commit_artboard_instance(
+        &mut self,
+        index: usize,
+        instance: &RuntimeArtboardInstanceHandle,
+    ) -> bool {
+        let Some(existing_source) = self.artboards.get(index).cloned() else {
+            return false;
+        };
+        let Some(self_file) = self.self_handle.upgrade() else {
+            return false;
+        };
+        let same_file = instance.with_artboard(|board| {
+            board
+                .base
+                .file()
+                .upgrade()
+                .is_some_and(|file| file.ptr_eq(&self_file))
+        });
+        if !same_file {
+            return false;
+        }
+        let Some(new_source) = Artboard::canonical_source_from_handle(
+            &instance.core_handle(),
+            &existing_source,
+            &self.core_arena,
+            self.self_handle.clone(),
+            self.factory.clone(),
+            self.scripting_vm.clone(),
+        ) else {
+            return false;
+        };
+        self.artboards[index] = new_source;
+        true
     }
 
     pub fn import(

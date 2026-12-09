@@ -2487,6 +2487,13 @@ impl Artboard {
     }
 
     pub fn initialize_handle(root: &CoreHandle) -> StatusCode {
+        Self::initialize_handle_with_sort(root, DependencySort::MayReplaySource)
+    }
+
+    pub(crate) fn initialize_handle_with_sort(
+        root: &CoreHandle,
+        sort: DependencySort,
+    ) -> StatusCode {
         let Some(arena) = root.with_downcast::<Artboard, _>(|artboard| artboard.core_arena.clone())
         else {
             return StatusCode::MissingObject;
@@ -2663,12 +2670,7 @@ impl Artboard {
             });
         }
         let no_sleeping = HashSet::new();
-        Self::derive_draw_and_dependency_lists(
-            root,
-            &component_draw_rules,
-            &no_sleeping,
-            DependencySort::MayReplaySource,
-        );
+        Self::derive_draw_and_dependency_lists(root, &component_draw_rules, &no_sleeping, sort);
         Self::init_follow_links_handle(root);
         Self::init_scripted_objects_handle(root);
         StatusCode::Ok
@@ -9653,22 +9655,19 @@ impl Artboard {
         retain_definitions: bool,
         factory: Option<RuntimeFactoryHandle>,
     ) -> Option<RuntimeArtboardInstanceHandle> {
-        // Our layer (UNIV-7604): a copy is made from the table, in table
-        // order. A batch that created or dropped anything leaves a table
-        // whose order is not its tree's, so an instance whose tree a batch
-        // changed is not copied (`is_copyable`).
         if !source
             .with_downcast::<Artboard, _>(Artboard::is_copyable)
             .unwrap_or(true)
         {
             return None;
         }
-        let (mut definition, objects, data_binds) =
-            source.with_downcast::<Artboard, _>(|source| {
+        let (mut definition, objects, data_binds, command_edited) = source
+            .with_downcast::<Artboard, _>(|source| {
                 (
                     source.clone_instance_definition(),
                     source.objects.clone(),
                     source.data_bind_container.data_binds().to_vec(),
+                    source.tree_revision() > 0,
                 )
             })?;
         let reroute = factory.as_ref().is_some_and(|factory| {
@@ -9681,6 +9680,56 @@ impl Artboard {
         }
         if !retain_definitions {
             definition.base.definition_owner = None;
+        }
+        if command_edited {
+            // Our layer (UNIV-7604): compact live objects in canonical tree order
+            // and remap every stored table-id property so command-built and
+            // command-edited artboards clone cleanly without stale table holes or
+            // out-of-order parents.
+            let (ordered, old_slots) = Self::canonical_tree_order(source);
+            definition.base.objects = Vec::with_capacity(ordered.len());
+            let instance = RuntimeArtboardInstanceHandle::new(*definition);
+            let root = instance.core_handle();
+            let (arena, container) = instance.with_artboard(|instance| {
+                (
+                    instance.base.core_arena.clone(),
+                    instance.base.data_bind_container.clone(),
+                )
+            });
+            Self::clone_object_data_binds(
+                &data_binds,
+                Some(source),
+                Some(root.clone()),
+                &arena,
+                &container,
+            )?;
+            let mut cloned_handles = Vec::with_capacity(ordered.len());
+            cloned_handles.push(root.clone());
+            for object in ordered.iter().skip(1) {
+                let clone = object.clone_occurrence_into(&arena)?;
+                cloned_handles.push(clone.clone());
+                instance
+                    .with_artboard_mut(|instance| instance.base.objects.push(Some(clone.clone())));
+                Self::clone_object_data_binds(
+                    &data_binds,
+                    Some(object),
+                    Some(clone),
+                    &arena,
+                    &container,
+                )?;
+            }
+            Self::remap_cloned_table_ids(&ordered, &cloned_handles, &old_slots);
+            container.set_data_bind_context(
+                source
+                    .with_downcast::<Artboard, _>(Artboard::data_context)
+                    .flatten(),
+            );
+            if reroute {
+                Self::reinstance_nested_artboards_handle(&root, factory.as_ref().unwrap());
+            }
+            return (Self::initialize_handle_with_sort(&root, DependencySort::InFull)
+                == StatusCode::Ok)
+                .then_some(instance);
         }
         // Reserve before RuntimeArtboardInstanceHandle registers/pushes the
         // root, so even a small instance carries no geometric-growth slack.
@@ -9721,6 +9770,121 @@ impl Artboard {
             Self::reinstance_nested_artboards_handle(&root, factory.as_ref().unwrap());
         }
         (Self::initialize_handle(&root) == StatusCode::Ok).then_some(instance)
+    }
+
+    /// Snapshot a live command-built `ArtboardInstance` into a clean, compacted,
+    /// tree-ordered source `Artboard` (`is_instance == false`) owned by
+    /// `file_arena`, preserving `existing_source`'s name and empty state
+    /// machines (or existing animations/state machines when slot order did not
+    /// shift).
+    pub(crate) fn canonical_source_from_handle(
+        source_instance: &CoreHandle,
+        existing_source: &CoreHandle,
+        file_arena: &CoreArena,
+        file: RuntimeFileWeakHandle,
+        factory: RuntimeFactoryHandle,
+        scripting_vm: Option<RuntimeScriptingVmHandle>,
+    ) -> Option<CoreHandle> {
+        use crate::mechanical_port::source::animation::state_machine::StateMachine;
+        if !source_instance
+            .with_downcast::<Artboard, _>(Artboard::is_copyable)
+            .unwrap_or(false)
+        {
+            return None;
+        }
+        let (ordered, old_slots) = Self::canonical_tree_order(source_instance);
+        if ordered.is_empty() {
+            return None;
+        }
+
+        // Only commit onto sources without authored linear animations or
+        // non-empty state machines so KeyedObject.objectId references and
+        // already-initialized state-machine graphs are never corrupted or
+        // double-initialized.
+        let (existing_name, empty_sm_names) = existing_source
+            .with_downcast::<Artboard, _>(|existing| {
+                if !existing.own_animations().is_empty() {
+                    return None;
+                }
+                let sms = existing.own_state_machines();
+                let mut sm_names = Vec::with_capacity(sms.len());
+                for sm in sms {
+                    let name = sm
+                        .with_downcast::<StateMachine, _>(|sm| {
+                            (sm.layer_count() == 0
+                                && sm.input_count() == 0
+                                && sm.listener_count() == 0)
+                                .then(|| sm.name().to_owned())
+                        })
+                        .flatten()?;
+                    sm_names.push(name);
+                }
+                Some((existing.base.name().to_owned(), sm_names))
+            })
+            .flatten()?;
+
+        let new_artboard = source_instance.with_downcast::<Artboard, _>(|src| {
+            let mut artboard = Artboard::default();
+            let mut base = artboard.take_base_for_callbacks();
+            base.copy(&src.base, &mut artboard);
+            base.base.base.set_name(existing_name, &mut artboard);
+            artboard.base = base;
+            artboard
+                .base
+                .base
+                .copy_css_transform_authored(&src.base.base);
+            artboard.core_arena = file_arena.clone();
+            artboard.factory = Some(factory);
+            artboard.file = file;
+            artboard.scripting_vm = scripting_vm;
+            artboard.frame_origin = src.frame_origin;
+            artboard.is_instance = false;
+            artboard.original_width = src.base.width();
+            artboard.original_height = src.base.height();
+            #[cfg(feature = "artboard-replace")]
+            artboard.initialize_instance_count();
+            artboard
+        })?;
+
+        let new_root = file_arena.insert(new_artboard);
+        let mut cloned_handles = Vec::with_capacity(ordered.len());
+        cloned_handles.push(new_root.clone());
+        let mut objects = Vec::with_capacity(ordered.len());
+        objects.push(Some(new_root.clone()));
+
+        for object in ordered.iter().skip(1) {
+            let Some(clone) = object.clone_occurrence_into(file_arena) else {
+                for handle in cloned_handles {
+                    file_arena.remove(&handle);
+                }
+                return None;
+            };
+            cloned_handles.push(clone.clone());
+            objects.push(Some(clone));
+        }
+
+        let mut sm_handles = Vec::with_capacity(empty_sm_names.len());
+        for name in empty_sm_names {
+            let mut sm = StateMachine::default();
+            sm.set_name(name);
+            sm_handles.push(file_arena.insert(sm));
+        }
+        new_root.with_downcast_mut::<Artboard, _>(|board| {
+            board.objects = objects;
+            board.ensure_source_state_mut().state_machines = sm_handles.clone();
+        });
+
+        Self::remap_cloned_table_ids(&ordered, &cloned_handles, &old_slots);
+        if Self::initialize_handle_with_sort(&new_root, DependencySort::InFull) != StatusCode::Ok {
+            for handle in sm_handles {
+                file_arena.remove(&handle);
+            }
+            for handle in cloned_handles {
+                file_arena.remove(&handle);
+            }
+            return None;
+        }
+        Some(new_root)
     }
 
     pub fn reinstance_nested_artboards_handle(root: &CoreHandle, factory: &RuntimeFactoryHandle) {

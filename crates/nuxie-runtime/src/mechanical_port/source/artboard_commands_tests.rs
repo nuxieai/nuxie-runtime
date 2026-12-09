@@ -12059,12 +12059,11 @@ fn an_existing_scroll_constraint_keeps_its_physics() {
 
 // ---- Copies of an edited instance ----
 
-/// A copy of an instance is made from its table, in table order. A batch
-/// that creates or drops leaves a table whose order is not its tree's, so
-/// an instance whose tree a batch changed is not copied. One whose batches
-/// only set is.
+/// A copy of an instance whose tree a batch changed (`Create`, `Move`, `Drop`)
+/// compacts live objects into canonical tree order, remaps table-id properties,
+/// and draws identically to the edited instance.
 #[test]
-fn an_instance_whose_tree_a_batch_changed_is_not_copied() {
+fn an_instance_whose_tree_a_batch_changed_copies_in_tree_order() {
     let live = Live::load(&fixtures::flex_row()).expect("flex row");
     live.frame(0.0);
     assert!(
@@ -12088,7 +12087,20 @@ fn an_instance_whose_tree_a_batch_changed_is_not_copied() {
         fixtures::YELLOW,
     ))
     .expect("created");
-    assert!(live.instance.instance().is_none());
+    let expected = live.frame(0.0);
+    let copied = live
+        .instance
+        .instance()
+        .expect("a command-edited instance copies in canonical tree order");
+    copied.advance_default(0.0);
+    let mut factory = PersistentFactory::new(RecordingFactory::new());
+    let mut renderer = factory.borrow().make_renderer();
+    copied.draw(&mut renderer);
+    assert_eq!(
+        factory.borrow().canonical_recording().stream(),
+        expected,
+        "canonical tree-order copy must draw identically to the command-edited instance"
+    );
     assert!(
         live.instance
             .instance_with_factory(Some(
@@ -12097,7 +12109,7 @@ fn an_instance_whose_tree_a_batch_changed_is_not_copied() {
                 ))
                 .expect("a factory")
             ))
-            .is_none()
+            .is_some()
     );
 }
 

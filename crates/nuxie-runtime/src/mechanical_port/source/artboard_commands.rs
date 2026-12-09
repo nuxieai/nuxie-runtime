@@ -5189,9 +5189,10 @@ impl Artboard {
         let written = write_existing(route, object, set.property, value);
         debug_assert!(written.is_some(), "a checked set reads its property");
         let mut changed = written.is_some_and(|written| written.changed);
-        // When an existing `.riv`-loaded Image held a non-sequential authored
-        // `assetId` equal to the new file-asset table index, `set_asset_id_value`
-        // may report unchanged even though the bound `ImageAsset` handle differs.
+        // Live Image.assetId rebinding is confined to the command path so
+        // ordinary Rive numeric view-model bindings writing `Image.assetId`
+        // keep upstream behavior. Rebind whenever the bound `ImageAsset` handle
+        // differs (even if `set_asset_id_value` saw the same numeric slot).
         if let Some(target_asset) = &set.asset
             && object.core_type()
                 == Some(crate::mechanical_port::source::generated::shapes::image_base::ImageBase::TYPE_KEY)

@@ -63,6 +63,15 @@ pub(crate) fn take_keyed_callbacks() -> Vec<(CoreHandle, u32, f32)> {
     KEYED_CALLBACKS.with(|log| std::mem::take(&mut *log.borrow_mut()))
 }
 
+/// Record one keyed callback on this thread for tests that compare them.
+#[cfg(test)]
+pub(crate) fn record_keyed_callback(target: CoreHandle, property_key: u32, elapsed_seconds: f32) {
+    KEYED_CALLBACKS.with(|log| {
+        log.borrow_mut()
+            .push((target, property_key, elapsed_seconds))
+    });
+}
+
 pub struct LinearAnimationInstance {
     blend_accumulator: std::rc::Weak<RefCell<super::blend_accumulator::BlendAccumulator>>,
     animation: LinearAnimationOwner,

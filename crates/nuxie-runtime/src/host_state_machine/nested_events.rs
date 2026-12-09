@@ -296,3 +296,143 @@ pub(super) fn collect_presses(
         },
     )
 }
+
+/// Walk `root` and every live hosted `NestedArtboard` and non-sleeping
+/// `ArtboardComponentList` row beneath it in O(N), yielding each artboard with
+/// its path, occurrence list, and keyed row list. Returning `false` from
+/// `visit` stops the walk early. Leaf artboards with no nested hosts skip
+/// scanning `artboard.base.objects()`.
+pub(crate) fn visit_live_artboards(
+    root: &RuntimeArtboardInstanceHandle,
+    mut visit: impl FnMut(
+        &RuntimeArtboardInstanceHandle,
+        &[RuntimeGeometryHitPathSegment],
+        &[RuntimeGeometryHitOccurrence],
+        &[RuntimeListRowKey],
+    ) -> bool,
+) {
+    type Node = (
+        RuntimeArtboardInstanceHandle,
+        Vec<RuntimeGeometryHitPathSegment>,
+        Vec<RuntimeGeometryHitOccurrence>,
+        Vec<RuntimeListRowKey>,
+    );
+    let mut pending: Vec<Node> = vec![(root.clone(), Vec::new(), Vec::new(), Vec::new())];
+    let mut visited = HashSet::new();
+    while let Some((artboard, path, occurrence, rows)) = pending.pop() {
+        if !visited.insert(artboard.core_handle().identity_key()) {
+            continue;
+        }
+        if !visit(&artboard, &path, &occurrence, &rows) {
+            return;
+        }
+        let has_hosts = artboard.with_artboard(|artboard| {
+            !artboard.nested_artboards().is_empty()
+                || !artboard.artboard_component_lists().is_empty()
+        });
+        if !has_hosts {
+            continue;
+        }
+        let Some(artboard_global_id) = source_artboard_global_id(&artboard) else {
+            continue;
+        };
+        let objects = artboard.with_artboard(|artboard| artboard.base.objects().to_vec());
+        let mut children: Vec<Node> = Vec::new();
+        for (local_id, object) in objects.into_iter().enumerate() {
+            let Some(object) = object else {
+                continue;
+            };
+            if let Some(child) = object
+                .with(|object| {
+                    object
+                        .as_nested_artboard()
+                        .and_then(|nested| nested.artboard_instance_default())
+                })
+                .flatten()
+            {
+                let mut child_path = path.clone();
+                child_path.push(RuntimeGeometryHitPathSegment {
+                    artboard_global_id,
+                    local_id,
+                });
+                children.push((child, child_path, occurrence.clone(), rows.clone()));
+                continue;
+            }
+            object.with_downcast::<ArtboardComponentList, _>(|list| {
+                let mut child_path = path.clone();
+                child_path.push(RuntimeGeometryHitPathSegment {
+                    artboard_global_id,
+                    local_id,
+                });
+                for &item_index in list.live_move_frame_indices() {
+                    let Ok(index) = usize::try_from(item_index) else {
+                        continue;
+                    };
+                    let (Some(child), Some(item)) = (
+                        list.artboard_instance(item_index),
+                        list.list_item(item_index),
+                    ) else {
+                        continue;
+                    };
+                    let mut child_occurrence = occurrence.clone();
+                    child_occurrence.push(RuntimeGeometryHitOccurrence {
+                        artboard_global_id,
+                        host_local_id: local_id,
+                        item_index: index,
+                        occurrence_identity: retained_occurrence_identity(&item),
+                    });
+                    let mut child_rows = rows.clone();
+                    if let Some(key) = list.key_of_row(&item) {
+                        child_rows.push(RuntimeListRowKey {
+                            artboard_global_id,
+                            host_local_id: local_id,
+                            key: key.into(),
+                        });
+                    }
+                    children.push((child, child_path.clone(), child_occurrence, child_rows));
+                }
+            });
+        }
+        // Push in reverse so tree walk visits hosts and rows in natural order.
+        for child in children.into_iter().rev() {
+            pending.push(child);
+        }
+    }
+}
+
+/// Drain authored events fired by command-played motions (`KeyFrameCallback`
+/// on `Event` and `StateMachineFireEvent`) from `root` and every live hosted
+/// nested artboard or component-list row beneath it.
+pub(crate) fn collect_command_motion_events(
+    root: &RuntimeArtboardInstanceHandle,
+) -> Vec<StateMachineReportedEvent> {
+    if !crate::Artboard::has_command_motion_events_in_tree(&root.core_handle()) {
+        return Vec::new();
+    }
+    let mut events = Vec::new();
+    visit_live_artboards(root, |artboard, path, occurrence, rows| {
+        let reports = crate::Artboard::take_command_motion_events(&artboard.core_handle());
+        if reports.is_empty() {
+            return true;
+        }
+        let context = if path.is_empty() && occurrence.is_empty() && rows.is_empty() {
+            None
+        } else {
+            Some(StateMachineEventContext {
+                path: path.to_vec(),
+                occurrence: occurrence.to_vec(),
+                rows: rows.to_vec(),
+                view_model_instance_id: None,
+            })
+        };
+        for report in reports {
+            if let Some(event) =
+                StateMachineReportedEvent::from_native(report, artboard, context.clone())
+            {
+                events.push(event);
+            }
+        }
+        true
+    });
+    events
+}

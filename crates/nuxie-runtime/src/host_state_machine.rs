@@ -1,7 +1,7 @@
 //! Host projections over the translated state-machine occurrence.
 
 mod listener_invocation;
-mod nested_events;
+pub(crate) mod nested_events;
 #[cfg(test)]
 mod settle_tests;
 pub use listener_invocation::{

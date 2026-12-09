@@ -734,7 +734,7 @@
     },
     {
       "name": "NuxPlayerDriverReport",
-      "size": 192,
+      "size": 208,
       "alignment": 8,
       "fields": [
         {
@@ -824,6 +824,14 @@
         {
           "name": "field_text",
           "offset": 176
+        },
+        {
+          "name": "has_motion_ended",
+          "offset": 192
+        },
+        {
+          "name": "motion_ended",
+          "offset": 200
         }
       ]
     },

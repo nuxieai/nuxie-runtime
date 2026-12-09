@@ -361,9 +361,13 @@ impl Artboard {
                             if after.is_some() {
                                 return Err(refuse(BatchProblem::DefinitionHasParent));
                             }
-                            if part == artboard_motions::Part::Interpolator {
+                            if matches!(
+                                part,
+                                artboard_motions::Part::Interpolator
+                                    | artboard_motions::Part::Event
+                            ) {
                                 // Takes a table slot, as at import, for key
-                                // frames to name it by.
+                                // frames and fire actions to name it by.
                                 let slot = next_slot;
                                 next_slot += 1;
                                 new_by_id.insert(*id, creates.len());

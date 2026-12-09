@@ -16,12 +16,14 @@ use crate::mechanical_port::source::{
         animation::{
             blend_animation_direct_base::BlendAnimationDirectBase,
             linear_animation_base::LinearAnimationBase,
+            state_machine_fire_action_base::StateMachineFireActionBase,
             transition_value_condition_base::TransitionValueConditionBase,
         },
         assets::asset_base::AssetBase,
         component_base::ComponentBase,
         draw_target_base::DrawTargetBase,
         drawable_base::DrawableBase,
+        event_base::EventBase,
         layout::{
             layout_component_style_base::LayoutComponentStyleBase,
             layout_sizing_style_base::LayoutSizingStyleBase,
@@ -1096,6 +1098,7 @@ const TABLE_ID_PROPERTIES: &[&str] = &[
     "interpolatorId",
     "objectId",
     "nestedInputId",
+    "eventId",
 ];
 
 /// Properties named in `TABLE_ID_PROPERTIES` that do not name an object of
@@ -1359,6 +1362,11 @@ const ACCEPTED_VALUES: &[(u16, &[RangeInclusive<u32>])] = &[
     // taken: an animator has no data binds, and its blend would never mix.
     (
         BlendAnimationDirectBase::BLEND_SOURCE_PROPERTY_KEY,
+        &[0..=1],
+    ),
+    // StateMachineFireAction::occursValue: AtStart (0) or AtEnd (1).
+    (
+        StateMachineFireActionBase::OCCURS_VALUE_PROPERTY_KEY,
         &[0..=1],
     ),
 ];
@@ -2992,7 +3000,7 @@ impl Artboard {
         if let Err(error) = Self::attach_created(root, &handles) {
             // Take back everything the batch made, by the drop's own code,
             // then what attaching it wrote on objects that existed before.
-            let tops = Self::created_tops(plan);
+            let tops = Self::created_tops(root, plan);
             Self::remove_objects(root, &made, &tops);
             root.with_downcast_mut::<Artboard, _>(|artboard| {
                 artboard.objects.truncate(table_len);
@@ -3347,10 +3355,16 @@ impl Artboard {
 
     /// The elements made under objects that existed before the batch, in
     /// batch order: each with its parent and the sibling it goes after.
-    fn created_tops(plan: &Plan) -> Vec<(CoreHandle, CoreHandle, Option<CoreHandle>)> {
+    fn created_tops(
+        root: &CoreHandle,
+        plan: &Plan,
+    ) -> Vec<(CoreHandle, CoreHandle, Option<CoreHandle>)> {
         plan.creates
             .iter()
             .filter_map(|created| {
+                if created.parent.is_none() && created.kind == EventBase::TYPE_KEY {
+                    return Some((created.handle.clone()?, root.clone(), None));
+                }
                 let Some(Target::Existing(parent, _)) = &created.parent else {
                     return None;
                 };

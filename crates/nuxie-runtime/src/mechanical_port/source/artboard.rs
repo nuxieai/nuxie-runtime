@@ -1690,6 +1690,83 @@ impl Artboard {
         found
     }
 
+    /// Whether `predicate` holds on `root` or any live (non-sleeping) hosted
+    /// nested artboard or component-list row beneath it, including quiet rows
+    /// that may still hold queued motion reports. Zero allocation when no
+    /// hosted artboards or component lists are present.
+    pub(crate) fn any_live_artboard(
+        root: &CoreHandle,
+        predicate: &impl Fn(&Artboard) -> bool,
+    ) -> bool {
+        let mut visited: Option<Vec<(usize, usize, u64)>> = None;
+        Self::walk_live_artboards(root, &mut visited, predicate)
+    }
+
+    fn walk_live_artboards(
+        root: &CoreHandle,
+        visited: &mut Option<Vec<(usize, usize, u64)>>,
+        predicate: &impl Fn(&Artboard) -> bool,
+    ) -> bool {
+        let (own, has_hosts) = root
+            .with_downcast::<Artboard, _>(|artboard| {
+                let own = predicate(artboard);
+                let has_hosts = !artboard.nested_artboards().is_empty()
+                    || !artboard.artboard_component_lists().is_empty();
+                (own, has_hosts)
+            })
+            .unwrap_or((false, false));
+        if own {
+            return true;
+        }
+        if !has_hosts {
+            return false;
+        }
+        let seen = visited.get_or_insert_with(Vec::new);
+        let key = root.identity_key();
+        if seen.contains(&key) {
+            return false;
+        }
+        seen.push(key);
+        let (nested_artboards, component_lists) = root
+            .with_downcast::<Artboard, _>(|artboard| {
+                (
+                    artboard.nested_artboards().to_vec(),
+                    artboard.artboard_component_lists().to_vec(),
+                )
+            })
+            .unwrap_or_default();
+        for nested in nested_artboards {
+            let child = nested
+                .with(|object| {
+                    object
+                        .as_nested_artboard()
+                        .and_then(|nested| nested.artboard_instance_default())
+                })
+                .flatten();
+            if let Some(child) = child
+                && Self::walk_live_artboards(&child.core_handle(), visited, predicate)
+            {
+                return true;
+            }
+        }
+        for list in component_lists {
+            let children: Vec<RuntimeArtboardInstanceHandle> = list
+                .with_downcast::<ArtboardComponentList, _>(|list| {
+                    list.live_move_frame_indices()
+                        .iter()
+                        .filter_map(|&index| list.artboard_instance(index))
+                        .collect()
+                })
+                .unwrap_or_default();
+            for child in children {
+                if Self::walk_live_artboards(&child.core_handle(), visited, predicate) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Our layer (UNIV-7944): give every hosted nested artboard and live
     /// component-list row beneath `root` that has no state machine of its own
     /// a pointer router when its subtree needs one.

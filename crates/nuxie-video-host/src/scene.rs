@@ -98,6 +98,11 @@ pub trait Decoder {
     fn apply(&mut self, action: DecoderAction) -> Result<(), Self::Error>;
     fn tick(&mut self, playback: &mut Playback) -> Result<Option<Frame>, Self::Error>;
 }
+/// Host callback that resolves a `VideoAsset.source_key` (such as `"cdn://clip"`)
+/// into a directly playable URL or local file path when an asset's source key
+/// changes externally (for example via `File::register_video`).
+pub type SourceResolver = Box<dyn FnMut(&str) -> Option<String>>;
+
 #[cfg(any(
     target_os = "android",
     target_os = "macos",
@@ -107,11 +112,31 @@ pub trait Decoder {
     all(target_arch = "wasm32", target_os = "unknown"),
     test
 ))]
+#[derive(Clone, Debug)]
 pub(crate) struct VideoAssetSource {
     pub encoded: Option<std::sync::Arc<[u8]>>,
     pub source_key: String,
     #[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), test))]
     pub content_type: String,
+}
+
+#[cfg(any(
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "tvos",
+    target_os = "visionos",
+    all(target_arch = "wasm32", target_os = "unknown"),
+    test
+))]
+impl VideoAssetSource {
+    pub(crate) fn same_encoded(&self, other: &Self) -> bool {
+        match (&self.encoded, &other.encoded) {
+            (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b) || a.as_ref() == b.as_ref(),
+            (None, None) => true,
+            _ => false,
+        }
+    }
 }
 
 #[cfg(any(
@@ -143,19 +168,61 @@ pub(crate) enum MediaSource {
 
 #[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), test))]
 impl MediaSource {
-    pub(crate) fn refresh_from_video(&mut self, video: &CoreHandle) -> bool {
+    pub(crate) fn refresh_from_video(
+        &mut self,
+        video: &CoreHandle,
+        last_asset: &mut Option<VideoAssetSource>,
+        has_host_resolved_external: &mut bool,
+        resolver: Option<&mut SourceResolver>,
+    ) -> bool {
         let Some(asset) = read_video_asset_source(video) else {
             return false;
         };
-        if let Some(bytes) = asset.encoded {
-            *self = Self::Embedded(bytes, asset.content_type);
+        let same_bytes = last_asset
+            .as_ref()
+            .is_some_and(|prev| prev.same_encoded(&asset));
+        let same_key = last_asset
+            .as_ref()
+            .is_some_and(|prev| prev.source_key == asset.source_key);
+
+        let ok = if let Some(bytes) = asset.encoded.clone() {
+            if same_bytes
+                && same_key
+                && *has_host_resolved_external
+                && matches!(self, Self::External(url) if !url.is_empty())
+            {
+                true
+            } else {
+                *self = Self::Embedded(bytes, asset.content_type.clone());
+                *has_host_resolved_external = false;
+                true
+            }
+        } else if same_key && matches!(self, Self::External(url) if !url.is_empty()) {
             true
         } else if !asset.source_key.is_empty() {
-            *self = Self::External(asset.source_key);
-            true
+            if let Some(resolve) = resolver {
+                match resolve(&asset.source_key) {
+                    Some(resolved) if !resolved.is_empty() => {
+                        *has_host_resolved_external = resolved != asset.source_key;
+                        *self = Self::External(resolved);
+                        true
+                    }
+                    _ => false,
+                }
+            } else if *has_host_resolved_external {
+                false
+            } else {
+                *self = Self::External(asset.source_key.clone());
+                *has_host_resolved_external = false;
+                true
+            }
         } else {
             matches!(self, Self::External(url) if !url.is_empty())
+        };
+        if ok {
+            *last_asset = Some(asset);
         }
+        ok
     }
 }
 
@@ -167,7 +234,7 @@ fn close_decoder<D: Decoder>(
     }
     Ok(decoder
         .take()
-        .map(|(source_generation, _)| source_generation))
+        .map(|(decoder_generation, _)| decoder_generation))
 }
 #[derive(Debug)]
 pub enum SceneError<E> {
@@ -182,8 +249,9 @@ pub struct SceneStatus {
     pub allocation: Allocation,
 }
 pub struct ScenePlayer<D: Decoder> {
-    /// Open decoder paired with the `Playback::source_generation()` it was
-    /// opened for (never the seek/reclaim `generation()`).
+    /// Open decoder paired with the `Playback::decoder_generation()` it was
+    /// opened for (incremented on `replace_source` and `reclaim_decoder`,
+    /// never on ordinary seeks or loop wraps).
     decoder: Option<(u64, D)>,
     video: CoreHandle,
     allocation: Allocation,
@@ -249,21 +317,25 @@ impl<D: Decoder> ScenePlayer<D> {
     pub fn video(&self) -> &CoreHandle {
         &self.video
     }
+    pub fn decoder_generation(&self) -> Option<u64> {
+        self.video
+            .with_downcast::<Video, _>(|video| video.playback.decoder_generation())
+    }
     pub fn source_generation(&self) -> Option<u64> {
         self.video
             .with_downcast::<Video, _>(|video| video.playback.source_generation())
     }
-    /// Close any open decoder whose media source was replaced outside
-    /// `ScenePlayer` (for example via `File::register_video`).
+    /// Close any open decoder invalidated outside `ScenePlayer` (for example
+    /// via `File::register_video` or an external `Playback::reclaim_decoder`).
     pub fn close_stale_decoder(&mut self) -> Result<bool, SceneError<D::Error>> {
-        let Some(current_source_generation) = self.source_generation() else {
+        let Some(current_decoder_generation) = self.decoder_generation() else {
             let _ = close_decoder(&mut self.decoder);
             return Err(SceneError::InvalidOccurrence);
         };
         if self
             .decoder
             .as_ref()
-            .is_some_and(|(source_gen, _)| *source_gen != current_source_generation)
+            .is_some_and(|(decoder_gen, _)| *decoder_gen != current_decoder_generation)
         {
             close_decoder(&mut self.decoder)?;
             self.fallback = false;
@@ -303,8 +375,8 @@ impl<D: Decoder> ScenePlayer<D> {
             .video
             .with_downcast_mut::<Video, _>(|video| {
                 let actions = video.playback.update_suspension(reason, suspended);
-                if let Some((source_generation, _)) = self.decoder.as_ref()
-                    && *source_generation != video.playback.source_generation()
+                if let Some((decoder_generation, _)) = self.decoder.as_ref()
+                    && *decoder_generation != video.playback.decoder_generation()
                 {
                     close_decoder(&mut self.decoder)?;
                     self.gate = None;
@@ -333,7 +405,7 @@ impl<D: Decoder> ScenePlayer<D> {
     /// occurrence has been removed. A failed close retains native ownership
     /// and its allocation until a later retry acknowledges disposal.
     pub fn reclaim(&mut self) -> Result<(), SceneError<D::Error>> {
-        let closed_source_generation = close_decoder(&mut self.decoder)?;
+        let closed_decoder_generation = close_decoder(&mut self.decoder)?;
         self.allocation = Allocation::Poster;
         self.gate = None;
         self.gate_generation = None;
@@ -341,7 +413,7 @@ impl<D: Decoder> ScenePlayer<D> {
         let result = self
             .video
             .with_downcast_mut::<Video, _>(|video| {
-                if closed_source_generation == Some(video.playback.source_generation())
+                if closed_decoder_generation == Some(video.playback.decoder_generation())
                     && !matches!(
                         video.playback.state(),
                         PlaybackState::Disposed | PlaybackState::Failed
@@ -365,11 +437,11 @@ impl<D: Decoder> ScenePlayer<D> {
         self.allocation
     }
     pub fn clock(&self) -> Option<MediaClock> {
-        let (decoder_source_gen, decoder) = self.decoder.as_ref()?;
+        let (decoder_gen, decoder) = self.decoder.as_ref()?;
         let clock = decoder.clock()?;
         self.video
             .with_downcast::<Video, _>(|video| {
-                (*decoder_source_gen == video.playback.source_generation()
+                (*decoder_gen == video.playback.decoder_generation()
                     && clock.generation == video.playback.generation()
                     && !matches!(
                         video.playback.state(),
@@ -385,9 +457,9 @@ impl<D: Decoder> ScenePlayer<D> {
     }
     #[cfg(target_os = "android")]
     pub(crate) fn decoder(&self) -> Option<&D> {
-        let (decoder_source_gen, decoder) = self.decoder.as_ref()?;
-        let current = self.source_generation()?;
-        (*decoder_source_gen == current).then_some(decoder)
+        let (decoder_gen, decoder) = self.decoder.as_ref()?;
+        let current = self.decoder_generation()?;
+        (*decoder_gen == current).then_some(decoder)
     }
     pub fn can_decode(&self) -> bool {
         self.video
@@ -424,7 +496,7 @@ impl<D: Decoder> ScenePlayer<D> {
                     PlaybackState::Failed | PlaybackState::Disposed
                 );
                 let current_generation = video.playback.generation();
-                let current_source_generation = video.playback.source_generation();
+                let current_decoder_generation = video.playback.decoder_generation();
                 if self
                     .gate_generation
                     .is_some_and(|g| g != current_generation)
@@ -434,7 +506,7 @@ impl<D: Decoder> ScenePlayer<D> {
                 if self
                     .decoder
                     .as_ref()
-                    .is_some_and(|(source_gen, _)| *source_gen != current_source_generation)
+                    .is_some_and(|(decoder_gen, _)| *decoder_gen != current_decoder_generation)
                 {
                     close_decoder(&mut self.decoder)?;
                     self.fallback = false;
@@ -443,7 +515,7 @@ impl<D: Decoder> ScenePlayer<D> {
                     self.gate_generation = None;
                 }
                 if allocation != self.allocation || terminal {
-                    if close_decoder(&mut self.decoder)? == Some(current_source_generation)
+                    if close_decoder(&mut self.decoder)? == Some(current_decoder_generation)
                         && !terminal
                     {
                         video
@@ -469,12 +541,12 @@ impl<D: Decoder> ScenePlayer<D> {
                 } else {
                     if self.decoder.is_none() {
                         let generation = video.playback.generation();
-                        let source_generation = video.playback.source_generation();
+                        let decoder_generation = video.playback.decoder_generation();
                         let opened = open(generation, allocation).map_err(|error| {
                             video.playback.failed(generation);
                             SceneError::Decoder(error)
                         })?;
-                        self.decoder = Some((source_generation, opened));
+                        self.decoder = Some((decoder_generation, opened));
                     }
                     let result = self
                         .decoder
@@ -1489,6 +1561,12 @@ mod tests {
             std::sync::Arc::<[u8]>::from(b"ftypmp42-v1".as_slice()),
             "video/mp4".into(),
         );
+        let mut browser_last_asset = read_video_asset_source(&video);
+        let mut browser_has_external = false;
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut file_last_asset = read_video_asset_source(&video);
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut file_has_external = false;
         let mut player = ScenePlayer::new(video.clone(), 1.0, false).unwrap();
         let mut source_generation = player.source_generation().unwrap();
         let opened_payloads = Rc::new(RefCell::new(Vec::<Vec<u8>>::new()));
@@ -1550,7 +1628,12 @@ mod tests {
         let current = player.source_generation().unwrap();
         assert_ne!(current, source_generation);
         assert!(player.close_stale_decoder().unwrap());
-        assert!(browser_source.refresh_from_video(player.video()));
+        assert!(browser_source.refresh_from_video(
+            player.video(),
+            &mut browser_last_asset,
+            &mut browser_has_external,
+            None,
+        ));
         source_generation = current;
         assert_eq!(
             browser_source,
@@ -1561,12 +1644,22 @@ mod tests {
         );
 
         #[cfg(not(target_arch = "wasm32"))]
-        {
+        let file_path_v2 = {
             let dir = std::env::temp_dir();
-            let (new_path, new_lease) =
-                crate::source::refresh_file_backed_source(player.video(), Some((&dir, 1024)))
-                    .unwrap()
-                    .expect("refreshed file-backed source");
+            let crate::source::RefreshedFileSource::Replace(new_path, new_lease) =
+                crate::source::refresh_file_backed_source(
+                    player.video(),
+                    old_file_path.to_str().unwrap(),
+                    lease.is_some(),
+                    &mut file_last_asset,
+                    &mut file_has_external,
+                    Some((&dir, 1024)),
+                    None,
+                )
+                .unwrap()
+            else {
+                panic!("expected file replacement for new bytes");
+            };
             drop(lease.replace(new_lease.expect("new embedded lease")));
             assert!(!old_file_path.exists(), "old materialized file removed");
             assert_eq!(
@@ -1575,7 +1668,8 @@ mod tests {
                 "reopened file-backed source contains new bytes"
             );
             drop(lease);
-        }
+            new_path
+        };
 
         // Reopened decoder receives v2 bytes, not v1!
         player
@@ -1614,7 +1708,12 @@ mod tests {
         });
         assert_ne!(player.source_generation().unwrap(), source_generation);
         assert!(player.close_stale_decoder().unwrap());
-        assert!(browser_source.refresh_from_video(player.video()));
+        assert!(browser_source.refresh_from_video(
+            player.video(),
+            &mut browser_last_asset,
+            &mut browser_has_external,
+            None,
+        ));
         assert_eq!(
             browser_source,
             MediaSource::External("https://cdn.example/v3.mp4".into())
@@ -1622,12 +1721,293 @@ mod tests {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let dir = std::env::temp_dir();
-            let (url, new_lease) =
-                crate::source::refresh_file_backed_source(player.video(), Some((&dir, 1024)))
-                    .unwrap()
-                    .expect("external url refresh");
+            let crate::source::RefreshedFileSource::Replace(url, new_lease) =
+                crate::source::refresh_file_backed_source(
+                    player.video(),
+                    &file_path_v2,
+                    true,
+                    &mut file_last_asset,
+                    &mut file_has_external,
+                    Some((&dir, 1024)),
+                    None,
+                )
+                .unwrap()
+            else {
+                panic!("expected external url replacement");
+            };
             assert_eq!(url, "https://cdn.example/v3.mp4");
             assert!(new_lease.is_none());
         }
+    }
+
+    #[test]
+    fn external_reclaim_decoder_closes_stale_decoder_and_reopens_cleanly() {
+        use nuxie_render_api::Factory;
+        use std::cell::RefCell;
+
+        struct ReclaimTrackedDecoder {
+            generation: u64,
+            opened: bool,
+            closed: Rc<RefCell<Vec<u64>>>,
+        }
+        impl Decoder for ReclaimTrackedDecoder {
+            type Error = ();
+            fn close(&mut self) -> Result<(), ()> {
+                self.closed.borrow_mut().push(self.generation);
+                Ok(())
+            }
+            fn apply(&mut self, _action: DecoderAction) -> Result<(), ()> {
+                Ok(())
+            }
+            fn tick(&mut self, playback: &mut Playback) -> Result<Option<Frame>, ()> {
+                if !self.opened {
+                    self.opened = true;
+                    let _ = playback.opened(self.generation, 6.0);
+                    playback.observed_playing(self.generation);
+                }
+                Ok(Some(Frame {
+                    generation: self.generation,
+                    pts: 1.5,
+                    width: 2,
+                    height: 2,
+                    pixels: FramePixels::Rgba(vec![255; 16]),
+                }))
+            }
+        }
+
+        let runtime_file = RuntimeFile::from_fixture_records(vec![
+            record("Backboard", &[]),
+            record(
+                "VideoAsset",
+                &[
+                    (203, FixtureValue::String("clip".into())),
+                    (60000, FixtureValue::String("cdn://clip.mp4".into())),
+                ],
+            ),
+            record("Artboard", &[]),
+            record(
+                "Video",
+                &[
+                    (5, FixtureValue::Uint(0)),
+                    (206, FixtureValue::Uint(0)),
+                    (60003, FixtureValue::Uint(1)),
+                    (60011, FixtureValue::Uint(1)),
+                ],
+            ),
+        ])
+        .unwrap();
+        let bytes = encode_runtime_file(&runtime_file).unwrap();
+        let mut factory = PersistentFactory::new(RecordingFactory::new());
+        let file = File::import(
+            &bytes,
+            RuntimeFactoryHandle::from_factory(&mut factory).unwrap(),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let artboard = file.with_file(File::artboard_default).expect("artboard");
+        let video = artboard.with_artboard(|b| {
+            b.objects()
+                .iter()
+                .flatten()
+                .find(|o| o.is_type_of(Video::TYPE_KEY))
+                .cloned()
+                .expect("video handle")
+        });
+
+        let opened = Rc::new(RefCell::new(Vec::new()));
+        let closed = Rc::new(RefCell::new(Vec::new()));
+        let mut player = ScenePlayer::new(video.clone(), 1.0, false).unwrap();
+
+        let make_frame = |factory: &mut PersistentFactory<RecordingFactory>| {
+            let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+            png.extend_from_slice(&2u32.to_be_bytes());
+            png.extend_from_slice(&2u32.to_be_bytes());
+            Rc::<dyn RenderImage>::from(
+                factory
+                    .borrow_mut()
+                    .decode_image(&png)
+                    .expect("frame image"),
+            )
+        };
+
+        // Tick 1: opens decoder at generation 0.
+        let status0 = player
+            .tick(
+                Allocation::Hardware,
+                0.0,
+                |generation, _| {
+                    opened.borrow_mut().push(generation);
+                    Ok(ReclaimTrackedDecoder {
+                        generation,
+                        opened: false,
+                        closed: closed.clone(),
+                    })
+                },
+                |_| Ok(make_frame(&mut factory)),
+            )
+            .unwrap();
+        assert!(status0.presented);
+        assert_eq!(*opened.borrow(), vec![0]);
+        assert!(closed.borrow().is_empty());
+
+        // External reclaim_decoder() bumps generation and decoder_generation
+        // while leaving source_generation at 0.
+        video.with_downcast_mut::<Video, _>(|v| {
+            assert_eq!(v.playback.reclaim_decoder(), Ok(1));
+        });
+        assert_eq!(
+            video.with_downcast::<Video, _>(|v| (
+                v.playback.generation(),
+                v.playback.decoder_generation(),
+                v.playback.source_generation(),
+                v.playback.state()
+            )),
+            Some((1, 1, 0, PlaybackState::Opening))
+        );
+
+        // Tick 2: ScenePlayer closes stale decoder-0 and reopens decoder-1 cleanly!
+        let status1 = player
+            .tick(
+                Allocation::Hardware,
+                0.1,
+                |generation, _| {
+                    opened.borrow_mut().push(generation);
+                    Ok(ReclaimTrackedDecoder {
+                        generation,
+                        opened: false,
+                        closed: closed.clone(),
+                    })
+                },
+                |_| Ok(make_frame(&mut factory)),
+            )
+            .unwrap();
+        assert!(status1.presented);
+        assert_eq!(*closed.borrow(), vec![0]);
+        assert_eq!(*opened.borrow(), vec![0, 1]);
+        assert_eq!(
+            video.with_downcast::<Video, _>(|v| (
+                v.playback.generation(),
+                v.playback.decoder_generation(),
+                v.playback.source_generation()
+            )),
+            Some((1, 1, 0))
+        );
+
+        // Calling external reclaim_decoder() followed by player.reclaim() closes
+        // the stale decoder without double-reclaiming generation.
+        video.with_downcast_mut::<Video, _>(|v| {
+            assert_eq!(v.playback.reclaim_decoder(), Ok(2));
+        });
+        player.reclaim().unwrap();
+        assert_eq!(*closed.borrow(), vec![0, 1]);
+        assert_eq!(
+            video.with_downcast::<Video, _>(|v| (
+                v.playback.generation(),
+                v.playback.decoder_generation(),
+                v.playback.source_generation()
+            )),
+            Some((2, 2, 0))
+        );
+    }
+
+    #[test]
+    fn browser_media_source_preserves_host_resolved_url_and_uses_resolver_on_key_change() {
+        let runtime_file = RuntimeFile::from_fixture_records(vec![
+            record("Backboard", &[]),
+            record(
+                "VideoAsset",
+                &[
+                    (203, FixtureValue::String("clip".into())),
+                    (60000, FixtureValue::String("cdn://clip-v1".into())),
+                ],
+            ),
+            record("Artboard", &[]),
+            record(
+                "Video",
+                &[
+                    (5, FixtureValue::Uint(0)),
+                    (206, FixtureValue::Uint(0)),
+                    (60003, FixtureValue::Uint(1)),
+                    (60011, FixtureValue::Uint(1)),
+                ],
+            ),
+        ])
+        .unwrap();
+        let bytes = encode_runtime_file(&runtime_file).unwrap();
+        let mut factory = PersistentFactory::new(RecordingFactory::new());
+        let file = File::import(
+            &bytes,
+            RuntimeFactoryHandle::from_factory(&mut factory).unwrap(),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let artboard = file.with_file(File::artboard_default).expect("artboard");
+        let video = artboard.with_artboard(|b| {
+            b.objects()
+                .iter()
+                .flatten()
+                .find(|o| o.is_type_of(Video::TYPE_KEY))
+                .cloned()
+                .expect("video handle")
+        });
+
+        let mut source = MediaSource::External("https://signed.example/clip-v1.mp4".into());
+        let mut last_asset = read_video_asset_source(&video);
+        let mut has_host_resolved_external = true;
+
+        // 1. Metadata-only re-registration (source_key unchanged): preserves
+        // the host-resolved URL instead of clobbering with raw "cdn://clip-v1".
+        file.with_file_mut(|f| {
+            f.register_video("clip", None, "", "video/webm", 320.0, 180.0)
+                .expect("metadata update");
+        });
+        assert!(source.refresh_from_video(
+            &video,
+            &mut last_asset,
+            &mut has_host_resolved_external,
+            None,
+        ));
+        assert_eq!(
+            source,
+            MediaSource::External("https://signed.example/clip-v1.mp4".into())
+        );
+
+        // 2. Changing source_key without a resolver fails cleanly rather than
+        // substituting unresolved "cdn://clip-v2".
+        file.with_file_mut(|f| {
+            f.register_video("clip", None, "cdn://clip-v2", "video/mp4", 320.0, 180.0)
+                .expect("new source_key");
+        });
+        assert!(!source.refresh_from_video(
+            &video,
+            &mut last_asset,
+            &mut has_host_resolved_external,
+            None,
+        ));
+        assert_eq!(
+            source,
+            MediaSource::External("https://signed.example/clip-v1.mp4".into())
+        );
+
+        // 3. Installing a host resolver resolves "cdn://clip-v2" to its
+        // playable URL!
+        let mut resolver: SourceResolver = Box::new(|key| {
+            key.strip_prefix("cdn://")
+                .map(|id| format!("https://signed.example/{id}.mp4"))
+        });
+        assert!(source.refresh_from_video(
+            &video,
+            &mut last_asset,
+            &mut has_host_resolved_external,
+            Some(&mut resolver),
+        ));
+        assert_eq!(
+            source,
+            MediaSource::External("https://signed.example/clip-v2.mp4".into())
+        );
     }
 }

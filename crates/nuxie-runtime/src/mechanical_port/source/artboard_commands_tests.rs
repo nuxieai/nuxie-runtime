@@ -20570,6 +20570,144 @@ fn refuses_moving_a_box_that_holds_a_nested_artboard() {
     .expect("the plain box moves");
 }
 
+/// Creating a `TextInput` with `maxCharacters` (489) and `maxLines` (490), and
+/// updating those limits on an existing `TextInput`, succeeds and enforces both
+/// limits on subsequent input (UNIV-7604).
+#[test]
+fn text_input_max_characters_and_max_lines_apply_by_command() {
+    use crate::mechanical_port::source::{
+        generated::text::text_input_base::TextInputBase,
+        input::focusable::{Key, KeyModifiers},
+        text::text_input::TextInput,
+    };
+
+    let live = Live::load(&fixtures::named_assets(false)).expect("named assets");
+    live.frame(0.0);
+
+    let mut batch = box_commands(100, ObjectRef::Loaded(3), None, fixtures::BLUE);
+    batch.extend([
+        Command::Create {
+            id: 105,
+            kind: kind("TextInput"),
+            parent: Some(ObjectRef::Id(100)),
+            after: Some(ObjectRef::Id(103)),
+        },
+        Command::Set {
+            object: ObjectRef::Id(105),
+            property: TextInputBase::MAX_CHARACTERS_PROPERTY_KEY,
+            value: CommandValue::Unsigned(10),
+        },
+        Command::Set {
+            object: ObjectRef::Id(105),
+            property: TextInputBase::MAX_LINES_PROPERTY_KEY,
+            value: CommandValue::Unsigned(2),
+        },
+        Command::Set {
+            object: ObjectRef::Id(105),
+            property: TextInputBase::MULTILINE_PROPERTY_KEY,
+            value: CommandValue::Bool(true),
+        },
+        Command::Create {
+            id: 106,
+            kind: kind("TextStylePaint"),
+            parent: Some(ObjectRef::Id(105)),
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(106),
+            property: key("TextStylePaint", "fontAssetId"),
+            value: CommandValue::Asset("face".to_owned()),
+        },
+        Command::Set {
+            object: ObjectRef::Id(106),
+            property: key("TextStylePaint", "fontSize"),
+            value: CommandValue::Number(16.0),
+        },
+    ]);
+    live.apply(&batch)
+        .expect("creating TextInput with maxCharacters and maxLines applies");
+    live.frame(0.0);
+
+    let input = live.object(105);
+    input
+        .with_downcast::<TextInput, _>(|input| {
+            assert_eq!(input.base.max_characters(), 10);
+            assert_eq!(input.base.max_lines(), 2);
+        })
+        .expect("TextInput handle");
+    assert_eq!(
+        CoreRegistry::get_uint_handle(
+            &input,
+            i32::from(TextInputBase::MAX_CHARACTERS_PROPERTY_KEY)
+        ),
+        Some(10)
+    );
+    assert_eq!(
+        CoreRegistry::get_uint_handle(&input, i32::from(TextInputBase::MAX_LINES_PROPERTY_KEY)),
+        Some(2)
+    );
+
+    // Character limit (10) truncates an over-long insert.
+    input
+        .with_downcast_mut::<TextInput, _>(|input| {
+            assert!(input.text_input("abcdefghijklmno"));
+            assert_eq!(input.base.text(), "abcdefghij");
+            assert!(input.text_input("!"));
+            assert_eq!(input.base.text(), "abcdefghij");
+        })
+        .expect("TextInput handle");
+
+    // Line limit (2) from Create allows a second line and refuses a third.
+    live.apply(&[
+        Command::Set {
+            object: ObjectRef::Id(105),
+            property: TextInputBase::TEXT_PROPERTY_KEY,
+            value: CommandValue::Text(String::new()),
+        },
+        Command::Set {
+            object: ObjectRef::Id(105),
+            property: TextInputBase::MAX_CHARACTERS_PROPERTY_KEY,
+            value: CommandValue::Unsigned(0),
+        },
+    ])
+    .expect("updating maxCharacters on existing TextInput applies");
+    live.frame(0.0);
+
+    input
+        .with_downcast_mut::<TextInput, _>(|input| {
+            assert_eq!(input.base.max_characters(), 0);
+            assert!(input.text_input("a"));
+            assert!(input.key_input(Key::ENTER, KeyModifiers::NONE, true, false));
+            assert!(input.text_input("b"));
+            assert_eq!(input.base.text(), "a\nb");
+            // Third line is refused under maxLines = 2.
+            assert!(input.key_input(Key::ENTER, KeyModifiers::NONE, true, false));
+            assert_eq!(input.base.text(), "a\nb");
+        })
+        .expect("TextInput handle");
+
+    // Updating maxLines on the existing TextInput to 3 allows a third line and
+    // refuses a fourth.
+    live.apply(&[Command::Set {
+        object: ObjectRef::Id(105),
+        property: TextInputBase::MAX_LINES_PROPERTY_KEY,
+        value: CommandValue::Unsigned(3),
+    }])
+    .expect("updating maxLines on existing TextInput applies");
+    live.frame(0.0);
+
+    input
+        .with_downcast_mut::<TextInput, _>(|input| {
+            assert_eq!(input.base.max_lines(), 3);
+            assert!(input.key_input(Key::ENTER, KeyModifiers::NONE, true, false));
+            assert!(input.text_input("c"));
+            assert_eq!(input.base.text(), "a\nb\nc");
+            assert!(input.key_input(Key::ENTER, KeyModifiers::NONE, true, false));
+            assert_eq!(input.base.text(), "a\nb\nc");
+        })
+        .expect("TextInput handle");
+}
+
 // Stage 3b: linear motion by command.
 #[path = "artboard_motions_tests.rs"]
 mod motions;

@@ -851,12 +851,14 @@ impl ScriptedObject {
         thread_local! {
             static INSTANCING: RefCell<Vec<CoreHandle>> = const { RefCell::new(Vec::new()) };
         }
-        let artboard_source = source
+        let Some(artboard_source) = source
             .with_downcast::<crate::mechanical_port::source::artboard::Artboard, _>(
                 crate::mechanical_port::source::artboard::Artboard::artboard_source_handle,
             )
             .flatten()
-            .expect("script artboard input has a live source artboard");
+        else {
+            return;
+        };
         if INSTANCING.with(|instancing| instancing.borrow().contains(&artboard_source)) {
             return;
         }

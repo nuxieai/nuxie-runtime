@@ -1,5 +1,5 @@
 {
-  "checksum": "edf4f80d0f3cefa1aad7908753fac133f74af5cee7d11db8c297850906ded9ea",
+  "checksum": "9765670fab051ba52d1589bc2bc806230560d7d86da0a183800e6e9badd64e8d",
   "conditions": {
     "aarch64-apple-darwin": [
       "aarch64-apple-darwin"
@@ -5750,7 +5750,7 @@
       ],
       "version": "0.7.6"
     },
-    "nux-apple-product-extension 1.1.0": {
+    "nux-apple-product-extension 1.2.0": {
       "build_script_attrs": {},
       "common_attrs": {
         "crate_features": [
@@ -5779,9 +5779,9 @@
           }
         }
       ],
-      "version": "1.1.0"
+      "version": "1.2.0"
     },
-    "nux-capi 1.1.0": {
+    "nux-capi 1.2.0": {
       "build_script_attrs": {
         "deps": [
           {
@@ -5937,7 +5937,44 @@
           }
         }
       ],
-      "version": "1.1.0"
+      "version": "1.2.0"
+    },
+    "nux-kernels 0.1.0": {
+      "common_attrs": {
+        "crate_features": [
+          "default",
+          "tools"
+        ],
+        "deps": {
+          "common": [
+            {
+              "id": "bytemuck 1.25.0",
+              "target": "bytemuck"
+            }
+          ],
+          "selects": {
+            "cfg(not(all(target_arch = \"wasm32\", target_os = \"unknown\")))": [
+              {
+                "id": "libc 0.2.186",
+                "target": "libc"
+              }
+            ]
+          }
+        },
+        "edition": "2024"
+      },
+      "library_target_name": "nux_kernels",
+      "name": "nux-kernels",
+      "repository": null,
+      "targets": [
+        {
+          "Library": {
+            "crate_name": "nux_kernels",
+            "crate_root": "lib.rs"
+          }
+        }
+      ],
+      "version": "0.1.0"
     },
     "nuxie 0.1.0": {
       "common_attrs": {
@@ -13443,8 +13480,9 @@
     "luaur-bytecode 0.1.8": "bazel/native-tools-cargo/luaur-bytecode",
     "luaur-common 0.1.8": "bazel/native-tools-cargo/luaur-common",
     "luaur-compiler 0.1.8": "bazel/native-tools-cargo/luaur-compiler",
-    "nux-apple-product-extension 1.1.0": "bazel/native-tools-cargo/nux-apple-product-extension",
-    "nux-capi 1.1.0": "bazel/native-tools-cargo/nux-capi",
+    "nux-apple-product-extension 1.2.0": "bazel/native-tools-cargo/nux-apple-product-extension",
+    "nux-capi 1.2.0": "bazel/native-tools-cargo/nux-capi",
+    "nux-kernels 0.1.0": "bazel/native-tools-cargo/nux-kernels",
     "nuxie 0.1.0": "bazel/native-tools-cargo/nuxie",
     "nuxie-audio 0.1.0": "bazel/native-tools-cargo/nuxie-audio",
     "nuxie-binary 0.1.0": "bazel/native-tools-cargo/nuxie-binary",

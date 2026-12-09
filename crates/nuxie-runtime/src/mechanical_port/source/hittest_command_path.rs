@@ -71,3 +71,21 @@ impl CommandPath for HitTestCommandPath {
         self.tester.close();
     }
 }
+
+impl crate::mechanical_port::source::math::raw_path::PathCommandSink for HitTestCommandPath {
+    fn move_(&mut self, value: Vec2D) {
+        CommandPath::move_(self, value);
+    }
+
+    fn line(&mut self, value: Vec2D) {
+        CommandPath::line(self, value);
+    }
+
+    fn cubic(&mut self, a: Vec2D, b: Vec2D, c: Vec2D) {
+        CommandPath::cubic(self, a, b, c);
+    }
+
+    fn close(&mut self) {
+        CommandPath::close(self);
+    }
+}

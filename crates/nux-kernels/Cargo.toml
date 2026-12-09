@@ -1,0 +1,22 @@
+[package]
+name = "nux-kernels"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+# Mirrors upstream --no_ffp_contract for the strict unit/Silver lane.
+strict-fp = []
+# Deterministic map iteration for tooling and test harnesses.
+tools = []
+
+[dependencies]
+bytemuck = { version = "1.24", features = ["derive"] }
+nuxie-render-api = { path = "../nuxie-render-api" }
+
+[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
+libc = "0.2"
+
+[lints]
+workspace = true

@@ -1,2 +1,1 @@
-pub const CIRCLE_CONSTANT: f32 = 0.552_284_8;
-pub const INVERSE_CIRCLE_CONSTANT: f32 = 1.0 - CIRCLE_CONSTANT;
+pub use nux_kernels::math::circle_constant::*;

@@ -34,3 +34,21 @@ pub trait CommandPath {
         self.cubic_to(a.x, a.y, b.x, b.y, c.x, c.y);
     }
 }
+
+impl crate::mechanical_port::source::math::raw_path::PathCommandSink for dyn CommandPath + '_ {
+    fn move_(&mut self, value: Vec2D) {
+        CommandPath::move_(self, value);
+    }
+
+    fn line(&mut self, value: Vec2D) {
+        CommandPath::line(self, value);
+    }
+
+    fn cubic(&mut self, a: Vec2D, b: Vec2D, c: Vec2D) {
+        CommandPath::cubic(self, a, b, c);
+    }
+
+    fn close(&mut self) {
+        CommandPath::close(self);
+    }
+}

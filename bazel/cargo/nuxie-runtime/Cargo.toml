@@ -17,9 +17,9 @@ path = "lib.rs"
 "policy-pass-counter" = []
 "testing" = []
 "test-support" = ["testing"]
-"strict-fp" = ["nuxie-scripting/strict-fp"]
+"strict-fp" = ["nux-kernels/strict-fp", "nuxie-scripting/strict-fp"]
 "artboard-replace" = []
-"tools" = ["artboard-replace", "nuxie-render-api/tools"]
+"tools" = ["artboard-replace", "nux-kernels/tools", "nuxie-render-api/tools"]
 "text-dict-thai" = ["nuxie-render-api/text-dict-thai"]
 "text-dict-lao" = ["nuxie-render-api/text-dict-lao"]
 "text-dict-khmer" = ["nuxie-render-api/text-dict-khmer"]
@@ -39,6 +39,7 @@ path = "lib.rs"
 "regress" = { "version" = "=0.12.0" }
 "url" = { "version" = "=2.5.8" }
 "harfrust" = { "version" = "0.12" }
+"nux-kernels" = { "path" = "../nux-kernels" }
 "nuxie-script-signature" = { "path" = "../nuxie-script-signature" }
 "nuxie-audio" = { "path" = "../nuxie-audio" }
 "nuxie-binary" = { "path" = "../nuxie-binary" }

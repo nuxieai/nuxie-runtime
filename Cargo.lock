@@ -1207,6 +1207,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "nux-kernels"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "libc",
+ "nuxie-render-api",
+]
+
+[[package]]
 name = "nuxie"
 version = "0.1.0"
 dependencies = [
@@ -1388,6 +1397,7 @@ dependencies = [
  "libc",
  "luaur-common",
  "luaur-compiler",
+ "nux-kernels",
  "nuxie-audio",
  "nuxie-binary",
  "nuxie-image-codec",

@@ -83,6 +83,10 @@ impl LegacyVideoOccurrences {
                 .map(|index| file.artboard_handle(index))
                 .collect::<Vec<_>>()
         });
+        if nuxie::video::board_is_within_sleeping(&root.native_handle().core_handle()) {
+            self.ids.clear();
+            return Ok(Vec::new());
+        }
         let mut pending = vec![(root.native_handle(), true)];
         let mut visited = BTreeSet::new();
         let mut live = BTreeSet::new();
@@ -95,9 +99,6 @@ impl LegacyVideoOccurrences {
             }
             if visited.len() > MAX_VIDEO_SCENE_OBJECTS {
                 return Err(NuxStatus::LimitExceeded);
-            }
-            if nuxie::video::board_is_within_sleeping(&artboard.core_handle()) {
-                continue;
             }
             let source = artboard.with_artboard(|artboard| artboard.base.artboard_source_handle());
             let source_artboard_index = sources
@@ -278,10 +279,18 @@ impl LiveVideoOccurrences {
         if boards.len() > MAX_VIDEO_SCENE_OBJECTS {
             return Err(NuxStatus::LimitExceeded);
         }
+        let (sleeping_boards, mut sleeping_objects_cache) = if _record_walk {
+            nuxie::video::sleeping_boards_and_objects(boards)
+        } else {
+            (
+                std::collections::HashSet::new(),
+                std::collections::HashMap::new(),
+            )
+        };
         let mut output = Vec::new();
         let mut count = 0usize;
         for board in boards {
-            if _record_walk && nuxie::video::board_is_within_sleeping(board) {
+            if _record_walk && sleeping_boards.contains(board) {
                 continue;
             }
             #[cfg(feature = "test-support")]
@@ -303,9 +312,11 @@ impl LiveVideoOccurrences {
                 return Err(NuxStatus::LimitExceeded);
             }
             let sleeping = if _record_walk {
-                let live_objects: Vec<nuxie::CoreHandle> =
-                    objects.iter().flatten().cloned().collect();
-                nuxie::video::sleeping_objects_in_artboard(board, &live_objects)
+                sleeping_objects_cache.remove(board).unwrap_or_else(|| {
+                    let live_objects: Vec<nuxie::CoreHandle> =
+                        objects.iter().flatten().cloned().collect();
+                    nuxie::video::sleeping_objects_in_artboard(board, &live_objects)
+                })
             } else {
                 std::collections::HashSet::new()
             };

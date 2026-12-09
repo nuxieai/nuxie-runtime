@@ -6609,12 +6609,56 @@ impl StateMachineInstance {
         }
     }
 
+    /// Our layer (UNIV-8279): execute any deferred sleep gesture cancel queued
+    /// while this machine was borrowed. Single `Cell::get()` fast path when
+    /// nothing is queued.
+    #[inline]
+    fn drain_deferred_gesture_cancel(&mut self) {
+        let should_cancel = self.settling.row.as_ref().is_some_and(|row| {
+            row.has_deferred_gesture_cancel()
+                && row.take_deferred_gesture_cancel(&self.occurrence.0)
+        });
+        if should_cancel {
+            self.cancel_all_active_gestures();
+        }
+    }
+
     /// Our layer (UNIV-7604, stage 8): cancel every held pointer, press, drag,
     /// and scroll gesture on this machine when an enclosing row puts its
     /// mounted artboard to sleep. Leaves state machine layers and inputs
     /// intact so the nested artboard resumes cleanly on wake without stuck
     /// pressed or dragging state.
     pub(crate) fn cancel_all_active_gestures(&mut self) {
+        let group_is_active = |group: &RuntimeListenerGroupHandle| {
+            group.with_group(|g| {
+                g.has_tracked_pointers()
+                    || g.has_active_drag()
+                    || g.scroll_proxy()
+                        .is_some_and(|p| p.borrow_mut().is_scroll_gesture_active())
+            })
+        };
+        let has_machine_active = self.scroll_latch.is_some()
+            || !self.css_drag_owners.is_empty()
+            || !self.drag_holders.is_empty()
+            || !self.scroll_taken_presses.is_empty()
+            || !self.disabled_pointer_ids.is_empty()
+            || self.press_look_claimed
+            || self
+                .input_extras()
+                .is_some_and(|extras| !extras.pointer_claims.is_empty());
+        if !has_machine_active {
+            let any_group_active = self.listener_groups.iter().any(group_is_active)
+                || self
+                    .input_extras()
+                    .is_some_and(|extras| extras.capture_groups.iter().any(group_is_active))
+                || self.hit_components.iter().any(|hit| {
+                    hit.as_hit_drawable()
+                        .is_some_and(|d| d.listeners.borrow().iter().any(group_is_active))
+                });
+            if !any_group_active {
+                return;
+            }
+        }
         let mut had_active = false;
         if let Some(latch) = self.scroll_latch.take() {
             latch.cancel_scroll();
@@ -6635,25 +6679,27 @@ impl StateMachineInstance {
                 }
             }
         }
-        let mut groups: Vec<RuntimeListenerGroupHandle> = Vec::new();
-        let push_unique = |list: &mut Vec<RuntimeListenerGroupHandle>,
-                           group: &RuntimeListenerGroupHandle| {
-            if !list.iter().any(|known| known.ptr_eq(group)) {
-                list.push(group.clone());
+        let mut seen_groups: std::collections::HashSet<usize> =
+            std::collections::HashSet::with_capacity(self.listener_groups.len());
+        let mut groups: Vec<RuntimeListenerGroupHandle> =
+            Vec::with_capacity(self.listener_groups.len());
+        let mut push_unique = |group: &RuntimeListenerGroupHandle| {
+            if seen_groups.insert(group.identity()) {
+                groups.push(group.clone());
             }
         };
         for group in &self.listener_groups {
-            push_unique(&mut groups, group);
+            push_unique(group);
         }
         if let Some(extras) = self.input_extras() {
             for group in &extras.capture_groups {
-                push_unique(&mut groups, group);
+                push_unique(group);
             }
         }
         for hit in &self.hit_components {
             if let Some(drawable) = hit.as_hit_drawable() {
                 for group in drawable.listeners.borrow().iter() {
-                    push_unique(&mut groups, group);
+                    push_unique(group);
                 }
             }
         }
@@ -6662,8 +6708,7 @@ impl StateMachineInstance {
             if let Some(proxy) = group.with_group(|g| g.scroll_proxy()) {
                 proxy.borrow_mut().cancel_scroll();
             }
-            let tracked =
-                group.with_group(|g| !g.tracked_pointer_ids().is_empty() || g.has_active_drag());
+            let tracked = group.with_group(|g| g.has_tracked_pointers() || g.has_active_drag());
             if tracked {
                 had_active = true;
             }
@@ -8220,6 +8265,7 @@ impl StateMachineInstance {
         timestamp: f32,
         pointer_id: i32,
     ) -> HitResult {
+        self.drain_deferred_gesture_cancel();
         let mut mapped = *event;
         if !self.map_to_content_space(&mut position, Some(&mut mapped.delta)) {
             self.cancel_scroll();
@@ -8562,6 +8608,7 @@ impl StateMachineInstance {
         timestamp: f32,
         button: PointerButton,
     ) -> HitResult {
+        self.drain_deferred_gesture_cancel();
         #[cfg(feature = "test-support")]
         crate::hosted_scene::record_walk(crate::hosted_scene::Walk::Hit);
         // Nuxie: upstream sorts its hits into paint order only as it
@@ -8927,6 +8974,7 @@ impl StateMachineInstance {
         pointer_id: i32,
         button: PointerButton,
     ) -> HitResult {
+        self.drain_deferred_gesture_cancel();
         if disable_pointer {
             self.disable_pointer_events(pointer_id);
         }
@@ -8940,6 +8988,7 @@ impl StateMachineInstance {
         pointer_id: i32,
         button: PointerButton,
     ) -> HitResult {
+        self.drain_deferred_gesture_cancel();
         self.enable_pointer_events(pointer_id);
         let hit = self.update_listeners(position, ListenerType::DragEnd, pointer_id, 0.0, button);
         self.pointer_move(position, timestamp, pointer_id);
@@ -9482,6 +9531,7 @@ impl StateMachineInstance {
     }
 
     pub fn advance(&mut self, seconds: f32, new_frame: bool) -> bool {
+        self.drain_deferred_gesture_cancel();
         self.sort_hits_to_draw_order();
         if new_frame {
             // A frame's taken pointers and swipes are read before its advance.

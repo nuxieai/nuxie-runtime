@@ -50,6 +50,98 @@ pub fn sleeping_objects_in_artboard(
     crate::source::artboard::Artboard::collect_sleeping_objects(artboard, objects)
 }
 
+/// For a flat slice of mounted artboards, compute:
+/// 1. Which boards sit inside a sleeping row subtree of any enclosing artboard,
+///    memoized across host chains in O(B + N) total time (O(B) when no board
+///    has sleeping roots).
+/// 2. The per-board sleeping object sets already computed for boards that have
+///    sleeping roots, so callers avoid recomputing them.
+pub fn sleeping_boards_and_objects(
+    boards: &[crate::source::core::CoreHandle],
+) -> (
+    std::collections::HashSet<crate::source::core::CoreHandle>,
+    std::collections::HashMap<
+        crate::source::core::CoreHandle,
+        std::collections::HashSet<crate::source::core::CoreHandle>,
+    >,
+) {
+    use crate::source::artboard::Artboard;
+    use crate::source::core::CoreHandle;
+    use std::collections::{HashMap, HashSet};
+
+    let mut board_sleeping: HashMap<CoreHandle, bool> = HashMap::with_capacity(boards.len());
+    let mut objects_cache: HashMap<CoreHandle, HashSet<CoreHandle>> = HashMap::new();
+    let mut chain: Vec<(CoreHandle, CoreHandle, CoreHandle)> = Vec::new();
+
+    for board in boards {
+        if board_sleeping.contains_key(board) {
+            continue;
+        }
+        chain.clear();
+        let mut current = board.clone();
+        let mut base_sleeping = false;
+        loop {
+            if let Some(&known) = board_sleeping.get(&current) {
+                base_sleeping = known;
+                break;
+            }
+            let Some(host) = current
+                .artboard_dirty_handle()
+                .and_then(|state| state.host())
+            else {
+                board_sleeping.insert(current, false);
+                base_sleeping = false;
+                break;
+            };
+            let Some(parent_board) = host
+                .with(|object| object.as_component().and_then(|c| c.artboard_handle()))
+                .flatten()
+            else {
+                board_sleeping.insert(current, false);
+                base_sleeping = false;
+                break;
+            };
+            // Break cycles defensively if host ancestry ever looped.
+            if parent_board == current || chain.iter().any(|(seen, _, _)| *seen == parent_board) {
+                board_sleeping.insert(current, false);
+                base_sleeping = false;
+                break;
+            }
+            chain.push((current, host, parent_board.clone()));
+            current = parent_board;
+        }
+        let mut ancestor_sleeping = base_sleeping;
+        for (child_board, host, parent_board) in chain.drain(..).rev() {
+            let is_sleeping = if ancestor_sleeping {
+                true
+            } else if !Artboard::has_sleeping_handle(&parent_board) {
+                false
+            } else {
+                let sleeping_in_parent =
+                    objects_cache
+                        .entry(parent_board.clone())
+                        .or_insert_with(|| {
+                            let live_objects: Vec<CoreHandle> = parent_board
+                                .with_downcast::<Artboard, _>(|b| {
+                                    b.objects().iter().flatten().cloned().collect()
+                                })
+                                .unwrap_or_default();
+                            Artboard::collect_sleeping_objects(&parent_board, &live_objects)
+                        });
+                sleeping_in_parent.contains(&host)
+            };
+            board_sleeping.insert(child_board, is_sleeping);
+            ancestor_sleeping = is_sleeping;
+        }
+    }
+
+    let sleeping_boards: HashSet<CoreHandle> = board_sleeping
+        .into_iter()
+        .filter_map(|(board, sleeping)| sleeping.then_some(board))
+        .collect();
+    (sleeping_boards, objects_cache)
+}
+
 pub(crate) fn bump_video_revision() {
     crate::script_input_media::bump_hidden_video_revision();
 }

@@ -240,6 +240,9 @@ impl ListenerGroupBehavior for PressGroup {
     fn tracked_pointer_ids(&self) -> Vec<i32> {
         self.gesture.tracked_pointer_ids()
     }
+    fn has_tracked_pointers(&self) -> bool {
+        self.gesture.has_tracked_pointers()
+    }
     fn cancel_pointer(&self, id: i32, position: Vec2D, timestamp: f32) -> bool {
         let result = self.gesture.cancel_pointer(id, position, timestamp);
         self.remove_press_look_pointer(id);

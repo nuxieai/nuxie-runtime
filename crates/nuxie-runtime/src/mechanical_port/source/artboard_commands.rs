@@ -4102,12 +4102,16 @@ impl Artboard {
         if pending_boards.is_empty() {
             return;
         }
-        let mut machines: Vec<Rc<RefCell<StateMachineInstance>>> = Vec::new();
+        let mut seen_machines: HashSet<usize> = HashSet::new();
+        let mut machines: Vec<(
+            RuntimeArtboardDirtyHandle,
+            Rc<RefCell<StateMachineInstance>>,
+        )> = Vec::new();
         while let Some(board) = pending_boards.pop() {
             if let Some(row) = board.artboard_dirty_handle() {
                 for machine in row.live_bound_machines() {
-                    if !machines.iter().any(|known| Rc::ptr_eq(known, &machine)) {
-                        machines.push(machine);
+                    if seen_machines.insert(Rc::as_ptr(&machine) as usize) {
+                        machines.push((row.clone(), machine));
                     }
                 }
             }
@@ -4126,9 +4130,67 @@ impl Artboard {
                 enqueue_host_children(host, &mut visited_boards, &mut pending_boards);
             }
         }
-        for machine in machines {
+        for (row, machine) in machines {
             if let Ok(mut instance) = machine.try_borrow_mut() {
                 instance.cancel_all_active_gestures();
+            } else {
+                // Machine is currently borrowed; mark it on its artboard dirty
+                // handle so it drains cancellation on the next machine entry
+                // or when the enclosing row wakes.
+                row.defer_gesture_cancel(Rc::downgrade(&machine));
+            }
+        }
+    }
+
+    /// Flush any deferred sleep gesture cancels on artboards mounted under
+    /// `objects` whose borrows have since been released.
+    fn flush_deferred_nested_gestures(objects: &[CoreHandle]) {
+        let mut pending_boards: Vec<CoreHandle> = Vec::new();
+        let mut visited_boards: HashSet<CoreHandle> = HashSet::new();
+        let enqueue_host_children =
+            |host: &CoreHandle,
+             visited: &mut HashSet<CoreHandle>,
+             pending: &mut Vec<CoreHandle>| {
+                let children: Vec<CoreHandle> = host
+                    .with(|object| {
+                        let host = object.as_artboard_host()?;
+                        Some(
+                            (0..host.artboard_count())
+                                .filter_map(|i| host.artboard_instance(i as i32))
+                                .map(|inst| inst.core_handle())
+                                .collect(),
+                        )
+                    })
+                    .flatten()
+                    .unwrap_or_default();
+                for child in children {
+                    if visited.insert(child.clone()) {
+                        pending.push(child);
+                    }
+                }
+            };
+        for handle in objects {
+            enqueue_host_children(handle, &mut visited_boards, &mut pending_boards);
+        }
+        while let Some(board) = pending_boards.pop() {
+            if let Some(row) = board.artboard_dirty_handle()
+                && row.has_deferred_gesture_cancel()
+            {
+                row.flush_deferred_gesture_cancels();
+            }
+            let hosts: Vec<CoreHandle> = board
+                .with_downcast::<Artboard, _>(|artboard| {
+                    artboard
+                        .objects
+                        .iter()
+                        .flatten()
+                        .filter(|h| h.with(|o| o.as_artboard_host().is_some()).unwrap_or(false))
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            for host in &hosts {
+                enqueue_host_children(host, &mut visited_boards, &mut pending_boards);
             }
         }
     }
@@ -4310,6 +4372,7 @@ impl Artboard {
                 true,
             );
         }
+        Self::flush_deferred_nested_gestures(&woken_objects);
     }
 
     fn reconcile_focus_and_semantics(root: &CoreHandle, plan: &Plan, sleep_boundary_changed: bool) {

@@ -182,6 +182,19 @@ struct ArtboardDirtyState {
     // command plays on it, or a box of it is leaving
     // (`RuntimeArtboardDirtyHandle::owes_time`).
     owes_time: Cell<bool>,
+    // Our layer (UNIV-8279): deferred gesture cancellation for bound state
+    // machines that were borrowed when an enclosing row slept. Checked in O(1)
+    // via `has_deferred_gesture_cancel` on machine entry and flushed on wake.
+    has_deferred_gesture_cancel: Cell<bool>,
+    deferred_gesture_cancels: RefCell<
+        Vec<
+            std::rc::Weak<
+                RefCell<
+                    crate::mechanical_port::source::animation::state_machine_instance::StateMachineInstance,
+                >,
+            >,
+        >,
+    >,
 }
 
 /// One mount relation, shared with the dirty state rather than duplicated in
@@ -222,6 +235,8 @@ impl Default for RuntimeArtboardDirtyHandle {
             quiet_host_row: Cell::new(u32::MAX),
             bound_machines: RefCell::new(Vec::new()),
             owes_time: Cell::new(false),
+            has_deferred_gesture_cancel: Cell::new(false),
+            deferred_gesture_cancels: RefCell::new(Vec::new()),
         }))
     }
 }
@@ -272,6 +287,94 @@ impl RuntimeArtboardDirtyHandle {
         let mut machines = self.0.bound_machines.borrow_mut();
         machines.retain(|machine| machine.strong_count() > 0);
         machines.iter().filter_map(std::rc::Weak::upgrade).collect()
+    }
+    /// Our layer (UNIV-8279): O(1) check for whether any bound machine on this
+    /// artboard has a deferred sleep gesture cancel waiting for its borrow to
+    /// end.
+    pub(crate) fn has_deferred_gesture_cancel(&self) -> bool {
+        self.0.has_deferred_gesture_cancel.get()
+    }
+    /// Our layer (UNIV-8279): queue `machine` for deferred gesture
+    /// cancellation when `try_borrow_mut()` failed during an enclosing sleep.
+    pub(crate) fn defer_gesture_cancel(
+        &self,
+        machine: std::rc::Weak<
+            RefCell<
+                crate::mechanical_port::source::animation::state_machine_instance::StateMachineInstance,
+            >,
+        >,
+    ) {
+        let mut pending = self.0.deferred_gesture_cancels.borrow_mut();
+        pending.retain(|known| known.strong_count() > 0);
+        if !pending.iter().any(|known| known.ptr_eq(&machine)) {
+            pending.push(machine);
+        }
+        self.0.has_deferred_gesture_cancel.set(!pending.is_empty());
+    }
+    /// Our layer (UNIV-8279): consume any deferred gesture cancel queued for
+    /// `machine`, returning whether it should cancel active gestures now.
+    pub(crate) fn take_deferred_gesture_cancel(
+        &self,
+        machine: &std::rc::Weak<
+            RefCell<
+                crate::mechanical_port::source::animation::state_machine_instance::StateMachineInstance,
+            >,
+        >,
+    ) -> bool {
+        if !self.0.has_deferred_gesture_cancel.get() {
+            return false;
+        }
+        let mut pending = self.0.deferred_gesture_cancels.borrow_mut();
+        let mut matched = false;
+        pending.retain(|known| {
+            if known.strong_count() == 0 {
+                return false;
+            }
+            if known.ptr_eq(machine) {
+                matched = true;
+                false
+            } else {
+                true
+            }
+        });
+        self.0.has_deferred_gesture_cancel.set(!pending.is_empty());
+        matched
+    }
+    /// Our layer (UNIV-8279): attempt to execute any deferred gesture cancels
+    /// whose borrows have now been released (e.g. when a sleeping row wakes).
+    pub(crate) fn flush_deferred_gesture_cancels(&self) {
+        if !self.0.has_deferred_gesture_cancel.get() {
+            return;
+        }
+        let candidates: Vec<
+            Rc<
+                RefCell<
+                    crate::mechanical_port::source::animation::state_machine_instance::StateMachineInstance,
+                >,
+            >,
+        > = {
+            let mut pending = self.0.deferred_gesture_cancels.borrow_mut();
+            let taken = std::mem::take(&mut *pending);
+            self.0.has_deferred_gesture_cancel.set(false);
+            taken.into_iter().filter_map(|w| w.upgrade()).collect()
+        };
+        let mut still_borrowed = Vec::new();
+        for machine in candidates {
+            if let Ok(mut instance) = machine.try_borrow_mut() {
+                instance.cancel_all_active_gestures();
+            } else {
+                still_borrowed.push(Rc::downgrade(&machine));
+            }
+        }
+        if !still_borrowed.is_empty() {
+            let mut pending = self.0.deferred_gesture_cancels.borrow_mut();
+            for weak in still_borrowed {
+                if !pending.iter().any(|known| known.ptr_eq(&weak)) {
+                    pending.push(weak);
+                }
+            }
+            self.0.has_deferred_gesture_cancel.set(!pending.is_empty());
+        }
     }
     #[cfg(test)]
     pub(crate) fn bound_machine_entry_size() -> usize {

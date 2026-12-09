@@ -119,6 +119,9 @@ impl ListenerGroupBehavior for TextInputListenerGroup {
     fn tracked_pointer_ids(&self) -> Vec<i32> {
         self.base.tracked_pointer_ids()
     }
+    fn has_tracked_pointers(&self) -> bool {
+        self.base.has_tracked_pointers() || self.dragging_pointer_id.get() != -1
+    }
     fn cancel_pointer(&self, id: i32, position: Vec2D, timestamp: f32) -> bool {
         self.settle_tap(id);
         let was_dragging = self.base.cancel_pointer(id, position, timestamp);

@@ -1497,3 +1497,148 @@ fn video_input_frame_reaches_shader_as_texture_on_imported_and_command_routes() 
     run_route(false);
     run_route(true);
 }
+
+#[test]
+fn empty_surface_registers_shader_and_script_and_renders_gpu_canvas_in_either_order() {
+    use nuxie_runtime::ArtboardInstance;
+    use nuxie_runtime::page_player::{
+        Command, CommandValue, DriverFault, DriverRound, HostDriver, ObjectRef, PagePlayer,
+        Playback, SceneObject, SceneWriter, Step,
+    };
+
+    let kind = |name: &str| definition_by_name(name).expect("schema kind").type_key.int;
+
+    let mut script_payload = vec![0];
+    script_payload.extend(compile_luau(SCRIPT));
+    let shader_v1 = shader_payload_with_marker("v1");
+    let shader_v2 = shader_payload_with_marker("v2");
+
+    for script_first in [false, true] {
+        let mut factory = PersistentFactory::new(GpuRecordingFactory::new());
+        let file =
+            nuxie::new_empty_native(&mut factory, 64.0, 48.0, None).expect("empty native surface");
+        let scripted = ScriptedFile::attach_to_file(
+            file.clone(),
+            Arc::new(nuxie::NoopScriptHostExtension),
+            ScriptExecutionLimits::new(),
+            None,
+            None,
+        )
+        .expect("attach ScriptedFile to empty surface");
+
+        // SAFETY: test-owned compiled Luau and RSTB shader payloads.
+        unsafe {
+            if script_first {
+                assert_eq!(
+                    scripted
+                        .register_script_with_host_authorization("ShaderProbe", &script_payload)
+                        .expect("register script"),
+                    (0, true)
+                );
+                assert_eq!(
+                    scripted
+                        .register_shader_with_host_authorization("scene", &shader_v1, false)
+                        .expect("register shader"),
+                    (1, true)
+                );
+            } else {
+                assert_eq!(
+                    scripted
+                        .register_shader_with_host_authorization("scene", &shader_v1, false)
+                        .expect("register shader"),
+                    (0, true)
+                );
+                assert_eq!(
+                    scripted
+                        .register_script_with_host_authorization("ShaderProbe", &script_payload)
+                        .expect("register script"),
+                    (1, true)
+                );
+            }
+            // In-place shader update keeps slot stable and refreshes the live shader asset.
+            let expected_shader_slot = if script_first { 1 } else { 0 };
+            assert_eq!(
+                scripted
+                    .register_shader_with_host_authorization("scene", &shader_v2, false)
+                    .expect("update shader in place"),
+                (expected_shader_slot, false)
+            );
+        }
+
+        struct BuildCanvasDriver(Option<Vec<Command>>);
+        impl HostDriver for BuildCanvasDriver {
+            fn drive(
+                &mut self,
+                _round: DriverRound<'_>,
+                scene: &mut SceneWriter<'_>,
+            ) -> Result<(), DriverFault> {
+                if let Some(commands) = self.0.take() {
+                    let target = SceneObject::root(0);
+                    scene
+                        .apply_commands(&target, &commands)
+                        .map_err(|err| DriverFault(format!("{err:?}")))?;
+                }
+                Ok(())
+            }
+        }
+
+        let mut board = ArtboardInstance::from_native(file.clone(), 0).expect("default artboard");
+        let player = PagePlayer::default();
+        player
+            .set_driver(Some(Box::new(BuildCanvasDriver(Some(vec![
+                Command::Create {
+                    id: 1,
+                    kind: kind("LayoutComponent"),
+                    parent: Some(ObjectRef::Loaded(0)),
+                    after: None,
+                },
+                Command::Create {
+                    id: 2,
+                    kind: kind("LayoutComponentStyle"),
+                    parent: Some(ObjectRef::Id(1)),
+                    after: None,
+                },
+                Command::Set {
+                    object: ObjectRef::Id(1),
+                    property: property_key("LayoutComponent", "styleId"),
+                    value: CommandValue::Id(ObjectRef::Id(2)),
+                },
+                Command::Create {
+                    id: 10,
+                    kind: kind("ScriptedDrawable"),
+                    parent: Some(ObjectRef::Id(1)),
+                    after: Some(ObjectRef::Id(2)),
+                },
+                Command::Set {
+                    object: ObjectRef::Id(10),
+                    property: property_key("ScriptedDrawable", "scriptAssetId"),
+                    value: CommandValue::Asset("ShaderProbe".to_owned()),
+                },
+            ])))))
+            .expect("set driver");
+        let mut playback = Playback::StaticArtboard;
+        player
+            .step(&mut board, &mut playback, Step::default(), &[], None)
+            .expect("step empty surface with GPU canvas ScriptedDrawable");
+
+        let mut renderer = factory.borrow().inner.make_renderer();
+        board.draw(&mut renderer);
+
+        let factory_ref = factory.borrow();
+        assert_eq!(
+            factory_ref.gpu.pipelines.borrow().len(),
+            1,
+            "expected GPUPipeline built from registered shader (script_first={script_first})"
+        );
+        assert_eq!(
+            factory_ref.gpu.draws.get(),
+            1,
+            "expected GPU render pass draw on empty surface (script_first={script_first})"
+        );
+        let stream = factory_ref.inner.stream();
+        assert!(
+            stream.contains("drawImage image=0"),
+            "expected canvas drawImage in render stream (script_first={script_first}): {stream}"
+        );
+    }
+}

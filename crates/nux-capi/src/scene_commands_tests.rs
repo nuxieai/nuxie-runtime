@@ -3401,6 +3401,387 @@ fn nux_file_register_rejects_oversized_lengths_above_isize_max_without_ub() {
             ),
             NuxStatus::InvalidArgument
         );
+        assert_eq!(
+            nux_file_register_script(
+                file,
+                NuxStringView::from_static("s"),
+                &raw const dummy,
+                oversized_len,
+            ),
+            NuxStatus::InvalidArgument
+        );
+        assert_eq!(
+            nux_file_register_script(file, oversized_view, &raw const dummy, 1),
+            NuxStatus::InvalidArgument
+        );
+        assert_eq!(
+            nux_file_register_shader(
+                file,
+                NuxStringView::from_static("sh"),
+                &raw const dummy,
+                oversized_len,
+            ),
+            NuxStatus::InvalidArgument
+        );
+        assert_eq!(
+            nux_file_register_shader(file, oversized_view, &raw const dummy, 1),
+            NuxStatus::InvalidArgument
+        );
         assert_eq!(nux_file_free(file), NuxStatus::Ok);
+    }
+}
+
+#[cfg(feature = "scripting")]
+#[test]
+fn empty_surface_capi_registers_script_and_shader_and_draws_scripted_drawable() {
+    use crate::*;
+
+    fn compile_luau_envelope(source: &[u8]) -> Vec<u8> {
+        luaur_common::set_all_flags(true);
+        let mut output_size = 0;
+        let output = luaur_compiler::functions::luau_compile::luau_compile(
+            source.as_ptr().cast(),
+            source.len(),
+            std::ptr::null_mut(),
+            &mut output_size,
+        );
+        assert!(!output.is_null());
+        // SAFETY: luaur returns a valid buffer of `output_size` bytes.
+        let bytecode = unsafe { std::slice::from_raw_parts(output.cast::<u8>(), output_size) };
+        let mut envelope = Vec::with_capacity(output_size + 1);
+        envelope.push(0);
+        envelope.extend_from_slice(bytecode);
+        envelope
+    }
+
+    fn rstb_envelope(wgsl: &str) -> Vec<u8> {
+        let put_str = |buf: &mut Vec<u8>, s: &str| {
+            buf.extend_from_slice(&(s.len() as u16).to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        };
+        let mut source = vec![2, 0];
+        put_str(&mut source, "vs_main");
+        put_str(&mut source, "vs_main");
+        source.push(1);
+        put_str(&mut source, "fs_main");
+        put_str(&mut source, "fs_main");
+        source.extend_from_slice(&(wgsl.len() as u32).to_le_bytes());
+        source.extend_from_slice(wgsl.as_bytes());
+        let binding_map: &[u8] = &[
+            0x03, 0x02, 0x0e, 0x00, 0x01, 0x00, 0x00, 0x00, 9, 0, 0, 0, 0x00, 0x00, 0x00, 0x02,
+            0x00, 0xff, 0xff, 0x00, 0x00, 0xff, 0xff, 0x00, 0x00, 0x00,
+        ];
+        let mut payload = vec![0];
+        payload.extend_from_slice(&0x5253_5442u32.to_le_bytes());
+        payload.extend_from_slice(&4u16.to_le_bytes());
+        payload.extend_from_slice(&[2, 0, 0]);
+        payload.extend_from_slice(&0u32.to_le_bytes());
+        payload.extend_from_slice(&(source.len() as u32).to_le_bytes());
+        payload.push(16);
+        payload.extend_from_slice(&(source.len() as u32).to_le_bytes());
+        payload.extend_from_slice(&(binding_map.len() as u32).to_le_bytes());
+        payload.extend(source);
+        payload.extend_from_slice(binding_map);
+        payload
+    }
+
+    let wgsl_v1 = "@vertex fn vs_main() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); } @fragment fn fs_main() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }";
+    let wgsl_v2 = "@vertex fn vs_main() -> @builtin(position) vec4<f32> { return vec4<f32>(0.5); } @fragment fn fs_main() -> @location(0) vec4<f32> { return vec4<f32>(0.5); }";
+    let shader_v1 = rstb_envelope(wgsl_v1);
+    let shader_v2 = rstb_envelope(wgsl_v2);
+    let draw_script_v1 = compile_luau_envelope(
+        br#"
+return function()
+    return {
+        init = function(self)
+            self.path = Path.new()
+            self.path:moveTo(Vector.xy(0, 0))
+            self.path:lineTo(Vector.xy(32, 0))
+            self.path:lineTo(Vector.xy(32, 24))
+            self.path:close()
+            self.paint = Paint.with({ style = "fill", color = Color.rgb(0, 200, 120) })
+            return true
+        end,
+        draw = function(self, renderer)
+            renderer:drawPath(self.path, self.paint)
+        end,
+    }
+end
+"#,
+    );
+    let draw_script_v2 = compile_luau_envelope(
+        br#"
+return function()
+    return {
+        init = function(self)
+            self.path = Path.new()
+            self.path:moveTo(Vector.xy(0, 0))
+            self.path:lineTo(Vector.xy(64, 0))
+            self.path:lineTo(Vector.xy(64, 48))
+            self.path:close()
+            self.paint = Paint.with({ style = "fill", color = Color.rgb(120, 0, 200) })
+            return true
+        end,
+        draw = function(self, renderer)
+            renderer:drawPath(self.path, self.paint)
+            renderer:drawPath(self.path, self.paint)
+        end,
+    }
+end
+"#,
+    );
+    let broken_bytecode = [0u8, 0xff, 0xfe, 0xfd];
+    let bad_rstb = [0u8, b'N', b'O', b'P', b'E'];
+
+    let prop = |owner: &str, name: &str| {
+        let def = nuxie_schema::definition_by_name(owner).expect("schema owner");
+        std::iter::once(def)
+            .chain(
+                def.ancestors
+                    .iter()
+                    .filter_map(|ancestor| nuxie_schema::definition_by_name(ancestor)),
+            )
+            .flat_map(|d| d.properties)
+            .find(|p| p.name == name)
+            .expect("schema property")
+            .key
+            .int
+    };
+
+    for script_first in [false, true] {
+        let log = Box::new(DrawLog::default());
+        let callbacks = NuxRenderCallbacks {
+            user_data: std::ptr::from_ref::<DrawLog>(&log).cast_mut().cast(),
+            draw_path: Some(log_draw),
+            ..NuxRenderCallbacks::default()
+        };
+
+        let mut file = std::ptr::null_mut();
+        let mut instance = std::ptr::null_mut();
+        let mut player = std::ptr::null_mut();
+        unsafe {
+            assert_eq!(
+                nux_file_new_empty(160.0, 120.0, &callbacks, &mut file),
+                NuxStatus::Ok
+            );
+
+            // Refusal paths leave asset table untouched.
+            assert_eq!(
+                nux_file_register_script(
+                    file,
+                    NuxStringView::from_static(""),
+                    draw_script_v1.as_ptr(),
+                    draw_script_v1.len(),
+                ),
+                NuxStatus::InvalidArgument
+            );
+            assert_eq!(
+                nux_file_register_script(
+                    file,
+                    NuxStringView::from_static("assets/draw.luau"),
+                    std::ptr::null(),
+                    0,
+                ),
+                NuxStatus::InvalidArgument
+            );
+            assert_eq!(
+                nux_file_register_script(
+                    file,
+                    NuxStringView::from_static("assets/bad.luau"),
+                    broken_bytecode.as_ptr(),
+                    broken_bytecode.len(),
+                ),
+                NuxStatus::ImportError
+            );
+            assert_eq!(
+                nux_file_register_shader(
+                    file,
+                    NuxStringView::from_static(""),
+                    shader_v1.as_ptr(),
+                    shader_v1.len(),
+                ),
+                NuxStatus::InvalidArgument
+            );
+            assert_eq!(
+                nux_file_register_shader(
+                    file,
+                    NuxStringView::from_static("assets/fx.wgsl"),
+                    bad_rstb.as_ptr(),
+                    bad_rstb.len(),
+                ),
+                NuxStatus::ImportError
+            );
+            let mut asset_count = 99;
+            assert_eq!(nux_file_asset_count(file, &mut asset_count), NuxStatus::Ok);
+            assert_eq!(
+                asset_count, 0,
+                "failed registrations must roll back cleanly"
+            );
+
+            // Register shader and script in either order.
+            if script_first {
+                assert_eq!(
+                    nux_file_register_script(
+                        file,
+                        NuxStringView::from_static("assets/draw.luau"),
+                        draw_script_v1.as_ptr(),
+                        draw_script_v1.len(),
+                    ),
+                    NuxStatus::Ok
+                );
+                assert_eq!(
+                    nux_file_register_shader(
+                        file,
+                        NuxStringView::from_static("assets/fx.wgsl"),
+                        shader_v1.as_ptr(),
+                        shader_v1.len(),
+                    ),
+                    NuxStatus::Ok
+                );
+            } else {
+                assert_eq!(
+                    nux_file_register_shader(
+                        file,
+                        NuxStringView::from_static("assets/fx.wgsl"),
+                        shader_v1.as_ptr(),
+                        shader_v1.len(),
+                    ),
+                    NuxStatus::Ok
+                );
+                assert_eq!(
+                    nux_file_register_script(
+                        file,
+                        NuxStringView::from_static("assets/draw.luau"),
+                        draw_script_v1.as_ptr(),
+                        draw_script_v1.len(),
+                    ),
+                    NuxStatus::Ok
+                );
+            }
+            assert_eq!(nux_file_asset_count(file, &mut asset_count), NuxStatus::Ok);
+            assert_eq!(asset_count, 2);
+
+            // Inspect asset catalog descriptors.
+            let mut kinds = Vec::new();
+            for index in 0..asset_count {
+                let mut desc = NuxFileAssetDescriptorView::default();
+                assert_eq!(
+                    nux_file_asset_descriptor(file, index, &mut desc),
+                    NuxStatus::Ok
+                );
+                kinds.push(desc.kind);
+            }
+            assert!(kinds.contains(&NUX_FILE_ASSET_KIND_SCRIPT));
+            assert!(kinds.contains(&NUX_FILE_ASSET_KIND_SHADER));
+
+            // In-place update of shader + script keeps count at 2, and a broken
+            // script update rolls back without disturbing the valid v2 script.
+            assert_eq!(
+                nux_file_register_shader(
+                    file,
+                    NuxStringView::from_static("assets/fx.wgsl"),
+                    shader_v2.as_ptr(),
+                    shader_v2.len(),
+                ),
+                NuxStatus::Ok
+            );
+            assert_eq!(
+                nux_file_register_script(
+                    file,
+                    NuxStringView::from_static("assets/draw.luau"),
+                    draw_script_v2.as_ptr(),
+                    draw_script_v2.len(),
+                ),
+                NuxStatus::Ok
+            );
+            assert_eq!(
+                nux_file_register_script(
+                    file,
+                    NuxStringView::from_static("assets/draw.luau"),
+                    broken_bytecode.as_ptr(),
+                    broken_bytecode.len(),
+                ),
+                NuxStatus::ImportError
+            );
+            assert_eq!(nux_file_asset_count(file, &mut asset_count), NuxStatus::Ok);
+            assert_eq!(asset_count, 2);
+
+            assert_eq!(
+                nux_artboard_instance_new(file, 0, &mut instance),
+                NuxStatus::Ok
+            );
+            assert_eq!(nux_player_new_default(instance, &mut player), NuxStatus::Ok);
+
+            let build = vec![
+                Command::Create {
+                    id: 1,
+                    kind: kind("LayoutComponent"),
+                    parent: Some(ObjectRef::Loaded(0)),
+                    after: None,
+                },
+                Command::Create {
+                    id: 2,
+                    kind: kind("LayoutComponentStyle"),
+                    parent: Some(ObjectRef::Id(1)),
+                    after: None,
+                },
+                Command::Set {
+                    object: ObjectRef::Id(1),
+                    property: prop("LayoutComponent", "styleId"),
+                    value: CommandValue::Id(ObjectRef::Id(2)),
+                },
+                Command::Create {
+                    id: 10,
+                    kind: kind("ScriptedDrawable"),
+                    parent: Some(ObjectRef::Id(1)),
+                    after: Some(ObjectRef::Id(2)),
+                },
+                Command::Set {
+                    object: ObjectRef::Id(10),
+                    property: prop("ScriptedDrawable", "scriptAssetId"),
+                    value: CommandValue::Asset("assets/draw.luau".to_owned()),
+                },
+            ];
+            let mut driver = Driver {
+                calls: vec![Call::Apply {
+                    bytes: encode_commands(&build).expect("encode ScriptedDrawable build"),
+                    path: Vec::new(),
+                }],
+                ..Driver::default()
+            };
+            let table = NuxPlayerDriver {
+                struct_size: size_of_u32::<NuxPlayerDriver>(),
+                context: (&raw mut driver).cast(),
+                drive: Some(drive),
+                release: None,
+            };
+            assert_eq!(nux_player_driver_set(player, &table), NuxStatus::Ok);
+            step(player);
+            assert_eq!(driver.read.len(), 1);
+            assert_eq!(
+                driver.read[0].refusal, NUX_SCENE_COMMAND_REFUSAL_NONE,
+                "driver read: {:?}",
+                driver.read[0]
+            );
+
+            assert_eq!(nux_artboard_instance_draw(instance), NuxStatus::Ok);
+            let draw_ops: Vec<String> = log
+                .borrow()
+                .iter()
+                .filter(|op| op.starts_with("draw"))
+                .cloned()
+                .collect();
+            assert_eq!(
+                draw_ops.len(),
+                2,
+                "expected 2 v2 ScriptedDrawable draw ops after context:shader lookup (script_first={script_first}), got {:?}",
+                *log.borrow()
+            );
+
+            assert_eq!(nux_player_driver_clear(player), NuxStatus::Ok);
+            assert_eq!(nux_player_free(player), NuxStatus::Ok);
+            assert_eq!(nux_artboard_instance_free(instance), NuxStatus::Ok);
+            assert_eq!(nux_file_free(file), NuxStatus::Ok);
+        }
     }
 }

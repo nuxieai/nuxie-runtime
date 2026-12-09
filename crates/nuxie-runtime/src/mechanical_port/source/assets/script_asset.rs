@@ -377,6 +377,18 @@ impl RuntimeModuleDetailsHandle {
     }
 }
 
+pub(crate) struct ScriptAssetSnapshot {
+    verified: bool,
+    file: Option<RuntimeFileWeakHandle>,
+    scripting_vm: Option<RuntimeScriptingVmHandle>,
+    generator: Option<crate::scripting::RuntimeScriptProgram>,
+    script_registered: bool,
+    bytecode: Vec<u8>,
+    initted: bool,
+    needs_pointer_check: bool,
+    missing_dependencies: HashSet<String>,
+}
+
 pub struct ScriptAsset {
     pub base: ScriptAssetBase,
     optional_methods: OptionalScriptedMethods,
@@ -554,6 +566,7 @@ impl ScriptAsset {
     pub fn set_scripting_vm(&mut self, vm: Option<RuntimeScriptingVmHandle>) {
         if self.scripting_vm.as_ref() != vm.as_ref() {
             self.generator = None;
+            self.script_registered = false;
         }
         self.scripting_vm = vm;
     }
@@ -563,9 +576,8 @@ impl ScriptAsset {
     }
 
     pub fn registration_complete(&mut self, reference: i32) {
-        if self.base.is_module() {
-            self.script_registered = true;
-        } else {
+        self.script_registered = true;
+        if !self.base.is_module() {
             self.set_generator_function_ref(reference as u32);
             self.initted = false;
         }
@@ -577,9 +589,8 @@ impl ScriptAsset {
         &mut self,
         program: Option<crate::scripting::RuntimeScriptProgram>,
     ) {
-        if self.base.is_module() {
-            self.script_registered = true;
-        } else {
+        self.script_registered = true;
+        if !self.base.is_module() {
             self.generator = program;
             self.initted = false;
         }
@@ -587,6 +598,49 @@ impl ScriptAsset {
 
     pub fn has_generator(&self) -> bool {
         self.generator.is_some()
+    }
+
+    pub fn is_script_registered(&self) -> bool {
+        self.script_registered
+    }
+
+    pub(crate) fn take_registration_snapshot(&mut self) -> ScriptAssetSnapshot {
+        let missing_dependencies = self.module_details.missing_dependencies();
+        for dependency in &missing_dependencies {
+            self.module_details.clear_missing_dependency(dependency);
+        }
+        let snapshot = ScriptAssetSnapshot {
+            verified: self.base.base.verified(),
+            file: self.file.clone(),
+            scripting_vm: self.scripting_vm.clone(),
+            generator: self.generator.take(),
+            script_registered: self.script_registered,
+            bytecode: std::mem::take(&mut self.bytecode),
+            initted: self.initted,
+            needs_pointer_check: self.needs_pointer_check,
+            missing_dependencies,
+        };
+        self.script_registered = false;
+        self.initted = false;
+        self.needs_pointer_check = false;
+        snapshot
+    }
+
+    pub(crate) fn restore_registration_snapshot(&mut self, snapshot: ScriptAssetSnapshot) {
+        self.base.base.set_verified(snapshot.verified);
+        self.file = snapshot.file;
+        self.scripting_vm = snapshot.scripting_vm;
+        self.generator = snapshot.generator;
+        self.script_registered = snapshot.script_registered;
+        self.bytecode = snapshot.bytecode;
+        self.initted = snapshot.initted;
+        self.needs_pointer_check = snapshot.needs_pointer_check;
+        for dependency in self.module_details.missing_dependencies() {
+            self.module_details.clear_missing_dependency(&dependency);
+        }
+        for dependency in snapshot.missing_dependencies {
+            self.module_details.add_missing_dependency(dependency);
+        }
     }
 
     pub fn module_name(&self) -> String {

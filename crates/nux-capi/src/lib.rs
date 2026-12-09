@@ -2239,7 +2239,9 @@ fn map_asset_register_error(error: nuxie::AssetRegisterError) -> NuxStatus {
         | nuxie::AssetRegisterError::InvalidDimensions
         | nuxie::AssetRegisterError::EmptyBytes
         | nuxie::AssetRegisterError::AmbiguousAsset => NuxStatus::InvalidArgument,
-        nuxie::AssetRegisterError::DecodeFailed => NuxStatus::ImportError,
+        nuxie::AssetRegisterError::DecodeFailed | nuxie::AssetRegisterError::UnverifiedAsset => {
+            NuxStatus::ImportError
+        }
         nuxie::AssetRegisterError::LimitExceeded => NuxStatus::LimitExceeded,
     }
 }
@@ -2510,6 +2512,166 @@ pub unsafe extern "C" fn nux_file_register_video(
         }) {
             Ok(Ok(Ok(Ok(())))) => NuxStatus::Ok,
             Ok(Ok(Ok(Err(status)))) | Ok(Ok(Err(status))) | Ok(Err(status)) | Err(status) => status,
+        }
+    })
+}
+
+/// Register or update caller-authenticated enveloped Luau script bytecode by
+/// name directly on `file`. Lazily attaches a bounded scripting VM with no host
+/// command module and no native shader provenance if `file` does not already
+/// have one. Register scripts before creating artboard instances or players
+/// from `file` so the scripting VM is attached to those instances.
+///
+/// This function performs no package/signature authentication; choosing this
+/// explicit registration path is the caller's trust assertion for `bytes`.
+/// Returns `NuxStatus::ImportError` when `nux-capi` was built without the
+/// `scripting` feature or when bytecode registration fails.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nux_file_register_script(
+    file: *mut NuxFile,
+    name: NuxStringView,
+    bytes: *const u8,
+    len: usize,
+) -> NuxStatus {
+    ffi_guard(NuxStatus::RuntimeError, || {
+        let _file_call = enter_status_handle!(file, HandleKind::File);
+        let Some(file) = (unsafe { file.as_mut() }) else {
+            return NuxStatus::NullArgument;
+        };
+        if let Err(status) = check_renderer_domain_current(&file.renderer_domain) {
+            return status;
+        }
+        let bytes = match unsafe { borrowed_byte_slice(bytes, len) } {
+            Ok(bytes) => bytes,
+            Err(status) => return status,
+        };
+        match with_utf8_view(name, |name| {
+            #[cfg(not(feature = "scripting"))]
+            {
+                let _ = (file, name, bytes);
+                Err(NuxStatus::ImportError)
+            }
+            #[cfg(feature = "scripting")]
+            {
+                let (index, is_new) = if let Some(scripted) = file.scripted.as_ref() {
+                    // SAFETY: choosing this explicit script registration entrypoint
+                    // is the caller's trust assertion for these exact enveloped
+                    // Luau bytecode bytes.
+                    unsafe { scripted.register_script_with_host_authorization(name, bytes) }
+                        .map_err(|error| {
+                            error
+                                .downcast_ref::<nuxie::AssetRegisterError>()
+                                .copied()
+                                .map(map_asset_register_error)
+                                .unwrap_or(NuxStatus::ImportError)
+                        })?
+                } else {
+                    let (index, is_new, rollback) = file
+                        .file
+                        .with_file_mut(|inner| {
+                            // SAFETY: choosing this explicit script registration entrypoint
+                            // is the caller's trust assertion for these exact enveloped
+                            // Luau bytecode bytes.
+                            unsafe {
+                                inner.register_script_with_host_authorization_with_rollback(
+                                    name, bytes,
+                                )
+                            }
+                        })
+                        .map_err(map_asset_register_error)?;
+                    match nuxie::ScriptedFile::attach_to_file(
+                        file.file.clone(),
+                        Arc::new(nuxie::NoopScriptHostExtension),
+                        ScriptExecutionLimits::new(),
+                        None,
+                        None,
+                    ) {
+                        Ok(scripted) => {
+                            file.scripted = Some(Rc::new(scripted));
+                            (index, is_new)
+                        }
+                        Err(_) => {
+                            file.file.with_file_mut(|inner| {
+                                inner.rollback_script_registration(rollback);
+                            });
+                            return Err(NuxStatus::ImportError);
+                        }
+                    }
+                };
+                if is_new {
+                    file.metadata.assets.push(FileAssetMetadata {
+                        ordinal: index as usize,
+                        kind: NUX_FILE_ASSET_KIND_SCRIPT,
+                        authored_id: Some(index),
+                        name: name.as_bytes().to_vec().into_boxed_slice(),
+                        file_extension: b"lua".to_vec().into_boxed_slice(),
+                        is_embedded: true,
+                        has_contents_record: true,
+                        required_provider_flags: 0,
+                    });
+                }
+                Ok(())
+            }
+        }) {
+            Ok(Ok(())) => NuxStatus::Ok,
+            Ok(Err(status)) | Err(status) => status,
+        }
+    })
+}
+
+/// Register or update caller-authenticated enveloped RSTB shader bytes by name
+/// directly on `file`. Portable shader profiles (WebGPU/WebGL2) decode safely
+/// without native shader provenance; this entrypoint never mints trusted native
+/// Metal MSL or Android Vulkan SPIR-V provenance.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nux_file_register_shader(
+    file: *mut NuxFile,
+    name: NuxStringView,
+    bytes: *const u8,
+    len: usize,
+) -> NuxStatus {
+    ffi_guard(NuxStatus::RuntimeError, || {
+        let _file_call = enter_status_handle!(file, HandleKind::File);
+        let Some(file) = (unsafe { file.as_mut() }) else {
+            return NuxStatus::NullArgument;
+        };
+        if let Err(status) = check_renderer_domain_current(&file.renderer_domain) {
+            return status;
+        }
+        let bytes = match unsafe { borrowed_byte_slice(bytes, len) } {
+            Ok(bytes) => bytes,
+            Err(status) => return status,
+        };
+        match with_utf8_view(name, |name| {
+            let (index, is_new) = file
+                .file
+                .with_file_mut(|inner| {
+                    // SAFETY: choosing this explicit shader registration entrypoint
+                    // is the caller's trust assertion for these exact enveloped RSTB
+                    // bytes; native Metal/Vulkan provenance is not minted here.
+                    unsafe { inner.register_shader_with_host_authorization(name, bytes) }
+                })
+                .map_err(map_asset_register_error)?;
+            if is_new {
+                file.metadata.assets.push(FileAssetMetadata {
+                    ordinal: index as usize,
+                    kind: NUX_FILE_ASSET_KIND_SHADER,
+                    authored_id: Some(index),
+                    name: name.as_bytes().to_vec().into_boxed_slice(),
+                    file_extension: b"rstb".to_vec().into_boxed_slice(),
+                    is_embedded: true,
+                    has_contents_record: true,
+                    required_provider_flags: 0,
+                });
+            }
+            #[cfg(feature = "scripting")]
+            if let Some(scripted) = file.scripted.as_ref() {
+                scripted.sync_assets().map_err(|_| NuxStatus::ImportError)?;
+            }
+            Ok(())
+        }) {
+            Ok(Ok(())) => NuxStatus::Ok,
+            Ok(Err(status)) | Err(status) => status,
         }
     })
 }

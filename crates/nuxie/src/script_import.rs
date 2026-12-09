@@ -48,6 +48,194 @@ impl ScriptedFile {
     pub fn end_script_cycle(&self) {
         self.installed.vm.end_script_cycle();
     }
+
+    /// Attach a bounded `ScriptVm` and host extension to an existing native
+    /// `File` (such as an empty command-built surface from `new_empty_native`)
+    /// without parsing `.riv` bytes, then synchronize any already-registered
+    /// scripts and shaders into the VM.
+    pub fn attach_to_file(
+        file: RuntimeFileHandle,
+        extension: Arc<dyn ScriptHostExtension>,
+        execution_limits: ScriptExecutionLimits,
+        program_adapter: Option<Arc<dyn nuxie_runtime::ScriptProgramAdapter>>,
+        log_sink: Option<nuxie_scripting::vm::ScriptingLogSink>,
+    ) -> Result<Self> {
+        execution_limits
+            .validate()
+            .context("invalid script execution limits")?;
+        anyhow::ensure!(
+            file.with_file(|inner| inner.scripting_vm().is_none()),
+            "file already has a scripting VM attached"
+        );
+        let vm = Rc::new(
+            ScriptVm::new_with_execution_limits(execution_limits)
+                .map_err(|error| anyhow::anyhow!(error.to_string()))?,
+        );
+        if let Some(sink) = log_sink {
+            vm.set_log_sink(move |level, line| sink(level, line));
+        }
+        let factory = file.with_file(|f| f.factory());
+        factory
+            .with_factory_mut(|factory| vm.install_render_factory(factory))
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        vm.begin_script_cycle();
+        struct AttachCycle(Rc<ScriptVm>);
+        impl Drop for AttachCycle {
+            fn drop(&mut self) {
+                self.0.end_script_cycle();
+            }
+        }
+        let cycle = AttachCycle(vm.clone());
+        let host = extension.install(&vm)?;
+        let installed = Rc::new(InstalledScripts {
+            host,
+            shader_authorities: RefCell::new(Vec::new()),
+            vm,
+            program_adapter,
+        });
+        let runtime_vm = RuntimeScriptingVmHandle::new(Box::new(installed.clone()));
+        file.with_file_mut(|inner| {
+            inner.set_scripting_vm(Some(runtime_vm));
+        });
+        let sync_result = nuxie_runtime::File::sync_scripting_assets(&file, None);
+        let resource_result = installed
+            .vm
+            .resource_guard()
+            .reject_if_tripped()
+            .map_err(|error| anyhow::anyhow!(error.to_string()));
+        drop(cycle);
+        if let Err(error) = resource_result {
+            file.with_file_mut(|inner| inner.set_scripting_vm(None));
+            return Err(error);
+        }
+        if let Err(error) = sync_result {
+            file.with_file_mut(|inner| inner.set_scripting_vm(None));
+            return Err(anyhow::anyhow!(error));
+        }
+        Ok(Self { file, installed })
+    }
+
+    /// Synchronize scripts, shaders, and native file assets registered on the
+    /// underlying `File` into this `ScriptVm` inside a bounded script cycle.
+    pub fn sync_assets(&self) -> Result<()> {
+        self.begin_script_cycle();
+        struct SyncCycle<'a>(&'a ScriptedFile);
+        impl Drop for SyncCycle<'_> {
+            fn drop(&mut self) {
+                self.0.end_script_cycle();
+            }
+        }
+        let cycle = SyncCycle(self);
+        let sync_result = nuxie_runtime::File::sync_scripting_assets(&self.file, None);
+        let resource_result = self
+            .installed
+            .vm
+            .resource_guard()
+            .reject_if_tripped()
+            .map_err(|error| anyhow::anyhow!(error.to_string()));
+        drop(cycle);
+        resource_result?;
+        sync_result.map_err(|error| anyhow::anyhow!(error))
+    }
+
+    /// Mint native shader compiler provenance for `payload` on this file's VM.
+    ///
+    /// # Safety
+    /// The caller must have established that `payload` was produced by the
+    /// product's trusted shader compiler/exporter and is valid for native
+    /// Metal MSL / Android Vulkan SPIR-V passthrough.
+    pub unsafe fn authorize_native_shader_bytes(&self, payload: &[u8]) {
+        if let Some(proof) = mint_shader_provenance(true, "ShaderAsset", Some(payload)) {
+            let owned: Arc<[u8]> = Arc::from(payload);
+            {
+                let mut authorities = self.installed.shader_authorities.borrow_mut();
+                if let Some((_, existing)) = authorities
+                    .iter_mut()
+                    .find(|(bytes, _)| bytes.as_ref() == payload)
+                {
+                    *existing = proof.clone();
+                } else {
+                    authorities.push((owned.clone(), proof.clone()));
+                }
+            }
+            self.installed.vm.add_native_shader_authority(owned, proof);
+        }
+    }
+
+    /// Register or update a verified script asset by `name` and synchronize it
+    /// into this file's `ScriptVm`. Rolls back the asset mutation if VM
+    /// synchronization fails.
+    pub fn register_script(&self, name: &str, bytes: &[u8]) -> Result<(u32, bool)> {
+        let (index, is_new, rollback) = self
+            .file
+            .with_file_mut(|inner| inner.register_script_with_rollback(name, bytes))?;
+        if let Err(error) = self.sync_assets() {
+            self.file
+                .with_file_mut(|inner| inner.rollback_script_registration(rollback));
+            return Err(error);
+        }
+        Ok((index, is_new))
+    }
+
+    /// Register or update a host-authorized script asset by `name` and
+    /// synchronize it into this file's `ScriptVm`. Rolls back the asset
+    /// mutation if VM synchronization fails.
+    ///
+    /// # Safety
+    /// The caller must have authorized execution of these exact enveloped Luau
+    /// bytecode bytes according to its product trust policy.
+    pub unsafe fn register_script_with_host_authorization(
+        &self,
+        name: &str,
+        bytes: &[u8],
+    ) -> Result<(u32, bool)> {
+        let (index, is_new, rollback) = self.file.with_file_mut(|inner| {
+            // SAFETY: caller upholds the host authorization contract above.
+            unsafe { inner.register_script_with_host_authorization_with_rollback(name, bytes) }
+        })?;
+        if let Err(error) = self.sync_assets() {
+            self.file
+                .with_file_mut(|inner| inner.rollback_script_registration(rollback));
+            return Err(error);
+        }
+        Ok((index, is_new))
+    }
+
+    /// Register or update a verified shader asset by `name` and synchronize it
+    /// into this file's `ScriptVm`.
+    pub fn register_shader(&self, name: &str, bytes: &[u8]) -> Result<(u32, bool)> {
+        let registered = self
+            .file
+            .with_file_mut(|inner| inner.register_shader(name, bytes))?;
+        self.sync_assets()?;
+        Ok(registered)
+    }
+
+    /// Register or update a host-authorized shader asset by `name`, optionally
+    /// minting native Metal/Vulkan shader provenance, and synchronize it into
+    /// this file's `ScriptVm`.
+    ///
+    /// # Safety
+    /// The caller must have authorized these exact enveloped RSTB shader bytes.
+    /// If `authorize_native_shader` is `true`, the caller must additionally
+    /// have established trusted native shader compiler/exporter provenance.
+    pub unsafe fn register_shader_with_host_authorization(
+        &self,
+        name: &str,
+        bytes: &[u8],
+        authorize_native_shader: bool,
+    ) -> Result<(u32, bool)> {
+        let registered = self.file.with_file_mut(|inner| {
+            // SAFETY: caller upholds the host authorization contract above.
+            unsafe { inner.register_shader_with_host_authorization(name, bytes) }
+        })?;
+        if authorize_native_shader {
+            // SAFETY: caller asserted trusted native shader compiler provenance.
+            unsafe { self.authorize_native_shader_bytes(bytes) };
+        }
+        self.sync_assets()?;
+        Ok(registered)
+    }
 }
 
 /// Import original bytes with an explicit factory, authenticated script
@@ -838,6 +1026,235 @@ mod registration_tests {
             assert_eq!(actual, expected, "adapter routes: {handled:?}");
             assert!(installed.register_script_assets(&[]).is_empty());
         }
+    }
+
+    #[test]
+    fn attach_to_empty_surface_registers_script_and_shader_and_rolls_back_bad_bytecode() {
+        use nuxie_render_api::{PersistentFactory, RecordingFactory};
+        use nuxie_runtime::page_player::{
+            Command, CommandValue, DriverFault, DriverRound, HostDriver, ObjectRef, PagePlayer,
+            Playback, SceneObject, SceneWriter, Step,
+        };
+
+        fn compile_luau_envelope(source: &[u8]) -> Vec<u8> {
+            luaur_common::set_all_flags(true);
+            let mut output_size = 0;
+            let output = luaur_compiler::functions::luau_compile::luau_compile(
+                source.as_ptr().cast(),
+                source.len(),
+                std::ptr::null_mut(),
+                &mut output_size,
+            );
+            assert!(!output.is_null());
+            // SAFETY: luaur returns a valid buffer of `output_size` bytes.
+            let bytecode = unsafe { std::slice::from_raw_parts(output.cast::<u8>(), output_size) };
+            let mut envelope = Vec::with_capacity(output_size.saturating_add(1));
+            envelope.push(0);
+            envelope.extend_from_slice(bytecode);
+            envelope
+        }
+
+        fn rstb_envelope(wgsl: &str) -> Vec<u8> {
+            let put_str = |buf: &mut Vec<u8>, s: &str| {
+                let len = u16::try_from(s.len()).expect("short entry name");
+                buf.extend_from_slice(&len.to_le_bytes());
+                buf.extend_from_slice(s.as_bytes());
+            };
+            let mut source = vec![2, 0];
+            put_str(&mut source, "vs_main");
+            put_str(&mut source, "vs_main");
+            source.push(1);
+            put_str(&mut source, "fs_main");
+            put_str(&mut source, "fs_main");
+            let wgsl_len = u32::try_from(wgsl.len()).expect("wgsl length");
+            source.extend_from_slice(&wgsl_len.to_le_bytes());
+            source.extend_from_slice(wgsl.as_bytes());
+            let binding_map: &[u8] = &[
+                0x03, 0x02, 0x0e, 0x00, 0x01, 0x00, 0x00, 0x00, 9, 0, 0, 0, 0x00, 0x00, 0x00, 0x02,
+                0x00, 0xff, 0xff, 0x00, 0x00, 0xff, 0xff, 0x00, 0x00, 0x00,
+            ];
+            let source_len = u32::try_from(source.len()).expect("source length");
+            let map_len = u32::try_from(binding_map.len()).expect("map length");
+            let mut payload = vec![0];
+            payload.extend_from_slice(&0x5253_5442u32.to_le_bytes());
+            payload.extend_from_slice(&4u16.to_le_bytes());
+            payload.extend_from_slice(&[2, 0, 0]);
+            payload.extend_from_slice(&0u32.to_le_bytes());
+            payload.extend_from_slice(&source_len.to_le_bytes());
+            payload.push(16);
+            payload.extend_from_slice(&source_len.to_le_bytes());
+            payload.extend_from_slice(&map_len.to_le_bytes());
+            payload.extend(source);
+            payload.extend_from_slice(binding_map);
+            payload
+        }
+
+        let wgsl = "@vertex fn vs_main() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); } @fragment fn fs_main() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }";
+        let shader_bytes = rstb_envelope(wgsl);
+        let draw_script = compile_luau_envelope(
+            br#"
+return function()
+    return {
+        init = function(self)
+            self.path = Path.new()
+            self.path:moveTo(Vector.xy(0, 0))
+            self.path:lineTo(Vector.xy(40, 0))
+            self.path:lineTo(Vector.xy(40, 30))
+            self.path:close()
+            self.paint = Paint.with({ style = "fill", color = Color.rgb(255, 0, 0) })
+            return true
+        end,
+        draw = function(self, renderer)
+            renderer:drawPath(self.path, self.paint)
+        end,
+    }
+end
+"#,
+        );
+        let broken_bytecode = [0u8, 0xff, 0xfe, 0xfd];
+
+        let mut factory = PersistentFactory::new(RecordingFactory::new());
+        let file =
+            crate::new_empty_native(&mut factory, 120.0, 80.0, None).expect("empty native surface");
+        let scripted = ScriptedFile::attach_to_file(
+            file.clone(),
+            Arc::new(NoopScriptHostExtension),
+            ScriptExecutionLimits::new(),
+            None,
+            None,
+        )
+        .expect("attach scripting VM to empty surface");
+
+        // Double attach is refused without clobbering the live VM.
+        assert!(
+            ScriptedFile::attach_to_file(
+                file.clone(),
+                Arc::new(NoopScriptHostExtension),
+                ScriptExecutionLimits::new(),
+                None,
+                None,
+            )
+            .is_err()
+        );
+        assert!(file.with_file(|inner| inner.scripting_vm().is_some()));
+
+        // Register script first, then shader (order independence).
+        // SAFETY: test-owned compiled Luau and RSTB bytes.
+        unsafe {
+            assert_eq!(
+                scripted
+                    .register_script_with_host_authorization("assets/draw.luau", &draw_script)
+                    .expect("register script"),
+                (0, true)
+            );
+            assert_eq!(
+                scripted
+                    .register_shader_with_host_authorization("assets/fx.wgsl", &shader_bytes, false)
+                    .expect("register shader"),
+                (1, true)
+            );
+            // Broken bytecode update rolls back without clobbering working script.
+            assert!(
+                scripted
+                    .register_script_with_host_authorization("assets/draw.luau", &broken_bytecode)
+                    .is_err()
+            );
+            // Broken new script rolls back without leaving a dangling asset behind.
+            assert!(
+                scripted
+                    .register_script_with_host_authorization("assets/broken.luau", &broken_bytecode)
+                    .is_err()
+            );
+        }
+        assert_eq!(file.with_file(|inner| inner.assets().len()), 2);
+
+        let kind = |name: &str| {
+            nuxie_schema::definition_by_name(name)
+                .expect("schema kind")
+                .type_key
+                .int
+        };
+        let prop = |owner: &str, name: &str| {
+            let def = nuxie_schema::definition_by_name(owner).expect("schema owner");
+            std::iter::once(def)
+                .chain(
+                    def.ancestors
+                        .iter()
+                        .filter_map(|ancestor| nuxie_schema::definition_by_name(ancestor)),
+                )
+                .flat_map(|d| d.properties)
+                .find(|p| p.name == name)
+                .expect("schema property")
+                .key
+                .int
+        };
+
+        let mut board =
+            nuxie_runtime::ArtboardInstance::from_native(file.clone(), 0).expect("artboard");
+
+        struct OneShotDriver(Option<Vec<Command>>);
+        impl HostDriver for OneShotDriver {
+            fn drive(
+                &mut self,
+                _round: DriverRound<'_>,
+                scene: &mut SceneWriter<'_>,
+            ) -> std::result::Result<(), DriverFault> {
+                if let Some(commands) = self.0.take() {
+                    let target = SceneObject::root(0);
+                    let applied = scene
+                        .apply_commands(&target, &commands)
+                        .map_err(|err| DriverFault(format!("{err:?}")))?;
+                    assert_eq!(applied.created, vec![1, 2, 10]);
+                }
+                Ok(())
+            }
+        }
+
+        let player = PagePlayer::default();
+        player
+            .set_driver(Some(Box::new(OneShotDriver(Some(vec![
+                Command::Create {
+                    id: 1,
+                    kind: kind("LayoutComponent"),
+                    parent: Some(ObjectRef::Loaded(0)),
+                    after: None,
+                },
+                Command::Create {
+                    id: 2,
+                    kind: kind("LayoutComponentStyle"),
+                    parent: Some(ObjectRef::Id(1)),
+                    after: None,
+                },
+                Command::Set {
+                    object: ObjectRef::Id(1),
+                    property: prop("LayoutComponent", "styleId"),
+                    value: CommandValue::Id(ObjectRef::Id(2)),
+                },
+                Command::Create {
+                    id: 10,
+                    kind: kind("ScriptedDrawable"),
+                    parent: Some(ObjectRef::Id(1)),
+                    after: Some(ObjectRef::Id(2)),
+                },
+                Command::Set {
+                    object: ObjectRef::Id(10),
+                    property: prop("ScriptedDrawable", "scriptAssetId"),
+                    value: CommandValue::Asset("assets/draw.luau".to_owned()),
+                },
+            ])))))
+            .expect("set driver");
+        let mut playback = Playback::StaticArtboard;
+        player
+            .step(&mut board, &mut playback, Step::default(), &[], None)
+            .expect("step player with ScriptedDrawable");
+
+        let mut renderer = factory.borrow().make_renderer();
+        board.draw(&mut renderer);
+        assert!(
+            factory.borrow().stream().contains("drawPath"),
+            "expected ScriptedDrawable drawPath after resolving context:shader, got {}",
+            factory.borrow().stream()
+        );
     }
 }
 

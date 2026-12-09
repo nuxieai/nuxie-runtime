@@ -1959,3 +1959,313 @@ fn same_batch_existing_scroll_physics_updates_apply_before_clone_and_preserve_ro
         "rolled-back batch must not mutate existing ScrollPhysics template"
     );
 }
+
+fn minimal_rstb_envelope(wgsl_body: &str) -> Vec<u8> {
+    let put_str = |buf: &mut Vec<u8>, s: &str| {
+        buf.extend_from_slice(&(s.len() as u16).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    };
+    let mut source = vec![2, 0];
+    put_str(&mut source, "vs_main");
+    put_str(&mut source, "vs_main");
+    source.push(1);
+    put_str(&mut source, "fs_main");
+    put_str(&mut source, "fs_main");
+    source.extend_from_slice(&(wgsl_body.len() as u32).to_le_bytes());
+    source.extend_from_slice(wgsl_body.as_bytes());
+    let binding_map: &[u8] = &[
+        0x03, 0x02, 0x0e, 0x00, 0x01, 0x00, 0x00, 0x00, 9, 0, 0, 0, 0x00, 0x00, 0x00, 0x02, 0x00,
+        0xff, 0xff, 0x00, 0x00, 0xff, 0xff, 0x00, 0x00, 0x00,
+    ];
+
+    let mut payload = vec![0];
+    payload.extend_from_slice(&0x5253_5442u32.to_le_bytes());
+    payload.extend_from_slice(&4u16.to_le_bytes());
+    payload.extend_from_slice(&[2, 0, 0]);
+    payload.extend_from_slice(&0u32.to_le_bytes());
+    payload.extend_from_slice(&(source.len() as u32).to_le_bytes());
+    payload.push(16);
+    payload.extend_from_slice(&(source.len() as u32).to_le_bytes());
+    payload.extend_from_slice(&(binding_map.len() as u32).to_le_bytes());
+    payload.extend(source);
+    payload.extend_from_slice(binding_map);
+    payload
+}
+
+#[test]
+fn empty_surface_registers_scripts_and_shaders_with_verification_and_rollback() {
+    use crate::mechanical_port::source::{
+        assets::{script_asset::ScriptAsset, shader_asset::ShaderAsset},
+        file::AssetLookup,
+        generated::assets::{
+            file_asset_base::FileAssetBase, script_asset_base::ScriptAssetBase,
+            shader_asset_base::ShaderAssetBase,
+        },
+        lua::scripting_vm::RuntimeScriptingVmHandle,
+    };
+    use crate::scripting::{
+        ScriptAssetRegistration, ScriptAssetRegistrationResult, ScriptError, ScriptingVm,
+    };
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let live = Live::empty(200.0, 120.0);
+    let unsigned_script = [0u8, 0x01, 0x02, 0x03];
+    let unsigned_script_v2 = [0u8, 0x04, 0x05, 0x06, 0x07];
+    let mut tampered_signed_script = vec![0x80u8];
+    tampered_signed_script.extend_from_slice(&[0x55u8; 64]);
+    tampered_signed_script.extend_from_slice(&[0x01, 0x02]);
+
+    let rstb_v1 = minimal_rstb_envelope("wgsl-v1");
+    let rstb_v2 = minimal_rstb_envelope("wgsl-v2");
+    let mut tampered_signed_shader = vec![0x80u8];
+    tampered_signed_shader.extend_from_slice(&[0xAAu8; 64]);
+    tampered_signed_shader.extend_from_slice(&rstb_v1[1..]);
+
+    // Safe refusal paths (validation & signature checks).
+    live._file.with_file_mut(|f| {
+        assert_eq!(
+            f.register_script("", &unsigned_script),
+            Err(AssetRegisterError::EmptyName)
+        );
+        assert_eq!(
+            f.register_script("s", &[]),
+            Err(AssetRegisterError::EmptyBytes)
+        );
+        assert_eq!(
+            f.register_script("s", &[0]),
+            Err(AssetRegisterError::DecodeFailed)
+        );
+        assert_eq!(
+            f.register_script("s", &[0x80, 1, 2]),
+            Err(AssetRegisterError::DecodeFailed)
+        );
+        assert_eq!(
+            f.register_script("s", &tampered_signed_script),
+            Err(AssetRegisterError::UnverifiedAsset)
+        );
+        if !File::accepts_script(false, false) {
+            assert_eq!(
+                f.register_script("s", &unsigned_script),
+                Err(AssetRegisterError::UnverifiedAsset)
+            );
+        }
+
+        assert_eq!(
+            f.register_shader("", &rstb_v1),
+            Err(AssetRegisterError::EmptyName)
+        );
+        assert_eq!(
+            f.register_shader("sh", &[]),
+            Err(AssetRegisterError::EmptyBytes)
+        );
+        assert_eq!(
+            f.register_shader("sh", &[0, 1, 2, 3, 4]),
+            Err(AssetRegisterError::DecodeFailed)
+        );
+        assert_eq!(
+            f.register_shader("sh", &tampered_signed_shader),
+            Err(AssetRegisterError::UnverifiedAsset)
+        );
+        if !File::accepts_script(false, false) {
+            assert_eq!(
+                f.register_shader("sh", &rstb_v1),
+                Err(AssetRegisterError::UnverifiedAsset)
+            );
+        }
+        assert_eq!(f.assets().len(), 0);
+    });
+
+    // Host-authorized registration, lookup, in-place update, and rollback.
+    live._file.with_file_mut(|f| {
+        // SAFETY: test-owned synthetic script and RSTB bytes.
+        unsafe {
+            assert_eq!(
+                f.register_script_with_host_authorization("draw.luau", &unsigned_script),
+                Ok((0, true))
+            );
+            assert_eq!(
+                f.register_shader_with_host_authorization("fx.wgsl", &rstb_v1),
+                Ok((1, true))
+            );
+            // Rollback of a newly inserted script removes it from assets and name index.
+            let (temp_idx, is_new, temp_rb) = f
+                .register_script_with_host_authorization_with_rollback(
+                    "transient.luau",
+                    &unsigned_script_v2,
+                )
+                .expect("transient script inserts");
+            assert_eq!((temp_idx, is_new), (2, true));
+            assert!(matches!(
+                f.lookup_asset_named(ScriptAssetBase::TYPE_KEY, "transient.luau"),
+                AssetLookup::Found(2, _)
+            ));
+            f.rollback_script_registration(temp_rb);
+            assert!(matches!(
+                f.lookup_asset_named(ScriptAssetBase::TYPE_KEY, "transient.luau"),
+                AssetLookup::Missing
+            ));
+            assert_eq!(f.assets().len(), 2);
+
+            // Rollback of an in-place update restores the previous script bytes.
+            let (upd_idx, is_new, upd_rb) = f
+                .register_script_with_host_authorization_with_rollback(
+                    "draw.luau",
+                    &unsigned_script_v2,
+                )
+                .expect("update succeeds");
+            assert_eq!((upd_idx, is_new), (0, false));
+            f.rollback_script_registration(upd_rb);
+            match f.lookup_asset_named(ScriptAssetBase::TYPE_KEY, "draw.luau") {
+                AssetLookup::Found(0, handle) => {
+                    assert_eq!(
+                        handle.with_downcast::<ScriptAsset, _>(|s| s.module_bytecode().to_vec()),
+                        Some(unsigned_script[1..].to_vec())
+                    );
+                }
+                _ => panic!("expected draw.luau at slot 0"),
+            }
+
+            // Real in-place updates keep indices stable and replace bytes.
+            assert_eq!(
+                f.register_script_with_host_authorization("draw.luau", &unsigned_script_v2),
+                Ok((0, false))
+            );
+            assert_eq!(
+                f.register_shader_with_host_authorization("fx.wgsl", &rstb_v2),
+                Ok((1, false))
+            );
+            assert_eq!(f.assets().len(), 2);
+            match f.lookup_asset_named(FileAssetBase::TYPE_KEY, "fx.wgsl") {
+                AssetLookup::Found(1, handle) => {
+                    assert_eq!(
+                        handle.with_downcast::<ShaderAsset, _>(|s| s.encoded_payload().to_vec()),
+                        Some(rstb_v2.clone())
+                    );
+                }
+                _ => panic!("expected fx.wgsl via FileAssetBase ancestor lookup"),
+            }
+            assert!(matches!(
+                f.lookup_asset_named(ShaderAssetBase::TYPE_KEY, "fx.wgsl"),
+                AssetLookup::Found(1, _)
+            ));
+        }
+    });
+
+    // sync_scripting_assets lazily builds a VM, registers scripts once, and
+    // refreshes native assets without re-running already-registered scripts.
+    struct SpyVm {
+        backend: crate::mechanical_port::source::scripted::script_backend::ScriptBackend,
+        registered_names: Rc<RefCell<Vec<String>>>,
+        asset_syncs: Rc<RefCell<usize>>,
+    }
+    impl ScriptingVm for SpyVm {
+        fn script_backend(
+            &self,
+        ) -> &crate::mechanical_port::source::scripted::script_backend::ScriptBackend {
+            &self.backend
+        }
+        fn install_native_file_assets(
+            &self,
+            _file: crate::mechanical_port::source::file::RuntimeFileWeakHandle,
+        ) -> Result<(), ScriptError> {
+            *self.asset_syncs.borrow_mut() += 1;
+            Ok(())
+        }
+        fn initialize_data_global(
+            &self,
+            _models: std::collections::BTreeMap<String, crate::scripting::ScriptViewModel>,
+        ) -> Result<(), ScriptError> {
+            Ok(())
+        }
+        fn install_render_factory(
+            &self,
+            _factory: &mut dyn nuxie_render_api::Factory,
+        ) -> Result<(), ScriptError> {
+            Ok(())
+        }
+        fn install_rive_globals(&self) -> Result<(), ScriptError> {
+            Ok(())
+        }
+        fn register_module(&self, _name: &str, _payload: &[u8]) -> Result<(), ScriptError> {
+            Ok(())
+        }
+        fn register_script_assets(
+            &self,
+            scripts: &[ScriptAssetRegistration<'_>],
+        ) -> Vec<ScriptAssetRegistrationResult> {
+            scripts
+                .iter()
+                .map(|script| {
+                    self.registered_names
+                        .borrow_mut()
+                        .push(script.name.to_owned());
+                    ScriptAssetRegistrationResult {
+                        completed: true,
+                        ..Default::default()
+                    }
+                })
+                .collect()
+        }
+        fn instantiate_program(
+            &self,
+            _program: &crate::scripting::RuntimeScriptProgram,
+            _context_present: bool,
+            _context_source: Option<crate::scripting::ScriptedContextSource>,
+            _view_model: Option<crate::scripting::ScriptViewModel>,
+            _parent_view_models: Vec<Option<crate::scripting::ScriptViewModel>>,
+            _host: &mut dyn crate::scripting::ScriptHost,
+        ) -> Result<Box<dyn crate::scripting::ScriptInstance>, ScriptError> {
+            Err(ScriptError::new("unused in spy vm"))
+        }
+        fn instantiate_script(
+            &self,
+            _name: &str,
+            _payload: &[u8],
+            _host: &mut dyn crate::scripting::ScriptHost,
+        ) -> Result<Box<dyn crate::scripting::ScriptInstance>, ScriptError> {
+            Err(ScriptError::new("unused in spy vm"))
+        }
+    }
+
+    let registered_names = Rc::new(RefCell::new(Vec::new()));
+    let asset_syncs = Rc::new(RefCell::new(0usize));
+    let make_vm_calls = std::cell::Cell::new(0usize);
+    let mut make_vm = |_factory| {
+        make_vm_calls.set(make_vm_calls.get() + 1);
+        RuntimeScriptingVmHandle::new(Box::new(SpyVm {
+            backend:
+                crate::mechanical_port::source::scripted::script_backend::ScriptBackend::default(),
+            registered_names: registered_names.clone(),
+            asset_syncs: asset_syncs.clone(),
+        }))
+    };
+
+    File::sync_scripting_assets(&live._file, Some(&mut make_vm)).expect("initial sync succeeds");
+    assert_eq!(make_vm_calls.get(), 1);
+    assert_eq!(*registered_names.borrow(), vec!["draw.luau".to_owned()]);
+    assert_eq!(*asset_syncs.borrow(), 1);
+
+    // Second sync without script edits skips re-registering draw.luau but still syncs shaders.
+    File::sync_scripting_assets(&live._file, Some(&mut make_vm)).expect("second sync succeeds");
+    assert_eq!(make_vm_calls.get(), 1);
+    assert_eq!(*registered_names.borrow(), vec!["draw.luau".to_owned()]);
+    assert_eq!(*asset_syncs.borrow(), 2);
+
+    // Updating draw.luau clears registration state and re-registers it on the next sync.
+    live._file.with_file_mut(|f| {
+        // SAFETY: test-owned synthetic script bytes.
+        unsafe {
+            assert_eq!(
+                f.register_script_with_host_authorization("draw.luau", &unsigned_script),
+                Ok((0, false))
+            );
+        }
+    });
+    File::sync_scripting_assets(&live._file, None).expect("resync after update succeeds");
+    assert_eq!(
+        *registered_names.borrow(),
+        vec!["draw.luau".to_owned(), "draw.luau".to_owned()]
+    );
+    assert_eq!(*asset_syncs.borrow(), 3);
+}

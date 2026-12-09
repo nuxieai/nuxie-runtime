@@ -2109,6 +2109,226 @@ return { sum = g.v + (ok0 and p0.v or 0) + (ok7 and p7.v or 0) }
             "unrelated runtime error after pcall(require, ...) must return Err instead of staying pending"
         );
     }
+
+    #[test]
+    fn registration_handles_batch_pcall_pass2_blocked_probe_replacement_and_wrapped_rethrow() {
+        use nuxie_render_api::{PersistentFactory, RecordingFactory};
+
+        fn compile_luau_envelope(source: &[u8]) -> Vec<u8> {
+            luaur_common::set_all_flags(true);
+            let mut output_size = 0;
+            let output = luaur_compiler::functions::luau_compile::luau_compile(
+                source.as_ptr().cast(),
+                source.len(),
+                std::ptr::null_mut(),
+                &mut output_size,
+            );
+            assert!(!output.is_null());
+            // SAFETY: luaur returns a valid buffer of `output_size` bytes.
+            let bytecode = unsafe { std::slice::from_raw_parts(output.cast::<u8>(), output_size) };
+            let mut envelope = Vec::with_capacity(output_size.saturating_add(1));
+            envelope.push(0);
+            envelope.extend_from_slice(bytecode);
+            envelope
+        }
+
+        let mut factory = PersistentFactory::new(RecordingFactory::new());
+        let file = crate::new_empty_native(&mut factory, 64.0, 64.0, None).expect("empty file");
+
+        // Case 1 (batch pass 2): pre-populate `[batch_a, batch_a2, batch_c]` on
+        // `File` before attaching `ScriptedFile`:
+        // - `batch_a` runs `pcall(require, 'opt_b'); require('batch_c')` ->
+        //   must complete in pass 2 of the initial batch even though `opt_b` is
+        //   absent.
+        // - `batch_a2` runs `pcall(require, 'opt_b'); require('batch_c'); require('late_d')`
+        //   -> must advance in pass 2 past `batch_c` so its blocking dependency
+        //   becomes `late_d`, and complete later when `late_d` is registered.
+        let batch_a = compile_luau_envelope(
+            br#"
+local ok, opt = pcall(require, 'opt_b')
+local c = require('batch_c')
+return { val = (ok and opt.v or 10) + c.v }
+"#,
+        );
+        let batch_a2 = compile_luau_envelope(
+            br#"
+local ok, opt = pcall(require, 'opt_b')
+local c = require('batch_c')
+local d = require('late_d')
+return { val = (ok and opt.v or 100) + c.v + d.v }
+"#,
+        );
+        let batch_c = compile_luau_envelope(b"return { v = 5 }");
+        let (a_idx, a2_idx) = file.with_file_mut(|inner| {
+            let mut insert_mod = |name: &str, bytes: &[u8]| -> usize {
+                // SAFETY: test-owned compiled Luau bytecode.
+                let (idx, _) =
+                    unsafe { inner.register_script_with_host_authorization(name, bytes) }
+                        .expect("insert pre-attach module");
+                let slot = usize::try_from(idx).expect("slot fits usize");
+                let handle = inner.assets().get(slot).cloned().expect("module handle");
+                handle.with_downcast_mut::<ScriptAsset, _>(|script| script.set_is_module(true));
+                slot
+            };
+            let a = insert_mod("batch_a", &batch_a);
+            let a2 = insert_mod("batch_a2", &batch_a2);
+            let _c = insert_mod("batch_c", &batch_c);
+            (a, a2)
+        });
+
+        let scripted = ScriptedFile::attach_to_file(
+            file.clone(),
+            Arc::new(NoopScriptHostExtension),
+            ScriptExecutionLimits::new(),
+            None,
+            None,
+        )
+        .expect("attach ScriptedFile");
+
+        let read_module_field = |module_name: &str, field: &str| -> i64 {
+            match scripted
+                .vm()
+                .registered_module(module_name)
+                .expect("read _MODULES")
+            {
+                nuxie_scripting::luau::Value::Table(table) => {
+                    table.raw_get::<i64>(field).expect("table field")
+                }
+                other => panic!("expected table for _MODULES['{module_name}'], got {other:?}"),
+            }
+        };
+        let register_module = |name: &str, bytes: &[u8]| -> CoreHandle {
+            let index = file.with_file_mut(|inner| {
+                // SAFETY: test-owned compiled Luau bytecode.
+                let (idx, _) =
+                    unsafe { inner.register_script_with_host_authorization(name, bytes) }
+                        .expect("insert module slot");
+                let slot = usize::try_from(idx).expect("slot fits usize");
+                let handle = inner.assets().get(slot).cloned().expect("module handle");
+                handle.with_downcast_mut::<ScriptAsset, _>(|script| script.set_is_module(true));
+                idx
+            });
+            // SAFETY: test-owned compiled Luau bytecode.
+            unsafe {
+                scripted
+                    .register_script_with_host_authorization(name, bytes)
+                    .expect("register module");
+            }
+            let slot = usize::try_from(index).expect("slot fits usize");
+            file.with_file(|inner| inner.assets().get(slot).cloned())
+                .expect("module handle")
+        };
+
+        let a_handle = file
+            .with_file(|inner| inner.assets().get(a_idx).cloned())
+            .expect("batch_a");
+        let a2_handle = file
+            .with_file(|inner| inner.assets().get(a2_idx).cloned())
+            .expect("batch_a2");
+        assert_eq!(
+            a_handle.with_downcast::<ScriptAsset, _>(ScriptAsset::is_script_registered),
+            Some(true),
+            "batch pass 2 must run batch_a once batch_c completes even while optional opt_b is absent"
+        );
+        assert_eq!(read_module_field("batch_a", "val"), 15);
+        assert_eq!(
+            a2_handle.with_downcast::<ScriptAsset, _>(|s| {
+                (
+                    s.is_script_registered(),
+                    s.module_details().blocking_dependency().map(str::to_owned),
+                )
+            }),
+            Some((false, Some("late_d".to_string()))),
+            "batch pass 2 must advance batch_a2 from batch_c to its next blocker late_d"
+        );
+        let late_d = compile_luau_envelope(b"return { v = 7 }");
+        let _ = register_module("late_d", &late_d);
+        assert_eq!(
+            a2_handle.with_downcast::<ScriptAsset, _>(ScriptAsset::is_script_registered),
+            Some(true)
+        );
+        assert_eq!(read_module_field("batch_a2", "val"), 112);
+
+        // Case 2 (deferred replacement ahead of ready ordinary module when
+        // probed pending module D is permanently blocked on missing F):
+        // - `dep_a` (earlier slot): `require('gate_x'); require('rep_b')`
+        // - `rep_b` v1: cached (`version = 1`)
+        // - `blocked_d`: `require('missing_f')` (stays blocked when `gate_x` arrives)
+        // - `rep_b` v2: `pcall(require, 'blocked_d'); require('gate_x')`
+        // When `gate_x` arrives, `rep_b` v2 must drain from `deferred_replacements`
+        // BEFORE `dep_a` (`ready_modules`) so `dep_a` observes `rep_b` v2 (`24`),
+        // not stale `rep_b` v1 (`3`).
+        let dep_a = compile_luau_envelope(
+            b"local x = require('gate_x'); local b = require('rep_b'); return { seen = b.version + x.val }",
+        );
+        let rep_b_v1 = compile_luau_envelope(b"return { version = 1 }");
+        let blocked_d =
+            compile_luau_envelope(b"local f = require('missing_f'); return { bonus = f.v }");
+        let rep_b_v2 = compile_luau_envelope(
+            br#"
+local ok, d = pcall(require, 'blocked_d')
+local x = require('gate_x')
+return { version = (ok and d.bonus or 20) + x.val }
+"#,
+        );
+        let gate_x = compile_luau_envelope(b"return { val = 2 }");
+
+        let dep_a_handle = register_module("dep_a", &dep_a);
+        let _rep_b_handle = register_module("rep_b", &rep_b_v1);
+        let blocked_d_handle = register_module("blocked_d", &blocked_d);
+        assert_eq!(
+            blocked_d_handle.with_downcast::<ScriptAsset, _>(ScriptAsset::is_script_registered),
+            Some(false)
+        );
+        // SAFETY: test-owned compiled Luau bytecode.
+        unsafe {
+            scripted
+                .register_script_with_host_authorization("rep_b", &rep_b_v2)
+                .expect("rep_b v2 waits on gate_x");
+        }
+        assert_eq!(read_module_field("rep_b", "version"), 1);
+
+        let _ = register_module("gate_x", &gate_x);
+        assert_eq!(read_module_field("rep_b", "version"), 22);
+        assert_eq!(
+            dep_a_handle.with_downcast::<ScriptAsset, _>(ScriptAsset::is_script_registered),
+            Some(true)
+        );
+        assert_eq!(
+            read_module_field("dep_a", "seen"),
+            24,
+            "deferred replacement rep_b v2 must run before ready ordinary module dep_a when probed blocked_d stays blocked"
+        );
+
+        // Case 3 (wrapped/annotated rethrow of `pcall(require, ...)`):
+        let wrapped = compile_luau_envelope(
+            br#"
+local ok, res = pcall(require, 'wrapped_dep')
+if not ok then
+    error(res .. ' (required by wrapped)')
+end
+return { total = res.v + 1 }
+"#,
+        );
+        let wrapped_handle = register_module("wrapped", &wrapped);
+        assert_eq!(
+            wrapped_handle.with_downcast::<ScriptAsset, _>(|s| {
+                (
+                    s.is_script_registered(),
+                    s.module_details().blocking_dependency().map(str::to_owned),
+                )
+            }),
+            Some((false, Some("wrapped_dep".to_string()))),
+            "annotated rethrow of require error must preserve blocking_dependency"
+        );
+        let wrapped_dep = compile_luau_envelope(b"return { v = 41 }");
+        let _ = register_module("wrapped_dep", &wrapped_dep);
+        assert_eq!(
+            wrapped_handle.with_downcast::<ScriptAsset, _>(ScriptAsset::is_script_registered),
+            Some(true)
+        );
+        assert_eq!(read_module_field("wrapped", "total"), 42);
+    }
 }
 
 struct ScriptEffectTransaction {

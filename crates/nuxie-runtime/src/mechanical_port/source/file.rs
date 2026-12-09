@@ -2103,6 +2103,7 @@ impl File {
         let mut waiters: Vec<PendingWaiter> = Vec::new();
         let mut blocked_by: HashMap<String, Vec<usize>> = HashMap::new();
         let mut probed_by: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut module_waiters_by_name: HashMap<String, Vec<usize>> = HashMap::new();
         let mut pending_module_names: HashMap<String, usize> = HashMap::new();
         let mut replacement_deps: HashSet<String> = HashSet::new();
 
@@ -2149,6 +2150,10 @@ impl File {
                     probed_by.entry(dep.clone()).or_default().push(idx);
                 }
                 if waiter.is_module {
+                    module_waiters_by_name
+                        .entry(waiter.name.clone())
+                        .or_default()
+                        .push(idx);
                     *pending_module_names.entry(waiter.name.clone()).or_default() += 1;
                     if waiter.replace_cached_module {
                         replacement_deps.extend(waiter.remaining_deps.iter().cloned());
@@ -2159,6 +2164,23 @@ impl File {
         });
         if waiters.is_empty() {
             return;
+        }
+
+        // Expand `replacement_deps` transitively across pending modules in O(N + E)
+        // so multi-hop prerequisite chains of a pending cached-module replacement
+        // also drain before any replacement or ordinary module runs.
+        let mut prereq_bfs: VecDeque<String> = replacement_deps.iter().cloned().collect();
+        while let Some(dep_name) = prereq_bfs.pop_front() {
+            let Some(indices) = module_waiters_by_name.get(&dep_name) else {
+                continue;
+            };
+            for &idx in indices {
+                for transitive in &waiters[idx].remaining_deps {
+                    if replacement_deps.insert(transitive.clone()) {
+                        prereq_bfs.push_back(transitive.clone());
+                    }
+                }
+            }
         }
 
         let has_pending_probed_dep =
@@ -2172,55 +2194,110 @@ impl File {
         let mut available_queue: VecDeque<String> = VecDeque::new();
         available_queue.push_back(available_module.to_owned());
 
-        // Phase 1 (fully ready) queues.
-        let mut ready_replacements: VecDeque<usize> = VecDeque::new();
-        let mut ready_replacement_prereqs: VecDeque<usize> = VecDeque::new();
-        let mut ready_modules: VecDeque<usize> = VecDeque::new();
-        let mut ready_protocols: VecDeque<usize> = VecDeque::new();
-        // Phase 2 (deferred because a `pcall`-probed dep is a pending utility
-        // module in this file) queues.
-        let mut deferred_replacements: VecDeque<usize> = VecDeque::new();
-        let mut deferred_modules: VecDeque<usize> = VecDeque::new();
-        let mut deferred_protocols: VecDeque<usize> = VecDeque::new();
+        #[derive(Default)]
+        struct ReadyQueues {
+            // Phase 1a: fully-ready cached-module replacements and transitive
+            // replacement prerequisites.
+            ready_replacements: VecDeque<usize>,
+            ready_replacement_prereqs: VecDeque<usize>,
+            // Phase 1b: deferred replacement prereqs, then deferred replacements
+            // (draining before ordinary modules so `A` never sees stale `B v1`
+            // when `B v2`'s probed `D` is permanently blocked).
+            deferred_replacement_prereqs: VecDeque<usize>,
+            deferred_replacements: VecDeque<usize>,
+            // Phase 1c: remaining fully-ready ordinary modules and protocols.
+            ready_modules: VecDeque<usize>,
+            ready_protocols: VecDeque<usize>,
+            // Phase 2: remaining deferred ordinary modules and protocols.
+            deferred_modules: VecDeque<usize>,
+            deferred_protocols: VecDeque<usize>,
+        }
 
-        let enqueue = |waiter: &mut PendingWaiter,
-                       idx: usize,
-                       phase: ReadyPhase,
-                       replacement_deps: &HashSet<String>,
-                       ready_replacements: &mut VecDeque<usize>,
-                       ready_replacement_prereqs: &mut VecDeque<usize>,
-                       ready_modules: &mut VecDeque<usize>,
-                       ready_protocols: &mut VecDeque<usize>,
-                       deferred_replacements: &mut VecDeque<usize>,
-                       deferred_modules: &mut VecDeque<usize>,
-                       deferred_protocols: &mut VecDeque<usize>| {
-            if waiter.queued_phase == Some(ReadyPhase::Full) || waiter.queued_phase == Some(phase) {
-                return;
-            }
-            waiter.queued_phase = Some(phase);
-            match phase {
-                ReadyPhase::Full => {
-                    if waiter.is_module && waiter.replace_cached_module {
-                        ready_replacements.push_back(idx);
-                    } else if waiter.is_module && replacement_deps.contains(&waiter.name) {
-                        ready_replacement_prereqs.push_back(idx);
-                    } else if waiter.is_module {
-                        ready_modules.push_back(idx);
-                    } else {
-                        ready_protocols.push_back(idx);
+        impl ReadyQueues {
+            fn enqueue(
+                &mut self,
+                waiter: &mut PendingWaiter,
+                idx: usize,
+                phase: ReadyPhase,
+                replacement_deps: &HashSet<String>,
+            ) {
+                if waiter.queued_phase == Some(ReadyPhase::Full)
+                    || waiter.queued_phase == Some(phase)
+                {
+                    return;
+                }
+                waiter.queued_phase = Some(phase);
+                let is_replacement_prereq =
+                    waiter.is_module && replacement_deps.contains(&waiter.name);
+                match phase {
+                    ReadyPhase::Full => {
+                        if waiter.is_module && waiter.replace_cached_module {
+                            self.ready_replacements.push_back(idx);
+                        } else if is_replacement_prereq {
+                            self.ready_replacement_prereqs.push_back(idx);
+                        } else if waiter.is_module {
+                            self.ready_modules.push_back(idx);
+                        } else {
+                            self.ready_protocols.push_back(idx);
+                        }
+                    }
+                    ReadyPhase::Deferred => {
+                        if waiter.is_module && waiter.replace_cached_module {
+                            self.deferred_replacements.push_back(idx);
+                        } else if is_replacement_prereq {
+                            self.deferred_replacement_prereqs.push_back(idx);
+                        } else if waiter.is_module {
+                            self.deferred_modules.push_back(idx);
+                        } else {
+                            self.deferred_protocols.push_back(idx);
+                        }
                     }
                 }
-                ReadyPhase::Deferred => {
-                    if waiter.is_module && waiter.replace_cached_module {
-                        deferred_replacements.push_back(idx);
-                    } else if waiter.is_module {
-                        deferred_modules.push_back(idx);
-                    } else {
-                        deferred_protocols.push_back(idx);
-                    }
-                }
             }
-        };
+
+            fn pop_next(&mut self) -> Option<(usize, ReadyPhase)> {
+                self.ready_replacements
+                    .pop_front()
+                    .map(|idx| (idx, ReadyPhase::Full))
+                    .or_else(|| {
+                        self.ready_replacement_prereqs
+                            .pop_front()
+                            .map(|idx| (idx, ReadyPhase::Full))
+                    })
+                    .or_else(|| {
+                        self.deferred_replacement_prereqs
+                            .pop_front()
+                            .map(|idx| (idx, ReadyPhase::Deferred))
+                    })
+                    .or_else(|| {
+                        self.deferred_replacements
+                            .pop_front()
+                            .map(|idx| (idx, ReadyPhase::Deferred))
+                    })
+                    .or_else(|| {
+                        self.ready_modules
+                            .pop_front()
+                            .map(|idx| (idx, ReadyPhase::Full))
+                    })
+                    .or_else(|| {
+                        self.ready_protocols
+                            .pop_front()
+                            .map(|idx| (idx, ReadyPhase::Full))
+                    })
+                    .or_else(|| {
+                        self.deferred_modules
+                            .pop_front()
+                            .map(|idx| (idx, ReadyPhase::Deferred))
+                    })
+                    .or_else(|| {
+                        self.deferred_protocols
+                            .pop_front()
+                            .map(|idx| (idx, ReadyPhase::Deferred))
+                    })
+            }
+        }
+
+        let mut queues = ReadyQueues::default();
 
         let decrement_pending_module =
             |name: &str, pending_modules: &mut HashMap<String, usize>| -> bool {
@@ -2251,19 +2328,7 @@ impl File {
                             && waiter.queued_phase == Some(ReadyPhase::Deferred)
                             && !has_pending_probed_dep(waiter, &pending_module_names)
                         {
-                            enqueue(
-                                waiter,
-                                idx,
-                                ReadyPhase::Full,
-                                &replacement_deps,
-                                &mut ready_replacements,
-                                &mut ready_replacement_prereqs,
-                                &mut ready_modules,
-                                &mut ready_protocols,
-                                &mut deferred_replacements,
-                                &mut deferred_modules,
-                                &mut deferred_protocols,
-                            );
+                            queues.enqueue(waiter, idx, ReadyPhase::Full, &replacement_deps);
                         }
                     }
                 }
@@ -2287,53 +2352,12 @@ impl File {
                         } else {
                             ReadyPhase::Full
                         };
-                        enqueue(
-                            waiter,
-                            idx,
-                            phase,
-                            &replacement_deps,
-                            &mut ready_replacements,
-                            &mut ready_replacement_prereqs,
-                            &mut ready_modules,
-                            &mut ready_protocols,
-                            &mut deferred_replacements,
-                            &mut deferred_modules,
-                            &mut deferred_protocols,
-                        );
+                        queues.enqueue(waiter, idx, phase, &replacement_deps);
                     }
                 }
             }
 
-            let next = ready_replacements
-                .pop_front()
-                .map(|idx| (idx, ReadyPhase::Full))
-                .or_else(|| {
-                    ready_replacement_prereqs
-                        .pop_front()
-                        .map(|idx| (idx, ReadyPhase::Full))
-                })
-                .or_else(|| ready_modules.pop_front().map(|idx| (idx, ReadyPhase::Full)))
-                .or_else(|| {
-                    ready_protocols
-                        .pop_front()
-                        .map(|idx| (idx, ReadyPhase::Full))
-                })
-                .or_else(|| {
-                    deferred_replacements
-                        .pop_front()
-                        .map(|idx| (idx, ReadyPhase::Deferred))
-                })
-                .or_else(|| {
-                    deferred_modules
-                        .pop_front()
-                        .map(|idx| (idx, ReadyPhase::Deferred))
-                })
-                .or_else(|| {
-                    deferred_protocols
-                        .pop_front()
-                        .map(|idx| (idx, ReadyPhase::Deferred))
-                });
-            let Some((idx, expected_phase)) = next else {
+            let Some((idx, expected_phase)) = queues.pop_next() else {
                 break;
             };
             let waiter = &mut waiters[idx];
@@ -2408,12 +2432,31 @@ impl File {
                     waiter.blocking_dependency = Some(blocker.clone());
                     blocked_by.entry(blocker).or_default().push(idx);
                     waiter.remaining_deps = new_deps;
-                    if waiter.is_module && waiter.replace_cached_module {
-                        replacement_deps.extend(waiter.remaining_deps.iter().cloned());
-                    }
+                    let expand_prereqs = waiter.is_module
+                        && (waiter.replace_cached_module
+                            || replacement_deps.contains(&waiter.name));
                     for dep in &waiter.remaining_deps {
                         if waiter.indexed_probed.insert(dep.clone()) {
                             probed_by.entry(dep.clone()).or_default().push(idx);
+                        }
+                    }
+                    if expand_prereqs {
+                        let mut bfs: VecDeque<String> = VecDeque::new();
+                        for dep in &waiters[idx].remaining_deps {
+                            if replacement_deps.insert(dep.clone()) {
+                                bfs.push_back(dep.clone());
+                            }
+                        }
+                        while let Some(dep_name) = bfs.pop_front() {
+                            if let Some(indices) = module_waiters_by_name.get(&dep_name) {
+                                for &other_idx in indices {
+                                    for transitive in &waiters[other_idx].remaining_deps {
+                                        if replacement_deps.insert(transitive.clone()) {
+                                            bfs.push_back(transitive.clone());
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 } else {
@@ -2430,18 +2473,11 @@ impl File {
                                 && other.queued_phase == Some(ReadyPhase::Deferred)
                                 && !has_pending_probed_dep(other, &pending_module_names)
                             {
-                                enqueue(
+                                queues.enqueue(
                                     other,
                                     other_idx,
                                     ReadyPhase::Full,
                                     &replacement_deps,
-                                    &mut ready_replacements,
-                                    &mut ready_replacement_prereqs,
-                                    &mut ready_modules,
-                                    &mut ready_protocols,
-                                    &mut deferred_replacements,
-                                    &mut deferred_modules,
-                                    &mut deferred_protocols,
                                 );
                             }
                         }

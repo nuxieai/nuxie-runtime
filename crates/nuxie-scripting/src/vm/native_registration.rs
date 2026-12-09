@@ -56,11 +56,20 @@ pub(super) fn register(
         vm.lua
             .set_named_registry_value(DEPENDENCIES, dependencies.clone())?;
         let mut pending = BTreeSet::new();
-        for (index, (script, result)) in scripts.iter().zip(results.iter_mut()).enumerate() {
-            if !matches!(vm.registered_module(script.name)?, Value::Nil) {
+        let mut unblocked_in_batch = vec![false; scripts.len()];
+        for index in 0..scripts.len() {
+            if !matches!(vm.registered_module(scripts[index].name)?, Value::Nil) {
                 continue;
             }
-            attempt(vm, scripts, index, result, &dependencies, &mut pending)?;
+            attempt(
+                vm,
+                scripts,
+                index,
+                &mut results,
+                &dependencies,
+                &mut pending,
+                &mut unblocked_in_batch,
+            )?;
         }
         // Exactly one dependency-ordered retry pass. Ordinary script failures
         // do not acquire retries merely because another module made progress.
@@ -78,17 +87,32 @@ pub(super) fn register(
                 .collect()
         })?;
         for index in order {
-            let (Some(script), Some(result)) = (scripts.get(index), results.get_mut(index)) else {
+            let Some(script) = scripts.get(index) else {
                 continue;
             };
+            if results.get(index).is_none_or(|result| result.completed) {
+                continue;
+            }
             if !matches!(vm.registered_module(script.name)?, Value::Nil) {
                 continue;
             }
             let deps: Table = dependencies.raw_get(script.name)?;
-            if deps.pairs::<String, bool>().next().is_some() {
+            // Retry when all recorded missing dependencies cleared OR when the
+            // script's uncaught blocking dependency completed earlier in this
+            // batch (even if optional `pcall(require, ...)` probes remain in `deps`).
+            if deps.pairs::<String, bool>().next().is_some() && !unblocked_in_batch[index] {
                 continue;
             }
-            attempt(vm, scripts, index, result, &dependencies, &mut pending)?;
+            unblocked_in_batch[index] = false;
+            attempt(
+                vm,
+                scripts,
+                index,
+                &mut results,
+                &dependencies,
+                &mut pending,
+                &mut unblocked_in_batch,
+            )?;
         }
         for (script, result) in scripts.iter().zip(results.iter_mut()) {
             let deps: Table = dependencies.raw_get(script.name)?;
@@ -251,9 +275,10 @@ fn attempt(
     vm: &ScriptVm,
     scripts: &[ScriptAssetRegistration<'_>],
     index: usize,
-    result: &mut ScriptAssetRegistrationResult,
+    results: &mut [ScriptAssetRegistrationResult],
     dependencies: &Table,
     pending: &mut BTreeSet<usize>,
+    unblocked_in_batch: &mut [bool],
 ) -> Result<()> {
     let Some(script) = scripts.get(index) else {
         return Ok(());
@@ -299,25 +324,29 @@ fn attempt(
     }
     match registered {
         Ok(program) => {
-            result.completed = true;
-            result.program = program;
-            result.blocking_dependency = None;
-            result.error = None;
-            for candidate in scripts {
+            results[index].completed = true;
+            results[index].program = program;
+            results[index].blocking_dependency = None;
+            results[index].error = None;
+            for (candidate_index, candidate) in scripts.iter().enumerate() {
                 let deps: Table = dependencies.raw_get(candidate.name)?;
                 deps.raw_set(script.name, Value::Nil)?;
+                if results[candidate_index].blocking_dependency.as_deref() == Some(script.name) {
+                    results[candidate_index].blocking_dependency = None;
+                    unblocked_in_batch[candidate_index] = true;
+                }
             }
             pending.remove(&index);
         }
         Err(error) => {
             let script_error = vm.script_error(error);
             let deps: Table = dependencies.raw_get(script.name)?;
-            result.blocking_dependency = if script_error.resource_code().is_none() {
+            results[index].blocking_dependency = if script_error.resource_code().is_none() {
                 uncaught_blocking_dependency(script_error.message(), &deps)?
             } else {
                 None
             };
-            result.error = Some(script_error);
+            results[index].error = Some(script_error);
         }
     }
     Ok(())
@@ -334,14 +363,33 @@ fn uncaught_blocking_dependency(error_message: &str, deps: &Table) -> Result<Opt
         .split("\nstack traceback:")
         .next()
         .unwrap_or(error_message);
-    let Some((_, candidate)) = head.rsplit_once(MISSING_SCRIPT_ERROR_PREFIX) else {
+    let Some((_, rest)) = head.rsplit_once(MISSING_SCRIPT_ERROR_PREFIX) else {
         return Ok(None);
     };
-    if matches!(deps.raw_get::<Value>(candidate)?, Value::Boolean(true)) {
-        Ok(Some(candidate.to_owned()))
-    } else {
-        Ok(None)
+    if matches!(deps.raw_get::<Value>(rest)?, Value::Boolean(true)) {
+        return Ok(Some(rest.to_owned()));
     }
+    // Support wrapped/annotated rethrows such as:
+    //   `local ok, err = pcall(require, 'B'); if not ok then error(err .. ' (required by A)') end`
+    // Match the longest recorded missing dependency in `deps` that prefixes
+    // `rest` on a non-identifier boundary.
+    let mut best: Option<String> = None;
+    for entry in deps.pairs::<String, bool>() {
+        let (dep, recorded) = entry?;
+        if !recorded || dep.is_empty() {
+            continue;
+        }
+        let Some(suffix) = rest.strip_prefix(dep.as_str()) else {
+            continue;
+        };
+        let boundary_ok = suffix.chars().next().is_none_or(|ch| {
+            !ch.is_alphanumeric() && ch != '_' && ch != '-' && ch != '/' && ch != '.'
+        });
+        if boundary_ok && best.as_ref().is_none_or(|cur| dep.len() > cur.len()) {
+            best = Some(dep);
+        }
+    }
+    Ok(best)
 }
 
 #[cfg(test)]

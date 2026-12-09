@@ -128,6 +128,13 @@ pub trait StateInstanceBehavior {
     fn advance(&mut self, seconds: f32, state_machine_instance: &mut StateMachineInstance);
     fn apply(&mut self, artboard_instance: &RuntimeArtboardInstanceWeakHandle, mix: f32);
     fn keep_going(&self) -> bool;
+    /// Our layer (UNIV-8289): whether this state still has remaining motion
+    /// when positive time arrives (unlike `keep_going`, which can report
+    /// `false` after a `0.0`-second advance of an unfinished one-shot
+    /// animation).
+    fn has_remaining_motion(&self) -> bool {
+        self.keep_going()
+    }
     fn clear_spilled_time(&mut self) {}
     // Rust dynamic dispatch for AnimationStateInstance::animationInstance().
     fn with_animation_instance(&mut self, _callback: &mut dyn FnMut(&mut LinearAnimationInstance)) {

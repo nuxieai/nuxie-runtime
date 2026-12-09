@@ -3303,3 +3303,104 @@ fn empty_file_capi_surface_registers_assets_builds_tree_handles_press_draws_and_
         assert_eq!(nux_file_free(file), NuxStatus::Ok);
     }
 }
+
+#[test]
+fn nux_file_register_rejects_oversized_lengths_above_isize_max_without_ub() {
+    use crate::*;
+
+    let callbacks = NuxRenderCallbacks::default();
+    let mut file = std::ptr::null_mut();
+    let dummy: u8 = 0;
+    let oversized_len = (isize::MAX as usize) + 1;
+    let oversized_view = NuxStringView {
+        data: (&raw const dummy).cast(),
+        len: oversized_len,
+    };
+    unsafe {
+        assert_eq!(
+            nux_file_new_empty(100.0, 100.0, &callbacks, &mut file),
+            NuxStatus::Ok
+        );
+        assert_eq!(
+            nux_file_register_font(
+                file,
+                NuxStringView::from_static("f"),
+                &raw const dummy,
+                oversized_len,
+            ),
+            NuxStatus::InvalidArgument
+        );
+        assert_eq!(
+            nux_file_register_font(file, oversized_view, &raw const dummy, 1),
+            NuxStatus::InvalidArgument
+        );
+        assert_eq!(
+            nux_file_register_image(
+                file,
+                NuxStringView::from_static("i"),
+                &raw const dummy,
+                oversized_len,
+                10.0,
+                10.0,
+            ),
+            NuxStatus::InvalidArgument
+        );
+        assert_eq!(
+            nux_file_register_image(file, oversized_view, std::ptr::null(), 0, 10.0, 10.0),
+            NuxStatus::InvalidArgument
+        );
+        assert_eq!(
+            nux_file_register_video(
+                file,
+                NuxStringView::from_static("v"),
+                &raw const dummy,
+                oversized_len,
+                NuxStringView::from_static(""),
+                NuxStringView::from_static(""),
+                10.0,
+                10.0,
+            ),
+            NuxStatus::InvalidArgument
+        );
+        assert_eq!(
+            nux_file_register_video(
+                file,
+                oversized_view,
+                std::ptr::null(),
+                0,
+                NuxStringView::from_static("k"),
+                NuxStringView::from_static("video/mp4"),
+                10.0,
+                10.0,
+            ),
+            NuxStatus::InvalidArgument
+        );
+        assert_eq!(
+            nux_file_register_video(
+                file,
+                NuxStringView::from_static("v"),
+                std::ptr::null(),
+                0,
+                oversized_view,
+                NuxStringView::from_static("video/mp4"),
+                10.0,
+                10.0,
+            ),
+            NuxStatus::InvalidArgument
+        );
+        assert_eq!(
+            nux_file_register_video(
+                file,
+                NuxStringView::from_static("v"),
+                std::ptr::null(),
+                0,
+                NuxStringView::from_static("k"),
+                oversized_view,
+                10.0,
+                10.0,
+            ),
+            NuxStatus::InvalidArgument
+        );
+        assert_eq!(nux_file_free(file), NuxStatus::Ok);
+    }
+}

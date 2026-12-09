@@ -1816,6 +1816,19 @@ impl StateMachineLayerInstance {
         true
     }
 
+    /// Our layer (UNIV-8289): whether this layer still has remaining motion to
+    /// advance when positive time arrives.
+    pub(crate) fn has_remaining_motion(&self) -> bool {
+        self.state_held
+            || self.pose_owed
+            || self.mix != 1.0
+            || self.waiting_for_exit
+            || self
+                .current_state
+                .as_ref()
+                .is_some_and(|current| current.with_state(|state| state.has_remaining_motion()))
+    }
+
     fn ensure_any_state_instance_on(
         &mut self,
         machine: &StateMachineInstance,
@@ -4877,6 +4890,21 @@ impl RuntimeStateMachineInstanceHandle {
     /// The state changes an animator takes after its advance in one frame: as
     /// many as `advance_and_apply_view_models` takes.
     const ANIMATOR_STATE_CHANGES: usize = 5;
+
+    /// Our layer (UNIV-8289): whether any layer of this animator still has
+    /// remaining motion when positive time arrives (distinguishing genuinely
+    /// idle states like `EntryState` from an unfinished one-shot animation
+    /// whose `advance(0.0)` reported `false`).
+    pub(crate) fn animator_has_remaining_motion(&self) -> bool {
+        let Ok(machine) = self.0.try_borrow() else {
+            return true;
+        };
+        machine.needs_advance.get()
+            || machine
+                .layers
+                .iter()
+                .any(|layer| layer.with_layer(StateMachineLayerInstance::has_remaining_motion))
+    }
 
     /// Nuxie: drain events reported by an animator during `advance_animator`
     /// (`StateMachineFireEvent` and keyed `KeyFrameCallback`s on `Event`).
@@ -11859,10 +11887,14 @@ impl Drop for StateMachineInstance {
         self.unbind();
         self.input_instances.clear();
         self.listener_groups.clear();
-        if self.follows_tree
-            && let Some(artboard) = self.artboard_instance.upgrade()
-        {
-            artboard.forget_following_machine(&self.occurrence.weak_instance());
+        if let Some(artboard) = self.artboard_instance.upgrade() {
+            let weak = self.occurrence.weak_instance();
+            if let Some(dirty) = artboard.core_handle().artboard_dirty_handle() {
+                dirty.forget_deferred_gesture_cancel(&weak);
+            }
+            if self.follows_tree {
+                artboard.forget_following_machine(&weak);
+            }
         }
         let data_binds = self.data_bind_container.data_binds().to_vec();
         self.data_bind_container.delete_data_binds();

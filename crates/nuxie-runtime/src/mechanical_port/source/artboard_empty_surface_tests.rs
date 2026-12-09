@@ -468,3 +468,503 @@ fn layout_css_style_flight_key_sets_and_updates_by_command_with_full_u32_precisi
         Some(0)
     );
 }
+
+#[test]
+fn flight_key_command_writes_invalidate_live_move_plan_prepare_cache() {
+    use crate::live_move::LiveMoves;
+    use crate::live_move_fixture::{InPlaceFixture, in_place_fixture};
+
+    let bytes = in_place_fixture(InPlaceFixture::Plain);
+    let mut factory = PersistentFactory::new(RecordingFactory::new());
+    let file = File::import(
+        &bytes,
+        RuntimeFactoryHandle::from_factory(&mut factory).expect("factory"),
+        None,
+        None,
+        None,
+    )
+    .expect("in-place live-move page");
+    let page = file
+        .with_file(|f| f.artboard_named("Page"))
+        .expect("Page artboard");
+    let model = file
+        .with_file(|f| f.create_default_view_model_instance_for_artboard(page.core_handle()))
+        .expect("Page view model");
+    let machine = page
+        .default_state_machine_handle()
+        .expect("Page state machine");
+    machine.with_instance_mut(|m| m.bind_view_model_instance(model));
+    machine.advance_and_apply(0.0);
+
+    let mut moves = LiveMoves::default();
+    moves
+        .flush_membership(&page)
+        .expect("initial Plan::prepare");
+
+    let screens = crate::live_move::screens(&page).expect("page screens");
+    let screen_a = screens.get("A").expect("screen A").clone();
+    let scene = crate::hosted_scene::root_scene(&page).expect("root scene");
+    let page_root = page.core_handle();
+
+    let (card_css_idx, note_css_idx, note_handle) = screen_a.with_artboard(|board| {
+        let mut card_css = None;
+        let mut note_css = None;
+        let mut note_box = None;
+        for (idx, obj) in board.objects().iter().enumerate() {
+            let Some(handle) = obj else {
+                continue;
+            };
+            if let Some(parent) = handle
+                .with_downcast::<LayoutCssStyle, _>(|css| css.component().parent_handle())
+                .flatten()
+            {
+                let parent_name = parent
+                    .with(|o| o.as_component().map(|c| c.name().to_owned()))
+                    .flatten();
+                match parent_name.as_deref() {
+                    Some("card") => card_css = Some(idx as u32),
+                    Some("note") => {
+                        note_css = Some(idx as u32);
+                        note_box = Some(parent);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        (
+            card_css.expect("card css"),
+            note_css.expect("note css"),
+            note_box.expect("note box"),
+        )
+    });
+
+    let rev0 = crate::hosted_scene::membership_revision(&page_root);
+    assert!(
+        scene
+            .plan
+            .borrow()
+            .screen_keyed_elements("A")
+            .iter()
+            .any(|(k, _)| *k == 1),
+        "initial Plan::prepare caches card flightKey = 1"
+    );
+
+    // Clear existing card's flightKey to 0 -> revision advances & Plan::prepare sees key 1 gone.
+    screen_a
+        .apply_commands(&[Command::Set {
+            object: ObjectRef::Loaded(card_css_idx),
+            property: key("LayoutCssStyle", "flightKey"),
+            value: CommandValue::Unsigned(0),
+        }])
+        .expect("clear card flightKey");
+    let rev1 = crate::hosted_scene::membership_revision(&page_root);
+    assert!(
+        rev1 > rev0,
+        "clearing flightKey must bump membership revision"
+    );
+    moves.prepare(&page).expect("re-prepare after clear");
+    assert!(
+        scene.plan.borrow().screen_keyed_elements("A").is_empty(),
+        "Plan::prepare must drop cleared flightKey"
+    );
+
+    // Assign flightKey = 1 to note -> revision advances & Plan::prepare sees (1, note).
+    screen_a
+        .apply_commands(&[Command::Set {
+            object: ObjectRef::Loaded(note_css_idx),
+            property: key("LayoutCssStyle", "flightKey"),
+            value: CommandValue::Unsigned(1),
+        }])
+        .expect("set note flightKey");
+    let rev2 = crate::hosted_scene::membership_revision(&page_root);
+    assert!(
+        rev2 > rev1,
+        "setting flightKey must bump membership revision"
+    );
+    moves.prepare(&page).expect("re-prepare after set");
+    assert_eq!(
+        scene.plan.borrow().screen_keyed_elements("A"),
+        vec![(1, note_handle.clone())]
+    );
+
+    // Create a brand-new box with flightKey = 77 -> Plan::prepare discovers it; Drop removes it.
+    screen_a
+        .apply_commands(&[
+            Command::Create {
+                id: 500,
+                kind: kind("LayoutComponent"),
+                parent: Some(ObjectRef::Loaded(0)),
+                after: None,
+            },
+            Command::Create {
+                id: 501,
+                kind: kind("LayoutComponentStyle"),
+                parent: Some(ObjectRef::Id(500)),
+                after: None,
+            },
+            Command::Create {
+                id: 502,
+                kind: kind("LayoutCssStyle"),
+                parent: Some(ObjectRef::Id(500)),
+                after: Some(ObjectRef::Id(501)),
+            },
+            Command::Set {
+                object: ObjectRef::Id(500),
+                property: key("LayoutComponent", "styleId"),
+                value: CommandValue::Id(ObjectRef::Id(501)),
+            },
+            Command::Set {
+                object: ObjectRef::Id(502),
+                property: key("LayoutCssStyle", "flightKey"),
+                value: CommandValue::Unsigned(77),
+            },
+        ])
+        .expect("create keyed box");
+    let rev3 = crate::hosted_scene::membership_revision(&page_root);
+    assert!(
+        rev3 > rev2,
+        "creating keyed LayoutCssStyle must bump membership revision"
+    );
+    moves.prepare(&page).expect("re-prepare after create");
+    assert!(
+        scene
+            .plan
+            .borrow()
+            .screen_keyed_elements("A")
+            .iter()
+            .any(|(k, _)| *k == 77),
+        "Plan::prepare discovers command-created flightKey = 77"
+    );
+
+    screen_a
+        .apply_commands(&[Command::Drop {
+            element: ObjectRef::Id(500),
+            exit: None,
+        }])
+        .expect("drop keyed box");
+    let rev4 = crate::hosted_scene::membership_revision(&page_root);
+    assert!(
+        rev4 > rev3,
+        "dropping keyed LayoutCssStyle must bump membership revision"
+    );
+    moves.prepare(&page).expect("re-prepare after drop");
+    assert_eq!(
+        scene.plan.borrow().screen_keyed_elements("A"),
+        vec![(1, note_handle)]
+    );
+}
+
+#[test]
+fn reregistering_video_asset_resets_open_video_playback_and_frame() {
+    use crate::video::{Video, hidden_video_revision, playback::PlaybackState};
+    use nuxie_render_api::Factory;
+
+    let live = Live::empty(200.0, 120.0);
+    live._file.with_file_mut(|f| {
+        assert_eq!(
+            f.register_video(
+                "clip",
+                Some(b"ftypmp42-v1"),
+                "https://cdn.example/v1.mp4",
+                "video/mp4",
+                160.0,
+                90.0,
+            ),
+            Ok((0, true))
+        );
+    });
+
+    live.apply(&[
+        Command::Create {
+            id: 1,
+            kind: kind("LayoutComponent"),
+            parent: Some(ObjectRef::Loaded(0)),
+            after: None,
+        },
+        Command::Create {
+            id: 2,
+            kind: kind("LayoutComponentStyle"),
+            parent: Some(ObjectRef::Id(1)),
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(1),
+            property: key("LayoutComponent", "styleId"),
+            value: CommandValue::Id(ObjectRef::Id(2)),
+        },
+        Command::Create {
+            id: 10,
+            kind: kind("Video"),
+            parent: Some(ObjectRef::Id(1)),
+            after: Some(ObjectRef::Id(2)),
+        },
+        Command::Set {
+            object: ObjectRef::Id(10),
+            property: key("Video", "assetId"),
+            value: CommandValue::Asset("clip".to_owned()),
+        },
+    ])
+    .expect("create video");
+
+    let video_handle = live.object(10);
+    let frame_img: std::rc::Rc<dyn nuxie_render_api::RenderImage> = std::rc::Rc::from(
+        live.factory
+            .borrow_mut()
+            .decode_image(&minimal_png(160, 90))
+            .expect("frame image"),
+    );
+
+    video_handle.with_downcast_mut::<Video, _>(|video| {
+        assert_eq!(video.playback.generation(), 0);
+        let _ = video.playback.opened(0, 12.5);
+        assert!(video.present(0, frame_img.clone(), 1.0));
+        assert!(video.has_video_frame());
+        assert_eq!(video.playback.duration(), Some(12.5));
+    });
+
+    let rev_before = hidden_video_revision();
+    live._file.with_file_mut(|f| {
+        assert_eq!(
+            f.register_video(
+                "clip",
+                Some(b"ftypmp42-v2"),
+                "https://cdn.example/v2.mp4",
+                "video/mp4",
+                320.0,
+                180.0,
+            ),
+            Ok((0, false))
+        );
+    });
+    assert!(
+        hidden_video_revision() > rev_before,
+        "video revision bumped on re-registration"
+    );
+
+    video_handle.with_downcast_mut::<Video, _>(|video| {
+        assert_eq!(
+            video.playback.generation(),
+            1,
+            "generation bumped on source replacement"
+        );
+        assert_eq!(video.playback.duration(), None, "duration cleared");
+        assert_eq!(
+            video.playback.state(),
+            PlaybackState::Opening,
+            "playback returned to Opening"
+        );
+        assert!(!video.has_video_frame(), "displayed frame cleared");
+        assert!(
+            !video.present(0, frame_img.clone(), 2.0),
+            "stale generation frame rejected"
+        );
+    });
+}
+
+#[test]
+fn register_image_rejects_undecodable_bytes_without_overwriting_existing_image() {
+    use crate::mechanical_port::source::assets::image_asset::ImageAsset;
+
+    let live = Live::empty(200.0, 200.0);
+    let valid_png = minimal_png(60, 40);
+
+    // Reject undecodable bytes on initial registration even with explicit dimensions.
+    live._file.with_file_mut(|f| {
+        assert_eq!(
+            f.register_image("hero", b"not-an-image", 60.0, 40.0),
+            Err(AssetRegisterError::DecodeFailed)
+        );
+        assert!(f.assets().is_empty());
+        assert_eq!(
+            f.register_image("hero", &valid_png, 60.0, 40.0),
+            Ok((0, true))
+        );
+    });
+
+    // Reject undecodable bytes on update and keep the existing valid picture intact.
+    live._file.with_file_mut(|f| {
+        assert_eq!(
+            f.register_image("hero", b"not-an-image", 100.0, 100.0),
+            Err(AssetRegisterError::DecodeFailed)
+        );
+        let asset = f.asset(0).expect("existing image asset");
+        let kept = asset.with_downcast::<ImageAsset, _>(|img| {
+            (
+                img.base.base.width(),
+                img.base.base.height(),
+                img.render_image().map(|r| (r.width(), r.height())),
+            )
+        });
+        assert_eq!(kept, Some((60.0, 40.0, Some((60, 40)))));
+    });
+}
+
+#[test]
+fn asset_name_index_tracks_renames_and_isolates_same_name_across_kinds() {
+    use crate::mechanical_port::source::{
+        assets::image_asset::ImageAsset,
+        file::AssetLookup,
+        generated::assets::{
+            asset_base::AssetBase, blob_asset_base::BlobAssetBase, font_asset_base::FontAssetBase,
+            image_asset_base::ImageAssetBase,
+        },
+    };
+    use crate::video::VideoAsset;
+
+    let font_bytes: &[u8] = include_bytes!("../../../../../fixtures/fonts/roboto-input.ttf");
+    let png_bytes = minimal_png(32, 32);
+
+    let live = Live::empty(200.0, 200.0);
+    live._file.with_file_mut(|f| {
+        assert_eq!(f.register_font("shared", font_bytes), Ok((0, true)));
+        assert_eq!(
+            f.register_image("shared", &png_bytes, 32.0, 32.0),
+            Ok((1, true))
+        );
+        assert_eq!(
+            f.register_video(
+                "shared",
+                Some(b"ftypmp42"),
+                "cdn://s.mp4",
+                "video/mp4",
+                64.0,
+                36.0
+            ),
+            Ok((2, true))
+        );
+        assert_eq!(f.register_blob("shared", b"blob-0"), Ok((3, true)));
+        // Add many distinct blobs then rename them all to "shared" to confirm
+        // ImageAsset/VideoAsset/FontAsset lookup stays isolated in O(1) by kind.
+        for i in 0..32 {
+            assert_eq!(
+                f.register_blob(&format!("b-{i}"), b"x"),
+                Ok((4 + i as u32, true))
+            );
+        }
+    });
+
+    for i in 0..32 {
+        let blob = live._file.with_file(|f| f.asset(4 + i).expect("blob"));
+        assert!(CoreRegistry::set_string_handle(
+            &blob,
+            i32::from(AssetBase::NAME_PROPERTY_KEY),
+            "shared".to_owned(),
+        ));
+    }
+
+    live._file.with_file(|f| {
+        assert!(matches!(
+            f.lookup_asset_named(BlobAssetBase::TYPE_KEY, "shared"),
+            AssetLookup::Ambiguous
+        ));
+        assert!(matches!(
+            f.lookup_asset_named(FontAssetBase::TYPE_KEY, "shared"),
+            AssetLookup::Found(0, _)
+        ));
+        assert!(matches!(
+            f.lookup_asset_named(ImageAssetBase::TYPE_KEY, "shared"),
+            AssetLookup::Found(1, _)
+        ));
+        assert!(matches!(
+            f.lookup_asset_named(VideoAsset::TYPE_KEY, "shared"),
+            AssetLookup::Found(2, _)
+        ));
+    });
+
+    // Rename the image asset via CoreRegistry::set_string_handle.
+    let img_handle = live._file.with_file(|f| f.asset(1).expect("image"));
+    assert!(CoreRegistry::set_string_handle(
+        &img_handle,
+        i32::from(AssetBase::NAME_PROPERTY_KEY),
+        "renamed-via-registry".to_owned(),
+    ));
+    live._file.with_file(|f| {
+        assert!(matches!(
+            f.lookup_asset_named(ImageAssetBase::TYPE_KEY, "shared"),
+            AssetLookup::Missing
+        ));
+        assert!(matches!(
+            f.lookup_asset_named(ImageAssetBase::TYPE_KEY, "renamed-via-registry"),
+            AssetLookup::Found(1, _)
+        ));
+    });
+
+    // Rename again via Asset::set_name directly.
+    img_handle.with_downcast_mut::<ImageAsset, _>(|img| {
+        img.base
+            .base
+            .base
+            .base
+            .set_name("renamed-via-asset".to_owned());
+    });
+    live._file.with_file(|f| {
+        assert!(matches!(
+            f.lookup_asset_named(ImageAssetBase::TYPE_KEY, "renamed-via-registry"),
+            AssetLookup::Missing
+        ));
+        assert!(!f.has_any_asset_named("renamed-via-registry"));
+        assert!(matches!(
+            f.lookup_asset_named(ImageAssetBase::TYPE_KEY, "renamed-via-asset"),
+            AssetLookup::Found(1, _)
+        ));
+        assert!(f.has_any_asset_named("renamed-via-asset"));
+    });
+
+    // Command::Set resolves the renamed image asset cleanly.
+    live.apply(&[
+        Command::Create {
+            id: 1,
+            kind: kind("LayoutComponent"),
+            parent: Some(ObjectRef::Loaded(0)),
+            after: None,
+        },
+        Command::Create {
+            id: 2,
+            kind: kind("LayoutComponentStyle"),
+            parent: Some(ObjectRef::Id(1)),
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(1),
+            property: key("LayoutComponent", "styleId"),
+            value: CommandValue::Id(ObjectRef::Id(2)),
+        },
+        Command::Create {
+            id: 10,
+            kind: kind("Image"),
+            parent: Some(ObjectRef::Id(1)),
+            after: Some(ObjectRef::Id(2)),
+        },
+        Command::Set {
+            object: ObjectRef::Id(10),
+            property: key("Image", "assetId"),
+            value: CommandValue::Asset("renamed-via-asset".to_owned()),
+        },
+    ])
+    .expect("command resolves renamed asset");
+}
+
+#[test]
+fn dropped_deferred_machine_clears_deferred_gesture_cancel_entry() {
+    let live = Live::empty(200.0, 200.0);
+    let dirty = live
+        .root
+        .artboard_dirty_handle()
+        .expect("artboard dirty handle");
+    assert!(!dirty.has_deferred_gesture_cancel());
+
+    {
+        let _machine = live
+            .instance
+            .default_state_machine()
+            .expect("default state machine");
+        let bound = dirty.live_bound_machines();
+        assert_eq!(bound.len(), 1);
+        dirty.defer_gesture_cancel(std::rc::Rc::downgrade(&bound[0]));
+        assert!(dirty.has_deferred_gesture_cancel());
+    }
+    assert!(
+        !dirty.has_deferred_gesture_cancel(),
+        "dropping a deferred machine clears its deferred cancel entry in O(1)"
+    );
+}

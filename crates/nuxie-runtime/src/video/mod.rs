@@ -79,7 +79,6 @@ pub fn sleeping_boards_and_objects(
             continue;
         }
         chain.clear();
-        chain_set.clear();
         let mut current = board.clone();
         let base_sleeping;
         loop {
@@ -115,6 +114,7 @@ pub fn sleeping_boards_and_objects(
         }
         let mut ancestor_sleeping = base_sleeping;
         for (child_board, host, parent_board) in chain.drain(..).rev() {
+            chain_set.remove(&child_board);
             let is_sleeping = if ancestor_sleeping {
                 true
             } else if !Artboard::has_sleeping_handle(&parent_board) {

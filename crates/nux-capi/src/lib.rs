@@ -1147,6 +1147,9 @@ fn with_utf8_view<R>(view: NuxStringView, body: impl FnOnce(&str) -> R) -> Resul
     if view.data.is_null() && view.len != 0 {
         return Err(NuxStatus::NullArgument);
     }
+    if view.len > isize::MAX as usize {
+        return Err(NuxStatus::InvalidArgument);
+    }
     let bytes = if view.len == 0 {
         &[]
     } else {
@@ -1154,6 +1157,19 @@ fn with_utf8_view<R>(view: NuxStringView, body: impl FnOnce(&str) -> R) -> Resul
     };
     let value = std::str::from_utf8(bytes).map_err(|_| NuxStatus::InvalidArgument)?;
     Ok(body(value))
+}
+
+unsafe fn borrowed_byte_slice<'a>(ptr: *const u8, len: usize) -> Result<&'a [u8], NuxStatus> {
+    if len == 0 {
+        return Ok(&[]);
+    }
+    if ptr.is_null() {
+        return Err(NuxStatus::NullArgument);
+    }
+    if len > isize::MAX as usize {
+        return Err(NuxStatus::InvalidArgument);
+    }
+    Ok(unsafe { slice::from_raw_parts(ptr, len) })
 }
 
 /// Immutable identity embedded into the shipped runtime binary.
@@ -2340,13 +2356,9 @@ pub unsafe extern "C" fn nux_file_register_font(
         if let Err(status) = check_renderer_domain_current(&file.renderer_domain) {
             return status;
         }
-        if bytes.is_null() && len != 0 {
-            return NuxStatus::NullArgument;
-        }
-        let bytes = if len == 0 {
-            &[]
-        } else {
-            unsafe { slice::from_raw_parts(bytes, len) }
+        let bytes = match unsafe { borrowed_byte_slice(bytes, len) } {
+            Ok(bytes) => bytes,
+            Err(status) => return status,
         };
         match with_utf8_view(name, |name| {
             let (index, is_new) = file
@@ -2393,13 +2405,9 @@ pub unsafe extern "C" fn nux_file_register_image(
         if let Err(status) = check_renderer_domain_current(&file.renderer_domain) {
             return status;
         }
-        if bytes.is_null() && len != 0 {
-            return NuxStatus::NullArgument;
-        }
-        let bytes = if len == 0 {
-            &[]
-        } else {
-            unsafe { slice::from_raw_parts(bytes, len) }
+        let bytes = match unsafe { borrowed_byte_slice(bytes, len) } {
+            Ok(bytes) => bytes,
+            Err(status) => return status,
         };
         match with_utf8_view(name, |name| {
             let (index, is_new) = file
@@ -2457,13 +2465,10 @@ pub unsafe extern "C" fn nux_file_register_video(
         if let Err(status) = check_renderer_domain_current(&file.renderer_domain) {
             return status;
         }
-        if bytes.is_null() && len != 0 {
-            return NuxStatus::NullArgument;
-        }
-        let bytes = if len == 0 {
-            None
-        } else {
-            Some(unsafe { slice::from_raw_parts(bytes, len) })
+        let bytes = match unsafe { borrowed_byte_slice(bytes, len) } {
+            Ok(bytes) if bytes.is_empty() => None,
+            Ok(bytes) => Some(bytes),
+            Err(status) => return status,
         };
         match with_utf8_view(name, |name| {
             with_utf8_view(source_key, |source_key| {

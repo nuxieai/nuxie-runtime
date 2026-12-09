@@ -4858,6 +4858,12 @@ impl Artboard {
                     object,
                 );
             }
+            if object
+                .with_downcast::<crate::css_layout::LayoutCssStyle, _>(|css| css.flight_key() != 0)
+                .unwrap_or(false)
+            {
+                crate::hosted_scene::membership_changed_for(object);
+            }
             object.with_mut(|core| {
                 if let Some(referencer) = core.as_file_asset_referencer_mut() {
                     referencer.detach(object.clone());

@@ -1049,8 +1049,14 @@ pub struct ScriptVm {
     #[cfg(feature = "tools")]
     audio_tools_state: lua_audio::ScriptedAudioToolsState,
     gpu_canvas_shaders: ImportedGpuCanvasShaderAssets,
+    gpu_canvas_shader_by_handle: RefCell<
+        std::collections::HashMap<
+            nuxie_runtime::source::core::CoreHandle,
+            crate::gpu_canvas::ImportedGpuCanvasShaderAssetOwner,
+        >,
+    >,
     native_shader_authorities:
-        RefCell<Vec<(Arc<[u8]>, nuxie_render_api::GpuCanvasShaderProvenance)>>,
+        RefCell<std::collections::HashMap<Arc<[u8]>, nuxie_render_api::GpuCanvasShaderProvenance>>,
     logging: LoggingScriptingContext,
     module_hooks: RefCell<Option<Rc<dyn ModuleHooks>>>,
     // The image decode registry once found in this VM's app data; async
@@ -2255,7 +2261,8 @@ impl ScriptVm {
             #[cfg(feature = "tools")]
             audio_tools_state,
             gpu_canvas_shaders: Rc::new(RefCell::new(Vec::new())),
-            native_shader_authorities: RefCell::new(Vec::new()),
+            gpu_canvas_shader_by_handle: RefCell::new(std::collections::HashMap::new()),
+            native_shader_authorities: RefCell::new(std::collections::HashMap::new()),
             logging: LoggingScriptingContext::default(),
             module_hooks: RefCell::new(None),
             image_decode: std::cell::OnceCell::new(),
@@ -2586,9 +2593,9 @@ impl ScriptVm {
     /// The catalog never grants authority from an asset name or a trust flag.
     pub fn set_native_shader_authorities(
         &self,
-        entries: Vec<(Arc<[u8]>, nuxie_render_api::GpuCanvasShaderProvenance)>,
+        entries: impl IntoIterator<Item = (Arc<[u8]>, nuxie_render_api::GpuCanvasShaderProvenance)>,
     ) {
-        *self.native_shader_authorities.borrow_mut() = entries;
+        *self.native_shader_authorities.borrow_mut() = entries.into_iter().collect();
     }
 
     pub fn add_native_shader_authority(
@@ -2596,15 +2603,55 @@ impl ScriptVm {
         payload: Arc<[u8]>,
         provenance: nuxie_render_api::GpuCanvasShaderProvenance,
     ) {
-        let mut entries = self.native_shader_authorities.borrow_mut();
-        if let Some((_, existing)) = entries
-            .iter_mut()
-            .find(|(bytes, _)| bytes.as_ref() == payload.as_ref())
+        self.native_shader_authorities
+            .borrow_mut()
+            .insert(payload, provenance);
+    }
+
+    /// Synchronize a single native `ShaderAsset` into this VM's shader catalog
+    /// in O(1), matching existing entries by exact asset handle identity rather
+    /// than `(name, short_name)`.
+    pub fn sync_native_shader_asset(&self, asset: &nuxie_runtime::source::core::CoreHandle) {
+        let Some((name, short_name, provenance)) = asset.with_downcast::<nuxie_runtime::mechanical_port::source::assets::shader_asset::ShaderAsset, _>(|shader| {
+            let short_name = shader.base.name().to_owned();
+            let folder_path = shader.base.folder_path();
+            let name = if folder_path.is_empty() {
+                short_name.clone()
+            } else {
+                format!("{folder_path}/{short_name}")
+            };
+            let provenance = self
+                .native_shader_authorities
+                .borrow()
+                .get(shader.encoded_payload())
+                .cloned();
+            (name, short_name, provenance)
+        }) else {
+            return;
+        };
+        if let Some(owner) = self
+            .gpu_canvas_shader_by_handle
+            .borrow()
+            .get(asset)
+            .cloned()
         {
-            *existing = provenance;
-        } else {
-            entries.push((payload, provenance));
+            owner.borrow_mut().update_provenance(provenance);
+            return;
         }
+        let owner = Rc::new(RefCell::new(RegisteredGpuCanvasShaderAsset::from_native(
+            asset.clone(),
+            provenance,
+        )));
+        self.gpu_canvas_shader_by_handle
+            .borrow_mut()
+            .insert(asset.clone(), Rc::clone(&owner));
+        self.gpu_canvas_shaders
+            .borrow_mut()
+            .push(ImportedGpuCanvasShaderAssetEntry {
+                name,
+                short_name,
+                owner,
+            });
     }
 
     pub fn set_default_context_view_model(&mut self, view_model: Option<ScriptViewModel>) {
@@ -2954,6 +3001,15 @@ impl ScriptVm {
         self.module_cache()?.raw_get(name)
     }
 
+    /// Replace the cached `_MODULES[name]` entry with `value` (or clear it when
+    /// `value` is `Value::Nil`), returning the previous value.
+    pub fn set_registered_module(&self, name: &str, value: Value) -> Result<Value> {
+        let cache = self.module_cache()?;
+        let previous = cache.raw_get::<Value>(name)?;
+        cache.raw_set(name, value)?;
+        Ok(previous)
+    }
+
     /// Execute a `ScriptAsset` payload (envelope + Luau bytecode) and cache
     /// its result under `name` so scripts can `require` it — the twin of
     /// C++ `ScriptingVM::registerModule`. Idempotent per name.
@@ -3197,50 +3253,12 @@ impl RuntimeScriptingVm for ScriptVm {
         if let Some(file) = file.upgrade() {
             self.set_image_assets(nuxie_runtime::script_image_assets(&file));
             let assets = file.with_file(|file| file.assets().to_vec());
-            // Shaders registered before this call. The host calls this once
-            // per import and may repeat it for the same file; a shader whose
-            // name and short name are already registered is not added again.
-            // Lookup takes the first entry of the best rank, so a repeat was
-            // never selected; it only grew the list.
-            let registered_before = self.gpu_canvas_shaders.borrow().len();
             for asset in assets {
-                if let Some((name, short_name)) = asset.with_downcast::<nuxie_runtime::mechanical_port::source::assets::shader_asset::ShaderAsset,_>(|asset| {
-                    let short_name = asset.base.name().to_owned();
-                    let folder_path = asset.base.folder_path();
-                    let name = if folder_path.is_empty() {
-                        short_name.clone()
-                    } else {
-                        format!("{folder_path}/{short_name}")
-                    };
-                    (name, short_name)
+                self.sync_native_shader_asset(&asset);
+                if let Some((name, id)) = asset.with_downcast::<nuxie_runtime::mechanical_port::source::assets::audio_asset::AudioAsset, _>(|asset| {
+                    (asset.base.name().to_owned(), asset.base.asset_id())
                 }) {
-                    let provenance = asset
-                        .with_downcast::<nuxie_runtime::mechanical_port::source::assets::shader_asset::ShaderAsset, _>(|asset| {
-                            self.native_shader_authorities
-                                .borrow()
-                                .iter()
-                                .find(|(bytes, _)| bytes.as_ref() == asset.encoded_payload())
-                                .map(|(_, proof)| proof.clone())
-                        })
-                        .flatten();
-                    let existing_owner = self
-                        .gpu_canvas_shaders
-                        .borrow()
-                        .iter()
-                        .take(registered_before)
-                        .find(|entry| entry.name == name && entry.short_name == short_name)
-                        .map(|entry| Rc::clone(&entry.owner));
-                    if let Some(owner) = existing_owner {
-                        owner.borrow_mut().update_provenance(provenance);
-                        continue;
-                    }
-                    self.gpu_canvas_shaders.borrow_mut().push(ImportedGpuCanvasShaderAssetEntry {
-                        name, short_name,
-                        owner:Rc::new(RefCell::new(RegisteredGpuCanvasShaderAsset::from_native(asset.clone(),provenance))),
-                    });
-                }
-                if let Some((name,id)) = asset.with_downcast::<nuxie_runtime::mechanical_port::source::assets::audio_asset::AudioAsset,_>(|asset|(asset.base.name().to_owned(),asset.base.asset_id())) {
-                    self.register_audio_asset_identity(&name,id);
+                    self.register_audio_asset_identity(&name, id);
                 }
             }
         }
@@ -3278,6 +3296,18 @@ impl RuntimeScriptingVm for ScriptVm {
         ScriptVm::register_module(self, name, payload)
             .map(|_| ())
             .map_err(|error| self.script_error(error))
+    }
+
+    fn clear_cached_module(&self, name: &str) -> Option<Box<dyn std::any::Any>> {
+        self.set_registered_module(name, Value::Nil)
+            .ok()
+            .map(|previous| Box::new(previous) as Box<dyn std::any::Any>)
+    }
+
+    fn restore_cached_module(&self, name: &str, previous: Box<dyn std::any::Any>) {
+        if let Ok(previous) = previous.downcast::<Value>() {
+            let _ = self.set_registered_module(name, *previous);
+        }
     }
 
     fn instantiate_script(
@@ -6226,5 +6256,103 @@ mod native_file_asset_tests {
             .map(|entry| entry.name.clone())
             .collect();
         assert_eq!(repeated, names);
+    }
+
+    #[test]
+    fn same_name_shader_handles_keep_distinct_owners_across_reinstalls() {
+        use nuxie_runtime::mechanical_port::source::{
+            assets::shader_asset::ShaderAsset,
+            generated::{assets::asset_base::AssetBase, core_registry::CoreRegistry},
+        };
+
+        fn push_var_uint(bytes: &mut Vec<u8>, mut value: u64) {
+            loop {
+                let mut byte = (value & 0x7f) as u8;
+                value >>= 7;
+                if value != 0 {
+                    byte |= 0x80;
+                }
+                bytes.push(byte);
+                if value == 0 {
+                    break;
+                }
+            }
+        }
+        fn push_obj(bytes: &mut Vec<u8>, type_key: u16, body: impl FnOnce(&mut Vec<u8>)) {
+            push_var_uint(bytes, u64::from(type_key));
+            body(bytes);
+            push_var_uint(bytes, 0);
+        }
+
+        let mut riv = b"RIVE".to_vec();
+        push_var_uint(&mut riv, 7);
+        push_var_uint(&mut riv, 0);
+        push_var_uint(&mut riv, 991);
+        push_var_uint(&mut riv, 0);
+        let backboard = nuxie_schema::definition_by_name("Backboard").expect("Backboard");
+        let shader_def = nuxie_schema::definition_by_name("ShaderAsset").expect("ShaderAsset");
+        let prop_key = |name: &str| {
+            std::iter::once(shader_def)
+                .chain(
+                    shader_def
+                        .ancestors
+                        .iter()
+                        .filter_map(|a| nuxie_schema::definition_by_name(a)),
+                )
+                .flat_map(|d| d.properties)
+                .find(|p| p.name == name)
+                .expect("prop")
+                .key
+                .int
+        };
+        let asset_id_key = prop_key("assetId");
+        let name_key = prop_key("name");
+        push_obj(&mut riv, backboard.type_key.int, |_| {});
+        for id in [0u64, 1u64] {
+            push_obj(&mut riv, shader_def.type_key.int, |b| {
+                push_var_uint(b, u64::from(asset_id_key));
+                push_var_uint(b, id);
+                push_var_uint(b, u64::from(name_key));
+                push_var_uint(b, 3);
+                b.extend_from_slice(b"dup");
+            });
+        }
+        let mut factory =
+            nuxie_render_api::PersistentFactory::new(nuxie_render_api::RecordingFactory::new());
+        let dup_file = nuxie_runtime::File::import(
+            &riv,
+            nuxie_runtime::RuntimeFactoryHandle::from_factory(&mut factory)
+                .expect("retained native factory"),
+            None,
+            None,
+            None,
+        )
+        .expect("dup shader file imports");
+        dup_file.with_file(|inner| {
+            assert_eq!(inner.assets().len(), 2);
+            for asset in inner.assets() {
+                assert_eq!(
+                    CoreRegistry::get_string_handle(asset, i32::from(AssetBase::NAME_PROPERTY_KEY)),
+                    Some("dup".to_owned())
+                );
+                assert!(asset.with_downcast::<ShaderAsset, _>(|_| true) == Some(true));
+            }
+        });
+
+        let vm = ScriptVm::new();
+        for _ in 0..3 {
+            nuxie_runtime::ScriptingVm::install_native_file_assets(&vm, dup_file.downgrade())
+                .expect("install native assets");
+        }
+        let entries = vm.gpu_canvas_shaders.borrow();
+        assert_eq!(
+            entries.len(),
+            2,
+            "two distinct ShaderAsset handles sharing a name must retain distinct owners"
+        );
+        assert!(
+            !Rc::ptr_eq(&entries[0].owner, &entries[1].owner),
+            "owners must be keyed by handle identity, not name"
+        );
     }
 }

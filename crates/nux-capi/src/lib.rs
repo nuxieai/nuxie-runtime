@@ -2666,7 +2666,7 @@ pub unsafe extern "C" fn nux_file_register_shader(
             }
             #[cfg(feature = "scripting")]
             if let Some(scripted) = file.scripted.as_ref() {
-                scripted.sync_assets().map_err(|_| NuxStatus::ImportError)?;
+                scripted.sync_shader_asset(index);
             }
             Ok(())
         }) {

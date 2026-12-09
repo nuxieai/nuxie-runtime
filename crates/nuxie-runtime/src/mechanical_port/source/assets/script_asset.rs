@@ -383,6 +383,7 @@ pub(crate) struct ScriptAssetSnapshot {
     scripting_vm: Option<RuntimeScriptingVmHandle>,
     generator: Option<crate::scripting::RuntimeScriptProgram>,
     script_registered: bool,
+    replace_cached_module: bool,
     bytecode: Vec<u8>,
     initted: bool,
     needs_pointer_check: bool,
@@ -397,6 +398,7 @@ pub struct ScriptAsset {
     scripting_vm: Option<RuntimeScriptingVmHandle>,
     generator: Option<crate::scripting::RuntimeScriptProgram>,
     script_registered: bool,
+    replace_cached_module: bool,
     bytecode: Vec<u8>,
     initted: bool,
     needs_pointer_check: bool,
@@ -412,6 +414,7 @@ impl Default for ScriptAsset {
             scripting_vm: None,
             generator: None,
             script_registered: false,
+            replace_cached_module: false,
             bytecode: Vec::new(),
             initted: false,
             needs_pointer_check: false,
@@ -590,6 +593,7 @@ impl ScriptAsset {
         program: Option<crate::scripting::RuntimeScriptProgram>,
     ) {
         self.script_registered = true;
+        self.replace_cached_module = false;
         if !self.base.is_module() {
             self.generator = program;
             self.initted = false;
@@ -604,6 +608,14 @@ impl ScriptAsset {
         self.script_registered
     }
 
+    pub(crate) fn replace_cached_module(&self) -> bool {
+        self.replace_cached_module
+    }
+
+    pub(crate) fn set_replace_cached_module(&mut self, value: bool) {
+        self.replace_cached_module = value;
+    }
+
     pub(crate) fn take_registration_snapshot(&mut self) -> ScriptAssetSnapshot {
         let missing_dependencies = self.module_details.missing_dependencies();
         for dependency in &missing_dependencies {
@@ -615,12 +627,14 @@ impl ScriptAsset {
             scripting_vm: self.scripting_vm.clone(),
             generator: self.generator.take(),
             script_registered: self.script_registered,
+            replace_cached_module: self.replace_cached_module,
             bytecode: std::mem::take(&mut self.bytecode),
             initted: self.initted,
             needs_pointer_check: self.needs_pointer_check,
             missing_dependencies,
         };
         self.script_registered = false;
+        self.replace_cached_module = false;
         self.initted = false;
         self.needs_pointer_check = false;
         snapshot
@@ -632,6 +646,7 @@ impl ScriptAsset {
         self.scripting_vm = snapshot.scripting_vm;
         self.generator = snapshot.generator;
         self.script_registered = snapshot.script_registered;
+        self.replace_cached_module = snapshot.replace_cached_module;
         self.bytecode = snapshot.bytecode;
         self.initted = snapshot.initted;
         self.needs_pointer_check = snapshot.needs_pointer_check;

@@ -553,17 +553,18 @@ fn empty_surface_content_height_handles_multi_root_absolute_overlays_display_non
         "trailing display: none root must be ignored (expected 240): got {with_hidden}"
     );
 
-    // 3. Awake position: absolute top sheet (160pt, inset: 0) over awake in-flow
-    //    rows beneath it (240pt): measures ONLY the topmost absolute sheet (160, not 400).
-    let mut abs_top = column_commands(
+    // 3. Multi-root sheet (80pt header + 160pt body = 240pt) WITH a trailing
+    //    position: absolute badge/overlay (24pt): because awake in-flow roots exist,
+    //    content_height measures the sheet's flow height (240pt, NOT the 24pt badge).
+    let mut abs_badge = column_commands(
         300,
         ObjectRef::Loaded(0),
         Some(ObjectRef::Id(250)),
-        24.0,
-        12.0,
-        &[40.0, 60.0],
+        0.0,
+        0.0,
+        &[24.0],
     );
-    abs_top.extend([
+    abs_badge.extend([
         Command::Set {
             object: ObjectRef::Id(302),
             property: prop("LayoutCssStyle", "position"),
@@ -577,27 +578,7 @@ fn empty_surface_content_height_handles_multi_root_absolute_overlays_display_non
         Command::Set {
             object: ObjectRef::Id(302),
             property: prop("LayoutCssStyle", "insetTop"),
-            value: CommandValue::Number(0.0),
-        },
-        Command::Set {
-            object: ObjectRef::Id(302),
-            property: prop("LayoutCssStyle", "insetBottomKind"),
-            value: CommandValue::Unsigned(1),
-        },
-        Command::Set {
-            object: ObjectRef::Id(302),
-            property: prop("LayoutCssStyle", "insetBottom"),
-            value: CommandValue::Number(0.0),
-        },
-        Command::Set {
-            object: ObjectRef::Id(302),
-            property: prop("LayoutCssStyle", "insetLeftKind"),
-            value: CommandValue::Unsigned(1),
-        },
-        Command::Set {
-            object: ObjectRef::Id(302),
-            property: prop("LayoutCssStyle", "insetLeft"),
-            value: CommandValue::Number(0.0),
+            value: CommandValue::Number(8.0),
         },
         Command::Set {
             object: ObjectRef::Id(302),
@@ -607,26 +588,100 @@ fn empty_surface_content_height_handles_multi_root_absolute_overlays_display_non
         Command::Set {
             object: ObjectRef::Id(302),
             property: prop("LayoutCssStyle", "insetRight"),
-            value: CommandValue::Number(0.0),
+            value: CommandValue::Number(8.0),
         },
     ]);
-    pending.borrow_mut().push(abs_top);
+    pending.borrow_mut().push(abs_badge);
     player
         .step(&mut board, &mut playback, Step::default(), &[], None)
-        .expect("settle absolute top sheet over awake in-flow rows");
-    let abs_over_inflow = player
+        .expect("settle multi-root sheet with trailing absolute badge");
+    let sheet_with_badge = player
         .content_height(&board)
-        .expect("absolute top sheet height");
+        .expect("multi-root sheet with trailing absolute badge height");
     assert!(
-        (abs_over_inflow - 160.0).abs() < 0.05,
-        "awake absolute top sheet over awake in-flow rows must measure 160: got {abs_over_inflow}"
+        (sheet_with_badge - 240.0).abs() < 0.05,
+        "multi-root sheet with trailing absolute badge must measure 240, not badge height 24: got {sheet_with_badge}"
     );
 
-    // Push a second awake position: absolute sheet (600pt) on top: measures 600, not 760.
+    // 4. Sleep in-flow roots so only position: absolute roots remain awake:
+    //    push a 160pt inset:0 absolute sheet and a 600pt absolute sheet, verifying
+    //    the topmost awake absolute root is measured (not 0 and not their sum).
+    let mut abs_sheet = column_commands(
+        320,
+        ObjectRef::Loaded(0),
+        Some(ObjectRef::Id(300)),
+        24.0,
+        12.0,
+        &[40.0, 60.0],
+    );
+    abs_sheet.extend([
+        Command::Set {
+            object: ObjectRef::Id(322),
+            property: prop("LayoutCssStyle", "position"),
+            value: CommandValue::Unsigned(2), // absolute
+        },
+        Command::Set {
+            object: ObjectRef::Id(322),
+            property: prop("LayoutCssStyle", "insetTopKind"),
+            value: CommandValue::Unsigned(1),
+        },
+        Command::Set {
+            object: ObjectRef::Id(322),
+            property: prop("LayoutCssStyle", "insetTop"),
+            value: CommandValue::Number(0.0),
+        },
+        Command::Set {
+            object: ObjectRef::Id(322),
+            property: prop("LayoutCssStyle", "insetBottomKind"),
+            value: CommandValue::Unsigned(1),
+        },
+        Command::Set {
+            object: ObjectRef::Id(322),
+            property: prop("LayoutCssStyle", "insetBottom"),
+            value: CommandValue::Number(0.0),
+        },
+        Command::Set {
+            object: ObjectRef::Id(322),
+            property: prop("LayoutCssStyle", "insetLeftKind"),
+            value: CommandValue::Unsigned(1),
+        },
+        Command::Set {
+            object: ObjectRef::Id(322),
+            property: prop("LayoutCssStyle", "insetLeft"),
+            value: CommandValue::Number(0.0),
+        },
+        Command::Set {
+            object: ObjectRef::Id(322),
+            property: prop("LayoutCssStyle", "insetRightKind"),
+            value: CommandValue::Unsigned(1),
+        },
+        Command::Set {
+            object: ObjectRef::Id(322),
+            property: prop("LayoutCssStyle", "insetRight"),
+            value: CommandValue::Number(0.0),
+        },
+        Command::Sleep {
+            ids: vec![ObjectRef::Id(100), ObjectRef::Id(200), ObjectRef::Id(250)],
+            asleep: true,
+        },
+    ]);
+    pending.borrow_mut().push(abs_sheet);
+    player
+        .step(&mut board, &mut playback, Step::default(), &[], None)
+        .expect("settle lone-style absolute sheet");
+    let abs_sheet_height = player
+        .content_height(&board)
+        .expect("topmost absolute sheet height");
+    assert!(
+        (abs_sheet_height - 160.0).abs() < 0.05,
+        "position: absolute; inset: 0 sheet must measure 160, not 0: got {abs_sheet_height}"
+    );
+
+    // Push a second awake position: absolute sheet (600pt) on top: measures 600.
     let mut abs_tall = column_commands(
         350,
         ObjectRef::Loaded(0),
-        Some(ObjectRef::Id(300)),
+        Some(ObjectRef::Id(320)),
         0.0,
         0.0,
         &[600.0],
@@ -650,7 +705,7 @@ fn empty_surface_content_height_handles_multi_root_absolute_overlays_display_non
 
     // Moving the 160pt absolute sheet back to top makes it the measured row again.
     pending.borrow_mut().push(vec![Command::Move {
-        id: ObjectRef::Id(300),
+        id: ObjectRef::Id(320),
         parent: ObjectRef::Loaded(0),
         after: Some(ObjectRef::Id(350)),
     }]);
@@ -662,30 +717,25 @@ fn empty_surface_content_height_handles_multi_root_absolute_overlays_display_non
         .expect("moved absolute height");
     assert!((moved_abs - 160.0).abs() < 0.05, "{moved_abs}");
 
-    // Sleep all lower roots so the 160pt absolute sheet is the lone awake root: still 160 (not 0).
+    // Sleep lower absolute roots so the 160pt absolute sheet is the lone awake root: still 160.
     pending.borrow_mut().push(vec![Command::Sleep {
-        ids: vec![
-            ObjectRef::Id(100),
-            ObjectRef::Id(200),
-            ObjectRef::Id(250),
-            ObjectRef::Id(350),
-        ],
+        ids: vec![ObjectRef::Id(300), ObjectRef::Id(350)],
         asleep: true,
     }]);
     player
         .step(&mut board, &mut playback, Step::default(), &[], None)
-        .expect("sleep lower roots leaving lone absolute sheet");
+        .expect("sleep lower absolute roots");
     let lone_abs = player.content_height(&board).expect("lone absolute height");
     assert!(
         (lone_abs - 160.0).abs() < 0.05,
         "lone position: absolute sheet must measure 160, not 0: got {lone_abs}"
     );
 
-    // 4. Top sheet root with vertical margins (12 top + 132 content + 16 bottom = 160).
+    // 5. Top sheet root with vertical margins (12 top + 132 content + 16 bottom = 160).
     let mut margin_cmds = column_commands(
         400,
         ObjectRef::Loaded(0),
-        Some(ObjectRef::Id(300)),
+        Some(ObjectRef::Id(320)),
         0.0,
         0.0,
         &[132.0],
@@ -724,10 +774,10 @@ fn empty_surface_content_height_handles_multi_root_absolute_overlays_display_non
         "top sheet vertical margins must be included (12 + 132 + 16 = 160): got {margin_height}"
     );
 
-    // 5. Awake root that is only display: none (no visible awake siblings) returns 0.0.
+    // 6. Awake root that is only display: none (no visible awake siblings) returns 0.0.
     pending.borrow_mut().push(vec![
         Command::Sleep {
-            ids: vec![ObjectRef::Id(300), ObjectRef::Id(400)],
+            ids: vec![ObjectRef::Id(320), ObjectRef::Id(400)],
             asleep: true,
         },
         Command::Sleep {
@@ -909,6 +959,10 @@ fn empty_surface_content_height_handles_multi_root_absolute_overlays_display_non
                 property: prop("LayoutCssStyle", "insetBottom"),
                 value: CommandValue::Number(0.0),
             },
+            Command::Sleep {
+                ids: vec![ObjectRef::Id(620)],
+                asleep: true,
+            },
         ],
     );
     pending.borrow_mut().push(inset_abs);
@@ -921,6 +975,207 @@ fn empty_surface_content_height_handles_multi_root_absolute_overlays_display_non
     assert!(
         (inset_abs_height - ref_294_height).abs() < 0.05,
         "position: absolute; left: 48; right: 48 on 390pt surface must wrap at 294pt ({ref_294_height}), not 390pt ({full_390_height}): got {inset_abs_height}"
+    );
+
+    // 8. Single-inset position: absolute (width: auto, left: 48px, right: auto,
+    //    aspect-ratio: 1) containing a 390pt-wide child must use Taffy's native
+    //    fit-content sizing (390pt, NOT clamped to 390 - 48 = 342pt).
+    let single_inset = vec![
+        Command::Create {
+            id: 700,
+            kind: kind("LayoutComponent"),
+            parent: Some(ObjectRef::Loaded(0)),
+            after: Some(ObjectRef::Id(640)),
+        },
+        Command::Create {
+            id: 701,
+            kind: kind("LayoutComponentStyle"),
+            parent: Some(ObjectRef::Id(700)),
+            after: None,
+        },
+        Command::Create {
+            id: 702,
+            kind: kind("LayoutCssStyle"),
+            parent: Some(ObjectRef::Id(700)),
+            after: Some(ObjectRef::Id(701)),
+        },
+        Command::Set {
+            object: ObjectRef::Id(700),
+            property: prop("LayoutComponent", "styleId"),
+            value: CommandValue::Id(ObjectRef::Id(701)),
+        },
+        Command::Set {
+            object: ObjectRef::Id(702),
+            property: prop("LayoutCssStyle", "position"),
+            value: CommandValue::Unsigned(2), // absolute
+        },
+        Command::Set {
+            object: ObjectRef::Id(702),
+            property: prop("LayoutCssStyle", "insetLeftKind"),
+            value: CommandValue::Unsigned(1),
+        },
+        Command::Set {
+            object: ObjectRef::Id(702),
+            property: prop("LayoutCssStyle", "insetLeft"),
+            value: CommandValue::Number(48.0),
+        },
+        Command::Set {
+            object: ObjectRef::Id(702),
+            property: prop("LayoutCssStyle", "aspectRatio"),
+            value: CommandValue::Number(1.0),
+        },
+        Command::Create {
+            id: 703,
+            kind: kind("LayoutComponent"),
+            parent: Some(ObjectRef::Id(700)),
+            after: Some(ObjectRef::Id(702)),
+        },
+        Command::Create {
+            id: 704,
+            kind: kind("LayoutComponentStyle"),
+            parent: Some(ObjectRef::Id(703)),
+            after: None,
+        },
+        Command::Create {
+            id: 705,
+            kind: kind("LayoutCssStyle"),
+            parent: Some(ObjectRef::Id(703)),
+            after: Some(ObjectRef::Id(704)),
+        },
+        Command::Set {
+            object: ObjectRef::Id(703),
+            property: prop("LayoutComponent", "styleId"),
+            value: CommandValue::Id(ObjectRef::Id(704)),
+        },
+        Command::Set {
+            object: ObjectRef::Id(705),
+            property: prop("LayoutCssStyle", "widthKind"),
+            value: CommandValue::Unsigned(1),
+        },
+        Command::Set {
+            object: ObjectRef::Id(705),
+            property: prop("LayoutCssStyle", "width"),
+            value: CommandValue::Number(390.0),
+        },
+        Command::Set {
+            object: ObjectRef::Id(705),
+            property: prop("LayoutCssStyle", "heightKind"),
+            value: CommandValue::Unsigned(1),
+        },
+        Command::Set {
+            object: ObjectRef::Id(705),
+            property: prop("LayoutCssStyle", "height"),
+            value: CommandValue::Number(10.0),
+        },
+        Command::Sleep {
+            ids: vec![ObjectRef::Id(640)],
+            asleep: true,
+        },
+    ];
+    pending.borrow_mut().push(single_inset);
+    player
+        .step(&mut board, &mut playback, Step::default(), &[], None)
+        .expect("settle single-inset absolute sheet");
+    let single_inset_height = player
+        .content_height(&board)
+        .expect("single-inset absolute sheet height");
+    assert!(
+        (single_inset_height - 390.0).abs() < 0.05,
+        "single-inset left:48 right:auto aspect-ratio:1 with 390pt child must measure 390 (not 342): got {single_inset_height}"
+    );
+
+    // 9. Padded 390pt artboard (padding: 20px each side) with position: absolute;
+    //    width: auto; left: 20px; right: 20px; aspect-ratio: 1 must resolve against
+    //    artboard 0's padding box (390 - 20 - 20 = 350, NOT double-subtracted 310).
+    let padded_abs = vec![
+        Command::Set {
+            object: ObjectRef::Loaded(1), // artboard 0's LayoutCssStyle
+            property: prop("LayoutCssStyle", "paddingLeft"),
+            value: CommandValue::Number(20.0),
+        },
+        Command::Set {
+            object: ObjectRef::Loaded(1),
+            property: prop("LayoutCssStyle", "paddingRight"),
+            value: CommandValue::Number(20.0),
+        },
+        Command::Set {
+            object: ObjectRef::Loaded(1),
+            property: prop("LayoutCssStyle", "paddingTop"),
+            value: CommandValue::Number(20.0),
+        },
+        Command::Set {
+            object: ObjectRef::Loaded(1),
+            property: prop("LayoutCssStyle", "paddingBottom"),
+            value: CommandValue::Number(20.0),
+        },
+        Command::Create {
+            id: 720,
+            kind: kind("LayoutComponent"),
+            parent: Some(ObjectRef::Loaded(0)),
+            after: Some(ObjectRef::Id(700)),
+        },
+        Command::Create {
+            id: 721,
+            kind: kind("LayoutComponentStyle"),
+            parent: Some(ObjectRef::Id(720)),
+            after: None,
+        },
+        Command::Create {
+            id: 722,
+            kind: kind("LayoutCssStyle"),
+            parent: Some(ObjectRef::Id(720)),
+            after: Some(ObjectRef::Id(721)),
+        },
+        Command::Set {
+            object: ObjectRef::Id(720),
+            property: prop("LayoutComponent", "styleId"),
+            value: CommandValue::Id(ObjectRef::Id(721)),
+        },
+        Command::Set {
+            object: ObjectRef::Id(722),
+            property: prop("LayoutCssStyle", "position"),
+            value: CommandValue::Unsigned(2), // absolute
+        },
+        Command::Set {
+            object: ObjectRef::Id(722),
+            property: prop("LayoutCssStyle", "insetLeftKind"),
+            value: CommandValue::Unsigned(1),
+        },
+        Command::Set {
+            object: ObjectRef::Id(722),
+            property: prop("LayoutCssStyle", "insetLeft"),
+            value: CommandValue::Number(20.0),
+        },
+        Command::Set {
+            object: ObjectRef::Id(722),
+            property: prop("LayoutCssStyle", "insetRightKind"),
+            value: CommandValue::Unsigned(1),
+        },
+        Command::Set {
+            object: ObjectRef::Id(722),
+            property: prop("LayoutCssStyle", "insetRight"),
+            value: CommandValue::Number(20.0),
+        },
+        Command::Set {
+            object: ObjectRef::Id(722),
+            property: prop("LayoutCssStyle", "aspectRatio"),
+            value: CommandValue::Number(1.0),
+        },
+        Command::Sleep {
+            ids: vec![ObjectRef::Id(700)],
+            asleep: true,
+        },
+    ];
+    pending.borrow_mut().push(padded_abs);
+    player
+        .step(&mut board, &mut playback, Step::default(), &[], None)
+        .expect("settle padded artboard absolute sheet");
+    let padded_abs_height = player
+        .content_height(&board)
+        .expect("padded artboard absolute sheet height");
+    assert!(
+        (padded_abs_height - 350.0).abs() < 0.05,
+        "padded 390pt artboard with absolute left:20 right:20 aspect-ratio:1 must measure 350 (not 310): got {padded_abs_height}"
     );
 }
 

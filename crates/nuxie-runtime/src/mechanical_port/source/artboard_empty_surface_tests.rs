@@ -1787,3 +1787,175 @@ fn scroll_constraint_command_physics_id_refusals() {
         .expect_err("non-root existing parent refused");
     assert_eq!(err.problem, BatchProblem::ParentNotNew(ObjectRef::Id(10)));
 }
+
+/// UNIV-8300: updating an existing `ScrollPhysics` template and creating a new
+/// `ScrollConstraint` referencing it in the same batch must clone the template
+/// with the same-batch updates already applied at each command point, while
+/// leaving the live template untouched if `apply_creates` rolls back.
+#[test]
+fn same_batch_existing_scroll_physics_updates_apply_before_clone_and_preserve_rollback() {
+    use crate::mechanical_port::source::constraints::scrolling::{
+        elastic_scroll_physics::ElasticScrollPhysics, scroll_constraint::ScrollConstraint,
+    };
+
+    let live = Live::empty(100.0, 100.0);
+    let elastic_factor = key("ElasticScrollPhysics", "elasticFactor");
+    let physics_prop = key("ScrollConstraint", "physicsId");
+
+    // Batch 1: existing shared ElasticScrollPhysics template with elasticFactor = 0.66.
+    live.apply(&[
+        Command::Create {
+            id: 1,
+            kind: kind("ElasticScrollPhysics"),
+            parent: Some(ObjectRef::Loaded(0)),
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(1),
+            property: elastic_factor,
+            value: CommandValue::Number(0.66),
+        },
+    ])
+    .expect("template physics created");
+
+    // Batch 2: update template to 0.42 -> create scroll A -> update template to
+    // 0.88 -> create scroll B, all in one batch.
+    live.apply(&[
+        Command::Set {
+            object: ObjectRef::Id(1),
+            property: elastic_factor,
+            value: CommandValue::Number(0.42),
+        },
+        Command::Create {
+            id: 10,
+            kind: kind("LayoutComponent"),
+            parent: Some(ObjectRef::Loaded(0)),
+            after: None,
+        },
+        Command::Create {
+            id: 11,
+            kind: kind("LayoutComponentStyle"),
+            parent: Some(ObjectRef::Id(10)),
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(10),
+            property: key("LayoutComponent", "styleId"),
+            value: CommandValue::Id(ObjectRef::Id(11)),
+        },
+        Command::Create {
+            id: 12,
+            kind: kind("ScrollConstraint"),
+            parent: Some(ObjectRef::Id(10)),
+            after: Some(ObjectRef::Id(11)),
+        },
+        Command::Set {
+            object: ObjectRef::Id(12),
+            property: physics_prop,
+            value: CommandValue::Id(ObjectRef::Id(1)),
+        },
+        Command::Set {
+            object: ObjectRef::Id(1),
+            property: elastic_factor,
+            value: CommandValue::Number(0.88),
+        },
+        Command::Create {
+            id: 20,
+            kind: kind("LayoutComponent"),
+            parent: Some(ObjectRef::Loaded(0)),
+            after: Some(ObjectRef::Id(10)),
+        },
+        Command::Create {
+            id: 21,
+            kind: kind("LayoutComponentStyle"),
+            parent: Some(ObjectRef::Id(20)),
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(20),
+            property: key("LayoutComponent", "styleId"),
+            value: CommandValue::Id(ObjectRef::Id(21)),
+        },
+        Command::Create {
+            id: 22,
+            kind: kind("ScrollConstraint"),
+            parent: Some(ObjectRef::Id(20)),
+            after: Some(ObjectRef::Id(21)),
+        },
+        Command::Set {
+            object: ObjectRef::Id(22),
+            property: physics_prop,
+            value: CommandValue::Id(ObjectRef::Id(1)),
+        },
+    ])
+    .expect("same-batch updates and scroll creates apply");
+
+    let factor_of_scroll = |scroll_id: CommandId| {
+        live.object(scroll_id)
+            .with_downcast::<ScrollConstraint, _>(ScrollConstraint::physics)
+            .flatten()
+            .and_then(|p| p.with_downcast::<ElasticScrollPhysics, _>(|e| e.base.elastic_factor()))
+    };
+    assert_eq!(factor_of_scroll(12), Some(0.42));
+    assert_eq!(factor_of_scroll(22), Some(0.88));
+    assert_eq!(
+        live.object(1)
+            .with_downcast::<ElasticScrollPhysics, _>(|e| e.base.elastic_factor()),
+        Some(0.88)
+    );
+
+    // Batch 3: same-batch template write + scroll create followed by a failing
+    // lifecycle attach rolls back without mutating the live template.
+    let err = live
+        .apply(&[
+            Command::Set {
+                object: ObjectRef::Id(1),
+                property: elastic_factor,
+                value: CommandValue::Number(0.25),
+            },
+            Command::Create {
+                id: 30,
+                kind: kind("LayoutComponent"),
+                parent: Some(ObjectRef::Loaded(0)),
+                after: Some(ObjectRef::Id(20)),
+            },
+            Command::Create {
+                id: 31,
+                kind: kind("LayoutComponentStyle"),
+                parent: Some(ObjectRef::Id(30)),
+                after: None,
+            },
+            Command::Set {
+                object: ObjectRef::Id(30),
+                property: key("LayoutComponent", "styleId"),
+                value: CommandValue::Id(ObjectRef::Id(31)),
+            },
+            Command::Create {
+                id: 32,
+                kind: kind("ScrollConstraint"),
+                parent: Some(ObjectRef::Id(30)),
+                after: Some(ObjectRef::Id(31)),
+            },
+            Command::Set {
+                object: ObjectRef::Id(32),
+                property: physics_prop,
+                value: CommandValue::Id(ObjectRef::Id(1)),
+            },
+            // Missing styleId triggers Lifecycle rollback in attach_created.
+            Command::Create {
+                id: 40,
+                kind: kind("LayoutComponent"),
+                parent: Some(ObjectRef::Loaded(0)),
+                after: Some(ObjectRef::Id(30)),
+            },
+        ])
+        .expect_err("missing styleId rolls back batch");
+    assert!(matches!(err.problem, BatchProblem::Lifecycle { .. }));
+    assert!(live.instance.command_object(32).is_none());
+    assert_eq!(
+        live.object(1)
+            .with_downcast::<ElasticScrollPhysics, _>(|e| e.base.elastic_factor()),
+        Some(0.88),
+        "rolled-back batch must not mutate existing ScrollPhysics template"
+    );
+}

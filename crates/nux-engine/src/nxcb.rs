@@ -917,6 +917,19 @@ impl NxcbBuilder {
         self
     }
 
+    pub fn drop_with_exit(
+        &mut self,
+        element: ObjectRef,
+        definition: ObjectRef,
+        targets: &[Option<ObjectRef>],
+    ) -> &mut Self {
+        let start = self.begin_record(TAG_DROP);
+        self.put_ref(Some(element));
+        self.put_motion(definition, targets);
+        self.finish_record(start);
+        self
+    }
+
     pub fn move_element(
         &mut self,
         id: ObjectRef,
@@ -929,6 +942,95 @@ impl NxcbBuilder {
         self.put_ref(after);
         self.finish_record(start);
         self
+    }
+
+    pub fn play(
+        &mut self,
+        motion: CommandId,
+        definition: ObjectRef,
+        targets: &[Option<ObjectRef>],
+    ) -> &mut Self {
+        let start = self.begin_record(TAG_PLAY);
+        self.out.extend_from_slice(&motion.to_le_bytes());
+        self.put_motion(definition, targets);
+        self.finish_record(start);
+        self
+    }
+
+    pub fn play_follow(
+        &mut self,
+        motion: CommandId,
+        source: Option<ObjectRef>,
+        definition: ObjectRef,
+        targets: &[Option<ObjectRef>],
+    ) -> &mut Self {
+        let start = self.begin_record(TAG_PLAY_FOLLOW);
+        self.out.extend_from_slice(&motion.to_le_bytes());
+        self.put_ref(source);
+        self.put_motion(definition, targets);
+        self.finish_record(start);
+        self
+    }
+
+    pub fn bind_source(&mut self, motion: CommandId, source: Option<ObjectRef>) -> &mut Self {
+        let start = self.begin_record(TAG_BIND_SOURCE);
+        self.out.extend_from_slice(&motion.to_le_bytes());
+        self.put_ref(source);
+        self.finish_record(start);
+        self
+    }
+
+    pub fn end_motion(&mut self, motion: CommandId) -> &mut Self {
+        let start = self.begin_record(TAG_END);
+        self.out.extend_from_slice(&motion.to_le_bytes());
+        self.finish_record(start);
+        self
+    }
+
+    pub fn bind_slot(&mut self, motion: CommandId, slot: u32, object: ObjectRef) -> &mut Self {
+        let start = self.begin_record(TAG_BIND);
+        self.out.extend_from_slice(&motion.to_le_bytes());
+        self.out.extend_from_slice(&slot.to_le_bytes());
+        self.put_ref(Some(object));
+        self.finish_record(start);
+        self
+    }
+
+    pub fn input_bool(&mut self, motion: CommandId, input: CommandId, value: bool) -> &mut Self {
+        let start = self.begin_record(TAG_INPUT);
+        self.out.extend_from_slice(&motion.to_le_bytes());
+        self.out.extend_from_slice(&input.to_le_bytes());
+        self.out.extend_from_slice(&[VALUE_BOOL, 0, 0, 0]);
+        self.out.extend_from_slice(&u32::from(value).to_le_bytes());
+        self.finish_record(start);
+        self
+    }
+
+    pub fn input_number(&mut self, motion: CommandId, input: CommandId, value: f32) -> &mut Self {
+        let start = self.begin_record(TAG_INPUT);
+        self.out.extend_from_slice(&motion.to_le_bytes());
+        self.out.extend_from_slice(&input.to_le_bytes());
+        self.out.extend_from_slice(&[VALUE_NUMBER, 0, 0, 0]);
+        self.out.extend_from_slice(&value.to_bits().to_le_bytes());
+        self.finish_record(start);
+        self
+    }
+
+    pub fn fire_trigger(&mut self, motion: CommandId, input: CommandId) -> &mut Self {
+        let start = self.begin_record(TAG_FIRE);
+        self.out.extend_from_slice(&motion.to_le_bytes());
+        self.out.extend_from_slice(&input.to_le_bytes());
+        self.finish_record(start);
+        self
+    }
+
+    fn put_motion(&mut self, definition: ObjectRef, targets: &[Option<ObjectRef>]) {
+        self.put_ref(Some(definition));
+        self.out
+            .extend_from_slice(&(targets.len() as u32).to_le_bytes());
+        for &target in targets {
+            self.put_ref(target);
+        }
     }
 
     pub fn finish(mut self) -> Vec<u8> {

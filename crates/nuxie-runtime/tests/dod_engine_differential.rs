@@ -753,3 +753,82 @@ fn real_harfrust_text_shapes_once_across_layout_and_resize_and_draws_glyphs() {
         "container resize must reuse shaped paragraphs without calling HarfRust"
     );
 }
+
+#[test]
+fn differential_linear_animation_and_spring_parity() {
+    use nux_engine::motion::{
+        PROP_ANIM_DURATION, PROP_ANIM_FPS, PROP_ANIM_LOOP, PROP_KEYED_OBJECT_ID,
+        PROP_KEYED_PROPERTY_KEY, PROP_KEYFRAME_DOUBLE_VALUE, PROP_KEYFRAME_FRAME,
+        PROP_KEYFRAME_INTERP_ID, PROP_KEYFRAME_INTERP_TYPE, PROP_SPRING_BOUNCE, TYPE_KEYED_OBJECT,
+        TYPE_KEYED_PROPERTY, TYPE_KEYFRAME_DOUBLE, TYPE_LINEAR_ANIMATION, TYPE_SPRING_INTERPOLATOR,
+    };
+
+    let mut legacy = LegacyHarness::with_size(400.0, 400.0, false);
+    let mut dod = Scene::with_size(400.0, 400.0);
+
+    // Identical NXCB buffer driving a Shape's X coordinate with a SpringInterpolator (bounce = 0.25)
+    // and Y coordinate with linear interpolation over 1.0s (60 frames @ 60fps).
+    let mut b = NxcbBuilder::new();
+    b.create(1, TYPE_LAYOUT_COMPONENT, Some(ROOT_DOD), None)
+        .create(2, TYPE_LAYOUT_STYLE, Some(DodRef::Id(1)), None)
+        .set_id(DodRef::Id(1), PROP_LAYOUT_STYLE_ID, DodRef::Id(2))
+        .create(3, TYPE_SHAPE, Some(DodRef::Id(1)), None)
+        .create(10, TYPE_SPRING_INTERPOLATOR, None, None)
+        .set_number(DodRef::Id(10), PROP_SPRING_BOUNCE, 0.25)
+        .create(11, TYPE_LINEAR_ANIMATION, None, None)
+        .set_unsigned(DodRef::Id(11), PROP_ANIM_FPS, 60)
+        .set_unsigned(DodRef::Id(11), PROP_ANIM_DURATION, 60)
+        .set_unsigned(DodRef::Id(11), PROP_ANIM_LOOP, 0)
+        .create(12, TYPE_KEYED_OBJECT, None, None)
+        .set_unsigned(DodRef::Id(12), PROP_KEYED_OBJECT_ID, 0)
+        .create(13, TYPE_KEYED_PROPERTY, None, None)
+        .set_unsigned(
+            DodRef::Id(13),
+            PROP_KEYED_PROPERTY_KEY,
+            u32::from(PROP_NODE_X),
+        )
+        .create(14, TYPE_KEYFRAME_DOUBLE, None, None)
+        .set_unsigned(DodRef::Id(14), PROP_KEYFRAME_FRAME, 0)
+        .set_unsigned(DodRef::Id(14), PROP_KEYFRAME_INTERP_TYPE, 2)
+        .set_id(DodRef::Id(14), PROP_KEYFRAME_INTERP_ID, DodRef::Id(10))
+        .set_number(DodRef::Id(14), PROP_KEYFRAME_DOUBLE_VALUE, 10.0)
+        .create(15, TYPE_KEYFRAME_DOUBLE, None, None)
+        .set_unsigned(DodRef::Id(15), PROP_KEYFRAME_FRAME, 60)
+        .set_number(DodRef::Id(15), PROP_KEYFRAME_DOUBLE_VALUE, 210.0)
+        .create(16, TYPE_KEYED_PROPERTY, None, None)
+        .set_unsigned(
+            DodRef::Id(16),
+            PROP_KEYED_PROPERTY_KEY,
+            u32::from(PROP_NODE_Y),
+        )
+        .create(17, TYPE_KEYFRAME_DOUBLE, None, None)
+        .set_unsigned(DodRef::Id(17), PROP_KEYFRAME_FRAME, 0)
+        .set_unsigned(DodRef::Id(17), PROP_KEYFRAME_INTERP_TYPE, 1)
+        .set_number(DodRef::Id(17), PROP_KEYFRAME_DOUBLE_VALUE, 20.0)
+        .create(18, TYPE_KEYFRAME_DOUBLE, None, None)
+        .set_unsigned(DodRef::Id(18), PROP_KEYFRAME_FRAME, 60)
+        .set_number(DodRef::Id(18), PROP_KEYFRAME_DOUBLE_VALUE, 120.0)
+        .play(20, DodRef::Id(11), &[Some(DodRef::Id(3))]);
+
+    let buf = b.finish();
+    legacy.apply_nxcb(&buf).expect("legacy anim");
+    dod.apply_command_buffer(&buf).expect("dod anim");
+
+    // Step across 5 frames and verify world transforms match mechanical_port within 1e-3!
+    for step_idx in 1..=5 {
+        legacy.advance(0.2);
+        dod.advance(0.2);
+        let (l_wt, _) = legacy.world_transform(3);
+        let d_idx = dod.resolve_ref(DodRef::Id(3)).expect("dod shape");
+        let d_wt = dod.transforms.world(d_idx);
+        let d_vals = *d_wt.values();
+        for c in 0..6 {
+            assert!(
+                (l_wt[c] - d_vals[c]).abs() < 1e-3,
+                "step {step_idx} mat[{c}] mismatch: legacy={} dod={}",
+                l_wt[c],
+                d_vals[c]
+            );
+        }
+    }
+}

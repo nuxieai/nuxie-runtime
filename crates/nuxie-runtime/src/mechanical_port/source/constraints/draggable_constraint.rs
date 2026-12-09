@@ -307,6 +307,9 @@ impl DraggableConstraintListenerGroup {
     pub fn tracked_pointer_ids(&self) -> Vec<i32> {
         self.base.tracked_pointer_ids()
     }
+    pub fn has_tracked_pointers(&self) -> bool {
+        self.base.has_tracked_pointers() || self.scrolling_pointer_id.get() != -1
+    }
     pub fn cancel_pointer(&self, id: i32, position: Vec2D, timestamp: f32) -> bool {
         let was_down = self
             .base

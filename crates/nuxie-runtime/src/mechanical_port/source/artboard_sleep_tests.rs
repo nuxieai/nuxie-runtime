@@ -2117,6 +2117,68 @@ fn nested_artboard_held_gesture_is_cancelled_when_outer_row_sleeps() {
         1,
         "fresh tap on woken nested artboard must succeed cleanly: {fresh_presses:?}"
     );
+
+    // P2 #4 (UNIV-8279): If the nested machine is borrowed while outer row_a
+    // sleeps, cancellation is deferred (not silently dropped) and executes on
+    // wake once the borrow releases.
+    let inner_dirty = inner_board
+        .core_handle()
+        .artboard_dirty_handle()
+        .expect("inner dirty handle");
+    outer_sm.with_instance_mut(|m| m.pointer_down(hit, 3, PointerButton::Primary));
+    {
+        let _active_borrow = inner_sm.borrow();
+        live.apply(&[Command::Sleep {
+            ids: vec![ObjectRef::Loaded(3)],
+            asleep: true,
+        }])
+        .expect("sleep while nested machine is borrowed");
+        assert!(
+            inner_dirty.has_deferred_gesture_cancel(),
+            "borrowed nested machine must queue deferred gesture cancel"
+        );
+    }
+    // Wake row_a after borrow releases: deferred cancel flushes immediately.
+    live.apply(&[Command::Sleep {
+        ids: vec![ObjectRef::Loaded(3)],
+        asleep: false,
+    }])
+    .expect("wake row_a flushes deferred nested cancel");
+    assert!(
+        !inner_dirty.has_deferred_gesture_cancel(),
+        "deferred cancel must flush when row_a wakes"
+    );
+    outer_sm.with_instance_mut(|m| m.pointer_up(hit, 3, PointerButton::Primary));
+    let stale_after_wake = inner_sm.borrow_mut().take_presses();
+    assert!(
+        stale_after_wake.is_empty(),
+        "deferred cancel on wake must prevent stale tap: {stale_after_wake:?}"
+    );
+
+    // Also verify deferred cancel drains directly on the next nested machine
+    // entry even before waking row_a.
+    outer_sm.with_instance_mut(|m| m.pointer_down(hit, 4, PointerButton::Primary));
+    {
+        let _active_borrow = inner_sm.borrow();
+        live.apply(&[Command::Sleep {
+            ids: vec![ObjectRef::Loaded(3)],
+            asleep: true,
+        }])
+        .expect("sleep second time while nested machine is borrowed");
+        assert!(inner_dirty.has_deferred_gesture_cancel());
+    }
+    inner_sm
+        .borrow_mut()
+        .pointer_up(hit, 4, PointerButton::Primary);
+    assert!(
+        !inner_dirty.has_deferred_gesture_cancel(),
+        "direct pointer_up entry must drain deferred cancel first"
+    );
+    let stale_direct = inner_sm.borrow_mut().take_presses();
+    assert!(
+        stale_direct.is_empty(),
+        "deferred cancel on direct entry must prevent stale tap: {stale_direct:?}"
+    );
 }
 
 /// 10. P1 #1/#2/#3: Bulk sleeping and waking many sibling rows under one parent

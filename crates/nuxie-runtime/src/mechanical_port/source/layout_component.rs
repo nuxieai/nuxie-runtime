@@ -1320,15 +1320,29 @@ impl LayoutComponent {
         Self::flag_across_artboards(object, |layout| layout.is_sleeping())
     }
     /// Our layer (UNIV-7604, stage 8): whether `artboard` itself is mounted
-    /// inside a sleeping box in any enclosing artboard.
+    /// inside a sleeping box in any enclosing artboard. Skips component-parent
+    /// walks in any enclosing artboard that has no sleeping roots.
     pub(crate) fn is_artboard_within_sleeping(artboard: &CoreHandle) -> bool {
-        let Some(host) = artboard
+        let mut current = artboard.clone();
+        while let Some(host) = current
             .artboard_dirty_handle()
             .and_then(|state| state.host())
-        else {
-            return false;
-        };
-        Self::is_within_sleeping(&host)
+        {
+            let Some(parent_board) = host
+                .with(|object| object.as_component().and_then(|c| c.artboard_handle()))
+                .flatten()
+            else {
+                return false;
+            };
+            if crate::mechanical_port::source::artboard::Artboard::has_sleeping_handle(
+                &parent_board,
+            ) && Self::is_within_sleeping_in_artboard(&host)
+            {
+                return true;
+            }
+            current = parent_board;
+        }
+        false
     }
     /// Our layer (UNIV-7604, stage 8): whether `object` is a leaving or sleeping
     /// box (or inside one) across the artboards it is mounted in.

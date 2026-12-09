@@ -838,6 +838,8 @@ pub const NUX_SCENE_COMMAND_TAG_BIND: u16 = 9;
 pub const NUX_SCENE_COMMAND_TAG_INPUT: u16 = 10;
 pub const NUX_SCENE_COMMAND_TAG_FIRE: u16 = 11;
 pub const NUX_SCENE_COMMAND_TAG_SLEEP: u16 = 12;
+pub const NUX_SCENE_COMMAND_TAG_BEGIN_FLIGHTS: u16 = 13;
+pub const NUX_SCENE_COMMAND_TAG_END_FLIGHTS: u16 = 14;
 /// Object reference kinds, in a buffer and in `NuxSceneCommandObject`: none
 /// (where a command takes none), an object the instance was loaded with by
 /// its table index, an object created by command by its id.
@@ -879,6 +881,8 @@ const _: () = {
     assert!(NUX_SCENE_COMMAND_TAG_INPUT == buffer::TAG_INPUT);
     assert!(NUX_SCENE_COMMAND_TAG_FIRE == buffer::TAG_FIRE);
     assert!(NUX_SCENE_COMMAND_TAG_SLEEP == buffer::TAG_SLEEP);
+    assert!(NUX_SCENE_COMMAND_TAG_BEGIN_FLIGHTS == buffer::TAG_BEGIN_FLIGHTS);
+    assert!(NUX_SCENE_COMMAND_TAG_END_FLIGHTS == buffer::TAG_END_FLIGHTS);
     assert!(NUX_SCENE_COMMAND_OBJECT_NONE == buffer::REFERENCE_NONE);
     assert!(NUX_SCENE_COMMAND_OBJECT_LOADED == buffer::REFERENCE_LOADED);
     assert!(NUX_SCENE_COMMAND_OBJECT_ID == buffer::REFERENCE_ID);

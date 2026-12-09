@@ -902,10 +902,11 @@ impl PagePlayer {
                         if drive.changed {
                             runtime_settled = false;
                             // A row step whose arriving row a round removed
-                            // cancels before the frame is drawn, as one whose
-                            // Screen left does before the advance.
+                            // cancels before the frame is drawn, and any
+                            // active surface or page flight re-poses against
+                            // the round's settled layout and frame-0 writes.
                             if let Err(error) = crate::live_move::LiveMoves::default()
-                                .prepare(&artboard.native_handle())
+                                .after_advance(&artboard.native_handle())
                             {
                                 boundary.poisoned.set(true);
                                 return failure(

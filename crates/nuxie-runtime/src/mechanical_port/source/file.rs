@@ -859,6 +859,23 @@ impl File {
         if let Some(identity) = existing_source.source_global_id() {
             let _ = new_source.set_source_global_id(identity);
         }
+        // Heal any `ScriptInputArtboard` whose cached handle was disposed or
+        // retired before this instance was committed, using `&self.artboards`
+        // directly so we never re-borrow `File`'s `RefCell`.
+        let new_objects = new_source
+            .with_downcast::<Artboard, _>(|board| board.objects().to_vec())
+            .unwrap_or_default();
+        for object in new_objects.into_iter().flatten() {
+            object.with_downcast_mut::<
+                crate::mechanical_port::source::script_input_artboard::ScriptInputArtboard,
+                _,
+            >(|input| {
+                input.refresh_referenced_artboard_from_sources(
+                    &self.artboards,
+                    &self.retired_artboards,
+                );
+            });
+        }
         self.swap_artboard_source(index, new_source, true, Outgoing::RetireWhileLive);
         true
     }

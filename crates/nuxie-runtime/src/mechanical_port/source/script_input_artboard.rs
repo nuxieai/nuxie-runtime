@@ -153,6 +153,32 @@ impl ScriptInputArtboard {
         refreshed
     }
 
+    /// Refresh a disposed or retired cached target artboard directly from an
+    /// already-borrowed `File`'s artboard tables, avoiding any `RefCell`
+    /// reborrow of `File` during `File::commit_artboard_instance`.
+    pub(crate) fn refresh_referenced_artboard_from_sources(
+        &mut self,
+        artboards: &[CoreHandle],
+        retired_artboards: &[CoreHandle],
+    ) {
+        let Some(current) = self.artboard_referencer.referenced_artboard() else {
+            return;
+        };
+        if current.is_alive() && !retired_artboards.contains(&current) {
+            return;
+        }
+        let artboard_id = self.base.artboard_id();
+        let refreshed = if artboard_id == u32::MAX {
+            None
+        } else {
+            artboards
+                .get(artboard_id as usize)
+                .filter(|handle| handle.is_alive())
+                .cloned()
+        };
+        self.artboard_referencer.set_referenced_artboard(refreshed);
+    }
+
     pub fn init_scripted_value(&mut self) {
         self.sync_referenced_artboard();
     }
@@ -273,7 +299,11 @@ impl ScriptInputArtboard {
         twin_base.copy(&self.base, &mut twin);
         twin.base = twin_base;
         twin.file = self.file.clone();
-        if let Some(referenced_artboard) = self.live_referenced_artboard() {
+        // Copy the cached handle directly without borrowing `File`: cloning can
+        // run inside `File::commit_artboard_instance` while `File` is mutably
+        // borrowed. Disposed/retired handles are refreshed from `&File` in
+        // `commit_artboard_instance` or lazily on validation/hydration.
+        if let Some(referenced_artboard) = self.artboard_referencer.referenced_artboard() {
             twin.artboard_referencer
                 .set_referenced_artboard(Some(referenced_artboard));
         }

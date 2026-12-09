@@ -240,13 +240,29 @@ impl CommittedBrowserSource {
         }
 
         // 2. Incoming asset is external (`encoded == None`).
-        if let Self::External {
-            url, source_key, ..
-        } = self
-            && !url.is_empty()
-            && (*source_key == asset.source_key || asset.source_key.is_empty())
-        {
-            return Ok(None);
+        match self {
+            Self::External {
+                url, source_key, ..
+            } if !url.is_empty()
+                && (*source_key == asset.source_key || asset.source_key.is_empty()) =>
+            {
+                return Ok(None);
+            }
+            Self::HostProvidedWithEmbedded {
+                url,
+                source_key,
+                host_resolved,
+                ..
+            } if !url.is_empty()
+                && (*source_key == asset.source_key || asset.source_key.is_empty()) =>
+            {
+                return Ok(Some(Self::External {
+                    url: url.clone(),
+                    source_key: source_key.clone(),
+                    host_resolved: *host_resolved,
+                }));
+            }
+            _ => {}
         }
 
         if asset.source_key.is_empty() {
@@ -2050,6 +2066,44 @@ mod tests {
                 source_key: "cdn://clip-v2".into(),
                 host_resolved: true,
             }
+        );
+
+        // 4. Starting from HostProvidedWithEmbedded { host_resolved: true },
+        // clearing embedded bytes with the SAME source_key transitions cleanly
+        // to External while preserving the host-resolved URL!
+        file.with_file_mut(|f| {
+            f.register_video(
+                "clip",
+                Some(b"ftypmp42-v2"),
+                "cdn://clip-v2",
+                "video/mp4",
+                320.0,
+                180.0,
+            )
+            .expect("seed embedded bytes");
+        });
+        let host_embedded = CommittedBrowserSource::from_external(
+            "https://signed.example/clip-v2.mp4".into(),
+            read_video_asset_source(&video),
+        );
+        assert!(matches!(
+            host_embedded,
+            CommittedBrowserSource::HostProvidedWithEmbedded {
+                host_resolved: true,
+                ..
+            }
+        ));
+        file.with_file_mut(|f| {
+            f.register_video("clip", None, "cdn://clip-v2", "video/mp4", 320.0, 180.0)
+                .expect("clear embedded bytes with same source_key");
+        });
+        assert_eq!(
+            host_embedded.resolve_replacement(&video, None),
+            Ok(Some(CommittedBrowserSource::External {
+                url: "https://signed.example/clip-v2.mp4".into(),
+                source_key: "cdn://clip-v2".into(),
+                host_resolved: true,
+            }))
         );
     }
 }

@@ -295,13 +295,29 @@ impl CommittedFileSource {
         }
 
         // 2. Incoming asset is external (`encoded == None`).
-        if let Self::External {
-            path, source_key, ..
-        } = self
-            && !path.is_empty()
-            && (*source_key == asset.source_key || asset.source_key.is_empty())
-        {
-            return Ok(None);
+        match self {
+            Self::External {
+                path, source_key, ..
+            } if !path.is_empty()
+                && (*source_key == asset.source_key || asset.source_key.is_empty()) =>
+            {
+                return Ok(None);
+            }
+            Self::HostProvidedWithEmbedded {
+                path,
+                source_key,
+                host_resolved,
+                ..
+            } if !path.is_empty()
+                && (*source_key == asset.source_key || asset.source_key.is_empty()) =>
+            {
+                return Ok(Some(Self::External {
+                    path: path.clone(),
+                    source_key: source_key.clone(),
+                    host_resolved: *host_resolved,
+                }));
+            }
+            _ => {}
         }
 
         if asset.source_key.is_empty() {

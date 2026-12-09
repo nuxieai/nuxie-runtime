@@ -1079,4 +1079,93 @@ mod tests {
         assert_eq!(calls.get(), 2);
         assert_eq!(player.source.path(), "https://signed.example/clip-v2.mp4");
     }
+
+    #[test]
+    fn apple_host_provided_with_embedded_preserves_path_when_same_key_clears_bytes() {
+        let runtime_file = RuntimeFile::from_fixture_records(vec![
+            record("Backboard", &[]),
+            record(
+                "VideoAsset",
+                &[
+                    (203, FixtureValue::String("clip".into())),
+                    (60000, FixtureValue::String("cdn://clip-v1".into())),
+                ],
+            ),
+            record("Artboard", &[]),
+            record(
+                "Video",
+                &[
+                    (5, FixtureValue::Uint(0)),
+                    (206, FixtureValue::Uint(0)),
+                    (60003, FixtureValue::Uint(1)),
+                    (60011, FixtureValue::Uint(1)),
+                ],
+            ),
+        ])
+        .unwrap();
+        let bytes = encode_runtime_file(&runtime_file).unwrap();
+        let mut factory = PersistentFactory::new(RecordingFactory::new());
+        let file = File::import(
+            &bytes,
+            RuntimeFactoryHandle::from_factory(&mut factory).unwrap(),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        file.with_file_mut(|f| {
+            f.register_video(
+                "clip",
+                Some(b"ftypmp42-embedded-v1"),
+                "cdn://clip-v1",
+                "video/mp4",
+                120.0,
+                80.0,
+            )
+            .expect("seed embedded v1");
+        });
+        let artboard = file.with_file(File::artboard_default).expect("artboard");
+        let video = artboard.with_artboard(|b| {
+            b.objects()
+                .iter()
+                .flatten()
+                .find(|o| o.is_type_of(Video::TYPE_KEY))
+                .cloned()
+                .expect("video handle")
+        });
+
+        let mut player = AppleScenePlayer::open(
+            video.clone(),
+            "https://signed.example/clip-v1.mp4",
+            1024 * 1024,
+        )
+        .unwrap();
+        assert!(matches!(
+            player.source,
+            crate::source::CommittedFileSource::HostProvidedWithEmbedded {
+                host_resolved: true,
+                ..
+            }
+        ));
+
+        // Clearing embedded bytes via register_video(..., None, same_source_key)
+        // transitions cleanly to External while preserving the host-resolved URL!
+        file.with_file_mut(|f| {
+            f.register_video("clip", None, "cdn://clip-v1", "video/mp4", 120.0, 80.0)
+                .expect("clear embedded bytes with same key");
+        });
+        player.refresh_source_if_replaced().unwrap();
+        assert!(matches!(
+            player.source,
+            crate::source::CommittedFileSource::External {
+                host_resolved: true,
+                ..
+            }
+        ));
+        assert_eq!(player.source.path(), "https://signed.example/clip-v1.mp4");
+        assert_ne!(
+            video.with_downcast::<Video, _>(|v| v.playback.state()),
+            Some(nuxie_runtime::video::playback::PlaybackState::Failed)
+        );
+    }
 }

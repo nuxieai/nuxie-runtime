@@ -28,6 +28,7 @@ pub enum NodeKind {
     Other = 15,
     CssStyle = 16,
     PaintColor = 17,
+    TextStyleFeature = 18,
 }
 
 impl NodeKind {
@@ -72,6 +73,9 @@ impl NodeKind {
         }
         if def.is_a("TextStyleAxis") {
             return Some(Self::TextStyleAxis);
+        }
+        if def.is_a("TextStyleFeature") {
+            return Some(Self::TextStyleFeature);
         }
         if def.is_a("TextStyle") {
             return Some(Self::TextStyle);

@@ -4,24 +4,31 @@
 //! `Rc`/`RefCell`, zero full-scene rebuilds when only one stacking context
 //! changed.
 
-use nux_kernels::math::raw_path::RawPath;
-use nuxie_render_api::{Factory, FillRule, Mat2D as RenderMat2D, RenderPath, Renderer};
+use nuxie_render_api::{Factory, Mat2D as RenderMat2D, Renderer};
 
-use crate::id::{BoxId, NodeIdx, ShapeId, StackingCtxId};
+use crate::id::{BoxId, ImageId, NodeIdx, ShapeId, StackingCtxId, TextId};
 use crate::layout::LayoutTable;
+use crate::media::MediaTable;
 use crate::shape::ShapeTable;
+use crate::text::TextTable;
 use crate::transform::TransformTable;
 use crate::tree::{NodeFlags, NodeKind, TreeTable};
 
 /// Compact draw operation stored inside a [`StackingCtx`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DrawOp {
-    /// Push a rectangular clip for a clipping `LayoutComponent` box.
+    /// Draw a CSS box's own background/border paints with its rounded border-box path.
+    BoxPaint { node: NodeIdx, box_id: BoxId },
+    /// Push a clip for a clipping `LayoutComponent` box (supports CSS elliptical radii).
     PushClipBox { node: NodeIdx, box_id: BoxId },
     /// Pop the matching clip pushed by `PushClipBox`.
     PopClip,
     /// Draw a vector shape (`ShapeId` + owning `NodeIdx`).
     Shape { node: NodeIdx, shape_id: ShapeId },
+    /// Draw a shaped rich text node (`TextId` + owning `NodeIdx`).
+    Text { node: NodeIdx, text_id: TextId },
+    /// Draw a bitmap/GPU image (`ImageId` + owning `NodeIdx`).
+    Image { node: NodeIdx, image_id: ImageId },
     /// Recurse into a child stacking context.
     ChildCtx(StackingCtxId),
 }
@@ -36,7 +43,10 @@ struct StackingCtx {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DrawStats {
     pub ctxs_rebuilt: usize,
+    pub boxes_drawn: usize,
     pub shapes_drawn: usize,
+    pub texts_drawn: usize,
+    pub images_drawn: usize,
     pub clips_pushed: usize,
 }
 
@@ -44,8 +54,6 @@ pub struct DrawStats {
 pub struct DrawOrder {
     ctxs: Vec<StackingCtx>,
     dirty_ctxs: Vec<StackingCtxId>,
-    clip_scratch_raw: RawPath,
-    clip_scratch_render: Option<Box<dyn RenderPath>>,
 }
 
 impl DrawOrder {
@@ -57,8 +65,6 @@ impl DrawOrder {
                 dirty: true,
             }],
             dirty_ctxs: vec![StackingCtxId::ROOT],
-            clip_scratch_raw: RawPath::default(),
-            clip_scratch_render: None,
         }
     }
 
@@ -79,7 +85,7 @@ impl DrawOrder {
 
     /// Rebuild only stacking contexts whose `dirty == true` by walking their
     /// local subtree down to child stacking-context boundaries.
-    pub fn rebuild_dirty(&mut self, tree: &TreeTable) -> usize {
+    pub fn rebuild_dirty(&mut self, tree: &TreeTable, layout: &LayoutTable) -> usize {
         if self.dirty_ctxs.is_empty() {
             return 0;
         }
@@ -106,7 +112,7 @@ impl DrawOrder {
                 Some(ctx) => std::mem::take(&mut ctx.items),
                 None => continue,
             };
-            collect_subtree_ops(tree, owner, ctx_id, &mut items);
+            collect_subtree_ops(tree, layout, owner, ctx_id, &mut items);
             if let Some(ctx) = self.ctxs.get_mut(ci) {
                 ctx.items = items;
             }
@@ -117,20 +123,22 @@ impl DrawOrder {
     }
 
     /// Rebuild dirty contexts and emit draw calls directly into `renderer`.
+    #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &mut self,
         tree: &TreeTable,
         transforms: &TransformTable,
-        layout: &LayoutTable,
+        layout: &mut LayoutTable,
         shapes: &mut ShapeTable,
+        texts: &TextTable,
+        media: &MediaTable,
         renderer: &mut dyn Renderer,
         factory: &mut dyn Factory,
     ) -> DrawStats {
-        let ctxs_rebuilt = self.rebuild_dirty(tree);
+        let ctxs_rebuilt = self.rebuild_dirty(tree, layout);
         let mut stats = DrawStats {
             ctxs_rebuilt,
-            shapes_drawn: 0,
-            clips_pushed: 0,
+            ..DrawStats::default()
         };
         self.draw_ctx(
             StackingCtxId::ROOT,
@@ -138,6 +146,8 @@ impl DrawOrder {
             transforms,
             layout,
             shapes,
+            texts,
+            media,
             renderer,
             factory,
             &mut stats,
@@ -151,8 +161,10 @@ impl DrawOrder {
         ctx_id: StackingCtxId,
         tree: &TreeTable,
         transforms: &TransformTable,
-        layout: &LayoutTable,
+        layout: &mut LayoutTable,
         shapes: &mut ShapeTable,
+        texts: &TextTable,
+        media: &MediaTable,
         renderer: &mut dyn Renderer,
         factory: &mut dyn Factory,
         stats: &mut DrawStats,
@@ -170,31 +182,66 @@ impl DrawOrder {
                 break;
             };
             match op {
+                DrawOp::BoxPaint { node, box_id } => {
+                    let flags = tree.flags(node);
+                    if flags.intersects(NodeFlags::ASLEEP)
+                        || flags.intersects(NodeFlags::COLLAPSED)
+                        || flags.intersects(NodeFlags::HIDDEN_IN_PLACE)
+                    {
+                        continue;
+                    }
+                    let opacity = transforms.render_opacity(node);
+                    if opacity <= 0.0 {
+                        continue;
+                    }
+                    let paint_count = layout.box_paints(box_id).len();
+                    if paint_count == 0 {
+                        continue;
+                    }
+                    for pi in 0..paint_count {
+                        if let Some(&paint_id) = layout.box_paints(box_id).get(pi)
+                            && shapes.paint(paint_id).is_some_and(|p| p.visible)
+                        {
+                            shapes.ensure_paint_opacity(paint_id, opacity, factory);
+                        }
+                    }
+                    let world = transforms.world(node);
+                    layout.ensure_box_render_path(box_id, factory);
+                    let Some(render_path) = layout.box_render_path(box_id) else {
+                        continue;
+                    };
+                    let mut drew_any = false;
+                    for &paint_id in layout.box_paints(box_id) {
+                        let Some(paint) = shapes.paint(paint_id) else {
+                            continue;
+                        };
+                        if !paint.visible {
+                            continue;
+                        }
+                        let Some(render_paint) = paint.render_paint.as_deref() else {
+                            continue;
+                        };
+                        renderer.save();
+                        renderer.transform(RenderMat2D(*world.values()));
+                        renderer.draw_path(render_path, render_paint);
+                        renderer.restore();
+                        drew_any = true;
+                    }
+                    if drew_any {
+                        stats.boxes_drawn = stats.boxes_drawn.saturating_add(1);
+                    }
+                }
                 DrawOp::PushClipBox { node, box_id } => {
                     renderer.save();
-                    let rect = layout.solved_rect(box_id);
                     let world = transforms.world(node);
-                    self.clip_scratch_raw.rewind();
-                    self.clip_scratch_raw.move_to(0.0, 0.0);
-                    self.clip_scratch_raw.line_to(rect.width, 0.0);
-                    self.clip_scratch_raw.line_to(rect.width, rect.height);
-                    self.clip_scratch_raw.line_to(0.0, rect.height);
-                    self.clip_scratch_raw.close();
-                    let clip_rp = self
-                        .clip_scratch_render
-                        .get_or_insert_with(|| factory.make_empty_render_path());
-                    clip_rp.rewind();
-                    clip_rp.fill_rule(FillRule::NonZero);
-                    clip_rp.add_raw_path(self.clip_scratch_raw.as_render_path_ref());
-                    renderer.transform(RenderMat2D(*world.values()));
-                    renderer.clip_path(clip_rp.as_ref());
-                    // Restore transform back to parent space? No: save/transform/clip_path
-                    // keeps transform for clip only if we restore & re-save, or clip in world space.
-                    // In Rive, clip paths are emitted in artboard space (transform applied directly).
-                    // Undo the local transform so child shapes apply their own world transforms cleanly!
-                    let mut inv = nux_kernels::math::mat2d::Mat2D::default();
-                    if world.invert(&mut inv) {
-                        renderer.transform(RenderMat2D(*inv.values()));
+                    layout.ensure_box_render_path(box_id, factory);
+                    if let Some(clip_rp) = layout.box_render_path(box_id) {
+                        renderer.transform(RenderMat2D(*world.values()));
+                        renderer.clip_path(clip_rp);
+                        let mut inv = nux_kernels::math::mat2d::Mat2D::default();
+                        if world.invert(&mut inv) {
+                            renderer.transform(RenderMat2D(*inv.values()));
+                        }
                     }
                     stats.clips_pushed = stats.clips_pushed.saturating_add(1);
                 }
@@ -259,9 +306,94 @@ impl DrawOrder {
                         stats.shapes_drawn = stats.shapes_drawn.saturating_add(1);
                     }
                 }
+                DrawOp::Text { node, text_id } => {
+                    let flags = tree.flags(node);
+                    if flags.intersects(NodeFlags::ASLEEP)
+                        || flags.intersects(NodeFlags::COLLAPSED)
+                        || flags.intersects(NodeFlags::HIDDEN_IN_PLACE)
+                    {
+                        continue;
+                    }
+                    let opacity = transforms.render_opacity(node);
+                    if opacity <= 0.0 {
+                        continue;
+                    }
+                    let Some(text) = texts.text(text_id) else {
+                        continue;
+                    };
+                    if text.render_styles.is_empty() {
+                        continue;
+                    }
+                    let world = transforms.world(node);
+                    let mut drew_any = false;
+                    for rs in &text.render_styles {
+                        if !rs.has_glyphs {
+                            continue;
+                        }
+                        let Some(render_path) = rs.render_path.as_deref() else {
+                            continue;
+                        };
+                        let paints = texts.style_paints(rs.style_id);
+                        for &paint_id in paints {
+                            if shapes.paint(paint_id).is_some_and(|p| p.visible) {
+                                shapes.ensure_paint_opacity(paint_id, opacity, factory);
+                            }
+                        }
+                        for &paint_id in paints {
+                            let Some(paint) = shapes.paint(paint_id) else {
+                                continue;
+                            };
+                            if !paint.visible {
+                                continue;
+                            }
+                            let Some(render_paint) = paint.render_paint.as_deref() else {
+                                continue;
+                            };
+                            renderer.save();
+                            renderer.transform(RenderMat2D(*world.values()));
+                            renderer.draw_path(render_path, render_paint);
+                            renderer.restore();
+                            drew_any = true;
+                        }
+                    }
+                    if drew_any {
+                        stats.texts_drawn = stats.texts_drawn.saturating_add(1);
+                    }
+                }
+                DrawOp::Image { node, image_id } => {
+                    let flags = tree.flags(node);
+                    if flags.intersects(NodeFlags::ASLEEP)
+                        || flags.intersects(NodeFlags::COLLAPSED)
+                        || flags.intersects(NodeFlags::HIDDEN_IN_PLACE)
+                    {
+                        continue;
+                    }
+                    let opacity = transforms.render_opacity(node);
+                    if opacity <= 0.0 {
+                        continue;
+                    }
+                    let Some(entry) = media.image(image_id) else {
+                        continue;
+                    };
+                    let world = transforms.world(node);
+                    let Some((render_image, xform)) = media.draw_transform(image_id, world) else {
+                        continue;
+                    };
+                    renderer.save();
+                    renderer.transform(RenderMat2D(*xform.values()));
+                    renderer.draw_image(
+                        Some(render_image),
+                        entry.sampler,
+                        entry.blend_mode,
+                        opacity,
+                    );
+                    renderer.restore();
+                    stats.images_drawn = stats.images_drawn.saturating_add(1);
+                }
                 DrawOp::ChildCtx(child_ctx) => {
                     self.draw_ctx(
-                        child_ctx, tree, transforms, layout, shapes, renderer, factory, stats,
+                        child_ctx, tree, transforms, layout, shapes, texts, media, renderer,
+                        factory, stats,
                     );
                 }
             }
@@ -277,6 +409,7 @@ impl Default for DrawOrder {
 
 fn collect_subtree_ops(
     tree: &TreeTable,
+    layout: &LayoutTable,
     parent: NodeIdx,
     current_ctx: StackingCtxId,
     out: &mut Vec<DrawOp>,
@@ -290,21 +423,46 @@ fn collect_subtree_ops(
                 out.push(DrawOp::ChildCtx(child_ctx));
             } else {
                 let kind = tree.kind(child);
-                let pushed_clip = kind == NodeKind::Box && flags.contains(NodeFlags::CLIPS);
+                let pushed_clip = kind == NodeKind::Box
+                    && (flags.contains(NodeFlags::CLIPS)
+                        || layout.box_clips_overflow(BoxId(tree.payload(child))));
+                if kind == NodeKind::Box {
+                    let box_id = BoxId(tree.payload(child));
+                    if !layout.box_paints(box_id).is_empty() {
+                        out.push(DrawOp::BoxPaint {
+                            node: child,
+                            box_id,
+                        });
+                    }
+                }
                 if pushed_clip {
                     out.push(DrawOp::PushClipBox {
                         node: child,
                         box_id: BoxId(tree.payload(child)),
                     });
                 }
-                if kind == NodeKind::Shape {
-                    out.push(DrawOp::Shape {
-                        node: child,
-                        shape_id: ShapeId(tree.payload(child)),
-                    });
+                match kind {
+                    NodeKind::Shape => {
+                        out.push(DrawOp::Shape {
+                            node: child,
+                            shape_id: ShapeId(tree.payload(child)),
+                        });
+                    }
+                    NodeKind::Text => {
+                        out.push(DrawOp::Text {
+                            node: child,
+                            text_id: TextId(tree.payload(child)),
+                        });
+                    }
+                    NodeKind::Image => {
+                        out.push(DrawOp::Image {
+                            node: child,
+                            image_id: ImageId(tree.payload(child)),
+                        });
+                    }
+                    _ => {}
                 }
-                // Recurse into containers (boxes, nodes, shapes don't need recursion for draw ops
-                // except nested shapes/nodes under boxes/nodes).
+                // Skip leaf/metadata subtrees whose children don't emit independent draw ops.
                 if !matches!(
                     kind,
                     NodeKind::CssStyle
@@ -312,8 +470,14 @@ fn collect_subtree_ops(
                         | NodeKind::Path
                         | NodeKind::Paint
                         | NodeKind::PaintColor
+                        | NodeKind::Text
+                        | NodeKind::TextStyle
+                        | NodeKind::TextRun
+                        | NodeKind::TextStyleAxis
+                        | NodeKind::TextStyleFeature
+                        | NodeKind::Image
                 ) {
-                    collect_subtree_ops(tree, child, current_ctx, out);
+                    collect_subtree_ops(tree, layout, child, current_ctx, out);
                 }
                 if pushed_clip {
                     out.push(DrawOp::PopClip);

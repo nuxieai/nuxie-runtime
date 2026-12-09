@@ -1208,7 +1208,7 @@ impl CommandServer {
                     let request_id: u64 = self.command_queue.read();
                     let font = self.command_queue.pop_external_font();
                     lock.unlock();
-                    if let Some(font) = font.as_ref().and_then(HbFont::from_raw_text) {
+                    if let Some(font) = font.as_ref().map(|font| font.native_handle()) {
                         self.assets.fonts.insert(handle, font);
                         let mut messages = self.command_queue.message_lock();
                         messages.write(Message::FontDecoded);

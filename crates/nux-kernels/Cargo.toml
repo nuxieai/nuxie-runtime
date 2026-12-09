@@ -13,8 +13,13 @@ tools = []
 
 [dependencies]
 bytemuck = { version = "1.24", features = ["derive"] }
+harfrust = "0.12"
 nuxie-render-api = { path = "../nuxie-render-api" }
+skrifa = "0.45.1"
 taffy = { version = "=0.15.0", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid", "block_layout", "content_size", "detailed_layout_info"] }
+unicode-bidi = "0.3.18"
+unicode-properties = { version = "0.1.4", default-features = false, features = ["general-category"] }
+unicode-script = "0.5.8"
 
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
 libc = "0.2"

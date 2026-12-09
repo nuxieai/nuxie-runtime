@@ -7,17 +7,21 @@
 pub mod draw_order;
 pub mod id;
 pub mod layout;
+pub mod media;
 pub mod nxcb;
 pub mod scene;
 pub mod shape;
+pub mod text;
 pub mod transform;
 pub mod tree;
 
 pub use draw_order::{DrawOp, DrawOrder, DrawStats};
 pub use id::{
-    BoxId, CommandId, NodeId, NodeIdx, ObjectRef, PaintId, PathId, ShapeId, StackingCtxId,
+    BoxId, CommandId, ImageId, NodeId, NodeIdx, ObjectRef, PaintId, PathId, ShapeId, StackingCtxId,
+    TextId, TextRunId, TextStyleId,
 };
 pub use layout::{LayoutRect, LayoutSolveStats, LayoutTable};
+pub use media::{ImageFit, MediaTable};
 pub use nxcb::{
     BorrowedValue, CommandIter, CommandRecord, CommandStream, DecodeError, DecodeProblem,
     NxcbBuilder, SCHEMA_DIGEST, TargetSlice,
@@ -25,6 +29,7 @@ pub use nxcb::{
 pub use scene::{
     AdvanceStats, ApplyError, BatchError, BatchProblem, BatchReceipt, FrameDrawStats, Scene,
 };
-pub use shape::{PaintKind, PathKind, ShapeRebuildStats, ShapeTable};
+pub use shape::{PaintKind, PaintOwner, PathKind, ShapeRebuildStats, ShapeTable};
+pub use text::{TextRebuildStats, TextTable};
 pub use transform::TransformTable;
 pub use tree::{ChildIter, DirtyBits, NodeFlags, NodeKind, TreeTable};

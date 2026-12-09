@@ -676,3 +676,80 @@ fn differential_shape_draw_stream_parity() {
         "draw stream mismatch:\ndod={dod_drawn:#?}\nlegacy={legacy_drawn:#?}"
     );
 }
+
+#[test]
+fn real_harfrust_text_shapes_once_across_layout_and_resize_and_draws_glyphs() {
+    use nux_engine::text::{
+        PROP_TEXT_RUN_STYLE_ID, PROP_TEXT_RUN_TEXT, PROP_TEXT_STYLE_FONT_SIZE, TYPE_TEXT,
+        TYPE_TEXT_RUN, TYPE_TEXT_STYLE,
+    };
+    use nux_kernels::text::font_hb::HbFont;
+
+    const ROBOTO: &[u8] = include_bytes!("../../../fixtures/fonts/roboto-input.ttf");
+    let font = HbFont::decode(ROBOTO).expect("roboto decodes");
+
+    let mut dod = Scene::with_size(200.0, 400.0);
+    dod.set_default_font(font);
+    dod.set_root_css_property(css_keys::DISPLAY, BorrowedValue::Unsigned(1));
+    dod.set_root_css_property(css_keys::FLEX_DIRECTION, BorrowedValue::Unsigned(2));
+
+    let mut b = NxcbBuilder::new();
+    b.create(1, TYPE_LAYOUT_COMPONENT, Some(ROOT_DOD), None)
+        .create(2, css_keys::LAYOUT_CSS_STYLE, Some(DodRef::Id(1)), None)
+        .set_unsigned(DodRef::Id(2), css_keys::DISPLAY, 1)
+        .set_unsigned(DodRef::Id(2), css_keys::FLEX_DIRECTION, 2)
+        .set_unsigned(DodRef::Id(2), css_keys::WIDTH_KIND, 1)
+        .set_number(DodRef::Id(2), css_keys::WIDTH_KIND + 1, 110.0)
+        .create(3, TYPE_TEXT, Some(DodRef::Id(1)), None)
+        .create(4, TYPE_TEXT_STYLE, Some(DodRef::Id(3)), None)
+        .set_number(DodRef::Id(4), PROP_TEXT_STYLE_FONT_SIZE, 18.0)
+        .create(5, TYPE_FILL, Some(DodRef::Id(4)), None)
+        .create(6, TYPE_SOLID_COLOR, Some(DodRef::Id(5)), None)
+        .set_color(DodRef::Id(6), PROP_SOLID_COLOR_VALUE, 0xFF22_3344)
+        .create(7, TYPE_TEXT_RUN, Some(DodRef::Id(3)), None)
+        .set_id(DodRef::Id(7), PROP_TEXT_RUN_STYLE_ID, DodRef::Id(4))
+        .set_text(
+            DodRef::Id(7),
+            PROP_TEXT_RUN_TEXT,
+            "HarfRust shapes once across Taffy layout probes",
+        );
+    dod.apply_command_buffer(&b.finish()).expect("build text");
+
+    let before = HbFont::test_shape_count();
+    dod.advance(1.0 / 60.0);
+    let after_layout = HbFont::test_shape_count();
+    assert_eq!(
+        after_layout - before,
+        1,
+        "HarfRust must shape exactly once across all Taffy width probes"
+    );
+
+    let narrow = dod.layout_rect(DodRef::Id(3)).expect("narrow rect");
+    assert!(narrow.width > 0.0 && narrow.width <= 110.0 + 0.5);
+    assert!(narrow.height > 30.0, "expected multi-line wrap: {narrow:?}");
+
+    let mut factory = RecordingFactory::new();
+    let mut renderer = factory.make_renderer();
+    let stats = dod.draw(&mut renderer, &mut factory);
+    assert_eq!(stats.texts.texts_rebuilt, 1);
+    assert_eq!(stats.draw.texts_drawn, 1);
+    assert_eq!(HbFont::test_shape_count() - before, 1);
+    let canonical = factory.canonical_recording().stream().to_owned();
+    assert!(
+        canonical.contains("drawPath ") && canonical.contains("color=0xff223344"),
+        "expected glyph drawPath with text fill color:\n{canonical}"
+    );
+
+    // Widen container -> re-breaks lines & updates height with ZERO extra HarfRust calls!
+    let mut widen = NxcbBuilder::new();
+    widen.set_number(DodRef::Id(2), css_keys::WIDTH_KIND + 1, 500.0);
+    dod.apply_command_buffer(&widen.finish()).expect("widen");
+    dod.advance(1.0 / 60.0);
+    let wide = dod.layout_rect(DodRef::Id(3)).expect("wide rect");
+    assert!(wide.height < narrow.height);
+    assert_eq!(
+        HbFont::test_shape_count() - before,
+        1,
+        "container resize must reuse shaped paragraphs without calling HarfRust"
+    );
+}

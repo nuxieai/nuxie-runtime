@@ -1393,10 +1393,15 @@ name = "nux-kernels"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "harfrust",
  "libc",
  "nuxie-render-api",
  "nuxie-schema",
+ "skrifa",
  "taffy",
+ "unicode-bidi",
+ "unicode-properties",
+ "unicode-script",
 ]
 
 [[package]]

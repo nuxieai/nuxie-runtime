@@ -101,6 +101,7 @@ pub struct ScriptedObject {
     failed_script_property_cleanups: Vec<Rc<dyn Fn()>>,
     data_context: Option<RuntimeDataContextHandle>,
     in_update_phase: bool,
+    inputs_hydrated: bool,
     user_init_done: bool,
     disposed: bool,
     implemented_methods: u32,
@@ -153,6 +154,7 @@ impl Default for ScriptedObject {
             failed_script_property_cleanups: Vec::new(),
             data_context: None,
             in_update_phase: false,
+            inputs_hydrated: false,
             user_init_done: false,
             disposed: false,
             implemented_methods: 0,
@@ -476,6 +478,10 @@ impl ScriptedObject {
             });
         }
         owner.with_mut(|owner| {
+            owner
+                .as_scripted_object_mut()
+                .expect("a scripted owner keeps its type")
+                .inputs_hydrated = true;
             use crate::mechanical_port::source::scripted::{
                 scripted_data_converter::ScriptedDataConverter,
                 scripted_drawable::ScriptedDrawable, scripted_layout::ScriptedLayout,
@@ -888,6 +894,31 @@ impl ScriptedObject {
         }
     }
 
+    pub fn clear_artboard_input_occurrence(owner: &CoreHandle, name: String) {
+        use crate::scripting::ScriptCoreString;
+        let instance = owner
+            .with(|owner| {
+                owner
+                    .as_scripted_object()
+                    .filter(|scripted| scripted.self_ref != 0)
+                    .and_then(|scripted| scripted.runtime_instance())
+            })
+            .flatten();
+        let Some(instance) = instance else {
+            return;
+        };
+        let assigned = instance
+            .borrow_mut()
+            .set_input_core(
+                &ScriptCoreString::from_bytes(name.into_bytes()),
+                RuntimeScriptValue::Nil,
+            )
+            .is_ok();
+        if assigned {
+            Self::add_input_dirt(owner);
+        }
+    }
+
     pub fn install_script_instance(
         &mut self,
         instance: Box<dyn RuntimeScriptInstance>,
@@ -903,6 +934,7 @@ impl ScriptedObject {
         self.runtime_vm = Some(vm);
         self.self_ref = 1;
         self.context_ref = 1;
+        self.inputs_hydrated = false;
         self.user_init_done = false;
         self.disposed = false;
     }
@@ -1032,6 +1064,7 @@ impl ScriptedObject {
             vm.unregister_scripted_object(&owner);
         }
         self.runtime_vm = None;
+        self.inputs_hydrated = false;
         self.user_init_done = false;
         self.callback_update_requested = false;
         self.disposed = true;
@@ -1039,6 +1072,7 @@ impl ScriptedObject {
     pub fn reinit(&mut self) {
         self.script_dispose();
         self.disposed = false;
+        self.inputs_hydrated = false;
         self.user_init_done = false
     }
 
@@ -1053,6 +1087,7 @@ impl ScriptedObject {
             vm.unregister_scripted_object(&owner);
         }
         self.runtime_vm = None;
+        self.inputs_hydrated = false;
         self.user_init_done = false;
     }
 
@@ -1064,6 +1099,7 @@ impl ScriptedObject {
             self.script_dispose();
         }
         self.disposed = false;
+        self.inputs_hydrated = false;
         self.user_init_done = false;
     }
 
@@ -1073,6 +1109,7 @@ impl ScriptedObject {
         self.failed_script_property_cleanups.push(cleanup);
     }
     pub fn reset_lua_init(&mut self) {
+        self.inputs_hydrated = false;
         self.user_init_done = false;
     }
     pub fn script_asset(&self) -> Option<CoreHandle> {
@@ -1333,6 +1370,10 @@ impl ScriptedObject {
         self.runtime_vm = None;
         self.self_ref = 0;
         self.context_ref = 0;
+        self.inputs_hydrated = false;
+    }
+    pub fn inputs_hydrated(&self) -> bool {
+        self.inputs_hydrated
     }
     pub fn user_lua_init_done(&self) -> bool {
         self.user_init_done

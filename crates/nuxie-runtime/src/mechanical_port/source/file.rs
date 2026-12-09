@@ -3427,6 +3427,35 @@ impl File {
         self.asset_name_index.borrow().lookup(asset_kind, name)
     }
 
+    /// Lookup a file artboard by `name`, returning its file artboard index and
+    /// source handle when unique, `Ambiguous` when multiple artboards share
+    /// `name`, or `Missing` otherwise.
+    pub fn lookup_artboard_named(&self, name: &str) -> AssetLookup {
+        let mut found: Option<(u32, CoreHandle)> = None;
+        for (index, artboard) in self.artboards.iter().enumerate() {
+            let matches = artboard
+                .with_downcast::<Artboard, _>(|artboard| artboard.base.name() == name)
+                .unwrap_or(false);
+            if !matches {
+                continue;
+            }
+            if found.is_some() {
+                return AssetLookup::Ambiguous;
+            }
+            let Ok(index) = u32::try_from(index) else {
+                return AssetLookup::Missing;
+            };
+            if index == u32::MAX {
+                return AssetLookup::Missing;
+            }
+            found = Some((index, artboard.clone()));
+        }
+        match found {
+            Some((index, handle)) => AssetLookup::Found(index, handle),
+            None => AssetLookup::Missing,
+        }
+    }
+
     /// O(1) check whether any asset of any kind has `name`.
     pub fn has_any_asset_named(&self, name: &str) -> bool {
         self.asset_name_index.borrow().has_any(name)

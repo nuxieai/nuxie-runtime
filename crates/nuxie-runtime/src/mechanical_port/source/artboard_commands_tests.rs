@@ -10101,7 +10101,6 @@ fn refuses_kinds_tied_at_import() {
         "ScriptedTransition",
         "ScriptedPathEffect",
         "ScriptedInterpolator",
-        "ScriptInputArtboard",
         "ScriptInputViewModelProperty",
         "ViewModelInstance",
         "AudioEvent",

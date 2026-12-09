@@ -29,6 +29,7 @@ use crate::mechanical_port::source::{
             layout_sizing_style_base::LayoutSizingStyleBase,
         },
         nested_artboard_leaf_base::NestedArtboardLeafBase,
+        script_input_artboard_base::ScriptInputArtboardBase,
         script_input_boolean_base::ScriptInputBooleanBase,
         script_input_color_base::ScriptInputColorBase,
         script_input_number_base::ScriptInputNumberBase,
@@ -1513,6 +1514,7 @@ pub(super) const SET_CLASSES: &[(&str, SetClass, &[&str])] = &[
     ("PropertyTransition", SetClass::Value, &["delay", "duration", "propertyKey", "reducible"]),
     ("Rectangle", SetClass::Value, &["cornerRadiusBL", "cornerRadiusBR", "cornerRadiusTL", "cornerRadiusTR"]),
     ("RootBone", SetClass::Value, &["x", "y"]),
+    ("ScriptInputArtboard", SetClass::Value, &["artboardId"]),
     ("ScriptInputImage", SetClass::Value, &["assetId"]),
     ("ScriptInputVideo", SetClass::Value, &["assetId"]),
     ("ScrollConstraint", SetClass::Value, &["scrollOffsetX", "scrollOffsetY", "virtualizeBuffer"]),
@@ -1593,7 +1595,6 @@ pub(super) const SET_CLASSES: &[(&str, SetClass, &[&str])] = &[
     ("OpenUrlEvent", SetClass::Tree, &["targetValue", "url"]),
     ("PaintImage", SetClass::Tree, &["artboardId", "imageAssetId", "imageOffsetX", "imageOffsetY", "imageRotation", "imageSamplerFilter", "imageSamplerWrapX", "imageSamplerWrapY", "imageScaleX", "imageScaleY", "imageSizeMode"]),
     ("Rectangle", SetClass::Tree, &["linkCornerRadius"]),
-    ("ScriptInputArtboard", SetClass::Tree, &["artboardId"]),
     ("ScriptedTransition", SetClass::Tree, &["listSource"]),
     ("ScrollBarConstraint", SetClass::Tree, &["autoSize"]),
     ("ScrollConstraint", SetClass::Tree, &["dragMultiplier", "interactive", "physicsTypeValue", "scrollFlags", "snap", "threshold"]),
@@ -1729,7 +1730,9 @@ const ASSET_ID_PROPERTIES: &[(&str, &str, &str)] = &[
     // effect run the script asset this names.
     ("ScriptedDrawable", "scriptAssetId", "ScriptAsset"),
     ("ScriptedPathEffect", "scriptAssetId", "ScriptAsset"),
-    // Media script inputs name an ImageAsset or VideoAsset of the file.
+    // Media and artboard script inputs name an ImageAsset, VideoAsset, or
+    // Artboard of the file.
+    ("ScriptInputArtboard", "artboardId", "Artboard"),
     ("ScriptInputImage", "assetId", "ImageAsset"),
     ("ScriptInputVideo", "assetId", "VideoAsset"),
 ];
@@ -1743,12 +1746,14 @@ const ASSET_ID_PROPERTIES: &[(&str, &str, &str)] = &[
 const ASSET_TAKEN_AT_ATTACH: &[&str] = &["Video", "ScriptedDrawable", "ScriptedPathEffect"];
 
 /// Whether `property` on `kind` accepts `CommandValue::Asset("")` to clear its
-/// bound asset (leaving `assetId = u32::MAX` and drawing nothing): plain
-/// `Image.assetId` only, never `Video` or other asset-holding kinds (UNIV-8019).
+/// bound asset or artboard (leaving its id `u32::MAX`): plain `Image.assetId`
+/// (UNIV-8019) and `ScriptInputArtboard.artboardId`.
 pub(super) fn allows_empty_asset_clear(kind: u16, property: u16) -> bool {
-    kind == crate::mechanical_port::source::generated::shapes::image_base::ImageBase::TYPE_KEY
+    (kind == crate::mechanical_port::source::generated::shapes::image_base::ImageBase::TYPE_KEY
         && property
-            == crate::mechanical_port::source::generated::shapes::image_base::ImageBase::ASSET_ID_PROPERTY_KEY
+            == crate::mechanical_port::source::generated::shapes::image_base::ImageBase::ASSET_ID_PROPERTY_KEY)
+        || (kind == ScriptInputArtboardBase::TYPE_KEY
+            && property == ScriptInputArtboardBase::ARTBOARD_ID_PROPERTY_KEY)
 }
 
 /// Whether an existing object of `kind` keeps the asset it took when
@@ -1797,6 +1802,9 @@ pub(super) fn asset_named(
         .ok_or_else(unknown)?;
     let (lookup, has_other_kind) = file
         .with_file(|file| {
+            if asset_kind == ArtboardBase::TYPE_KEY {
+                return (file.lookup_artboard_named(name), false);
+            }
             let lookup = file.lookup_asset_named(asset_kind, name);
             let has_other_kind = matches!(lookup, AssetLookup::Missing)
                 && matches!(
@@ -1938,10 +1946,6 @@ const REFUSED_KINDS: &[(&str, &str)] = &[
         "runs a script asset, tied at import",
     ),
     (
-        "ScriptInputArtboard",
-        "names a file artboard, tied at import",
-    ),
-    (
         "ScriptInputViewModelProperty",
         "names a view model property, tied at import",
     ),
@@ -2003,6 +2007,7 @@ pub(super) fn is_script_input_kind(kind: u16) -> bool {
             | ScriptInputStringBase::TYPE_KEY
             | ScriptInputColorBase::TYPE_KEY
             | ScriptInputTriggerBase::TYPE_KEY
+            | ScriptInputArtboardBase::TYPE_KEY
             | crate::script_input_media::ScriptInputImage::TYPE_KEY
             | crate::script_input_media::ScriptInputVideo::TYPE_KEY
     )
@@ -2979,12 +2984,34 @@ impl Artboard {
         // attached: an instance's objects hold their assets when they are
         // attached, which their copies of the file's carry. The asset lists
         // it among its referencers, which a drop takes back.
+        let root_file = root.with_downcast::<Artboard, _>(Artboard::file);
         for created in &plan.creates {
             if let (Some(poster), Some(handle)) = (&created.poster, &created.handle) {
                 let set = handle.with_downcast_mut::<crate::video::Video, _>(|video| {
                     video.set_poster(poster.clone())
                 });
                 debug_assert_eq!(set, Some(true), "only a Video takes a poster ImageAsset");
+            }
+            if created.kind == ScriptInputArtboardBase::TYPE_KEY
+                && let Some(handle) = &created.handle
+            {
+                use crate::mechanical_port::source::artboard_referencer::ArtboardReferencerBehavior;
+                let wired = handle.with_downcast_mut::<
+                    crate::mechanical_port::source::script_input_artboard::ScriptInputArtboard,
+                    _,
+                >(|input| {
+                    input.set_file(root_file.clone());
+                    if let Some(source) = &created.asset {
+                        input
+                            .artboard_referencer_mut()
+                            .set_referenced_artboard(Some(source.clone()));
+                    }
+                });
+                debug_assert!(
+                    wired.is_some(),
+                    "ScriptInputArtboard handle matches its kind"
+                );
+                continue;
             }
             if let (Some(asset), Some(handle)) = (&created.asset, &created.handle) {
                 let taken =
@@ -3271,6 +3298,7 @@ impl Artboard {
                 owner.as_scripted_object().is_some_and(|scripted| {
                     scripted.self_ref() != 0
                         && scripted.runtime_instance().is_some()
+                        && scripted.inputs_hydrated()
                         && (scripted.implemented_methods() & INITS_BIT == 0
                             || scripted.user_lua_init_done())
                 })
@@ -3338,6 +3366,7 @@ impl Artboard {
             } else if is_script_input_kind(created.kind)
                 && let Some(Target::Existing(drawable, _)) = created.parent.as_ref()
                 && !hydrated_live.contains(drawable)
+                && !Self::scripted_drawable_is_live(drawable)
                 && initialized.insert(drawable.clone())
             {
                 Self::init_one_scripted_object(drawable);

@@ -537,7 +537,6 @@ fn scripted_drawable_and_input_refusals_report_expected_codes() {
         "ScriptedTransition",
         "ScriptedPathEffect",
         "ScriptedInterpolator",
-        "ScriptInputArtboard",
         "ScriptInputViewModelProperty",
     ] {
         let batch = vec![
@@ -1013,4 +1012,279 @@ fn script_input_image_and_video_refusals_report_expected_codes() {
         );
         assert_eq!(batch_problem_code(&err.problem), 87);
     }
+}
+
+// ---- ScriptInputArtboard (621) by command ----
+
+/// Minimal file carrying one ScriptAsset ("badge") and multiple Artboards:
+/// "stage" (index 0, 200x120), "card_a" (index 1, 40x30), "card_b" (index 2,
+/// 80x50), plus optional duplicate "dup" artboards when `include_duplicate` is
+/// true.
+fn scripted_artboard_input_file(include_duplicate: bool) -> Vec<u8> {
+    let mut bytes = b"RIVE".to_vec();
+    push_var_uint(&mut bytes, 7);
+    push_var_uint(&mut bytes, 0);
+    push_var_uint(&mut bytes, 991);
+    push_var_uint(&mut bytes, 0);
+    push_object(&mut bytes, "Backboard", |_| {});
+    push_object(&mut bytes, "ScriptAsset", |bytes| {
+        push_uint(bytes, "ScriptAsset", "assetId", 0);
+        push_string(bytes, "ScriptAsset", "name", "badge");
+    });
+    push_object(&mut bytes, "FileAssetContents", |bytes| {
+        push_blob(bytes, "FileAssetContents", "bytes", &[0]);
+    });
+    // Index 0: stage
+    push_object(&mut bytes, "Artboard", |bytes| {
+        push_string(bytes, "Artboard", "name", "stage");
+        push_f32(bytes, "Artboard", "width", 200.0);
+        push_f32(bytes, "Artboard", "height", 120.0);
+        push_uint(bytes, "Artboard", "styleId", 1);
+    });
+    push_object(&mut bytes, "LayoutComponentStyle", |bytes| {
+        push_uint(bytes, "LayoutComponentStyle", "parentId", 0);
+    });
+    push_object(&mut bytes, "LayoutCssStyle", |bytes| {
+        push_uint(bytes, "LayoutCssStyle", "parentId", 0);
+    });
+    // Index 1: card_a
+    push_object(&mut bytes, "Artboard", |bytes| {
+        push_string(bytes, "Artboard", "name", "card_a");
+        push_f32(bytes, "Artboard", "width", 40.0);
+        push_f32(bytes, "Artboard", "height", 30.0);
+    });
+    // Index 2: card_b
+    push_object(&mut bytes, "Artboard", |bytes| {
+        push_string(bytes, "Artboard", "name", "card_b");
+        push_f32(bytes, "Artboard", "width", 80.0);
+        push_f32(bytes, "Artboard", "height", 50.0);
+    });
+    if include_duplicate {
+        for _ in 0..2 {
+            push_object(&mut bytes, "Artboard", |bytes| {
+                push_string(bytes, "Artboard", "name", "dup");
+                push_f32(bytes, "Artboard", "width", 20.0);
+                push_f32(bytes, "Artboard", "height", 20.0);
+            });
+        }
+    }
+    bytes
+}
+
+#[test]
+fn script_input_artboard_commands_bind_rebind_clear_and_refuse() {
+    use crate::mechanical_port::source::{
+        artboard_referencer::ArtboardReferencerBehavior, script_input_artboard::ScriptInputArtboard,
+    };
+
+    let artboard_kind = kind("ScriptInputArtboard");
+    let artboard_id_prop = key("ScriptInputArtboard", "artboardId");
+    let file_bytes = scripted_artboard_input_file(true);
+    let live = Live::load(&file_bytes).expect("loads");
+
+    // 1. Create ScriptedDrawable + bound ScriptInputArtboard ("card_a" -> index 1).
+    let build = vec![
+        Command::Create {
+            id: 1,
+            kind: kind("LayoutComponent"),
+            parent: Some(ObjectRef::Loaded(0)),
+            after: None,
+        },
+        Command::Create {
+            id: 2,
+            kind: kind("LayoutComponentStyle"),
+            parent: Some(ObjectRef::Id(1)),
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(1),
+            property: key("LayoutComponent", "styleId"),
+            value: CommandValue::Id(ObjectRef::Id(2)),
+        },
+        Command::Create {
+            id: 3,
+            kind: kind("ScriptedDrawable"),
+            parent: Some(ObjectRef::Id(1)),
+            after: Some(ObjectRef::Id(2)),
+        },
+        Command::Set {
+            object: ObjectRef::Id(3),
+            property: key("ScriptedDrawable", "scriptAssetId"),
+            value: CommandValue::Asset("badge".into()),
+        },
+        Command::Create {
+            id: 4,
+            kind: artboard_kind,
+            parent: Some(ObjectRef::Id(3)),
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(4),
+            property: key("ScriptInputArtboard", "name"),
+            value: CommandValue::Text("card".into()),
+        },
+        Command::Set {
+            object: ObjectRef::Id(4),
+            property: artboard_id_prop,
+            value: CommandValue::Asset("card_a".into()),
+        },
+    ];
+    let receipt = live.apply(&build).expect("create applies");
+    assert!(receipt.rebuilt);
+    let input_handle = live.object(4);
+    let read_state = |handle: &CoreHandle| {
+        handle
+            .with_downcast::<ScriptInputArtboard, _>(|input| {
+                let referenced_name =
+                    input
+                        .artboard_referencer()
+                        .referenced_artboard()
+                        .and_then(|board| {
+                            board.with_downcast::<Artboard, _>(|board| board.base.name().to_owned())
+                        });
+                (input.base.artboard_id(), referenced_name)
+            })
+            .expect("live ScriptInputArtboard")
+    };
+    assert_eq!(read_state(&input_handle), (1, Some("card_a".to_owned())));
+
+    // 2. Live Set rebind "card_a" -> "card_b" (index 2): SetClass::Value, no rebuild.
+    let rebind = live
+        .apply(&[Command::Set {
+            object: ObjectRef::Id(4),
+            property: artboard_id_prop,
+            value: CommandValue::Asset("card_b".into()),
+        }])
+        .expect("rebind applies");
+    assert!(
+        !rebind.rebuilt,
+        "ScriptInputArtboard.artboardId is SetClass::Value"
+    );
+    assert_eq!(rebind.written, 1);
+    assert_eq!(read_state(&input_handle), (2, Some("card_b".to_owned())));
+
+    // 3. Live Set clear via Asset(""): sets artboardId = u32::MAX and clears reference, no rebuild.
+    let clear = live
+        .apply(&[Command::Set {
+            object: ObjectRef::Id(4),
+            property: artboard_id_prop,
+            value: CommandValue::Asset(String::new()),
+        }])
+        .expect("clear applies");
+    assert!(!clear.rebuilt);
+    assert_eq!(clear.written, 1);
+    assert_eq!(read_state(&input_handle), (u32::MAX, None));
+
+    // 4. Live Set re-bind from cleared -> "card_a": no rebuild.
+    let rebind_back = live
+        .apply(&[Command::Set {
+            object: ObjectRef::Id(4),
+            property: artboard_id_prop,
+            value: CommandValue::Asset("card_a".into()),
+        }])
+        .expect("rebind from clear applies");
+    assert!(!rebind_back.rebuilt);
+    assert_eq!(rebind_back.written, 1);
+    assert_eq!(read_state(&input_handle), (1, Some("card_a".to_owned())));
+
+    // 5. Create unbound ScriptInputArtboard (both omitted and cleared in same batch).
+    let unbound = vec![
+        Command::Create {
+            id: 5,
+            kind: artboard_kind,
+            parent: Some(ObjectRef::Id(3)),
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(5),
+            property: key("ScriptInputArtboard", "name"),
+            value: CommandValue::Text("slot_a".into()),
+        },
+        Command::Create {
+            id: 6,
+            kind: artboard_kind,
+            parent: Some(ObjectRef::Id(3)),
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(6),
+            property: key("ScriptInputArtboard", "name"),
+            value: CommandValue::Text("slot_b".into()),
+        },
+        Command::Set {
+            object: ObjectRef::Id(6),
+            property: artboard_id_prop,
+            value: CommandValue::Asset("card_a".into()),
+        },
+        Command::Set {
+            object: ObjectRef::Id(6),
+            property: artboard_id_prop,
+            value: CommandValue::Asset(String::new()),
+        },
+    ];
+    live.apply(&unbound).expect("unbound creates apply");
+    assert_eq!(read_state(&live.object(5)), (u32::MAX, None));
+    assert_eq!(read_state(&live.object(6)), (u32::MAX, None));
+
+    // 6. Refusals: unknown artboard (43), ambiguous artboard (44), numeric id (NamesAnAsset),
+    // and non-ScriptedDrawable parent (87).
+    let err = live
+        .apply(&[Command::Set {
+            object: ObjectRef::Id(4),
+            property: artboard_id_prop,
+            value: CommandValue::Asset("missing_board".into()),
+        }])
+        .expect_err("unknown artboard refused");
+    assert_eq!(
+        err.problem,
+        BatchProblem::UnknownAsset {
+            property: artboard_id_prop,
+            name: "missing_board".into(),
+        }
+    );
+    assert_eq!(batch_problem_code(&err.problem), 43);
+
+    let err = live
+        .apply(&[Command::Set {
+            object: ObjectRef::Id(4),
+            property: artboard_id_prop,
+            value: CommandValue::Asset("dup".into()),
+        }])
+        .expect_err("ambiguous artboard refused");
+    assert_eq!(
+        err.problem,
+        BatchProblem::AmbiguousAsset {
+            property: artboard_id_prop,
+            name: "dup".into(),
+        }
+    );
+    assert_eq!(batch_problem_code(&err.problem), 44);
+
+    let err = live
+        .apply(&[Command::Set {
+            object: ObjectRef::Id(4),
+            property: artboard_id_prop,
+            value: CommandValue::Unsigned(1),
+        }])
+        .expect_err("numeric artboardId refused");
+    assert_eq!(
+        err.problem,
+        BatchProblem::NamesAnAsset {
+            property: artboard_id_prop,
+        }
+    );
+
+    let err = live
+        .apply(&[Command::Create {
+            id: 7,
+            kind: artboard_kind,
+            parent: Some(ObjectRef::Id(1)),
+            after: None,
+        }])
+        .expect_err("ScriptInputArtboard under LayoutComponent refused");
+    assert_eq!(
+        err.problem,
+        BatchProblem::ParentNotScriptedDrawable(ObjectRef::Id(1))
+    );
+    assert_eq!(batch_problem_code(&err.problem), 87);
 }

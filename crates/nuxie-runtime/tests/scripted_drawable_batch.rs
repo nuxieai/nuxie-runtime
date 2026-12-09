@@ -3365,4 +3365,518 @@ end
             "artboard-owned ScriptInputVideo must expose one discoverable hidden Video"
         );
     }
+
+    fn push_solid_card_artboard(
+        bytes: &mut Vec<u8>,
+        name: &str,
+        width: f32,
+        height: f32,
+        color: u32,
+    ) {
+        push_object(bytes, "Artboard", |bytes| {
+            push_string(bytes, "Artboard", "name", name);
+            push_f32(bytes, "Artboard", "width", width);
+            push_f32(bytes, "Artboard", "height", height);
+        });
+        push_object(bytes, "Shape", |bytes| {
+            push_uint(bytes, "Shape", "parentId", 0);
+        });
+        push_object(bytes, "Rectangle", |bytes| {
+            push_uint(bytes, "Rectangle", "parentId", 1);
+            push_f32(bytes, "Rectangle", "width", width);
+            push_f32(bytes, "Rectangle", "height", height);
+        });
+        push_object(bytes, "Fill", |bytes| {
+            push_uint(bytes, "Fill", "parentId", 1);
+        });
+        push_object(bytes, "SolidColor", |bytes| {
+            push_uint(bytes, "SolidColor", "parentId", 3);
+            push_color(bytes, "SolidColor", "colorValue", color);
+        });
+    }
+
+    fn artboard_input_scripted_file(script_source: &str, include_loop_board: bool) -> Vec<u8> {
+        let script_payload = compile_script_payload(script_source);
+        let mut bytes = b"RIVE".to_vec();
+        push_var_uint(&mut bytes, 7);
+        push_var_uint(&mut bytes, 0);
+        push_var_uint(&mut bytes, 991);
+        push_var_uint(&mut bytes, 0);
+        push_object(&mut bytes, "Backboard", |_| {});
+        push_object(&mut bytes, "ScriptAsset", |bytes| {
+            push_uint(bytes, "ScriptAsset", "assetId", 0);
+            push_string(bytes, "ScriptAsset", "name", "host");
+        });
+        push_object(&mut bytes, "FileAssetContents", |bytes| {
+            push_blob(bytes, "FileAssetContents", "bytes", &script_payload);
+        });
+        // Artboard 0: stage
+        push_object(&mut bytes, "Artboard", |bytes| {
+            push_string(bytes, "Artboard", "name", "stage");
+            push_f32(bytes, "Artboard", "width", 200.0);
+            push_f32(bytes, "Artboard", "height", 120.0);
+            push_uint(bytes, "Artboard", "styleId", 1);
+        });
+        push_object(&mut bytes, "LayoutComponentStyle", |bytes| {
+            push_uint(bytes, "LayoutComponentStyle", "parentId", 0);
+        });
+        push_object(&mut bytes, "LayoutCssStyle", |bytes| {
+            push_uint(bytes, "LayoutCssStyle", "parentId", 0);
+            push_uint(bytes, "LayoutCssStyle", "widthKind", 1);
+            push_f32(bytes, "LayoutCssStyle", "width", 200.0);
+            push_uint(bytes, "LayoutCssStyle", "heightKind", 1);
+            push_f32(bytes, "LayoutCssStyle", "height", 120.0);
+        });
+        // Artboard 1: card_a (40x30, red)
+        push_solid_card_artboard(&mut bytes, "card_a", 40.0, 30.0, 0xffff_0000);
+        // Artboard 2: card_b (80x50, blue)
+        push_solid_card_artboard(&mut bytes, "card_b", 80.0, 50.0, 0xff00_00ff);
+        if include_loop_board {
+            // Artboard 3: loop (self-referencing ScriptInputArtboard -> index 3)
+            push_object(&mut bytes, "Artboard", |bytes| {
+                push_string(bytes, "Artboard", "name", "loop");
+                push_f32(bytes, "Artboard", "width", 40.0);
+                push_f32(bytes, "Artboard", "height", 30.0);
+            });
+            push_object(&mut bytes, "Shape", |bytes| {
+                push_uint(bytes, "Shape", "parentId", 0);
+            });
+            push_object(&mut bytes, "Rectangle", |bytes| {
+                push_uint(bytes, "Rectangle", "parentId", 1);
+                push_f32(bytes, "Rectangle", "width", 40.0);
+                push_f32(bytes, "Rectangle", "height", 30.0);
+            });
+            push_object(&mut bytes, "Fill", |bytes| {
+                push_uint(bytes, "Fill", "parentId", 1);
+            });
+            push_object(&mut bytes, "SolidColor", |bytes| {
+                push_uint(bytes, "SolidColor", "parentId", 3);
+                push_color(bytes, "SolidColor", "colorValue", 0xff00_ff00);
+            });
+            push_object(&mut bytes, "ScriptedDrawable", |bytes| {
+                push_uint(bytes, "ScriptedDrawable", "parentId", 0);
+                push_uint(bytes, "ScriptedDrawable", "scriptAssetId", 0);
+            });
+            push_object(&mut bytes, "ScriptInputArtboard", |bytes| {
+                push_uint(bytes, "ScriptInputArtboard", "parentId", 5);
+                push_string(bytes, "ScriptInputArtboard", "name", "card");
+                push_uint(bytes, "ScriptInputArtboard", "artboardId", 3);
+            });
+        }
+        bytes
+    }
+
+    #[test]
+    fn script_input_artboard_command_create_rebind_clear_and_instance() {
+        const SCRIPT: &str = r#"
+type Host = {
+    card: Input<Artboard>,
+    initCount: number,
+    inst: Artboard?,
+}
+
+local function syncInstance(self: Host)
+    if self.card ~= nil then
+        local inst = self.card:instance()
+        inst:advance(0)
+        self.inst = inst
+    else
+        self.inst = nil
+    end
+end
+
+function init(self: Host): boolean
+    self.initCount = self.initCount + 1
+    syncInstance(self)
+    return true
+end
+
+function update(self: Host)
+    syncInstance(self)
+end
+
+function draw(self: Host, renderer: Renderer)
+    if self.card == nil or self.inst == nil then
+        return
+    end
+    self.inst:draw(renderer)
+    local marker = Path.new()
+    local w = self.initCount * 100 + self.card.width
+    marker:moveTo(Vector.xy(0, 0))
+    marker:lineTo(Vector.xy(w, 0))
+    marker:lineTo(Vector.xy(w, self.card.height))
+    marker:close()
+    local paint = Paint.with({ style = 'fill', color = Color.rgba(0x12, 0x34, 0x56, 0xff) })
+    renderer:drawPath(marker, paint)
+end
+
+return function(): Node<Host>
+    return {
+        card = late(),
+        initCount = 0,
+        inst = nil,
+        init = init,
+        update = update,
+        draw = draw,
+    }
+end
+"#;
+        let bytes = artboard_input_scripted_file(SCRIPT, false);
+        let mut page = ScriptedPage::open(&bytes);
+        let build = vec![
+            Command::Create {
+                id: 1,
+                kind: kind("LayoutComponent"),
+                parent: Some(ObjectRef::Loaded(0)),
+                after: None,
+            },
+            Command::Create {
+                id: 2,
+                kind: kind("LayoutComponentStyle"),
+                parent: Some(ObjectRef::Id(1)),
+                after: None,
+            },
+            Command::Set {
+                object: ObjectRef::Id(1),
+                property: key("LayoutComponent", "styleId"),
+                value: CommandValue::Id(ObjectRef::Id(2)),
+            },
+            Command::Create {
+                id: 3,
+                kind: kind("ScriptedDrawable"),
+                parent: Some(ObjectRef::Id(1)),
+                after: Some(ObjectRef::Id(2)),
+            },
+            Command::Set {
+                object: ObjectRef::Id(3),
+                property: key("ScriptedDrawable", "scriptAssetId"),
+                value: CommandValue::Asset("host".into()),
+            },
+            Command::Create {
+                id: 4,
+                kind: kind("ScriptInputArtboard"),
+                parent: Some(ObjectRef::Id(3)),
+                after: None,
+            },
+            Command::Set {
+                object: ObjectRef::Id(4),
+                property: key("ScriptInputArtboard", "name"),
+                value: CommandValue::Text("card".into()),
+            },
+            Command::Set {
+                object: ObjectRef::Id(4),
+                property: key("ScriptInputArtboard", "artboardId"),
+                value: CommandValue::Asset("card_a".into()),
+            },
+        ];
+        page.apply(build).expect("create applies");
+        let stream_a = page.draw_stream();
+        assert!(
+            stream_a.contains("ffff0000"),
+            "card_a red fill should draw: {stream_a}"
+        );
+        assert!(
+            stream_a.contains("140,0"),
+            "initCount=1 + card_a width=40 marker expected: {stream_a}"
+        );
+        assert!(!stream_a.contains("ff0000ff"));
+
+        // Live rebind card_a -> card_b: no rebuild, init does NOT re-run.
+        let rebind = page
+            .apply(vec![Command::Set {
+                object: ObjectRef::Id(4),
+                property: key("ScriptInputArtboard", "artboardId"),
+                value: CommandValue::Asset("card_b".into()),
+            }])
+            .expect("rebind applies");
+        assert!(!rebind.rebuilt);
+        assert_eq!(rebind.written, 1);
+        let stream_b = page.draw_stream();
+        assert!(
+            stream_b.contains("ff0000ff"),
+            "card_b blue fill should draw: {stream_b}"
+        );
+        assert!(
+            stream_b.contains("180,0"),
+            "initCount must remain 1 + card_b width=80 marker expected: {stream_b}"
+        );
+        assert!(!stream_b.contains("ffff0000"));
+
+        // Live clear via Asset(""): Lua sees self.card == nil and draws nothing.
+        let clear = page
+            .apply(vec![Command::Set {
+                object: ObjectRef::Id(4),
+                property: key("ScriptInputArtboard", "artboardId"),
+                value: CommandValue::Asset(String::new()),
+            }])
+            .expect("clear applies");
+        assert!(!clear.rebuilt);
+        assert_eq!(clear.written, 1);
+        let stream_nil = page.draw_stream();
+        assert!(
+            !stream_nil.contains("ffff0000")
+                && !stream_nil.contains("ff0000ff")
+                && !stream_nil.contains("ff123456"),
+            "cleared artboard input must draw nothing: {stream_nil}"
+        );
+
+        // Live rebind back to card_a: init STILL ran only once.
+        let rebind_a = page
+            .apply(vec![Command::Set {
+                object: ObjectRef::Id(4),
+                property: key("ScriptInputArtboard", "artboardId"),
+                value: CommandValue::Asset("card_a".into()),
+            }])
+            .expect("rebind back applies");
+        assert!(!rebind_a.rebuilt);
+        assert_eq!(rebind_a.written, 1);
+        let stream_a2 = page.draw_stream();
+        assert!(stream_a2.contains("ffff0000"), "{stream_a2}");
+        assert!(stream_a2.contains("140,0"), "{stream_a2}");
+    }
+
+    #[test]
+    fn script_input_artboard_initially_unbound_then_bound_triggers_cold_init_once() {
+        const SCRIPT_WITH_INIT: &str = r#"
+type Host = {
+    tag: Input<number>,
+    card: Input<Artboard>,
+    initMarker: number,
+    inst: Artboard?,
+}
+
+function init(self: Host): boolean
+    self.initMarker = self.tag * 100 + self.card.width
+    local inst = self.card:instance()
+    inst:advance(0)
+    self.inst = inst
+    return true
+end
+
+function draw(self: Host, renderer: Renderer)
+    if self.inst == nil then
+        return
+    end
+    self.inst:draw(renderer)
+    local marker = Path.new()
+    marker:moveTo(Vector.xy(0, 0))
+    marker:lineTo(Vector.xy(self.initMarker, 0))
+    marker:lineTo(Vector.xy(self.initMarker, 10))
+    marker:close()
+    local paint = Paint.with({ style = 'fill', color = Color.rgba(0x12, 0x34, 0x56, 0xff) })
+    renderer:drawPath(marker, paint)
+end
+
+return function(): Node<Host>
+    return {
+        tag = 0,
+        card = late(),
+        initMarker = 0,
+        inst = nil,
+        init = init,
+        draw = draw,
+    }
+end
+"#;
+        const SCRIPT_WITHOUT_INIT: &str = r#"
+type Host = {
+    tag: Input<number>,
+    card: Input<Artboard>,
+}
+
+function draw(self: Host, renderer: Renderer)
+    if self.card == nil then
+        return
+    end
+    local inst = self.card:instance()
+    inst:advance(0)
+    inst:draw(renderer)
+    local marker = Path.new()
+    local w = self.tag * 100 + self.card.width
+    marker:moveTo(Vector.xy(0, 0))
+    marker:lineTo(Vector.xy(w, 0))
+    marker:lineTo(Vector.xy(w, 10))
+    marker:close()
+    local paint = Paint.with({ style = 'fill', color = Color.rgba(0x12, 0x34, 0x56, 0xff) })
+    renderer:drawPath(marker, paint)
+end
+
+return function(): Node<Host>
+    return {
+        tag = 0,
+        card = late(),
+        draw = draw,
+    }
+end
+"#;
+
+        for (source, tag_val, board_name, expected_color, expected_marker) in [
+            (SCRIPT_WITH_INIT, 7.0f32, "card_a", "ffff0000", "740,0"),
+            (SCRIPT_WITHOUT_INIT, 3.0f32, "card_b", "ff0000ff", "380,0"),
+        ] {
+            let bytes = artboard_input_scripted_file(source, false);
+            let mut page = ScriptedPage::open(&bytes);
+            let build_unbound = vec![
+                Command::Create {
+                    id: 1,
+                    kind: kind("LayoutComponent"),
+                    parent: Some(ObjectRef::Loaded(0)),
+                    after: None,
+                },
+                Command::Create {
+                    id: 2,
+                    kind: kind("LayoutComponentStyle"),
+                    parent: Some(ObjectRef::Id(1)),
+                    after: None,
+                },
+                Command::Set {
+                    object: ObjectRef::Id(1),
+                    property: key("LayoutComponent", "styleId"),
+                    value: CommandValue::Id(ObjectRef::Id(2)),
+                },
+                Command::Create {
+                    id: 3,
+                    kind: kind("ScriptedDrawable"),
+                    parent: Some(ObjectRef::Id(1)),
+                    after: Some(ObjectRef::Id(2)),
+                },
+                Command::Set {
+                    object: ObjectRef::Id(3),
+                    property: key("ScriptedDrawable", "scriptAssetId"),
+                    value: CommandValue::Asset("host".into()),
+                },
+                Command::Create {
+                    id: 4,
+                    kind: kind("ScriptInputNumber"),
+                    parent: Some(ObjectRef::Id(3)),
+                    after: None,
+                },
+                Command::Set {
+                    object: ObjectRef::Id(4),
+                    property: key("ScriptInputNumber", "name"),
+                    value: CommandValue::Text("tag".into()),
+                },
+                Command::Set {
+                    object: ObjectRef::Id(4),
+                    property: key("ScriptInputNumber", "propertyValue"),
+                    value: CommandValue::Number(tag_val),
+                },
+                Command::Create {
+                    id: 5,
+                    kind: kind("ScriptInputArtboard"),
+                    parent: Some(ObjectRef::Id(3)),
+                    after: None,
+                },
+                Command::Set {
+                    object: ObjectRef::Id(5),
+                    property: key("ScriptInputArtboard", "name"),
+                    value: CommandValue::Text("card".into()),
+                },
+            ];
+            page.apply(build_unbound).expect("unbound create applies");
+            let before = page.draw_stream();
+            assert!(
+                !before.contains("ff123456") && !before.contains(expected_color),
+                "unbound ScriptInputArtboard must defer hydration/init: {before}"
+            );
+
+            // Late bind triggers full initial hydration (tag + card) and init(self) once.
+            let bind = page
+                .apply(vec![Command::Set {
+                    object: ObjectRef::Id(5),
+                    property: key("ScriptInputArtboard", "artboardId"),
+                    value: CommandValue::Asset(board_name.into()),
+                }])
+                .expect("late bind applies");
+            assert!(!bind.rebuilt);
+            assert_eq!(bind.written, 1);
+            let after = page.draw_stream();
+            assert!(
+                after.contains(expected_color),
+                "expected {expected_color} after late bind: {after}"
+            );
+            assert!(
+                after.contains(expected_marker),
+                "expected marker {expected_marker} after late bind (proving tag + card hydrated): {after}"
+            );
+        }
+    }
+
+    #[test]
+    fn script_input_artboard_self_reference_cycle_is_guarded() {
+        const SCRIPT: &str = r#"
+type Host = {
+    card: Input<Artboard>,
+}
+
+function draw(self: Host, renderer: Renderer)
+    if self.card ~= nil then
+        self.card:advance(0)
+        self.card:draw(renderer)
+    end
+end
+
+return function(): Node<Host>
+    return {
+        card = late(),
+        draw = draw,
+    }
+end
+"#;
+        let bytes = artboard_input_scripted_file(SCRIPT, true);
+        let mut page = ScriptedPage::open(&bytes);
+        let build = vec![
+            Command::Create {
+                id: 1,
+                kind: kind("LayoutComponent"),
+                parent: Some(ObjectRef::Loaded(0)),
+                after: None,
+            },
+            Command::Create {
+                id: 2,
+                kind: kind("LayoutComponentStyle"),
+                parent: Some(ObjectRef::Id(1)),
+                after: None,
+            },
+            Command::Set {
+                object: ObjectRef::Id(1),
+                property: key("LayoutComponent", "styleId"),
+                value: CommandValue::Id(ObjectRef::Id(2)),
+            },
+            Command::Create {
+                id: 3,
+                kind: kind("ScriptedDrawable"),
+                parent: Some(ObjectRef::Id(1)),
+                after: Some(ObjectRef::Id(2)),
+            },
+            Command::Set {
+                object: ObjectRef::Id(3),
+                property: key("ScriptedDrawable", "scriptAssetId"),
+                value: CommandValue::Asset("host".into()),
+            },
+            Command::Create {
+                id: 4,
+                kind: kind("ScriptInputArtboard"),
+                parent: Some(ObjectRef::Id(3)),
+                after: None,
+            },
+            Command::Set {
+                object: ObjectRef::Id(4),
+                property: key("ScriptInputArtboard", "name"),
+                value: CommandValue::Text("card".into()),
+            },
+            Command::Set {
+                object: ObjectRef::Id(4),
+                property: key("ScriptInputArtboard", "artboardId"),
+                value: CommandValue::Asset("loop".into()),
+            },
+        ];
+        page.apply(build)
+            .expect("self-referencing target binds without recursion");
+        let stream = page.draw_stream();
+        assert!(
+            stream.contains("ff00ff00"),
+            "loop artboard green shape should render once without infinite recursion: {stream}"
+        );
+    }
 }

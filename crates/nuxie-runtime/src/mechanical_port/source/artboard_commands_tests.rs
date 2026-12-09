@@ -10104,7 +10104,6 @@ fn refuses_kinds_tied_at_import() {
         "ScriptInputArtboard",
         "ScriptInputViewModelProperty",
         "ViewModelInstance",
-        "ElasticScrollPhysics",
         "AudioEvent",
         "PaintImage",
         "TextStyleGlobal",

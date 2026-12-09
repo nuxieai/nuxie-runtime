@@ -1510,6 +1510,23 @@ impl Component {
         );
     }
 
+    /// Our layer (UNIV-7604, stage 8): attach a command-created `ScrollPhysics`
+    /// whose parent is a `ScrollConstraint` (which is not a `ContainerComponent`)
+    /// so tree ownership, sleep, and `Command::Drop` track it without adding it
+    /// to any container's layout children.
+    pub(crate) fn attach_to_non_container_parent(
+        &mut self,
+        context: &mut dyn CoreContext,
+    ) -> StatusCode {
+        self.artboard = context.resolve_handle(0);
+        let parent = context.resolve(self.base.parent_id());
+        if parent.is_none() {
+            return StatusCode::MissingObject;
+        }
+        self.parent.set(parent);
+        StatusCode::Ok
+    }
+
     pub(crate) fn add_child_to_parent(parent: &CoreHandle, child: CoreHandle) -> bool {
         parent
             .with_mut(|parent| {

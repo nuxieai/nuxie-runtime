@@ -285,19 +285,25 @@ fn reset_kind(
             authored(ScrollConstraintBase::SCROLL_OFFSET_X_PROPERTY_KEY),
             authored(ScrollConstraintBase::SCROLL_OFFSET_Y_PROPERTY_KEY),
         );
-        // A copy of the file's physics, as the constraint first took it: an
-        // object of the file copies its source's, as an instance of the
-        // file copies it; one a batch created, which no object of the file
-        // stands for, copies the file's at its own `physicsId`, as its
-        // create did.
+        // A fresh copy of the scroll's physics: a loaded constraint copies its
+        // source's; a command-created constraint clones its own live physics
+        // (preserving authored properties such as `elasticFactor`/`friction`
+        // with freshly zeroed runtime state for both file-indexed and
+        // command-created `ScrollPhysics`), falling back to the file index if
+        // absent.
         let physics = match source {
             Some(source) => source
                 .with(|source| source.as_scroll_constraint().map(ScrollConstraint::physics))
                 .flatten()
                 .flatten(),
             None => object
-                .with_downcast::<ScrollConstraint, _>(|scroll| scroll.physics_id())
-                .and_then(|index| ScrollConstraint::physics_in_file(file, index)),
+                .with_downcast::<ScrollConstraint, _>(ScrollConstraint::physics)
+                .flatten()
+                .or_else(|| {
+                    object
+                        .with_downcast::<ScrollConstraint, _>(|scroll| scroll.physics_id())
+                        .and_then(|index| ScrollConstraint::physics_in_file(file, index))
+                }),
         }
         .map(|physics| {
             physics

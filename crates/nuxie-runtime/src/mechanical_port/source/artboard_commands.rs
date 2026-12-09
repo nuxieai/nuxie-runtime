@@ -1078,7 +1078,7 @@ fn command_name(
 
 /// The value written to a stored id that names a slot a drop emptied: it
 /// names no object, as the empty slot did.
-const MISSING_ID: u32 = u32::MAX;
+pub(super) const MISSING_ID: u32 = u32::MAX;
 
 /// Properties that name an object of the artboard by its table index. Other
 /// properties the schema declares as ids name an asset, an artboard, a
@@ -1934,10 +1934,6 @@ const REFUSED_KINDS: &[(&str, &str)] = &[
         "ScriptInputViewModelProperty",
         "names a view model property, tied at import",
     ),
-    (
-        "ScrollPhysics",
-        "belongs to the backboard; a scroll constraint takes it at import",
-    ),
     ("AudioEvent", "plays an audio asset, tied at import"),
     (
         "PaintImage",
@@ -1975,6 +1971,17 @@ pub(super) fn is_layout_kind(kind: u16) -> bool {
             kind,
             LayoutComponentBase::TYPE_KEY,
         )
+}
+
+pub(super) fn is_scroll_physics_kind(kind: u16) -> bool {
+    use crate::mechanical_port::source::generated::constraints::scrolling::{
+        clamped_scroll_physics_base::ClampedScrollPhysicsBase,
+        elastic_scroll_physics_base::ElasticScrollPhysicsBase,
+    };
+    matches!(
+        kind,
+        ClampedScrollPhysicsBase::TYPE_KEY | ElasticScrollPhysicsBase::TYPE_KEY
+    )
 }
 
 pub(super) fn is_script_input_kind(kind: u16) -> bool {
@@ -2115,7 +2122,12 @@ pub(super) fn value_fits(kind: u16, property: u16, value: &CommandValue) -> bool
     // bool 4 (core/field_types).
     match value {
         CommandValue::Unsigned(_) => field == 0 && !table_id,
-        CommandValue::Id(_) => field == 0 && table_id,
+        CommandValue::Id(_) => {
+            field == 0
+                && (table_id
+                    || property
+                        == crate::mechanical_port::source::generated::constraints::scrolling::scroll_constraint_base::ScrollConstraintBase::PHYSICS_ID_PROPERTY_KEY)
+        }
         CommandValue::Asset(_) => field == 0 && names_an_asset(kind, property),
         CommandValue::Text(_) => field == 1 && declared != Some("Bytes"),
         CommandValue::Bytes(_) => field == 1 && declared == Some("Bytes"),
@@ -2155,6 +2167,15 @@ pub(super) enum Target {
     New(usize),
 }
 
+/// The scroll physics a created `ScrollConstraint`'s `physicsId` resolved to:
+/// either a live handle (from the file's backboard or an existing command-created
+/// `ScrollPhysics`) or a `ScrollPhysics` created in this same batch.
+#[derive(Clone, Debug)]
+pub(super) enum PlannedPhysics {
+    Handle(CoreHandle),
+    New(usize),
+}
+
 pub(super) struct NewObject {
     pub(super) command: usize,
     pub(super) id: CommandId,
@@ -2172,10 +2193,10 @@ pub(super) struct NewObject {
     /// The poster `ImageAsset` a `Set` of `Video.posterAssetId` named for it,
     /// which it takes before it is attached, as `resolve_poster` gives it one.
     pub(super) poster: Option<CoreHandle>,
-    /// The file's scroll physics a `Set` of a scroll constraint's
-    /// `physicsId` named for it (`physics_named`), of which it takes a
-    /// clone before it is attached, as import gives it one.
-    pub(super) physics: Option<CoreHandle>,
+    /// The scroll physics a `Set` of a scroll constraint's `physicsId` named
+    /// for it (by file index via `physics_named` or by `CommandValue::Id`),
+    /// of which it takes a clone before it is attached, as import gives it one.
+    pub(super) physics: Option<PlannedPhysics>,
 }
 
 pub(super) struct ExistingSet {
@@ -2959,14 +2980,22 @@ impl Artboard {
             }
         }
         // Each scroll constraint a `Set` named physics for takes its own
-        // clone of the file's, before it is attached, as import clones the
-        // one it names. A drop of the constraint, the take-back below among
-        // them, removes the clone with it.
+        // clone of the named physics (from the file or from a command-created
+        // `ScrollPhysics`), before it is attached, as import clones the one it
+        // names. A drop of the constraint, the take-back below among them,
+        // removes the clone with it.
         for created in &plan.creates {
             if let (Some(physics), Some(handle)) = (&created.physics, &created.handle) {
-                let clone = physics
+                let source = match physics {
+                    PlannedPhysics::Handle(handle) => handle,
+                    PlannedPhysics::New(index) => plan.creates[*index]
+                        .handle
+                        .as_ref()
+                        .expect("created scroll physics is inserted"),
+                };
+                let clone = source
                     .clone_occurrence()
-                    .expect("the file's scroll physics is cloneable");
+                    .expect("scroll physics is cloneable");
                 let set = handle.with_downcast_mut::<
                     crate::mechanical_port::source::constraints::scrolling::scroll_constraint::ScrollConstraint,
                     _,
@@ -3396,18 +3425,47 @@ impl Artboard {
             command,
             problem: BatchProblem::Lifecycle { kind, status },
         };
+        let scroll_physics_under_constraint =
+            |kind: u16, object: &CoreHandle, context: &dyn CoreContext| {
+                if !is_scroll_physics_kind(kind) {
+                    return false;
+                }
+                let parent_id = object
+                    .with(|o| o.as_component().map(|c| c.base.parent_id()))
+                    .flatten();
+                parent_id.and_then(|id| context.resolve(id)).is_some_and(|parent| {
+                parent.is_type_of(
+                    crate::mechanical_port::source::generated::constraints::scrolling::scroll_constraint_base::ScrollConstraintBase::TYPE_KEY,
+                )
+            })
+            };
         for (command, kind, object) in created {
-            if !object
-                .with_mut(|object| object.validate(&mut context))
-                .unwrap_or(false)
-            {
+            let valid = if scroll_physics_under_constraint(*kind, object, &context) {
+                true
+            } else {
+                object
+                    .with_mut(|object| object.validate(&mut context))
+                    .unwrap_or(false)
+            };
+            if !valid {
                 return Err(failed(*command, *kind, StatusCode::InvalidObject));
             }
         }
         for (command, kind, object) in created {
-            let status = object
-                .with_mut(|object| object.on_added_dirty(&mut context))
-                .unwrap_or(StatusCode::MissingObject);
+            let status = if scroll_physics_under_constraint(*kind, object, &context) {
+                object
+                    .with_mut(|object| {
+                        object
+                            .as_component_mut()
+                            .map(|c| c.attach_to_non_container_parent(&mut context))
+                    })
+                    .flatten()
+                    .unwrap_or(StatusCode::MissingObject)
+            } else {
+                object
+                    .with_mut(|object| object.on_added_dirty(&mut context))
+                    .unwrap_or(StatusCode::MissingObject)
+            };
             if status != StatusCode::Ok {
                 return Err(failed(*command, *kind, status));
             }

@@ -1543,6 +1543,186 @@ end
             "registering late_mod must retry and complete pending dependent consumer.luau"
         );
     }
+
+    #[test]
+    fn retry_pending_dependents_handles_diamond_chain_and_cached_utility_replacement() {
+        use nuxie_render_api::{PersistentFactory, RecordingFactory};
+
+        fn compile_luau_envelope(source: &[u8]) -> Vec<u8> {
+            luaur_common::set_all_flags(true);
+            let mut output_size = 0;
+            let output = luaur_compiler::functions::luau_compile::luau_compile(
+                source.as_ptr().cast(),
+                source.len(),
+                std::ptr::null_mut(),
+                &mut output_size,
+            );
+            assert!(!output.is_null());
+            // SAFETY: luaur returns a valid buffer of `output_size` bytes.
+            let bytecode = unsafe { std::slice::from_raw_parts(output.cast::<u8>(), output_size) };
+            let mut envelope = Vec::with_capacity(output_size.saturating_add(1));
+            envelope.push(0);
+            envelope.extend_from_slice(bytecode);
+            envelope
+        }
+
+        let mut factory = PersistentFactory::new(RecordingFactory::new());
+        let file = crate::new_empty_native(&mut factory, 64.0, 64.0, None).expect("empty file");
+        let scripted = ScriptedFile::attach_to_file(
+            file.clone(),
+            Arc::new(NoopScriptHostExtension),
+            ScriptExecutionLimits::new(),
+            None,
+            None,
+        )
+        .expect("attach ScriptedFile");
+
+        let register_module = |name: &str, bytes: &[u8]| -> CoreHandle {
+            let index = file.with_file_mut(|inner| {
+                // SAFETY: test-owned compiled Luau bytecode.
+                let (idx, _) =
+                    unsafe { inner.register_script_with_host_authorization(name, bytes) }
+                        .expect("insert module slot");
+                let slot = usize::try_from(idx).expect("slot fits usize");
+                let handle = inner.assets().get(slot).cloned().expect("module handle");
+                handle.with_downcast_mut::<ScriptAsset, _>(|script| script.set_is_module(true));
+                idx
+            });
+            // SAFETY: test-owned compiled Luau bytecode.
+            unsafe {
+                scripted
+                    .register_script_with_host_authorization(name, bytes)
+                    .expect("register module");
+            }
+            let slot = usize::try_from(index).expect("slot fits usize");
+            file.with_file(|inner| inner.assets().get(slot).cloned())
+                .expect("module handle")
+        };
+
+        let read_module_field = |module_name: &str, field: &str| -> i64 {
+            match scripted
+                .vm()
+                .registered_module(module_name)
+                .expect("read _MODULES")
+            {
+                nuxie_scripting::luau::Value::Table(table) => {
+                    table.raw_get::<i64>(field).expect("table field")
+                }
+                other => panic!("expected table for _MODULES['{module_name}'], got {other:?}"),
+            }
+        };
+
+        // 1. Diamond + chain:
+        //    - mod_a requires mod_c then mod_b (registered BEFORE mod_b so mod_a
+        //      runs first when mod_c arrives and discovers mod_b dynamically)
+        //    - mod_b requires mod_c
+        //    - chain_d requires mod_a
+        //    - proto_p (protocol script) requires chain_d
+        let mod_a = compile_luau_envelope(
+            b"local c = require('mod_c'); local b = require('mod_b'); return { sum = c.val + b.val }",
+        );
+        let mod_b =
+            compile_luau_envelope(b"local c = require('mod_c'); return { val = c.val * 10 }");
+        let chain_d =
+            compile_luau_envelope(b"local a = require('mod_a'); return { total = a.sum + 100 }");
+        let proto_p = compile_luau_envelope(
+            br#"
+local d = require('chain_d')
+return function()
+    return {
+        init = function(self) return d.total == 133 end,
+        draw = function(self, renderer) end,
+    }
+end
+"#,
+        );
+        let mod_c = compile_luau_envelope(b"return { val = 3 }");
+
+        let a_handle = register_module("mod_a", &mod_a);
+        let b_handle = register_module("mod_b", &mod_b);
+        let d_handle = register_module("chain_d", &chain_d);
+        // SAFETY: test-owned compiled Luau bytecode.
+        let (p_idx, _) = unsafe {
+            scripted
+                .register_script_with_host_authorization("proto_p", &proto_p)
+                .expect("register pending protocol")
+        };
+        let p_slot = usize::try_from(p_idx).expect("slot fits usize");
+        let p_handle = file
+            .with_file(|inner| inner.assets().get(p_slot).cloned())
+            .expect("proto_p handle");
+        for handle in [&a_handle, &b_handle, &d_handle, &p_handle] {
+            assert_eq!(
+                handle.with_downcast::<ScriptAsset, _>(ScriptAsset::is_script_registered),
+                Some(false),
+                "waiters must stay pending before mod_c arrives"
+            );
+        }
+
+        // Registering mod_c unlocks the entire diamond + chain in one pass.
+        let _c_handle = register_module("mod_c", &mod_c);
+        assert_eq!(read_module_field("mod_c", "val"), 3);
+        assert_eq!(read_module_field("mod_b", "val"), 30);
+        assert_eq!(read_module_field("mod_a", "sum"), 33);
+        assert_eq!(read_module_field("chain_d", "total"), 133);
+        assert_eq!(
+            p_handle
+                .with_downcast::<ScriptAsset, _>(|s| s.is_script_registered() && s.has_generator()),
+            Some(true),
+            "protocol script at end of diamond chain must complete"
+        );
+
+        // 2. Pending utility v2 replacing cached v1 when its dependency arrives,
+        //    plus rollback preserving cached v1 if a pending utility v2 errors.
+        let r_v1 = compile_luau_envelope(b"return { version = 1 }");
+        let r_v2 = compile_luau_envelope(
+            b"local gate = require('mod_gate'); return { version = gate.ver }",
+        );
+        let bad_r_v1 = compile_luau_envelope(b"return { version = 10 }");
+        let bad_r_v2 = compile_luau_envelope(b"local gate = require('mod_gate'); error('v2 boom')");
+        let mod_gate = compile_luau_envelope(b"return { ver = 2 }");
+
+        let _r_handle = register_module("mod_r", &r_v1);
+        let _bad_r_handle = register_module("mod_bad_r", &bad_r_v1);
+        assert_eq!(read_module_field("mod_r", "version"), 1);
+        assert_eq!(read_module_field("mod_bad_r", "version"), 10);
+
+        // Update both modules while mod_gate is still missing: both become pending
+        // while keeping their cached v1 values live in `_MODULES`.
+        // SAFETY: test-owned compiled Luau bytecode.
+        unsafe {
+            scripted
+                .register_script_with_host_authorization("mod_r", &r_v2)
+                .expect("mod_r v2 waits on mod_gate");
+            scripted
+                .register_script_with_host_authorization("mod_bad_r", &bad_r_v2)
+                .expect("mod_bad_r v2 waits on mod_gate");
+        }
+        assert_eq!(
+            read_module_field("mod_r", "version"),
+            1,
+            "cached v1 stays active while v2 is pending"
+        );
+        assert_eq!(
+            read_module_field("mod_bad_r", "version"),
+            10,
+            "cached bad_r v1 stays active while v2 is pending"
+        );
+
+        // Now mod_gate arrives: mod_r v2 replaces cached v1 (version == 2),
+        // while mod_bad_r v2 fails and restores cached v1 (version == 10).
+        let _gate_handle = register_module("mod_gate", &mod_gate);
+        assert_eq!(
+            read_module_field("mod_r", "version"),
+            2,
+            "pending utility v2 must clear cached v1 and publish v2"
+        );
+        assert_eq!(
+            read_module_field("mod_bad_r", "version"),
+            10,
+            "failed pending utility v2 must restore cached v1"
+        );
+    }
 }
 
 struct ScriptEffectTransaction {

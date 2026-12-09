@@ -2042,9 +2042,14 @@ impl File {
 
     /// Best-effort retry of pending scripts whose `missing_dependencies` waited
     /// on `available_module` (and transitively on any utility modules unlocked
-    /// by those retries). Never touches unrelated unregistered scripts with no
-    /// missing dependencies.
+    /// by those retries). Runs in O(N + E) over pending scripts and dependency
+    /// edges, strips newly satisfied dependencies before retrying, and clears
+    /// and restores cached utility modules (`_MODULES` and `ProcessorModules`)
+    /// when retrying a pending utility module replacement. Never touches
+    /// unrelated unregistered scripts with no missing dependencies.
     pub fn retry_pending_script_dependents(file: &RuntimeFileHandle, available_module: &str) {
+        use std::collections::{HashSet, VecDeque};
+
         let (require_signed_scripts, vm, factory) = file.with_file(|file| {
             (
                 file.require_signed_scripts,
@@ -2058,84 +2063,165 @@ impl File {
         vm.with_vm_mut(|vm| {
             factory.with_factory_mut(|factory| vm.route_to_import_factory(factory))
         });
-        let mut newly_available = vec![available_module.to_owned()];
-        while !newly_available.is_empty() {
-            let candidates: Vec<(String, Vec<u8>, CoreHandle, bool, Vec<String>)> =
-                file.with_file(|file| {
-                    file.file_assets
-                        .iter()
-                        .filter_map(|asset| {
-                            asset
-                                .with_downcast::<ScriptAsset, _>(|script_asset| {
-                                    if !Self::accepts_script(
-                                        require_signed_scripts,
-                                        script_asset.verified(),
-                                    ) || script_asset.is_script_registered()
-                                    {
-                                        return None;
-                                    }
-                                    let deps = script_asset.module_details().missing_dependencies();
-                                    if deps.is_empty()
-                                        || !newly_available.iter().any(|avail| deps.contains(avail))
-                                    {
-                                        return None;
-                                    }
-                                    Some((
-                                        script_asset.module_name(),
-                                        script_asset.module_bytecode().to_vec(),
-                                        asset.clone(),
-                                        script_asset.is_module(),
-                                        deps.into_iter().collect(),
-                                    ))
-                                })
-                                .flatten()
+
+        struct PendingWaiter {
+            name: String,
+            bytes: Vec<u8>,
+            handle: CoreHandle,
+            is_module: bool,
+            replace_cached_module: bool,
+            remaining_deps: HashSet<String>,
+            queued: bool,
+            done: bool,
+        }
+
+        let mut waiters: Vec<PendingWaiter> = Vec::new();
+        let mut waiters_by_dep: HashMap<String, Vec<usize>> = HashMap::new();
+        file.with_file(|file| {
+            for asset in &file.file_assets {
+                let Some(waiter) = asset
+                    .with_downcast::<ScriptAsset, _>(|script_asset| {
+                        if !Self::accepts_script(require_signed_scripts, script_asset.verified())
+                            || script_asset.is_script_registered()
+                        {
+                            return None;
+                        }
+                        let remaining_deps = script_asset.module_details().missing_dependencies();
+                        if remaining_deps.is_empty() {
+                            return None;
+                        }
+                        Some(PendingWaiter {
+                            name: script_asset.module_name(),
+                            bytes: script_asset.module_bytecode().to_vec(),
+                            handle: asset.clone(),
+                            is_module: script_asset.is_module(),
+                            replace_cached_module: script_asset.replace_cached_module(),
+                            remaining_deps,
+                            queued: false,
+                            done: false,
                         })
-                        .collect()
-                });
-            newly_available.clear();
-            if candidates.is_empty() {
-                break;
+                    })
+                    .flatten()
+                else {
+                    continue;
+                };
+                let idx = waiters.len();
+                for dep in &waiter.remaining_deps {
+                    waiters_by_dep.entry(dep.clone()).or_default().push(idx);
+                }
+                waiters.push(waiter);
             }
-            let modules: Vec<_> = candidates
-                .iter()
-                .map(
-                    |(dep_name, dep_bytes, _, dep_is_module, deps)| ScriptAssetRegistration {
-                        name: dep_name,
-                        bytecode: dep_bytes,
-                        is_protocol: !dep_is_module,
-                        missing_dependencies: deps.clone(),
-                    },
-                )
-                .collect();
-            let results = vm.with_vm_mut(|vm| vm.register_script_assets(&modules));
+        });
+        if waiters.is_empty() {
+            return;
+        }
+
+        let mut available_queue: VecDeque<String> = VecDeque::new();
+        available_queue.push_back(available_module.to_owned());
+        let mut ready_modules: VecDeque<usize> = VecDeque::new();
+        let mut ready_protocols: VecDeque<usize> = VecDeque::new();
+
+        while !available_queue.is_empty()
+            || !ready_modules.is_empty()
+            || !ready_protocols.is_empty()
+        {
+            while let Some(avail) = available_queue.pop_front() {
+                let Some(indices) = waiters_by_dep.remove(&avail) else {
+                    continue;
+                };
+                for idx in indices {
+                    let waiter = &mut waiters[idx];
+                    if waiter.done {
+                        continue;
+                    }
+                    waiter.remaining_deps.remove(&avail);
+                    waiter.handle.with_downcast_mut::<ScriptAsset, _>(|script| {
+                        script.module_details_mut().clear_missing_dependency(&avail);
+                    });
+                    if waiter.remaining_deps.is_empty() && !waiter.queued {
+                        waiter.queued = true;
+                        if waiter.is_module {
+                            ready_modules.push_back(idx);
+                        } else {
+                            ready_protocols.push_back(idx);
+                        }
+                    }
+                }
+            }
+
+            // Drain utility modules before protocol scripts so dependents see
+            // freshly replaced utility modules when both unlock in the same wave.
+            let Some(idx) = ready_modules
+                .pop_front()
+                .or_else(|| ready_protocols.pop_front())
+            else {
+                break;
+            };
+            let waiter = &mut waiters[idx];
+            waiter.queued = false;
+            if waiter.done {
+                continue;
+            }
+            let previous_module = if waiter.is_module && waiter.replace_cached_module {
+                vm.with_vm_mut(|vm| vm.clear_cached_module(&waiter.name))
+            } else {
+                None
+            };
+            let registration = [ScriptAssetRegistration {
+                name: &waiter.name,
+                bytecode: &waiter.bytes,
+                is_protocol: !waiter.is_module,
+                missing_dependencies: Vec::new(),
+            }];
+            let mut results = vm.with_vm_mut(|vm| vm.register_script_assets(&registration));
             assert_eq!(
                 results.len(),
-                candidates.len(),
+                1,
                 "registration returns each pending dependent's result"
             );
-            for ((dep_name, _, dep_script, dep_is_module, _), dep_result) in
-                candidates.into_iter().zip(results)
-            {
-                if let Some(error) = &dep_result.error {
-                    eprintln!("{dep_name}: {error}");
-                }
-                dep_script.with_downcast_mut::<ScriptAsset, _>(|script| {
+            let dep_result = results.pop().expect("single waiter result");
+            if let Some(error) = &dep_result.error {
+                eprintln!("{}: {error}", waiter.name);
+            }
+            if dep_result.completed {
+                waiter.done = true;
+                waiter.replace_cached_module = false;
+                waiter.handle.with_downcast_mut::<ScriptAsset, _>(|script| {
                     for dependency in script.module_details().missing_dependencies() {
                         script
                             .module_details_mut()
                             .clear_missing_dependency(&dependency);
                     }
-                    for dependency in dep_result.missing_dependencies {
+                    script.registration_complete_native(dep_result.program);
+                });
+                if waiter.is_module {
+                    available_queue.push_back(waiter.name.clone());
+                }
+            } else {
+                if let Some(previous) = previous_module {
+                    vm.with_vm_mut(|vm| vm.restore_cached_module(&waiter.name, previous));
+                }
+                let new_deps: HashSet<String> =
+                    dep_result.missing_dependencies.into_iter().collect();
+                waiter.handle.with_downcast_mut::<ScriptAsset, _>(|script| {
+                    for dependency in script.module_details().missing_dependencies() {
                         script
                             .module_details_mut()
-                            .add_missing_dependency(dependency);
+                            .clear_missing_dependency(&dependency);
                     }
-                    if dep_result.completed {
-                        script.registration_complete_native(dep_result.program);
+                    for dependency in &new_deps {
+                        script
+                            .module_details_mut()
+                            .add_missing_dependency(dependency.clone());
                     }
                 });
-                if dep_result.completed && dep_is_module {
-                    newly_available.push(dep_name);
+                if new_deps.is_empty() {
+                    waiter.done = true;
+                } else {
+                    waiter.remaining_deps = new_deps;
+                    for dep in &waiter.remaining_deps {
+                        waiters_by_dep.entry(dep.clone()).or_default().push(idx);
+                    }
                 }
             }
         }

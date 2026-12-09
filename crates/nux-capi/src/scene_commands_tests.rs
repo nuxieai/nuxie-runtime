@@ -4347,3 +4347,319 @@ end
         assert_eq!(nux_file_free(file), NuxStatus::Ok);
     }
 }
+
+/// Zero-`.riv` C API end-to-end flow: `nux_file_new_empty` ->
+/// `nux_file_register_script` + `nux_file_register_empty_artboard("Card")` ->
+/// build `"Card"` via `nux_scene_writer_apply_commands` (`Create`/`Set`/`Move`)
+/// -> `nux_file_commit_artboard_instance` -> bind `ScriptInputArtboard`
+/// `scene="Card"` on `"main"` -> draw via Luau `self.scene:instance()`.
+#[test]
+fn capi_empty_surface_zero_riv_register_artboard_commit_and_script_input() {
+    use crate::*;
+    use nuxie::page_player::ObjectRef;
+
+    fn prop(type_name: &str, name: &str) -> u16 {
+        let def = nuxie_schema::definition_by_name(type_name)
+            .unwrap_or_else(|| panic!("type {type_name}"));
+        std::iter::once(def)
+            .chain(
+                def.ancestors
+                    .iter()
+                    .filter_map(|ancestor| nuxie_schema::definition_by_name(ancestor)),
+            )
+            .flat_map(|d| d.properties)
+            .find(|p| p.name == name)
+            .unwrap_or_else(|| panic!("property {type_name}.{name}"))
+            .key
+            .int
+    }
+    fn compile_luau_envelope(source: &[u8]) -> Vec<u8> {
+        luaur_common::set_all_flags(true);
+        let mut output_size = 0;
+        let output = luaur_compiler::functions::luau_compile::luau_compile(
+            source.as_ptr().cast(),
+            source.len(),
+            std::ptr::null_mut(),
+            &mut output_size,
+        );
+        assert!(!output.is_null());
+        // SAFETY: luaur returns a valid buffer of `output_size` bytes.
+        let bytecode = unsafe { std::slice::from_raw_parts(output.cast::<u8>(), output_size) };
+        let mut envelope = Vec::with_capacity(output_size + 1);
+        envelope.push(0);
+        envelope.extend_from_slice(bytecode);
+        envelope
+    }
+
+    let script_source = br#"
+type Host = {
+    scene: Input<Artboard>,
+    inst: Artboard?,
+}
+function init(self: Host): boolean
+    local inst = self.scene:instance()
+    inst:advance(0)
+    self.inst = inst
+    return true
+end
+function draw(self: Host, renderer: Renderer)
+    if self.inst ~= nil then
+        self.inst:draw(renderer)
+    end
+end
+return function(): Node<Host>
+    return { scene = late(), inst = nil, init = init, draw = draw }
+end
+"#;
+    let bytecode = compile_luau_envelope(script_source);
+
+    let log: DrawLog = std::cell::RefCell::new(Vec::new());
+    let callbacks = NuxRenderCallbacks {
+        struct_size: size_of_u32::<NuxRenderCallbacks>(),
+        user_data: std::ptr::from_ref::<DrawLog>(&log).cast_mut().cast(),
+        save: Some(log_save),
+        restore: Some(log_restore),
+        transform: Some(log_transform),
+        modulate_opacity: Some(log_opacity),
+        render_paint_color: Some(log_color),
+        draw_path: Some(log_draw),
+        ..NuxRenderCallbacks::default()
+    };
+
+    let mut file = std::ptr::null_mut();
+    let mut card_inst = std::ptr::null_mut();
+    let mut card_player = std::ptr::null_mut();
+    let mut main_inst = std::ptr::null_mut();
+    let mut main_player = std::ptr::null_mut();
+    unsafe {
+        assert_eq!(
+            nux_file_new_empty(200.0, 120.0, &callbacks, &mut file),
+            NuxStatus::Ok
+        );
+        assert_eq!(
+            nux_file_register_script(
+                file,
+                NuxStringView::from_static("assets/host.luau"),
+                bytecode.as_ptr(),
+                bytecode.len(),
+            ),
+            NuxStatus::Ok
+        );
+
+        let mut card_index = usize::MAX;
+        assert_eq!(
+            nux_file_register_empty_artboard(
+                file,
+                NuxStringView::from_static("Card"),
+                80.0,
+                60.0,
+                &mut card_index,
+            ),
+            NuxStatus::Ok
+        );
+        assert_eq!(card_index, 1);
+
+        let mut count = 0;
+        assert_eq!(nux_file_artboard_count(file, &mut count), NuxStatus::Ok);
+        assert_eq!(count, 2);
+        let mut name_view = NuxStringView::default();
+        assert_eq!(
+            nux_file_artboard_name(file, card_index, &mut name_view),
+            NuxStatus::Ok
+        );
+        let name = std::str::from_utf8(std::slice::from_raw_parts(
+            name_view.data.cast::<u8>(),
+            name_view.len,
+        ))
+        .expect("utf8");
+        assert_eq!(name, "Card");
+
+        // Build "Card" via commands (Create red + blue, Move blue before red).
+        assert_eq!(
+            nux_artboard_instance_new(file, card_index, &mut card_inst),
+            NuxStatus::Ok
+        );
+        assert_eq!(
+            nux_player_new_default(card_inst, &mut card_player),
+            NuxStatus::Ok
+        );
+        let card_commands = vec![
+            Command::Create {
+                id: 1,
+                kind: kind("LayoutComponent"),
+                parent: Some(ObjectRef::Loaded(0)),
+                after: None,
+            },
+            Command::Create {
+                id: 2,
+                kind: kind("LayoutComponentStyle"),
+                parent: Some(ObjectRef::Id(1)),
+                after: None,
+            },
+            Command::Set {
+                object: ObjectRef::Id(1),
+                property: prop("LayoutComponent", "styleId"),
+                value: CommandValue::Id(ObjectRef::Id(2)),
+            },
+            Command::Create {
+                id: 10,
+                kind: kind("Shape"),
+                parent: Some(ObjectRef::Id(1)),
+                after: None,
+            },
+            Command::Create {
+                id: 11,
+                kind: kind("Rectangle"),
+                parent: Some(ObjectRef::Id(10)),
+                after: None,
+            },
+            Command::Set {
+                object: ObjectRef::Id(11),
+                property: prop("Rectangle", "width"),
+                value: CommandValue::Number(30.0),
+            },
+            Command::Set {
+                object: ObjectRef::Id(11),
+                property: prop("Rectangle", "height"),
+                value: CommandValue::Number(20.0),
+            },
+            Command::Create {
+                id: 12,
+                kind: kind("Fill"),
+                parent: Some(ObjectRef::Id(10)),
+                after: Some(ObjectRef::Id(11)),
+            },
+            Command::Create {
+                id: 13,
+                kind: kind("SolidColor"),
+                parent: Some(ObjectRef::Id(12)),
+                after: None,
+            },
+            Command::Set {
+                object: ObjectRef::Id(13),
+                property: prop("SolidColor", "colorValue"),
+                value: CommandValue::Color(0xffff_0000),
+            },
+        ];
+        let mut card_driver = Driver {
+            calls: vec![Call::Apply {
+                bytes: encode_commands(&card_commands).expect("encode Card commands"),
+                path: Vec::new(),
+            }],
+            ..Driver::default()
+        };
+        let card_table = NuxPlayerDriver {
+            struct_size: size_of_u32::<NuxPlayerDriver>(),
+            context: (&raw mut card_driver).cast(),
+            drive: Some(drive),
+            release: None,
+        };
+        assert_eq!(
+            nux_player_driver_set(card_player, &card_table),
+            NuxStatus::Ok
+        );
+        step(card_player);
+        assert_eq!(card_driver.read[0].refusal, NUX_SCENE_COMMAND_REFUSAL_NONE);
+
+        assert_eq!(
+            nux_file_commit_artboard_instance(file, card_index, card_inst),
+            NuxStatus::Ok
+        );
+        assert_eq!(nux_player_driver_clear(card_player), NuxStatus::Ok);
+        assert_eq!(nux_player_free(card_player), NuxStatus::Ok);
+        assert_eq!(nux_artboard_instance_free(card_inst), NuxStatus::Ok);
+
+        // Now open "main", bind ScriptInputArtboard scene="Card", and draw.
+        assert_eq!(
+            nux_artboard_instance_new(file, 0, &mut main_inst),
+            NuxStatus::Ok
+        );
+        assert_eq!(
+            nux_player_new_default(main_inst, &mut main_player),
+            NuxStatus::Ok
+        );
+        let main_commands = vec![
+            Command::Create {
+                id: 1,
+                kind: kind("LayoutComponent"),
+                parent: Some(ObjectRef::Loaded(0)),
+                after: None,
+            },
+            Command::Create {
+                id: 2,
+                kind: kind("LayoutComponentStyle"),
+                parent: Some(ObjectRef::Id(1)),
+                after: None,
+            },
+            Command::Set {
+                object: ObjectRef::Id(1),
+                property: prop("LayoutComponent", "styleId"),
+                value: CommandValue::Id(ObjectRef::Id(2)),
+            },
+            Command::Create {
+                id: 10,
+                kind: kind("ScriptedDrawable"),
+                parent: Some(ObjectRef::Id(1)),
+                after: Some(ObjectRef::Id(2)),
+            },
+            Command::Set {
+                object: ObjectRef::Id(10),
+                property: prop("ScriptedDrawable", "scriptAssetId"),
+                value: CommandValue::Asset("assets/host.luau".to_owned()),
+            },
+            Command::Create {
+                id: 11,
+                kind: kind("ScriptInputArtboard"),
+                parent: Some(ObjectRef::Id(10)),
+                after: None,
+            },
+            Command::Set {
+                object: ObjectRef::Id(11),
+                property: prop("ScriptInputArtboard", "name"),
+                value: CommandValue::Text("scene".to_owned()),
+            },
+            Command::Set {
+                object: ObjectRef::Id(11),
+                property: prop("ScriptInputArtboard", "artboardId"),
+                value: CommandValue::Asset("Card".to_owned()),
+            },
+        ];
+        let mut main_driver = Driver {
+            calls: vec![Call::Apply {
+                bytes: encode_commands(&main_commands).expect("encode main commands"),
+                path: Vec::new(),
+            }],
+            ..Driver::default()
+        };
+        let main_table = NuxPlayerDriver {
+            struct_size: size_of_u32::<NuxPlayerDriver>(),
+            context: (&raw mut main_driver).cast(),
+            drive: Some(drive),
+            release: None,
+        };
+        assert_eq!(
+            nux_player_driver_set(main_player, &main_table),
+            NuxStatus::Ok
+        );
+        log.borrow_mut().clear();
+        step(main_player);
+        assert_eq!(main_driver.read[0].refusal, NUX_SCENE_COMMAND_REFUSAL_NONE);
+
+        assert_eq!(nux_artboard_instance_draw(main_inst), NuxStatus::Ok);
+        assert!(
+            log.borrow().iter().any(|op| op == "color 0 0xffff0000"),
+            "expected Card red color via self.scene:instance(): {:?}",
+            *log.borrow()
+        );
+        assert!(
+            log.borrow().iter().any(|op| op.starts_with("draw ")),
+            "expected Card draw op via self.scene:instance(): {:?}",
+            *log.borrow()
+        );
+
+        assert_eq!(nux_player_driver_clear(main_player), NuxStatus::Ok);
+        assert_eq!(nux_player_free(main_player), NuxStatus::Ok);
+        assert_eq!(nux_artboard_instance_free(main_inst), NuxStatus::Ok);
+        assert_eq!(nux_file_free(file), NuxStatus::Ok);
+    }
+}

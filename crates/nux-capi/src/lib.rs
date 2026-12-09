@@ -2676,6 +2676,89 @@ pub unsafe extern "C" fn nux_file_register_shader(
     })
 }
 
+/// Register or update an empty CSS-mode artboard by name directly on `file`.
+/// Newly registered artboards start with a `LayoutCssStyle`,
+/// `LayoutComponentStyle`, and default empty `"main"` state machine. When
+/// `out_index` is non-null, writes the artboard's file index on success.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nux_file_register_empty_artboard(
+    file: *mut NuxFile,
+    name: NuxStringView,
+    width: f32,
+    height: f32,
+    out_index: *mut usize,
+) -> NuxStatus {
+    ffi_guard(NuxStatus::RuntimeError, || {
+        if !out_index.is_null() {
+            unsafe {
+                *out_index = 0;
+            }
+        }
+        let _file_call = enter_status_handle!(file, HandleKind::File);
+        let Some(file) = (unsafe { file.as_mut() }) else {
+            return NuxStatus::NullArgument;
+        };
+        if let Err(status) = check_renderer_domain_current(&file.renderer_domain) {
+            return status;
+        }
+        match with_utf8_view(name, |name| {
+            let (index, is_new) = file
+                .file
+                .with_file_mut(|inner| inner.register_empty_artboard(name, width, height))
+                .map_err(map_asset_register_error)?;
+            if is_new {
+                file.metadata.artboards.push(ArtboardMetadata {
+                    name: name.as_bytes().to_vec().into_boxed_slice(),
+                    animations: Vec::new(),
+                    state_machines: vec![b"main".to_vec().into_boxed_slice()],
+                });
+            }
+            if !out_index.is_null() {
+                unsafe {
+                    *out_index = index as usize;
+                }
+            }
+            Ok(())
+        }) {
+            Ok(Ok(())) => NuxStatus::Ok,
+            Ok(Err(status)) | Err(status) => status,
+        }
+    })
+}
+
+/// Commit a command-built `ArtboardInstance` back into `file`'s source artboard
+/// slot at `artboard_index` in canonical tree order so future instances (and
+/// `ScriptInputArtboard` bindings naming that artboard) clone the built tree.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nux_file_commit_artboard_instance(
+    file: *mut NuxFile,
+    artboard_index: usize,
+    instance: *const NuxArtboardInstance,
+) -> NuxStatus {
+    ffi_guard(NuxStatus::RuntimeError, || {
+        let _file_call = enter_status_handle!(file, HandleKind::File);
+        let Some(file) = (unsafe { file.as_mut() }) else {
+            return NuxStatus::NullArgument;
+        };
+        if let Err(status) = check_renderer_domain_current(&file.renderer_domain) {
+            return status;
+        }
+        let _instance_call = enter_status_handle!(instance, HandleKind::Artboard);
+        let Some(instance) = (unsafe { instance.as_ref() }) else {
+            return NuxStatus::NullArgument;
+        };
+        let native = instance.occurrence.instance.borrow().native_handle();
+        let committed = file
+            .file
+            .with_file_mut(|inner| inner.commit_artboard_instance(artboard_index, &native));
+        if committed {
+            NuxStatus::Ok
+        } else {
+            NuxStatus::InvalidArgument
+        }
+    })
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nux_file_import(
     bytes: *const u8,

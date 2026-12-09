@@ -3088,6 +3088,15 @@ NuxStatus nux_file_asset_descriptor(const struct NuxFile *file,
                                     size_t index,
                                     struct NuxFileAssetDescriptorView *out_descriptor);
 
+/**
+ * Commit a command-built `ArtboardInstance` back into `file`'s source artboard
+ * slot at `artboard_index` in canonical tree order so future instances (and
+ * `ScriptInputArtboard` bindings naming that artboard) clone the built tree.
+ */
+NuxStatus nux_file_commit_artboard_instance(struct NuxFile *file,
+                                            size_t artboard_index,
+                                            const struct NuxArtboardInstance *instance);
+
 NuxStatus nux_file_free(struct NuxFile *file);
 
 NuxStatus nux_file_import(const uint8_t *bytes,
@@ -3243,6 +3252,18 @@ NuxStatus nux_file_new_empty_metal(struct NuxRenderer *renderer,
                                    struct NuxFile **out_file,
                                    struct NuxCapiResult **out_result);
 #endif
+
+/**
+ * Register or update an empty CSS-mode artboard by name directly on `file`.
+ * Newly registered artboards start with a `LayoutCssStyle`,
+ * `LayoutComponentStyle`, and default empty `"main"` state machine. When
+ * `out_index` is non-null, writes the artboard's file index on success.
+ */
+NuxStatus nux_file_register_empty_artboard(struct NuxFile *file,
+                                           struct NuxStringView name,
+                                           float width,
+                                           float height,
+                                           size_t *out_index);
 
 /**
  * Register or update a decoded font asset by name directly on `file`.

@@ -2696,15 +2696,19 @@ impl Artboard {
         };
         let mut written = 0;
         let mut values_written = false;
-        for set in &plan.sets {
-            if Self::set_existing(set, route) {
-                written += 1;
-                if set.class == SetClass::Value {
-                    values_written = true;
-                    Self::value_set_reaches(root, set);
+        let deferred_artboard_owners = {
+            let defer_guard = crate::mechanical_port::source::script_input_artboard::DeferredColdHydrationGuard::new();
+            for set in &plan.sets {
+                if Self::set_existing(set, route) {
+                    written += 1;
+                    if set.class == SetClass::Value {
+                        values_written = true;
+                        Self::value_set_reaches(root, set);
+                    }
                 }
             }
-        }
+            defer_guard.take()
+        };
         let (played, ended, bound, source_rebound) =
             Self::apply_motions(root, &mut plan.motions, &plan.creates);
         debug_assert_eq!(!played.is_empty(), plays_motions);
@@ -2751,8 +2755,12 @@ impl Artboard {
         }
         #[cfg(test)]
         let t_post = batch_timing_now();
-        if !plan.creates.is_empty() {
-            Self::init_created_scripted_objects(&plan.creates, &hydrated_live);
+        if !plan.creates.is_empty() || !deferred_artboard_owners.is_empty() {
+            Self::init_created_scripted_objects(
+                &plan.creates,
+                &hydrated_live,
+                &deferred_artboard_owners,
+            );
         }
         if !woke_roots.is_empty() {
             Self::woke_after_rebuild(root, &woke_roots, &now_sleeping);
@@ -2868,14 +2876,187 @@ impl Artboard {
                 .any(|set| Self::DERIVE_KEPT_VALUE_KEYS.contains(&set.property))
     }
 
-    /// Our layer (UNIV-7604): whether this artboard can be copied. A copy
-    /// is made from the table, in table order, and an instance whose tree
-    /// a batch changed (it created, dropped or moved something) has a table
-    /// whose order is not its tree's: what it created sits at the end and
-    /// what it moved where it was loaded, seated in its tree by the order
-    /// list. Copying it is refused.
+    /// Our layer (UNIV-7604): whether this artboard can be copied. Command-built
+    /// and command-edited trees (`Create`, `Set`, `Move`, `Drop`) are copied by
+    /// compacting live objects into canonical tree order and remapping stored
+    /// table-id properties (`canonical_tree_order` + `remap_cloned_table_ids`).
+    /// Copying is still refused while an exit animation holds leaving boxes in
+    /// flight so half-exited ghosts are never cloned into a fresh instance.
     pub fn is_copyable(&self) -> bool {
-        self.tree_revision() == 0
+        self.command_tree
+            .as_ref()
+            .is_none_or(|tree| tree.leaving_roots().is_empty())
+    }
+
+    /// Collect every live object in `root.objects` in canonical parent-before-child
+    /// tree order (following live `ContainerComponent::children()` order so
+    /// `Create(..., after)` and `Move(..., after)` placements are preserved),
+    /// skipping dropped `None` slots and any arena-only helper objects not in
+    /// `root.objects`. Returns `(ordered, old_slots)`.
+    pub(super) fn canonical_tree_order(
+        root: &CoreHandle,
+    ) -> (Vec<CoreHandle>, HashMap<CoreHandle, u32>) {
+        let (objects, object_order) = root
+            .with_downcast::<Artboard, _>(|artboard| {
+                (artboard.objects.clone(), artboard.object_order.clone())
+            })
+            .unwrap_or_default();
+        let mut old_slots: HashMap<CoreHandle, u32> = HashMap::with_capacity(objects.len());
+        for (slot, object) in objects.iter().enumerate() {
+            if let Some(handle) = object {
+                old_slots.insert(handle.clone(), slot as u32);
+            }
+        }
+        let mut ordered = Vec::with_capacity(old_slots.len());
+        let mut visited: HashSet<CoreHandle> = HashSet::with_capacity(old_slots.len());
+        if old_slots.contains_key(root) {
+            visited.insert(root.clone());
+            ordered.push(root.clone());
+        }
+        fn visit_subtree(
+            node: &CoreHandle,
+            old_slots: &HashMap<CoreHandle, u32>,
+            visited: &mut HashSet<CoreHandle>,
+            ordered: &mut Vec<CoreHandle>,
+        ) {
+            for child in children_of(node) {
+                if !old_slots.contains_key(&child) {
+                    continue;
+                }
+                if visited.insert(child.clone()) {
+                    ordered.push(child.clone());
+                    visit_subtree(&child, old_slots, visited, ordered);
+                }
+            }
+        }
+        visit_subtree(root, &old_slots, &mut visited, &mut ordered);
+
+        // Append any live objects in `objects` not reachable via
+        // `ContainerComponent::children()` (e.g., placeless interpolators or
+        // scroll physics), ensuring parents still precede children.
+        fn visit_unattached(
+            node: &CoreHandle,
+            old_slots: &HashMap<CoreHandle, u32>,
+            visited: &mut HashSet<CoreHandle>,
+            visiting: &mut HashSet<CoreHandle>,
+            ordered: &mut Vec<CoreHandle>,
+        ) {
+            if visited.contains(node)
+                || !old_slots.contains_key(node)
+                || !visiting.insert(node.clone())
+            {
+                return;
+            }
+            if let Some(parent) = component_parent(node)
+                && old_slots.contains_key(&parent)
+                && !visited.contains(&parent)
+            {
+                visit_unattached(&parent, old_slots, visited, visiting, ordered);
+            }
+            visiting.remove(node);
+            if visited.insert(node.clone()) {
+                ordered.push(node.clone());
+                visit_subtree(node, old_slots, visited, ordered);
+            }
+        }
+        let mut visiting = HashSet::new();
+        if let Some(order) = &object_order {
+            for handle in order {
+                visit_unattached(
+                    handle,
+                    &old_slots,
+                    &mut visited,
+                    &mut visiting,
+                    &mut ordered,
+                );
+            }
+        }
+        for handle in objects.iter().flatten() {
+            visit_unattached(
+                handle,
+                &old_slots,
+                &mut visited,
+                &mut visiting,
+                &mut ordered,
+            );
+        }
+        (ordered, old_slots)
+    }
+
+    /// Rewrite `parentId` and every table-id property on `cloned` objects
+    /// produced from `ordered_source` (whose previous slots are in `old_slots`)
+    /// so every reference points to the compacted slot in `cloned`, or
+    /// `MISSING_ID` if the target slot was dropped. Runs before
+    /// `initialize_handle` without firing runtime change callbacks.
+    pub(super) fn remap_cloned_table_ids(
+        ordered_source: &[CoreHandle],
+        cloned: &[CoreHandle],
+        old_slots: &HashMap<CoreHandle, u32>,
+    ) {
+        debug_assert_eq!(ordered_source.len(), cloned.len());
+        let mut slot_remap: HashMap<u32, u32> = HashMap::with_capacity(ordered_source.len());
+        let mut handle_to_new_slot: HashMap<CoreHandle, u32> =
+            HashMap::with_capacity(ordered_source.len());
+        for (new_slot, old_handle) in ordered_source.iter().enumerate() {
+            let new_slot = new_slot as u32;
+            if let Some(&old_slot) = old_slots.get(old_handle) {
+                slot_remap.insert(old_slot, new_slot);
+            }
+            handle_to_new_slot.insert(old_handle.clone(), new_slot);
+        }
+        for (new_slot, (old_handle, cloned_handle)) in
+            ordered_source.iter().zip(cloned.iter()).enumerate()
+        {
+            let Some(kind) = cloned_handle.core_type() else {
+                continue;
+            };
+            if new_slot > 0
+                && let Some(current_parent_id) = CoreRegistry::get_uint_handle(
+                    cloned_handle,
+                    i32::from(ComponentBase::PARENT_ID_PROPERTY_KEY),
+                )
+            {
+                let new_parent_id = component_parent(old_handle)
+                    .and_then(|parent| handle_to_new_slot.get(&parent).copied())
+                    .unwrap_or_else(|| {
+                        if current_parent_id == MISSING_ID {
+                            MISSING_ID
+                        } else {
+                            slot_remap
+                                .get(&current_parent_id)
+                                .copied()
+                                .unwrap_or(MISSING_ID)
+                        }
+                    });
+                if new_parent_id != current_parent_id {
+                    cloned_handle.with_mut(|object| {
+                        let _ = write_field(
+                            object,
+                            ComponentBase::PARENT_ID_PROPERTY_KEY,
+                            &CommandValue::Unsigned(new_parent_id),
+                            new_parent_id,
+                        );
+                    });
+                }
+            }
+            for prop_key in table_id_keys(kind) {
+                let Some(old_id) =
+                    CoreRegistry::get_uint_handle(cloned_handle, i32::from(prop_key))
+                else {
+                    continue;
+                };
+                if old_id == MISSING_ID {
+                    continue;
+                }
+                let new_id = slot_remap.get(&old_id).copied().unwrap_or(MISSING_ID);
+                if new_id != old_id {
+                    cloned_handle.with_mut(|object| {
+                        let _ =
+                            write_field(object, prop_key, &CommandValue::Unsigned(new_id), new_id);
+                    });
+                }
+            }
+        }
     }
 
     /// Whether `object` is currently put to sleep by `Command::Sleep`.
@@ -3353,7 +3534,11 @@ impl Artboard {
     /// writes every attached input before calling `init(self)` at most once per
     /// drawable per batch, without re-hydrating later inputs of the same batch
     /// over `init(self)` (UNIV-8164).
-    fn init_created_scripted_objects(creates: &[NewObject], hydrated_live: &HashSet<CoreHandle>) {
+    fn init_created_scripted_objects(
+        creates: &[NewObject],
+        hydrated_live: &HashSet<CoreHandle>,
+        deferred_artboard_owners: &[CoreHandle],
+    ) {
         let mut initialized: HashSet<CoreHandle> = HashSet::new();
         for created in creates {
             let Some(handle) = created.handle.as_ref() else {
@@ -3366,6 +3551,14 @@ impl Artboard {
             } else if is_script_input_kind(created.kind)
                 && let Some(Target::Existing(drawable, _)) = created.parent.as_ref()
                 && !hydrated_live.contains(drawable)
+                && !Self::scripted_drawable_is_live(drawable)
+                && initialized.insert(drawable.clone())
+            {
+                Self::init_one_scripted_object(drawable);
+            }
+        }
+        for drawable in deferred_artboard_owners {
+            if !hydrated_live.contains(drawable)
                 && !Self::scripted_drawable_is_live(drawable)
                 && initialized.insert(drawable.clone())
             {

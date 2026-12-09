@@ -3879,4 +3879,488 @@ end
             "loop artboard green shape should render once without infinite recursion: {stream}"
         );
     }
+
+    #[test]
+    fn empty_surface_zero_riv_component_artboard_commands_move_drop_copy_and_script_instance() {
+        use nuxie_runtime::source::file::AssetRegisterError;
+
+        const HOST_SCRIPT: &str = r#"
+type Host = {
+    scene: Input<Artboard>,
+    inst: Artboard?,
+}
+
+function init(self: Host, context: Context): boolean
+    local _fx = context:shader('fx')
+    local inst = self.scene:instance()
+    inst:advance(0)
+    self.inst = inst
+    return true
+end
+
+function draw(self: Host, renderer: Renderer)
+    if self.inst == nil then
+        return
+    end
+    self.inst:draw(renderer)
+    local marker = Path.new()
+    marker:moveTo(Vector.xy(0, 0))
+    marker:lineTo(Vector.xy(self.scene.width, 0))
+    marker:lineTo(Vector.xy(self.scene.width, self.scene.height))
+    marker:close()
+    local paint = Paint.with({ style = 'fill', color = Color.rgba(0x12, 0x34, 0x56, 0xff) })
+    renderer:drawPath(marker, paint)
+end
+
+return function(): Node<Host>
+    return {
+        scene = late(),
+        inst = nil,
+        init = init,
+        draw = draw,
+    }
+end
+"#;
+
+        // 1. Start from File::new_empty_surface — ZERO `.riv` bytes anywhere!
+        let mut factory = PersistentFactory::new(RecordingFactory::new());
+        let file = File::new_empty_surface(
+            RuntimeFactoryHandle::from_factory(&mut factory).expect("factory"),
+            200.0,
+            120.0,
+            None,
+        );
+        let vm = RuntimeScriptingVmHandle::new(Box::new(
+            ScriptVm::new_with_execution_limits(ScriptExecutionLimits::default()).expect("vm"),
+        ));
+        file.with_file_mut(|f| f.set_scripting_vm(Some(vm.clone())));
+
+        // 2. Register shader + script + empty component artboard "Card" (80x60).
+        let shader_payload = minimal_shader_payload("fx");
+        let script_payload = compile_script_payload(HOST_SCRIPT);
+        let card_index = file.with_file_mut(|f| {
+            assert_eq!(
+                f.register_empty_artboard("", 80.0, 60.0),
+                Err(AssetRegisterError::EmptyName)
+            );
+            assert_eq!(
+                f.register_empty_artboard("Bad", -1.0, 60.0),
+                Err(AssetRegisterError::InvalidDimensions)
+            );
+            assert_eq!(
+                f.register_empty_artboard("Bad", f32::NAN, 60.0),
+                Err(AssetRegisterError::InvalidDimensions)
+            );
+            let (shader_idx, is_new) = unsafe {
+                f.register_shader_with_host_authorization("fx", &shader_payload)
+                    .expect("shader registers")
+            };
+            assert!(is_new);
+            let (script_idx, is_new) = unsafe {
+                f.register_script_with_host_authorization("host", &script_payload)
+                    .expect("script registers")
+            };
+            assert!(is_new);
+            assert_ne!(shader_idx, script_idx);
+            let (idx, is_new) = f
+                .register_empty_artboard("Card", 40.0, 30.0)
+                .expect("Card registers");
+            assert!(is_new);
+            // Idempotent re-registration updates dimensions in place.
+            assert_eq!(
+                f.register_empty_artboard("Card", 80.0, 60.0),
+                Ok((idx, false))
+            );
+            assert_eq!(f.artboard_count(), 2);
+            idx as usize
+        });
+        vm.with_vm_mut(|vm| vm.install_native_file_assets(file.downgrade()))
+            .expect("install native file assets");
+        File::sync_script_asset(&file, 1).expect("script syncs to VM");
+
+        // 3. Build "Card" entirely via commands: Create red, blue, green boxes,
+        //    then Move blue before red and Drop green.
+        let card_board = ArtboardInstance::from_native(file.clone(), card_index).expect("Card");
+        let mut card_page = ScriptedPage {
+            factory: PersistentFactory::new(RecordingFactory::new()),
+            _file: file.clone(),
+            vm: vm.clone(),
+            board: card_board,
+            playback: Playback::StaticArtboard,
+            player: PagePlayer::default(),
+        };
+        let make_colored_box =
+            |base: u64, parent: ObjectRef, after: Option<ObjectRef>, color: u32| {
+                vec![
+                    Command::Create {
+                        id: base,
+                        kind: kind("LayoutComponent"),
+                        parent: Some(parent),
+                        after,
+                    },
+                    Command::Create {
+                        id: base + 1,
+                        kind: kind("LayoutComponentStyle"),
+                        parent: Some(ObjectRef::Id(base)),
+                        after: None,
+                    },
+                    Command::Set {
+                        object: ObjectRef::Id(base),
+                        property: key("LayoutComponent", "styleId"),
+                        value: CommandValue::Id(ObjectRef::Id(base + 1)),
+                    },
+                    Command::Create {
+                        id: base + 2,
+                        kind: kind("Shape"),
+                        parent: Some(ObjectRef::Id(base)),
+                        after: Some(ObjectRef::Id(base + 1)),
+                    },
+                    Command::Create {
+                        id: base + 3,
+                        kind: kind("Rectangle"),
+                        parent: Some(ObjectRef::Id(base + 2)),
+                        after: None,
+                    },
+                    Command::Set {
+                        object: ObjectRef::Id(base + 3),
+                        property: key("Rectangle", "width"),
+                        value: CommandValue::Number(30.0),
+                    },
+                    Command::Set {
+                        object: ObjectRef::Id(base + 3),
+                        property: key("Rectangle", "height"),
+                        value: CommandValue::Number(20.0),
+                    },
+                    Command::Create {
+                        id: base + 4,
+                        kind: kind("Fill"),
+                        parent: Some(ObjectRef::Id(base + 2)),
+                        after: Some(ObjectRef::Id(base + 3)),
+                    },
+                    Command::Create {
+                        id: base + 5,
+                        kind: kind("SolidColor"),
+                        parent: Some(ObjectRef::Id(base + 4)),
+                        after: None,
+                    },
+                    Command::Set {
+                        object: ObjectRef::Id(base + 5),
+                        property: key("SolidColor", "colorValue"),
+                        value: CommandValue::Color(color),
+                    },
+                ]
+            };
+        let mut build_card = vec![
+            Command::Create {
+                id: 10,
+                kind: kind("LayoutComponent"),
+                parent: Some(ObjectRef::Loaded(0)),
+                after: None,
+            },
+            Command::Create {
+                id: 11,
+                kind: kind("LayoutComponentStyle"),
+                parent: Some(ObjectRef::Id(10)),
+                after: None,
+            },
+            Command::Set {
+                object: ObjectRef::Id(10),
+                property: key("LayoutComponent", "styleId"),
+                value: CommandValue::Id(ObjectRef::Id(11)),
+            },
+            Command::Create {
+                id: 12,
+                kind: kind("LayoutCssStyle"),
+                parent: Some(ObjectRef::Id(10)),
+                after: Some(ObjectRef::Id(11)),
+            },
+        ];
+        build_card.extend(make_colored_box(20, ObjectRef::Id(10), None, 0xffff_0000));
+        build_card.extend(make_colored_box(
+            30,
+            ObjectRef::Id(10),
+            Some(ObjectRef::Id(20)),
+            0xff00_00ff,
+        ));
+        build_card.extend(make_colored_box(
+            40,
+            ObjectRef::Id(10),
+            Some(ObjectRef::Id(30)),
+            0xff00_ff00,
+        ));
+        card_page.apply(build_card).expect("Card create applies");
+        let before_move = card_page.draw_stream();
+        assert!(
+            before_move.find("ffff0000").expect("red before move")
+                < before_move.find("ff0000ff").expect("blue before move"),
+            "before Move, CSS child red (20) must paint before blue (30): {before_move}"
+        );
+        assert!(
+            before_move.contains("ff00ff00"),
+            "before Drop, green (40) must paint: {before_move}"
+        );
+
+        // Move blue (30) BEFORE red (20), and Drop green (40).
+        card_page
+            .apply(vec![
+                Command::Move {
+                    id: ObjectRef::Id(30),
+                    parent: ObjectRef::Id(10),
+                    after: None,
+                },
+                Command::Drop {
+                    element: ObjectRef::Id(40),
+                    exit: None,
+                },
+            ])
+            .expect("Card move + drop applies");
+        let after_move = card_page.draw_stream();
+        assert!(
+            after_move.find("ff0000ff").expect("blue after move")
+                < after_move.find("ffff0000").expect("red after move"),
+            "after Move, CSS child blue (30) must paint before red (20): {after_move}"
+        );
+        assert!(
+            !after_move.contains("ff00ff00"),
+            "after Drop, green (40) must be absent: {after_move}"
+        );
+
+        // 4. Direct copyability before commit: command-edited ArtboardInstance
+        //    is directly copyable and draws bit-for-bit identically to after_move.
+        let direct_copy = card_page
+            .board
+            .native_handle()
+            .instance()
+            .expect("command-edited Card instance must be directly copyable");
+        direct_copy.advance_default(0.0);
+        let copy_factory = PersistentFactory::new(RecordingFactory::new());
+        let mut copy_renderer = copy_factory.borrow().make_renderer();
+        direct_copy.draw(&mut copy_renderer);
+        let direct_stream = copy_factory
+            .borrow()
+            .canonical_recording()
+            .stream()
+            .to_owned();
+        assert_eq!(
+            direct_stream, after_move,
+            "direct copy of command-edited Card must match live Card bit-for-bit"
+        );
+
+        // 5. Commit "Card" back into File::artboards[card_index] as a clean source.
+        let committed = file.with_file_mut(|f| {
+            f.commit_artboard_instance(card_index, &card_page.board.native_handle())
+        });
+        assert!(committed, "committing command-built Card must succeed");
+
+        // 6. On "main", bind ScriptInputArtboard scene="Card" on a ScriptedDrawable
+        //    and let Luau call self.scene:instance(), :advance(0), :draw(renderer).
+        let main_board = ArtboardInstance::from_native(file.clone(), 0).expect("main");
+        let mut main_page = ScriptedPage {
+            factory,
+            _file: file,
+            vm,
+            board: main_board,
+            playback: Playback::StaticArtboard,
+            player: PagePlayer::default(),
+        };
+        main_page
+            .apply(vec![
+                Command::Create {
+                    id: 1,
+                    kind: kind("LayoutComponent"),
+                    parent: Some(ObjectRef::Loaded(0)),
+                    after: None,
+                },
+                Command::Create {
+                    id: 2,
+                    kind: kind("LayoutComponentStyle"),
+                    parent: Some(ObjectRef::Id(1)),
+                    after: None,
+                },
+                Command::Set {
+                    object: ObjectRef::Id(1),
+                    property: key("LayoutComponent", "styleId"),
+                    value: CommandValue::Id(ObjectRef::Id(2)),
+                },
+                Command::Create {
+                    id: 3,
+                    kind: kind("ScriptedDrawable"),
+                    parent: Some(ObjectRef::Id(1)),
+                    after: Some(ObjectRef::Id(2)),
+                },
+                Command::Set {
+                    object: ObjectRef::Id(3),
+                    property: key("ScriptedDrawable", "scriptAssetId"),
+                    value: CommandValue::Asset("host".into()),
+                },
+                Command::Create {
+                    id: 4,
+                    kind: kind("ScriptInputArtboard"),
+                    parent: Some(ObjectRef::Id(3)),
+                    after: None,
+                },
+                Command::Set {
+                    object: ObjectRef::Id(4),
+                    property: key("ScriptInputArtboard", "name"),
+                    value: CommandValue::Text("scene".into()),
+                },
+                Command::Set {
+                    object: ObjectRef::Id(4),
+                    property: key("ScriptInputArtboard", "artboardId"),
+                    value: CommandValue::Asset("Card".into()),
+                },
+            ])
+            .expect("main batch applies");
+
+        let main_stream = main_page.draw_stream();
+        let main_blue = main_stream
+            .find("ff0000ff")
+            .expect("Card blue fill drawn via self.scene:instance()");
+        let main_red = main_stream
+            .find("ffff0000")
+            .expect("Card red fill drawn via self.scene:instance()");
+        assert!(
+            main_blue < main_red,
+            "moved blue box must paint before red box via self.scene:instance(): {main_stream}"
+        );
+        assert!(
+            !main_stream.contains("ff00ff00"),
+            "dropped green box must not draw via self.scene:instance(): {main_stream}"
+        );
+        assert!(
+            main_stream.contains("(80,0),(80,60)"),
+            "marker must prove Card dimensions 80x60: {main_stream}"
+        );
+    }
+
+    /// UNIV-8332: binding an initially-unbound `ScriptInputArtboard` and
+    /// updating an existing numeric input `gain` in the SAME batch
+    /// (`[Set(artboardId="card_a"), Set(gain=1.0)]`) must defer cold hydration
+    /// until after all `Set` commands in the batch apply so `init(self)` sees
+    /// `self.gain == 1.0` instead of rejecting `gain == 0` and detaching.
+    #[test]
+    fn script_input_artboard_late_bind_defers_cold_init_until_after_batch_sets() {
+        const SCRIPT_REQUIRING_POSITIVE_GAIN: &str = r#"
+type Host = {
+    gain: Input<number>,
+    card: Input<Artboard>,
+    inst: Artboard?,
+}
+
+function init(self: Host): boolean
+    if self.gain <= 0 then
+        return false
+    end
+    local inst = self.card:instance()
+    inst:advance(0)
+    self.inst = inst
+    return true
+end
+
+function draw(self: Host, renderer: Renderer)
+    if self.inst == nil then
+        return
+    end
+    self.inst:draw(renderer)
+end
+
+return function(): Node<Host>
+    return {
+        gain = 0,
+        card = late(),
+        inst = nil,
+        init = init,
+        draw = draw,
+    }
+end
+"#;
+        let bytes = artboard_input_scripted_file(SCRIPT_REQUIRING_POSITIVE_GAIN, false);
+        let mut page = ScriptedPage::open(&bytes);
+        // Batch 1: create drawable with gain = 0 and unbound ScriptInputArtboard.
+        page.apply(vec![
+            Command::Create {
+                id: 1,
+                kind: kind("LayoutComponent"),
+                parent: Some(ObjectRef::Loaded(0)),
+                after: None,
+            },
+            Command::Create {
+                id: 2,
+                kind: kind("LayoutComponentStyle"),
+                parent: Some(ObjectRef::Id(1)),
+                after: None,
+            },
+            Command::Set {
+                object: ObjectRef::Id(1),
+                property: key("LayoutComponent", "styleId"),
+                value: CommandValue::Id(ObjectRef::Id(2)),
+            },
+            Command::Create {
+                id: 3,
+                kind: kind("ScriptedDrawable"),
+                parent: Some(ObjectRef::Id(1)),
+                after: Some(ObjectRef::Id(2)),
+            },
+            Command::Set {
+                object: ObjectRef::Id(3),
+                property: key("ScriptedDrawable", "scriptAssetId"),
+                value: CommandValue::Asset("host".into()),
+            },
+            Command::Create {
+                id: 4,
+                kind: kind("ScriptInputNumber"),
+                parent: Some(ObjectRef::Id(3)),
+                after: None,
+            },
+            Command::Set {
+                object: ObjectRef::Id(4),
+                property: key("ScriptInputNumber", "name"),
+                value: CommandValue::Text("gain".into()),
+            },
+            Command::Set {
+                object: ObjectRef::Id(4),
+                property: key("ScriptInputNumber", "propertyValue"),
+                value: CommandValue::Number(0.0),
+            },
+            Command::Create {
+                id: 5,
+                kind: kind("ScriptInputArtboard"),
+                parent: Some(ObjectRef::Id(3)),
+                after: None,
+            },
+            Command::Set {
+                object: ObjectRef::Id(5),
+                property: key("ScriptInputArtboard", "name"),
+                value: CommandValue::Text("card".into()),
+            },
+        ])
+        .expect("unbound create applies");
+        assert!(
+            !page.draw_stream().contains("ffff0000"),
+            "unbound drawable must not draw before late bind"
+        );
+
+        // Batch 2: bind artboardId FIRST, then set gain = 1.0 in the same batch.
+        let bind_and_set = page
+            .apply(vec![
+                Command::Set {
+                    object: ObjectRef::Id(5),
+                    property: key("ScriptInputArtboard", "artboardId"),
+                    value: CommandValue::Asset("card_a".into()),
+                },
+                Command::Set {
+                    object: ObjectRef::Id(4),
+                    property: key("ScriptInputNumber", "propertyValue"),
+                    value: CommandValue::Number(1.0),
+                },
+            ])
+            .expect("late bind + gain set applies");
+        assert!(!bind_and_set.rebuilt);
+        assert_eq!(bind_and_set.written, 2);
+        let after = page.draw_stream();
+        assert!(
+            after.contains("ffff0000"),
+            "deferred cold init must see gain=1.0 and succeed instead of detaching: {after}"
+        );
+    }
 }

@@ -235,12 +235,31 @@ impl ScrollConstraint {
         let mut base = std::mem::take(&mut twin.base);
         base.copy(&self.base, &mut twin);
         twin.base = base;
-        twin.physics = self.physics.as_ref().map(|physics| {
-            physics
-                .clone_occurrence()
-                .expect("live ScrollPhysics is cloneable")
-        });
+        // Physics is cloned into the destination occurrence's arena by
+        // `complete_clone` so cross-arena clones never own a handle in the
+        // source arena.
+        twin.physics = None;
         twin
+    }
+
+    pub fn complete_clone(source: &CoreHandle, clone: &CoreHandle) -> bool {
+        let Some(physics) = source.with_downcast::<Self, _>(Self::physics).flatten() else {
+            return true;
+        };
+        let Some(arena) = clone.retain_arena() else {
+            return false;
+        };
+        let Some(cloned_physics) = physics.clone_occurrence_into(&arena) else {
+            return false;
+        };
+        if clone
+            .with_downcast_mut::<Self, _>(|scroll| scroll.set_physics(cloned_physics.clone()))
+            .is_none()
+        {
+            cloned_physics.remove_occurrence();
+            return false;
+        }
+        true
     }
     pub fn handle(&self) -> Option<CoreHandle> {
         self.base.base.base.base.base.base.handle()

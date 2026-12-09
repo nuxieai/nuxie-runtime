@@ -935,7 +935,6 @@ pub struct Artboard {
     artboard_id: u16,
     // The file source and every descendant instance share this independent
     // lifetime counter, including an instance made from another instance.
-    #[cfg(feature = "artboard-replace")]
     instance_count: Option<Rc<()>>,
     artboard_source: Option<CoreHandle>,
     runtime_self: RuntimeArtboardInstanceWeakHandle,
@@ -1050,7 +1049,6 @@ impl Default for Artboard {
             has_updated: false,
             #[cfg(feature = "artboard-replace")]
             artboard_id: 0,
-            #[cfg(feature = "artboard-replace")]
             instance_count: None,
             artboard_source: None,
             runtime_self: RuntimeArtboardInstanceWeakHandle::default(),
@@ -2157,8 +2155,7 @@ impl Artboard {
             factory: _,
             #[cfg(feature = "artboard-replace")]
                 artboard_id: _,
-            #[cfg(feature = "artboard-replace")]
-                instance_count: _,
+            instance_count: _,
             #[cfg(any(test, feature = "testing"))]
                 split_seen: _,
             // Links to its host, its player and what it shares with them: its
@@ -2392,16 +2389,37 @@ impl Artboard {
             .any(bind_runs_script)
     }
 
-    #[cfg(feature = "artboard-replace")]
     pub(crate) fn initialize_instance_count(&mut self) {
         self.instance_count = Some(Rc::new(()));
     }
 
-    #[cfg(feature = "artboard-replace")]
     pub fn has_live_instances(&self) -> bool {
         self.instance_count
             .as_ref()
             .is_some_and(|count| Rc::strong_count(count) > 1)
+    }
+
+    /// Whether this artboard's authored animation or state-machine definitions
+    /// contain any linear animations or non-empty state machines whose
+    /// `KeyedObject.objectId` or target slot indices would be invalidated by
+    /// canonical tree-order slot compaction.
+    pub(super) fn has_authored_slot_targets(&self) -> bool {
+        use crate::mechanical_port::source::animation::state_machine::StateMachine;
+        self.with_animation_source(|source| {
+            if !source.own_animations().is_empty() {
+                return true;
+            }
+            source.own_state_machines().iter().any(|sm| {
+                !sm.with_downcast::<StateMachine, _>(|sm| {
+                    sm.layer_count() == 0
+                        && sm.input_count() == 0
+                        && sm.listener_count() == 0
+                        && sm.data_bind_count() == 0
+                        && sm.scripted_objects().is_empty()
+                })
+                .unwrap_or(false)
+            })
+        })
     }
 
     #[cfg(feature = "artboard-replace")]
@@ -9612,8 +9630,8 @@ impl Artboard {
         #[cfg(feature = "artboard-replace")]
         {
             clone.base.artboard_id = self.artboard_id;
-            clone.base.instance_count = self.instance_count.clone();
         }
+        clone.base.instance_count = self.instance_count.clone();
         clone.base.artboard_source = if self.is_instance {
             self.artboard_source.clone()
         } else {
@@ -9775,8 +9793,9 @@ impl Artboard {
     /// Snapshot a live command-built `ArtboardInstance` into a clean, compacted,
     /// tree-ordered source `Artboard` (`is_instance == false`) owned by
     /// `file_arena`, preserving `existing_source`'s name and empty state
-    /// machines (or existing animations/state machines when slot order did not
-    /// shift).
+    /// machines. Refuses sources or instances with authored linear animations,
+    /// non-empty state machines, or data bindings so slot compaction never
+    /// invalidates `KeyedObject.objectId` references or drops bindings.
     pub(crate) fn canonical_source_from_handle(
         source_instance: &CoreHandle,
         existing_source: &CoreHandle,
@@ -9787,7 +9806,11 @@ impl Artboard {
     ) -> Option<CoreHandle> {
         use crate::mechanical_port::source::animation::state_machine::StateMachine;
         if !source_instance
-            .with_downcast::<Artboard, _>(Artboard::is_copyable)
+            .with_downcast::<Artboard, _>(|src| {
+                src.is_copyable()
+                    && !src.has_authored_slot_targets()
+                    && src.data_bind_container.data_binds().is_empty()
+            })
             .unwrap_or(false)
         {
             return None;
@@ -9796,44 +9819,71 @@ impl Artboard {
         if ordered.is_empty() {
             return None;
         }
+        // Command-built sources use `ScriptInputArtboard` rather than
+        // `NestedArtboard`: cloning a live `NestedArtboard` mounts a nested
+        // instance directly onto the clone, which would pin nested sources and
+        // bypass source-level `ArtboardReferencer` repointing.
+        if ordered.iter().skip(1).any(|object| {
+            object
+                .with(|obj| obj.as_nested_artboard().is_some())
+                .unwrap_or(false)
+        }) {
+            return None;
+        }
 
-        // Only commit onto sources without authored linear animations or
-        // non-empty state machines so KeyedObject.objectId references and
-        // already-initialized state-machine graphs are never corrupted or
-        // double-initialized.
-        let (existing_name, empty_sm_names) = existing_source
-            .with_downcast::<Artboard, _>(|existing| {
-                if !existing.own_animations().is_empty() {
-                    return None;
-                }
-                let sms = existing.own_state_machines();
-                let mut sm_names = Vec::with_capacity(sms.len());
-                for sm in sms {
-                    let name = sm
-                        .with_downcast::<StateMachine, _>(|sm| {
-                            (sm.layer_count() == 0
-                                && sm.input_count() == 0
-                                && sm.listener_count() == 0)
+        // Only commit onto sources without authored linear animations,
+        // non-empty state machines, or data bindings so KeyedObject.objectId
+        // references, state-machine graphs, and data bindings are never
+        // corrupted or silently dropped.
+        let (existing_name, existing_default_sm_id, existing_artboard_id, empty_sm_names) =
+            existing_source
+                .with_downcast::<Artboard, _>(|existing| {
+                    if !existing.own_animations().is_empty()
+                        || !existing.data_bind_container.data_binds().is_empty()
+                    {
+                        return None;
+                    }
+                    let sms = existing.own_state_machines();
+                    let mut sm_names = Vec::with_capacity(sms.len());
+                    for sm in sms {
+                        let name = sm
+                            .with_downcast::<StateMachine, _>(|sm| {
+                                (sm.layer_count() == 0
+                                    && sm.input_count() == 0
+                                    && sm.listener_count() == 0
+                                    && sm.data_bind_count() == 0
+                                    && sm.scripted_objects().is_empty())
                                 .then(|| sm.name().to_owned())
-                        })
-                        .flatten()?;
-                    sm_names.push(name);
-                }
-                Some((existing.base.name().to_owned(), sm_names))
-            })
-            .flatten()?;
+                            })
+                            .flatten()?;
+                        sm_names.push(name);
+                    }
+                    #[cfg(feature = "artboard-replace")]
+                    let artboard_id = existing.artboard_id();
+                    #[cfg(not(feature = "artboard-replace"))]
+                    let artboard_id = 0u16;
+                    Some((
+                        existing.base.name().to_owned(),
+                        existing.base.default_state_machine_id(),
+                        artboard_id,
+                        sm_names,
+                    ))
+                })
+                .flatten()?;
+        let _ = existing_artboard_id;
 
         let new_artboard = source_instance.with_downcast::<Artboard, _>(|src| {
             let mut artboard = Artboard::default();
             let mut base = artboard.take_base_for_callbacks();
             base.copy(&src.base, &mut artboard);
             base.base.base.set_name(existing_name, &mut artboard);
+            base.set_default_state_machine_id_value(existing_default_sm_id);
             artboard.base = base;
             artboard
                 .base
                 .base
                 .copy_css_transform_authored(&src.base.base);
-            artboard.core_arena = file_arena.clone();
+            artboard.set_core_arena(file_arena.clone());
             artboard.factory = Some(factory);
             artboard.file = file;
             artboard.scripting_vm = scripting_vm;
@@ -9842,6 +9892,7 @@ impl Artboard {
             artboard.original_width = src.base.width();
             artboard.original_height = src.base.height();
             #[cfg(feature = "artboard-replace")]
+            artboard.set_artboard_id(existing_artboard_id);
             artboard.initialize_instance_count();
             artboard
         })?;

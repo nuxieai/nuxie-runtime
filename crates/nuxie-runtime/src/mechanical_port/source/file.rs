@@ -441,7 +441,6 @@ fn read_runtime_object(
 }
 
 /// What a swap does with the source it takes out of a slot.
-#[cfg(feature = "artboard-replace")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Outgoing {
     /// Upstream's replaceArtboard: delete retired sources with no live
@@ -449,9 +448,11 @@ enum Outgoing {
     /// and dispose it otherwise.
     RetireWhileLive,
     /// Always retire the outgoing source and delete no retired source.
+    #[cfg(feature = "artboard-replace")]
     Retain,
     /// Retire the outgoing source while instances of it live, and delete no
     /// other retired source: an undo may still reinstate those.
+    #[cfg(feature = "artboard-replace")]
     RetireWhileLiveKeepingOthers,
 }
 
@@ -477,7 +478,6 @@ pub struct File {
     scripted_interpolators: Vec<CoreHandle>,
     scroll_physics: Vec<CoreHandle>,
     artboards: Vec<CoreHandle>,
-    #[cfg(feature = "artboard-replace")]
     retired_artboards: Vec<CoreHandle>,
     #[cfg(feature = "artboard-replace")]
     artboard_byte_ranges: Vec<ArtboardByteRange>,
@@ -505,7 +505,6 @@ impl Drop for File {
         self.cleanup_scripting_vm();
         self.text_style_shares.borrow_mut().disconnect();
         self.artboards.clear();
-        #[cfg(feature = "artboard-replace")]
         self.retired_artboards.clear();
         // Upstream clears each model's raw File pointer here. Our existing
         // weak File edge is already non-upgradeable during final destruction;
@@ -571,7 +570,6 @@ impl File {
             scripted_interpolators: Vec::new(),
             scroll_physics: Vec::new(),
             artboards: Vec::new(),
-            #[cfg(feature = "artboard-replace")]
             retired_artboards: Vec::new(),
             #[cfg(feature = "artboard-replace")]
             artboard_byte_ranges: Vec::new(),
@@ -666,6 +664,7 @@ impl File {
             .with_mut(|object| object.import(&mut import_stack))
             .unwrap_or(StatusCode::MissingObject);
         debug_assert_eq!(artboard_import, StatusCode::Ok);
+        let index = self.artboards.len() as u32;
         let factory = self.factory.clone();
         artboard.with_downcast_mut::<Artboard, _>(|board| {
             board.set_core_arena(self.core_arena.clone());
@@ -673,9 +672,9 @@ impl File {
             board.set_file(self.self_handle.clone());
             board.set_scripting_vm(self.scripting_vm.clone());
             #[cfg(feature = "artboard-replace")]
+            board.set_artboard_id(index as u16);
             board.initialize_instance_count();
         });
-        let index = self.artboards.len() as u32;
         self.artboards.push(artboard.clone());
         let pushed = import_stack.make_latest(
             ArtboardBase::TYPE_KEY,
@@ -857,7 +856,10 @@ impl File {
         ) else {
             return false;
         };
-        self.artboards[index] = new_source;
+        if let Some(identity) = existing_source.source_global_id() {
+            let _ = new_source.set_source_global_id(identity);
+        }
+        self.swap_artboard_source(index, new_source, true, Outgoing::RetireWhileLive);
         true
     }
 
@@ -1153,7 +1155,6 @@ impl File {
                             artboard.set_factory(factory);
                             artboard.set_file(self.self_handle.clone());
                             artboard.set_scripting_vm(self.scripting_vm.clone());
-                            #[cfg(feature = "artboard-replace")]
                             artboard.initialize_instance_count();
                         });
                         if whole_file {
@@ -1727,7 +1728,6 @@ impl File {
     /// source as `outgoing` says and repoint the slot's referencers, as
     /// upstream's replaceArtboard. With `resolved_only`, unresolved
     /// referencers stay unresolved.
-    #[cfg(feature = "artboard-replace")]
     fn swap_artboard_source(
         &mut self,
         index: usize,
@@ -1758,7 +1758,17 @@ impl File {
         if outgoing_policy == Outgoing::RetireWhileLive {
             self.delete_unused_retired_artboards();
         }
-        if outgoing_policy == Outgoing::Retain
+        let retain_outgoing = {
+            #[cfg(feature = "artboard-replace")]
+            {
+                outgoing_policy == Outgoing::Retain
+            }
+            #[cfg(not(feature = "artboard-replace"))]
+            {
+                false
+            }
+        };
+        if retain_outgoing
             || outgoing
                 .with_downcast::<Artboard, _>(Artboard::has_live_instances)
                 .expect("outgoing artboard")
@@ -1784,15 +1794,13 @@ impl File {
         }
     }
 
-    #[cfg(feature = "artboard-replace")]
     pub fn retired_artboard_count(&self) -> usize {
         self.retired_artboards.len()
     }
 
     /// Delete retired sources with no live instances. `replace_artboard`
-    /// does this on every replacement; hosts that use
-    /// `replace_artboard_retaining` call it once their replacements are final.
-    #[cfg(feature = "artboard-replace")]
+    /// and `commit_artboard_instance` do this on every replacement; hosts that
+    /// retain retired sources can also call it once live instances are dropped.
     pub fn delete_unused_retired_artboards(&mut self) {
         self.retired_artboards.retain(|artboard| {
             if artboard

@@ -4363,4 +4363,660 @@ end
             "deferred cold init must see gain=1.0 and succeed instead of detaching: {after}"
         );
     }
+
+    /// Helper: build a single colored box on a command-driven empty-surface
+    /// artboard (`width` x `height`, `color` ARGB).
+    fn single_box_commands(color: u32, width: f32, height: f32) -> Vec<Command> {
+        vec![
+            Command::Create {
+                id: 10,
+                kind: kind("LayoutComponent"),
+                parent: Some(ObjectRef::Loaded(0)),
+                after: None,
+            },
+            Command::Create {
+                id: 11,
+                kind: kind("LayoutComponentStyle"),
+                parent: Some(ObjectRef::Id(10)),
+                after: None,
+            },
+            Command::Create {
+                id: 12,
+                kind: kind("LayoutCssStyle"),
+                parent: Some(ObjectRef::Id(10)),
+                after: Some(ObjectRef::Id(11)),
+            },
+            Command::Set {
+                object: ObjectRef::Id(10),
+                property: key("LayoutComponent", "styleId"),
+                value: CommandValue::Id(ObjectRef::Id(11)),
+            },
+            Command::Set {
+                object: ObjectRef::Id(12),
+                property: key("LayoutCssStyle", "widthKind"),
+                value: CommandValue::Unsigned(1),
+            },
+            Command::Set {
+                object: ObjectRef::Id(12),
+                property: key("LayoutCssStyle", "width"),
+                value: CommandValue::Number(width),
+            },
+            Command::Set {
+                object: ObjectRef::Id(12),
+                property: key("LayoutCssStyle", "heightKind"),
+                value: CommandValue::Unsigned(1),
+            },
+            Command::Set {
+                object: ObjectRef::Id(12),
+                property: key("LayoutCssStyle", "height"),
+                value: CommandValue::Number(height),
+            },
+            Command::Create {
+                id: 13,
+                kind: kind("Fill"),
+                parent: Some(ObjectRef::Id(10)),
+                after: Some(ObjectRef::Id(12)),
+            },
+            Command::Create {
+                id: 14,
+                kind: kind("SolidColor"),
+                parent: Some(ObjectRef::Id(13)),
+                after: None,
+            },
+            Command::Set {
+                object: ObjectRef::Id(14),
+                property: key("SolidColor", "colorValue"),
+                value: CommandValue::Color(color),
+            },
+        ]
+    }
+
+    /// UNIV-8336 (P1 #1): `canonical_source_from_handle` must store a weak
+    /// arena reference on the committed source `Artboard` (`set_core_arena`),
+    /// never a strong `CoreArena` clone, so `File` drops cleanly after commit.
+    #[test]
+    fn commit_artboard_instance_does_not_leak_file_arena() {
+        let mut factory = PersistentFactory::new(RecordingFactory::new());
+        let runtime_factory = RuntimeFactoryHandle::from_factory(&mut factory).expect("factory");
+        let file = File::new_empty_surface(runtime_factory, 100.0, 100.0, None);
+        let weak_file = file.downgrade();
+
+        let (card_index, created) = file
+            .with_file_mut(|f| f.register_empty_artboard("Card", 80.0, 40.0))
+            .expect("register Card");
+        assert!(created);
+        let card_index = card_index as usize;
+
+        {
+            let card_board = ArtboardInstance::from_native(file.clone(), card_index).expect("Card");
+            let mut card_page = ScriptedPage {
+                factory: PersistentFactory::new(RecordingFactory::new()),
+                _file: file.clone(),
+                vm: RuntimeScriptingVmHandle::new(Box::new(
+                    ScriptVm::new_with_execution_limits(ScriptExecutionLimits::default()).unwrap(),
+                )),
+                board: card_board,
+                playback: Playback::StaticArtboard,
+                player: PagePlayer::default(),
+            };
+            card_page
+                .apply(single_box_commands(0xffff_0000, 80.0, 40.0))
+                .expect("build Card");
+            assert!(file.with_file_mut(|f| {
+                f.commit_artboard_instance(card_index, &card_page.board.native_handle())
+            }));
+        }
+
+        // Instantiate and drop a copy of the committed source to verify it works
+        // and does not pin the file either.
+        let inst = file
+            .with_file(|f| f.artboard_at(card_index))
+            .expect("committed Card instantiates");
+        inst.advance_default(0.0);
+        drop(inst);
+
+        drop(file);
+        assert!(
+            weak_file.upgrade().is_none(),
+            "File must drop cleanly after commit_artboard_instance (no strong core_arena cycle)"
+        );
+    }
+
+    /// UNIV-8336 (P1 #2): cloning a `ScrollConstraint` across arenas (during
+    /// `commit_artboard_instance` and subsequent `instance()`) must clone its
+    /// `ScrollPhysics` into the destination occurrence's arena rather than the
+    /// builder's arena so dropping the builder never leaves a dangling physics
+    /// handle.
+    #[test]
+    fn commit_artboard_with_scroll_constraint_clones_physics_into_destination_arena() {
+        use nuxie_runtime::source::constraints::scrolling::scroll_constraint::ScrollConstraint;
+
+        let mut factory = PersistentFactory::new(RecordingFactory::new());
+        let runtime_factory = RuntimeFactoryHandle::from_factory(&mut factory).expect("factory");
+        let file = File::new_empty_surface(runtime_factory, 100.0, 100.0, None);
+        let (card_index, _) = file
+            .with_file_mut(|f| f.register_empty_artboard("ScrollCard", 100.0, 100.0))
+            .expect("register ScrollCard");
+        let card_index = card_index as usize;
+
+        {
+            let builder =
+                ArtboardInstance::from_native(file.clone(), card_index).expect("ScrollCard");
+            let mut builder_page = ScriptedPage {
+                factory: PersistentFactory::new(RecordingFactory::new()),
+                _file: file.clone(),
+                vm: RuntimeScriptingVmHandle::new(Box::new(
+                    ScriptVm::new_with_execution_limits(ScriptExecutionLimits::default()).unwrap(),
+                )),
+                board: builder,
+                playback: Playback::StaticArtboard,
+                player: PagePlayer::default(),
+            };
+            let mut commands = single_box_commands(0xff00_ff00, 100.0, 100.0);
+            commands.extend([
+                Command::Create {
+                    id: 20,
+                    kind: kind("ElasticScrollPhysics"),
+                    parent: Some(ObjectRef::Loaded(0)),
+                    after: Some(ObjectRef::Id(10)),
+                },
+                Command::Create {
+                    id: 21,
+                    kind: kind("ScrollConstraint"),
+                    parent: Some(ObjectRef::Id(10)),
+                    after: Some(ObjectRef::Id(13)),
+                },
+                Command::Set {
+                    object: ObjectRef::Id(21),
+                    property: key("ScrollConstraint", "physicsId"),
+                    value: CommandValue::Id(ObjectRef::Id(20)),
+                },
+            ]);
+            builder_page
+                .apply(commands)
+                .expect("build ScrollCard with ElasticScrollPhysics");
+            assert!(file.with_file_mut(|f| {
+                f.commit_artboard_instance(card_index, &builder_page.board.native_handle())
+            }));
+        }
+        // Builder instance is now completely dropped; flush retired sources too.
+        file.with_file_mut(File::delete_unused_retired_artboards);
+
+        let inst1 = file
+            .with_file(|f| f.artboard_at(card_index))
+            .expect("instantiating committed ScrollCard after builder drop must succeed");
+        inst1.advance_default(0.0);
+        let inst2 = inst1
+            .instance()
+            .expect("cloning ScrollCard instance must succeed after builder drop");
+        inst2.advance_default(0.0);
+
+        let find_physics = |board: &RuntimeArtboardInstanceHandle| -> CoreHandle {
+            board
+                .with_artboard(|b| {
+                    b.base.objects().iter().flatten().find_map(|obj| {
+                        obj.with_downcast::<ScrollConstraint, _>(ScrollConstraint::physics)
+                            .flatten()
+                    })
+                })
+                .expect("ScrollConstraint must carry live cloned ScrollPhysics")
+        };
+        let phys1 = find_physics(&inst1);
+        let phys2 = find_physics(&inst2);
+        assert!(phys1.is_alive(), "inst1 physics must be alive");
+        assert!(phys2.is_alive(), "inst2 physics must be alive");
+        assert_ne!(
+            phys1, phys2,
+            "each instance must own an independent physics clone"
+        );
+
+        // Dropping inst1 must leave inst2's physics completely alive and cloneable.
+        drop(inst1);
+        assert!(
+            !phys1.is_alive(),
+            "dropping inst1 must drop inst1's own physics"
+        );
+        assert!(phys2.is_alive(), "inst2's physics must survive inst1 drop");
+        let inst3 = inst2
+            .instance()
+            .expect("inst2 must remain cloneable after inst1 drops");
+        assert!(find_physics(&inst3).is_alive());
+    }
+
+    /// UNIV-8336 (P1 #3): a command-edited imported artboard (`tree_revision > 0`)
+    /// with authored linear animations or a non-empty state machine must refuse
+    /// canonical tree-order copying (`is_copyable() == false`, `instance() == None`)
+    /// and `commit_artboard_instance` instead of shifting `KeyedObject.objectId`
+    /// slots out from under inherited timelines.
+    #[test]
+    fn command_edited_artboard_with_authored_animation_or_non_empty_state_machine_refuses_copy() {
+        let make_riv = |with_animation: bool, with_non_empty_sm: bool| -> Vec<u8> {
+            let mut bytes = b"RIVE".to_vec();
+            push_var_uint(&mut bytes, 7);
+            push_var_uint(&mut bytes, 0);
+            push_var_uint(&mut bytes, 8336);
+            push_var_uint(&mut bytes, 0);
+            push_object(&mut bytes, "Backboard", |_| {});
+            push_object(&mut bytes, "Artboard", |b| {
+                push_string(b, "Artboard", "name", "main");
+                push_f32(b, "Artboard", "width", 100.0);
+                push_f32(b, "Artboard", "height", 100.0);
+                push_uint(b, "Artboard", "styleId", 1);
+            });
+            push_object(&mut bytes, "LayoutComponentStyle", |b| {
+                push_uint(b, "LayoutComponentStyle", "parentId", 0);
+            });
+            push_object(&mut bytes, "LayoutCssStyle", |b| {
+                push_uint(b, "LayoutCssStyle", "parentId", 0);
+            });
+            if with_animation {
+                push_object(&mut bytes, "LinearAnimation", |b| {
+                    push_string(b, "LinearAnimation", "name", "anim");
+                });
+            }
+            if with_non_empty_sm {
+                push_object(&mut bytes, "StateMachine", |b| {
+                    push_string(b, "StateMachine", "name", "sm");
+                });
+                push_object(&mut bytes, "StateMachineLayer", |b| {
+                    push_string(b, "StateMachineLayer", "name", "layer0");
+                });
+                push_object(&mut bytes, "EntryState", |_| {});
+                push_object(&mut bytes, "AnyState", |_| {});
+                push_object(&mut bytes, "ExitState", |_| {});
+            }
+            bytes
+        };
+
+        for (label, with_anim, with_sm) in [
+            ("LinearAnimation", true, false),
+            ("non-empty StateMachine", false, true),
+        ] {
+            let bytes = make_riv(with_anim, with_sm);
+            let mut factory = PersistentFactory::new(RecordingFactory::new());
+            let runtime_factory =
+                RuntimeFactoryHandle::from_factory(&mut factory).expect("factory");
+            let file =
+                File::import(&bytes, runtime_factory, None, None, None).expect("fixture imports");
+            let board = ArtboardInstance::from_native(file.clone(), 0).expect("main");
+            assert!(
+                board
+                    .native_handle()
+                    .with_artboard(|b| b.base.is_copyable()),
+                "{label}: untouched imported artboard must remain copyable"
+            );
+            assert!(
+                board.native_handle().instance().is_some(),
+                "{label}: untouched imported artboard copies via slot-preserving path"
+            );
+
+            let mut page = ScriptedPage {
+                factory,
+                _file: file.clone(),
+                vm: RuntimeScriptingVmHandle::new(Box::new(
+                    ScriptVm::new_with_execution_limits(ScriptExecutionLimits::default()).unwrap(),
+                )),
+                board,
+                playback: Playback::StaticArtboard,
+                player: PagePlayer::default(),
+            };
+            page.apply(single_box_commands(0xffff_0000, 40.0, 40.0))
+                .expect("command edit applies");
+            assert!(
+                !page
+                    .board
+                    .native_handle()
+                    .with_artboard(|b| b.base.is_copyable()),
+                "{label}: tree-edited artboard with authored timeline targets must refuse copy"
+            );
+            assert!(
+                page.board.native_handle().instance().is_none(),
+                "{label}: instance() must return None once tree_revision > 0"
+            );
+            assert!(
+                !file.with_file_mut(|f| {
+                    f.commit_artboard_instance(0, &page.board.native_handle())
+                }),
+                "{label}: commit_artboard_instance must refuse authored timeline targets"
+            );
+        }
+    }
+
+    /// UNIV-8336 (P2 #4): re-committing a component artboard `"Card"` must
+    /// repoint resolved `ArtboardReferencer` objects (such as `ScriptInputArtboard`)
+    /// in other committed source artboards so instantiating `"Host"` picks up
+    /// the updated `"Card"` without re-committing `"Host"`.
+    #[test]
+    fn recommit_artboard_repoints_existing_script_input_artboard_referencers() {
+        let mut factory = PersistentFactory::new(RecordingFactory::new());
+        let runtime_factory = RuntimeFactoryHandle::from_factory(&mut factory).expect("factory");
+        let file = File::new_empty_surface(runtime_factory.clone(), 200.0, 100.0, None);
+        let vm = RuntimeScriptingVmHandle::new(Box::new(
+            ScriptVm::new_with_execution_limits(ScriptExecutionLimits::default()).unwrap(),
+        ));
+        let host_script = r#"
+type Host = {
+    scene: Input<Artboard>,
+    inst: Artboard?,
+}
+function init(self: Host): boolean
+    local inst = self.scene:instance()
+    inst:advance(0)
+    self.inst = inst
+    return true
+end
+function draw(self: Host, renderer: Renderer)
+    if self.inst ~= nil then
+        self.inst:draw(renderer)
+    end
+end
+return function(): Node<Host>
+    return {
+        scene = late(),
+        inst = nil,
+        init = init,
+        draw = draw,
+    }
+end
+"#;
+        let bytecode = compile_script_payload(host_script);
+        file.with_file_mut(|f| f.register_script("host", &bytecode))
+            .expect("register host script");
+        let mut vm_for_sync = Some(vm.clone());
+        File::sync_scripting_assets(
+            &file,
+            Some(&mut |_factory| vm_for_sync.take().expect("vm once")),
+        )
+        .expect("sync scripts");
+
+        let (card_index, _) = file
+            .with_file_mut(|f| f.register_empty_artboard("Card", 60.0, 40.0))
+            .expect("register Card");
+        let card_index = card_index as usize;
+        let (host_index, _) = file
+            .with_file_mut(|f| f.register_empty_artboard("Host", 200.0, 100.0))
+            .expect("register Host");
+        let host_index = host_index as usize;
+
+        let build_and_commit_card = |color: u32, replace_existing: bool| {
+            let board = ArtboardInstance::from_native(file.clone(), card_index).expect("Card");
+            let mut page = ScriptedPage {
+                factory: PersistentFactory::new(RecordingFactory::new()),
+                _file: file.clone(),
+                vm: vm.clone(),
+                board,
+                playback: Playback::StaticArtboard,
+                player: PagePlayer::default(),
+            };
+            let mut commands = Vec::new();
+            if replace_existing {
+                let existing_box = page
+                    .board
+                    .native_handle()
+                    .with_artboard(|b| {
+                        b.base
+                            .objects()
+                            .iter()
+                            .enumerate()
+                            .skip(1)
+                            .find_map(|(slot, obj)| {
+                                obj.as_ref()
+                                    .is_some_and(|h| h.is_type_of(LayoutComponentBase::TYPE_KEY))
+                                    .then_some(slot as u32)
+                            })
+                    })
+                    .expect("existing box slot");
+                commands.push(Command::Drop {
+                    element: ObjectRef::Loaded(existing_box),
+                    exit: None,
+                });
+            }
+            commands.extend(single_box_commands(color, 60.0, 40.0));
+            page.apply(commands).expect("build Card");
+            assert!(file.with_file_mut(|f| {
+                f.commit_artboard_instance(card_index, &page.board.native_handle())
+            }));
+        };
+
+        // 1. Commit Card v1 (red).
+        build_and_commit_card(0xffff_0000, false);
+
+        // 2. Build and commit Host referencing Card.
+        {
+            let host_board = ArtboardInstance::from_native(file.clone(), host_index).expect("Host");
+            let mut host_page = ScriptedPage {
+                factory: PersistentFactory::new(RecordingFactory::new()),
+                _file: file.clone(),
+                vm: vm.clone(),
+                board: host_board,
+                playback: Playback::StaticArtboard,
+                player: PagePlayer::default(),
+            };
+            host_page
+                .apply(vec![
+                    Command::Create {
+                        id: 1,
+                        kind: kind("LayoutComponent"),
+                        parent: Some(ObjectRef::Loaded(0)),
+                        after: None,
+                    },
+                    Command::Create {
+                        id: 2,
+                        kind: kind("LayoutComponentStyle"),
+                        parent: Some(ObjectRef::Id(1)),
+                        after: None,
+                    },
+                    Command::Set {
+                        object: ObjectRef::Id(1),
+                        property: key("LayoutComponent", "styleId"),
+                        value: CommandValue::Id(ObjectRef::Id(2)),
+                    },
+                    Command::Create {
+                        id: 3,
+                        kind: kind("ScriptedDrawable"),
+                        parent: Some(ObjectRef::Id(1)),
+                        after: Some(ObjectRef::Id(2)),
+                    },
+                    Command::Set {
+                        object: ObjectRef::Id(3),
+                        property: key("ScriptedDrawable", "scriptAssetId"),
+                        value: CommandValue::Asset("host".into()),
+                    },
+                    Command::Create {
+                        id: 4,
+                        kind: kind("ScriptInputArtboard"),
+                        parent: Some(ObjectRef::Id(3)),
+                        after: None,
+                    },
+                    Command::Set {
+                        object: ObjectRef::Id(4),
+                        property: key("ScriptInputArtboard", "name"),
+                        value: CommandValue::Text("scene".into()),
+                    },
+                    Command::Set {
+                        object: ObjectRef::Id(4),
+                        property: key("ScriptInputArtboard", "artboardId"),
+                        value: CommandValue::Asset("Card".into()),
+                    },
+                ])
+                .expect("build Host");
+            assert!(file.with_file_mut(|f| {
+                f.commit_artboard_instance(host_index, &host_page.board.native_handle())
+            }));
+        }
+
+        let draw_host = || -> String {
+            let inst = file
+                .with_file(|f| f.artboard_at(host_index))
+                .expect("instantiate Host");
+            inst.advance_default(0.0);
+            let rec_factory = PersistentFactory::new(RecordingFactory::new());
+            let mut renderer = rec_factory.borrow().make_renderer();
+            inst.draw(&mut renderer);
+            rec_factory
+                .borrow()
+                .canonical_recording()
+                .stream()
+                .to_owned()
+        };
+
+        let v1_stream = draw_host();
+        assert!(
+            v1_stream.contains("ffff0000"),
+            "Host v1 must draw Card v1 red: {v1_stream}"
+        );
+
+        // 3. Re-commit Card v2 (blue) WITHOUT re-committing Host.
+        build_and_commit_card(0xff00_00ff, true);
+
+        let v2_stream = draw_host();
+        assert!(
+            v2_stream.contains("ff0000ff") && !v2_stream.contains("ffff0000"),
+            "re-committing Card must repoint Host's ScriptInputArtboard to Card v2 blue: {v2_stream}"
+        );
+    }
+
+    /// UNIV-8336 (P2 #5): `commit_artboard_instance` must refuse instances or
+    /// target sources that carry `DataBind`s so bindings are never silently
+    /// dropped during canonical snapshot.
+    #[test]
+    fn commit_artboard_instance_refuses_data_bindings() {
+        let mut factory = PersistentFactory::new(RecordingFactory::new());
+        let runtime_factory = RuntimeFactoryHandle::from_factory(&mut factory).expect("factory");
+        let file = File::new_empty_surface(runtime_factory, 100.0, 100.0, None);
+        let (card_index, _) = file
+            .with_file_mut(|f| f.register_empty_artboard("BoundCard", 60.0, 40.0))
+            .expect("register BoundCard");
+        let card_index = card_index as usize;
+        let original_source = file
+            .with_file(|f| f.artboard_handle(card_index))
+            .expect("original source");
+
+        let board = ArtboardInstance::from_native(file.clone(), card_index).expect("BoundCard");
+        // Attach a DataBind directly to the instance's data_bind_container.
+        let bind_handle = board.native_handle().with_artboard_mut(|b| {
+            let bind = b
+                .base
+                .core_arena()
+                .insert(nuxie_runtime::source::data_bind::data_bind::DataBind::default());
+            b.add_data_bind(bind.clone());
+            bind
+        });
+        assert!(bind_handle.is_alive());
+
+        let committed =
+            file.with_file_mut(|f| f.commit_artboard_instance(card_index, &board.native_handle()));
+        assert!(
+            !committed,
+            "commit_artboard_instance must refuse an instance with data bindings"
+        );
+        assert_eq!(
+            file.with_file(|f| f.artboard_handle(card_index)),
+            Some(original_source),
+            "refused commit must leave the existing artboard source untouched"
+        );
+    }
+
+    /// UNIV-8336 (P2 #6): repeated `commit_artboard_instance` calls must retire
+    /// superseded sources that still have live instances (keeping them working)
+    /// and dispose unused retired sources so `File::core_arena` stays bounded.
+    #[test]
+    fn repeated_commit_disposes_superseded_sources_and_keeps_live_retired_sources_alive() {
+        let mut factory = PersistentFactory::new(RecordingFactory::new());
+        let runtime_factory = RuntimeFactoryHandle::from_factory(&mut factory).expect("factory");
+        let file = File::new_empty_surface(runtime_factory, 100.0, 100.0, None);
+        let (card_index, _) = file
+            .with_file_mut(|f| f.register_empty_artboard("Card", 60.0, 40.0))
+            .expect("register Card");
+        let card_index = card_index as usize;
+
+        let commit_color = |color: u32, replace_existing: bool| {
+            let board = ArtboardInstance::from_native(file.clone(), card_index).expect("Card");
+            let mut page = ScriptedPage {
+                factory: PersistentFactory::new(RecordingFactory::new()),
+                _file: file.clone(),
+                vm: RuntimeScriptingVmHandle::new(Box::new(
+                    ScriptVm::new_with_execution_limits(ScriptExecutionLimits::default()).unwrap(),
+                )),
+                board,
+                playback: Playback::StaticArtboard,
+                player: PagePlayer::default(),
+            };
+            let mut commands = Vec::new();
+            if replace_existing {
+                let existing_box = page
+                    .board
+                    .native_handle()
+                    .with_artboard(|b| {
+                        b.base
+                            .objects()
+                            .iter()
+                            .enumerate()
+                            .skip(1)
+                            .find_map(|(slot, obj)| {
+                                obj.as_ref()
+                                    .is_some_and(|h| h.is_type_of(LayoutComponentBase::TYPE_KEY))
+                                    .then_some(slot as u32)
+                            })
+                    })
+                    .expect("existing box slot");
+                commands.push(Command::Drop {
+                    element: ObjectRef::Loaded(existing_box),
+                    exit: None,
+                });
+            }
+            commands.extend(single_box_commands(color, 60.0, 40.0));
+            page.apply(commands).expect("build Card");
+            assert!(file.with_file_mut(|f| {
+                f.commit_artboard_instance(card_index, &page.board.native_handle())
+            }));
+        };
+
+        // 1. Commit v1 (red) and retain a live instance of v1.
+        commit_color(0xffff_0000, false);
+        let live_v1 = file
+            .with_file(|f| f.artboard_at(card_index))
+            .expect("live v1 instance");
+
+        // 2. Commit v2 (blue) while live_v1 is still alive -> v1 must stay retired.
+        commit_color(0xff00_00ff, true);
+        assert!(
+            file.with_file(|f| f.retired_artboard_count()) >= 1,
+            "superseded source with live instance must be retired, not disposed"
+        );
+        live_v1.advance_default(0.0);
+        let v1_factory = PersistentFactory::new(RecordingFactory::new());
+        let mut v1_renderer = v1_factory.borrow().make_renderer();
+        live_v1.draw(&mut v1_renderer);
+        assert!(
+            v1_factory
+                .borrow()
+                .canonical_recording()
+                .stream()
+                .contains("ffff0000"),
+            "live v1 instance must keep drawing red while retired"
+        );
+
+        // 3. Drop live_v1 and run 20 repeated commits -> arena size must stay O(1) bounded.
+        drop(live_v1);
+        commit_color(0xff00_ff00, true);
+        commit_color(0xff00_ff00, true);
+        let arena_len_baseline = file.with_file(|f| f.core_arena().len());
+
+        for i in 0..20u32 {
+            commit_color(0xff00_0000 | (i + 1), true);
+        }
+        let arena_len_after_20 = file.with_file(|f| f.core_arena().len());
+        assert_eq!(
+            arena_len_after_20, arena_len_baseline,
+            "repeated commits must dispose unused superseded sources instead of leaking core_arena slots"
+        );
+
+        file.with_file_mut(File::delete_unused_retired_artboards);
+        assert_eq!(
+            file.with_file(|f| f.retired_artboard_count()),
+            0,
+            "all unused retired sources must dispose cleanly once builders drop"
+        );
+    }
 }

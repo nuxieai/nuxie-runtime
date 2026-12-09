@@ -1723,6 +1723,202 @@ end
             "failed pending utility v2 must restore cached v1"
         );
     }
+
+    #[test]
+    fn retry_pending_dependents_unlocks_pcall_optional_probe_and_prioritizes_replacements() {
+        use nuxie_render_api::{PersistentFactory, RecordingFactory};
+
+        fn compile_luau_envelope(source: &[u8]) -> Vec<u8> {
+            luaur_common::set_all_flags(true);
+            let mut output_size = 0;
+            let output = luaur_compiler::functions::luau_compile::luau_compile(
+                source.as_ptr().cast(),
+                source.len(),
+                std::ptr::null_mut(),
+                &mut output_size,
+            );
+            assert!(!output.is_null());
+            // SAFETY: luaur returns a valid buffer of `output_size` bytes.
+            let bytecode = unsafe { std::slice::from_raw_parts(output.cast::<u8>(), output_size) };
+            let mut envelope = Vec::with_capacity(output_size.saturating_add(1));
+            envelope.push(0);
+            envelope.extend_from_slice(bytecode);
+            envelope
+        }
+
+        let mut factory = PersistentFactory::new(RecordingFactory::new());
+        let file = crate::new_empty_native(&mut factory, 64.0, 64.0, None).expect("empty file");
+        let scripted = ScriptedFile::attach_to_file(
+            file.clone(),
+            Arc::new(NoopScriptHostExtension),
+            ScriptExecutionLimits::new(),
+            None,
+            None,
+        )
+        .expect("attach ScriptedFile");
+
+        let register_module = |name: &str, bytes: &[u8]| -> CoreHandle {
+            let index = file.with_file_mut(|inner| {
+                // SAFETY: test-owned compiled Luau bytecode.
+                let (idx, _) =
+                    unsafe { inner.register_script_with_host_authorization(name, bytes) }
+                        .expect("insert module slot");
+                let slot = usize::try_from(idx).expect("slot fits usize");
+                let handle = inner.assets().get(slot).cloned().expect("module handle");
+                handle.with_downcast_mut::<ScriptAsset, _>(|script| script.set_is_module(true));
+                idx
+            });
+            // SAFETY: test-owned compiled Luau bytecode.
+            unsafe {
+                scripted
+                    .register_script_with_host_authorization(name, bytes)
+                    .expect("register module");
+            }
+            let slot = usize::try_from(index).expect("slot fits usize");
+            file.with_file(|inner| inner.assets().get(slot).cloned())
+                .expect("module handle")
+        };
+
+        let read_module_field = |module_name: &str, field: &str| -> i64 {
+            match scripted
+                .vm()
+                .registered_module(module_name)
+                .expect("read _MODULES")
+            {
+                nuxie_scripting::luau::Value::Table(table) => {
+                    table.raw_get::<i64>(field).expect("table field")
+                }
+                other => panic!("expected table for _MODULES['{module_name}'], got {other:?}"),
+            }
+        };
+
+        // Case 1: Optional module probe via `pcall(require, 'opt_b')` followed
+        // by required `require('req_c')` and `require('req_d')`. `opt_b` is
+        // never registered, yet the waiter must still wake on `req_c` (re-indexing
+        // `req_d`) and complete when `req_d` arrives.
+        let opt_consumer = compile_luau_envelope(
+            br#"
+local ok, opt = pcall(require, 'opt_b')
+local c = require('req_c')
+local d = require('req_d')
+return { total = (ok and opt.v or 100) + c.v + d.v }
+"#,
+        );
+        let opt_proto = compile_luau_envelope(
+            br#"
+local ok, _ = pcall(require, 'opt_b')
+local c = require('req_c')
+return function()
+    return {
+        init = function(self) return (not ok) and c.v == 5 end,
+        draw = function(self, renderer) end,
+    }
+end
+"#,
+        );
+        let req_c = compile_luau_envelope(b"return { v = 5 }");
+        let req_d = compile_luau_envelope(b"return { v = 7 }");
+
+        let opt_consumer_handle = register_module("opt_consumer", &opt_consumer);
+        // SAFETY: test-owned compiled Luau bytecode.
+        let (opt_proto_idx, _) = unsafe {
+            scripted
+                .register_script_with_host_authorization("opt_proto", &opt_proto)
+                .expect("register pending protocol with pcall probe")
+        };
+        let opt_proto_handle = file
+            .with_file(|inner| inner.assets().get(opt_proto_idx as usize).cloned())
+            .expect("opt_proto handle");
+        assert_eq!(
+            opt_consumer_handle.with_downcast::<ScriptAsset, _>(|s| {
+                !s.is_script_registered()
+                    && s.module_details().missing_dependencies().contains("opt_b")
+                    && s.module_details().missing_dependencies().contains("req_c")
+            }),
+            Some(true),
+            "pcall probe records both opt_b and req_c as missing before req_c arrives"
+        );
+        assert_eq!(
+            opt_proto_handle.with_downcast::<ScriptAsset, _>(ScriptAsset::is_script_registered),
+            Some(false)
+        );
+
+        // Registering req_c completes opt_proto immediately despite opt_b never
+        // existing, and advances opt_consumer to wait on req_d.
+        let _c_handle = register_module("req_c", &req_c);
+        assert_eq!(
+            opt_proto_handle
+                .with_downcast::<ScriptAsset, _>(|s| s.is_script_registered() && s.has_generator()),
+            Some(true),
+            "protocol probing optional opt_b via pcall must complete when req_c arrives"
+        );
+        assert_eq!(
+            opt_consumer_handle.with_downcast::<ScriptAsset, _>(|s| {
+                !s.is_script_registered()
+                    && s.module_details().missing_dependencies().contains("req_d")
+            }),
+            Some(true),
+            "multi-hop pcall waiter must advance and index req_d after req_c arrives"
+        );
+
+        // Registering req_d completes opt_consumer despite opt_b still absent.
+        let _d_handle = register_module("req_d", &req_d);
+        assert_eq!(
+            opt_consumer_handle.with_downcast::<ScriptAsset, _>(ScriptAsset::is_script_registered),
+            Some(true)
+        );
+        assert_eq!(read_module_field("opt_consumer", "total"), 112);
+
+        // Case 2: Same-wave utility replacement priority over ordinary modules.
+        // - `util_b` v1 is already cached (`version = 1`).
+        // - `util_a` (ordinary module, registered BEFORE `util_b` v2) requires
+        //   `gate_c` then `util_b`.
+        // - `util_b` v2 (pending replacement, registered AFTER `util_a`) requires
+        //   `gate_c` and updates `version` to `20`.
+        // When `gate_c` arrives, `util_b` v2 MUST drain before `util_a` so
+        // `util_a` binds to `util_b` v2 (`seen == 22`), not stale v1 (`3`).
+        let util_b_v1 = compile_luau_envelope(b"return { version = 1 }");
+        let util_a = compile_luau_envelope(
+            b"local c = require('gate_c'); local b = require('util_b'); return { seen = b.version + c.val }",
+        );
+        let util_b_v2 =
+            compile_luau_envelope(b"local c = require('gate_c'); return { version = c.val * 10 }");
+        let gate_c = compile_luau_envelope(b"return { val = 2 }");
+
+        // Register util_a BEFORE util_b v1 so util_a occupies an earlier asset
+        // slot index than util_b when both wake from gate_c in the same wave.
+        let a_handle = register_module("util_a", &util_a);
+        assert_eq!(
+            a_handle.with_downcast::<ScriptAsset, _>(ScriptAsset::is_script_registered),
+            Some(false)
+        );
+        let _b_handle = register_module("util_b", &util_b_v1);
+        assert_eq!(read_module_field("util_b", "version"), 1);
+
+        // SAFETY: test-owned compiled Luau bytecode.
+        unsafe {
+            scripted
+                .register_script_with_host_authorization("util_b", &util_b_v2)
+                .expect("util_b v2 waits on gate_c");
+        }
+        assert_eq!(
+            read_module_field("util_b", "version"),
+            1,
+            "cached util_b v1 stays active until gate_c arrives"
+        );
+
+        let _gate_handle = register_module("gate_c", &gate_c);
+        assert_eq!(read_module_field("util_b", "version"), 20);
+        assert_eq!(
+            a_handle.with_downcast::<ScriptAsset, _>(ScriptAsset::is_script_registered),
+            Some(true)
+        );
+        assert_eq!(
+            read_module_field("util_a", "seen"),
+            22,
+            "pending utility replacement util_b v2 must run before ordinary module util_a in the same wave"
+        );
+    }
 }
 
 struct ScriptEffectTransaction {

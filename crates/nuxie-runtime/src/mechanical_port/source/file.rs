@@ -2071,6 +2071,7 @@ impl File {
             is_module: bool,
             replace_cached_module: bool,
             remaining_deps: HashSet<String>,
+            indexed_deps: HashSet<String>,
             queued: bool,
             done: bool,
         }
@@ -2090,6 +2091,7 @@ impl File {
                         if remaining_deps.is_empty() {
                             return None;
                         }
+                        let indexed_deps = remaining_deps.clone();
                         Some(PendingWaiter {
                             name: script_asset.module_name(),
                             bytes: script_asset.module_bytecode().to_vec(),
@@ -2097,6 +2099,7 @@ impl File {
                             is_module: script_asset.is_module(),
                             replace_cached_module: script_asset.replace_cached_module(),
                             remaining_deps,
+                            indexed_deps,
                             queued: false,
                             done: false,
                         })
@@ -2106,7 +2109,7 @@ impl File {
                     continue;
                 };
                 let idx = waiters.len();
-                for dep in &waiter.remaining_deps {
+                for dep in &waiter.indexed_deps {
                     waiters_by_dep.entry(dep.clone()).or_default().push(idx);
                 }
                 waiters.push(waiter);
@@ -2118,10 +2121,12 @@ impl File {
 
         let mut available_queue: VecDeque<String> = VecDeque::new();
         available_queue.push_back(available_module.to_owned());
+        let mut ready_replacements: VecDeque<usize> = VecDeque::new();
         let mut ready_modules: VecDeque<usize> = VecDeque::new();
         let mut ready_protocols: VecDeque<usize> = VecDeque::new();
 
         while !available_queue.is_empty()
+            || !ready_replacements.is_empty()
             || !ready_modules.is_empty()
             || !ready_protocols.is_empty()
         {
@@ -2131,16 +2136,22 @@ impl File {
                 };
                 for idx in indices {
                     let waiter = &mut waiters[idx];
-                    if waiter.done {
+                    waiter.indexed_deps.remove(&avail);
+                    if waiter.done || !waiter.remaining_deps.remove(&avail) {
                         continue;
                     }
-                    waiter.remaining_deps.remove(&avail);
                     waiter.handle.with_downcast_mut::<ScriptAsset, _>(|script| {
                         script.module_details_mut().clear_missing_dependency(&avail);
                     });
-                    if waiter.remaining_deps.is_empty() && !waiter.queued {
+                    // Enqueue whenever ANY missing dependency becomes available
+                    // (not only when `remaining_deps` is empty), because a script
+                    // may have probed an optional module with `pcall(require, ...)`
+                    // before hitting the required dependency that just arrived.
+                    if !waiter.queued {
                         waiter.queued = true;
-                        if waiter.is_module {
+                        if waiter.is_module && waiter.replace_cached_module {
+                            ready_replacements.push_back(idx);
+                        } else if waiter.is_module {
                             ready_modules.push_back(idx);
                         } else {
                             ready_protocols.push_back(idx);
@@ -2149,10 +2160,13 @@ impl File {
                 }
             }
 
-            // Drain utility modules before protocol scripts so dependents see
-            // freshly replaced utility modules when both unlock in the same wave.
-            let Some(idx) = ready_modules
+            // Drain cached-module replacements before ordinary utility modules,
+            // and utility modules before protocol scripts, so dependents unlocked
+            // in the same wave see freshly replaced utilities rather than stale
+            // cached ones.
+            let Some(idx) = ready_replacements
                 .pop_front()
+                .or_else(|| ready_modules.pop_front())
                 .or_else(|| ready_protocols.pop_front())
             else {
                 break;
@@ -2220,7 +2234,9 @@ impl File {
                 } else {
                     waiter.remaining_deps = new_deps;
                     for dep in &waiter.remaining_deps {
-                        waiters_by_dep.entry(dep.clone()).or_default().push(idx);
+                        if waiter.indexed_deps.insert(dep.clone()) {
+                            waiters_by_dep.entry(dep.clone()).or_default().push(idx);
+                        }
                     }
                 }
             }
@@ -3549,8 +3565,9 @@ impl File {
                 });
                 return Err(AssetRegisterError::DecodeFailed);
             }
+            let had_cached_module = previous.had_cached_module();
             let _ = handle.with_downcast_mut::<ScriptAsset, _>(|script| {
-                if script.is_module() {
+                if script.is_module() && had_cached_module {
                     script.set_replace_cached_module(true);
                 }
             });

@@ -1985,12 +1985,14 @@ impl PagePlayer {
     /// Intrinsic height in points of the top expanded Screen at the page
     /// width: the last awake row of the page's list (`screens` or a driver
     /// page's keyed list), or, on a command-built empty surface
-    /// (`File::new_empty_surface`), the root artboard's settled awake layout
-    /// content.
+    /// (`File::new_empty_surface`), the topmost awake layout child (or direct
+    /// anonymous measured content under the root artboard when no layout
+    /// children are awake).
     pub fn content_height(&self, artboard: &ArtboardInstance) -> Result<f32, Error> {
         use source::{
-            artboard_component_list::ArtboardComponentList, file::File,
-            layout_component::LayoutComponent,
+            artboard_component_list::ArtboardComponentList,
+            file::File,
+            layout_component::{EmptySurfaceContentHeight, LayoutComponent},
         };
         let root = artboard.native_handle();
         if is_poisoned(&root) {
@@ -1999,7 +2001,8 @@ impl PagePlayer {
         if root.with_artboard(|b| b.page_boundary.as_ref().is_some_and(|s| s.active.get())) {
             return failure(ErrorKind::ReentrantCall, "page occurrence is active");
         }
-        let owner = if let Some(page) = hosted_scene::page_list(&root) {
+        let width = artboard.artboard_dimensions().0;
+        if let Some(page) = hosted_scene::page_list(&root) {
             let list = page.list;
             let row = list
                 .with_downcast_mut::<ArtboardComponentList, _>(|l| {
@@ -2011,35 +2014,33 @@ impl PagePlayer {
                     kind: ErrorKind::NotFound,
                     message: "page has no expanded Screen".into(),
                 })?;
-            row.core_handle()
-        } else if root.with_artboard(|b| {
+            let height = LayoutComponent::intrinsic_height_occurrence(&row.core_handle(), width)
+                .ok_or_else(|| Error {
+                    kind: ErrorKind::RuntimeError,
+                    message: "Screen intrinsic layout is not settled".into(),
+                })?;
+            return Ok(height);
+        }
+        if root.with_artboard(|b| {
             b.file()
                 .upgrade()
                 .is_some_and(|file| file.with_file(File::is_empty_surface))
         }) {
-            let root_handle = root.core_handle();
-            match LayoutComponent::empty_surface_layout_state(&root_handle) {
-                None => {
-                    return failure(ErrorKind::NotFound, "page has no expanded Screen");
+            return match LayoutComponent::intrinsic_height_empty_surface_occurrence(
+                &root.core_handle(),
+                width,
+            ) {
+                EmptySurfaceContentHeight::Empty => {
+                    failure(ErrorKind::NotFound, "page has no expanded Screen")
                 }
-                Some(false) => {
-                    return failure(
-                        ErrorKind::RuntimeError,
-                        "Screen intrinsic layout is not settled",
-                    );
-                }
-                Some(true) => root_handle,
-            }
-        } else {
-            return failure(ErrorKind::InvalidArgument, "root is not a page");
-        };
-        let width = artboard.artboard_dimensions().0;
-        let height =
-            LayoutComponent::intrinsic_height_occurrence(&owner, width).ok_or_else(|| Error {
-                kind: ErrorKind::RuntimeError,
-                message: "Screen intrinsic layout is not settled".into(),
-            })?;
-        Ok(height)
+                EmptySurfaceContentHeight::Unsettled => failure(
+                    ErrorKind::RuntimeError,
+                    "Screen intrinsic layout is not settled",
+                ),
+                EmptySurfaceContentHeight::Height(height) => Ok(height),
+            };
+        }
+        failure(ErrorKind::InvalidArgument, "root is not a page")
     }
 }
 

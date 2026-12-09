@@ -46,6 +46,17 @@ use crate::mechanical_port::source::{
 };
 use taffy::prelude::{Dimension, Style};
 
+/// Our layer (Stage 8, UNIV-8344): outcome of measuring an empty-surface root
+/// artboard's active top content for `PagePlayer::content_height`.
+pub(crate) enum EmptySurfaceContentHeight {
+    /// No awake layout children and no direct anonymous measured content item.
+    Empty,
+    /// Content exists, but the root's layout tree has not settled it yet.
+    Unsettled,
+    /// Settled intrinsic height in points at the requested page width.
+    Height(f32),
+}
+
 /// Our layer (UNIV-7799): how a dirty layout object relates to leaving boxes
 /// owned by its root artboard.
 pub(crate) enum LeavingMembership {
@@ -6141,21 +6152,148 @@ impl LayoutComponent {
         )
     }
 
-    /// Our layer (Stage 8): report whether an empty-surface root artboard has
-    /// awake layout children and whether its layout tree has settled their
-    /// current topology.
-    ///
-    /// Returns:
-    /// - `None` when `owner` has no awake layout children.
-    /// - `Some(false)` when awake layout children exist, but `owner`'s layout
-    ///   tree has not settled them yet (never solved or pending topology sync).
-    /// - `Some(true)` when awake layout children exist and are settled in
-    ///   `owner`'s layout tree.
-    pub(crate) fn empty_surface_layout_state(owner: &CoreHandle) -> Option<bool> {
-        if Self::layout_providers_nested_with_solo(owner, false, None).is_empty() {
+    /// Copy a settled Taffy subtree into `scratch` without mutating `tree`.
+    fn copy_taffy_subtree(
+        tree: &taffy::prelude::TaffyTree<crate::source::layout::layout_tree::LayoutNodeContext>,
+        id: taffy::prelude::NodeId,
+        scratch: &mut taffy::prelude::TaffyTree<
+            crate::source::layout::layout_tree::LayoutNodeContext,
+        >,
+    ) -> Option<taffy::prelude::NodeId> {
+        let style = tree.style(id).ok()?.clone();
+        let new = match tree.get_node_context(id) {
+            Some(context) => scratch.new_leaf_with_context(style, context.clone()).ok()?,
+            None => scratch.new_leaf(style).ok()?,
+        };
+        let children = tree
+            .children(id)
+            .ok()?
+            .into_iter()
+            .map(|child| Self::copy_taffy_subtree(tree, child, scratch))
+            .collect::<Option<Vec<_>>>()?;
+        scratch.set_children(new, &children).ok()?;
+        Some(new)
+    }
+
+    /// Apply intrinsic-height root constraints at `width` (definite width,
+    /// auto height, zero margin).
+    fn intrinsic_height_root_style(style: &mut Style, width: f32) {
+        use taffy::prelude::{Dimension, LengthPercentageAuto};
+        style.size.width = Dimension::length(width);
+        style.size.height = Dimension::auto();
+        style.min_size.width = LengthPercentageAuto::length(width);
+        style.max_size.width = LengthPercentageAuto::length(width);
+        style.min_size.height = LengthPercentageAuto::length(0.0);
+        style.max_size.height = LengthPercentageAuto::auto();
+        style.margin = taffy::geometry::Rect {
+            left: LengthPercentageAuto::length(0.0),
+            right: LengthPercentageAuto::length(0.0),
+            top: LengthPercentageAuto::length(0.0),
+            bottom: LengthPercentageAuto::length(0.0),
+        };
+    }
+
+    /// Solve `scratch` at `(Definite(width), MaxContent)` under an
+    /// `IntrinsicProbe` and cache `(cache_id, width, height)` on `root`.
+    fn solve_scratch_intrinsic_height(
+        root: &CoreHandle,
+        cache_id: taffy::prelude::NodeId,
+        mut scratch: taffy::prelude::TaffyTree<
+            crate::source::layout::layout_tree::LayoutNodeContext,
+        >,
+        scratch_root: taffy::prelude::NodeId,
+        width: f32,
+    ) -> Option<f32> {
+        use taffy::prelude::{AvailableSpace, Size};
+        let probe = crate::page_player::IntrinsicProbe::enter();
+        #[cfg(feature = "test-support")]
+        crate::hosted_scene::record_walk(crate::hosted_scene::Walk::IntrinsicMeasure);
+        scratch
+            .compute_layout_with_measure(
+                scratch_root,
+                Size {
+                    width: AvailableSpace::Definite(width),
+                    height: AvailableSpace::MaxContent,
+                },
+                Self::measure_tree_node,
+            )
+            .ok()?;
+        if probe.failed() {
             return None;
         }
-        let settled = owner
+        let height = scratch.layout(scratch_root).ok()?.size.height;
+        if !height.is_finite() {
+            return None;
+        }
+        root.with_mut(|o| {
+            if let Some(tree) = o
+                .as_layout_component_mut()
+                .and_then(|l| l.layout_tree.as_mut())
+            {
+                tree.intrinsic_height = Some((cache_id, width.to_bits(), height));
+            }
+        });
+        Some(height)
+    }
+
+    /// Our layer (Stage 8): measure the intrinsic height of an empty-surface
+    /// root artboard's active top content at `width`.
+    ///
+    /// - When awake layout children exist, measures ONLY the topmost (last)
+    ///   awake layout child inside a scratch BFC wrapper matching the root's
+    ///   block container at `(width, auto)`, normalizing a `position: absolute`
+    ///   sheet root into flow so its content height is preserved and stacked
+    ///   lower rows never sum into the result.
+    /// - When no awake layout children exist, falls back to anonymous measured
+    ///   CSS content directly under the root (e.g. a direct `Text` child) when
+    ///   `has_css_content_item` is true; otherwise reports `Empty`.
+    pub(crate) fn intrinsic_height_empty_surface_occurrence(
+        root_owner: &CoreHandle,
+        width: f32,
+    ) -> EmptySurfaceContentHeight {
+        use taffy::geometry::Point;
+        use taffy::prelude::{Position, Rect, TaffyTree};
+        use taffy::style::Overflow;
+
+        let providers = Self::layout_providers_nested_with_solo(root_owner, false, None);
+        if providers.is_empty() {
+            let has_content_item = root_owner
+                .with(|object| {
+                    object
+                        .as_layout_component()
+                        .is_some_and(Self::has_css_content_item)
+                })
+                .unwrap_or(false);
+            if !has_content_item {
+                return EmptySurfaceContentHeight::Empty;
+            }
+            let settled = root_owner
+                .with(|object| {
+                    let layout = object.as_layout_component()?;
+                    let tree = layout.layout_tree.as_ref()?;
+                    let has_item = tree
+                        .taffy
+                        .get_node_context(tree.root)
+                        .and_then(|context| context.content_item)
+                        .is_some();
+                    Some(
+                        has_item
+                            && !layout.layout_tree_topology_dirty
+                            && !layout.layout_children_changed,
+                    )
+                })
+                .flatten()
+                .unwrap_or(false);
+            if !settled {
+                return EmptySurfaceContentHeight::Unsettled;
+            }
+            return match Self::intrinsic_height_occurrence(root_owner, width) {
+                Some(height) => EmptySurfaceContentHeight::Height(height),
+                None => EmptySurfaceContentHeight::Unsettled,
+            };
+        }
+
+        let settled = root_owner
             .with(|object| {
                 let layout = object.as_layout_component()?;
                 Some(
@@ -6166,17 +6304,104 @@ impl LayoutComponent {
             })
             .flatten()
             .unwrap_or(false);
-        Some(settled)
+        if !settled {
+            return EmptySurfaceContentHeight::Unsettled;
+        }
+
+        enum Prepared {
+            Cached(f32),
+            Scratch {
+                top_child_id: taffy::prelude::NodeId,
+                scratch: TaffyTree<crate::source::layout::layout_tree::LayoutNodeContext>,
+                scratch_root: taffy::prelude::NodeId,
+            },
+        }
+
+        let prepared = root_owner
+            .with(|object| {
+                let tree = object.as_layout_component()?.layout_tree.as_ref()?;
+                let virtual_items = tree
+                    .taffy
+                    .get_node_context(tree.root)
+                    .map(|ctx| ctx.virtual_items.as_slice())
+                    .unwrap_or(&[]);
+                let top_child_id = tree
+                    .taffy
+                    .children(tree.root)
+                    .ok()?
+                    .into_iter()
+                    .rev()
+                    .find(|child| {
+                        !virtual_items.contains(child)
+                            && tree
+                                .taffy
+                                .get_node_context(*child)
+                                .is_none_or(|ctx| ctx.kind != LayoutNodeKind::Content)
+                    })?;
+                if let Some((_, _, h)) = tree
+                    .intrinsic_height
+                    .filter(|(id, w, _)| *id == top_child_id && *w == width.to_bits())
+                {
+                    return Some(Prepared::Cached(h));
+                }
+
+                let mut scratch = TaffyTree::new();
+                scratch.disable_rounding();
+                let mut root_style = tree.taffy.style(tree.root).ok()?.clone();
+                Self::intrinsic_height_root_style(&mut root_style, width);
+                // Establish a BFC so the top child's vertical margins contribute
+                // to the wrapper's solved height instead of collapsing out.
+                root_style.overflow = Point {
+                    x: Overflow::Hidden,
+                    y: Overflow::Hidden,
+                };
+                let scratch_root = match tree.taffy.get_node_context(tree.root) {
+                    Some(context) => scratch
+                        .new_leaf_with_context(root_style, context.clone())
+                        .ok()?,
+                    None => scratch.new_leaf(root_style).ok()?,
+                };
+                let child_node = Self::copy_taffy_subtree(&tree.taffy, top_child_id, &mut scratch)?;
+                let mut child_style = scratch.style(child_node).ok()?.clone();
+                if child_style.position == Position::Absolute {
+                    child_style.position = Position::Relative;
+                    child_style.inset = Rect::auto();
+                    scratch.set_style(child_node, child_style).ok()?;
+                }
+                scratch.set_children(scratch_root, &[child_node]).ok()?;
+                Some(Prepared::Scratch {
+                    top_child_id,
+                    scratch,
+                    scratch_root,
+                })
+            })
+            .flatten();
+
+        match prepared {
+            Some(Prepared::Cached(height)) => EmptySurfaceContentHeight::Height(height),
+            Some(Prepared::Scratch {
+                top_child_id,
+                scratch,
+                scratch_root,
+            }) => match Self::solve_scratch_intrinsic_height(
+                root_owner,
+                top_child_id,
+                scratch,
+                scratch_root,
+                width,
+            ) {
+                Some(height) => EmptySurfaceContentHeight::Height(height),
+                None => EmptySurfaceContentHeight::Unsettled,
+            },
+            None => EmptySurfaceContentHeight::Unsettled,
+        }
     }
 
     /// Measure a settled subtree with the same engine and leaf measurers, but
     /// never publish its scratch tree. Only this Screen's nodes are copied.
     /// Repeated reads reuse the answer until the owning tree next solves.
     pub(crate) fn intrinsic_height_occurrence(owner: &CoreHandle, width: f32) -> Option<f32> {
-        use crate::source::layout::layout_tree::LayoutNodeContext;
-        use taffy::prelude::{
-            AvailableSpace, Dimension, LengthPercentageAuto, NodeId, Size, TaffyTree,
-        };
+        use taffy::prelude::TaffyTree;
         let link = owner
             .with(|o| o.as_layout_component()?.layout_data.node().cloned())
             .flatten()?;
@@ -6192,25 +6417,6 @@ impl LayoutComponent {
         if cached.is_some() {
             return cached;
         }
-        fn copy(
-            tree: &TaffyTree<LayoutNodeContext>,
-            id: NodeId,
-            scratch: &mut TaffyTree<LayoutNodeContext>,
-        ) -> Option<NodeId> {
-            let style = tree.style(id).ok()?.clone();
-            let new = match tree.get_node_context(id) {
-                Some(context) => scratch.new_leaf_with_context(style, context.clone()).ok()?,
-                None => scratch.new_leaf(style).ok()?,
-            };
-            let children = tree
-                .children(id)
-                .ok()?
-                .into_iter()
-                .map(|child| copy(tree, child, scratch))
-                .collect::<Option<Vec<_>>>()?;
-            scratch.set_children(new, &children).ok()?;
-            Some(new)
-        }
         let mut scratch = TaffyTree::new();
         scratch.disable_rounding();
         let node = root
@@ -6219,52 +6425,13 @@ impl LayoutComponent {
                 if !tree.owns(&link, owner) {
                     return None;
                 }
-                copy(&tree.taffy, link.id(), &mut scratch)
+                Self::copy_taffy_subtree(&tree.taffy, link.id(), &mut scratch)
             })
             .flatten()?;
         let mut style = scratch.style(node).ok()?.clone();
-        style.size.width = Dimension::length(width);
-        style.size.height = Dimension::auto();
-        style.min_size.width = LengthPercentageAuto::length(width);
-        style.max_size.width = LengthPercentageAuto::length(width);
-        style.min_size.height = LengthPercentageAuto::length(0.0);
-        style.max_size.height = LengthPercentageAuto::auto();
-        style.margin = taffy::geometry::Rect {
-            left: LengthPercentageAuto::length(0.0),
-            right: LengthPercentageAuto::length(0.0),
-            top: LengthPercentageAuto::length(0.0),
-            bottom: LengthPercentageAuto::length(0.0),
-        };
+        Self::intrinsic_height_root_style(&mut style, width);
         scratch.set_style(node, style).ok()?;
-        let probe = crate::page_player::IntrinsicProbe::enter();
-        #[cfg(feature = "test-support")]
-        crate::hosted_scene::record_walk(crate::hosted_scene::Walk::IntrinsicMeasure);
-        scratch
-            .compute_layout_with_measure(
-                node,
-                Size {
-                    width: AvailableSpace::Definite(width),
-                    height: AvailableSpace::MaxContent,
-                },
-                Self::measure_tree_node,
-            )
-            .ok()?;
-        if probe.failed() {
-            return None;
-        }
-        let height = scratch.layout(node).ok()?.size.height;
-        if !height.is_finite() {
-            return None;
-        }
-        root.with_mut(|o| {
-            if let Some(tree) = o
-                .as_layout_component_mut()
-                .and_then(|l| l.layout_tree.as_mut())
-            {
-                tree.intrinsic_height = Some((link.id(), width.to_bits(), height));
-            }
-        });
-        Some(height)
+        Self::solve_scratch_intrinsic_height(&root, link.id(), scratch, node, width)
     }
 
     /// Diagnostic (debug builds, `NUXIE_LAYOUT_VERIFY=<file>`): re-solve the

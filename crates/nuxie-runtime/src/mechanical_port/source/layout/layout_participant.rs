@@ -1210,7 +1210,7 @@ impl LayoutParticipant {
                 participant.quiet_state() == crate::source::advancing_component::QuietState::Busy
             })
             .unwrap_or(false);
-        if busy && LayoutComponent::is_within_leaving(owner) {
+        if busy && LayoutComponent::is_within_leaving_or_sleeping(owner) {
             return false;
         }
         let (changed, increment_elapsed, needs_advance) = owner

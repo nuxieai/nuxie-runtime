@@ -272,6 +272,8 @@ pub(super) struct Motion {
     /// What its definition keys on each slot, which a `Bind` checks.
     shape: Shape,
     playing: Playing,
+    /// Whether `Command::Sleep` has frozen this motion's clock.
+    asleep: Cell<bool>,
 }
 
 /// What plays a motion.
@@ -338,6 +340,8 @@ pub(super) struct FollowMotion {
     follow: CoreHandle,
     source: RefCell<Option<CoreHandle>>,
     instance: RefCell<LinearAnimationInstance>,
+    /// Whether `Command::Sleep` has paused this follow link's seeking.
+    asleep: Cell<bool>,
 }
 
 /// The motions playing on one instance and the record of every id played on
@@ -374,12 +378,14 @@ mod roster {
     /// One change to the roster, made by `Roster::change`.
     pub(in super::super) enum Change<'a> {
         /// A batch's `Play`s and `PlayFollow`s, in batch order, then its
-        /// `BindSource` rebinds, then its `End`s: each id ended plays, either
-        /// from before the batch or from `started` / `started_follows`.
+        /// `BindSource` rebinds, `Sleep` updates, and `End`s: each id ended
+        /// plays, either from before the batch or from `started` /
+        /// `started_follows`.
         Batch {
             started: Vec<Rc<Motion>>,
             started_follows: Vec<Rc<FollowMotion>>,
             rebinds: Vec<(CommandId, Option<CoreHandle>)>,
+            sleep_motions: Vec<(CommandId, bool)>,
             ended: &'a [CommandId],
         },
         /// An advance walked `walked`, the playing list as it was, and
@@ -432,6 +438,7 @@ mod roster {
                     started,
                     started_follows,
                     rebinds,
+                    sleep_motions,
                     ended,
                 } => {
                     for motion in &started {
@@ -447,6 +454,13 @@ mod roster {
                     for (motion, source) in rebinds {
                         if let Some(follow) = self.follows.iter().find(|f| f.id == motion) {
                             *follow.source.borrow_mut() = source;
+                        }
+                    }
+                    for (motion, asleep) in sleep_motions {
+                        if let Some(playing) = self.playing.iter().find(|m| m.id == motion) {
+                            playing.asleep.set(asleep);
+                        } else if let Some(follow) = self.follows.iter().find(|f| f.id == motion) {
+                            follow.asleep.set(asleep);
                         }
                     }
                     self.end(ended);
@@ -685,6 +699,11 @@ mod exits {
         fn drops_its_box(&self) -> bool {
             component_parent(&self.element)
                 .is_some_and(|parent| !LayoutComponent::is_within_leaving_in_artboard(&parent))
+        }
+
+        /// Whether this exit's box sits inside a sleeping row subtree.
+        pub(in super::super) fn is_within_sleeping(&self) -> bool {
+            LayoutComponent::is_within_sleeping_in_artboard(&self.element)
         }
 
         /// Whether this exit owes its instance time of its own: while it
@@ -1340,6 +1359,10 @@ enum Step {
     Fire {
         motion: CommandId,
         index: u32,
+    },
+    SleepMotion {
+        motion: CommandId,
+        asleep: bool,
     },
 }
 
@@ -2118,6 +2141,7 @@ impl MotionPlan {
         target: &dyn Fn(ObjectRef, usize) -> Result<Target, BatchProblem>,
         creates: &[NewObject],
         exits: &HashMap<usize, Leaves>,
+        sleeps: &mut Vec<PlannedSleep>,
         whole: bool,
         mark: IdMark,
     ) -> Result<(), BatchError> {
@@ -2443,6 +2467,45 @@ impl MotionPlan {
                         motion: *motion,
                         index,
                     });
+                }
+                Command::Sleep { ids, asleep } => {
+                    for &reference in ids {
+                        if let ObjectRef::Id(id) = reference
+                            && forecast.was_played(id)
+                        {
+                            if forecast.is_playing(id) || forecast.is_playing_follow(id) {
+                                self.steps.push(Step::SleepMotion {
+                                    motion: id,
+                                    asleep: *asleep,
+                                });
+                            }
+                            continue;
+                        }
+                        let found = target(reference, position);
+                        if self.is_definition_part(reference, found.as_ref().ok(), creates) {
+                            return Err(refuse(BatchProblem::SleepNotLayoutBox(reference)));
+                        }
+                        let resolved = found.map_err(refuse)?;
+                        match &resolved {
+                            Target::Existing(handle, _) => {
+                                if handle == root {
+                                    return Err(refuse(BatchProblem::SleepRoot));
+                                }
+                                if !handle.is_type_of(LayoutComponentBase::TYPE_KEY) {
+                                    return Err(refuse(BatchProblem::SleepNotLayoutBox(reference)));
+                                }
+                            }
+                            Target::New(index) => {
+                                if !is_layout_kind(creates[*index].kind) {
+                                    return Err(refuse(BatchProblem::SleepNotLayoutBox(reference)));
+                                }
+                            }
+                        }
+                        sleeps.push(PlannedSleep {
+                            target: resolved,
+                            asleep: *asleep,
+                        });
+                    }
                 }
                 Command::Create { .. }
                 | Command::Set { .. }
@@ -2780,6 +2843,7 @@ impl Artboard {
         let mut started: Vec<Rc<Motion>> = Vec::new();
         let mut started_follows = Vec::new();
         let mut rebinds = Vec::new();
+        let mut sleep_motions = Vec::new();
         let mut leaving = Vec::new();
         // The objects a motion or an exit plays on, by slot, after the marks
         // its keys (`shape`) write on each.
@@ -2835,6 +2899,7 @@ impl Artboard {
                         targets,
                         shape: shape.clone(),
                         playing,
+                        asleep: Cell::new(false),
                     }));
                     played.push(*motion);
                 }
@@ -2859,6 +2924,7 @@ impl Artboard {
                         follow,
                         source: RefCell::new(source_handle),
                         instance: RefCell::new(animation),
+                        asleep: Cell::new(false),
                     }));
                     played.push(*motion);
                 }
@@ -2920,10 +2986,13 @@ impl Artboard {
                         debug_assert!(fired.is_some(), "a checked input is a trigger");
                     }
                 }
+                Step::SleepMotion { motion, asleep } => {
+                    sleep_motions.push((*motion, *asleep));
+                }
             }
         }
 
-        let source_rebound = !rebinds.is_empty();
+        let mut source_rebound = !rebinds.is_empty();
         let table_len = root
             .with_downcast::<Artboard, _>(|artboard| artboard.objects.len())
             .expect("a live artboard");
@@ -2974,6 +3043,9 @@ impl Artboard {
                 (layout_state, captured_available_y, keyed_axes, active_axes),
             ) in leaving.into_iter().zip(leaving_snapshots)
             {
+                if LayoutComponent::is_sleeping_box(&element) {
+                    tree.set_sleeping_root(element.clone(), false, &artboard.objects);
+                }
                 tree.motions.exits.start(
                     &artboard.objects,
                     element,
@@ -2985,10 +3057,23 @@ impl Artboard {
                     active_axes,
                 );
             }
+            for &(motion, asleep) in &sleep_motions {
+                if !asleep
+                    && tree
+                        .motions
+                        .roster
+                        .follows()
+                        .iter()
+                        .any(|follow| follow.id == motion && follow.asleep.get())
+                {
+                    source_rebound = true;
+                }
+            }
             tree.motions.roster.change(Change::Batch {
                 started,
                 started_follows,
                 rebinds,
+                sleep_motions,
                 ended: &ended,
             });
         });
@@ -3112,6 +3197,9 @@ impl Artboard {
             return;
         };
         for follow in &follows {
+            if follow.asleep.get() {
+                continue;
+            }
             let source = follow.source.borrow().clone();
             if let Ok(mut instance) = follow.instance.try_borrow_mut() {
                 crate::animation_follow::seek_and_apply_follow(
@@ -3167,7 +3255,13 @@ impl Artboard {
         let mut still = Vec::with_capacity(playing.len());
         let mut ended = Vec::new();
         let mut keep_going = false;
+        let mut any_awake_motion = false;
         for motion in &playing {
+            if motion.asleep.get() {
+                still.push(motion.clone());
+                continue;
+            }
+            any_awake_motion = true;
             match &motion.playing {
                 Playing::Linear(instance) => {
                     let Ok(mut instance) = instance.try_borrow_mut() else {
@@ -3214,13 +3308,18 @@ impl Artboard {
         // ended, or one whose drop at its end is refused
         // (`Exit::advance_and_apply`).
         let mut exit_ended = false;
+        let mut any_awake_exit = false;
         for exit in &exits {
+            if exit.is_within_sleeping() {
+                continue;
+            }
+            any_awake_exit = true;
             exit_ended |= exit.advance_and_apply(elapsed_seconds);
         }
         if exit_ended {
             Self::note_owed_time(root);
         }
-        elapsed_seconds != 0.0 || keep_going
+        ((any_awake_motion || any_awake_exit) && elapsed_seconds != 0.0) || keep_going
     }
 
     /// Whether a motion plays on the instance `root`, or a box of it is
@@ -3235,18 +3334,22 @@ impl Artboard {
             .unwrap_or(false)
     }
 
-    /// Our layer (UNIV-7710): after the motions or exits of `root` change,
-    /// whether it owes time of its own, told to its dirty state. The one
-    /// writer of that state; the mutations of the motions and exits each
-    /// end here.
-    fn note_owed_time(root: &CoreHandle) {
+    /// Our layer (UNIV-7710, stage 8): after the motions, exits or sleeps of
+    /// `root` change, whether it owes time of its own, told to its dirty
+    /// state. The one writer of that state; the mutations of the motions,
+    /// exits and sleeps each end here.
+    pub(super) fn note_owed_time(root: &CoreHandle) {
         let Some((playing, exits, state)) = root.with_downcast::<Artboard, _>(|artboard| {
             let (playing, exits) = artboard
                 .command_tree
                 .as_ref()
                 .map(|tree| {
                     (
-                        !tree.motions.roster.playing().is_empty(),
+                        tree.motions
+                            .roster
+                            .playing()
+                            .iter()
+                            .any(|motion| !motion.asleep.get()),
                         tree.motions.exits.exits(),
                     )
                 })
@@ -3255,7 +3358,10 @@ impl Artboard {
         }) else {
             return;
         };
-        let owes = playing || exits.iter().any(|exit| exit.owes_time());
+        let owes = playing
+            || exits
+                .iter()
+                .any(|exit| exit.owes_time() && !exit.is_within_sleeping());
         state.set_owes_time(owes);
         if owes {
             root.with_downcast::<Artboard, _>(Artboard::wake_if_quiet_row);
@@ -3334,6 +3440,28 @@ impl Artboard {
             .definitions
             .get(&id)
             .cloned()
+    }
+
+    /// Whether motion `motion` (clock-driven or follow) is currently sleeping.
+    pub fn is_motion_sleeping(&self, motion: CommandId) -> bool {
+        let Some(tree) = self.command_tree.as_ref() else {
+            return false;
+        };
+        tree.motions
+            .roster
+            .playing()
+            .iter()
+            .find(|each| each.id == motion)
+            .map(|each| each.asleep.get())
+            .or_else(|| {
+                tree.motions
+                    .roster
+                    .follows()
+                    .iter()
+                    .find(|each| each.id == motion)
+                    .map(|each| each.asleep.get())
+            })
+            .unwrap_or(false)
     }
 
     /// The ids of the motions playing, in the order they were played (clock

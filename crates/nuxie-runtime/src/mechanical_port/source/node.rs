@@ -176,11 +176,20 @@ impl Node {
                 parent = owner.mark_layout_node_dirty(*handle);
                 continue;
             }
-            let is_layout = current
-                .with(|current| current.as_layout_component().is_some())
+            let (is_layout, is_sleeping) = current
+                .with(|current| {
+                    let layout = current.as_layout_component();
+                    (
+                        layout.is_some(),
+                        layout.is_some_and(LayoutComponent::is_sleeping),
+                    )
+                })
                 .expect("a Node ancestor remains live");
             if is_layout {
                 LayoutComponent::mark_layout_node_dirty_occurrence(&current, false);
+            }
+            if is_sleeping {
+                break;
             }
             // The source for-loop reads p->parent() after marking this ancestor.
             // Its synchronous callbacks may have reparented the same ancestor.

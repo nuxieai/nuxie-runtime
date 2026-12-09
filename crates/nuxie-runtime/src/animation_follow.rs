@@ -262,7 +262,7 @@ pub(crate) fn sample_follow_source(source: Option<&CoreHandle>, axis: FollowAxis
     if !handle.is_alive() {
         return FollowSample::Absent;
     }
-    if LayoutComponent::is_within_leaving_in_artboard(handle) {
+    if LayoutComponent::is_within_leaving_or_sleeping_in_artboard(handle) {
         return FollowSample::Absent;
     }
     if handle

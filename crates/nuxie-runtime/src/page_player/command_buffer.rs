@@ -60,6 +60,9 @@
 //! - `Input` (tag 10): the motion id (`u64`), the input id (`u64`), value kind
 //!   (`u8`), three reserved bytes (zero), then the value, as `Set` carries one.
 //! - `Fire` (tag 11, 24 bytes): the motion id (`u64`) and the input id (`u64`).
+//! - `Sleep` (tag 12): asleep (`u32`, 0 for awake or 1 for asleep), the id
+//!   count (`u32`), and one reference for each id (layout box or motion id).
+//!   16 bytes, and 12 more for each id.
 //!
 //! Every command the engine takes has a record, and the encoder is one
 //! match over `Command` with no other arm, so a command added to `Command`
@@ -129,6 +132,8 @@ const BIND_LEN: usize = RECORD_HEADER_LEN + 8 + 4 + REFERENCE_LEN;
 const INPUT_PREFIX_LEN: usize = RECORD_HEADER_LEN + 8 + 8 + 4;
 /// A `Fire` record: header, motion id and input id.
 const FIRE_LEN: usize = RECORD_HEADER_LEN + 8 + 8;
+/// A `Sleep` record before its ids: header, asleep bool (`u32`) and id count (`u32`).
+const SLEEP_PREFIX_LEN: usize = RECORD_HEADER_LEN + 4 + 4;
 
 /// Record tags.
 pub const TAG_CREATE: u16 = 1;
@@ -142,6 +147,7 @@ pub const TAG_BIND_SOURCE: u16 = 8;
 pub const TAG_BIND: u16 = 9;
 pub const TAG_INPUT: u16 = 10;
 pub const TAG_FIRE: u16 = 11;
+pub const TAG_SLEEP: u16 = 12;
 
 /// Reference kinds: none (only where a command takes none), an object the
 /// instance was loaded with by table index, an object created by its id.
@@ -335,6 +341,15 @@ pub fn encode_commands(commands: &[Command]) -> Result<Vec<u8>, EncodeError> {
                 put_record_header(&mut out, TAG_FIRE);
                 out.extend_from_slice(&motion.to_le_bytes());
                 out.extend_from_slice(&input.to_le_bytes());
+            }
+            Command::Sleep { ids, asleep } => {
+                put_record_header(&mut out, TAG_SLEEP);
+                out.extend_from_slice(&u32::from(*asleep).to_le_bytes());
+                let count = u32::try_from(ids.len()).map_err(|_| too_long)?;
+                out.extend_from_slice(&count.to_le_bytes());
+                for &id in ids {
+                    put_reference(&mut out, Some(id));
+                }
             }
         }
         let length = u32::try_from(out.len() - start).map_err(|_| too_long)?;
@@ -954,6 +969,35 @@ pub fn decode_commands(bytes: &[u8]) -> Result<Vec<Command>, DecodeError> {
                 let input: CommandId = record.u64()?;
                 Command::Fire { motion, input }
             }
+            TAG_SLEEP => {
+                if size < SLEEP_PREFIX_LEN {
+                    return Err(wrong_length(&reader, SLEEP_PREFIX_LEN));
+                }
+                let asleep_at = record.at;
+                let asleep = match record.u32()? {
+                    0 => false,
+                    1 => true,
+                    bits => {
+                        return Err(record.fail(asleep_at, DecodeProblem::BoolNotCanonical(bits)));
+                    }
+                };
+                let count = record.u32()?;
+                let expected = SLEEP_PREFIX_LEN as u64 + u64::from(count) * REFERENCE_LEN as u64;
+                if size as u64 != expected {
+                    return Err(record.fail(
+                        length_at,
+                        DecodeProblem::RecordLength {
+                            declared: length,
+                            expected,
+                        },
+                    ));
+                }
+                let mut ids = Vec::with_capacity(count as usize);
+                for _ in 0..count {
+                    ids.push(record.object()?);
+                }
+                Command::Sleep { ids, asleep }
+            }
             tag => return Err(reader.fail(start, DecodeProblem::UnknownTag(tag))),
         };
         debug_assert_eq!(record.at, start + size, "a record is read to its end");
@@ -1142,6 +1186,8 @@ pub fn batch_problem_code(problem: &BatchProblem) -> u32 {
         BatchProblem::MissingScriptAsset => 88,
         BatchProblem::AssetNotImage { .. } => 89,
         BatchProblem::AssetNotVideo { .. } => 90,
+        BatchProblem::SleepNotLayoutBox(_) => 91,
+        BatchProblem::SleepRoot => 92,
     }
 }
 

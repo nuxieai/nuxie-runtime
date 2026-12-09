@@ -455,7 +455,7 @@ impl SemanticData {
         };
         // A leaving element is out of the tree with all it holds (UNIV-7710),
         // so nothing under it is passed through.
-        if LayoutComponent::is_within_leaving_in_artboard(&parent) {
+        if LayoutComponent::is_within_leaving_or_sleeping_in_artboard(&parent) {
             return false;
         }
         parent
@@ -506,7 +506,7 @@ impl SemanticData {
         // this artboard only: what holds the artboard is its boundary
         // node's to answer (`SemanticManager::is_hidden_node`), and a
         // record syncs here while its artboard's host may be held.
-        hidden || LayoutComponent::is_within_leaving_in_artboard(&parent)
+        hidden || LayoutComponent::is_within_leaving_or_sleeping_in_artboard(&parent)
     }
 
     fn sync_semantic_tree_visibility(&mut self) {

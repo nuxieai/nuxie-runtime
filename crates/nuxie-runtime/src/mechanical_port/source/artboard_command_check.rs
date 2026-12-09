@@ -12,11 +12,11 @@
 //! private: the check has no way to read the live tree's ancestry but
 //! through the tree the batch leaves.
 use super::artboard_commands::{
-    CommandTree, ExistingSet, IdMark, IdRead, NewObject, Origin, Plan, PlannedMove, READ_AT_LOAD,
-    SetClass, Target, artboard_motions, asset_named, asset_taken_at_attach, batch_sets_property,
-    id_read_again, is_file_property, is_layout_kind, is_script_input_kind, listed, names_an_asset,
-    no_change_callback, physics_named, refused_kind, registers_on_named, resolved_only_at_attach,
-    set_class, table_id_keys, value_accepted, value_fits, write_field,
+    CommandTree, ExistingSet, IdMark, IdRead, NewObject, Origin, Plan, PlannedMove, PlannedSleep,
+    READ_AT_LOAD, SetClass, Target, artboard_motions, asset_named, asset_taken_at_attach,
+    batch_sets_property, id_read_again, is_file_property, is_layout_kind, is_script_input_kind,
+    listed, names_an_asset, no_change_callback, physics_named, refused_kind, registers_on_named,
+    resolved_only_at_attach, set_class, table_id_keys, value_accepted, value_fits, write_field,
 };
 use super::*;
 use crate::mechanical_port::source::generated::{
@@ -711,6 +711,7 @@ impl Artboard {
                     }
                     Command::Drop { .. }
                     | Command::Move { .. }
+                    | Command::Sleep { .. }
                     | Command::End { .. }
                     | Command::BindSource { .. }
                     | Command::Bind { .. }
@@ -807,12 +808,14 @@ impl Artboard {
             let (handle, slot) = named(reference)?;
             Ok(Target::Existing(handle, slot))
         };
+        let mut sleeps = Vec::new();
         if let Err(error) = motions.check_steps(
             root,
             &commands[..reached],
             &target_at,
             &creates,
             &exits,
+            &mut sleeps,
             whole,
             mark,
         ) {
@@ -845,6 +848,7 @@ impl Artboard {
             dropped,
             leaving_now,
             moves,
+            sleeps,
             motions,
             mark,
         })

@@ -727,6 +727,11 @@ pub struct LayoutComponent {
     /// out, so it keeps its last frames; it stays in the tree until the
     /// engine drops it. Runtime only, set once, never cleared.
     leaving: bool,
+    /// Our layer (UNIV-7604, stage 8): this box (a stack row subtree) was put
+    /// to sleep by `Command::Sleep`. Its subtree is left out of derived lists,
+    /// layout, hits, focus, semantics and active video listing, keeping its
+    /// last frames until woken. Runtime only.
+    sleeping: bool,
     /// Our layer (css_layout/group_opacity.rs): the picture a CSS box that
     /// clips both axes fades as. It belongs to one instance, so it's never
     /// copied.
@@ -820,6 +825,7 @@ impl Default for LayoutComponent {
             flight_corners: None,
             flight_shadow: None,
             leaving: false,
+            sleeping: false,
             group_picture: Default::default(),
             hosted_css_item: None,
             css_slot_frame: false,
@@ -1280,6 +1286,117 @@ impl LayoutComponent {
     pub(crate) fn set_leaving(&mut self, _owner: ExitOwner) {
         self.leaving = true;
     }
+    /// Our layer (UNIV-7604, stage 8): whether this box is sleeping (`sleeping`).
+    pub(crate) fn is_sleeping(&self) -> bool {
+        self.sleeping
+    }
+    /// Our layer (UNIV-7604, stage 8): set whether this box is sleeping.
+    /// Owned by `Command::Sleep` in `artboard_commands`.
+    pub(crate) fn set_sleeping(&mut self, value: bool) {
+        self.sleeping = value;
+    }
+    /// Our layer (UNIV-7604, stage 8): whether `object` is itself a sleeping box.
+    pub(crate) fn is_sleeping_box(object: &CoreHandle) -> bool {
+        object.is_type_of(LayoutComponentBase::TYPE_KEY)
+            && object
+                .with(|object| {
+                    object
+                        .as_layout_component()
+                        .is_some_and(LayoutComponent::is_sleeping)
+                })
+                .unwrap_or(false)
+    }
+    /// Our layer (UNIV-7604, stage 8): whether `object` is a sleeping box or in
+    /// one in its own artboard.
+    pub(crate) fn is_within_sleeping_in_artboard(object: &CoreHandle) -> bool {
+        matches!(
+            Self::flag_in_artboard(object, |layout| layout.is_sleeping()),
+            std::ops::ControlFlow::Break(true)
+        )
+    }
+    /// Our layer (UNIV-7604, stage 8): whether `object` is a sleeping box or in
+    /// one across the artboards it is mounted in.
+    #[allow(dead_code)]
+    pub(crate) fn is_within_sleeping(object: &CoreHandle) -> bool {
+        Self::flag_across_artboards(object, |layout| layout.is_sleeping())
+    }
+    /// Our layer (UNIV-7604, stage 8): whether `object` is a leaving or sleeping
+    /// box (or inside one) across the artboards it is mounted in.
+    pub(crate) fn is_within_leaving_or_sleeping(object: &CoreHandle) -> bool {
+        Self::flag_across_artboards(object, |layout| layout.is_leaving() || layout.is_sleeping())
+    }
+    /// Our layer (UNIV-7604, stage 8): whether `object` is a leaving or sleeping
+    /// box (or inside one) in its own artboard.
+    pub(crate) fn is_within_leaving_or_sleeping_in_artboard(object: &CoreHandle) -> bool {
+        matches!(
+            Self::flag_in_artboard(object, |layout| layout.is_leaving() || layout.is_sleeping()),
+            std::ops::ControlFlow::Break(true)
+        )
+    }
+    /// Our layer (UNIV-7604, stage 8): whether `drawable` (authored object or
+    /// layout proxy) is a leaving or sleeping box or inside one in its own
+    /// artboard.
+    pub(crate) fn drawable_is_within_leaving_or_sleeping_in_artboard(
+        drawable: &crate::mechanical_port::source::drawable::RuntimeDrawableOccurrence,
+    ) -> bool {
+        match drawable {
+            crate::mechanical_port::source::drawable::RuntimeDrawableOccurrence::Authored(
+                handle,
+            ) => Self::is_within_leaving_or_sleeping_in_artboard(handle),
+            crate::mechanical_port::source::drawable::RuntimeDrawableOccurrence::RuntimeProxy(
+                proxy,
+            ) => proxy
+                .borrow()
+                .hittable_component()
+                .is_some_and(|handle| Self::is_within_leaving_or_sleeping_in_artboard(&handle)),
+        }
+    }
+    fn flag_across_artboards(
+        object: &CoreHandle,
+        predicate: impl Fn(&LayoutComponent) -> bool + Copy,
+    ) -> bool {
+        let mut from = object.clone();
+        loop {
+            match Self::flag_in_artboard(&from, predicate) {
+                std::ops::ControlFlow::Break(hit) => return hit,
+                std::ops::ControlFlow::Continue(artboard) => {
+                    let Some(host) = artboard
+                        .artboard_dirty_handle()
+                        .and_then(|state| state.host())
+                    else {
+                        return false;
+                    };
+                    from = host;
+                }
+            }
+        }
+    }
+    fn flag_in_artboard(
+        object: &CoreHandle,
+        predicate: impl Fn(&LayoutComponent) -> bool,
+    ) -> std::ops::ControlFlow<bool, CoreHandle> {
+        let mut current = Some(object.clone());
+        while let Some(node) = current {
+            if node.is_type_of(
+                crate::mechanical_port::source::generated::artboard_base::ArtboardBase::TYPE_KEY,
+            ) {
+                return std::ops::ControlFlow::Continue(node);
+            }
+            let (hit, parent) = node
+                .with(|object| {
+                    (
+                        object.as_layout_component().is_some_and(&predicate),
+                        object.component_parent_handle(),
+                    )
+                })
+                .unwrap_or((false, None));
+            if hit {
+                return std::ops::ControlFlow::Break(true);
+            }
+            current = parent;
+        }
+        std::ops::ControlFlow::Break(false)
+    }
     /// Our layer (UNIV-7710): whether `object` is a leaving box or in one,
     /// across the artboards it is mounted in: up its artboard, which never
     /// leaves, then from the component that artboard is mounted in (a
@@ -1319,25 +1436,6 @@ impl LayoutComponent {
             std::ops::ControlFlow::Break(true)
         )
     }
-    /// Our layer (UNIV-7710, UNIV-8172): whether `drawable` (an authored
-    /// object or a layout box's hit proxy) is a leaving box or inside one in
-    /// its own artboard. The one rule shared by `Artboard::hit_test` and a
-    /// bound `StateMachineInstance`'s derived hit lists.
-    pub(crate) fn drawable_is_within_leaving_in_artboard(
-        drawable: &crate::mechanical_port::source::drawable::RuntimeDrawableOccurrence,
-    ) -> bool {
-        match drawable {
-            crate::mechanical_port::source::drawable::RuntimeDrawableOccurrence::Authored(
-                handle,
-            ) => Self::is_within_leaving_in_artboard(handle),
-            crate::mechanical_port::source::drawable::RuntimeDrawableOccurrence::RuntimeProxy(
-                proxy,
-            ) => proxy
-                .borrow()
-                .hittable_component()
-                .is_some_and(|handle| Self::is_within_leaving_in_artboard(&handle)),
-        }
-    }
     /// Up `object`'s artboard: `Break(true)` at a leaving box,
     /// `Continue(artboard)` at the artboard, `Break(false)` off any
     /// artboard.
@@ -1367,12 +1465,12 @@ impl LayoutComponent {
         }
         std::ops::ControlFlow::Break(false)
     }
-    /// Our layer (UNIV-7710): whether `child` is out of its parent's layout:
-    /// it is a leaving box. The one rule both readers of a box's layout
-    /// children ask: its layout (`layout_providers_children_with_solo`) and
-    /// a scroll constraint's items (`ScrollConstraint::build_dependencies`).
+    /// Our layer (UNIV-7710, stage 8): whether `child` is out of its parent's
+    /// layout: it is a leaving or sleeping box. The one rule both readers of a
+    /// box's layout children ask: its layout (`layout_providers_children_with_solo`)
+    /// and a scroll constraint's items (`ScrollConstraint::build_dependencies`).
     pub(crate) fn is_out_of_parent_layout(child: &CoreHandle) -> bool {
-        Self::is_leaving_box(child)
+        Self::is_leaving_box(child) || Self::is_sleeping_box(child)
     }
     /// Our layer (UNIV-7710): whether `object` is itself a leaving box.
     pub(crate) fn is_leaving_box(object: &CoreHandle) -> bool {
@@ -2102,7 +2200,7 @@ impl LayoutComponent {
         Self::clear_detached_layout_ownership(
             Some(owner),
             &detached,
-            Self::is_within_leaving(owner),
+            Self::is_within_leaving_or_sleeping(owner),
         );
         let mut nodes = Vec::new();
         for (_, provider) in Self::layout_providers_nested_with_solo(owner, false, active_solo) {
@@ -3665,7 +3763,7 @@ impl LayoutComponent {
         if self.base.base.base.base.base.is_collapsed() {
             return true;
         }
-        self.style_display_hidden()
+        self.style_display_hidden() || self.sleeping
     }
     pub(crate) fn collapse_after_component(&mut self, value: bool) {
         crate::mechanical_port::source::component::ActiveLayoutOwner::Layout(self)
@@ -5317,7 +5415,8 @@ impl LayoutComponent {
         self.layout_data.clear_children();
         let owner = self.base.base.base.base.base.handle();
         // This box is borrowed: ask from its parent up.
-        let in_leaving = self.is_leaving()
+        let in_leaving_or_sleeping = self.is_leaving()
+            || self.is_sleeping()
             || self
                 .base
                 .base
@@ -5325,8 +5424,8 @@ impl LayoutComponent {
                 .base
                 .base
                 .parent_handle()
-                .is_some_and(|parent| Self::is_within_leaving(&parent));
-        Self::clear_detached_layout_ownership(owner.as_ref(), &detached, in_leaving);
+                .is_some_and(|parent| Self::is_within_leaving_or_sleeping(&parent));
+        Self::clear_detached_layout_ownership(owner.as_ref(), &detached, in_leaving_or_sleeping);
     }
     fn mark_layout_tree_topology_dirty(&mut self) {
         self.layout_tree_topology_dirty = true;
@@ -5401,7 +5500,7 @@ impl LayoutComponent {
         in_leaving: bool,
     ) {
         if let Some(layout) = object.as_layout_component_mut() {
-            if in_leaving || layout.is_leaving() {
+            if in_leaving || layout.is_leaving() || layout.is_sleeping() {
                 return;
             }
             layout.layout_data.solved_layout = Layout::new(0.0, 0.0, f32::NAN, f32::NAN);
@@ -8112,7 +8211,8 @@ impl LayoutComponent {
         if collapsed {
             return false;
         }
-        let within_leaving = (interpolating || press_look_due) && Self::is_within_leaving(owner);
+        let within_leaving =
+            (interpolating || press_look_due) && Self::is_within_leaving_or_sleeping(owner);
         // Our layer (UNIV-7710): a box in a leaving box, across mounts, is
         // held where it is drawn; its transition never advances again.
         let mut updated = interpolating
@@ -8256,7 +8356,7 @@ impl LayoutComponent {
                 })
             })
             .unwrap_or(false);
-        if animating && Self::is_within_leaving(owner) {
+        if animating && Self::is_within_leaving_or_sleeping(owner) {
             return;
         }
         let changed = owner
@@ -8403,8 +8503,10 @@ impl LayoutComponent {
             // When it was last shown after being hidden: a reset does not
             // change whether it was drawn (page_player/transition.rs).
             shown_at: _,
-            // Left as it is: an exit, which ends with the box's drop.
+            // Left as they are: an exit ends with the box's drop, and sleep is
+            // owned by `Command::Sleep`.
             leaving: _,
+            sleeping: _,
         } = self;
         in_flight
     }

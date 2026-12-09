@@ -5998,10 +5998,10 @@ impl StateMachineInstance {
 
     /// Our layer (UNIV-8172): whether this machine's artboard currently has
     /// any active exit, the same gate `Artboard::hit_test` reads before
-    /// checking `LayoutComponent::is_within_leaving_in_artboard`.
+    /// checking `LayoutComponent::is_within_leaving_or_sleeping_in_artboard`.
     fn artboard_has_exits(&self) -> bool {
         self.artboard_instance
-            .with_artboard(|artboard| artboard.has_exits())
+            .with_artboard(|artboard| artboard.has_exits() || artboard.has_sleeping())
             .unwrap_or(false)
     }
 
@@ -6049,7 +6049,8 @@ impl StateMachineInstance {
                 let target = self
                     .resolve_artboard_object(Self::listener_target_id(&listener))
                     .filter(|target| {
-                        !(has_exits && LayoutComponent::is_within_leaving_in_artboard(target))
+                        !(has_exits
+                            && LayoutComponent::is_within_leaving_or_sleeping_in_artboard(target))
                     });
                 if let Some(focus_data) = target.as_ref().and_then(Self::focus_data_child) {
                     let group = RuntimeFocusListenerGroupHandle::new(
@@ -6066,7 +6067,8 @@ impl StateMachineInstance {
                 let target = self
                     .resolve_artboard_object(Self::listener_target_id(&listener))
                     .filter(|target| {
-                        !(has_exits && LayoutComponent::is_within_leaving_in_artboard(target))
+                        !(has_exits
+                            && LayoutComponent::is_within_leaving_or_sleeping_in_artboard(target))
                     });
                 if let Some(focus_data) = target.as_ref().and_then(Self::focus_data_child) {
                     let group = RuntimeKeyboardListenerGroupHandle::new(
@@ -6083,7 +6085,8 @@ impl StateMachineInstance {
                 let target = self
                     .resolve_artboard_object(Self::listener_target_id(&listener))
                     .filter(|target| {
-                        !(has_exits && LayoutComponent::is_within_leaving_in_artboard(target))
+                        !(has_exits
+                            && LayoutComponent::is_within_leaving_or_sleeping_in_artboard(target))
                     });
                 if let Some(semantic_data) = target.as_ref().and_then(Self::semantic_data_child) {
                     let group = RuntimeSemanticListenerGroupHandle::new(
@@ -6112,7 +6115,8 @@ impl StateMachineInstance {
                 let target = self
                     .resolve_artboard_object(Self::listener_target_id(&listener))
                     .filter(|target| {
-                        !(has_exits && LayoutComponent::is_within_leaving_in_artboard(target))
+                        !(has_exits
+                            && LayoutComponent::is_within_leaving_or_sleeping_in_artboard(target))
                     });
                 if let Some(target) = target.as_ref() {
                     let is_layout = target
@@ -6178,7 +6182,8 @@ impl StateMachineInstance {
                 let target = self
                     .resolve_artboard_object(Self::listener_target_id(&listener))
                     .filter(|target| {
-                        !(has_exits && LayoutComponent::is_within_leaving_in_artboard(target))
+                        !(has_exits
+                            && LayoutComponent::is_within_leaving_or_sleeping_in_artboard(target))
                     });
                 if let Some(focus_data) = target.as_ref().and_then(Self::focus_data_child) {
                     let group = RuntimeGamepadListenerGroupHandle::new(
@@ -6212,7 +6217,9 @@ impl StateMachineInstance {
             })
             .expect("a state machine retains its ArtboardInstance")
             .into_iter()
-            .filter(|object| !(has_exits && LayoutComponent::is_within_leaving_in_artboard(object)))
+            .filter(|object| {
+                !(has_exits && LayoutComponent::is_within_leaving_or_sleeping_in_artboard(object))
+            })
             .filter_map(|object| ListenerGroupProvider::from(&object))
             .collect();
         for provider in providers {
@@ -6245,7 +6252,7 @@ impl StateMachineInstance {
             .with_artboard(|artboard| artboard.nested_artboards().to_vec())
             .expect("a state machine retains its ArtboardInstance")
         {
-            if !(has_exits && LayoutComponent::is_within_leaving_in_artboard(&nested)) {
+            if !(has_exits && LayoutComponent::is_within_leaving_or_sleeping_in_artboard(&nested)) {
                 self.hit_components.push(Rc::new(HitNestedArtboard {
                     pointers_off: HostedPointersOff::default(),
                     component: nested.clone(),
@@ -6278,7 +6285,7 @@ impl StateMachineInstance {
             .with_artboard(|artboard| artboard.artboard_component_lists().to_vec())
             .expect("a state machine retains its ArtboardInstance")
         {
-            if has_exits && LayoutComponent::is_within_leaving_in_artboard(&list) {
+            if has_exits && LayoutComponent::is_within_leaving_or_sleeping_in_artboard(&list) {
                 continue;
             }
             self.hit_components.push(Rc::new(HitComponentList {
@@ -6298,7 +6305,8 @@ impl StateMachineInstance {
                     .iter()
                     .flatten()
                     .filter(|owner| {
-                        !(has_exits && LayoutComponent::is_within_leaving_in_artboard(owner))
+                        !(has_exits
+                            && LayoutComponent::is_within_leaving_or_sleeping_in_artboard(owner))
                             && owner
                                 .with(|owner| {
                                     owner
@@ -6327,7 +6335,8 @@ impl StateMachineInstance {
                     .iter()
                     .flatten()
                     .filter(|object| {
-                        !(has_exits && LayoutComponent::is_within_leaving_in_artboard(object))
+                        !(has_exits
+                            && LayoutComponent::is_within_leaving_or_sleeping_in_artboard(object))
                             && object
                                 .with(|object| object.as_text_input().is_some())
                                 .unwrap_or(false)
@@ -6521,7 +6530,7 @@ impl StateMachineInstance {
             .with_artboard(|artboard| {
                 (
                     artboard.objects().iter().flatten().cloned().collect(),
-                    artboard.has_exits(),
+                    artboard.has_exits() || artboard.has_sleeping(),
                 )
             })
             .expect("a state machine retains its ArtboardInstance");
@@ -6542,7 +6551,7 @@ impl StateMachineInstance {
             has_exits,
         );
         sources.served.retain(|(text, _)| {
-            text.is_alive() && !LayoutComponent::is_within_leaving_in_artboard(text)
+            text.is_alive() && !LayoutComponent::is_within_leaving_or_sleeping_in_artboard(text)
         });
         for (text, style) in sources.served.clone() {
             self.push_served_hit(&text, &style);
@@ -6552,7 +6561,8 @@ impl StateMachineInstance {
             .borrow_mut()
             .retain(|element| {
                 element.is_alive()
-                    && !(has_exits && LayoutComponent::is_within_leaving_in_artboard(element))
+                    && !(has_exits
+                        && LayoutComponent::is_within_leaving_or_sleeping_in_artboard(element))
             });
         self.sort_hit_components();
     }
@@ -7040,7 +7050,9 @@ impl StateMachineInstance {
                 .filter(|claim| {
                     claim.scope.is_alive()
                         && !(has_exits
-                            && LayoutComponent::is_within_leaving_in_artboard(&claim.scope))
+                            && LayoutComponent::is_within_leaving_or_sleeping_in_artboard(
+                                &claim.scope,
+                            ))
                 })
                 .map(|claim| {
                     let (hits, capture_groups) = self.claim_reach(&claim.scope);
@@ -7094,7 +7106,8 @@ impl StateMachineInstance {
                 let target = self
                     .resolve_artboard_object(Self::listener_target_id(&listener))
                     .filter(|target| {
-                        !(has_exits && LayoutComponent::is_within_leaving_in_artboard(target))
+                        !(has_exits
+                            && LayoutComponent::is_within_leaving_or_sleeping_in_artboard(target))
                     });
                 if let Some(focus_data) = target.as_ref().and_then(Self::focus_data_child) {
                     let group = take_kept(&mut previous.focus, |group| {
@@ -7118,7 +7131,8 @@ impl StateMachineInstance {
                 let target = self
                     .resolve_artboard_object(Self::listener_target_id(&listener))
                     .filter(|target| {
-                        !(has_exits && LayoutComponent::is_within_leaving_in_artboard(target))
+                        !(has_exits
+                            && LayoutComponent::is_within_leaving_or_sleeping_in_artboard(target))
                     });
                 if let Some(focus_data) = target.as_ref().and_then(Self::focus_data_child) {
                     let group = Self::kept_keyboard_group(previous, Some(&listener), &focus_data)
@@ -7138,7 +7152,8 @@ impl StateMachineInstance {
                 let target = self
                     .resolve_artboard_object(Self::listener_target_id(&listener))
                     .filter(|target| {
-                        !(has_exits && LayoutComponent::is_within_leaving_in_artboard(target))
+                        !(has_exits
+                            && LayoutComponent::is_within_leaving_or_sleeping_in_artboard(target))
                     });
                 if let Some(semantic_data) = target.as_ref().and_then(Self::semantic_data_child) {
                     let group = take_kept(&mut previous.semantic, |group| {
@@ -7162,7 +7177,8 @@ impl StateMachineInstance {
                 let target = self
                     .resolve_artboard_object(Self::listener_target_id(&listener))
                     .filter(|target| {
-                        !(has_exits && LayoutComponent::is_within_leaving_in_artboard(target))
+                        !(has_exits
+                            && LayoutComponent::is_within_leaving_or_sleeping_in_artboard(target))
                     });
                 if let Some(focus_data) = target.as_ref().and_then(Self::focus_data_child) {
                     let kept = take_kept(&mut previous.gamepad, |group| {
@@ -7223,7 +7239,8 @@ impl StateMachineInstance {
             let target = self
                 .resolve_artboard_object(Self::listener_target_id(&listener))
                 .filter(|target| {
-                    !(has_exits && LayoutComponent::is_within_leaving_in_artboard(target))
+                    !(has_exits
+                        && LayoutComponent::is_within_leaving_or_sleeping_in_artboard(target))
                 });
             if let Some(target) = target.as_ref() {
                 if let Some((hit_target, is_layout)) = Self::hit_target_of(target) {
@@ -7303,7 +7320,7 @@ impl StateMachineInstance {
         has_exits: bool,
     ) {
         for object in objects {
-            if has_exits && LayoutComponent::is_within_leaving_in_artboard(object) {
+            if has_exits && LayoutComponent::is_within_leaving_or_sleeping_in_artboard(object) {
                 continue;
             }
             let Some(provider) = ListenerGroupProvider::from(object) else {
@@ -7387,7 +7404,7 @@ impl StateMachineInstance {
             .map(|host| (host, true))
             .chain(lists.into_iter().map(|host| (host, false)));
         for (host, nested) in hosts {
-            if has_exits && LayoutComponent::is_within_leaving_in_artboard(&host) {
+            if has_exits && LayoutComponent::is_within_leaving_or_sleeping_in_artboard(&host) {
                 continue;
             }
             let hit = match take_kept(&mut previous.hosted, |(kept, _)| *kept == host) {
@@ -7461,7 +7478,7 @@ impl StateMachineInstance {
 
     fn derive_text_style_runs(&mut self, objects: &[CoreHandle], has_exits: bool) {
         for component in objects.iter().filter(|owner| {
-            !(has_exits && LayoutComponent::is_within_leaving_in_artboard(owner))
+            !(has_exits && LayoutComponent::is_within_leaving_or_sleeping_in_artboard(owner))
                 && owner
                     .with(|owner| {
                         owner
@@ -7490,7 +7507,7 @@ impl StateMachineInstance {
         for text_input in objects
             .iter()
             .filter(|object| {
-                !(has_exits && LayoutComponent::is_within_leaving_in_artboard(object))
+                !(has_exits && LayoutComponent::is_within_leaving_or_sleeping_in_artboard(object))
                     && object
                         .with(|object| object.as_text_input().is_some())
                         .unwrap_or(false)
@@ -7574,7 +7591,7 @@ impl StateMachineInstance {
             })
             .expect("a state machine retains its ArtboardInstance")
         {
-            if has_exits && LayoutComponent::is_within_leaving_in_artboard(&object) {
+            if has_exits && LayoutComponent::is_within_leaving_or_sleeping_in_artboard(&object) {
                 continue;
             }
             let Some((wants_keyboard, wants_gamepad)) = object
@@ -7621,7 +7638,7 @@ impl StateMachineInstance {
         has_exits: bool,
     ) {
         for object in objects.iter().cloned() {
-            if has_exits && LayoutComponent::is_within_leaving_in_artboard(&object) {
+            if has_exits && LayoutComponent::is_within_leaving_or_sleeping_in_artboard(&object) {
                 continue;
             }
             let Some((wants_keyboard, wants_gamepad)) = object
@@ -7736,7 +7753,7 @@ impl StateMachineInstance {
             else {
                 continue;
             };
-            if has_exits && LayoutComponent::is_within_leaving_in_artboard(&element) {
+            if has_exits && LayoutComponent::is_within_leaving_or_sleeping_in_artboard(&element) {
                 continue;
             }
             let group = take_kept(&mut previous.presses, |(kept, _)| *kept == element)
@@ -7812,7 +7829,7 @@ impl StateMachineInstance {
     /// or an ancestor's is disabled or hidden (`activation_allowed`).
     fn report_tap(&mut self, element: &CoreHandle) {
         if !element.is_alive()
-            || crate::mechanical_port::source::layout_component::LayoutComponent::is_within_leaving_in_artboard(element)
+            || crate::mechanical_port::source::layout_component::LayoutComponent::is_within_leaving_or_sleeping_in_artboard(element)
             || !Self::activation_allowed(Some(element.clone()))
         {
             return;
@@ -7905,7 +7922,8 @@ impl StateMachineInstance {
         has_exits: bool,
         mut capture_hits: Option<&mut Vec<Rc<dyn HitComponent>>>,
     ) {
-        if has_exits && LayoutComponent::drawable_is_within_leaving_in_artboard(&target) {
+        if has_exits && LayoutComponent::drawable_is_within_leaving_or_sleeping_in_artboard(&target)
+        {
             return;
         }
         if is_layout_component {

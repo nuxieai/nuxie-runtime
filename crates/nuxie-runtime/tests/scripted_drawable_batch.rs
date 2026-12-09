@@ -5462,4 +5462,220 @@ end
             "late script hydration after Card v1 disposal must hydrate live Card v2 green: {host_after}"
         );
     }
+
+    /// UNIV-8336 (r4 P2): committing a live cold `Host` instance whose
+    /// `ScriptInputArtboard` still caches a disposed `Card v1` handle via
+    /// `file.with_file_mut(|f| f.commit_artboard_instance(...))` must NOT panic
+    /// by re-borrowing `File`'s `RefCell`, must refresh the committed `Host`
+    /// source onto live `Card v2`, and must keep `Host` repointable on later
+    /// `Card v3` recommits.
+    #[test]
+    fn commit_cold_host_after_referenced_card_disposed_avoids_file_reborrow_and_uses_new_card() {
+        let mut factory = PersistentFactory::new(RecordingFactory::new());
+        let runtime_factory = RuntimeFactoryHandle::from_factory(&mut factory).expect("factory");
+        let file = File::new_empty_surface(runtime_factory, 200.0, 100.0, None);
+        let vm = RuntimeScriptingVmHandle::new(Box::new(
+            ScriptVm::new_with_execution_limits(ScriptExecutionLimits::default()).unwrap(),
+        ));
+        let host_script = r#"
+type Host = {
+    scene: Input<Artboard>,
+    inst: Artboard?,
+}
+function init(self: Host): boolean
+    local inst = self.scene:instance()
+    inst:advance(0)
+    self.inst = inst
+    return true
+end
+function draw(self: Host, renderer: Renderer)
+    if self.inst ~= nil then
+        self.inst:draw(renderer)
+    end
+end
+return function(): Node<Host>
+    return {
+        scene = late(),
+        inst = nil,
+        init = init,
+        draw = draw,
+    }
+end
+"#;
+        // Register the script asset BEFORE syncing a VM so Host starts cold.
+        let host_bytecode = compile_script_payload(host_script);
+        file.with_file_mut(|f| f.register_script("host_commit", &host_bytecode))
+            .expect("register host_commit script");
+
+        let (card_index, _) = file
+            .with_file_mut(|f| f.register_empty_artboard("Card", 60.0, 40.0))
+            .expect("register Card");
+        let card_index = card_index as usize;
+        let (host_index, _) = file
+            .with_file_mut(|f| f.register_empty_artboard("Host", 200.0, 100.0))
+            .expect("register Host");
+        let host_index = host_index as usize;
+
+        let commit_card = |color: u32, replace_existing: bool| {
+            let board = ArtboardInstance::from_native(file.clone(), card_index).expect("Card");
+            let mut page = ScriptedPage {
+                factory: PersistentFactory::new(RecordingFactory::new()),
+                _file: file.clone(),
+                vm: vm.clone(),
+                board,
+                playback: Playback::StaticArtboard,
+                player: PagePlayer::default(),
+            };
+            let mut commands = Vec::new();
+            if replace_existing {
+                let existing_box = page
+                    .board
+                    .native_handle()
+                    .with_artboard(|b| {
+                        b.base
+                            .objects()
+                            .iter()
+                            .enumerate()
+                            .skip(1)
+                            .find_map(|(slot, obj)| {
+                                obj.as_ref()
+                                    .is_some_and(|h| h.is_type_of(LayoutComponentBase::TYPE_KEY))
+                                    .then_some(slot as u32)
+                            })
+                    })
+                    .expect("existing box slot");
+                commands.push(Command::Drop {
+                    element: ObjectRef::Loaded(existing_box),
+                    exit: None,
+                });
+            }
+            commands.extend(single_box_commands(color, 60.0, 40.0));
+            page.apply(commands).expect("build Card");
+            assert!(file.with_file_mut(|f| {
+                f.commit_artboard_instance(card_index, &page.board.native_handle())
+            }));
+        };
+
+        // 1. Commit Card v1 (red) and dispose any empty retired placeholder.
+        commit_card(0xffff_0000, false);
+        file.with_file_mut(File::delete_unused_retired_artboards);
+        let card_v1_source = file
+            .with_file(|f| f.artboard_handle(card_index))
+            .expect("Card v1 source");
+        assert!(card_v1_source.is_alive());
+
+        // 2. Build a live cold Host instance referencing Card v1 (no VM synced yet).
+        let host = ArtboardInstance::from_native(file.clone(), host_index).expect("Host");
+        let mut host_page = ScriptedPage {
+            factory,
+            _file: file.clone(),
+            vm: vm.clone(),
+            board: host,
+            playback: Playback::StaticArtboard,
+            player: PagePlayer::default(),
+        };
+        host_page
+            .apply(vec![
+                Command::Create {
+                    id: 1,
+                    kind: kind("LayoutComponent"),
+                    parent: Some(ObjectRef::Loaded(0)),
+                    after: None,
+                },
+                Command::Create {
+                    id: 2,
+                    kind: kind("LayoutComponentStyle"),
+                    parent: Some(ObjectRef::Id(1)),
+                    after: None,
+                },
+                Command::Set {
+                    object: ObjectRef::Id(1),
+                    property: key("LayoutComponent", "styleId"),
+                    value: CommandValue::Id(ObjectRef::Id(2)),
+                },
+                Command::Create {
+                    id: 3,
+                    kind: kind("ScriptedDrawable"),
+                    parent: Some(ObjectRef::Id(1)),
+                    after: Some(ObjectRef::Id(2)),
+                },
+                Command::Set {
+                    object: ObjectRef::Id(3),
+                    property: key("ScriptedDrawable", "scriptAssetId"),
+                    value: CommandValue::Asset("host_commit".into()),
+                },
+                Command::Create {
+                    id: 4,
+                    kind: kind("ScriptInputArtboard"),
+                    parent: Some(ObjectRef::Id(3)),
+                    after: None,
+                },
+                Command::Set {
+                    object: ObjectRef::Id(4),
+                    property: key("ScriptInputArtboard", "name"),
+                    value: CommandValue::Text("scene".into()),
+                },
+                Command::Set {
+                    object: ObjectRef::Id(4),
+                    property: key("ScriptInputArtboard", "artboardId"),
+                    value: CommandValue::Asset("Card".into()),
+                },
+            ])
+            .expect("cold host create");
+
+        // 3. Re-commit Card v2 (blue) and dispose Card v1 while cold Host still holds it.
+        commit_card(0xff00_00ff, true);
+        file.with_file_mut(File::delete_unused_retired_artboards);
+        assert!(
+            !card_v1_source.is_alive(),
+            "Card v1 must be disposed before Host is committed"
+        );
+
+        // 4. Commit cold Host while File is mutably borrowed -> must NOT panic on RefCell reborrow!
+        assert!(
+            file.with_file_mut(|f| {
+                f.commit_artboard_instance(host_index, &host_page.board.native_handle())
+            }),
+            "committing cold Host with disposed ScriptInputArtboard target must succeed without reborrow panic"
+        );
+        drop(host_page);
+
+        // 5. Attach/sync VM and instantiate committed Host -> must draw live Card v2 (blue).
+        let mut vm_for_sync = Some(vm.clone());
+        File::sync_scripting_assets(
+            &file,
+            Some(&mut |_factory| vm_for_sync.take().expect("vm once")),
+        )
+        .expect("sync host_commit");
+
+        let draw_host = || -> String {
+            let inst = file
+                .with_file(|f| f.artboard_at(host_index))
+                .expect("instantiate committed Host");
+            inst.advance_default(0.0);
+            let rec_factory = PersistentFactory::new(RecordingFactory::new());
+            let mut renderer = rec_factory.borrow().make_renderer();
+            inst.draw(&mut renderer);
+            rec_factory
+                .borrow()
+                .canonical_recording()
+                .stream()
+                .to_owned()
+        };
+
+        let v2_stream = draw_host();
+        assert!(
+            v2_stream.contains("ff0000ff") && !v2_stream.contains("ffff0000"),
+            "committed Host must refresh disposed Card v1 onto live Card v2 blue: {v2_stream}"
+        );
+
+        // 6. Re-commit Card v3 (green) WITHOUT re-committing Host -> committed Host's
+        //    resolved ScriptInputArtboard must repoint to Card v3 green!
+        commit_card(0xff00_ff00, true);
+        let v3_stream = draw_host();
+        assert!(
+            v3_stream.contains("ff00ff00") && !v3_stream.contains("ff0000ff"),
+            "subsequent Card v3 commit must repoint committed Host to Card v3 green: {v3_stream}"
+        );
+    }
 }

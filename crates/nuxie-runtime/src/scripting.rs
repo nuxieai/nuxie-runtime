@@ -2851,6 +2851,10 @@ pub struct ScriptAssetRegistrationResult {
     pub completed: bool,
     pub program: Option<RuntimeScriptProgram>,
     pub missing_dependencies: Vec<String>,
+    /// The uncaught missing `require(...)` dependency that halted execution on
+    /// the last registration attempt, distinct from optional modules probed
+    /// inside `pcall(require, ...)`.
+    pub blocking_dependency: Option<String>,
     pub error: Option<ScriptError>,
 }
 

@@ -298,6 +298,7 @@ impl OptionalScriptedMethods {
 #[derive(Default)]
 pub struct ModuleDetails {
     dependencies: HashSet<String>,
+    blocking_dependency: Option<String>,
 }
 
 impl ModuleDetails {
@@ -321,6 +322,14 @@ impl ModuleDetails {
 
     pub fn missing_dependencies(&self) -> HashSet<String> {
         self.dependencies.clone()
+    }
+
+    pub fn blocking_dependency(&self) -> Option<&str> {
+        self.blocking_dependency.as_deref()
+    }
+
+    pub fn set_blocking_dependency(&mut self, name: Option<String>) {
+        self.blocking_dependency = name;
     }
 }
 
@@ -388,6 +397,7 @@ pub(crate) struct ScriptAssetSnapshot {
     initted: bool,
     needs_pointer_check: bool,
     missing_dependencies: HashSet<String>,
+    blocking_dependency: Option<String>,
 }
 
 impl ScriptAssetSnapshot {
@@ -600,6 +610,7 @@ impl ScriptAsset {
     ) {
         self.script_registered = true;
         self.replace_cached_module = false;
+        self.module_details.set_blocking_dependency(None);
         if !self.base.is_module() {
             self.generator = program;
             self.initted = false;
@@ -627,6 +638,8 @@ impl ScriptAsset {
         for dependency in &missing_dependencies {
             self.module_details.clear_missing_dependency(dependency);
         }
+        let blocking_dependency = self.module_details.blocking_dependency().map(str::to_owned);
+        self.module_details.set_blocking_dependency(None);
         let snapshot = ScriptAssetSnapshot {
             verified: self.base.base.verified(),
             file: self.file.clone(),
@@ -638,6 +651,7 @@ impl ScriptAsset {
             initted: self.initted,
             needs_pointer_check: self.needs_pointer_check,
             missing_dependencies,
+            blocking_dependency,
         };
         self.script_registered = false;
         self.replace_cached_module = false;
@@ -662,6 +676,8 @@ impl ScriptAsset {
         for dependency in snapshot.missing_dependencies {
             self.module_details.add_missing_dependency(dependency);
         }
+        self.module_details
+            .set_blocking_dependency(snapshot.blocking_dependency);
     }
 
     pub fn module_name(&self) -> String {

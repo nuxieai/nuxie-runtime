@@ -119,12 +119,46 @@ impl ScriptInputArtboard {
         self.file = value;
     }
 
+    /// Resolve the live target artboard for this input. If the cached handle
+    /// was disposed (for example, a cold live instance still held a superseded
+    /// source artboard after `File::commit_artboard_instance`), fall back to
+    /// the current live source at `artboard_id` in `File`.
+    fn live_referenced_artboard(&self) -> Option<CoreHandle> {
+        let referenced = self.artboard_referencer.referenced_artboard()?;
+        if referenced.is_alive() {
+            return Some(referenced);
+        }
+        let artboard_id = self.base.artboard_id();
+        if artboard_id == u32::MAX {
+            return None;
+        }
+        let file = resolve_file(
+            self.base.artboard_handle().as_ref(),
+            self.file.as_ref(),
+            self.script_input.scripted_object().as_ref(),
+        )?;
+        file.with_file(|file| file.artboard_handle(artboard_id as usize))
+            .flatten()
+            .filter(CoreHandle::is_alive)
+    }
+
+    fn refresh_referenced_artboard(&mut self) -> Option<CoreHandle> {
+        let current = self.artboard_referencer.referenced_artboard()?;
+        if current.is_alive() {
+            return Some(current);
+        }
+        let refreshed = self.live_referenced_artboard();
+        self.artboard_referencer
+            .set_referenced_artboard(refreshed.clone());
+        refreshed
+    }
+
     pub fn init_scripted_value(&mut self) {
         self.sync_referenced_artboard();
     }
 
     pub fn validate_for_script_init(&self) -> bool {
-        self.artboard_referencer.referenced_artboard().is_some()
+        self.live_referenced_artboard().is_some()
     }
 
     pub fn validate_for_cold_script_init(&self) -> bool {
@@ -132,15 +166,17 @@ impl ScriptInputArtboard {
     }
 
     pub fn validate_hydration_prerequisites(&self) -> bool {
-        self.artboard_referencer.referenced_artboard().is_some()
+        self.live_referenced_artboard().is_some()
     }
 
     pub fn hydrate_script_input(&mut self) -> bool {
-        self.init_scripted_value();
-        self.artboard_referencer.referenced_artboard().is_some()
+        let refreshed = self.refresh_referenced_artboard();
+        self.sync_referenced_artboard();
+        refreshed.is_some()
     }
 
     fn sync_referenced_artboard(&mut self) {
+        let _ = self.refresh_referenced_artboard();
         if let Some(sync) = self.referenced_artboard_sync() {
             sync.apply();
         }
@@ -149,7 +185,7 @@ impl ScriptInputArtboard {
     /// What giving the referenced artboard to the script needs, read out so
     /// the script can be called with no borrow of this input open.
     fn referenced_artboard_sync(&self) -> Option<ReferencedArtboardSync> {
-        let artboard = self.artboard_referencer.referenced_artboard()?;
+        let artboard = self.live_referenced_artboard()?;
         Some(ReferencedArtboardSync {
             object: self.script_input.scripted_object()?,
             name: self.name().to_owned(),
@@ -162,11 +198,16 @@ impl ScriptInputArtboard {
     /// user code that may reach this input. `None` when `property` is not a
     /// ScriptInputArtboard.
     pub(crate) fn hydrate_occurrence(property: &CoreHandle) -> Option<bool> {
-        let (sync, referenced) = property.with_downcast::<Self, _>(|input| {
-            (
-                input.referenced_artboard_sync(),
-                input.artboard_referencer.referenced_artboard().is_some(),
-            )
+        let (sync, referenced) = property.with_downcast_mut::<Self, _>(|input| {
+            let artboard = input.refresh_referenced_artboard();
+            let sync = artboard.as_ref().and_then(|artboard| {
+                Some(ReferencedArtboardSync {
+                    object: input.script_input.scripted_object()?,
+                    name: input.name().to_owned(),
+                    artboard: artboard.clone(),
+                })
+            });
+            (sync, artboard.is_some())
         })?;
         if let Some(sync) = sync {
             sync.apply();
@@ -232,7 +273,7 @@ impl ScriptInputArtboard {
         twin_base.copy(&self.base, &mut twin);
         twin.base = twin_base;
         twin.file = self.file.clone();
-        if let Some(referenced_artboard) = self.artboard_referencer.referenced_artboard() {
+        if let Some(referenced_artboard) = self.live_referenced_artboard() {
             twin.artboard_referencer
                 .set_referenced_artboard(Some(referenced_artboard));
         }

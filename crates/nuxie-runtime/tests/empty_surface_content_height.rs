@@ -474,3 +474,316 @@ fn empty_surface_content_height_tracks_awake_roots_scroll_sleep_and_resize() {
         ErrorKind::InvalidArgument
     );
 }
+
+#[test]
+fn empty_surface_content_height_measures_top_awake_row_not_sum_and_handles_absolute_and_margins() {
+    let mut factory = PersistentFactory::new(RecordingFactory::new());
+    let file = File::new_empty_surface(
+        RuntimeFactoryHandle::from_factory(&mut factory).expect("factory"),
+        390.0,
+        400.0,
+        None,
+    );
+    let mut board = ArtboardInstance::from_native(file, 0).expect("empty surface artboard");
+    let root = board.native_handle();
+    let machine = board
+        .default_state_machine_instance()
+        .expect("empty surface includes default state machine");
+    let mut playback = Playback::StateMachine(Box::new(machine));
+
+    let pending: Rc<RefCell<Vec<Vec<Command>>>> = Rc::new(RefCell::new(Vec::new()));
+    let player = PagePlayer::default();
+    player
+        .set_driver(Some(Box::new(BatchDriver {
+            pending: pending.clone(),
+        })))
+        .expect("set driver");
+
+    // 1. Two awake stacked rows simultaneously (bottom = 600, top = 160):
+    //    content_height must return the topmost awake row (160), NOT their sum (760).
+    let mut stacked = column_commands(100, ObjectRef::Loaded(0), None, 0.0, 0.0, &[600.0]);
+    stacked.extend(column_commands(
+        200,
+        ObjectRef::Loaded(0),
+        Some(ObjectRef::Id(100)),
+        24.0,
+        12.0,
+        &[40.0, 60.0],
+    ));
+    pending.borrow_mut().push(stacked);
+    player
+        .step(&mut board, &mut playback, Step::default(), &[], None)
+        .expect("settle two awake rows");
+
+    let serial = root.with_artboard(|b| b.change_serial());
+    let top_height = player.content_height(&board).expect("top awake height");
+    assert!(
+        (top_height - 160.0).abs() < 0.05,
+        "must measure only the topmost awake row (160), not sum (760): got {top_height}"
+    );
+    assert_eq!(root.with_artboard(|b| b.change_serial()), serial);
+
+    // Moving the 600pt row to the top makes it the measured row.
+    pending.borrow_mut().push(vec![Command::Move {
+        id: ObjectRef::Id(100),
+        parent: ObjectRef::Loaded(0),
+        after: Some(ObjectRef::Id(200)),
+    }]);
+    player
+        .step(&mut board, &mut playback, Step::default(), &[], None)
+        .expect("move 600pt row to top");
+    let moved_height = player.content_height(&board).expect("moved top height");
+    assert!(
+        (moved_height - 600.0).abs() < 0.05,
+        "after moving 600pt row to top, expected 600: got {moved_height}"
+    );
+
+    // Sleeping the top 600pt row reveals the 160pt row beneath it.
+    pending.borrow_mut().push(vec![Command::Sleep {
+        ids: vec![ObjectRef::Id(100)],
+        asleep: true,
+    }]);
+    player
+        .step(&mut board, &mut playback, Step::default(), &[], None)
+        .expect("sleep 600pt row");
+    let revealed = player.content_height(&board).expect("revealed height");
+    assert!((revealed - 160.0).abs() < 0.05, "{revealed}");
+
+    // 2. Lone position: absolute sheet root (inset: 0) with 160pt of content:
+    //    must return 160, NOT 0.
+    let mut abs_cmds = column_commands(
+        300,
+        ObjectRef::Loaded(0),
+        Some(ObjectRef::Id(100)),
+        24.0,
+        12.0,
+        &[40.0, 60.0],
+    );
+    abs_cmds.extend([
+        Command::Set {
+            object: ObjectRef::Id(302),
+            property: prop("LayoutCssStyle", "position"),
+            value: CommandValue::Unsigned(2), // absolute
+        },
+        Command::Set {
+            object: ObjectRef::Id(302),
+            property: prop("LayoutCssStyle", "insetTopKind"),
+            value: CommandValue::Unsigned(1),
+        },
+        Command::Set {
+            object: ObjectRef::Id(302),
+            property: prop("LayoutCssStyle", "insetTop"),
+            value: CommandValue::Number(0.0),
+        },
+        Command::Set {
+            object: ObjectRef::Id(302),
+            property: prop("LayoutCssStyle", "insetBottomKind"),
+            value: CommandValue::Unsigned(1),
+        },
+        Command::Set {
+            object: ObjectRef::Id(302),
+            property: prop("LayoutCssStyle", "insetBottom"),
+            value: CommandValue::Number(0.0),
+        },
+        Command::Set {
+            object: ObjectRef::Id(302),
+            property: prop("LayoutCssStyle", "insetLeftKind"),
+            value: CommandValue::Unsigned(1),
+        },
+        Command::Set {
+            object: ObjectRef::Id(302),
+            property: prop("LayoutCssStyle", "insetLeft"),
+            value: CommandValue::Number(0.0),
+        },
+        Command::Set {
+            object: ObjectRef::Id(302),
+            property: prop("LayoutCssStyle", "insetRightKind"),
+            value: CommandValue::Unsigned(1),
+        },
+        Command::Set {
+            object: ObjectRef::Id(302),
+            property: prop("LayoutCssStyle", "insetRight"),
+            value: CommandValue::Number(0.0),
+        },
+        Command::Sleep {
+            ids: vec![ObjectRef::Id(200)],
+            asleep: true,
+        },
+    ]);
+    pending.borrow_mut().push(abs_cmds);
+    player
+        .step(&mut board, &mut playback, Step::default(), &[], None)
+        .expect("settle lone absolute sheet");
+    let abs_height = player
+        .content_height(&board)
+        .expect("absolute sheet height");
+    assert!(
+        (abs_height - 160.0).abs() < 0.05,
+        "lone position: absolute sheet must measure 160, not 0: got {abs_height}"
+    );
+
+    // 3. Top sheet root with vertical margins (12 top + 132 content + 16 bottom = 160).
+    let mut margin_cmds = column_commands(
+        400,
+        ObjectRef::Loaded(0),
+        Some(ObjectRef::Id(300)),
+        0.0,
+        0.0,
+        &[132.0],
+    );
+    margin_cmds.extend([
+        Command::Set {
+            object: ObjectRef::Id(402),
+            property: prop("LayoutCssStyle", "marginTopKind"),
+            value: CommandValue::Unsigned(0), // length/percent (not auto)
+        },
+        Command::Set {
+            object: ObjectRef::Id(402),
+            property: prop("LayoutCssStyle", "marginTop"),
+            value: CommandValue::Number(12.0),
+        },
+        Command::Set {
+            object: ObjectRef::Id(402),
+            property: prop("LayoutCssStyle", "marginBottomKind"),
+            value: CommandValue::Unsigned(0), // length/percent (not auto)
+        },
+        Command::Set {
+            object: ObjectRef::Id(402),
+            property: prop("LayoutCssStyle", "marginBottom"),
+            value: CommandValue::Number(16.0),
+        },
+    ]);
+    pending.borrow_mut().push(margin_cmds);
+    player
+        .step(&mut board, &mut playback, Step::default(), &[], None)
+        .expect("settle margined sheet");
+    let margin_height = player
+        .content_height(&board)
+        .expect("margined sheet height");
+    assert!(
+        (margin_height - 160.0).abs() < 0.05,
+        "top sheet vertical margins must be included (12 + 132 + 16 = 160): got {margin_height}"
+    );
+}
+
+#[test]
+fn empty_surface_content_height_measures_direct_anonymous_text_under_artboard_zero() {
+    use nuxie_runtime::source::generated::core_registry::CoreRegistry;
+    use nuxie_runtime::source::text::text::Text;
+    use nuxie_runtime::source::text::text_style::TextStyle;
+    use nuxie_runtime::source::text::text_style_paint::TextStylePaint;
+    use nuxie_runtime::source::text::text_value_run::TextValueRun;
+
+    let mut factory = PersistentFactory::new(RecordingFactory::new());
+    let file = File::new_empty_surface(
+        RuntimeFactoryHandle::from_factory(&mut factory).expect("factory"),
+        390.0,
+        400.0,
+        None,
+    );
+    let font_asset = file.with_file_mut(|f| {
+        assert_eq!(f.register_font("body-font", FONT), Ok((0, true)));
+        f.assets()[0].clone()
+    });
+
+    // Attach a Text directly as a child of source artboard 0 (no LayoutComponent
+    // wrapper), exercising anonymous CSS content-item measurement via has_css_content_item.
+    file.with_file_mut(|f| {
+        let arena = f.core_arena().clone();
+        let source_board = f.artboard_handle(0).expect("source artboard 0");
+        let text = arena.insert(Text::default());
+        let style = arena.insert(TextStylePaint::default());
+        let run = arena.insert(TextValueRun::default());
+        let text_id = source_board
+            .with_downcast_mut::<nuxie_runtime::source::artboard::Artboard, _>(|a| {
+                let text_id = a.objects().len() as u32;
+                a.add_object(Some(text.clone()));
+                let style_id = a.objects().len() as u32;
+                a.add_object(Some(style.clone()));
+                a.add_object(Some(run.clone()));
+                (text_id, style_id)
+            })
+            .expect("source artboard");
+        assert!(CoreRegistry::set_uint_handle(
+            &text,
+            prop("Component", "parentId").into(),
+            0
+        ));
+        assert!(CoreRegistry::set_uint_handle(
+            &text,
+            prop("Text", "sizingValue").into(),
+            1
+        ));
+        assert!(CoreRegistry::set_uint_handle(
+            &style,
+            prop("Component", "parentId").into(),
+            text_id.0
+        ));
+        assert!(CoreRegistry::set_double_handle(
+            &style,
+            prop("TextStyle", "fontSize").into(),
+            18.0
+        ));
+        assert!(CoreRegistry::set_uint_handle(
+            &style,
+            prop("TextStyle", "fontAssetId").into(),
+            0
+        ));
+        TextStyle::set_asset_occurrence(&style, Some(font_asset.clone()));
+        assert!(CoreRegistry::set_uint_handle(
+            &run,
+            prop("Component", "parentId").into(),
+            text_id.0
+        ));
+        assert!(CoreRegistry::set_uint_handle(
+            &run,
+            prop("TextValueRun", "styleId").into(),
+            text_id.1
+        ));
+        assert!(CoreRegistry::set_string_handle(
+            &run,
+            prop("TextValueRun", "text").into(),
+            "One two three four five six seven eight nine ten eleven twelve.".to_owned(),
+        ));
+    });
+
+    let mut board = ArtboardInstance::from_native(file, 0).expect("empty surface artboard");
+    let machine = board
+        .default_state_machine_instance()
+        .expect("empty surface includes default state machine");
+    let mut playback = Playback::StateMachine(Box::new(machine));
+    let player = PagePlayer::default();
+
+    // Before the first step settles the anonymous content item, reports RuntimeError (not NotFound).
+    assert_eq!(
+        player
+            .content_height(&board)
+            .expect_err("direct text not settled before first step")
+            .kind,
+        ErrorKind::RuntimeError
+    );
+
+    player
+        .step(&mut board, &mut playback, Step::default(), &[], None)
+        .expect("settle direct text");
+
+    let wide = player
+        .content_height(&board)
+        .expect("direct anonymous text height");
+    assert!(
+        wide > 10.0 && wide < 120.0,
+        "unexpected wide text height: {wide}"
+    );
+
+    board.set_artboard_dimensions(140.0, 400.0);
+    player
+        .step(&mut board, &mut playback, Step::default(), &[], None)
+        .expect("settle resized width");
+    let narrow = player
+        .content_height(&board)
+        .expect("narrow direct anonymous text height");
+    assert!(
+        narrow > wide + 10.0,
+        "direct anonymous text must wrap taller at narrower width: wide={wide}, narrow={narrow}"
+    );
+}

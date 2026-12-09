@@ -32,6 +32,12 @@ pub enum NodeKind {
     DraggableConstraint = 19,
     TextInput = 20,
     SemanticData = 21,
+    Bone = 22,
+    Skin = 23,
+    Tendon = 24,
+    Weight = 25,
+    Constraint = 26,
+    PathVertex = 27,
 }
 
 impl NodeKind {
@@ -67,6 +73,24 @@ impl NodeKind {
         }
         if def.is_a("ClippingShape") {
             return Some(Self::Clip);
+        }
+        if def.is_a("Bone") {
+            return Some(Self::Bone);
+        }
+        if def.is_a("Skin") {
+            return Some(Self::Skin);
+        }
+        if def.is_a("Tendon") {
+            return Some(Self::Tendon);
+        }
+        if def.is_a("Weight") {
+            return Some(Self::Weight);
+        }
+        if def.is_a("IKConstraint") || def.is_a("TransformConstraint") {
+            return Some(Self::Constraint);
+        }
+        if def.is_a("PathVertex") {
+            return Some(Self::PathVertex);
         }
         if def.is_a("Shape") {
             return Some(Self::Shape);

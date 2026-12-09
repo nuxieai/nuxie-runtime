@@ -13,21 +13,42 @@ use nuxie_render_api::{
     StrokeJoin,
 };
 
-use crate::id::{BoxId, NodeIdx, PaintId, PathId, ShapeId, TextStyleId};
+use crate::id::{BoxId, NodeIdx, PaintId, PathId, ShapeId, TextStyleId, VertexId};
 use crate::nxcb::BorrowedValue;
+use crate::rig::RigTable;
 use crate::transform::TransformTable;
 use crate::tree::{NodeKind, TreeTable};
 
 /// Schema type keys for vector geometry and paints.
 pub const TYPE_SHAPE: u16 = 3;
 pub const TYPE_ELLIPSE: u16 = 4;
+pub const TYPE_STRAIGHT_VERTEX: u16 = 5;
+pub const TYPE_CUBIC_DETACHED_VERTEX: u16 = 6;
 pub const TYPE_RECTANGLE: u16 = 7;
 pub const TYPE_TRIANGLE: u16 = 8;
+pub const TYPE_POINTS_PATH: u16 = 16;
 pub const TYPE_SOLID_COLOR: u16 = 18;
 pub const TYPE_FILL: u16 = 20;
 pub const TYPE_STROKE: u16 = 24;
+pub const TYPE_CUBIC_ASYMMETRIC_VERTEX: u16 = 34;
+pub const TYPE_CUBIC_MIRRORED_VERTEX: u16 = 35;
 pub const TYPE_POLYGON: u16 = 51;
 pub const TYPE_STAR: u16 = 52;
+
+/// Property keys for `PointsPath` and `PathVertex` subclasses.
+pub const PROP_VERTEX_X: u16 = 24;
+pub const PROP_VERTEX_Y: u16 = 25;
+pub const PROP_STRAIGHT_RADIUS: u16 = 26;
+pub const PROP_PATH_IS_CLOSED: u16 = 32;
+pub const PROP_CUBIC_ASYM_ROTATION: u16 = 79;
+pub const PROP_CUBIC_ASYM_IN_DIST: u16 = 80;
+pub const PROP_CUBIC_ASYM_OUT_DIST: u16 = 81;
+pub const PROP_CUBIC_MIRROR_ROTATION: u16 = 82;
+pub const PROP_CUBIC_MIRROR_DIST: u16 = 83;
+pub const PROP_CUBIC_DETACHED_IN_ROT: u16 = 84;
+pub const PROP_CUBIC_DETACHED_IN_DIST: u16 = 85;
+pub const PROP_CUBIC_DETACHED_OUT_ROT: u16 = 86;
+pub const PROP_CUBIC_DETACHED_OUT_DIST: u16 = 87;
 
 /// Schema property keys for parametric paths and shape paints.
 pub const PROP_PATH_WIDTH: u16 = 20;
@@ -96,6 +117,64 @@ pub enum PathKind {
         corner_radius: f32,
         inner_radius: f32,
     },
+    Points {
+        is_closed: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum VertexKind {
+    Straight {
+        radius: f32,
+    },
+    CubicMirrored {
+        rotation: f32,
+        distance: f32,
+    },
+    CubicAsymmetric {
+        rotation: f32,
+        in_distance: f32,
+        out_distance: f32,
+    },
+    CubicDetached {
+        in_rotation: f32,
+        in_distance: f32,
+        out_rotation: f32,
+        out_distance: f32,
+    },
+}
+
+impl VertexKind {
+    pub fn from_type_key(type_key: u16) -> Option<Self> {
+        match type_key {
+            TYPE_STRAIGHT_VERTEX => Some(Self::Straight { radius: 0.0 }),
+            TYPE_CUBIC_MIRRORED_VERTEX => Some(Self::CubicMirrored {
+                rotation: 0.0,
+                distance: 0.0,
+            }),
+            TYPE_CUBIC_ASYMMETRIC_VERTEX => Some(Self::CubicAsymmetric {
+                rotation: 0.0,
+                in_distance: 0.0,
+                out_distance: 0.0,
+            }),
+            TYPE_CUBIC_DETACHED_VERTEX => Some(Self::CubicDetached {
+                in_rotation: 0.0,
+                in_distance: 0.0,
+                out_rotation: 0.0,
+                out_distance: 0.0,
+            }),
+            _ => None,
+        }
+    }
+}
+
+pub struct VertexEntry {
+    pub alive: bool,
+    pub owner_path: PathId,
+    pub node: NodeIdx,
+    pub x: f32,
+    pub y: f32,
+    pub kind: VertexKind,
 }
 
 impl PathKind {
@@ -141,6 +220,7 @@ impl PathKind {
                 corner_radius: 0.0,
                 inner_radius: 0.5,
             }),
+            TYPE_POINTS_PATH => Some(Self::Points { is_closed: false }),
             _ => None,
         }
     }
@@ -175,6 +255,7 @@ pub struct PathEntry {
     pub owner_shape: ShapeId,
     pub node: NodeIdx,
     pub kind: PathKind,
+    pub vertices: Vec<VertexId>,
 }
 
 /// Which scene entity owns a [`PaintEntry`].
@@ -210,11 +291,13 @@ pub struct ShapeRebuildStats {
 pub struct ShapeTable {
     shapes: Vec<ShapeEntry>,
     paths: Vec<PathEntry>,
+    vertices: Vec<VertexEntry>,
     paints: Vec<PaintEntry>,
     dirty_shapes: Vec<ShapeId>,
     dirty_paints: Vec<PaintId>,
     free_shapes: Vec<ShapeId>,
     free_paths: Vec<PathId>,
+    free_vertices: Vec<VertexId>,
     free_paints: Vec<PaintId>,
     temp_path: RawPath,
 }
@@ -224,11 +307,13 @@ impl ShapeTable {
         Self {
             shapes: Vec::new(),
             paths: Vec::new(),
+            vertices: Vec::new(),
             paints: Vec::new(),
             dirty_shapes: Vec::new(),
             dirty_paints: Vec::new(),
             free_shapes: Vec::new(),
             free_paths: Vec::new(),
+            free_vertices: Vec::new(),
             free_paints: Vec::new(),
             temp_path: RawPath::default(),
         }
@@ -286,6 +371,7 @@ impl ShapeTable {
                 entry.owner_shape = owner_shape;
                 entry.node = node;
                 entry.kind = kind;
+                entry.vertices.clear();
             }
             reused
         } else {
@@ -295,6 +381,7 @@ impl ShapeTable {
                 owner_shape,
                 node,
                 kind,
+                vertices: Vec::new(),
             });
             id
         };
@@ -305,6 +392,173 @@ impl ShapeTable {
         }
         self.mark_shape_dirty(owner_shape);
         id
+    }
+
+    pub fn alloc_vertex(
+        &mut self,
+        owner_path: PathId,
+        node: NodeIdx,
+        kind: VertexKind,
+    ) -> VertexId {
+        let id = if let Some(reused) = self.free_vertices.pop() {
+            if let Some(entry) = self.vertices.get_mut(reused.as_usize()) {
+                entry.alive = true;
+                entry.owner_path = owner_path;
+                entry.node = node;
+                entry.x = 0.0;
+                entry.y = 0.0;
+                entry.kind = kind;
+            }
+            reused
+        } else {
+            let id = VertexId(self.vertices.len() as u32);
+            self.vertices.push(VertexEntry {
+                alive: true,
+                owner_path,
+                node,
+                x: 0.0,
+                y: 0.0,
+                kind,
+            });
+            id
+        };
+        if let Some(path) = self.paths.get_mut(owner_path.as_usize())
+            && path.alive
+        {
+            path.vertices.push(id);
+            let owner_shape = path.owner_shape;
+            self.mark_shape_dirty(owner_shape);
+        }
+        id
+    }
+
+    pub fn retire_vertex(&mut self, id: VertexId) {
+        if let Some(entry) = self.vertices.get_mut(id.as_usize())
+            && entry.alive
+        {
+            entry.alive = false;
+            let owner_path = entry.owner_path;
+            if let Some(path) = self.paths.get_mut(owner_path.as_usize()) {
+                path.vertices.retain(|&v| v != id);
+                let owner_shape = path.owner_shape;
+                self.mark_shape_dirty(owner_shape);
+            }
+            self.free_vertices.push(id);
+        }
+    }
+
+    pub fn set_vertex_property(
+        &mut self,
+        id: VertexId,
+        property: u16,
+        value: BorrowedValue<'_>,
+    ) -> bool {
+        let Some(v) = self.vertices.get_mut(id.as_usize()) else {
+            return false;
+        };
+        if !v.alive {
+            return false;
+        }
+        let owner_path = v.owner_path;
+        let changed = match (property, value) {
+            (PROP_VERTEX_X, BorrowedValue::Number(n)) => set_f32(&mut v.x, n),
+            (PROP_VERTEX_Y, BorrowedValue::Number(n)) => set_f32(&mut v.y, n),
+            (PROP_STRAIGHT_RADIUS, BorrowedValue::Number(n)) => {
+                if let VertexKind::Straight { radius } = &mut v.kind {
+                    set_f32(radius, n)
+                } else {
+                    false
+                }
+            }
+            (PROP_CUBIC_MIRROR_ROTATION, BorrowedValue::Number(n)) => {
+                if let VertexKind::CubicMirrored { rotation, .. } = &mut v.kind {
+                    set_f32(rotation, n)
+                } else {
+                    false
+                }
+            }
+            (PROP_CUBIC_MIRROR_DIST, BorrowedValue::Number(n)) => {
+                if let VertexKind::CubicMirrored { distance, .. } = &mut v.kind {
+                    set_f32(distance, n)
+                } else {
+                    false
+                }
+            }
+            (PROP_CUBIC_ASYM_ROTATION, BorrowedValue::Number(n)) => {
+                if let VertexKind::CubicAsymmetric { rotation, .. } = &mut v.kind {
+                    set_f32(rotation, n)
+                } else {
+                    false
+                }
+            }
+            (PROP_CUBIC_ASYM_IN_DIST, BorrowedValue::Number(n)) => {
+                if let VertexKind::CubicAsymmetric { in_distance, .. } = &mut v.kind {
+                    set_f32(in_distance, n)
+                } else {
+                    false
+                }
+            }
+            (PROP_CUBIC_ASYM_OUT_DIST, BorrowedValue::Number(n)) => {
+                if let VertexKind::CubicAsymmetric { out_distance, .. } = &mut v.kind {
+                    set_f32(out_distance, n)
+                } else {
+                    false
+                }
+            }
+            (PROP_CUBIC_DETACHED_IN_ROT, BorrowedValue::Number(n)) => {
+                if let VertexKind::CubicDetached { in_rotation, .. } = &mut v.kind {
+                    set_f32(in_rotation, n)
+                } else {
+                    false
+                }
+            }
+            (PROP_CUBIC_DETACHED_IN_DIST, BorrowedValue::Number(n)) => {
+                if let VertexKind::CubicDetached { in_distance, .. } = &mut v.kind {
+                    set_f32(in_distance, n)
+                } else {
+                    false
+                }
+            }
+            (PROP_CUBIC_DETACHED_OUT_ROT, BorrowedValue::Number(n)) => {
+                if let VertexKind::CubicDetached { out_rotation, .. } = &mut v.kind {
+                    set_f32(out_rotation, n)
+                } else {
+                    false
+                }
+            }
+            (PROP_CUBIC_DETACHED_OUT_DIST, BorrowedValue::Number(n)) => {
+                if let VertexKind::CubicDetached { out_distance, .. } = &mut v.kind {
+                    set_f32(out_distance, n)
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        };
+        if changed
+            && let Some(path) = self.paths.get(owner_path.as_usize())
+            && path.alive
+        {
+            let owner_shape = path.owner_shape;
+            self.mark_shape_dirty(owner_shape);
+        }
+        changed
+    }
+
+    /// Mark all shapes owning a skinned path dirty so their deformed vertices rebuild.
+    pub fn mark_skinned_shapes_dirty(&mut self, rigs: &RigTable) {
+        if rigs.is_empty() {
+            return;
+        }
+        let mut to_mark = Vec::new();
+        for p in &self.paths {
+            if p.alive && rigs.skin_for_path(p.node).is_some() {
+                to_mark.push(p.owner_shape);
+            }
+        }
+        for shape_id in to_mark {
+            self.mark_shape_dirty(shape_id);
+        }
     }
 
     pub fn alloc_paint(
@@ -538,6 +792,14 @@ impl ShapeTable {
                 PROP_STAR_INNER_RADIUS,
                 BorrowedValue::Number(v),
             ) => set_f32(inner_radius, v),
+            (PathKind::Points { is_closed }, PROP_PATH_IS_CLOSED, BorrowedValue::Bool(v)) => {
+                if *is_closed != v {
+                    *is_closed = v;
+                    true
+                } else {
+                    false
+                }
+            }
             _ => false,
         };
         if changed {
@@ -672,6 +934,7 @@ impl ShapeTable {
         &mut self,
         tree: &TreeTable,
         transforms: &TransformTable,
+        rigs: &RigTable,
         factory: &mut dyn Factory,
     ) -> ShapeRebuildStats {
         let mut stats = ShapeRebuildStats::default();
@@ -715,9 +978,31 @@ impl ShapeTable {
                     continue;
                 }
                 self.temp_path.rewind();
-                build_parametric_path(path_entry.kind, &mut self.temp_path);
-                let rel_xform =
-                    compute_path_relative_transform(tree, transforms, path_entry.node, shape_node);
+                let mut already_world_space = false;
+                if let PathKind::Points { is_closed } = path_entry.kind {
+                    let skin_id = rigs.skin_for_path(path_entry.node);
+                    already_world_space = skin_id.is_some();
+                    build_points_path(
+                        &path_entry.vertices,
+                        &self.vertices,
+                        is_closed,
+                        skin_id,
+                        rigs,
+                        &mut self.temp_path,
+                    );
+                } else {
+                    build_parametric_path(path_entry.kind, &mut self.temp_path);
+                }
+                let rel_xform = if already_world_space {
+                    let mut inv_shape = Mat2D::default();
+                    if transforms.world(shape_node).invert(&mut inv_shape) {
+                        inv_shape
+                    } else {
+                        Mat2D::default()
+                    }
+                } else {
+                    compute_path_relative_transform(tree, transforms, path_entry.node, shape_node)
+                };
                 if rel_xform == Mat2D::default() {
                     composed.add_path(&self.temp_path, None);
                 } else {
@@ -1065,6 +1350,128 @@ fn build_parametric_path(kind: PathKind, out: &mut RawPath) {
             }
             build_closed_straight_polygon(&verts, out);
         }
+        PathKind::Points { .. } => {}
+    }
+}
+
+fn build_points_path(
+    vertex_ids: &[VertexId],
+    vertices: &[VertexEntry],
+    is_closed: bool,
+    skin_id: Option<crate::id::SkinId>,
+    rigs: &RigTable,
+    out: &mut RawPath,
+) {
+    struct ResolvedVert {
+        pos: Vec2D,
+        in_pt: Vec2D,
+        out_pt: Vec2D,
+        is_cubic: bool,
+        radius: f32,
+    }
+    let mut resolved: Vec<ResolvedVert> = Vec::with_capacity(vertex_ids.len());
+    for &vid in vertex_ids {
+        let Some(v) = vertices.get(vid.as_usize()) else {
+            continue;
+        };
+        if !v.alive {
+            continue;
+        }
+        let base_pos = Vec2D::new(v.x, v.y);
+        let (raw_in, raw_out, is_cubic, radius) = match v.kind {
+            VertexKind::Straight { radius } => (base_pos, base_pos, false, radius),
+            VertexKind::CubicMirrored { rotation, distance } => {
+                let dx = rotation.cos() * distance;
+                let dy = rotation.sin() * distance;
+                (
+                    Vec2D::new(base_pos.x - dx, base_pos.y - dy),
+                    Vec2D::new(base_pos.x + dx, base_pos.y + dy),
+                    true,
+                    0.0,
+                )
+            }
+            VertexKind::CubicAsymmetric {
+                rotation,
+                in_distance,
+                out_distance,
+            } => {
+                let c = rotation.cos();
+                let s = rotation.sin();
+                (
+                    Vec2D::new(base_pos.x - c * in_distance, base_pos.y - s * in_distance),
+                    Vec2D::new(base_pos.x + c * out_distance, base_pos.y + s * out_distance),
+                    true,
+                    0.0,
+                )
+            }
+            VertexKind::CubicDetached {
+                in_rotation,
+                in_distance,
+                out_rotation,
+                out_distance,
+            } => (
+                Vec2D::new(
+                    base_pos.x + in_rotation.cos() * in_distance,
+                    base_pos.y + in_rotation.sin() * in_distance,
+                ),
+                Vec2D::new(
+                    base_pos.x + out_rotation.cos() * out_distance,
+                    base_pos.y + out_rotation.sin() * out_distance,
+                ),
+                true,
+                0.0,
+            ),
+        };
+        let (pos, in_pt, out_pt) = if let Some(sid) = skin_id
+            && let Some(w) = rigs.weight_for_vertex(v.node)
+        {
+            let p = rigs.deform_point(sid, base_pos, w.indices, w.values);
+            if is_cubic {
+                let ip = rigs.deform_point(sid, raw_in, w.in_indices, w.in_values);
+                let op = rigs.deform_point(sid, raw_out, w.out_indices, w.out_values);
+                (p, ip, op)
+            } else {
+                (p, p, p)
+            }
+        } else {
+            (base_pos, raw_in, raw_out)
+        };
+        resolved.push(ResolvedVert {
+            pos,
+            in_pt,
+            out_pt,
+            is_cubic,
+            radius,
+        });
+    }
+
+    if resolved.is_empty() {
+        return;
+    }
+    if resolved.iter().all(|v| !v.is_cubic) && is_closed {
+        let straight: Vec<(Vec2D, f32)> = resolved.iter().map(|v| (v.pos, v.radius)).collect();
+        build_closed_straight_polygon(&straight, out);
+        return;
+    }
+
+    out.move_to_point(resolved[0].pos);
+    let len = resolved.len();
+    let seg_count = if is_closed {
+        len
+    } else {
+        len.saturating_sub(1)
+    };
+    for i in 0..seg_count {
+        let a = &resolved[i];
+        let b = &resolved[(i + 1) % len];
+        if a.is_cubic || b.is_cubic {
+            out.cubic_to_points(a.out_pt, b.in_pt, b.pos);
+        } else {
+            out.line_to_point(b.pos);
+        }
+    }
+    if is_closed {
+        out.close();
     }
 }
 

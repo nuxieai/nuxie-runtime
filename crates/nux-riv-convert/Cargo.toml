@@ -1,0 +1,16 @@
+[package]
+name = "nux-riv-convert"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Offline/import-time .riv to NXCB command-tree converter for nux-engine."
+
+[dependencies]
+nux-engine = { path = "../nux-engine" }
+nux-kernels = { path = "../nux-kernels" }
+nuxie-binary = { path = "../nuxie-binary" }
+nuxie-schema = { path = "../nuxie-schema" }
+
+[dev-dependencies]
+nuxie-render-api = { path = "../nuxie-render-api" }

@@ -525,6 +525,11 @@ fn collect_subtree_ops(
                         | NodeKind::ScrollConstraint
                         | NodeKind::DraggableConstraint
                         | NodeKind::SemanticData
+                        | NodeKind::Skin
+                        | NodeKind::Tendon
+                        | NodeKind::Weight
+                        | NodeKind::Constraint
+                        | NodeKind::PathVertex
                 ) {
                     collect_subtree_ops(tree, layout, child, current_ctx, out);
                 }

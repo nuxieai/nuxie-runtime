@@ -17,6 +17,7 @@ members = [
     "crates/nux-capi",
     "crates/nux-engine",
     "crates/nux-kernels",
+    "crates/nux-riv-convert",
     "crates/nuxie-runtime",
     "crates/nuxie-schema",
     "crates/nuxie-sriv",

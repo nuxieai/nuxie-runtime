@@ -11,6 +11,7 @@ pub mod layout;
 pub mod media;
 pub mod motion;
 pub mod nxcb;
+pub mod rig;
 pub mod scene;
 pub mod scroll;
 pub mod semantics;
@@ -21,8 +22,9 @@ pub mod tree;
 
 pub use draw_order::{DrawOp, DrawOrder, DrawStats};
 pub use id::{
-    BoxId, CommandId, DragId, ImageId, NodeId, NodeIdx, ObjectRef, PaintId, PathId, ScrollId,
-    SemanticId, ShapeId, StackingCtxId, TextId, TextInputId, TextRunId, TextStyleId,
+    BoneId, BoxId, CommandId, ConstraintId, DragId, ImageId, NodeId, NodeIdx, ObjectRef, PaintId,
+    PathId, ScrollId, SemanticId, ShapeId, SkinId, StackingCtxId, TendonId, TextId, TextInputId,
+    TextRunId, TextStyleId, VertexId,
 };
 pub use input::{InputTable, PointerOutcome, PressedLook, TextInputEntry};
 pub use layout::{LayoutRect, LayoutSolveStats, LayoutTable};
@@ -35,12 +37,16 @@ pub use nxcb::{
     BorrowedValue, CommandIter, CommandRecord, CommandStream, DecodeError, DecodeProblem,
     NxcbBuilder, SCHEMA_DIGEST, TargetSlice,
 };
+pub use rig::{
+    BoneEntry, ConstraintEntry, ConstraintKind, RigSolveStats, RigTable, SkinEntry, TendonEntry,
+    WeightEntry, deform_point_with_matrices,
+};
 pub use scene::{
     AdvanceStats, ApplyError, BatchError, BatchProblem, BatchReceipt, FrameDrawStats, Scene,
 };
 pub use scroll::{DragEntry, ScrollAdvanceStats, ScrollDirection, ScrollEntry, ScrollTable};
 pub use semantics::{SemanticEntry, SemanticNodeSnapshot, SemanticsTable};
-pub use shape::{PaintKind, PaintOwner, PathKind, ShapeRebuildStats, ShapeTable};
+pub use shape::{PaintKind, PaintOwner, PathKind, ShapeRebuildStats, ShapeTable, VertexKind};
 pub use text::{TextRebuildStats, TextTable};
 pub use transform::TransformTable;
 pub use tree::{ChildIter, DirtyBits, NodeFlags, NodeKind, TreeTable};

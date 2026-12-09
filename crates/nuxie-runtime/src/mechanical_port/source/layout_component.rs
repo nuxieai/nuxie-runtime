@@ -6141,6 +6141,34 @@ impl LayoutComponent {
         )
     }
 
+    /// Our layer (Stage 8): report whether an empty-surface root artboard has
+    /// awake layout children and whether its layout tree has settled their
+    /// current topology.
+    ///
+    /// Returns:
+    /// - `None` when `owner` has no awake layout children.
+    /// - `Some(false)` when awake layout children exist, but `owner`'s layout
+    ///   tree has not settled them yet (never solved or pending topology sync).
+    /// - `Some(true)` when awake layout children exist and are settled in
+    ///   `owner`'s layout tree.
+    pub(crate) fn empty_surface_layout_state(owner: &CoreHandle) -> Option<bool> {
+        if Self::layout_providers_nested_with_solo(owner, false, None).is_empty() {
+            return None;
+        }
+        let settled = owner
+            .with(|object| {
+                let layout = object.as_layout_component()?;
+                Some(
+                    layout.layout_tree.is_some()
+                        && !layout.layout_tree_topology_dirty
+                        && !layout.layout_children_changed,
+                )
+            })
+            .flatten()
+            .unwrap_or(false);
+        Some(settled)
+    }
+
     /// Measure a settled subtree with the same engine and leaf measurers, but
     /// never publish its scratch tree. Only this Screen's nodes are copied.
     /// Repeated reads reuse the answer until the owning tree next solves.

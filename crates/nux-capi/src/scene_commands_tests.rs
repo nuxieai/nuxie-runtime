@@ -4663,3 +4663,201 @@ end
         assert_eq!(nux_file_free(file), NuxStatus::Ok);
     }
 }
+
+#[test]
+fn empty_surface_content_height_c_query_tracks_layout_and_sleep_without_changing_render_revision() {
+    use crate::*;
+    use nuxie::page_player::ObjectRef;
+
+    fn prop(type_name: &str, name: &str) -> u16 {
+        let def = nuxie_schema::definition_by_name(type_name)
+            .unwrap_or_else(|| panic!("type {type_name}"));
+        std::iter::once(def)
+            .chain(
+                def.ancestors
+                    .iter()
+                    .filter_map(|ancestor| nuxie_schema::definition_by_name(ancestor)),
+            )
+            .flat_map(|d| d.properties)
+            .find(|p| p.name == name)
+            .unwrap_or_else(|| panic!("property {type_name}.{name}"))
+            .key
+            .int
+    }
+
+    let callbacks = NuxRenderCallbacks::default();
+    let mut file = std::ptr::null_mut();
+    let mut instance = std::ptr::null_mut();
+    let mut player = std::ptr::null_mut();
+
+    let make_box_commands = |id: u64, after: Option<ObjectRef>, height: f32| {
+        vec![
+            Command::Create {
+                id,
+                kind: kind("LayoutComponent"),
+                parent: Some(ObjectRef::Loaded(0)),
+                after,
+            },
+            Command::Create {
+                id: id + 1,
+                kind: kind("LayoutComponentStyle"),
+                parent: Some(ObjectRef::Id(id)),
+                after: None,
+            },
+            Command::Create {
+                id: id + 2,
+                kind: kind("LayoutCssStyle"),
+                parent: Some(ObjectRef::Id(id)),
+                after: Some(ObjectRef::Id(id + 1)),
+            },
+            Command::Set {
+                object: ObjectRef::Id(id),
+                property: prop("LayoutComponent", "styleId"),
+                value: CommandValue::Id(ObjectRef::Id(id + 1)),
+            },
+            Command::Set {
+                object: ObjectRef::Id(id + 2),
+                property: prop("LayoutCssStyle", "heightKind"),
+                value: CommandValue::Unsigned(1),
+            },
+            Command::Set {
+                object: ObjectRef::Id(id + 2),
+                property: prop("LayoutCssStyle", "height"),
+                value: CommandValue::Number(height),
+            },
+        ]
+    };
+
+    unsafe {
+        assert_eq!(
+            nux_file_new_empty(320.0, 200.0, &callbacks, &mut file),
+            NuxStatus::Ok
+        );
+        assert_eq!(
+            nux_artboard_instance_new(file, 0, &mut instance),
+            NuxStatus::Ok
+        );
+        assert_eq!(nux_player_new_default(instance, &mut player), NuxStatus::Ok);
+
+        // Null out-pointer is refused.
+        assert_eq!(
+            nux_player_content_height(player, std::ptr::null_mut()),
+            NuxStatus::NullArgument
+        );
+
+        // Empty surface with no awake layout children returns NotFound before and after step.
+        let mut height = f32::NAN;
+        assert_eq!(
+            nux_player_content_height(player, &mut height),
+            NuxStatus::NotFound
+        );
+        step(player);
+        assert_eq!(
+            nux_player_content_height(player, &mut height),
+            NuxStatus::NotFound
+        );
+
+        // Apply short root (140 < viewport 200) via driver step and query content height.
+        let mut driver = Driver {
+            calls: vec![Call::Apply {
+                bytes: encode_commands(&make_box_commands(10, None, 140.0))
+                    .expect("encode short root"),
+                path: Vec::new(),
+            }],
+            ..Driver::default()
+        };
+        let table = NuxPlayerDriver {
+            struct_size: size_of_u32::<NuxPlayerDriver>(),
+            context: (&raw mut driver).cast(),
+            drive: Some(drive),
+            release: None,
+        };
+        assert_eq!(nux_player_driver_set(player, &table), NuxStatus::Ok);
+        step(player);
+        assert_eq!(driver.read[0].refusal, NUX_SCENE_COMMAND_REFUSAL_NONE);
+
+        let revision = (&*player).artboard.render_revision.get();
+        assert_eq!(
+            nux_player_content_height(player, &mut height),
+            NuxStatus::Ok
+        );
+        assert!((height - 140.0).abs() < 0.05, "{height}");
+        assert_eq!((&*player).artboard.render_revision.get(), revision);
+
+        // Push a tall root (960 > viewport 200) and sleep the first root.
+        let mut push_tall = make_box_commands(20, Some(ObjectRef::Id(10)), 960.0);
+        push_tall.push(Command::Sleep {
+            ids: vec![ObjectRef::Id(10)],
+            asleep: true,
+        });
+        driver.calls = vec![Call::Apply {
+            bytes: encode_commands(&push_tall).expect("encode tall root"),
+            path: Vec::new(),
+        }];
+        driver.read.clear();
+        step(player);
+        assert_eq!(driver.read[0].refusal, NUX_SCENE_COMMAND_REFUSAL_NONE);
+
+        let revision = (&*player).artboard.render_revision.get();
+        assert_eq!(
+            nux_player_content_height(player, &mut height),
+            NuxStatus::Ok
+        );
+        assert!((height - 960.0).abs() < 0.05, "{height}");
+        assert_eq!((&*player).artboard.render_revision.get(), revision);
+
+        // Sleep the tall root too: NotFound.
+        driver.calls = vec![Call::Apply {
+            bytes: encode_commands(&[Command::Sleep {
+                ids: vec![ObjectRef::Id(20)],
+                asleep: true,
+            }])
+            .expect("encode sleep tall"),
+            path: Vec::new(),
+        }];
+        driver.read.clear();
+        step(player);
+        assert_eq!(driver.read[0].refusal, NUX_SCENE_COMMAND_REFUSAL_NONE);
+        assert_eq!(
+            nux_player_content_height(player, &mut height),
+            NuxStatus::NotFound
+        );
+
+        assert_eq!(nux_player_driver_clear(player), NuxStatus::Ok);
+        assert_eq!(nux_player_free(player), NuxStatus::Ok);
+        assert_eq!(nux_artboard_instance_free(instance), NuxStatus::Ok);
+        assert_eq!(nux_file_free(file), NuxStatus::Ok);
+
+        // Non-empty-surface .riv root without a page list is still refused with InvalidArgument.
+        let riv_bytes = nuxie_runtime::keyed_rows_fixture::keyed_plans_fixture(
+            nuxie_runtime::keyed_rows_fixture::Cards::WithBanner,
+        );
+        let mut riv_file = std::ptr::null_mut();
+        let mut riv_inst = std::ptr::null_mut();
+        let mut riv_player = std::ptr::null_mut();
+        assert_eq!(
+            nux_file_import(
+                riv_bytes.as_ptr(),
+                riv_bytes.len(),
+                &callbacks,
+                &mut riv_file
+            ),
+            NuxStatus::Ok
+        );
+        assert_eq!(
+            nux_artboard_instance_new(riv_file, 0, &mut riv_inst),
+            NuxStatus::Ok
+        );
+        assert_eq!(
+            nux_player_new_default(riv_inst, &mut riv_player),
+            NuxStatus::Ok
+        );
+        assert_eq!(
+            nux_player_content_height(riv_player, &mut height),
+            NuxStatus::InvalidArgument
+        );
+        assert_eq!(nux_player_free(riv_player), NuxStatus::Ok);
+        assert_eq!(nux_artboard_instance_free(riv_inst), NuxStatus::Ok);
+        assert_eq!(nux_file_free(riv_file), NuxStatus::Ok);
+    }
+}

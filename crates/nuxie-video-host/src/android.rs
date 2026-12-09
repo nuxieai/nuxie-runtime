@@ -485,15 +485,14 @@ impl crate::scene::Decoder for AndroidPlayer {
 pub struct AndroidScenePlayer {
     scene: crate::scene::ScenePlayer<AndroidPlayer>,
     context: GlobalRef,
-    source: String,
     source_generation: u64,
-    last_asset: Option<crate::scene::VideoAssetSource>,
-    has_host_resolved_external: bool,
     embedded_cache: Option<(std::path::PathBuf, usize)>,
     source_resolver: Option<crate::scene::SourceResolver>,
     max_frame_bytes: usize,
     audio_policy: u32,
-    source_lease: Option<crate::source::EmbeddedFile>,
+    // Declared after `scene` so the decoder closes before any embedded
+    // file lease inside `source` is removed.
+    source: crate::source::CommittedFileSource,
 }
 impl AndroidScenePlayer {
     pub fn decoder_info(&self) -> Result<Option<DecoderInfo>, AndroidError> {
@@ -553,23 +552,17 @@ impl AndroidScenePlayer {
         let source_generation = scene
             .source_generation()
             .ok_or(AndroidError::InvalidCommand)?;
-        let last_asset = crate::scene::read_video_asset_source(scene.video());
-        let has_host_resolved_external = !source.is_empty()
-            && last_asset
-                .as_ref()
-                .is_none_or(|asset| asset.source_key != source);
+        let asset = crate::scene::read_video_asset_source(scene.video());
+        let source = crate::source::CommittedFileSource::from_external(source.into(), asset);
         Ok(Self {
             scene,
             context: env.new_global_ref(context)?,
-            source: source.into(),
             source_generation,
-            last_asset,
-            has_host_resolved_external,
             embedded_cache: None,
             source_resolver: None,
             max_frame_bytes,
             audio_policy,
-            source_lease: None,
+            source,
         })
     }
     pub fn open_embedded(
@@ -593,18 +586,19 @@ impl AndroidScenePlayer {
             .ok_or(AndroidError::InvalidCommand)?;
         let lease = crate::source::EmbeddedFile::materialize(directory, &bytes, max_source_bytes)
             .map_err(|e| AndroidError::Media(e.to_string()))?;
+        let committed = crate::source::CommittedFileSource::from_embedded(bytes, lease)
+            .map_err(|_| AndroidError::InvalidCommand)?;
         let mut result = Self::open(
             env,
             context,
             video,
-            lease.path().to_str().ok_or(AndroidError::InvalidCommand)?,
+            committed.path(),
             max_frame_bytes,
             timeout,
             optional,
         )?;
         result.embedded_cache = Some((directory.to_path_buf(), max_source_bytes));
-        result.has_host_resolved_external = false;
-        result.source_lease = Some(lease);
+        result.source = committed;
         Ok(result)
     }
     /// Call from lifecycle callbacks even when frame updates are stopped.
@@ -632,18 +626,13 @@ impl AndroidScenePlayer {
             .scene
             .replace_source(settings)
             .map_err(|_| AndroidError::InvalidCommand)?;
-        self.source = source.into();
+        let asset = crate::scene::read_video_asset_source(self.scene.video());
+        self.source = crate::source::CommittedFileSource::from_external(source.into(), asset);
         self.source_generation = self
             .scene
             .source_generation()
             .ok_or(AndroidError::InvalidCommand)?;
-        self.last_asset = crate::scene::read_video_asset_source(self.scene.video());
-        self.has_host_resolved_external = self
-            .last_asset
-            .as_ref()
-            .is_none_or(|asset| asset.source_key != source);
         self.audio_policy = settings.audio_policy;
-        self.source_lease = None;
         Ok(generation)
     }
     fn refresh_source_if_replaced(&mut self) -> Result<(), AndroidError> {
@@ -660,37 +649,36 @@ impl AndroidScenePlayer {
                 crate::scene::SceneError::Decoder(error) => error,
                 _ => AndroidError::InvalidCommand,
             })?;
-        match crate::source::refresh_file_backed_source(
+        match self.source.resolve_replacement(
             self.scene.video(),
-            &self.source,
-            self.source_lease.is_some(),
-            &mut self.last_asset,
-            &mut self.has_host_resolved_external,
             self.embedded_cache
                 .as_ref()
                 .map(|(dir, max)| (dir.as_path(), *max)),
             self.source_resolver.as_mut(),
+            |_| true,
         ) {
-            Ok(crate::source::RefreshedFileSource::Replace(source, lease)) => {
-                self.source = source;
-                self.source_lease = lease;
+            Ok(Some(next)) => {
+                self.source = next;
+                self.source_generation = current;
+                Ok(())
             }
-            Ok(crate::source::RefreshedFileSource::KeepExisting) => {}
+            Ok(None) => {
+                self.source_generation = current;
+                Ok(())
+            }
             Err(crate::source::RefreshError::MaterializationFailed) => {
                 self.scene.fail_current_generation();
                 self.source_generation = current;
-                return Err(AndroidError::Media(
+                Err(AndroidError::Media(
                     "failed to materialize replacement video source".into(),
-                ));
+                ))
             }
             Err(crate::source::RefreshError::InvalidSource) => {
                 self.scene.fail_current_generation();
                 self.source_generation = current;
-                return Err(AndroidError::InvalidCommand);
+                Err(AndroidError::InvalidCommand)
             }
         }
-        self.source_generation = current;
-        Ok(())
     }
     pub fn tick(
         &mut self,
@@ -719,7 +707,7 @@ impl AndroidScenePlayer {
                     AndroidPlayer::open(
                         env,
                         self.context.as_obj(),
-                        &self.source,
+                        self.source.path(),
                         generation,
                         self.max_frame_bytes,
                         self.audio_policy,

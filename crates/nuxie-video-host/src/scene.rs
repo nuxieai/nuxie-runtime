@@ -129,25 +129,6 @@ pub(crate) struct VideoAssetSource {
     all(target_arch = "wasm32", target_os = "unknown"),
     test
 ))]
-impl VideoAssetSource {
-    pub(crate) fn same_encoded(&self, other: &Self) -> bool {
-        match (&self.encoded, &other.encoded) {
-            (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b) || a.as_ref() == b.as_ref(),
-            (None, None) => true,
-            _ => false,
-        }
-    }
-}
-
-#[cfg(any(
-    target_os = "android",
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "tvos",
-    target_os = "visionos",
-    all(target_arch = "wasm32", target_os = "unknown"),
-    test
-))]
 pub(crate) fn read_video_asset_source(video: &CoreHandle) -> Option<VideoAssetSource> {
     use nuxie_runtime::video::VideoAsset;
     let asset = video.with_downcast::<Video, _>(|v| v.asset()).flatten()?;
@@ -160,69 +141,148 @@ pub(crate) fn read_video_asset_source(video: &CoreHandle) -> Option<VideoAssetSo
 }
 
 #[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), test))]
+fn same_arc_bytes(a: &std::sync::Arc<[u8]>, b: &std::sync::Arc<[u8]>) -> bool {
+    std::sync::Arc::ptr_eq(a, b) || a.as_ref() == b.as_ref()
+}
+
+/// Validated, atomically committed media source for `BrowserScenePlayer`.
+#[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), test))]
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum MediaSource {
-    External(String),
-    Embedded(std::sync::Arc<[u8]>, String),
+pub(crate) enum CommittedBrowserSource {
+    Embedded {
+        bytes: std::sync::Arc<[u8]>,
+        mime: String,
+    },
+    HostProvidedWithEmbedded {
+        url: String,
+        bytes: std::sync::Arc<[u8]>,
+        source_key: String,
+        host_resolved: bool,
+    },
+    External {
+        url: String,
+        source_key: String,
+        host_resolved: bool,
+    },
 }
 
 #[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), test))]
-impl MediaSource {
-    pub(crate) fn refresh_from_video(
-        &mut self,
-        video: &CoreHandle,
-        last_asset: &mut Option<VideoAssetSource>,
-        has_host_resolved_external: &mut bool,
-        resolver: Option<&mut SourceResolver>,
-    ) -> bool {
-        let Some(asset) = read_video_asset_source(video) else {
-            return false;
-        };
-        let same_bytes = last_asset
-            .as_ref()
-            .is_some_and(|prev| prev.same_encoded(&asset));
-        let same_key = last_asset
-            .as_ref()
-            .is_some_and(|prev| prev.source_key == asset.source_key);
-
-        let ok = if let Some(bytes) = asset.encoded.clone() {
-            if same_bytes
-                && same_key
-                && *has_host_resolved_external
-                && matches!(self, Self::External(url) if !url.is_empty())
-            {
-                true
-            } else {
-                *self = Self::Embedded(bytes, asset.content_type.clone());
-                *has_host_resolved_external = false;
-                true
-            }
-        } else if same_key && matches!(self, Self::External(url) if !url.is_empty()) {
-            true
-        } else if !asset.source_key.is_empty() {
-            if let Some(resolve) = resolver {
-                match resolve(&asset.source_key) {
-                    Some(resolved) if !resolved.is_empty() => {
-                        *has_host_resolved_external = resolved != asset.source_key;
-                        *self = Self::External(resolved);
-                        true
-                    }
-                    _ => false,
+impl CommittedBrowserSource {
+    pub(crate) fn from_external(url: String, asset: Option<VideoAssetSource>) -> Self {
+        match asset {
+            Some(asset) if asset.encoded.is_some() => {
+                let bytes = asset.encoded.expect("checked is_some");
+                let host_resolved = !url.is_empty() && asset.source_key != url;
+                Self::HostProvidedWithEmbedded {
+                    url,
+                    bytes,
+                    source_key: asset.source_key,
+                    host_resolved,
                 }
-            } else if *has_host_resolved_external {
-                false
-            } else {
-                *self = Self::External(asset.source_key.clone());
-                *has_host_resolved_external = false;
-                true
             }
-        } else {
-            matches!(self, Self::External(url) if !url.is_empty())
-        };
-        if ok {
-            *last_asset = Some(asset);
+            Some(asset) => {
+                let host_resolved = !url.is_empty() && asset.source_key != url;
+                Self::External {
+                    url,
+                    source_key: asset.source_key,
+                    host_resolved,
+                }
+            }
+            None => {
+                let host_resolved = !url.is_empty();
+                Self::External {
+                    url,
+                    source_key: String::new(),
+                    host_resolved,
+                }
+            }
         }
-        ok
+    }
+
+    /// Purely resolve a replacement source for `video`'s current `VideoAsset`.
+    /// Never mutates `self`; callers commit `Some(next)` atomically.
+    /// Returns `Ok(None)` when `self` already matches the incoming asset.
+    pub(crate) fn resolve_replacement(
+        &self,
+        video: &CoreHandle,
+        resolver: Option<&mut SourceResolver>,
+    ) -> Result<Option<Self>, ()> {
+        let Some(asset) = read_video_asset_source(video) else {
+            return Err(());
+        };
+
+        // 1. Incoming asset carries embedded bytes.
+        if let Some(new_bytes) = asset.encoded {
+            match self {
+                Self::HostProvidedWithEmbedded {
+                    url,
+                    bytes,
+                    source_key,
+                    host_resolved: true,
+                } if !url.is_empty()
+                    && same_arc_bytes(bytes, &new_bytes)
+                    && *source_key == asset.source_key =>
+                {
+                    return Ok(None);
+                }
+                Self::Embedded { bytes, mime }
+                    if same_arc_bytes(bytes, &new_bytes) && *mime == asset.content_type =>
+                {
+                    return Ok(None);
+                }
+                _ => {
+                    return Ok(Some(Self::Embedded {
+                        bytes: new_bytes,
+                        mime: asset.content_type,
+                    }));
+                }
+            }
+        }
+
+        // 2. Incoming asset is external (`encoded == None`).
+        if let Self::External {
+            url, source_key, ..
+        } = self
+            && !url.is_empty()
+            && (*source_key == asset.source_key || asset.source_key.is_empty())
+        {
+            return Ok(None);
+        }
+
+        if asset.source_key.is_empty() {
+            return Err(());
+        }
+
+        if let Some(resolve) = resolver {
+            let resolved = resolve(&asset.source_key)
+                .filter(|u| !u.is_empty())
+                .ok_or(())?;
+            let host_resolved = resolved != asset.source_key;
+            return Ok(Some(Self::External {
+                url: resolved,
+                source_key: asset.source_key,
+                host_resolved,
+            }));
+        }
+
+        if matches!(
+            self,
+            Self::External {
+                host_resolved: true,
+                ..
+            } | Self::HostProvidedWithEmbedded {
+                host_resolved: true,
+                ..
+            }
+        ) {
+            return Err(());
+        }
+
+        Ok(Some(Self::External {
+            url: asset.source_key.clone(),
+            source_key: asset.source_key,
+            host_resolved: false,
+        }))
     }
 }
 
@@ -1556,17 +1616,11 @@ mod tests {
             (imported, board, vid)
         };
 
-        // 1. Browser MediaSource refresh: starts at v1 bytes, updates to v2 bytes, then v3 external URL.
-        let mut browser_source = MediaSource::Embedded(
-            std::sync::Arc::<[u8]>::from(b"ftypmp42-v1".as_slice()),
-            "video/mp4".into(),
-        );
-        let mut browser_last_asset = read_video_asset_source(&video);
-        let mut browser_has_external = false;
-        #[cfg(not(target_arch = "wasm32"))]
-        let mut file_last_asset = read_video_asset_source(&video);
-        #[cfg(not(target_arch = "wasm32"))]
-        let mut file_has_external = false;
+        // 1. Browser CommittedBrowserSource refresh: starts at v1 bytes, updates to v2 bytes, then v3 external URL.
+        let mut browser_source = CommittedBrowserSource::Embedded {
+            bytes: std::sync::Arc::<[u8]>::from(b"ftypmp42-v1".as_slice()),
+            mime: "video/mp4".into(),
+        };
         let mut player = ScenePlayer::new(video.clone(), 1.0, false).unwrap();
         let mut source_generation = player.source_generation().unwrap();
         let opened_payloads = Rc::new(RefCell::new(Vec::<Vec<u8>>::new()));
@@ -1589,7 +1643,7 @@ mod tests {
                 Allocation::PlatformManaged,
                 0.0,
                 |generation, _| {
-                    if let MediaSource::Embedded(bytes, _) = &browser_source {
+                    if let CommittedBrowserSource::Embedded { bytes, .. } = &browser_source {
                         opened_payloads.borrow_mut().push(bytes.to_vec());
                     }
                     Ok(SourceCapturingDecoder {
@@ -1604,13 +1658,18 @@ mod tests {
 
         // Also test file-backed source refresh (Apple / Android path) with a real temp cache dir.
         #[cfg(not(target_arch = "wasm32"))]
-        let (old_file_path, mut lease) = {
+        let (old_file_path, mut file_source) = {
             let dir = std::env::temp_dir();
             let first = crate::source::EmbeddedFile::materialize(&dir, b"ftypmp42-v1", 1024)
                 .expect("materialize v1");
             let path = first.path().to_path_buf();
             assert_eq!(std::fs::read(&path).unwrap(), b"ftypmp42-v1");
-            (path, Some(first))
+            let committed = crate::source::CommittedFileSource::from_embedded(
+                std::sync::Arc::<[u8]>::from(b"ftypmp42-v1".as_slice()),
+                first,
+            )
+            .unwrap();
+            (path, committed)
         };
 
         // Replace asset in-place with v2 bytes + new mime type.
@@ -1628,48 +1687,35 @@ mod tests {
         let current = player.source_generation().unwrap();
         assert_ne!(current, source_generation);
         assert!(player.close_stale_decoder().unwrap());
-        assert!(browser_source.refresh_from_video(
-            player.video(),
-            &mut browser_last_asset,
-            &mut browser_has_external,
-            None,
-        ));
+        let next_browser = browser_source
+            .resolve_replacement(player.video(), None)
+            .unwrap()
+            .expect("browser replacement");
+        browser_source = next_browser;
         source_generation = current;
         assert_eq!(
             browser_source,
-            MediaSource::Embedded(
-                std::sync::Arc::<[u8]>::from(b"ftypmp42-v2-new".as_slice()),
-                "video/webm".into()
-            )
+            CommittedBrowserSource::Embedded {
+                bytes: std::sync::Arc::<[u8]>::from(b"ftypmp42-v2-new".as_slice()),
+                mime: "video/webm".into(),
+            }
         );
 
         #[cfg(not(target_arch = "wasm32"))]
-        let file_path_v2 = {
+        {
             let dir = std::env::temp_dir();
-            let crate::source::RefreshedFileSource::Replace(new_path, new_lease) =
-                crate::source::refresh_file_backed_source(
-                    player.video(),
-                    old_file_path.to_str().unwrap(),
-                    lease.is_some(),
-                    &mut file_last_asset,
-                    &mut file_has_external,
-                    Some((&dir, 1024)),
-                    None,
-                )
+            let next_file = file_source
+                .resolve_replacement(player.video(), Some((&dir, 1024)), None, |_| true)
                 .unwrap()
-            else {
-                panic!("expected file replacement for new bytes");
-            };
-            drop(lease.replace(new_lease.expect("new embedded lease")));
+                .expect("expected file replacement for new bytes");
+            file_source = next_file;
             assert!(!old_file_path.exists(), "old materialized file removed");
             assert_eq!(
-                std::fs::read(&new_path).unwrap(),
+                std::fs::read(file_source.path()).unwrap(),
                 b"ftypmp42-v2-new",
                 "reopened file-backed source contains new bytes"
             );
-            drop(lease);
-            new_path
-        };
+        }
 
         // Reopened decoder receives v2 bytes, not v1!
         player
@@ -1677,7 +1723,7 @@ mod tests {
                 Allocation::PlatformManaged,
                 0.1,
                 |generation, _| {
-                    if let MediaSource::Embedded(bytes, _) = &browser_source {
+                    if let CommittedBrowserSource::Embedded { bytes, .. } = &browser_source {
                         opened_payloads.borrow_mut().push(bytes.to_vec());
                     }
                     Ok(SourceCapturingDecoder {
@@ -1708,35 +1754,29 @@ mod tests {
         });
         assert_ne!(player.source_generation().unwrap(), source_generation);
         assert!(player.close_stale_decoder().unwrap());
-        assert!(browser_source.refresh_from_video(
-            player.video(),
-            &mut browser_last_asset,
-            &mut browser_has_external,
-            None,
-        ));
+        let next_browser = browser_source
+            .resolve_replacement(player.video(), None)
+            .unwrap()
+            .expect("browser external replacement");
+        browser_source = next_browser;
         assert_eq!(
             browser_source,
-            MediaSource::External("https://cdn.example/v3.mp4".into())
+            CommittedBrowserSource::External {
+                url: "https://cdn.example/v3.mp4".into(),
+                source_key: "https://cdn.example/v3.mp4".into(),
+                host_resolved: false,
+            }
         );
         #[cfg(not(target_arch = "wasm32"))]
         {
             let dir = std::env::temp_dir();
-            let crate::source::RefreshedFileSource::Replace(url, new_lease) =
-                crate::source::refresh_file_backed_source(
-                    player.video(),
-                    &file_path_v2,
-                    true,
-                    &mut file_last_asset,
-                    &mut file_has_external,
-                    Some((&dir, 1024)),
-                    None,
-                )
+            let next_file = file_source
+                .resolve_replacement(player.video(), Some((&dir, 1024)), None, |_| true)
                 .unwrap()
-            else {
-                panic!("expected external url replacement");
-            };
-            assert_eq!(url, "https://cdn.example/v3.mp4");
-            assert!(new_lease.is_none());
+                .expect("expected external url replacement");
+            file_source = next_file;
+            assert_eq!(file_source.path(), "https://cdn.example/v3.mp4");
+            assert!(!file_source.has_lease());
         }
     }
 
@@ -1955,9 +1995,10 @@ mod tests {
                 .expect("video handle")
         });
 
-        let mut source = MediaSource::External("https://signed.example/clip-v1.mp4".into());
-        let mut last_asset = read_video_asset_source(&video);
-        let mut has_host_resolved_external = true;
+        let mut source = CommittedBrowserSource::from_external(
+            "https://signed.example/clip-v1.mp4".into(),
+            read_video_asset_source(&video),
+        );
 
         // 1. Metadata-only re-registration (source_key unchanged): preserves
         // the host-resolved URL instead of clobbering with raw "cdn://clip-v1".
@@ -1965,32 +2006,30 @@ mod tests {
             f.register_video("clip", None, "", "video/webm", 320.0, 180.0)
                 .expect("metadata update");
         });
-        assert!(source.refresh_from_video(
-            &video,
-            &mut last_asset,
-            &mut has_host_resolved_external,
-            None,
-        ));
+        assert_eq!(source.resolve_replacement(&video, None), Ok(None));
         assert_eq!(
             source,
-            MediaSource::External("https://signed.example/clip-v1.mp4".into())
+            CommittedBrowserSource::External {
+                url: "https://signed.example/clip-v1.mp4".into(),
+                source_key: "cdn://clip-v1".into(),
+                host_resolved: true,
+            }
         );
 
         // 2. Changing source_key without a resolver fails cleanly rather than
-        // substituting unresolved "cdn://clip-v2".
+        // substituting unresolved "cdn://clip-v2" and leaves `source` untouched.
         file.with_file_mut(|f| {
             f.register_video("clip", None, "cdn://clip-v2", "video/mp4", 320.0, 180.0)
                 .expect("new source_key");
         });
-        assert!(!source.refresh_from_video(
-            &video,
-            &mut last_asset,
-            &mut has_host_resolved_external,
-            None,
-        ));
+        assert_eq!(source.resolve_replacement(&video, None), Err(()));
         assert_eq!(
             source,
-            MediaSource::External("https://signed.example/clip-v1.mp4".into())
+            CommittedBrowserSource::External {
+                url: "https://signed.example/clip-v1.mp4".into(),
+                source_key: "cdn://clip-v1".into(),
+                host_resolved: true,
+            }
         );
 
         // 3. Installing a host resolver resolves "cdn://clip-v2" to its
@@ -1999,15 +2038,18 @@ mod tests {
             key.strip_prefix("cdn://")
                 .map(|id| format!("https://signed.example/{id}.mp4"))
         });
-        assert!(source.refresh_from_video(
-            &video,
-            &mut last_asset,
-            &mut has_host_resolved_external,
-            Some(&mut resolver),
-        ));
+        let next = source
+            .resolve_replacement(&video, Some(&mut resolver))
+            .unwrap()
+            .expect("resolved external source");
+        source = next;
         assert_eq!(
             source,
-            MediaSource::External("https://signed.example/clip-v2.mp4".into())
+            CommittedBrowserSource::External {
+                url: "https://signed.example/clip-v2.mp4".into(),
+                source_key: "cdn://clip-v2".into(),
+                host_resolved: true,
+            }
         );
     }
 }

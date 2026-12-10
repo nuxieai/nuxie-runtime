@@ -1573,22 +1573,66 @@ class AndroidDistributionOverflowTests(unittest.TestCase):
                                 source_date_epoch=epoch, ndk_root=ndk,
                             )
 
-            # Upfront receipt isolation rejects output_root overlapping .nuxie / .nuxie/homelab before router dispatch.
-            for bad_out in (
-                root / ".nuxie",
-                root / ".nuxie/homelab",
-                root / ".nuxie/homelab/nested-out",
-                run_dir / "products",
-                root.parent,
+            # Upfront receipt isolation rejects output_root overlapping .nuxie / .nuxie/homelab before router dispatch,
+            # including uppercase APFS aliases on macOS even when .nuxie does not exist yet.
+            fresh_repo = root / "fresh-repo"
+            fresh_repo.mkdir()
+            for repo_candidate, bad_out in (
+                (root, root / ".nuxie"),
+                (root, root / ".nuxie/homelab"),
+                (root, root / ".nuxie/homelab/nested-out"),
+                (root, run_dir / "products"),
+                (root, root.parent),
             ):
                 with self.subTest(bad_out=str(bad_out)):
                     with patch("tools.bazel_runtime_build.pool_router") as mock_router:
                         with self.assertRaisesRegex(ValueError, "must be separate from trusted homelab receipts"):
                             run_android_distribution(
-                                repo_root=root, output_root=bad_out, source_revision=rev,
+                                repo_root=repo_candidate, output_root=bad_out, source_revision=rev,
                                 source_date_epoch=epoch, ndk_root=ndk,
                             )
                         mock_router.assert_not_called()
+
+            with patch("tools.bazel_runtime_build.sys.platform", "darwin"), \
+                    patch("tools.bazel_runtime_build.pool_router") as mock_router:
+                with self.assertRaisesRegex(ValueError, "must be separate from trusted homelab receipts"):
+                    run_android_distribution(
+                        repo_root=fresh_repo,
+                        output_root=fresh_repo / ".NUXIE/homelab/out",
+                        source_revision=rev,
+                        source_date_epoch=epoch,
+                        ndk_root=ndk,
+                    )
+                mock_router.assert_not_called()
+
+            # Publish lock wait remains interruptible by SIGTERM/SIGINT (signals are NOT deferred while waiting on flock).
+            out_lock_sig = root / "out-lock-interruptible"
+            out_lock_sig.mkdir()
+            lock_sig_received = []
+            real_flock = fcntl.flock
+
+            def sigterm_during_flock(fd, op):
+                if op == fcntl.LOCK_EX:
+                    os.kill(os.getpid(), signal.SIGTERM)
+                    if not lock_sig_received:
+                        raise AssertionError("SIGTERM was unexpectedly deferred while waiting on publish lock")
+                    raise KeyboardInterrupt("interrupted during lock wait")
+                return real_flock(fd, op)
+
+            previous_sigterm = signal.getsignal(signal.SIGTERM)
+            signal.signal(signal.SIGTERM, lambda signum, _frame: lock_sig_received.append(signum))
+            try:
+                with patch("tools.bazel_runtime_build.pool_router", return_value=router), \
+                        patch("tools.bazel_runtime_build.subprocess.run", return_value=ok_subproc), \
+                        patch("tools.bazel_runtime_build.fcntl.flock", side_effect=sigterm_during_flock):
+                    with self.assertRaisesRegex(KeyboardInterrupt, "interrupted during lock wait"):
+                        run_android_distribution(
+                            repo_root=root, output_root=out_lock_sig, source_revision=rev,
+                            source_date_epoch=epoch, ndk_root=ndk,
+                        )
+            finally:
+                signal.signal(signal.SIGTERM, previous_sigterm)
+            self.assertEqual(lock_sig_received, [signal.SIGTERM])
 
             # Deferred SIGTERM arriving mid-promotion is replayed ONLY AFTER both inner backup cleanup
             # and outer staging cleanup (verify_tmp on pooled path, .local-dist-stage-* on local-first path).

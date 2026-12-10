@@ -278,6 +278,22 @@ pub unsafe fn nux_file_import_metal_with_trusted_native_shaders_and_program_adap
     }
 }
 
+/// Rust-only product seam registering caller-authenticated enveloped RSTB
+/// shader bytes with trusted native Metal MSL provenance on `file`.
+/// Intentionally absent from the product-neutral C ABI.
+#[cfg(feature = "apple-authored-msl")]
+#[doc(hidden)]
+pub unsafe fn nux_file_register_shader_with_trusted_native_shaders(
+    file: *mut NuxFile,
+    name: super::NuxStringView,
+    bytes: *const u8,
+    len: usize,
+) -> NuxStatus {
+    super::ffi_guard(NuxStatus::RuntimeError, || unsafe {
+        super::register_shader_with_authority_unguarded(file, name, bytes, len, true)
+    })
+}
+
 pub type NuxRendererDisposition = u32;
 pub const NUX_RENDERER_DISPOSITION_NONE: NuxRendererDisposition = 0;
 pub const NUX_RENDERER_DISPOSITION_PRESENTED: NuxRendererDisposition = 1;

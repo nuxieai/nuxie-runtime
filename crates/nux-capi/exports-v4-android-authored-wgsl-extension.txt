@@ -1,1 +1,2 @@
 nux_file_import_android_vulkan_with_trusted_wgsl
+nux_file_register_shader_with_trusted_wgsl

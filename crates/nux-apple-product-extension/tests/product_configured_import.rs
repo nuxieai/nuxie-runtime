@@ -3,7 +3,9 @@
 
 #![cfg(all(feature = "apple-runtime", any(target_os = "ios", target_os = "macos")))]
 
-use nux_apple_product_extension::nux_product_file_import_configured;
+use nux_apple_product_extension::{
+    nux_product_file_import_configured, nux_product_file_register_shader,
+};
 use nux_capi::*;
 use nuxie_project_data::{
     ProjectDataConverterCatalog, ProjectDataConverterDefinition, ProjectDataConverterEasing,
@@ -271,6 +273,97 @@ fn product_configured_import_prepares_and_draws_authored_data_converter_scene() 
     unsafe {
         nux_view_model_instance_free(view_model);
         nux_artboard_instance_free(artboard);
+        nux_file_free(file);
+        nux_renderer_free(renderer);
+    }
+}
+
+fn minimal_rstb_envelope() -> Vec<u8> {
+    let source = b"minimal";
+    let mut payload = vec![0];
+    payload.extend_from_slice(&0x5253_5442u32.to_le_bytes());
+    payload.extend_from_slice(&4u16.to_le_bytes());
+    payload.extend_from_slice(&[1, 0, 2]);
+    payload.extend_from_slice(&0u32.to_le_bytes());
+    payload.extend_from_slice(&(source.len() as u32).to_le_bytes());
+    payload.extend_from_slice(source);
+    payload
+}
+
+#[test]
+fn product_file_register_shader_validates_arguments_and_registers_on_empty_metal_surface() {
+    let renderer = metal_renderer();
+    let mut file = ptr::null_mut();
+    let mut result = ptr::null_mut();
+    assert_eq!(
+        unsafe { nux_file_new_empty_metal(renderer, 32.0, 32.0, &mut file, &mut result) },
+        NuxStatus::Ok,
+        "{}",
+        result_message(result)
+    );
+    unsafe { nux_capi_result_free(result) };
+
+    let scene_name = NuxStringView {
+        data: b"scene".as_ptr().cast(),
+        len: 5,
+    };
+    let valid_rstb = minimal_rstb_envelope();
+    let bad_rstb = [0u8, b'N', b'O', b'P', b'E'];
+
+    assert_eq!(
+        unsafe {
+            nux_product_file_register_shader(
+                ptr::null_mut(),
+                scene_name,
+                valid_rstb.as_ptr(),
+                valid_rstb.len(),
+            )
+        },
+        NuxStatus::NullArgument
+    );
+    assert_eq!(
+        unsafe {
+            nux_product_file_register_shader(file, scene_name, bad_rstb.as_ptr(), bad_rstb.len())
+        },
+        NuxStatus::ImportError
+    );
+    assert_eq!(
+        unsafe {
+            nux_product_file_register_shader(
+                file,
+                scene_name,
+                valid_rstb.as_ptr(),
+                valid_rstb.len(),
+            )
+        },
+        NuxStatus::Ok
+    );
+    let mut asset_count = 0;
+    assert_eq!(
+        unsafe { nux_file_asset_count(file, &mut asset_count) },
+        NuxStatus::Ok
+    );
+    assert_eq!(asset_count, 1);
+
+    // Updating the same shader name in-place keeps the asset count unchanged.
+    assert_eq!(
+        unsafe {
+            nux_product_file_register_shader(
+                file,
+                scene_name,
+                valid_rstb.as_ptr(),
+                valid_rstb.len(),
+            )
+        },
+        NuxStatus::Ok
+    );
+    assert_eq!(
+        unsafe { nux_file_asset_count(file, &mut asset_count) },
+        NuxStatus::Ok
+    );
+    assert_eq!(asset_count, 1);
+
+    unsafe {
         nux_file_free(file);
         nux_renderer_free(renderer);
     }

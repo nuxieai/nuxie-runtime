@@ -124,13 +124,14 @@
  *    not a list and raises on a null item.
  *    Arguments are consumed synchronously; no caller bytes are retained.
  *    Ordinary nux_file_import remains script-inert.
- *    On Android, nux_file_import_android_vulkan_with_trusted_wgsl is a separate,
- *    caller-asserted trust boundary for exporter-authored WGSL. It performs no
+ *    On Android, nux_file_import_android_vulkan_with_trusted_wgsl and
+ *    nux_file_register_shader_with_trusted_wgsl are separate,
+ *    caller-asserted trust boundaries for exporter-authored WGSL. They perform no
  *    signature verification: the product caller must first authenticate the
  *    signed release and establish that every shader came from the trusted
- *    exporter. nux_file_import_android_vulkan never grants authored-shader
- *    authority. Both imports require the renderer whose retained Factory will
- *    own the File. Android product consumers define both
+ *    exporter. nux_file_import_android_vulkan and nux_file_register_shader never
+ *    grant authored-shader authority. Both imports require the renderer whose
+ *    retained Factory will own the File. Android product consumers define both
  *    NUX_CAPI_ANDROID_VULKAN and NUX_CAPI_ANDROID_AUTHORED_WGSL when compiling
  *    against a library built with the matching Cargo features.
  * 12. On Apple, NuxRenderer owns the exact Metal device and Factory domain;

@@ -13,5 +13,11 @@ int main(void) {
   if (result != NULL) {
     (void)nux_capi_result_free(result);
   }
+  NuxStringView name = {.data = "scene", .len = 5};
+  NuxStatus register_status =
+      nux_product_file_register_shader(NULL, name, NULL, 0);
+  if (register_status == NUX_STATUS_OK) {
+    return 1;
+  }
   return 0;
 }

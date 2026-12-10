@@ -1061,6 +1061,8 @@ where
                 view_model_catalog,
                 #[cfg(feature = "scripting")]
                 scripted: imported.scripted.map(std::rc::Rc::new),
+                #[cfg(feature = "scripting")]
+                pending_native_shader_payloads: std::collections::HashMap::new(),
                 owner_thread: thread::current().id(),
                 data_binding_provenance: Arc::new(()),
                 renderer_domain,

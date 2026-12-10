@@ -692,6 +692,63 @@ def _lstat_if_exists(path):
         return None
 
 
+def _dir_identity(path):
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    if not stat.S_ISDIR(st.st_mode):
+        return None
+    return (st.st_dev, st.st_ino)
+
+
+def _dir_identities(path):
+    resolved = Path(path).resolve()
+    identities = set()
+    for candidate in (resolved, *resolved.parents):
+        identity = _dir_identity(candidate)
+        if identity is not None:
+            identities.add(identity)
+    return identities
+
+
+def overlaps_homelab_receipts(candidate_root, *, repo_root, receipt_dir=None):
+    """Return True if candidate_root overlaps repo_root/.nuxie or homelab receipts (including case aliases)."""
+    repo_root = Path(repo_root)
+    candidate_resolved = Path(candidate_root).resolve()
+    nuxie_dir = repo_root / ".nuxie"
+    homelab_dir = nuxie_dir / "homelab"
+    protected_dirs = [nuxie_dir, homelab_dir]
+    if receipt_dir is not None:
+        protected_dirs.append(Path(receipt_dir))
+
+    # Lexical check covers paths that do not exist yet.
+    for protected in protected_dirs:
+        protected_resolved = protected.resolve()
+        if (
+            protected_resolved.is_relative_to(candidate_resolved)
+            or candidate_resolved.is_relative_to(protected_resolved)
+        ):
+            return True
+
+    # Filesystem identity check (st_dev, st_ino) catches case-insensitive APFS aliases and symlinks/mounts.
+    candidate_id = _dir_identity(candidate_resolved)
+    candidate_ancestors = _dir_identities(candidate_resolved)
+    protected_ancestors = _dir_identities(repo_root)
+    protected_ids = set()
+    for protected in protected_dirs:
+        protected_ancestors.update(_dir_identities(protected))
+        protected_id = _dir_identity(protected)
+        if protected_id is not None:
+            protected_ids.add(protected_id)
+
+    if candidate_id is not None and candidate_id in protected_ancestors:
+        return True
+    if any(protected_id in candidate_ancestors for protected_id in protected_ids):
+        return True
+    return False
+
+
 def _stage_file_copy(source, directory, prefix, *, expected_sha256=None, mode=0o644):
     source, directory = Path(source), Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
@@ -736,26 +793,45 @@ def _materialize_prebuilt_from_zip(archive_path, prebuilt_root):
             os.chmod(destination, 0o644)
 
 
+_DEFER_SIGNAL_DEPTH = 0
+_DEFER_SIGNAL_PENDING = []
+_DEFER_SIGNAL_PREVIOUS = {}
+
+
 @contextlib.contextmanager
 def _defer_termination_signals():
-    """Defer SIGTERM/SIGINT across the brief in-directory atomic promotion loop."""
+    """Defer SIGTERM/SIGINT across atomic promotion and staging cleanup (reentrant on main thread)."""
+    global _DEFER_SIGNAL_DEPTH
     if threading.current_thread() is not threading.main_thread():
         yield
         return
-    pending = []
-    previous = {}
+    if _DEFER_SIGNAL_DEPTH > 0:
+        _DEFER_SIGNAL_DEPTH += 1
+        try:
+            yield
+        finally:
+            _DEFER_SIGNAL_DEPTH -= 1
+        return
+
+    _DEFER_SIGNAL_PENDING.clear()
+    _DEFER_SIGNAL_PREVIOUS.clear()
 
     def _record(signum, _frame):
-        pending.append(signum)
+        _DEFER_SIGNAL_PENDING.append(signum)
 
     for sig in (signal.SIGTERM, signal.SIGINT):
-        previous[sig] = signal.getsignal(sig)
+        _DEFER_SIGNAL_PREVIOUS[sig] = signal.getsignal(sig)
         signal.signal(sig, _record)
+    _DEFER_SIGNAL_DEPTH = 1
     try:
         yield
     finally:
-        for sig, handler in previous.items():
+        _DEFER_SIGNAL_DEPTH = 0
+        pending = list(_DEFER_SIGNAL_PENDING)
+        _DEFER_SIGNAL_PENDING.clear()
+        for sig, handler in list(_DEFER_SIGNAL_PREVIOUS.items()):
             signal.signal(sig, handler)
+        _DEFER_SIGNAL_PREVIOUS.clear()
         for sig in pending:
             os.kill(os.getpid(), sig)
 
@@ -892,31 +968,47 @@ def _publish_android_distribution_transaction(
                     os.rename(staged_build, build_dest)
                     staged_build = None
                     build_promoted = True
-                except BaseException:
+                except BaseException as publish_error:
+                    rollback_failures = []
                     if build_promoted and _lstat_if_exists(build_dest) is not None:
                         try:
                             shutil.rmtree(build_dest)
-                        except OSError:
-                            pass
+                        except OSError as rollback_error:
+                            rollback_failures.append(f"remove {build_dest}: {rollback_error}")
                     if build_backup is not None and build_backup.exists():
                         try:
                             os.rename(build_backup, build_dest)
                             build_backup = None
-                        except OSError:
+                        except OSError as rollback_error:
                             retained_build_backup = True
+                            rollback_failures.append(
+                                f"restore {build_dest} (retained backup: {build_backup}): {rollback_error}"
+                            )
                     for name in reversed(promoted_files):
                         dest = output_root / name
                         backup = backup_files.pop(name, None)
                         if backup is not None and backup.exists():
                             try:
                                 os.replace(backup, dest)
-                            except OSError:
+                            except OSError as rollback_error:
                                 retained_backups.add(backup)
+                                rollback_failures.append(
+                                    f"restore {dest} (retained backup: {backup}): {rollback_error}"
+                                )
                         else:
                             try:
                                 dest.unlink(missing_ok=True)
-                            except OSError:
-                                pass
+                            except OSError as rollback_error:
+                                rollback_failures.append(f"remove {dest}: {rollback_error}")
+                    if rollback_failures:
+                        detail = "; ".join(rollback_failures)
+                        if isinstance(publish_error, OSError):
+                            raise OSError(
+                                f"{publish_error}; incomplete rollback: {detail}"
+                            ) from publish_error
+                        raise ValueError(
+                            f"{publish_error}; incomplete rollback: {detail}"
+                        ) from publish_error
                     raise
                 finally:
                     _cleanup()
@@ -935,6 +1027,10 @@ def run_android_distribution(*, repo_root, output_root, source_revision, source_
     ndk_root = Path(ndk_root).resolve()
     if output_root in (Path("/"), repo_root):
         raise ValueError(f"refusing unsafe Android distribution output path: {output_root}")
+    if overlaps_homelab_receipts(output_root, repo_root=repo_root):
+        raise ValueError(
+            f"Android distribution output path {output_root} must be separate from trusted homelab receipts under {repo_root / '.nuxie/homelab'}"
+        )
 
     router = pool_router(["--nosystem_rc", "--nohome_rc"])
     if router is None or getattr(router, "runtime_android_distribution_supported", 0) < 1:
@@ -984,13 +1080,19 @@ def run_android_distribution(*, repo_root, output_root, source_revision, source_
                         f"local-first Android distribution artifact must be an ordinary file: {staged_artifact}"
                     )
                 local_hashes[name] = digest(staged_artifact)
-            _publish_android_distribution_transaction(
-                output_root=output_root,
-                products_dir=local_staging_root,
-                expected_hashes=local_hashes,
-                report_path=None,
-                report_sha256=None,
-            )
+            with _defer_termination_signals():
+                try:
+                    _publish_android_distribution_transaction(
+                        output_root=output_root,
+                        products_dir=local_staging_root,
+                        expected_hashes=local_hashes,
+                        report_path=None,
+                        report_sha256=None,
+                    )
+                finally:
+                    if local_staging_root is not None and local_staging_root.exists():
+                        shutil.rmtree(local_staging_root, ignore_errors=True)
+                        local_staging_root = None
             print(
                 f"Android archive: {output_root / 'NuxieRuntimeAndroid.zip'}\n"
                 f"Metadata: {output_root / 'NuxieRuntimeAndroid.json'}\n"
@@ -1011,6 +1113,10 @@ def run_android_distribution(*, repo_root, output_root, source_revision, source_
         delivered_resolved = delivered_path.resolve()
         if not delivered_resolved.is_relative_to(homelab_root) or delivered_resolved == homelab_root:
             raise ValueError(f"pooled Android distribution output escapes homelab directory: {delivered_path}")
+        if overlaps_homelab_receipts(output_root, repo_root=repo_root, receipt_dir=delivered_resolved):
+            raise ValueError(
+                f"Android distribution output path {output_root} must be separate from trusted homelab receipts under {repo_root / '.nuxie/homelab'}"
+            )
 
         evidence_dir = delivered_resolved / "evidence"
         if not evidence_dir.is_dir() or evidence_dir.is_symlink():
@@ -1084,9 +1190,9 @@ def run_android_distribution(*, repo_root, output_root, source_revision, source_
             expected_hashes[name] = expected_hash
 
         contract_script = Path(__file__).resolve().parent / "android_runtime_contract.py"
-        with tempfile.TemporaryDirectory(prefix="nuxie-android-verify-") as verify_tmp:
-            verify_root = Path(verify_tmp)
-            verify_products = verify_root / "products"
+        verify_tmp = Path(tempfile.mkdtemp(prefix="nuxie-android-verify-"))
+        try:
+            verify_products = verify_tmp / "products"
             verify_products.mkdir()
             for name in ANDROID_DISTRIBUTION_FILES:
                 staged = _stage_file_copy(
@@ -1119,7 +1225,7 @@ def run_android_distribution(*, repo_root, output_root, source_revision, source_
                 detail = (verify_result.stderr or verify_result.stdout).strip()
                 raise ValueError(f"caller-side Android contract verification failed:\n{detail}")
 
-            notes_path = verify_root / "release-notes.md"
+            notes_path = verify_tmp / "release-notes.md"
             notes_result = subprocess.run(
                 [
                     sys.executable,
@@ -1137,13 +1243,22 @@ def run_android_distribution(*, repo_root, output_root, source_revision, source_
                 detail = (notes_result.stderr or notes_result.stdout).strip()
                 raise ValueError(f"caller-side Android release-notes rendering failed:\n{detail}")
 
-            _publish_android_distribution_transaction(
-                output_root=output_root,
-                products_dir=verify_products,
-                expected_hashes=expected_hashes,
-                report_path=report_path,
-                report_sha256=report_sha256,
-            )
+            with _defer_termination_signals():
+                try:
+                    _publish_android_distribution_transaction(
+                        output_root=output_root,
+                        products_dir=verify_products,
+                        expected_hashes=expected_hashes,
+                        report_path=report_path,
+                        report_sha256=report_sha256,
+                    )
+                finally:
+                    if verify_tmp is not None and verify_tmp.exists():
+                        shutil.rmtree(verify_tmp, ignore_errors=True)
+                        verify_tmp = None
+        finally:
+            if verify_tmp is not None and verify_tmp.exists():
+                shutil.rmtree(verify_tmp, ignore_errors=True)
 
         print(
             f"Android archive: {output_root / 'NuxieRuntimeAndroid.zip'}\n"

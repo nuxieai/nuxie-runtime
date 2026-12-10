@@ -1590,19 +1590,14 @@ impl LiveMoves {
     ) -> Result<crate::source::math::mat2d::Mat2D> {
         super::drawn::drawn(component, when)
     }
-    /// Where a component is drawn now: `drawn(component, Live)`, and for a
-    /// part of a copy flying in place, through its lift. The lift draws the
-    /// copy's entries under the upper Screen's page matrix and the lift's
-    /// transform, where its own Screen's draw puts them under its own page
-    /// matrix, so the part's draw is U · M · L⁻¹ · `drawn`.
-    pub fn drawn_now(
-        &self,
+    /// Active lift transform `U · M · L⁻¹` for a component that is lifted or
+    /// lies inside a lifted element, or `Ok(None)` when no lift covers it.
+    fn lift_transform(
         root: &RuntimeArtboardInstanceHandle,
         component: &CoreHandle,
-    ) -> Result<crate::source::math::mat2d::Mat2D> {
-        let own = super::drawn::drawn(component, super::When::Live)?;
+    ) -> Result<Option<crate::source::math::mat2d::Mat2D>> {
         let Some(scene) = crate::hosted_scene::root_scene(root) else {
-            return Ok(own);
+            return Ok(None);
         };
         let plan = scene.plan.borrow();
         let under = |element: &CoreHandle| {
@@ -1622,14 +1617,30 @@ impl LiveMoves {
             false
         };
         let Some(flight) = plan.lifted.iter().find(|flight| under(&flight.element)) else {
-            return Ok(own);
+            return Ok(None);
         };
         let matrix = flight.lift.0.borrow().matrix;
         let (upper, _, _) = super::follow::draw_pose(&flight.board)?;
         let (row, _, _) = super::follow::draw_pose(&flight.row)?;
         let mut row_inverse = crate::source::math::mat2d::Mat2D::identity();
         ensure!(row.invert(&mut row_inverse), "singular Screen matrix");
-        Ok(upper * matrix * row_inverse * own)
+        Ok(Some(upper * matrix * row_inverse))
+    }
+    /// Where a component is drawn now: `drawn(component, Live)`, and for a
+    /// part of a copy flying in place, through its lift. The lift draws the
+    /// copy's entries under the upper Screen's page matrix and the lift's
+    /// transform, where its own Screen's draw puts them under its own page
+    /// matrix, so the part's draw is U · M · L⁻¹ · `drawn`.
+    pub fn drawn_now(
+        &self,
+        root: &RuntimeArtboardInstanceHandle,
+        component: &CoreHandle,
+    ) -> Result<crate::source::math::mat2d::Mat2D> {
+        let own = super::drawn::drawn(component, super::When::Live)?;
+        Ok(match Self::lift_transform(root, component)? {
+            Some(lift) => lift * own,
+            None => own,
+        })
     }
     /// Mid-flight visual bounds in root drawing coordinates for a component
     /// that is currently lifted (or lies inside a lifted element). Returns
@@ -1639,35 +1650,12 @@ impl LiveMoves {
         root: &RuntimeArtboardInstanceHandle,
         component: &CoreHandle,
     ) -> Option<crate::source::math::aabb::Aabb> {
-        let scene = crate::hosted_scene::root_scene(root)?;
-        let is_lifted = {
-            let plan = scene.plan.borrow();
-            let under = |element: &CoreHandle| {
-                let mut node = Some(component.clone());
-                while let Some(current) = node {
-                    if current == *element {
-                        return true;
-                    }
-                    node = current
-                        .with(|o| match o.as_artboard() {
-                            Some(board) => board.host(),
-                            None => o.component_parent_handle(),
-                        })
-                        .flatten();
-                }
-                false
-            };
-            plan.lifted.iter().any(|flight| under(&flight.element))
-        };
-        if !is_lifted {
-            return None;
-        }
-        let content_transform = self.drawn_now(root, component).ok()?;
-        let (transform, size) = match super::in_place::Flying::read(component) {
-            Some(flying) => {
-                let content_from_box = flying.content_from_box()?;
-                (content_transform * content_from_box, flying.drawn_size())
-            }
+        let lift = Self::lift_transform(root, component).ok()??;
+        let (box_matrix, size) = match super::in_place::Flying::read(component) {
+            Some(flying) => (
+                flying.box_matrix(super::When::Live).ok()?,
+                flying.drawn_size(),
+            ),
             None => {
                 let size = component
                     .with(|o| {
@@ -1679,9 +1667,13 @@ impl LiveMoves {
                         })
                     })
                     .flatten()?;
-                (content_transform, size)
+                (
+                    super::drawn::drawn(component, super::When::Live).ok()?,
+                    size,
+                )
             }
         };
+        let transform = lift * box_matrix;
         Some(crate::source::math::aabb::Aabb::from_points(&[
             transform * crate::source::math::vec2d::Vec2D::new(0.0, 0.0),
             transform * crate::source::math::vec2d::Vec2D::new(size.x, 0.0),

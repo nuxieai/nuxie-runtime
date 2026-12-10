@@ -27,6 +27,9 @@ pub struct RecordingGpu {
 }
 impl RecordingGpu {
     pub fn new() -> Self {
+        Self::with_shader_target(ShaderTarget::wgsl)
+    }
+    pub fn with_shader_target(shader_target: ShaderTarget) -> Self {
         let pipelines = Rc::new(RefCell::new(Vec::new()));
         let ids = Rc::new(RefCell::new(BTreeMap::new()));
         let draws = Rc::new(Cell::new(0));
@@ -63,6 +66,7 @@ impl RecordingGpu {
             foreign_image_views: foreign_image_views.clone(),
             bind_group_textures: bind_group_textures.clone(),
             bound_groups: bound_groups.clone(),
+            shader_target,
         }));
         Self {
             context,
@@ -114,6 +118,7 @@ struct ObservedContext {
     foreign_image_views: Rc<RefCell<Vec<(usize, u32, u32)>>>,
     bind_group_textures: Rc<RefCell<Vec<Vec<(u32, u32, u32)>>>>,
     bound_groups: Rc<RefCell<Vec<(u32, usize)>>>,
+    shader_target: ShaderTarget,
 }
 impl ContextApi for ObservedContext {
     fn contextBase(&self) -> &Context {
@@ -273,8 +278,7 @@ impl ContextApi for ObservedContext {
         self.inner.recordWrapImageView(id, w, h)
     }
     fn shaderTarget(&self) -> ShaderTarget {
-        // These factories prepare WebGPU/WGSL artifacts for the observed device.
-        ShaderTarget::wgsl
+        self.shader_target
     }
 }
 

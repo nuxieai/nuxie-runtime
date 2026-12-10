@@ -215,7 +215,8 @@ impl ScriptedFile {
     }
 
     /// Mint native shader compiler provenance for the exact `ShaderAsset`
-    /// registration at `index` and exact `payload` bytes on this file's VM.
+    /// registration at `index` and exact `payload` bytes on this file's VM,
+    /// refreshing that shader's VM catalog entry immediately.
     ///
     /// # Safety
     /// The caller must have established that `payload` was produced by the
@@ -236,13 +237,15 @@ impl ScriptedFile {
                 .insert(handle.clone(), (owned.clone(), proof.clone()));
             self.installed
                 .vm
-                .set_native_shader_asset_authority(handle, owned, proof);
+                .set_native_shader_asset_authority(handle.clone(), owned, proof);
         }
+        self.installed.vm.sync_native_shader_asset(&handle);
     }
 
     /// Revoke any registration-scoped native shader provenance for the
-    /// `ShaderAsset` at `index`, without affecting other shader registrations
-    /// that happen to carry identical bytes.
+    /// `ShaderAsset` at `index` and refresh its VM catalog entry immediately,
+    /// without affecting other shader registrations that happen to carry
+    /// identical bytes.
     pub fn revoke_native_shader_asset(&self, index: u32) {
         let Some(handle) = usize::try_from(index).ok().and_then(|slot| {
             self.file
@@ -257,6 +260,7 @@ impl ScriptedFile {
         self.installed
             .vm
             .revoke_native_shader_asset_authority(&handle);
+        self.installed.vm.sync_native_shader_asset(&handle);
     }
 
     fn sync_single_script_with_rollback(
@@ -356,7 +360,6 @@ impl ScriptedFile {
             .file
             .with_file_mut(|inner| inner.register_shader(name, bytes))?;
         self.revoke_native_shader_asset(index);
-        self.sync_shader_asset(index);
         Ok((index, is_new))
     }
 
@@ -384,7 +387,6 @@ impl ScriptedFile {
         } else {
             self.revoke_native_shader_asset(index);
         }
-        self.sync_shader_asset(index);
         Ok((index, is_new))
     }
 }
@@ -2707,23 +2709,334 @@ return { val = (ok_f and f.val or 0) + (ok_m and m.val or 0) }
     #[cfg(any(feature = "ore-metal-authored-msl", feature = "android-authored-wgsl"))]
     #[test]
     fn attach_to_file_with_trusted_native_shaders_mints_provenance_for_pre_registered_shaders() {
-        fn minimal_rstb_envelope(source: &[u8]) -> Vec<u8> {
+        use nuxie_render_api::{
+            ColorInt, FillRule, GpuCanvasError, GpuCanvasShader, GpuCanvasShaderProfile,
+            ImageDecodeError, PersistentFactory, RawPath, RecordingFactory, RenderBuffer,
+            RenderBufferFlags, RenderBufferType, RenderGpuCanvasShader, RenderImage, RenderPaint,
+            RenderPath, RenderShader,
+        };
+        use nuxie_runtime::page_player::{Command, CommandValue, ObjectRef};
+        use nuxie_schema::definition_by_name;
+        use std::cell::Cell;
+
+        struct DummyGpuShader(nuxie_ore_metal::gpu_resource::AnyResourceHandle);
+        impl RenderGpuCanvasShader for DummyGpuShader {
+            fn ore_shader_entry(
+                &self,
+                _stage: nuxie_render_api::GpuCanvasShaderStage,
+                _physical_entry: &str,
+            ) -> Option<nuxie_ore_metal::gpu_resource::AnyResourceHandle> {
+                Some(self.0.clone())
+            }
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+        }
+
+        struct NativeShaderProbeFactory {
+            inner: RecordingFactory,
+            shader_creations: Rc<Cell<usize>>,
+            gpu: runtime_test_support::recording_gpu::RecordingGpu,
+        }
+
+        impl Factory for NativeShaderProbeFactory {
+            fn is_render_context(&self) -> bool {
+                true
+            }
+            fn ore(&mut self) -> Option<nuxie_render_api::OreContextHandle> {
+                Some(self.gpu.context.clone())
+            }
+            fn gpu_canvas_shader_profile(&self) -> GpuCanvasShaderProfile {
+                #[cfg(feature = "ore-metal-authored-msl")]
+                {
+                    GpuCanvasShaderProfile::TrustedAppleMetal
+                }
+                #[cfg(all(
+                    not(feature = "ore-metal-authored-msl"),
+                    feature = "android-authored-wgsl"
+                ))]
+                {
+                    GpuCanvasShaderProfile::WebGpu
+                }
+            }
+            fn make_render_buffer(
+                &mut self,
+                buffer_type: RenderBufferType,
+                flags: RenderBufferFlags,
+                size_in_bytes: usize,
+            ) -> Box<dyn RenderBuffer> {
+                self.inner
+                    .make_render_buffer(buffer_type, flags, size_in_bytes)
+            }
+            fn make_linear_gradient(
+                &mut self,
+                sx: f32,
+                sy: f32,
+                ex: f32,
+                ey: f32,
+                colors: &[ColorInt],
+                stops: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner
+                    .make_linear_gradient(sx, sy, ex, ey, colors, stops)
+            }
+            fn make_radial_gradient(
+                &mut self,
+                cx: f32,
+                cy: f32,
+                radius: f32,
+                colors: &[ColorInt],
+                stops: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner
+                    .make_radial_gradient(cx, cy, radius, colors, stops)
+            }
+            fn make_render_path(
+                &mut self,
+                path: RawPath,
+                fill_rule: FillRule,
+            ) -> Box<dyn RenderPath> {
+                self.inner.make_render_path(path, fill_rule)
+            }
+            fn make_empty_render_path(&mut self) -> Box<dyn RenderPath> {
+                self.inner.make_empty_render_path()
+            }
+            fn make_render_paint(&mut self) -> Box<dyn RenderPaint> {
+                self.inner.make_render_paint()
+            }
+            fn decode_image(
+                &mut self,
+                data: &[u8],
+            ) -> std::result::Result<Box<dyn RenderImage>, ImageDecodeError> {
+                self.inner.decode_image(data)
+            }
+            fn make_gpu_canvas_shader(
+                &mut self,
+                shader: &GpuCanvasShader,
+            ) -> std::result::Result<Arc<dyn RenderGpuCanvasShader>, GpuCanvasError> {
+                let id = self.shader_creations.get() + 1;
+                self.shader_creations.set(id);
+                Ok(Arc::new(DummyGpuShader(self.gpu.shader(id as u64, shader))))
+            }
+            fn make_gpu_canvas_shader_artifact(
+                &mut self,
+                shader: &nuxie_render_api::GpuCanvasShaderArtifact,
+            ) -> std::result::Result<Arc<dyn RenderGpuCanvasShader>, GpuCanvasError> {
+                let id = self.shader_creations.get() + 1;
+                self.shader_creations.set(id);
+                let dummy = GpuCanvasShader {
+                    source: String::new(),
+                    entries: shader.entries().to_vec(),
+                    bindings: Vec::new(),
+                    binding_map_bytes: Arc::from(&[][..]),
+                    entry_binding_bytes: Arc::from(&[][..]),
+                    shader_asset_id: 0,
+                    texture_sampler_pairs: Vec::new(),
+                };
+                Ok(Arc::new(DummyGpuShader(self.gpu.shader(id as u64, &dummy))))
+            }
+        }
+
+        fn native_shader_payload() -> Vec<u8> {
+            #[cfg(feature = "ore-metal-authored-msl")]
+            {
+                runtime_test_support::authored_msl_gpu_canvas::shader_payload()
+            }
+            #[cfg(all(
+                not(feature = "ore-metal-authored-msl"),
+                feature = "android-authored-wgsl"
+            ))]
+            {
+                const WGSL: &str = r#"
+@vertex
+fn vs_main(@builtin(vertex_index) idx: u32) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+}
+@fragment
+fn fs_main() -> @location(0) vec4<f32> {
+    return vec4<f32>(1.0, 0.0, 0.0, 1.0);
+}
+"#;
+                const BINDING_MAP: &[u8] = &[
+                    0x03, 0x02, 0x0e, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                ];
+                let put_str = |buf: &mut Vec<u8>, s: &str| {
+                    buf.extend_from_slice(&(s.len() as u16).to_le_bytes());
+                    buf.extend_from_slice(s.as_bytes());
+                };
+                let mut source = vec![2, 0];
+                put_str(&mut source, "vs_main");
+                put_str(&mut source, "vs_main");
+                source.push(1);
+                put_str(&mut source, "fs_main");
+                put_str(&mut source, "fs_main");
+                source.extend_from_slice(&(WGSL.len() as u32).to_le_bytes());
+                source.extend_from_slice(WGSL.as_bytes());
+
+                let mut payload = vec![0];
+                payload.extend_from_slice(&0x5253_5442u32.to_le_bytes());
+                payload.extend_from_slice(&4u16.to_le_bytes());
+                payload.extend_from_slice(&[2, 0, 0]);
+                payload.extend_from_slice(&0u32.to_le_bytes());
+                payload.extend_from_slice(&(source.len() as u32).to_le_bytes());
+                payload.push(16);
+                payload.extend_from_slice(&(source.len() as u32).to_le_bytes());
+                payload.extend_from_slice(&(BINDING_MAP.len() as u32).to_le_bytes());
+                payload.extend(source);
+                payload.extend_from_slice(BINDING_MAP);
+                payload
+            }
+        }
+
+        fn compile_luau_envelope(source: &[u8]) -> Vec<u8> {
+            luaur_common::set_all_flags(true);
+            let mut size = 0;
+            let output = luaur_compiler::functions::luau_compile::luau_compile(
+                source.as_ptr().cast(),
+                source.len(),
+                std::ptr::null_mut(),
+                &mut size,
+            );
+            assert!(!output.is_null());
             let mut payload = vec![0];
-            payload.extend_from_slice(&0x5253_5442u32.to_le_bytes());
-            payload.extend_from_slice(&4u16.to_le_bytes());
-            payload.extend_from_slice(&[1, 0, 2]);
-            payload.extend_from_slice(&0u32.to_le_bytes());
-            payload.extend_from_slice(&(source.len() as u32).to_le_bytes());
-            payload.extend_from_slice(source);
+            // SAFETY: luaur returns a valid allocation of `size` bytes.
+            payload.extend_from_slice(unsafe { std::slice::from_raw_parts(output.cast(), size) });
             payload
         }
 
-        let mut factory =
-            nuxie_render_api::PersistentFactory::new(nuxie_render_api::RecordingFactory::new());
+        fn prop_key(owner: &str, name: &str) -> u16 {
+            let def = definition_by_name(owner).expect("schema owner");
+            std::iter::once(def)
+                .chain(
+                    def.ancestors
+                        .iter()
+                        .filter_map(|ancestor| definition_by_name(ancestor)),
+                )
+                .flat_map(|d| d.properties)
+                .find(|p| p.name == name)
+                .expect("schema property")
+                .key
+                .int
+        }
+
+        let probe_shader_lookup = |file: &RuntimeFileHandle, script_name: &str| -> bool {
+            use nuxie_runtime::page_player::{
+                DriverFault, DriverRound, HostDriver, PagePlayer, Playback, SceneObject,
+                SceneWriter, Step,
+            };
+
+            struct OneShotDriver(Option<Vec<Command>>);
+            impl HostDriver for OneShotDriver {
+                fn drive(
+                    &mut self,
+                    _round: DriverRound<'_>,
+                    scene: &mut SceneWriter<'_>,
+                ) -> std::result::Result<(), DriverFault> {
+                    if let Some(commands) = self.0.take() {
+                        let target = SceneObject::root(0);
+                        scene
+                            .apply_commands(&target, &commands)
+                            .map_err(|err| DriverFault(format!("{err:?}")))?;
+                    }
+                    Ok(())
+                }
+            }
+
+            let mut instance =
+                crate::ArtboardInstance::from_native(file.clone(), 0).expect("artboard instance");
+            let kind = |name: &str| definition_by_name(name).expect("type").type_key.int;
+            let commands = vec![
+                Command::Create {
+                    id: 1,
+                    kind: kind("LayoutComponent"),
+                    parent: Some(ObjectRef::Loaded(0)),
+                    after: None,
+                },
+                Command::Create {
+                    id: 2,
+                    kind: kind("LayoutComponentStyle"),
+                    parent: Some(ObjectRef::Id(1)),
+                    after: None,
+                },
+                Command::Set {
+                    object: ObjectRef::Id(1),
+                    property: prop_key("LayoutComponent", "styleId"),
+                    value: CommandValue::Id(ObjectRef::Id(2)),
+                },
+                Command::Create {
+                    id: 10,
+                    kind: kind("ScriptedDrawable"),
+                    parent: Some(ObjectRef::Id(1)),
+                    after: Some(ObjectRef::Id(2)),
+                },
+                Command::Set {
+                    object: ObjectRef::Id(10),
+                    property: prop_key("ScriptedDrawable", "scriptAssetId"),
+                    value: CommandValue::Asset(script_name.to_owned()),
+                },
+            ];
+            let player = PagePlayer::default();
+            player
+                .set_driver(Some(Box::new(OneShotDriver(Some(commands)))))
+                .expect("set driver");
+            let mut playback = Playback::StaticArtboard;
+            player
+                .step(&mut instance, &mut playback, Step::default(), &[], None)
+                .expect("step");
+            (0..instance.object_count())
+                .filter_map(|i| instance.object_handle(i))
+                .filter_map(|obj| {
+                    obj.with_downcast::<crate::ScriptedDrawable, _>(|drawable| {
+                        drawable.scripted.self_ref() != 0
+                    })
+                })
+                .any(|ok| ok)
+        };
+
+        let shader_creations = Rc::new(Cell::new(0));
+        let gpu = {
+            #[cfg(feature = "ore-metal-authored-msl")]
+            {
+                runtime_test_support::recording_gpu::RecordingGpu::with_shader_target(
+                    nuxie_ore_metal::context::ShaderTarget::msl,
+                )
+            }
+            #[cfg(all(
+                not(feature = "ore-metal-authored-msl"),
+                feature = "android-authored-wgsl"
+            ))]
+            {
+                runtime_test_support::recording_gpu::RecordingGpu::new()
+            }
+        };
+        let mut factory = PersistentFactory::new(NativeShaderProbeFactory {
+            inner: RecordingFactory::new(),
+            shader_creations: Rc::clone(&shader_creations),
+            gpu,
+        });
         let file = crate::new_empty_native(&mut factory, 64.0, 64.0, None).expect("empty file");
-        let shader_bytes = minimal_rstb_envelope(b"shader_shared");
+        let shader_bytes = native_shader_payload();
+        let probe_a_script = compile_luau_envelope(
+            br#"
+return function(context)
+    local shader = context:shader("a.wgsl")
+    assert(shader ~= nil, "a.wgsl requires native shader provenance")
+    return { draw = function(self, renderer) end }
+end
+"#,
+        );
+        let probe_b_script = compile_luau_envelope(
+            br#"
+return function(context)
+    local shader = context:shader("b.wgsl")
+    assert(shader ~= nil, "b.wgsl requires native shader provenance")
+    return { draw = function(self, renderer) end }
+end
+"#,
+        );
+
         let (index_a, index_b) = file.with_file_mut(|inner| {
-            // SAFETY: test-owned synthetic RSTB envelopes.
+            // SAFETY: test-owned synthetic RSTB/Luau envelopes.
             unsafe {
                 let (index_a, _) = inner
                     .register_shader_with_host_authorization("a.wgsl", &shader_bytes)
@@ -2731,11 +3044,26 @@ return { val = (ok_f and f.val or 0) + (ok_m and m.val or 0) }
                 let (index_b, _) = inner
                     .register_shader_with_host_authorization("b.wgsl", &shader_bytes)
                     .expect("register shader b");
+                inner
+                    .register_script_with_host_authorization("ProbeA", &probe_a_script)
+                    .expect("register ProbeA");
+                inner
+                    .register_script_with_host_authorization("ProbeB", &probe_b_script)
+                    .expect("register ProbeB");
                 (index_a, index_b)
             }
         });
         let handle_a = file.with_file(|inner| inner.assets()[index_a as usize].clone());
         let handle_b = file.with_file(|inner| inner.assets()[index_b as usize].clone());
+
+        let logs = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let logs_sink = Arc::clone(&logs);
+        let log_sink: nuxie_scripting::vm::ScriptingLogSink = Arc::new(move |_level, line| {
+            logs_sink
+                .lock()
+                .expect("logs")
+                .push(String::from_utf8_lossy(line).into_owned());
+        });
 
         // SAFETY: test asserts synthetic provenance for `index_a` only, even
         // though `index_b` carries identical bytes.
@@ -2745,37 +3073,47 @@ return { val = (ok_f and f.val or 0) + (ok_m and m.val or 0) }
                 Arc::new(NoopScriptHostExtension),
                 ScriptExecutionLimits::new(),
                 None,
-                None,
+                Some(log_sink),
                 [(index_a, shader_bytes.as_slice())],
             )
         }
         .expect("attach with trusted native shader");
 
-        {
-            let authorities = scripted.installed.shader_authorities.borrow();
-            assert!(
-                authorities.contains_key(&handle_a),
-                "pre-authorized shader handle must receive provenance before sync"
-            );
-            assert!(
-                !authorities.contains_key(&handle_b),
-                "sibling shader sharing identical bytes must not inherit provenance"
-            );
-        }
+        assert!(
+            probe_shader_lookup(&file, "ProbeA"),
+            "pre-authorized index_a must resolve via context:shader('a.wgsl'); logs={:?}",
+            logs.lock().expect("logs")
+        );
+        assert!(
+            !probe_shader_lookup(&file, "ProbeB"),
+            "sibling index_b sharing identical bytes must not resolve via context:shader('b.wgsl')"
+        );
 
-        // Authorizing `index_b` and then revoking `index_a` must revoke only `handle_a`.
+        // Authorizing `index_b` directly (without a separate `sync_shader_asset`)
+        // must make a fresh `context:shader('b.wgsl')` lookup succeed immediately.
         // SAFETY: test asserts synthetic provenance for `index_b`.
         unsafe { scripted.authorize_native_shader_asset(index_b, &shader_bytes) };
+        assert!(
+            probe_shader_lookup(&file, "ProbeB"),
+            "authorize_native_shader_asset must refresh catalog entry immediately"
+        );
+
+        // Revoking `index_a` directly (without a separate `sync_shader_asset`)
+        // must make a fresh `context:shader('a.wgsl')` lookup refuse immediately,
+        // while sibling `index_b` continues to resolve.
         scripted.revoke_native_shader_asset(index_a);
+        assert!(
+            !probe_shader_lookup(&file, "ProbeA"),
+            "revoke_native_shader_asset must refresh catalog entry immediately so context:shader('a.wgsl') returns nil"
+        );
+        assert!(
+            probe_shader_lookup(&file, "ProbeB"),
+            "revoking index_a must preserve sibling index_b lookup"
+        );
         let authorities = scripted.installed.shader_authorities.borrow();
-        assert!(
-            !authorities.contains_key(&handle_a),
-            "revoking index_a must clear handle_a provenance"
-        );
-        assert!(
-            authorities.contains_key(&handle_b),
-            "revoking index_a must preserve sibling handle_b provenance"
-        );
+        assert!(!authorities.contains_key(&handle_a));
+        assert!(authorities.contains_key(&handle_b));
+        assert!(shader_creations.get() >= 3);
     }
 }
 

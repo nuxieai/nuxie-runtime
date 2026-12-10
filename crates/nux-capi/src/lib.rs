@@ -2734,7 +2734,6 @@ pub(crate) unsafe fn register_shader_with_authority_unguarded(
                 // registration entrypoint asserting exporter provenance for
                 // these exact bytes.
                 unsafe { scripted.authorize_native_shader_asset(index, bytes) };
-                scripted.sync_shader_asset(index);
             } else {
                 file.pending_native_shader_payloads
                     .insert(index, Arc::from(bytes));
@@ -2746,7 +2745,6 @@ pub(crate) unsafe fn register_shader_with_authority_unguarded(
         #[cfg(feature = "scripting")]
         if let Some(scripted) = file.scripted.as_ref() {
             scripted.revoke_native_shader_asset(index);
-            scripted.sync_shader_asset(index);
         }
         Ok(())
     }) {

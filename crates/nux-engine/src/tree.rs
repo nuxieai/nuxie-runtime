@@ -38,13 +38,28 @@ pub enum NodeKind {
     Weight = 25,
     Constraint = 26,
     PathVertex = 27,
+    Gradient = 28,
+    GradientStop = 29,
+    Feather = 30,
+    TrimPath = 31,
+    DashPath = 32,
+    Dash = 33,
+    BoxBorder = 34,
+    BoxShadow = 35,
+    BoxGradient = 36,
+    TextDecoration = 37,
 }
 
 impl NodeKind {
     /// Classify a schema type key into a compact [`NodeKind`].
     pub fn from_schema_type_key(type_key: u16) -> Option<Self> {
-        if type_key == nux_kernels::css_layout::keys::LAYOUT_CSS_STYLE {
-            return Some(Self::CssStyle);
+        match type_key {
+            nux_kernels::css_layout::keys::LAYOUT_CSS_STYLE => return Some(Self::CssStyle),
+            nux_kernels::css_layout::keys::BOX_BORDER => return Some(Self::BoxBorder),
+            nux_kernels::css_layout::keys::BOX_GRADIENT => return Some(Self::BoxGradient),
+            nux_kernels::css_layout::keys::BOX_SHADOW => return Some(Self::BoxShadow),
+            60002 => return Some(Self::TextDecoration),
+            _ => {}
         }
         let def = nuxie_schema::definition_by_type_key(type_key)?;
         if def.is_a("Artboard") {
@@ -101,7 +116,25 @@ impl NodeKind {
         if def.is_a("SolidColor") {
             return Some(Self::PaintColor);
         }
-        if def.is_a("ShapePaint") || def.is_a("LinearGradient") {
+        if def.is_a("LinearGradient") || def.is_a("RadialGradient") {
+            return Some(Self::Gradient);
+        }
+        if def.is_a("GradientStop") {
+            return Some(Self::GradientStop);
+        }
+        if def.is_a("Feather") {
+            return Some(Self::Feather);
+        }
+        if def.is_a("TrimPath") {
+            return Some(Self::TrimPath);
+        }
+        if def.is_a("DashPath") {
+            return Some(Self::DashPath);
+        }
+        if def.is_a("Dash") {
+            return Some(Self::Dash);
+        }
+        if def.is_a("ShapePaint") {
             return Some(Self::Paint);
         }
         if def.is_a("TextValueRun") {

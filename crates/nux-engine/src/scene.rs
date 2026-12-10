@@ -25,10 +25,10 @@ use crate::rig::{ConstraintKind, RigSolveStats, RigTable, TYPE_IK_CONSTRAINT, TY
 use crate::scroll::{ScrollAdvanceStats, ScrollTable};
 use crate::semantics::{SemanticNodeSnapshot, SemanticsTable};
 use crate::shape::{
-    PaintKind, PaintOwner, PathKind, ShapeRebuildStats, ShapeTable, TYPE_FILL, TYPE_STROKE,
-    VertexKind,
+    PaintKind, PaintOwner, PathKind, ShapeRebuildStats, ShapeTable, TYPE_FILL,
+    TYPE_RADIAL_GRADIENT, TYPE_STROKE, VertexKind,
 };
-use crate::text::{TextRebuildStats, TextTable};
+use crate::text::{PROP_TEXT_DECORATION_LINE, TextRebuildStats, TextTable};
 use crate::transform::TransformTable;
 use crate::tree::{DirtyBits, NodeFlags, NodeKind, TreeTable};
 
@@ -399,7 +399,14 @@ impl Scene {
 
     /// Reverse paint-order hit-test at artboard point `(x, y)`.
     pub fn hit_test(&self, x: f32, y: f32) -> Option<NodeIdx> {
-        InputTable::hit_test(&self.tree, &self.transforms, &self.layout, x, y)
+        InputTable::hit_test(
+            &self.tree,
+            &self.transforms,
+            &self.layout,
+            &self.texts,
+            x,
+            y,
+        )
     }
 
     /// Dispatch pointer down at `(x, y)`.
@@ -408,6 +415,7 @@ impl Scene {
             &self.tree,
             &self.transforms,
             &self.layout,
+            &self.texts,
             &mut self.scrolls,
             x,
             y,
@@ -420,6 +428,7 @@ impl Scene {
             &self.tree,
             &self.transforms,
             &self.layout,
+            &self.texts,
             &mut self.scrolls,
             x,
             y,
@@ -433,6 +442,7 @@ impl Scene {
             &self.tree,
             &self.transforms,
             &self.layout,
+            &self.texts,
             &mut self.scrolls,
             x,
             y,
@@ -1210,6 +1220,73 @@ impl Scene {
                                     .set_payload(node_id.idx, self.tree.payload(parent_idx));
                             }
                         }
+                        NodeKind::Gradient => {
+                            if let Some(paint_id) =
+                                ShapeTable::find_enclosing_paint(&self.tree, parent_idx)
+                            {
+                                self.shapes
+                                    .attach_gradient(paint_id, kind == TYPE_RADIAL_GRADIENT);
+                                self.tree.set_payload(node_id.idx, paint_id.0);
+                            }
+                        }
+                        NodeKind::GradientStop => {
+                            if let Some(paint_id) =
+                                ShapeTable::find_enclosing_paint(&self.tree, parent_idx)
+                            {
+                                self.shapes.add_gradient_stop(paint_id, node_id.idx);
+                                self.tree.set_payload(node_id.idx, paint_id.0);
+                            }
+                        }
+                        NodeKind::Feather => {
+                            if let Some(paint_id) =
+                                ShapeTable::find_enclosing_paint(&self.tree, parent_idx)
+                            {
+                                self.shapes.attach_feather(paint_id);
+                                self.tree.set_payload(node_id.idx, paint_id.0);
+                            }
+                        }
+                        NodeKind::TrimPath => {
+                            if let Some(paint_id) =
+                                ShapeTable::find_enclosing_paint(&self.tree, parent_idx)
+                            {
+                                self.shapes.attach_trim(paint_id);
+                                self.tree.set_payload(node_id.idx, paint_id.0);
+                            }
+                        }
+                        NodeKind::DashPath => {
+                            if let Some(paint_id) =
+                                ShapeTable::find_enclosing_paint(&self.tree, parent_idx)
+                            {
+                                self.shapes.attach_dash_path(paint_id);
+                                self.tree.set_payload(node_id.idx, paint_id.0);
+                            }
+                        }
+                        NodeKind::Dash => {
+                            if let Some(paint_id) =
+                                ShapeTable::find_enclosing_paint(&self.tree, parent_idx)
+                            {
+                                self.shapes.add_dash(paint_id, node_id.idx);
+                                self.tree.set_payload(node_id.idx, paint_id.0);
+                            }
+                        }
+                        NodeKind::BoxBorder | NodeKind::BoxShadow | NodeKind::BoxGradient => {
+                            if let Some(paint_id) =
+                                ShapeTable::find_enclosing_paint(&self.tree, parent_idx)
+                            {
+                                self.tree.set_payload(node_id.idx, paint_id.0);
+                            }
+                        }
+                        NodeKind::Clip => {
+                            let clip_id = self.draw_order.alloc_clip(node_id.idx, parent_idx);
+                            self.tree.set_payload(node_id.idx, clip_id);
+                        }
+                        NodeKind::TextDecoration => {
+                            if let Some(owner_style) =
+                                TextTable::find_enclosing_style(&self.tree, parent_idx)
+                            {
+                                self.tree.set_payload(node_id.idx, owner_style.0);
+                            }
+                        }
                         NodeKind::Text => {
                             let text_id = self.texts.alloc_text(node_id.idx);
                             self.tree.set_payload(node_id.idx, text_id.0);
@@ -1520,6 +1597,9 @@ impl Scene {
         for &(r_idx, maybe_cid) in &self.retire_scratch {
             self.follow_sources.remove(&r_idx);
             self.input.on_node_retired(r_idx);
+            if self.tree.flags(r_idx).contains(NodeFlags::IS_STACKING_CTX) {
+                self.draw_order.retire_ctx(self.tree.stacking_ctx(r_idx));
+            }
             match self.tree.kind(r_idx) {
                 NodeKind::Box => {
                     self.layout.retire_box(BoxId(self.tree.payload(r_idx)));
@@ -1600,6 +1680,9 @@ impl Scene {
                     self.shapes
                         .retire_vertex(VertexId(self.tree.payload(r_idx)));
                 }
+                NodeKind::Clip => {
+                    self.draw_order.retire_clip(self.tree.payload(r_idx));
+                }
                 _ => {}
             }
             if let Some(cid) = maybe_cid {
@@ -1612,6 +1695,54 @@ impl Scene {
 
     fn mark_stacking_ctx_dirty(&mut self, ctx: StackingCtxId) {
         self.draw_order.mark_dirty(ctx);
+    }
+
+    /// Ensure `owner_node` owns a dedicated `StackingCtxId` when CSS `z-index` or
+    /// `fadeOutside` requires out-of-flow stacking order, and update its sort key.
+    fn sync_box_stacking_ctx(&mut self, owner_node: NodeIdx, owner_box: BoxId) {
+        let z_opt = self.layout.z_index(owner_box);
+        let fade_outside = self.layout.fade_outside(owner_box);
+        let above_rank = self.layout.above_rank(owner_box);
+        let needs_ctx = z_opt.is_some() || fade_outside > 0;
+        let z_index = z_opt.unwrap_or(0);
+
+        let parent = self.tree.parent(owner_node);
+        let parent_ctx = if parent.is_some() {
+            self.tree.stacking_ctx(parent)
+        } else {
+            StackingCtxId::ROOT
+        };
+
+        let already = self
+            .tree
+            .flags(owner_node)
+            .contains(NodeFlags::IS_STACKING_CTX);
+        if needs_ctx {
+            if !already {
+                let new_ctx =
+                    self.draw_order
+                        .alloc_ctx(owner_node, z_index, fade_outside, above_rank);
+                if let Some(flags) = self.tree.flags.get_mut(owner_node.as_usize()) {
+                    flags.insert(NodeFlags::IS_STACKING_CTX);
+                }
+                propagate_stacking_ctx(&mut self.tree, owner_node, new_ctx);
+                self.draw_order.mark_dirty(new_ctx);
+            } else {
+                let ctx = self.tree.stacking_ctx(owner_node);
+                self.draw_order
+                    .set_ctx_order(ctx, z_index, fade_outside, above_rank);
+                self.draw_order.mark_dirty(ctx);
+            }
+            self.draw_order.mark_dirty(parent_ctx);
+        } else if already {
+            let old_ctx = self.tree.stacking_ctx(owner_node);
+            if let Some(flags) = self.tree.flags.get_mut(owner_node.as_usize()) {
+                flags.remove(NodeFlags::IS_STACKING_CTX);
+            }
+            propagate_stacking_ctx(&mut self.tree, owner_node, parent_ctx);
+            self.draw_order.retire_ctx(old_ctx);
+            self.draw_order.mark_dirty(parent_ctx);
+        }
     }
 
     fn apply_property(&mut self, idx: NodeIdx, property: u16, value: BorrowedValue<'_>) -> bool {
@@ -1650,12 +1781,97 @@ impl Scene {
                         let ctx = self.tree.stacking_ctx(idx);
                         self.mark_stacking_ctx_dirty(ctx);
                     }
+                    if matches!(
+                        property,
+                        css_keys::Z_INDEX_KIND
+                            | css_keys::Z_INDEX
+                            | css_keys::FADE_OUTSIDE
+                            | css_keys::ABOVE_RANK
+                    ) {
+                        let owner_node = self.tree.parent(idx);
+                        if owner_node.is_some() && owner_node != NodeIdx::ROOT {
+                            self.sync_box_stacking_ctx(owner_node, owner_box);
+                        }
+                    }
                 }
                 return changed;
             }
             NodeKind::Paint | NodeKind::PaintColor => {
                 let paint_id = PaintId(self.tree.payload(idx));
                 return self.shapes.set_paint_property(paint_id, property, value);
+            }
+            NodeKind::Gradient | NodeKind::BoxGradient => {
+                let paint_id = PaintId(self.tree.payload(idx));
+                return self.shapes.set_gradient_property(paint_id, property, value);
+            }
+            NodeKind::GradientStop => {
+                let paint_id = PaintId(self.tree.payload(idx));
+                return self
+                    .shapes
+                    .set_gradient_stop_property(paint_id, idx, property, value);
+            }
+            NodeKind::Feather => {
+                let paint_id = PaintId(self.tree.payload(idx));
+                return self.shapes.set_feather_property(paint_id, property, value);
+            }
+            NodeKind::TrimPath => {
+                let paint_id = PaintId(self.tree.payload(idx));
+                return self.shapes.set_trim_property(paint_id, property, value);
+            }
+            NodeKind::DashPath => {
+                let paint_id = PaintId(self.tree.payload(idx));
+                return self
+                    .shapes
+                    .set_dash_path_property(paint_id, property, value);
+            }
+            NodeKind::Dash => {
+                let paint_id = PaintId(self.tree.payload(idx));
+                return self
+                    .shapes
+                    .set_dash_property(paint_id, idx, property, value);
+            }
+            NodeKind::BoxBorder => {
+                let paint_id = PaintId(self.tree.payload(idx));
+                return self
+                    .shapes
+                    .set_box_border_property(paint_id, property, value);
+            }
+            NodeKind::BoxShadow => {
+                let paint_id = PaintId(self.tree.payload(idx));
+                return self
+                    .shapes
+                    .set_box_shadow_property(paint_id, property, value);
+            }
+            NodeKind::Clip => {
+                let clip_id = self.tree.payload(idx);
+                let resolved = match value {
+                    BorrowedValue::Id(r) => self.resolve_ref(r),
+                    _ => None,
+                };
+                if self
+                    .draw_order
+                    .set_clip_property(clip_id, property, value, resolved)
+                {
+                    let ctx = self.tree.stacking_ctx(idx);
+                    self.mark_stacking_ctx_dirty(ctx);
+                    return true;
+                }
+                return false;
+            }
+            NodeKind::TextDecoration => {
+                if property == PROP_TEXT_DECORATION_LINE
+                    && let BorrowedValue::Unsigned(line) = value
+                {
+                    let style_id = TextStyleId(self.tree.payload(idx));
+                    if self
+                        .texts
+                        .set_style_decoration_line(style_id, line)
+                        .is_some()
+                    {
+                        return true;
+                    }
+                }
+                return false;
             }
             NodeKind::Path => {
                 let path_id = PathId(self.tree.payload(idx));
@@ -1692,6 +1908,12 @@ impl Scene {
                     self.texts
                         .set_run_property(run_id, property, value, resolved_style)
                 {
+                    if property == crate::text::PROP_TEXT_RUN_PRESSABLE
+                        && let BorrowedValue::Bool(b) = value
+                        && let Some(flags) = self.tree.flags.get_mut(idx.as_usize())
+                    {
+                        flags.set(NodeFlags::PRESSABLE, b);
+                    }
                     if let Some(text_node) = self.texts.text(owner_text).map(|t| t.node) {
                         self.layout.mark_leaf_dirty(text_node);
                     }
@@ -1975,6 +2197,31 @@ impl Scene {
 impl Default for Scene {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+fn propagate_stacking_ctx(tree: &mut TreeTable, root: NodeIdx, ctx: StackingCtxId) {
+    if let Some(slot) = tree.stacking_ctx.get_mut(root.as_usize()) {
+        *slot = ctx;
+    }
+    let mut stack = Vec::new();
+    let mut child = tree.first_child(root);
+    while child.is_some() {
+        stack.push(child);
+        child = tree.next_sibling(child);
+    }
+    while let Some(node) = stack.pop() {
+        if tree.flags(node).contains(NodeFlags::IS_STACKING_CTX) {
+            continue;
+        }
+        if let Some(slot) = tree.stacking_ctx.get_mut(node.as_usize()) {
+            *slot = ctx;
+        }
+        let mut c = tree.first_child(node);
+        while c.is_some() {
+            stack.push(c);
+            c = tree.next_sibling(c);
+        }
     }
 }
 
@@ -3320,5 +3567,272 @@ mod tests {
             rec.contains("drawPath ") && rec.contains("color=0xff112233"),
             "expected skinned PointsPath drawPath:\n{rec}"
         );
+    }
+
+    #[test]
+    fn parity1_gradients_feather_trim_and_dash_effects() {
+        use crate::shape::{
+            PROP_DASH_LENGTH, PROP_FEATHER_OFFSET_X, PROP_FEATHER_OFFSET_Y, PROP_FEATHER_STRENGTH,
+            PROP_GRADIENT_END_X, PROP_GRADIENT_END_Y, PROP_GRADIENT_START_X, PROP_GRADIENT_START_Y,
+            PROP_GRADIENT_STOP_COLOR, PROP_GRADIENT_STOP_POSITION, PROP_PATH_HEIGHT,
+            PROP_PATH_WIDTH, PROP_SOLID_COLOR_VALUE, PROP_STROKE_THICKNESS, PROP_TRIM_END,
+            PROP_TRIM_START, TYPE_DASH, TYPE_DASH_PATH, TYPE_FEATHER, TYPE_FILL,
+            TYPE_GRADIENT_STOP, TYPE_LINEAR_GRADIENT, TYPE_RECTANGLE, TYPE_SHAPE, TYPE_SOLID_COLOR,
+            TYPE_STROKE, TYPE_TRIM_PATH,
+        };
+        use nuxie_render_api::RecordingFactory;
+
+        let mut scene = Scene::with_size(200.0, 200.0);
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            // Shape 1: Rectangle with LinearGradient + Feather (offset 4, 6; strength 8)
+            .create(2, TYPE_SHAPE, Some(ObjectRef::Id(1)), None)
+            .create(3, TYPE_RECTANGLE, Some(ObjectRef::Id(2)), None)
+            .set_number(ObjectRef::Id(3), PROP_PATH_WIDTH, 100.0)
+            .set_number(ObjectRef::Id(3), PROP_PATH_HEIGHT, 60.0)
+            .create(4, TYPE_FILL, Some(ObjectRef::Id(2)), None)
+            .create(5, TYPE_LINEAR_GRADIENT, Some(ObjectRef::Id(4)), None)
+            .set_number(ObjectRef::Id(5), PROP_GRADIENT_START_X, 0.0)
+            .set_number(ObjectRef::Id(5), PROP_GRADIENT_START_Y, 0.0)
+            .set_number(ObjectRef::Id(5), PROP_GRADIENT_END_X, 100.0)
+            .set_number(ObjectRef::Id(5), PROP_GRADIENT_END_Y, 0.0)
+            .create(6, TYPE_GRADIENT_STOP, Some(ObjectRef::Id(5)), None)
+            .set_number(ObjectRef::Id(6), PROP_GRADIENT_STOP_POSITION, 0.0)
+            .set_color(ObjectRef::Id(6), PROP_GRADIENT_STOP_COLOR, 0xffff_0000)
+            .create(
+                7,
+                TYPE_GRADIENT_STOP,
+                Some(ObjectRef::Id(5)),
+                Some(ObjectRef::Id(6)),
+            )
+            .set_number(ObjectRef::Id(7), PROP_GRADIENT_STOP_POSITION, 1.0)
+            .set_color(ObjectRef::Id(7), PROP_GRADIENT_STOP_COLOR, 0xff00_00ff)
+            .create(8, TYPE_FEATHER, Some(ObjectRef::Id(4)), None)
+            .set_number(ObjectRef::Id(8), PROP_FEATHER_STRENGTH, 8.0)
+            .set_number(ObjectRef::Id(8), PROP_FEATHER_OFFSET_X, 4.0)
+            .set_number(ObjectRef::Id(8), PROP_FEATHER_OFFSET_Y, 6.0)
+            // Stroke on same shape with TrimPath (0..0.5) + DashPath (10px dash, 5px gap)
+            .create(
+                9,
+                TYPE_STROKE,
+                Some(ObjectRef::Id(2)),
+                Some(ObjectRef::Id(4)),
+            )
+            .set_number(ObjectRef::Id(9), PROP_STROKE_THICKNESS, 2.0)
+            .create(10, TYPE_SOLID_COLOR, Some(ObjectRef::Id(9)), None)
+            .set_color(ObjectRef::Id(10), PROP_SOLID_COLOR_VALUE, 0xff00_ff00)
+            .create(11, TYPE_TRIM_PATH, Some(ObjectRef::Id(9)), None)
+            .set_number(ObjectRef::Id(11), PROP_TRIM_START, 0.0)
+            .set_number(ObjectRef::Id(11), PROP_TRIM_END, 0.5)
+            .create(12, TYPE_DASH_PATH, Some(ObjectRef::Id(9)), None)
+            .create(13, TYPE_DASH, Some(ObjectRef::Id(12)), None)
+            .set_number(ObjectRef::Id(13), PROP_DASH_LENGTH, 10.0)
+            .create(
+                14,
+                TYPE_DASH,
+                Some(ObjectRef::Id(12)),
+                Some(ObjectRef::Id(13)),
+            )
+            .set_number(ObjectRef::Id(14), PROP_DASH_LENGTH, 5.0);
+
+        scene.apply_command_buffer(&b.finish()).expect("visual fx");
+        scene.advance(0.0);
+
+        let mut factory = RecordingFactory::new();
+        let mut renderer = factory.make_renderer();
+        let stats = scene.draw(&mut renderer, &mut factory);
+        assert_eq!(stats.draw.shapes_drawn, 1);
+
+        let rec = factory.canonical_recording().stream().to_owned();
+        assert!(
+            rec.contains("feather=8") && rec.contains("shader="),
+            "expected feathered gradient fill in recording:\n{rec}"
+        );
+        assert!(
+            rec.contains("transform matrix=[1,0,0,1,4,6]"),
+            "expected feather offset transform (4, 6) in recording:\n{rec}"
+        );
+        // Dashed + trimmed stroke emits multiple `move` segments instead of a single closed rect!
+        let stroke_line = rec
+            .lines()
+            .find(|l| l.contains("style=stroke") && l.contains("color=0xff00ff00"))
+            .expect("dashed trimmed stroke drawPath");
+        assert!(
+            stroke_line.matches("move").count() >= 4,
+            "expected multiple dashed segments in trimmed stroke:\n{stroke_line}"
+        );
+    }
+
+    #[test]
+    fn parity1_clipping_shape_and_z_index_stacking_order() {
+        use crate::draw_order::{PROP_CLIP_SOURCE_ID, TYPE_CLIPPING_SHAPE};
+        use crate::shape::{
+            PROP_PATH_HEIGHT, PROP_PATH_WIDTH, PROP_SOLID_COLOR_VALUE, TYPE_ELLIPSE, TYPE_FILL,
+            TYPE_SHAPE, TYPE_SOLID_COLOR,
+        };
+        use nuxie_render_api::RecordingFactory;
+
+        let mut scene = Scene::with_size(200.0, 200.0);
+        let mut b = NxcbBuilder::new();
+        // Clip source circle shape + three z-indexed boxes created in order [z=10, z=-1, z=0].
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, TYPE_SHAPE, Some(ObjectRef::Id(1)), None)
+            .create(3, TYPE_ELLIPSE, Some(ObjectRef::Id(2)), None)
+            .set_number(ObjectRef::Id(3), PROP_PATH_WIDTH, 80.0)
+            .set_number(ObjectRef::Id(3), PROP_PATH_HEIGHT, 80.0)
+            // Box A: z-index = 10 (red)
+            .create(
+                10,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Id(1)),
+                Some(ObjectRef::Id(2)),
+            )
+            .create(
+                11,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(10)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 50.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 50.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::Z_INDEX_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::Z_INDEX, 10.0)
+            .create(12, TYPE_FILL, Some(ObjectRef::Id(10)), None)
+            .create(13, TYPE_SOLID_COLOR, Some(ObjectRef::Id(12)), None)
+            .set_color(ObjectRef::Id(13), PROP_SOLID_COLOR_VALUE, 0xffff_0000)
+            // Box B: z-index = -1 (green), clipped by ClippingShape referencing shape 2!
+            .create(
+                20,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Id(1)),
+                Some(ObjectRef::Id(10)),
+            )
+            .create(
+                21,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(20)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(21), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(21), css_keys::WIDTH_KIND + 1, 50.0)
+            .set_unsigned(ObjectRef::Id(21), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(21), css_keys::HEIGHT_KIND + 1, 50.0)
+            .set_unsigned(ObjectRef::Id(21), css_keys::Z_INDEX_KIND, 1)
+            .set_number(ObjectRef::Id(21), css_keys::Z_INDEX, -1.0)
+            .create(22, TYPE_FILL, Some(ObjectRef::Id(20)), None)
+            .create(23, TYPE_SOLID_COLOR, Some(ObjectRef::Id(22)), None)
+            .set_color(ObjectRef::Id(23), PROP_SOLID_COLOR_VALUE, 0xff00_ff00)
+            .create(24, TYPE_CLIPPING_SHAPE, Some(ObjectRef::Id(20)), None)
+            .set_id(ObjectRef::Id(24), PROP_CLIP_SOURCE_ID, ObjectRef::Id(2))
+            // Box C: z-index = auto/0 (blue)
+            .create(
+                30,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Id(1)),
+                Some(ObjectRef::Id(20)),
+            )
+            .create(
+                31,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(30)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(31), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(31), css_keys::WIDTH_KIND + 1, 50.0)
+            .set_unsigned(ObjectRef::Id(31), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(31), css_keys::HEIGHT_KIND + 1, 50.0)
+            .create(32, TYPE_FILL, Some(ObjectRef::Id(30)), None)
+            .create(33, TYPE_SOLID_COLOR, Some(ObjectRef::Id(32)), None)
+            .set_color(ObjectRef::Id(33), PROP_SOLID_COLOR_VALUE, 0xff00_00ff);
+
+        scene.apply_command_buffer(&b.finish()).expect("z-index");
+        scene.advance(0.0);
+
+        let mut factory = RecordingFactory::new();
+        let mut renderer = factory.make_renderer();
+        let stats = scene.draw(&mut renderer, &mut factory);
+        assert_eq!(stats.draw.boxes_drawn, 3);
+        assert!(stats.draw.clips_pushed >= 1, "expected ClippingShape clip");
+
+        let rec = factory.canonical_recording().stream().to_owned();
+        let pos_green = rec.find("color=0xff00ff00").expect("green z=-1");
+        let pos_blue = rec.find("color=0xff0000ff").expect("blue z=0");
+        let pos_red = rec.find("color=0xffff0000").expect("red z=10");
+        assert!(
+            pos_green < pos_blue && pos_blue < pos_red,
+            "expected paint order z=-1 (green) < z=0 (blue) < z=10 (red):\n{rec}"
+        );
+    }
+
+    #[test]
+    fn parity1_text_decorations_caret_selection_and_pressable_run() {
+        use crate::shape::{PROP_SOLID_COLOR_VALUE, TYPE_FILL, TYPE_SOLID_COLOR};
+        use crate::text::{
+            PROP_TEXT_DECORATION_LINE, PROP_TEXT_RUN_PRESSABLE, PROP_TEXT_RUN_STYLE_ID,
+            PROP_TEXT_RUN_TEXT, PROP_TEXT_STYLE_FONT_SIZE, TYPE_TEXT, TYPE_TEXT_RUN,
+            TYPE_TEXT_STYLE, TYPE_TEXT_STYLE_DECORATION,
+        };
+        use nuxie_render_api::RecordingFactory;
+
+        let font = nux_kernels::text::font_hb::HbFont::decode(include_bytes!(
+            "../../../fixtures/fonts/roboto-input.ttf"
+        ))
+        .expect("decode roboto font");
+
+        let mut scene = Scene::with_size(300.0, 120.0);
+        scene.set_default_font(font);
+
+        let mut b = NxcbBuilder::new();
+        // Pressable outer box containing Text with a pressable underlined run ("Click")!
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 60.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::PRESSABLE, 1)
+            .create(3, TYPE_TEXT, Some(ObjectRef::Id(1)), None)
+            .create(4, TYPE_TEXT_STYLE, Some(ObjectRef::Id(3)), None)
+            .set_number(ObjectRef::Id(4), PROP_TEXT_STYLE_FONT_SIZE, 20.0)
+            .create(5, TYPE_FILL, Some(ObjectRef::Id(4)), None)
+            .create(6, TYPE_SOLID_COLOR, Some(ObjectRef::Id(5)), None)
+            .set_color(ObjectRef::Id(6), PROP_SOLID_COLOR_VALUE, 0xff11_1111)
+            .create(7, TYPE_TEXT_STYLE_DECORATION, Some(ObjectRef::Id(4)), None)
+            .set_unsigned(ObjectRef::Id(7), PROP_TEXT_DECORATION_LINE, 3) // underline + strike
+            .create(8, TYPE_TEXT_RUN, Some(ObjectRef::Id(3)), None)
+            .set_id(ObjectRef::Id(8), PROP_TEXT_RUN_STYLE_ID, ObjectRef::Id(4))
+            .set_text(ObjectRef::Id(8), PROP_TEXT_RUN_TEXT, "Click here")
+            .set_bool(ObjectRef::Id(8), PROP_TEXT_RUN_PRESSABLE, true);
+
+        scene.apply_command_buffer(&b.finish()).expect("text fx");
+        scene.advance(0.0);
+
+        let mut factory = RecordingFactory::new();
+        let mut renderer = factory.make_renderer();
+        let draw = scene.draw(&mut renderer, &mut factory);
+        assert_eq!(draw.draw.texts_drawn, 1);
+
+        let text_idx = scene.resolve_ref(ObjectRef::Id(3)).expect("text");
+        let run_idx = scene.resolve_ref(ObjectRef::Id(8)).expect("run");
+        let text_id = TextId(scene.tree.payload(text_idx));
+
+        // Caret & selection geometry computed directly from shaped lines.
+        let c0 = scene.texts.caret_rect(text_id, 0).expect("caret 0");
+        let c5 = scene.texts.caret_rect(text_id, 5).expect("caret 5");
+        assert!(c5.min_x > c0.min_x);
+        let sel = scene.texts.selection_rects(text_id, 0, 5);
+        assert_eq!(sel.len(), 1);
+        assert!(sel[0].width() > 20.0);
+
+        // Pressable TextValueRun takes presses BEFORE its enclosing pressable box!
+        let mid_x = (sel[0].min_x + sel[0].max_x) * 0.5;
+        let mid_y = (sel[0].min_y + sel[0].max_y) * 0.5;
+        let down = scene.pointer_down(mid_x, mid_y);
+        assert_eq!(down.hit, Some(run_idx));
+        assert_eq!(down.pressed_node, Some(run_idx));
+        let up = scene.pointer_up(mid_x, mid_y);
+        assert_eq!(up.clicked_node, Some(run_idx));
     }
 }

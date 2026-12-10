@@ -5,10 +5,11 @@ use nux_kernels::css_layout::paint::overflow_clip_contains;
 use nux_kernels::math::{aabb::Aabb, mat2d::Mat2D, vec2d::Vec2D};
 use nuxie_render_api::ColorInt;
 
-use crate::id::{BoxId, DragId, NodeIdx, ScrollId, TextInputId};
+use crate::id::{BoxId, DragId, NodeIdx, ScrollId, TextId, TextInputId};
 use crate::layout::LayoutTable;
 use crate::nxcb::BorrowedValue;
 use crate::scroll::ScrollTable;
+use crate::text::TextTable;
 use crate::transform::TransformTable;
 use crate::tree::{NodeFlags, NodeKind, TreeTable};
 
@@ -372,18 +373,28 @@ impl InputTable {
         tree: &TreeTable,
         transforms: &TransformTable,
         layout: &LayoutTable,
+        texts: &TextTable,
         x: f32,
         y: f32,
     ) -> Option<NodeIdx> {
-        hit_test_subtree(tree, transforms, layout, NodeIdx::ROOT, Vec2D::new(x, y))
+        hit_test_subtree(
+            tree,
+            transforms,
+            layout,
+            texts,
+            NodeIdx::ROOT,
+            Vec2D::new(x, y),
+        )
     }
 
     /// Handle pointer down at `(x, y)`.
+    #[allow(clippy::too_many_arguments)]
     pub fn pointer_down(
         &mut self,
         tree: &TreeTable,
         transforms: &TransformTable,
         layout: &LayoutTable,
+        texts: &TextTable,
         scrolls: &mut ScrollTable,
         x: f32,
         y: f32,
@@ -395,7 +406,7 @@ impl InputTable {
         self.active_scroll = None;
         self.active_drag = None;
 
-        let hit = Self::hit_test(tree, transforms, layout, x, y);
+        let hit = Self::hit_test(tree, transforms, layout, texts, x, y);
         let pressable = hit.and_then(|n| find_ancestor_with_flag(tree, n, NodeFlags::PRESSABLE));
         self.press_origin = pressable;
         self.pressed_node = pressable;
@@ -456,6 +467,7 @@ impl InputTable {
         tree: &TreeTable,
         transforms: &TransformTable,
         layout: &LayoutTable,
+        texts: &TextTable,
         scrolls: &mut ScrollTable,
         x: f32,
         y: f32,
@@ -510,7 +522,7 @@ impl InputTable {
             }
         }
 
-        let hit = Self::hit_test(tree, transforms, layout, x, y);
+        let hit = Self::hit_test(tree, transforms, layout, texts, x, y);
         if let Some(origin) = self.press_origin {
             let still_inside = hit
                 .and_then(|n| find_ancestor_with_flag(tree, n, NodeFlags::PRESSABLE))
@@ -532,16 +544,18 @@ impl InputTable {
     }
 
     /// Handle pointer up at `(x, y)`. Emits `clicked_node` if released over the pressed origin.
+    #[allow(clippy::too_many_arguments)]
     pub fn pointer_up(
         &mut self,
         tree: &TreeTable,
         transforms: &TransformTable,
         layout: &LayoutTable,
+        texts: &TextTable,
         scrolls: &mut ScrollTable,
         x: f32,
         y: f32,
     ) -> PointerOutcome {
-        let hit = Self::hit_test(tree, transforms, layout, x, y);
+        let hit = Self::hit_test(tree, transforms, layout, texts, x, y);
         let clicked = self.press_origin.filter(|&origin| {
             !self.scroll_drag_started
                 && hit
@@ -620,6 +634,7 @@ fn hit_test_subtree(
     tree: &TreeTable,
     transforms: &TransformTable,
     layout: &LayoutTable,
+    texts: &TextTable,
     node: NodeIdx,
     point: Vec2D,
 ) -> Option<NodeIdx> {
@@ -651,14 +666,21 @@ fn hit_test_subtree(
     // Visit children in reverse sibling (front-to-back paint) order.
     let mut child = tree.last_child(node);
     while child.is_some() {
-        if let Some(hit) = hit_test_subtree(tree, transforms, layout, child, point) {
+        if let Some(hit) = hit_test_subtree(tree, transforms, layout, texts, child, point) {
             return Some(hit);
         }
         child = tree.prev_sibling(child);
     }
 
-    // Self hit test for boxes, text inputs, and layout leaves.
+    // Self hit test for pressable text runs, boxes, and text inputs.
     match kind {
+        NodeKind::Text => {
+            let text_id = TextId(tree.payload(node));
+            let local = world_to_local(transforms.world(node), point)?;
+            if let Some(run_node) = texts.hit_test_pressable_run(text_id, local) {
+                return Some(run_node);
+            }
+        }
         NodeKind::Box => {
             let box_id = BoxId(tree.payload(node));
             let local = world_to_local(transforms.world(node), point)?;

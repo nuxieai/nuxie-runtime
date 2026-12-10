@@ -2,30 +2,58 @@
 //!
 //! Single source of truth — zero `draw_replay` cache, zero `CoreHandle`, zero
 //! `Rc`/`RefCell`, zero full-scene rebuilds when only one stacking context
-//! changed.
+//! changed. Supports CSS `z-index` stacking contexts, `fadeOutside`/`aboveRank`
+//! ordering, `ClippingShape`, `BoxShadow` spread, `Feather` offsets, and
+//! `TrimPath`/`DashPath` per-paint effect paths.
 
-use nux_kernels::math::mat2d::Mat2D;
+use std::collections::HashMap;
+
+use nux_kernels::math::{mat2d::Mat2D, raw_path::RawPath};
 use nuxie_render_api::{
-    BlendMode, Factory, Mat2D as RenderMat2D, RenderPaint, RenderPaintStyle, Renderer,
+    BlendMode, Factory, FillRule, Mat2D as RenderMat2D, RenderPaint, RenderPaintStyle, RenderPath,
+    Renderer,
 };
 
 use crate::id::{BoxId, ImageId, NodeIdx, ShapeId, StackingCtxId, TextId};
 use crate::input::InputTable;
 use crate::layout::LayoutTable;
 use crate::media::MediaTable;
+use crate::nxcb::BorrowedValue;
 use crate::shape::{ShapeTable, color_modulate_opacity};
 use crate::text::TextTable;
 use crate::transform::TransformTable;
 use crate::tree::{NodeFlags, NodeKind, TreeTable};
 
+/// Schema type/property keys for `ClippingShape` (42).
+pub const TYPE_CLIPPING_SHAPE: u16 = 42;
+pub const PROP_CLIP_SOURCE_ID: u16 = 92;
+pub const PROP_CLIP_FILL_RULE: u16 = 93;
+pub const PROP_CLIP_IS_VISIBLE: u16 = 94;
+
+/// `ClippingShape` entry attached to a container node.
+#[derive(Clone, Copy, Debug)]
+pub struct ClipEntry {
+    pub alive: bool,
+    pub node: NodeIdx,
+    pub owner_node: NodeIdx,
+    pub source_node: Option<NodeIdx>,
+    pub fill_rule: FillRule,
+    pub is_visible: bool,
+}
+
 /// Compact draw operation stored inside a [`StackingCtx`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DrawOp {
-    /// Draw a CSS box's own background/border paints with its rounded border-box path.
+    /// Draw a CSS box's own background/border/shadow paints with its rounded border-box path.
     BoxPaint { node: NodeIdx, box_id: BoxId },
     /// Push a clip for a clipping `LayoutComponent` box (supports CSS elliptical radii).
     PushClipBox { node: NodeIdx, box_id: BoxId },
-    /// Pop the matching clip pushed by `PushClipBox`.
+    /// Push a vector `ClippingShape` clip using its `source` shape geometry.
+    PushShapeClip {
+        source_node: NodeIdx,
+        source_shape_id: ShapeId,
+    },
+    /// Pop the matching clip pushed by `PushClipBox` or `PushShapeClip`.
     PopClip,
     /// Draw a vector shape (`ShapeId` + owning `NodeIdx`).
     Shape { node: NodeIdx, shape_id: ShapeId },
@@ -38,7 +66,11 @@ pub enum DrawOp {
 }
 
 struct StackingCtx {
+    alive: bool,
     owner: NodeIdx,
+    z_index: i32,
+    fade_outside: u8,
+    above_rank: f32,
     items: Vec<DrawOp>,
     dirty: bool,
 }
@@ -57,31 +89,204 @@ pub struct DrawStats {
 /// Incremental per-stacking-context paint order table.
 pub struct DrawOrder {
     ctxs: Vec<StackingCtx>,
+    free_ctxs: Vec<StackingCtxId>,
     dirty_ctxs: Vec<StackingCtxId>,
+    clips: Vec<ClipEntry>,
+    free_clips: Vec<u32>,
+    owner_to_clips: HashMap<NodeIdx, Vec<u32>>,
     pressed_overlay_paint: Option<Box<dyn RenderPaint>>,
+    shadow_spread_raw: RawPath,
+    shadow_spread_rp: Option<Box<dyn RenderPath>>,
 }
 
 impl DrawOrder {
     pub fn new() -> Self {
         Self {
             ctxs: vec![StackingCtx {
+                alive: true,
                 owner: NodeIdx::ROOT,
+                z_index: 0,
+                fade_outside: 0,
+                above_rank: 0.0,
                 items: Vec::new(),
                 dirty: true,
             }],
+            free_ctxs: Vec::new(),
             dirty_ctxs: vec![StackingCtxId::ROOT],
+            clips: Vec::new(),
+            free_clips: Vec::new(),
+            owner_to_clips: HashMap::new(),
             pressed_overlay_paint: None,
+            shadow_spread_raw: RawPath::default(),
+            shadow_spread_rp: None,
         }
     }
 
     #[inline]
     pub fn is_dirty(&self, ctx: StackingCtxId) -> bool {
-        self.ctxs.get(ctx.as_usize()).is_some_and(|c| c.dirty)
+        self.ctxs
+            .get(ctx.as_usize())
+            .is_some_and(|c| c.alive && c.dirty)
+    }
+
+    /// Allocate a dedicated stacking context for `owner` (e.g. CSS `z-index` or `fadeOutside`).
+    pub fn alloc_ctx(
+        &mut self,
+        owner: NodeIdx,
+        z_index: i32,
+        fade_outside: u8,
+        above_rank: f32,
+    ) -> StackingCtxId {
+        let id = if let Some(reused) = self.free_ctxs.pop() {
+            if let Some(c) = self.ctxs.get_mut(reused.as_usize()) {
+                c.alive = true;
+                c.owner = owner;
+                c.z_index = z_index;
+                c.fade_outside = fade_outside;
+                c.above_rank = above_rank;
+                c.items.clear();
+                c.dirty = false;
+            }
+            reused
+        } else {
+            let id = StackingCtxId(self.ctxs.len() as u32);
+            self.ctxs.push(StackingCtx {
+                alive: true,
+                owner,
+                z_index,
+                fade_outside,
+                above_rank,
+                items: Vec::new(),
+                dirty: false,
+            });
+            id
+        };
+        self.mark_dirty(id);
+        id
+    }
+
+    /// Update z-index / fadeOutside / aboveRank ordering on an existing stacking context.
+    pub fn set_ctx_order(
+        &mut self,
+        ctx: StackingCtxId,
+        z_index: i32,
+        fade_outside: u8,
+        above_rank: f32,
+    ) {
+        if let Some(c) = self.ctxs.get_mut(ctx.as_usize())
+            && c.alive
+        {
+            c.z_index = z_index;
+            c.fade_outside = fade_outside;
+            c.above_rank = above_rank;
+        }
+    }
+
+    /// Retire a child stacking context when its owning node is dropped.
+    pub fn retire_ctx(&mut self, ctx: StackingCtxId) {
+        if ctx == StackingCtxId::ROOT {
+            return;
+        }
+        if let Some(c) = self.ctxs.get_mut(ctx.as_usize())
+            && c.alive
+        {
+            c.alive = false;
+            c.items.clear();
+            c.dirty = false;
+            self.free_ctxs.push(ctx);
+        }
+    }
+
+    /// Allocate a `ClippingShape` entry attached to `owner_node`.
+    pub fn alloc_clip(&mut self, node: NodeIdx, owner_node: NodeIdx) -> u32 {
+        let entry = ClipEntry {
+            alive: true,
+            node,
+            owner_node,
+            source_node: None,
+            fill_rule: FillRule::NonZero,
+            is_visible: true,
+        };
+        let id = if let Some(reused) = self.free_clips.pop() {
+            if let Some(slot) = self.clips.get_mut(reused as usize) {
+                *slot = entry;
+            }
+            reused
+        } else {
+            let id = self.clips.len() as u32;
+            self.clips.push(entry);
+            id
+        };
+        self.owner_to_clips.entry(owner_node).or_default().push(id);
+        id
+    }
+
+    pub fn retire_clip(&mut self, id: u32) {
+        if let Some(c) = self.clips.get_mut(id as usize)
+            && c.alive
+        {
+            c.alive = false;
+            if let Some(list) = self.owner_to_clips.get_mut(&c.owner_node) {
+                list.retain(|&cid| cid != id);
+                if list.is_empty() {
+                    self.owner_to_clips.remove(&c.owner_node);
+                }
+            }
+            self.free_clips.push(id);
+        }
+    }
+
+    pub fn set_clip_property(
+        &mut self,
+        id: u32,
+        property: u16,
+        value: BorrowedValue<'_>,
+        resolved_source: Option<NodeIdx>,
+    ) -> bool {
+        let Some(c) = self.clips.get_mut(id as usize) else {
+            return false;
+        };
+        if !c.alive {
+            return false;
+        }
+        match (property, value) {
+            (PROP_CLIP_SOURCE_ID, _) => {
+                if c.source_node != resolved_source {
+                    c.source_node = resolved_source;
+                    true
+                } else {
+                    false
+                }
+            }
+            (PROP_CLIP_FILL_RULE, BorrowedValue::Unsigned(v)) => {
+                let next = if v == 1 {
+                    FillRule::EvenOdd
+                } else {
+                    FillRule::NonZero
+                };
+                if c.fill_rule != next {
+                    c.fill_rule = next;
+                    true
+                } else {
+                    false
+                }
+            }
+            (PROP_CLIP_IS_VISIBLE, BorrowedValue::Bool(b)) => {
+                if c.is_visible != b {
+                    c.is_visible = b;
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
     }
 
     /// Mark a stacking context dirty in O(1) (deduped).
     pub fn mark_dirty(&mut self, ctx: StackingCtxId) {
         if let Some(entry) = self.ctxs.get_mut(ctx.as_usize())
+            && entry.alive
             && !entry.dirty
         {
             entry.dirty = true;
@@ -90,7 +295,8 @@ impl DrawOrder {
     }
 
     /// Rebuild only stacking contexts whose `dirty == true` by walking their
-    /// local subtree down to child stacking-context boundaries.
+    /// local subtree down to child stacking-context boundaries, sorting child
+    /// stacking contexts by `(fadeOutside == 3, z_index, above_rank)`.
     pub fn rebuild_dirty(&mut self, tree: &TreeTable, layout: &LayoutTable) -> usize {
         if self.dirty_ctxs.is_empty() {
             return 0;
@@ -104,7 +310,7 @@ impl DrawOrder {
             idx = idx.saturating_add(1);
             let ci = ctx_id.as_usize();
             let owner = match self.ctxs.get_mut(ci) {
-                Some(ctx) if ctx.dirty => {
+                Some(ctx) if ctx.alive && ctx.dirty => {
                     ctx.dirty = false;
                     ctx.items.clear();
                     ctx.owner
@@ -118,7 +324,74 @@ impl DrawOrder {
                 Some(ctx) => std::mem::take(&mut ctx.items),
                 None => continue,
             };
-            collect_subtree_ops(tree, layout, owner, ctx_id, &mut items);
+            let mut neg_ctxs: Vec<(i32, usize, StackingCtxId)> = Vec::new();
+            let mut pos_ctxs: Vec<(bool, i32, f32, usize, StackingCtxId)> = Vec::new();
+            let mut flow_items: Vec<DrawOp> = Vec::new();
+
+            // If this stacking context is a non-root Box, emit its own BoxPaint / clip first.
+            let mut pushed_owner_clip = false;
+            if owner != NodeIdx::ROOT && tree.kind(owner) == NodeKind::Box {
+                let box_id = BoxId(tree.payload(owner));
+                let flags = tree.flags(owner);
+                if !layout.box_paints(box_id).is_empty() || layout.press_bg_color(box_id).is_some()
+                {
+                    flow_items.push(DrawOp::BoxPaint {
+                        node: owner,
+                        box_id,
+                    });
+                }
+                if flags.contains(NodeFlags::CLIPS) || layout.box_clips_overflow(box_id) {
+                    flow_items.push(DrawOp::PushClipBox {
+                        node: owner,
+                        box_id,
+                    });
+                    pushed_owner_clip = true;
+                }
+            }
+            let owner_shape_clips = push_node_shape_clips(
+                &self.owner_to_clips,
+                &self.clips,
+                tree,
+                owner,
+                &mut flow_items,
+            );
+
+            collect_subtree_ops(
+                tree,
+                layout,
+                &self.ctxs,
+                &self.owner_to_clips,
+                &self.clips,
+                owner,
+                ctx_id,
+                &mut flow_items,
+                &mut neg_ctxs,
+                &mut pos_ctxs,
+            );
+
+            for _ in 0..owner_shape_clips {
+                flow_items.push(DrawOp::PopClip);
+            }
+            if pushed_owner_clip {
+                flow_items.push(DrawOp::PopClip);
+            }
+
+            // Assemble CSS paint order: negative z-index -> in-flow/z:0 -> positive z-index / aboveRank.
+            neg_ctxs.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+            pos_ctxs.sort_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then(a.1.cmp(&b.1))
+                    .then(a.2.total_cmp(&b.2))
+                    .then(a.3.cmp(&b.3))
+            });
+            for (_, _, cid) in neg_ctxs {
+                items.push(DrawOp::ChildCtx(cid));
+            }
+            items.extend(flow_items);
+            for (_, _, _, _, cid) in pos_ctxs {
+                items.push(DrawOp::ChildCtx(cid));
+            }
+
             if let Some(ctx) = self.ctxs.get_mut(ci) {
                 ctx.items = items;
             }
@@ -181,6 +454,7 @@ impl DrawOrder {
         let len = self
             .ctxs
             .get(ctx_id.as_usize())
+            .filter(|c| c.alive)
             .map_or(0, |c| c.items.len());
         for i in 0..len {
             let Some(op) = self
@@ -205,7 +479,16 @@ impl DrawOrder {
                     } else {
                         1.0
                     };
-                    let opacity = transforms.render_opacity(node) * press_opacity;
+                    let base_opacity = if layout.fade_outside(box_id) >= 2 {
+                        transforms
+                            .opacity
+                            .get(node.as_usize())
+                            .copied()
+                            .unwrap_or(1.0)
+                    } else {
+                        transforms.render_opacity(node)
+                    };
+                    let opacity = base_opacity * press_opacity;
                     if opacity <= 0.0 {
                         continue;
                     }
@@ -218,10 +501,12 @@ impl DrawOrder {
                     if paint_count == 0 && press_bg.is_none() {
                         continue;
                     }
+                    let rect = layout.solved_rect(box_id);
                     for pi in 0..paint_count {
                         if let Some(&paint_id) = layout.box_paints(box_id).get(pi)
                             && shapes.paint(paint_id).is_some_and(|p| p.visible)
                         {
+                            shapes.sync_box_gradient_size(paint_id, rect.width, rect.height);
                             shapes.ensure_paint_opacity(paint_id, opacity, factory);
                         }
                     }
@@ -230,7 +515,6 @@ impl DrawOrder {
                         && let Some(ps) = layout.press_scale(box_id)
                         && (ps - 1.0).abs() > 1e-6
                     {
-                        let rect = layout.solved_rect(box_id);
                         let cx = rect.width * 0.5;
                         let cy = rect.height * 0.5;
                         let scale_about_center =
@@ -238,11 +522,11 @@ impl DrawOrder {
                         world = world * scale_about_center;
                     }
                     layout.ensure_box_render_path(box_id, factory);
-                    let Some(render_path) = layout.box_render_path(box_id) else {
-                        continue;
-                    };
                     let mut drew_any = false;
-                    for &paint_id in layout.box_paints(box_id) {
+                    for pi in 0..paint_count {
+                        let Some(&paint_id) = layout.box_paints(box_id).get(pi) else {
+                            continue;
+                        };
                         let Some(paint) = shapes.paint(paint_id) else {
                             continue;
                         };
@@ -252,13 +536,36 @@ impl DrawOrder {
                         let Some(render_paint) = paint.render_paint.as_deref() else {
                             continue;
                         };
-                        renderer.save();
-                        renderer.transform(RenderMat2D(*world.values()));
-                        renderer.draw_path(render_path, render_paint);
-                        renderer.restore();
-                        drew_any = true;
+                        let paint_world = apply_feather_offset(world, paint.feather);
+                        let spread = paint.shadow_spread;
+                        if spread.abs() > 1e-4 {
+                            layout.build_box_path_with_spread(
+                                box_id,
+                                spread,
+                                &mut self.shadow_spread_raw,
+                            );
+                            let srp = self
+                                .shadow_spread_rp
+                                .get_or_insert_with(|| factory.make_empty_render_path());
+                            srp.rewind();
+                            srp.fill_rule(FillRule::NonZero);
+                            srp.add_raw_path(self.shadow_spread_raw.as_render_path_ref());
+                            renderer.save();
+                            renderer.transform(RenderMat2D(*paint_world.values()));
+                            renderer.draw_path(srp.as_ref(), render_paint);
+                            renderer.restore();
+                            drew_any = true;
+                        } else if let Some(render_path) = layout.box_render_path(box_id) {
+                            renderer.save();
+                            renderer.transform(RenderMat2D(*paint_world.values()));
+                            renderer.draw_path(render_path, render_paint);
+                            renderer.restore();
+                            drew_any = true;
+                        }
                     }
-                    if let Some(bg_color) = press_bg {
+                    if let Some(bg_color) = press_bg
+                        && let Some(render_path) = layout.box_render_path(box_id)
+                    {
                         let overlay = self
                             .pressed_overlay_paint
                             .get_or_insert_with(|| factory.make_render_paint());
@@ -282,7 +589,25 @@ impl DrawOrder {
                     if let Some(clip_rp) = layout.box_render_path(box_id) {
                         renderer.transform(RenderMat2D(*world.values()));
                         renderer.clip_path(clip_rp);
-                        let mut inv = nux_kernels::math::mat2d::Mat2D::default();
+                        let mut inv = Mat2D::default();
+                        if world.invert(&mut inv) {
+                            renderer.transform(RenderMat2D(*inv.values()));
+                        }
+                    }
+                    stats.clips_pushed = stats.clips_pushed.saturating_add(1);
+                }
+                DrawOp::PushShapeClip {
+                    source_node,
+                    source_shape_id,
+                } => {
+                    renderer.save();
+                    if let Some(shape) = shapes.shape(source_shape_id)
+                        && let Some(clip_rp) = shape.render_path.as_deref()
+                    {
+                        let world = transforms.world(source_node);
+                        renderer.transform(RenderMat2D(*world.values()));
+                        renderer.clip_path(clip_rp);
+                        let mut inv = Mat2D::default();
                         if world.invert(&mut inv) {
                             renderer.transform(RenderMat2D(*inv.values()));
                         }
@@ -310,7 +635,6 @@ impl DrawOrder {
                     }
                     let world = transforms.world(node);
 
-                    // Sync render_opacity on each visible paint before borrowing render_path.
                     for pi in 0..paint_count {
                         let Some(paint_id) = shapes
                             .shape(shape_id)
@@ -326,7 +650,7 @@ impl DrawOrder {
                     let Some(shape) = shapes.shape(shape_id) else {
                         continue;
                     };
-                    let Some(render_path) = shape.render_path.as_deref() else {
+                    let Some(base_render_path) = shape.render_path.as_deref() else {
                         continue;
                     };
                     let mut drew_any = false;
@@ -340,9 +664,14 @@ impl DrawOrder {
                         let Some(render_paint) = paint.render_paint.as_deref() else {
                             continue;
                         };
+                        let rp = paint
+                            .effect_render_path
+                            .as_deref()
+                            .unwrap_or(base_render_path);
+                        let paint_world = apply_feather_offset(world, paint.feather);
                         renderer.save();
-                        renderer.transform(RenderMat2D(*world.values()));
-                        renderer.draw_path(render_path, render_paint);
+                        renderer.transform(RenderMat2D(*paint_world.values()));
+                        renderer.draw_path(rp, render_paint);
                         renderer.restore();
                         drew_any = true;
                     }
@@ -451,12 +780,78 @@ impl Default for DrawOrder {
     }
 }
 
+#[inline]
+fn apply_feather_offset(world: Mat2D, feather: Option<crate::shape::FeatherSpec>) -> Mat2D {
+    if let Some(f) = feather
+        && f.enabled
+        && (f.offset_x != 0.0 || f.offset_y != 0.0)
+    {
+        return world * Mat2D::from_translate(f.offset_x, f.offset_y);
+    }
+    world
+}
+
+fn push_node_shape_clips(
+    owner_to_clips: &HashMap<NodeIdx, Vec<u32>>,
+    clips: &[ClipEntry],
+    tree: &TreeTable,
+    node: NodeIdx,
+    out: &mut Vec<DrawOp>,
+) -> usize {
+    let Some(list) = owner_to_clips.get(&node) else {
+        return 0;
+    };
+    let mut pushed = 0usize;
+    for &cid in list {
+        let Some(c) = clips.get(cid as usize) else {
+            continue;
+        };
+        if !c.alive || !c.is_visible {
+            continue;
+        }
+        let Some(src) = c.source_node else {
+            continue;
+        };
+        if !tree.is_idx_alive(src) {
+            continue;
+        }
+        // Source may be a Shape directly, or a container whose first Shape child supplies the path.
+        if tree.kind(src) == NodeKind::Shape {
+            out.push(DrawOp::PushShapeClip {
+                source_node: src,
+                source_shape_id: ShapeId(tree.payload(src)),
+            });
+            pushed = pushed.saturating_add(1);
+        } else {
+            let mut sub = tree.first_child(src);
+            while sub.is_some() {
+                if tree.kind(sub) == NodeKind::Shape {
+                    out.push(DrawOp::PushShapeClip {
+                        source_node: sub,
+                        source_shape_id: ShapeId(tree.payload(sub)),
+                    });
+                    pushed = pushed.saturating_add(1);
+                    break;
+                }
+                sub = tree.next_sibling(sub);
+            }
+        }
+    }
+    pushed
+}
+
+#[allow(clippy::too_many_arguments)]
 fn collect_subtree_ops(
     tree: &TreeTable,
     layout: &LayoutTable,
+    ctxs: &[StackingCtx],
+    owner_to_clips: &HashMap<NodeIdx, Vec<u32>>,
+    clips: &[ClipEntry],
     parent: NodeIdx,
     current_ctx: StackingCtxId,
     out: &mut Vec<DrawOp>,
+    neg_ctxs: &mut Vec<(i32, usize, StackingCtxId)>,
+    pos_ctxs: &mut Vec<(bool, i32, f32, usize, StackingCtxId)>,
 ) {
     let mut child = tree.first_child(parent);
     while child.is_some() {
@@ -464,7 +859,17 @@ fn collect_subtree_ops(
         if !flags.intersects(NodeFlags::ASLEEP) && !flags.intersects(NodeFlags::COLLAPSED) {
             let child_ctx = tree.stacking_ctx(child);
             if flags.contains(NodeFlags::IS_STACKING_CTX) && child_ctx != current_ctx {
-                out.push(DrawOp::ChildCtx(child_ctx));
+                if let Some(c) = ctxs.get(child_ctx.as_usize()).filter(|c| c.alive) {
+                    if c.fade_outside == 3 {
+                        pos_ctxs.push((true, c.z_index, c.above_rank, pos_ctxs.len(), child_ctx));
+                    } else if c.z_index < 0 {
+                        neg_ctxs.push((c.z_index, neg_ctxs.len(), child_ctx));
+                    } else if c.z_index > 0 {
+                        pos_ctxs.push((false, c.z_index, c.above_rank, pos_ctxs.len(), child_ctx));
+                    } else {
+                        out.push(DrawOp::ChildCtx(child_ctx));
+                    }
+                }
             } else {
                 let kind = tree.kind(child);
                 let pushed_clip = kind == NodeKind::Box
@@ -487,6 +892,7 @@ fn collect_subtree_ops(
                         box_id: BoxId(tree.payload(child)),
                     });
                 }
+                let shape_clips = push_node_shape_clips(owner_to_clips, clips, tree, child, out);
                 match kind {
                     NodeKind::Shape => {
                         out.push(DrawOp::Shape {
@@ -516,11 +922,22 @@ fn collect_subtree_ops(
                         | NodeKind::Path
                         | NodeKind::Paint
                         | NodeKind::PaintColor
+                        | NodeKind::Gradient
+                        | NodeKind::GradientStop
+                        | NodeKind::Feather
+                        | NodeKind::TrimPath
+                        | NodeKind::DashPath
+                        | NodeKind::Dash
+                        | NodeKind::BoxBorder
+                        | NodeKind::BoxShadow
+                        | NodeKind::BoxGradient
+                        | NodeKind::Clip
                         | NodeKind::Text
                         | NodeKind::TextStyle
                         | NodeKind::TextRun
                         | NodeKind::TextStyleAxis
                         | NodeKind::TextStyleFeature
+                        | NodeKind::TextDecoration
                         | NodeKind::Image
                         | NodeKind::ScrollConstraint
                         | NodeKind::DraggableConstraint
@@ -531,7 +948,21 @@ fn collect_subtree_ops(
                         | NodeKind::Constraint
                         | NodeKind::PathVertex
                 ) {
-                    collect_subtree_ops(tree, layout, child, current_ctx, out);
+                    collect_subtree_ops(
+                        tree,
+                        layout,
+                        ctxs,
+                        owner_to_clips,
+                        clips,
+                        child,
+                        current_ctx,
+                        out,
+                        neg_ctxs,
+                        pos_ctxs,
+                    );
+                }
+                for _ in 0..shape_clips {
+                    out.push(DrawOp::PopClip);
                 }
                 if pushed_clip {
                     out.push(DrawOp::PopClip);

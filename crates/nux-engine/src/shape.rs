@@ -5,12 +5,14 @@
 //! and no shadow `ShapeCells`/`PaintCells` mirrors. Rebuilds visit only
 //! `dirty_shapes` and `dirty_paints` in O(dirty).
 
+use nux_kernels::css_layout::keys as css_keys;
 use nux_kernels::math::{
-    aabb::Aabb, circle_constant::CIRCLE_CONSTANT, mat2d::Mat2D, raw_path::RawPath, vec2d::Vec2D,
+    aabb::Aabb, circle_constant::CIRCLE_CONSTANT, contour_measure::ContourMeasureIter,
+    mat2d::Mat2D, raw_path::RawPath, vec2d::Vec2D,
 };
 use nuxie_render_api::{
-    BlendMode, ColorInt, Factory, FillRule, RenderPaint, RenderPaintStyle, RenderPath, StrokeCap,
-    StrokeJoin,
+    BlendMode, ColorInt, Factory, FillRule, RenderPaint, RenderPaintStyle, RenderPath,
+    RenderShader, StrokeCap, StrokeJoin,
 };
 
 use crate::id::{BoxId, NodeIdx, PaintId, PathId, ShapeId, TextStyleId, VertexId};
@@ -19,7 +21,7 @@ use crate::rig::RigTable;
 use crate::transform::TransformTable;
 use crate::tree::{NodeKind, TreeTable};
 
-/// Schema type keys for vector geometry and paints.
+/// Schema type keys for vector geometry, paints, gradients, and path effects.
 pub const TYPE_SHAPE: u16 = 3;
 pub const TYPE_ELLIPSE: u16 = 4;
 pub const TYPE_STRAIGHT_VERTEX: u16 = 5;
@@ -27,13 +29,43 @@ pub const TYPE_CUBIC_DETACHED_VERTEX: u16 = 6;
 pub const TYPE_RECTANGLE: u16 = 7;
 pub const TYPE_TRIANGLE: u16 = 8;
 pub const TYPE_POINTS_PATH: u16 = 16;
+pub const TYPE_RADIAL_GRADIENT: u16 = 17;
 pub const TYPE_SOLID_COLOR: u16 = 18;
+pub const TYPE_GRADIENT_STOP: u16 = 19;
 pub const TYPE_FILL: u16 = 20;
+pub const TYPE_LINEAR_GRADIENT: u16 = 22;
 pub const TYPE_STROKE: u16 = 24;
 pub const TYPE_CUBIC_ASYMMETRIC_VERTEX: u16 = 34;
 pub const TYPE_CUBIC_MIRRORED_VERTEX: u16 = 35;
+pub const TYPE_TRIM_PATH: u16 = 47;
 pub const TYPE_POLYGON: u16 = 51;
 pub const TYPE_STAR: u16 = 52;
+pub const TYPE_DASH_PATH: u16 = 506;
+pub const TYPE_DASH: u16 = 507;
+pub const TYPE_FEATHER: u16 = 533;
+
+/// Gradient, stop, trim, dash, and feather property keys.
+pub const PROP_GRADIENT_START_Y: u16 = 33;
+pub const PROP_GRADIENT_END_X: u16 = 34;
+pub const PROP_GRADIENT_END_Y: u16 = 35;
+pub const PROP_GRADIENT_STOP_COLOR: u16 = 38;
+pub const PROP_GRADIENT_STOP_POSITION: u16 = 39;
+pub const PROP_GRADIENT_START_X: u16 = 42;
+pub const PROP_GRADIENT_OPACITY: u16 = 46;
+pub const PROP_TRIM_START: u16 = 114;
+pub const PROP_TRIM_END: u16 = 115;
+pub const PROP_TRIM_OFFSET: u16 = 116;
+pub const PROP_TRIM_MODE: u16 = 117;
+pub const PROP_DASH_PATH_OFFSET: u16 = 690;
+pub const PROP_DASH_PATH_OFFSET_PCT: u16 = 691;
+pub const PROP_DASH_LENGTH: u16 = 692;
+pub const PROP_DASH_LENGTH_PCT: u16 = 693;
+pub const PROP_FEATHER_SPACE: u16 = 748;
+pub const PROP_FEATHER_STRENGTH: u16 = 749;
+pub const PROP_FEATHER_OFFSET_X: u16 = 750;
+pub const PROP_FEATHER_OFFSET_Y: u16 = 751;
+pub const PROP_FEATHER_INNER: u16 = 752;
+pub const PROP_FEATHER_ENABLED: u16 = 755;
 
 /// Property keys for `PointsPath` and `PathVertex` subclasses.
 pub const PROP_VERTEX_X: u16 = 24;
@@ -266,6 +298,84 @@ pub enum PaintOwner {
     Box(BoxId),
 }
 
+#[derive(Clone, Debug)]
+pub struct GradientSpec {
+    pub is_radial: bool,
+    pub start_x: f32,
+    pub start_y: f32,
+    pub end_x: f32,
+    pub end_y: f32,
+    pub opacity: f32,
+    /// `(stop_node, position, color)` entries.
+    pub stops: Vec<(NodeIdx, f32, ColorInt)>,
+    /// Optional CSS `BoxGradient` angle (radians) for box-relative resolution.
+    pub css_angle: Option<f32>,
+}
+
+impl Default for GradientSpec {
+    fn default() -> Self {
+        Self {
+            is_radial: false,
+            start_x: 0.0,
+            start_y: 0.0,
+            end_x: 100.0,
+            end_y: 0.0,
+            opacity: 1.0,
+            stops: Vec::new(),
+            css_angle: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct FeatherSpec {
+    pub strength: f32,
+    pub offset_x: f32,
+    pub offset_y: f32,
+    pub inner: bool,
+    pub enabled: bool,
+}
+
+impl Default for FeatherSpec {
+    fn default() -> Self {
+        Self {
+            strength: 12.0,
+            offset_x: 0.0,
+            offset_y: 0.0,
+            inner: false,
+            enabled: true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct TrimSpec {
+    pub start: f32,
+    pub end: f32,
+    pub offset: f32,
+    /// 1 = Sequential, 2 = Synchronized.
+    pub mode: u32,
+}
+
+impl Default for TrimSpec {
+    fn default() -> Self {
+        Self {
+            start: 0.0,
+            end: 1.0,
+            offset: 0.0,
+            mode: 1,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DashSpec {
+    pub offset: f32,
+    pub offset_is_percentage: bool,
+    /// `(dash_node, length, is_percentage)` alternating dash / gap lengths.
+    pub dashes: Vec<(NodeIdx, f32, bool)>,
+}
+
 pub struct PaintEntry {
     pub alive: bool,
     pub owner: PaintOwner,
@@ -275,7 +385,17 @@ pub struct PaintEntry {
     pub visible: bool,
     pub color: ColorInt,
     pub blend_mode: BlendMode,
+    pub gradient: Option<GradientSpec>,
+    pub feather: Option<FeatherSpec>,
+    pub trim: Option<TrimSpec>,
+    pub dash: Option<DashSpec>,
+    pub box_border_sides: u32,
+    pub box_border_style: u32,
+    pub shadow_spread: f32,
     pub render_paint: Option<Box<dyn RenderPaint>>,
+    pub render_shader: Option<Box<dyn RenderShader>>,
+    pub effect_render_path: Option<Box<dyn RenderPath>>,
+    pub effect_dirty: bool,
     pub last_rendered_opacity: f32,
     queued: bool,
 }
@@ -578,6 +698,16 @@ impl ShapeTable {
                 entry.visible = true;
                 entry.color = DEFAULT_SOLID_COLOR;
                 entry.blend_mode = BlendMode::SrcOver;
+                entry.gradient = None;
+                entry.feather = None;
+                entry.trim = None;
+                entry.dash = None;
+                entry.box_border_sides = 0x0f;
+                entry.box_border_style = 0;
+                entry.shadow_spread = 0.0;
+                entry.render_shader = None;
+                entry.effect_render_path = None;
+                entry.effect_dirty = false;
                 entry.last_rendered_opacity = f32::NAN;
                 entry.queued = false;
             }
@@ -593,7 +723,17 @@ impl ShapeTable {
                 visible: true,
                 color: DEFAULT_SOLID_COLOR,
                 blend_mode: BlendMode::SrcOver,
+                gradient: None,
+                feather: None,
+                trim: None,
+                dash: None,
+                box_border_sides: 0x0f,
+                box_border_style: 0,
+                shadow_spread: 0.0,
                 render_paint: None,
+                render_shader: None,
+                effect_render_path: None,
+                effect_dirty: false,
                 last_rendered_opacity: f32::NAN,
                 queued: false,
             });
@@ -929,6 +1069,385 @@ impl ShapeTable {
         changed
     }
 
+    pub fn attach_gradient(&mut self, id: PaintId, is_radial: bool) {
+        if let Some(p) = self.paints.get_mut(id.as_usize())
+            && p.alive
+        {
+            p.gradient = Some(GradientSpec {
+                is_radial,
+                ..GradientSpec::default()
+            });
+            self.mark_paint_dirty(id);
+        }
+    }
+
+    pub fn add_gradient_stop(&mut self, id: PaintId, stop_node: NodeIdx) {
+        if let Some(p) = self.paints.get_mut(id.as_usize())
+            && p.alive
+        {
+            let g = p.gradient.get_or_insert_with(GradientSpec::default);
+            g.stops.push((stop_node, 0.0, DEFAULT_SOLID_COLOR));
+            self.mark_paint_dirty(id);
+        }
+    }
+
+    pub fn set_gradient_property(
+        &mut self,
+        id: PaintId,
+        property: u16,
+        value: BorrowedValue<'_>,
+    ) -> bool {
+        let Some(p) = self.paints.get_mut(id.as_usize()) else {
+            return false;
+        };
+        if !p.alive {
+            return false;
+        }
+        let g = p.gradient.get_or_insert_with(GradientSpec::default);
+        let changed = match (property, value) {
+            (PROP_GRADIENT_START_X, BorrowedValue::Number(v)) => set_f32(&mut g.start_x, v),
+            (PROP_GRADIENT_START_Y, BorrowedValue::Number(v)) => set_f32(&mut g.start_y, v),
+            (PROP_GRADIENT_END_X, BorrowedValue::Number(v)) => set_f32(&mut g.end_x, v),
+            (PROP_GRADIENT_END_Y, BorrowedValue::Number(v)) => set_f32(&mut g.end_y, v),
+            (PROP_GRADIENT_OPACITY, BorrowedValue::Number(v)) => set_f32(&mut g.opacity, v),
+            (css_keys::GRADIENT_ANGLE, BorrowedValue::Number(v)) => {
+                g.css_angle = Some(v);
+                true
+            }
+            _ => false,
+        };
+        if changed {
+            self.mark_paint_dirty(id);
+        }
+        changed
+    }
+
+    pub fn set_gradient_stop_property(
+        &mut self,
+        id: PaintId,
+        stop_node: NodeIdx,
+        property: u16,
+        value: BorrowedValue<'_>,
+    ) -> bool {
+        let Some(p) = self.paints.get_mut(id.as_usize()) else {
+            return false;
+        };
+        if !p.alive {
+            return false;
+        }
+        let Some(g) = p.gradient.as_mut() else {
+            return false;
+        };
+        let Some(stop) = g.stops.iter_mut().find(|s| s.0 == stop_node) else {
+            return false;
+        };
+        let changed = match (property, value) {
+            (PROP_GRADIENT_STOP_COLOR, BorrowedValue::Color(c)) => {
+                if stop.2 != c {
+                    stop.2 = c;
+                    true
+                } else {
+                    false
+                }
+            }
+            (PROP_GRADIENT_STOP_POSITION, BorrowedValue::Number(pos)) => {
+                set_f32(&mut stop.1, pos.clamp(0.0, 1.0))
+            }
+            _ => false,
+        };
+        if changed {
+            self.mark_paint_dirty(id);
+        }
+        changed
+    }
+
+    pub fn attach_feather(&mut self, id: PaintId) {
+        if let Some(p) = self.paints.get_mut(id.as_usize())
+            && p.alive
+        {
+            p.feather.get_or_insert_with(FeatherSpec::default);
+            self.mark_paint_dirty(id);
+        }
+    }
+
+    pub fn set_feather_property(
+        &mut self,
+        id: PaintId,
+        property: u16,
+        value: BorrowedValue<'_>,
+    ) -> bool {
+        let Some(p) = self.paints.get_mut(id.as_usize()) else {
+            return false;
+        };
+        if !p.alive {
+            return false;
+        }
+        let f = p.feather.get_or_insert_with(FeatherSpec::default);
+        let changed = match (property, value) {
+            (PROP_FEATHER_STRENGTH, BorrowedValue::Number(v)) => {
+                set_f32(&mut f.strength, v.max(0.0))
+            }
+            (PROP_FEATHER_OFFSET_X, BorrowedValue::Number(v)) => set_f32(&mut f.offset_x, v),
+            (PROP_FEATHER_OFFSET_Y, BorrowedValue::Number(v)) => set_f32(&mut f.offset_y, v),
+            (PROP_FEATHER_INNER, BorrowedValue::Bool(b)) => {
+                if f.inner != b {
+                    f.inner = b;
+                    true
+                } else {
+                    false
+                }
+            }
+            (PROP_FEATHER_ENABLED, BorrowedValue::Bool(b)) => {
+                if f.enabled != b {
+                    f.enabled = b;
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        };
+        if changed {
+            self.mark_paint_dirty(id);
+        }
+        changed
+    }
+
+    pub fn attach_trim(&mut self, id: PaintId) {
+        if let Some(p) = self.paints.get_mut(id.as_usize())
+            && p.alive
+        {
+            p.trim.get_or_insert_with(TrimSpec::default);
+            p.effect_dirty = true;
+            if let PaintOwner::Shape(sid) = p.owner {
+                self.mark_shape_dirty(sid);
+            }
+        }
+    }
+
+    pub fn set_trim_property(
+        &mut self,
+        id: PaintId,
+        property: u16,
+        value: BorrowedValue<'_>,
+    ) -> bool {
+        let Some(p) = self.paints.get_mut(id.as_usize()) else {
+            return false;
+        };
+        if !p.alive {
+            return false;
+        }
+        let owner = p.owner;
+        let t = p.trim.get_or_insert_with(TrimSpec::default);
+        let changed = match (property, value) {
+            (PROP_TRIM_START, BorrowedValue::Number(v)) => set_f32(&mut t.start, v),
+            (PROP_TRIM_END, BorrowedValue::Number(v)) => set_f32(&mut t.end, v),
+            (PROP_TRIM_OFFSET, BorrowedValue::Number(v)) => set_f32(&mut t.offset, v),
+            (PROP_TRIM_MODE, BorrowedValue::Unsigned(v)) => {
+                if t.mode != v {
+                    t.mode = v;
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        };
+        if changed {
+            p.effect_dirty = true;
+            if let PaintOwner::Shape(sid) = owner {
+                self.mark_shape_dirty(sid);
+            }
+        }
+        changed
+    }
+
+    pub fn attach_dash_path(&mut self, id: PaintId) {
+        if let Some(p) = self.paints.get_mut(id.as_usize())
+            && p.alive
+        {
+            p.dash.get_or_insert_with(DashSpec::default);
+            p.effect_dirty = true;
+            if let PaintOwner::Shape(sid) = p.owner {
+                self.mark_shape_dirty(sid);
+            }
+        }
+    }
+
+    pub fn add_dash(&mut self, id: PaintId, dash_node: NodeIdx) {
+        if let Some(p) = self.paints.get_mut(id.as_usize())
+            && p.alive
+        {
+            let owner = p.owner;
+            let d = p.dash.get_or_insert_with(DashSpec::default);
+            d.dashes.push((dash_node, 10.0, false));
+            p.effect_dirty = true;
+            if let PaintOwner::Shape(sid) = owner {
+                self.mark_shape_dirty(sid);
+            }
+        }
+    }
+
+    pub fn set_dash_path_property(
+        &mut self,
+        id: PaintId,
+        property: u16,
+        value: BorrowedValue<'_>,
+    ) -> bool {
+        let Some(p) = self.paints.get_mut(id.as_usize()) else {
+            return false;
+        };
+        if !p.alive {
+            return false;
+        }
+        let owner = p.owner;
+        let d = p.dash.get_or_insert_with(DashSpec::default);
+        let changed = match (property, value) {
+            (PROP_DASH_PATH_OFFSET, BorrowedValue::Number(v)) => set_f32(&mut d.offset, v),
+            (PROP_DASH_PATH_OFFSET_PCT, BorrowedValue::Bool(b)) => {
+                if d.offset_is_percentage != b {
+                    d.offset_is_percentage = b;
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        };
+        if changed {
+            p.effect_dirty = true;
+            if let PaintOwner::Shape(sid) = owner {
+                self.mark_shape_dirty(sid);
+            }
+        }
+        changed
+    }
+
+    pub fn set_dash_property(
+        &mut self,
+        id: PaintId,
+        dash_node: NodeIdx,
+        property: u16,
+        value: BorrowedValue<'_>,
+    ) -> bool {
+        let Some(p) = self.paints.get_mut(id.as_usize()) else {
+            return false;
+        };
+        if !p.alive {
+            return false;
+        }
+        let owner = p.owner;
+        let Some(d) = p.dash.as_mut() else {
+            return false;
+        };
+        let Some(item) = d.dashes.iter_mut().find(|x| x.0 == dash_node) else {
+            return false;
+        };
+        let changed = match (property, value) {
+            (PROP_DASH_LENGTH, BorrowedValue::Number(v)) => set_f32(&mut item.1, v.max(0.0)),
+            (PROP_DASH_LENGTH_PCT, BorrowedValue::Bool(b)) => {
+                if item.2 != b {
+                    item.2 = b;
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        };
+        if changed {
+            p.effect_dirty = true;
+            if let PaintOwner::Shape(sid) = owner {
+                self.mark_shape_dirty(sid);
+            }
+        }
+        changed
+    }
+
+    pub fn set_box_border_property(
+        &mut self,
+        id: PaintId,
+        property: u16,
+        value: BorrowedValue<'_>,
+    ) -> bool {
+        let Some(p) = self.paints.get_mut(id.as_usize()) else {
+            return false;
+        };
+        if !p.alive {
+            return false;
+        }
+        match (property, value) {
+            (css_keys::BORDER_SIDES, BorrowedValue::Unsigned(v)) => {
+                p.box_border_sides = v;
+                true
+            }
+            (css_keys::BORDER_STYLE, BorrowedValue::Unsigned(v)) => {
+                p.box_border_style = v;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn set_box_shadow_property(
+        &mut self,
+        id: PaintId,
+        property: u16,
+        value: BorrowedValue<'_>,
+    ) -> bool {
+        let Some(p) = self.paints.get_mut(id.as_usize()) else {
+            return false;
+        };
+        if !p.alive {
+            return false;
+        }
+        match (property, value) {
+            (css_keys::SHADOW_SPREAD, BorrowedValue::Number(v)) => set_f32(&mut p.shadow_spread, v),
+            _ => false,
+        }
+    }
+
+    /// Resolve CSS box-gradient endpoints from the box's solved `(width, height)`.
+    pub fn sync_box_gradient_size(&mut self, id: PaintId, width: f32, height: f32) {
+        let Some(p) = self.paints.get_mut(id.as_usize()) else {
+            return;
+        };
+        if !p.alive {
+            return;
+        }
+        if let Some(g) = p.gradient.as_mut()
+            && let Some(angle) = g.css_angle
+        {
+            let cx = width * 0.5;
+            let cy = height * 0.5;
+            let sin_a = angle.sin();
+            let cos_a = -angle.cos();
+            let half_len = (width * sin_a.abs() + height * cos_a.abs()) * 0.5;
+            let sx = cx - sin_a * half_len;
+            let sy = cy - cos_a * half_len;
+            let ex = cx + sin_a * half_len;
+            let ey = cy + cos_a * half_len;
+            if set_f32(&mut g.start_x, sx)
+                | set_f32(&mut g.start_y, sy)
+                | set_f32(&mut g.end_x, ex)
+                | set_f32(&mut g.end_y, ey)
+            {
+                p.last_rendered_opacity = f32::NAN;
+            }
+        }
+    }
+
+    /// Walk up from `cursor` to find the enclosing `PaintId`.
+    pub fn find_enclosing_paint(tree: &TreeTable, mut cursor: NodeIdx) -> Option<PaintId> {
+        while cursor.is_some() {
+            if tree.kind(cursor) == NodeKind::Paint {
+                return Some(PaintId(tree.payload(cursor)));
+            }
+            cursor = tree.parent(cursor);
+        }
+        None
+    }
+
     /// Rebuild only dirty shapes' geometry & GPU paths, and sync only dirty paints.
     pub fn rebuild_dirty(
         &mut self,
@@ -1031,6 +1550,42 @@ impl ShapeTable {
                 rp.add_raw_path(composed.as_render_path_ref());
                 shape.composed = composed;
                 shape.bounds = bounds;
+            }
+
+            // Rebuild any per-paint TrimPath / DashPath effect paths attached to this shape.
+            let paint_ids_len = self.shapes.get(si).map_or(0, |s| s.paints.len());
+            for pi in 0..paint_ids_len {
+                let Some(paint_id) = self.shapes.get(si).and_then(|s| s.paints.get(pi).copied())
+                else {
+                    continue;
+                };
+                let needs_effect = self
+                    .paints
+                    .get(paint_id.as_usize())
+                    .is_some_and(|p| p.alive && (p.trim.is_some() || p.dash.is_some()));
+                if !needs_effect {
+                    continue;
+                }
+                let trim_copy = self.paints[paint_id.as_usize()].trim;
+                let dash_copy = self.paints[paint_id.as_usize()].dash.clone();
+                let mut effect_raw = RawPath::default();
+                if let Some(shape) = self.shapes.get(si) {
+                    apply_trim_and_dash(
+                        &shape.composed,
+                        trim_copy,
+                        dash_copy.as_ref(),
+                        &mut effect_raw,
+                    );
+                }
+                if let Some(paint) = self.paints.get_mut(paint_id.as_usize()) {
+                    let rp = paint
+                        .effect_render_path
+                        .get_or_insert_with(|| factory.make_empty_render_path());
+                    rp.rewind();
+                    rp.fill_rule(fill_rule);
+                    rp.add_raw_path(effect_raw.as_render_path_ref());
+                    paint.effect_dirty = false;
+                }
             }
             stats.shapes_rebuilt = stats.shapes_rebuilt.saturating_add(1);
         }
@@ -1196,7 +1751,176 @@ fn sync_render_paint(paint: &mut PaintEntry, opacity: f32, factory: &mut dyn Fac
     }
     rp.color(color_modulate_opacity(paint.color, opacity));
     rp.blend_mode(paint.blend_mode);
+    if let Some(feather) = paint.feather {
+        rp.feather(if feather.enabled {
+            feather.strength
+        } else {
+            0.0
+        });
+    } else {
+        rp.feather(0.0);
+    }
+    if let Some(g) = paint.gradient.as_ref()
+        && !g.stops.is_empty()
+    {
+        let mut sorted: Vec<(f32, ColorInt)> = g
+            .stops
+            .iter()
+            .map(|&(_, pos, col)| (pos, color_modulate_opacity(col, opacity * g.opacity)))
+            .collect();
+        sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let stops: Vec<f32> = sorted.iter().map(|s| s.0).collect();
+        let colors: Vec<ColorInt> = sorted.iter().map(|s| s.1).collect();
+        let shader = if g.is_radial {
+            let radius = (g.end_x - g.start_x).hypot(g.end_y - g.start_y).max(1e-4);
+            factory.make_radial_gradient(g.start_x, g.start_y, radius, &colors, &stops)
+        } else {
+            factory.make_linear_gradient(g.start_x, g.start_y, g.end_x, g.end_y, &colors, &stops)
+        };
+        rp.shader(Some(shader.as_ref()));
+        paint.render_shader = Some(shader);
+    } else {
+        rp.shader(None);
+        paint.render_shader = None;
+    }
     paint.last_rendered_opacity = opacity;
+}
+
+fn apply_trim_and_dash(
+    source: &RawPath,
+    trim: Option<TrimSpec>,
+    dash: Option<&DashSpec>,
+    out: &mut RawPath,
+) {
+    let mut trimmed = RawPath::default();
+    let working = if let Some(t) = trim {
+        apply_trim_path(source, t, &mut trimmed);
+        &trimmed
+    } else {
+        source
+    };
+    if let Some(d) = dash
+        && !d.dashes.is_empty()
+    {
+        apply_dash_path(working, d, out);
+    } else {
+        out.add_path(working, None);
+    }
+}
+
+fn apply_trim_path(source: &RawPath, trim: TrimSpec, out: &mut RawPath) {
+    let mut iter = ContourMeasureIter::new(source, 0.25);
+    let mut contours = Vec::new();
+    let mut total_len = 0.0f32;
+    while let Some(c) = iter.next() {
+        total_len += c.length();
+        contours.push(c);
+    }
+    if total_len <= 1e-5 {
+        return;
+    }
+    let s_raw = trim.start.min(trim.end);
+    let e_raw = trim.start.max(trim.end);
+    let seg_start = (s_raw + trim.offset).rem_euclid(1.0);
+    let span = (e_raw - s_raw).clamp(0.0, 1.0);
+    if span <= 1e-6 {
+        return;
+    }
+    if span >= 1.0 - 1e-6 {
+        out.add_path(source, None);
+        return;
+    }
+    let seg_end = seg_start + span;
+    if trim.mode == 2 {
+        // Synchronized: trim each contour independently.
+        for c in &contours {
+            let len = c.length();
+            if len <= 1e-5 {
+                continue;
+            }
+            if seg_end <= 1.0 {
+                c.get_segment(seg_start * len, seg_end * len, out, true);
+            } else {
+                c.get_segment(seg_start * len, len, out, true);
+                c.get_segment(0.0, (seg_end - 1.0) * len, out, true);
+            }
+        }
+    } else {
+        // Sequential: trim across total length.
+        let ranges: [(f32, f32); 2] = if seg_end <= 1.0 {
+            [(seg_start * total_len, seg_end * total_len), (0.0, 0.0)]
+        } else {
+            [
+                (seg_start * total_len, total_len),
+                (0.0, (seg_end - 1.0) * total_len),
+            ]
+        };
+        for &(r0, r1) in &ranges {
+            if r1 <= r0 + 1e-5 {
+                continue;
+            }
+            let mut acc = 0.0f32;
+            for c in &contours {
+                let len = c.length();
+                let c0 = acc;
+                let c1 = acc + len;
+                acc = c1;
+                let lo = r0.max(c0);
+                let hi = r1.min(c1);
+                if hi > lo + 1e-5 {
+                    c.get_segment(lo - c0, hi - c0, out, true);
+                }
+            }
+        }
+    }
+}
+
+fn apply_dash_path(source: &RawPath, dash: &DashSpec, out: &mut RawPath) {
+    let mut iter = ContourMeasureIter::new(source, 0.25);
+    while let Some(c) = iter.next() {
+        let len = c.length();
+        if len <= 1e-5 {
+            continue;
+        }
+        let mut pattern: Vec<f32> = dash
+            .dashes
+            .iter()
+            .map(|&(_, v, is_pct)| if is_pct { v * len } else { v }.max(0.0))
+            .collect();
+        if pattern.len() % 2 == 1 {
+            let copy = pattern.clone();
+            pattern.extend(copy);
+        }
+        let period: f32 = pattern.iter().sum();
+        if period <= 1e-4 {
+            out.add_path(source, None);
+            return;
+        }
+        let mut offset = if dash.offset_is_percentage {
+            dash.offset * len
+        } else {
+            dash.offset
+        }
+        .rem_euclid(period);
+        let mut idx = 0usize;
+        while idx < pattern.len() && offset >= pattern[idx] {
+            offset -= pattern[idx];
+            idx = (idx + 1) % pattern.len();
+        }
+        let mut dist = 0.0f32;
+        let mut draw_on = idx % 2 == 0;
+        let mut cur_rem = (pattern[idx] - offset).max(1e-4);
+        while dist < len - 1e-4 {
+            let step = cur_rem.min(len - dist);
+            if draw_on && step > 1e-4 {
+                c.get_segment(dist, dist + step, out, true);
+            }
+            dist += step;
+            idx = (idx + 1) % pattern.len();
+            draw_on = idx % 2 == 0;
+            cur_rem = pattern[idx].max(1e-4);
+        }
+    }
 }
 
 fn compute_path_relative_transform(

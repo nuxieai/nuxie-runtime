@@ -13,7 +13,7 @@
 
 use std::collections::HashMap;
 
-use nux_kernels::math::{aabb::Aabb, mat2d::Mat2D, raw_path::RawPath};
+use nux_kernels::math::{aabb::Aabb, mat2d::Mat2D, raw_path::RawPath, vec2d::Vec2D};
 use nux_kernels::text::glyph_lookup::GlyphLookup;
 use nux_kernels::text::text_engine::{
     Coord, Feature, FontRef, GlyphLine, GlyphRenderKind, GlyphRun, OrderedLine, Paragraph,
@@ -33,6 +33,7 @@ pub const TYPE_TEXT_RUN: u16 = 135;
 pub const TYPE_TEXT_STYLE_AXIS: u16 = 144;
 pub const TYPE_TEXT_STYLE_FEATURE: u16 = 164;
 pub const TYPE_TEXT_STYLE: u16 = 573;
+pub const TYPE_TEXT_STYLE_DECORATION: u16 = 60002;
 
 /// Schema property keys for `Text` (134).
 pub const PROP_TEXT_ALIGN: u16 = 281;
@@ -51,6 +52,10 @@ pub const PROP_TEXT_VERTICAL_ALIGN: u16 = 685;
 /// Schema property keys for `TextValueRun` (135).
 pub const PROP_TEXT_RUN_TEXT: u16 = 268;
 pub const PROP_TEXT_RUN_STYLE_ID: u16 = 272;
+pub const PROP_TEXT_RUN_PRESSABLE: u16 = 60050;
+
+/// Schema property keys for `TextStyleDecoration` (60002).
+pub const PROP_TEXT_DECORATION_LINE: u16 = 60022;
 
 /// Schema property keys for `TextStyle` (573).
 pub const PROP_TEXT_STYLE_FONT_SIZE: u16 = 274;
@@ -96,6 +101,8 @@ pub struct TextStyleEntry {
     pub line_height: f32,
     pub letter_spacing: f32,
     pub font_asset_id: u32,
+    /// Decoration bitmask from `TextStyleDecoration::line` (bit 0 = underline, bit 1 = line-through).
+    pub decoration_line: u32,
     pub paints: Vec<PaintId>,
     pub axes: Vec<u32>,
     pub features: Vec<u32>,
@@ -109,6 +116,7 @@ pub struct TextRunEntry {
     pub node: NodeIdx,
     pub style_id: TextStyleId,
     pub text: String,
+    pub pressable: bool,
 }
 
 pub struct TextEntry {
@@ -144,6 +152,10 @@ pub struct TextEntry {
     paths_dirty: bool,
     queued: bool,
     pub render_styles: Vec<TextStylePath>,
+    /// Codepoint ranges for pressable runs `(start_cp, end_cp, run_node)`.
+    pressable_run_ranges: Vec<(u32, u32, NodeIdx)>,
+    /// Local-space hit boxes for pressable `TextValueRun`s rebuilt during `rebuild_dirty`.
+    pub pressable_run_bounds: Vec<(NodeIdx, Aabb)>,
 }
 
 /// Statistics returned by [`TextTable::rebuild_dirty`].
@@ -264,6 +276,8 @@ impl TextTable {
                 entry.paths_dirty = true;
                 entry.queued = false;
                 entry.render_styles.clear();
+                entry.pressable_run_ranges.clear();
+                entry.pressable_run_bounds.clear();
             }
             reused
         } else {
@@ -297,6 +311,8 @@ impl TextTable {
                 paths_dirty: true,
                 queued: false,
                 render_styles: Vec::new(),
+                pressable_run_ranges: Vec::new(),
+                pressable_run_bounds: Vec::new(),
             });
             id
         };
@@ -314,6 +330,7 @@ impl TextTable {
                 entry.line_height = -1.0;
                 entry.letter_spacing = 0.0;
                 entry.font_asset_id = 0;
+                entry.decoration_line = 0;
                 entry.paints.clear();
                 entry.axes.clear();
                 entry.features.clear();
@@ -331,6 +348,7 @@ impl TextTable {
                 line_height: -1.0,
                 letter_spacing: 0.0,
                 font_asset_id: 0,
+                decoration_line: 0,
                 paints: Vec::new(),
                 axes: Vec::new(),
                 features: Vec::new(),
@@ -361,6 +379,7 @@ impl TextTable {
                 entry.node = node;
                 entry.style_id = default_style;
                 entry.text.clear();
+                entry.pressable = false;
             }
             reused
         } else {
@@ -371,6 +390,7 @@ impl TextTable {
                 node,
                 style_id: default_style,
                 text: String::new(),
+                pressable: false,
             });
             id
         };
@@ -814,6 +834,14 @@ impl TextTable {
                     false
                 }
             }
+            (PROP_TEXT_RUN_PRESSABLE, BorrowedValue::Bool(b)) => {
+                if entry.pressable != b {
+                    entry.pressable = b;
+                    true
+                } else {
+                    false
+                }
+            }
             _ => false,
         };
         if changed {
@@ -959,10 +987,11 @@ impl TextTable {
         let mut codepoints: Vec<Unichar> = Vec::new();
         let mut text_runs: Vec<TextRun> = Vec::new();
         let mut style_order: Vec<TextStyleId> = Vec::new();
+        let mut pressable_ranges: Vec<(u32, u32, NodeIdx)> = Vec::new();
         let mut first_font: Option<FontRef> = None;
 
         for run_id in run_ids {
-            let Some((style_id, text_str)) = self
+            let Some((style_id, text_str, run_node, is_pressable)) = self
                 .runs
                 .get(run_id.as_usize())
                 .filter(|r| r.alive && !r.text.is_empty())
@@ -972,7 +1001,7 @@ impl TextTable {
                     } else {
                         fallback_style
                     };
-                    (sid, r.text.clone())
+                    (sid, r.text.clone(), r.node, r.pressable)
                 })
             else {
                 continue;
@@ -1000,6 +1029,9 @@ impl TextTable {
             let count = (codepoints.len() - before) as u32;
             if count == 0 {
                 continue;
+            }
+            if is_pressable {
+                pressable_ranges.push((before as u32, codepoints.len() as u32, run_node));
             }
             if first_font.is_none() {
                 first_font = Some(font.clone());
@@ -1030,6 +1062,7 @@ impl TextTable {
             entry.glyph_lookup.compute(&codepoints, &paragraphs);
             entry.codepoints = codepoints;
             entry.paragraphs = paragraphs;
+            entry.pressable_run_ranges = pressable_ranges;
             entry.shape_dirty = false;
             entry.last_wrap_width = f32::NAN;
             entry.paths_dirty = true;
@@ -1186,6 +1219,23 @@ impl TextTable {
             };
             self.layout_lines_for_width(text_id, wrap_width);
 
+            // Snapshot per-style decoration flags before borrowing `self.texts` mutably.
+            let style_decorations: Vec<u32> = self
+                .texts
+                .get(ti)
+                .map(|t| {
+                    t.render_styles
+                        .iter()
+                        .map(|rs| {
+                            self.styles
+                                .get(rs.style_id.as_usize())
+                                .filter(|s| s.alive)
+                                .map_or(0, |s| s.decoration_line)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+
             let Some(entry) = self.texts.get_mut(ti) else {
                 continue;
             };
@@ -1196,23 +1246,51 @@ impl TextTable {
                 rs.raw.rewind();
                 rs.has_glyphs = false;
             }
+            entry.pressable_run_bounds.clear();
 
             let align_width = if wrap_width >= 0.0 {
                 wrap_width
             } else {
                 entry.bounds.width()
             };
-            let mut y = 0.0f32;
+            let box_height = if entry.layout_height.is_finite() && entry.layout_height > 0.0 {
+                entry.layout_height
+            } else if entry.sizing == TextSizing::Fixed && entry.height > 0.0 {
+                entry.height
+            } else {
+                0.0
+            };
+            let y_offset = if box_height > entry.bounds.height() {
+                match entry.vertical_align {
+                    VerticalTextAlign::Middle => (box_height - entry.bounds.height()) * 0.5,
+                    VerticalTextAlign::Bottom => box_height - entry.bounds.height(),
+                    VerticalTextAlign::Top | VerticalTextAlign::Unknown(_) => 0.0,
+                }
+            } else {
+                0.0
+            };
+            let clip_height = matches!(
+                entry.overflow,
+                TextOverflow::Hidden | TextOverflow::Clipped | TextOverflow::Ellipsis
+            ) && box_height > 0.0;
+            let mut y = y_offset;
             let mut ellipsis_run = GlyphRun::new(0);
             let want_ellipsis = entry.overflow == TextOverflow::Ellipsis && wrap_width >= 0.0;
 
-            for (pidx, paragraph) in entry.paragraphs.iter().enumerate() {
+            'para_loop: for (pidx, paragraph) in entry.paragraphs.iter().enumerate() {
                 let Some(para_lines) = entry.lines.get(pidx) else {
                     continue;
                 };
                 for (lidx, line) in para_lines.iter().enumerate() {
-                    let is_last =
-                        pidx + 1 == entry.paragraphs.len() && lidx + 1 == para_lines.len();
+                    if clip_height && lidx > 0 && y + line.bottom > box_height + 0.5 {
+                        break 'para_loop;
+                    }
+                    let next_clips = clip_height
+                        && para_lines
+                            .get(lidx + 1)
+                            .is_some_and(|nl| y + nl.bottom > box_height + 0.5);
+                    let is_last = next_clips
+                        || (pidx + 1 == entry.paragraphs.len() && lidx + 1 == para_lines.len());
                     let ordered = OrderedLine::new(
                         paragraph,
                         line,
@@ -1225,6 +1303,8 @@ impl TextTable {
                     );
                     let mut x = ordered.start_x();
                     let baseline_y = ordered.y();
+                    let line_top = y + line.top;
+                    let line_bottom = y + line.bottom;
                     let mut itr = ordered.begin();
                     let end = ordered.end();
                     while itr != end {
@@ -1233,6 +1313,7 @@ impl TextTable {
                         if let Some(font) = run.font.as_ref()
                             && gi < run.glyphs.len()
                         {
+                            let adv = run.advances.get(gi).copied().unwrap_or(0.0);
                             if run.glyph_render_kind(gi) == GlyphRenderKind::Outline {
                                 let glyph_id = run.glyphs[gi];
                                 let offset = run.offsets.get(gi).copied().unwrap_or_default();
@@ -1253,9 +1334,60 @@ impl TextTable {
                                     rs.has_glyphs = true;
                                 }
                             }
-                            x += run.advances.get(gi).copied().unwrap_or(0.0);
+                            let deco = style_decorations
+                                .get(run.style_id as usize)
+                                .copied()
+                                .unwrap_or(0);
+                            if deco != 0
+                                && adv > 0.0
+                                && let Some(rs) = entry.render_styles.get_mut(run.style_id as usize)
+                            {
+                                let thickness = (run.size * 0.07).max(1.0);
+                                if (deco & 1) != 0 {
+                                    let uy = baseline_y + thickness * 1.5;
+                                    add_rect_quad(&mut rs.raw, x, uy, adv, thickness);
+                                    rs.has_glyphs = true;
+                                }
+                                if (deco & 2) != 0 {
+                                    let sy = baseline_y - run.size * 0.32;
+                                    add_rect_quad(&mut rs.raw, x, sy, adv, thickness);
+                                    rs.has_glyphs = true;
+                                }
+                            }
+                            if !entry.pressable_run_ranges.is_empty()
+                                && adv > 0.0
+                                && let Some(&cp) = run.text_indices.get(gi)
+                            {
+                                for &(start_cp, end_cp, run_node) in &entry.pressable_run_ranges {
+                                    if cp >= start_cp && cp < end_cp {
+                                        let glyph_box =
+                                            Aabb::new(x, line_top, x + adv, line_bottom);
+                                        if let Some(existing) =
+                                            entry.pressable_run_bounds.iter_mut().find(|(n, b)| {
+                                                *n == run_node && (b.min_y - line_top).abs() < 0.5
+                                            })
+                                        {
+                                            existing.1.min_x =
+                                                existing.1.min_x.min(glyph_box.min_x);
+                                            existing.1.max_x =
+                                                existing.1.max_x.max(glyph_box.max_x);
+                                            existing.1.min_y =
+                                                existing.1.min_y.min(glyph_box.min_y);
+                                            existing.1.max_y =
+                                                existing.1.max_y.max(glyph_box.max_y);
+                                        } else {
+                                            entry.pressable_run_bounds.push((run_node, glyph_box));
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                            x += adv;
                         }
                         itr.advance();
+                    }
+                    if next_clips {
+                        break 'para_loop;
                     }
                 }
                 if let Some(last) = para_lines.last() {
@@ -1284,6 +1416,158 @@ impl TextTable {
         }
         self.dirty_texts.clear();
         stats
+    }
+
+    /// Set `TextStyleDecoration::line` on a `TextStyle`.
+    pub fn set_style_decoration_line(&mut self, id: TextStyleId, line: u32) -> Option<TextId> {
+        let entry = self.styles.get_mut(id.as_usize())?;
+        if !entry.alive || entry.decoration_line == line {
+            return None;
+        }
+        entry.decoration_line = line;
+        let owner = entry.owner_text;
+        self.mark_layout_dirty(owner);
+        Some(owner)
+    }
+
+    /// Hit-test pressable `TextValueRun` glyph boxes in `Text` local coordinates.
+    pub fn hit_test_pressable_run(&self, id: TextId, local_pt: Vec2D) -> Option<NodeIdx> {
+        let entry = self.text(id)?;
+        for &(run_node, bounds) in entry.pressable_run_bounds.iter().rev() {
+            if local_pt.x >= bounds.min_x
+                && local_pt.x <= bounds.max_x
+                && local_pt.y >= bounds.min_y
+                && local_pt.y <= bounds.max_y
+            {
+                return Some(run_node);
+            }
+        }
+        None
+    }
+
+    /// Compute the local-space caret rectangle at `codepoint_index`.
+    pub fn caret_rect(&self, id: TextId, codepoint_index: usize) -> Option<Aabb> {
+        let entry = self.text(id)?;
+        let cp = codepoint_index.min(entry.codepoints.len()) as u32;
+        let mut y = 0.0f32;
+        let align_width = if entry.last_wrap_width >= 0.0 {
+            entry.last_wrap_width
+        } else {
+            entry.bounds.width()
+        };
+        let mut ellipsis_run = GlyphRun::new(0);
+        let mut fallback: Option<Aabb> = None;
+
+        for (pidx, paragraph) in entry.paragraphs.iter().enumerate() {
+            let Some(para_lines) = entry.lines.get(pidx) else {
+                continue;
+            };
+            for line in para_lines {
+                let ordered = OrderedLine::new(
+                    paragraph,
+                    line,
+                    align_width,
+                    entry.align,
+                    false,
+                    false,
+                    &mut ellipsis_run,
+                    y + line.baseline,
+                );
+                let mut x = ordered.start_x();
+                let line_top = y + line.top;
+                let line_bottom = y + line.bottom;
+                let mut itr = ordered.begin();
+                let end = ordered.end();
+                while itr != end {
+                    let run = itr.run();
+                    let gi = itr.glyph_index() as usize;
+                    let text_idx = run.text_indices.get(gi).copied().unwrap_or(0);
+                    let adv = run.advances.get(gi).copied().unwrap_or(0.0);
+                    if text_idx == cp {
+                        return Some(Aabb::new(x, line_top, x + 1.5, line_bottom));
+                    }
+                    if text_idx < cp {
+                        fallback = Some(Aabb::new(x + adv, line_top, x + adv + 1.5, line_bottom));
+                    }
+                    x += adv;
+                    itr.advance();
+                }
+                if fallback.is_none() {
+                    fallback = Some(Aabb::new(x, line_top, x + 1.5, line_bottom));
+                }
+            }
+            if let Some(last) = para_lines.last() {
+                y += last.bottom;
+            }
+            if pidx + 1 < entry.paragraphs.len() {
+                y += entry.paragraph_spacing;
+            }
+        }
+        fallback.or_else(|| Some(Aabb::new(0.0, 0.0, 1.5, entry.bounds.height().max(14.0))))
+    }
+
+    /// Compute local-space selection highlight rectangles for codepoint range `[start_cp, end_cp)`.
+    pub fn selection_rects(&self, id: TextId, start_cp: usize, end_cp: usize) -> Vec<Aabb> {
+        let mut out = Vec::new();
+        let lo = start_cp.min(end_cp) as u32;
+        let hi = start_cp.max(end_cp) as u32;
+        if lo == hi {
+            return out;
+        }
+        let Some(entry) = self.text(id) else {
+            return out;
+        };
+        let align_width = if entry.last_wrap_width >= 0.0 {
+            entry.last_wrap_width
+        } else {
+            entry.bounds.width()
+        };
+        let mut y = 0.0f32;
+        let mut ellipsis_run = GlyphRun::new(0);
+        for (pidx, paragraph) in entry.paragraphs.iter().enumerate() {
+            let Some(para_lines) = entry.lines.get(pidx) else {
+                continue;
+            };
+            for line in para_lines {
+                let ordered = OrderedLine::new(
+                    paragraph,
+                    line,
+                    align_width,
+                    entry.align,
+                    false,
+                    false,
+                    &mut ellipsis_run,
+                    y + line.baseline,
+                );
+                let mut x = ordered.start_x();
+                let mut min_x = f32::INFINITY;
+                let mut max_x = f32::NEG_INFINITY;
+                let mut itr = ordered.begin();
+                let end = ordered.end();
+                while itr != end {
+                    let run = itr.run();
+                    let gi = itr.glyph_index() as usize;
+                    let text_idx = run.text_indices.get(gi).copied().unwrap_or(0);
+                    let adv = run.advances.get(gi).copied().unwrap_or(0.0);
+                    if text_idx >= lo && text_idx < hi {
+                        min_x = min_x.min(x);
+                        max_x = max_x.max(x + adv);
+                    }
+                    x += adv;
+                    itr.advance();
+                }
+                if min_x < max_x {
+                    out.push(Aabb::new(min_x, y + line.top, max_x, y + line.bottom));
+                }
+            }
+            if let Some(last) = para_lines.last() {
+                y += last.bottom;
+            }
+            if pidx + 1 < entry.paragraphs.len() {
+                y += entry.paragraph_spacing;
+            }
+        }
+        out
     }
 
     /// Walk up from `cursor` to find the enclosing `TextId`.
@@ -1323,4 +1607,12 @@ fn set_f32(slot: &mut f32, value: f32) -> bool {
     } else {
         false
     }
+}
+
+fn add_rect_quad(out: &mut RawPath, x: f32, y: f32, w: f32, h: f32) {
+    out.move_to(x, y);
+    out.line_to(x + w, y);
+    out.line_to(x + w, y + h);
+    out.line_to(x, y + h);
+    out.close();
 }

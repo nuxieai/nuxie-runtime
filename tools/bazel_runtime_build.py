@@ -5,11 +5,13 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -23,6 +25,13 @@ except ImportError:
 
 BAZEL_VERSION = "9.3.0"
 RUST_VERSION = "1.94.1"
+ANDROID_NDK_VERSION = "29.0.14206865"
+ANDROID_API_LEVEL = "23"
+ANDROID_LOAD_ALIGNMENT = 0x4000
+ANDROID_TARGETS = {
+    "aarch64-linux-android": 183,
+    "x86_64-linux-android": 62,
+}
 ANDROID_LABEL = "//crates/nux-capi:nux-capi__android__cdylib"
 APPLE_LABEL = "//crates/nux-apple-product-extension:nux-apple-product-extension__apple__staticlib"
 PROVENANCE_KEYS = (
@@ -30,6 +39,91 @@ PROVENANCE_KEYS = (
     "NUX_RUNTIME_CONTRACT_FINGERPRINT", "NUX_RUNTIME_BUILD_PROFILE",
     "NUX_RUNTIME_RUSTC_VERSION", "NUX_RUNTIME_DISTRIBUTION_ROOT_PACKAGE",
 )
+PROVENANCE_RECORD = re.compile(rb'\{"schemaVersion":6,"rootPackage":"nux-capi"[^{}\r\n]*\}')
+
+
+def pool_router(startup):
+    if (any(os.environ.get(key) == value for key, value in
+            (("NUXIE_EXECUTION", "local"), ("NUXIE_HOMELAB", "0"), ("_NUXIE_POOL_NESTED", "1"), ("BUILDKITE", "true")))
+            or os.environ.get("BUILDKITE_JOB_ID")
+            or os.environ.get("NUXIE_CI_RUNNER_POLICY_VERSION") == "2"):
+        return None
+    router = Path.home() / ".local/share/nuxie-homelab/rust/route.py"
+    if not router.is_file() or not (Path.home() / ".config/nuxie/homelab-cluster.json").is_file():
+        return None
+    spec = importlib.util.spec_from_file_location("nuxie_installed_pool_route", router)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    compatible = getattr(module, "runtime_run_compatible", None)
+    return module if compatible and compatible(startup) else None
+
+
+def verify_android_artifact(path, target, provenance_env=None):
+    """Fail-closed verification for returned Android shared libraries and embedded provenance."""
+    if target not in ANDROID_TARGETS:
+        raise ValueError(f"unsupported Android target: {target}")
+    path = Path(path)
+    if not path.is_file() or path.is_symlink():
+        raise ValueError(f"returned Android artifact must be an ordinary file: {path}")
+    data = path.read_bytes()
+    if len(data) < 64 or data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1 or data[6] != 1:
+        raise ValueError(f"returned Android artifact is not a little-endian ELF64 object: {path}")
+    elf_type, machine = struct.unpack_from("<HH", data, 16)
+    if elf_type != 3 or machine != ANDROID_TARGETS[target]:
+        raise ValueError(
+            f"returned Android artifact has wrong ELF type/arch for {target}: type={elf_type}, machine={machine}"
+        )
+    phoff = struct.unpack_from("<Q", data, 32)[0]
+    phentsize, phnum = struct.unpack_from("<HH", data, 54)
+    if phentsize < 56 or phnum == 0 or phoff < 64 or phoff + phentsize * phnum > len(data):
+        raise ValueError(f"returned Android artifact has malformed ELF program headers: {path}")
+    load_count = 0
+    for index in range(phnum):
+        entry = phoff + index * phentsize
+        if struct.unpack_from("<I", data, entry)[0] != 1:
+            continue
+        load_count += 1
+        offset = struct.unpack_from("<Q", data, entry + 8)[0]
+        vaddr = struct.unpack_from("<Q", data, entry + 16)[0]
+        align = struct.unpack_from("<Q", data, entry + 48)[0]
+        if align < ANDROID_LOAD_ALIGNMENT or (align & (align - 1)) != 0:
+            raise ValueError(f"returned Android artifact LOAD alignment {align:#x} below 16 KiB")
+        if offset % ANDROID_LOAD_ALIGNMENT != vaddr % ANDROID_LOAD_ALIGNMENT:
+            raise ValueError(f"returned Android artifact LOAD offset/vaddr not 16 KiB congruent")
+    if load_count == 0:
+        raise ValueError(f"returned Android artifact has no ELF LOAD segments: {path}")
+    env = provenance_env or {}
+    if env.get("NUX_RUNTIME_DISTRIBUTION_ROOT_PACKAGE") == "nux-capi" and all(
+        env.get(key) for key in (
+            "NUX_RUNTIME_SOURCE_REVISION",
+            "NUX_RUNTIME_BUILD_INPUTS_HASH",
+            "NUX_RUNTIME_CONTRACT_FINGERPRINT",
+            "NUX_RUNTIME_BUILD_PROFILE",
+            "NUX_RUNTIME_RUSTC_VERSION",
+        )
+    ):
+        matches = PROVENANCE_RECORD.findall(data)
+        if len(matches) != 1:
+            raise ValueError(
+                f"returned Android artifact must embed one schema-6 provenance record; found {len(matches)}"
+            )
+        try:
+            actual = json.loads(matches[0].decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as error:
+            raise ValueError("returned Android artifact contains malformed provenance") from error
+        expected = {
+            "schemaVersion": 6,
+            "rootPackage": "nux-capi",
+            "buildSourceRevision": env["NUX_RUNTIME_SOURCE_REVISION"],
+            "target": target,
+            "profile": env["NUX_RUNTIME_BUILD_PROFILE"],
+            "rustc": env["NUX_RUNTIME_RUSTC_VERSION"].replace('"', ""),
+            "buildInputsHash": env["NUX_RUNTIME_BUILD_INPUTS_HASH"],
+            "contractFingerprint": env["NUX_RUNTIME_CONTRACT_FINGERPRINT"],
+        }
+        mismatches = [key for key, value in expected.items() if actual.get(key) != value]
+        if mismatches:
+            raise ValueError(f"returned Android artifact provenance mismatch: {', '.join(sorted(mismatches))}")
 
 
 def canonical(document):
@@ -111,10 +205,25 @@ class BazelRuntime:
         self.external_root = Path(self.run("info", "output_base").strip()) / "external"
         self.installbase = Path(self.run("info", "install_base").strip())
 
-    def run(self, command, *arguments):
+    def pool_build_enabled(self, target):
+        startup = getattr(self, "startup", None)
+        if startup is None:
+            return False
+        router = pool_router(startup)
+        if router is None:
+            return False
+        if target.endswith("linux-android"):
+            return target in ANDROID_TARGETS and getattr(router, "runtime_android_build_supported", 0) >= 1
+        return getattr(router, "runtime_build_supported", 0) >= 1
+
+    def run(self, command, *arguments, routed=False):
         if os.environ.get("NUXIE_CI_RUNNER_POLICY_VERSION") == "2":
             invocation = ["/bin/bash", str(self.root / "tools/bazel/bazel.sh"), command, *arguments]
             environment = dict(os.environ, NUXIE_BAZEL_BIN=str(self.executable))
+        elif routed:
+            router = Path.home() / ".local/share/nuxie-homelab/rust/route.py"
+            invocation = [sys.executable, "-I", str(router), str(self.executable), *self.startup, command, *arguments]
+            environment = dict(os.environ)
         else:
             invocation = [str(self.executable), *self.startup, command, *arguments]
             environment = dict(os.environ)
@@ -164,21 +273,30 @@ class BazelRuntime:
     def platform_options(target, *, ios="15.0", macos="12.0"):
         flags = [f"--platforms=//bazel/platforms:{target}"]
         if target.endswith("linux-android"):
+            if target not in ANDROID_TARGETS:
+                raise ValueError(f"unsupported Android target: {target}")
             flags.extend(["--extra_toolchains=@androidndk//:all",
                           "--@rules_rust//rust/settings:extra_rustc_flag=-Clink-arg=-Wl,-z,max-page-size=16384",
                           "--@rules_rust//rust/settings:extra_rustc_flag=-Clink-arg=-lc++_shared"])
             ndk = os.environ.get("ANDROID_NDK_HOME") or os.environ.get("ANDROID_NDK_ROOT")
             if not ndk and os.environ.get("ANDROID_HOME"):
-                ndk = str(Path(os.environ["ANDROID_HOME"]) / "ndk/29.0.14206865")
+                ndk = str(Path(os.environ["ANDROID_HOME"]) / "ndk" / ANDROID_NDK_VERSION)
             if not ndk:
-                raise ValueError("Android requires NDK 29.0.14206865 via ANDROID_NDK_HOME")
+                raise ValueError(f"Android requires NDK {ANDROID_NDK_VERSION} via ANDROID_NDK_HOME")
             ndk = Path(ndk).resolve()
+            if ndk.name != ANDROID_NDK_VERSION:
+                raise ValueError(f"Android requires NDK {ANDROID_NDK_VERSION}, found {ndk.name}")
+            properties = ndk / "source.properties"
+            if properties.is_file():
+                revision = re.search(r"^Pkg\.Revision\s*=\s*(\S+)\s*$", properties.read_text(), re.MULTILINE)
+                if revision is None or revision.group(1) != ANDROID_NDK_VERSION:
+                    raise ValueError(f"Android NDK must be {ANDROID_NDK_VERSION}")
             flags.append(f"--repo_env=ANDROID_NDK_HOME={ndk}")
             prebuilts = list((ndk / "toolchains/llvm/prebuilt").glob("*"))
             if len(prebuilts) != 1:
                 raise ValueError("Android NDK must expose exactly one host prebuilt")
             sysroot = prebuilts[0] / "sysroot"
-            bindgen = f"--target={target}23 --sysroot={sysroot} -I{sysroot}/usr/include/{target}"
+            bindgen = f"--target={target}{ANDROID_API_LEVEL} --sysroot={sysroot} -I{sysroot}/usr/include/{target}"
         else:
             flags.extend([f"--ios_minimum_os={ios}", f"--macos_minimum_os={macos}"])
             xcode = subprocess.check_output(["xcodebuild", "-version"], text=True)
@@ -302,14 +420,45 @@ class BazelRuntime:
     def build(self, label, target, output, **versions):
         flags = self.options(target, **versions)
         flags.extend(self.provenance_options())
-        self.run("build", label, *flags)
-        files = self.run("cquery", label, *flags, "--output=files").strip().splitlines()
+        routed = self.pool_build_enabled(target)
+        if routed:
+            self.run("build", label, *flags, routed=True)
+            files = self.run("cquery", label, *flags, "--output=files", routed=True).strip().splitlines()
+        else:
+            self.run("build", label, *flags)
+            files = self.run("cquery", label, *flags, "--output=files").strip().splitlines()
         extension = ".so" if target.endswith("linux-android") else ".a"
-        matches = [self.execroot / item for item in files if item.endswith(extension)]
+        matches = [
+            (Path(item) if Path(item).is_absolute() else self.execroot / item)
+            for item in files if item.endswith(extension)
+        ]
         if len(matches) != 1:
             raise ValueError(f"shipping target must produce exactly one {extension}: {files}")
-        Path(output).parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(matches[0], output)
+        selected = matches[0]
+        if routed:
+            resolved = selected.resolve()
+            allowed_roots = [self.execroot.resolve()]
+            root = getattr(self, "root", None)
+            if root is not None:
+                allowed_roots.append((Path(root) / ".nuxie/homelab").resolve())
+            if not any(resolved.is_relative_to(allowed) for allowed in allowed_roots):
+                raise ValueError(f"pooled artifact path escapes owned workspace outputs: {selected}")
+        if target.endswith("linux-android") and (routed or os.environ.get("NUX_RUNTIME_BUILD_INPUTS_HASH")):
+            verify_android_artifact(selected, target, os.environ)
+        destination = Path(output)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        pending = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=destination.parent, prefix="." + destination.name + "-", delete=False) as stream:
+                pending = Path(stream.name)
+                with selected.open("rb") as source:
+                    shutil.copyfileobj(source, stream)
+                stream.flush()
+                os.fsync(stream.fileno())
+            pending.replace(destination)
+        finally:
+            if pending is not None:
+                pending.unlink(missing_ok=True)
 
 
 def main():

@@ -295,5 +295,183 @@ class AppleConfigurationTests(unittest.TestCase):
                               f"--sysroot=/selected/{sdk}.sdk", options)
 
 
+class PoolRoutingAndVerificationTests(unittest.TestCase):
+    @staticmethod
+    def minimal_elf(machine=183, alignment=0x4000, provenance=None):
+        import json as _json
+        import struct as _struct
+
+        header = bytearray(64)
+        header[0:4] = b"\x7fELF"
+        header[4] = 2  # ELFCLASS64
+        header[5] = 1  # ELFDATA2LSB
+        header[6] = 1  # EV_CURRENT
+        _struct.pack_into("<HH", header, 16, 3, machine)  # ET_DYN
+        _struct.pack_into("<Q", header, 32, 64)  # e_phoff
+        _struct.pack_into("<HH", header, 54, 56, 1)  # e_phentsize, e_phnum
+        phdr = bytearray(56)
+        _struct.pack_into("<I", phdr, 0, 1)  # PT_LOAD
+        _struct.pack_into("<Q", phdr, 8, 0x4000)  # p_offset
+        _struct.pack_into("<Q", phdr, 16, 0x4000)  # p_vaddr
+        _struct.pack_into("<Q", phdr, 48, alignment)  # p_align
+        payload = b""
+        if provenance is not None:
+            payload = b"\x00" + _json.dumps(provenance, separators=(",", ":")).encode("utf-8") + b"\x00"
+        return bytes(header) + bytes(phdr) + payload
+
+    def test_android_distribution_routes_through_installed_pool_router_and_verifies_provenance(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            home = root / "home"
+            router_dir = home / ".local/share/nuxie-homelab/rust"
+            config_dir = home / ".config/nuxie"
+            router_dir.mkdir(parents=True)
+            config_dir.mkdir(parents=True)
+            (config_dir / "homelab-cluster.json").write_text("{}")
+            (router_dir / "route.py").write_text(
+                "runtime_build_supported = 2\n"
+                "runtime_android_build_supported = 1\n"
+                "def runtime_run_compatible(startup): return True\n"
+            )
+            provenance = {
+                "schemaVersion": 6,
+                "rootPackage": "nux-capi",
+                "runtimeVersion": "1.2.0",
+                "buildSourceRevision": "a" * 40,
+                "target": TARGET,
+                "profile": "release",
+                "features": "android-vulkan,android-authored-wgsl,scripting",
+                "rustc": "rustc 1.94.1 fixture",
+                "buildInputsHash": "b" * 64,
+                "contractFingerprint": "c" * 64,
+            }
+            delivered = root / ".nuxie/homelab/run-1/products/libnux_capi.so"
+            delivered.parent.mkdir(parents=True)
+            delivered.write_bytes(self.minimal_elf(machine=183, alignment=0x4000, provenance=provenance))
+
+            runtime = object.__new__(BazelRuntime)
+            runtime.root = root
+            runtime.execroot = root / "execroot"
+            runtime.execroot.mkdir()
+            runtime.executable = root / "bazelisk"
+            runtime.executable.touch()
+            runtime.startup = ["--nosystem_rc", "--nohome_rc"]
+            runtime.pool_invocation = "11111111-1111-4111-8111-111111111111"
+
+            invoked = []
+
+            def fake_run(argv, **kwargs):
+                invoked.append(argv)
+                if "cquery" in argv:
+                    return SimpleNamespace(returncode=0, stdout=str(delivered) + "\n", stderr="")
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+            env = {
+                "NUX_RUNTIME_SOURCE_REVISION": "a" * 40,
+                "NUX_RUNTIME_BUILD_INPUTS_HASH": "b" * 64,
+                "NUX_RUNTIME_CONTRACT_FINGERPRINT": "c" * 64,
+                "NUX_RUNTIME_BUILD_PROFILE": "release",
+                "NUX_RUNTIME_RUSTC_VERSION": "rustc 1.94.1 fixture",
+                "NUX_RUNTIME_DISTRIBUTION_ROOT_PACKAGE": "nux-capi",
+            }
+            destination = root / "out/libnux_capi.so"
+            with patch.object(Path, "home", return_value=home), \
+                    patch.dict(os.environ, env, clear=True), \
+                    patch.object(BazelRuntime, "options", return_value=["--platforms=//bazel/platforms:" + TARGET]), \
+                    patch("tools.bazel_runtime_build.subprocess.run", side_effect=fake_run):
+                runtime.build(LABEL, TARGET, destination)
+            self.assertEqual(destination.read_bytes(), delivered.read_bytes())
+            self.assertEqual(len(invoked), 2)
+            for argv in invoked:
+                self.assertEqual(argv[:3], [sys.executable, "-I", str(router_dir / "route.py")])
+                self.assertEqual(argv[3], str(runtime.executable))
+
+    def test_older_pool_router_without_android_support_does_not_route_android_builds(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            home = root / "home"
+            router_dir = home / ".local/share/nuxie-homelab/rust"
+            config_dir = home / ".config/nuxie"
+            router_dir.mkdir(parents=True)
+            config_dir.mkdir(parents=True)
+            (config_dir / "homelab-cluster.json").write_text("{}")
+            (router_dir / "route.py").write_text(
+                "runtime_build_supported = 1\n"
+                "def runtime_run_compatible(startup): return True\n"
+            )
+            runtime = object.__new__(BazelRuntime)
+            runtime.startup = ["--nosystem_rc", "--nohome_rc"]
+            with patch.object(Path, "home", return_value=home), patch.dict(os.environ, {}, clear=True):
+                self.assertFalse(runtime.pool_build_enabled(TARGET))
+                self.assertTrue(runtime.pool_build_enabled("aarch64-apple-ios"))
+
+    def test_pooled_android_artifact_rejects_escape_wrong_arch_alignment_and_provenance(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            home = root / "home"
+            router_dir = home / ".local/share/nuxie-homelab/rust"
+            config_dir = home / ".config/nuxie"
+            router_dir.mkdir(parents=True)
+            config_dir.mkdir(parents=True)
+            (config_dir / "homelab-cluster.json").write_text("{}")
+            (router_dir / "route.py").write_text(
+                "runtime_build_supported = 2\n"
+                "runtime_android_build_supported = 1\n"
+                "def runtime_run_compatible(startup): return True\n"
+            )
+            runtime = object.__new__(BazelRuntime)
+            runtime.root = root
+            runtime.execroot = root / "execroot"
+            runtime.execroot.mkdir()
+            runtime.executable = root / "bazelisk"
+            runtime.executable.touch()
+            runtime.startup = ["--nosystem_rc", "--nohome_rc"]
+            runtime.pool_invocation = "22222222-2222-4222-8222-222222222222"
+
+            escaped = root / "outside/libnux_capi.so"
+            escaped.parent.mkdir(parents=True)
+            escaped.write_bytes(self.minimal_elf())
+            with patch.object(Path, "home", return_value=home), patch.dict(os.environ, {}, clear=True), \
+                    patch.object(BazelRuntime, "options", return_value=["--platforms=//bazel/platforms:" + TARGET]), \
+                    patch("tools.bazel_runtime_build.subprocess.run", side_effect=[
+                        SimpleNamespace(returncode=0, stdout="", stderr=""),
+                        SimpleNamespace(returncode=0, stdout=str(escaped) + "\n", stderr=""),
+                    ]):
+                with self.assertRaisesRegex(ValueError, "escapes owned workspace"):
+                    runtime.build(LABEL, TARGET, root / "out/libnux_capi.so")
+
+            delivered = root / ".nuxie/homelab/run-2/products/libnux_capi.so"
+            delivered.parent.mkdir(parents=True)
+            env = {
+                "NUX_RUNTIME_SOURCE_REVISION": "a" * 40,
+                "NUX_RUNTIME_BUILD_INPUTS_HASH": "b" * 64,
+                "NUX_RUNTIME_CONTRACT_FINGERPRINT": "c" * 64,
+                "NUX_RUNTIME_BUILD_PROFILE": "release",
+                "NUX_RUNTIME_RUSTC_VERSION": "rustc 1.94.1 fixture",
+                "NUX_RUNTIME_DISTRIBUTION_ROOT_PACKAGE": "nux-capi",
+            }
+            bad_cases = [
+                (self.minimal_elf(machine=62), "wrong ELF type/arch"),
+                (self.minimal_elf(alignment=0x1000), "below 16 KiB"),
+                (self.minimal_elf(provenance={
+                    "schemaVersion": 6, "rootPackage": "nux-capi",
+                    "buildSourceRevision": "0" * 40, "target": TARGET,
+                    "profile": "release", "rustc": "rustc 1.94.1 fixture",
+                    "buildInputsHash": "b" * 64, "contractFingerprint": "c" * 64,
+                }), "provenance mismatch"),
+            ]
+            for payload, pattern in bad_cases:
+                with self.subTest(pattern=pattern):
+                    delivered.write_bytes(payload)
+                    with patch.object(Path, "home", return_value=home), patch.dict(os.environ, env, clear=True), \
+                            patch.object(BazelRuntime, "options", return_value=["--platforms=//bazel/platforms:" + TARGET]), \
+                            patch("tools.bazel_runtime_build.subprocess.run", side_effect=[
+                                SimpleNamespace(returncode=0, stdout="", stderr=""),
+                                SimpleNamespace(returncode=0, stdout=str(delivered) + "\n", stderr=""),
+                            ]):
+                        with self.assertRaisesRegex(ValueError, pattern):
+                            runtime.build(LABEL, TARGET, root / "out/libnux_capi.so")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -416,9 +416,14 @@ def pool_run_enabled(bazel):
 
 
 def pool_build_enabled(bazel, target):
+    router = pool_router(bazel)
+    if router is None:
+        return False
+    if target and target.endswith("linux-android"):
+        return target in ("aarch64-linux-android", "x86_64-linux-android") and getattr(router, "runtime_android_build_supported", 0) >= 1
     if target and not target.startswith("wasm32"):
         return False
-    return getattr(pool_router(bazel), "runtime_build_supported", 0) >= 1
+    return getattr(router, "runtime_build_supported", 0) >= 1
 
 
 def main():

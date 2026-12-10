@@ -58,6 +58,63 @@ def pool_router(startup):
     return module if compatible and compatible(startup) else None
 
 
+def _expected_platform_for_host(host):
+    if host.endswith("-apple-darwin"):
+        return "macos"
+    if "-unknown-linux-" in host:
+        return "linux"
+    if "-pc-windows-" in host:
+        return "windows"
+    raise ValueError(f"unsupported attested rustc host triple: {host}")
+
+
+def _local_platform():
+    if sys.platform == "darwin":
+        return "macos"
+    if sys.platform.startswith("linux"):
+        return "linux"
+    if sys.platform == "win32":
+        return "windows"
+    return sys.platform
+
+
+def verify_pooled_host_platform(selected, homelab_root, provenance_env=None):
+    """Fail-closed check that a pooled build executed on the OS attested in NUX_RUNTIME_RUSTC_VERSION."""
+    env = provenance_env or {}
+    rustc_version = env.get("NUX_RUNTIME_RUSTC_VERSION", "")
+    match = re.search(r"\bhost:\s*(\S+)", rustc_version)
+    if match is None:
+        return
+    host = match.group(1)
+    expected_platform = _expected_platform_for_host(host)
+    resolved = Path(selected).resolve()
+    homelab_resolved = Path(homelab_root).resolve() if homelab_root is not None else None
+    if homelab_resolved is not None and resolved.is_relative_to(homelab_resolved):
+        relative = resolved.relative_to(homelab_resolved)
+        if len(relative.parts) < 2:
+            raise ValueError(f"pooled artifact path missing homelab run directory: {selected}")
+        report_path = homelab_resolved / relative.parts[0] / "evidence/report.json"
+        if not report_path.is_file() or report_path.is_symlink():
+            raise ValueError(
+                f"pooled build missing evidence report required to verify attested rustc host {host!r}: {report_path}"
+            )
+        try:
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+            raise ValueError(f"pooled build evidence report is malformed: {report_path}") from error
+        invocation = report.get("invocation") if isinstance(report, dict) else None
+        actual_platform = invocation.get("platform") if isinstance(invocation, dict) else None
+        if not isinstance(actual_platform, str) or not actual_platform:
+            raise ValueError(f"pooled build evidence report missing invocation.platform: {report_path}")
+    else:
+        actual_platform = _local_platform()
+    if actual_platform != expected_platform:
+        raise ValueError(
+            f"pooled build executed on {actual_platform!r} but NUX_RUNTIME_RUSTC_VERSION attests "
+            f"host {host!r} (expected platform {expected_platform!r})"
+        )
+
+
 def verify_android_artifact(path, target, provenance_env=None):
     """Fail-closed verification for returned Android shared libraries and embedded provenance."""
     if target not in ANDROID_TARGETS:
@@ -78,30 +135,41 @@ def verify_android_artifact(path, target, provenance_env=None):
     if phentsize < 56 or phnum == 0 or phoff < 64 or phoff + phentsize * phnum > len(data):
         raise ValueError(f"returned Android artifact has malformed ELF program headers: {path}")
     load_count = 0
+    total_filesz = 0
     for index in range(phnum):
         entry = phoff + index * phentsize
         if struct.unpack_from("<I", data, entry)[0] != 1:
             continue
         load_count += 1
-        offset = struct.unpack_from("<Q", data, entry + 8)[0]
-        vaddr = struct.unpack_from("<Q", data, entry + 16)[0]
-        align = struct.unpack_from("<Q", data, entry + 48)[0]
+        offset, vaddr, _paddr, filesz, memsz, align = struct.unpack_from("<QQQQQQ", data, entry + 8)
         if align < ANDROID_LOAD_ALIGNMENT or (align & (align - 1)) != 0:
             raise ValueError(f"returned Android artifact LOAD alignment {align:#x} below 16 KiB")
         if offset % ANDROID_LOAD_ALIGNMENT != vaddr % ANDROID_LOAD_ALIGNMENT:
-            raise ValueError(f"returned Android artifact LOAD offset/vaddr not 16 KiB congruent")
+            raise ValueError("returned Android artifact LOAD offset/vaddr not 16 KiB congruent")
+        if filesz > memsz:
+            raise ValueError(
+                f"returned Android artifact LOAD p_filesz ({filesz}) exceeds p_memsz ({memsz})"
+            )
+        if offset + filesz > len(data):
+            raise ValueError(
+                f"returned Android artifact LOAD segment extends past EOF ({offset + filesz} > {len(data)})"
+            )
+        total_filesz += filesz
     if load_count == 0:
         raise ValueError(f"returned Android artifact has no ELF LOAD segments: {path}")
+    if total_filesz == 0:
+        raise ValueError(f"returned Android artifact has empty ELF LOAD segments: {path}")
     env = provenance_env or {}
-    if env.get("NUX_RUNTIME_DISTRIBUTION_ROOT_PACKAGE") == "nux-capi" and all(
-        env.get(key) for key in (
-            "NUX_RUNTIME_SOURCE_REVISION",
-            "NUX_RUNTIME_BUILD_INPUTS_HASH",
-            "NUX_RUNTIME_CONTRACT_FINGERPRINT",
-            "NUX_RUNTIME_BUILD_PROFILE",
-            "NUX_RUNTIME_RUSTC_VERSION",
-        )
-    ):
+    present = [key for key in PROVENANCE_KEYS if key in env]
+    if present:
+        root_package = env.get("NUX_RUNTIME_DISTRIBUTION_ROOT_PACKAGE")
+        if root_package and root_package != "nux-capi":
+            raise ValueError(f"unsupported Android distribution root package: {root_package!r}")
+        missing = [key for key in PROVENANCE_KEYS if not env.get(key)]
+        if missing:
+            raise ValueError(
+                f"partial Android provenance environment cannot be verified; missing: {', '.join(missing)}"
+            )
         matches = PROVENANCE_RECORD.findall(data)
         if len(matches) != 1:
             raise ValueError(
@@ -206,15 +274,15 @@ class BazelRuntime:
         self.installbase = Path(self.run("info", "install_base").strip())
 
     def pool_build_enabled(self, target):
+        if target not in ANDROID_TARGETS:
+            return False
         startup = getattr(self, "startup", None)
         if startup is None:
             return False
         router = pool_router(startup)
         if router is None:
             return False
-        if target.endswith("linux-android"):
-            return target in ANDROID_TARGETS and getattr(router, "runtime_android_build_supported", 0) >= 1
-        return getattr(router, "runtime_build_supported", 0) >= 1
+        return getattr(router, "runtime_android_build_supported", 0) >= 1
 
     def run(self, command, *arguments, routed=False):
         if os.environ.get("NUXIE_CI_RUNNER_POLICY_VERSION") == "2":
@@ -284,13 +352,14 @@ class BazelRuntime:
             if not ndk:
                 raise ValueError(f"Android requires NDK {ANDROID_NDK_VERSION} via ANDROID_NDK_HOME")
             ndk = Path(ndk).resolve()
-            if ndk.name != ANDROID_NDK_VERSION:
-                raise ValueError(f"Android requires NDK {ANDROID_NDK_VERSION}, found {ndk.name}")
             properties = ndk / "source.properties"
-            if properties.is_file():
-                revision = re.search(r"^Pkg\.Revision\s*=\s*(\S+)\s*$", properties.read_text(), re.MULTILINE)
-                if revision is None or revision.group(1) != ANDROID_NDK_VERSION:
-                    raise ValueError(f"Android NDK must be {ANDROID_NDK_VERSION}")
+            if not properties.is_file():
+                raise ValueError(
+                    f"Android requires NDK {ANDROID_NDK_VERSION} with source.properties: {properties}"
+                )
+            revision = re.search(r"^Pkg\.Revision\s*=\s*(\S+)\s*$", properties.read_text(), re.MULTILINE)
+            if revision is None or revision.group(1) != ANDROID_NDK_VERSION:
+                raise ValueError(f"Android NDK must be {ANDROID_NDK_VERSION}")
             flags.append(f"--repo_env=ANDROID_NDK_HOME={ndk}")
             prebuilts = list((ndk / "toolchains/llvm/prebuilt").glob("*"))
             if len(prebuilts) != 1:
@@ -439,11 +508,15 @@ class BazelRuntime:
             resolved = selected.resolve()
             allowed_roots = [self.execroot.resolve()]
             root = getattr(self, "root", None)
-            if root is not None:
-                allowed_roots.append((Path(root) / ".nuxie/homelab").resolve())
+            homelab_root = (Path(root) / ".nuxie/homelab").resolve() if root is not None else None
+            if homelab_root is not None:
+                allowed_roots.append(homelab_root)
             if not any(resolved.is_relative_to(allowed) for allowed in allowed_roots):
                 raise ValueError(f"pooled artifact path escapes owned workspace outputs: {selected}")
-        if target.endswith("linux-android") and (routed or os.environ.get("NUX_RUNTIME_BUILD_INPUTS_HASH")):
+            verify_pooled_host_platform(resolved, homelab_root, os.environ)
+        if target.endswith("linux-android") and (
+            routed or any(key in os.environ for key in PROVENANCE_KEYS)
+        ):
             verify_android_artifact(selected, target, os.environ)
         destination = Path(output)
         destination.parent.mkdir(parents=True, exist_ok=True)
@@ -455,6 +528,7 @@ class BazelRuntime:
                     shutil.copyfileobj(source, stream)
                 stream.flush()
                 os.fsync(stream.fileno())
+            os.chmod(pending, 0o644)
             pending.replace(destination)
         finally:
             if pending is not None:

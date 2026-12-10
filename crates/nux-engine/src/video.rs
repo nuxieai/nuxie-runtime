@@ -1,0 +1,638 @@
+//! Flat DOD video playback & asset pool (`VideoTable`).
+//!
+//! Owns `Video` (60001) and `VideoAsset` (60000) state in contiguous tables:
+//! - Playback clock, play/pause, seek generation, `[loopStart, loopEnd)` range,
+//!   playback rate, volume/mute, readiness, audio policy, captions JSON, and
+//!   `drawnByScript`.
+//! - Host decoder action queue (`VideoDecoderAction`) & frame texture submission
+//!   (`Rc<dyn RenderImage>` + poster fallback) ready to bind directly to
+//!   `nuxie-video-host` with zero `CoreHandle` or `mechanical_port` dependency.
+//! - Zero per-frame cost when `videos.is_empty()`.
+
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use nux_kernels::css_layout::replaced::resolve_replaced_size;
+use nux_kernels::math::mat2d::Mat2D;
+use nuxie_render_api::{BlendMode, ImageSampler, RenderImage};
+use taffy::LayoutInput;
+use taffy::prelude::{Size, Style};
+
+use crate::id::{NodeIdx, VideoId};
+use crate::media::{ImageFit, PROP_IMAGE_ASSET_ID, PROP_IMAGE_ORIGIN_X, PROP_IMAGE_ORIGIN_Y};
+use crate::nxcb::BorrowedValue;
+use crate::tree::{NodeFlags, TreeTable};
+
+pub const TYPE_VIDEO_ASSET: u16 = 60000;
+pub const TYPE_VIDEO: u16 = 60001;
+
+pub const PROP_VIDEO_ASSET_SOURCE_KEY: u16 = 60000;
+pub const PROP_VIDEO_ASSET_CONTENT_TYPE: u16 = 60001;
+pub const PROP_VIDEO_ASSET_DURATION: u16 = 60002;
+
+pub const PROP_VIDEO_AUTOPLAY: u16 = 60003;
+pub const PROP_VIDEO_LOOP: u16 = 60004;
+pub const PROP_VIDEO_MUTED: u16 = 60005;
+pub const PROP_VIDEO_VOLUME: u16 = 60006;
+pub const PROP_VIDEO_PLAYBACK_RATE: u16 = 60007;
+pub const PROP_VIDEO_PRIORITY: u16 = 60008;
+pub const PROP_VIDEO_POSTER_ASSET_ID: u16 = 60009;
+pub const PROP_VIDEO_AUDIO_POLICY: u16 = 60010;
+pub const PROP_VIDEO_READINESS: u16 = 60011;
+pub const PROP_VIDEO_REENTRY: u16 = 60012;
+pub const PROP_VIDEO_CAPTIONS: u16 = 60013;
+pub const PROP_VIDEO_LOOP_START: u16 = 60014;
+pub const PROP_VIDEO_LOOP_END: u16 = 60015;
+pub const PROP_VIDEO_PAUSED: u16 = 60016;
+pub const PROP_VIDEO_POSITION: u16 = 60017;
+pub const PROP_VIDEO_DURATION: u16 = 60018;
+pub const PROP_VIDEO_ENDED: u16 = 60019;
+pub const PROP_VIDEO_STATE: u16 = 60020;
+pub const PROP_VIDEO_DRAWN_BY_SCRIPT: u16 = 60021;
+
+/// Playback state ordinal matching `defs/nuxie/video.json` (`state`, key 60020).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum VideoPlaybackState {
+    Opening = 0,
+    Ready = 1,
+    Playing = 2,
+    Paused = 3,
+    Seeking = 4,
+    Buffering = 5,
+    Ended = 6,
+    Failed = 7,
+    Disposed = 8,
+}
+
+/// Host decoder action queued by [`VideoTable`] for platform decoders (`nuxie-video-host`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum VideoDecoderAction {
+    Play,
+    Pause,
+    Seek { seconds: f64, generation: u64 },
+    Rate(f32),
+    Volume(f32),
+    Dispose,
+}
+
+/// Registered `VideoAsset` metadata & optional embedded bytes.
+#[derive(Clone, Debug)]
+pub struct VideoAssetEntry {
+    pub asset_id: u32,
+    pub source_key: String,
+    pub content_type: String,
+    pub duration: f64,
+    pub encoded_bytes: Option<Vec<u8>>,
+}
+
+/// One live `Video` node entry in [`VideoTable`].
+pub struct VideoEntry {
+    pub alive: bool,
+    pub node: NodeIdx,
+    pub asset_id: u32,
+    pub poster_asset_id: u32,
+    pub origin_x: f32,
+    pub origin_y: f32,
+    pub fit: ImageFit,
+    pub sampler: ImageSampler,
+    pub blend_mode: BlendMode,
+    pub solved_width: f32,
+    pub solved_height: f32,
+
+    pub autoplay: u32,
+    pub looping: bool,
+    pub muted: bool,
+    pub volume: f32,
+    pub playback_rate: f32,
+    pub priority: u32,
+    pub audio_policy: u32,
+    pub readiness: u32,
+    pub reentry: u32,
+    pub captions: String,
+    pub loop_start: f64,
+    pub loop_end: f64,
+    pub paused: bool,
+    pub position: f64,
+    pub duration: f64,
+    pub ended: bool,
+    pub state: VideoPlaybackState,
+    pub drawn_by_script: bool,
+
+    pub seek_generation: u64,
+    pub suspended: bool,
+    pub frame_pts: f64,
+    pub frame_image: Option<Rc<dyn RenderImage>>,
+    pub pending_actions: Vec<VideoDecoderAction>,
+}
+
+impl VideoEntry {
+    fn new(node: NodeIdx) -> Self {
+        Self {
+            alive: true,
+            node,
+            asset_id: u32::MAX,
+            poster_asset_id: u32::MAX,
+            origin_x: 0.5,
+            origin_y: 0.5,
+            fit: ImageFit::Contain,
+            sampler: ImageSampler::default(),
+            blend_mode: BlendMode::SrcOver,
+            solved_width: 0.0,
+            solved_height: 0.0,
+            autoplay: 0,
+            looping: false,
+            muted: false,
+            volume: 1.0,
+            playback_rate: 1.0,
+            priority: 0,
+            audio_policy: 0,
+            readiness: 0,
+            reentry: 0,
+            captions: String::new(),
+            loop_start: 0.0,
+            loop_end: 0.0,
+            paused: true,
+            position: 0.0,
+            duration: 0.0,
+            ended: false,
+            state: VideoPlaybackState::Opening,
+            drawn_by_script: false,
+            seek_generation: 0,
+            suspended: false,
+            frame_pts: 0.0,
+            frame_image: None,
+            pending_actions: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub fn effective_volume(&self) -> f32 {
+        if self.muted { 0.0 } else { self.volume }
+    }
+}
+
+/// Statistics returned by [`VideoTable::advance`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VideoAdvanceStats {
+    pub playing_videos: usize,
+    pub owes_time: bool,
+}
+
+/// Flat pool of `Video` nodes and `VideoAsset` registrations.
+pub struct VideoTable {
+    assets: HashMap<u32, VideoAssetEntry>,
+    posters: HashMap<u32, Rc<dyn RenderImage>>,
+    videos: Vec<VideoEntry>,
+    free_videos: Vec<VideoId>,
+}
+
+impl VideoTable {
+    pub fn new() -> Self {
+        Self {
+            assets: HashMap::new(),
+            posters: HashMap::new(),
+            videos: Vec::new(),
+            free_videos: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.videos.is_empty()
+    }
+
+    pub fn register_asset(&mut self, entry: VideoAssetEntry) {
+        let id = entry.asset_id;
+        let dur = entry.duration;
+        self.assets.insert(id, entry);
+        for v in &mut self.videos {
+            if v.alive && v.asset_id == id && v.duration <= 0.0 && dur > 0.0 {
+                v.duration = dur;
+            }
+        }
+    }
+
+    pub fn asset(&self, asset_id: u32) -> Option<&VideoAssetEntry> {
+        self.assets.get(&asset_id)
+    }
+
+    pub fn register_poster(&mut self, poster_asset_id: u32, image: Rc<dyn RenderImage>) {
+        self.posters.insert(poster_asset_id, image);
+    }
+
+    pub fn alloc_video(&mut self, node: NodeIdx) -> VideoId {
+        let entry = VideoEntry::new(node);
+        if let Some(reused) = self.free_videos.pop() {
+            if let Some(slot) = self.videos.get_mut(reused.as_usize()) {
+                *slot = entry;
+            }
+            reused
+        } else {
+            let id = VideoId(self.videos.len() as u32);
+            self.videos.push(entry);
+            id
+        }
+    }
+
+    pub fn retire_video(&mut self, id: VideoId) {
+        if let Some(v) = self.videos.get_mut(id.as_usize())
+            && v.alive
+        {
+            v.alive = false;
+            v.state = VideoPlaybackState::Disposed;
+            v.frame_image = None;
+            v.pending_actions.clear();
+            v.pending_actions.push(VideoDecoderAction::Dispose);
+            self.free_videos.push(id);
+        }
+    }
+
+    #[inline]
+    pub fn video(&self, id: VideoId) -> Option<&VideoEntry> {
+        self.videos.get(id.as_usize()).filter(|v| v.alive)
+    }
+
+    #[inline]
+    pub fn video_mut(&mut self, id: VideoId) -> Option<&mut VideoEntry> {
+        self.videos.get_mut(id.as_usize()).filter(|v| v.alive)
+    }
+
+    pub fn active_videos(&self) -> impl Iterator<Item = (VideoId, &VideoEntry)> {
+        self.videos
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| v.alive)
+            .map(|(i, v)| (VideoId(i as u32), v))
+    }
+
+    pub fn set_solved_size(&mut self, id: VideoId, width: f32, height: f32) {
+        if let Some(v) = self.video_mut(id) {
+            v.solved_width = width;
+            v.solved_height = height;
+        }
+    }
+
+    /// Submit a newly decoded frame texture from the host decoder (`nuxie-video-host`).
+    pub fn submit_decoded_frame(
+        &mut self,
+        id: VideoId,
+        image: Rc<dyn RenderImage>,
+        pts: f64,
+        duration: Option<f64>,
+    ) -> bool {
+        let Some(v) = self.video_mut(id) else {
+            return false;
+        };
+        v.frame_image = Some(image);
+        v.frame_pts = pts;
+        if let Some(dur) = duration
+            && dur.is_finite()
+            && dur > 0.0
+        {
+            v.duration = dur;
+        }
+        if matches!(
+            v.state,
+            VideoPlaybackState::Opening
+                | VideoPlaybackState::Seeking
+                | VideoPlaybackState::Buffering
+        ) {
+            v.state = if v.paused || v.suspended {
+                VideoPlaybackState::Ready
+            } else {
+                VideoPlaybackState::Playing
+            };
+        }
+        true
+    }
+
+    /// Drain queued host decoder actions for `id`.
+    pub fn drain_decoder_actions(&mut self, id: VideoId) -> Vec<VideoDecoderAction> {
+        let Some(v) = self.videos.get_mut(id.as_usize()) else {
+            return Vec::new();
+        };
+        std::mem::take(&mut v.pending_actions)
+    }
+
+    pub fn set_video_property(
+        &mut self,
+        id: VideoId,
+        property: u16,
+        value: BorrowedValue<'_>,
+    ) -> bool {
+        let resolved_asset = match (property, value) {
+            (PROP_IMAGE_ASSET_ID, BorrowedValue::Unsigned(aid)) => {
+                Some((aid, self.assets.get(&aid).map(|a| a.duration)))
+            }
+            (PROP_IMAGE_ASSET_ID, BorrowedValue::Asset(name)) => self
+                .assets
+                .values()
+                .find(|a| a.source_key == name)
+                .map(|a| (a.asset_id, Some(a.duration))),
+            _ => None,
+        };
+        let Some(v) = self.video_mut(id) else {
+            return false;
+        };
+        if let Some((aid, asset_dur)) = resolved_asset {
+            let changed = v.asset_id != aid;
+            v.asset_id = aid;
+            if let Some(dur) = asset_dur
+                && dur > 0.0
+            {
+                v.duration = dur;
+            }
+            return changed;
+        }
+        match (property, value) {
+            (PROP_IMAGE_ORIGIN_X, BorrowedValue::Number(n)) => {
+                let c = v.origin_x.to_bits() != n.to_bits();
+                v.origin_x = n;
+                c
+            }
+            (PROP_IMAGE_ORIGIN_Y, BorrowedValue::Number(n)) => {
+                let c = v.origin_y.to_bits() != n.to_bits();
+                v.origin_y = n;
+                c
+            }
+            (PROP_VIDEO_AUTOPLAY, BorrowedValue::Unsigned(a)) => {
+                let c = v.autoplay != a;
+                v.autoplay = a;
+                if a != 0 && v.paused {
+                    v.paused = false;
+                    v.pending_actions.push(VideoDecoderAction::Play);
+                }
+                c
+            }
+            (PROP_VIDEO_LOOP, BorrowedValue::Bool(b)) => {
+                let c = v.looping != b;
+                v.looping = b;
+                c
+            }
+            (PROP_VIDEO_MUTED, BorrowedValue::Bool(b)) => {
+                let c = v.muted != b;
+                v.muted = b;
+                if c {
+                    let eff = v.effective_volume();
+                    v.pending_actions.push(VideoDecoderAction::Volume(eff));
+                }
+                c
+            }
+            (PROP_VIDEO_VOLUME, BorrowedValue::Number(vol)) => {
+                let clamped = vol.clamp(0.0, 1.0);
+                let c = v.volume.to_bits() != clamped.to_bits();
+                v.volume = clamped;
+                if c {
+                    let eff = v.effective_volume();
+                    v.pending_actions.push(VideoDecoderAction::Volume(eff));
+                }
+                c
+            }
+            (PROP_VIDEO_PLAYBACK_RATE, BorrowedValue::Number(rate)) => {
+                let clamped = rate.max(0.0);
+                let c = v.playback_rate.to_bits() != clamped.to_bits();
+                v.playback_rate = clamped;
+                if c {
+                    v.pending_actions.push(VideoDecoderAction::Rate(clamped));
+                }
+                c
+            }
+            (PROP_VIDEO_PRIORITY, BorrowedValue::Unsigned(p)) => {
+                let c = v.priority != p;
+                v.priority = p;
+                c
+            }
+            (PROP_VIDEO_POSTER_ASSET_ID, BorrowedValue::Unsigned(pid)) => {
+                let c = v.poster_asset_id != pid;
+                v.poster_asset_id = pid;
+                c
+            }
+            (PROP_VIDEO_AUDIO_POLICY, BorrowedValue::Unsigned(p)) => {
+                let c = v.audio_policy != p;
+                v.audio_policy = p;
+                c
+            }
+            (PROP_VIDEO_READINESS, BorrowedValue::Unsigned(r)) => {
+                let c = v.readiness != r;
+                v.readiness = r;
+                c
+            }
+            (PROP_VIDEO_REENTRY, BorrowedValue::Unsigned(r)) => {
+                let c = v.reentry != r;
+                v.reentry = r;
+                c
+            }
+            (PROP_VIDEO_CAPTIONS, BorrowedValue::Text(s)) => {
+                let c = v.captions != s;
+                v.captions.clear();
+                v.captions.push_str(s);
+                c
+            }
+            (PROP_VIDEO_LOOP_START, BorrowedValue::Number(s)) => {
+                let val = f64::from(s.max(0.0));
+                let c = v.loop_start.to_bits() != val.to_bits();
+                v.loop_start = val;
+                c
+            }
+            (PROP_VIDEO_LOOP_END, BorrowedValue::Number(e)) => {
+                let val = f64::from(e.max(0.0));
+                let c = v.loop_end.to_bits() != val.to_bits();
+                v.loop_end = val;
+                c
+            }
+            (PROP_VIDEO_PAUSED, BorrowedValue::Bool(paused)) => {
+                let c = v.paused != paused;
+                v.paused = paused;
+                if c {
+                    if paused {
+                        v.state = VideoPlaybackState::Paused;
+                        v.pending_actions.push(VideoDecoderAction::Pause);
+                    } else {
+                        if v.ended {
+                            v.ended = false;
+                            v.position = v.loop_start;
+                        }
+                        v.state = VideoPlaybackState::Playing;
+                        v.pending_actions.push(VideoDecoderAction::Play);
+                    }
+                }
+                c
+            }
+            (PROP_VIDEO_POSITION, BorrowedValue::Number(sec)) => {
+                let target = f64::from(sec.max(0.0));
+                let clamped = if v.duration > 0.0 {
+                    target.min(v.duration)
+                } else {
+                    target
+                };
+                v.position = clamped;
+                v.ended = false;
+                v.seek_generation = v.seek_generation.saturating_add(1);
+                v.state = VideoPlaybackState::Seeking;
+                v.pending_actions.push(VideoDecoderAction::Seek {
+                    seconds: clamped,
+                    generation: v.seek_generation,
+                });
+                true
+            }
+            (PROP_VIDEO_DRAWN_BY_SCRIPT, BorrowedValue::Bool(b)) => {
+                let c = v.drawn_by_script != b;
+                v.drawn_by_script = b;
+                c
+            }
+            _ => false,
+        }
+    }
+
+    /// Advance all live video playback clocks by `dt` seconds. Zero cost when empty.
+    pub fn advance(&mut self, dt: f32, tree: &TreeTable) -> VideoAdvanceStats {
+        if self.videos.is_empty() {
+            return VideoAdvanceStats::default();
+        }
+        let mut stats = VideoAdvanceStats::default();
+        let step = f64::from(dt.max(0.0));
+        for v in &mut self.videos {
+            if !v.alive || !tree.is_idx_alive(v.node) {
+                continue;
+            }
+            let hidden = tree.any_in_ancestry_has_flag(
+                v.node,
+                NodeFlags(
+                    NodeFlags::ASLEEP.0 | NodeFlags::COLLAPSED.0 | NodeFlags::HIDDEN_IN_PLACE.0,
+                ),
+            );
+            if hidden && !v.suspended {
+                v.suspended = true;
+                if !v.paused {
+                    v.pending_actions.push(VideoDecoderAction::Pause);
+                }
+            } else if !hidden && v.suspended {
+                v.suspended = false;
+                if !v.paused && !v.ended {
+                    v.pending_actions.push(VideoDecoderAction::Play);
+                }
+            }
+            if v.paused || v.suspended || v.ended {
+                continue;
+            }
+            v.state = VideoPlaybackState::Playing;
+            stats.playing_videos = stats.playing_videos.saturating_add(1);
+            stats.owes_time = true;
+
+            let advance_sec = step * f64::from(v.playback_rate.max(0.0));
+            if advance_sec <= 0.0 {
+                continue;
+            }
+            let end_bound = if v.loop_end > v.loop_start {
+                if v.duration > 0.0 {
+                    v.loop_end.min(v.duration)
+                } else {
+                    v.loop_end
+                }
+            } else {
+                v.duration
+            };
+            v.position += advance_sec;
+            if end_bound > 0.0 && v.position >= end_bound {
+                if v.looping {
+                    let span = (end_bound - v.loop_start).max(1e-6);
+                    v.position = v.loop_start + ((v.position - v.loop_start) % span);
+                } else {
+                    v.position = end_bound;
+                    v.ended = true;
+                    v.paused = true;
+                    v.state = VideoPlaybackState::Ended;
+                }
+            }
+        }
+        stats
+    }
+
+    /// Resolve the active texture (`frame_image` or poster fallback) for drawing or measurement.
+    pub fn active_texture(&self, id: VideoId) -> Option<&dyn RenderImage> {
+        let v = self.video(id)?;
+        if let Some(frame) = v.frame_image.as_deref() {
+            return Some(frame);
+        }
+        if v.poster_asset_id != u32::MAX {
+            return self.posters.get(&v.poster_asset_id).map(Rc::as_ref);
+        }
+        None
+    }
+
+    /// Measure a `Video` leaf node for Taffy using CSS replaced-element aspect-ratio sizing.
+    pub fn measure_for_taffy(&self, id: VideoId, style: &Style, inputs: LayoutInput) -> Size<f32> {
+        let natural = self
+            .active_texture(id)
+            .map(|img| Size {
+                width: img.width() as f32,
+                height: img.height() as f32,
+            })
+            .unwrap_or(Size {
+                width: 0.0,
+                height: 0.0,
+            });
+        resolve_replaced_size(style, inputs, natural)
+    }
+
+    /// Compute the image-space draw transform for `Video` fitting into its solved box.
+    pub fn draw_transform(&self, id: VideoId, world: Mat2D) -> Option<(&dyn RenderImage, Mat2D)> {
+        let v = self.video(id)?;
+        if v.drawn_by_script {
+            return None;
+        }
+        let img = self.active_texture(id)?;
+        let iw = img.width() as f32;
+        let ih = img.height() as f32;
+        if iw <= 0.0 || ih <= 0.0 {
+            return None;
+        }
+        let bw = if v.solved_width > 0.0 {
+            v.solved_width
+        } else {
+            iw
+        };
+        let bh = if v.solved_height > 0.0 {
+            v.solved_height
+        } else {
+            ih
+        };
+        let (sx, sy) = match v.fit {
+            ImageFit::Fill => (bw / iw, bh / ih),
+            ImageFit::Contain => {
+                let s = (bw / iw).min(bh / ih);
+                (s, s)
+            }
+            ImageFit::Cover => {
+                let s = (bw / iw).max(bh / ih);
+                (s, s)
+            }
+            ImageFit::FitWidth => {
+                let s = bw / iw;
+                (s, s)
+            }
+            ImageFit::FitHeight => {
+                let s = bh / ih;
+                (s, s)
+            }
+            ImageFit::None => (1.0, 1.0),
+            ImageFit::ScaleDown => {
+                let s = (bw / iw).min(bh / ih).min(1.0);
+                (s, s)
+            }
+        };
+        let dw = iw * sx;
+        let dh = ih * sy;
+        let ox = (bw - dw) * v.origin_x;
+        let oy = (bh - dh) * v.origin_y;
+        let local_fit = Mat2D::new(sx, 0.0, 0.0, sy, ox, oy);
+        Some((img, world * local_fit))
+    }
+}
+
+impl Default for VideoTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}

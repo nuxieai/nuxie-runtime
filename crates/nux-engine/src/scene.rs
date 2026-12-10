@@ -14,8 +14,8 @@ use crate::draw_order::{DrawOrder, DrawStats};
 use crate::flight::{FlightTable, ResolvedSurfaceFlight, TYPE_LIVE_FLIGHT, WorldRect};
 use crate::id::{
     BoneId, BoxId, CommandId, ConstraintId, DragId, ImageId, NodeId, NodeIdx, ObjectRef, PaintId,
-    PathId, ScrollId, SemanticId, ShapeId, SkinId, StackingCtxId, TendonId, TextId, TextInputId,
-    TextRunId, TextStyleId, VertexId,
+    PathId, ScriptId, ScrollId, SemanticId, ShapeId, SkinId, StackingCtxId, TendonId, TextId,
+    TextInputId, TextRunId, TextStyleId, VertexId, VideoId,
 };
 use crate::input::{InputTable, PointerOutcome};
 use crate::layout::{LayoutRect, LayoutSolveStats, LayoutTable};
@@ -26,6 +26,10 @@ use crate::motion::{
 };
 use crate::nxcb::{BorrowedValue, CommandRecord, CommandStream, DecodeError};
 use crate::rig::{ConstraintKind, RigSolveStats, RigTable, TYPE_IK_CONSTRAINT, TYPE_ROOT_BONE};
+use crate::script::{
+    ScriptAdvanceStats, ScriptError, ScriptInputValue, ScriptProtocol, ScriptTable,
+    TYPE_SCRIPT_INPUT_BOOLEAN, TYPE_SCRIPT_INPUT_COLOR, TYPE_SCRIPT_INPUT_STRING,
+};
 use crate::scroll::{
     ScrollAdvanceStats, ScrollPhysicsKind, ScrollTable, SwipeReport, TYPE_DRAG_SOURCE,
     TYPE_ELASTIC_SCROLL_PHYSICS,
@@ -38,6 +42,7 @@ use crate::shape::{
 use crate::text::{PROP_TEXT_DECORATION_LINE, TextRebuildStats, TextTable};
 use crate::transform::TransformTable;
 use crate::tree::{DirtyBits, NodeFlags, NodeKind, TreeTable};
+use crate::video::{VideoAdvanceStats, VideoAssetEntry, VideoTable};
 
 /// Schema type key for `Artboard`.
 pub const TYPE_ARTBOARD: u16 = 1;
@@ -79,6 +84,8 @@ pub struct BatchReceipt {
 pub struct AdvanceStats {
     pub motion: MotionAdvanceStats,
     pub scroll: ScrollAdvanceStats,
+    pub video: VideoAdvanceStats,
+    pub script: ScriptAdvanceStats,
     pub layout: LayoutSolveStats,
     pub rig: RigSolveStats,
     pub transforms_updated: usize,
@@ -254,6 +261,8 @@ pub struct Scene {
     pub shapes: ShapeTable,
     pub texts: TextTable,
     pub media: MediaTable,
+    pub videos: VideoTable,
+    pub scripts: ScriptTable,
     pub motions: MotionTable,
     pub scrolls: ScrollTable,
     pub input: InputTable,
@@ -300,6 +309,8 @@ impl Scene {
             shapes: ShapeTable::new(),
             texts: TextTable::new(),
             media: MediaTable::new(),
+            videos: VideoTable::new(),
+            scripts: ScriptTable::new(),
             motions: MotionTable::new(),
             scrolls: ScrollTable::new(),
             input: InputTable::new(),
@@ -366,6 +377,79 @@ impl Scene {
         self.media.register_image(asset_id, image);
     }
 
+    /// Register a `VideoAsset` metadata/bytes entry in [`VideoTable`].
+    pub fn register_video_asset(&mut self, asset: VideoAssetEntry) {
+        self.videos.register_asset(asset);
+    }
+
+    /// Register a decoded poster image for `poster_asset_id` in [`VideoTable`].
+    pub fn register_video_poster(&mut self, poster_asset_id: u32, image: Rc<dyn RenderImage>) {
+        self.videos.register_poster(poster_asset_id, image);
+    }
+
+    /// Submit a decoded video frame texture from a platform decoder (`nuxie-video-host`).
+    pub fn submit_video_frame(
+        &mut self,
+        video_ref: ObjectRef,
+        image: Rc<dyn RenderImage>,
+        pts: f64,
+        duration: Option<f64>,
+    ) -> bool {
+        let Some(idx) = self.resolve_ref(video_ref) else {
+            return false;
+        };
+        if self.tree.kind(idx) != NodeKind::Video {
+            return false;
+        }
+        let vid = VideoId(self.tree.payload(idx));
+        let ok = self.videos.submit_decoded_frame(vid, image, pts, duration);
+        if ok {
+            self.layout.mark_leaf_dirty(idx);
+        }
+        ok
+    }
+
+    /// Register compiled Luau bytecode for `asset_id` in [`ScriptTable`].
+    pub fn register_script_bytecode(
+        &mut self,
+        asset_id: u32,
+        name: impl Into<String>,
+        bytecode: Vec<u8>,
+    ) {
+        self.scripts.register_bytecode(asset_id, name, bytecode);
+    }
+
+    /// Evaluate a `ScriptedTransitionCondition` node's `evaluate(self) -> bool`.
+    pub fn evaluate_script_condition(
+        &mut self,
+        script_ref: ObjectRef,
+    ) -> Result<bool, ScriptError> {
+        let Some(idx) = self.resolve_ref(script_ref) else {
+            return Ok(false);
+        };
+        if self.tree.kind(idx) != NodeKind::ScriptedTransition {
+            return Ok(false);
+        }
+        self.scripts
+            .evaluate_condition(ScriptId(self.tree.payload(idx)))
+    }
+
+    /// Evaluate a `ScriptedInterpolator` node's `interpolate(self, factor) -> f32`.
+    pub fn evaluate_script_interpolator(
+        &mut self,
+        script_ref: ObjectRef,
+        factor: f32,
+    ) -> Result<f32, ScriptError> {
+        let Some(idx) = self.resolve_ref(script_ref) else {
+            return Ok(factor);
+        };
+        if self.tree.kind(idx) != NodeKind::ScriptedInterpolator {
+            return Ok(factor);
+        }
+        self.scripts
+            .evaluate_interpolator(ScriptId(self.tree.payload(idx)), factor)
+    }
+
     fn mark_all_text_leaves_dirty(&mut self) {
         for raw_idx in 0..self.tree.slot_count() {
             let idx = NodeIdx(raw_idx as u32);
@@ -391,7 +475,10 @@ impl Scene {
             self.layout
                 .is_alive(box_id)
                 .then(|| self.layout.solved_rect(box_id))
-        } else if matches!(kind, NodeKind::Text | NodeKind::Image) {
+        } else if matches!(
+            kind,
+            NodeKind::Text | NodeKind::Image | NodeKind::Video | NodeKind::ScriptedLayout
+        ) {
             Some(self.layout.leaf_solved_rect(idx))
         } else {
             None
@@ -807,6 +894,8 @@ impl Scene {
             &mut self.shapes,
             &self.texts,
             &self.media,
+            &self.videos,
+            &mut self.scripts,
             &self.input,
             &self.flights,
             renderer,
@@ -843,10 +932,14 @@ impl Scene {
             &mut self.transforms,
             &mut self.texts,
             &mut self.media,
+            &mut self.videos,
+            &mut self.scripts,
         );
         let mut scroll =
             self.scrolls
                 .sync_and_advance(dt, &mut self.tree, &self.layout, &mut self.transforms);
+        let video = self.videos.advance(dt, &self.tree);
+        let script = self.scripts.advance(dt, &self.tree);
 
         let follow_sources = &self.follow_sources;
         let scrolls_ref = &self.scrolls;
@@ -909,6 +1002,8 @@ impl Scene {
             &mut self.transforms,
             &mut self.texts,
             &mut self.media,
+            &mut self.videos,
+            &mut self.scripts,
         );
         if layout_after.taffy_ran {
             layout.styles_synced = layout
@@ -968,10 +1063,16 @@ impl Scene {
         AdvanceStats {
             motion,
             scroll,
+            video,
+            script,
             layout,
             rig,
             transforms_updated,
-            owes_time: motion.owes_time || scroll.owes_time || self.flights.owes_time(),
+            owes_time: motion.owes_time
+                || scroll.owes_time
+                || video.owes_time
+                || script.owes_time
+                || self.flights.owes_time(),
         }
     }
 
@@ -1078,7 +1179,12 @@ impl Scene {
                     if let Some(reason) = refused_kind(kind) {
                         return Err(err(BatchProblem::RefusedKind { kind, reason }));
                     }
-                    if !is_component_kind(kind) {
+                    if !is_component_kind(kind)
+                        && !matches!(
+                            node_kind,
+                            NodeKind::ScriptedTransition | NodeKind::ScriptedInterpolator
+                        )
+                    {
                         return Err(err(BatchProblem::NotAComponent(kind)));
                     }
                     let Some(parent_ref) = parent else {
@@ -1099,6 +1205,8 @@ impl Scene {
                                 | NodeKind::LiveStepUnit
                                 | NodeKind::LiveFlight
                                 | NodeKind::ScrollPhysics
+                                | NodeKind::ScriptedTransition
+                                | NodeKind::ScriptedInterpolator
                         )
                     {
                         return Err(err(BatchProblem::ParentNotNew(parent_ref)));
@@ -1671,6 +1779,63 @@ impl Scene {
                                     .mark_children_dirty(BoxId(self.tree.payload(parent_idx)));
                             }
                         }
+                        NodeKind::Video => {
+                            let video_id = self.videos.alloc_video(node_id.idx);
+                            self.tree.set_payload(node_id.idx, video_id.0);
+                            self.layout.alloc_leaf(node_id.idx);
+                            if self.tree.kind(parent_idx).is_layout_box() {
+                                self.layout
+                                    .mark_children_dirty(BoxId(self.tree.payload(parent_idx)));
+                            }
+                        }
+                        NodeKind::ScriptedDrawable
+                        | NodeKind::ScriptedLayout
+                        | NodeKind::ScriptedPathEffect
+                        | NodeKind::ScriptedTransition
+                        | NodeKind::ScriptedInterpolator => {
+                            let protocol = match node_kind {
+                                NodeKind::ScriptedLayout => ScriptProtocol::Layout,
+                                NodeKind::ScriptedPathEffect => ScriptProtocol::PathEffect,
+                                NodeKind::ScriptedTransition => ScriptProtocol::TransitionCondition,
+                                NodeKind::ScriptedInterpolator => ScriptProtocol::Interpolator,
+                                _ => ScriptProtocol::Drawable,
+                            };
+                            let script_id = self.scripts.alloc_script(node_id.idx, protocol);
+                            self.tree.set_payload(node_id.idx, script_id.0);
+                            if node_kind == NodeKind::ScriptedLayout {
+                                self.layout.alloc_leaf(node_id.idx);
+                                if self.tree.kind(parent_idx).is_layout_box() {
+                                    self.layout
+                                        .mark_children_dirty(BoxId(self.tree.payload(parent_idx)));
+                                }
+                            }
+                        }
+                        NodeKind::ScriptInput => {
+                            let owner_script = if matches!(
+                                self.tree.kind(parent_idx),
+                                NodeKind::ScriptedDrawable
+                                    | NodeKind::ScriptedLayout
+                                    | NodeKind::ScriptedPathEffect
+                                    | NodeKind::ScriptedTransition
+                                    | NodeKind::ScriptedInterpolator
+                            ) {
+                                ScriptId(self.tree.payload(parent_idx))
+                            } else {
+                                ScriptId::NONE
+                            };
+                            if owner_script.is_some() {
+                                let initial = match kind {
+                                    TYPE_SCRIPT_INPUT_BOOLEAN => ScriptInputValue::Bool(false),
+                                    TYPE_SCRIPT_INPUT_STRING => {
+                                        ScriptInputValue::String(String::new())
+                                    }
+                                    TYPE_SCRIPT_INPUT_COLOR => ScriptInputValue::Color(0xFF1D_1D1D),
+                                    _ => ScriptInputValue::Number(0.0),
+                                };
+                                let slot_id = self.scripts.alloc_input_slot(owner_script, initial);
+                                self.tree.set_payload(node_id.idx, slot_id);
+                            }
+                        }
                         NodeKind::ScrollConstraint => {
                             let mut cursor = parent_idx;
                             while cursor.is_some() && !self.tree.kind(cursor).is_layout_box() {
@@ -2088,6 +2253,24 @@ impl Scene {
                     self.layout.retire_leaf(r_idx);
                     self.media.retire_image(ImageId(self.tree.payload(r_idx)));
                 }
+                NodeKind::Video => {
+                    self.layout.retire_leaf(r_idx);
+                    self.videos.retire_video(VideoId(self.tree.payload(r_idx)));
+                }
+                NodeKind::ScriptedDrawable
+                | NodeKind::ScriptedLayout
+                | NodeKind::ScriptedPathEffect
+                | NodeKind::ScriptedTransition
+                | NodeKind::ScriptedInterpolator => {
+                    if self.tree.kind(r_idx) == NodeKind::ScriptedLayout {
+                        self.layout.retire_leaf(r_idx);
+                    }
+                    self.scripts
+                        .retire_script(ScriptId(self.tree.payload(r_idx)));
+                }
+                NodeKind::ScriptInput => {
+                    self.scripts.retire_input_slot(self.tree.payload(r_idx));
+                }
                 NodeKind::ScrollConstraint => {
                     self.scrolls
                         .retire_scroll(ScrollId(self.tree.payload(r_idx)));
@@ -2399,6 +2582,32 @@ impl Scene {
                 let image_id = ImageId(self.tree.payload(idx));
                 if self.media.set_image_property(image_id, property, value) {
                     self.layout.mark_leaf_dirty(idx);
+                    return true;
+                }
+            }
+            NodeKind::Video => {
+                let video_id = VideoId(self.tree.payload(idx));
+                if self.videos.set_video_property(video_id, property, value) {
+                    self.layout.mark_leaf_dirty(idx);
+                    return true;
+                }
+            }
+            NodeKind::ScriptedDrawable
+            | NodeKind::ScriptedLayout
+            | NodeKind::ScriptedPathEffect
+            | NodeKind::ScriptedTransition
+            | NodeKind::ScriptedInterpolator => {
+                let script_id = ScriptId(self.tree.payload(idx));
+                if self.scripts.set_script_property(script_id, property, value) {
+                    if self.tree.kind(idx) == NodeKind::ScriptedLayout {
+                        self.layout.mark_leaf_dirty(idx);
+                    }
+                    return true;
+                }
+            }
+            NodeKind::ScriptInput => {
+                let slot_id = self.tree.payload(idx);
+                if self.scripts.set_input_property(slot_id, property, value) {
                     return true;
                 }
             }
@@ -4948,5 +5157,357 @@ mod tests {
         scene.pointer_up(70.0, 50.0);
         let rep4 = scene.step(0.016);
         assert!(rep4.swipes.is_empty());
+    }
+
+    #[test]
+    fn parity4_video_playback_loop_seek_poster_and_frame_draw() {
+        use crate::media::PROP_IMAGE_ASSET_ID;
+        use crate::video::{
+            PROP_VIDEO_CAPTIONS, PROP_VIDEO_DRAWN_BY_SCRIPT, PROP_VIDEO_LOOP, PROP_VIDEO_LOOP_END,
+            PROP_VIDEO_LOOP_START, PROP_VIDEO_PAUSED, PROP_VIDEO_PLAYBACK_RATE,
+            PROP_VIDEO_POSITION, PROP_VIDEO_POSTER_ASSET_ID, TYPE_VIDEO, VideoAssetEntry,
+            VideoDecoderAction, VideoPlaybackState,
+        };
+        use nuxie_render_api::{RecordingFactory, RenderImageSizeState};
+        use std::any::Any;
+
+        struct StubVideoFrame {
+            size: RenderImageSizeState,
+            w: u32,
+            h: u32,
+        }
+        impl StubVideoFrame {
+            fn new(w: u32, h: u32) -> Rc<Self> {
+                Rc::new(Self {
+                    size: RenderImageSizeState::default(),
+                    w,
+                    h,
+                })
+            }
+        }
+        impl nuxie_render_api::RenderImage for StubVideoFrame {
+            fn image_size_state(&self) -> &RenderImageSizeState {
+                &self.size
+            }
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn retain_image(&self) -> Rc<dyn RenderImage> {
+                Self::new(self.w, self.h)
+            }
+            fn image_identity(&self) -> usize {
+                (self.w as usize) << 16 | (self.h as usize)
+            }
+            fn width(&self) -> u32 {
+                self.w
+            }
+            fn height(&self) -> u32 {
+                self.h
+            }
+        }
+
+        let mut factory = RecordingFactory::new();
+        let poster: Rc<dyn RenderImage> = StubVideoFrame::new(160, 90);
+        let frame: Rc<dyn RenderImage> = StubVideoFrame::new(320, 180);
+
+        let mut scene = Scene::with_size(320.0, 180.0);
+        scene.register_video_asset(VideoAssetEntry {
+            asset_id: 7,
+            source_key: "cdn://intro.mp4".into(),
+            content_type: "video/mp4".into(),
+            duration: 10.0,
+            encoded_bytes: None,
+        });
+        scene.register_video_poster(99, poster);
+
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 320.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 180.0)
+            .create(3, TYPE_VIDEO, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(3), PROP_IMAGE_ASSET_ID, 7)
+            .set_unsigned(ObjectRef::Id(3), PROP_VIDEO_POSTER_ASSET_ID, 99)
+            .set_bool(ObjectRef::Id(3), PROP_VIDEO_LOOP, true)
+            .set_number(ObjectRef::Id(3), PROP_VIDEO_LOOP_START, 1.0)
+            .set_number(ObjectRef::Id(3), PROP_VIDEO_LOOP_END, 3.0)
+            .set_number(ObjectRef::Id(3), PROP_VIDEO_PLAYBACK_RATE, 2.0)
+            .set_text(ObjectRef::Id(3), PROP_VIDEO_CAPTIONS, "{\"v\":1}")
+            .set_bool(ObjectRef::Id(3), PROP_VIDEO_PAUSED, false);
+        scene.apply_command_buffer(&b.finish()).expect("video");
+
+        let video_idx = scene.resolve_ref(ObjectRef::Id(3)).expect("video idx");
+        let vid = VideoId(scene.tree.payload(video_idx));
+        let actions = scene.videos.drain_decoder_actions(vid);
+        assert!(actions.contains(&VideoDecoderAction::Play));
+        assert!(actions.contains(&VideoDecoderAction::Rate(2.0)));
+
+        // Poster draws before first decoded frame arrives.
+        scene.advance(0.0);
+        let mut renderer = factory.make_renderer();
+        let draw1 = scene.draw(&mut renderer, &mut factory);
+        assert_eq!(draw1.draw.videos_drawn, 1);
+
+        // Submit decoded frame, advance 1.25s @ 2x rate -> 2.5s; then another 0.5s (+1.0s = 3.5s) wraps into [1.0, 3.0) -> 1.5s!
+        assert!(scene.submit_video_frame(ObjectRef::Id(3), frame, 0.0, Some(10.0)));
+        let st1 = scene.advance(1.25);
+        assert!(st1.owes_time);
+        assert_eq!(st1.video.playing_videos, 1);
+        assert!((scene.videos.video(vid).expect("v").position - 2.5).abs() < 1e-4);
+        assert_eq!(
+            scene.videos.video(vid).expect("v").state,
+            VideoPlaybackState::Playing
+        );
+        scene.advance(0.5);
+        assert!((scene.videos.video(vid).expect("v").position - 1.5).abs() < 1e-4);
+
+        // Seek via NXCB queues VideoDecoderAction::Seek with generation 1.
+        let mut seek_b = NxcbBuilder::new();
+        seek_b.set_number(ObjectRef::Id(3), PROP_VIDEO_POSITION, 4.0);
+        scene.apply_command_buffer(&seek_b.finish()).expect("seek");
+        let seek_actions = scene.videos.drain_decoder_actions(vid);
+        assert!(seek_actions.contains(&VideoDecoderAction::Seek {
+            seconds: 4.0,
+            generation: 1
+        }));
+
+        // Sleeping suspends playback and queues Pause; drawnByScript=true skips direct video draw.
+        let mut sleep_b = NxcbBuilder::new();
+        sleep_b
+            .set_bool(ObjectRef::Id(3), PROP_VIDEO_DRAWN_BY_SCRIPT, true)
+            .sleep(true, &[ObjectRef::Id(1)]);
+        scene
+            .apply_command_buffer(&sleep_b.finish())
+            .expect("sleep");
+        let st_sleep = scene.advance(0.5);
+        assert_eq!(st_sleep.video.playing_videos, 0);
+        assert!(
+            scene
+                .videos
+                .drain_decoder_actions(vid)
+                .contains(&VideoDecoderAction::Pause)
+        );
+    }
+
+    fn compile_luau_for_test(source: &str) -> Vec<u8> {
+        use luaur_ast::records::parse_options::ParseOptions;
+        use luaur_bytecode::records::bytecode_encoder::BytecodeEncoder;
+        use luaur_compiler::functions::compile::compile_bytes;
+        use luaur_compiler::records::compile_options::CompileOptions;
+
+        struct NoopEncoder;
+        impl BytecodeEncoder for NoopEncoder {
+            fn encode(&mut self, _data: &mut [u32]) {}
+        }
+
+        luaur_common::set_all_flags(true);
+        let mut encoder = NoopEncoder;
+        compile_bytes(
+            source.as_bytes(),
+            &CompileOptions::default(),
+            &ParseOptions::default(),
+            &mut encoder as *mut dyn BytecodeEncoder,
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn parity4_luau_scripted_drawable_layout_interpolator_and_condition() {
+        use crate::script::{
+            PROP_COMPONENT_NAME, PROP_CUSTOM_BOOL_VALUE, PROP_CUSTOM_NUMBER_VALUE,
+            PROP_SCRIPTED_DRAWABLE_ASSET_ID, PROP_SCRIPTED_INTERPOLATOR_ASSET_ID,
+            PROP_SCRIPTED_TRANSITION_ASSET_ID, TYPE_SCRIPT_INPUT_BOOLEAN, TYPE_SCRIPT_INPUT_NUMBER,
+            TYPE_SCRIPTED_DRAWABLE, TYPE_SCRIPTED_INTERPOLATOR, TYPE_SCRIPTED_LAYOUT,
+            TYPE_SCRIPTED_TRANSITION_CONDITION,
+        };
+        use nuxie_render_api::RecordingFactory;
+
+        let drawable_bc = compile_luau_for_test(
+            r#"
+            return function()
+                return {
+                    size = 10,
+                    elapsed = 0,
+                    init = function(self)
+                        self.elapsed = 1
+                    end,
+                    advance = function(self, dt)
+                        self.elapsed = self.elapsed + dt
+                        return true
+                    end,
+                    draw = function(self, renderer)
+                        renderer.drawRect(0, 0, self.size, self.size, 0xff00ff00)
+                    end,
+                }
+            end
+            "#,
+        );
+        let layout_bc = compile_luau_for_test(
+            r#"
+            return {
+                lastW = 0,
+                lastH = 0,
+                measure = function(self, maxW, maxH)
+                    return 120, 48
+                end,
+                resize = function(self, w, h)
+                    self.lastW = w
+                    self.lastH = h
+                end,
+            }
+            "#,
+        );
+        let interp_bc = compile_luau_for_test(
+            r#"
+            return {
+                interpolate = function(self, t)
+                    return t * t
+                end,
+            }
+            "#,
+        );
+        let cond_bc = compile_luau_for_test(
+            r#"
+            return {
+                ready = false,
+                evaluate = function(self)
+                    return self.ready
+                end,
+            }
+            "#,
+        );
+
+        let mut scene = Scene::with_size(300.0, 200.0);
+        scene.register_script_bytecode(1, "drawable.luau", drawable_bc);
+        scene.register_script_bytecode(2, "layout.luau", layout_bc);
+        scene.register_script_bytecode(3, "interp.luau", interp_bc);
+        scene.register_script_bytecode(4, "cond.luau", cond_bc);
+
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, TYPE_SCRIPTED_DRAWABLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), PROP_SCRIPTED_DRAWABLE_ASSET_ID, 1)
+            .create(3, TYPE_SCRIPT_INPUT_NUMBER, Some(ObjectRef::Id(2)), None)
+            .set_text(ObjectRef::Id(3), PROP_COMPONENT_NAME, "size")
+            .set_number(ObjectRef::Id(3), PROP_CUSTOM_NUMBER_VALUE, 24.0)
+            .create(4, TYPE_SCRIPTED_LAYOUT, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(4), PROP_SCRIPTED_DRAWABLE_ASSET_ID, 2)
+            .create(
+                5,
+                TYPE_SCRIPTED_INTERPOLATOR,
+                Some(ObjectRef::Loaded(0)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(5), PROP_SCRIPTED_INTERPOLATOR_ASSET_ID, 3)
+            .create(
+                6,
+                TYPE_SCRIPTED_TRANSITION_CONDITION,
+                Some(ObjectRef::Loaded(0)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(6), PROP_SCRIPTED_TRANSITION_ASSET_ID, 4)
+            .create(7, TYPE_SCRIPT_INPUT_BOOLEAN, Some(ObjectRef::Id(6)), None)
+            .set_text(ObjectRef::Id(7), PROP_COMPONENT_NAME, "ready")
+            .set_bool(ObjectRef::Id(7), PROP_CUSTOM_BOOL_VALUE, true)
+            .create(10, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(10), css_keys::DISPLAY, 1) // Flex
+            .set_unsigned(ObjectRef::Id(10), css_keys::ALIGN_ITEMS, 4); // FlexStart: keep natural height
+        scene.apply_command_buffer(&b.finish()).expect("scripts");
+
+        // Advance runs ScriptedDrawable::advance(self, 0.5) & Taffy solves ScriptedLayout::measure -> (120, 48).
+        let stats = scene.advance(0.5);
+        assert!(stats.owes_time);
+        assert_eq!(stats.script.scripts_advanced, 1);
+
+        let draw_sid = ScriptId(
+            scene
+                .tree
+                .payload(scene.resolve_ref(ObjectRef::Id(2)).expect("draw")),
+        );
+        let elapsed = scene
+            .scripts
+            .read_self_number(draw_sid, "elapsed")
+            .expect("elapsed");
+        assert!((elapsed - 1.5).abs() < 1e-4, "init(1) + 0.5 = {elapsed}");
+
+        let layout_rect = scene
+            .layout_rect(ObjectRef::Id(4))
+            .expect("scripted layout rect");
+        assert!((layout_rect.width - 120.0).abs() < 1e-3);
+        assert!((layout_rect.height - 48.0).abs() < 1e-3);
+
+        let layout_sid = ScriptId(
+            scene
+                .tree
+                .payload(scene.resolve_ref(ObjectRef::Id(4)).expect("layout")),
+        );
+        assert!(
+            (scene
+                .scripts
+                .read_self_number(layout_sid, "lastW")
+                .expect("lastW")
+                - 120.0)
+                .abs()
+                < 1e-3
+        );
+
+        // ScriptedInterpolator & ScriptedTransitionCondition evaluate via pre-interned Luau functions.
+        let eased = scene
+            .evaluate_script_interpolator(ObjectRef::Id(5), 0.5)
+            .expect("interp");
+        assert!((eased - 0.25).abs() < 1e-4);
+        assert!(
+            scene
+                .evaluate_script_condition(ObjectRef::Id(6))
+                .expect("cond")
+        );
+
+        // ScriptedDrawable::draw emits real GPU rect draw command via RecordingFactory!
+        let mut factory = RecordingFactory::new();
+        let mut renderer = factory.make_renderer();
+        let draw = scene.draw(&mut renderer, &mut factory);
+        assert_eq!(draw.draw.scripts_drawn, 1);
+        let stream = factory.canonical_recording().stream().to_owned();
+        assert!(
+            stream.contains("color=0xff00ff00"),
+            "expected green scripted rect:\n{stream}"
+        );
+    }
+
+    #[test]
+    fn parity4_luau_interrupt_budget_halts_infinite_loop() {
+        use crate::script::{PROP_SCRIPTED_DRAWABLE_ASSET_ID, ScriptError, TYPE_SCRIPTED_DRAWABLE};
+
+        let loop_bc = compile_luau_for_test(
+            r#"
+            return {
+                advance = function(self, dt)
+                    while true do end
+                end,
+            }
+            "#,
+        );
+        let mut scene = Scene::with_size(100.0, 100.0);
+        scene.scripts.set_step_budget(200);
+        scene.register_script_bytecode(10, "hang.luau", loop_bc);
+
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, TYPE_SCRIPTED_DRAWABLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), PROP_SCRIPTED_DRAWABLE_ASSET_ID, 10);
+        scene.apply_command_buffer(&b.finish()).expect("hang");
+
+        scene.advance(0.016);
+        let sid = ScriptId(
+            scene
+                .tree
+                .payload(scene.resolve_ref(ObjectRef::Id(2)).expect("s")),
+        );
+        assert_eq!(
+            scene.scripts.script(sid).and_then(|s| s.last_error.clone()),
+            Some(ScriptError::BudgetExceeded)
+        );
     }
 }

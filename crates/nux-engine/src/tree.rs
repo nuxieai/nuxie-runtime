@@ -53,6 +53,13 @@ pub enum NodeKind {
     LiveStepUnit = 40,
     LiveFlight = 41,
     ScrollPhysics = 42,
+    Video = 43,
+    ScriptedDrawable = 44,
+    ScriptedLayout = 45,
+    ScriptedPathEffect = 46,
+    ScriptedTransition = 47,
+    ScriptedInterpolator = 48,
+    ScriptInput = 49,
 }
 
 impl NodeKind {
@@ -64,6 +71,13 @@ impl NodeKind {
             nux_kernels::css_layout::keys::BOX_GRADIENT => return Some(Self::BoxGradient),
             nux_kernels::css_layout::keys::BOX_SHADOW => return Some(Self::BoxShadow),
             524 | 525 => return Some(Self::ScrollPhysics),
+            603 => return Some(Self::ScriptedDrawable),
+            611 | 626 | 627 | 631 => return Some(Self::ScriptInput),
+            637 => return Some(Self::ScriptedLayout),
+            640 => return Some(Self::ScriptedPathEffect),
+            647 => return Some(Self::ScriptedTransition),
+            972 => return Some(Self::ScriptedInterpolator),
+            60001 => return Some(Self::Video),
             60002 => return Some(Self::TextDecoration),
             60005 => return Some(Self::PropertyTransition),
             62001 => return Some(Self::LiveStep),
@@ -496,6 +510,19 @@ impl TreeTable {
             slot.insert(DirtyBits::SUBTREE_DIRTY);
             cursor = self.parent(cursor);
         }
+    }
+
+    /// Returns `true` if `idx` or any of its ancestors has at least one bit in `mask` set.
+    #[inline]
+    pub fn any_in_ancestry_has_flag(&self, idx: NodeIdx, mask: NodeFlags) -> bool {
+        let mut cursor = idx;
+        while !cursor.is_none() {
+            if self.flags(cursor).intersects(mask) {
+                return true;
+            }
+            cursor = self.parent(cursor);
+        }
+        false
     }
 
     /// Toggle the `ASLEEP` flag on `idx` in O(1). Waking marks the subtree dirty

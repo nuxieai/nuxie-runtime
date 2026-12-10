@@ -14,12 +14,14 @@ pub mod motion;
 pub mod nxcb;
 pub mod rig;
 pub mod scene;
+pub mod script;
 pub mod scroll;
 pub mod semantics;
 pub mod shape;
 pub mod text;
 pub mod transform;
 pub mod tree;
+pub mod video;
 
 pub use draw_order::{ClipEntry, DrawOp, DrawOrder, DrawStats};
 pub use flight::{
@@ -28,8 +30,8 @@ pub use flight::{
 };
 pub use id::{
     BoneId, BoxId, CommandId, ConstraintId, DragId, ImageId, NodeId, NodeIdx, ObjectRef, PaintId,
-    PathId, ScrollId, SemanticId, ShapeId, SkinId, StackingCtxId, TendonId, TextId, TextInputId,
-    TextRunId, TextStyleId, VertexId,
+    PathId, ScriptId, ScrollId, SemanticId, ShapeId, SkinId, StackingCtxId, TendonId, TextId,
+    TextInputId, TextRunId, TextStyleId, VertexId, VideoId,
 };
 pub use input::{InputTable, PointerOutcome, PressedLook, TextInputEntry};
 pub use layout::{LayoutRect, LayoutSolveStats, LayoutTable, LeavingLayoutState};
@@ -50,6 +52,10 @@ pub use scene::{
     AdvanceStats, ApplyError, BatchError, BatchProblem, BatchReceipt, FrameDrawStats, PressReport,
     Scene, StepReport,
 };
+pub use script::{
+    DEFAULT_SCRIPT_STEP_BUDGET, ScriptAdvanceStats, ScriptDrawCmd, ScriptEntry, ScriptError,
+    ScriptInputValue, ScriptProtocol, ScriptTable,
+};
 pub use scroll::{
     DragEntry, SWIPE_PAST_RESISTANCE, SWIPE_THRESHOLD_POINTS, ScrollAdvanceStats, ScrollDirection,
     ScrollEntry, ScrollPhysicsKind, ScrollTable, SwipeDirection, SwipeReport, held_displacement,
@@ -62,3 +68,7 @@ pub use shape::{
 pub use text::{TextRebuildStats, TextTable};
 pub use transform::TransformTable;
 pub use tree::{ChildIter, DirtyBits, NodeFlags, NodeKind, TreeTable};
+pub use video::{
+    VideoAdvanceStats, VideoAssetEntry, VideoDecoderAction, VideoEntry, VideoPlaybackState,
+    VideoTable,
+};

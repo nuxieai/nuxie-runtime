@@ -464,6 +464,9 @@ end
         PortableBeforeScript,
         PortableAfterScript,
         TrustedOverwrittenByPortableBeforeScript,
+        TrustedOverwrittenByPortableSameBytesAfterScript,
+        TrustedSiblingPreservedAfterPortableSameBytesOverwrite,
+        TrustedPreservedAfterFailedPortableReplacement,
         TrustedBeforeFailedScriptThenValidScript,
     }
 
@@ -570,28 +573,30 @@ end
         let handle = Box::into_raw(Box::new(raw_file));
         crate::register_handle(handle, crate::HandleKind::File, std::thread::current().id());
 
-        let register_trusted = |file: *mut NuxFile| unsafe {
+        let register_trusted_named = |file: *mut NuxFile, name: &str| unsafe {
             assert_eq!(
                 nux_file_register_shader_with_trusted_wgsl(
                     file,
-                    string_view("scene"),
+                    string_view(name),
                     shader.as_ptr(),
                     shader.len(),
                 ),
                 NuxStatus::Ok
             );
         };
-        let register_portable = |file: *mut NuxFile| unsafe {
+        let register_portable_named = |file: *mut NuxFile, name: &str| unsafe {
             assert_eq!(
                 crate::nux_file_register_shader(
                     file,
-                    string_view("scene"),
+                    string_view(name),
                     shader.as_ptr(),
                     shader.len(),
                 ),
                 NuxStatus::Ok
             );
         };
+        let register_trusted = |file: *mut NuxFile| register_trusted_named(file, "scene");
+        let register_portable = |file: *mut NuxFile| register_portable_named(file, "scene");
         let register_script = |file: *mut NuxFile| unsafe {
             assert_eq!(
                 crate::nux_file_register_script(
@@ -603,6 +608,7 @@ end
                 NuxStatus::Ok
             );
         };
+        let bad_rstb = [0u8, b'N', b'O', b'P', b'E'];
 
         match mode {
             EmptySurfaceShaderMode::TrustedBeforeScript => {
@@ -625,6 +631,32 @@ end
                 register_trusted(handle);
                 register_portable(handle);
                 register_script(handle);
+            }
+            EmptySurfaceShaderMode::TrustedOverwrittenByPortableSameBytesAfterScript => {
+                register_trusted(handle);
+                register_script(handle);
+                register_portable(handle);
+            }
+            EmptySurfaceShaderMode::TrustedSiblingPreservedAfterPortableSameBytesOverwrite => {
+                register_trusted_named(handle, "other");
+                register_trusted_named(handle, "scene");
+                register_script(handle);
+                register_portable_named(handle, "other");
+            }
+            EmptySurfaceShaderMode::TrustedPreservedAfterFailedPortableReplacement => {
+                register_trusted(handle);
+                register_script(handle);
+                assert_eq!(
+                    unsafe {
+                        crate::nux_file_register_shader(
+                            handle,
+                            string_view("scene"),
+                            bad_rstb.as_ptr(),
+                            bad_rstb.len(),
+                        )
+                    },
+                    NuxStatus::ImportError
+                );
             }
             EmptySurfaceShaderMode::TrustedBeforeFailedScriptThenValidScript => {
                 register_trusted(handle);
@@ -759,6 +791,8 @@ end
         for mode in [
             EmptySurfaceShaderMode::TrustedBeforeScript,
             EmptySurfaceShaderMode::TrustedAfterScript,
+            EmptySurfaceShaderMode::TrustedSiblingPreservedAfterPortableSameBytesOverwrite,
+            EmptySurfaceShaderMode::TrustedPreservedAfterFailedPortableReplacement,
             EmptySurfaceShaderMode::TrustedBeforeFailedScriptThenValidScript,
         ] {
             let (initialized, shader_count) = run_empty_surface_shader_probe(mode);
@@ -773,6 +807,7 @@ end
             EmptySurfaceShaderMode::PortableBeforeScript,
             EmptySurfaceShaderMode::PortableAfterScript,
             EmptySurfaceShaderMode::TrustedOverwrittenByPortableBeforeScript,
+            EmptySurfaceShaderMode::TrustedOverwrittenByPortableSameBytesAfterScript,
         ] {
             let (initialized, shader_count) = run_empty_surface_shader_probe(mode);
             assert!(

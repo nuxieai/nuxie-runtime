@@ -1053,6 +1053,12 @@ pub struct ScriptVm {
         RefCell<std::collections::HashMap<nuxie_runtime::source::core::CoreHandle, usize>>,
     native_shader_authorities:
         RefCell<std::collections::HashMap<Arc<[u8]>, nuxie_render_api::GpuCanvasShaderProvenance>>,
+    native_shader_asset_authorities: RefCell<
+        std::collections::HashMap<
+            nuxie_runtime::source::core::CoreHandle,
+            (Arc<[u8]>, nuxie_render_api::GpuCanvasShaderProvenance),
+        >,
+    >,
     logging: LoggingScriptingContext,
     module_hooks: RefCell<Option<Rc<dyn ModuleHooks>>>,
     // The image decode registry once found in this VM's app data; async
@@ -2259,6 +2265,7 @@ impl ScriptVm {
             gpu_canvas_shaders: Rc::new(RefCell::new(Vec::new())),
             gpu_canvas_shader_by_handle: RefCell::new(std::collections::HashMap::new()),
             native_shader_authorities: RefCell::new(std::collections::HashMap::new()),
+            native_shader_asset_authorities: RefCell::new(std::collections::HashMap::new()),
             logging: LoggingScriptingContext::default(),
             module_hooks: RefCell::new(None),
             image_decode: std::cell::OnceCell::new(),
@@ -2604,6 +2611,41 @@ impl ScriptVm {
             .insert(payload, provenance);
     }
 
+    /// Install per-asset native shader proofs keyed by exact `ShaderAsset`
+    /// handle and exact payload bytes, so revoking or replacing one shader
+    /// registration never affects another asset sharing the same bytes.
+    pub fn set_native_shader_asset_authorities(
+        &self,
+        entries: impl IntoIterator<
+            Item = (
+                nuxie_runtime::source::core::CoreHandle,
+                (Arc<[u8]>, nuxie_render_api::GpuCanvasShaderProvenance),
+            ),
+        >,
+    ) {
+        *self.native_shader_asset_authorities.borrow_mut() = entries.into_iter().collect();
+    }
+
+    pub fn set_native_shader_asset_authority(
+        &self,
+        asset: nuxie_runtime::source::core::CoreHandle,
+        payload: Arc<[u8]>,
+        provenance: nuxie_render_api::GpuCanvasShaderProvenance,
+    ) {
+        self.native_shader_asset_authorities
+            .borrow_mut()
+            .insert(asset, (payload, provenance));
+    }
+
+    pub fn revoke_native_shader_asset_authority(
+        &self,
+        asset: &nuxie_runtime::source::core::CoreHandle,
+    ) {
+        self.native_shader_asset_authorities
+            .borrow_mut()
+            .remove(asset);
+    }
+
     /// Synchronize a single native `ShaderAsset` into this VM's shader catalog
     /// in O(1), matching existing entries by exact asset handle identity rather
     /// than `(name, short_name)`.
@@ -2617,10 +2659,18 @@ impl ScriptVm {
                 format!("{folder_path}/{short_name}")
             };
             let provenance = self
-                .native_shader_authorities
+                .native_shader_asset_authorities
                 .borrow()
-                .get(shader.encoded_payload())
-                .cloned();
+                .get(asset)
+                .and_then(|(payload, proof)| {
+                    (payload.as_ref() == shader.encoded_payload()).then(|| proof.clone())
+                })
+                .or_else(|| {
+                    self.native_shader_authorities
+                        .borrow()
+                        .get(shader.encoded_payload())
+                        .cloned()
+                });
             (name, short_name, provenance)
         }) else {
             return;

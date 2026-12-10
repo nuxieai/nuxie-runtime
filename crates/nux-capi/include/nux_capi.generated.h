@@ -2091,6 +2091,19 @@ typedef struct NuxVideoEvent {
 } NuxVideoEvent;
 
 /**
+ * Opt-in media event returned by `nux_player_video_next_media_event`.
+ * Initialize `struct_size = sizeof(NuxVideoMediaEvent)` before calling.
+ * `kind`: `0` = ended, `1` = pause, `2` = playing, `3` = timeupdate
+ * (`value` = media time in seconds, throttled ~4 Hz / 250 ms),
+ * `4` = durationchange (`value` = duration in seconds).
+ */
+typedef struct NuxVideoMediaEvent {
+  uint32_t struct_size;
+  uint32_t kind;
+  double value;
+} NuxVideoMediaEvent;
+
+/**
  * A decoded video frame held in an Android hardware buffer.
  */
 typedef struct NuxVideoHardwareBufferFrame {
@@ -2203,6 +2216,82 @@ typedef struct NuxVideoCaptionCue {
 } NuxVideoCaptionCue;
 
 /**
+ * Extended live playback, poster, audio-policy, and source-generation state
+ * for one video occurrence. Strictly additive companion to `NuxVideoInfo`.
+ * Initialize `struct_size = sizeof(NuxVideoState)` before calling
+ * `nux_player_video_state`.
+ */
+typedef struct NuxVideoState {
+  uint32_t struct_size;
+  /**
+   * `1` when an explicit `poster=` asset is authored/attached on this video,
+   * `0` when omitted or cleared (`""`).
+   */
+  uint32_t has_explicit_poster;
+  /**
+   * `1` when a decoded poster image is currently available to draw.
+   */
+  uint32_t has_poster_image;
+  /**
+   * `1` when a decoded video frame has been presented for the current source.
+   */
+  uint32_t has_video_frame;
+  /**
+   * `1` when playback or a seek has begun for the current source generation.
+   */
+  uint32_t playback_or_seek_started;
+  /**
+   * `1` when `poster=` is omitted and the host should decode and present
+   * frame 0 once ready even while paused (`autoplay=false` / `paused=true`).
+   */
+  uint32_t wants_paused_first_frame;
+  /**
+   * `1` when an explicit authored `poster=` must stay displayed while paused
+   * because playback or a seek has not begun yet.
+   */
+  uint32_t holds_explicit_poster;
+  /**
+   * Effective audio policy accounting for `muted` and `volume == 0`:
+   * `0` = ambient (default, non-interrupting, obeys silent switch),
+   * `1` = mix (legacy non-interrupting),
+   * `2` = duck,
+   * `3` = exclusive.
+   * Always `0` when muted or `volume == 0`.
+   */
+  uint32_t effective_audio_policy;
+  /**
+   * `1` when `duration_seconds` is known from metadata, `0` before metadata.
+   */
+  uint32_t has_duration;
+  /**
+   * `1` when a live `VideoAsset` is currently bound, `0` when cleared (`""`).
+   */
+  uint32_t has_source;
+  /**
+   * `1` when looping (`Video.loop`) is enabled, `0` otherwise.
+   */
+  uint32_t looping;
+  /**
+   * Reserved for future flags; always `0`.
+   */
+  uint32_t reserved;
+  /**
+   * Source duration in seconds when `has_duration == 1`, otherwise `0.0`.
+   */
+  double duration_seconds;
+  /**
+   * Monotonic counter incremented on `replace_source` and `reclaim_decoder`,
+   * never on ordinary seeks or loop wraps.
+   */
+  uint64_t decoder_generation;
+  /**
+   * Monotonic counter incremented only when the occurrence's media source
+   * changes (`replace_source` or dynamic `assetId` rebinding).
+   */
+  uint64_t source_generation;
+} NuxVideoState;
+
+/**
  * One decoder action. Play=0, pause=1, seek=2, rate=3, volume=4,
  * dispose=5. `value` is seconds/rate/volume; seek carries the new generation.
  */
@@ -2233,6 +2322,15 @@ typedef struct NuxVideoInfo {
   float rate;
   uint32_t muted;
   uint32_t wants_play;
+  /**
+   * Authored audio policy (`Video.audioPolicy`, key `60010`):
+   * `0` = ambient (default: mixes with other audio, obeys silent switch),
+   * `1` = mix (legacy non-interrupting),
+   * `2` = duck (ducks other audio, ignores silent switch),
+   * `3` = exclusive (interrupts other audio, ignores silent switch).
+   * Muted videos never request interrupting audio focus; query
+   * `nux_player_video_state` for `effective_audio_policy`.
+   */
   uint32_t audio_policy;
   struct NuxStringView source_key;
   struct NuxStringView content_type;
@@ -4226,6 +4324,16 @@ NuxStatus nux_player_video_next_event(const struct NuxPlayer *player,
                                       size_t component_id,
                                       struct NuxVideoEvent *out_event);
 
+/**
+ * Pop the next opt-in media event armed by `nux_player_video_set_event_mask`.
+ * Initialize `out_event->struct_size = sizeof(NuxVideoMediaEvent)` before calling.
+ * Returns `NuxStatus::NotFound` when no media event is pending; output is
+ * unchanged on error.
+ */
+NuxStatus nux_player_video_next_media_event(const struct NuxPlayer *player,
+                                            size_t component_id,
+                                            struct NuxVideoMediaEvent *out_event);
+
 #if defined(NUX_CAPI_ANDROID_VULKAN)
 /**
  * Present a video frame without copying its pixels through the CPU: the
@@ -4332,6 +4440,20 @@ NuxStatus nux_player_video_set_captions(const struct NuxPlayer *player,
                                         size_t count);
 
 /**
+ * Configure which opt-in media events are recorded for one video occurrence.
+ * Bitmask flags:
+ * - `1 << 0` (`1`): `ended`
+ * - `1 << 1` (`2`): `pause`
+ * - `1 << 2` (`4`): `playing`
+ * - `1 << 3` (`8`): `timeupdate` (throttled ~4 Hz / 250 ms, armed only when set)
+ * - `1 << 4` (`16`): `durationchange`
+ * Unknown bits are rejected with `NuxStatus::InvalidArgument`.
+ */
+NuxStatus nux_player_video_set_event_mask(const struct NuxPlayer *player,
+                                          size_t component_id,
+                                          uint32_t mask);
+
+/**
  * Set the loop interval in seconds. Start is inclusive, end exclusive; zero
  * end means source duration. Loop start and end are written atomically.
  * The loop property controls whether looping is enabled.
@@ -4340,6 +4462,15 @@ NuxStatus nux_player_video_set_loop_range(const struct NuxPlayer *player,
                                           size_t component_id,
                                           double start_seconds,
                                           double end_seconds);
+
+/**
+ * Query extended live playback, poster, first-frame, effective audio-policy,
+ * duration, and source-generation state for one video occurrence.
+ * Initialize `out_state->struct_size = sizeof(NuxVideoState)` before calling.
+ */
+NuxStatus nux_player_video_state(const struct NuxPlayer *player,
+                                 size_t component_id,
+                                 struct NuxVideoState *out_state);
 
 /**
  * Drain queued commands and apply one decoder observation. Observation kinds:

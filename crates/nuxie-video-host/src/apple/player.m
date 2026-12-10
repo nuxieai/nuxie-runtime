@@ -16,6 +16,7 @@
 @property uint64_t generation;
 @property BOOL seeking;
 @property BOOL frameRequestedAfterSeek;
+@property BOOL frameRequestedOnReady;
 @property BOOL opened;
 @property BOOL ended;
 @property BOOL playing;
@@ -43,6 +44,7 @@ static NSHashTable<NuxVideoPlayer *> *audioPlayers;
 static NSString *savedCategory;
 static NSString *savedMode;
 static AVAudioSessionCategoryOptions savedOptions;
+static NSString *installedCategory;
 static AVAudioSessionCategoryOptions installedOptions;
 static BOOL ownsAudioSession;
 static BOOL updateAudioSession(void) {
@@ -51,27 +53,43 @@ static BOOL updateAudioSession(void) {
         if (!ownsAudioSession) return YES;
         // A host may take ownership while video is active. Never overwrite its
         // later configuration or deactivate its audio in that case.
-        BOOL unchanged = [session.category isEqual:AVAudioSessionCategoryPlayback]
+        BOOL unchanged = [session.category isEqual:installedCategory]
             && [session.mode isEqual:AVAudioSessionModeDefault]
             && session.categoryOptions == installedOptions;
         ownsAudioSession = NO;
+        installedCategory = nil;
         if (!unchanged) return YES;
         NSError *error = nil;
         BOOL ok = [session setActive:NO withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation error:&error];
         if (ok) ok = [session setCategory:savedCategory mode:savedMode options:savedOptions error:&error];
         return ok;
     }
-    AVAudioSessionCategoryOptions options = AVAudioSessionCategoryOptionMixWithOthers;
+    // Policy wire mapping (UNIV-8051):
+    // 0 = ambient (default: AVAudioSessionCategoryAmbient, mixes + obeys silent switch)
+    // 1 = mix (legacy non-interrupting: AVAudioSessionCategoryAmbient)
+    // 2 = duck (AVAudioSessionCategoryPlayback + MixWithOthers | DuckOthers)
+    // 3 = exclusive (AVAudioSessionCategoryPlayback, options = 0)
+    // Precedence across multiple audible players: exclusive > duck > ambient/mix.
+    NSString *category = AVAudioSessionCategoryAmbient;
+    AVAudioSessionCategoryOptions options = 0;
     for (NuxVideoPlayer *player in audioPlayers) {
-        if (player.audioPolicy == 0 || player.audioPolicy == 3) { options = 0; break; }
-        if (player.audioPolicy == 2) options |= AVAudioSessionCategoryOptionDuckOthers;
+        if (player.audioPolicy == 3) {
+            category = AVAudioSessionCategoryPlayback;
+            options = 0;
+            break;
+        }
+        if (player.audioPolicy == 2) {
+            category = AVAudioSessionCategoryPlayback;
+            options = AVAudioSessionCategoryOptionMixWithOthers | AVAudioSessionCategoryOptionDuckOthers;
+        }
     }
     if (!ownsAudioSession) {
         savedCategory = session.category; savedMode = session.mode;
         savedOptions = session.categoryOptions;
     }
     NSError *error = nil;
-    if (![session setCategory:AVAudioSessionCategoryPlayback mode:AVAudioSessionModeDefault options:options error:&error]) return NO;
+    if (![session setCategory:category mode:AVAudioSessionModeDefault options:options error:&error]) return NO;
+    installedCategory = category;
     installedOptions = options;
     ownsAudioSession = YES;
     return [session setActive:YES error:&error];
@@ -193,7 +211,7 @@ void nux_video_apple_action(void *handle, int action, double value, uint64_t gen
             case 1: p.wantsPlay = NO; [p.player pause]; p.playing = NO; [p releaseAudio]; break;
             case 2: {
                 p.generation = generation;
-                p.seeking = YES; p.ended = NO; p.frameRequestedAfterSeek = NO;
+                p.seeking = YES; p.ended = NO; p.frameRequestedAfterSeek = NO; p.frameRequestedOnReady = NO;
                 if (p.pendingFrame) { CVPixelBufferRelease(p.pendingFrame); p.pendingFrame = NULL; }
                 __weak NuxVideoPlayer *weak = p;
                 [p.player seekToTime:CMTimeMakeWithSeconds(value, 60000)
@@ -235,7 +253,7 @@ int nux_video_apple_poll(void *handle, uint64_t *generation, double *time,
         if (!p.opened) {
             double duration = CMTimeGetSeconds(p.item.duration);
             if (!isfinite(duration) || duration < 0) return 0;
-            p.opened = YES; *time = duration; return 1;
+            p.opened = YES; p.frameRequestedOnReady = YES; *time = duration; return 1;
         }
         if (p.seeking) return 0;
         if (p.ended) { p.ended = NO; return 3; }
@@ -243,17 +261,17 @@ int nux_video_apple_poll(void *handle, uint64_t *generation, double *time,
             p.playing = YES; return 2;
         }
         CMTime position = p.player.currentTime;
-        // A completed seek can select the same decoded image as the previous
-        // generation. AVPlayerItemVideoOutput then reports no *new* buffer, but
-        // copyPixelBufferForItemTime still returns the selected frame and its
-        // actual timestamp. Request it once for this seek owner, without keeping
-        // another cached surface or treating the requested time as decoded PTS.
-        if (!p.frameRequestedAfterSeek && ![p.output hasNewPixelBufferForItemTime:position]) return 0;
+        // A completed seek (or initial ready when paused without a poster) can
+        // select a decoded image without AVPlayerItemVideoOutput reporting a
+        // *new* buffer. Request it once via copyPixelBufferForItemTime.
+        BOOL forceCopy = p.frameRequestedAfterSeek || p.frameRequestedOnReady;
+        if (!forceCopy && ![p.output hasNewPixelBufferForItemTime:position]) return 0;
         CMTime actual;
         CVPixelBufferRef frame = [p.output copyPixelBufferForItemTime:position itemTimeForDisplay:&actual];
         if (!frame) return 0;
         BOOL selectedAfterSeek = p.frameRequestedAfterSeek;
         p.frameRequestedAfterSeek = NO;
+        p.frameRequestedOnReady = NO;
         if (p.pendingFrame) CVPixelBufferRelease(p.pendingFrame);
         p.pendingFrame = frame; p.frameTime = CMTimeGetSeconds(actual);
         *width = (uint32_t)CVPixelBufferGetWidth(frame);

@@ -204,8 +204,11 @@ fn bindings_control_video_and_decoder_observations_flow_back_in_one_step() {
     }
     s.number(c"volume", 0.4);
     assert_eq!(s.observe(0, 0, 0.0), [(4, f64::from(0.4_f32), 0)]);
+    // Out-of-range finite runtime values clamp to [0.0, 1.0].
     s.number(c"volume", 2.0);
-    assert!(s.observe(0, 0, 0.0).is_empty());
+    assert_eq!(s.observe(0, 0, 0.0), [(4, 1.0, 0)]);
+    s.number(c"volume", 0.4);
+    assert_eq!(s.observe(0, 0, 0.0), [(4, f64::from(0.4_f32), 0)]);
     s.boolean(c"muted", true);
     s.observe(0, 0, 0.0);
     s.boolean(c"muted", false);
@@ -405,4 +408,109 @@ fn keyed_muted_boolean_changes_the_decoder_volume() {
     s.observe(0, 0, 0.0);
     s.step(0.5);
     assert_eq!(s.observe(0, 0, 0.0), [(4, 0.0, 0)]);
+}
+
+#[test]
+fn capi_video_state_and_media_events_cover_unpause_poster_and_throttled_timeupdate() {
+    let s = Harness::new(false);
+    unsafe {
+        // Invalid event mask bits are rejected.
+        assert_eq!(
+            nux_player_video_set_event_mask(s.player, 1, 1 << 10),
+            NuxStatus::InvalidArgument
+        );
+        // Invalid struct_size is rejected.
+        let mut bad_state = NuxVideoState {
+            struct_size: 4,
+            ..Default::default()
+        };
+        assert_eq!(
+            nux_player_video_state(s.player, 1, &mut bad_state),
+            NuxStatus::InvalidStructSize
+        );
+        let mut bad_event = NuxVideoMediaEvent {
+            struct_size: 4,
+            ..Default::default()
+        };
+        assert_eq!(
+            nux_player_video_next_media_event(s.player, 1, &mut bad_event),
+            NuxStatus::InvalidStructSize
+        );
+
+        // Omitted poster: wants_paused_first_frame=1, holds_explicit_poster=0, ambient policy=0.
+        let mut state = NuxVideoState::default();
+        ok(nux_player_video_state(s.player, 1, &mut state));
+        assert_eq!(state.has_source, 1);
+        assert_eq!(state.has_explicit_poster, 0);
+        assert_eq!(state.holds_explicit_poster, 0);
+        assert_eq!(state.wants_paused_first_frame, 1);
+        assert_eq!(state.effective_audio_policy, 0);
+        assert_eq!(state.has_duration, 0);
+
+        // Arm all 5 opt-in media events (ended|pause|playing|timeupdate|durationchange = 0x1f).
+        ok(nux_player_video_set_event_mask(s.player, 1, 0x1f));
+
+        // Opening reports durationchange(12.5) without changing nux_player_video_next_event.
+        s.observe(1, 0, 12.5);
+        ok(nux_player_video_state(s.player, 1, &mut state));
+        assert_eq!(state.has_duration, 1);
+        assert_eq!(state.duration_seconds, 12.5);
+
+        let mut legacy = NuxVideoEvent {
+            kind: 99,
+            state: 99,
+        };
+        ok(nux_player_video_next_event(s.player, 1, &mut legacy));
+        assert_eq!((legacy.kind, legacy.state), (0, 1));
+        assert_eq!(
+            nux_player_video_next_event(s.player, 1, &mut legacy),
+            NuxStatus::NotFound
+        );
+
+        let mut media = NuxVideoMediaEvent::default();
+        ok(nux_player_video_next_media_event(s.player, 1, &mut media));
+        assert_eq!((media.kind, media.value), (4, 12.5));
+        assert_eq!(
+            nux_player_video_next_media_event(s.player, 1, &mut media),
+            NuxStatus::NotFound
+        );
+
+        // Play, report clock at 60 Hz, verify timeupdate throttles to >= 250 ms (~4 Hz).
+        s.boolean(c"paused", false);
+        assert!(s.observe(0, 0, 0.0).contains(&(0, 0.0, 0)));
+        s.observe(2, 0, 0.0);
+        ok(nux_player_video_next_media_event(s.player, 1, &mut media));
+        assert_eq!(media.kind, 2); // playing
+
+        for (now, secs) in [(1.00, 0.1), (1.10, 0.2), (1.20, 0.3), (1.26, 0.36)] {
+            let clock = NuxVideoClockSample {
+                generation: 0,
+                seconds: secs,
+                rate: 1.0,
+                playing: 1,
+                available: 1,
+            };
+            ok(nux_player_video_report_clock(s.player, 1, now, &clock));
+        }
+        ok(nux_player_video_next_media_event(s.player, 1, &mut media));
+        assert_eq!((media.kind, media.value), (3, 0.1));
+        ok(nux_player_video_next_media_event(s.player, 1, &mut media));
+        assert_eq!((media.kind, media.value), (3, 0.36));
+        assert_eq!(
+            nux_player_video_next_media_event(s.player, 1, &mut media),
+            NuxStatus::NotFound
+        );
+
+        // End playback -> snaps timeupdate(12.5) + ended, then unpausing rewinds to 0 and plays.
+        s.observe(3, 0, 0.0);
+        s.step(0.0);
+        ok(nux_player_video_next_media_event(s.player, 1, &mut media));
+        assert_eq!((media.kind, media.value), (3, 12.5));
+        ok(nux_player_video_next_media_event(s.player, 1, &mut media));
+        assert_eq!(media.kind, 0); // ended
+
+        s.boolean(c"paused", false);
+        let replay_actions = s.observe(0, 0, 0.0);
+        assert_eq!(replay_actions, vec![(2, 0.0, 1), (0, 0.0, 1)]);
+    }
 }

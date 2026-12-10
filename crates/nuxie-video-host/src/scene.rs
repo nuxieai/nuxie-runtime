@@ -632,7 +632,9 @@ impl<D: Decoder> ScenePlayer<D> {
                         .tick(&mut video.playback);
                     match result {
                         Ok(Some(frame)) => {
-                            if frame.generation == video.playback.generation() {
+                            if frame.generation == video.playback.generation()
+                                && !video.holds_explicit_poster()
+                            {
                                 match upload(&frame) {
                                     Ok(image) => {
                                         presented =
@@ -2104,6 +2106,96 @@ mod tests {
                 source_key: "cdn://clip-v2".into(),
                 host_resolved: true,
             }))
+        );
+    }
+
+    #[test]
+    fn explicit_poster_is_preserved_while_paused_and_omitted_poster_presents_frame_zero() {
+        use nuxie_render_api::Factory;
+        use nuxie_runtime::source::{assets::image_asset::ImageAsset, core::CoreArena};
+
+        struct FrameZeroDecoder;
+        impl Decoder for FrameZeroDecoder {
+            type Error = ();
+            fn apply(&mut self, _: DecoderAction) -> Result<(), ()> {
+                Ok(())
+            }
+            fn tick(&mut self, playback: &mut Playback) -> Result<Option<Frame>, ()> {
+                playback.drain_actions();
+                playback.opened(playback.generation(), 10.0);
+                Ok(Some(Frame {
+                    generation: playback.generation(),
+                    pts: 0.0,
+                    width: 2,
+                    height: 2,
+                    pixels: FramePixels::Rgba(vec![255; 16]),
+                }))
+            }
+        }
+
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        png.extend_from_slice(&2u32.to_be_bytes());
+        png.extend_from_slice(&2u32.to_be_bytes());
+        let mut factory = PersistentFactory::new(RecordingFactory::new());
+        let uploaded: Rc<dyn RenderImage> = Rc::from(factory.decode_image(&png).unwrap());
+
+        // 1. Omitted poster + paused: frame 0 is presented immediately on ready.
+        let arena = CoreArena::default();
+        let no_poster = arena.insert(Video::default());
+        let mut player = ScenePlayer::new(no_poster.clone(), 5.0, true).unwrap();
+        let status = player
+            .tick(
+                Allocation::PlatformManaged,
+                0.0,
+                |_, _| Ok(FrameZeroDecoder),
+                |_| Ok(uploaded.clone()),
+            )
+            .unwrap();
+        assert!(status.presented);
+        assert_eq!(
+            no_poster.with_downcast::<Video, _>(Video::has_video_frame),
+            Some(true)
+        );
+
+        // 2. Explicit poster + paused: frame 0 is withheld until play or seek begins.
+        let with_poster = arena.insert(Video::default());
+        let poster_asset = arena.insert(ImageAsset::default());
+        assert!(Video::set_poster_occurrence(
+            &with_poster,
+            1,
+            Some(poster_asset)
+        ));
+        let mut poster_player = ScenePlayer::new(with_poster.clone(), 5.0, true).unwrap();
+        let status = poster_player
+            .tick(
+                Allocation::PlatformManaged,
+                0.0,
+                |_, _| Ok(FrameZeroDecoder),
+                |_| Ok(uploaded.clone()),
+            )
+            .unwrap();
+        assert!(!status.presented);
+        assert_eq!(
+            with_poster.with_downcast::<Video, _>(Video::has_video_frame),
+            Some(false)
+        );
+
+        // Once playback begins, decoded frames replace the poster.
+        with_poster.with_downcast_mut::<Video, _>(|v| {
+            v.playback.enqueue(Command::Play).unwrap();
+        });
+        let status = poster_player
+            .tick(
+                Allocation::PlatformManaged,
+                0.1,
+                |_, _| Ok(FrameZeroDecoder),
+                |_| Ok(uploaded.clone()),
+            )
+            .unwrap();
+        assert!(status.presented);
+        assert_eq!(
+            with_poster.with_downcast::<Video, _>(Video::has_video_frame),
+            Some(true)
         );
     }
 }

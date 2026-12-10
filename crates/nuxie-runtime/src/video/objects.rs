@@ -133,6 +133,12 @@ impl Video {
         value: f32,
         completion: &mut crate::source::core::PropertySetterCompletion,
     ) {
+        let value = match key {
+            super::properties::VOLUME if value.is_finite() => value.clamp(0.0, 1.0),
+            super::properties::RATE if value.is_finite() => value.clamp(0.25, 4.0),
+            super::properties::POSITION if value.is_finite() => value.max(0.0),
+            _ => value,
+        };
         if self.property_number(key).map(|v| v as f32) != Some(value)
             && self
                 .write_property(super::properties::Write::Number(key, value.into()))
@@ -273,6 +279,34 @@ impl Video {
                 .unwrap_or(false)
         })
     }
+    /// True when an explicit `poster=` asset is authored/attached on this video
+    /// (even before its image has finished decoding). False when `poster=` was
+    /// omitted or cleared (`""`).
+    pub fn has_explicit_poster(&self) -> bool {
+        self.poster.is_some() || self.poster_asset_id != u32::MAX
+    }
+    /// True when the video has a live bound `VideoAsset`. False when cleared (`""`).
+    pub fn has_source(&self) -> bool {
+        self.asset().is_some()
+    }
+    /// True when an explicit authored `poster=` must stay displayed while paused
+    /// because playback or a seek has not started yet for the current source.
+    pub fn holds_explicit_poster(&self) -> bool {
+        self.has_explicit_poster()
+            && !self.playback.playback_or_seek_started()
+            && !self.playback.wants_play()
+            && self.property_bool(super::properties::PAUSED) != Some(false)
+    }
+    /// True when `poster=` is omitted and the host should decode and present
+    /// frame 0 once ready even while paused (`autoplay=false` / `paused=true`).
+    pub fn wants_paused_first_frame(&self) -> bool {
+        !self.has_explicit_poster()
+            && !self.has_video_frame()
+            && !matches!(
+                self.playback.state(),
+                super::playback::PlaybackState::Failed | super::playback::PlaybackState::Disposed
+            )
+    }
     pub fn clear_frame(&mut self) {
         let had_frame = !self.showing_poster;
         self.showing_poster = true;
@@ -288,6 +322,81 @@ impl Video {
         self.poster = Some(asset);
         self.refresh_poster();
         true
+    }
+    /// Dynamically rebind or clear (`None` / `u32::MAX`) a live `Video`'s
+    /// `VideoAsset` source, resetting playback position to `0` while preserving
+    /// active reactive properties (`paused`, `muted`, `loop`, `volume`, `rate`,
+    /// `audioPolicy`), refreshing poster/frame, and updating layout bounds.
+    pub fn set_asset_occurrence(
+        owner: &CoreHandle,
+        asset_id: u32,
+        asset: Option<CoreHandle>,
+    ) -> bool {
+        if let Some(ref candidate) = asset
+            && !candidate.is_type_of(VideoAsset::TYPE_KEY)
+        {
+            return false;
+        }
+        let changed = owner
+            .with_downcast_mut::<Self, _>(|video| {
+                let current_asset = video.asset();
+                let current_id = video.asset_id();
+                if current_asset == asset && current_id == asset_id {
+                    return false;
+                }
+                video.set_asset_id(asset_id);
+                video
+                    .image
+                    .file_asset_referencer
+                    .set_asset(owner.clone(), asset.clone());
+                let (width, height) = asset
+                    .as_ref()
+                    .and_then(|a| {
+                        a.with_downcast::<VideoAsset, _>(|va| {
+                            (va.base.base.width(), va.base.base.height())
+                        })
+                    })
+                    .unwrap_or((0.0, 0.0));
+                video.image.set_runtime_size(width, height);
+                let _ = video.playback.replace_source_preserving_intent();
+                video.clear_frame();
+                video.image.asset_updated();
+                true
+            })
+            .unwrap_or(false);
+        if changed {
+            Self::flush_property_changes(owner);
+            super::bump_video_revision();
+        }
+        changed
+    }
+    /// Dynamically rebind or clear (`None` / `u32::MAX`) a live `Video`'s
+    /// explicit `ImageAsset` poster without faulting.
+    pub fn set_poster_occurrence(
+        owner: &CoreHandle,
+        poster_asset_id: u32,
+        poster: Option<CoreHandle>,
+    ) -> bool {
+        if let Some(ref candidate) = poster
+            && !candidate.is_type_of(ImageAsset::TYPE_KEY)
+        {
+            return false;
+        }
+        owner
+            .with_downcast_mut::<Self, _>(|video| {
+                if video.poster == poster && video.poster_asset_id == poster_asset_id {
+                    return false;
+                }
+                video.poster_asset_id = poster_asset_id;
+                video.poster = poster;
+                if video.showing_poster {
+                    video.refresh_poster();
+                    video.mark_frame_layer_masks_dirty();
+                    video.image.asset_updated();
+                }
+                true
+            })
+            .unwrap_or(false)
     }
     pub(crate) fn resolve_poster(&mut self, assets: &[CoreHandle]) -> bool {
         if self.poster_asset_id == u32::MAX {
@@ -308,11 +417,10 @@ impl Video {
     }
     /// Reset playback generation, readiness, duration, and displayed frame when
     /// the underlying `VideoAsset` source is replaced in-place via host
-    /// registration.
+    /// registration, preserving active reactive properties.
     pub(crate) fn reset_for_asset_update(owner: &CoreHandle) {
         owner.with_downcast_mut::<Self, _>(|video| {
-            let settings = video.playback.settings();
-            let _ = video.playback.replace_source(settings);
+            let _ = video.playback.replace_source_preserving_intent();
             video.clear_frame();
         });
         Self::flush_property_changes(owner);

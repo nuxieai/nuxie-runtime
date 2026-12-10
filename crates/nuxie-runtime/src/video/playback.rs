@@ -13,13 +13,69 @@ pub enum SuspensionReason {
     Resources = 8,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Audio session / audio focus policy for audible video playback (`Video.audioPolicy`, key `60010`).
+///
+/// Wire integer mapping:
+/// - `0`: `"ambient"` (default) — mixes with other client audio and obeys the iOS silent switch
+///   (`AVAudioSessionCategoryAmbient`; Android requests no audio focus).
+/// - `1`: legacy `"mix"` — mixes with other client audio (non-interrupting; Android requests no audio focus).
+/// - `2`: `"duck"` — ducks other client audio and ignores the iOS silent switch
+///   (`AVAudioSessionCategoryPlayback` + `[.mixWithOthers, .duckOthers]`; Android `AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK`).
+/// - `3`: `"exclusive"` — interrupts other client audio and ignores the iOS silent switch
+///   (`AVAudioSessionCategoryPlayback` with empty options; Android `AUDIOFOCUS_GAIN_TRANSIENT`).
+///
+/// Muted videos (or `volume == 0.0`) always resolve to non-interrupting `AudioPolicy::Ambient` (`0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(u32)]
 pub enum AudioPolicy {
-    Automatic = 0,
+    #[default]
+    Ambient = 0,
     Mix = 1,
     Duck = 2,
     Exclusive = 3,
+}
+impl AudioPolicy {
+    /// Legacy alias for `AudioPolicy::Ambient` (`0`).
+    #[allow(non_upper_case_globals)]
+    pub const Automatic: Self = Self::Ambient;
+
+    pub fn from_u32(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::Ambient),
+            1 => Some(Self::Mix),
+            2 => Some(Self::Duck),
+            3 => Some(Self::Exclusive),
+            _ => None,
+        }
+    }
+
+    pub fn is_interrupting(self) -> bool {
+        matches!(self, Self::Duck | Self::Exclusive)
+    }
+}
+
+/// Bitmask flags for opt-in media event observation (`Playback::set_media_event_mask`).
+pub const MEDIA_EVENT_ENDED: u32 = 1 << 0;
+pub const MEDIA_EVENT_PAUSE: u32 = 1 << 1;
+pub const MEDIA_EVENT_PLAYING: u32 = 1 << 2;
+pub const MEDIA_EVENT_TIMEUPDATE: u32 = 1 << 3;
+pub const MEDIA_EVENT_DURATIONCHANGE: u32 = 1 << 4;
+pub const MEDIA_EVENT_ALL: u32 = MEDIA_EVENT_ENDED
+    | MEDIA_EVENT_PAUSE
+    | MEDIA_EVENT_PLAYING
+    | MEDIA_EVENT_TIMEUPDATE
+    | MEDIA_EVENT_DURATIONCHANGE;
+/// Minimum interval in seconds between throttled `timeupdate` notifications (~4 Hz).
+pub const TIMEUPDATE_INTERVAL_SECONDS: f64 = 0.25;
+
+/// Opt-in media event emitted when the matching `MEDIA_EVENT_*` bit is armed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MediaEvent {
+    Ended,
+    Pause,
+    Playing,
+    TimeUpdate(f64),
+    DurationChange(f64),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -64,6 +120,16 @@ impl PlaybackSettings {
             && self.audio_policy <= 3
             && self.readiness <= 1
             && self.reentry <= 2
+    }
+
+    /// Effective audio policy for host audio focus / category negotiation.
+    /// Muted videos (or `volume <= 0.0`) never request interrupting audio focus
+    /// and always resolve to `AudioPolicy::Ambient` (`0`).
+    pub fn effective_audio_policy(self) -> AudioPolicy {
+        if self.muted || self.volume <= 0.0 {
+            return AudioPolicy::Ambient;
+        }
+        AudioPolicy::from_u32(self.audio_policy).unwrap_or(AudioPolicy::Ambient)
     }
 }
 fn valid_loop_range(start: f64, end: f64) -> bool {
@@ -153,9 +219,18 @@ pub struct Playback {
     position: f64,
     duration: Option<f64>,
     first_frame: bool,
+    /// True once playback or a seek has begun for the current source generation.
+    playback_or_seek_started: bool,
+    /// True when playback was explicitly paused via `Command::Pause` (distinct
+    /// from reaching `Ended` on an autoplay clip).
+    explicitly_paused: bool,
+    media_event_mask: u32,
+    last_timeupdate_monotonic: Option<f64>,
+    last_timeupdate_position: Option<f64>,
     commands: VecDeque<Command>,
     pending_actions: Vec<DecoderAction>,
     events: VecDeque<PlaybackEvent>,
+    media_events: VecDeque<MediaEvent>,
 }
 impl Default for Playback {
     fn default() -> Self {
@@ -220,9 +295,15 @@ impl Playback {
             position: 0.0,
             duration: None,
             first_frame: false,
+            playback_or_seek_started: false,
+            explicitly_paused: false,
+            media_event_mask: 0,
+            last_timeupdate_monotonic: None,
+            last_timeupdate_position: None,
             commands: VecDeque::new(),
             pending_actions: Vec::new(),
             events: VecDeque::new(),
+            media_events: VecDeque::new(),
         }
     }
     pub(crate) fn configure_starting_settings(&mut self, settings: PlaybackSettings) {
@@ -256,12 +337,68 @@ impl Playback {
             .checked_add(1)
             .ok_or(PlaybackError::InvalidValue)?;
         let suspension_reasons = self.suspension_reasons;
+        let media_event_mask = self.media_event_mask;
+        let had_duration = self.duration.is_some();
         *self = Self::new(settings);
         self.generation = generation;
         self.decoder_generation = decoder_generation;
         self.source_generation = source_generation;
         self.suspension_reasons = suspension_reasons;
+        self.media_event_mask = media_event_mask;
         self.emit(PlaybackEvent::State(PlaybackState::Opening));
+        if had_duration && (self.media_event_mask & MEDIA_EVENT_DURATIONCHANGE != 0) {
+            self.emit_media_event(MediaEvent::DurationChange(0.0));
+        }
+        Ok(generation)
+    }
+
+    /// Replace the media source while preserving active reactive playback
+    /// properties (`paused`, `muted`, `loop`, `volume`, `rate`, `loop_start`,
+    /// `loop_end`, `audio_policy`), including any queued property writes not yet
+    /// drained to the old decoder. Position resets to `0.0`, duration clears
+    /// until new metadata arrives, and lifecycle suspensions plus media event
+    /// subscriptions survive replacement.
+    pub fn replace_source_preserving_intent(&mut self) -> Result<u64, PlaybackError> {
+        self.track_properties(|playback| playback.replace_source_preserving_intent_inner())
+    }
+
+    fn replace_source_preserving_intent_inner(&mut self) -> Result<u64, PlaybackError> {
+        let values = self.property_values();
+        let mut settings = self.settings;
+        settings.looping = values.0[0] != 0.0;
+        settings.muted = values.0[1] != 0.0;
+        settings.volume = (values.0[2] as f32).clamp(0.0, 1.0);
+        settings.rate = values.0[3] as f32;
+        settings.loop_start = values.0[4];
+        settings.loop_end = values.0[5];
+        let mut explicitly_paused = self.explicitly_paused;
+        let mut has_queued_play_or_pause = false;
+        for command in &self.commands {
+            match command {
+                Command::Play => {
+                    explicitly_paused = false;
+                    has_queued_play_or_pause = true;
+                }
+                Command::Pause => {
+                    explicitly_paused = true;
+                    has_queued_play_or_pause = true;
+                }
+                _ => {}
+            }
+        }
+        let queued_paused = values.0[6] != 0.0;
+        let wants_play = if !has_queued_play_or_pause
+            && self.state == PlaybackState::Ended
+            && !explicitly_paused
+            && settings.autoplay
+        {
+            true
+        } else {
+            !queued_paused
+        };
+        let generation = self.replace_source_inner(settings)?;
+        self.wants_play = wants_play;
+        self.explicitly_paused = explicitly_paused;
         Ok(generation)
     }
     /// Validate a replacement before a host closes its current decoder.
@@ -349,8 +486,84 @@ impl Playback {
     pub fn wants_play(&self) -> bool {
         self.wants_play
     }
+    pub fn effective_audio_policy(&self) -> AudioPolicy {
+        let values = self.property_values();
+        let muted = values.0[1] != 0.0;
+        let volume = values.0[2] as f32;
+        if muted || volume <= 0.0 {
+            return AudioPolicy::Ambient;
+        }
+        AudioPolicy::from_u32(self.settings.audio_policy).unwrap_or(AudioPolicy::Ambient)
+    }
+    pub fn playback_or_seek_started(&self) -> bool {
+        self.playback_or_seek_started
+    }
+    pub fn media_event_mask(&self) -> u32 {
+        self.media_event_mask
+    }
+    pub fn set_media_event_mask(&mut self, mask: u32) -> Result<(), PlaybackError> {
+        if mask & !MEDIA_EVENT_ALL != 0 {
+            return Err(PlaybackError::InvalidValue);
+        }
+        let was_timeupdate = self.media_event_mask & MEDIA_EVENT_TIMEUPDATE != 0;
+        let now_timeupdate = mask & MEDIA_EVENT_TIMEUPDATE != 0;
+        self.media_event_mask = mask;
+        if was_timeupdate && !now_timeupdate {
+            self.last_timeupdate_monotonic = None;
+            self.last_timeupdate_position = None;
+            self.media_events
+                .retain(|event| !matches!(event, MediaEvent::TimeUpdate(_)));
+        }
+        Ok(())
+    }
     pub fn pop_event(&mut self) -> Option<PlaybackEvent> {
         self.events.pop_front()
+    }
+    pub fn pop_media_event(&mut self) -> Option<MediaEvent> {
+        self.media_events.pop_front()
+    }
+    /// Report a media-clock sample for throttled `timeupdate` (~4 Hz / 250 ms).
+    /// No-op when `MEDIA_EVENT_TIMEUPDATE` is not armed.
+    pub fn observe_timeupdate(
+        &mut self,
+        monotonic_seconds: f64,
+        position_seconds: f64,
+        playing: bool,
+    ) {
+        if self.media_event_mask & MEDIA_EVENT_TIMEUPDATE == 0
+            || !monotonic_seconds.is_finite()
+            || !position_seconds.is_finite()
+            || position_seconds < 0.0
+            || matches!(self.state, PlaybackState::Disposed | PlaybackState::Failed)
+        {
+            return;
+        }
+        let position = self
+            .duration
+            .map_or(position_seconds, |d| position_seconds.min(d));
+        let should_emit = match self.last_timeupdate_monotonic {
+            None => true,
+            Some(last_t) => {
+                let elapsed = monotonic_seconds - last_t;
+                let position_changed = self.last_timeupdate_position != Some(position);
+                if elapsed < 0.0 {
+                    position_changed
+                } else {
+                    elapsed >= TIMEUPDATE_INTERVAL_SECONDS && (playing || position_changed)
+                }
+            }
+        };
+        if should_emit {
+            self.last_timeupdate_monotonic = Some(monotonic_seconds);
+            self.last_timeupdate_position = Some(position);
+            self.emit_media_event(MediaEvent::TimeUpdate(position));
+        }
+    }
+    fn emit_media_event(&mut self, event: MediaEvent) {
+        if self.media_events.len() == 256 {
+            self.media_events.pop_front();
+        }
+        self.media_events.push_back(event);
     }
     pub fn enqueue(&mut self, command: Command) -> Result<(), PlaybackError> {
         self.track_properties(|playback| playback.enqueue_inner(command))
@@ -401,10 +614,36 @@ impl Playback {
         if self.state != state {
             self.state = state;
             self.emit(PlaybackEvent::State(state));
+            match state {
+                PlaybackState::Ended => {
+                    if self.media_event_mask & MEDIA_EVENT_TIMEUPDATE != 0 {
+                        let end_pos = self.duration.unwrap_or(self.position);
+                        if self.last_timeupdate_position != Some(end_pos) {
+                            self.last_timeupdate_position = Some(end_pos);
+                            self.emit_media_event(MediaEvent::TimeUpdate(end_pos));
+                        }
+                    }
+                    if self.media_event_mask & MEDIA_EVENT_ENDED != 0 {
+                        self.emit_media_event(MediaEvent::Ended);
+                    }
+                }
+                PlaybackState::Paused => {
+                    if self.media_event_mask & MEDIA_EVENT_PAUSE != 0 {
+                        self.emit_media_event(MediaEvent::Pause);
+                    }
+                }
+                PlaybackState::Playing => {
+                    if self.media_event_mask & MEDIA_EVENT_PLAYING != 0 {
+                        self.emit_media_event(MediaEvent::Playing);
+                    }
+                }
+                _ => {}
+            }
         }
     }
     fn seek(&mut self, seconds: f64, actions: &mut Vec<DecoderAction>) {
         self.generation = self.generation.wrapping_add(1);
+        self.playback_or_seek_started = true;
         self.position = self.duration.map_or(seconds, |d| seconds.min(d));
         if self.loop_enabled()
             && (self.position < self.settings.loop_start
@@ -451,6 +690,9 @@ impl Playback {
         let after = self.effective_play();
         if before == after {
             return Vec::new();
+        }
+        if after {
+            self.playback_or_seek_started = true;
         }
         if !after && !matches!(self.state, PlaybackState::Seeking | PlaybackState::Ended) {
             self.transition(PlaybackState::Paused);
@@ -510,8 +752,12 @@ impl Playback {
                         self.seek(0.0, &mut actions);
                     }
                     self.wants_play = true;
+                    self.explicitly_paused = false;
                 }
-                Command::Pause => self.wants_play = false,
+                Command::Pause => {
+                    self.wants_play = false;
+                    self.explicitly_paused = true;
+                }
                 Command::Suspend(value) => self.set_suspension(SuspensionReason::Background, value),
                 Command::SuspendReason { reason, suspended } => {
                     self.set_suspension(reason, suspended)
@@ -558,6 +804,9 @@ impl Playback {
             actions.retain(|action| *action != DecoderAction::Play);
         }
         if before != after || (after && retry_play) {
+            if after {
+                self.playback_or_seek_started = true;
+            }
             actions.push(if after {
                 DecoderAction::Play
             } else {
@@ -589,7 +838,11 @@ impl Playback {
             self.failed(generation);
             return vec![DecoderAction::Dispose];
         }
+        let duration_changed = self.duration != Some(duration);
         self.duration = Some(duration);
+        if duration_changed && (self.media_event_mask & MEDIA_EVENT_DURATIONCHANGE != 0) {
+            self.emit_media_event(MediaEvent::DurationChange(duration));
+        }
         if self.loop_enabled() {
             self.position = self.position.max(self.settings.loop_start);
         }
@@ -606,12 +859,14 @@ impl Playback {
         ];
         if self.position > 0.0 {
             self.position = self.position.min(duration);
+            self.playback_or_seek_started = true;
             actions.push(DecoderAction::Seek {
                 seconds: self.position,
                 generation: self.generation,
             });
         }
         if self.effective_play() {
+            self.playback_or_seek_started = true;
             actions.push(DecoderAction::Play);
         }
         actions
@@ -621,6 +876,7 @@ impl Playback {
     }
     fn observed_playing_inner(&mut self, generation: u64) {
         if generation == self.generation && self.effective_play() {
+            self.playback_or_seek_started = true;
             self.transition(PlaybackState::Playing);
         }
     }
@@ -658,6 +914,12 @@ impl Playback {
             self.emit(PlaybackEvent::FirstFrame);
         }
         if self.state == PlaybackState::Seeking {
+            if self.media_event_mask & MEDIA_EVENT_TIMEUPDATE != 0
+                && self.last_timeupdate_position != Some(pts)
+            {
+                self.last_timeupdate_position = Some(pts);
+                self.emit_media_event(MediaEvent::TimeUpdate(pts));
+            }
             self.transition(if self.effective_play() {
                 PlaybackState::Playing
             } else {

@@ -1081,6 +1081,364 @@ fn mint_shader_provenance(
     None
 }
 
+/// Host-owned `ScriptVm` backing [`nux_engine::ExternalScriptBackend`] for
+/// DOD `EngineFile` / `EnginePlayer` surfaces (including GPU Canvas Ore,
+/// trusted native Metal MSL / Android Vulkan WGSL shaders, and `Input<Artboard>`).
+pub struct EngineScriptHost {
+    vm: Option<ScriptVm>,
+    shaders: HashMap<String, (Vec<u8>, Option<GpuCanvasShaderProvenance>)>,
+    programs: HashMap<String, nuxie_scripting::vm::ScriptProgram>,
+}
+
+impl EngineScriptHost {
+    pub fn new() -> Self {
+        Self {
+            vm: None,
+            shaders: HashMap::new(),
+            programs: HashMap::new(),
+        }
+    }
+
+    /// Validate and register or replace a shader asset by exact `name`.
+    /// When `authorize_native_shader` is `true`, the caller asserts exporter
+    /// provenance for these exact enveloped RSTB bytes; when `false`, any
+    /// prior native provenance on `name` is revoked without affecting siblings.
+    /// If neutral RSTB decode fails, any prior registration for `name` is left intact.
+    ///
+    /// # Safety
+    /// Setting `authorize_native_shader = true` asserts that `bytes` were
+    /// produced by a trusted exporter for this exact target platform.
+    pub unsafe fn register_shader(
+        &mut self,
+        name: &str,
+        bytes: &[u8],
+        authorize_native_shader: bool,
+    ) -> std::result::Result<(), ScriptError> {
+        ScriptVm::validate_gpu_canvas_shader_asset(name, bytes)?;
+        let provenance =
+            mint_shader_provenance(authorize_native_shader, "ShaderAsset", Some(bytes));
+        if let Some(vm) = self.vm.as_ref() {
+            vm.upsert_gpu_canvas_shader_asset(name, bytes, provenance.clone())?;
+        }
+        self.shaders
+            .insert(name.to_owned(), (bytes.to_vec(), provenance));
+        Ok(())
+    }
+
+    /// Lazily initialize the `ScriptVm`, replay registered shaders with their
+    /// exact per-name provenance, compile/validate the protocol script module,
+    /// and store its generator program under `name`.
+    /// Fails without mutating `self.programs` or `self.shaders` if bytecode is invalid.
+    pub fn register_script(
+        &mut self,
+        name: &str,
+        bytes: &[u8],
+        factory: &mut dyn Factory,
+    ) -> std::result::Result<(), ScriptError> {
+        if self.vm.is_none() {
+            let vm = ScriptVm::new_with_execution_limits(ScriptExecutionLimits::new())
+                .map_err(|e| ScriptError::new(e.to_string()))?;
+            vm.install_render_factory(factory)?;
+            for (shader_name, (shader_bytes, provenance)) in &self.shaders {
+                vm.upsert_gpu_canvas_shader_asset(shader_name, shader_bytes, provenance.clone())?;
+            }
+            self.vm = Some(vm);
+        }
+        let vm = self
+            .vm
+            .as_ref()
+            .ok_or_else(|| ScriptError::new("script VM unavailable"))?;
+        let program = vm.register_protocol_script_with_factory(name, bytes, factory)?;
+        self.programs.insert(name.to_owned(), program);
+        Ok(())
+    }
+
+    fn instantiate(
+        &self,
+        name: &str,
+        factory: &mut dyn Factory,
+    ) -> std::result::Result<Box<dyn ScriptInstance>, nux_engine::ScriptError> {
+        let Some(vm) = self.vm.as_ref() else {
+            return Err(nux_engine::ScriptError::VmInit(
+                "script VM not initialized".into(),
+            ));
+        };
+        let Some(program) = self.programs.get(name) else {
+            return Err(nux_engine::ScriptError::Runtime(format!(
+                "missing registered script '{name}'"
+            )));
+        };
+        let mut host = nuxie_runtime::NoopScriptHost;
+        vm.instantiate_registered_script_with_factory(program, &mut host, factory)
+            .map_err(|e| nux_engine::ScriptError::Runtime(e.to_string()))
+    }
+}
+
+impl Default for EngineScriptHost {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// [`nux_engine::ExternalScriptBackend`] adapter sharing one [`EngineScriptHost`]
+/// and retained [`Factory`] across all `EnginePlayer` occurrences of a `DodFile`.
+pub struct EngineScriptBackend {
+    host: Rc<RefCell<EngineScriptHost>>,
+    factory: Rc<RefCell<Box<dyn Factory>>>,
+}
+
+impl EngineScriptBackend {
+    pub fn new(
+        host: Rc<RefCell<EngineScriptHost>>,
+        factory: Rc<RefCell<Box<dyn Factory>>>,
+    ) -> Self {
+        Self { host, factory }
+    }
+}
+
+impl nux_engine::ExternalScriptBackend for EngineScriptBackend {
+    fn instantiate(
+        &mut self,
+        _asset_id: u32,
+        name: &str,
+        _bytecode: &[u8],
+        _protocol: nux_engine::ScriptProtocol,
+    ) -> std::result::Result<Box<dyn nux_engine::ExternalScriptInstance>, nux_engine::ScriptError>
+    {
+        let mut factory = self.factory.borrow_mut();
+        let inner = self.host.borrow().instantiate(name, factory.as_mut())?;
+        Ok(Box::new(EngineScriptInstanceAdapter {
+            inner,
+            factory: Rc::clone(&self.factory),
+        }))
+    }
+}
+
+struct EngineScriptInstanceAdapter {
+    inner: Box<dyn ScriptInstance>,
+    factory: Rc<RefCell<Box<dyn Factory>>>,
+}
+
+impl nux_engine::ExternalScriptInstance for EngineScriptInstanceAdapter {
+    fn set_number(&mut self, name: &str, value: f64) {
+        let _ = self
+            .inner
+            .set_input(name, nuxie_runtime::ScriptValue::Number(value));
+    }
+
+    fn set_bool(&mut self, name: &str, value: bool) {
+        let _ = self
+            .inner
+            .set_input(name, nuxie_runtime::ScriptValue::Bool(value));
+    }
+
+    fn set_string(&mut self, name: &str, value: &str) {
+        let _ = self
+            .inner
+            .set_input(name, nuxie_runtime::ScriptValue::String(value.to_owned()));
+    }
+
+    fn set_color(&mut self, name: &str, value: nuxie_render_api::ColorInt) {
+        let _ = self
+            .inner
+            .set_input(name, nuxie_runtime::ScriptValue::Color(value));
+    }
+
+    fn set_artboard(&mut self, name: &str, template: Option<nux_engine::ScriptArtboardTemplate>) {
+        if let Some(tpl) = template {
+            let _ = self
+                .inner
+                .set_artboard_input(name, Box::new(EngineScriptArtboard::new(tpl)));
+        }
+    }
+
+    fn init(&mut self) -> std::result::Result<bool, nux_engine::ScriptError> {
+        if !self
+            .inner
+            .has_method(nuxie_runtime::ScriptMethod::Init)
+            .unwrap_or(false)
+        {
+            return Ok(true);
+        }
+        let mut host = nuxie_runtime::NoopScriptHost;
+        let mut factory = self.factory.borrow_mut();
+        self.inner
+            .call_init_with_factory(&mut host, factory.as_mut())
+            .map_err(|e| nux_engine::ScriptError::Runtime(e.to_string()))
+    }
+
+    fn advance(&mut self, dt: f32) -> std::result::Result<bool, nux_engine::ScriptError> {
+        if !self
+            .inner
+            .has_method(nuxie_runtime::ScriptMethod::Advance)
+            .unwrap_or(false)
+        {
+            return Ok(false);
+        }
+        let mut host = nuxie_runtime::NoopScriptHost;
+        self.inner
+            .call_advance_truthy(dt, &mut host)
+            .map_err(|e| nux_engine::ScriptError::Runtime(e.to_string()))
+    }
+
+    fn measure(
+        &mut self,
+        max_w: f32,
+        max_h: f32,
+    ) -> std::result::Result<(f32, f32), nux_engine::ScriptError> {
+        let mut host = nuxie_runtime::NoopScriptHost;
+        let args = [
+            nuxie_runtime::ScriptValue::Number(f64::from(max_w)),
+            nuxie_runtime::ScriptValue::Number(f64::from(max_h)),
+        ];
+        match self.inner.call_optional_method(
+            nuxie_runtime::ScriptMethod::Measure,
+            &args,
+            &mut host,
+        ) {
+            Ok(nuxie_runtime::ScriptOptionalMethodResult::Returned(
+                nuxie_runtime::ScriptValue::Vec2 { x: w, y: h },
+            )) => Ok((w.max(0.0), h.max(0.0))),
+            Ok(_) => Ok((0.0, 0.0)),
+            Err(e) => Err(nux_engine::ScriptError::Runtime(e.to_string())),
+        }
+    }
+
+    fn resize(&mut self, width: f32, height: f32) {
+        let mut host = nuxie_runtime::NoopScriptHost;
+        let args = [nuxie_runtime::ScriptValue::Vec2 {
+            x: width,
+            y: height,
+        }];
+        let _ =
+            self.inner
+                .call_optional_method(nuxie_runtime::ScriptMethod::Resize, &args, &mut host);
+    }
+
+    fn draw(&mut self, renderer: &mut dyn nuxie_render_api::Renderer, factory: &mut dyn Factory) {
+        if !self
+            .inner
+            .has_method(nuxie_runtime::ScriptMethod::Draw)
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let mut host = nuxie_runtime::NoopScriptHost;
+        let _ = self.inner.call_draw(factory, renderer, &mut host);
+    }
+}
+
+struct EngineScriptArtboard {
+    template: nux_engine::ScriptArtboardTemplate,
+    scene: Rc<RefCell<nux_engine::Scene>>,
+    frame_origin: bool,
+}
+
+impl EngineScriptArtboard {
+    fn new(template: nux_engine::ScriptArtboardTemplate) -> Self {
+        let mut scene = nux_engine::Scene::with_size(template.width, template.height);
+        for batch in &template.init_batches {
+            let _ = scene.apply_command_buffer(batch);
+        }
+        Self {
+            template,
+            scene: Rc::new(RefCell::new(scene)),
+            frame_origin: true,
+        }
+    }
+}
+
+impl nuxie_runtime::ScriptArtboard for EngineScriptArtboard {
+    fn retained_handle(&self) -> Box<dyn nuxie_runtime::ScriptArtboard> {
+        Box::new(Self {
+            template: self.template.clone(),
+            scene: Rc::clone(&self.scene),
+            frame_origin: self.frame_origin,
+        })
+    }
+
+    #[cfg(feature = "test-support")]
+    fn settle_if_images_revealed(&self) {}
+
+    fn width(&self) -> f32 {
+        self.scene.borrow().viewport_size().0
+    }
+
+    fn height(&self) -> f32 {
+        self.scene.borrow().viewport_size().1
+    }
+
+    fn frame_origin(&self) -> bool {
+        self.frame_origin
+    }
+
+    fn set_width(&mut self, width: f32) {
+        let h = self.scene.borrow().viewport_size().1;
+        self.scene.borrow_mut().set_viewport_size(width, h);
+    }
+
+    fn set_height(&mut self, height: f32) {
+        let w = self.scene.borrow().viewport_size().0;
+        self.scene.borrow_mut().set_viewport_size(w, height);
+    }
+
+    fn set_frame_origin(&mut self, frame_origin: bool) {
+        self.frame_origin = frame_origin;
+    }
+
+    fn bounds(&self) -> nuxie_render_api::Aabb {
+        let (w, h) = self.scene.borrow().viewport_size();
+        nuxie_render_api::Aabb::new(0.0, 0.0, w, h)
+    }
+
+    fn add_to_path(
+        &mut self,
+        _path: &mut nuxie_render_api::RawPath,
+        _transform: Option<nuxie_render_api::Mat2D>,
+    ) -> std::result::Result<(), ScriptError> {
+        Ok(())
+    }
+
+    fn dispatch_input(
+        &mut self,
+        _method: nuxie_runtime::ScriptMethod,
+        _invocation: &nuxie_runtime::ScriptListenerInvocation,
+    ) -> std::result::Result<u32, ScriptError> {
+        Ok(0)
+    }
+
+    fn dispatch_scroll(
+        &mut self,
+        _pointer_id: i32,
+        _x: f32,
+        _y: f32,
+        _event: nuxie_runtime::source::scroll_event::ScrollEvent,
+        _timestamp_seconds: f32,
+    ) -> std::result::Result<u32, ScriptError> {
+        Ok(0)
+    }
+
+    fn instance(
+        &self,
+        _view_model: Option<ScriptViewModel>,
+    ) -> std::result::Result<Box<dyn nuxie_runtime::ScriptArtboard>, ScriptError> {
+        Ok(Box::new(Self::new(self.template.clone())))
+    }
+
+    fn advance(&mut self, seconds: f32) -> std::result::Result<bool, ScriptError> {
+        Ok(self.scene.borrow_mut().advance(seconds).owes_time)
+    }
+
+    fn draw(
+        &mut self,
+        factory: &mut dyn Factory,
+        renderer: &mut dyn nuxie_render_api::Renderer,
+    ) -> std::result::Result<(), ScriptError> {
+        self.scene.borrow_mut().draw(renderer, factory);
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod registration_tests {
     use super::*;

@@ -553,7 +553,7 @@ end
         let broken_script = [0u8, 0xff, 0xfe, 0xfd];
 
         let shader_count = Rc::new(Cell::new(0));
-        let mut factory = PersistentFactory::new(ShaderProbeFactory {
+        let factory = PersistentFactory::new(ShaderProbeFactory {
             inner: RecordingFactory::new(),
             shader_count: Rc::clone(&shader_count),
             gpu: runtime_test_support::recording_gpu::RecordingGpu::new(),
@@ -561,7 +561,7 @@ end
         let raw_file = crate::create_empty_file_with_factory(
             32.0,
             24.0,
-            &mut factory,
+            Box::new(factory),
             crate::RendererDomainBinding::Callbacks {
                 table: Arc::new(crate::NuxRenderCallbacks::default()),
                 factory: PersistentFactory::new(crate::CallbackFactory::new(
@@ -767,15 +767,19 @@ end
 
         let initialized = {
             let ab = unsafe { &*artboard };
-            let instance = ab.occurrence.instance.borrow();
-            (0..instance.object_count())
-                .filter_map(|index| instance.object_handle(index))
-                .filter_map(|object| {
-                    object.with_downcast::<ScriptedDrawable, _>(|drawable| {
-                        drawable.scripted.self_ref() != 0
+            if let Some(dod) = ab.occurrence.dod.as_ref() {
+                dod.borrow().player.scene.scripts.has_initialized_script()
+            } else {
+                let instance = ab.occurrence.instance.borrow();
+                (0..instance.object_count())
+                    .filter_map(|index| instance.object_handle(index))
+                    .filter_map(|object| {
+                        object.with_downcast::<ScriptedDrawable, _>(|drawable| {
+                            drawable.scripted.self_ref() != 0
+                        })
                     })
-                })
-                .any(|initialized| initialized)
+                    .any(|initialized| initialized)
+            }
         };
         assert_eq!(unsafe { crate::nux_player_free(player) }, NuxStatus::Ok);
         assert_eq!(

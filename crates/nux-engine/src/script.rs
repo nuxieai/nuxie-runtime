@@ -115,6 +115,42 @@ pub enum ScriptError {
     MissingAsset(u32),
 }
 
+/// Optional host-supplied script instance (e.g. `nuxie-scripting::ScriptVm` with
+/// GPU Canvas Ore, Audio, Image, Font, and security-limit support).
+pub trait ExternalScriptInstance {
+    fn set_number(&mut self, name: &str, value: f64);
+    fn set_bool(&mut self, name: &str, value: bool);
+    fn set_string(&mut self, name: &str, value: &str);
+    fn set_color(&mut self, name: &str, value: ColorInt);
+    fn set_artboard(&mut self, name: &str, template: Option<ScriptArtboardTemplate>);
+    fn init(&mut self) -> Result<bool, ScriptError>;
+    fn advance(&mut self, dt: f32) -> Result<bool, ScriptError>;
+    fn evaluate_condition(&mut self) -> Result<bool, ScriptError> {
+        Ok(false)
+    }
+    fn evaluate_interpolator(&mut self, factor: f32) -> Result<f32, ScriptError> {
+        Ok(factor)
+    }
+    fn measure(&mut self, _max_w: f32, _max_h: f32) -> Result<(f32, f32), ScriptError> {
+        Ok((0.0, 0.0))
+    }
+    fn resize(&mut self, _width: f32, _height: f32) {}
+    fn draw(&mut self, renderer: &mut dyn Renderer, factory: &mut dyn Factory);
+}
+
+/// Optional host-supplied script backend attached to a [`ScriptTable`].
+/// Keeps `nux-engine` free of `nuxie-scripting` / `mechanical_port` dependencies
+/// while allowing hosts to plug in full `ScriptVm` + GPU Canvas Ore support.
+pub trait ExternalScriptBackend {
+    fn instantiate(
+        &mut self,
+        asset_id: u32,
+        name: &str,
+        bytecode: &[u8],
+        protocol: ScriptProtocol,
+    ) -> Result<Box<dyn ExternalScriptInstance>, ScriptError>;
+}
+
 struct ScriptAsset {
     name: String,
     bytecode: Vec<u8>,
@@ -141,6 +177,7 @@ pub struct ScriptEntry {
     pub solved_height: f32,
     pub inputs: HashMap<String, ScriptInputValue>,
     methods: Option<PreInternedMethods>,
+    external: Option<Box<dyn ExternalScriptInstance>>,
     pub last_error: Option<ScriptError>,
 }
 
@@ -156,8 +193,14 @@ impl ScriptEntry {
             solved_height: 0.0,
             inputs: HashMap::new(),
             methods: None,
+            external: None,
             last_error: None,
         }
+    }
+
+    #[inline]
+    pub fn has_live_instance(&self) -> bool {
+        self.alive && self.initialized && (self.methods.is_some() || self.external.is_some())
     }
 }
 
@@ -175,9 +218,11 @@ pub struct ScriptAdvanceStats {
     pub owes_time: bool,
 }
 
-/// Flat DOD script runtime backed by a lazily created safe `nuxie_luau_vm::Vm`.
+/// Flat DOD script runtime backed by a lazily created safe `nuxie_luau_vm::Vm`
+/// or an optional host-supplied [`ExternalScriptBackend`].
 pub struct ScriptTable {
     vm: Option<Vm>,
+    external_backend: Option<Box<dyn ExternalScriptBackend>>,
     step_counter: Rc<Cell<u64>>,
     step_budget: Rc<Cell<u64>>,
     draw_cmds: Rc<RefCell<Vec<ScriptDrawCmd>>>,
@@ -198,6 +243,7 @@ impl ScriptTable {
     pub fn new() -> Self {
         Self {
             vm: None,
+            external_backend: None,
             step_counter: Rc::new(Cell::new(0)),
             step_budget: Rc::new(Cell::new(DEFAULT_SCRIPT_STEP_BUDGET)),
             draw_cmds: Rc::new(RefCell::new(Vec::new())),
@@ -212,6 +258,16 @@ impl ScriptTable {
             free_input_slots: Vec::new(),
             raw_path_scratch: RawPath::default(),
         }
+    }
+
+    /// Attach an optional external script backend (e.g. `nuxie-scripting::ScriptVm`).
+    pub fn set_external_backend(&mut self, backend: Box<dyn ExternalScriptBackend>) {
+        self.external_backend = Some(backend);
+    }
+
+    /// True if any live script entry in this table has an initialized runtime instance.
+    pub fn has_initialized_script(&self) -> bool {
+        self.scripts.iter().any(ScriptEntry::has_live_instance)
     }
 
     #[inline]
@@ -275,7 +331,11 @@ impl ScriptTable {
             .scripts
             .iter()
             .enumerate()
-            .filter(|(_, s)| s.alive && s.asset_id == asset_id && (changed || s.methods.is_none()))
+            .filter(|(_, s)| {
+                s.alive
+                    && s.asset_id == asset_id
+                    && (changed || (s.methods.is_none() && s.external.is_none()))
+            })
             .map(|(i, _)| ScriptId(i as u32))
             .collect();
         for sid in targets {
@@ -303,6 +363,7 @@ impl ScriptTable {
         {
             s.alive = false;
             s.methods = None;
+            s.external = None;
             s.inputs.clear();
             self.free_scripts.push(id);
         }
@@ -373,11 +434,12 @@ impl ScriptTable {
         let Some(s) = self.scripts.get_mut(id.as_usize()).filter(|s| s.alive) else {
             return false;
         };
-        if s.asset_id == aid && s.methods.is_some() {
+        if s.asset_id == aid && (s.methods.is_some() || s.external.is_some()) {
             return false;
         }
         s.asset_id = aid;
         s.methods = None;
+        s.external = None;
         s.initialized = false;
         s.last_error = None;
         true
@@ -395,6 +457,7 @@ impl ScriptTable {
                 s.alive
                     && s.asset_id != u32::MAX
                     && s.methods.is_none()
+                    && s.external.is_none()
                     && self.assets.contains_key(&s.asset_id)
             })
             .map(|(i, _)| ScriptId(i as u32))
@@ -478,7 +541,9 @@ impl ScriptTable {
         let draw_cmds = Rc::clone(&self.draw_cmds);
         if let Some(s) = self.scripts.get_mut(id.as_usize()).filter(|s| s.alive) {
             s.inputs.insert(name.to_owned(), value.clone());
-            if let Some(methods) = s.methods.as_ref() {
+            if let Some(ext) = s.external.as_mut() {
+                apply_external_input(ext.as_mut(), name, &value, &templates);
+            } else if let Some(methods) = s.methods.as_ref() {
                 let tbl = methods.self_table.clone();
                 if let Some(vm) = self.vm.as_mut() {
                     let _ =
@@ -818,11 +883,11 @@ impl ScriptTable {
     /// Instantiate a script's Luau chunk, pre-intern all optional method slots,
     /// apply inputs, and invoke `init(self)` if present.
     pub fn instantiate_script(&mut self, id: ScriptId) -> Result<(), ScriptError> {
-        let (asset_id, inputs_snapshot) = {
+        let (asset_id, protocol, inputs_snapshot) = {
             let Some(s) = self.scripts.get(id.as_usize()).filter(|s| s.alive) else {
                 return Ok(());
             };
-            (s.asset_id, s.inputs.clone())
+            (s.asset_id, s.protocol, s.inputs.clone())
         };
         if asset_id == u32::MAX {
             return Ok(());
@@ -834,6 +899,48 @@ impl ScriptTable {
         else {
             return Err(ScriptError::MissingAsset(asset_id));
         };
+
+        if let Some(mut backend) = self.external_backend.take() {
+            let templates = Rc::clone(&self.artboard_templates);
+            let res = backend
+                .instantiate(asset_id, &name, &bytecode, protocol)
+                .and_then(|mut inst| {
+                    for (k, v) in &inputs_snapshot {
+                        apply_external_input(inst.as_mut(), k, v, &templates);
+                    }
+                    let ok = inst.init()?;
+                    if ok { Ok(Some(inst)) } else { Ok(None) }
+                });
+            self.external_backend = Some(backend);
+            return match res {
+                Ok(Some(inst)) => {
+                    if let Some(s) = self.scripts.get_mut(id.as_usize()) {
+                        s.external = Some(inst);
+                        s.methods = None;
+                        s.initialized = true;
+                        s.last_error = None;
+                    }
+                    Ok(())
+                }
+                Ok(None) => {
+                    if let Some(s) = self.scripts.get_mut(id.as_usize()) {
+                        s.external = None;
+                        s.methods = None;
+                        s.initialized = false;
+                        s.last_error = None;
+                    }
+                    Ok(())
+                }
+                Err(err) => {
+                    if let Some(s) = self.scripts.get_mut(id.as_usize()) {
+                        s.external = None;
+                        s.initialized = false;
+                        s.last_error = Some(err.clone());
+                    }
+                    Err(err)
+                }
+            };
+        }
 
         self.ensure_vm()?;
         self.reset_budget();
@@ -916,13 +1023,13 @@ impl ScriptTable {
     /// Advance all live awake scripts by `dt` seconds via pre-interned `advance(self, dt)`.
     /// Zero cost when `scripts.is_empty()`.
     pub fn advance(&mut self, dt: f32, tree: &TreeTable) -> ScriptAdvanceStats {
-        if self.scripts.is_empty() || self.vm.is_none() {
+        if self.scripts.is_empty() || (self.vm.is_none() && self.external_backend.is_none()) {
             return ScriptAdvanceStats::default();
         }
         let mut stats = ScriptAdvanceStats::default();
         for i in 0..self.scripts.len() {
-            let (node, maybe_call) = {
-                let s = &self.scripts[i];
+            let (node, ext_opt, maybe_call) = {
+                let s = &mut self.scripts[i];
                 if !s.alive || !tree.is_idx_alive(s.node) {
                     continue;
                 }
@@ -932,14 +1039,40 @@ impl ScriptTable {
                 ) {
                     continue;
                 }
-                let call = s.methods.as_ref().and_then(|m| {
-                    m.advance
-                        .as_ref()
-                        .map(|f| (m.self_table.clone(), f.clone()))
-                });
-                (s.node, call)
+                let ext = s.external.take();
+                let call = if ext.is_none() {
+                    s.methods.as_ref().and_then(|m| {
+                        m.advance
+                            .as_ref()
+                            .map(|f| (m.self_table.clone(), f.clone()))
+                    })
+                } else {
+                    None
+                };
+                (s.node, ext, call)
             };
             let _ = node;
+            if let Some(mut ext) = ext_opt {
+                let res = ext.advance(dt);
+                if let Some(s) = self.scripts.get_mut(i)
+                    && s.alive
+                {
+                    s.external = Some(ext);
+                    match res {
+                        Ok(keep_going) => {
+                            stats.scripts_advanced = stats.scripts_advanced.saturating_add(1);
+                            if keep_going {
+                                stats.owes_time = true;
+                            }
+                            s.last_error = None;
+                        }
+                        Err(err) => {
+                            s.last_error = Some(err);
+                        }
+                    }
+                }
+                continue;
+            }
             let Some((self_table, adv_fn)) = maybe_call else {
                 continue;
             };
@@ -977,6 +1110,14 @@ impl ScriptTable {
 
     /// Call pre-interned `evaluate(self) -> bool` on a `ScriptedTransitionCondition`.
     pub fn evaluate_condition(&mut self, id: ScriptId) -> Result<bool, ScriptError> {
+        if let Some(ext) = self
+            .scripts
+            .get_mut(id.as_usize())
+            .filter(|s| s.alive)
+            .and_then(|s| s.external.as_mut())
+        {
+            return ext.evaluate_condition();
+        }
         let Some((self_table, eval_fn)) = self
             .scripts
             .get(id.as_usize())
@@ -1002,6 +1143,14 @@ impl ScriptTable {
 
     /// Call pre-interned `interpolate(self, factor) -> f32` on a `ScriptedInterpolator`.
     pub fn evaluate_interpolator(&mut self, id: ScriptId, factor: f32) -> Result<f32, ScriptError> {
+        if let Some(ext) = self
+            .scripts
+            .get_mut(id.as_usize())
+            .filter(|s| s.alive)
+            .and_then(|s| s.external.as_mut())
+        {
+            return ext.evaluate_interpolator(factor);
+        }
         let Some((self_table, interp_fn)) = self
             .scripts
             .get(id.as_usize())
@@ -1032,6 +1181,14 @@ impl ScriptTable {
         max_w: f32,
         max_h: f32,
     ) -> Result<(f32, f32), ScriptError> {
+        if let Some(ext) = self
+            .scripts
+            .get_mut(id.as_usize())
+            .filter(|s| s.alive)
+            .and_then(|s| s.external.as_mut())
+        {
+            return ext.measure(max_w, max_h);
+        }
         let Some((self_table, measure_fn)) = self
             .scripts
             .get(id.as_usize())
@@ -1065,6 +1222,10 @@ impl ScriptTable {
             }
             s.solved_width = width;
             s.solved_height = height;
+            if let Some(ext) = s.external.as_mut() {
+                ext.resize(width, height);
+                return;
+            }
             s.methods
                 .as_ref()
                 .and_then(|m| m.resize.as_ref().map(|f| (m.self_table.clone(), f.clone())))
@@ -1090,6 +1251,21 @@ impl ScriptTable {
         renderer: &mut dyn Renderer,
         factory: &mut dyn Factory,
     ) -> usize {
+        if let Some(ext) = self
+            .scripts
+            .get_mut(id.as_usize())
+            .filter(|s| s.alive)
+            .and_then(|s| s.external.as_mut())
+        {
+            renderer.save();
+            renderer.transform(RenderMat2D(*world.values()));
+            if opacity < 1.0 {
+                renderer.modulate_opacity(opacity);
+            }
+            ext.draw(renderer, factory);
+            renderer.restore();
+            return 1;
+        }
         let Some((self_table, draw_fn)) = self
             .scripts
             .get(id.as_usize())
@@ -1289,5 +1465,25 @@ fn arg_f64(ctx: &nuxie_luau_vm::HostCtx<'_>, index: usize) -> f64 {
     match ctx.arg(index) {
         Some(nuxie_luau_vm::HostValue::Number(n)) => n,
         _ => 0.0,
+    }
+}
+
+fn apply_external_input(
+    ext: &mut dyn ExternalScriptInstance,
+    name: &str,
+    value: &ScriptInputValue,
+    templates: &Rc<RefCell<HashMap<String, ScriptArtboardTemplate>>>,
+) {
+    match value {
+        ScriptInputValue::Number(v) => ext.set_number(name, *v),
+        ScriptInputValue::Bool(v) => ext.set_bool(name, *v),
+        ScriptInputValue::String(s) => ext.set_string(name, s),
+        ScriptInputValue::Color(c) => ext.set_color(name, *c),
+        ScriptInputValue::Artboard(opt_name) => {
+            let tpl = opt_name
+                .as_deref()
+                .and_then(|n| templates.borrow().get(n).cloned());
+            ext.set_artboard(name, tpl);
+        }
     }
 }

@@ -521,6 +521,16 @@ impl EngineFile {
 
     /// Instantiate a live [`EnginePlayer`] for `artboard_index`.
     pub fn instantiate(&self, artboard_index: usize) -> Result<EnginePlayer, PlayerError> {
+        self.instantiate_with_script_backend(artboard_index, None)
+    }
+
+    /// Instantiate an artboard occurrence with an optional host-supplied
+    /// [`crate::script::ExternalScriptBackend`] attached before `init_nxcb` runs.
+    pub fn instantiate_with_script_backend(
+        &self,
+        artboard_index: usize,
+        script_backend: Option<Box<dyn crate::script::ExternalScriptBackend>>,
+    ) -> Result<EnginePlayer, PlayerError> {
         let Some(def) = self.artboards.get(artboard_index) else {
             return Err(PlayerError::ArtboardOutOfRange {
                 index: artboard_index,
@@ -528,6 +538,9 @@ impl EngineFile {
             });
         };
         let mut scene = Scene::with_size(def.width, def.height);
+        if let Some(backend) = script_backend {
+            scene.scripts.set_external_backend(backend);
+        }
         let synced_asset_revision = {
             let store = self.assets.borrow();
             store.sync_into_scene(&mut scene);

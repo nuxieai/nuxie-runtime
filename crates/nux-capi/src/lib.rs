@@ -2311,17 +2311,16 @@ fn map_asset_register_error(error: nuxie::AssetRegisterError) -> NuxStatus {
 pub(crate) fn create_empty_file_with_factory(
     width: f32,
     height: f32,
-    factory: &mut dyn nuxie::Factory,
+    factory: Box<dyn nuxie::Factory>,
     renderer_domain: RendererDomainBinding,
 ) -> Result<NuxFile, NuxStatus> {
     if !width.is_finite() || !height.is_finite() || width < 0.0 || height < 0.0 {
         return Err(NuxStatus::InvalidArgument);
     }
-    let file = nuxie::new_empty_native(factory, width, height, None)
-        .map_err(|_| NuxStatus::RuntimeError)?;
+    let dod = dod_backend::DodFile::new_empty(width, height, factory)?;
     Ok(NuxFile {
-        file: LegacyFileSlot(Some(file)),
-        dod: None,
+        file: LegacyFileSlot(None),
+        dod: Some(dod),
         metadata: empty_surface_metadata(),
         view_model_catalog: Arc::new(NuxViewModelCatalog::empty()),
         #[cfg(feature = "scripting")]
@@ -2856,7 +2855,10 @@ pub(crate) unsafe fn register_shader_with_authority_unguarded(
             return Err(NuxStatus::ImportError);
         }
         if let Some(dod) = file.dod.as_ref() {
-            let (index, is_new) = dod.register_shader(name, bytes)?;
+            // SAFETY: caller forwarded explicit native-shader authority from
+            // `register_shader_with_authority_unguarded`.
+            let (index, is_new) =
+                unsafe { dod.register_shader(name, bytes, authorize_native_shader) }?;
             if is_new {
                 let ordinal = file.metadata.assets.len();
                 file.metadata.assets.push(FileAssetMetadata {
